@@ -25,8 +25,8 @@ from .grpc_helpers import (
     to_proto_value,
     trailing_reason,
 )
-from .protocol import REASON_RUN_REQUIRED
-from .sim_time import SimTime, require_sim_time
+from .protocol import REASON_RUN_REQUIRED, STEP_MS_MAX
+from .sim_time import NS_PER_MS as _NS_PER_MS, SimTime, require_sim_time
 
 Number = Union[bool, int, float]
 WriteValue = Union[bool, int, float, str]
@@ -295,9 +295,11 @@ class Snapshot:
     sample taken before that time: an agent samples every sample period. Nothing is promised for a
     peer that does not run on the simulation's time (`Peer.virtual_time` false in `peers()`), and
     `consistent` does not look at its values.
-    The values of a peer that is no longer connected stay in the snapshot (see `peers()`)."""
+    A peer that is no longer connected (or has reconnected without publishing a new sample yet)
+    is omitted from `values` so stale cached values are not returned as live values (check
+    `peers()` for connection state)."""
     time: TimeState
-    values: Dict[str, Values]  # peer -> its latest sample; a peer without a sample (or an agent) is not in it
+    values: Dict[str, Values]  # peer -> its latest live sample; disconnected peers and peers without a sample (or agent) are omitted
     consistent: bool
 
 
@@ -449,6 +451,27 @@ def _remaining_timeout(deadline: Optional[float], *, default: float, label: str)
     return left
 
 
+def _resolve_late_policy(late: str) -> int:
+    if late == "reject":
+        return pb.LATE_POLICY_REJECT
+    if late == "apply_next":
+        return pb.LATE_POLICY_APPLY_NEXT
+    if late == "apply":
+        raise ValueError(
+            "late must be 'reject' or 'apply_next', got 'apply' "
+            "(hint: the Python SDK uses 'apply_next', not the GUI API's 'apply')"
+        )
+    raise ValueError(f"late must be 'reject' or 'apply_next', got {late!r}")
+
+
+def _resolve_wait_until(until: str) -> int:
+    if until == "done":
+        return pb.WAIT_FOR_DONE
+    if until == "queued":
+        return pb.WAIT_FOR_QUEUED
+    raise ValueError(f"until must be 'done' or 'queued', got {until!r}")
+
+
 class _Simulation:
     """Time control (only when the server coordinates the simulation)."""
 
@@ -562,6 +585,7 @@ class Control:
         self._timeout = timeout
         self._schemas: Dict[tuple, List[Variable]] = {}  # (peer, incarnation) -> schema, for snapshot()
         self._enum_maps: Dict[tuple, Dict[str, Dict[int, str]]] = {}  # (peer, incarnation) -> {var: {int: name}}
+        self._peer_virtual_time: Dict[tuple, bool] = {}  # (peer, incarnation) -> virtual_time (immutable per incarnation)
         self._checked = False  # the server's release was compared with this client's (_check_release)
         self._check_lock = threading.Lock()
         self.sim = _Simulation(self)
@@ -648,12 +672,21 @@ class Control:
         reaches its run."""
         return self._call(self._stub.Ping, pb.PingRequest()).run
 
+    def _record_peer_meta(self, pb_peers: Sequence[Any]) -> Dict[str, Any]:
+        by_name: Dict[str, Any] = {}
+        for p in pb_peers:
+            by_name[p.participant] = p
+            if p.has_agent:
+                self._peer_virtual_time[(p.participant, p.incarnation)] = bool(p.virtual_time)
+        return by_name
+
     def peers(self) -> List[Peer]:
         """The peers. If the server could not read the simulation's participants, it warns
         (ControlWarning) and the list has their last known states."""
         reply = self._call(self._stub.ListPeers, pb.ListPeersRequest())
         if reply.simulation_error:
             _warn_every_time(f"ListPeers: {reply.simulation_error}")
+        self._record_peer_meta(reply.peers)
         return [_peer(p) for p in reply.peers]
 
     def peer(self, name: str) -> Peer:
@@ -695,7 +728,9 @@ class Control:
         sampled = [v for v in reply.values if v.HasField("snapshot")]
         if any((v.peer, v.incarnation) not in self._schemas for v in sampled):
             # The names of the values: a schema belongs to an incarnation and does not change.
-            for p in self._call(self._stub.ListPeers, pb.ListPeersRequest()).peers:
+            pb_peers = self._call(self._stub.ListPeers, pb.ListPeersRequest()).peers
+            self._record_peer_meta(pb_peers)
+            for p in pb_peers:
                 if p.has_agent:
                     schema = [_variable(v) for v in p.schema]
                     key = (p.participant, p.incarnation)
@@ -719,7 +754,7 @@ class Control:
         self,
         writes: Mapping[str, Mapping[str, WriteValue]],
         at: Optional[SimTime] = None,
-        late: str = "reject",
+        late: Literal["reject", "apply_next"] = "reject",
     ) -> int:
         """Writes {peer: {variable: value}}; returns the operation's sequence number.
 
@@ -731,7 +766,8 @@ class Control:
         unchanged with `Target.status == "late"`, while `"apply_next"` applies it in the next step
         with `Target.status == "applied"` and `Target.late == True`."""
         at_t = require_sim_time(at, name="at", allow_none=True)
-        request = pb.WriteRequest(late=pb.LATE_POLICY_APPLY_NEXT if late == "apply_next" else pb.LATE_POLICY_REJECT)
+        pb_late = _resolve_late_policy(late)
+        request = pb.WriteRequest(late=pb_late)
         if at_t is not None:
             request.at_ns = at_t.ns
         for peer, variables in writes.items():
@@ -745,14 +781,15 @@ class Control:
         *,
         at: Optional[SimTime] = None,
         step: Optional[SimTime] = None,
-        late: str = "reject",
+        late: Literal["reject", "apply_next"] = "reject",
         timeout: Optional[float] = None,
     ) -> Operation:
         """Write variables, optionally advance simulation time by `step`, wait until applied, and raise `WriteError` on failure.
 
         When `step` is provided (for paused stepping workflows):
-        1. Validates `step > ms(0)` and checks `sim.time()` is paused before sending any write so invalid
-           arguments or a non-paused simulation never leak a queued write into an ECU.
+        1. Validates `late`, `ms(0) < step <= ms(STEP_MS_MAX)`, checks `sim.time()` is paused, and
+           verifies `at` (when given) is reachable within the stepped window before sending any
+           write so invalid arguments or a non-paused simulation never leak a queued write into an ECU.
         2. Sends the write and waits until `until="queued"`.
         3. Calls `raise_for_status(allow_queued=True)` so invalid/late/rejected targets fail immediately
            instead of hanging until timeout.
@@ -763,12 +800,19 @@ class Control:
         """
         at_t = require_sim_time(at, name="at", allow_none=True)
         step_t = require_sim_time(step, name="step", allow_none=True)
-        if step_t is not None and step_t <= SimTime(0):
-            raise ValueError(f"step must be positive, got {step_t}")
+        _resolve_late_policy(late)
+        step_ms: Optional[int] = None
+        if step_t is not None:
+            if step_t <= SimTime(0):
+                raise ValueError(f"step must be positive, got {step_t}")
+            step_ms = (step_t.ns + _NS_PER_MS - 1) // _NS_PER_MS
+            if step_ms > STEP_MS_MAX:
+                raise ValueError(f"step must be at most {STEP_MS_MAX} ms, got {step_t}")
         budget = _validate_optional_timeout(timeout)
         deadline = (_monotonic() + budget) if budget is not None else None
 
         if step_t is not None:
+            assert step_ms is not None
             _remaining_timeout(deadline, default=30.0, label="write_and_apply")
             state = self.sim.time()
             if not state.available:
@@ -785,6 +829,19 @@ class Control:
                     "(omit step=... while running, or pause first)",
                     reason=reason,
                 )
+            if at_t is not None:
+                base = (
+                    state.pause_target
+                    if (state.pause_target is not None and state.pause_target > state.now)
+                    else state.now
+                )
+                effective_step = SimTime(step_ms * _NS_PER_MS)
+                step_end = base + effective_step
+                if at_t > step_end:
+                    raise ValueError(
+                        f"at ({at_t}) is beyond the stepped time {step_end} ({base} + {effective_step}); "
+                        "pass a larger step or use sim.run_until_and_wait()"
+                    )
 
         seq = self.write(writes, at=at_t, late=late)
         if step_t is not None:
@@ -826,9 +883,10 @@ class Control:
         Every step strictly before `snap.time.now` is guaranteed present (`snap.consistent` is `True`).
         For samples stamped exactly at `snap.time.now`, a short bounded settle window (up to 50 ms
         wall-clock with backoff, bounded by `timeout`) waits for `Values.time >= snap.time.now` before
-        returning the latest consistent snapshot so off-grid `step` sizes never hang. For strict
-        cross-run determinism on the step at `now`, choose `step` as a multiple of the target peers'
-        `step_ms` and `sample_period`.
+        returning the latest consistent snapshot so off-grid `step` sizes never hang. Disconnected peers,
+        peers without a control agent, and non-virtual-time peers (`Peer.virtual_time` false) are
+        excluded from the settle wait. For strict cross-run determinism on the step at `now`, choose
+        `step` as a multiple of the target peers' `step_ms` and `sample_period`.
         """
         if not callable(predicate):
             raise TypeError(f"predicate must be callable, got {type(predicate).__name__}")
@@ -855,6 +913,7 @@ class Control:
 
         steps = 0
         stepped_budget = SimTime(0)
+        inactive_peers: set[str] = set()
         while True:
             elapsed = (snap.time.now - start_time) if snap.time.available else stepped_budget
             if elapsed < stepped_budget:
@@ -872,6 +931,7 @@ class Control:
                 builtin=builtin,
                 target_now=state.now if state.available else None,
                 deadline=deadline,
+                inactive_peers=inactive_peers,
             )
             if collect:
                 samples.append(snap)
@@ -887,14 +947,56 @@ class Control:
         builtin: bool,
         target_now: Optional[SimTime],
         deadline: Optional[float],
+        inactive_peers: Optional[set[str]] = None,
     ) -> Snapshot:
         """Read a snapshot after pausing, allowing a bounded backoff window for samples stamped at `target_now` to arrive."""
         snap = self.snapshot(peers=peers, builtin=builtin)
         if target_now is None or not (snap.time.available and snap.time.paused):
             return snap
-        expected_peers = list(peers) if peers else list(snap.values)
+        candidates = list(dict.fromkeys(peers)) if peers else list(snap.values)
+        if not candidates:
+            return snap
+        if inactive_peers is None:
+            inactive_peers = set()
+
+        # Any peer that produced a live value is connected again; re-evaluate it normally.
+        inactive_peers.difference_update(snap.values.keys())
+
+        expected_peers: List[str] = []
+        need_peer_check = False
+        for p in candidates:
+            v = snap.values.get(p)
+            if v is not None:
+                vt = self._peer_virtual_time.get((p, v.incarnation))
+                if vt is False:
+                    continue
+                if vt is None and v.time < target_now:
+                    need_peer_check = True
+                expected_peers.append(p)
+            else:
+                if p in inactive_peers:
+                    continue
+                need_peer_check = True
+                expected_peers.append(p)
+
         if not expected_peers:
             return snap
+
+        refreshed_peers = False
+
+        def _filter_with_list_peers(s_obj: Snapshot) -> None:
+            nonlocal expected_peers, refreshed_peers
+            refreshed_peers = True
+            by_name = self._record_peer_meta(self._call(self._stub.ListPeers, pb.ListPeersRequest()).peers)
+            filtered: List[str] = []
+            for p in expected_peers:
+                info = by_name.get(p)
+                if info is None or not info.has_agent or not info.connected or not info.virtual_time:
+                    if p not in s_obj.values:
+                        inactive_peers.add(p)
+                    continue
+                filtered.append(p)
+            expected_peers = filtered
 
         def _all_fresh(s_obj: Snapshot) -> bool:
             if s_obj.time.now < target_now:
@@ -905,8 +1007,14 @@ class Control:
                     return False
             return True
 
+        if need_peer_check:
+            _filter_with_list_peers(snap)
+            if not expected_peers:
+                return snap
+
         if _all_fresh(snap):
             return snap
+
         settle_until = _monotonic() + 0.05
         if deadline is not None:
             settle_until = min(settle_until, deadline)
@@ -917,7 +1025,25 @@ class Control:
                 break
             _sleep(min(delay, settle_until - now_wall))
             snap = self.snapshot(peers=peers, builtin=builtin)
-            if _all_fresh(snap) or not snap.time.paused:
+            if not snap.time.paused:
+                break
+            expected_peers = [
+                p
+                for p in expected_peers
+                if (v := snap.values.get(p)) is None
+                or self._peer_virtual_time.get((p, v.incarnation)) is not False
+            ]
+            if not expected_peers:
+                break
+            if not refreshed_peers and any(
+                (v := snap.values.get(p)) is None
+                or (v.time < target_now and self._peer_virtual_time.get((p, v.incarnation)) is None)
+                for p in expected_peers
+            ):
+                _filter_with_list_peers(snap)
+                if not expected_peers:
+                    break
+            if _all_fresh(snap):
                 break
             delay = min(delay * 2.0, 0.01)
         return snap
@@ -930,15 +1056,15 @@ class Control:
         """Removes a disconnected peer from the server (its open operations become "unknown")."""
         self._call(self._stub.ForgetPeer, pb.ForgetPeerRequest(peer=peer))
 
-    def wait(self, seq: int, until: str = "done", timeout: float = 30.0) -> Operation:
+    def wait(self, seq: int, until: Literal["done", "queued"] = "done", timeout: float = 30.0) -> Operation:
         """Waits up to `timeout` wall-clock seconds for operation `seq`.
 
         `until="done"` (default) waits until every target reaches a final `Target.status`
         ("applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown");
         `until="queued"` waits until no target is still "sent"."""
+        pb_until = _resolve_wait_until(until)
         timeout_ms = max(1, int(timeout * 1000)) if timeout > 0 else 0
-        request = pb.WaitOperationRequest(seq=seq, timeout_ms=timeout_ms,
-                                          until=pb.WAIT_FOR_QUEUED if until == "queued" else pb.WAIT_FOR_DONE)
+        request = pb.WaitOperationRequest(seq=seq, timeout_ms=timeout_ms, until=pb_until)
         return _operation(self._call(self._stub.WaitOperation, request, timeout=timeout + 5))
 
     def watch(self, peers: Sequence[str] = (), values: bool = True, events: bool = True, operations: bool = True,
@@ -1124,9 +1250,6 @@ class Control:
         )
         reply = self._call(self._stub.GetCanBuckets, req, timeout=timeout)
         return _can_buckets_from_proto(reply, req_from_ns=eff_from_ns, req_to_ns=eff_to_ns)
-
-
-_NS_PER_MS = 1_000_000
 
 
 def _merge_str_filter(single: Union[str, Sequence[str], None], many: Union[str, Sequence[str], None], name: str) -> List[str]:

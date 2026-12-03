@@ -1390,6 +1390,455 @@ class ClientSdkUnitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bad()
 
+    def test_snapshot_docstring_reflects_peer_disconnected_omission(self):
+        from vehicle_sil_control import client
+
+        doc = client.Snapshot.__doc__ or ""
+        self.assertNotIn("stay in the snapshot", doc)
+        self.assertIn("omitted", doc.lower())
+
+    def test_write_late_and_wait_until_strict_validation(self):
+        from concurrent import futures
+        import grpc
+        import vehicle_sil_control
+        from vehicle_sil_control._stubs import pb, rpc
+
+        write_requests = []
+        wait_requests = []
+        time_requests = []
+
+        class Service(rpc.ControlServiceServicer):
+            def Ping(self, request, context):
+                return pb.PingReply(
+                    text=request.text,
+                    server_version="vehicle-sil control v1",
+                    vehicle_sil=vehicle_sil_control.__version__,
+                    run="r-val",
+                )
+
+            def GetTime(self, request, context):
+                time_requests.append(request)
+                return pb.TimeState(available=True, now_ns=ms(100).ns, paused=True, running=True)
+
+            def Write(self, request, context):
+                write_requests.append(request)
+                return pb.WriteReply(seq=len(write_requests))
+
+            def WaitOperation(self, request, context):
+                wait_requests.append(request)
+                return pb.Operation(
+                    seq=request.seq,
+                    done=(request.until != pb.WAIT_FOR_QUEUED),
+                    targets=[
+                        pb.TargetResult(
+                            peer="Engine",
+                            status=(
+                                pb.TARGET_STATUS_QUEUED
+                                if request.until == pb.WAIT_FOR_QUEUED
+                                else pb.TARGET_STATUS_APPLIED
+                            ),
+                        )
+                    ],
+                )
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        rpc.add_ControlServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, None)
+
+        with Control(f"127.0.0.1:{port}") as c:
+            # Valid late policies map cleanly.
+            c.write({"Engine": {"engine.throttle": 1.0}}, late="reject")
+            c.write({"Engine": {"engine.throttle": 2.0}}, late="apply_next")
+            self.assertEqual(
+                [r.late for r in write_requests],
+                [pb.LATE_POLICY_REJECT, pb.LATE_POLICY_APPLY_NEXT],
+            )
+
+            # GUI protocol name "apply" gives an explicit hint mentioning "apply_next" before any RPC.
+            with self.assertRaises(ValueError) as apply_ctx:
+                c.write({"Engine": {"engine.throttle": 3.0}}, late="apply")
+            self.assertIn("apply_next", str(apply_ctx.exception))
+
+            with self.assertRaises(ValueError) as wa_apply_ctx:
+                c.write_and_apply({"Engine": {"engine.throttle": 3.0}}, step=ms(10), late="apply")
+            self.assertIn("apply_next", str(wa_apply_ctx.exception))
+            self.assertEqual(time_requests, [])  # rejected before GetTime or Write
+
+            for bad_late in ("", "REJECT", "drop", None, 123):
+                with self.assertRaises(ValueError):
+                    c.write({"Engine": {"engine.throttle": 3.0}}, late=bad_late)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    c.write_and_apply({"Engine": {"engine.throttle": 3.0}}, late=bad_late)  # type: ignore[arg-type]
+            self.assertEqual(len(write_requests), 2)
+
+            # Valid wait(until=...) values map cleanly.
+            c.wait(1, until="done")
+            c.wait(1, until="queued")
+            self.assertEqual(
+                [r.until for r in wait_requests],
+                [pb.WAIT_FOR_DONE, pb.WAIT_FOR_QUEUED],
+            )
+
+            # Unknown wait(until=...) values raise ValueError before any RPC.
+            for bad_until in ("applied", "", "DONE", "none", None, 42):
+                with self.assertRaises(ValueError):
+                    c.wait(1, until=bad_until)  # type: ignore[arg-type]
+            self.assertEqual(len(wait_requests), 2)
+
+    def test_write_and_apply_pre_validates_step_upper_bound_and_at(self):
+        from concurrent import futures
+        import grpc
+        import vehicle_sil_control
+        from vehicle_sil_control._stubs import pb, rpc
+        from vehicle_sil_control.protocol import STEP_MS_MAX
+
+        state_box = {
+            "available": True,
+            "now_ns": ms(100).ns,
+            "paused": True,
+            "pause_target_ns": None,
+            "running": True,
+            "ended": False,
+        }
+        calls = []
+
+        class Service(rpc.ControlServiceServicer):
+            def Ping(self, request, context):
+                return pb.PingReply(
+                    text=request.text,
+                    server_version="vehicle-sil control v1",
+                    vehicle_sil=vehicle_sil_control.__version__,
+                    run="r-wa",
+                )
+
+            def _time_reply(self):
+                kwargs = {
+                    "available": state_box["available"],
+                    "now_ns": state_box["now_ns"],
+                    "paused": state_box["paused"],
+                    "running": state_box["running"],
+                    "ended": state_box["ended"],
+                }
+                if state_box["pause_target_ns"] is not None:
+                    kwargs["pause_target_ns"] = state_box["pause_target_ns"]
+                return pb.TimeState(**kwargs)
+
+            def GetTime(self, request, context):
+                calls.append(("GetTime", None))
+                return self._time_reply()
+
+            def Write(self, request, context):
+                calls.append(("Write", request.at_ns if request.HasField("at_ns") else None))
+                return pb.WriteReply(seq=sum(1 for name, _ in calls if name == "Write"))
+
+            def Step(self, request, context):
+                calls.append(("Step", request.duration_ns))
+                base = (
+                    state_box["pause_target_ns"]
+                    if state_box["pause_target_ns"] is not None and state_box["pause_target_ns"] > state_box["now_ns"]
+                    else state_box["now_ns"]
+                )
+                step_ms = (request.duration_ns + 1_000_000 - 1) // 1_000_000
+                state_box["now_ns"] = base + step_ms * 1_000_000
+                state_box["pause_target_ns"] = None
+                return self._time_reply()
+
+            def WaitPaused(self, request, context):
+                calls.append(("WaitPaused", None))
+                return self._time_reply()
+
+            def WaitOperation(self, request, context):
+                calls.append(("WaitOperation", request.until))
+                if request.until == pb.WAIT_FOR_QUEUED:
+                    return pb.Operation(
+                        seq=request.seq,
+                        done=False,
+                        targets=[pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_QUEUED)],
+                    )
+                return pb.Operation(
+                    seq=request.seq,
+                    done=True,
+                    targets=[
+                        pb.TargetResult(
+                            peer="Engine",
+                            status=pb.TARGET_STATUS_APPLIED,
+                            applied_at_ns=state_box["now_ns"],
+                            applied_writes=1,
+                        )
+                    ],
+                )
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        rpc.add_ControlServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, None)
+
+        with Control(f"127.0.0.1:{port}") as c:
+            # step > STEP_MS_MAX (even by 1 ns) raises ValueError BEFORE GetTime or Write.
+            for huge_step in (ms(STEP_MS_MAX) + ns(1), ms(STEP_MS_MAX + 1)):
+                calls.clear()
+                with self.assertRaises(ValueError):
+                    c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, step=huge_step)
+                self.assertEqual(calls, [])
+
+            # at > now + ceil_ms(step) raises ValueError BEFORE Write (no leaked write, no 30s hang).
+            calls.clear()
+            with self.assertRaises(ValueError) as far_ctx:
+                c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(150), step=ms(10))
+            self.assertIn("step", str(far_ctx.exception))
+            self.assertEqual([name for name, _ in calls], ["GetTime"])
+
+            # Sub-ms step: ceil_ms(500_000 ns) = 1 ms -> at=101ms + 1ns is rejected before Write.
+            calls.clear()
+            with self.assertRaises(ValueError):
+                c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(101) + ns(1), step=ns(500_000))
+            self.assertEqual([name for name, _ in calls], ["GetTime"])
+
+            # Sub-ms step: ceil_ms(500_000 ns) = 1 ms -> at=101ms IS allowed.
+            calls.clear()
+            op = c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(101), step=ns(500_000))
+            self.assertTrue(op.ok)
+            self.assertIn("Write", [name for name, _ in calls])
+
+            # Boundary: at == now + step is allowed.
+            state_box["now_ns"] = ms(200).ns
+            calls.clear()
+            op = c.write_and_apply({"Engine": {"engine.throttle": 55.0}}, at=ms(210), step=ms(10))
+            self.assertTrue(op.ok)
+
+            # pause_target > now shifts the base of step() in C++, so at <= pause_target + step is allowed.
+            state_box["now_ns"] = ms(200).ns
+            state_box["pause_target_ns"] = ms(500).ns
+            calls.clear()
+            op = c.write_and_apply({"Engine": {"engine.throttle": 60.0}}, at=ms(505), step=ms(10))
+            self.assertTrue(op.ok)
+
+            # Exact upper bound step == ms(STEP_MS_MAX) passes pre-validation.
+            state_box["now_ns"] = ms(0).ns
+            calls.clear()
+            op = c.write_and_apply({"Engine": {"engine.throttle": 10.0}}, step=ms(STEP_MS_MAX))
+            self.assertTrue(op.ok)
+
+            # Past at is allowed through pre-validation so ECU decides late policy.
+            state_box["now_ns"] = ms(300).ns
+            calls.clear()
+            op = c.write_and_apply({"Engine": {"engine.throttle": 20.0}}, at=ms(50), step=ms(10))
+            self.assertTrue(op.ok)
+
+            # step=None skips GetTime pre-validation even with future at.
+            calls.clear()
+            op = c.write_and_apply({"Engine": {"engine.throttle": 25.0}}, at=ms(9999))
+            self.assertTrue(op.ok)
+            self.assertEqual([name for name, _ in calls], ["Write", "WaitOperation"])
+
+            # Unavailable time control still fails with FAILED_PRECONDITION before Write.
+            state_box["available"] = False
+            calls.clear()
+            with self.assertRaises(ControlError) as unavail_ctx:
+                c.write_and_apply({"Engine": {"engine.throttle": 30.0}}, at=ms(500), step=ms(10))
+            self.assertEqual(unavail_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(unavail_ctx.exception.reason, "not-available")
+            self.assertEqual([name for name, _ in calls], ["GetTime"])
+
+    def test_step_until_excludes_disconnected_and_non_virtual_time_peers(self):
+        from concurrent import futures
+        import grpc
+        import vehicle_sil_control
+        from vehicle_sil_control._stubs import pb, rpc
+
+        schema = [
+            pb.VariableInfo(name="val", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT, builtin=False),
+        ]
+
+        class FakeWorld:
+            def __init__(self):
+                self.now_ns = ms(0).ns
+                self.peers = {}  # name -> dict(connected, has_agent, virtual_time, incarnation, sample_time_ns, val)
+                self.snapshot_calls = 0
+                self.list_peers_calls = 0
+                self.on_snapshot = None  # optional hook(world, step_snap_idx)
+                self.snap_in_step = 0
+
+            def reset_counts(self):
+                self.snapshot_calls = 0
+                self.list_peers_calls = 0
+
+        world = FakeWorld()
+
+        class Service(rpc.ControlServiceServicer):
+            def Ping(self, request, context):
+                return pb.PingReply(
+                    text=request.text,
+                    server_version="vehicle-sil control v1",
+                    vehicle_sil=vehicle_sil_control.__version__,
+                    run="r-su",
+                )
+
+            def ListPeers(self, request, context):
+                world.list_peers_calls += 1
+                infos = [
+                    pb.PeerInfo(
+                        participant=name,
+                        incarnation=p["incarnation"],
+                        connected=p["connected"],
+                        schema=schema if p["has_agent"] else [],
+                        has_agent=p["has_agent"],
+                        simulation_state="Running" if p["connected"] else "Stopped",
+                        virtual_time=p["virtual_time"],
+                    )
+                    for name, p in world.peers.items()
+                ]
+                return pb.ListPeersReply(peers=infos)
+
+            def Step(self, request, context):
+                step_ms = (request.duration_ns + 1_000_000 - 1) // 1_000_000
+                world.now_ns += step_ms * 1_000_000
+                world.snap_in_step = 0
+                for p in world.peers.values():
+                    if p["connected"] and p["has_agent"] and p["virtual_time"]:
+                        p["sample_time_ns"] = world.now_ns
+                return pb.TimeState(available=True, now_ns=world.now_ns, paused=True, running=True)
+
+            def WaitPaused(self, request, context):
+                return pb.TimeState(available=True, now_ns=world.now_ns, paused=True, running=True)
+
+            def GetSnapshot(self, request, context):
+                world.snapshot_calls += 1
+                world.snap_in_step += 1
+                if world.on_snapshot is not None:
+                    world.on_snapshot(world, world.snap_in_step)
+                names = list(request.peers) if request.peers else [n for n, p in world.peers.items() if p["has_agent"]]
+                values = []
+                for name in names:
+                    p = world.peers.get(name)
+                    if p is None or not p["has_agent"]:
+                        values.append(pb.PeerValues(peer=name))
+                        continue
+                    pv = pb.PeerValues(peer=name, incarnation=p["incarnation"])
+                    if p["connected"] and p["sample_time_ns"] is not None:
+                        pv.snapshot.CopyFrom(
+                            pb.Snapshot(
+                                time_ns=p["sample_time_ns"],
+                                sequence=world.snapshot_calls,
+                                values=[pb.Value(i=p["val"])],
+                            )
+                        )
+                    values.append(pv)
+                return pb.GetSnapshotReply(
+                    time=pb.TimeState(available=True, now_ns=world.now_ns, paused=True, running=True),
+                    values=values,
+                    consistent=True,
+                )
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        rpc.add_ControlServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, None)
+
+        # 1) Disconnected peer, non-agent peer, and unknown peer in peers=[...] cause zero settle retries.
+        world.now_ns = ms(0).ns
+        world.peers = {
+            "Engine": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "e1", "sample_time_ns": 0, "val": 1},
+            "Offline": {"connected": False, "has_agent": True, "virtual_time": True, "incarnation": "o1", "sample_time_ns": None, "val": 0},
+            "NoAgent": {"connected": True, "has_agent": False, "virtual_time": False, "incarnation": "", "sample_time_ns": None, "val": 0},
+        }
+        world.reset_counts()
+        with Control(f"127.0.0.1:{port}") as c:
+            res = c.step_until(
+                lambda snap: False,
+                step=ms(10),
+                max_duration=ms(50),
+                peers=["Engine", "Offline", "NoAgent", "Unknown"],
+            )
+        self.assertFalse(res.matched)
+        self.assertEqual(res.steps, 5)
+        self.assertEqual(world.snapshot_calls, 6)  # 1 initial + 5 steps, 0 settle retries
+        self.assertLessEqual(world.list_peers_calls, 2)  # initial schema + at most 1 status check
+
+        # 2) Non-virtual-time peer (virtual_time=False) with stale sample time causes zero settle retries
+        #    and zero extra ListPeers calls for both peers=() and explicit peers=[...].
+        for peer_arg in ((), ["Engine", "RealTime"]):
+            world.now_ns = ms(0).ns
+            world.peers = {
+                "Engine": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "e1", "sample_time_ns": 0, "val": 1},
+                "RealTime": {"connected": True, "has_agent": True, "virtual_time": False, "incarnation": "r1", "sample_time_ns": 0, "val": 2},
+            }
+            world.reset_counts()
+            with Control(f"127.0.0.1:{port}") as c:
+                res = c.step_until(lambda snap: False, step=ms(10), max_duration=ms(40), peers=peer_arg)
+            self.assertEqual(res.steps, 4)
+            self.assertEqual(world.snapshot_calls, 5)  # 1 initial + 4 steps, 0 settle retries
+            self.assertEqual(world.list_peers_calls, 1)  # schema load only
+
+        # 3) Connected VT peer with delayed sample still waits and receives the fresh sample.
+        world.now_ns = ms(0).ns
+        world.peers = {
+            "Engine": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "e1", "sample_time_ns": 0, "val": 1},
+        }
+
+        def delay_once(w, snap_in_step):
+            if w.now_ns == ms(10).ns and snap_in_step == 1:
+                w.peers["Engine"]["sample_time_ns"] = ms(0).ns
+            elif w.now_ns == ms(10).ns and snap_in_step == 2:
+                w.peers["Engine"]["sample_time_ns"] = ms(10).ns
+
+        world.on_snapshot = delay_once
+        world.reset_counts()
+        with Control(f"127.0.0.1:{port}") as c:
+            res = c.step_until(
+                lambda snap: snap.values["Engine"].time == ms(10),
+                step=ms(10),
+                max_duration=ms(10),
+                peers=["Engine"],
+            )
+        world.on_snapshot = None
+        self.assertTrue(res.matched)
+        self.assertEqual(res.steps, 1)
+        self.assertEqual(world.snapshot_calls, 3)  # 1 initial + 1 stale + 1 fresh
+
+        # 4) Peer disconnecting mid-run (and mid-settle-loop) stops retrying immediately, and re-tracks if it reconnects.
+        world.now_ns = ms(0).ns
+        world.peers = {
+            "Engine": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "e1", "sample_time_ns": 0, "val": 1},
+            "Aux": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "a1", "sample_time_ns": 0, "val": 1},
+        }
+
+        def disconnect_then_reconnect(w, snap_in_step):
+            if w.now_ns == ms(10).ns and snap_in_step == 1:
+                # Aux lags on 1st read of step 1, then disconnects before 2nd read.
+                w.peers["Aux"]["sample_time_ns"] = ms(0).ns
+            elif w.now_ns == ms(10).ns and snap_in_step == 2:
+                w.peers["Aux"]["connected"] = False
+                w.peers["Aux"]["sample_time_ns"] = None
+            elif w.now_ns == ms(30).ns:
+                # Aux reconnects at step 3 with a fresh sample, then lags on step 4 until retry.
+                w.peers["Aux"]["connected"] = True
+                w.peers["Aux"]["sample_time_ns"] = ms(30).ns
+            elif w.now_ns == ms(40).ns and snap_in_step == 1:
+                w.peers["Aux"]["sample_time_ns"] = ms(30).ns
+            elif w.now_ns == ms(40).ns and snap_in_step == 2:
+                w.peers["Aux"]["sample_time_ns"] = ms(40).ns
+
+        world.on_snapshot = disconnect_then_reconnect
+        world.reset_counts()
+        with Control(f"127.0.0.1:{port}") as c:
+            res = c.step_until(
+                lambda snap: "Aux" in snap.values and snap.values["Aux"].time == ms(40),
+                step=ms(10),
+                max_duration=ms(40),
+                peers=["Engine", "Aux"],
+            )
+        world.on_snapshot = None
+        self.assertTrue(res.matched)
+        self.assertEqual(res.steps, 4)
+        # 1 initial + 2 (step 1: stale then disconnect detected) + 1 (step 2: Aux skipped)
+        # + 1 (step 3: Aux reconnected fresh) + 2 (step 4: Aux re-tracked, stale then fresh) = 7.
+        self.assertEqual(world.snapshot_calls, 7)
+
 
 if __name__ == "__main__":
     unittest.main()
