@@ -2002,7 +2002,7 @@ TEST_CASE(control_hub_schedules_sample_at_and_wait_settled)
     CHECK(schedules_sample_at(at(20ms), 5ms, 10ms));
 
     // Cross-check schedules_sample_at against actual Agent::on_step_end() for non-divisible ratios.
-    for (const auto [step, sp] : std::vector<std::pair<SimDuration, SimDuration>>{
+    for (const auto& [step, sp] : std::vector<std::pair<SimDuration, SimDuration>>{
              {3ms, 10ms}, {5ms, 10ms}, {7ms, 10ms}, {25ms, 10ms}, {10ms, 0ms}})
     {
         double v = 0.0;
