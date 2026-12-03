@@ -185,12 +185,17 @@ export interface CanQueryController {
    */
   loadNewer(options?: CanQueryFetchOptions): Promise<number>;
   /**
-   * Jumps directly to `targetMs` (e.g. clicking the overview density bar) by querying forward from
-   * `targetMs` (falling back to backward up to `targetMs` if nothing exists at or after `targetMs`).
+   * Jumps directly to `targetMs` (e.g. clicking the overview density bar or opening a replay at
+   * `?at=<ms>`) by querying forward from `targetMs` (falling back to backward up to `targetMs` if
+   * nothing exists at or after `targetMs`).
+   *
+   * When `options.contextBefore` is a positive number, splits the page budget to also fetch up to
+   * `contextBefore` matching frames strictly before the first forward frame so pre-focus context
+   * is visible around `targetMs`.
    */
   jumpToTime(
     targetMs: number,
-    options?: CanQueryFetchOptions & { filter?: CanFilterParams },
+    options?: CanQueryFetchOptions & { filter?: CanFilterParams; contextBefore?: number },
   ): Promise<void>;
 }
 
@@ -441,6 +446,15 @@ function buildJumpBackwardFilter(
   if (next.from_ns !== undefined && next.from_ns > targetMs * 1e6) {
     delete next.from_ns;
   }
+  return next;
+}
+
+function stripTimeBounds(activeFilter: Readonly<CanFilterParams>): CanFilterParams {
+  const next: CanFilterParams = { ...activeFilter };
+  delete next.from_ns;
+  delete next.from_ms;
+  delete next.to_ns;
+  delete next.to_ms;
   return next;
 }
 
@@ -890,7 +904,7 @@ class CanQueryControllerImpl implements CanQueryController {
 
   async jumpToTime(
     targetMs: number,
-    options: CanQueryFetchOptions & { filter?: CanFilterParams } = {},
+    options: CanQueryFetchOptions & { filter?: CanFilterParams; contextBefore?: number } = {},
   ): Promise<void> {
     const runId = this.store.get().runId;
     if (runId === null || !Number.isFinite(targetMs)) return;
@@ -908,13 +922,24 @@ class CanQueryControllerImpl implements CanQueryController {
     });
     const pageSize = options.pageSize ?? this.defaultPageSize;
     const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const rawContextBefore =
+      options.contextBefore !== undefined &&
+      Number.isFinite(options.contextBefore) &&
+      options.contextBefore > 0
+        ? Math.floor(options.contextBefore)
+        : 0;
+    const beforeBudget =
+      rawContextBefore > 0
+        ? Math.min(rawContextBefore, Math.max(0, pageSize - 1), Math.max(0, this.maxWindowRows - 1))
+        : 0;
+    const forwardPageSize = beforeBudget > 0 ? Math.max(1, pageSize - beforeBudget) : pageSize;
 
     try {
       const forwardFilter = buildJumpForwardFilter(activeFilter, cleanTargetMs);
-      let scan = await this.runScanLoop(runId, gen, ac.signal, {
+      const forwardScan = await this.runScanLoop(runId, gen, ac.signal, {
         filter: forwardFilter,
         direction: 'forward',
-        pageSize,
+        pageSize: forwardPageSize,
         scanLimitChunks,
         onHop: (partial) => ({
           frames: this.trimOldest(queryItemsToLazyFrames(partial.items)),
@@ -923,10 +948,9 @@ class CanQueryControllerImpl implements CanQueryController {
       });
       if (gen !== this.queryGen || this.store.get().runId !== runId) return;
 
-      let jumpedBackward = false;
-      if (scan.items.length === 0 && !scan.cancelled) {
+      if (forwardScan.items.length === 0 && !forwardScan.cancelled) {
         const backwardFilter = buildJumpBackwardFilter(activeFilter, cleanTargetMs);
-        scan = await this.runScanLoop(runId, gen, ac.signal, {
+        const backwardScan = await this.runScanLoop(runId, gen, ac.signal, {
           filter: backwardFilter,
           direction: 'backward',
           pageSize,
@@ -937,32 +961,119 @@ class CanQueryControllerImpl implements CanQueryController {
           }),
         });
         if (gen !== this.queryGen || this.store.get().runId !== runId) return;
-        jumpedBackward = true;
+
+        const rawFrames = queryItemsToLazyFrames(backwardScan.items);
+        const trimmed = rawFrames.length > this.maxWindowRows;
+        const frames = this.trimNewest(rawFrames);
+        const last = backwardScan.lastResponse;
+        const retention = last ? last.retention : this.store.get().retention;
+        const newestLoaded = frames.length > 0 ? frames[frames.length - 1].seq : 0;
+        const latestAvailable = retention?.latest_seq ?? 0;
+
+        this.patch({
+          frames,
+          hasOlder:
+            trimmed ||
+            Boolean(last && (last.has_more || (last.scan_limited && last.cursor_seq !== 0))),
+          hasNewer: newestLoaded > 0 && newestLoaded < latestAvailable,
+          loading: false,
+          progress: null,
+          retention,
+          requestedEvicted: forwardScan.anyRequestedEvicted || backwardScan.anyRequestedEvicted,
+          error: null,
+        });
+        return;
       }
 
-      const rawFrames = queryItemsToLazyFrames(scan.items);
-      const trimmed = rawFrames.length > this.maxWindowRows;
-      const frames = jumpedBackward ? this.trimNewest(rawFrames) : this.trimOldest(rawFrames);
-      const last = scan.lastResponse;
-      const retention = last ? last.retention : this.store.get().retention;
+      const forwardFrames = queryItemsToLazyFrames(forwardScan.items);
+      const forwardLast = forwardScan.lastResponse;
+      const forwardRetention = forwardLast ? forwardLast.retention : this.store.get().retention;
+      const firstForwardSeq = forwardFrames.length > 0 ? forwardFrames[0].seq : 0;
+      const oldestAvailableBefore =
+        forwardRetention && forwardRetention.oldest_seq > 0 ? forwardRetention.oldest_seq : 1;
+      const forwardHasNewer = Boolean(
+        forwardLast && (forwardLast.has_more || forwardLast.scan_limited),
+      );
+
+      if (
+        beforeBudget > 0 &&
+        !forwardScan.cancelled &&
+        forwardFrames.length > 0 &&
+        firstForwardSeq > oldestAvailableBefore
+      ) {
+        const beforeFilter = stripTimeBounds(activeFilter);
+        const boundBeforeFrames = (items: readonly CanQueryFrameItem[]) => {
+          const lazy = queryItemsToLazyFrames(items);
+          if (lazy.length <= beforeBudget) {
+            return { frames: lazy, trimmedOlder: false };
+          }
+          const sorted = [...lazy].sort((a, b) => a.seq - b.seq);
+          return {
+            frames: sorted.slice(sorted.length - beforeBudget),
+            trimmedOlder: true,
+          };
+        };
+
+        const beforeScan = await this.runScanLoop(runId, gen, ac.signal, {
+          filter: beforeFilter,
+          direction: 'backward',
+          beforeSeq: firstForwardSeq,
+          pageSize: beforeBudget,
+          scanLimitChunks,
+          onHop: (partial) => {
+            if (partial.items.length === 0) return undefined;
+            const { frames: boundedBefore } = boundBeforeFrames(partial.items);
+            const mergedPartial = mergeFramesAscending(boundedBefore, forwardFrames);
+            const trimmedPartial = mergedPartial.length > this.maxWindowRows;
+            return {
+              frames: this.trimOldest(mergedPartial),
+              hasOlder: true,
+              hasNewer: trimmedPartial || forwardHasNewer,
+            };
+          },
+        });
+        if (gen !== this.queryGen || this.store.get().runId !== runId) return;
+
+        const { frames: boundedBefore, trimmedOlder } = boundBeforeFrames(beforeScan.items);
+        const merged = mergeFramesAscending(boundedBefore, forwardFrames);
+        const trimmedNewer = merged.length > this.maxWindowRows;
+        const frames = this.trimOldest(merged);
+        const beforeLast = beforeScan.lastResponse;
+        const retention = beforeLast ? beforeLast.retention : forwardRetention;
+        const oldestLoaded = frames.length > 0 ? frames[0].seq : 0;
+        const oldestAvailable = retention && retention.oldest_seq > 0 ? retention.oldest_seq : 1;
+
+        this.patch({
+          frames,
+          hasOlder:
+            trimmedOlder ||
+            (Boolean(
+              beforeLast &&
+              (beforeLast.has_more || (beforeLast.scan_limited && beforeLast.cursor_seq !== 0)),
+            ) &&
+              oldestLoaded > oldestAvailable),
+          hasNewer: trimmedNewer || forwardHasNewer,
+          loading: false,
+          progress: null,
+          retention,
+          requestedEvicted: forwardScan.anyRequestedEvicted || beforeScan.anyRequestedEvicted,
+          error: null,
+        });
+        return;
+      }
+
+      const trimmed = forwardFrames.length > this.maxWindowRows;
+      const frames = this.trimOldest(forwardFrames);
       const oldestLoaded = frames.length > 0 ? frames[0].seq : 0;
-      const newestLoaded = frames.length > 0 ? frames[frames.length - 1].seq : 0;
-      const oldestAvailable = retention?.oldest_seq ?? 1;
-      const latestAvailable = retention?.latest_seq ?? 0;
 
       this.patch({
         frames,
-        hasOlder: jumpedBackward
-          ? trimmed ||
-            Boolean(last && (last.has_more || (last.scan_limited && last.cursor_seq !== 0)))
-          : oldestLoaded > oldestAvailable,
-        hasNewer: jumpedBackward
-          ? newestLoaded > 0 && newestLoaded < latestAvailable
-          : trimmed || Boolean(last && (last.has_more || last.scan_limited)),
+        hasOlder: oldestLoaded > oldestAvailableBefore,
+        hasNewer: trimmed || forwardHasNewer,
         loading: false,
         progress: null,
-        retention,
-        requestedEvicted: scan.anyRequestedEvicted,
+        retention: forwardRetention,
+        requestedEvicted: forwardScan.anyRequestedEvicted,
         error: null,
       });
     } catch (error) {

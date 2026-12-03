@@ -23,6 +23,7 @@ import {
   CanLatestEntry,
   CanQueryState,
   CanVisibilityState,
+  DEFAULT_CAN_QUERY_PAGE_SIZE,
   MAX_WINDOW_ROWS,
   createCanQueryController,
   errorMessage,
@@ -101,6 +102,8 @@ const CAN_TRACE_HEADER_PX = 34;
 export const LIVE_UPDATE_THROTTLE_MS = 100;
 /** サーバー検索フィルターのデバウンス間隔（ms）。 */
 const SERVER_FILTER_DEBOUNCE_MS = 150;
+/** サーバーリプレイで `?at=<ms>` フォーカス先へジャンプする際に前方へ含める文脈フレーム件数。 */
+const SERVER_REPLAY_JUMP_CONTEXT_BEFORE = Math.floor(DEFAULT_CAN_QUERY_PAGE_SIZE / 2);
 
 interface LiveDisplaySlice {
   readonly runId: string | null;
@@ -1677,7 +1680,10 @@ export class CanPage {
   private jumpServerReplayTo(atMs: number): void {
     this.clearServerFilterTimer();
     this.renderWindow.set(MAX_WINDOW_ROWS);
-    void this.queryController.jumpToTime(atMs, { filter: this.serverFilterParams() });
+    void this.queryController.jumpToTime(atMs, {
+      filter: this.serverFilterParams(),
+      contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
+    });
   }
 
   private handleRawUrlReplay(raw: CanReplayRawFetchResult, version: number): void {
@@ -1765,7 +1771,10 @@ export class CanPage {
         void this.queryController.loadLatest();
         const atMs = untracked(() => this.focusAtMs());
         if (atMs !== null) {
-          void this.queryController.jumpToTime(atMs, { filter });
+          void this.queryController.jumpToTime(atMs, {
+            filter,
+            contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
+          });
         } else {
           void this.queryController.queryLatest(filter);
         }
