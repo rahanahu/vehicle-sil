@@ -135,11 +135,11 @@ Both `front.time` and `client.time` send commands with the known run ID and serv
 | Type | `VariableBinding` (`ref`, `state`, `history()`, `write(value)`, `reject(message)`, `clearInvalid()`, `setVisible(visible)`, `close()`) |
 | Type | `BoundVariable` (`ref`, `info`, `reading`, `availability`, `condition`, `block`, `launcherReason` (a `Reason`), `writeStatus`, `pending`) |
 | Type | `ValueCondition`, `WriteBlock`, `WriteStatus`, `WriteValue`, `NumberValidationProblem`, `NumberValidationResult` |
-| Function | `isWriteError`, `hasRange`, `normalizeNumberText`, `validateVariableNumber`, `parseVariableNumber` |
+| Function | `isWriteError`, `hasRange`, `sameEditableSchema`, `normalizeNumberText`, `validateVariableNumber`, `parseVariableNumber` |
 | Function | `valueCondition` (`ConditionInput`), `writeBlock` (`WriteBlockInput`) |
 | Constant | `DROPPED_MESSAGE` |
 
-`valueCondition`, `writeBlock`, `hasRange`, `normalizeNumberText`, `validateVariableNumber`, and `parseVariableNumber` are the pure functions that `bind` and numeric editors build their state and pre-write validation with.
+`valueCondition`, `writeBlock`, `hasRange`, `sameEditableSchema`, `normalizeNumberText`, `validateVariableNumber`, and `parseVariableNumber` are the pure functions that `bind` and numeric editors build their state and pre-write validation with.
 
 ### `Readable` (read-only value)
 
@@ -535,7 +535,7 @@ The facts of the variable and the run come first, then the launcher's answer (`l
 - Before it sends a kept value, it checks again that the run is the same and the variable is still writable; if not, it does not send and sets `dropped`.
 - If the previous write is rejected before it is queued, the kept value is not sent either.
 - A write that got no result (`no-answer`) is never resent automatically.
-- `reject(message)` reports an error that the widget found before sending (not a number, out of range) as `invalid`. It does not touch the write in flight, the kept value or `pending`.
+- `reject(message)` reports an error that the widget found before sending (not a number, out of range) as `invalid` (ignored while write-blocked). It does not touch the write in flight, the kept value or `pending`. `clearInvalid()` clears `invalid` back to `idle` without touching other statuses, and `invalid` is also cleared automatically (even while no `bind` is mounted) when the variable becomes write-blocked (excluding widget-local `no-range`/`no-value`) or when its editable schema (`type`, `min`, `max`, `step`, `writable`, `role`) changes.
 
 ### One state per variable
 
@@ -561,7 +561,7 @@ If you create it with `{ history: 600 }`, `history()` returns the points, oldest
 ### What is not checked, and after `close()`
 
 - `write(value)` sends without checking the value's type and range. The server rejects a value that does not fit, and `writeStatus` becomes `refused`. To check first and show a message, check in the widget and call `reject(message)`.
-- After `close()`, `write`, `reject` and `setVisible` do nothing.
+- After `close()`, `write`, `reject`, `clearInvalid` and `setVisible` do nothing.
 - `close()` does not cancel writes already sent or the kept value. The kept value is sent once the previous write reaches `queued` (the state belongs to the variable, so the next `bind` of the same variable sees it).
 
 ## Lifecycle

@@ -1710,6 +1710,7 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
         peers: samplePeers().map((p) => ({
           ...p,
           connected: p.name === 'Body' ? false : p.connected,
+          variables: p.variables.map((v) => ({ ...v, availability: 'active' })),
         })),
         peers_omitted: 0,
         variables_omitted: 0,
@@ -1731,5 +1732,147 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
       writes: { Engine: { 'engine.offset': -5 } },
     });
     writeReq.flush({ run_id: '1', operation: 3 });
+  });
+
+  it('clears stale invalid errors while unmounted via ECU pill switch or Workbench filter across schema changes and block/unblock (Z1a/Z1b/Z1c)', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'standard');
+    await mount(samplePeers());
+    for (const block of await fixture.getDeferBlocks()) {
+      await block.render(DeferBlockState.Complete);
+    }
+    TestBed.tick();
+
+    const makeLauncherEvent = (seq: number, writeAllowed: object) => ({
+      type: 'event',
+      stream_seq: streamSeq++,
+      run_id: '1',
+      event: {
+        event: 'state',
+        seq,
+        t_ms: seq * 100,
+        rev: seq,
+        phase: 'running',
+        paused: false,
+        paused_at_ms: null,
+        holding: false,
+        speed: 1,
+        pacing: 'on-time',
+        stop: { requests: 0, by: null },
+        scenario: false,
+        handed_over: false,
+        scenario_over_at_ms: null,
+        allowed: { write: writeAllowed },
+        outside: [],
+      },
+    });
+
+    // Z1a: Standard NumberWidget unmounted via ECU pill (Engine -> Body -> Engine) across mid-run max change
+    const stdOffset = q<HTMLElement>('[data-variable="Engine/engine.offset"]')!;
+    const stdInput = stdOffset.querySelector<HTMLInputElement>('[data-testid="widget-control"]')!;
+    stdInput.value = '1e20';
+    stdInput.dispatchEvent(new Event('input'));
+    stdInput.form!.requestSubmit();
+    TestBed.tick();
+    expect(stdOffset.querySelector('[data-testid="widget-error"]')?.textContent).toContain(
+      '整数を入れてください',
+    );
+
+    q<HTMLButtonElement>('[data-testid="ecu-pill"][data-ecu="Body"]')!.click();
+    TestBed.tick();
+    expect(q<HTMLElement>('[data-variable="Engine/engine.offset"]')).toBeNull();
+
+    // Update Engine/engine.offset editable schema (max: null -> 500) while unmounted
+    fake.last().send({
+      type: 'variables',
+      stream_seq: streamSeq++,
+      run_id: '1',
+      variables: {
+        state: 'ready',
+        reason: null,
+        peers: samplePeers().map((p) => ({
+          ...p,
+          variables: p.variables.map((v) => ({
+            ...v,
+            availability: 'active',
+            ...(p.name === 'Engine' && v.name === 'engine.offset' ? { max: 500 } : {}),
+          })),
+        })),
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    q<HTMLButtonElement>('[data-testid="ecu-pill"][data-ecu="Engine"]')!.click();
+    TestBed.tick();
+    for (const block of await fixture.getDeferBlocks()) {
+      await block.render(DeferBlockState.Complete);
+    }
+    TestBed.tick();
+    const stdOffsetAfterSchema = q<HTMLElement>('[data-variable="Engine/engine.offset"]')!;
+    expect(stdOffsetAfterSchema.getAttribute('data-write')).toBe('idle');
+    expect(
+      stdOffsetAfterSchema.querySelector('[data-testid="widget-error"]')?.textContent?.trim(),
+    ).toBe('');
+
+    // Z1b: Standard NumberWidget unmounted via ECU pill across launcher block -> unblock
+    const stdInput2 = stdOffsetAfterSchema.querySelector<HTMLInputElement>(
+      '[data-testid="widget-control"]',
+    )!;
+    stdInput2.value = '999';
+    stdInput2.dispatchEvent(new Event('input'));
+    stdInput2.form!.requestSubmit();
+    TestBed.tick();
+    expect(
+      stdOffsetAfterSchema.querySelector('[data-testid="widget-error"]')?.textContent,
+    ).toContain('500 以下にしてください');
+
+    q<HTMLButtonElement>('[data-testid="ecu-pill"][data-ecu="Body"]')!.click();
+    TestBed.tick();
+    fake.last().send(makeLauncherEvent(2, refusal('scenario-running', 'scenario plays')));
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fake.last().send(makeLauncherEvent(3, ok));
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    q<HTMLButtonElement>('[data-testid="ecu-pill"][data-ecu="Engine"]')!.click();
+    TestBed.tick();
+    for (const block of await fixture.getDeferBlocks()) {
+      await block.render(DeferBlockState.Complete);
+    }
+    TestBed.tick();
+    expect(
+      q<HTMLElement>('[data-variable="Engine/engine.offset"]')!.getAttribute('data-write'),
+    ).toBe('idle');
+
+    // Z1c: DenseVariableRow unmounted via Workbench filter (All -> Output -> All) across launcher block -> unblock
+    q<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
+    TestBed.tick();
+    const wbRow = q<HTMLElement>('[data-variable="Engine/engine.offset"]')!;
+    const wbInput = wbRow.querySelector<HTMLInputElement>('[data-testid="dense-number-input"]')!;
+    wbInput.value = '999';
+    wbInput.dispatchEvent(new Event('input'));
+    wbInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    TestBed.tick();
+    expect(wbRow.getAttribute('data-error')).toBe('true');
+
+    q<HTMLButtonElement>('[data-testid="workbench-filter-output"]')!.click();
+    TestBed.tick();
+    expect(q<HTMLElement>('[data-variable="Engine/engine.offset"]')).toBeNull();
+
+    fake.last().send(makeLauncherEvent(4, refusal('scenario-running', 'scenario plays')));
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fake.last().send(makeLauncherEvent(5, ok));
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    q<HTMLButtonElement>('[data-testid="workbench-filter-all"]')!.click();
+    TestBed.tick();
+    expect(
+      q<HTMLElement>('[data-variable="Engine/engine.offset"]')!.getAttribute('data-error'),
+    ).toBeNull();
   });
 });

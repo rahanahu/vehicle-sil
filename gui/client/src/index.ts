@@ -93,6 +93,7 @@ export {
   isWriteError,
   normalizeNumberText,
   parseVariableNumber,
+  sameEditableSchema,
   validateVariableNumber,
   valueCondition,
   writeBlock,

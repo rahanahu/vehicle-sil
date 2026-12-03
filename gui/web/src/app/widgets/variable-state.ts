@@ -4,6 +4,7 @@ import {
   VariableInfo,
   VariableValue,
   parseVariableNumber,
+  sameEditableSchema,
 } from '@vehicle-sil/gui-client';
 import { formatMeasure } from '../core/format/measure-pipe';
 import { EcuVariables } from '../core/session/ecu-variables';
@@ -56,26 +57,6 @@ interface DraftResetKey {
   readonly key: string;
   readonly info: VariableInfo | undefined;
   readonly session: string | null;
-}
-
-/**
- * Compares editing-relevant schema fields structurally so unrelated same-run `type: "variables"`
- * updates (which allocate fresh `VariableInfo` objects) do not wipe uncommitted drafts.
- */
-export function sameEditableSchema(
-  a: VariableInfo | undefined,
-  b: VariableInfo | undefined,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.type === b.type &&
-    Object.is(a.min, b.min) &&
-    Object.is(a.max, b.max) &&
-    Object.is(a.step, b.step) &&
-    a.writable === b.writable &&
-    a.role === b.role
-  );
 }
 
 /**

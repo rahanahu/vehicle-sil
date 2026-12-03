@@ -248,3 +248,24 @@ export function parseVariableNumber(
   const value = trimmed === '' ? Number.NaN : Number(trimmed);
   return validateVariableNumber(info, value);
 }
+
+/**
+ * Compares editing-relevant schema fields (`type`, `min`, `max`, `step`, `writable`, `role`)
+ * structurally so unrelated same-run `variables` broadcasts allocating fresh `VariableInfo` objects
+ * are recognized as unchanged.
+ */
+export function sameEditableSchema(
+  a: Pick<VariableInfo, 'type' | 'min' | 'max' | 'step' | 'writable' | 'role'> | undefined,
+  b: Pick<VariableInfo, 'type' | 'min' | 'max' | 'step' | 'writable' | 'role'> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.type === b.type &&
+    Object.is(a.min, b.min) &&
+    Object.is(a.max, b.max) &&
+    Object.is(a.step, b.step) &&
+    a.writable === b.writable &&
+    a.role === b.role
+  );
+}

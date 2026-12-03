@@ -8,6 +8,7 @@ import {
   WriteValue,
   hasRange,
   sameCondition,
+  sameEditableSchema,
   valueCondition,
   writeBlock,
 } from './variable-state';
@@ -184,6 +185,8 @@ interface Entry {
   key: string;
   ref: VariableRef;
   status: WriteStatus;
+  /** Variable schema snapshot when `status` became `invalid`, used to clear stale errors on schema changes. */
+  invalidInfo: VariableInfo | undefined;
   pending: WriteValue | null;
   sending: Sent | null;
   queued: { value: WriteValue } | null;
@@ -210,8 +213,22 @@ export class VariableBinder {
   private tableOf: VariablesState['peers'] | null = null;
   private table = new Map<string, Map<string, VariableInfo>>();
   private connectedPeers = new Set<string>();
+  private readonly stops: (() => void)[] = [];
 
-  constructor(readonly sources: BindingSources) {}
+  constructor(readonly sources: BindingSources) {
+    const reconcile = () => this.reconcileInvalid();
+    this.stops.push(
+      sources.variables.state.subscribe(reconcile),
+      sources.ready.subscribe(reconcile),
+      sources.session.subscribe(reconcile),
+    );
+  }
+
+  /** Stops the binder's internal subscriptions (called when the client closes). */
+  dispose(): void {
+    for (const stop of this.stops) stop();
+    this.stops.length = 0;
+  }
 
   /** Binds to a variable (ClientVariables.bind). */
   bind(ref: VariableRef, options: BindOptions = {}): VariableBinding {
@@ -313,6 +330,7 @@ export class VariableBinder {
       entry.queued = { value };
       entry.shown = entry.sending;
       entry.status = { kind: 'sending' };
+      entry.invalidInfo = undefined;
       entry.pending = value;
       this.changed(entry);
       return;
@@ -324,13 +342,16 @@ export class VariableBinder {
    * Shows an error the widget found before sending (not a number, out of range and so on) as the write status. Leaves
    * alone the write being sent, the write waiting for its result and the next value held (the result of a write
    * already sent no longer appears in the status field, but the value-sent display is cleared when it settles; if the
-   * held value is sent later, the status field follows that write).
+   * held value is sent later, the status field follows that write). Ignored when the variable is write-blocked, and
+   * automatically cleared back to `idle` if the variable later becomes write-blocked or its editable schema changes.
    */
   reject(ref: VariableRef, message: string): void {
+    if (this.block(ref) !== null) return;
     const entry = this.entry(ref);
     if (!entry) return;
     entry.shown = null;
     entry.status = { kind: 'invalid', message };
+    entry.invalidInfo = this.find(ref);
     this.changed(entry);
   }
 
@@ -342,14 +363,11 @@ export class VariableBinder {
     const entry = this.entry(ref);
     if (!entry || entry.status.kind !== 'invalid') return;
     entry.status = IDLE;
+    entry.invalidInfo = undefined;
     this.changed(entry);
   }
 
-  /**
-   * Status of that variable in the current run (undefined without a run). When the run changes, the previous run's
-   * statuses are dropped.
-   */
-  private entry(ref: VariableRef): Entry | undefined {
+  private syncEntries(): string | null {
     const session = this.sources.variables.state.get().session;
     const epoch = this.sources.variables.runEpoch();
     const entryKey = session === null ? null : `${epoch}:${session}`;
@@ -357,7 +375,39 @@ export class VariableBinder {
       this.entries = new Map();
       this.entriesKey = entryKey;
     }
+    return session;
+  }
+
+  /**
+   * Clears any client-side `invalid` status whose variable is now write-blocked (shared
+   * variable-wide block, excluding widget-local `no-range`/`no-value`) or whose editable schema
+   * changed since `reject()` ran, even when no `Binding` is currently mounted for that variable.
+   */
+  private reconcileInvalid(): void {
+    if (this.syncEntries() === null || this.entries.size === 0) return;
+    const cleared: Entry[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.status.kind !== 'invalid') continue;
+      if (
+        this.block(entry.ref) !== null ||
+        !sameEditableSchema(entry.invalidInfo, this.find(entry.ref))
+      ) {
+        entry.status = IDLE;
+        entry.invalidInfo = undefined;
+        cleared.push(entry);
+      }
+    }
+    for (const entry of cleared) this.changed(entry);
+  }
+
+  /**
+   * Status of that variable in the current run (undefined without a run). When the run changes, the previous run's
+   * statuses are dropped.
+   */
+  private entry(ref: VariableRef): Entry | undefined {
+    const session = this.syncEntries();
     if (session === null) return undefined;
+    const epoch = this.sources.variables.runEpoch();
     const key = keyOf(ref);
     let entry = this.entries.get(key);
     if (!entry) {
@@ -367,6 +417,7 @@ export class VariableBinder {
         key,
         ref: { peer: ref.peer, name: ref.name },
         status: IDLE,
+        invalidInfo: undefined,
         pending: null,
         sending: null,
         queued: null,
@@ -386,6 +437,7 @@ export class VariableBinder {
     entry.last = mine;
     entry.shown = mine;
     entry.status = { kind: 'sending' };
+    entry.invalidInfo = undefined;
     entry.pending = value;
     /** The server received it: send the held next value, if any. */
     const accepted = (seq: number | null) => {
@@ -414,6 +466,7 @@ export class VariableBinder {
       entry.pending = null;
       entry.shown = null;
       entry.status = { kind: 'dropped', message: DROPPED_MESSAGE };
+      entry.invalidInfo = undefined;
       this.changed(entry);
     };
     /** Settled (applied, failed, refused, no answer): no further result will come. */
