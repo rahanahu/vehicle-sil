@@ -187,6 +187,7 @@ The archive contains the items below. The `README.md` in the archive describes t
 | Item | Notes |
 |---|---|
 | `vehicle_sil_launch` | With the Control Server. |
+| `vehicle_sil_can_bus_simulator` | The simple CAN network simulator ([simulation-run.md](simulation-run.md#selective-can-fault-injection)), next to `vehicle_sil_launch`, where `vehicle_sil_launch` starts it when a run declares `faults` rules. |
 | `vehicle_sil_ethernet_bridge` | The Ethernet bridge ([ethernet-bridge.md](ethernet-bridge.md)), next to `vehicle_sil_launch`, where `vehicle_sil_launch run --connect` finds it. Its `npcap` (Windows) and `pcap` (Linux) backends need Npcap or libpcap, which the archive does not contain: install them yourself. |
 | `vehicle_sil_socketcan_bridge` (Linux archive only) | The SocketCAN bridge ([socketcan-bridge.md](socketcan-bridge.md)): a CAN adapter or `vcan0` of this computer. It needs no privileges; `vehicle_sil_launch run --connect CAN=can0` starts it. |
 | GUI server and screens | — |

@@ -20,10 +20,11 @@ DIST = ROOT / "build" / "dist"
 WINDOWS = sys.platform == "win32"
 PLATFORM = "windows-x86_64" if WINDOWS else "linux-x86_64"
 EXE = ".exe" if WINDOWS else ""
-# The executables of bin/ that are built here. The Ethernet bridge sits next to the launcher, where
-# vehicle_sil_launch run --connect looks for it first. The Vector XL CAN bridge is not in the archive: it is built
-# only with the Vector XL Driver Library, which vehicle-sil may not hand out.
+# The executables of bin/ that are built here. The CAN bus simulator and the Ethernet bridge sit next to the launcher,
+# where vehicle_sil_launch looks for them first (for selective CAN faults and --connect). The Vector XL CAN bridge is
+# not in the archive: it is built only with the Vector XL Driver Library, which vehicle-sil may not hand out.
 LAUNCHER = f"vehicle_sil_launch{EXE}"
+CAN_BUS_SIMULATOR = f"vehicle_sil_can_bus_simulator{EXE}"
 ETHERNET_BRIDGE = f"vehicle_sil_ethernet_bridge{EXE}"
 # The SocketCAN bridge is built on Linux only (a CAN adapter or vcan of this computer); the archive of Windows has none.
 SOCKETCAN_BRIDGE = "vehicle_sil_socketcan_bridge"
@@ -239,6 +240,7 @@ def run_json(s: Step, command: list[Any], env: dict, codes: tuple[int, ...] = (0
 
 __all__ = [
     "ARCHIVE_SCHEMAS",
+    "CAN_BUS_SIMULATOR",
     "CLIENT_BUNDLES",
     "DIST",
     "ERROR",

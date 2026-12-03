@@ -2566,6 +2566,9 @@ TEST_CASE(check_faults_validates_intervals_networks_participants_controllers_tim
     const std::vector<Finding> no_tool = check_faults(s.config, s.results, timing10, ok_entries, &missing_tool);
     CHECK_EQ(no_tool.size(), std::size_t{1});
     CHECK(no_tool[0].severity == Severity::Error && no_tool[0].code == "fault-tool-missing");
+    CHECK(no_tool[0].message.find("docs/build.md") != std::string::npos);
+    CHECK(no_tool[0].message.find("docs/simulation-run.md") != std::string::npos);
+    CHECK(no_tool[0].message.find("docs/ethernet-bridge.md") == std::string::npos);
 
     // 3. Interval errors (from_ms < 0, until_ms == from_ms, until_ms < from_ms) -> Error.
     const std::vector<FaultEntry> bad_intervals = {

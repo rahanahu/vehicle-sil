@@ -187,6 +187,7 @@ MSYS2 を入れずにスタンドアロン UCRT64 MinGW-w64 GCC・CMake・Ninja�
 | 入っているもの | 補足 |
 |---|---|
 | `vehicle_sil_launch` | Control Server つきです。 |
+| `vehicle_sil_can_bus_simulator` | 簡易 CAN ネットワークシミュレーターです（[simulation-run.md](simulation-run.md#can-選択通信障害注入)）。`vehicle_sil_launch` の隣にあり、`faults` ルールを含む実行で `vehicle_sil_launch` が起動します。 |
 | `vehicle_sil_ethernet_bridge` | Ethernet のブリッジです（[ethernet-bridge.md](ethernet-bridge.md)）。`vehicle_sil_launch` の隣にあり、`vehicle_sil_launch run --connect` がそこで見つけます。`npcap`（Windows）と `pcap`（Linux）のバックエンドには Npcap か libpcap が要ります。アーカイブには入っていないので、自分でインストールします。 |
 | `vehicle_sil_socketcan_bridge`（Linux のアーカイブだけ） | SocketCAN のブリッジです（[socketcan-bridge.md](socketcan-bridge.md)）。この PC の CAN アダプターか `vcan0` につなぎます。特権は要りません。`vehicle_sil_launch run --connect CAN=can0` で起動します。 |
 | GUI サーバーと画面 | — |

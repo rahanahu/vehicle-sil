@@ -63,6 +63,7 @@ def tools_command(args: argparse.Namespace) -> int:
     stage_root = build / "stage"
     stage = stage_root / top
     launcher = build / "tools" / "launch" / common.LAUNCHER
+    can_bus_simulator = build / "tools" / "can_bus_simulator" / common.CAN_BUS_SIMULATOR
     bridge = build / "bridges" / "ethernet" / common.ETHERNET_BRIDGE
     socketcan_bridge = build / "bridges" / "socketcan" / common.SOCKETCAN_BRIDGE
     required_tools = []
@@ -111,7 +112,8 @@ def tools_command(args: argparse.Namespace) -> int:
             raise Usage(f"{web_licenses} is missing: the screen's build writes the licenses of the packages it bundles "
                         "there (Angular's extractLicenses); build the screen again")
     if prebuilt is not None:
-        for req in [prebuilt / "bin" / common.LAUNCHER, prebuilt / "bin" / common.ETHERNET_BRIDGE, prebuilt / "compiler.txt",
+        for req in [prebuilt / "bin" / common.LAUNCHER, prebuilt / "bin" / common.CAN_BUS_SIMULATOR,
+                    prebuilt / "bin" / common.ETHERNET_BRIDGE, prebuilt / "compiler.txt",
                     *([] if common.WINDOWS else [prebuilt / "bin" / common.SOCKETCAN_BRIDGE]),
                     *([] if not common.WINDOWS else [prebuilt / "licenses" / "msys2" / "PACKAGES.txt"]),
                     *(prebuilt / "licenses" / "grpc" / rel for rel in deps.GRPC_LICENSES)]:
@@ -146,8 +148,9 @@ def tools_command(args: argparse.Namespace) -> int:
         s.run(command, env=env)
 
     def build_step(s: Step) -> None:
-        s.run(["cmake", "--build", build, "--target", "vehicle_sil_launch", "vehicle_sil_ethernet_bridge",
-               *([] if common.WINDOWS else [common.SOCKETCAN_BRIDGE]), "--parallel", str(args.jobs)])
+        s.run(["cmake", "--build", build, "--target", "vehicle_sil_launch", "vehicle_sil_can_bus_simulator",
+               "vehicle_sil_ethernet_bridge", *([] if common.WINDOWS else [common.SOCKETCAN_BRIDGE]),
+               "--parallel", str(args.jobs)])
 
     python_dir = build / "python"
     protocol_dir = build / "protocol"
@@ -204,16 +207,19 @@ def tools_command(args: argparse.Namespace) -> int:
             bundled = []
         else:
             shutil.copy2(launcher, stage / "bin")
+            shutil.copy2(can_bus_simulator, stage / "bin")
             shutil.copy2(bridge, stage / "bin")
             if not common.WINDOWS:
                 shutil.copy2(socketcan_bridge, stage / "bin")
             if common.WINDOWS:
-                bundled = deps.stage_windows_dlls(s, [launcher, bridge], stage / "bin")
+                bundled = deps.stage_windows_dlls(s, [launcher, can_bus_simulator, bridge], stage / "bin")
                 (stage / "bin" / "vehicle-sil-gui.cmd").write_text(
                     templates.CMD_WRAPPER.replace("@PYTHON@", common.python_versions()).replace("\n", "\r\n"),
                     encoding="ascii", newline="")
             else:
-                bundled = deps.stage_linux_libraries(s, [launcher, bridge, socketcan_bridge], build, stage / "bin")
+                bundled = deps.stage_linux_libraries(
+                    s, [launcher, can_bus_simulator, bridge, socketcan_bridge], build, stage / "bin"
+                )
         wrapper = stage / "bin" / "vehicle-sil-gui"
         wrapper.write_text(templates.SH_WRAPPER.replace("@PYTHON@", common.python_versions()), encoding="ascii", newline="\n")
         wrapper.chmod(0o755)
@@ -279,14 +285,15 @@ def tools_command(args: argparse.Namespace) -> int:
         bin_out = build_only / "bin"
         bin_out.mkdir(parents=True)
         shutil.copy2(launcher, bin_out)
+        shutil.copy2(can_bus_simulator, bin_out)
         shutil.copy2(bridge, bin_out)
         if not common.WINDOWS:
             shutil.copy2(socketcan_bridge, bin_out)
         if common.WINDOWS:
-            bundled = deps.stage_windows_dlls(s, [launcher, bridge], bin_out)
+            bundled = deps.stage_windows_dlls(s, [launcher, can_bus_simulator, bridge], bin_out)
             deps.stage_msys2_licenses(s, build_only / "licenses" / "msys2", bundled, args.allow_missing_licenses)
         else:
-            deps.stage_linux_libraries(s, [launcher, bridge, socketcan_bridge], build, bin_out)
+            deps.stage_linux_libraries(s, [launcher, can_bus_simulator, bridge, socketcan_bridge], build, bin_out)
         (build_only / "compiler.txt").write_text((common.built_with(build) or "") + "\n", encoding="ascii")
         deps.stage_grpc_licenses(build, build_only / "licenses" / "grpc")
         s.notes.append(str(build_only))
@@ -308,6 +315,7 @@ def tools_command(args: argparse.Namespace) -> int:
             raise StepFailed(f"{common.ETHERNET_BRIDGE} links {', '.join(linked)}: it is to load the pcap library at run "
                              "time (libs/eth_link/src/pcap), so that it starts where Npcap or libpcap is not "
                              "installed and the archive holds none of their files; load it there instead of linking it")
+        s.notes.append(verify.check_can_bus_simulator_alone(s, stage / "bin" / common.CAN_BUS_SIMULATOR, version))
         s.notes.append(verify.check_bridge_alone(s, stage / "bin" / common.ETHERNET_BRIDGE, version))
         if not common.WINDOWS:
             s.notes.append(verify.check_socketcan_bridge_alone(s, stage / "bin" / common.SOCKETCAN_BRIDGE, version))
@@ -325,7 +333,8 @@ def tools_command(args: argparse.Namespace) -> int:
             s.notes.append("no DLL in bin/")
             return
         newest = (0, 0)
-        for elf in [stage / "bin" / common.LAUNCHER, stage / "bin" / common.ETHERNET_BRIDGE, stage / "bin" / common.SOCKETCAN_BRIDGE,
+        for elf in [stage / "bin" / common.LAUNCHER, stage / "bin" / common.CAN_BUS_SIMULATOR,
+                    stage / "bin" / common.ETHERNET_BRIDGE, stage / "bin" / common.SOCKETCAN_BRIDGE,
                     *sorted((stage / "bin").glob("*.so*"))]:
             needed = deps.elf_needed(s, elf)
             allowed = deps.LINUX_SYSTEM_LIBRARIES | ({"libstdc++.so.6", "libgcc_s.so.1"} if args.shared_runtime else set())
@@ -372,7 +381,7 @@ def tools_command(args: argparse.Namespace) -> int:
         if not args.no_build:
             steps += [("configure", configure), ("build", build_step)]
         else:
-            for built in (launcher, bridge):
+            for built in (launcher, can_bus_simulator, bridge, *([] if common.WINDOWS else [socketcan_bridge])):
                 if not built.is_file():
                     raise Usage(f"--no-build, and there is no {built}: build it first (without --no-build)")
         steps += [("compiler", compiler_step), ("python", python_step), ("stage", stage_step),
