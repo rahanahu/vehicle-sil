@@ -534,10 +534,11 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
     namespace sk = SilKit::Services::Can;
 
     // 1. Unit check: feed_for_test rejects negative timestamps without fabricating virtual time,
-    //    captures timed frames with flags/payload, and ignores frames before recording_begins() or after untap().
+    //    captures timed frames with flags/payload on the live consumer (including standalone mode
+    //    with ring_log == nullptr), and ignores frames before live_begins() or after untap().
     {
         RunCanRecorder rec;
-        rec.initialize_for_test({"CAN1", "CAN2"});
+        rec.initialize_for_test({"CAN1", "CAN2"}, RunCanRecorder::TapOptions{.live = true});
         CHECK(!rec.recording());
 
         sk::CanFrameEvent ev{};
@@ -548,13 +549,13 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         const std::array<std::uint8_t, 8> bytes{0x01, 0x02, 0x03, 0x04, 0xAA, 0xBB, 0xCC, 0xDD};
         ev.frame.dataField = SilKit::Util::Span<const std::uint8_t>(bytes.data(), bytes.size());
 
-        // Before timeline_begins(): ignored.
+        // Before live_begins(): ignored.
         rec.feed_for_test(0, ev);
-        CHECK(rec.take_timeline().frames.empty());
+        CHECK(rec.take_live().frames.empty());
 
-        rec.timeline_begins();
+        rec.live_begins();
         CHECK(rec.recording());
-        CHECK(rec.timeline_recording());
+        CHECK(rec.live_recording());
         // Negative timestamp: dropped and counted, NEVER enqueued.
         sk::CanFrameEvent untimed = ev;
         untimed.timestamp = std::chrono::nanoseconds{-1};
@@ -571,7 +572,7 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         rtrEv.frame.dlc = 4;
         rec.feed_for_test(1, rtrEv);
 
-        const RunCanRecorder::Taken taken = rec.take_timeline();
+        const RunCanRecorder::Taken taken = rec.take_live();
         CHECK_EQ(taken.untimed_dropped.size(), std::size_t{2});
         CHECK_EQ(taken.untimed_dropped[0], std::uint64_t{2});
         CHECK_EQ(taken.untimed_dropped[1], std::uint64_t{1});
@@ -591,8 +592,8 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         CHECK_EQ(taken.frames[1].dlc, std::uint8_t{4});
         CHECK_EQ(taken.frames[1].data_len, std::uint8_t{0});
 
-        // Second take_timeline() returns empty deltas.
-        const RunCanRecorder::Taken empty = rec.take_timeline();
+        // Second take_live() returns empty deltas.
+        const RunCanRecorder::Taken empty = rec.take_live();
         CHECK(empty.frames.empty());
         CHECK_EQ(empty.untimed_dropped[0], std::uint64_t{0});
         CHECK_EQ(empty.untimed_dropped[1], std::uint64_t{0});
@@ -602,12 +603,12 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         CHECK(!rec.tapped());
         CHECK(!rec.recording());
         rec.feed_for_test(0, ev);
-        CHECK(rec.take_timeline().frames.empty());
+        CHECK(rec.take_live().frames.empty());
     }
 
     // 2. Real SIL Kit test: RunCanRecorder on a time-synchronized SimulationController (matching
     //    production RunnerImpl::run()) captures grounded virtual-timestamped frames from a
-    //    synchronized sender with exact timestamps, IDs, flags, and payloads.
+    //    synchronized sender into CanRingLog and live with exact timestamps, IDs, flags, seqs, and payloads.
     {
         vehicle_sil::unit::InProcessRegistry registry;
         SimulationControllerOptions ctrlOpts;
@@ -617,10 +618,15 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         ctrlOpts.stop_at = 100ms;
         SimulationController controller(ctrlOpts);
 
+        auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN_SYNC"});
         RunCanRecorder recorder;
-        recorder.tap(controller.runtime(), {"CAN_SYNC"});
+        recorder.tap(controller.runtime(), {"CAN_SYNC"},
+                     RunCanRecorder::TapOptions{.live = true, .ring_log = ring});
         CHECK(recorder.tapped());
-        controller.set_start_window([&recorder](const StartWindow&) { recorder.timeline_begins(); });
+        controller.set_start_window([&recorder](const StartWindow&) {
+            recorder.ring_begins(/*gated=*/false);
+            recorder.live_begins();
+        });
 
         ParticipantRuntime syncSender(
             vehicle_sil::unit::coordinated_options("SyncSender", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
@@ -652,26 +658,33 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         const auto state = controller.wait_until_finished(vehicle_sil::test::scaled_timeout(30s));
         CHECK(state && *state == SilKit::Services::Orchestration::ParticipantState::Shutdown);
 
-        const RunCanRecorder::Taken taken = recorder.take_timeline_and_end();
+        recorder.ring_ends();
+        const RunCanRecorder::Taken taken = recorder.take_live_and_end();
         recorder.untap();
         CHECK(!recorder.recording());
 
         CHECK_EQ(taken.frames.size(), std::size_t{2});
+        CHECK_EQ(taken.frames[0].seq, std::uint64_t{1});
         CHECK(taken.frames[0].at == SimTime{20ms});
         CHECK_EQ(taken.frames[0].id, 0x123u);
         CHECK(!taken.frames[0].extended());
         CHECK_EQ(taken.frames[0].data_len, std::uint8_t{4});
         CHECK_EQ(taken.frames[0].data[0], std::uint8_t{0xDE});
+        CHECK_EQ(taken.frames[1].seq, std::uint64_t{2});
         CHECK(taken.frames[1].at == SimTime{50ms});
         CHECK_EQ(taken.frames[1].id, 0x18FF1000u);
         CHECK(taken.frames[1].extended());
         CHECK_EQ(taken.frames[1].data_len, std::uint8_t{2});
         CHECK_EQ(taken.frames[1].data[1], std::uint8_t{0x22});
         CHECK(taken.untimed_dropped.size() == 1 && taken.untimed_dropped[0] == 0);
+        const auto ret = ring->summary().retention;
+        CHECK_EQ(ret.total_frames, std::uint64_t{2});
+        CHECK_EQ(ret.retained_frames, std::uint64_t{2});
+        CHECK_EQ(ret.untimed_dropped, std::uint64_t{0});
     }
 }
 
-TEST_CASE(after_scenario_pause_handover_stops_can_recorder_and_drops_post_handover_traffic)
+TEST_CASE(after_scenario_pause_handover_freezes_timeline_preview_and_releases_can_ring_gating)
 {
     using namespace vehicle_sil::runner::detail;
     namespace sk = SilKit::Services::Can;
@@ -737,12 +750,14 @@ TEST_CASE(after_scenario_pause_handover_stops_can_recorder_and_drops_post_handov
     SimulationController controller(options);
     control_silkit::HubTransport transport(control.hub(), controller.runtime());
 
-    can_recorder.tap(controller.runtime(), plan.can_networks);
+    auto ring = std::make_shared<scenario::CanRingLog>(plan.can_networks);
+    can_recorder.tap(controller.runtime(), plan.can_networks, RunCanRecorder::TapOptions{.ring_log = ring});
     CHECK(can_recorder.tapped());
     scenario.prepare(10ms);
     attach_controller(controls.time(), controller, 10, std::nullopt);
     controller.guard_from(SimTime{});
     controller.set_start_window([&](const StartWindow&) {
+        can_recorder.ring_begins(/*gated=*/true);
         scenario.begin(transport, [] { return false; });
     });
 
@@ -774,16 +789,13 @@ TEST_CASE(after_scenario_pause_handover_stops_can_recorder_and_drops_post_handov
         CHECK(stateCv.wait_for(lock, vehicle_sil::test::scaled_timeout(20s), [&] { return handedOver; }));
     }
     CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional<SimTime>(SimTime{50ms}));
-    // Immediately after handover, RunCanRecorder must have stopped recording so post-handover CAN traffic cannot leak RAM!
-    CHECK(!can_recorder.recording());
+    // Immediately after handover, CanRingLog stays active so bounded post-handover CAN capture continues.
+    CHECK(can_recorder.ring_recording());
 
-    // Advance manually by 80 ms (50..120 ms) while Member keeps blasting CAN frames on every 10 ms step.
+    // Advance manually by 80 ms (50..120 ms) while Member keeps sending CAN frames on every 10 ms step.
     controller.step(80ms);
     CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional<SimTime>(SimTime{130ms}));
     CHECK(sentPostHandover.load(std::memory_order_relaxed) >= 8);
-    // Zero frames may have accumulated in RunCanRecorder's timeline queue after handover.
-    const RunCanRecorder::Taken post = can_recorder.take_timeline();
-    CHECK(post.frames.empty());
 
     controls.time().detach();
     controller.stop("done");
@@ -796,11 +808,13 @@ TEST_CASE(after_scenario_pause_handover_stops_can_recorder_and_drops_post_handov
     scenario.finish(controller, watched, false, outcome);
     can_recorder.untap();
 
+    CHECK(scenario.can_handover());
+    CHECK(ring->summary().retention.total_frames >= std::uint64_t{13});
     CHECK(outcome.scenario.result.has_value());
     CHECK(outcome.scenario.result->status == scenario::ScenarioStatus::Passed);
     CHECK(outcome.scenario.timeline_record != nullptr);
     CHECK(outcome.scenario.timeline_record->recorded_to() == std::optional<SimTime>(SimTime{50ms}));
-    // Strictly pre-handover frames (< 50 ms: 0, 10, 20, 30, 40 ms) were recorded; zero post-handover frames!
+    // Timeline preview stayed frozen at pre-handover (< 50 ms: 0, 10, 20, 30, 40 ms); zero post-handover frames!
     CHECK_EQ(outcome.scenario.timeline_record->can_frames().size(), std::size_t{5});
     for (const auto& f : outcome.scenario.timeline_record->can_frames())
     {
@@ -2838,15 +2852,16 @@ TEST_CASE(run_can_recorder_bounded_rings_drop_oldest_and_separate_consumers)
     using namespace vehicle_sil::runner::detail;
     namespace sk = SilKit::Services::Can;
 
+    auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN_A", "CAN_B"});
     RunCanRecorder rec;
-    rec.initialize_for_test({"CAN_A", "CAN_B"}, RunCanRecorder::TapOptions{.timeline = true, .live = true});
+    rec.initialize_for_test({"CAN_A", "CAN_B"}, RunCanRecorder::TapOptions{.live = true, .ring_log = ring});
     CHECK(rec.tapped());
-    CHECK(!rec.timeline_recording());
+    CHECK(!rec.ring_recording());
     CHECK(!rec.live_recording());
 
-    rec.timeline_begins();
+    rec.ring_begins(/*gated=*/false);
     rec.live_begins();
-    CHECK(rec.timeline_recording());
+    CHECK(rec.ring_recording());
     CHECK(rec.live_recording());
 
     // Untimed frames (timestamp < 0) are counted independently per consumer and per network.
@@ -2857,8 +2872,8 @@ TEST_CASE(run_can_recorder_bounded_rings_drop_oldest_and_separate_consumers)
     rec.feed_for_test(1, untimed);
 
     // Feed kLiveRingCapacity + 25 = 4121 timed frames alternating on CAN_A (even i) and CAN_B (odd i).
-    // Oldest 25 frames (i = 0..24: 13 on CAN_A, 12 on CAN_B) overflow the 4096-frame live ring,
-    // while all 4121 frames fit inside the 16384-frame timeline ring without a single timeline drop!
+    // Oldest 25 frames (i = 0..24: 13 on CAN_A starting at 0 ms, 12 on CAN_B starting at 1 ms)
+    // overflow the 4096-frame live ring, while all 4121 frames fit inside CanRingLog without drops!
     const std::size_t burst = RunCanRecorder::kLiveRingCapacity + 25;
     for (std::size_t i = 0; i < burst; ++i)
     {
@@ -2874,6 +2889,7 @@ TEST_CASE(run_can_recorder_bounded_rings_drop_oldest_and_separate_consumers)
 
     // Drain live ring in 512-frame chunks: 8 chunks of 512 = 4096 newest frames (i = 25..4120).
     std::vector<CapturedCanFrame> liveAll;
+    RunCanRecorder::Taken firstChunk;
     for (std::size_t chunk = 0; chunk < 9; ++chunk)
     {
         const RunCanRecorder::Taken part = rec.take_live(512);
@@ -2881,7 +2897,10 @@ TEST_CASE(run_can_recorder_bounded_rings_drop_oldest_and_separate_consumers)
         {
             CHECK_EQ(part.frames.size(), std::size_t{512});
             CHECK((part.queue_dropped == std::vector<std::uint64_t>{13, 12}));
+            CHECK(part.queue_dropped_from[0] == std::optional<SimTime>(SimTime{0ms}));
+            CHECK(part.queue_dropped_from[1] == std::optional<SimTime>(SimTime{1ms}));
             CHECK((part.untimed_dropped == std::vector<std::uint64_t>{2, 1}));
+            firstChunk = part;
         }
         else if (chunk < 8)
         {
@@ -2897,63 +2916,56 @@ TEST_CASE(run_can_recorder_bounded_rings_drop_oldest_and_separate_consumers)
     }
     CHECK_EQ(liveAll.size(), RunCanRecorder::kLiveRingCapacity);
     CHECK(liveAll.front().at == SimTime{25ms});
+    CHECK_EQ(liveAll.front().seq, std::uint64_t{26});
     CHECK(liveAll.back().at == SimTime{std::chrono::milliseconds(static_cast<std::int64_t>(burst - 1))});
+    CHECK_EQ(liveAll.back().seq, static_cast<std::uint64_t>(burst));
 
-    // Timeline ring remained completely unaffected by live draining and had zero queue drops!
-    const RunCanRecorder::Taken tl1 = rec.take_timeline();
-    CHECK_EQ(tl1.frames.size(), burst);
-    CHECK(tl1.frames.front().at == SimTime{0ms});
-    CHECK(tl1.frames.back().at == SimTime{std::chrono::milliseconds(static_cast<std::int64_t>(burst - 1))});
-    CHECK((tl1.queue_dropped == std::vector<std::uint64_t>{0, 0}));
-    CHECK((tl1.untimed_dropped == std::vector<std::uint64_t>{2, 1}));
+    // CanRingLog remained completely unaffected by live draining and had zero drops!
+    const auto sum1 = ring->summary();
+    CHECK_EQ(sum1.retention.total_frames, static_cast<std::uint64_t>(burst));
+    CHECK_EQ(sum1.retention.retained_frames, static_cast<std::uint64_t>(burst));
+    CHECK_EQ(sum1.retention.dropped_frames, std::uint64_t{0});
+    CHECK_EQ(sum1.retention.untimed_dropped, std::uint64_t{3});
 
-    // End live consumer, then overflow timeline ring (kTimelineRingCapacity + 7 = 16391 frames:
-    // oldest 4 on CAN_A at 10, 20, 30, 40 ms and oldest 3 on CAN_B at 15, 25, 35 ms).
+    // End live consumer: CanRingLog stays active and continues capturing frames independently.
     rec.live_ends();
     CHECK(!rec.live_recording());
-    CHECK(rec.timeline_recording());
+    CHECK(rec.ring_recording());
 
-    const std::size_t tlOverflow = RunCanRecorder::kTimelineRingCapacity + 7;
-    for (std::size_t i = 0; i < tlOverflow; ++i)
+    for (std::size_t i = 0; i < 5; ++i)
     {
         sk::CanFrameEvent ev{};
-        const std::uint16_t net = (i < 7) ? static_cast<std::uint16_t>(i % 2) : std::uint16_t{0};
-        const std::int64_t t_ms = (i < 7) ? (10 + static_cast<std::int64_t>(i) * 5)
-                                          : (100 + static_cast<std::int64_t>(i));
-        ev.timestamp = std::chrono::milliseconds(t_ms);
+        ev.timestamp = std::chrono::milliseconds(static_cast<std::int64_t>(burst + i));
         ev.frame.canId = 0x222u;
         ev.frame.dlc = 0;
-        rec.feed_for_test(net, ev);
+        rec.feed_for_test(0, ev);
     }
     CHECK(rec.take_live().empty());
+    CHECK_EQ(ring->summary().retention.total_frames, static_cast<std::uint64_t>(burst + 5));
 
-    const RunCanRecorder::Taken tl2 = rec.take_timeline_and_end();
-    CHECK(!rec.timeline_recording());
-    CHECK_EQ(tl2.frames.size(), RunCanRecorder::kTimelineRingCapacity);
-    CHECK((tl2.queue_dropped == std::vector<std::uint64_t>{4, 3}));
-    CHECK(tl2.queue_dropped_from[0] == std::optional<SimTime>(SimTime{10ms}));
-    CHECK(tl2.queue_dropped_from[1] == std::optional<SimTime>(SimTime{15ms}));
-    CHECK(tl2.frames.front().at == SimTime{107ms});
+    rec.ring_ends();
+    CHECK(!rec.ring_recording());
+    CHECK(!rec.recording());
 
     // Fold queue_dropped into TimelineRecord and verify CanDrop::dropped & dropped_from / dropped_before.
     scenario::TimelineRecord record(std::span<const scenario::RecordedVariable>{});
     record.enable_can();
-    for (std::size_t n = 0; n < tl2.queue_dropped.size(); ++n)
+    for (std::size_t n = 0; n < firstChunk.queue_dropped.size(); ++n)
     {
-        record.note_can_dropped(rec.network_name(static_cast<std::uint16_t>(n)), tl2.queue_dropped[n],
-                                tl2.queue_dropped_from[n]);
+        record.note_can_dropped(rec.network_name(static_cast<std::uint16_t>(n)), firstChunk.queue_dropped[n],
+                                firstChunk.queue_dropped_from[n]);
     }
-    record.can_frame("CAN_A", tl2.frames.front().at, tl2.frames.front().id, false, false, false, 0, {});
-    record.close(SimTime{200ms});
-    CHECK_EQ(record.dropped_can(), std::uint64_t{7});
+    record.can_frame("CAN_A", liveAll.front().at, liveAll.front().id, false, false, false, 0, {});
+    record.close(SimTime{5000ms});
+    CHECK_EQ(record.dropped_can(), std::uint64_t{25});
     CHECK_EQ(record.can_dropped().size(), std::size_t{2});
     CHECK(record.can_dropped()[0].network == "CAN_A");
-    CHECK_EQ(record.can_dropped()[0].dropped, std::uint64_t{4});
-    CHECK(record.can_dropped()[0].dropped_from == std::optional<SimTime>(SimTime{10ms}));
-    CHECK(record.can_dropped()[0].dropped_before == std::optional<SimTime>(SimTime{107ms}));
+    CHECK_EQ(record.can_dropped()[0].dropped, std::uint64_t{13});
+    CHECK(record.can_dropped()[0].dropped_from == std::optional<SimTime>(SimTime{0ms}));
+    CHECK(record.can_dropped()[0].dropped_before == std::optional<SimTime>(SimTime{25ms}));
     CHECK(record.can_dropped()[1].network == "CAN_B");
-    CHECK_EQ(record.can_dropped()[1].dropped, std::uint64_t{3});
-    CHECK(record.can_dropped()[1].dropped_from == std::optional<SimTime>(SimTime{15ms}));
+    CHECK_EQ(record.can_dropped()[1].dropped, std::uint64_t{12});
+    CHECK(record.can_dropped()[1].dropped_from == std::optional<SimTime>(SimTime{1ms}));
     CHECK(!record.can_dropped()[1].dropped_before.has_value());
 }
 
@@ -2980,7 +2992,7 @@ TEST_CASE(run_can_recorder_ring_gating_prevents_boundary_eviction_and_handover_f
         auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"}, opts);
 
         RunCanRecorder rec;
-        rec.initialize_for_test({"CAN0"}, CanTapOptions{.timeline = false, .live = true, .ring_log = ring});
+        rec.initialize_for_test({"CAN0"}, CanTapOptions{.live = true, .ring_log = ring});
         rec.ring_begins(/*gated=*/true);
         rec.live_begins();
 
@@ -3033,7 +3045,7 @@ TEST_CASE(run_can_recorder_ring_gating_prevents_boundary_eviction_and_handover_f
     {
         auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"});
         RunCanRecorder rec;
-        rec.initialize_for_test({"CAN0"}, CanTapOptions{.timeline = false, .live = true, .ring_log = ring});
+        rec.initialize_for_test({"CAN0"}, CanTapOptions{.live = true, .ring_log = ring});
         rec.ring_begins(/*gated=*/true);
         rec.live_begins();
 
@@ -3055,7 +3067,7 @@ TEST_CASE(run_can_recorder_ring_gating_prevents_boundary_eviction_and_handover_f
     {
         auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"});
         RunCanRecorder rec;
-        rec.initialize_for_test({"CAN0"}, CanTapOptions{.timeline = false, .live = true, .ring_log = ring});
+        rec.initialize_for_test({"CAN0"}, CanTapOptions{.live = true, .ring_log = ring});
         rec.ring_begins(/*gated=*/true);
         rec.live_begins();
 
@@ -3272,8 +3284,9 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         SimulationController controller(ctrlOpts);
         control_silkit::HubTransport transport(control.hub(), controller.runtime());
 
+        auto ring = std::make_shared<scenario::CanRingLog>(plan.can_networks);
         can_recorder.tap(controller.runtime(), plan.can_networks,
-                         RunCanRecorder::TapOptions{.timeline = true, .live = true});
+                         RunCanRecorder::TapOptions{.live = true, .ring_log = ring});
         scenario.prepare(10ms);
         controller.guard_from(SimTime{});
         controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
@@ -3305,8 +3318,8 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
                 static_cast<void>(stateCv.wait_for(lock, vehicle_sil::test::scaled_timeout(20s), [&] { return handedOver; }));
             }
             static_cast<void>(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)));
-            // At handover: timeline consumer stopped, live consumer STILL active!
-            CHECK(!can_recorder.timeline_recording());
+            // At handover: scenario timeline preview is frozen, while CanRingLog & live stay active!
+            CHECK(can_recorder.ring_recording());
             CHECK(can_recorder.live_recording());
 
             // Step 50 ms manually (50..90 ms steps execute, reaching paused at 100 ms).
@@ -3358,6 +3371,7 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         CHECK((events.statuses[1].second == std::vector<std::string>{"CAN_HO"}));
 
         // Timeline stopped strictly before 50 ms (frames at 0, 10, 20, 30, 40 ms = 5 frames).
+        CHECK(scenario.can_handover());
         CHECK(outcome.scenario.timeline_record != nullptr);
         CHECK_EQ(outcome.scenario.timeline_record->can_frames().size(), std::size_t{5});
         for (const auto& f : outcome.scenario.timeline_record->can_frames())
@@ -3367,6 +3381,7 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
 
         // Live CAN received BOTH pre-handover (0..40 ms) AND post-handover (50..90 ms, plus optional 100 ms stop step) frames!
         CHECK(events.frames.size() >= std::size_t{10});
+        CHECK_EQ(events.frames.front().seq, std::uint64_t{1});
         CHECK(events.frames.front().at == SimTime{0ms});
         CHECK(events.frames.back().at >= SimTime{90ms});
         CHECK_EQ(events.queue_drops, std::uint64_t{0});
