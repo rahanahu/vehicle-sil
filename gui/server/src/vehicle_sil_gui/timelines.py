@@ -17,9 +17,24 @@ import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from vehicle_sil_control.can_log import CanLogReader, can_log_path_for
+if TYPE_CHECKING:
+    from vehicle_sil_control.can_log import CanLogReader
+
+
+def can_log_path_for(timeline_path: str | os.PathLike[str]) -> Path:
+    """Derive the sibling ``.canlog`` path from a timeline path (stdlib-only, mirrors ``can_log.py``).
+
+    Must stay stdlib-only without importing ``vehicle_sil_control`` at module import time because
+    ``tests/template/test_get_tools.py`` loads this file directly via ``importlib.util.spec_from_file_location``
+    under bare system ``python3`` outside ``.venv``.
+    """
+    path = Path(timeline_path)
+    name = path.name
+    if name.lower().endswith(".json"):
+        return path.with_name(name[:-5] + ".canlog")
+    return path.with_name(name + ".canlog")
 
 KEPT = 4  # the timeline files kept: of the last runs that wrote one
 PAGE_PATH = "timeline/"  # where the page is served (relative to the server's URL)
@@ -218,6 +233,8 @@ class Timelines:
             cached = self._can_readers.get(key)
             if cached is None or cached[0] != path:
                 self._close_reader_locked(key)
+                from vehicle_sil_control.can_log import CanLogReader
+
                 reader = CanLogReader(path)
                 self._can_readers[key] = (path, reader)
                 while len(self._can_readers) > self.kept:

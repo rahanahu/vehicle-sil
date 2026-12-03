@@ -70,21 +70,26 @@ def test_can_trace_store_network_remapping_null_at_ms_and_drop_breakdown() -> No
     summary = store.summary()
     assert summary["state"] == "recording"
     assert summary["networks"] == ["CAN_A", "CAN_B"]
-    assert summary["total_frames"] == 3
+    assert summary["total_frames"] == 10  # 3 kept + 4 queue + 3 stream (untimed excluded)
     assert summary["kept_frames"] == 3
     assert summary["oldest_seq"] == 1
     assert summary["latest_seq"] == 3
     assert summary["dropped"] == {
-        "total": 10,
+        "total": 7,  # 4 queue + 3 stream (untimed excluded, matching REST can_summary())
         "queue": 4,
         "stream": 3,
         "untimed": 3,
         "buffer": 0,
         "by_network": {
             "CAN_A": {"total": 6, "queue": 4, "stream": 2, "untimed": 0, "buffer": 0},
-            "CAN_B": {"total": 4, "queue": 0, "stream": 1, "untimed": 3, "buffer": 0},
+            "CAN_B": {"total": 1, "queue": 0, "stream": 1, "untimed": 3, "buffer": 0},
         },
     }
+    rest = store.can_summary()
+    assert summary["total_frames"] == rest["retention"]["total_frames"]
+    assert summary["kept_frames"] == rest["retention"]["retained_frames"]
+    assert summary["dropped"]["total"] == rest["retention"]["dropped_frames"]
+    assert summary["dropped"]["untimed"] == rest["retention"]["untimed_dropped"]
 
     res = store.read_after(0)
     assert res.networks == ["CAN_A", "CAN_B"]
@@ -307,7 +312,7 @@ def test_session_ingests_can_events_without_generic_ws_events_or_seq_gaps() -> N
     assert [m["type"] for m in m4] == ["event"]
     assert sess.last_seq == 4
     assert sess.problems == []
-    assert sess.summary()["can"]["total_frames"] == 1
+    assert sess.summary()["can"]["total_frames"] == 6
     assert sess.summary()["can"]["dropped"]["total"] == 5
 
     # Invalid CAN event produces bad-event problem
@@ -803,6 +808,12 @@ def test_can_trace_store_can_summary_accounts_queue_and_stream_drops_per_network
     assert net0["name"] == "CAN0"
     assert net0["dropped_frames"] == 200
     assert net0["total_frames"] == 1000  # 800 retained + 200 dropped == retention.total_frames
+    ws_summary = store.summary()
+    C.CanSummary.model_validate(ws_summary)
+    assert ws_summary["total_frames"] == ret["total_frames"] == 1000
+    assert ws_summary["kept_frames"] == ret["retained_frames"] == 800
+    assert ws_summary["dropped"]["total"] == ret["dropped_frames"] == 200
+    assert ws_summary["dropped"]["by_network"]["CAN0"]["total"] == net0["dropped_frames"] == 200
 
     # Multi-network mixed queue, stream, buffer, untimed, and trailing drops
     mixed = CanTraceStore(
@@ -836,6 +847,70 @@ def test_can_trace_store_can_summary_accounts_queue_and_stream_drops_per_network
     assert mret["total_frames"] == 30
     assert mret["untimed_dropped"] == 5
     assert sum(n["total_frames"] for n in mixed_summary["networks"]) == mret["total_frames"]
+
+    # WS summary() must match REST can_summary() on total_frames, kept_frames, dropped.total, untimed, and per-network
+    ws_mixed = mixed.summary()
+    C.CanSummary.model_validate(ws_mixed)
+    assert ws_mixed["total_frames"] == mret["total_frames"] == 30
+    assert ws_mixed["kept_frames"] == mret["retained_frames"] == 13
+    assert ws_mixed["dropped"]["total"] == mret["dropped_frames"] == 17
+    assert ws_mixed["dropped"]["queue"] == 12
+    assert ws_mixed["dropped"]["stream"] == 3
+    assert ws_mixed["dropped"]["buffer"] == 2
+    assert ws_mixed["dropped"]["untimed"] == mret["untimed_dropped"] == 5
+    assert ws_mixed["dropped"]["by_network"] == {
+        "CAN0": {"total": 10, "queue": 5, "stream": 3, "untimed": 4, "buffer": 2},
+        "CAN1": {"total": 7, "queue": 7, "stream": 0, "untimed": 1, "buffer": 0},
+    }
+    assert ws_mixed["kept_frames"] + ws_mixed["dropped"]["total"] == ws_mixed["total_frames"]
+
+    # Pure-untimed drops (no timed frames or timed drops) still appear in by_network and advance drop_activity_total
+    untimed_only = CanTraceStore(record_can=True, supported=True)
+    untimed_only.on_status("recording", ["CAN_U"])
+    assert untimed_only.drop_activity_total == 0
+    untimed_only.add_dropped({}, {}, {"CAN_U": 3})
+    ws_u = untimed_only.summary()
+    rest_u = untimed_only.can_summary()
+    C.CanSummary.model_validate(ws_u)
+    C.CanRunSummaryResponse.model_validate(rest_u)
+    assert ws_u["total_frames"] == rest_u["retention"]["total_frames"] == 0
+    assert ws_u["dropped"]["total"] == rest_u["retention"]["dropped_frames"] == 0
+    assert ws_u["dropped"]["untimed"] == rest_u["retention"]["untimed_dropped"] == 3
+    assert ws_u["dropped"]["by_network"] == {
+        "CAN_U": {"total": 0, "queue": 0, "stream": 0, "untimed": 3, "buffer": 0},
+    }
+    assert untimed_only.drop_activity_total == 3
+
+
+def test_ws_watch_can_delivers_untimed_only_drop_updates() -> None:
+    async def scenario() -> None:
+        async with in_process_gui(can_limits=CanLimits(ws_period_ms_min=50, ws_period_ms_default=50)) as g:
+            sock = await g.client.ws()
+            await sock.until(is_synced)
+            await sock.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
+            st, started = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st == 200
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            run.emit("run_start", run=started["run_id"], id=1)
+            run.emit("can_status", run=started["run_id"], state="recording", networks=["CAN_U"])
+            run.emit("can_dropped", run=started["run_id"], count=3, queue={}, stream={}, untimed={"CAN_U": 3})
+
+            got = await sock.until(lambda m: m["type"] == "can_frames" and m["dropped"]["untimed"] == 3)
+            msg = got[-1]
+            assert msg["frames"] == []
+            assert msg["dropped"]["total"] == 0
+            assert msg["dropped"]["untimed"] == 3
+            assert msg["dropped"]["by_network"] == {
+                "CAN_U": {"total": 0, "queue": 0, "stream": 0, "untimed": 3, "buffer": 0},
+            }
+
+            run.emit("result", run=started["run_id"], result={"result": "passed", "ok": True})
+            await run.finish()
+            await sock.until(is_ended)
+            await sock.close()
+
+    asyncio.run(scenario())
 
 
 def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path) -> None:

@@ -700,11 +700,11 @@ participant ごとの `state` は次のとおりです。
 | `state` | `"off"`、`"waiting"`、`"recording"`、`"ended"` のいずれか |
 | `reason` | `state` が `"off"` のときだけ非 `null`: `"not-requested"`、`"unsupported"`（ランチャーが `can-live` 未対応）、`"no-can-networks"` |
 | `networks` | `can_frames` の `net_idx` が参照する CAN ネットワーク名の配列 |
-| `total_frames` | この実行でサーバーが取り込んだ時刻付きフレームの総数 |
+| `total_frames` | この実行で観測された時刻付きフレームの総数（`kept_frames + dropped.total`、`GET api/runs/<run_id>/can/summary` の `retention.total_frames` と一致） |
 | `kept_frames` | 現在サーバーのリングバッファに保持されているフレーム数 |
 | `oldest_seq` | サーバーのリングバッファに残っている最小の `frame_seq`（`kept_frames` が 0 なら `null`） |
 | `latest_seq` | この実行で採番された最大の `frame_seq`（フレーム受信前は `0`） |
-| `dropped` | `{total, queue, stream, untimed, buffer, by_network}`（`by_network` は `total > 0` のネットワークごとの `{total, queue, stream, untimed, buffer}`） |
+| `dropped` | `{total, queue, stream, untimed, buffer, by_network}`（`total` は欠落した時刻付きフレーム数 — `queue`、`stream`、`buffer`、または正規シーケンス欠番を含み `untimed` は除く — で `retention.dropped_frames` と一致。`by_network` は `total > 0` または `untimed > 0` のネットワークごとの `{total, queue, stream, untimed, buffer}`） |
 
 - `dropped.queue`: ランチャーの固定長キャプチャリングで上書きされたフレーム数。
 - `dropped.stream`: ランチャーの読み込み側が遅いため `can_batch` から省かれたフレーム数。

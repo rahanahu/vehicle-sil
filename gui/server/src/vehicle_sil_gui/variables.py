@@ -159,8 +159,9 @@ class Variables:
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
         self._live_sample_gen = 0
         # Peer name -> `_live_sample_gen` when `on_peers` armed it after a same-incarnation disconnect or
-        # re-announcement: the Hub may omit `snapshot` (`sample is None`) until a new live sample arrives,
-        # and an in-flight `refresh()` started before that generation must not clear the entry.
+        # disconnected/unknown -> connected transition: the Hub may omit `snapshot` (`sample is None`) until
+        # a new live sample arrives, and an in-flight `refresh()` started before that generation (or a stale
+        # pre-disconnect `on_samples` push while disconnected) must not clear the entry.
         self._awaiting_live_sample: dict[str, int] = {}
         self._read_failures = 0  # reads in a row that gave nothing
         self.was_ready = False
@@ -322,6 +323,7 @@ class Variables:
                 continue
             peer = self.peers.get(info.name)
             was_existing = peer is not None
+            was_connected = peer.connected if peer is not None else False
             if peer is None:
                 if len(self.peers) >= self.limits.peers:
                     continue
@@ -337,7 +339,7 @@ class Variables:
                 self._awaiting_live_sample.pop(peer.name, None)
             peer.incarnation, peer.connected = info.incarnation, info.connected
             self._take_schema(peer, info.variables)
-            if same_incarnation:
+            if same_incarnation and (not info.connected or not was_connected):
                 self._live_sample_gen += 1
                 self._awaiting_live_sample[peer.name] = self._live_sample_gen
             peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
@@ -394,7 +396,8 @@ class Variables:
             peer = self._take_sample(name, sample)
             if peer is not None:
                 peer.read = None
-                self._awaiting_live_sample.pop(name, None)
+                if peer.connected:
+                    self._awaiting_live_sample.pop(name, None)
 
     def _take_sample(self, name: str, sample: Sample) -> _Peer | None:
         """The peer whose latest sample this now is (None: not taken)."""
@@ -530,7 +533,7 @@ class Variables:
             else:
                 same = mine is not None and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
                 armed_gen = self._awaiting_live_sample.get(name)
-                if same and armed_gen is not None and read_gen >= armed_gen:
+                if same and peer.connected and armed_gen is not None and read_gen >= armed_gen:
                     self._awaiting_live_sample.pop(name, None)
             peer.read = read if same else None
 
