@@ -18,12 +18,12 @@ import os
 import pathlib
 from typing import Any, Literal, Mapping, Sequence, Union
 
-from .can_log import CanLogError, CanLogReader, _format_can_id_hex, can_log_path_for, decode_j1939_id
+from .can_log import CanLogError, CanLogReader, _format_can_id_hex, _ms_to_ns, can_log_path_for, decode_j1939_id
 
 TIMELINE_FORMAT = 2
 _SUMMARY_CAN_MAX_CHUNKS = 64
 _DIFF_CAN_MAX_CHUNKS = 256
-_CAN_PAGE_LIMIT = 100_000
+_CAN_PAGE_LIMIT = 2_000_000
 
 _PathLike = Union[str, os.PathLike[str]]
 
@@ -263,8 +263,6 @@ def _normalize_can_filter_args(
     set[int] | None,
     int | None,
     int | None,
-    float | None,
-    float | None,
 ]:
     if from_ns is not None and from_ms is not None:
         raise TimelineError("cannot specify both from_ns and from_ms")
@@ -274,10 +272,24 @@ def _normalize_can_filter_args(
         raise TimelineError(f"from_ns must be an integer, got {from_ns!r}")
     if to_ns is not None and not _is_strict_int(to_ns):
         raise TimelineError(f"to_ns must be an integer, got {to_ns!r}")
-    start = None if from_ms is None else _validate_finite_float(from_ms, "from_ms")
-    end = None if to_ms is None else _validate_finite_float(to_ms, "to_ms")
-    explicit_from_ns = from_ns if from_ns is not None else (int(round(start * 1_000_000)) if start is not None else None)
-    explicit_to_ns = to_ns if to_ns is not None else (int(round(end * 1_000_000)) if end is not None else None)
+    if from_ns is not None:
+        explicit_from_ns: int | None = from_ns
+    elif from_ms is not None:
+        try:
+            explicit_from_ns = _ms_to_ns(from_ms, "from_ms")
+        except CanLogError as exc:
+            raise TimelineError(str(exc)) from exc
+    else:
+        explicit_from_ns = None
+    if to_ns is not None:
+        explicit_to_ns: int | None = to_ns
+    elif to_ms is not None:
+        try:
+            explicit_to_ns = _ms_to_ns(to_ms, "to_ms")
+        except CanLogError as exc:
+            raise TimelineError(str(exc)) from exc
+    else:
+        explicit_to_ns = None
     if explicit_from_ns is not None and explicit_to_ns is not None and explicit_from_ns > explicit_to_ns:
         raise TimelineError(f"from_ns ({explicit_from_ns}) must be <= to_ns ({explicit_to_ns})")
 
@@ -318,7 +330,7 @@ def _normalize_can_filter_args(
             raise TimelineError(f"{flag_name} must be a bool or None, got {flag_val!r}")
     if da_kind is not None and (not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")):
         raise TimelineError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
-    return net_filter, id_set, pgn_set, sa_set, da_set, explicit_from_ns, explicit_to_ns, start, end
+    return net_filter, id_set, pgn_set, sa_set, da_set, explicit_from_ns, explicit_to_ns
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1515,6 +1527,21 @@ class Timeline:
         }
         return limits_summary, warnings_list
 
+    def _inline_can_evicted_in_range(self, end_ms: float) -> bool:
+        for d in self._limits.get("can_dropped") or []:
+            if isinstance(d, Mapping) and _is_strict_int(d.get("dropped")) and d["dropped"] > 0:
+                df = d.get("dropped_from_ms")
+                if df is None or (_is_finite_number(df) and float(df) <= end_ms):
+                    return True
+        if isinstance(self._can_log, Mapping):
+            if _is_strict_int(self._can_log.get("dropped_frames")) and self._can_log["dropped_frames"] > 0:
+                return True
+            if _is_strict_int(self._can_log.get("retained_frames")) and self._can_log["retained_frames"] > len(
+                self._can_frames
+            ):
+                return True
+        return False
+
     def _iter_can_log_pages(
         self,
         reader: CanLogReader,
@@ -1522,12 +1549,16 @@ class Timeline:
         from_ms: float | None = None,
         to_ms: float | None = None,
         max_chunks: int,
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """Collect CAN frames from ``reader`` bounded by ``max_chunks`` decoded chunks."""
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        """Collect CAN frames from ``reader`` bounded by ``max_chunks`` decoded chunks.
+
+        Returns ``(frames, scan_limited, requested_evicted)``.
+        """
         frames: list[dict[str, Any]] = []
         cursor: int | None = None
         remaining = max_chunks
         scan_limited = False
+        requested_evicted = False
         while True:
             if remaining <= 0:
                 scan_limited = True
@@ -1542,19 +1573,24 @@ class Timeline:
                 )
             except CanLogError as exc:
                 raise TimelineError(str(exc)) from exc
+            if res["requested_evicted"]:
+                requested_evicted = True
             frames.extend(res["items"])
-            remaining -= res["scanned_chunks"]
             if not res["has_more"]:
                 break
             if res["scan_limited"]:
                 scan_limited = True
                 break
+            # Stopped mid-chunk at _CAN_PAGE_LIMIT: avoid double-counting the boundary chunk
+            # that the next page will resume inside.
+            if res["scanned_chunks"] > 1:
+                remaining -= res["scanned_chunks"] - 1
             next_cursor = res["cursor_seq"]
             if next_cursor is None or (cursor is not None and next_cursor <= cursor):
                 scan_limited = True
                 break
             cursor = next_cursor
-        return frames, scan_limited
+        return frames, scan_limited, requested_evicted
 
     def summary(
         self,
@@ -1632,14 +1668,15 @@ class Timeline:
                 raise TimelineError(str(exc)) from exc
             can_source = "can_log"
             can_total = int(log_sum["retention"]["retained_frames"])
+            can_dropped_frames = int(log_sum["retention"]["dropped_frames"])
             for net_stat in log_sum["networks"]:
                 net_retained = int(net_stat["total_frames"]) - int(net_stat["dropped_frames"])
                 if net_retained > 0:
                     can_by_network[net_stat["name"]] = net_retained
-            can_frames_src, can_scan_limited = self._iter_can_log_pages(
+            can_frames_src, can_scan_limited, _ = self._iter_can_log_pages(
                 reader, max_chunks=_SUMMARY_CAN_MAX_CHUNKS
             )
-            can_complete = not can_scan_limited
+            can_complete = (not can_scan_limited) and (can_dropped_frames == 0)
         else:
             can_source = "inline_preview"
             can_frames_src = self._can_frames
@@ -2237,8 +2274,6 @@ class Timeline:
             da_set,
             explicit_from_ns,
             explicit_to_ns,
-            start,
-            end,
         ) = _normalize_can_filter_args(
             network=network,
             networks=networks,
@@ -2278,10 +2313,8 @@ class Timeline:
                     da=da,
                     das=das,
                     da_kind=da_kind,
-                    from_ns=from_ns,
-                    to_ns=to_ns,
-                    from_ms=start,
-                    to_ms=end,
+                    from_ns=explicit_from_ns,
+                    to_ns=explicit_to_ns,
                     bucket_count=bucket_count,
                     scan_limit_chunks=scan_limit_chunks,
                     after_seq=after_seq,
@@ -2431,8 +2464,6 @@ class Timeline:
             da_set,
             explicit_from_ns,
             explicit_to_ns,
-            start,
-            end,
         ) = _normalize_can_filter_args(
             network=network,
             networks=networks,
@@ -2472,10 +2503,8 @@ class Timeline:
                     da=da,
                     das=das,
                     da_kind=da_kind,
-                    from_ns=from_ns,
-                    to_ns=to_ns,
-                    from_ms=start,
-                    to_ms=end,
+                    from_ns=explicit_from_ns,
+                    to_ns=explicit_to_ns,
                     direction=direction,
                     after_seq=after_seq,
                     before_seq=before_seq,
@@ -2740,26 +2769,45 @@ class Timeline:
                 max_diff_ms: float | None = None
                 max_diff_overflowed = False
 
-                for t_val in times_union:
-                    idx_a = series_a.hold_index(t_val) if series_a is not None else -1
-                    idx_b = series_b.hold_index(t_val) if series_b is not None else -1
+                def _check_sample(probe_t: float, report_t: float) -> None:
+                    nonlocal first_div_ms, before_at_first, after_at_first
+                    nonlocal max_abs_diff, max_diff_ms, max_diff_overflowed
+                    idx_a = series_a.hold_index(probe_t) if series_a is not None else -1
+                    idx_b = series_b.hold_index(probe_t) if series_b is not None else -1
                     val_a = series_a.values[idx_a] if idx_a >= 0 and series_a is not None else None
                     val_b = series_b.values[idx_b] if idx_b >= 0 and series_b is not None else None
                     is_close, abs_diff, overflowed = _values_close(val_a, val_b, atol=atol, rtol=rtol)
                     if not is_close:
                         if first_div_ms is None:
-                            first_div_ms = t_val
+                            first_div_ms = report_t
                             before_at_first = val_a
                             after_at_first = val_b
                         if overflowed:
                             if not max_diff_overflowed:
                                 max_diff_overflowed = True
                                 max_abs_diff = None
-                                max_diff_ms = t_val
+                                max_diff_ms = report_t
                         elif not max_diff_overflowed and abs_diff is not None:
                             if max_abs_diff is None or abs_diff > max_abs_diff:
                                 max_abs_diff = abs_diff
-                                max_diff_ms = t_val
+                                max_diff_ms = report_t
+
+                last_ms_a = (
+                    series_a.last_ms
+                    if series_a is not None and series_a.source == "sampled"
+                    else None
+                )
+                last_ms_b = (
+                    series_b.last_ms
+                    if series_b is not None and series_b.source == "sampled"
+                    else None
+                )
+                for t_val in times_union:
+                    _check_sample(t_val, t_val)
+                    if t_val < common_end_ms and (t_val == last_ms_a or t_val == last_ms_b):
+                        t_after = math.nextafter(t_val, math.inf)
+                        if t_after <= common_end_ms:
+                            _check_sample(t_after, t_val)
 
                 if first_div_ms is not None:
                     end_idx_a = series_a.hold_index(common_end_ms) if series_a is not None else -1
@@ -2824,22 +2872,24 @@ class Timeline:
         can_scan_limited = False
         if reader_a is not None:
             can_source_before = "can_log"
-            frames_a, lim_a = self._iter_can_log_pages(
+            frames_a, lim_a, can_evicted_before = self._iter_can_log_pages(
                 reader_a, from_ms=0.0, to_ms=common_end_ms, max_chunks=_DIFF_CAN_MAX_CHUNKS
             )
             can_scan_limited = can_scan_limited or lim_a
         else:
             can_source_before = "inline_preview"
             frames_a = [fr for fr in self._can_frames if 0.0 <= fr["at_ms"] <= common_end_ms]
+            can_evicted_before = self._inline_can_evicted_in_range(common_end_ms)
         if reader_b is not None:
             can_source_after = "can_log"
-            frames_b, lim_b = other._iter_can_log_pages(
+            frames_b, lim_b, can_evicted_after = other._iter_can_log_pages(
                 reader_b, from_ms=0.0, to_ms=common_end_ms, max_chunks=_DIFF_CAN_MAX_CHUNKS
             )
             can_scan_limited = can_scan_limited or lim_b
         else:
             can_source_after = "inline_preview"
             frames_b = [fr for fr in other._can_frames if 0.0 <= fr["at_ms"] <= common_end_ms]
+            can_evicted_after = other._inline_can_evicted_in_range(common_end_ms)
 
         can_a = [
             (fr["at_ms"], fr["network"], fr["id"], fr["extended"], fr["dlc"], fr["data"], fr["rtr"], fr["fd"])
@@ -2961,6 +3011,8 @@ class Timeline:
                 "source_before": can_source_before,
                 "source_after": can_source_after,
                 "scan_limited": can_scan_limited,
+                "requested_evicted_before": can_evicted_before,
+                "requested_evicted_after": can_evicted_after,
                 "only_before": can_only_before[:max_can],
                 "only_after": can_only_after[:max_can],
                 "total_before": len(can_only_before),

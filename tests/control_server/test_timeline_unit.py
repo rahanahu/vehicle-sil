@@ -1884,19 +1884,50 @@ class TimelineParityAndPerfRegressionTest(unittest.TestCase):
         self.assertIsNone(st["initial"])
         self.assertIsNone(st["final"])
 
-        # diff(): disconnected at 200ms vs alive through 1000ms (same single point [0, 1000]!) MUST diverge.
+        # diff(): disconnected at 200ms vs alive through 1000ms (same single point [0, 1000]!) MUST diverge at 200ms.
         d1 = tl_disc.diff(tl_alive)
         self.assertFalse(d1["identical"])
         self.assertEqual(d1["variables"]["total"], 1)
         self.assertEqual(d1["variables"]["items"][0]["variable"], "E.rpm")
+        self.assertEqual(d1["variables"]["items"][0]["first_divergence_ms"], 200.0)
         self.assertIsNone(d1["variables"]["items"][0]["before_at_first"])
         self.assertEqual(d1["variables"]["items"][0]["after_at_first"], 1000.0)
 
-        # diff(): disconnected at 200ms vs disconnected at 500ms (both None at 1000ms) MUST also diverge!
+        # diff(): disconnected at 200ms vs disconnected at 500ms (both None at 1000ms) MUST diverge at 200ms.
         d2 = tl_disc.diff(tl_mid)
         self.assertFalse(d2["identical"])
         self.assertEqual(d2["variables"]["total"], 1)
-        self.assertEqual(d2["variables"]["items"][0]["first_divergence_ms"], 500.0)
+        self.assertEqual(d2["variables"]["items"][0]["first_divergence_ms"], 200.0)
+        self.assertIsNone(d2["variables"]["items"][0]["before_at_first"])
+        self.assertEqual(d2["variables"]["items"][0]["after_at_first"], 1000.0)
+
+        # diff() right-discontinuity across last_ms when other series later becomes None or enters a dropped gap.
+        later_none = copy.deepcopy(alive)
+        later_none["series"][0]["points"] = [[0.0, 1000.0], [500.0, None]]
+        d_none = tl_disc.diff(Timeline.from_dict(later_none))
+        self.assertFalse(d_none["identical"])
+        self.assertEqual(d_none["variables"]["total"], 1)
+        self.assertEqual(d_none["variables"]["items"][0]["first_divergence_ms"], 200.0)
+        self.assertIsNone(d_none["variables"]["items"][0]["before_at_first"])
+        self.assertEqual(d_none["variables"]["items"][0]["after_at_first"], 1000.0)
+
+        later_gap = copy.deepcopy(mid_disconnect)
+        later_gap["limits"]["dropped"] = [
+            {"variable": "E.rpm", "source": "sampled", "dropped": 5, "dropped_from_ms": 400.0, "dropped_before_ms": 600.0}
+        ]
+        d_gap = tl_disc.diff(Timeline.from_dict(later_gap))
+        self.assertFalse(d_gap["identical"])
+        self.assertEqual(d_gap["variables"]["total"], 1)
+        self.assertEqual(d_gap["variables"]["items"][0]["first_divergence_ms"], 200.0)
+        self.assertIsNone(d_gap["variables"]["items"][0]["before_at_first"])
+        self.assertEqual(d_gap["variables"]["items"][0]["after_at_first"], 1000.0)
+
+        later_change = copy.deepcopy(alive)
+        later_change["series"][0]["points"] = [[0.0, 1000.0], [900.0, 99.0]]
+        d_change = tl_disc.diff(Timeline.from_dict(later_change))
+        self.assertFalse(d_change["identical"])
+        self.assertEqual(d_change["variables"]["items"][0]["first_divergence_ms"], 200.0)
+        self.assertEqual(d_change["variables"]["items"][0]["after_at_first"], 1000.0)
 
         # Self-diff remains identical.
         self.assertTrue(tl_disc.diff(tl_disc)["identical"])
@@ -1999,6 +2030,44 @@ class TimelineParityAndPerfRegressionTest(unittest.TestCase):
                     d_cap = tla.diff(tla)
                     self.assertTrue(d_cap["can"]["scan_limited"])
                     self.assertFalse(d_cap["identical"])
+                    # CLI text output mentions scan_limited when CAN comparison is incomplete.
+                    from vehicle_sil_control import __main__ as cli_mod
+
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", buf):
+                        cli_mod._print_timeline_diff(d_cap)
+                    self.assertIn("scan_limited", buf.getvalue())
+
+                # Mid-chunk pagination does not double-count the boundary chunk against max_chunks.
+                with mock.patch("vehicle_sil_control.timeline._CAN_PAGE_LIMIT", 3), mock.patch(
+                    "vehicle_sil_control.timeline._SUMMARY_CAN_MAX_CHUNKS", 2
+                ):
+                    s_paged = tla.summary()
+                    self.assertTrue(s_paged["can"]["complete"])
+                    self.assertEqual(s_paged["can"]["by_id"]["total"], 4)
+
+            # Evicted .canlog: summary.can.complete is False, diff self-check stays identical with requested_evicted_*.
+            pe = pathlib.Path(tmp) / "evicted.timeline.json"
+            write_test_canlog(
+                pathlib.Path(tmp) / "evicted.timeline.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=500_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+                first_seq=501,
+                total_frames=501,
+                net_drops=[(501, 500, 0, 0, 500_000_000)],
+            )
+            pe.write_text(
+                json.dumps(_minimal_timeline(recorded_to_ms=600, can_frames=[])),
+                encoding="utf-8",
+            )
+            with Timeline.load(pe) as tle:
+                se = tle.summary()
+                self.assertEqual(se["can"]["source"], "can_log")
+                self.assertFalse(se["can"]["complete"])
+                de = tle.diff(tle)
+                self.assertTrue(de["identical"])
+                self.assertTrue(de["can"]["requested_evicted_before"])
+                self.assertTrue(de["can"]["requested_evicted_after"])
 
             # CLI window --can with truncated .canlog works cleanly in text mode (total=None).
             r_w = self._run_cli_s("timeline", "window", str(pa), "--can", "--from-ms", "0", "--to-ms", "100", "--limit", "2")
@@ -2156,6 +2225,35 @@ class TimelineParityAndPerfRegressionTest(unittest.TestCase):
                             tl.can_buckets(can_id=0x100, can_ids=[0x200])
                         with self.assertRaises(TimelineError):
                             tl.can_buckets(network="CAN0", networks=["CAN1"])
+
+                        # Out-of-range finite floats raise TimelineError (never uncaught OverflowError).
+                        for bad_time in (
+                            {"from_ms": 1e305},
+                            {"to_ms": 1e305},
+                            {"from_ms": -1e305},
+                        ):
+                            with self.assertRaises(TimelineError):
+                                tl.can_frames(**bad_time)  # type: ignore[arg-type]
+                            with self.assertRaises(TimelineError):
+                                tl.can_buckets(**bad_time)  # type: ignore[arg-type]
+
+            # Large strict-int from_ms preserves exact nanosecond precision matching CanLogReader.query().
+            big_ms = 9007199254741  # float(big_ms) * 1e6 would round past 2^53
+            big_ns = big_ms * 1_000_000
+            big_tl_path = pathlib.Path(tmp) / "bigint.timeline.json"
+            big_canlog_path = pathlib.Path(tmp) / "bigint.timeline.canlog"
+            write_test_canlog(
+                big_canlog_path,
+                ["CAN0"],
+                [[_RawFrame(at_ns=big_ns, net_idx=0, can_id=0x101, data=b"\xAA")]],
+            )
+            big_tl_path.write_text(json.dumps(_minimal_timeline(recorded_to_ms=100)), encoding="utf-8")
+            with Timeline.load(big_tl_path) as big_tl, can_log.CanLogReader(big_canlog_path) as big_reader:
+                self.assertEqual(
+                    [f["id"] for f in big_tl.can_frames(from_ms=big_ms)["items"]],
+                    [f["id"] for f in big_reader.query(from_ms=big_ms)["items"]],
+                )
+                self.assertEqual([f["id"] for f in big_tl.can_frames(from_ms=big_ms)["items"]], [0x101])
 
 
 class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):

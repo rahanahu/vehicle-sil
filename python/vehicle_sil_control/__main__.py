@@ -532,6 +532,8 @@ def _print_timeline_diff(data: dict[str, Any]) -> None:
     cblock = data.get("can", {})
     if cblock.get("total", 0) > 0:
         print(f"can_diffs: -{cblock['total_before']} / +{cblock['total_after']}")
+    if cblock.get("scan_limited"):
+        print("can_diffs: scan_limited (CAN comparison incomplete)")
     fblock = data.get("faults", {})
     if fblock.get("total", 0) > 0:
         print(f"fault_diffs: -{fblock['total_before']} / +{fblock['total_after']}")
