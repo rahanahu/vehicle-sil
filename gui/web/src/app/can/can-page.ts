@@ -104,6 +104,9 @@ export const LIVE_UPDATE_THROTTLE_MS = 100;
 const SERVER_FILTER_DEBOUNCE_MS = 150;
 /** サーバーリプレイで `?at=<ms>` フォーカス先へジャンプする際に前方へ含める文脈フレーム件数。 */
 const SERVER_REPLAY_JUMP_CONTEXT_BEFORE = Math.floor(DEFAULT_CAN_QUERY_PAGE_SIZE / 2);
+/** 仮想スクロールのスペーサー反映待ちリトライ間隔（ms）と上限回数。 */
+const FOCUS_SCROLL_RETRY_MS = 16;
+const MAX_FOCUS_SCROLL_RETRIES = 12;
 
 interface LiveDisplaySlice {
   readonly runId: string | null;
@@ -278,6 +281,8 @@ export class CanPage {
   private fileLoadSeq = 0;
   private focusAppliedKey: string | null = null;
   private pendingFocusScroll = false;
+  private focusScrollRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private focusScrollRetryCount = 0;
   private liveThrottleTimer: ReturnType<typeof setTimeout> | null = null;
   private serverFilterTimer: ReturnType<typeof setTimeout> | null = null;
   private lastLiveFlushAt = Number.NEGATIVE_INFINITY;
@@ -972,6 +977,7 @@ export class CanPage {
     this.destroyRef.onDestroy(() => {
       this.replayVersion.update((v) => v + 1);
       stopQuerySub();
+      this.clearFocusScrollRetry();
       this.clearLiveThrottleTimer();
       this.clearServerFilterTimer();
       this.queryController.dispose();
@@ -1157,7 +1163,8 @@ export class CanPage {
             this.replayError() === null
           ) {
             this.focusAppliedKey = null;
-            this.pendingFocusScroll = nextAt !== null;
+            if (nextAt !== null) this.armFocusScroll();
+            else this.clearFocusScroll();
             if (this.isServerReplay()) {
               if (viewParam === 'latest') {
                 this.ensureServerLatestLoaded({ retryOnError: true });
@@ -1181,7 +1188,8 @@ export class CanPage {
           const version = this.replayVersion() + 1;
           this.replayVersion.set(version);
           this.focusAppliedKey = null;
-          this.pendingFocusScroll = nextAt !== null;
+          if (nextAt !== null) this.armFocusScroll();
+          else this.clearFocusScroll();
           return this.replayLoader.fetchRawFromUrl(rawTimeline).pipe(
             takeUntil(this.cancelUrlLoad$),
             map((raw) => ({ raw, version })),
@@ -1214,7 +1222,7 @@ export class CanPage {
         this.focusAppliedKey = key;
         this.selectedFrame.set(filtered[match.primaryIndex]);
         this.selectedLatestMeta.set(null);
-        this.pendingFocusScroll = true;
+        this.armFocusScroll();
       }
     });
 
@@ -1259,27 +1267,58 @@ export class CanPage {
       const vpSize = viewport.getViewportSize();
 
       if (this.isReplay()) {
-        // focusMatch() と focusRequestSeq() を購読し、フォーカス更新後に最寄り行を中央へスクロールする
+        // focusMatch()・focusRequestSeq()・サーバーリプレイ読み込み状態と描画更新を購読し、
+        // 仮想スクロールのスペーサーとデータ長が確定したタイミングで最寄り行を中央へスクロールする
         const match = this.focusMatch();
         this.focusRequestSeq();
-        if (!this.pendingFocusScroll || !match) {
+        const serverLoading = this.isServerReplay() && this.queryState().loading;
+        if (!this.pendingFocusScroll || !match || serverLoading) {
           this.syncTraceHeaderOffset();
           return;
         }
-        if (vpSize <= 0 || viewport.getDataLength() !== rows.length) {
+        const el = viewport.elementRef.nativeElement;
+        const range = viewport.getRenderedRange();
+        if (vpSize <= 0 || viewport.getDataLength() !== rows.length || range.end <= range.start) {
+          this.scheduleFocusScrollRetry();
           return;
         }
         const filtered = this.filteredFrames();
         const sliceStart = filtered.length - rows.length;
         const renderedIdx = match.primaryIndex - sliceStart;
-        if (renderedIdx >= 0 && renderedIdx < rows.length) {
-          const targetOffset = Math.max(
-            0,
-            renderedIdx * CAN_TRACE_ROW_PX - Math.max(0, (vpSize - CAN_TRACE_ROW_PX) / 2),
-          );
-          viewport.scrollToOffset(targetOffset);
-          this.syncTraceHeaderOffset();
-          this.pendingFocusScroll = false;
+        if (renderedIdx < 0 || renderedIdx >= rows.length) {
+          this.scheduleFocusScrollRetry();
+          return;
+        }
+        const headerHeight =
+          el.querySelector('thead')?.getBoundingClientRect().height || CAN_TRACE_HEADER_PX;
+        const visibleBodyHeight = Math.max(CAN_TRACE_ROW_PX, vpSize - headerHeight);
+        const rawTarget = Math.max(
+          0,
+          renderedIdx * CAN_TRACE_ROW_PX - Math.max(0, (visibleBodyHeight - CAN_TRACE_ROW_PX) / 2),
+        );
+        // scrollTop=0 時点の CDK スペーサー高さは rows.length * rowPx（thead 分は末尾描画後に伸びる）
+        const spacerMaxScroll = Math.max(0, rows.length * CAN_TRACE_ROW_PX - vpSize);
+        const requiredSpacerScroll = Math.min(rawTarget, spacerMaxScroll);
+        const actualMaxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (requiredSpacerScroll > 0 && actualMaxScroll + CAN_TRACE_ROW_PX < requiredSpacerScroll) {
+          // CDK の _totalContentHeight が DOM のスペーサーへ反映される前なので次フレームで再試行する
+          this.scheduleFocusScrollRetry();
+          return;
+        }
+        const expectedMaxScroll = Math.max(
+          0,
+          rows.length * CAN_TRACE_ROW_PX + headerHeight - vpSize,
+        );
+        const clampedTarget = Math.min(rawTarget, Math.max(expectedMaxScroll, actualMaxScroll));
+        this.lastScrollTop = Math.min(clampedTarget, actualMaxScroll);
+        viewport.scrollToOffset(clampedTarget);
+        this.lastScrollTop = el.scrollTop;
+        this.syncTraceHeaderOffset();
+        const settled = clampedTarget <= 1 || Math.abs(el.scrollTop - clampedTarget) <= 4;
+        if (settled || this.focusScrollRetryCount >= MAX_FOCUS_SCROLL_RETRIES) {
+          this.clearFocusScroll();
+        } else {
+          this.scheduleFocusScrollRetry();
         }
         return;
       }
@@ -1350,7 +1389,7 @@ export class CanPage {
     this.replayCursorAtMs.set(null);
     this.replayVersion.update((v) => v + 1);
     this.focusAppliedKey = null;
-    this.pendingFocusScroll = false;
+    this.clearFocusScroll();
 
     if (this.route?.snapshot.queryParamMap.has('timeline')) {
       void this.router?.navigate(['/can'], {
@@ -1381,7 +1420,7 @@ export class CanPage {
     if (at === null) return;
     this.viewKind.set('trace');
     this.focusAppliedKey = null;
-    this.pendingFocusScroll = true;
+    this.armFocusScroll();
     this.focusAtMs.set(at);
     this.replayCursorAtMs.set(at);
     this.focusRequestSeq.update((v) => v + 1);
@@ -1395,7 +1434,7 @@ export class CanPage {
     if (!Number.isFinite(at) || at < 0) return;
     this.viewKind.set('trace');
     this.focusAppliedKey = null;
-    this.pendingFocusScroll = true;
+    this.armFocusScroll();
     this.focusAtMs.set(at);
     this.replayCursorAtMs.set(at);
     this.focusRequestSeq.update((v) => v + 1);
@@ -1676,6 +1715,42 @@ export class CanPage {
     }
   }
 
+  private armFocusScroll(): void {
+    this.pendingFocusScroll = true;
+    this.focusScrollRetryCount = 0;
+    this.clearFocusScrollRetry();
+  }
+
+  private clearFocusScroll(): void {
+    this.pendingFocusScroll = false;
+    this.focusScrollRetryCount = 0;
+    this.clearFocusScrollRetry();
+  }
+
+  private clearFocusScrollRetry(): void {
+    if (this.focusScrollRetryTimer !== null) {
+      clearTimeout(this.focusScrollRetryTimer);
+      this.focusScrollRetryTimer = null;
+    }
+  }
+
+  private scheduleFocusScrollRetry(): void {
+    if (this.focusScrollRetryTimer !== null) {
+      return;
+    }
+    if (this.focusScrollRetryCount >= MAX_FOCUS_SCROLL_RETRIES) {
+      this.clearFocusScroll();
+      return;
+    }
+    this.focusScrollRetryCount += 1;
+    this.focusScrollRetryTimer = setTimeout(() => {
+      this.focusScrollRetryTimer = null;
+      if (this.pendingFocusScroll) {
+        this.traceRangeTick.update((v) => v + 1);
+      }
+    }, FOCUS_SCROLL_RETRY_MS);
+  }
+
   private clearLiveThrottleTimer(): void {
     if (this.liveThrottleTimer !== null) {
       clearTimeout(this.liveThrottleTimer);
@@ -1804,6 +1879,7 @@ export class CanPage {
         }
         const atMs = untracked(() => this.focusAtMs());
         if (atMs !== null) {
+          this.armFocusScroll();
           void this.queryController.jumpToTime(atMs, {
             filter,
             contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
@@ -1854,6 +1930,6 @@ export class CanPage {
     this.focusAtMs.set(null);
     this.replayCursorAtMs.set(null);
     this.focusAppliedKey = null;
-    this.pendingFocusScroll = false;
+    this.clearFocusScroll();
   }
 }

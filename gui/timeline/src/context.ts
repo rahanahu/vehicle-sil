@@ -59,6 +59,8 @@ export interface TimelineState {
   selectedFaultIndex: number | null;
   readouts: ReadoutBinding[];
   width: number;
+  /** User-resized left rail width in px, or null to follow CSS responsive defaults. */
+  laneHeadWidth: number | null;
   /** The name of the file shown (null for data without a name, or none). */
   file: string | null;
 }
@@ -147,6 +149,7 @@ export function newState(): TimelineState {
     selectedFaultIndex: null,
     readouts: [],
     width: 0,
+    laneHeadWidth: null,
     file: null,
   };
 }

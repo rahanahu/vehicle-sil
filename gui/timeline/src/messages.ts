@@ -262,6 +262,8 @@ const en: MessageDictionary = {
   'chart.hiddenVars': ({ count }) => `Hidden (${count}):`,
   'chart.restoreVar': ({ name }) => `Show ${name} again`,
   'chart.restoreAll': 'Restore all',
+  'chart.resizeRail': 'Resize signal column',
+  'chart.resizeRailHint': 'Drag to resize signal column (double-click to reset)',
   'chart.steps': 'Steps',
   'step.title': ({ index, kind, line, status }) =>
     hasLine(line)
@@ -763,6 +765,8 @@ const ja: MessageDictionary = {
   'chart.hiddenVars': ({ count }) => `非表示（${count}）:`,
   'chart.restoreVar': ({ name }) => `${name} を再表示`,
   'chart.restoreAll': 'すべて戻す',
+  'chart.resizeRail': '信号列の幅を変更',
+  'chart.resizeRailHint': 'ドラッグして信号列の幅を変更（ダブルクリックで既定に戻す）',
   'chart.steps': '手順',
   'step.title': ({ index, kind, line, status }) =>
     hasLine(line)

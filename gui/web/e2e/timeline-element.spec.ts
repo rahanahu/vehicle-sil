@@ -735,3 +735,145 @@ test('timeline element: Download JSON button works under strict CSP', async ({ p
   );
   expect(problems).toEqual([]);
 });
+
+test('timeline element: compact mode shows trailing signal names clearly and left rail resizes by drag and resets on double-click', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const longSignalDoc = {
+    vehicle_sil_timeline: 2,
+    vehicle_sil: '0.9.0',
+    file: 'simulation.yaml',
+    variant: null,
+    params: [],
+    time_step_ms: 10,
+    scenario: {
+      file: 'scenarios/drive.yaml',
+      name: 'long signal names',
+      status: 'passed',
+      over_at_ms: 200,
+      end_ms: 200,
+    },
+    recorded_to_ms: 200,
+    variables: [
+      {
+        name: 'Dashboard.dash.display_speed_kph',
+        participant: 'Dashboard',
+        type: 'real',
+        causality: 'output',
+        unit: 'km/h',
+        min: 0,
+        max: 240,
+        items: [],
+        ecu_step_ms: 5,
+        written: false,
+        watched: true,
+      },
+      {
+        name: 'Transmission.trans.engine_comm_lost',
+        participant: 'Transmission',
+        type: 'bool',
+        causality: 'output',
+        unit: '',
+        min: null,
+        max: null,
+        items: [],
+        ecu_step_ms: 10,
+        written: false,
+        watched: true,
+      },
+    ],
+    steps: [],
+    series: [
+      {
+        variable: 'Dashboard.dash.display_speed_kph',
+        source: 'sampled',
+        encoding: 'changes',
+        samples: 2,
+        first_ms: 0,
+        last_ms: 200,
+        not_applied_from: null,
+        columns: ['at_ms', 'value'],
+        points: [
+          [0, 0],
+          [200, 88],
+        ],
+      },
+      {
+        variable: 'Transmission.trans.engine_comm_lost',
+        source: 'sampled',
+        encoding: 'changes',
+        samples: 2,
+        first_ms: 0,
+        last_ms: 200,
+        not_applied_from: null,
+        columns: ['at_ms', 'value'],
+        points: [
+          [0, false],
+          [120, true],
+        ],
+      },
+    ],
+    lines: [],
+    findings: [],
+    limits: { points_per_series: 10000, points_total: 100000, dropped: [] },
+  };
+
+  const problems = await serve(
+    page,
+    '<vehicle-sil-timeline id="t" compact></vehicle-sil-timeline>',
+    RECORD,
+    '',
+    (path) =>
+      path === '/long.timeline.json' ? { body: JSON.stringify(longSignalDoc) } : undefined,
+  );
+  await page.goto(`${ORIGIN}/test.html`);
+  await set(page, 't', { src: 'long.timeline.json' });
+
+  const el = page.locator('#t');
+  await expect(lanes(el)).toHaveText([
+    'Dashboard.dash.display_speed_kph',
+    'Transmission.trans.engine_comm_lost',
+  ]);
+
+  // At default compact width, the trailing signal names fit without horizontal clipping.
+  const tails = el.locator('.var-name .var-tail');
+  await expect(tails).toHaveText(['display_speed_kph', 'engine_comm_lost']);
+  const clipped = await tails.evaluateAll((nodes) =>
+    nodes.map((n) => (n as HTMLElement).scrollWidth > (n as HTMLElement).clientWidth + 1),
+  );
+  expect(clipped).toEqual([false, false]);
+
+  // Dragging the left-rail resizer widens .lane-head and updates SVG plot width in sync.
+  const head = el.locator('.lane:not(.axis):not(.steps) .lane-head').first();
+  const plotSvg = el.locator('.lane:not(.axis):not(.steps) .lane-plot svg').first();
+  const resizer = el.getByTestId('timeline-rail-resizer');
+  await expect(resizer).toBeVisible();
+
+  const initialHeadW = (await head.boundingBox())!.width;
+  const initialSvgW = (await plotSvg.boundingBox())!.width;
+  const resizerBox = (await resizer.boundingBox())!;
+
+  const startX = resizerBox.x + resizerBox.width / 2;
+  const startY = resizerBox.y + resizerBox.height / 2;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + 120, startY, { steps: 6 });
+  await page.mouse.up();
+
+  await expect
+    .poll(async () => (await head.boundingBox())!.width)
+    .toBeGreaterThan(initialHeadW + 100);
+  const widenedHeadW = (await head.boundingBox())!.width;
+  const shrunkSvgW = (await plotSvg.boundingBox())!.width;
+  expect(shrunkSvgW).toBeLessThan(initialSvgW - 100);
+  expect(Math.abs(widenedHeadW - initialHeadW - (initialSvgW - shrunkSvgW))).toBeLessThanOrEqual(4);
+
+  // Double-clicking the resizer restores the default compact rail width.
+  const movedBox = (await resizer.boundingBox())!;
+  await page.mouse.dblclick(movedBox.x + movedBox.width / 2, movedBox.y + movedBox.height / 2);
+  await expect
+    .poll(async () => Math.abs((await head.boundingBox())!.width - initialHeadW))
+    .toBeLessThanOrEqual(2);
+  expect(problems).toEqual([]);
+});

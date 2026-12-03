@@ -9,6 +9,7 @@ import {
   fmtNum,
   fmtValue,
   lineTitle,
+  splitVariableName,
   stepTitle,
 } from './format.ts';
 import {
@@ -64,20 +65,48 @@ import type {
   WatchBand,
 } from './types.ts';
 
+/** Minimum and maximum user-resized width (px) of the left signal-name column. */
+export const MIN_LANE_HEAD_WIDTH = 120;
+export const MAX_LANE_HEAD_WIDTH = 520;
+
+/** Responsive defaults and resize bounds for the left signal-name column. */
+export function laneHeadBounds(
+  clientWidth: number,
+  compact: boolean,
+): { stacked: boolean; defaultWidth: number; min: number; max: number } {
+  const stacked = compact ? clientWidth < 480 : clientWidth < 720;
+  const defaultWidth = stacked ? 0 : compact ? (clientWidth >= 720 ? 196 : 132) : 220;
+  const minPlot = compact ? 100 : 160;
+  const max =
+    clientWidth > 0
+      ? Math.max(MIN_LANE_HEAD_WIDTH, Math.min(MAX_LANE_HEAD_WIDTH, clientWidth - minPlot - 2))
+      : MAX_LANE_HEAD_WIDTH;
+  return { stacked, defaultWidth, min: MIN_LANE_HEAD_WIDTH, max };
+}
+
+/** Clamps a requested left-rail width (px) to the safe range for the current chart width. */
+export function clampLaneHeadWidth(raw: number, clientWidth: number, compact: boolean): number {
+  const { min, max } = laneHeadBounds(clientWidth, compact);
+  return Math.round(Math.min(max, Math.max(min, raw)));
+}
+
+/** Effective left-rail width (px): 0 in stacked layout, user width when resized, else CSS default. */
+export function effectiveLaneHeadWidth(c: TimelineContext): number {
+  const chart = c.$('chart');
+  const clientWidth = chart ? chart.clientWidth : 0;
+  const compact = c.options.compact;
+  const { stacked, defaultWidth } = laneHeadBounds(clientWidth, compact);
+  if (stacked) return 0;
+  if (c.state.laneHeadWidth === null) return defaultWidth;
+  return clampLaneHeadWidth(c.state.laneHeadWidth, clientWidth, compact);
+}
+
 /** The width of a lane's plot: the chart less the column of the lane heads (as timeline.css lays them out). */
 export function plotWidth(c: TimelineContext): number {
   const chart = c.$('chart');
   const clientWidth = chart ? chart.clientWidth : 0;
   const compact = c.options.compact;
-  const head = compact
-    ? clientWidth >= 720
-      ? 196
-      : clientWidth >= 480
-        ? 132
-        : 0
-    : clientWidth >= 720
-      ? 220
-      : 0;
+  const head = effectiveLaneHeadWidth(c);
   return Math.max(compact ? 100 : 160, clientWidth - head - 2);
 }
 
@@ -769,6 +798,22 @@ export function variableLane(
   }
   const [fitLo, fitHi] = kind === 'number' ? laneRange(v, true) : [0, 1];
   const fitLabels = axisLabels(info.type, fitLo, fitHi);
+  const split = splitVariableName(v.name);
+  const varNameEl = split
+    ? h(
+        'code',
+        {
+          class: `var-name has-prefix${v.failing ? ' failing' : ''}`,
+          title: v.name,
+        },
+        h('span', { class: 'var-prefix', text: split.prefix }),
+        h('span', { class: 'var-tail', text: split.tail }),
+      )
+    : h('code', {
+        class: `var-name${v.failing ? ' failing' : ''}`,
+        title: v.name,
+        text: v.name,
+      });
   const head = h(
     'div',
     {},
@@ -779,11 +824,7 @@ export function variableLane(
         'div',
         { class: 'lane-title' },
         label ? h('span', { class: 'var-label', text: label }) : null,
-        h('code', {
-          class: `var-name${v.failing ? ' failing' : ''}`,
-          title: v.name,
-          text: v.name,
-        }),
+        varNameEl,
       ),
       h('button', {
         type: 'button',

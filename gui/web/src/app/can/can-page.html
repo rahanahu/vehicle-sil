@@ -358,44 +358,74 @@
     } @else {
       @switch (visibility()) {
         @case ('unattached') {
-          <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-unattached" i18n>
-            実行が接続されていません。<a routerLink="/">「実行」の画面</a>で「仮想時刻付き CAN
-            フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。
-          </p>
+          <div
+            class="row between pad mb2 banner t-sec"
+            role="status"
+            data-testid="can-banner-unattached"
+          >
+            <span i18n
+              >実行が接続されていません。<a routerLink="/">「実行」の画面</a
+              >の「詳細オプション」で「仮想時刻付き CAN
+              フレームを記録」を有効にして実行を始めると、ここにライブ CAN
+              トレースが表示されます。</span
+            >
+            <a
+              class="tool-btn"
+              routerLink="/"
+              [queryParams]="{ recordCan: '1' }"
+              data-testid="can-enable-recording-cta"
+              i18n
+            >
+              CAN 録画を有効にして実行画面へ
+            </a>
+          </div>
         }
         @case ('not-recording') {
-          <p
-            class="pad mb2 banner t-err"
+          <div
+            class="row between pad mb2 banner t-err"
             role="status"
             data-testid="can-banner-not-recording"
             [attr.data-reason]="summary()?.reason"
           >
-            @switch (notRecordingReasonKind()) {
-              @case ('not-requested') {
-                <ng-container i18n
-                  >この実行では CAN 記録が無効です。<a routerLink="/">「実行」の画面</a
-                  >で「仮想時刻付き CAN
-                  フレームを記録」を有効にして再実行してください。</ng-container
-                >
-              }
-              @case ('no-can-networks') {
-                <ng-container i18n
-                  >この構成には CAN ネットワークが定義されていません。</ng-container
-                >
-              }
-              @case ('unsupported') {
-                <ng-container i18n
-                  >このランチャーはライブ CAN 記録に対応していません。</ng-container
-                >
-              }
-              @default {
-                <ng-container i18n>この実行では CAN 記録がオフです:</ng-container>
-                @if (summary()?.reason; as reason) {
-                  <span lang="en">{{ reason }}</span>
+            <span>
+              @switch (notRecordingReasonKind()) {
+                @case ('not-requested') {
+                  <ng-container i18n
+                    >この実行では CAN 記録が無効です。<a routerLink="/">「実行」の画面</a
+                    >の「詳細オプション」で「仮想時刻付き CAN
+                    フレームを記録」を有効にして再実行してください。</ng-container
+                  >
+                }
+                @case ('no-can-networks') {
+                  <ng-container i18n
+                    >この構成には CAN ネットワークが定義されていません。</ng-container
+                  >
+                }
+                @case ('unsupported') {
+                  <ng-container i18n
+                    >このランチャーはライブ CAN 記録に対応していません。</ng-container
+                  >
+                }
+                @default {
+                  <ng-container i18n>この実行では CAN 記録がオフです:</ng-container>
+                  @if (summary()?.reason; as reason) {
+                    <span lang="en">{{ reason }}</span>
+                  }
                 }
               }
+            </span>
+            @if (notRecordingReasonKind() === 'not-requested' && !isLiveRunning()) {
+              <a
+                class="tool-btn"
+                routerLink="/"
+                [queryParams]="{ recordCan: '1' }"
+                data-testid="can-enable-recording-cta"
+                i18n
+              >
+                CAN 録画を有効にして実行画面へ
+              </a>
             }
-          </p>
+          </div>
         }
         @case ('waiting') {
           <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-waiting" i18n>
@@ -1136,12 +1166,12 @@
     @if (selectedFrame(); as frame) {
       <mat-card
         appearance="outlined"
-        class="min0"
+        class="min0 can-inspector"
         data-testid="can-inspector"
         aria-label="フレーム詳細"
         i18n-aria-label
       >
-        <mat-card-header class="row between">
+        <mat-card-header class="row between insp-header">
           <mat-card-title>
             <h2 i18n>フレーム詳細 #{{ frame.seq }}</h2>
           </mat-card-title>
@@ -1155,7 +1185,37 @@
             閉じる
           </button>
         </mat-card-header>
-        <mat-card-content>
+        @if (frame.atMs !== null && inspectorTimelineUrl()) {
+          <div class="row insp-actions" data-testid="inspector-timeline-actions">
+            @if (canOpenInRunTimeline()) {
+              <button
+                type="button"
+                class="tool-btn"
+                data-testid="can-open-timeline-at"
+                (click)="openTimelineAt(frame.atMs)"
+                i18n
+              >
+                この時刻の Timeline を開く
+              </button>
+            }
+            @if (standaloneTimelineHref(); as href) {
+              <a
+                class="tool-btn"
+                [href]="href"
+                target="_blank"
+                rel="opener"
+                data-testid="can-open-timeline-tab"
+              >
+                @if (canOpenInRunTimeline()) {
+                  <ng-container i18n>別タブで Timeline を開く</ng-container>
+                } @else {
+                  <ng-container i18n>この時刻の Timeline を開く</ng-container>
+                }
+              </a>
+            }
+          </div>
+        }
+        <mat-card-content class="insp-body">
           <dl class="m0 dl">
             <div>
               <dt i18n>時刻 (ms)</dt>
@@ -1303,36 +1363,6 @@
                   </dd>
                 </div>
               </dl>
-            </div>
-          }
-          @if (frame.atMs !== null && inspectorTimelineUrl()) {
-            <div class="row insp-sec" data-testid="inspector-timeline-actions">
-              @if (canOpenInRunTimeline()) {
-                <button
-                  type="button"
-                  class="tool-btn"
-                  data-testid="can-open-timeline-at"
-                  (click)="openTimelineAt(frame.atMs)"
-                  i18n
-                >
-                  この時刻の Timeline を開く
-                </button>
-              }
-              @if (standaloneTimelineHref(); as href) {
-                <a
-                  class="tool-btn"
-                  [href]="href"
-                  target="_blank"
-                  rel="opener"
-                  data-testid="can-open-timeline-tab"
-                >
-                  @if (canOpenInRunTimeline()) {
-                    <ng-container i18n>別タブで Timeline を開く</ng-container>
-                  } @else {
-                    <ng-container i18n>この時刻の Timeline を開く</ng-container>
-                  }
-                </a>
-              }
             </div>
           }
         </mat-card-content>

@@ -1,6 +1,12 @@
+:host,
+.min0,
+.f-ctl,
+.f-in {
+  min-inline-size: 0;
+}
+
 :host {
   display: block;
-  min-inline-size: 0;
   container-type: inline-size;
   --b: var(--mat-sys-outline-variant);
   --m: var(--mat-sys-on-surface-variant);
@@ -46,10 +52,6 @@ p,
   margin-block-end: var(--app-space-3);
 }
 
-.min0 {
-  min-inline-size: 0;
-}
-
 .box {
   border: 1px solid var(--pw-border, var(--b));
   border-radius: 8px;
@@ -63,7 +65,8 @@ p,
 
 .status-strip,
 .tr:hover td,
-.payload-box {
+.payload-box,
+.insp-actions {
   background: var(--mat-sys-surface-container-low);
 }
 
@@ -113,11 +116,15 @@ p,
   font-weight: 700;
 }
 
+.sub,
+.banner {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
 .sub {
   font: var(--mat-sys-body-small);
   color: var(--m);
-  overflow-wrap: anywhere;
-  font-variant-numeric: tabular-nums;
 }
 
 .meta-item strong {
@@ -131,18 +138,16 @@ p,
 
 .banner {
   border-radius: var(--r);
-  overflow-wrap: anywhere;
-  font-variant-numeric: tabular-nums;
 }
 
-.banner a,
+.banner a:not(.tool-btn),
 .id,
 th,
 .pill {
   font-weight: 600;
 }
 
-.banner a {
+.banner a:not(.tool-btn) {
   color: inherit;
 }
 
@@ -197,7 +202,6 @@ th,
 .tool-btn {
   display: inline-flex;
   align-items: center;
-  min-block-size: 30px;
   block-size: 30px;
   border: 1px solid var(--pw-border, var(--b));
   border-radius: 6px;
@@ -220,7 +224,9 @@ th,
 }
 
 .seg-btn:focus-visible,
-.tool-btn:focus-visible {
+.tool-btn:focus-visible,
+.table-wrapper:focus-visible,
+.tr:focus-visible {
   outline: 2px solid var(--pw-accent, var(--mat-sys-primary));
   outline-offset: -2px;
 }
@@ -237,7 +243,6 @@ th,
   display: inline-flex;
   align-items: stretch;
   block-size: 30px;
-  min-inline-size: 0;
   border: 1px solid var(--pw-border, var(--b));
   border-radius: 6px;
   background: var(--pw-surface, var(--mat-sys-surface));
@@ -264,10 +269,9 @@ th,
 }
 
 .f-in {
-  min-inline-size: 0;
   block-size: 100%;
   border: 0;
-  background-color: transparent;
+  background: transparent;
   color: var(--mat-sys-on-surface);
   font: inherit;
   font-size: 0.8rem;
@@ -276,19 +280,12 @@ th,
 }
 
 .f-ctl select.f-sel {
-  -webkit-appearance: none;
-  -moz-appearance: none;
   appearance: none;
   border: 0;
   border-radius: 0;
-  min-block-size: 28px;
   height: 28px;
   padding: 2px 26px 2px 8px;
-  background-color: transparent;
-  background-image: var(--pw-select-chevron);
-  background-repeat: no-repeat;
-  background-position: right 8px center;
-  background-size: 12px 8px;
+  background: transparent var(--pw-select-chevron) no-repeat right 8px center / 12px 8px;
   box-shadow: none;
   font-size: 0.78rem;
   cursor: pointer;
@@ -299,10 +296,6 @@ th,
   border-color: transparent;
   background-color: transparent;
   box-shadow: none;
-}
-
-.f-ctl select.f-sel::-ms-expand {
-  display: none;
 }
 
 .f-ctl select.f-sel::picker-icon {
@@ -351,6 +344,26 @@ th,
   .workspace.has-inspector {
     grid-template-columns: minmax(0, 1fr) minmax(17rem, 20.5rem);
   }
+  .can-inspector {
+    max-block-size: min(62dvh, 640px);
+  }
+}
+
+.insp-header,
+.insp-actions {
+  flex: none;
+}
+
+.insp-actions {
+  padding: var(--s) var(--app-space-3);
+  border-block: 1px solid var(--b);
+}
+
+.insp-body {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow-y: auto;
+  padding-block-start: var(--s);
 }
 
 .empty-filtered {
@@ -374,12 +387,6 @@ th,
 
 :host ::ng-deep .table-wrapper .cdk-virtual-scroll-content-wrapper {
   contain: style;
-}
-
-.table-wrapper:focus-visible,
-.tr:focus-visible {
-  outline: 2px solid var(--mat-sys-primary);
-  outline-offset: -2px;
 }
 
 table {

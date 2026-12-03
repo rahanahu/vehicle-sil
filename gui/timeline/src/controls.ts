@@ -53,8 +53,11 @@ import type {
 } from './types.ts';
 import {
   axisLane,
+  clampLaneHeadWidth,
+  effectiveLaneHeadWidth,
   eventsLane,
   faultsLane,
+  laneHeadBounds,
   lanesToDraw,
   plotWidth,
   renderHiddenVars,
@@ -380,12 +383,19 @@ export function moveCursor(c: TimelineContext, at: number, hoveredStep?: RawStep
 export function renderChart(c: TimelineContext): void {
   const m = c.state.model;
   if (!m || !c.state.view) return;
+  const chart = c.$('chart');
+  if (!chart) return;
+  const railBounds = laneHeadBounds(chart.clientWidth, c.options.compact);
+  const activeHead = effectiveLaneHeadWidth(c);
+  if (!railBounds.stacked && c.state.laneHeadWidth !== null) {
+    chart.style.setProperty('--_lane-head-custom', `${activeHead}px`);
+  } else {
+    chart.style.removeProperty('--_lane-head-custom');
+  }
   const width = plotWidth(c);
   c.state.width = width;
   const scale = makeScale(c.state.view[0], c.state.view[1], width);
   c.state.readouts = [];
-  const chart = c.$('chart');
-  if (!chart) return;
   chart.removeAttribute('data-hover');
   chart.removeAttribute('data-pinned-hover');
   const redraw = () => renderChart(c);
@@ -456,6 +466,19 @@ export function renderChart(c: TimelineContext): void {
     }),
     h('div', { class: 'hover-line', 'aria-hidden': 'true' }),
     h('div', { class: 'ref-line', 'aria-hidden': 'true' }),
+    h('div', {
+      id: 'rail-resizer',
+      class: 'rail-resizer',
+      role: 'separator',
+      tabindex: '0',
+      'aria-orientation': 'vertical',
+      'aria-label': c.t('chart.resizeRail'),
+      'aria-valuemin': String(railBounds.min),
+      'aria-valuemax': String(railBounds.max),
+      'aria-valuenow': String(activeHead || railBounds.defaultWidth),
+      title: c.t('chart.resizeRailHint'),
+      'data-testid': 'timeline-rail-resizer',
+    }),
     h('div', {
       id: 'step-tooltip',
       class: 'step-tooltip small',
@@ -950,7 +973,15 @@ export function attachChartPointer(c: TimelineContext): void {
   let activeSvg: SVGElement | null = null;
   let activeHeight = 0;
   let capturedId: number | null = null;
+  let resizingRail = false;
+  let resizePointerId: number | null = null;
+  let resizeStartClientX = 0;
+  let resizeStartWidth = 0;
 
+  const resizerOf = (target: EventTarget | null): Element | null => {
+    const el = target as Element | null;
+    return el && typeof el.closest === 'function' ? el.closest('.rail-resizer') : null;
+  };
   const plotOf = (target: EventTarget | null): Element | null => {
     const el = target as Element | null;
     return el && typeof el.closest === 'function' ? el.closest('.lane-plot') : null;
@@ -975,6 +1006,7 @@ export function attachChartPointer(c: TimelineContext): void {
     Math.min(c.state.width, Math.max(0, clientX - plotLeft));
   const clearDrag = () => {
     chart.removeAttribute('data-panning');
+    chart.removeAttribute('data-resizing-rail');
     if (capturedId !== null) {
       try {
         chart.releasePointerCapture(capturedId);
@@ -983,6 +1015,10 @@ export function attachChartPointer(c: TimelineContext): void {
       }
     }
     capturedId = null;
+    resizingRail = false;
+    resizePointerId = null;
+    resizeStartClientX = 0;
+    resizeStartWidth = 0;
     down = null;
     downStep = null;
     downClusterAt = null;
@@ -999,6 +1035,21 @@ export function attachChartPointer(c: TimelineContext): void {
   chart.addEventListener('pointerdown', (ev) => {
     const e = ev as PointerEvent;
     if (e.button !== 0 || !c.state.model || !c.state.view) return;
+    if (resizerOf(e.target)) {
+      const bounds = laneHeadBounds(chart.clientWidth, c.options.compact);
+      if (bounds.stacked) return;
+      hideStepTooltip(c);
+      hideFaultTooltip(c);
+      chart.removeAttribute('data-hover');
+      chart.removeAttribute('data-pinned-hover');
+      resizingRail = true;
+      resizePointerId = e.pointerId;
+      resizeStartClientX = e.clientX;
+      resizeStartWidth = effectiveLaneHeadWidth(c);
+      chart.setAttribute('data-resizing-rail', '');
+      e.preventDefault();
+      return;
+    }
     const plot = plotOf(e.target);
     if (!plot) return;
     const svg = typeof plot.querySelector === 'function' ? plot.querySelector('svg') : null;
@@ -1043,6 +1094,31 @@ export function attachChartPointer(c: TimelineContext): void {
   chart.addEventListener('pointermove', (ev) => {
     const e = ev as PointerEvent;
     if (!c.state.model || !c.state.view) return;
+    if (resizingRail) {
+      if (
+        capturedId === null &&
+        resizePointerId !== null &&
+        Math.abs(e.clientX - resizeStartClientX) > 0 &&
+        typeof chart.setPointerCapture === 'function'
+      ) {
+        try {
+          chart.setPointerCapture(resizePointerId);
+          capturedId = resizePointerId;
+        } catch {
+          // ignore if pointer is no longer active
+        }
+      }
+      const next = clampLaneHeadWidth(
+        resizeStartWidth + (e.clientX - resizeStartClientX),
+        chart.clientWidth,
+        c.options.compact,
+      );
+      if (next !== c.state.laneHeadWidth) {
+        c.state.laneHeadWidth = next;
+        renderChart(c);
+      }
+      return;
+    }
     if (down !== null && downShift && panOrigin) {
       hideStepTooltip(c);
       hideFaultTooltip(c);
@@ -1151,6 +1227,10 @@ export function attachChartPointer(c: TimelineContext): void {
 
   chart.addEventListener('pointerup', (ev) => {
     const e = ev as PointerEvent;
+    if (resizingRail) {
+      clearDrag();
+      return;
+    }
     if (down === null || !c.state.model || !c.state.view) {
       clearDrag();
       return;
@@ -1230,7 +1310,15 @@ export function attachChartPointer(c: TimelineContext): void {
 
   chart.addEventListener('pointercancel', clearDrag);
   chart.addEventListener('dblclick', (e) => {
-    if (c.state.model && plotOf(e.target)) setView(c, c.state.model.domain);
+    if (!c.state.model) return;
+    if (resizerOf(e.target)) {
+      if (c.state.laneHeadWidth !== null) {
+        c.state.laneHeadWidth = null;
+        renderChart(c);
+      }
+      return;
+    }
+    if (plotOf(e.target)) setView(c, c.state.model.domain);
   });
 }
 
@@ -1347,6 +1435,37 @@ export function attachControls(c: TimelineContext): void {
   chart.addEventListener('keydown', (ev) => {
     const e = ev as KeyboardEvent;
     if (!c.state.model || !c.state.view) return;
+    const targetEl = e.target as Element | null;
+    if (targetEl && typeof targetEl.closest === 'function' && targetEl.closest('.rail-resizer')) {
+      const bounds = laneHeadBounds(chart.clientWidth, c.options.compact);
+      if (bounds.stacked) return;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const step = e.shiftKey ? 32 : 16;
+        const delta = e.key === 'ArrowLeft' ? -step : step;
+        const next = clampLaneHeadWidth(
+          effectiveLaneHeadWidth(c) + delta,
+          chart.clientWidth,
+          c.options.compact,
+        );
+        if (next !== c.state.laneHeadWidth) {
+          c.state.laneHeadWidth = next;
+          renderChart(c);
+          c.$('rail-resizer')?.focus?.();
+        }
+        return;
+      }
+      if (e.key === 'Home') {
+        e.preventDefault();
+        if (c.state.laneHeadWidth !== null) {
+          c.state.laneHeadWidth = null;
+          renderChart(c);
+          c.$('rail-resizer')?.focus?.();
+        }
+        return;
+      }
+      return;
+    }
     if (e.key === 'Escape') {
       hideStepTooltip(c);
       hideFaultTooltip(c);

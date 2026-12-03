@@ -74,6 +74,54 @@
       "source": "時刻へジャンプ",
       "target": "Jump to timestamp"
     },
+    "canFaultChipsAria": {
+      "source": "注入された通信障害へ移動",
+      "target": "Jump to injected communication faults"
+    },
+    "canFaultChipsLabel": {
+      "source": "通信障害:",
+      "target": "Faults:"
+    },
+    "canActiveFaultsHeading": {
+      "source": "時刻 {$INTERPOLATION} ms で通信障害が有効です（{$INTERPOLATION_1} 件）",
+      "target": "Communication fault active at {$INTERPOLATION} ms ({$INTERPOLATION_1})"
+    },
+    "canTapAsymmetryWarning": {
+      "source": "{$START_TAG_STRONG}観測点の非対称性（Bus Observer View）:{$CLOSE_TAG_STRONG}{$START_TAG_CODE}can_frames[]{$CLOSE_TAG_CODE} は仮想バス上のタップ点で記録された観測ビューです。RX 遮断や ECU ゲート遮断が有効な区間では、他ノードが送信したフレームがここに表示されていても、遮断対象の ECU には到達していない場合があります。 ",
+      "target": "{$START_TAG_STRONG}Tap placement asymmetry (Bus Observer View):{$CLOSE_TAG_STRONG} {$START_TAG_CODE}can_frames[]{$CLOSE_TAG_CODE} is recorded at the virtual bus tap. While an RX cut or ECU gate fault is active, frames sent by other nodes may still appear here even though they never reached the blocked ECU. "
+    },
+    "canFaultDropCounts": {
+      "source": "TX キャンセル: {$INTERPOLATION} / RX 抑止: {$INTERPOLATION_1}",
+      "target": "TX canceled: {$INTERPOLATION} / RX suppressed: {$INTERPOLATION_1}"
+    },
+    "canFaultPlacementEcuGate": {
+      "source": "ECU ゲート (ecu_gate)",
+      "target": "ECU gate (ecu_gate)"
+    },
+    "canFaultPlacementBusSim": {
+      "source": "バスシミュレーター (can_bus_simulator)",
+      "target": "Bus simulator (can_bus_simulator)"
+    },
+    "canFaultDirectionRx": {
+      "source": "RX 遮断 (rx)",
+      "target": "Cut RX (rx)"
+    },
+    "canFaultDirectionTx": {
+      "source": "TX 遮断 (tx)",
+      "target": "Cut TX (tx)"
+    },
+    "canFaultDirectionBoth": {
+      "source": "送受信遮断 (both)",
+      "target": "Cut TX and RX (both)"
+    },
+    "canFaultUnappliedWindow": {
+      "source": "未適用（要求: {$start} ms）",
+      "target": "Not applied (requested: {$start} ms)"
+    },
+    "canFaultChipUnapplied": {
+      "source": "{$start} ms (未適用)",
+      "target": "{$start} ms (not applied)"
+    },
     "870048647450167629": {
       "source": "CAN モニター",
       "target": "CAN monitor"
@@ -110,6 +158,10 @@
       "source": " ライブへ戻る ",
       "target": " Back to live "
     },
+    "2294044301445424782": {
+      "source": " 外部接続 ",
+      "target": " External attach "
+    },
     "6421301387031701512": {
       "source": "追従を再開",
       "target": "Resume follow"
@@ -138,6 +190,46 @@
       "source": "保持中: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}",
       "target": "Buffered: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}"
     },
+    "1585983363518429726": {
+      "source": "外部レジストリ:",
+      "target": "External registry:"
+    },
+    "5736206032389882690": {
+      "source": "時刻なし (非同期送信) — Time: —",
+      "target": "Untimed (asynchronous) — Time: —"
+    },
+    "8275434322351113824": {
+      "source": "外部 SIL Kit レジストリ接続",
+      "target": "External SIL Kit registry attach"
+    },
+    "2664467639764778345": {
+      "source": "Registry URI",
+      "target": "Registry URI"
+    },
+    "1925218593942075988": {
+      "source": "Networks",
+      "target": "Networks"
+    },
+    "3553278379313277519": {
+      "source": "参加者名",
+      "target": "Participant"
+    },
+    "6737373052763466256": {
+      "source": "任意",
+      "target": "Optional"
+    },
+    "2449188085720541481": {
+      "source": " 切断 ",
+      "target": " Disconnect "
+    },
+    "8188722294316131505": {
+      "source": " 接続 ",
+      "target": " Connect "
+    },
+    "8847034727859295180": {
+      "source": " このランチャーはスタンドアロン外部 CAN モニター（can-monitor）に対応していません。 ",
+      "target": " This launcher does not support standalone external CAN monitor (can-monitor). "
+    },
     "3316315145716312767": {
       "source": " タイムラインの CAN 記録を読み込んでいます… ",
       "target": " Loading CAN recording from timeline… "
@@ -153,26 +245,6 @@
     "5122294374830368773": {
       "source": "フォーカス: {$INTERPOLATION} ms",
       "target": "Focus: {$INTERPOLATION} ms"
-    },
-    "canFaultChipsAria": {
-      "source": "注入された通信障害へ移動",
-      "target": "Jump to injected communication faults"
-    },
-    "canFaultChipsLabel": {
-      "source": "通信障害:",
-      "target": "Faults:"
-    },
-    "canActiveFaultsHeading": {
-      "source": "時刻 {$INTERPOLATION} ms で通信障害が有効です（{$INTERPOLATION_1} 件）",
-      "target": "Communication fault active at {$INTERPOLATION} ms ({$INTERPOLATION_1})"
-    },
-    "canTapAsymmetryWarning": {
-      "source": "{$START_TAG_STRONG}観測点の非対称性（Bus Observer View）:{$CLOSE_TAG_STRONG}{$START_TAG_CODE}can_frames[]{$CLOSE_TAG_CODE} は仮想バス上のタップ点で記録された観測ビューです。RX 遮断や ECU ゲート遮断が有効な区間では、他ノードが送信したフレームがここに表示されていても、遮断対象の ECU には到達していない場合があります。 ",
-      "target": "{$START_TAG_STRONG}Tap placement asymmetry (Bus Observer View):{$CLOSE_TAG_STRONG} {$START_TAG_CODE}can_frames[]{$CLOSE_TAG_CODE} is recorded at the virtual bus tap. While an RX cut or ECU gate fault is active, frames sent by other nodes may still appear here even though they never reached the blocked ECU. "
-    },
-    "canFaultDropCounts": {
-      "source": "TX キャンセル: {$INTERPOLATION} / RX 抑止: {$INTERPOLATION_1}",
-      "target": "TX canceled: {$INTERPOLATION} / RX suppressed: {$INTERPOLATION_1}"
     },
     "179202585638307441": {
       "source": " このタイムラインには CAN フレームが記録されていません（CAN 記録オフで実行されました）。 ",
@@ -194,13 +266,17 @@
       "source": " サーバーへ接続しています… ",
       "target": " Connecting to the server... "
     },
-    "7737355667145533642": {
-      "source": " 実行が接続されていません。{$START_LINK}「実行」の画面{$CLOSE_LINK}で「仮想時刻付き CAN フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。 ",
-      "target": " No active run is attached. Enable Record CAN frames with virtual timestamps on the {$START_LINK}Run screen{$CLOSE_LINK} and start a run to view the live CAN trace. "
+    "1986849931592763591": {
+      "source": "実行が接続されていません。{$START_LINK}「実行」の画面{$CLOSE_LINK}の「詳細オプション」で「仮想時刻付き CAN フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。",
+      "target": "No active run is attached. Open Advanced options on the {$START_LINK}Run screen{$CLOSE_LINK}, enable \"Record virtual-time CAN frames\", and start a run to view the live CAN trace."
     },
-    "7841264094277629027": {
-      "source": "この実行では CAN 記録が無効です。{$START_LINK}「実行」の画面{$CLOSE_LINK}で「仮想時刻付き CAN フレームを記録」を有効にして再実行してください。",
-      "target": "CAN recording is off for this run. Enable Record CAN frames with virtual timestamps on the {$START_LINK}Run screen{$CLOSE_LINK} and run again."
+    "74751040040336697": {
+      "source": " CAN 録画を有効にして実行画面へ ",
+      "target": " Enable CAN recording on Run "
+    },
+    "5355599905009691536": {
+      "source": "この実行では CAN 記録が無効です。{$START_LINK}「実行」の画面{$CLOSE_LINK}の「詳細オプション」で「仮想時刻付き CAN フレームを記録」を有効にして再実行してください。",
+      "target": "CAN recording is off for this run. Open Advanced options on the {$START_LINK}Run screen{$CLOSE_LINK}, enable \"Record virtual-time CAN frames\", and run again."
     },
     "7985549129428139776": {
       "source": "この構成には CAN ネットワークが定義されていません。",
@@ -346,6 +422,14 @@
       "source": "{$INTERPOLATION} 件のフレーム",
       "target": "{$INTERPOLATION} frames"
     },
+    "654838499033621848": {
+      "source": "ID 別最新値を集計しています…",
+      "target": "Aggregating latest values by ID…"
+    },
+    "995723720151930507": {
+      "source": "ID 別最新値の取得に失敗しました",
+      "target": "Failed to load latest values by ID"
+    },
     "7363274810556756162": {
       "source": "{$INTERPOLATION} 件の ID 中 {$INTERPOLATION_1} 件を表示（{$INTERPOLATION_2} フレームから集計）",
       "target": "Showing {$INTERPOLATION_1} of {$INTERPOLATION} IDs (from {$INTERPOLATION_2} frames)"
@@ -373,6 +457,18 @@
     "6114924418406179054": {
       "source": " 最新 {$INTERPOLATION} 件に戻す ",
       "target": " Back to latest {$INTERPOLATION} "
+    },
+    "33301631651539757": {
+      "source": " 記録全体の ID 別最新値を集計しています… ",
+      "target": " Aggregating latest values by ID across the recording… "
+    },
+    "7819029878575043230": {
+      "source": "ID 別最新値の取得に失敗しました: {$INTERPOLATION}",
+      "target": "Failed to load latest values by ID: {$INTERPOLATION}"
+    },
+    "5105602906877803279": {
+      "source": " 再試行 ",
+      "target": " Retry "
     },
     "2380662066263994604": {
       "source": "{$INTERPOLATION} 件中 0 件を表示しています。",
@@ -450,6 +546,18 @@
       "source": " 閉じる ",
       "target": " Close "
     },
+    "5057221955854540041": {
+      "source": " この時刻の Timeline を開く ",
+      "target": " Open Timeline at this time "
+    },
+    "1096940625350100367": {
+      "source": "別タブで Timeline を開く",
+      "target": "Open Timeline in new tab"
+    },
+    "3555963037137248552": {
+      "source": "この時刻の Timeline を開く",
+      "target": "Open Timeline at this time"
+    },
     "6403851100179384240": {
       "source": "Raw CAN ID",
       "target": "Raw CAN ID"
@@ -522,18 +630,6 @@
       "source": "—（PDU2 グループ拡張）",
       "target": "— (PDU2 group extension)"
     },
-    "5057221955854540041": {
-      "source": " この時刻の Timeline を開く ",
-      "target": " Open Timeline at this time "
-    },
-    "1096940625350100367": {
-      "source": "別タブで Timeline を開く",
-      "target": "Open Timeline in new tab"
-    },
-    "3555963037137248552": {
-      "source": "この時刻の Timeline を開く",
-      "target": "Open Timeline at this time"
-    },
     "1421302112652391662": {
       "source": "不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。",
       "target": "Invalid timeline URL. Only same-origin api/timeline/<run_id> paths are allowed."
@@ -570,13 +666,17 @@
       "source": "タイムラインファイルの構造が不正です（{$field}）。",
       "target": "Invalid timeline file structure ({$field})."
     },
-    "4739631797019767543": {
-      "source": "記録上限超過",
-      "target": "Recording limit exceeded"
+    "1774519206660698041": {
+      "source": "外部 SIL Kit レジストリへの接続に失敗しました。",
+      "target": "Failed to connect to the external SIL Kit registry."
     },
     "5572276503272732392": {
       "source": "時刻なし除外",
       "target": "Untimed excluded"
+    },
+    "4739631797019767543": {
+      "source": "記録上限超過",
+      "target": "Recording limit exceeded"
     },
     "6485660565677151248": {
       "source": "キュー超過",
@@ -606,6 +706,22 @@
       "source": "リプレイ",
       "target": "Replay"
     },
+    "6837938088720755855": {
+      "source": "外部接続中",
+      "target": "Connecting"
+    },
+    "3490035059681101888": {
+      "source": "外部監視中",
+      "target": "External monitor"
+    },
+    "5157982884052026762": {
+      "source": "接続失敗",
+      "target": "Connection failed"
+    },
+    "2733031749929064051": {
+      "source": "切断済み",
+      "target": "Disconnected"
+    },
     "871108098716324405": {
       "source": "未接続",
       "target": "Unattached"
@@ -634,6 +750,14 @@
       "source": "CAN トレース一覧",
       "target": "CAN trace table"
     },
+    "4001050361888376788": {
+      "source": "Registry URI を入力してください（例: silkit://127.0.0.1:8500）。",
+      "target": "Enter a Registry URI (e.g. silkit://127.0.0.1:8500)."
+    },
+    "1850733118754003061": {
+      "source": "監視する CAN ネットワーク名を 1 つ以上入力してください。",
+      "target": "Enter at least one CAN network name to monitor."
+    },
     "1456901357536647888": {
       "source": "変化あり",
       "target": "Changed"
@@ -645,34 +769,6 @@
     "3543400303505679840": {
       "source": "更新中",
       "target": "Active"
-    },
-    "canFaultPlacementEcuGate": {
-      "source": "ECU ゲート (ecu_gate)",
-      "target": "ECU gate (ecu_gate)"
-    },
-    "canFaultPlacementBusSim": {
-      "source": "バスシミュレーター (can_bus_simulator)",
-      "target": "Bus simulator (can_bus_simulator)"
-    },
-    "canFaultDirectionRx": {
-      "source": "RX 遮断 (rx)",
-      "target": "Cut RX (rx)"
-    },
-    "canFaultDirectionTx": {
-      "source": "TX 遮断 (tx)",
-      "target": "Cut TX (tx)"
-    },
-    "canFaultDirectionBoth": {
-      "source": "送受信遮断 (both)",
-      "target": "Cut TX and RX (both)"
-    },
-    "canFaultUnappliedWindow": {
-      "source": "未適用（要求: {$start} ms）",
-      "target": "Not applied (requested: {$start} ms)"
-    },
-    "canFaultChipUnapplied": {
-      "source": "{$start} ms (未適用)",
-      "target": "{$start} ms (not applied)"
     },
     "7698381377817405864": {
       "source": "シミュレーション制御",
@@ -1065,10 +1161,6 @@
     "4656317926122790575": {
       "source": "必須",
       "target": "Required"
-    },
-    "6737373052763466256": {
-      "source": "任意",
-      "target": "Optional"
     },
     "1371034516410911340": {
       "source": "ネットワーク:",
@@ -2882,6 +2974,10 @@
       "source": "送った命令へのランチャーの答えを待っています。",
       "target": "Waiting for the launcher to answer the command."
     },
+    "2354410522725296762": {
+      "source": "サーバーと揃うまで、操作できません。",
+      "target": "Cannot be used until the page is in sync with the server."
+    },
     "3546224380235485503": {
       "source": "実行中は開始できません。",
       "target": "Cannot start while a run is in progress."
@@ -2893,10 +2989,6 @@
     "8919550949935609324": {
       "source": "サーバーと揃うまで、開始できません。",
       "target": "Cannot start until the page is in sync with the server."
-    },
-    "2354410522725296762": {
-      "source": "サーバーと揃うまで、操作できません。",
-      "target": "Cannot be used until the page is in sync with the server."
     },
     "8999701534865922195": {
       "source": "サーバーとの接続が切れています。つなぎ直したら、もう一度押してください。",
@@ -3233,94 +3325,6 @@
     "7912602377845951306": {
       "source": "未使用",
       "target": "Not in use"
-    },
-    "2294044301445424782": {
-      "source": " 外部接続 ",
-      "target": " External attach "
-    },
-    "1585983363518429726": {
-      "source": "外部レジストリ:",
-      "target": "External registry:"
-    },
-    "5736206032389882690": {
-      "source": "時刻なし (非同期送信) — Time: —",
-      "target": "Untimed (asynchronous) — Time: —"
-    },
-    "8275434322351113824": {
-      "source": "外部 SIL Kit レジストリ接続",
-      "target": "External SIL Kit registry attach"
-    },
-    "2664467639764778345": {
-      "source": "Registry URI",
-      "target": "Registry URI"
-    },
-    "1925218593942075988": {
-      "source": "Networks",
-      "target": "Networks"
-    },
-    "3553278379313277519": {
-      "source": "参加者名",
-      "target": "Participant"
-    },
-    "2449188085720541481": {
-      "source": " 切断 ",
-      "target": " Disconnect "
-    },
-    "8188722294316131505": {
-      "source": " 接続 ",
-      "target": " Connect "
-    },
-    "8847034727859295180": {
-      "source": " このランチャーはスタンドアロン外部 CAN モニター（can-monitor）に対応していません。 ",
-      "target": " This launcher does not support standalone external CAN monitor (can-monitor). "
-    },
-    "1774519206660698041": {
-      "source": "外部 SIL Kit レジストリへの接続に失敗しました。",
-      "target": "Failed to connect to the external SIL Kit registry."
-    },
-    "6837938088720755855": {
-      "source": "外部接続中",
-      "target": "Connecting"
-    },
-    "3490035059681101888": {
-      "source": "外部監視中",
-      "target": "External monitor"
-    },
-    "5157982884052026762": {
-      "source": "接続失敗",
-      "target": "Connection failed"
-    },
-    "2733031749929064051": {
-      "source": "切断済み",
-      "target": "Disconnected"
-    },
-    "4001050361888376788": {
-      "source": "Registry URI を入力してください（例: silkit://127.0.0.1:8500）。",
-      "target": "Enter a Registry URI (e.g. silkit://127.0.0.1:8500)."
-    },
-    "1850733118754003061": {
-      "source": "監視する CAN ネットワーク名を 1 つ以上入力してください。",
-      "target": "Enter at least one CAN network name to monitor."
-    },
-    "654838499033621848": {
-      "source": "ID 別最新値を集計しています…",
-      "target": "Aggregating latest values by ID…"
-    },
-    "995723720151930507": {
-      "source": "ID 別最新値の取得に失敗しました",
-      "target": "Failed to load latest values by ID"
-    },
-    "33301631651539757": {
-      "source": " 記録全体の ID 別最新値を集計しています… ",
-      "target": " Aggregating latest values by ID across the recording… "
-    },
-    "7819029878575043230": {
-      "source": "ID 別最新値の取得に失敗しました: {$INTERPOLATION}",
-      "target": "Failed to load latest values by ID: {$INTERPOLATION}"
-    },
-    "5105602906877803279": {
-      "source": " 再試行 ",
-      "target": " Retry "
     }
   }
 }

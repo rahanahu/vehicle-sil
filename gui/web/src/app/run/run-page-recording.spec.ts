@@ -1,7 +1,9 @@
 import { TestBed } from '@angular/core/testing';
+import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
+import { BehaviorSubject } from 'rxjs';
 import { LanguageChoice, PAGE_RELOAD } from '../core/i18n/language-choice';
 import { readRunChoices } from './run-page';
 import { createRunPageHarness } from './run-page-test-harness';
@@ -979,6 +981,147 @@ describe('RunPage: recording options', () => {
     await settle();
     expect(host.querySelector('[data-testid="run-can-count"]')?.textContent?.trim()).toBe(
       'ライブ CAN 非対応',
+    );
+  });
+
+  it('enables Record virtual-time CAN frames, expands Advanced options, and clears ?recordCan=1 when opened from /can CTA', async () => {
+    const queryMap = convertToParamMap({ recordCan: '1' });
+    const queryParams$ = new BehaviorSubject(queryMap);
+    const navigateSpy = vi.fn().mockResolvedValue(true);
+
+    await harness.reconfigure([
+      {
+        provide: ActivatedRoute,
+        useValue: {
+          queryParamMap: queryParams$.asObservable(),
+          fragment: new BehaviorSubject<string | null>(null).asObservable(),
+          snapshot: { queryParamMap: queryMap },
+        },
+      },
+      {
+        provide: Router,
+        useValue: { navigate: navigateSpy },
+      },
+    ]);
+
+    const fixture = harness.createFixture();
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush(response('app'));
+    harness.http.expectOne('api/configs').flush(response('configs'));
+    harness.fake.last().open();
+    harness.fake.last().send(server('ws-pass')[0]);
+    harness.fake.last().send(server('ws-pass')[1]);
+    await advance(BATCH_MS);
+    TestBed.tick();
+
+    const checkReq = await checkRequest();
+    expect(checkReq.request.body).toMatchObject({ record_can: true });
+    checkReq.flush(response('check-passed'));
+    await settle();
+
+    const host = fixture.nativeElement as HTMLElement;
+    const details = host.querySelector<HTMLDetailsElement>('[data-testid="advanced-options"]');
+    const cb = host.querySelector<HTMLInputElement>(
+      '[data-testid="record-can"] input[type="checkbox"]',
+    );
+    expect(details?.open).toBe(true);
+    expect(cb?.checked).toBe(true);
+    expect(pageIntent.get().record_can).toBe(true);
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: { recordCan: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      }),
+    );
+
+    // Unchecking after auto-enable stays unchecked.
+    cb!.click();
+    TestBed.tick();
+    const uncheckedReq = await checkRequest();
+    expect((uncheckedReq.request.body as Record<string, unknown>)['record_can']).toBeUndefined();
+    uncheckedReq.flush(response('check-passed'));
+    await settle();
+    expect(cb?.checked).toBe(false);
+  });
+
+  it('keeps Record virtual-time CAN frames enabled on ?recordCan=1 even when api/configs finishes before a delayed WS hello with an ended record_can=false session', async () => {
+    const queryMap = convertToParamMap({ recordCan: '1' });
+    const queryParams$ = new BehaviorSubject(queryMap);
+    const navigateSpy = vi.fn().mockResolvedValue(true);
+
+    await harness.reconfigure([
+      {
+        provide: ActivatedRoute,
+        useValue: {
+          queryParamMap: queryParams$.asObservable(),
+          fragment: new BehaviorSubject<string | null>(null).asObservable(),
+          snapshot: { queryParamMap: queryMap },
+        },
+      },
+      {
+        provide: Router,
+        useValue: { navigate: navigateSpy },
+      },
+    ]);
+
+    const fixture = harness.createFixture();
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush(response('app'));
+    harness.http.expectOne('api/configs').flush(response('configs'));
+    // api/configs completes before WS hello arrives (simulating direct / new-tab load).
+    await settle();
+    expect(navigateSpy).not.toHaveBeenCalled();
+
+    // Delayed WS hello arrives carrying a previously ended session with record_can: false.
+    const baseHello = server('ws-pass')[0] as Record<string, unknown>;
+    const baseSession = (server('ws-pass')[3] as { session: Record<string, unknown> }).session;
+    harness.fake.last().open();
+    harness.fake.last().send({
+      ...baseHello,
+      session: {
+        ...baseSession,
+        id: 'ended-no-can-1',
+        file: 'bad-lines.yaml',
+        state: 'ended',
+        intent: { disable: [], manual: [], record_can: false },
+        launcher: {
+          mode: 'cold',
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+      },
+    });
+    harness.fake
+      .last()
+      .send({ type: 'synced', stream_seq: 2, run_id: 'ended-no-can-1', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+
+    const checkReq = await checkRequest();
+    expect(checkReq.request.body).toMatchObject({ record_can: true });
+    checkReq.flush(response('check-passed'));
+    await settle();
+
+    const host = fixture.nativeElement as HTMLElement;
+    const details = host.querySelector<HTMLDetailsElement>('[data-testid="advanced-options"]');
+    const cb = host.querySelector<HTMLInputElement>(
+      '[data-testid="record-can"] input[type="checkbox"]',
+    );
+    expect(details?.open).toBe(true);
+    expect(cb?.checked).toBe(true);
+    expect(pageIntent.get().record_can).toBe(true);
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: { recordCan: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      }),
     );
   });
 });

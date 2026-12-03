@@ -247,12 +247,17 @@ describe('CanPage', () => {
     await advance();
     expect(byId('can-banner-unattached')).not.toBeNull();
     expect(text('can-visibility-badge')).toBe('未接続');
+    expect(text('can-banner-unattached')).toContain('詳細オプション');
+    expect(text('can-banner-unattached')).toContain('仮想時刻付き CAN フレームを記録');
+    expect(byId('can-enable-recording-cta')?.getAttribute('href')).toBe('/?recordCan=1');
 
-    // not-recording: not-requested
+    // not-recording: not-requested (running -> CTA hidden until stopped; wording unified)
     sendHello(baseCanSummary({ state: 'off', reason: 'not-requested', networks: [] }), 'run-off-1');
     await advance();
     expect(byId('can-banner-not-recording')?.getAttribute('data-reason')).toBe('not-requested');
+    expect(text('can-banner-not-recording')).toContain('詳細オプション');
     expect(text('can-banner-not-recording')).toContain('仮想時刻付き CAN フレームを記録');
+    expect(byId('can-enable-recording-cta')).toBeNull();
 
     // not-recording: no-can-networks
     sendHello(
@@ -3749,5 +3754,287 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     }
 
     expect(onDestroySpy).not.toHaveBeenCalled();
+  });
+
+  it('auto-scrolls the trace viewport to the focused row on initial ?at= and fault/failure jumps in server-backed replay', async () => {
+    const total = 120;
+    const makeItems = (startSeq: number, endSeq: number) =>
+      Array.from({ length: endSeq - startSeq + 1 }, (_, idx) => {
+        const seq = startSeq + idx;
+        const atMs = (seq - 1) * 10;
+        return {
+          seq,
+          at_ns: atMs * 1_000_000,
+          at_ms: atMs,
+          network: 'PowertrainCAN',
+          id: 0x0cf00400,
+          id_hex: '0x0CF00400',
+          extended: true,
+          dlc: 8,
+          data: '1122334455667788',
+          rtr: false,
+          fd: false,
+          j1939: {
+            priority: 3,
+            pgn: 0xf004,
+            pgn_hex: '0xF004',
+            sa: 0x00,
+            sa_hex: '0x00',
+            da: null,
+            da_hex: null,
+            da_kind: 'none' as const,
+            pdu1: false,
+          },
+        };
+      });
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: total * 32,
+      chunk_count: 1,
+      total_frames: total,
+      retained_frames: total,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: total,
+      oldest_at_ns: 0,
+      latest_at_ns: (total - 1) * 10_000_000,
+      oldest_ms: 0,
+      latest_ms: (total - 1) * 10,
+    };
+
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-scroll', at: '900' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-scroll').flush(
+      JSON.stringify({
+        vehicle_sil_timeline: 2,
+        file: 'simulation.yaml',
+        recorded_to_ms: 1190,
+        scenario: {
+          name: 'scroll check',
+          status: 'failed',
+          failed_at_ms: 1190,
+        },
+        variables: [],
+        steps: [
+          {
+            index: 1,
+            kind: 'expect',
+            status: 'failed',
+            start_ms: 1190,
+            at_ms: 1190,
+            failed: { at_ms: 1190 },
+          },
+        ],
+        series: [],
+        faults: [
+          {
+            index: 0,
+            placement: 'can_bus_simulator',
+            network: 'PowertrainCAN',
+            participant: 'Engine',
+            direction: 'tx',
+            requested_start_ms: 600,
+            requested_end_ms: 800,
+            effective_start_ms: 600,
+            effective_end_ms: 800,
+            end_reason: 'scheduled_end',
+            applied: true,
+            matched_controllers: 1,
+            drop_counts: { tx_canceled: 10, rx_suppressed: 0 },
+          },
+        ],
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: total,
+          retained_frames: total,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: total,
+          oldest_ms: 0,
+          latest_ms: (total - 1) * 10,
+        },
+        can_frames: [],
+        limits: { dropped: [] },
+      }),
+    );
+    await settle();
+
+    httpMock.expectOne('api/runs/run-scroll/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'PowertrainCAN',
+          total_frames: total,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-scroll/can/buckets'))
+      .flush({
+        retention,
+        from_ns: 0,
+        to_ns: 1_190_000_000,
+        from_ms: 0,
+        to_ms: 1190,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+
+    const flushJumpRequests = async () => {
+      const forwardReq = httpMock.expectOne((r) => {
+        if (!r.url.startsWith('api/runs/run-scroll/can/frames')) return false;
+        const params = new URL(r.url, 'http://localhost').searchParams;
+        return (params.get('direction') ?? r.params.get('direction')) === 'forward';
+      });
+      const forwardParams = new URL(forwardReq.request.url, 'http://localhost').searchParams;
+      const fromMs = Number(
+        forwardParams.get('from_ms') ?? forwardReq.request.params.get('from_ms') ?? '0',
+      );
+      const startSeq = Math.min(total, Math.max(1, Math.floor(fromMs / 10) + 1));
+      forwardReq.flush({
+        retention,
+        networks: ['PowertrainCAN'],
+        items: makeItems(startSeq, total),
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+      });
+      await settle();
+      if (startSeq > 1) {
+        const beforeReq = httpMock.expectOne((r) => {
+          if (!r.url.startsWith('api/runs/run-scroll/can/frames')) return false;
+          const params = new URL(r.url, 'http://localhost').searchParams;
+          return (params.get('direction') ?? r.params.get('direction')) === 'backward';
+        });
+        beforeReq.flush({
+          retention,
+          networks: ['PowertrainCAN'],
+          items: makeItems(1, startSeq - 1),
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+        });
+      }
+      await settle();
+      for (let i = 0; i < 4; i++) {
+        await vi.advanceTimersByTimeAsync(20);
+        await settle();
+      }
+    };
+
+    await flushJumpRequests();
+
+    const wrapper = byId('can-table-wrapper')!;
+    expect(wrapper).not.toBeNull();
+    expect(wrapper.scrollTop).toBeGreaterThan(200);
+    expect(text('inspector-time')).toBe('900.000');
+    expect(byId('inspector-timeline-actions')).not.toBeNull();
+    // Timeline action strip stays positioned above the scrollable inspector body.
+    const inspector = byId('can-inspector')!;
+    const actionsEl = byId('inspector-timeline-actions')!;
+    const bodyEl = inspector.querySelector('.insp-body')!;
+    expect(
+      actionsEl.compareDocumentPosition(bodyEl) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Clicking the fault quick-jump chip triggers async server jumpToTime and scrolls to 600 ms.
+    const chip = (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>(
+      '[data-testid="can-fault-chip"]',
+    );
+    expect(chip).not.toBeNull();
+    chip!.click();
+    TestBed.tick();
+    await flushJumpRequests();
+    expect(text('inspector-time')).toBe('600.000');
+    expect(byId('can-table-wrapper')!.scrollTop).toBeGreaterThan(200);
+
+    // Clicking the failure jump button scrolls all the way to the very last frame (1190 ms, #120)
+    // without stopping short by the sticky header height.
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    await flushJumpRequests();
+    expect(text('inspector-time')).toBe('1190.000');
+    const finalVp = byId('can-table-wrapper')!;
+    const finalMaxScroll = Math.max(0, finalVp.scrollHeight - finalVp.clientHeight);
+    expect(finalVp.scrollTop).toBeGreaterThanOrEqual(finalMaxScroll - 4);
+    const lastRow = finalVp.querySelector<HTMLElement>('[data-testid="can-row"][data-seq="120"]');
+    expect(lastRow).not.toBeNull();
+    const vpRect = finalVp.getBoundingClientRect();
+    const headerRect = finalVp.querySelector('thead')!.getBoundingClientRect();
+    const rowRect = lastRow!.getBoundingClientRect();
+    expect(rowRect.top).toBeGreaterThanOrEqual(headerRect.bottom - 1);
+    expect(rowRect.bottom).toBeLessThanOrEqual(vpRect.bottom + 1);
+  });
+
+  it('clears pendingFocusScroll after retry exhaustion so revealing a hidden viewport never yanks later manual scroll', async () => {
+    const hostEl = fixture.nativeElement as HTMLElement;
+    hostEl.style.display = 'none';
+    try {
+      const frames = Array.from({ length: 120 }, (_, i) => ({
+        at_ms: i * 10,
+        network: 'CAN0',
+        id: 0x100,
+        extended: false,
+        dlc: 1,
+        data: 'AA',
+      }));
+      queryParams$.next(convertToParamMap({ timeline: 'api/timeline/hidden-vp', at: '900' }));
+      TestBed.tick();
+      httpMock.expectOne('api/timeline/hidden-vp').flush(
+        JSON.stringify({
+          vehicle_sil_timeline: 2,
+          file: 'simulation.yaml',
+          recorded_to_ms: 1190,
+          scenario: null,
+          variables: [],
+          steps: [],
+          series: [],
+          can_frames: frames,
+          limits: { dropped: [] },
+        }),
+      );
+      await settle();
+
+      // Exhaust all 12 * 16ms retries while hidden (vpSize === 0).
+      await vi.advanceTimersByTimeAsync(400);
+      await settle();
+
+      // Reveal viewport and simulate a user manual scroll: it must stay where the user scrolled.
+      hostEl.style.display = '';
+      await settle();
+      const vp = byId('can-table-wrapper')!;
+      vp.scrollTop = 200;
+      vp.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(100);
+      await settle();
+      expect(vp.scrollTop).toBe(200);
+    } finally {
+      hostEl.style.display = '';
+    }
   });
 });
