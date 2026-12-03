@@ -211,6 +211,17 @@ ECU は、`vehicle_sil::Ecu&` を受け取る普通のクラスです。コン�
 
 変数に使える C++ の型（`std::uint64_t` は `output()` だけで使え、`input()` では使えません）、`AgentOptions`、宣言の種類は、[control-api.md](../control-api.md) の「ECU の変数」にあります。`vehicle_sil::SimTime` と、それをナノ秒に変換する `vehicle_sil::to_ns()` については、[j1939-guide.md](../j1939-guide.md) の「仮想時間（`SimTime`）」を参照してください。1 ステップ内の正確な処理順序（ネットワーク受信、変数の書き込み反映、`on_step`・`every`・`at`、LIN、変数の記録、ネットワーク送信）は、[internals/execution.md](../../internals/execution.md#order-within-one-step) の「Order within one step」にあります。書いたコードは、次の手順のビルドで確認します。
 
+### ECU から仮想時刻付きイベントを記録する（`ecu.log`）
+
+ECU のステップ内（`on_step()`、`every()`、`at()`、または受信ハンドラー）で `ecu.log(...)` を呼ぶと、現在の仮想ステップ時刻を付けた構造化メッセージを記録できます。`vehicle_sil/simulation/ecu_main.hpp` 以外の `#include` は不要です。
+
+```cpp
+ecu.log(vehicle_sil::control::EventLevel::Info, "hit scored");
+// Levels: EventLevel::Info, EventLevel::Warning, EventLevel::Error
+```
+
+実行時に `vehicle_sil_launch run simulation.yaml --stop-at-ms 1000 --timeline <file> --record-events` でイベントを記録し、オフラインで `python3 -S -m vehicle_sil_control timeline events <file> --json` を使って確認できます。
+
 ## 手順 3: CMake に追加してビルドする
 
 `CMakeLists.txt` の末尾に、次の 4 行を追加します。エンジンの ECU の 4 行（[template/CMakeLists.txt](../../../template/CMakeLists.txt) の 32〜36 行からコメントを除いたもの）の、名前とソースファイルを変えたものです。
@@ -534,6 +545,9 @@ private:
 | Manufacturer Code | 例の `0x7F0` は仮の値なので、自分の値に変えます。 | — |
 
 `--describe` の `networks` で、ネットワークの名前、アドレス、NAME を確認できます。送受信の書き方は [j1939-guide.md](../j1939-guide.md) に、信号を YAML で定義して型を生成する方法は [j1939-codec.md](../j1939-codec.md) にあります。
+
+> [!NOTE]
+> `node.on_message(...)` の `m.time` は受信側ステップの現在時刻 `now` ではなく、**バス到着時刻**（バスのタイミング設定がない SIL Kit では送信側のステップ時刻、`m.time < now`）です。[仮想時間（`SimTime`）](../j1939-guide.md#仮想時間simtime) を参照してください。
 
 ## デバッガーから動かす
 

@@ -280,6 +280,8 @@ rm token.header
 
 The answer (`{"instance": "...", "run_id": "..."}`) only says that the server received the stop request for that run. The run ends a few seconds later (`state` in the `session` of `GET $BASE/api/session` becomes `"ended"`). Then stop the GUI server with Ctrl+C.
 
+When starting `vehicle-sil-gui` from a test script, pass `--no-browser --json`, read only the first stdout line for `{ url, port, pid }`, and stop it by sending `SIGTERM` to its process group (see [Start script in the prebuilt tools](../gui.md#start-script-in-the-prebuilt-tools)).
+
 ### Troubleshoot your screen
 
 | Symptom | Cause | Fix |
@@ -331,6 +333,39 @@ document.querySelector('#save').addEventListener('click', () => {
 
 - `<vsil-connect>` shows a target read from a file as written. The GUI server takes a target only from its last list of that network, so open the choice before you start: a target that the list does not offer goes back to SIL Kit only, with a line under the choice that says which and why. Without a list, the start is refused with `target-not-listed`.
 - `scenario` of a request file is a path from the directory of the configuration file; the GUI server takes the path from its list of scenarios instead (`<vsil-scenario-select>` writes it).
+
+## Minimal script-only screen (without `gui_starter` or `<vsil-*>`)
+
+If you prefer plain HTML and JavaScript without copying `gui_starter` or using `<vsil-*>` elements, put your script in a separate file (such as `web/app.js`) and load it with `<script type="module" src="app.js"></script>`. Because the GUI server enforces `script-src 'self'`, inline `<script>` blocks and inline event attributes (`onclick="..."`) are blocked.
+
+Write `web/app.js` using `/vsil/vehicle-sil-gui-client.mjs`:
+
+```js
+import { connect, watch } from '/vsil/vehicle-sil-gui-client.mjs';
+
+const client = await connect();
+
+watch([client.status, client.controls], (status, controls) => {
+  document.querySelector('#status').textContent = `${status.run} (${status.link})`;
+  document.querySelector('#start').disabled = !controls.start.ok;
+});
+
+document.querySelector('#start').addEventListener('click', () => {
+  client.run.start().catch(() => undefined);
+});
+
+watch(client.variable('Engine.engine.speed'), (view) => {
+  document.querySelector('#speed').textContent = view.value === null ? '-' : `${view.text} ${view.unit}`;
+});
+```
+
+Serve `web/` alongside your configuration file:
+
+```sh
+vehicle-sil-gui --web web simulation.live.yaml
+```
+
+For momentary controls (`true -> false`) and handling `paused` vs `running` states, see [Recipe 6 in `gui/client/README.md`](../../gui/client/README.md#6-momentary-ui-buttons-true---false-and-paused-vs-running).
 
 ## What to read next
 

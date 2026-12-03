@@ -106,23 +106,45 @@ def test_fetch(tmp: Path) -> None:
 
 
 def test_path_lines(tmp: Path) -> None:
-    """The PATH lines: on Windows, only the MSYS2 shell's line when run from one (MSYSTEM is set), else the lines of
-    Command Prompt and PowerShell, named; on Linux, the export line whatever MSYSTEM says. A second run (the tools
-    already there) prints the same lines."""
+    """The PATH and PYTHONPATH lines: on Windows, only the MSYS2 shell's lines when run from one (MSYSTEM is set),
+    else the lines of Command Prompt and PowerShell, named; on Linux, the export lines whatever MSYSTEM says. A second
+    run (the tools already there) prints the same lines."""
     without = {k: v for k, v in os.environ.items() if k != "MSYSTEM"}
     msys = {**without, "MSYSTEM": "UCRT64"}
     windows = zip_archive(tmp / f"{WINDOWS}.zip", WINDOWS)
     linux = tar_archive(tmp / f"{LINUX}.tar.gz", LINUX)
-    cases = [  # (platform, archive, environment, lines that must be there, lines that must not)
-        ("windows-x86_64", windows, msys, ["in each new MSYS2 shell:", "export PATH=\"$(cygpath -u '"],
+    cases = [  # (platform, top, archive, environment, builder for lines that must be there, lines that must not)
+        ("windows-x86_64", WINDOWS, windows, msys,
+         lambda py: [
+             "in each new MSYS2 shell:",
+             "export PATH=\"$(cygpath -u '",
+             "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
+             f'export PYTHONPATH="{py.as_posix()}${{PYTHONPATH:+;$PYTHONPATH}}"',
+         ],
          ["Command Prompt:", "PowerShell:"]),
-        ("windows-x86_64", windows, without, ["with the line of your shell:", "Command Prompt:     set \"PATH=",
-                                              "PowerShell:         $env:PATH = \""], ["MSYS2", "cygpath", "export"]),
-        ("linux-x86_64", linux, msys, ["in each new shell:", "export PATH=\""],
+        ("windows-x86_64", WINDOWS, windows, without,
+         lambda py: [
+             "with the line of your shell:",
+             "Command Prompt:     set \"PATH=",
+             "PowerShell:         $env:PATH = \"",
+             "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
+             f'Command Prompt:     if defined PYTHONPATH (set "PYTHONPATH={py};%PYTHONPATH%") else (set "PYTHONPATH={py}")',
+             f'PowerShell:         $env:PYTHONPATH = if ($env:PYTHONPATH) {{ "{py};$env:PYTHONPATH" }} else {{ "{py}" }}',
+         ],
+         ["MSYS2", "cygpath", "export"]),
+        ("linux-x86_64", LINUX, linux, msys,
+         lambda py: [
+             "in each new shell:",
+             "export PATH=\"",
+             "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
+             f'export PYTHONPATH="{py}${{PYTHONPATH:+:$PYTHONPATH}}"',
+         ],
          ["MSYS2", "cygpath", "Command Prompt:", "PowerShell:"]),
     ]
-    for i, (plat, archive, env, want, unwanted) in enumerate(cases):
+    for i, (plat, top, archive, env, want_fn, unwanted) in enumerate(cases):
         tools = tmp / f"tools-{i}"
+        python_dir = tools / top / "python"
+        want = want_fn(python_dir)
         for run in ("unpacked", "already there"):
             p = get_tools(GET_TOOLS, "--platform", plat, "--dir", tools, "--archive", archive,
                           "--sha256", sha256(archive), env=env)

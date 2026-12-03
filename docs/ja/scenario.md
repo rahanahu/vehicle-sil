@@ -193,7 +193,7 @@ YAML です（`{` で始まれば JSON）。設定ファイルとは別のファ
 | `expect: { <変数>: <条件>, ... }` | `ramp`、`wave` | 動かしている間ずっと（手順の時刻から終わりまで）、条件が成り立つことを確認します。 |
 | `undersampled: ok` | `wave`、`dither` | その手順の波形が ECU のステップより細かくても、照合で指摘しません。 |
 
-`at_ms` も `after_ms` もない手順は、`after_ms: 0` と同じです。
+`at_ms` も `after_ms` もない手順は、`after_ms: 0` と同じです。待つ手順（`wait_until` または `within_ms` つきの `expect`）より後ろには `at_ms` を書けません（`check` が `[scenario-time]` で拒否するため、`after_ms` を使ってください。[時刻](#時刻) を参照）。
 
 `within_ms` の区間は、その手順の時刻 `T` を起点とする `[T, T + within_ms]` です。`at_ms` のない連続した手順は前の手順の終了時刻（`after_ms: 0`）から始まるため、待ち区間は同じ `T` を起点にせず直列に積み上がります。
 
@@ -317,6 +317,20 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 待つ手順が P + タイムステップで終わるのは、次の理由です。ランチャーは、時刻 t のサンプルを、その次の controller のステップ P で確実に持っています。次の手順の書き込みが間に合う最初の時刻が P + タイムステップなので、そこを終わりとします。例では、回転数が 1700 になったサンプルが 330 ms、P が 335 ms、終わりが 340 ms です。
 
 そのため、待つ手順より後ろには `at_ms` を書けません（`after_ms` で書きます）。時刻が戻る `at_ms` もエラーです。
+
+締切の境界など正確な仮想時間の間隔をテストするときは、`wait_until` ではなく固定の `at_ms` と（`within_ms` なしの）`expect` を組み合わせます。
+
+```yaml
+steps:
+  - at_ms: 100
+    set: { Table.table.test_hit_seq: 1 }
+  - at_ms: 110
+    expect: { Score.score.hits_processed: 1 }
+  - at_ms: 2100
+    set: { Table.table.test_hit_seq: 2 }
+  - at_ms: 2110
+    expect: { Score.score.combo: 2, Score.score.points: 300 }
+```
 
 controller のタイムステップは、設定ファイルに `time_step_ms` を書いたときはその値です。省略したときは、有効な ECU の周期と、指定されていれば停止時刻からランチャーが決めます。結果の `timing.time_step_ms` に表示し、速度やシナリオの有無では変わりません。計算方法とその制限は [simulation-run.md](simulation-run.md#タイムステップと-ecu-のステップ) の「タイムステップと ECU のステップ」を見てください。
 
