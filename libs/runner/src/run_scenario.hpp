@@ -148,9 +148,6 @@ private:
     /// Drains queued structured ECU events into pending_events_ and flushes events with time < *before
     /// (or all pending events if `before` is empty) into the TimelineRecord (if enabled).
     void drain_events(std::optional<SimTime> before);
-    /// Drains queued CAN frames into pending_can_ and flushes frames with time < *before
-    /// (or all pending frames if `before` is empty) into the TimelineRecord (if enabled).
-    void drain_can(std::optional<SimTime> before);
     /// Populates the closed TimelineRecord's CAN preview once from CanRingLog at scenario close.
     void populate_can_preview(std::optional<scenario::CanCutoff> cutoff);
     void loop(SimulationController& controller);
@@ -183,9 +180,6 @@ private:
     /// Drained ECU events with time >= the current controller tick, held until a later tick so the
     /// scenario's `< p` virtual-time boundary matches ScenarioEngine::observe(p). Touched as engine_ is.
     std::vector<BufferedEvent> pending_events_;
-    /// Drained CAN frames with time >= the current controller tick, held until a later tick so the
-    /// scenario's `< p` virtual-time boundary matches ScenarioEngine::observe(p). Touched as engine_ is.
-    std::vector<CapturedCanFrame> pending_can_;
     std::optional<scenario::CanCutoff> can_cutoff_{};
     bool can_handover_ = false;
     bool can_preview_populated_ = false;

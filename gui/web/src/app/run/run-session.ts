@@ -1,6 +1,6 @@
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
 import { CheckResult, Intent, RunTarget, isRunActive } from '@vehicle-sil/gui-client';
-import { DraftSpeed, LaunchDraft, RunCommands } from '../core/session/run-commands';
+import { DraftSpeed, LaunchDraft, RunCommands, StartOptions } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 
 export type { StopAction } from '@vehicle-sil/gui-client';
@@ -78,7 +78,7 @@ export class RunSession {
   }
 
   /** `file` の実行を `intent` で始める。 */
-  start(intent: Intent, file: string, options?: { preserveScenario?: boolean }): void {
+  start(intent: Intent, file: string, options?: StartOptions): void {
     this.commands.start(intent, file, options);
   }
 

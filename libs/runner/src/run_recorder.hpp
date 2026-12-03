@@ -72,7 +72,6 @@ private:
 
     void consume(std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> taken);
     void consume_events(std::vector<RunSamples::EventBatch> batches);
-    void consume_can(RunCanRecorder::Taken taken);
 
     const RunContext& ctx_;
     RunControl& control_;
