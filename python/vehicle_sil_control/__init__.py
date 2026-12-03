@@ -22,6 +22,7 @@ _CLIENT = [
     "EventInfo",
     "Operation",
     "Peer",
+    "PeerSnapshot",
     "SimulationState",
     "Snapshot",
     "StepUntilResult",

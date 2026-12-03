@@ -373,11 +373,12 @@ With the state, each peer's result says which of its writes took effect and whic
 
 ### Reading the latest values together (`latest_of()`)
 
-- `latest_of(peers)` returns the latest values of several peers (all of them if empty) as of one instant, taking the Hub's lock once (values are shared, not copied).
+- `latest_of(peers)` returns the latest values of several peers (all of them if empty) as of one instant, taking the Hub's lock once (values are shared, not copied), along with each peer's `connected`, `virtual_time`, `step`, and `sample_period` (for an unknown peer: `connected = false`, `virtual_time = false`, `snapshot = nullptr`).
 - For a disconnected peer (`!connected`) or a peer that reconnected with the same incarnation before sending a new sample (`!has_live_sample`), `latest_of()` returns `snapshot == nullptr` so `GetSnapshot` and `GetValues` never expose stale cached `entry.latest` values as live.
 - To read time and values as one set, read the time state first, then call this.
 - Values only ever get newer, so everything the Hub had when you read the time state is included.
 - `none_after(values, now)` returns whether none of the values comes from a step after `now`.
+- `schedules_sample_at(now, step, sample_period)` returns whether a virtual-time agent with fixed `step > 0` and `sample_period >= 0` starting at `T = 0` executes and samples at `now` (matching `Agent::on_step_end()`; false for `now < 0`, `step <= 0`, or off-grid `now`). `all_settled_at(values, now)` checks that every connected virtual-time peer scheduling a sample at `now` already has a live sample with `time >= now`. `wait_settled(peers, paused_at, timeout)` waits event-driven on `values_changed_` (notified on `agent_values`, `agent_connected`, `agent_disconnected`, `forget_peer`).
 
 ### Variable map (`set_variable_map()`)
 
@@ -705,7 +706,7 @@ The Server reads the time state (`TimeControl::state()`) first, then calls `Hub:
 
 The following still holds. If the Hub-side participant takes part in time synchronization, then when the gate shows time P, the values of every peer's steps that started before P are in the Hub (see "Receive order guarantees" under "Transport over SIL Kit"). The Hub's values only ever get newer, so values read afterwards are never older than the time.
 
-`consistent` in the response is true only if the time state read was paused (and not ended) and no value comes from a step after P (`none_after()`).
+`consistent` in the response is true only if the time state read was paused (and not ended) and no value comes from a step after P (`none_after()`). `settled` is true when `consistent` is true and every requested connected virtual-time peer with `step > 0` either is in the pre-start hold (`!time.running`), does not schedule a sample at P (`!schedules_sample_at(P, step, sample_period)`), or already has a live sample with `time >= P` (`all_settled_at()`).
 
 | Case | `consistent` |
 |---|---|
@@ -714,7 +715,12 @@ The following still holds. If the Hub-side participant takes part in time synchr
 | The time of a real-time peer's value (on that peer's clock) is after P | False |
 | No `TimeControl` | False (only the values are returned, and `available` is also false) |
 
-- Whether the values of a step that starts exactly at P are included is undetermined.
+- With `settle_timeout_ms == 0` (the default), `GetSnapshot` returns immediately without waiting or taking a `WaitingCall` slot; whether a step starting exactly at P is included is undetermined (`settled` reports whether all scheduled peers have arrived).
+- With `settle_timeout_ms > 0`:
+  - Fast path (0 wait, 0 `WaitingCall` slots): returns immediately if `settled` is already true, `!consistent`, or the simulation is not `(available && paused && running && !ended)` (for example, in the `--start-paused` pre-start hold where `running == false`, or while running/ended).
+  - Slow path: acquires a `WaitingCall` slot via `wait_in_slices()` (bounded by `max_wait` and `max_waiting_calls`) and waits event-driven on `Hub::wait_settled()` in short slices, re-reading `TimeControl::state()` outside the Hub's lock on each wakeup (preserving leaf-only lock ordering). It returns as soon as `settled` becomes true or the simulation state changes (`!paused`, `ended`, `now != P`, or `!consistent`), or fails with `DEADLINE_EXCEEDED` on timeout.
+- Disconnected peers, unknown / no-agent peers, real-time peers (`virtual_time == false`), peers with unknown step grid (`step == 0`), off-grid pauses, and unsampled steps (`sample_period > step`) never block settling.
+- Each `PeerValues` entry also carries `connected` and `virtual_time` from the Hub's `LatestValues`, and `TimeState` carries `time_step_ns` from `SimulationController::time_step()`.
 - If the time state cannot be read (`state()` threw), the call fails.
 - A call takes up to `max_peers_per_request` names (default 1024).
 - If the response would exceed `max_snapshot_bytes` (default 4 MiB, the default size that a gRPC client accepts), the call returns `RESOURCE_EXHAUSTED` and says to split the peers.
@@ -729,10 +735,11 @@ Errors are returned as gRPC status codes.
 | Unknown operation or peer | `NOT_FOUND` |
 | Timeout of a wait | `DEADLINE_EXCEEDED` |
 
-### Waiting calls (`WaitOperation`, `WaitPaused`)
+### Waiting calls (`WaitOperation`, `WaitPaused`, `GetSnapshot`)
 
 - They end after `max_wait` (default 60 s), and end at once when the client cancels or the Server shuts down.
 - `WaitPaused` after the simulation has ended returns `FAILED_PRECONDITION` without waiting.
+- `GetSnapshot` uses a waiting slot only on its slow path (`settle_timeout_ms > 0` while paused+running with an unsettled scheduled peer).
 - Each waiting call and each `Watch` uses one Server thread. At most `max_waiting_calls` (default 256) can run at once; beyond that, the call returns `RESOURCE_EXHAUSTED`.
 
 ### Subscriptions (`Watch`)

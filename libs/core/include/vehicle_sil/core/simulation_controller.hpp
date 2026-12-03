@@ -273,6 +273,11 @@ public:
     {
         return options_.required_participants;
     }
+    /// Controller step size from TimeControlOptions::step; SimDuration::zero() without time_control.
+    [[nodiscard]] SimDuration time_step() const noexcept
+    {
+        return options_.time_control ? options_.time_control->step : SimDuration::zero();
+    }
 
     // Time gate (only with SimulationControllerOptions::time_control; otherwise each function
     // throws std::logic_error). The controller holds back the completion of one of its steps;
