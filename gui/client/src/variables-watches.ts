@@ -62,6 +62,7 @@ export interface WatchRegistryHost {
   limits: () => WatchLimits;
   defaultWatchPeriodMs: number;
   clearProblem: () => void;
+  onMinPeriodChange?: (minPeriodMs: number | null) => void;
 }
 
 /**
@@ -180,6 +181,15 @@ export class WatchRegistry {
     }
   }
 
+  minPeriodMs(): number | null {
+    let min: number | null = null;
+    for (const handle of this.handles) {
+      if (handle.keys !== null && handle.keys.size === 0) continue;
+      if (min === null || handle.periodMs < min) min = handle.periodMs;
+    }
+    return min;
+  }
+
   watch(variables: readonly VariableRef[] | 'all', options: WatchOptions = {}): VariableWatch {
     const history = options.history ?? 0;
     const handle: Handle = {
@@ -195,6 +205,7 @@ export class WatchRegistry {
     this.forget();
     handle.values.set(this.valuesOf(handle));
     this.queueSync();
+    this.host.onMinPeriodChange?.(this.minPeriodMs());
     let open = true;
     const mine = (ref: VariableRef) => {
       const key = keyOf(ref.peer, ref.name);
@@ -216,6 +227,7 @@ export class WatchRegistry {
         this.handles.delete(handle);
         this.forget();
         this.queueSync();
+        this.host.onMinPeriodChange?.(this.minPeriodMs());
       },
     };
   }

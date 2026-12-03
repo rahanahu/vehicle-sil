@@ -114,7 +114,7 @@ function normalizeSameOriginTimelinePath(rawUrl: string, baseUrl: string): strin
 }
 
 function makeFront(options: ClientOptions, onClose: () => void): Front {
-  const { client: low, http, onError, runControl } = buildClient(options);
+  const { client: low, http, onError, runControl, valuesSimMs } = buildClient(options);
 
   let counter = 0;
   const stamp = () => ++counter;
@@ -142,6 +142,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     busy: actions.busyForCurrent(),
     awaitingRunSession: actions.isAwaitingRunSession(),
     stopConfirmed: actions.isStopConfirmed(),
+    valuesSimMs: valuesSimMs.get(),
+    valuesSession: low.variables.state.get().session,
   });
 
   const sources: Readable<unknown>[] = [
@@ -176,6 +178,14 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     onError,
     stamp,
   });
+  // Register clock before controlsValue, writeControl, and status so subscribers to status or
+  // controls reading front.clock.get() during a run switch always see the updated run's clock.
+  const clock: Readable<FrontClock> = derived(
+    [...sources, valuesSimMs],
+    () => clockOf(snapshot()),
+    sameData,
+    onError,
+  );
   const controlsValue = derived(
     [...sources, actions.busy, actions.startedRunId, actions.stopConfirmedFor],
     () => {
@@ -228,13 +238,6 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       }
       return { ...base, problem };
     },
-    sameData,
-    onError,
-  );
-
-  const clock: Readable<FrontClock> = derived(
-    sources,
-    () => clockOf(snapshot()),
     sameData,
     onError,
   );
