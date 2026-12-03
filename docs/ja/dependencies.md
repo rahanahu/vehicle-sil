@@ -231,6 +231,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 | 0006 | coordinated の participant（実行の ECU） | 実行が required にしていない participant（`--name` の打ち間違いなど）が、開始の途中で Error から先へ進むことがある。`ParticipantRuntime::start()` は失敗にするが、SIL Kit がその participant の停止を受け付けないことがあり、最大で `shutdown_timeout` の間残って、その間は全 participant の仮想時間が 0 のままになる。まれに、`start()` が戻り、その participant は 1 ステップも実行せず、何も報告しない |
 | 0007 | SIL Kit のヘッダーでコンパイルし、lifecycle を始めるすべてのプログラム（変更はヘッダーだけの C++ API にある）。`vehicle_sil_launch serve` のように participant を次々に作っては破棄するプロセスで問題になる | MinGW では、lifecycle を始めた participant 1 つごとに Win32 の `Event` ハンドルが 1 つ増える（「[MinGW GCC（`winpthreads`）: `std::recursive_mutex` の破棄で Win32 の `Event` ハンドルがリークする](#mingw-gccwinpthreads-stdrecursive_mutex-の破棄で-win32-の-event-ハンドルがリークする)」） |
 | 0008 | ネットワークシミュレーターを作る participant（`vehicle_sil_can_bus_simulator`） | `INetworkSimulator::GetControllerMetadata` がなく、シミュレーターが `ControllerDescriptor` から `(participantName, controllerName, networkName)` を解決できない（participant や controller 名で対象を絞る CAN 遮断ルールが一致しない） |
+| 0009 | `sil-kit-system-controller`（`launch_can_monitor.coordinated_sync` が起動する） | AddressSanitizer 有効時に、`WaitForFinalState()` が戻った直後に coordinated の peer が切断されると、`sil-kit-system-controller` が終了時に `stack-use-after-scope` で異常終了することがある |
 
 `vehicle_sil_launch run` が立てる registry と、vehicle-sil のビルドで作った実行ファイルには、全部のパッチが適用されています。
 
@@ -531,8 +532,9 @@ required でない coordinated の participant が、この順になります。
 | [0006](#0006-開始の待ちが終わったときに-lifecycle-が-error-を離れない) | 開始の待ちが終わったときに、lifecycle が Error を離れない |
 | [0007](#0007-c-api-の-startlifecycle-が始めるスレッドを-join-する) | C++ API の `StartLifecycle()` が始めるスレッドを join する |
 | [0008](#0008-ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する) | ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する |
+| [0009](#0009-sil-kit-system-controller-で-silkitcontroller-より先に-participant-を破棄する) | `sil-kit-system-controller` で `SilKitController` より先に participant を破棄する |
 
-**上流への報告**: いずれも未報告です。0001、0002、0004、0005 は上流の `main` でも同じコードです（0003、0006、0007、0008 は上流の `main` を確認していません）。
+**上流への報告**: いずれも未報告です。0001、0002、0004、0005 は上流の `main` でも同じコードです（0003、0006、0007、0008、0009 は上流の `main` を確認していません）。
 
 ### 0001: LIN の Master が dynamic response のノードを数えない
 
@@ -613,6 +615,16 @@ required でない coordinated の participant が、この順になります。
 **上流の再現テスト**: `Test_CapiNetSim.netsim_function_mapping`、`Test_CapiNetSim.netsim_nullpointer_params`、`Test_HourglassNetSim.SilKit_Experimental_NetworkSimulator_GetControllerMetadata`（パッチに含む）。
 
 **検証**: 上流の単体テスト（厳格な C11 ヘッダチェックを含む）と vehicle-sil の `can_netsim.*`（並行検索と未改変 `libSilKit` 標準 participant との相互運用を含む）で確認しています。
+
+### 0009: sil-kit-system-controller で SilKitController より先に participant を破棄する
+
+**内容**: `Utilities/SilKitSystemController/SystemController.cpp` では、`main()` が `SilKitController controller` より先に `participant` を宣言していました。`SilKitController` は `this` をキャプチャする `SetParticipantConnectedHandler`、`SetParticipantDisconnectedHandler`、`AddSystemStateHandler` を登録し、これらは participant の VAsio I/O ワーカースレッドで呼ばれます。`controller.WaitForFinalState()` が戻って `try` ブロックを抜けると、`participant` より先に `controller` が破棄され、スコープ外になった `controller` の上で I/O スレッドが動き続ける状態になっていました。`SilKitController` の最後のデータメンバーとして `std::unique_ptr<SilKit::IParticipant> _participant` を保持させることで、他のメンバーが破棄される前に必ず `_participant` が破棄され（I/O ワーカーが join され）ます。
+
+**vehicle-sil が必要とする理由**: `launch_can_monitor.coordinated_sync` は coordinated の peer と共に `sil-kit-system-controller` を起動します。`sil-kit-system-controller` が `main()` を抜けるのと同時に peer が切断すると、AddressSanitizer が `OnParticipantDisconnected` 内の `controller` に対する `stack-use-after-scope` を検出し、`sil-kit-system-controller` が終了コード 1 でアボートします。
+
+**上流の再現テスト**: なし（AddressSanitizer 有効時の vehicle-sil の `launch_can_monitor.coordinated_sync` で再現する）。
+
+**検証**: `linux-clang-asan` で `launch_can_monitor.coordinated_sync` の 32 並列 × 100 回ストレステスト（計 3,200 回）を実行して確認しています（パッチ適用前は 32 ワーカー中 6 ワーカーで `stack-use-after-scope` が再現し、適用後は 32 ワーカーすべてで 0 回になりました）。あわせて `linux-clang-tsan` で `launch_can_monitor.*` を確認しています。
 
 ## 上流を更新する手順
 

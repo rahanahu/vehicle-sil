@@ -13,6 +13,8 @@ upstream library is kept here as a `git format-patch` file named
 | SIL Kit | `sil-kit/0005` | Registry: a participant whose connection is already closed is not advertised to a joining participant (the join no longer times out); see "Patches to SIL Kit" in `docs/dependencies.md` |
 | SIL Kit | `sil-kit/0006` | Lifecycle: a participant that entered Error while its start waited for replies or subscriptions stays in Error (a participant that the run does not require no longer takes part or holds the virtual time); see "Patches to SIL Kit" in `docs/dependencies.md` |
 | SIL Kit | `sil-kit/0007` | Lifecycle (C++ API): the thread that `StartLifecycle()` starts to wait for the end of the lifecycle is joined, not detached (with MinGW, a resident launcher no longer keeps one more handle after each run); see "Patches to SIL Kit" in `docs/dependencies.md` |
+| SIL Kit | `sil-kit/0008` | Network simulation: exposes `(participantName, controllerName, networkName)` metadata for a `ControllerDescriptor` via `INetworkSimulator::GetControllerMetadata`; see "Patches to SIL Kit" in `docs/dependencies.md` |
+| SIL Kit | `sil-kit/0009` | System controller: destroys the participant before `SilKitController` so VAsio I/O callbacks do not read destroyed controller state on teardown (`launch_can_monitor.coordinated_sync` under ASan); see "Patches to SIL Kit" in `docs/dependencies.md` |
 
 `cmake/VehicleSilDependencies.cmake` copies a submodule that has patches into
 the build tree, applies the patches to the copy and builds the copy.

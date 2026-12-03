@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rahanahu <rahanahu@gmail.com>
+Date: Fri, 4 Dec 2026 05:36:45 +0900
+Subject: [PATCH] system-controller: destroy participant before
+ SilKitController
+
+SilKitController registers callbacks on the participant's SystemMonitor that capture `this` and run on the participant's VAsio I/O worker thread. Because main() declared participant before controller, controller was destroyed first while the I/O thread was still running, causing a stack-use-after-scope on teardown when a peer disconnected concurrently.
+
+Have SilKitController own the participant as its last member so C++ reverse-order member destruction destroys the participant (and joins its I/O worker) before any SilKitController state is torn down.
+---
+ .../SystemController.cpp                      | 23 +++++++++++--------
+ 1 file changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/Utilities/SilKitSystemController/SystemController.cpp b/Utilities/SilKitSystemController/SystemController.cpp
+index 037abbaa..096d0c4f 100644
+--- a/Utilities/SilKitSystemController/SystemController.cpp
++++ b/Utilities/SilKitSystemController/SystemController.cpp
+@@ -9,11 +9,12 @@
+ #include <ctime>
+ #include <cstring>
+ #include <iostream>
+-#include <string>
+-#include <sstream>
+ #include <iterator>
+-#include <thread>
++#include <memory>
+ #include <set>
++#include <sstream>
++#include <string>
++#include <thread>
+ 
+ #include "silkit/SilKitVersion.hpp"
+ #include "silkit/SilKit.hpp"
+@@ -38,15 +39,16 @@ namespace {
+ class SilKitController
+ {
+ public:
+-    SilKitController(SilKit::IParticipant* participant,
++    SilKitController(std::unique_ptr<SilKit::IParticipant> participant,
+                      std::shared_ptr<SilKit::Config::IParticipantConfiguration> config,
+                      const std::set<std::string>& requiredParticipantNames, const std::string& systemControllerName)
+         : _config{std::move(config)}
+         , _requiredParticipantNames{requiredParticipantNames}
++        , _participant{std::move(participant)}
+     {
+-        _controller = SilKit::Experimental::Participant::CreateSystemController(participant);
+-        _monitor = participant->CreateSystemMonitor();
+-        _logger = participant->GetLogger();
++        _controller = SilKit::Experimental::Participant::CreateSystemController(_participant.get());
++        _monitor = _participant->CreateSystemMonitor();
++        _logger = _participant->GetLogger();
+ 
+         _monitor->SetParticipantConnectedHandler(
+             [this, systemControllerName](const ParticipantConnectionInformation& participantInformation) {
+@@ -116,7 +118,7 @@ public:
+         });
+ 
+         _lifecycleService =
+-            participant->CreateLifecycleService({SilKit::Services::Orchestration::OperationMode::Coordinated});
++            _participant->CreateLifecycleService({SilKit::Services::Orchestration::OperationMode::Coordinated});
+         auto finalStatePromise = _lifecycleService->StartLifecycle();
+         _finalStatePromise = finalStatePromise.share();
+     }
+@@ -258,6 +260,8 @@ private:
+     ILifecycleService* _lifecycleService;
+     ILogger* _logger;
+     std::shared_future<ParticipantState> _finalStatePromise;
++    // Destroy the participant first so its I/O thread stops before SilKitController members are destroyed.
++    std::unique_ptr<SilKit::IParticipant> _participant;
+ };
+ 
+ auto ToLowerCase(std::string s) -> std::string
+@@ -437,7 +441,8 @@ int main(int argc, char** argv)
+             return -2;
+         }
+ 
+-        SilKitController controller(participant.get(), configuration, requiredParticipantNamesSet, participantName);
++        SilKitController controller(std::move(participant), configuration, requiredParticipantNamesSet,
++                                    participantName);
+ 
+         std::cout << "Press Ctrl-C to end the simulation..." << std::endl;
+         controller.RegisterSignalHandler();
