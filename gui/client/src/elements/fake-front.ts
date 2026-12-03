@@ -294,14 +294,22 @@ export function fakeFront(): FakeFront {
       setSpeed: spies.setSpeed,
       runUntil: spies.runUntil,
     },
-    variable: (ref: string) => {
-      let variable = variables.get(ref);
+    variable: (ref: string | VariableRef) => {
+      const key = typeof ref === 'string' ? ref : `${ref.peer}.${ref.name}`;
+      let variable = variables.get(key);
       if (!variable) {
         const cell = new Cell<VariableView>(viewOf());
         const subscribeOptions: ({ periodMs?: number } | undefined)[] = [];
-        const dot = ref.indexOf('.');
-        const peer = dot > 0 ? ref.slice(0, dot) : ref;
-        const name = dot > 0 ? ref.slice(dot + 1) : ref;
+        let peer: string;
+        let name: string;
+        if (typeof ref === 'string') {
+          const dot = ref.indexOf('.');
+          peer = dot > 0 ? ref.slice(0, dot) : ref;
+          name = dot > 0 ? ref.slice(dot + 1) : ref;
+        } else {
+          peer = ref.peer;
+          name = ref.name;
+        }
         let nextSeq = 0;
         const makeResult = (value: number | boolean | string, seq: number): WriteResult => ({
           session: '1',
@@ -333,7 +341,7 @@ export function fakeFront(): FakeFront {
           }),
           write: vi.fn(async (value: number | boolean | string) => makeResult(value, ++nextSeq)),
         };
-        variables.set(ref, variable);
+        variables.set(key, variable);
       }
       return variable;
     },

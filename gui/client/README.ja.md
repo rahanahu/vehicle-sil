@@ -36,14 +36,14 @@
 
 パッケージのサブパス（`package.json` の `exports`）:
 
-| import パス                        | 用途                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@vehicle-sil/gui-client`          | 高水準 `connect()` / `createFront()`、`parseServerUrl()`、低水準 `createClient()`、`watch()`、`watchVariables()`、`until()`、`createWaveforms()`、`createVariableEditor()`、`createCanQueryController()`、`MAX_WINDOW_ROWS`、遅延/キャッシュ付き CAN 補助関数、シナリオパラメーター/ケース補助関数、バス別ゲート補助関数（`busGateWritesForMode`、`computeBusGateState`、`discoverPeerBusGates`、`parseBusGateVariable`）、`DashboardPanelProps`、`ActionError`、`WriteError`、プロトコル型 |
-| `@vehicle-sil/gui-client/elements` | 17 種の `vsil-*` カスタム要素を登録し、`pageIntent`、`setReasonText`、要素クラス、`VsilElementContracts`、書き込みイベント詳細型（`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）を公開                                                                                                                                                                                                                                                                                 |
-| `@vehicle-sil/gui-client/timeline` | DOM がある環境で `<vehicle-sil-timeline>` を登録し、ヘッドレスのタイムライン解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）と要素・イベント・モデル型を公開（Node でも実行可能）                                                                                                                                                                                                           |
-| `@vehicle-sil/gui-client/react`    | React 18・19 向けの型専用 JSX 要素宣言（`react` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `@vehicle-sil/gui-client/vue`      | Vue 3 向けの型専用 `GlobalComponents` 宣言（`vue` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `@vehicle-sil/gui-client/svelte`   | Svelte 5 向けの型専用 `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                              |
+| import パス                        | 用途                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@vehicle-sil/gui-client`          | 高水準 `connect()` / `createFront()`、`parseServerUrl()`、低水準 `createClient()`、`watch()`、`watchVariables()`、`until()`、`createWaveforms()`、`createVariableEditor()`、`createMomentary()`、`bindMomentary()`、`createCanQueryController()`、`MAX_WINDOW_ROWS`、遅延/キャッシュ付き CAN 補助関数、シナリオパラメーター/ケース補助関数、バス別ゲート補助関数（`busGateWritesForMode`、`computeBusGateState`、`discoverPeerBusGates`、`parseBusGateVariable`）、`DashboardPanelProps`、`ActionError`、`WriteError`、プロトコル型 |
+| `@vehicle-sil/gui-client/elements` | 17 種の `vsil-*` カスタム要素を登録し、`pageIntent`、`setReasonText`、要素クラス、`VsilElementContracts`、書き込みイベント詳細型（`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）を公開                                                                                                                                                                                                                                                                                                                         |
+| `@vehicle-sil/gui-client/timeline` | DOM がある環境で `<vehicle-sil-timeline>` を登録し、ヘッドレスのタイムライン解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）と要素・イベント・モデル型を公開（Node でも実行可能）                                                                                                                                                                                                                                                   |
+| `@vehicle-sil/gui-client/react`    | React 18・19 向けの型専用 JSX 要素宣言（`react` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `@vehicle-sil/gui-client/vue`      | Vue 3 向けの型専用 `GlobalComponents` 宣言（`vue` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `@vehicle-sil/gui-client/svelte`   | Svelte 5 向けの型専用 `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 - **開発サーバー（Vite、`ng serve` など）**: `/api/`、`/vsil/`、`/ws` を `vehicle-sil-gui` へプロキシし、`--dev-origin http://127.0.0.1:<port>` 付きで起動します（ローカル開発では `--no-auth` も併用できます。[docs/ja/gui.md](../../docs/ja/gui.md#開発サーバーを使う) の「開発サーバーを使う」）。
 
@@ -168,6 +168,7 @@ stop();
 - **複数変数の同期購読（`watchVariables`）**: `watchVariables(front, refs, listener, { periodMs?, immediate? }?)` は、名前付きマップで指定した `"ECU.variable"` 文字列や `{ peer, name }` 参照群を**1 本**の内部 watch 購読にまとめ、1 回の `values` フレームごとに `{ sim_ms, paused, values, views }`（型 `VariableGroupSnapshot<T>`）で `listener(snapshot)` を 1 回だけ呼び出します。変数間の描画ティアリングやコールバック順依存を防ぎます。既定で登録直後に 1 回同期呼び出しし（`immediate: true`）、べき等な `stop()` を返します。Node 22+ 対応かつ tree-shaking 可能です。
 - **ライブ波形（`createWaveforms`）**: `createWaveforms(frontOrClient, options?)` は `Front` と `GuiClient` のどちらでも受け取り、選択順でリングバッファー履歴（既定 600 点/信号）を保持します。`waves.setSignals(refs)` には `"ECU.variable"` 文字列または `{ peer, name }` の `VariableRef` を渡せます。
 - **型付き変数エディター（`createVariableEditor`）**: `createVariableEditor(front, ref, { periodMs?, visible? }?)` は `"ECU.variable"` または `{ peer, name }` に型付きエディターを接続し、数値・真偽値・列挙値の書き込みを `VariableInfo` に照らして検証します（`visible` の既定値は `false`。`editor.setVisible(true)` または `{ visible: true }` で購読を開始し、終了時に `editor.close()` を呼びます）。
+- **モーメンタリ操作（`createMomentary`、`bindMomentary`）**: `createMomentary(front, ref, { on?, off?, allowWhilePaused?, releaseOnReconnect?, periodMs?, onError? }?)` は DOM 非依存の `MomentaryControl`（`state`、`press(source?)`、`release(source?, { keepalive? }?)`、`releaseAll({ keepalive? }?)`、`close()`）を提供し、複数入力ソースの参照カウント、単一スロット直列化 `enqueue()` 書き込み（高速タップ時の HTTP 追い越しや一時停止中のハングを防止）、一時停止・終了時の安全解放、`pagehide` の `keepalive: true` バイパス、および同一実行への再接続補償を行います。ブラウザでは `bindMomentary(control, element, { activeClass?, syncDisabled?, releaseOnPageExit?, pointerCapture?, keys?, keyTarget?, shouldHandleKey? }?)` がポインターキャプチャ、キーボード操作、`blur` / `visibilitychange` / `pagehide`、`active` / `disabled` 同期を配線し、冪等な `unbind()` 関数を返します（下のレシピ 6）。
 - **シナリオケース・パラメーター補助関数**: `checkSelectionGuidance(check)`、`caseOptionsFor(scenario, variant)`、`buildScenarioParamRows(scenario, overrides, drafts)`、`parseScenarioParamText(raw, control, type, resolvedValue)`、`controlKindFor(...)`、`coerceSelectParamValue(...)`、`normalizeProvenance(...)`、`formatParamValue(...)`、`isParamRecord(...)`（および型 `SelectionGuidance`、`CaseOption`、`ParamControlKind`、`ParamProvenance`、`ParamRow`）により、`CheckResult` から型付きパラメーター上書き UI やケース選択 UI を直接構築できます。
 - **バス別ゲート補助関数（`bus-gates`）**: `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES`、`busGateVariableName(network, axis)`、`parseBusGateVariable(name)`（`ecu.bus.` より後ろで `lastIndexOf('.')` を使うためドットを含む `<net>` 名も正しく解析）、`isBusGateVariableName(name)`、`discoverPeerBusGates(peers)`、`discoverBusGateNetworks(peers, filter?)`、`computeBusGateState(ecuConnected, busConnected, busTx, busRx)`、`busGateWritesForMode(network, targetMode)`（および型 `BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter`）により、ECU ごと・バスごとの方向別ゲート（`ecu.bus.<net>.{connected,tx,rx}`）を発見し、1 回の原子的な複数変数 `POST /api/write` バッチで切り替えられます:
   - `'rx-cut'`（`{ connected: true, tx: true, rx: false }`、ラベル `Cut RX (TX safe)`）は、`TX` を有効に保ったまま受信フレームだけを遮断するため、受信タイムアウト試験で送信側の `TxConfirmation` メールボックス詰まりを防げます。ほかのモードは `'connected'`（`connected=true, tx=true, rx=true`）、`'tx-cut'`（`connected=true, tx=false, rx=true`）、`'disconnected'`（`connected=false, tx=true, rx=true`）です。
@@ -317,44 +318,31 @@ const stop = watchVariables(
 
 ### 6. モーメンタリ UI ボタン（`true -> false`）と `paused` / `running` 状態の扱い
 
-モーメンタリ UI ボタンは、押下時（`pointerdown`）に `true` を書き込み、離したとき（`pointerup` / `pointercancel` / `blur` / `visibilitychange`、および `pagehide` では `{ keepalive: true }`）に `false` を書き込みます。`running` 中は ECU ステップが進むため `write(true)` / `write(false)` がそのまま完了しますが、`paused` 中に `await write(...)` を呼ぶと仮想時間が進むまで `applied()` が解決せず待ち続けます。次のどちらかの安全なパターンを選んでください。
+モーメンタリ UI ボタンは、押下中に `on`（既定 `true`）、離したときに `off`（既定 `false`）を書き込みます。これを手書きで安全に実装すると落とし穴が多く、高速タップで並行 `POST api/write` の順序が逆転して `true` が張り付く問題、ポインターキャプチャ無しでボタン外ドラッグしたときの `pointerup` 取りこぼし、タブ切替（`visibilitychange`）や `pagehide` での解放漏れ、`paused` 中に `await write(...)` を待って `applied()` が解決せずハングする問題などが起きます。次のどちらかの安全なパターンを選んでください。
 
-- **一時停止中は無効化する**（`status.run !== 'running'`）: `watch([client.status, buttonVar], ...)` でボタンを無効化し、押下中に `'running'` を離れたら `enqueue(false)` で解除します。
+- **`createMomentary()` + `bindMomentary()` を使う（ライブボタン・ペダル向け推奨）**: `enqueue()` を単一スロットで直列化して `on` による `off` 追い越しを防ぎ、複数入力ソース（ポインター＋キーボード）の参照カウント、ポインターキャプチャ、`blur` / `visibilitychange` / `pagehide`（`{ keepalive: true }`）および `running -> paused` 時のハングしない安全解放（一時停止中も操作したい場合は `{ allowWhilePaused: true }`）、オフライン解放後に同一実行へ再接続した際の `off` 補償送信を一括で扱います。
 - **一時停止中に明示的にステップ送りする**: `enqueue(true)` -> `client.time.step(stepMs)` -> `applied()` の後に `enqueue(false)` -> `client.time.step(stepMs)` -> `applied()` を実行します（またはレシピ 3 のように `atMs` + `runUntil()` で両エッジを予約します）。
 
 ```ts
-import { connect, watch } from '@vehicle-sil/gui-client';
+import { bindMomentary, connect, createMomentary } from '@vehicle-sil/gui-client';
 
 const client = await connect();
-const horn = client.variable('Cab.cab.horn');
-let pressed = false;
 
-// Option A: disable momentary press-and-hold while paused (avoids hanging write())
-watch([client.status, horn], (status, view) => {
-  button.disabled = !view.can_write || status.run !== 'running';
-  if (pressed && status.run !== 'running') {
-    pressed = false;
-    void horn.enqueue(false).catch(() => undefined);
-  }
+// Option A: press-and-hold momentary control (pointer capture, keyboard, page-exit, serialization, paused release)
+const hornControl = createMomentary(client, 'Cab.cab.horn', {
+  // Custom values work for pedals/enums too, e.g. { on: 100, off: 0 }
+  on: true,
+  off: false,
+  onError: (error) => console.error(error.code, error.message),
 });
-
-button.addEventListener('pointerdown', () => {
-  if (button.disabled) return;
-  pressed = true;
-  void horn.write(true).catch(() => undefined);
+const unbind = bindMomentary(hornControl, button, {
+  keys: ['Space'],
+  activeClass: 'active',
 });
-
-const release = (keepalive = false) => {
-  if (!pressed) return;
-  pressed = false;
-  void horn.write(false, keepalive ? { keepalive: true } : undefined).catch(() => undefined);
-};
-button.addEventListener('pointerup', () => release());
-button.addEventListener('pointercancel', () => release());
-window.addEventListener('blur', () => release());
-window.addEventListener('pagehide', () => release(true));
+// When unmounting: unbind(); hornControl.close();
 
 // Option B: drive a momentary pulse explicitly while paused
+const horn = client.variable('Cab.cab.horn');
 async function pulseWhilePaused(stepMs: number): Promise<void> {
   const on = await horn.enqueue(true);
   await client.time.step(stepMs);

@@ -1,0 +1,1504 @@
+import { BATCH_MS } from './connection';
+import {
+  ActionError,
+  HttpError,
+  bindMomentary,
+  createFront,
+  createMomentary,
+  type Front,
+  type MomentaryControl,
+} from './index';
+import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';
+import { FakeHttp } from './testing/fake-http';
+import { FakeWebSockets } from './testing/fake-web-socket';
+import {
+  alreadyRunning,
+  defaultRuntime,
+  launcherAllowed,
+  serverAllowed,
+} from './testing/front-harness';
+
+const variable = (name: string, fields: object = {}) => ({
+  name,
+  type: 'bool',
+  role: 'input',
+  writable: true,
+  builtin: false,
+  availability: 'active',
+  unit: '',
+  min: null,
+  max: null,
+  step: null,
+  description: '',
+  enum: null,
+  ...fields,
+});
+
+const SCHEMA = [
+  variable('cab.horn', { type: 'bool' }),
+  variable('cab.pedal', { type: 'real', unit: '%', min: 0, max: 100 }),
+  variable('cab.mode', {
+    type: 'enum',
+    enum: [
+      { name: 'off', value: 0 },
+      { name: 'on', value: 1 },
+    ],
+  }),
+  variable('cab.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
+];
+
+const runningState = {
+  seq: 5,
+  rev: 5,
+  phase: 'running',
+  paused: false,
+  paused_at_ms: null,
+  holding: false,
+  speed: 1,
+  pacing: 'on-time',
+  stop: { requests: 0, by: null },
+  scenario: false,
+  allowed: launcherAllowed(),
+  outside: [],
+};
+
+const pausedState = {
+  ...runningState,
+  seq: 6,
+  rev: 6,
+  paused: true,
+  paused_at_ms: 120,
+};
+
+const variablesSummary = (state = 'ready', connected = true) => ({
+  state,
+  reason: null,
+  peers: [{ name: 'Cab', connected, variables: SCHEMA }],
+  peers_omitted: 0,
+  variables_omitted: 0,
+  operations: [],
+  operations_from_seq: 0,
+});
+
+const hello = (
+  runId = 1,
+  launcherState: object = runningState,
+  opts: { instance?: string; state?: string; connected?: boolean; result?: object | null } = {},
+) => ({
+  type: 'hello',
+  vehicle_sil_gui: 5,
+  version: '0.1.0',
+  instance: opts.instance ?? 'x',
+  runtime: defaultRuntime,
+  allowed: serverAllowed(runId, alreadyRunning),
+  session: {
+    id: String(runId),
+    state: opts.state ?? 'running',
+    launcher: {
+      mode: 'cold',
+      pid: runId,
+      running: (opts.state ?? 'running') === 'running',
+      process_alive: (opts.state ?? 'running') === 'running',
+      exit_code: opts.state === 'ended' ? 0 : opts.state === 'crashed' ? 1 : null,
+      signal: null,
+      silent_s: null,
+    },
+    stop: 'none',
+    allowed: serverAllowed(runId, alreadyRunning),
+    timeline_url: null,
+    intent: {},
+    launcher_state: launcherState,
+    result: opts.result ?? null,
+    variables: variablesSummary('ready', opts.connected ?? true),
+  },
+  replay: null,
+});
+
+const helloNoRun = (instance = 'x') => ({
+  type: 'hello',
+  vehicle_sil_gui: 5,
+  version: '0.1.0',
+  instance,
+  runtime: defaultRuntime,
+  allowed: serverAllowed(0, { ok: true, reason: null, message: null }),
+  session: null,
+  replay: null,
+});
+
+const synced = (runId: number | null = 1) => ({
+  type: 'synced',
+  run_id: runId === null ? null : String(runId),
+  last_seq: null,
+});
+
+const stateEvent = (launcherState: object, runId = 1) => ({
+  type: 'event',
+  run_id: String(runId),
+  event: {
+    event: 'state',
+    ...launcherState,
+  },
+});
+
+const resultEvent = (runId = 1) => ({
+  type: 'event',
+  run_id: String(runId),
+  event: {
+    event: 'result',
+    seq: 20,
+    t_ms: 200,
+    result: {
+      vehicle_sil_run: 3,
+      result: 'stopped',
+      end: 'stopped',
+      ok: true,
+      message: 'stopped by operator',
+      errors: 0,
+      warnings: 0,
+      participants: [],
+      findings: [],
+      scenario: null,
+    },
+  },
+});
+
+const valuesMsg = (sampleMs: number, map: Record<string, number | boolean>, runId = 1) => ({
+  type: 'values',
+  watch_id: 1,
+  run_id: String(runId),
+  sim_ms: sampleMs,
+  paused: false,
+  peers: { Cab: { sample_ms: sampleMs, values: map } },
+});
+
+const expectActionError = (fn: () => unknown, code: string) => {
+  try {
+    fn();
+    expect.unreachable(`expected ActionError(${code})`);
+  } catch (error) {
+    expect(error).toBeInstanceOf(ActionError);
+    expect((error as ActionError).code).toBe(code);
+    expect((error as ActionError).outcome).toBe('refused');
+  }
+};
+
+class MockClassList {
+  private readonly classes = new Set<string>();
+  toggle(name: string, force?: boolean): boolean {
+    if (force === true) {
+      this.classes.add(name);
+      return true;
+    }
+    if (force === false) {
+      this.classes.delete(name);
+      return false;
+    }
+    if (this.classes.has(name)) {
+      this.classes.delete(name);
+      return false;
+    }
+    this.classes.add(name);
+    return true;
+  }
+  remove(name: string): void {
+    this.classes.delete(name);
+  }
+  contains(name: string): boolean {
+    return this.classes.has(name);
+  }
+}
+
+class MockElement extends EventTarget {
+  disabled = false;
+  readonly classList = new MockClassList();
+  readonly captured = new Set<number>();
+  readonly ownerDocument: MockDocument | null;
+  constructor(ownerDocument: MockDocument | null = null) {
+    super();
+    this.ownerDocument = ownerDocument;
+  }
+  setPointerCapture(id: number): void {
+    this.captured.add(id);
+  }
+  hasPointerCapture(id: number): boolean {
+    return this.captured.has(id);
+  }
+  releasePointerCapture(id: number): void {
+    this.captured.delete(id);
+  }
+}
+
+class MockDocument extends EventTarget {
+  visibilityState: 'visible' | 'hidden' = 'visible';
+  readonly defaultView: MockWindow;
+  constructor(win: MockWindow) {
+    super();
+    this.defaultView = win;
+  }
+}
+
+class MockWindow extends EventTarget {}
+
+function mockPointerEvent(
+  type: string,
+  init: { pointerId?: number; pointerType?: string; button?: number } = {},
+): Event {
+  const event = new Event(type);
+  Object.assign(event, {
+    pointerId: init.pointerId ?? 1,
+    pointerType: init.pointerType ?? 'mouse',
+    button: init.button ?? 0,
+  });
+  return event;
+}
+
+function mockKeyEvent(
+  type: string,
+  init: {
+    code: string;
+    repeat?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    altKey?: boolean;
+    target?: object | null;
+  },
+): Event {
+  const event = new Event(type);
+  Object.assign(event, {
+    code: init.code,
+    repeat: init.repeat ?? false,
+    ctrlKey: init.ctrlKey ?? false,
+    metaKey: init.metaKey ?? false,
+    altKey: init.altKey ?? false,
+  });
+  if (init.target !== undefined) {
+    Object.defineProperty(event, 'target', { value: init.target, configurable: true });
+  }
+  return event;
+}
+
+describe('createMomentary', () => {
+  let http: FakeHttp;
+  let sockets: FakeWebSockets;
+  let front: Front;
+  let sinkErrors: unknown[];
+  let nextStreamSeq = 1;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    nextStreamSeq = 1;
+    sinkErrors = [];
+    http = new FakeHttp();
+    sockets = new FakeWebSockets();
+    front = createFront({
+      baseUrl: 'http://localhost:8080',
+      http: http.transport,
+      socket: sockets.factory,
+      onError: (error) => {
+        sinkErrors.push(error);
+      },
+    });
+    front.low.connect();
+    sockets.last().open();
+  });
+
+  afterEach(() => {
+    front.close();
+    vi.useRealTimers();
+  });
+
+  const deliver = async (...messages: Record<string, unknown>[]) => {
+    for (const message of messages) {
+      const t = message['type'];
+      if (
+        t === 'hello' ||
+        t === 'synced' ||
+        t === 'session' ||
+        t === 'event' ||
+        t === 'variables' ||
+        t === 'operation'
+      ) {
+        sockets.last().send({ ...message, stream_seq: nextStreamSeq++ });
+      } else {
+        sockets.last().send(message);
+      }
+    }
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+  };
+
+  const sentMessages = () => sockets.last().sent as Record<string, unknown>[];
+  const watchMessages = () => sentMessages().filter((m) => m['type'] === 'watch');
+  const unwatchMessages = () => sentMessages().filter((m) => m['type'] === 'unwatch');
+
+  const reconnect = async (...messages: Record<string, unknown>[]) => {
+    sockets.last().close();
+    await vi.advanceTimersByTimeAsync(2000);
+    sockets.last().open();
+    nextStreamSeq = 1;
+    await deliver(...messages);
+  };
+
+  it('validates front, ref, createMomentary options, release options, and source synchronously', async () => {
+    await deliver(hello(1), synced(1));
+
+    expectActionError(() => createMomentary(null as never, 'Cab.cab.horn'), 'invalid-argument');
+    expectActionError(() => createMomentary(front, 'bad'), 'invalid-argument');
+    expectActionError(() => createMomentary(front, '.horn'), 'invalid-argument');
+    expectActionError(() => createMomentary(front, 'Cab.'), 'invalid-argument');
+    expectActionError(() => createMomentary(front, null as never), 'invalid-argument');
+    expectActionError(() => createMomentary(front, [] as never), 'invalid-argument');
+    expectActionError(() => createMomentary(front, { peer: '', name: 'x' }), 'invalid-argument');
+    expectActionError(() => createMomentary(front, { peer: 'Cab', name: '' }), 'invalid-argument');
+    expectActionError(
+      () => createMomentary(front, { peer: 1, name: 'x' } as never),
+      'invalid-argument',
+    );
+
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', null as never),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', [] as never),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', new Date() as never),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { extra: true } as never),
+      'unknown-field',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { on: Number.NaN }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { off: Number.POSITIVE_INFINITY }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { on: null as never }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { allowWhilePaused: 'yes' as never }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { releaseOnReconnect: 1 as never }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { periodMs: WATCH_PERIOD_MS_MIN - 1 }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { periodMs: WATCH_PERIOD_MS_MAX + 1 }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { periodMs: Number.NaN }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => createMomentary(front, 'Cab.cab.horn', { onError: 'nope' as never }),
+      'invalid-argument',
+    );
+    expect(watchMessages()).toHaveLength(0);
+
+    const ctrl = createMomentary(front, { peer: 'Cab', name: 'cab.horn' });
+    expectActionError(() => ctrl.press(123 as never), 'invalid-argument');
+    expectActionError(() => ctrl.release(123 as never), 'invalid-argument');
+    expectActionError(() => ctrl.release('default', null as never), 'invalid-argument');
+    expectActionError(() => ctrl.release('default', [] as never), 'invalid-argument');
+    expectActionError(() => ctrl.release('default', { extra: true } as never), 'unknown-field');
+    expectActionError(
+      () => ctrl.release('default', { keepalive: 'yes' as never }),
+      'invalid-argument',
+    );
+    expectActionError(() => ctrl.releaseAll({ extra: true } as never), 'unknown-field');
+    expectActionError(() => ctrl.releaseAll({ keepalive: 1 as never }), 'invalid-argument');
+    ctrl.close();
+  });
+
+  it('forwards periodMs, uses low.variables.enqueue directly, and never pollutes view.problem', async () => {
+    await deliver(hello(1), synced(1));
+    const frontVar = front.variable('Cab.cab.horn');
+    const varEnqueueSpy = vi.spyOn(frontVar, 'enqueue');
+    const varWriteSpy = vi.spyOn(frontVar, 'write');
+
+    const ctrl = createMomentary(front, 'Cab.cab.horn', { periodMs: 20 });
+    await Promise.resolve();
+    expect(watchMessages()).toContainEqual({
+      type: 'watch',
+      id: 1,
+      variables: [{ peer: 'Cab', name: 'cab.horn' }],
+      period_ms: 20,
+    });
+
+    ctrl.press();
+    expect(varEnqueueSpy).not.toHaveBeenCalled();
+    expect(varWriteSpy).not.toHaveBeenCalled();
+    expect(ctrl.state.get()).toMatchObject({ pressed: true, writing: true, enabled: true });
+
+    http
+      .expectOne('api/write')
+      .flush(
+        { error: { code: 'write-busy', message: 'ECU busy', detail: null } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(ctrl.state.get().problem).toEqual({ code: 'write-busy', message: 'ECU busy' });
+    expect(ctrl.state.get().view.problem).toBeNull();
+    expect(frontVar.get().problem).toBeNull();
+    ctrl.close();
+  });
+
+  it('serializes fast tap (press -> release while on is in-flight) so true always precedes false', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+    ctrl.press();
+    expect(ctrl.state.get()).toMatchObject({ pressed: true, writing: true });
+    expect(http.requests).toHaveLength(1);
+    const onReq = http.expectOne('api/write');
+    expect(onReq.request.body).toMatchObject({
+      writes: { Cab: { 'cab.horn': true } },
+    });
+
+    // Release before 'on' HTTP settles: must NOT start a competing concurrent POST
+    ctrl.release();
+    expect(ctrl.state.get()).toMatchObject({ pressed: false, writing: true });
+    http.expectNone('api/write');
+
+    // Once 'on' settles, 'off' fires immediately
+    onReq.flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({
+      writes: { Cab: { 'cab.horn': false } },
+    });
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    http.expectNone('api/write');
+    expect(ctrl.state.get()).toMatchObject({ pressed: false, writing: false });
+    ctrl.close();
+  });
+
+  it('coalesces rapid press -> release -> press while in-flight and skips redundant sends', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+    ctrl.press();
+    const onReq = http.expectOne('api/write');
+    ctrl.release();
+    ctrl.press();
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Settling 'on' sees desired === 'on' === lastSentValue -> skips redundant send!
+    onReq.flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    http.expectNone('api/write');
+    expect(ctrl.state.get()).toMatchObject({ pressed: true, writing: false });
+
+    // Now release -> press -> release while 'off' is in-flight -> skips redundant 'off'
+    ctrl.release();
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({
+      writes: { Cab: { 'cab.horn': false } },
+    });
+    ctrl.press();
+    ctrl.release();
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    http.expectNone('api/write');
+    expect(ctrl.state.get()).toMatchObject({ pressed: false, writing: false });
+
+    ctrl.close();
+  });
+
+  it('tracks multi-source refcount (strings & symbols) and releases only when last source leaves', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const sym = Symbol('gamepad');
+
+    ctrl.press('pointer:1');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Second source joins -> no redundant write
+    ctrl.press(sym);
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Releasing unknown source does nothing
+    ctrl.release('unknown');
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Releasing first source keeps pressed while sym is still held
+    ctrl.release('pointer:1');
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Releasing last source triggers 'off'
+    ctrl.release(sym);
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().pressed).toBe(false);
+
+    // releaseAll clears multiple sources in one step
+    ctrl.press('a');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+    ctrl.press('b');
+    ctrl.releaseAll();
+    const offAllReq = http.expectOne('api/write');
+    expect(offAllReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    offAllReq.flush({ run_id: '1', operation: 4 });
+    await Promise.resolve();
+    ctrl.close();
+  });
+
+  it('supports custom numeric and enum WriteValues', async () => {
+    await deliver(hello(1), synced(1));
+    const pedal = createMomentary(front, 'Cab.cab.pedal', { on: 100, off: 0 });
+    const mode = createMomentary(front, 'Cab.cab.mode', { on: 'on', off: 'off' });
+
+    pedal.press();
+    const pOn = http.expectOne('api/write');
+    expect(pOn.request.body).toMatchObject({ writes: { Cab: { 'cab.pedal': 100 } } });
+    pOn.flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    pedal.release();
+    const pOff = http.expectOne('api/write');
+    expect(pOff.request.body).toMatchObject({ writes: { Cab: { 'cab.pedal': 0 } } });
+    pOff.flush({ run_id: '1', operation: 2 });
+
+    mode.press();
+    const mOn = http.expectOne('api/write');
+    expect(mOn.request.body).toMatchObject({ writes: { Cab: { 'cab.mode': 'on' } } });
+    mOn.flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+    mode.release();
+    const mOff = http.expectOne('api/write');
+    expect(mOff.request.body).toMatchObject({ writes: { Cab: { 'cab.mode': 'off' } } });
+    mOff.flush({ run_id: '1', operation: 4 });
+
+    await Promise.resolve();
+    pedal.close();
+    mode.close();
+  });
+
+  it('releases cleanly via enqueue (no hang) on running -> paused when allowWhilePaused is false', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get()).toMatchObject({ pressed: true, enabled: true });
+
+    // Transition running -> paused
+    await deliver(stateEvent(pausedState, 1));
+    expect(ctrl.state.get()).toMatchObject({
+      pressed: false,
+      enabled: false,
+      reason: { code: 'paused' },
+      writing: true,
+    });
+
+    // Release POST is sent immediately while paused and settles on HTTP response without needing applied()
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get()).toMatchObject({ pressed: false, writing: false, enabled: false });
+
+    // Press while paused is ignored
+    ctrl.press();
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(false);
+
+    ctrl.close();
+  });
+
+  it('serializes off after in-flight on when transitioning running -> paused mid-flight', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+    ctrl.press();
+    const onReq = http.expectOne('api/write');
+
+    await deliver(stateEvent(pausedState, 1));
+    expect(ctrl.state.get()).toMatchObject({ pressed: false, enabled: false, writing: true });
+    http.expectNone('api/write');
+
+    onReq.flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().writing).toBe(false);
+    ctrl.close();
+  });
+
+  it('allows press and release while paused when allowWhilePaused is true', async () => {
+    await deliver(hello(1, pausedState), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn', { allowWhilePaused: true });
+    expect(ctrl.state.get()).toMatchObject({ enabled: true, reason: null });
+
+    ctrl.press();
+    const onReq = http.expectOne('api/write');
+    expect(onReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': true } } });
+    onReq.flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get()).toMatchObject({ pressed: true, writing: false });
+
+    ctrl.release();
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get()).toMatchObject({ pressed: false, writing: false });
+
+    ctrl.close();
+  });
+
+  it('clears state cleanly on ended, crashed, and none without sending futile off or polluting problem', async () => {
+    const errors: ActionError[] = [];
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn', { onError: (e) => errors.push(e) });
+
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await deliver(resultEvent(1));
+    expect(front.status.get().run).toBe('ended');
+    http.expectNone('api/write');
+    expect(ctrl.state.get()).toMatchObject({
+      pressed: false,
+      writing: false,
+      enabled: false,
+      problem: null,
+    });
+    expect(errors).toHaveLength(0);
+
+    // New run -> crashed mid-flight: no futile off and no problem pollution
+    await deliver(hello(2), synced(2));
+    ctrl.press();
+    const pendingOn = http.expectOne('api/write');
+    await deliver(hello(2, runningState, { state: 'crashed' }), synced(2));
+    pendingOn.flush(
+      { error: { code: 'not-running', message: 'not running', detail: null } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    http.expectNone('api/write');
+    expect(ctrl.state.get()).toMatchObject({
+      pressed: false,
+      writing: false,
+      enabled: false,
+      problem: null,
+    });
+    expect(errors).toHaveLength(0);
+
+    // No run (none)
+    await deliver(helloNoRun(), synced(null));
+    expect(ctrl.state.get()).toMatchObject({ pressed: false, enabled: false, problem: null });
+    http.expectNone('api/write');
+    ctrl.close();
+  });
+
+  it('bypasses inFlight on pagehide keepalive:true, clears desired, and ignores late on settlement', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+    // Idle releaseAll({ keepalive: true }) sends nothing
+    ctrl.releaseAll({ keepalive: true });
+    http.expectNone('api/write');
+
+    // Press starts 'on' (stays in-flight)
+    ctrl.press();
+    const onReq = http.expectOne('api/write');
+    expect(onReq.request.keepalive).toBeUndefined();
+
+    // pagehide fires while 'on' is still in-flight -> immediately sends keepalive 'off'
+    ctrl.releaseAll({ keepalive: true });
+    const keepaliveOff = http.expectOne('api/write');
+    expect(keepaliveOff.request.keepalive).toBe(true);
+    expect(keepaliveOff.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+
+    // Late 'on' resolution after keepalive 'off' resolves FIRST (out-of-order HTTP settlement)
+    // must NOT re-trigger 'off' or corrupt state
+    keepaliveOff.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    onReq.flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    http.expectNone('api/write');
+    expect(ctrl.state.get()).toMatchObject({ pressed: false, writing: false });
+
+    // If page survived (e.g. bfcache), pressing again still sends 'on'
+    ctrl.press();
+    const secondOn = http.expectOne('api/write');
+    expect(secondOn.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': true } } });
+    secondOn.flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Ended run: keepalive releaseAll sends nothing
+    await deliver(resultEvent(1));
+    ctrl.releaseAll({ keepalive: true });
+    http.expectNone('api/write');
+
+    ctrl.close();
+  });
+
+  it('sends one compensating off on same-(instance, run_id) reconnect after offline release', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Disconnect WS -> release while offline
+    sockets.last().close();
+    expect(front.status.get().link).toBe('offline');
+    ctrl.release();
+    http.expectNone('api/write');
+
+    // Reconnect to exact same (instance: 'x', run_id: '1')
+    await vi.advanceTimersByTimeAsync(2000);
+    sockets.last().open();
+    nextStreamSeq = 1;
+    await deliver(hello(1), synced(1));
+
+    const compOff = http.expectOne('api/write');
+    expect(compOff.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    compOff.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Subsequent values update does NOT re-send
+    await deliver(valuesMsg(100, { 'cab.horn': false }));
+    http.expectNone('api/write');
+    ctrl.close();
+  });
+
+  it('arms reconnect compensation when on fails with outcome unknown or off fails with network error', async () => {
+    const errors: ActionError[] = [];
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn', { onError: (e) => errors.push(e) });
+
+    // Case 1: 'on' fails with HTTP 0 (outcome: 'unknown') while offline
+    ctrl.press();
+    const onReq = http.expectOne('api/write');
+    sockets.last().close();
+    onReq.fail(HttpError.noAnswer('POST', 'api/write', 5000));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errors.at(-1)?.outcome).toBe('unknown');
+
+    // Reconnect same run -> compensating 'off' sent
+    await vi.advanceTimersByTimeAsync(2000);
+    sockets.last().open();
+    nextStreamSeq = 1;
+    await deliver(hello(1), synced(1));
+    const comp1 = http.expectOne('api/write');
+    expect(comp1.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    comp1.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Case 2: 'off' fails with HTTP 0 while WS still online -> no retry loop on values tick,
+    // then sends one compensating 'off' after disconnect + same-run reconnect
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    ctrl.release();
+    http.expectOne('api/write').fail(HttpError.noAnswer('POST', 'api/write', 5000));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().problem).not.toBeNull();
+
+    // Values tick while still online must NOT loop retries
+    await deliver(valuesMsg(200, { 'cab.horn': true }));
+    http.expectNone('api/write');
+
+    // Disconnect + reconnect same run -> 1 compensating 'off'
+    await reconnect(hello(1), synced(1));
+    const comp2 = http.expectOne('api/write');
+    expect(comp2.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    comp2.flush({ run_id: '1', operation: 4 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().problem).toBeNull();
+
+    ctrl.close();
+  });
+
+  it('never misfires reconnect compensation when releaseOnReconnect is false, across runs/instances, or after re-press', async () => {
+    await deliver(hello(1), synced(1));
+
+    // 1. releaseOnReconnect: false
+    const noComp = createMomentary(front, 'Cab.cab.horn', { releaseOnReconnect: false });
+    noComp.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    await reconnect(hello(1), synced(1));
+    http.expectNone('api/write');
+    // Also check reconnecting into paused run with releaseOnReconnect: false
+    noComp.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    await reconnect(hello(1, pausedState), synced(1));
+    http.expectNone('api/write');
+    noComp.close();
+
+    // Return to running
+    await deliver(hello(1, runningState), synced(1));
+
+    // 2. Different run_id on reconnect -> no misfire
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+    await reconnect(hello(2), synced(2));
+    http.expectNone('api/write');
+
+    // 3. Different instance with same run_id on reconnect -> no misfire
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '2', operation: 4 });
+    await Promise.resolve();
+    await Promise.resolve();
+    await reconnect(hello(2, runningState, { instance: 'server-b' }), synced(2));
+    http.expectNone('api/write');
+
+    // 4. Re-press after failed 'off' cancels pending reconnect compensation
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '2', operation: 5 });
+    await Promise.resolve();
+    await Promise.resolve();
+    ctrl.release();
+    http.expectOne('api/write').fail(HttpError.noAnswer('POST', 'api/write', 5000));
+    await Promise.resolve();
+    await Promise.resolve();
+    // User presses again -> must send 'on' (not skipped) and cancel reconnect release
+    ctrl.press();
+    const rePressOn = http.expectOne('api/write');
+    expect(rePressOn.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': true } } });
+    rePressOn.flush({ run_id: '2', operation: 6 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Release normally -> clean 'off'
+    ctrl.release();
+    http.expectOne('api/write').flush({ run_id: '2', operation: 7 });
+    await Promise.resolve();
+    await Promise.resolve();
+    // Disconnect + reconnect now sends nothing
+    await reconnect(hello(2, runningState, { instance: 'server-b' }), synced(2));
+    http.expectNone('api/write');
+
+    ctrl.close();
+  });
+
+  it('clears state and ignores stale in-flight writes on run switch', async () => {
+    const errors: ActionError[] = [];
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn', { onError: (e) => errors.push(e) });
+
+    ctrl.press();
+    const staleOn = http.expectOne('api/write');
+
+    // Switch directly to run 2 while run 1 write is still in-flight
+    await deliver(hello(2), synced(2));
+    expect(ctrl.state.get()).toMatchObject({
+      pressed: false,
+      writing: false,
+      enabled: true,
+      problem: null,
+    });
+
+    // Late rejection of run 1 write is ignored
+    staleOn.fail(HttpError.noAnswer('POST', 'api/write', 5000));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errors).toHaveLength(0);
+    expect(ctrl.state.get().problem).toBeNull();
+    http.expectNone('api/write');
+    ctrl.close();
+  });
+
+  it('handles close() cleanly when idle, pressed, in-flight, and offline, and is idempotent', async () => {
+    const errors: ActionError[] = [];
+    await deliver(hello(1), synced(1));
+
+    // 1. Idle close: unsubscribes and sends 0 writes
+    const idle = createMomentary(front, 'Cab.cab.horn');
+    await Promise.resolve();
+    expect(watchMessages()).toHaveLength(1);
+    idle.close();
+    idle.close(); // idempotent
+    await Promise.resolve();
+    expect(unwatchMessages()).toHaveLength(1);
+    http.expectNone('api/write');
+    expect(idle.state.get()).toMatchObject({ enabled: false, reason: { code: 'closed' } });
+    // Subsequent press/release after close are no-ops
+    idle.press();
+    idle.release();
+    idle.releaseAll();
+    http.expectNone('api/write');
+
+    // 2. Pressed close: sends 1 safe 'off' and suppresses errors once closed
+    const held = createMomentary(front, 'Cab.cab.horn', { onError: (e) => errors.push(e) });
+    held.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    held.close();
+    held.close(); // idempotent: still only 1 off
+    const closeOff = http.expectOne('api/write');
+    expect(closeOff.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    closeOff.fail(HttpError.noAnswer('POST', 'api/write', 5000));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errors).toHaveLength(0);
+    expect(held.state.get().problem).toBeNull();
+
+    // 3. In-flight 'on' close: keeps desired='off' without bumping runGeneration, sends 'off' serially after 'on' settles
+    const midFlight = createMomentary(front, 'Cab.cab.horn', { onError: (e) => errors.push(e) });
+    midFlight.press();
+    const midFlightOn = http.expectOne('api/write');
+    midFlight.close();
+    http.expectNone('api/write'); // still waiting for 'on' to settle
+    midFlightOn.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    const serializedOff = http.expectOne('api/write');
+    expect(serializedOff.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    serializedOff.flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(midFlight.state.get().writing).toBe(false);
+
+    // 4. Offline close: clears needsReconnectRelease so reconnect sends nothing
+    const offlineCtrl = createMomentary(front, 'Cab.cab.horn');
+    offlineCtrl.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 4 });
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets.last().close();
+    offlineCtrl.close();
+    await vi.advanceTimersByTimeAsync(2000);
+    sockets.last().open();
+    nextStreamSeq = 1;
+    await deliver(hello(1), synced(1));
+    http.expectNone('api/write');
+  });
+
+  it('guards throwing onError callbacks via clientErrorSink and skips futile off after refused on', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn', {
+      onError: () => {
+        throw new Error('onError boom');
+      },
+    });
+
+    ctrl.press();
+    ctrl.release(); // desired = 'off' while 'on' is in-flight
+    http
+      .expectOne('api/write')
+      .flush(
+        { error: { code: 'write-busy', message: 'busy', detail: null } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // onError throw was caught and routed to clientErrorSink
+    expect(sinkErrors).toHaveLength(1);
+    expect((sinkErrors[0] as Error).message).toBe('onError boom');
+    // Because 'on' was cleanly refused (outcome: 'refused'), no futile 'off' was sent
+    http.expectNone('api/write');
+    ctrl.close();
+  });
+
+  it('disables read-only variables with view.why reason and ignores press', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.speed');
+    expect(ctrl.state.get()).toMatchObject({
+      enabled: false,
+      pressed: false,
+      reason: { code: 'read-only' },
+    });
+    ctrl.press();
+    http.expectNone('api/write');
+    ctrl.close();
+  });
+
+  it('never injects a spurious off into Run 2 when closed while Run 1 on is in-flight (reject or late resolve)', async () => {
+    await deliver(hello(1), synced(1));
+
+    // Subcase A: Run 1 'on' rejects via failForRunSwitch when Run 2 starts after close()
+    const ctrlA = createMomentary(front, 'Cab.cab.horn');
+    ctrlA.press();
+    http.expectOne('api/write'); // leave Run 1 'on' pending when close() runs
+    ctrlA.close();
+    expect(ctrlA.state.get().writing).toBe(true);
+
+    // Switch to Run 2 -> WriteTracker fails Run 1's in-flight write with no-answer (outcome: 'unknown')
+    await deliver(hello(2), synced(2));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    http.expectNone('api/write');
+    expect(ctrlA.state.get().writing).toBe(false);
+
+    // Subcase B: Run 1 'on' resolves late after Run 2 has already become active
+    let resolveLateOn!: () => void;
+    const origEnqueue = front.low.variables.enqueue.bind(front.low.variables);
+    const enqueueSpy = vi.spyOn(front.low.variables, 'enqueue').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLateOn = () =>
+            resolve({
+              session: '2',
+              seq: 99,
+              applied: () => Promise.reject(new Error('unused')),
+            });
+        }),
+    );
+
+    const ctrlB = createMomentary(front, 'Cab.cab.horn');
+    ctrlB.press();
+    ctrlB.close();
+    expect(ctrlB.state.get().writing).toBe(true);
+
+    // Switch to Run 3 before Run 2's 'on' resolves
+    await deliver(hello(3), synced(3));
+    resolveLateOn();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    http.expectNone('api/write');
+    expect(ctrlB.state.get().writing).toBe(false);
+    enqueueSpy.mockImplementation(origEnqueue);
+    enqueueSpy.mockRestore();
+  });
+
+  it('does not misfire compensating off when an earlier front.status subscriber calls press() on reconnect', async () => {
+    await deliver(hello(1), synced(1));
+    let onReconnect: (() => void) | null = null;
+
+    // Register a front.status subscriber BEFORE createMomentary
+    const stopEarly = front.status.subscribe((s) => {
+      if (onReconnect && s.link === 'online') {
+        const fn = onReconnect;
+        onReconnect = null;
+        fn();
+      }
+    });
+
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Go offline and release -> arms reconnect release
+    sockets.last().close();
+    ctrl.release();
+    http.expectNone('api/write');
+
+    // Reconnect same run: early subscriber re-presses before createMomentary's own status listener runs
+    onReconnect = () => ctrl.press('reconnect-hold');
+    await vi.advanceTimersByTimeAsync(2000);
+    sockets.last().open();
+    nextStreamSeq = 1;
+    await deliver(hello(1), synced(1));
+
+    // Zero compensating 'off' writes sent; control stays pressed
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    stopEarly();
+    ctrl.close();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+  });
+
+  it('avoids spurious writing: false -> true -> false emissions on redundant press/release', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const emissions: { pressed: boolean; writing: boolean }[] = [];
+    const stop = ctrl.state.subscribe((s) =>
+      emissions.push({ pressed: s.pressed, writing: s.writing }),
+    );
+
+    // 1. First press -> settles -> adding second source emits nothing
+    ctrl.press('a');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    emissions.length = 0;
+
+    ctrl.press('b');
+    expect(emissions).toEqual([]);
+    http.expectNone('api/write');
+
+    // Release normally
+    ctrl.releaseAll();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 2. Refused 'on' -> release emits pressed:false without any transient writing:true
+    ctrl.press('a');
+    http
+      .expectOne('api/write')
+      .flush(
+        { error: { code: 'write-busy', message: 'busy', detail: null } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await Promise.resolve();
+    await Promise.resolve();
+    emissions.length = 0;
+
+    ctrl.release('a');
+    expect(emissions).toEqual([{ pressed: false, writing: false }]);
+    http.expectNone('api/write');
+
+    // 3. Release while offline -> zero transient writing:true emissions
+    ctrl.press('a');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets.last().close();
+    emissions.length = 0;
+
+    ctrl.release('a');
+    expect(emissions).toEqual([]);
+    http.expectNone('api/write');
+
+    stop();
+    ctrl.close();
+  });
+});
+
+describe('bindMomentary (Node-safe EventTarget tests)', () => {
+  let http: FakeHttp;
+  let sockets: FakeWebSockets;
+  let front: Front;
+  let nextStreamSeq = 1;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    nextStreamSeq = 1;
+    http = new FakeHttp();
+    sockets = new FakeWebSockets();
+    front = createFront({
+      baseUrl: 'http://localhost:8080',
+      http: http.transport,
+      socket: sockets.factory,
+      onError: (error) => {
+        throw error;
+      },
+    });
+    front.low.connect();
+    sockets.last().open();
+  });
+
+  afterEach(() => {
+    front.close();
+    vi.useRealTimers();
+  });
+
+  const deliver = async (...messages: Record<string, unknown>[]) => {
+    for (const message of messages) {
+      const t = message['type'];
+      if (t === 'hello' || t === 'synced' || t === 'event') {
+        sockets.last().send({ ...message, stream_seq: nextStreamSeq++ });
+      } else {
+        sockets.last().send(message);
+      }
+    }
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+  };
+
+  it('validates arguments and options synchronously', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const el = new MockElement() as unknown as HTMLElement;
+
+    expectActionError(() => bindMomentary(null as never, el), 'invalid-argument');
+    expectActionError(() => bindMomentary(ctrl, null as never), 'invalid-argument');
+    expectActionError(() => bindMomentary(ctrl, el, null as never), 'invalid-argument');
+    expectActionError(() => bindMomentary(ctrl, el, [] as never), 'invalid-argument');
+    expectActionError(() => bindMomentary(ctrl, el, new Date() as never), 'invalid-argument');
+    expectActionError(() => bindMomentary(ctrl, el, { extra: true } as never), 'unknown-field');
+    expectActionError(() => bindMomentary(ctrl, el, { activeClass: '' }), 'invalid-argument');
+    expectActionError(() => bindMomentary(ctrl, el, { activeClass: 'a b' }), 'invalid-argument');
+    expectActionError(
+      () => bindMomentary(ctrl, el, { activeClass: 123 as never }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => bindMomentary(ctrl, el, { syncDisabled: 'yes' as never }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => bindMomentary(ctrl, el, { releaseOnPageExit: 0 as never }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => bindMomentary(ctrl, el, { pointerCapture: 'no' as never }),
+      'invalid-argument',
+    );
+    expectActionError(() => bindMomentary(ctrl, el, { keys: 'KeyA' as never }), 'invalid-argument');
+    expectActionError(() => bindMomentary(ctrl, el, { keys: [''] }), 'invalid-argument');
+    expectActionError(
+      () => bindMomentary(ctrl, el, { keyTarget: {} as never }),
+      'invalid-argument',
+    );
+    expectActionError(
+      () => bindMomentary(ctrl, el, { shouldHandleKey: true as never }),
+      'invalid-argument',
+    );
+
+    ctrl.close();
+  });
+
+  it('wires pointer, keyboard, page-exit, DOM sync, and idempotent unbind without closing control', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const closeSpy = vi.spyOn(ctrl, 'close');
+    const win = new MockWindow();
+    const doc = new MockDocument(win);
+    const el = new MockElement(doc);
+
+    const unbind = bindMomentary(ctrl, el as unknown as HTMLElement, {
+      keys: ['KeyA'],
+      keyTarget: win,
+    });
+
+    expect(el.disabled).toBe(false);
+    expect(el.classList.contains('active')).toBe(false);
+
+    // Right-click ignored
+    el.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 1, button: 2 }));
+    http.expectNone('api/write');
+    expect(el.classList.contains('active')).toBe(false);
+
+    // Left-click presses + captures pointer
+    el.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    expect(el.captured.has(1)).toBe(true);
+    expect(el.classList.contains('active')).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Key repeat ignored; focused INPUT ignored; normal KeyA joins refcount
+    win.dispatchEvent(mockKeyEvent('keydown', { code: 'KeyA', repeat: true }));
+    win.dispatchEvent(mockKeyEvent('keydown', { code: 'KeyA', target: { tagName: 'INPUT' } }));
+    win.dispatchEvent(mockKeyEvent('keydown', { code: 'KeyA', ctrlKey: true }));
+    win.dispatchEvent(mockKeyEvent('keydown', { code: 'KeyA' }));
+
+    // Pointerup while KeyA is still held -> stays active, no off sent
+    el.dispatchEvent(mockPointerEvent('pointerup', { pointerId: 1 }));
+    expect(el.captured.has(1)).toBe(false);
+    expect(el.classList.contains('active')).toBe(true);
+    http.expectNone('api/write');
+
+    // visibilitychange -> hidden triggers releaseAll
+    doc.visibilityState = 'hidden';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    expect(el.classList.contains('active')).toBe(false);
+    const visOff = http.expectOne('api/write');
+    expect(visOff.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    visOff.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // pagehide sends keepalive: true
+    el.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 2, button: 0 }));
+    const onReq = http.expectOne('api/write');
+    win.dispatchEvent(new Event('pagehide'));
+    const keepaliveOff = http.expectOne('api/write');
+    expect(keepaliveOff.request.keepalive).toBe(true);
+    onReq.flush({ run_id: '1', operation: 3 });
+    keepaliveOff.flush({ run_id: '1', operation: 4 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // unbind releases only this binder's held source, never another source or control.close()
+    ctrl.press('external');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 5 });
+    await Promise.resolve();
+    await Promise.resolve();
+    el.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 3, button: 0 }));
+    expect(el.classList.contains('active')).toBe(true);
+
+    unbind();
+    unbind(); // idempotent
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(el.classList.contains('active')).toBe(false);
+    // 'external' is still holding -> no 'off' sent!
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Post-unbind events are ignored
+    win.dispatchEvent(new Event('blur'));
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    ctrl.release('external');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 6 });
+    await Promise.resolve();
+    ctrl.close();
+  });
+
+  it('unbind releases control when this binder held the only active source', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl: MomentaryControl = createMomentary(front, 'Cab.cab.horn');
+    const win = new MockWindow();
+    const doc = new MockDocument(win);
+    const el = new MockElement(doc);
+
+    const unbind = bindMomentary(ctrl, el as unknown as HTMLElement, {
+      keys: ['KeyA'],
+      keyTarget: win,
+    });
+    win.dispatchEvent(mockKeyEvent('keydown', { code: 'KeyA' }));
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    unbind();
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    ctrl.close();
+  });
+
+  it('does not dispatch a non-keepalive release if releasePointerCapture fires lostpointercapture synchronously during pagehide', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const win = new MockWindow();
+    const doc = new MockDocument(win);
+    const el = new MockElement(doc);
+    el.releasePointerCapture = (id: number) => {
+      if (el.captured.delete(id)) {
+        el.dispatchEvent(mockPointerEvent('lostpointercapture', { pointerId: id }));
+      }
+    };
+
+    const unbind = bindMomentary(ctrl, el as unknown as HTMLElement);
+    el.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // pagehide triggers clearLocalTracking -> releasePointerCapture -> synchronous lostpointercapture
+    win.dispatchEvent(new Event('pagehide'));
+    // Must send ONLY ONE write, and it must have keepalive: true
+    expect(http.requests).toHaveLength(1);
+    const req = http.expectOne('api/write');
+    expect(req.request.keepalive).toBe(true);
+    expect(req.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    req.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+
+    unbind();
+    ctrl.close();
+  });
+
+  it('isolates source tokens across multiple bindMomentary binders sharing one MomentaryControl', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const win = new MockWindow();
+    const doc = new MockDocument(win);
+    const keyTargetA = new EventTarget();
+    const keyTargetB = new EventTarget();
+    const elA = new MockElement(doc);
+    const elB = new MockElement(doc);
+
+    const unbindA = bindMomentary(ctrl, elA as unknown as HTMLElement, {
+      keys: ['Space'],
+      keyTarget: keyTargetA,
+    });
+    const unbindB = bindMomentary(ctrl, elB as unknown as HTMLElement, {
+      keys: ['Space'],
+      keyTarget: keyTargetB,
+    });
+
+    // Both binders press overlapping key 'Space' and overlapping pointerId 1
+    keyTargetA.dispatchEvent(mockKeyEvent('keydown', { code: 'Space' }));
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    keyTargetB.dispatchEvent(mockKeyEvent('keydown', { code: 'Space' }));
+    elA.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    elB.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    http.expectNone('api/write');
+
+    // Unbinding binder A releases only binder A's tokens; binder B still holds the control
+    unbindA();
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Releasing Space on binder B still keeps binder B's pointer 1 held
+    keyTargetB.dispatchEvent(mockKeyEvent('keyup', { code: 'Space' }));
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Releasing pointer 1 on binder B sends the single 'off'
+    elB.dispatchEvent(mockPointerEvent('pointerup', { pointerId: 1 }));
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+
+    unbindB();
+    ctrl.close();
+  });
+});

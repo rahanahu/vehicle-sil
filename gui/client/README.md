@@ -36,14 +36,14 @@ Where to find the built artifacts:
 
 Package subpaths (`package.json` `exports`):
 
-| Import path                        | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `@vehicle-sil/gui-client`          | High-level `connect()` / `createFront()`, `parseServerUrl()`, low-level `createClient()`, `watch()`, `watchVariables()`, `until()`, `createWaveforms()`, `createVariableEditor()`, `createCanQueryController()`, `MAX_WINDOW_ROWS`, lazy/cached CAN helpers, scenario parameter/case helpers, per-bus gate helpers (`busGateWritesForMode`, `computeBusGateState`, `discoverPeerBusGates`, `parseBusGateVariable`), `DashboardPanelProps`, `ActionError`, `WriteError`, and protocol types |
-| `@vehicle-sil/gui-client/elements` | Registers the 17 `vsil-*` custom elements; exports `pageIntent`, `setReasonText`, element classes, `VsilElementContracts`, and write-event detail types (`WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`)                                                                                                                                                                                                                                                                |
-| `@vehicle-sil/gui-client/timeline` | Registers `<vehicle-sil-timeline>` (when a DOM is present) and exports headless timeline analysis functions (`readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`) plus element, event, and model types (Node-safe)                                                                                                                                                                                        |
-| `@vehicle-sil/gui-client/react`    | Type-only JSX intrinsic element types for React 18 and 19 (no runtime dependency on `react`)                                                                                                                                                                                                                                                                                                                                                                                               |
-| `@vehicle-sil/gui-client/vue`      | Type-only `GlobalComponents` types for Vue 3 (no runtime dependency on `vue`)                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `@vehicle-sil/gui-client/svelte`   | Type-only `SvelteHTMLElements` types for Svelte 5 (no runtime dependency on `svelte`)                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Import path                        | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@vehicle-sil/gui-client`          | High-level `connect()` / `createFront()`, `parseServerUrl()`, low-level `createClient()`, `watch()`, `watchVariables()`, `until()`, `createWaveforms()`, `createVariableEditor()`, `createMomentary()`, `bindMomentary()`, `createCanQueryController()`, `MAX_WINDOW_ROWS`, lazy/cached CAN helpers, scenario parameter/case helpers, per-bus gate helpers (`busGateWritesForMode`, `computeBusGateState`, `discoverPeerBusGates`, `parseBusGateVariable`), `DashboardPanelProps`, `ActionError`, `WriteError`, and protocol types |
+| `@vehicle-sil/gui-client/elements` | Registers the 17 `vsil-*` custom elements; exports `pageIntent`, `setReasonText`, element classes, `VsilElementContracts`, and write-event detail types (`WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`)                                                                                                                                                                                                                                                                                                        |
+| `@vehicle-sil/gui-client/timeline` | Registers `<vehicle-sil-timeline>` (when a DOM is present) and exports headless timeline analysis functions (`readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`) plus element, event, and model types (Node-safe)                                                                                                                                                                                                                                |
+| `@vehicle-sil/gui-client/react`    | Type-only JSX intrinsic element types for React 18 and 19 (no runtime dependency on `react`)                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `@vehicle-sil/gui-client/vue`      | Type-only `GlobalComponents` types for Vue 3 (no runtime dependency on `vue`)                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `@vehicle-sil/gui-client/svelte`   | Type-only `SvelteHTMLElements` types for Svelte 5 (no runtime dependency on `svelte`)                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 - **Development server (Vite, `ng serve`, etc.)**: proxy `/api/`, `/vsil/`, and `/ws` to `vehicle-sil-gui` and start the server with `--dev-origin http://127.0.0.1:<port>` (optionally `--no-auth` for local development; see "[Use a development server](../../docs/gui.md#use-a-development-server)" in `docs/gui.md`).
 
@@ -168,6 +168,7 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
 - **Synchronized multi-variable watch (`watchVariables`)**: `watchVariables(front, refs, listener, { periodMs?, immediate? }?)` watches a named map of `"ECU.variable"` strings or `{ peer, name }` refs under a **single** underlying watch subscription and invokes `listener(snapshot)` once per `values` frame with `{ sim_ms, paused, values, views }` (typed as `VariableGroupSnapshot<T>`), avoiding cross-variable tearing and callback-ordering bugs. Calls `listener` immediately by default (`immediate: true`); returns an idempotent `stop()` function. Node 22+ safe and tree-shakeable.
 - **Live waveforms (`createWaveforms`)**: `createWaveforms(frontOrClient, options?)` accepts either a `Front` or a `GuiClient` and keeps ring-buffered histories (600 points per signal by default) in selection order across run resets. Pass `"ECU.variable"` strings or `{ peer, name }` `VariableRef` objects to `waves.setSignals(refs)`.
 - **Typed variable editor (`createVariableEditor`)**: `createVariableEditor(front, ref, { periodMs?, visible? }?)` binds a typed editor to `"ECU.variable"` or `{ peer, name }`, validating numeric, boolean, and enum writes against `VariableInfo` (`visible` defaults to `false`; call `editor.setVisible(true)` or pass `{ visible: true }`, and call `editor.close()` when done).
+- **Momentary press-and-hold controls (`createMomentary`, `bindMomentary`)**: `createMomentary(front, ref, { on?, off?, allowWhilePaused?, releaseOnReconnect?, periodMs?, onError? }?)` provides a DOM-independent `MomentaryControl` (`state`, `press(source?)`, `release(source?, { keepalive? }?)`, `releaseAll({ keepalive? }?)`, `close()`) with multi-source reference counting, single-slot serialized `enqueue()` writes (preventing fast-tap HTTP overtake and paused hangs), safe release on pause/close, `keepalive: true` bypass on `pagehide`, and optional same-run reconnect compensation. In browsers, `bindMomentary(control, element, { activeClass?, syncDisabled?, releaseOnPageExit?, pointerCapture?, keys?, keyTarget?, shouldHandleKey? }?)` wires pointer capture, keyboard shortcuts, `blur`/`visibilitychange`/`pagehide`, and `active`/`disabled` state sync, returning an idempotent `unbind()` function (see Recipe 6 below).
 - **Scenario case and parameter helpers**: `checkSelectionGuidance(check)`, `caseOptionsFor(scenario, variant)`, `buildScenarioParamRows(scenario, overrides, drafts)`, `parseScenarioParamText(raw, control, type, resolvedValue)`, `controlKindFor(...)`, `coerceSelectParamValue(...)`, `normalizeProvenance(...)`, `formatParamValue(...)`, and `isParamRecord(...)` (with types `SelectionGuidance`, `CaseOption`, `ParamControlKind`, `ParamProvenance`, and `ParamRow`) build typed parameter override and case-selection UIs directly from `CheckResult`.
 - **Per-bus gate helpers (`bus-gates`)**: `ECU_CONNECTED_VARIABLE`, `ECU_BUS_PREFIX`, `BUS_GATE_MODES`, `busGateVariableName(network, axis)`, `parseBusGateVariable(name)` (uses `lastIndexOf('.')` after `ecu.bus.` so dotted `<net>` names work), `isBusGateVariableName(name)`, `discoverPeerBusGates(peers)`, `discoverBusGateNetworks(peers, filter?)`, `computeBusGateState(ecuConnected, busConnected, busTx, busRx)`, and `busGateWritesForMode(network, targetMode)` (with types `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, and `BusGateFilter`) discover and control per-ECU/per-bus directional gates (`ecu.bus.<net>.{connected,tx,rx}`) via atomic multi-variable `POST /api/write` batches:
   - `'rx-cut'` (`{ connected: true, tx: true, rx: false }`, labeled `Cut RX (TX safe)`) blocks incoming frames while keeping `TX` active so receive-timeout tests do not stall sender `TxConfirmation` mailboxes. The other modes are `'connected'` (`connected=true, tx=true, rx=true`), `'tx-cut'` (`connected=true, tx=false, rx=true`), and `'disconnected'` (`connected=false, tx=true, rx=true`).
@@ -317,44 +318,31 @@ const stop = watchVariables(
 
 ### 6. Momentary UI buttons (`true -> false`) and `paused` vs `running`
 
-A momentary UI button writes `true` on press (`pointerdown`) and `false` on release (`pointerup` / `pointercancel` / `blur` / `visibilitychange`, plus `{ keepalive: true }` on `pagehide`). While `running`, `write(true)` and `write(false)` resolve as ECU steps advance. While `paused`, however, `await write(...)` waits indefinitely for a virtual-time step (`applied()` does not settle while time is stopped). Choose one of two safe patterns:
+A momentary UI button writes `on` (default `true`) while pressed and `off` (default `false`) on release. Writing this safely by hand is error-prone: fast taps can reorder concurrent `POST api/write` calls (`false` overtaken by `true`), dragging outside the button without pointer capture misses `pointerup`, tab switches (`visibilitychange`) or `pagehide` can leave the control stuck on, and awaiting `write(...)` while `paused` waits indefinitely for a virtual-time step (`applied()` does not settle while time is stopped). Choose one of two safe patterns:
 
-- **Disable while paused** (`status.run !== 'running'`): gate the button with `watch([client.status, buttonVar], ...)` and release with `enqueue(false)` if the run leaves `'running'` while held.
+- **Use `createMomentary()` + `bindMomentary()` (recommended for live buttons and pedals)**: serializes `enqueue()` writes so `on` never overtakes `off`, tracks multi-source holds (pointer + keyboard), captures pointers, releases on `blur` / `visibilitychange` / `pagehide` (`{ keepalive: true }`) and on `running -> paused` without hanging (pass `{ allowWhilePaused: true }` to allow holding while paused), and sends a compensating `off` if reconnecting to the exact same run after an offline release.
 - **Step explicitly while paused**: use `enqueue(true)` -> `client.time.step(stepMs)` -> `applied()`, then `enqueue(false)` -> `client.time.step(stepMs)` -> `applied()` (or schedule both edges with `atMs` + `runUntil()` as in Recipe 3).
 
 ```ts
-import { connect, watch } from '@vehicle-sil/gui-client';
+import { bindMomentary, connect, createMomentary } from '@vehicle-sil/gui-client';
 
 const client = await connect();
-const horn = client.variable('Cab.cab.horn');
-let pressed = false;
 
-// Option A: disable momentary press-and-hold while paused (avoids hanging write())
-watch([client.status, horn], (status, view) => {
-  button.disabled = !view.can_write || status.run !== 'running';
-  if (pressed && status.run !== 'running') {
-    pressed = false;
-    void horn.enqueue(false).catch(() => undefined);
-  }
+// Option A: press-and-hold momentary control (pointer capture, keyboard, page-exit, serialization, paused release)
+const hornControl = createMomentary(client, 'Cab.cab.horn', {
+  // Custom values work for pedals/enums too, e.g. { on: 100, off: 0 }
+  on: true,
+  off: false,
+  onError: (error) => console.error(error.code, error.message),
 });
-
-button.addEventListener('pointerdown', () => {
-  if (button.disabled) return;
-  pressed = true;
-  void horn.write(true).catch(() => undefined);
+const unbind = bindMomentary(hornControl, button, {
+  keys: ['Space'],
+  activeClass: 'active',
 });
-
-const release = (keepalive = false) => {
-  if (!pressed) return;
-  pressed = false;
-  void horn.write(false, keepalive ? { keepalive: true } : undefined).catch(() => undefined);
-};
-button.addEventListener('pointerup', () => release());
-button.addEventListener('pointercancel', () => release());
-window.addEventListener('blur', () => release());
-window.addEventListener('pagehide', () => release(true));
+// When unmounting: unbind(); hornControl.close();
 
 // Option B: drive a momentary pulse explicitly while paused
+const horn = client.variable('Cab.cab.horn');
 async function pulseWhilePaused(stepMs: number): Promise<void> {
   const on = await horn.enqueue(true);
   await client.time.step(stepMs);
