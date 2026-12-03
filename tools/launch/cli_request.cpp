@@ -706,4 +706,39 @@ ParsedTest build_test_options(const cli::Args& args, const RequestEnv& env)
     return {std::move(options), args.flag("json")};
 }
 
+launch::MonitorRequest build_monitor_request(const cli::Args& args)
+{
+    if (!args.positionals().empty())
+    {
+        throw cli::UsageError("monitor takes no positional arguments (got '" + args.positionals().front() + "')");
+    }
+    launch::MonitorRequest request;
+    request.registry_uri = args.str("registry", "");
+    request.mutable_can_networks() = args.all("network");
+    if (args.has("name"))
+    {
+        request.participant_name = args.str("name", "");
+        if (request.participant_name.empty())
+        {
+            throw cli::UsageError("--name must not be empty");
+        }
+    }
+    request.json = args.flag("json");
+    request.stdin_commands = args.flag("stdin-commands");
+    if (args.has("timeout-ms"))
+    {
+        const auto count = args.millis("timeout-ms", std::chrono::milliseconds(0)).count();
+        if (count < 1 || count > launch::kMaxMonitorTimeoutMs)
+        {
+            throw cli::UsageError("--timeout-ms must be between 1 and " + std::to_string(launch::kMaxMonitorTimeoutMs));
+        }
+        request.timeout_ms = std::chrono::milliseconds(count);
+    }
+    if (const auto err = launch::validate_monitor_request(request))
+    {
+        throw cli::UsageError(*err);
+    }
+    return request;
+}
+
 } // namespace vehicle_sil::launch_cli

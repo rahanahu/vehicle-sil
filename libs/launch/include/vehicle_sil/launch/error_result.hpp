@@ -21,6 +21,7 @@ enum class CommandKind {
   Run,
   Test,
   Connections,
+  Monitor,
 };
 
 /// The JSON (result "usage") that a wrong command line gets: the form of

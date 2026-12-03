@@ -35,7 +35,7 @@ target_compile_definitions(vehicle_sil_core_tests PRIVATE
 add_test(NAME core.silkit_configuration_defaults
          COMMAND ${CMAKE_COMMAND}
                  -DDIRS=${PROJECT_SOURCE_DIR}/libs,${PROJECT_SOURCE_DIR}/tools,${PROJECT_SOURCE_DIR}/bridges,${PROJECT_SOURCE_DIR}/tests
-                 -DEXCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/configuration_fixtures,${PROJECT_SOURCE_DIR}/tests/launch/standard_silkit_dual_bus_peer
+                 -DEXCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/configuration_fixtures,${PROJECT_SOURCE_DIR}/tests/launch/standard_silkit_dual_bus_peer,${PROJECT_SOURCE_DIR}/tests/launch/silkit_can_demo_peer
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckSilKitConfiguration.cmake)
 add_test(NAME core.silkit_configuration_check_rejects_a_direct_text
          COMMAND ${CMAKE_COMMAND} -DDIRS=${CMAKE_CURRENT_SOURCE_DIR}/configuration_fixtures/direct

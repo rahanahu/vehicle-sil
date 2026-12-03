@@ -25,6 +25,7 @@ enum class Subcommand
     Serve,
     Test,
     Connections,
+    Monitor,
     Version,
 };
 

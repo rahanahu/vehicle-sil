@@ -7,6 +7,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
   PREFIX launch LABELS unit launch TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   NO_BATCH_SOURCES
     test_batch.cpp
+    test_can_monitor.cpp
     test_check_parallel.cpp
     test_check_reports.cpp
     test_config_executables.cpp
@@ -24,6 +25,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_traffic.cpp
   SOURCES
     test_batch.cpp
+    test_can_monitor.cpp
     test_check_parallel.cpp
     test_check_reports.cpp
     test_cli_request.cpp
@@ -72,6 +74,52 @@ add_test(NAME standard_silkit_dual_bus_peer.no_vehicle_sil_includes
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
 set_tests_properties(standard_silkit_dual_bus_peer.no_vehicle_sil_includes PROPERTIES
                      LABELS "unit;launch" TIMEOUT 60)
+
+# Standalone pure-SIL-Kit CAN FD writer/reader demo fixture (zero vehicle_sil headers or libs).
+add_executable(silkit_can_demo_peer silkit_can_demo_peer/main.cpp)
+target_link_libraries(silkit_can_demo_peer PRIVATE SilKit::SilKit)
+set_target_properties(silkit_can_demo_peer PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF)
+vehicle_sil_set_warnings(silkit_can_demo_peer)
+vehicle_sil_copy_runtime_dlls(silkit_can_demo_peer)
+
+add_test(NAME silkit_can_demo_peer.no_vehicle_sil_includes
+         COMMAND ${CMAKE_COMMAND}
+                 -DROOT=${PROJECT_SOURCE_DIR}
+                 -DDIR=tests/launch/silkit_can_demo_peer
+                 -DFORBIDDEN_PREFIXES=vehicle_sil/
+                 -DONLY_PREFIXES=ON
+                 -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
+set_tests_properties(silkit_can_demo_peer.no_vehicle_sil_includes PROPERTIES
+                     LABELS "unit;launch" TIMEOUT 60)
+
+if(TARGET vehicle_sil_launch AND TARGET sil-kit-registry AND TARGET sil-kit-system-controller)
+  add_executable(vehicle_sil_launch_can_monitor_tests can_monitor_tests.cpp)
+  target_include_directories(vehicle_sil_launch_can_monitor_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/process)
+  target_link_libraries(vehicle_sil_launch_can_monitor_tests PRIVATE vehicle_sil_test_process)
+  vehicle_sil_target_defaults(vehicle_sil_launch_can_monitor_tests)
+  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_can_monitor_tests)
+  add_dependencies(vehicle_sil_launch_can_monitor_tests
+    vehicle_sil_launch
+    silkit_can_demo_peer
+    sil-kit-registry
+    sil-kit-system-controller)
+  add_custom_target(can_monitor_tests DEPENDS vehicle_sil_launch_can_monitor_tests)
+  vehicle_sil_add_scenario_tests(vehicle_sil_launch_can_monitor_tests
+    PREFIX launch_can_monitor LABELS integration launch TIMEOUT 180
+    WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/can_monitor
+    SCENARIOS
+      autonomous_late_join
+      autonomous_pre_start
+      clean_shutdown
+      coordinated_sync
+    ARGS --launch $<TARGET_FILE:vehicle_sil_launch>
+         --peer $<TARGET_FILE:silkit_can_demo_peer>
+         --registry $<TARGET_FILE:sil-kit-registry>
+         --system-controller $<TARGET_FILE:sil-kit-system-controller>)
+endif()
 
 # The tests of the units below the launcher's library are in tests/config, tests/scenario and tests/runner, with
 # the same test names (launch.<test>): the helpers that both sides use are headers there
@@ -134,7 +182,8 @@ set(_launch_output_headers vehicle_sil/launch/events vehicle_sil/launch/run_sink
                            vehicle_sil/launch/control_metrics_format vehicle_sil/launch/error_result)
 set(_launch_endpoint_headers vehicle_sil/launch/command_input)
 set(_launch_usecase_headers vehicle_sil/launch/run. vehicle_sil/launch/serve. vehicle_sil/launch/execution_runtime.
-                            vehicle_sil/launch/connections vehicle_sil/launch/test vehicle_sil/launch/checked)
+                            vehicle_sil/launch/monitor. vehicle_sil/launch/connections vehicle_sil/launch/test
+                            vehicle_sil/launch/checked)
 set(_launch_include_check ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DONLY_PREFIXES=ON)
 set(_launch_include_script -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
 
@@ -163,7 +212,7 @@ _launch_part_test(format_boundary format "run_sink.hpp;timeline_format.hpp;contr
     probe/ endpoints/ usecases/)
 # usecases/ has no limit on the other parts, but it reaches no SIL Kit header: the SIL Kit parts of a run are
 # behind the runner.
-_launch_part_test(usecases_boundary usecases "run.hpp;serve.hpp;execution_runtime.hpp;test.hpp;connections.hpp;checked.hpp" ${_launch_silkit_prefixes})
+_launch_part_test(usecases_boundary usecases "run.hpp;serve.hpp;execution_runtime.hpp;monitor.hpp;test.hpp;connections.hpp;checked.hpp" ${_launch_silkit_prefixes})
 _launch_part_test(endpoints_boundary endpoints "command_input.hpp"
     ${_launch_silkit_prefixes} ${_launch_probe_headers} vehicle_sil/launch/timeline_format vehicle_sil/launch/control_metrics_format probe/ format/)
 # Every header and source of libs/launch includes no SIL Kit header, directly or indirectly, and of

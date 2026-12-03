@@ -35,6 +35,7 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
     CHECK(parse_subcommand("serve") == Subcommand::Serve);
     CHECK(parse_subcommand("test") == Subcommand::Test);
     CHECK(parse_subcommand("connections") == Subcommand::Connections);
+    CHECK(parse_subcommand("monitor") == Subcommand::Monitor);
     CHECK(parse_subcommand("version") == Subcommand::Version);
     CHECK(!parse_subcommand("").has_value());
     CHECK(!parse_subcommand("CHECK").has_value());
@@ -48,6 +49,7 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
     CHECK(command_kind(Subcommand::Serve) == launch::CommandKind::Run);
     CHECK(command_kind(Subcommand::Test) == launch::CommandKind::Test);
     CHECK(command_kind(Subcommand::Connections) == launch::CommandKind::Connections);
+    CHECK(command_kind(Subcommand::Monitor) == launch::CommandKind::Monitor);
 
     CHECK(contains(usage_hint(Subcommand::None), "vehicle_sil_launch <command>"));
     CHECK(contains(usage_hint(Subcommand::Check), "vehicle_sil_launch check"));
@@ -55,6 +57,7 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
     CHECK(contains(usage_hint(Subcommand::Serve), "vehicle_sil_launch serve"));
     CHECK(contains(usage_hint(Subcommand::Test), "vehicle_sil_launch test"));
     CHECK(contains(usage_hint(Subcommand::Connections), "vehicle_sil_launch connections"));
+    CHECK(contains(usage_hint(Subcommand::Monitor), "vehicle_sil_launch monitor"));
     CHECK(contains(usage_hint(Subcommand::Version), "vehicle_sil_launch version"));
 }
 
@@ -74,10 +77,14 @@ TEST_CASE(cli_spec_help_text_and_features_reflect_control_server_flag)
 
     // Non-control subcommands have identical help regardless of control server build flag.
     for (const Subcommand sub :
-         {Subcommand::None, Subcommand::Check, Subcommand::Test, Subcommand::Connections, Subcommand::Version})
+         {Subcommand::None, Subcommand::Check, Subcommand::Test, Subcommand::Connections, Subcommand::Monitor,
+          Subcommand::Version})
     {
         check_text(help_text(sub, true), help_text(sub, false), "help_text");
     }
+    CHECK(contains(help_text(Subcommand::Monitor, true), "--registry <uri>"));
+    CHECK(contains(help_text(Subcommand::Monitor, true), "--network <name>"));
+    CHECK(contains(help_text(Subcommand::Monitor, true), "--stdin-commands"));
 
     CHECK(build_features(false).empty());
     const auto features = build_features(true);

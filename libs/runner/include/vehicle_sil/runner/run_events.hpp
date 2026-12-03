@@ -48,6 +48,7 @@ struct CapturedCanFrame
     static constexpr std::uint8_t kFlagExtended = 1u << 0;
     static constexpr std::uint8_t kFlagRtr = 1u << 1;
     static constexpr std::uint8_t kFlagFd = 1u << 2;
+    static constexpr std::uint8_t kFlagUntimed = 1u << 3;
 
     SimTime at{};
     std::uint64_t seq = 0; ///< canonical 1-based monotonic frame_seq from CanRingLog (0 if unset)
@@ -61,6 +62,7 @@ struct CapturedCanFrame
     [[nodiscard]] constexpr bool extended() const noexcept { return (flags & kFlagExtended) != 0; }
     [[nodiscard]] constexpr bool rtr() const noexcept { return (flags & kFlagRtr) != 0; }
     [[nodiscard]] constexpr bool fd() const noexcept { return (flags & kFlagFd) != 0; }
+    [[nodiscard]] constexpr bool untimed() const noexcept { return (flags & kFlagUntimed) != 0; }
 };
 static_assert(std::is_trivially_copyable_v<CapturedCanFrame>);
 
