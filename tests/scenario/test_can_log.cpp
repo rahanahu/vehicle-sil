@@ -1066,6 +1066,10 @@ TEST_CASE(can_log_requested_evicted_from_ns_and_boundary_parity)
             q1_zero.after_seq = 0;
             CHECK(src.query(q1_zero).requested_evicted);
 
+            CanQueryRequest q1_last_evicted;
+            q1_last_evicted.after_seq = sum.retention.total_frames - 1;
+            CHECK(src.query(q1_last_evicted).requested_evicted);
+
             CanQueryRequest q2;
             q2.before_seq = 50;
             CHECK(src.query(q2).requested_evicted);
@@ -1074,10 +1078,15 @@ TEST_CASE(can_log_requested_evicted_from_ns_and_boundary_parity)
             q3.filter.from_ns = 0;
             CHECK(src.query(q3).requested_evicted);
 
-            // Unbounded query, inverted time range, before_seq == 0, and UINT64_MAX stay false.
+            // Unbounded, tailing at/past total_frames, empty/inverted seq ranges, impossible filters, and UINT64_MAX stay false.
             CHECK(!src.query(CanQueryRequest{}).requested_evicted);
 
+            CanQueryRequest q_at_total;
+            q_at_total.after_seq = sum.retention.total_frames;
+            CHECK(!src.query(q_at_total).requested_evicted);
+
             CanQueryRequest q_inv;
+            q_inv.after_seq = 0;
             q_inv.filter.from_ns = 50'000'000LL;
             q_inv.filter.to_ns = 10'000'000LL;
             CHECK(!src.query(q_inv).requested_evicted);
@@ -1085,6 +1094,26 @@ TEST_CASE(can_log_requested_evicted_from_ns_and_boundary_parity)
             CanQueryRequest q_bzero;
             q_bzero.before_seq = 0;
             CHECK(!src.query(q_bzero).requested_evicted);
+
+            CanQueryRequest q_bone;
+            q_bone.before_seq = 1;
+            CHECK(!src.query(q_bone).requested_evicted);
+
+            CanQueryRequest q_inv_seq;
+            q_inv_seq.after_seq = 50;
+            q_inv_seq.before_seq = 10;
+            CHECK(!src.query(q_inv_seq).requested_evicted);
+
+            CanQueryRequest q_imp_da;
+            q_imp_da.filter.das = {0x10u};
+            q_imp_da.filter.da_kind = CanDaKind::None;
+            q_imp_da.filter.from_ns = 0;
+            CHECK(!src.query(q_imp_da).requested_evicted);
+
+            CanQueryRequest q_imp_net;
+            q_imp_net.filter.can_networks = {"NO_SUCH_NET"};
+            q_imp_net.after_seq = 0;
+            CHECK(!src.query(q_imp_net).requested_evicted);
 
             CanQueryRequest q_max;
             q_max.after_seq = std::numeric_limits<std::uint64_t>::max();
@@ -1527,5 +1556,49 @@ TEST_CASE(can_log_has_more_false_positive_guard_and_scan_limit)
         CHECK(br_after.buckets.empty());
         CHECK(br_after.complete);
         CHECK(!br_after.approximate);
+    }
+
+    // 6. Approximate buckets() decodes only straddling boundary chunks for explicit [from_ns, to_ns] sub-windows,
+    //    eliminating out-of-window overcount and seq leakage while keeping interior chunks header-only.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 1024 * 1024;
+        opts.chunk_target_bytes = 256; // 11 x 24-byte frames per chunk
+        CanRingLog ring({"CAN0"}, opts);
+        for (int i = 0; i < 44; ++i)
+        {
+            // Timestamps 0 ms, 1 ms, ..., 43 ms across 4 chunks: [0..10], [11..21], [22..32], [33..43].
+            ring.append(from_ns(static_cast<std::int64_t>(i) * 1'000'000LL), 0, 0x100u, false, false, false, 8,
+                        payload);
+        }
+        ring.close();
+        CHECK_EQ(ring.summary().retention.chunk_count, std::uint32_t{4});
+
+        // Sub-window [5 ms, 37 ms]: chunks 0 and 3 straddle (decoded), chunks 1 and 2 are interior (header-only).
+        // Exact frames in [5 ms, 37 ms] = 33 frames (seq 6..38).
+        CanBucketsRequest bq;
+        bq.from_ns = 5'000'000LL;
+        bq.to_ns = 37'000'000LL;
+        bq.bucket_count = 8;
+        bq.exact = false;
+        const CanBucketsResult br = ring.buckets(bq);
+        CHECK(br.approximate);
+        CHECK(br.complete);
+        CHECK_EQ(br.scanned_chunks, std::uint32_t{2});
+        std::uint64_t total = 0;
+        std::uint64_t min_seq = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t max_seq = 0;
+        for (const CanBucket& b : br.buckets)
+        {
+            total += b.count;
+            if (b.count > 0)
+            {
+                min_seq = std::min(min_seq, b.first_seq);
+                max_seq = std::max(max_seq, b.last_seq);
+            }
+        }
+        CHECK_EQ(total, std::uint64_t{33});
+        CHECK_EQ(min_seq, std::uint64_t{6});
+        CHECK_EQ(max_seq, std::uint64_t{38});
     }
 }

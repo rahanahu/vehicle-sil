@@ -664,14 +664,30 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
     {
         return res;
     }
+    if (req.before_seq && *req.before_seq == 0)
+    {
+        return res;
+    }
+
+    const std::uint64_t req_min_seq = req.after_seq ? (*req.after_seq + 1) : std::uint64_t{1};
+    const std::uint64_t req_max_seq =
+        req.before_seq ? (*req.before_seq - 1) : std::numeric_limits<std::uint64_t>::max();
+    if (req_min_seq > req_max_seq)
+    {
+        return res;
+    }
+
+    const CompiledFilter cf = CompiledFilter::compile(req.filter, networks);
+    if (cf.impossible)
+    {
+        return res;
+    }
 
     if (retention.dropped_frames > 0)
     {
-        const bool valid_from_ns =
-            req.filter.from_ns && (!req.filter.to_ns || *req.filter.from_ns <= *req.filter.to_ns);
         if (retention.retained_frames == 0)
         {
-            if (req.after_seq || (req.before_seq && *req.before_seq > 0) || valid_from_ns)
+            if ((req.after_seq && *req.after_seq < retention.total_frames) || req.before_seq || req.filter.from_ns)
             {
                 res.requested_evicted = true;
             }
@@ -682,11 +698,11 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
             {
                 res.requested_evicted = true;
             }
-            if (req.before_seq && *req.before_seq > 0 && *req.before_seq <= retention.oldest_seq)
+            if (req.before_seq && *req.before_seq <= retention.oldest_seq)
             {
                 res.requested_evicted = true;
             }
-            if (valid_from_ns && retention.oldest_at_ns && *req.filter.from_ns < *retention.oldest_at_ns)
+            if (req.filter.from_ns && retention.oldest_at_ns && *req.filter.from_ns < *retention.oldest_at_ns)
             {
                 res.requested_evicted = true;
             }
@@ -698,26 +714,8 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
         return res;
     }
 
-    const CompiledFilter cf = CompiledFilter::compile(req.filter, networks);
-    if (cf.impossible)
-    {
-        return res;
-    }
-
-    std::uint64_t min_seq = retention.oldest_seq;
-    if (req.after_seq)
-    {
-        min_seq = std::max(min_seq, *req.after_seq + 1);
-    }
-    std::uint64_t max_seq = retention.latest_seq;
-    if (req.before_seq)
-    {
-        if (*req.before_seq == 0)
-        {
-            return res;
-        }
-        max_seq = std::min(max_seq, *req.before_seq - 1);
-    }
+    const std::uint64_t min_seq = std::max(retention.oldest_seq, req_min_seq);
+    const std::uint64_t max_seq = std::min(retention.latest_seq, req_max_seq);
     if (min_seq > max_seq)
     {
         return res;
@@ -986,11 +984,17 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
         return res;
     }
 
-    // Fast header-only approximate path when unfiltered and exact is not requested.
+    const std::uint32_t scan_limit =
+        req.scan_limit_chunks == 0 ? kMaxCanScanLimitChunks : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
+
+    // Fast header-only approximate path for interior chunks when unfiltered and exact is not requested;
+    // decode only boundary chunks that straddle explicit [range_from, range_to] so sub-window counts
+    // and first_seq/last_seq never include out-of-window frames.
     if (!req.exact && !req.filter.has_frame_filter() && !req.after_seq.has_value())
     {
         res.approximate = true;
         res.complete = true;
+        std::vector<std::uint8_t> scratch;
         for (std::size_t ci = 0; ci < chunk_count; ++ci)
         {
             const CanChunkHeader& hdr = get_header(ci);
@@ -999,27 +1003,66 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
                 ++res.skipped_chunks;
                 continue;
             }
-            const std::uint32_t first_b = bucket_index_for(std::max(hdr.min_at_ns, range_from));
-            const std::uint32_t last_b = bucket_index_for(std::min(hdr.max_at_ns, range_to));
-            const std::uint32_t num_b = last_b - first_b + 1;
-            const std::uint64_t per = hdr.frame_count / num_b;
-            const std::uint64_t rem = hdr.frame_count % num_b;
-            for (std::uint32_t b = first_b; b <= last_b; ++b)
+            if (hdr.min_at_ns >= range_from && hdr.max_at_ns <= range_to)
             {
-                const std::uint64_t add = per + ((b - first_b) < rem ? 1u : 0u);
-                if (add == 0)
+                const std::uint32_t first_b = bucket_index_for(hdr.min_at_ns);
+                const std::uint32_t last_b = bucket_index_for(hdr.max_at_ns);
+                const std::uint32_t num_b = last_b - first_b + 1;
+                const std::uint64_t per = hdr.frame_count / num_b;
+                const std::uint64_t rem = hdr.frame_count % num_b;
+                for (std::uint32_t b = first_b; b <= last_b; ++b)
+                {
+                    const std::uint64_t add = per + ((b - first_b) < rem ? 1u : 0u);
+                    if (add == 0)
+                    {
+                        continue;
+                    }
+                    CanBucket& bucket = res.buckets[b];
+                    bucket.count += add;
+                    if (bucket.first_seq == 0 || hdr.first_seq < bucket.first_seq)
+                    {
+                        bucket.first_seq = hdr.first_seq;
+                    }
+                    if (hdr.last_seq() > bucket.last_seq)
+                    {
+                        bucket.last_seq = hdr.last_seq();
+                    }
+                }
+                continue;
+            }
+            if (res.scanned_chunks >= scan_limit)
+            {
+                res.complete = false;
+                res.cursor_seq = hdr.first_seq > 0 ? std::optional<std::uint64_t>(hdr.first_seq - 1) : std::nullopt;
+                break;
+            }
+            ++res.scanned_chunks;
+            const std::span<const std::uint8_t> payload = get_payload(ci, scratch);
+            std::size_t off = 0;
+            for (std::uint32_t r = 0; r < hdr.frame_count; ++r)
+            {
+                const std::uint64_t seq = hdr.first_seq + r;
+                CanFrameRecord rec{};
+                std::size_t next_off = 0;
+                if (!decode_record_at(payload, off, seq, rec, next_off))
+                {
+                    break;
+                }
+                off = next_off;
+                if (rec.at_ns < range_from || rec.at_ns > range_to)
                 {
                     continue;
                 }
+                const std::uint32_t b = bucket_index_for(rec.at_ns);
                 CanBucket& bucket = res.buckets[b];
-                bucket.count += add;
-                if (bucket.first_seq == 0 || hdr.first_seq < bucket.first_seq)
+                ++bucket.count;
+                if (bucket.first_seq == 0 || seq < bucket.first_seq)
                 {
-                    bucket.first_seq = hdr.first_seq;
+                    bucket.first_seq = seq;
                 }
-                if (hdr.last_seq() > bucket.last_seq)
+                if (seq > bucket.last_seq)
                 {
-                    bucket.last_seq = hdr.last_seq();
+                    bucket.last_seq = seq;
                 }
             }
         }
@@ -1033,8 +1076,6 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
         res.complete = true;
         return res;
     }
-    const std::uint32_t scan_limit =
-        req.scan_limit_chunks == 0 ? kMaxCanScanLimitChunks : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
     const std::uint64_t min_seq = req.after_seq ? (*req.after_seq + 1) : retention.oldest_seq;
 
     std::vector<std::uint8_t> scratch;

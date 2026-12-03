@@ -773,6 +773,12 @@ def test_can_trace_store_canonical_seqs_query_and_buckets() -> None:
     assert b["from_ms"] == 20.0 and b["to_ms"] == 40.0
     assert sum(item["count"] for item in b["buckets"]) == 3
 
+    # Impossible filters short-circuit with scanned_chunks == 0 and requested_evicted == False
+    q_imp = store.query(das=[0x10], da_kind="none", after_seq=50)
+    assert q_imp["items"] == []
+    assert q_imp["scanned_chunks"] == 0 and q_imp["total_chunks_in_range"] == 0
+    assert q_imp["requested_evicted"] is False
+
     # All-evicted store (dropped_frames > 0, retained_frames == 0): requested_evicted & empty buckets parity
     evicted_store = CanTraceStore(
         record_can=True, supported=True, limits=CanLimits(max_frames=0, max_frames_per_network=0)
@@ -783,6 +789,12 @@ def test_can_trace_store_canonical_seqs_query_and_buckets() -> None:
     assert evicted_store.query(before_seq=5, direction="backward")["requested_evicted"] is True
     assert evicted_store.query(from_ns=0)["requested_evicted"] is True
     assert evicted_store.query()["requested_evicted"] is False
+    assert evicted_store.query(after_seq=1)["requested_evicted"] is False
+    assert evicted_store.query(after_seq=(1 << 64) - 1)["requested_evicted"] is False
+    assert evicted_store.query(before_seq=1, direction="backward")["requested_evicted"] is False
+    assert evicted_store.query(after_seq=50, before_seq=10)["requested_evicted"] is False
+    assert evicted_store.query(after_seq=0, from_ns=50_000_000, to_ns=10_000_000)["requested_evicted"] is False
+    assert evicted_store.query(networks=["NO_SUCH_NET"], after_seq=0)["requested_evicted"] is False
     ev_bk = evicted_store.buckets(bucket_count=4)
     C.CanBucketsResponse.model_validate(ev_bk)
     assert ev_bk["buckets"] == [] and ev_bk["approximate"] is False and ev_bk["complete"] is True

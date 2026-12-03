@@ -739,16 +739,24 @@ class CanLogUnitTest(unittest.TestCase):
 
                 self.assertTrue(r.query(after_seq=0)["requested_evicted"])
                 self.assertTrue(r.query(after_seq=1)["requested_evicted"])
+                self.assertTrue(r.query(after_seq=119)["requested_evicted"])
                 self.assertTrue(r.query(before_seq=50, direction="backward")["requested_evicted"])
                 self.assertTrue(r.query(from_ms=0.0)["requested_evicted"])
+                # Unbounded, tailing at/past total_frames, UINT64_MAX, empty/inverted seq ranges, and impossible filters -> False.
                 self.assertFalse(r.query()["requested_evicted"])
+                self.assertFalse(r.query(after_seq=120)["requested_evicted"])
+                self.assertFalse(r.query(after_seq=(1 << 64) - 1)["requested_evicted"])
+                self.assertFalse(r.query(before_seq=1, direction="backward")["requested_evicted"])
+                self.assertFalse(r.query(after_seq=50, before_seq=10)["requested_evicted"])
+                self.assertFalse(r.query(da=0x10, da_kind="none", from_ms=0.0)["requested_evicted"])
+                self.assertFalse(r.query(network="NO_SUCH_NET", after_seq=0)["requested_evicted"])
 
                 b_ev = r.buckets(bucket_count=10)
                 self.assertEqual(b_ev["buckets"], [])
                 self.assertFalse(b_ev["approximate"])
                 self.assertTrue(b_ev["complete"])
 
-            # 3. O(chunks) header-only approximate buckets() never reads payloads; exact=True does.
+            # 3. O(chunks) header-only approximate buckets() never reads interior payloads; exact=True always does.
             multi_bucket_chunks = [
                 [_RawFrame(at_ns=i * 1_000_000, net_idx=0, can_id=0x100, data=b"\xAA" * 8) for i in range(10)],
                 [_RawFrame(at_ns=(10 + i) * 1_000_000, net_idx=0, can_id=0x100, data=b"\xBB" * 8) for i in range(10)],
@@ -761,17 +769,59 @@ class CanLogUnitTest(unittest.TestCase):
             raw[264] ^= 0xFF
             p_corrupt_payload.write_bytes(bytes(raw))
             with CanLogReader(p_corrupt_payload) as r:
-                # Default exact=False uses headers only -> succeeds without triggering CRC-32 error.
+                # Default exact=False over full range uses headers only -> succeeds without triggering CRC-32 error.
                 b_approx = r.buckets(bucket_count=10)
                 self.assertTrue(b_approx["approximate"])
                 self.assertTrue(b_approx["complete"])
                 self.assertEqual(sum(x["count"] for x in b_approx["buckets"]), 20)
-                # exact=True reads chunk payloads -> detects CRC-32 mismatch.
-                with self.assertRaisesRegex(CanLogError, "CRC-32 mismatch"):
-                    r.buckets(bucket_count=10, exact=True)
+                # exact=True ALWAYS reads chunk payloads (even when bucket_count=1 so every chunk fits in 1 bucket).
+                for bc in (1, 10):
+                    with self.assertRaisesRegex(CanLogError, "CRC-32 mismatch"):
+                        r.buckets(bucket_count=bc, exact=True)
                 # Invalid exact type rejected.
                 with self.assertRaises(CanLogError):
                     r.buckets(bucket_count=10, exact="yes")  # type: ignore[arg-type]
+
+            # 4. B1 + OCD-1: exact=True & after_seq honor scan_limit_chunks even when chunks fit in 1 bucket;
+            #    default scan_limit_chunks caps at 256; sub-window approximate buckets clip straddling boundary chunks.
+            ten_chunks = [
+                [_RawFrame(at_ns=(c * 10 + i) * 1_000_000, net_idx=0, can_id=0x100, data=b"\x01") for i in range(10)]
+                for c in range(10)
+            ]
+            p_ten = write_test_canlog(pathlib.Path(tmp) / "ten_chunks.canlog", ["CAN0"], ten_chunks)
+            with CanLogReader(p_ten) as r:
+                b_lim = r.buckets(bucket_count=10, exact=True, scan_limit_chunks=2)
+                self.assertFalse(b_lim["approximate"])
+                self.assertFalse(b_lim["complete"])
+                self.assertEqual(b_lim["cursor_seq"], 20)
+                self.assertEqual(sum(x["count"] for x in b_lim["buckets"]), 20)
+
+                b_after = r.buckets(bucket_count=10, after_seq=0, scan_limit_chunks=2)
+                self.assertFalse(b_after["approximate"])
+                self.assertFalse(b_after["complete"])
+                self.assertEqual(b_after["cursor_seq"], 20)
+
+                # Sub-window [5 ms, 24 ms] straddles chunk 0 [0..9ms] and chunk 2 [20..29ms] with chunk 1 interior:
+                # exact count in [5..24 ms] = 20 frames (seq 6..25), zero out-of-window frames or seqs!
+                b_sub = r.buckets(from_ms=5.0, to_ms=24.0, bucket_count=5)
+                self.assertTrue(b_sub["approximate"])
+                self.assertTrue(b_sub["complete"])
+                self.assertEqual(sum(x["count"] for x in b_sub["buckets"]), 20)
+                non_empty = [x for x in b_sub["buckets"] if x["count"] > 0]
+                self.assertEqual(min(x["first_seq"] for x in non_empty), 6)
+                self.assertEqual(max(x["last_seq"] for x in non_empty), 25)
+
+            # Default scan_limit_chunks cap (256) matches C++ on >256 chunks.
+            c260 = [
+                [_RawFrame(at_ns=c * 1_000_000, net_idx=0, can_id=0x100, data=b"\x01")]
+                for c in range(260)
+            ]
+            p_260 = write_test_canlog(pathlib.Path(tmp) / "c260.canlog", ["CAN0"], c260)
+            with CanLogReader(p_260) as r:
+                b_260 = r.buckets(bucket_count=10, exact=True)
+                self.assertFalse(b_260["complete"])
+                self.assertEqual(b_260["cursor_seq"], 256)
+                self.assertEqual(sum(x["count"] for x in b_260["buckets"]), 256)
 
 
 if __name__ == "__main__":
