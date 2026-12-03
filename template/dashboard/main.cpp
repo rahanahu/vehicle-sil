@@ -23,7 +23,7 @@ public:
         node.on_message(my_ecus::kEngineSpeed, [this](const j1939::Message& m) {
             rpm_ = my_ecus::decode_speed(m.data);
             ++received_;
-            last_ = m.time;
+            last_ = m.time; // bus arrival (sender step) timestamp, not the receiver's current step `now`
         });
         ecu.set_agent_options({.sample_period = 5ms});
         ecu.output("dashboard.engine_speed", &rpm_, {.unit = "rpm", .description = "the speed shown"});

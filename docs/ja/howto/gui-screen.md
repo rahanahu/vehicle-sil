@@ -280,6 +280,8 @@ rm token.header
 
 この要求への答え（`{"instance": "...", "run_id": "..."}`）は、サーバーがその実行への停止要求を受け付けたことを言うだけです。実行が終わるのは数秒後です（`GET $BASE/api/session` の `session` の `state` が `"ended"` になります）。そのあと、Ctrl+C で GUI サーバーを止めます。
 
+テストスクリプトから `vehicle-sil-gui` を起動するときは `--no-browser --json` を付け、標準出力の 1 行目だけから `{ url, port, pid }` を読み取り、プロセスグループへ `SIGTERM` を送って停止します（[ビルド済みのツールの起動スクリプト](../gui.md#ビルド済みのツールの起動スクリプト) を参照）。
+
 ### うまくいかないとき
 
 | 症状 | 原因 | 直し方 |
@@ -331,6 +333,39 @@ document.querySelector('#save').addEventListener('click', () => {
 
 - `<vsil-connect>` は、ファイルから読んだ先を書かれたとおりに出します。GUI サーバーは、そのネットワークの最後の一覧にある先だけを受けるので、開始の前に選択を開いてください。一覧にない先は SIL Kit だけに戻り、選択の下に、どの先をなぜ戻したかの 1 行が出ます。一覧がないと、開始は `target-not-listed` で断られます。
 - 要求ファイルの `scenario` は構成ファイルのディレクトリからのパスです。GUI サーバーは、代わりにシナリオの一覧のパスを受けます（`<vsil-scenario-select>` が書きます）。
+
+## スクリプトだけの最小構成（`gui_starter` や `<vsil-*>` を使わない場合）
+
+`gui_starter` のコピーや `<vsil-*>` 要素を使わず素の HTML と JavaScript で画面を作る場合は、スクリプトを別ファイル（`web/app.js` など）に置き、`<script type="module" src="app.js"></script>` で読み込みます。GUI サーバーの CSP は `script-src 'self'` を強制するため、インラインの `<script>` やイベント属性（`onclick="..."`）はブロックされます。
+
+`/vsil/vehicle-sil-gui-client.mjs` を使って `web/app.js` を書きます。
+
+```js
+import { connect, watch } from '/vsil/vehicle-sil-gui-client.mjs';
+
+const client = await connect();
+
+watch([client.status, client.controls], (status, controls) => {
+  document.querySelector('#status').textContent = `${status.run} (${status.link})`;
+  document.querySelector('#start').disabled = !controls.start.ok;
+});
+
+document.querySelector('#start').addEventListener('click', () => {
+  client.run.start().catch(() => undefined);
+});
+
+watch(client.variable('Engine.engine.speed'), (view) => {
+  document.querySelector('#speed').textContent = view.value === null ? '-' : `${view.text} ${view.unit}`;
+});
+```
+
+設定ファイルと一緒に `web/` を配信します。
+
+```sh
+vehicle-sil-gui --web web simulation.live.yaml
+```
+
+モーメンタリ操作（`true -> false`）や `paused` と `running` の状態の扱いは、[gui/client/README.ja.md のレシピ 6](../../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) を参照してください。
 
 ## 次に読むもの
 

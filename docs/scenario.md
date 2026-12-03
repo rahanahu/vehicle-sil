@@ -193,7 +193,7 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `expect: { <variable>: <condition>, ... }` | `ramp`, `wave` | Checks that the condition holds all the time the value moves (from the step's time to its end). |
 | `undersampled: ok` | `wave`, `dither` | The check does not report the step's waveform even if it is finer than the ECU step. |
 
-A step with neither `at_ms` nor `after_ms` is the same as `after_ms: 0`.
+A step with neither `at_ms` nor `after_ms` is the same as `after_ms: 0`. `at_ms` cannot follow a wait step (`wait_until`, or `expect` with `within_ms`) — `check` rejects it with `[scenario-time]`, so use `after_ms` instead (see [Timing](#timing)).
 
 `within_ms` is measured from that step's start time `T`, checking `[T, T + within_ms]`. Consecutive steps without `at_ms` start at the end of the previous step (`after_ms: 0`), so their windows chain serially rather than starting from the same `T`:
 
@@ -317,6 +317,20 @@ For example, `expect` with `hold_for_ms` checks the closed interval `[T, T + hol
 A wait step ends at P + time step because the launcher is sure to have the sample of time t at the next controller step, P. The earliest time at which a write of the next step can still be applied is P + time step, so the wait step ends there. In the example, the sample in which the engine speed reached 1700 is at 330 ms, P is 335 ms and the step ends at 340 ms.
 
 For this reason, a step after a wait step cannot have `at_ms` (write `after_ms`). An `at_ms` that goes back in time is also an error.
+
+When testing exact virtual-time intervals (such as deadline boundaries), use fixed `at_ms` steps with `expect` (without `within_ms`) instead of `wait_until`:
+
+```yaml
+steps:
+  - at_ms: 100
+    set: { Table.table.test_hit_seq: 1 }
+  - at_ms: 110
+    expect: { Score.score.hits_processed: 1 }
+  - at_ms: 2100
+    set: { Table.table.test_hit_seq: 2 }
+  - at_ms: 2110
+    expect: { Score.score.combo: 2, Score.score.points: 300 }
+```
 
 The controller's time step is `time_step_ms` in the configuration file when specified. Otherwise, the launcher resolves it from the active ECU periods and any requested stop time. The result reports it as `timing.time_step_ms`; speed and scenario selection do not change it. See "Time steps and ECU steps" in [simulation-run.md](simulation-run.md#time-steps-and-ecu-steps) for the calculation and its limits.
 

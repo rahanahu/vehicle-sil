@@ -70,11 +70,13 @@ python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
 | 2 | Checks the SHA-256 of the archive. |
 | 3 | Extracts it to `tools/vehicle-sil-tools-0.9.0-rc.1-<OS>/`. |
 | 4 | Copies the JSON Schemas in the tools to `schema/`. |
-| 5 | Prints the command that adds `bin` to `PATH`. |
+| 5 | Prints the commands that add `bin` to `PATH` and `python` to `PYTHONPATH`. |
 
 `VERSION` and `URL` in `get_tools.py` set the version and the download URL. It never downloads the latest version on its own.
 
 Run the line that it prints after `put their bin directory on PATH`, and run it again in every new shell. On Linux and in an MSYS2 shell, it prints one `export PATH=...` line. Run from Command Prompt or PowerShell on Windows, it prints a line for each of the two: run the one named after your shell.
+
+To use the offline timeline CLI (`python3 -S -m vehicle_sil_control timeline ...`, standard library only) or the Python client, also run the `PYTHONPATH` line that `get_tools.py` prints (which adds `tools/vehicle-sil-tools-0.9.0-rc.1-<OS>/python` to `PYTHONPATH`).
 
 ### Verify the tools
 

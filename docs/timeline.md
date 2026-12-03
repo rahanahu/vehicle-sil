@@ -51,6 +51,13 @@ For a file you wrote with `--timeline`, the page is `build/gui-timeline/timeline
 - Served by a web server, the page also takes the file's address in `?src=`, on the same server only (`timeline.html?src=runs/throttle_step.timeline.json`).
 - The page reads format 2. For another format (including format 1), it says that it cannot show the file instead of drawing it. It ignores keys it does not know, and names the values it does not know, and values that are not of their variable's type, under their lane instead of drawing them. A file it cannot show leaves the page empty, so that nothing of the file before is taken for it; the name of the file shown is in the header.
 
+To inspect a timeline file from the terminal without a browser or gRPC packages, add the prebuilt tools' `python/` directory (or `python/` in the repository) to `PYTHONPATH` and run the offline `vehicle_sil_control timeline` CLI (`python3 -S -m vehicle_sil_control timeline summary <file> --json`, standard library only):
+
+```sh
+export PYTHONPATH="$PWD/tools/vehicle-sil-tools-<version>-linux-x86_64/python${PYTHONPATH:+:$PYTHONPATH}"
+python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json --json
+```
+
 ## File format
 
 All times are virtual time in ms, and can be fractional. A variable is always referred to by the string `"<participant>.<name>"`.
@@ -309,6 +316,12 @@ When `--record-events` (or `"record_events": true` in a request file / `serve` `
 
 - **Virtual-time grounding only:** Only structured `control::Event` messages carried over the time-synchronized control link (`Ecu::log()` / `control::Agent::log()`) are recorded here. Raw child process `stdout` and `stderr` pipes carry wall-clock times only (`--log-dir` and `serve` `log` events) and are **never** placed on the virtual-time axis.
 - Events are ordered deterministically by `(at_ms, participant, emission order)` and truncated at `recorded_to_ms` (including any `--record-after-fail-ms` post-failure tail).
+- To emit an event from an ECU step (`on_step()`, `every()`, `at()`, or a receive handler), call `ecu.log()` with `vehicle_sil::control::EventLevel::Info`, `Warning`, or `Error` (no extra `#include` beyond `vehicle_sil/simulation/ecu_main.hpp` is required):
+
+```cpp
+ecu.log(vehicle_sil::control::EventLevel::Info, "hit scored");
+// Levels: EventLevel::Info, EventLevel::Warning, EventLevel::Error
+```
 
 ## Virtual-time CAN frames (`can_frames[]`)
 

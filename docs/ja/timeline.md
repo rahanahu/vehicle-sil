@@ -51,6 +51,13 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 - Web サーバーから配ったページは、`?src=` でファイルのアドレスも受け取ります。同じサーバーのものだけです（`timeline.html?src=runs/throttle_step.timeline.json`）。
 - ページが読むのは、形の版 2 のファイルです。ほかの版（版 1 を含む）のファイルは、描かずに、表示できないと言います。知らないキーは無視し、知らない値と、変数の型に合わない値は、描かずに段の下に名前を出します。表示できないファイルを開くと、ページは何も出さない状態に戻ります（前のファイルの図を、そのファイルのものと取り違えないため）。表示しているファイルの名前は、上の欄に出ます。
 
+ブラウザや gRPC パッケージを使わず端末からタイムラインファイルを調べるには、ビルド済みツールの `python/` ディレクトリ（またはリポジトリの `python/`）を `PYTHONPATH` に追加し、標準ライブラリだけで動作するオフラインの `vehicle_sil_control timeline` CLI（`python3 -S -m vehicle_sil_control timeline summary <file> --json`）を実行します。
+
+```sh
+export PYTHONPATH="$PWD/tools/vehicle-sil-tools-<version>-linux-x86_64/python${PYTHONPATH:+:$PYTHONPATH}"
+python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json --json
+```
+
 ## ファイルの形
 
 時刻は全部、仮想時刻のミリ秒です（小数になりえます）。変数は、どこでも `"<participant>.<名前>"` の文字列で指します。
@@ -309,6 +316,12 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 
 - **仮想時刻に根拠のあるイベントだけ:** ここに記録されるのは、時刻同期された制御リンク経由で運ばれる構造化 `control::Event`（`Ecu::log()` / `control::Agent::log()`）だけです。子プロセスの生の `stdout`/`stderr` パイプは実時間のみ（`--log-dir` や `serve` の `log` イベント）であり、仮想時刻軸には**決して**配置しません。
 - イベントは `(at_ms, participant, 発行順)` で決定的に整列され、`recorded_to_ms`（`--record-after-fail-ms` の失敗後テールを含む）で切り詰められます。
+- ECU のステップ（`on_step()`、`every()`、`at()`、受信ハンドラー）からイベントを送出するには、`ecu.log()` に `vehicle_sil::control::EventLevel::Info`、`Warning`、`Error` のいずれかを渡します（`vehicle_sil/simulation/ecu_main.hpp` 以外の `#include` は不要です）。
+
+```cpp
+ecu.log(vehicle_sil::control::EventLevel::Info, "hit scored");
+// Levels: EventLevel::Info, EventLevel::Warning, EventLevel::Error
+```
 
 ## 仮想時刻付き CAN フレーム（`can_frames[]`）
 

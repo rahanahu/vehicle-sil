@@ -211,6 +211,17 @@ Follow these rules:
 
 For the supported C++ variable types (note that `std::uint64_t` is supported for `output()` only, not `input()`), `AgentOptions`, and the kinds of declaration, see "ECU variables" in [control-api.md](../control-api.md#ecu-variables). For `vehicle_sil::SimTime` and converting it to nanoseconds with `vehicle_sil::to_ns()`, see "Virtual time (`SimTime`)" in [j1939-guide.md](../j1939-guide.md#virtual-time-simtime). For the exact 1-step execution order (network receive, applying variable writes, `on_step`/`every`/`at`, LIN, variable sampling, network transmit), see "Order within one step" in [internals/execution.md](../internals/execution.md#order-within-one-step). You verify the code by building it in the next step.
 
+### Record virtual-time events from an ECU (`ecu.log`)
+
+Call `ecu.log(...)` inside an ECU step (`on_step()`, `every()`, `at()`, or a receive handler) to record a structured message stamped with the current virtual step time. No extra `#include` beyond `vehicle_sil/simulation/ecu_main.hpp` is required:
+
+```cpp
+ecu.log(vehicle_sil::control::EventLevel::Info, "hit scored");
+// Levels: EventLevel::Info, EventLevel::Warning, EventLevel::Error
+```
+
+Capture these events during a run with `vehicle_sil_launch run simulation.yaml --stop-at-ms 1000 --timeline <file> --record-events`, and inspect them offline with `python3 -S -m vehicle_sil_control timeline events <file> --json`.
+
 ## Step 3: Add the ECU to CMake and build it
 
 Add these 4 lines to the end of `CMakeLists.txt`. They are the 4 lines of the engine ECU (lines 32–36 of [template/CMakeLists.txt](../../template/CMakeLists.txt) without the comment) with the name and the source file changed.
@@ -536,6 +547,9 @@ To run on the same network as other ECUs, decide 3 things:
 | Manufacturer Code | `0x7F0` in the example is a placeholder. Replace it with your own value. | — |
 
 The `networks` key in the `--describe` output shows the network name, the address and the NAME. For how to send and receive, see [j1939-guide.md](../j1939-guide.md). For defining signals in YAML and generating types from them, see [j1939-codec.md](../j1939-codec.md).
+
+> [!NOTE]
+> In `node.on_message(...)`, `m.time` is the **bus arrival timestamp** (on SIL Kit without bus timing, the sender's step time), not the receiver's current step `now` (`m.time < now`). See [Virtual time (`SimTime`)](../j1939-guide.md#virtual-time-simtime).
 
 ## Run the ECU from a debugger
 

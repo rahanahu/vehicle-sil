@@ -238,17 +238,25 @@ def copy_schemas(target: Path, into: Path) -> None:
 
 def report(target: Path, plat: str, what: str) -> None:
     bin_dir = target / "bin"
+    python_dir = target / "python"
     print(f"get_tools: vehicle-sil {VERSION} tools {what} in {target}")
     if not plat.startswith("windows"):
         print("get_tools: put their bin directory on PATH, in each new shell:")
         print(f"  export PATH=\"{bin_dir}:$PATH\"")
+        print("get_tools: for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:")
+        print(f'  export PYTHONPATH="{python_dir}${{PYTHONPATH:+:$PYTHONPATH}}"')
     elif os.environ.get("MSYSTEM"):  # run from an MSYS2 shell (MSYS2 sets MSYSTEM, e.g. UCRT64)
         print("get_tools: put their bin directory on PATH, in each new MSYS2 shell:")
         print(f"  export PATH=\"$(cygpath -u '{bin_dir}'):$PATH\"")
+        print("get_tools: for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:")
+        print(f'  export PYTHONPATH="{python_dir.as_posix()}${{PYTHONPATH:+;$PYTHONPATH}}"')
     else:  # Command Prompt or PowerShell: which one cannot be told, so both, named
         print("get_tools: put their bin directory on PATH, in each new shell, with the line of your shell:")
         print(f"  Command Prompt:     set \"PATH={bin_dir};%PATH%\"")
         print(f"  PowerShell:         $env:PATH = \"{bin_dir};$env:PATH\"")
+        print("get_tools: for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:")
+        print(f'  Command Prompt:     if defined PYTHONPATH (set "PYTHONPATH={python_dir};%PYTHONPATH%") else (set "PYTHONPATH={python_dir}")')
+        print(f'  PowerShell:         $env:PYTHONPATH = if ($env:PYTHONPATH) {{ "{python_dir};$env:PYTHONPATH" }} else {{ "{python_dir}" }}')
 
 
 if __name__ == "__main__":

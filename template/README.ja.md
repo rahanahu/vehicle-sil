@@ -70,11 +70,13 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 | 2 | アーカイブの SHA-256 を確認します。 |
 | 3 | `tools/vehicle-sil-tools-0.9.0-rc.1-<OS>/` に展開します。 |
 | 4 | ツールに入っている JSON Schema を `schema/` にコピーします。 |
-| 5 | `bin` を `PATH` に追加するコマンドを表示します。 |
+| 5 | `bin` を `PATH` に、`python` を `PYTHONPATH` に追加するコマンドを表示します。 |
 
 ダウンロードする URL とバージョンは、`get_tools.py` の `VERSION` と `URL` に書いてあります。最新のバージョンを自動でダウンロードすることはありません。
 
 `put their bin directory on PATH` の後に表示された行を実行します。この行は、シェルを開くたびに実行します。Linux と MSYS2 のシェルでは、`export PATH=...` の 1 行が表示されます。Windows でコマンド プロンプトか PowerShell から実行したときは、その 2 つの行が表示されるので、自分のシェルの名前の行を実行します。
+
+オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`、標準ライブラリのみ）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.9.0-rc.1-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。
 
 ### 確認
 
