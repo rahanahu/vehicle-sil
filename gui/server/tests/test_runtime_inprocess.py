@@ -576,3 +576,117 @@ def test_prestart_gate_buffers_and_replays_parsed_events(tmp_path: Path) -> None
             await sock.close()
 
     asyncio.run(main())
+
+
+def test_send_time_run_until_unsettles_variables(tmp_path: Path) -> None:
+    """B-2: POST /api/time run_until must unsettle Variables just like resume and step."""
+    from vehicle_sil_gui.source import ListSample
+
+    root = _simple_config(tmp_path)
+
+    class _PausedSource(_FakeSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.snapshot_calls = 0
+
+        def start(self, sink: Sink) -> None:
+            self._sink = sink
+            sink.on_peers([PeerInfo(name="Engine", incarnation="1", connected=True, variables=[
+                {"name": "speed", "type": "real", "role": "output", "unit": "rpm",
+                 "min": None, "max": None, "step": None, "description": "", "enum": [], "availability": None},
+            ])], [])
+            sink.on_time(TimeInfo(now_ns=100_000_000, paused=True, running=True, ended=False))
+            sink.on_synced()
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
+            self.snapshot_calls += 1
+            sample = ListSample(
+                incarnation="1", time_ns=100_000_000, sequence=1,
+                values=[1000.0],
+            )
+            return SnapshotInfo(
+                TimeInfo(100_000_000, True, True, False),
+                {p: sample for p in peers},
+                True,
+            )
+
+    async def main() -> None:
+        src = _PausedSource()
+        async with in_process_gui(root, variables=True, source=lambda _a, _t: src) as app:
+            st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
+            assert st == 200
+            rid = run_body["run_id"]
+            target = {"run_id": rid, "instance": app.server.instance}
+            run = app.server.runs.current
+            assert run is not None
+            app.runtime.runs[0].emit("control_server", address="127.0.0.1:12345")
+            assert run.variables.state == "ready"
+
+            # First refresh settles the paused snapshot so standing-read throttling activates.
+            await run.variables.refresh(["Engine"])
+            assert src.snapshot_calls == 1
+            epoch0 = run.variables._epoch
+            # While settled, an immediate refresh is throttled by STANDING_READ_S.
+            await run.variables.refresh(["Engine"])
+            assert src.snapshot_calls == 1
+
+            # Non-advancing commands (pause, speed) keep the standing snapshot settled.
+            for cmd in ({"command": "pause"}, {"command": "speed", "value": 2.0}):
+                st, _ = await app.client.post("api/time", {**cmd, **target})
+                assert st == 200
+                assert run.variables._epoch == epoch0
+
+            # Advancing commands (run_until, step, resume) all unsettle so paused is cleared and next refresh reads.
+            expected_calls = 1
+            for cmd in (
+                {"command": "run_until", "at_ms": 500},
+                {"command": "step", "ms": 20},
+                {"command": "resume"},
+            ):
+                before_epoch = run.variables._epoch
+                st, _ = await app.client.post("api/time", {**cmd, **target})
+                assert st == 200
+                assert run.variables._epoch == before_epoch + 1, cmd
+                assert run.variables._news is True, cmd
+                await run.variables.refresh(["Engine"])
+                expected_calls += 1
+                assert src.snapshot_calls == expected_calls, cmd
+
+            await app.runtime.runs[0].finish(returncode=0)
+
+    asyncio.run(main())
+
+
+def test_discard_failed_start_removes_timeline_and_canlog_sidecar(tmp_path: Path) -> None:
+    """R-4: _discard_failed_start() removes both the timeline file and its sibling .canlog sidecar."""
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    root = _simple_config(tmp_path)
+    created: list[Path] = []
+
+    def on_start(run: _GatedFakeRun) -> None:
+        tl = run.spec.timeline
+        assert tl is not None
+        tl.write_text("partial", encoding="utf-8")
+        sidecar = can_log_path_for(tl)
+        sidecar.write_bytes(b"VSCAN001")
+        created.extend([tl, sidecar])
+        run.emit_event("run_start", run="r-1")
+        failed = default_check_result("simple.yaml")
+        failed["result"] = "failed"
+        failed["errors"] = 1
+        failed["findings"] = [{"severity": "error", "code": "bad", "message": "boom"}]
+        run.emit_event("check", check=failed)
+        asyncio.create_task(run.finish(returncode=1))
+
+    async def main() -> None:
+        runtime = _GatedFakeRuntime(on_start)
+        async with in_process_gui(root, runtime=runtime) as app:
+            st, err = await app.client.post("api/run", {"file": "simple.yaml", "record_can": True})
+            assert st == 422 and err["error"]["code"] == "check-failed"
+            assert len(created) == 2
+            tl, sidecar = created
+            assert not tl.exists()
+            assert not sidecar.exists()
+
+    asyncio.run(main())

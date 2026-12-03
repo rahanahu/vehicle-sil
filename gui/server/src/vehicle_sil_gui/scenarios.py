@@ -102,7 +102,7 @@ def scenario_directories(root: ConfigRoot, config: ConfigFile) -> tuple[tuple[st
 
 
 def list_scenarios_detailed(
-    root: ConfigRoot, config: ConfigFile,
+    root: ConfigRoot, config: ConfigFile, *, read_titles: bool = True,
 ) -> tuple[str, tuple[str, ...], bool, bool, list[dict], bool]:
     """(display directory, directories tuple, from_project, found, [{path, name, title, size}], truncated).
 
@@ -148,17 +148,24 @@ def list_scenarios_detailed(
                 root.parts(path)  # the same checks as any path from the screen (no ':', no '\\', length)
             except PathRejected:
                 continue
-            files.append({"path": path, "name": name, "title": scenario_title(Path(entry.path)), "size": info.st_size})
+            files.append({
+                "path": path,
+                "name": name,
+                "title": scenario_title(Path(entry.path)) if read_titles else None,
+                "size": info.st_size,
+            })
         if truncated:
             break
     return display, configured, from_project, any_found, files, truncated
 
 
-def list_scenarios(root: ConfigRoot, config: ConfigFile) -> tuple[str, bool, list[dict], bool]:
+def list_scenarios(
+    root: ConfigRoot, config: ConfigFile, *, read_titles: bool = True,
+) -> tuple[str, bool, list[dict], bool]:
     """(the directory's root-relative name, whether it is there, [{path, name, title, size}], truncated). `name` is
     the file name; `title` is the `name:` the scenario file gives itself (None when it has none); `path` is
     root-relative, as a request gives it back."""
-    display, _, _, found, files, truncated = list_scenarios_detailed(root, config)
+    display, _, _, found, files, truncated = list_scenarios_detailed(root, config, read_titles=read_titles)
     return display, found, files, truncated
 
 
@@ -195,7 +202,7 @@ def resolve_scenario(root: ConfigRoot, config: ConfigFile, wanted: object) -> st
     except PathRejected as e:
         raise PathRejected(e.code, f"scenario must be a path as GET api/scenarios?file={config.relative} "
                                    f"lists it, or left out ({e})") from None
-    relative, found, files, _ = list_scenarios(root, config)
+    relative, found, files, _ = list_scenarios(root, config, read_titles=False)
     if _real_config_parent(root, config) is None:
         raise PathRejected(
             "scenario-not-listed",

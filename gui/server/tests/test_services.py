@@ -1197,3 +1197,132 @@ def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> 
 
     asyncio.run(main())
 
+
+def test_launcher_stamp_readonly_and_save_forgets_inspections_once(tmp_path: Path) -> None:
+    """A3: Launcher.stamp is read-only and _save_locked() invalidates inspections once before _on_config_saved."""
+    from vehicle_sil_gui.config_service import file_sha256
+
+    root = _simple_root(tmp_path)
+
+    async def fake_check(argv: list[str], request: Path, descriptions: Path | None = None,
+                         text: bytes | None = None) -> tuple[int, dict]:
+        rel = argv[-1]
+        res = default_check_result(rel)
+        res["file_sha256"] = file_sha256(root / rel)
+        if "--compare-commands" in argv:
+            res["commands"] = "same"
+        return 0, res
+
+    async def main() -> None:
+        launcher = FakeLauncher()
+        launcher._stamp = (999, 42)
+        assert launcher.stamp == (999, 42)
+        with pytest.raises(AttributeError):
+            launcher.stamp = (1, 2)  # type: ignore[misc]
+
+        configs = ConfigService(root, launcher, check_runner=fake_check)
+        events: list[str] = []
+        orig_forget = configs._forget_inspections_for_file
+
+        def tracked_forget(relative: str, resolved_path: Path | None = None) -> None:
+            events.append("forget")
+            orig_forget(relative, resolved_path)
+
+        configs._forget_inspections_for_file = tracked_forget  # type: ignore[method-assign]
+
+        async def on_saved(_relative: str) -> None:
+            events.append("on_config_saved")
+
+        configs.bind_runtime_hooks(
+            not_closing=lambda: None,
+            ensure_usable=launcher.probe,
+            facts=configs._facts,
+            on_config_saved=on_saved,
+        )
+        try:
+            await configs.check({"file": "simple.yaml"})
+            assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is not None
+            got = await configs.get_config("simple.yaml")
+            await configs.save_config({"file": "simple.yaml", "text": got["text"] + "# saved\n", "stamp": got["stamp"]})
+            assert events == ["forget", "on_config_saved"]
+            assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is None
+        finally:
+            await configs.cleanup()
+
+    asyncio.run(main())
+
+
+def test_resolve_scenario_and_inspection_hashing_offload_off_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6: ConfigService.resolve_scenario, _update_inspection_cache, and cached_inspection_async offload I/O."""
+    import threading
+    from vehicle_sil_gui import config_service as cs_mod
+
+    root = _simple_root(tmp_path)
+    (root / "scenarios").mkdir()
+    (root / "scenarios" / "s.yaml").write_text("vehicle_sil_scenario: 1\nname: s\n", encoding="utf-8")
+
+    orig_resolve = cs_mod.resolve_scenario
+    orig_sha = cs_mod.file_sha256
+    resolve_tids: list[int] = []
+    sha_tids: list[int] = []
+    pause_sha: threading.Event | None = None
+    entered_sha: threading.Event | None = None
+
+    def tracked_resolve(cfg_root, cfg, wanted):
+        resolve_tids.append(threading.get_ident())
+        return orig_resolve(cfg_root, cfg, wanted)
+
+    def tracked_sha(path: Path) -> str | None:
+        sha_tids.append(threading.get_ident())
+        if entered_sha is not None:
+            entered_sha.set()
+        if pause_sha is not None:
+            pause_sha.wait(timeout=5.0)
+        return orig_sha(path)
+
+    async def fake_check(argv: list[str], request: Path, descriptions: Path | None = None,
+                         text: bytes | None = None) -> tuple[int, dict]:
+        rel = argv[-1]
+        res = default_check_result(rel)
+        res["file_sha256"] = orig_sha(root / rel)
+        return 0, res
+
+    async def main() -> None:
+        nonlocal pause_sha, entered_sha
+        loop_tid = threading.get_ident()
+        monkeypatch.setattr(cs_mod, "resolve_scenario", tracked_resolve)
+        monkeypatch.setattr(cs_mod, "file_sha256", tracked_sha)
+
+        launcher = FakeLauncher()
+        configs = ConfigService(root, launcher, check_runner=fake_check)
+        try:
+            cfg = configs.resolve("simple.yaml")
+            assert await configs.resolve_scenario(cfg, None) is None
+            assert resolve_tids == []
+            assert await configs.resolve_scenario(cfg, "scenarios/s.yaml") == "scenarios/s.yaml"
+            assert len(resolve_tids) == 1 and resolve_tids[0] != loop_tid
+
+            await configs.check({"file": "simple.yaml"})
+            assert len(sha_tids) == 1 and sha_tids[0] != loop_tid
+
+            cached = await configs.cached_inspection_async("simple.yaml", configs.stamp("simple.yaml"))
+            assert cached is not None and cached.hot.hot is True
+            assert len(sha_tids) == 2 and sha_tids[1] != loop_tid
+
+            # Concurrent invalidation while file_sha256 runs off-loop must fail closed (return None).
+            entered_sha = threading.Event()
+            pause_sha = threading.Event()
+            task = asyncio.create_task(configs.cached_inspection_async("simple.yaml", configs.stamp("simple.yaml")))
+            await asyncio.to_thread(entered_sha.wait, 5.0)
+            configs._inspections.clear()
+            pause_sha.set()
+            assert await task is None
+        finally:
+            if pause_sha is not None:
+                pause_sha.set()
+            await configs.cleanup()
+
+    asyncio.run(main())
+

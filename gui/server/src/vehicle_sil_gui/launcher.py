@@ -137,6 +137,10 @@ class Launcher:
         f = (self.version or {}).get("features")
         return [x for x in f if isinstance(x, str)] if isinstance(f, list) else []
 
+    @property
+    def stamp(self) -> tuple | None:
+        return self._stamp
+
     def info(self) -> dict:
         return {"path": str(self.path), "usable": self.usable, "problems": self.problems, "version": self.version}
 

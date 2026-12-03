@@ -565,13 +565,31 @@ class RunManager:
         config = self._configs.resolve(raw_file)
         await self.ensure_usable()
         why_not = await self._no_variables()
+        want_control = why_not is None
+        disable = tuple(req.disable or ())
+        enable = tuple(req.enable or ())
+        manual = tuple(req.manual or ())
+        hot_decision = None
+        if not self.runtime.has_reusable_resident(config.relative, want_control=want_control):
+            checked_stamp = self._configs.stamp(config.relative)
+            inspection = await self._configs.cached_inspection_async(
+                config.relative,
+                checked_stamp,
+                variant=req.variant,
+                disable=disable,
+                enable=enable,
+                manual=manual,
+            )
+            if inspection is not None:
+                hot_decision = inspection.hot
         await self.runtime.prepare(
             config.relative,
             variant=req.variant,
-            disable=tuple(req.disable or ()),
-            enable=tuple(req.enable or ()),
-            manual=tuple(req.manual or ()),
-            want_control=why_not is None,
+            disable=disable,
+            enable=enable,
+            manual=manual,
+            want_control=want_control,
+            hot_decision=hot_decision,
         )
         return {"instance": self.instance}
 
@@ -612,7 +630,7 @@ class RunManager:
     async def _resolve_run_intent(self, req: RunRequest, body: dict) -> _ResolvedRun:
         config = self._configs.resolve(body.get("file"))
         await self.ensure_usable()
-        scenario = self._configs.resolve_scenario(config, body.get("scenario"))
+        scenario = await self._configs.resolve_scenario(config, body.get("scenario"))
         raw_disable = list(req.disable or ())
         raw_manual = list(req.manual or ())
         raw_enable = list(req.enable or ())
@@ -626,7 +644,7 @@ class RunManager:
         inspection = (
             None
             if self.runtime.has_reusable_resident(config.relative, want_control=want_control_hint)
-            else self._configs.cached_inspection(
+            else await self._configs.cached_inspection_async(
                 config.relative,
                 checked_stamp,
                 variant=req.variant,
@@ -870,7 +888,7 @@ class RunManager:
         self._remove_credentials(run)
         if not run.request_gone:
             run.request_gone = control.remove(run.request)
-        control.remove(run.timeline)
+        remove_timeline_with_sidecar(run.timeline)
         run.timeline = None
         if not run.variables.closed:
             await self._close_variables(run)
@@ -907,7 +925,7 @@ class RunManager:
         gone = Refused(409, "not-running", "the launcher's input is closed (it is ending): the command was not sent")
         if not run.handle.send_time(command):  # written before any await: in the order the requests came
             raise gone
-        if command["command"] in ("resume", "step"):
+        if command["command"] in ("resume", "step", "run_until"):
             run.variables.unsettle()  # it runs on: the values are not called paused until they are read again
         if not await run.handle.drain(STDIN_DRAIN_S):
             raise gone

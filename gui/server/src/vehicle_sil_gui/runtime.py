@@ -414,6 +414,7 @@ class ServeRuntime:
         enable: tuple[str, ...] = (),
         manual: tuple[str, ...] = (),
         want_control: bool = True,
+        hot_decision: HotDecision | None = None,
     ) -> dict:
         if self._closing:
             raise Refused(503, "shutting-down", "the GUI server is stopping")
@@ -424,16 +425,24 @@ class ServeRuntime:
                 raise Refused(409, "already-running", "a simulation is running: stop it before preparing another")
 
             inspected_resident = self._resident
-            inspection, prepared_resident = await self._inspect_unlocked(
-                config,
-                variant=variant,
-                disable=disable,
-                enable=enable,
-                manual=manual,
-                want_control=want_control,
-                need_metadata=False,
-            )
-            decision = inspection.hot
+            prepared_resident: _Resident | None = None
+            if (
+                hot_decision is not None
+                and not self.has_reusable_resident(config, want_control=want_control)
+            ):
+                guard = _pre_launch_hot_guard(manual=manual)
+                decision = guard if guard is not None else hot_decision
+            else:
+                inspection, prepared_resident = await self._inspect_unlocked(
+                    config,
+                    variant=variant,
+                    disable=disable,
+                    enable=enable,
+                    manual=manual,
+                    want_control=want_control,
+                    need_metadata=False,
+                )
+                decision = inspection.hot
             if not decision.hot:
                 self._cold_status = (config, decision.reason, decision.message)
                 if self._resident is not None:

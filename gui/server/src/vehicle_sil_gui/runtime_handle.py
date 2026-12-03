@@ -12,6 +12,7 @@ from . import process
 from .launcher import command_line, stop_command_line
 from .runtime_protocol import (
     ConfigInspection,
+    HotDecision,
     RunSpec,
     accept_execution_status,
     decode_stdout_event,
@@ -89,7 +90,8 @@ class LauncherRuntime(Protocol):
 
     async def prepare(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                       enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),
-                      want_control: bool = True) -> dict: ...
+                      want_control: bool = True,
+                      hot_decision: HotDecision | None = None) -> dict: ...
 
     async def inspect_config(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                              enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),

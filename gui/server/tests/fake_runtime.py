@@ -566,7 +566,8 @@ class FakeRuntime:
 
     async def prepare(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                       enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),
-                      want_control: bool = True) -> dict:
+                      want_control: bool = True,
+                      hot_decision: HotDecision | None = None) -> dict:
         return self.status()
 
     async def inspect_config(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
