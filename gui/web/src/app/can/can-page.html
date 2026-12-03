@@ -702,7 +702,11 @@
             <ng-container i18n>{{ filteredFrames().length }} 件のフレーム</ng-container>
           }
         } @else {
-          @if (latestRows().length !== allLatestEntries().length) {
+          @if (isLatestLoading()) {
+            <ng-container i18n>ID 別最新値を集計しています…</ng-container>
+          } @else if (latestError()) {
+            <ng-container i18n>ID 別最新値の取得に失敗しました</ng-container>
+          } @else if (latestRows().length !== allLatestEntries().length) {
             <ng-container i18n
               >{{ allLatestEntries().length }} 件の ID 中 {{ latestRows().length }} 件を表示（{{
                 latestTotalFrames()
@@ -795,7 +799,24 @@
   <!-- トレース表 / ID 別最新値表 + フレームインスペクター -->
   <div class="workspace" [class.has-inspector]="selectedFrame() !== null">
     <div class="min0">
-      @if (
+      @if (viewKind() === 'latest' && isLatestLoading()) {
+        <p class="pad mb2 banner t-sec" role="status" data-testid="can-latest-loading" i18n>
+          記録全体の ID 別最新値を集計しています…
+        </p>
+      } @else if (viewKind() === 'latest' && latestError(); as err) {
+        <div class="row between pad mb2 banner t-err" role="alert" data-testid="can-latest-error">
+          <span i18n>ID 別最新値の取得に失敗しました: {{ err }}</span>
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="can-latest-retry"
+            (click)="retryLatest()"
+            i18n
+          >
+            再試行
+          </button>
+        </div>
+      } @else if (
         viewKind() === 'trace'
           ? displayFrames().length > 0 && filteredFrames().length === 0
           : allLatestEntries().length > 0 && latestRows().length === 0

@@ -1070,8 +1070,10 @@ test('suppresses false drop banner for ring_log_backed live runs (>4k frames) an
       }),
     }),
   );
-  await page.route('**/api/runs/run-25k-e2e/can/latest', (route) =>
-    route.fulfill({
+  let latestRequests = 0;
+  await page.route('**/api/runs/run-25k-e2e/can/latest', (route) => {
+    latestRequests += 1;
+    return route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
@@ -1140,8 +1142,8 @@ test('suppresses false drop banner for ring_log_backed live runs (>4k frames) an
         ],
         overflow: 0,
       }),
-    }),
-  );
+    });
+  });
   await page.route('**/api/runs/run-25k-e2e/can/frames**', (route) =>
     route.fulfill({
       status: 200,
@@ -1204,9 +1206,12 @@ test('suppresses false drop banner for ring_log_backed live runs (>4k frames) an
   await expect(page.getByTestId('can-dropped-banner')).toHaveCount(0);
   await expect(page.getByTestId('can-total-frames')).toContainText('25000');
   await expect(page.getByTestId('can-row')).toHaveCount(2);
+  // Trace-only open must not eagerly fetch /can/latest.
+  expect(latestRequests).toBe(0);
 
   await page.getByTestId('view-latest').click();
   await expect(page.getByTestId('can-latest-row')).toHaveCount(3);
+  expect(latestRequests).toBe(1);
   await expect(page.getByTestId('can-latest-row').nth(0)).toHaveAttribute('data-status', 'stale');
   await expect(page.getByTestId('can-latest-row').nth(0)).toContainText('0x180');
   await expect(page.getByTestId('can-latest-row').nth(1)).toContainText('FF');
@@ -1214,6 +1219,13 @@ test('suppresses false drop banner for ring_log_backed live runs (>4k frames) an
   await expect(
     page.getByTestId('can-latest-row').nth(2).getByTestId('latest-data').locator('.byte'),
   ).toHaveText(['BE', 'EF']);
+
+  // Switching away to Trace and back to Latest on the same run must not re-fetch /can/latest.
+  await page.getByTestId('view-trace').click();
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+  await page.getByTestId('view-latest').click();
+  await expect(page.getByTestId('can-latest-row')).toHaveCount(3);
+  expect(latestRequests).toBe(1);
 
   // 3. Return to live -> re-subscribes watch_can and restores live view cleanly without false drop banner
   await page.getByTestId('can-back-live').click();

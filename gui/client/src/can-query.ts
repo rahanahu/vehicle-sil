@@ -95,6 +95,10 @@ export interface CanQueryState {
   readonly latestOverflow: number;
   /** True while `loadLatest()` is in flight. */
   readonly latestLoading: boolean;
+  /** True after `loadLatest()` has successfully populated `latestEntries` for the current run. */
+  readonly latestLoaded: boolean;
+  /** Last non-cancellation error message from `loadLatest()` (`null` when healthy). */
+  readonly latestError: string | null;
   /** Last non-cancellation error message (`null` when healthy). */
   readonly error: string | null;
 }
@@ -481,6 +485,7 @@ class CanQueryControllerImpl implements CanQueryController {
   private bucketsAbort: AbortController | null = null;
   private latestGen = 0;
   private latestAbort: AbortController | null = null;
+  private latestInFlight: Promise<CanLatestResponse | null> | null = null;
 
   constructor(
     private readonly client: CanQueryClient,
@@ -599,28 +604,54 @@ class CanQueryControllerImpl implements CanQueryController {
   async loadLatest(): Promise<CanLatestResponse | null> {
     const runId = this.store.get().runId;
     if (runId === null || typeof this.client.getCanLatest !== 'function') return null;
+    if (this.latestInFlight !== null) {
+      return this.latestInFlight;
+    }
     this.abortLatest();
     const gen = ++this.latestGen;
     const ac = new AbortController();
     this.latestAbort = ac;
-    this.patch({ latestLoading: true });
-    try {
-      const resp = await this.client.getCanLatest(runId, { signal: ac.signal });
-      if (gen !== this.latestGen || this.store.get().runId !== runId) return null;
-      this.patch({
-        retention: resp.retention,
-        latestEntries: canLatestApiEntriesToLatestEntries(resp.entries),
-        latestOverflow: resp.overflow,
-        latestLoading: false,
-      });
-      return resp;
-    } catch (error) {
-      if (isAbortError(error) || gen !== this.latestGen) return null;
-      this.patch({ latestLoading: false });
+    this.patch({ latestLoading: true, latestError: null });
+    if (gen !== this.latestGen || this.store.get().runId !== runId) {
       return null;
-    } finally {
-      if (this.latestAbort === ac) this.latestAbort = null;
     }
+
+    let settled = false;
+    const promise = (async (): Promise<CanLatestResponse | null> => {
+      try {
+        if (gen !== this.latestGen || this.store.get().runId !== runId) return null;
+        const resp = await this.client.getCanLatest!(runId, { signal: ac.signal });
+        if (gen !== this.latestGen || this.store.get().runId !== runId) return null;
+        this.patch({
+          retention: resp.retention,
+          latestEntries: canLatestApiEntriesToLatestEntries(resp.entries),
+          latestOverflow: resp.overflow,
+          latestLoading: false,
+          latestLoaded: true,
+          latestError: null,
+        });
+        return resp;
+      } catch (error) {
+        if (gen !== this.latestGen || this.store.get().runId !== runId) {
+          return null;
+        }
+        this.patch({
+          latestLoading: false,
+          latestLoaded: false,
+          latestError: errorMessage(error),
+        });
+        return null;
+      } finally {
+        settled = true;
+        if (this.latestAbort === ac) this.latestAbort = null;
+        if (gen === this.latestGen) this.latestInFlight = null;
+      }
+    })();
+
+    if (!settled && gen === this.latestGen) {
+      this.latestInFlight = promise;
+    }
+    return promise;
   }
 
   async loadBuckets(
@@ -1263,6 +1294,7 @@ class CanQueryControllerImpl implements CanQueryController {
 
   private abortLatest(): void {
     this.latestGen += 1;
+    this.latestInFlight = null;
     if (this.latestAbort) {
       this.latestAbort.abort();
       this.latestAbort = null;
@@ -1300,6 +1332,8 @@ class CanQueryControllerImpl implements CanQueryController {
       latestEntries: EMPTY_LATEST_ENTRIES,
       latestOverflow: 0,
       latestLoading: false,
+      latestLoaded: false,
+      latestError: null,
       error: null,
     };
   }
