@@ -443,6 +443,20 @@ describe('ScenarioPanel', () => {
     await fixture.whenStable();
     expect(root.querySelector('[data-testid="rerun-with-tail"]')).toBeNull();
   });
+
+  it('keeps scenario table headers on a single line with white-space: nowrap', async () => {
+    const fixture = TestBed.createComponent(Host);
+    await fixture.whenStable();
+    const headers = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLTableCellElement>(
+        '[data-testid="scenario-steps"] th',
+      ),
+    ];
+    expect(headers.length).toBeGreaterThanOrEqual(4);
+    for (const th of headers) {
+      expect(getComputedStyle(th).whiteSpace).toBe('nowrap');
+    }
+  });
 });
 
 @Component({

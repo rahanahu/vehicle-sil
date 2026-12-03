@@ -47,6 +47,7 @@ import {
   collectEcuNames,
   filterDashboardByPeer,
   filterDenseGroups,
+  orderPeersByParticipants,
   readStoredDensity,
   readStoredPins,
   readStoredViewMode,
@@ -665,16 +666,29 @@ export class VariablesPage {
     };
   });
   protected readonly fileErrors = computed(() => this.loaded()?.value?.errors ?? []);
+  /** `session.check.participants`（`simulation.yaml` 記載順）の participant 名一覧。 */
+  private readonly participantOrder = computed(
+    () =>
+      this.server
+        .session()
+        ?.check?.participants.map((p) => p.name)
+        .filter((name): name is string => typeof name === 'string' && name.length > 0) ?? [],
+  );
+  /** `simulation.yaml` 記載順を優先し、含まれない接続先のみ接続順フォールバックとした peer 一覧。 */
+  private readonly orderedPeers = computed(() =>
+    orderPeersByParticipants(this.variables.peers(), this.participantOrder()),
+  );
   /** 描くダッシュボード: ファイルがあればそのとおり、なければ変数の一覧から自動で（一覧が変わったときだけ作り直す）。 */
   protected readonly dashboard = computed(() => {
     const file = this.loaded()?.value?.dashboard;
+    const peers = this.orderedPeers();
     return file
-      ? fileDashboard(file, this.variables.peers(), monitoringTitle)
-      : autoDashboard(this.variables.peers(), monitoringTitle);
+      ? fileDashboard(file, peers, monitoringTitle)
+      : autoDashboard(peers, monitoringTitle);
   });
   /** ピルに並べる ECU の名前一覧。 */
   protected readonly ecuNames = computed(() =>
-    collectEcuNames(this.variables.peers(), this.dashboard()),
+    collectEcuNames(this.orderedPeers(), this.dashboard()),
   );
   /** 選択中の ECU（null は「すべて」）。一覧から消えたら「すべて」へ戻す。 */
   protected readonly selectedEcu = linkedSignal<readonly string[], string | null>({
@@ -695,7 +709,7 @@ export class VariablesPage {
   protected readonly shown = computed(() => countItems(this.filtered()));
   protected readonly omitted = computed(() => this.variables.omitted());
 
-  private readonly denseGroups = computed(() => buildDenseGroups(this.variables.peers()));
+  private readonly denseGroups = computed(() => buildDenseGroups(this.orderedPeers()));
   protected readonly workbenchData = computed(() =>
     filterDenseGroups(this.denseGroups(), {
       selectedEcu: this.selectedEcu(),

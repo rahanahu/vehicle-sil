@@ -95,6 +95,14 @@ export class RunSession {
     this.commands.forceStop(target);
   }
 
+  /** Active configuration file shared across Run and Design views. */
+  readonly activeFile = this.commands.activeFile;
+
+  /** Update the shared active configuration file. */
+  setActiveFile(file: string | null): void {
+    this.commands.setActiveFile(file);
+  }
+
   /** Remember the selected launch target so Tier 2 header controls can start/pause/stop cleanly. */
   setLaunchDraft(draft: LaunchDraft): void {
     this.commands.setLaunchDraft(draft);
