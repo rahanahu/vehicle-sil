@@ -456,7 +456,7 @@ export function createMomentary(
 
   const named = validateRef(ref);
   const opts = validateMomentaryOptions(options);
-  const variable = front.variable(named);
+  const variable = front.variable(typeof ref === 'string' ? ref : named);
   const errorSink = clientErrorSink(front.low) ?? rethrowLater;
 
   const sources = new Set<string | symbol>();
@@ -582,6 +582,14 @@ export function createMomentary(
 
   const pump = (): void => {
     if (inFlight || desired === null) return;
+    const currentRunKey = readRunKey();
+    if (activeRunKey !== null && currentRunKey !== activeRunKey) {
+      desired = null;
+      lastSentValue = null;
+      clearReconnectRelease();
+      publish();
+      return;
+    }
     const target = desired;
 
     // Skip redundant sends once settled.
@@ -636,6 +644,16 @@ export function createMomentary(
     void requestPromise.then(
       () => {
         if (gen !== runGeneration) return;
+        const settledRunKey = readRunKey();
+        if (flightRunKey !== null && settledRunKey !== flightRunKey) {
+          inFlight = false;
+          inFlightTarget = null;
+          desired = null;
+          lastSentValue = null;
+          clearReconnectRelease();
+          publish();
+          return;
+        }
         inFlight = false;
         inFlightTarget = null;
         lastSentValue = target;
@@ -647,6 +665,16 @@ export function createMomentary(
       },
       (error: unknown) => {
         if (gen !== runGeneration) return;
+        const settledRunKey = readRunKey();
+        if (flightRunKey !== null && settledRunKey !== flightRunKey) {
+          inFlight = false;
+          inFlightTarget = null;
+          desired = null;
+          lastSentValue = null;
+          clearReconnectRelease();
+          publish();
+          return;
+        }
         const failure = writeFailure(error);
         inFlight = false;
         inFlightTarget = null;
@@ -685,7 +713,7 @@ export function createMomentary(
     publish();
   };
 
-  const syncLifecycle = (): void => {
+  const syncLifecycle = (allowReconnectRelease = true): void => {
     if (closed) return;
 
     const nextKey = readRunKey();
@@ -737,8 +765,8 @@ export function createMomentary(
           }
         } else if (canOff) {
           desired = 'off';
-          publish();
           pump();
+          publish();
           return;
         } else {
           desired = null;
@@ -756,6 +784,7 @@ export function createMomentary(
     }
 
     if (
+      allowReconnectRelease &&
       needsReconnectRelease &&
       !awaitingOffline &&
       sources.size === 0 &&
@@ -764,23 +793,27 @@ export function createMomentary(
       reconnectReleaseRunKey === activeRunKey
     ) {
       desired = 'off';
-      publish();
       pump();
+      publish();
       return;
     }
 
     publish();
   };
 
+  const onLifecycleEvent = (): void => {
+    syncLifecycle(true);
+  };
+
   const stopVariable = variable.subscribe(
-    syncLifecycle,
+    onLifecycleEvent,
     opts.periodMs !== undefined ? { periodMs: opts.periodMs } : undefined,
   );
-  const stopStatus = front.status.subscribe(syncLifecycle);
-  const stopSession = front.low.session?.session?.subscribe?.(syncLifecycle);
+  const stopStatus = front.status.subscribe(onLifecycleEvent);
+  const stopSession = front.low.session?.session?.subscribe?.(onLifecycleEvent);
 
   // Reflect any state already established by subscribing to the variable.
-  syncLifecycle();
+  syncLifecycle(true);
 
   const fireKeepaliveOff = (): void => {
     desired = null;
@@ -809,7 +842,7 @@ export function createMomentary(
   const press = (source?: string | symbol): void => {
     const key = validateSource(source);
     if (closed) return;
-    syncLifecycle();
+    syncLifecycle(false);
     const status = front.status.get();
     const view = variable.get();
     if (!availabilityOf(status, view).enabled) return;
@@ -817,8 +850,8 @@ export function createMomentary(
     clearReconnectRelease();
     problem = null;
     desired = 'on';
-    publish();
     pump();
+    publish();
   };
 
   const release = (source?: string | symbol, releaseOptions?: MomentaryReleaseOptions): void => {
@@ -839,8 +872,8 @@ export function createMomentary(
       return;
     }
     desired = 'off';
-    publish();
     pump();
+    publish();
   };
 
   const releaseAll = (releaseOptions?: MomentaryReleaseOptions): void => {
@@ -863,8 +896,8 @@ export function createMomentary(
       return;
     }
     desired = 'off';
-    publish();
     pump();
+    publish();
   };
 
   const close = (): void => {
@@ -880,8 +913,8 @@ export function createMomentary(
     clearReconnectRelease();
     if (wasActive && canOff) {
       desired = 'off';
-      publish();
       pump();
+      publish();
       return;
     }
     desired = null;
@@ -933,8 +966,8 @@ export function bindMomentary(
   const win =
     element.ownerDocument?.defaultView ?? (typeof g.window !== 'undefined' ? g.window : null);
 
-  const pointerIds = new Set<number>();
-  const heldKeys = new Set<string>();
+  const pointerTokens = new Map<number, symbol>();
+  const keyTokens = new Map<string, symbol>();
   const keySet = opts.keys.length > 0 ? new Set(opts.keys) : null;
   const keyboardTarget = keySet ? (opts.keyTarget !== undefined ? opts.keyTarget : win) : null;
   let unbound = false;
@@ -959,7 +992,11 @@ export function bindMomentary(
     if (pe.pointerType === 'mouse' && pe.button !== 0) return;
     if (!control.state.get().enabled) return;
     const pointerId = pe.pointerId;
-    pointerIds.add(pointerId);
+    let token = pointerTokens.get(pointerId);
+    if (!token) {
+      token = Symbol(`pointer:${pointerId}`);
+      pointerTokens.set(pointerId, token);
+    }
     if (opts.pointerCapture) {
       try {
         element.setPointerCapture?.(pointerId);
@@ -967,26 +1004,28 @@ export function bindMomentary(
         // Synthetic events or detached elements may reject setPointerCapture.
       }
     }
-    control.press(`pointer:${pointerId}`);
+    control.press(token);
   };
 
   const onPointerEnd = (event: Event): void => {
     const pe = event as PointerEvent;
     const pointerId = pe.pointerId;
-    if (!pointerIds.delete(pointerId)) return;
+    const token = pointerTokens.get(pointerId);
+    if (!token) return;
+    pointerTokens.delete(pointerId);
     if (event.type !== 'lostpointercapture') {
       tryReleaseCapture(pointerId);
     }
-    control.release(`pointer:${pointerId}`);
+    control.release(token);
   };
 
   const onContextMenu = (): void => {
-    if (pointerIds.size === 0) return;
-    const ids = [...pointerIds];
-    pointerIds.clear();
-    for (const id of ids) {
+    if (pointerTokens.size === 0) return;
+    const entries = [...pointerTokens.entries()];
+    pointerTokens.clear();
+    for (const [id, token] of entries) {
       tryReleaseCapture(id);
-      control.release(`pointer:${id}`);
+      control.release(token);
     }
   };
 
@@ -996,23 +1035,27 @@ export function bindMomentary(
     if (!keySet || !keySet.has(ke.code)) return;
     if (!opts.shouldHandleKey(ke)) return;
     if (!control.state.get().enabled) return;
-    if (heldKeys.has(ke.code)) return;
-    heldKeys.add(ke.code);
-    control.press(`key:${ke.code}`);
+    if (keyTokens.has(ke.code)) return;
+    const token = Symbol(`key:${ke.code}`);
+    keyTokens.set(ke.code, token);
+    control.press(token);
   };
 
   const onKeyUp = (event: Event): void => {
     const ke = event as KeyboardEvent;
-    if (!heldKeys.delete(ke.code)) return;
-    control.release(`key:${ke.code}`);
+    const token = keyTokens.get(ke.code);
+    if (!token) return;
+    keyTokens.delete(ke.code);
+    control.release(token);
   };
 
   const clearLocalTracking = (): void => {
-    for (const id of pointerIds) {
+    const ids = [...pointerTokens.keys()];
+    pointerTokens.clear();
+    keyTokens.clear();
+    for (const id of ids) {
       tryReleaseCapture(id);
     }
-    pointerIds.clear();
-    heldKeys.clear();
   };
 
   const onWindowBlur = (): void => {
@@ -1090,16 +1133,16 @@ export function bindMomentary(
       element.classList?.remove(opts.activeClass);
     }
 
-    const trackedPointers = [...pointerIds];
-    const trackedKeys = [...heldKeys];
-    pointerIds.clear();
-    heldKeys.clear();
-    for (const id of trackedPointers) {
+    const trackedPointers = [...pointerTokens.entries()];
+    const trackedKeys = [...keyTokens.values()];
+    pointerTokens.clear();
+    keyTokens.clear();
+    for (const [id, token] of trackedPointers) {
       tryReleaseCapture(id);
-      control.release(`pointer:${id}`);
+      control.release(token);
     }
-    for (const code of trackedKeys) {
-      control.release(`key:${code}`);
+    for (const token of trackedKeys) {
+      control.release(token);
     }
   };
 }

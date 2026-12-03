@@ -1,5 +1,6 @@
 import { BATCH_MS } from './connection';
 import { bindMomentary, createFront, createMomentary, type Front } from './index';
+import { fakeFront } from './elements/fake-front';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
@@ -433,5 +434,31 @@ describe('bindMomentary (Chromium real DOM)', () => {
 
     unbind();
     ctrl.close();
+  });
+
+  it('works cleanly with FakeFront for both string and VariableRef refs', async () => {
+    const fake = fakeFront();
+    fake.cells.status.patch({ link: 'online', run: 'running' });
+
+    const fromString = createMomentary(fake, 'Cab.cab.horn');
+    const fromObject = createMomentary(fake, { peer: 'Cab', name: 'cab.horn' });
+
+    expect(fromString.state.get().enabled).toBe(true);
+    expect(fromObject.state.get().enabled).toBe(true);
+
+    fromString.press();
+    await flushMicrotasks();
+    expect(fake.enqueueBatch).toHaveBeenCalledWith({ Cab: { 'cab.horn': true } });
+
+    fromString.release();
+    await flushMicrotasks();
+    expect(fake.enqueueBatch).toHaveBeenCalledWith({ Cab: { 'cab.horn': false } });
+
+    fromObject.press();
+    await flushMicrotasks();
+    fromObject.close();
+    await flushMicrotasks();
+    fromString.close();
+    expect(fake.subscriptions()).toBe(0);
   });
 });

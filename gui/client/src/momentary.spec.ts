@@ -1072,6 +1072,155 @@ describe('createMomentary', () => {
     http.expectNone('api/write');
     ctrl.close();
   });
+
+  it('never injects a spurious off into Run 2 when closed while Run 1 on is in-flight (reject or late resolve)', async () => {
+    await deliver(hello(1), synced(1));
+
+    // Subcase A: Run 1 'on' rejects via failForRunSwitch when Run 2 starts after close()
+    const ctrlA = createMomentary(front, 'Cab.cab.horn');
+    ctrlA.press();
+    http.expectOne('api/write'); // leave Run 1 'on' pending when close() runs
+    ctrlA.close();
+    expect(ctrlA.state.get().writing).toBe(true);
+
+    // Switch to Run 2 -> WriteTracker fails Run 1's in-flight write with no-answer (outcome: 'unknown')
+    await deliver(hello(2), synced(2));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    http.expectNone('api/write');
+    expect(ctrlA.state.get().writing).toBe(false);
+
+    // Subcase B: Run 1 'on' resolves late after Run 2 has already become active
+    let resolveLateOn!: () => void;
+    const origEnqueue = front.low.variables.enqueue.bind(front.low.variables);
+    const enqueueSpy = vi.spyOn(front.low.variables, 'enqueue').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLateOn = () =>
+            resolve({
+              session: '2',
+              seq: 99,
+              applied: () => Promise.reject(new Error('unused')),
+            });
+        }),
+    );
+
+    const ctrlB = createMomentary(front, 'Cab.cab.horn');
+    ctrlB.press();
+    ctrlB.close();
+    expect(ctrlB.state.get().writing).toBe(true);
+
+    // Switch to Run 3 before Run 2's 'on' resolves
+    await deliver(hello(3), synced(3));
+    resolveLateOn();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    http.expectNone('api/write');
+    expect(ctrlB.state.get().writing).toBe(false);
+    enqueueSpy.mockImplementation(origEnqueue);
+    enqueueSpy.mockRestore();
+  });
+
+  it('does not misfire compensating off when an earlier front.status subscriber calls press() on reconnect', async () => {
+    await deliver(hello(1), synced(1));
+    let onReconnect: (() => void) | null = null;
+
+    // Register a front.status subscriber BEFORE createMomentary
+    const stopEarly = front.status.subscribe((s) => {
+      if (onReconnect && s.link === 'online') {
+        const fn = onReconnect;
+        onReconnect = null;
+        fn();
+      }
+    });
+
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Go offline and release -> arms reconnect release
+    sockets.last().close();
+    ctrl.release();
+    http.expectNone('api/write');
+
+    // Reconnect same run: early subscriber re-presses before createMomentary's own status listener runs
+    onReconnect = () => ctrl.press('reconnect-hold');
+    await vi.advanceTimersByTimeAsync(2000);
+    sockets.last().open();
+    nextStreamSeq = 1;
+    await deliver(hello(1), synced(1));
+
+    // Zero compensating 'off' writes sent; control stays pressed
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    stopEarly();
+    ctrl.close();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+  });
+
+  it('avoids spurious writing: false -> true -> false emissions on redundant press/release', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const emissions: { pressed: boolean; writing: boolean }[] = [];
+    const stop = ctrl.state.subscribe((s) =>
+      emissions.push({ pressed: s.pressed, writing: s.writing }),
+    );
+
+    // 1. First press -> settles -> adding second source emits nothing
+    ctrl.press('a');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    emissions.length = 0;
+
+    ctrl.press('b');
+    expect(emissions).toEqual([]);
+    http.expectNone('api/write');
+
+    // Release normally
+    ctrl.releaseAll();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 2. Refused 'on' -> release emits pressed:false without any transient writing:true
+    ctrl.press('a');
+    http
+      .expectOne('api/write')
+      .flush(
+        { error: { code: 'write-busy', message: 'busy', detail: null } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await Promise.resolve();
+    await Promise.resolve();
+    emissions.length = 0;
+
+    ctrl.release('a');
+    expect(emissions).toEqual([{ pressed: false, writing: false }]);
+    http.expectNone('api/write');
+
+    // 3. Release while offline -> zero transient writing:true emissions
+    ctrl.press('a');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets.last().close();
+    emissions.length = 0;
+
+    ctrl.release('a');
+    expect(emissions).toEqual([]);
+    http.expectNone('api/write');
+
+    stop();
+    ctrl.close();
+  });
 });
 
 describe('bindMomentary (Node-safe EventTarget tests)', () => {
@@ -1267,6 +1416,89 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
     expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
     offReq.flush({ run_id: '1', operation: 2 });
     await Promise.resolve();
+    ctrl.close();
+  });
+
+  it('does not dispatch a non-keepalive release if releasePointerCapture fires lostpointercapture synchronously during pagehide', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const win = new MockWindow();
+    const doc = new MockDocument(win);
+    const el = new MockElement(doc);
+    el.releasePointerCapture = (id: number) => {
+      if (el.captured.delete(id)) {
+        el.dispatchEvent(mockPointerEvent('lostpointercapture', { pointerId: id }));
+      }
+    };
+
+    const unbind = bindMomentary(ctrl, el as unknown as HTMLElement);
+    el.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // pagehide triggers clearLocalTracking -> releasePointerCapture -> synchronous lostpointercapture
+    win.dispatchEvent(new Event('pagehide'));
+    // Must send ONLY ONE write, and it must have keepalive: true
+    expect(http.requests).toHaveLength(1);
+    const req = http.expectOne('api/write');
+    expect(req.request.keepalive).toBe(true);
+    expect(req.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    req.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+
+    unbind();
+    ctrl.close();
+  });
+
+  it('isolates source tokens across multiple bindMomentary binders sharing one MomentaryControl', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+    const win = new MockWindow();
+    const doc = new MockDocument(win);
+    const keyTargetA = new EventTarget();
+    const keyTargetB = new EventTarget();
+    const elA = new MockElement(doc);
+    const elB = new MockElement(doc);
+
+    const unbindA = bindMomentary(ctrl, elA as unknown as HTMLElement, {
+      keys: ['Space'],
+      keyTarget: keyTargetA,
+    });
+    const unbindB = bindMomentary(ctrl, elB as unknown as HTMLElement, {
+      keys: ['Space'],
+      keyTarget: keyTargetB,
+    });
+
+    // Both binders press overlapping key 'Space' and overlapping pointerId 1
+    keyTargetA.dispatchEvent(mockKeyEvent('keydown', { code: 'Space' }));
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    keyTargetB.dispatchEvent(mockKeyEvent('keydown', { code: 'Space' }));
+    elA.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    elB.dispatchEvent(mockPointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    http.expectNone('api/write');
+
+    // Unbinding binder A releases only binder A's tokens; binder B still holds the control
+    unbindA();
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Releasing Space on binder B still keeps binder B's pointer 1 held
+    keyTargetB.dispatchEvent(mockKeyEvent('keyup', { code: 'Space' }));
+    http.expectNone('api/write');
+    expect(ctrl.state.get().pressed).toBe(true);
+
+    // Releasing pointer 1 on binder B sends the single 'off'
+    elB.dispatchEvent(mockPointerEvent('pointerup', { pointerId: 1 }));
+    const offReq = http.expectOne('api/write');
+    expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+    offReq.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+
+    unbindB();
     ctrl.close();
   });
 });
