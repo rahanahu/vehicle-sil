@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -416,4 +417,157 @@ def test_real_live_grpc_can_queries_and_post_run_canlog_transition(tmp_path: Pat
 
     with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
         run_async(talk, gui)
+
+
+def test_real_standalone_external_can_monitor_autonomous_and_untimed(tmp_path: Path) -> None:
+    """GUI server attaches passively to a standalone SIL Kit registry without a Run and streams untimed CAN FD frames."""
+    assert LAUNCHER is not None and EXAMPLES is not None
+    build_root = Path(LAUNCHER).resolve().parents[2]
+    suffix = ".exe" if os.name == "nt" else ""
+    reg_candidates = list(build_root.glob(f"**/sil-kit-registry{suffix}"))
+    peer_path = build_root / "tests" / "launch" / f"silkit_can_demo_peer{suffix}"
+    if not reg_candidates or not peer_path.is_file():
+        pytest.skip(f"missing built sil-kit-registry or silkit_can_demo_peer under {build_root}")
+    registry_exe = reg_candidates[0]
+
+    silkit_cfg = tmp_path / "loopback_silkit.json"
+    silkit_cfg.write_text(
+        '{"Middleware":{"AcceptorUris":["tcp://127.0.0.1:0"],"EnableDomainSockets":false}}\n',
+        encoding="utf-8",
+    )
+    reg_log = tmp_path / "ext-reg.log"
+    with open(reg_log, "wb") as log_fp:
+        reg_proc = subprocess.Popen(
+            [str(registry_exe), "--listen-uri", "silkit://127.0.0.1:0"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+        )
+    writer_proc: subprocess.Popen[bytes] | None = None
+    try:
+        ext_uri = ""
+        deadline = time.monotonic() + scaled(15)
+        while time.monotonic() < deadline:
+            text = reg_log.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                if "SIL Kit Registry listening on " in line:
+                    ext_uri = line.split("SIL Kit Registry listening on ", 1)[1].strip()
+                    break
+            if ext_uri:
+                break
+            assert reg_proc.poll() is None, text
+            time.sleep(0.05)
+        assert ext_uri.startswith("silkit://127.0.0.1:"), reg_log.read_text(encoding="utf-8", errors="replace")
+
+        writer_proc = subprocess.Popen(
+            [
+                str(peer_path),
+                "--role",
+                "writer",
+                "--mode",
+                "autonomous-async",
+                "--name",
+                "CanWriter",
+                "--registry-uri",
+                ext_uri,
+                "--network",
+                "CAN1",
+                "--period-ms",
+                "5",
+                "--silkit-config",
+                str(silkit_cfg),
+                "--stdin-control",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert writer_proc.stdout is not None and writer_proc.stdin is not None
+        ready_deadline = time.monotonic() + scaled(15)
+        ready = False
+        while time.monotonic() < ready_deadline:
+            line_bytes = writer_proc.stdout.readline()
+            if not line_bytes:
+                break
+            if line_bytes.decode("utf-8", errors="replace").strip() == "READY":
+                ready = True
+                break
+        assert ready, "silkit_can_demo_peer writer failed to become READY"
+
+        configs = tmp_path / "configs"
+        write(configs, EXAMPLES)
+
+        async def talk(c: Client) -> None:
+            ws = await c.ws()
+            await ws.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
+            st, body = await c.post(
+                "api/can-monitor",
+                {"registry_uri": ext_uri, "networks": ["CAN1"]},
+            )
+            assert st == 200, body
+            monitor_id = body["monitor"]["id"]
+
+            # Wait until monitor participant finishes subscribing before sending frames.
+            await ws.until(
+                lambda m: m.get("type") == "can_status"
+                and m.get("run_id") == monitor_id
+                and m["can"]["state"] == "recording",
+                timeout=RUN_TIMEOUT_S,
+            )
+
+            # Mutual exclusion: cannot start a Run while external CAN monitor is attached.
+            st_conflict, conflict_body = await c.post("api/run", {"file": "simulation.yaml"})
+            assert st_conflict == 409, conflict_body
+
+            assert writer_proc is not None and writer_proc.stdin is not None
+            writer_proc.stdin.write(b"send 10\n")
+            writer_proc.stdin.flush()
+
+            seen_frames: list[list] = []
+
+            def collect(m: dict) -> bool:
+                if m.get("type") == "can_frames" and m.get("run_id") == monitor_id:
+                    seen_frames.extend(m["frames"])
+                return len(seen_frames) >= 10
+
+            await ws.until(collect, timeout=RUN_TIMEOUT_S)
+            assert all(f[1] is None for f in seen_frames), f"autonomous frames must carry at_ms=None: {seen_frames[:2]}"
+            assert all(f[3] == 3 and (f[4] & 4) != 0 and f[5] == 9 for f in seen_frames)
+
+            st_stop, stop_body = await c.post("api/can-monitor/stop", {})
+            assert st_stop == 200, stop_body
+            assert stop_body["monitor"]["state"] in ("ended", "recording")
+
+            await ws.until(
+                lambda m: m.get("type") == "can_status"
+                and m.get("run_id") == monitor_id
+                and m["can"]["state"] == "ended",
+                timeout=RUN_TIMEOUT_S,
+            )
+            assert writer_proc.poll() is None, "external writer should remain running after monitor detaches"
+            await ws.send({"type": "unwatch_can"})
+            await ws.close()
+
+        with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
+            run_async(talk, gui)
+    finally:
+        if writer_proc is not None:
+            if writer_proc.stdin is not None:
+                try:
+                    writer_proc.stdin.write(b"stop\n")
+                    writer_proc.stdin.flush()
+                    writer_proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                writer_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                writer_proc.kill()
+                writer_proc.wait(timeout=5)
+        reg_proc.terminate()
+        try:
+            reg_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            reg_proc.kill()
+            reg_proc.wait(timeout=5)
 

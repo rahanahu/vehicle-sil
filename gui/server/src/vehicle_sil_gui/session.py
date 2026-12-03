@@ -107,6 +107,7 @@ class Session:
     intent: dict[str, Any] = field(default_factory=dict)  # root-relative GUI API intent for re-running this session
     can_limits: CanLimits = field(default_factory=lambda: CAN_LIMITS)
     can_live_supported: bool = True
+    started_order: int = 0
 
     def __post_init__(self) -> None:
         self.id = str(self.id)

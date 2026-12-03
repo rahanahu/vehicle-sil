@@ -17,15 +17,19 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from . import __version__, process
-from .can_trace import CAN_LIMITS, CanLimits, CanWatch, check_can_watch
+from .can_trace import CAN_LIMITS, CanLimits, CanTraceStore, CanWatch, check_can_watch
 from .contracts import PROTOCOL, error_payload
 from .hub import Client, Hub, Outgoing, encode
 from .run_manager import SOCKETS_CLOSE_S, RunManager
 from .variables import Limits as VariableLimits, Rejected, Watch, check_watch
+
+if TYPE_CHECKING:
+    from .can_monitor import CanMonitorManager
 
 MAX_WS_MESSAGE = 256 * 1024  # a watch that names many variables
 MAX_SOCKETS = 32  # authenticated WebSocket connections
@@ -61,12 +65,14 @@ class WsGateway:
         self,
         runs: RunManager,
         *,
+        can_monitor: CanMonitorManager | None = None,
         auth: bool = True,
         token: str = "",
         variable_limits: VariableLimits | None = None,
         can_limits: CanLimits | None = None,
     ):
         self._runs = runs
+        self._can_monitor = can_monitor
         self._auth = auth
         self._token = token
         self._variable_limits = variable_limits or VariableLimits()
@@ -96,15 +102,44 @@ class WsGateway:
         if self._can_watching:
             self._can_tick_now.set()
 
+    def active_can_source(self) -> tuple[str, CanTraceStore, bool] | None:
+        """Selects the active CAN trace source: `(source_id, store, is_external_monitor)` or `None`.
+
+        Uses the standalone external monitor when active or more recently started than `runs.session`;
+        otherwise falls back to `runs.session`.
+        """
+        mon = self._can_monitor.current if self._can_monitor is not None else None
+        sess = self._runs.session
+        if mon is not None and mon.is_active:
+            return mon.id, mon.store, True
+        if sess is not None and sess.state == "running":
+            return sess.id, sess.can_trace, False
+        if mon is not None and sess is not None:
+            if mon.started_order >= sess.started_order:
+                return mon.id, mon.store, True
+            return sess.id, sess.can_trace, False
+        if mon is not None:
+            return mon.id, mon.store, True
+        if sess is not None:
+            return sess.id, sess.can_trace, False
+        return None
+
     def snapshot(self, run_id: str | None, after_stream_seq: int | None) -> list[dict]:
         s = self._runs.session
         sseq = self._runs.stream_seq
+        source = self.active_can_source()
+        can_monitor_summary = (
+            self._can_monitor.summary()
+            if (self._can_monitor is not None and source is not None and source[2])
+            else None
+        )
         hello = {
             "type": "hello", "vehicle_sil_gui": PROTOCOL, "version": __version__,
             "instance": self._runs.instance, "stream_seq": sseq,
             "session": self._runs.session_summary(s),
             "allowed": self._runs.allowed(s), "replay": None,
             "runtime": self._runs.runtime.status(),
+            "can_monitor": can_monitor_summary,
         }
         if s is None:
             return [hello, {"type": "synced", "stream_seq": sseq, "run_id": None, "last_seq": None}]
@@ -306,7 +341,8 @@ class WsGateway:
             if connection.can_watch is not None:
                 self._unwatch_can(connection.can_watch)
             client = connection.client
-            run_id = self._runs.session.id if self._runs.session is not None else None
+            source = self.active_can_source()
+            run_id = source[0] if source is not None else None
             if req_run_id is not None and req_run_id != run_id:
                 after_seq = 0
             can_watch = CanWatch(
@@ -340,18 +376,24 @@ class WsGateway:
 
     def _can_frames_text(self, watch: CanWatch, client: Client) -> str | None:
         """Builds one `can_frames` WS frame when the connection's queue is ready to send it."""
-        session = self._runs.session
-        if session is None:
+        source = self.active_can_source()
+        if source is None:
             return None
-        if client.session_of != session.id:
+        source_id, store, is_monitor = source
+        if is_monitor:
+            if client.can_of != source_id:
+                watch.due = time.monotonic()
+                self._can_tick_now.set()
+                return None
+        elif client.session_of != source_id:
             watch.due = time.monotonic()
             self._can_tick_now.set()
             return None
-        if watch.run_id != session.id:
-            watch.run_id = session.id
+        if watch.run_id != source_id:
+            watch.run_id = source_id
             watch.sent_seq = 0
             watch.last_dropped_total = 0
-        res = session.can_trace.read_after(watch.sent_seq)
+        res = store.read_after(watch.sent_seq)
         if not res.frames and res.client_dropped == 0 and res.dropped["total"] == watch.last_dropped_total:
             return None
         watch.sent_seq = res.cursor
@@ -360,7 +402,7 @@ class WsGateway:
             self._can_tick_now.set()
         return encode({
             "type": "can_frames",
-            "run_id": session.id,
+            "run_id": source_id,
             "networks": res.networks,
             "frames": res.frames,
             "dropped": res.dropped,
@@ -376,15 +418,15 @@ class WsGateway:
             now = time.monotonic()
             next_wake = now + 1.0
             try:
-                session = self._runs.session
+                source = self.active_can_source()
                 for watch, client in list(self._can_watching.items()):
-                    if watch.cancelled or session is None:
+                    if watch.cancelled or source is None:
                         continue
-                    if watch.run_id != session.id:
-                        watch.run_id = session.id
+                    source_id, store, _ = source
+                    if watch.run_id != source_id:
+                        watch.run_id = source_id
                         watch.sent_seq = 0
                         watch.last_dropped_total = 0
-                    store = session.can_trace
                     has_new = store.latest_seq > watch.sent_seq or store.dropped_total != watch.last_dropped_total
                     if not has_new:
                         continue

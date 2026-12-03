@@ -19,9 +19,11 @@ from aiohttp import web
 from pydantic import ValidationError
 
 from . import client_files, timelines
+from .can_monitor import CanMonitorManager
 from .can_trace import CAN_LIMITS, CanLimits
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
-from .contracts import (AppResponse, CanBucketsResponse, CanFramesQueryResponse, CanRunSummaryResponse,
+from .contracts import (AppResponse, CanBucketsResponse, CanFramesQueryResponse, CanMonitorResponse,
+                        CanMonitorStartRequest, CanMonitorStopRequest, CanRunSummaryResponse,
                         CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
@@ -227,6 +229,27 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               ),
               response_model=CanBucketsResponse,
               error_statuses=(400, 401, 403, 404, 500)),
+    RouteSpec("GET", "/api/can-monitor", "get_can_monitor", "getCanMonitor",
+              "Get the current or last standalone external CAN monitor status and CAN summary",
+              tags=("can",), response_model=CanMonitorResponse, error_statuses=(401, 403)),
+    RouteSpec("POST", "/api/can-monitor", "post_can_monitor", "startCanMonitor",
+              "Attach a passive standalone CAN monitor to a local external SIL Kit registry",
+              tags=("can",), request_model=CanMonitorStartRequest, response_model=CanMonitorResponse,
+              error_statuses=(400, 401, 403, 409, 413, 415, 502, 503),
+              description=(
+                  "Starts `vehicle_sil_launch monitor` in passive RX-only autonomous mode attached to a loopback "
+                  "`silkit://<loopback-host>:<port>` registry. Mutually exclusive with active simulation runs "
+                  "(`409 already-running`). Requires launcher feature `can-monitor` (`400 unsupported` otherwise)."
+              )),
+    RouteSpec("POST", "/api/can-monitor/stop", "post_can_monitor_stop", "stopCanMonitor",
+              "Disconnect the active standalone external CAN monitor",
+              tags=("can",), request_model=CanMonitorStopRequest, response_model=CanMonitorResponse,
+              request_body_required=False,
+              error_statuses=(400, 401, 403, 413, 415),
+              description=(
+                  "Gracefully disconnects the active standalone CAN monitor via stdin stop command + EOF with "
+                  "process-group termination fallback. Idempotent when no monitor is active."
+              )),
 )
 _ROUTE_MAX_BODY: dict[str, int] = {spec.handler: spec.max_body for spec in API_ROUTES}
 
@@ -317,14 +340,28 @@ class GuiServer:
             facts=self.runs.facts,
             on_config_saved=self.runs.release_config,
         )
+        self.can_monitor = CanMonitorManager(
+            instance=self.instance,
+            launcher=options.launcher,
+            cwd=self.configs.root.root,
+            can_limits=options.can_limits,
+            not_closing=self.runs.not_closing,
+            ensure_usable=self.runs.ensure_usable,
+            is_run_active=self.runs.is_run_active,
+            next_source_order=self.runs.next_can_source_order,
+            on_state_changed=self.runs.push_allowed,
+        )
+        self.runs.bind_can_monitor_active(self.can_monitor.is_active)
         self.ws = WsGateway(
             self.runs,
+            can_monitor=self.can_monitor,
             auth=options.auth,
             token=options.token,
             variable_limits=options.variable_limits,
             can_limits=options.can_limits,
         )
         self.runs.bind_hub(self.ws.hub, self.ws.wake_watches, self.ws.wake_can)
+        self.can_monitor.bind_hub(self.ws.hub, self.ws.wake_can)
         self.static = StaticFiles(options.web_dir)
         self.timeline_page = timelines.find_page_dir()
         self._timeline_warned = False  # the timeline page is missing: said once on stderr, at the first request
@@ -338,10 +375,11 @@ class GuiServer:
             self.hosts.add(options.dev_origin.split("://", 1)[1])
 
     async def shutdown(self) -> None:
-        """Orchestrates bounded shutdown across RunManager, ConfigService, and WsGateway in strict phase order."""
+        """Orchestrates bounded shutdown across RunManager, CanMonitorManager, ConfigService, and WsGateway."""
         if not self.runs.begin_shutdown():
             return
         self.configs.cancel_checks()
+        await self.can_monitor.shutdown()
         await self.runs.shutdown_runtime()
         self.configs.cancel_checks()  # one that was starting when the end began
         self.runs.warn_active_pids()
@@ -351,6 +389,7 @@ class GuiServer:
 
     def kill_all(self) -> None:
         """Last-resort process-tree kill when shutdown exceeds its budget."""
+        self.can_monitor.kill_all()
         self.runs.kill_all()
         self.configs.cancel_checks()
 
@@ -543,6 +582,26 @@ class GuiServer:
 
     async def get_run_can_buckets(self, request: web.Request) -> web.Response:
         return web.json_response(await self.runs.get_can_buckets(request.match_info["run_id"], request.query))
+
+    async def get_can_monitor(self, request: web.Request) -> web.Response:
+        return web.json_response(self.can_monitor.response_payload())
+
+    async def post_can_monitor(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        req, _ = await self._body_model(request, CanMonitorStartRequest, endpoint="api/can-monitor",
+                                        max_size=_ROUTE_MAX_BODY["post_can_monitor"])
+        return web.json_response(await self.can_monitor.start(req))
+
+    async def post_can_monitor_stop(self, request: web.Request) -> web.Response:
+        if request.body_exists:
+            raw = await request.clone(client_max_size=_ROUTE_MAX_BODY["post_can_monitor_stop"]).read()
+            if raw.strip():
+                try:
+                    body = parse_json_object(raw, allow_non_finite=True)
+                except ValueError as e:
+                    raise Refused(400, "invalid-json", str(e)) from None
+                self._validate(CanMonitorStopRequest, body, endpoint="api/can-monitor/stop")
+        return web.json_response(await self.can_monitor.stop())
 
     async def api_not_found(self, request: web.Request) -> web.Response:
         return error(404, "not-found", f"{request.method} {request.path}: no such API")

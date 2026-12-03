@@ -140,7 +140,7 @@ def parse_time_command_request(body: Mapping[str, Any]) -> tuple[dict[str, Any],
     return req.to_launcher_command(), req.run_id, req.instance
 
 
-# ------------------------------------------------------------ HTTP Request Models (17 endpoints)
+# ------------------------------------------------------------ HTTP Request Models (23 endpoints)
 
 
 class ConfigSaveRequest(ContractModel):
@@ -252,3 +252,42 @@ class WritePayload(ContractModel):
 class WriteRequest(WritePayload):
     run_id: NonEmptyStr
     instance: NonEmptyStr
+
+
+def _has_control_char(value: str) -> bool:
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)
+
+
+class CanMonitorStartRequest(ContractModel):
+    registry_uri: NonEmptyStr
+    networks: Annotated[
+        list[NonEmptyStr],
+        Field(min_length=1, max_length=32, json_schema_extra={"uniqueItems": True}),
+    ]
+    participant_name: OmitNonEmptyStr = None
+
+    @field_validator("networks")
+    @classmethod
+    def _check_networks(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("networks names a network twice")
+        for net in value:
+            if not net.strip() or _has_control_char(net):
+                raise ValueError("networks entries must be non-empty strings without control characters")
+            if net.lstrip().startswith("-"):
+                raise ValueError("networks entries must not start with '-'")
+        return value
+
+    @field_validator("participant_name")
+    @classmethod
+    def _check_participant_name(cls, value: str | None) -> str | None:
+        if value is not None:
+            if not value.strip() or _has_control_char(value):
+                raise ValueError("participant_name must be a non-empty string without control characters")
+            if value.lstrip().startswith("-"):
+                raise ValueError("participant_name must not start with '-'")
+        return value
+
+
+class CanMonitorStopRequest(ContractModel):
+    pass

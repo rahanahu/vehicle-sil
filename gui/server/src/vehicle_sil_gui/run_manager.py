@@ -159,6 +159,8 @@ class RunManager:
         self._prepared = asyncio.Event()  # set when no post_prepare() is in flight
         self._prepared.set()
         self._next_session_id = 1
+        self._can_source_order = 0
+        self._can_monitor_active: Callable[[], bool] = lambda: False
         self._stream_seq = 0
         self._hurry = asyncio.Event()
         self._closing = False
@@ -192,6 +194,20 @@ class RunManager:
         self._on_variables_changed = on_variables_changed
         self._on_can_activity = on_can_activity
 
+    def bind_can_monitor_active(self, predicate: Callable[[], bool]) -> None:
+        """Connects the mutual-exclusion check for an active standalone CAN monitor."""
+        self._can_monitor_active = predicate
+
+    def next_can_source_order(self) -> int:
+        self._can_source_order += 1
+        return self._can_source_order
+
+    def is_run_active(self) -> bool:
+        return self._starting or self.run_facts().running
+
+    def push_allowed(self) -> None:
+        self._push_allowed()
+
     def _wake_can(self) -> None:
         self._on_can_activity()
 
@@ -222,7 +238,8 @@ class RunManager:
         usable = self.launcher.usable
         return Facts(closing=self._closing, starting=self._starting, launcher_usable=usable,
                      launcher_message="" if usable else "; ".join(p["message"] for p in self.launcher.problems),
-                     save=self._save, command_changes_allowed=self._command_changes_allowed, auth=self._auth)
+                     save=self._save, command_changes_allowed=self._command_changes_allowed, auth=self._auth,
+                     can_monitor_active=self._can_monitor_active())
 
     def run_facts(self, session: Session | None = None) -> RunFacts:
         s = session if session is not None else self.session
@@ -833,6 +850,7 @@ class RunManager:
         session = run.session
         staged = session.take_staged()
         self._next_session_id += 1
+        session.started_order = self.next_can_source_order()
         self.current = run
         run.silence_task = asyncio.create_task(self._watch_silence(session))
         # Registration is complete: clear starting state before broadcasting the session and draining

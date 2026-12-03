@@ -35,6 +35,7 @@ DEFAULT_FEATURES = (
     "record-events",
     "record-can",
     "can-live",
+    "can-monitor",
 )
 
 

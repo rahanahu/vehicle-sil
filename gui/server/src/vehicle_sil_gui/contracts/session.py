@@ -135,6 +135,27 @@ class CanSummary(ContractModel):
     dropped: CanDropCounts
 
 
+CanMonitorState = Literal["connecting", "recording", "ended", "failed"]
+
+
+class CanMonitorMeta(ContractModel):
+    id: NonEmptyStr
+    registry_uri: NonEmptyStr
+    networks: list[NonEmptyStr]
+    participant_name: StrictStr | None
+    state: CanMonitorState
+    error: StrictStr | None
+
+
+class CanMonitorSummary(CanMonitorMeta):
+    can: CanSummary
+
+
+class CanMonitorResponse(ContractModel):
+    instance: NonEmptyStr
+    monitor: CanMonitorSummary | None
+
+
 class SessionProblem(ContractModel):
     code: NonEmptyStr
     message: StrictStr

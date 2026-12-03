@@ -3,7 +3,7 @@
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
 
-  - `build/gui-protocol/openapi.yaml`                        (all 17 `/api/*` HTTP endpoints)
+  - `build/gui-protocol/openapi.yaml`                        (all 23 `/api/*` HTTP endpoints)
   - `build/gui-protocol/schemas/ws-server.schema.json`       (all 15 server -> client WebSocket frames)
   - `build/gui-protocol/schemas/ws-client.schema.json`       (all 5 client -> server WebSocket frames)
   - `build/gui-protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
@@ -56,7 +56,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all 20 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
+    "OpenAPI 3.1.0 schema covering all 23 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -72,6 +72,7 @@ TAGS: list[dict[str, str]] = [
     {"name": "runs", "description": "Persistent runtime preparation, run lifecycle, stopping, and current session summary."},
     {"name": "control", "description": "Interactive simulation time commands and ECU variable writes."},
     {"name": "artifacts", "description": "Recorded variable-write scenarios and completed scenario timelines."},
+    {"name": "can", "description": "Standalone passive external SIL Kit CAN monitor lifecycle."},
 ]
 
 REQUEST_EXAMPLES: dict[str, dict[str, Any]] = {
@@ -93,6 +94,15 @@ REQUEST_EXAMPLES: dict[str, dict[str, Any]] = {
                 "id": 2,
                 "instance": "inst-1",
                 "run_id": "inst-1-1",
+            },
+        },
+    },
+    "startCanMonitor": {
+        "localRegistry": {
+            "summary": "Attach passive CAN monitor to local SIL Kit registry",
+            "value": {
+                "registry_uri": "silkit://127.0.0.1:8500",
+                "networks": ["CAN1"],
             },
         },
     },
@@ -124,6 +134,8 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     503: "Server is shutting down, launcher is unusable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `check-busy`, `write-busy`, `too-many-connections`).",
     504: "Launcher check or Control Server write/queue wait timed out (`check-timeout`, `write-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`).",
 }
+
+OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {}
 
 QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "file": "Root-relative configuration path using `/` separators (must stay inside `--root`).",
@@ -261,7 +273,7 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
 
 
 def build_openapi_document() -> dict[str, Any]:
-    """Builds the complete OpenAPI 3.1.0 document for all 17 `/api/*` endpoints."""
+    """Builds the complete OpenAPI 3.1.0 document for all 23 `/api/*` endpoints."""
     routes = route_specs()
     refs, schemas = _collect_openapi_schemas(routes)
 
@@ -320,7 +332,7 @@ def build_openapi_document() -> dict[str, Any]:
             "content": {spec.response_media_type: {"schema": ok_schema}},
         }
         for status in spec.error_statuses:
-            err_desc = ERROR_DESCRIPTIONS[status]
+            err_desc = OPERATION_ERROR_DESCRIPTIONS.get((spec.operation_id, status)) or ERROR_DESCRIPTIONS[status]
             if status == 413 and spec.method == "POST":
                 if spec.max_body == MAX_TEXT_BODY:
                     err_desc = (

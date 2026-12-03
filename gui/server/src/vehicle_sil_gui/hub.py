@@ -43,7 +43,7 @@ def encode(message: dict) -> str:
 class Outgoing:
     """One message for the screens, as text, with what a slow screen's queue needs to know about it."""
 
-    __slots__ = ("text", "size", "kind", "run_id", "source", "counts", "variables_of", "session_of")
+    __slots__ = ("text", "size", "kind", "run_id", "source", "counts", "variables_of", "session_of", "can_of")
 
     def __init__(self, message: dict, log_key: Callable[[str], str] | None = None):
         """log_key: the name a log line's source has in the session's summary (where the `dropped` counts of
@@ -65,6 +65,7 @@ class Outgoing:
         # may be sent to the screen (Client.variables_of).
         self.variables_of = self.run_id if message.get("type") == "variables" else None
         self.session_of = self.run_id if message.get("type") == "session" else None
+        self.can_of = self.run_id if message.get("type") == "can_status" else None
         self.source = None
         self.counts: dict[str, int] | None = None
         self.kind = "keep"
@@ -128,6 +129,7 @@ class Client:
         # message of another run would come before the screen knows the run it belongs to.
         self.variables_of: str | None = None
         self.session_of: str | None = None
+        self.can_of: str | None = None
 
     def put(self, item: Outgoing) -> None:
         if self.items and (self.items[0] is RESYNC or self.items[-1] is CLOSE):
@@ -278,6 +280,8 @@ class Hub:
                     sid = m["session"]["id"] if isinstance(m.get("session"), dict) else None
                     client.variables_of = sid
                     client.session_of = sid
+                    mon = m.get("can_monitor")
+                    client.can_of = mon["id"] if isinstance(mon, dict) and isinstance(mon.get("id"), str) else None
             return [encode(m) for m in messages]
 
         try:
@@ -299,6 +303,8 @@ class Hub:
                         client.variables_of = item.variables_of
                     if item.session_of is not None:
                         client.session_of = item.session_of
+                    if item.can_of is not None:
+                        client.can_of = item.can_of
                     pending = [item.text]
                 elif isinstance(item, _Dropped):
                     pending = [item.text]
