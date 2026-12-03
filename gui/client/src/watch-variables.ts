@@ -1,8 +1,8 @@
-import { clientErrorSink, isClientVariableStale } from './client';
+import { clientBatchCoordinator, clientErrorSink, isClientVariableStale } from './client';
 import { sameData } from './front-compose';
 import { ActionError, type Control, type Front, type VariableView } from './front-types';
 import { refOf, variableEditorBridge, viewOf, type VariableEditorBridge } from './front-variable';
-import { isHolding, launcherAnswer } from './session-state';
+import { isHolding, isRunActive, launcherAnswer } from './session-state';
 import { Writable, rethrowLater } from './values';
 import type { BoundVariable } from './variable-binding';
 import { valueCondition, writeBlock, type WriteStatus } from './variable-state';
@@ -219,7 +219,10 @@ export function watchVariables<T extends VariableRefMap>(
     const beforeStart = isHolding(session);
     const launcherAns = launcherAnswer(session?.launcherState ?? null, 'write');
     const readFailing = varsState.status === 'ready' && varsState.reason !== null;
-    const activeRun = status.run !== 'ended' && status.run !== 'crashed' && status.run !== 'none';
+    const activeRun =
+      session !== null
+        ? isRunActive(session) && session.result === null && varsState.session === session.id
+        : status.run !== 'ended' && status.run !== 'crashed' && status.run !== 'none';
 
     const fallbackLauncher: Control =
       status.link !== 'online'
@@ -326,31 +329,46 @@ export function watchVariables<T extends VariableRefMap>(
     };
   };
 
+  const batch = clientBatchCoordinator(low);
   let closed = false;
+  let dirty = false;
   const stops: (() => void)[] = [];
   const stop = (): void => {
     if (closed) return;
     closed = true;
+    dirty = false;
     for (const unsub of stops) unsub();
     stops.length = 0;
     groupWatch.close();
   };
 
-  const state = new Writable<VariableGroupSnapshot<T>>(compute(), sameData, onError);
-  const refresh = (): void => {
-    if (closed) return;
-    state.set(compute());
-  };
-
+  let state: Writable<VariableGroupSnapshot<T>>;
   try {
+    state = new Writable<VariableGroupSnapshot<T>>(compute(), sameData, onError);
+    const flush = (): void => {
+      if (closed || !dirty) return;
+      dirty = false;
+      state.set(compute());
+    };
+    const refresh = (): void => {
+      if (closed) return;
+      if (batch?.isBatching()) {
+        dirty = true;
+        return;
+      }
+      dirty = false;
+      state.set(compute());
+    };
     stops.push(
       groupWatch.values.subscribe(refresh),
       low.variables.state.subscribe(refresh),
       front.status.subscribe(refresh),
-      front.controls.subscribe(refresh),
     );
     if (low.session?.ready) {
       stops.push(low.session.ready.subscribe(refresh));
+    }
+    if (batch) {
+      stops.push(batch.onFlush(flush));
     }
     for (const { bridge } of targets) {
       if (bridge) {

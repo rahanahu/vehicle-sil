@@ -70,7 +70,7 @@ import {
   WATCH_PERIOD_MS_MIN,
   VariablesFeed,
 } from './variables';
-import { ErrorSink, Readable, Writable } from './values';
+import { ErrorSink, Readable, Writable, rethrowLater } from './values';
 
 /**
  * Limits used while they are unknown (before the api/app answer). The same as the launcher's and server's defaults.
@@ -290,8 +290,52 @@ export interface ClientParts {
   valuesSimMs: Readable<number | null>;
 }
 
+export interface BatchCoordinator {
+  run<T>(fn: () => T): T;
+  isBatching(): boolean;
+  onFlush(listener: () => void): () => void;
+}
+
+function createBatchCoordinator(onError: ErrorSink): BatchCoordinator {
+  let depth = 0;
+  const flushListeners = new Set<() => void>();
+  const flush = (): void => {
+    for (const listener of [...flushListeners]) {
+      if (!flushListeners.has(listener)) continue;
+      try {
+        listener();
+      } catch (error) {
+        try {
+          onError(error);
+        } catch (sinkError) {
+          rethrowLater(sinkError);
+        }
+      }
+    }
+  };
+  return {
+    run<T>(fn: () => T): T {
+      depth += 1;
+      try {
+        return fn();
+      } finally {
+        depth -= 1;
+        if (depth === 0) flush();
+      }
+    },
+    isBatching: () => depth > 0,
+    onFlush(listener: () => void): () => void {
+      flushListeners.add(listener);
+      return () => {
+        flushListeners.delete(listener);
+      };
+    },
+  };
+}
+
 const clientErrorSinks = new WeakMap<GuiClient, ErrorSink>();
 const clientStaleChecks = new WeakMap<GuiClient, (ref: VariableRef) => boolean>();
+const clientBatches = new WeakMap<GuiClient, BatchCoordinator>();
 
 /** Use the client's error sink for readables built on top of it. */
 export function clientErrorSink(client: GuiClient): ErrorSink | undefined {
@@ -301,6 +345,11 @@ export function clientErrorSink(client: GuiClient): ErrorSink | undefined {
 /** Check whether a variable reading is awaiting post-reconnect refresh without widening ClientVariables. */
 export function isClientVariableStale(client: GuiClient, ref: VariableRef): boolean {
   return clientStaleChecks.get(client)?.(ref) ?? false;
+}
+
+/** Internal helper for front-layer helpers to coalesce notifications across a single SessionFeed batch. */
+export function clientBatchCoordinator(client: GuiClient): BatchCoordinator | undefined {
+  return clientBatches.get(client);
 }
 
 const CLIENT_OPTION_FIELDS = new Set([
@@ -453,6 +502,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     ...(options.batchMs !== undefined ? { batchMs: options.batchMs } : {}),
     onError,
   });
+  const batch = createBatchCoordinator(onError);
   feed = new SessionFeed(connection, onError, undefined, {
     beforeRunSwitch: (beforeBatch, skippedBatch, current) => {
       variablesFeed?.beforeRunSwitch(beforeBatch, skippedBatch, current);
@@ -470,6 +520,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     },
     stageBatch: (rawToDeliver, sessionId) =>
       variablesFeed?.stageValuesSimMs(rawToDeliver, sessionId) ?? (() => undefined),
+    runInBatch: (fn) => batch.run(fn),
   });
   const session = feed;
   variablesFeed = new VariablesFeed(
@@ -717,5 +768,6 @@ export function buildClient(options: ClientOptions): ClientParts {
   };
   clientErrorSinks.set(client, onError);
   clientStaleChecks.set(client, (ref) => variables.isStale(ref));
+  clientBatches.set(client, batch);
   return { client, http, onError, runControl: run, valuesSimMs: variables.valuesSimMs };
 }

@@ -862,4 +862,334 @@ describe('watchVariables', () => {
     stopExplicit();
     explicit.close();
   });
+
+  it('coalesces single WebSocket batches across state+values, variables+values, availability+values, session+variables+values, and hello+variables+values+synced', async () => {
+    const fake = new FakeWebSockets();
+    const http = new FakeHttp();
+    const front = createFront({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      http: http.transport,
+      socket: fake.factory,
+    });
+    front.low.connect();
+    fake.last().open();
+
+    const deliver = async (...messages: unknown[]) => {
+      for (const m of messages) fake.last().send(m);
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+    };
+
+    const refs = { x: 'Table.table.ball_x', points: 'Score.score.points' } as const;
+    const snaps: VariableGroupSnapshot<typeof refs>[] = [];
+    const stop = watchVariables(front, refs, (s) => snaps.push(s), { immediate: false });
+
+    let seq = 1;
+    let streamSeq = 1;
+
+    // 1. Single batch: hello + variables + values + synced -> 1 callback, live, never transient stale
+    await deliver(
+      {
+        type: 'hello',
+        vehicle_sil_gui: 5,
+        version: '0.1.0',
+        instance: 'x',
+        stream_seq: streamSeq++,
+        session: summary({ variables: TEN_VARS_SUMMARY() }, 1),
+        allowed: serverAllowed(1, alreadyRunning),
+        replay: null,
+        runtime: defaultRuntime,
+      },
+      {
+        type: 'event',
+        stream_seq: streamSeq++,
+        run_id: '1',
+        event: { ...stateEvent(1), seq: seq++ },
+      },
+      {
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 100,
+        paused: false,
+        peers: {
+          Table: { sample_ms: 100, values: { 'table.ball_x': 1 } },
+          Score: { sample_ms: 100, values: { 'score.points': 10 } },
+        },
+      },
+      { type: 'synced', stream_seq: streamSeq++, run_id: '1', last_seq: seq },
+    );
+    expect(snaps).toHaveLength(1);
+    expect(snaps[0]?.sim_ms).toBe(100);
+    expect(snaps[0]?.values).toEqual({ x: 1, points: 10 });
+    expect(snaps[0]?.views.x.stale).toBe(false);
+    expect(snaps[0]?.views.x.condition.kind).toBe('live');
+
+    // 2. Single batch: event:state (paused) + values (paused, new values) -> 1 callback, no torn old-value paused frame
+    snaps.length = 0;
+    await deliver(
+      {
+        type: 'event',
+        stream_seq: streamSeq++,
+        run_id: '1',
+        event: { ...pausedState(2, 120), seq: seq++ },
+      },
+      {
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 120,
+        paused: true,
+        peers: {
+          Table: { sample_ms: 120, values: { 'table.ball_x': 2 } },
+          Score: { sample_ms: 120, values: { 'score.points': 20 } },
+        },
+      },
+    );
+    expect(snaps).toHaveLength(1);
+    expect(snaps[0]?.paused).toBe(true);
+    expect(snaps[0]?.sim_ms).toBe(120);
+    expect(snaps[0]?.values).toEqual({ x: 2, points: 20 });
+
+    // 3. Single batch: availability + values -> 1 callback with both updated
+    snaps.length = 0;
+    await deliver(
+      {
+        type: 'availability',
+        stream_seq: streamSeq++,
+        run_id: '1',
+        peers: { Table: { 'table.ball_x': 'inactive' } },
+      },
+      {
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 140,
+        paused: false,
+        peers: {
+          Table: { sample_ms: 140, values: { 'table.ball_x': 3 } },
+          Score: { sample_ms: 140, values: { 'score.points': 30 } },
+        },
+      },
+    );
+    expect(snaps).toHaveLength(1);
+    expect(snaps[0]?.views.x.availability).toBe('inactive');
+    expect(snaps[0]?.values).toEqual({ x: 3, points: 30 });
+
+    // 4. Single batch: variables + values -> 1 callback with updated peer connection and fresh values
+    snaps.length = 0;
+    await deliver(
+      {
+        type: 'variables',
+        stream_seq: streamSeq++,
+        run_id: '1',
+        variables: TEN_VARS_SUMMARY('ready', false),
+      },
+      {
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 160,
+        paused: false,
+        peers: {
+          Table: { sample_ms: 160, values: { 'table.ball_x': 4 } },
+          Score: { sample_ms: 160, values: { 'score.points': 40 } },
+        },
+      },
+    );
+    expect(snaps).toHaveLength(1);
+    expect(snaps[0]?.views.points.stale).toBe(true);
+    expect(snaps[0]?.values).toEqual({ x: 4, points: 40 });
+
+    // 5. Single batch: session (run 2) + variables + values -> 1 callback directly on run 2 without null/waiting flash
+    snaps.length = 0;
+    await deliver(
+      {
+        type: 'session',
+        stream_seq: streamSeq++,
+        session: summary({}, 2),
+      },
+      {
+        type: 'event',
+        stream_seq: streamSeq++,
+        run_id: '2',
+        event: { ...stateEvent(1), seq },
+      },
+      {
+        type: 'variables',
+        stream_seq: streamSeq,
+        run_id: '2',
+        variables: TEN_VARS_SUMMARY('ready', true),
+      },
+      {
+        type: 'values',
+        watch_id: 1,
+        run_id: '2',
+        sim_ms: 20,
+        paused: false,
+        peers: {
+          Table: { sample_ms: 20, values: { 'table.ball_x': 5 } },
+          Score: { sample_ms: 20, values: { 'score.points': 50 } },
+        },
+      },
+    );
+    expect(snaps).toHaveLength(1);
+    expect(snaps[0]?.sim_ms).toBe(20);
+    expect(snaps[0]?.paused).toBe(false);
+    expect(snaps[0]?.values).toEqual({ x: 5, points: 50 });
+    expect(snaps[0]?.views.x.condition.kind).toBe('live');
+
+    stop();
+    front.close();
+  });
+
+  it('does not resurrect ended reading simMs or paused during ended -> starting before the new session arrives', async () => {
+    const rig = await running();
+    await rig.deliver({ type: 'variables', run_id: '1', variables: TEN_VARS_SUMMARY() });
+
+    const refs = { x: 'Table.table.ball_x' } as const;
+    const snaps: VariableGroupSnapshot<typeof refs>[] = [];
+    const stop = watchVariables(rig.front, refs, (s) => snaps.push(s));
+
+    // Active run receives paused values at sim_ms 620 (ahead of session time 500)
+    await rig.deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 620,
+      paused: true,
+      peers: { Table: { sample_ms: 620, values: { 'table.ball_x': 7 } } },
+    });
+    expect(snaps.at(-1)?.sim_ms).toBe(620);
+    expect(snaps.at(-1)?.paused).toBe(true);
+
+    // Run 1 ends (result + ended session); clock caps at session time 500 and paused becomes false
+    await rig.deliver(
+      event({
+        event: 'result',
+        t_ms: 500,
+        result: {
+          vehicle_sil_run: 3,
+          result: 'passed',
+          end: 'completed',
+          ok: true,
+          message: 'completed',
+          interrupted_by: null,
+          errors: 0,
+          warnings: 0,
+          notes: 0,
+          participants: [],
+          findings: [],
+        },
+      }),
+      {
+        type: 'variables',
+        run_id: '1',
+        variables: TEN_VARS_SUMMARY('ended', true),
+      },
+      {
+        type: 'session',
+        session: summary(
+          {
+            state: 'ended',
+            launcher: {
+              mode: 'direct',
+              pid: 1,
+              running: false,
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            allowed: serverAllowed(5, { ok: true, reason: null, message: null }),
+          },
+          1,
+        ),
+      },
+    );
+    expect(rig.front.status.get().run).toBe('ended');
+    expect(rig.front.clock.get().sim_ms).toBe(500);
+    expect(snaps.at(-1)?.sim_ms).toBe(500);
+    expect(snaps.at(-1)?.paused).toBe(false);
+
+    // Starting a new run flips status.run to 'starting' before the new session arrives:
+    // watchVariables must NOT resurrect run 1's reading.simMs (620) or reading.paused (true)
+    const startPromise = rig.front.run.start(undefined, { file: 'sim.yaml' });
+    expect(rig.front.status.get().run).toBe('starting');
+    expect(rig.front.clock.get().sim_ms).toBe(500);
+    expect(snaps.at(-1)?.sim_ms).toBe(500);
+    expect(snaps.at(-1)?.paused).toBe(false);
+
+    rig.http.expectOne('api/run').flush({ run_id: '2', instance: 'x' });
+    await startPromise;
+    expect(rig.front.status.get().run).toBe('starting');
+    expect(snaps.at(-1)?.sim_ms).toBe(500);
+    expect(snaps.at(-1)?.paused).toBe(false);
+
+    stop();
+  });
+
+  it('does not shrink implicit batchMs for an empty refs map and closes groupWatch if initial compute throws', async () => {
+    const fake = new FakeWebSockets();
+    const http = new FakeHttp();
+    const front = createFront({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      http: http.transport,
+      socket: fake.factory,
+    });
+    front.low.connect();
+    fake.last().open();
+    const batches: unknown[][] = [];
+    front.low.connection.onBatch((b) => batches.push([...b]));
+
+    // Empty refs map sends no WS watch frame and must NOT shrink autoBatchMs to 20 ms
+    const stopEmpty = watchVariables(front, {}, () => undefined, { periodMs: 20 });
+    await Promise.resolve();
+    expect(
+      fake
+        .last()
+        .sent.map((m) => m as Record<string, unknown>)
+        .filter((m) => m['type'] === 'watch'),
+    ).toEqual([]);
+    fake.last().send({ type: 'values', run_id: '1', sim_ms: 10, peers: {} });
+    await vi.advanceTimersByTimeAsync(BATCH_MS - 1);
+    expect(batches).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(batches).toHaveLength(1);
+    stopEmpty();
+    front.close();
+
+    // If initial compute() throws, groupWatch must still be closed (no handle leak)
+    let closed = false;
+    const brokenFront = {
+      low: {
+        session: {},
+        variables: {
+          state: {
+            get: () => {
+              throw new Error('broken state');
+            },
+            subscribe: () => () => undefined,
+          },
+          watch: () => ({
+            values: { get: () => ({}), subscribe: () => () => undefined },
+            value: () => undefined,
+            history: () => [],
+            close: () => {
+              closed = true;
+            },
+          }),
+        },
+      },
+      status: { get: () => ({ link: 'online', run: 'running' }), subscribe: () => () => undefined },
+      clock: { get: () => ({ sim_ms: null }), subscribe: () => () => undefined },
+      variable: () => ({}),
+    } as unknown as Front;
+
+    expect(() => watchVariables(brokenFront, { a: 'Engine.rpm' }, () => undefined)).toThrow(
+      'broken state',
+    );
+    expect(closed).toBe(true);
+  });
 });

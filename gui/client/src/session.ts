@@ -169,6 +169,7 @@ export class SessionFeed implements ClientSession {
         instanceChanged: boolean,
       ) => () => void;
       stageBatch?: (rawToDeliver: readonly unknown[], sessionId: string | null) => () => void;
+      runInBatch?: <T>(fn: () => T) => T;
     },
   ) {
     this.current = new Writable<SessionView | null>(null, Object.is, onError);
@@ -521,15 +522,19 @@ export class SessionFeed implements ClientSession {
     if (!currentOrigin()) return;
     const beforeInstance = this.instanceId;
     const beforeId = before?.id ?? null;
+    const runInBatch = <T>(fn: () => T): T =>
+      this.hooks?.runInBatch ? this.hooks.runInBatch(fn) : fn();
     if (lastSwitchRawIndex > 0 && this.hooks?.beforeRunSwitch) {
       const sameBefore = () =>
         currentOrigin() &&
         this.instanceId === beforeInstance &&
         (this.current.get()?.id ?? null) === beforeId;
-      this.hooks.beforeRunSwitch(
-        selectedRaw.slice(0, firstSwitchRawIndex),
-        selectedRaw.slice(firstSwitchRawIndex, lastSwitchRawIndex),
-        sameBefore,
+      runInBatch(() =>
+        this.hooks?.beforeRunSwitch?.(
+          selectedRaw.slice(0, firstSwitchRawIndex),
+          selectedRaw.slice(firstSwitchRawIndex, lastSwitchRawIndex),
+          sameBefore,
+        ),
       );
       if (!sameBefore()) return;
     }
@@ -545,53 +550,56 @@ export class SessionFeed implements ClientSession {
       (this.current.get()?.id ?? null) === sessionId;
     const instanceChanged =
       instance !== null && beforeInstance !== null && instance !== beforeInstance;
-    const notifySession = this.current.setDeferred(session);
-    const notifyAllowed = this.allowedValue.setDeferred(allowedNow);
-    const notifyRuntime = this.runtimeValue.setDeferred(runtimeNow);
-    const notifyUnsynced = !synced || syncReset ? this.setSyncedDeferred(false) : undefined;
-    let notifyVarSwitch: (() => void) | undefined;
-    if (this.hooks?.stageRunSwitch) {
-      if (lastSwitchRawIndex >= 0 || (instance !== null && instance !== beforeInstance)) {
-        notifyVarSwitch = this.hooks.stageRunSwitch(
-          instance,
-          sessionId,
-          instanceChanged || lastSwitchRawIndex >= 0,
-        );
+    const committed = runInBatch(() => {
+      const notifySession = this.current.setDeferred(session);
+      const notifyAllowed = this.allowedValue.setDeferred(allowedNow);
+      const notifyRuntime = this.runtimeValue.setDeferred(runtimeNow);
+      const notifyUnsynced = !synced || syncReset ? this.setSyncedDeferred(false) : undefined;
+      let notifyVarSwitch: (() => void) | undefined;
+      if (this.hooks?.stageRunSwitch) {
+        if (lastSwitchRawIndex >= 0 || (instance !== null && instance !== beforeInstance)) {
+          notifyVarSwitch = this.hooks.stageRunSwitch(
+            instance,
+            sessionId,
+            instanceChanged || lastSwitchRawIndex >= 0,
+          );
+        }
+      } else if (instance !== null && instance !== beforeInstance) {
+        this.onInstance?.(instance);
+        if (!sameStream()) return false;
       }
-    } else if (instance !== null && instance !== beforeInstance) {
-      this.onInstance?.(instance);
-      if (!sameStream()) return;
-    }
-    const rawToDeliver =
-      this.hooks?.beforeRunSwitch && lastSwitchRawIndex >= 0
-        ? selectedRaw.slice(lastSwitchRawIndex)
-        : selectedRaw;
-    const notifyBatchStage = this.hooks?.stageBatch?.(rawToDeliver, sessionId);
-    notifySession();
-    notifyAllowed();
-    notifyRuntime();
-    notifyUnsynced?.();
-    notifyVarSwitch?.();
-    if (!sameStream()) return;
-    notifyBatchStage?.();
-    if (!sameStream()) return;
-    for (const notice of notices) {
-      this.notify(notice);
-      if (!sameStream()) return;
-    }
-    if (applied) this.receivedAt.set(Date.now());
-    if (!sameStream()) return;
-    if (stale > 0) this.notify(STALE_EVENTS_NOTICE, stale);
-    if (!sameStream()) return;
-    if (rawToDeliver.length > 0) {
-      callEach(this.rawListeners, [rawToDeliver, sameStream], this.onError, sameStream);
-    }
-    if (!sameStream()) return;
-    // Mark synced and notify ready subscribers only after both session state and raw listeners
-    // (VariablesFeed) have applied the batch, so ready=true never observes stale variable state.
-    const notifySynced = this.setSyncedDeferred(synced);
-    notifySynced();
-    if (!sameStream()) return;
+      const rawToDeliver =
+        this.hooks?.beforeRunSwitch && lastSwitchRawIndex >= 0
+          ? selectedRaw.slice(lastSwitchRawIndex)
+          : selectedRaw;
+      const notifyBatchStage = this.hooks?.stageBatch?.(rawToDeliver, sessionId);
+      notifySession();
+      notifyAllowed();
+      notifyRuntime();
+      notifyUnsynced?.();
+      notifyVarSwitch?.();
+      if (!sameStream()) return false;
+      notifyBatchStage?.();
+      if (!sameStream()) return false;
+      for (const notice of notices) {
+        this.notify(notice);
+        if (!sameStream()) return false;
+      }
+      if (applied) this.receivedAt.set(Date.now());
+      if (!sameStream()) return false;
+      if (stale > 0) this.notify(STALE_EVENTS_NOTICE, stale);
+      if (!sameStream()) return false;
+      if (rawToDeliver.length > 0) {
+        callEach(this.rawListeners, [rawToDeliver, sameStream], this.onError, sameStream);
+      }
+      if (!sameStream()) return false;
+      // Mark synced and notify ready subscribers only after both session state and raw listeners
+      // (VariablesFeed) have applied the batch, so ready=true never observes stale variable state.
+      const notifySynced = this.setSyncedDeferred(synced);
+      notifySynced();
+      return true;
+    });
+    if (!committed || !sameStream()) return;
     if (selectedBatch.length > 0) {
       callEach(this.messageListeners, [selectedBatch], this.onError, sameStream);
     }

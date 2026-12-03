@@ -501,13 +501,24 @@ describe('the front door: time operations', () => {
       const stopSession = rig.front.low.session.session.subscribe((s) => {
         seenOnSwitch.push({ sessionId: s?.id ?? null, simMs: rig.front.clock.get().sim_ms });
       });
+      const seenOnStatus: { run: string; simMs: number | null }[] = [];
+      const stopStatus = rig.front.status.subscribe((s) => {
+        seenOnStatus.push({ run: s.run, simMs: rig.front.clock.get().sim_ms });
+      });
+      const seenOnControls: { pauseOk: boolean; simMs: number | null }[] = [];
+      const stopControls = rig.front.controls.subscribe((c) => {
+        seenOnControls.push({ pauseOk: c.pause.ok, simMs: rig.front.clock.get().sim_ms });
+      });
       const clockUpdates: (number | null)[] = [];
       const stopClock = rig.front.clock.subscribe((c) => clockUpdates.push(c.sim_ms));
 
-      // Switch to run 2 (no time event yet -> sim_ms must immediately be null, never 1040)
-      await rig.deliver({ type: 'session', session: summary({}, 2) });
+      // Switch to run 2 (no time event yet -> sim_ms must immediately be null, never 1040,
+      // including when read inside front.status and front.controls subscribers)
+      await rig.deliver({ type: 'session', session: summary({ phase: 'starting' }, 2) });
       expect(rig.front.clock.get().sim_ms).toBeNull();
       expect(seenOnSwitch).toEqual([{ sessionId: '2', simMs: null }]);
+      expect(seenOnStatus).toEqual([{ run: 'starting', simMs: null }]);
+      expect(seenOnControls).toEqual([{ pauseOk: false, simMs: null }]);
       expect(clockUpdates).toEqual([null]);
 
       // A late values frame tagged with run 1 is ignored on run 2
@@ -515,10 +526,34 @@ describe('the front door: time operations', () => {
       expect(rig.front.clock.get().sim_ms).toBeNull();
 
       // Run 2 values advance run 2's clock
-      await rig.deliver(valuesMsg('2', 60, 60));
+      await rig.deliver(event(stateEvent(1), 2), valuesMsg('2', 60, 60));
       expect(rig.front.clock.get().sim_ms).toBe(60);
 
+      // Switching again via hello also updates clock before status/controls subscribers fire
+      seenOnStatus.length = 0;
+      seenOnControls.length = 0;
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'x',
+          session: summary({ phase: 'starting' }, 3),
+          allowed: serverAllowed(4, alreadyRunning),
+          replay: null,
+          runtime: defaultRuntime,
+        },
+        { type: 'synced', run_id: '3', last_seq: null },
+      );
+      expect(rig.front.clock.get().sim_ms).toBeNull();
+      expect(seenOnStatus.length).toBeGreaterThan(0);
+      expect(seenOnStatus.every((entry) => entry.simMs === null)).toBe(true);
+      expect(seenOnControls.length).toBeGreaterThan(0);
+      expect(seenOnControls.every((entry) => entry.simMs === null)).toBe(true);
+
       stopClock();
+      stopControls();
+      stopStatus();
       stopSession();
     });
 

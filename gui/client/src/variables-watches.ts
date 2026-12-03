@@ -184,6 +184,7 @@ export class WatchRegistry {
   minPeriodMs(): number | null {
     let min: number | null = null;
     for (const handle of this.handles) {
+      if (handle.keys !== null && handle.keys.size === 0) continue;
       if (min === null || handle.periodMs < min) min = handle.periodMs;
     }
     return min;

@@ -178,6 +178,14 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     onError,
     stamp,
   });
+  // Register clock before controlsValue, writeControl, and status so subscribers to status or
+  // controls reading front.clock.get() during a run switch always see the updated run's clock.
+  const clock: Readable<FrontClock> = derived(
+    [...sources, valuesSimMs],
+    () => clockOf(snapshot()),
+    sameData,
+    onError,
+  );
   const controlsValue = derived(
     [...sources, actions.busy, actions.startedRunId, actions.stopConfirmedFor],
     () => {
@@ -230,13 +238,6 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       }
       return { ...base, problem };
     },
-    sameData,
-    onError,
-  );
-
-  const clock: Readable<FrontClock> = derived(
-    [...sources, valuesSimMs],
-    () => clockOf(snapshot()),
     sameData,
     onError,
   );
