@@ -930,4 +930,91 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     expect(ctrl.state().filter).toEqual({ networks: ['CAN_A'] });
     ctrl.dispose();
   });
+
+  it('loads server /can/latest entries with byte-diff flags and resets them on setRun(null)', async () => {
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        throw new Error('unused');
+      },
+      async getCanLatest(runId) {
+        expect(runId).toBe('run-latest-1');
+        return {
+          retention: makeRetention({ total_frames: 25_000, retained_frames: 25_000 }),
+          entries: [
+            {
+              latest: {
+                ...makeQueryItem(500, 50.0),
+                network: 'CAN0',
+                id: 0x180,
+                id_hex: '0x180',
+                extended: false,
+                j1939: null,
+                dlc: 2,
+                data: '18F4',
+              },
+              prev_data: '1800',
+              count: 251,
+              last_interval_ms: 0.2,
+              last_at_ms: 50.0,
+            },
+            {
+              latest: {
+                ...makeQueryItem(25_000, 2500.0),
+                network: 'CAN0',
+                id: 0x777,
+                id_hex: '0x777',
+                extended: false,
+                j1939: null,
+                dlc: 2,
+                data: 'BEEF',
+              },
+              prev_data: null,
+              count: 1,
+              last_interval_ms: null,
+              last_at_ms: 2500.0,
+            },
+          ],
+          overflow: 3,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient);
+    ctrl.setRun('run-latest-1');
+    const resp = await ctrl.loadLatest();
+    expect(resp).not.toBeNull();
+    const st = ctrl.state();
+    expect(st.latestLoading).toBe(false);
+    expect(st.latestOverflow).toBe(3);
+    expect(st.latestEntries).toHaveLength(2);
+    expect(st.latestEntries[0]).toMatchObject({
+      count: 251,
+      prevDataHex: '1800',
+      prevDataSpaced: '18 00',
+      changedBytes: [false, true],
+      lengthChanged: false,
+      hasChanges: true,
+      lastIntervalMs: 0.2,
+      lastAtMs: 50.0,
+    });
+    expect(st.latestEntries[1]).toMatchObject({
+      count: 1,
+      prevDataHex: null,
+      prevDataSpaced: null,
+      changedBytes: [false, false],
+      lengthChanged: false,
+      hasChanges: false,
+    });
+
+    ctrl.setRun(null);
+    expect(ctrl.state().latestEntries).toEqual([]);
+    expect(ctrl.state().latestOverflow).toBe(0);
+    ctrl.dispose();
+  });
 });

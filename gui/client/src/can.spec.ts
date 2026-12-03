@@ -1123,4 +1123,234 @@ describe('ClientCan / CanFeed', () => {
       vi.useRealTimers();
     }
   });
+
+  it('consumes authoritative kept_frames, oldest_seq, and ring_log_backed from WS without delta estimation', () => {
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    let connState: 'open' | 'closed' = 'open';
+    const connListeners = new Set<(s: 'open' | 'closed') => void>();
+    const connReadable = {
+      get: () => connState,
+      subscribe: (fn: (s: 'open' | 'closed') => void) => {
+        connListeners.add(fn);
+        return () => connListeners.delete(fn);
+      },
+    };
+    const setConn = (next: 'open' | 'closed') => {
+      connState = next;
+      connListeners.forEach((fn) => fn(next));
+    };
+
+    const feed = new CanFeed(
+      {
+        send: () => true,
+        onBatch: (listener) => {
+          listeners.push(listener);
+          return () => undefined;
+        },
+      },
+      undefined,
+      () => ({}),
+      connReadable,
+    );
+
+    // 1. ring_log_backed=true: per-network eviction + seq gap keeps SLOW seq 1 while FAST evicts 500 frames
+    emit([
+      makeHelloPayload(
+        'inst-1',
+        makeSessionPayload('run-ring', makeCanSummary({ ring_log_backed: true })),
+      ),
+      {
+        type: 'can_frames',
+        run_id: 'run-ring',
+        networks: ['SLOW', 'FAST'],
+        frames: [
+          [1, 1.0, 0, 0x100, 0, 1, '01'],
+          [510, 510.0, 1, 0x200, 0, 1, 'AA'],
+        ],
+        dropped: { total: 508, queue: 0, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+        client_dropped: 0,
+        kept_frames: 2,
+        oldest_seq: 1,
+        latest_seq: 510,
+        has_more: false,
+      },
+    ]);
+
+    const s1 = feed.state();
+    expect(s1.ringLogBacked).toBe(true);
+    expect(s1.serverTailEvicted).toBe(500);
+    expect(s1.droppedTotal).toBe(8); // only the 8 canonical seq-gap drops; excludes 500 WS-tail buffer evictions
+    expect(s1.summary?.kept_frames).toBe(2);
+    expect(s1.summary?.oldest_seq).toBe(1);
+    expect(s1.summary?.total_frames).toBe(510);
+
+    // Pure WS-tail buffer eviction with 0 upstream drops -> droppedTotal === 0
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-ring',
+        networks: ['SLOW', 'FAST'],
+        frames: [[511, 511.0, 1, 0x200, 0, 1, 'BB']],
+        dropped: { total: 500, queue: 0, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+        client_dropped: 0,
+        kept_frames: 11,
+        oldest_seq: 501,
+        latest_seq: 511,
+        has_more: false,
+      },
+    ]);
+    const s2 = feed.state();
+    expect(s2.ringLogBacked).toBe(true);
+    expect(s2.serverTailEvicted).toBe(500);
+    expect(s2.droppedTotal).toBe(0);
+    expect(s2.summary?.kept_frames).toBe(11);
+    expect(s2.summary?.oldest_seq).toBe(501);
+    expect(s2.summary?.total_frames).toBe(511);
+
+    // Transient WS disconnect preserves ringLogBacked and droppedTotal === 0
+    setConn('closed');
+    const sClosed = feed.state();
+    expect(sClosed.visibility).toBe('unattached');
+    expect(sClosed.ringLogBacked).toBe(true);
+    expect(sClosed.droppedTotal).toBe(0);
+    setConn('open');
+
+    // All-evicted batch (kept_frames=0, oldest_seq=null) updates summary cleanly
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-ring',
+        networks: ['SLOW'],
+        frames: [],
+        dropped: { total: 512, queue: 2, stream: 1, untimed: 3, buffer: 509, by_network: {} },
+        client_dropped: 4,
+        kept_frames: 0,
+        oldest_seq: null,
+        latest_seq: 512,
+        has_more: false,
+      },
+    ]);
+    const s3 = feed.state();
+    expect(s3.summary?.kept_frames).toBe(0);
+    expect(s3.summary?.oldest_seq).toBeNull();
+    expect(s3.serverTailEvicted).toBe(509);
+    expect(s3.droppedTotal).toBe(10); // queue(2) + stream(1) + untimed(3) + clientDropped(4)
+
+    // 2. Run switch to non-ring-log legacy/standalone session (ring_log_backed=false): buffer drops ARE lost history
+    emit([
+      makeHelloPayload(
+        'inst-1',
+        makeSessionPayload('run-legacy', makeCanSummary({ ring_log_backed: false })),
+      ),
+      {
+        type: 'can_frames',
+        run_id: 'run-legacy',
+        networks: ['CAN0'],
+        frames: [[4500, 4500.0, 0, 0x100, 0, 1, 'CC']],
+        dropped: { total: 500, queue: 0, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+        client_dropped: 0,
+        kept_frames: 4000,
+        oldest_seq: 501,
+        latest_seq: 4500,
+        has_more: false,
+      },
+    ]);
+    const sLegacy = feed.state();
+    expect(sLegacy.ringLogBacked).toBe(false);
+    expect(sLegacy.serverTailEvicted).toBe(0);
+    expect(sLegacy.droppedTotal).toBe(500);
+    expect(sLegacy.summary?.kept_frames).toBe(4000);
+    expect(sLegacy.summary?.oldest_seq).toBe(501);
+    expect(sLegacy.summary?.total_frames).toBe(4500);
+  });
+
+  it('counts coexisting canonical sequence gaps and untimed drops accurately without undercounting (B3)', () => {
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    const connReadable = {
+      get: () => 'open' as const,
+      subscribe: () => () => undefined,
+    };
+
+    const feed = new CanFeed(
+      {
+        send: () => true,
+        onBatch: (listener) => {
+          listeners.push(listener);
+          return () => undefined;
+        },
+      },
+      undefined,
+      () => ({}),
+      connReadable,
+    );
+
+    // Case A: ringLogBacked=true, queue=2, stream=1, gap=8, buffer=509 (total=520), untimed=3, clientDropped=4
+    // Expected: (520 - 509) + 3 + 4 = 18 (NOT max(11, 6) + 4 = 15)
+    emit([
+      {
+        type: 'hello',
+        vehicle_sil_gui: 5,
+        version: '0.1.0',
+        instance: 'i',
+        stream_seq: 1,
+        runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+        allowed: {
+          start: { ok: true, reason: null, message: null, caution: null },
+          stop: { ok: true, reason: null, message: null, caution: null },
+          force: { ok: true, reason: null, message: null, caution: null },
+          save: { ok: true, reason: null, message: null, caution: null },
+        },
+        replay: null,
+        session: makeSessionPayload(
+          'run-gap-ring',
+          makeCanSummary({
+            state: 'recording',
+            networks: ['CAN0'],
+            ring_log_backed: true,
+            dropped: { total: 520, queue: 2, stream: 1, untimed: 3, buffer: 509, by_network: {} },
+          }),
+        ),
+      },
+    ]);
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-gap-ring',
+        networks: ['CAN0'],
+        frames: [[600, 60.0, 0, 0x100, 0, 1, 'AA']],
+        dropped: { total: 520, queue: 2, stream: 1, untimed: 3, buffer: 509, by_network: {} },
+        client_dropped: 4,
+        kept_frames: 80,
+        oldest_seq: 521,
+        latest_seq: 600,
+        has_more: false,
+      },
+    ]);
+    expect(feed.state().ringLogBacked).toBe(true);
+    expect(feed.state().serverTailEvicted).toBe(509);
+    expect(feed.state().droppedTotal).toBe(18);
+
+    // Case B: ringLogBacked=false, queue=0, stream=0, buffer=0, gap=3 (total=3), untimed=5, clientDropped=0
+    // Expected: 3 + 5 = 8 (NOT max(3, 5) = 5)
+    emit([
+      {
+        type: 'session',
+        stream_seq: 2,
+        session: makeSessionPayload(
+          'run-gap-legacy',
+          makeCanSummary({
+            state: 'recording',
+            networks: ['CAN0'],
+            ring_log_backed: false,
+            dropped: { total: 3, queue: 0, stream: 0, untimed: 5, buffer: 0, by_network: {} },
+          }),
+        ),
+      },
+    ]);
+    expect(feed.state().ringLogBacked).toBe(false);
+    expect(feed.state().serverTailEvicted).toBe(0);
+    expect(feed.state().droppedTotal).toBe(8);
+  });
 });

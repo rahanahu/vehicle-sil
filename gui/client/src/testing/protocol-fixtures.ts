@@ -122,6 +122,7 @@ function makeCanSummary(
     keptFrames?: number;
     oldestSeq?: number | null;
     latestSeq?: number;
+    ringLogBacked?: boolean;
   },
 ): JsonObject {
   return {
@@ -132,6 +133,7 @@ function makeCanSummary(
     kept_frames: opts?.keptFrames ?? 0,
     oldest_seq: opts?.oldestSeq ?? null,
     latest_seq: opts?.latestSeq ?? 0,
+    ring_log_backed: opts?.ringLogBacked ?? false,
     dropped: {
       total: 0,
       queue: 0,
@@ -3181,6 +3183,8 @@ export function buildProtocolExamples(): Map<string, unknown> {
               by_network: {},
             },
             client_dropped: 0,
+            kept_frames: 3,
+            oldest_seq: 1,
             latest_seq: 3,
             has_more: false,
           },

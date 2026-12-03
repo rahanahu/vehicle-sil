@@ -124,15 +124,23 @@ export class CanMonitor {
    */
   watch(options?: CanWatchOptions): () => void {
     const destroyed = inject(DestroyRef);
+    const release = this.watchManual(options);
+    destroyed.onDestroy(release);
+    return release;
+  }
+
+  /**
+   * `watch()` と同じだが、注入の文脈（`DestroyRef`）を要求せず自動解除もしない。
+   * 呼び出し側（例: `effect((onCleanup) => ...)`）が必ず戻り値の停止関数を呼ぶこと。
+   */
+  watchManual(options?: CanWatchOptions): () => void {
     const stop = this.client.watch(options);
     let stopped = false;
-    const release = () => {
+    return () => {
       if (stopped) return;
       stopped = true;
       stop();
     };
-    destroyed.onDestroy(release);
-    return release;
   }
 
   /** UI の追従のみを一時停止する（シミュレーションや記録は止めない）。 */

@@ -22,9 +22,9 @@ from . import client_files, timelines
 from .can_monitor import CanMonitorManager
 from .can_trace import CAN_LIMITS, CanLimits
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
-from .contracts import (AppResponse, CanBucketsResponse, CanFramesQueryResponse, CanMonitorResponse,
-                        CanMonitorStartRequest, CanMonitorStopRequest, CanRunSummaryResponse,
-                        CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
+from .contracts import (AppResponse, CanBucketsResponse, CanFramesQueryResponse, CanLatestResponse,
+                        CanMonitorResponse, CanMonitorStartRequest, CanMonitorStopRequest,
+                        CanRunSummaryResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
                         PrepareResponse, REQUEST_FIELDS, RecordingResponse, RunRequest, RunResponse,
@@ -228,6 +228,11 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "from_ns", "from_ms", "to_ns", "to_ms", "bucket_count", "scan_limit_chunks", "after_seq",
               ),
               response_model=CanBucketsResponse,
+              error_statuses=(400, 401, 403, 404, 500)),
+    RouteSpec("GET", "/api/runs/{run_id}/can/latest", "get_run_can_latest", "getRunCanLatest",
+              "Get per-(network, extended, id) latest CAN frame summary across a run's retained recording",
+              tags=("artifacts",), path_params=("run_id",),
+              response_model=CanLatestResponse,
               error_statuses=(400, 401, 403, 404, 500)),
     RouteSpec("GET", "/api/can-monitor", "get_can_monitor", "getCanMonitor",
               "Get the current or last standalone external CAN monitor status and CAN summary",
@@ -582,6 +587,9 @@ class GuiServer:
 
     async def get_run_can_buckets(self, request: web.Request) -> web.Response:
         return web.json_response(await self.runs.get_can_buckets(request.match_info["run_id"], request.query))
+
+    async def get_run_can_latest(self, request: web.Request) -> web.Response:
+        return web.json_response(await self.runs.get_can_latest(request.match_info["run_id"]))
 
     async def get_can_monitor(self, request: web.Request) -> web.Response:
         return web.json_response(self.can_monitor.response_payload())

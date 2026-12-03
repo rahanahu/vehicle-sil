@@ -154,9 +154,11 @@ export {
   CanLatestAccumulator,
   MAX_CAN_LATEST_KEYS,
   aggregateCanLatest,
+  buildCanLatestEntry,
+  diffCanPayloadHex,
   isCanLatestStale,
 } from './can-latest';
-export type { CanLatestEntry } from './can-latest';
+export type { CanLatestEntry, CanPayloadDiff } from './can-latest';
 export {
   DEFAULT_CAN_BUCKET_COUNT,
   DEFAULT_CAN_MAX_SCAN_HOPS,
@@ -217,11 +219,13 @@ export {
   ProtocolError,
   buildCanBucketsQueryPath,
   buildCanFramesQueryPath,
+  buildCanLatestPath,
   buildCanSummaryPath,
   readAppInfo,
   readCanBuckets,
   readCanDropCounts,
   readCanFramesQuery,
+  readCanLatest,
   readCanMonitorMeta,
   readCanMonitorResponse,
   readCanMonitorSummary,
@@ -260,6 +264,8 @@ export type {
   CanFramesMessage,
   CanFramesQueryParams,
   CanFramesQueryResponse,
+  CanLatestApiEntry,
+  CanLatestResponse,
   CanMonitorResponse,
   CanMonitorStartRequest,
   CanNetworkSummary,

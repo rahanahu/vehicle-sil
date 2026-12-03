@@ -95,6 +95,86 @@ function byteCountOfHex(cleanHex: string): number {
   return cleanHex.length === 0 ? 0 : Math.ceil(cleanHex.length / 2);
 }
 
+/** Pure byte-level diff result shared by `CanLatestAccumulator` and server `/can/latest` projection. */
+export interface CanPayloadDiff {
+  readonly currCleanHex: string;
+  readonly changedBytes: readonly boolean[];
+  readonly lengthChanged: boolean;
+  readonly hasChanges: boolean;
+}
+
+/**
+ * Computes per-byte change flags and length-change status between a current and previous CAN payload.
+ * When `prevCleanHex` is `null` (first sight), all flags are `false`.
+ */
+export function diffCanPayloadHex(
+  currCleanHex: string,
+  prevCleanHex: string | null,
+  dlcChanged = false,
+): CanPayloadDiff {
+  const currByteCount = byteCountOfHex(currCleanHex);
+  if (prevCleanHex === null) {
+    return {
+      currCleanHex,
+      changedBytes: allFalseBytes(currByteCount),
+      lengthChanged: false,
+      hasChanges: false,
+    };
+  }
+  if (currCleanHex === prevCleanHex) {
+    return {
+      currCleanHex,
+      changedBytes: allFalseBytes(currByteCount),
+      lengthChanged: dlcChanged,
+      hasChanges: dlcChanged,
+    };
+  }
+  const prevByteCount = byteCountOfHex(prevCleanHex);
+  const flags = new Array<boolean>(currByteCount);
+  let anyByteChanged = false;
+  for (let i = 0; i < currByteCount; i++) {
+    const off = i * 2;
+    const changed =
+      i >= prevByteCount ||
+      currCleanHex.charCodeAt(off) !== prevCleanHex.charCodeAt(off) ||
+      currCleanHex.charCodeAt(off + 1) !== prevCleanHex.charCodeAt(off + 1);
+    flags[i] = changed;
+    if (changed) anyByteChanged = true;
+  }
+  const lengthChanged = currByteCount !== prevByteCount || dlcChanged;
+  return {
+    currCleanHex,
+    changedBytes: flags,
+    lengthChanged,
+    hasChanges: anyByteChanged || lengthChanged,
+  };
+}
+
+/** Builds a `CanLatestEntry` from a server `GET api/runs/{run_id}/can/latest` record. */
+export function buildCanLatestEntry(params: {
+  latestFrame: CanFrame;
+  prevDataHex: string | null;
+  count: number;
+  lastIntervalMs: number | null;
+  lastAtMs: number | null;
+}): CanLatestEntry {
+  const currClean = normalizeCompactHex(params.latestFrame.dataHex);
+  const prevClean = params.prevDataHex === null ? null : normalizeCompactHex(params.prevDataHex);
+  const diff = diffCanPayloadHex(currClean, prevClean, false);
+  return {
+    key: latestKey(params.latestFrame),
+    latestFrame: params.latestFrame,
+    prevDataHex: params.prevDataHex,
+    prevDataSpaced: params.prevDataHex === null ? null : formatCanDataHex(params.prevDataHex),
+    changedBytes: diff.changedBytes,
+    lengthChanged: diff.lengthChanged,
+    hasChanges: diff.hasChanges,
+    count: params.count,
+    lastIntervalMs: params.lastIntervalMs,
+    lastAtMs: params.lastAtMs,
+  };
+}
+
 /**
  * Incremental per-`(network, extended, id)` latest-value accumulator.
  *
@@ -120,14 +200,15 @@ export class CanLatestAccumulator {
         return;
       }
       const cleanHex = normalizeCompactHex(frame.dataHex);
+      const diff = diffCanPayloadHex(cleanHex, null);
       this.byKey.set(key, {
         key,
         latestFrame: frame,
         prevDataHex: null,
-        prevCleanHex: cleanHex,
-        changedBytes: allFalseBytes(byteCountOfHex(cleanHex)),
-        lengthChanged: false,
-        hasChanges: false,
+        prevCleanHex: diff.currCleanHex,
+        changedBytes: diff.changedBytes,
+        lengthChanged: diff.lengthChanged,
+        hasChanges: diff.hasChanges,
         count: 1,
         lastIntervalMs: null,
         lastAtMs: finiteAtMs,
@@ -140,36 +221,14 @@ export class CanLatestAccumulator {
     const prevClean = existing.prevCleanHex;
     const currClean =
       frame.dataHex === prevFrame.dataHex ? prevClean : normalizeCompactHex(frame.dataHex);
-
-    let changedBytes: readonly boolean[];
-    let anyByteChanged = false;
-    let lengthChanged: boolean;
-    if (currClean === prevClean) {
-      changedBytes = allFalseBytes(byteCountOfHex(currClean));
-      lengthChanged = frame.dlc !== prevFrame.dlc;
-    } else {
-      const currByteCount = byteCountOfHex(currClean);
-      const prevByteCount = byteCountOfHex(prevClean);
-      const flags = new Array<boolean>(currByteCount);
-      for (let i = 0; i < currByteCount; i++) {
-        const off = i * 2;
-        const changed =
-          i >= prevByteCount ||
-          currClean.charCodeAt(off) !== prevClean.charCodeAt(off) ||
-          currClean.charCodeAt(off + 1) !== prevClean.charCodeAt(off + 1);
-        flags[i] = changed;
-        if (changed) anyByteChanged = true;
-      }
-      changedBytes = flags;
-      lengthChanged = currByteCount !== prevByteCount || frame.dlc !== prevFrame.dlc;
-    }
+    const diff = diffCanPayloadHex(currClean, prevClean, frame.dlc !== prevFrame.dlc);
 
     existing.prevDataHex = prevFrame.dataHex;
-    existing.prevCleanHex = currClean;
+    existing.prevCleanHex = diff.currCleanHex;
     existing.latestFrame = frame;
-    existing.changedBytes = changedBytes;
-    existing.lengthChanged = lengthChanged;
-    existing.hasChanges = anyByteChanged || lengthChanged;
+    existing.changedBytes = diff.changedBytes;
+    existing.lengthChanged = diff.lengthChanged;
+    existing.hasChanges = diff.hasChanges;
     existing.count += 1;
 
     if (finiteAtMs !== null) {

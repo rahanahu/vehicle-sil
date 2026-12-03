@@ -197,17 +197,17 @@ describe('can-replay', () => {
         expect(empty.model.networks).toEqual(['J1939_CAN']);
       }
 
-      const fallbackDropped = parseCanReplayTimeline(
+      const undocumentedDropped = parseCanReplayTimeline(
         baseTimeline({
           can_frames: [],
           can_frames_dropped: 7,
           limits: { dropped: [] },
         }),
       );
-      expect(fallbackDropped.ok).toBe(true);
-      if (fallbackDropped.ok) {
-        expect(fallbackDropped.model.droppedCount).toBe(7);
-        expect(fallbackDropped.model.dropped).toEqual({ total: 7, limit: 7, untimed: 0 });
+      expect(undocumentedDropped.ok).toBe(true);
+      if (undocumentedDropped.ok) {
+        expect(undocumentedDropped.model.droppedCount).toBe(0);
+        expect(undocumentedDropped.model.dropped).toEqual({ total: 0, limit: 0, untimed: 0 });
       }
     });
 
@@ -456,6 +456,75 @@ describe('can-replay', () => {
       // Unapplied fault is never active
       expect(activeFaultsAt(faults, 400)).toEqual([]);
       expect(activeFaultsAt(faults, null)).toEqual([]);
+    });
+  });
+
+  describe('4-bit DLC 0..15 enforcement, can_log metadata, and skipInlineFrames', () => {
+    it('enforces 4-bit CAN/CAN-FD DLC 0..15 while preserving 64-byte CAN FD payloads and mapping omitted DLC', () => {
+      const valid = parseCanReplayTimeline(
+        baseTimeline({
+          can_frames: [
+            { at_ms: 1, network: 'CAN0', id: 0x123, fd: true, dlc: 15, data: 'AA'.repeat(64) },
+            { at_ms: 2, network: 'CAN0', id: 0x124, fd: true, data: 'BB'.repeat(12) },
+            { at_ms: 3, network: 'CAN0', id: 0x125, fd: true, data: 'CC'.repeat(64) },
+          ],
+        }),
+      );
+      expect(valid.ok).toBe(true);
+      if (valid.ok) {
+        expect(valid.model.frames[0].dlc).toBe(15);
+        expect(valid.model.frames[0].dataHex).toHaveLength(128);
+        expect(valid.model.frames[1].dlc).toBe(9);
+        expect(valid.model.frames[2].dlc).toBe(15);
+      }
+
+      for (const badDlc of [-1, 16, 64]) {
+        const res = parseCanReplayTimeline(
+          baseTimeline({
+            can_frames: [{ at_ms: 1, network: 'CAN0', id: 0x123, fd: true, dlc: badDlc, data: '' }],
+          }),
+        );
+        expect(res).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'can_frames[0].dlc',
+        });
+      }
+    });
+
+    it('parses can_log metadata and supports skipInlineFrames without allocating inline frames', () => {
+      const res = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 100,
+          can_log: {
+            format: 1,
+            max_bytes: 67_108_864,
+            total_frames: 25_000,
+            retained_frames: 25_000,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            oldest_seq: 1,
+            latest_seq: 25_000,
+            oldest_ms: 0.5,
+            latest_ms: 2500.0,
+          },
+          can_frames: [{ at_ms: 1, network: 'CAN0', id: 0x100, dlc: 1, data: '01' }],
+        }),
+        { sourceUrl: 'api/timeline/run-big', skipInlineFrames: true },
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.model.runId).toBe('run-big');
+      expect(res.model.frames).toHaveLength(0);
+      expect(res.model.latest).toHaveLength(0);
+      expect(res.model.recordingState).toBe('recorded');
+      expect(res.model.durationMs).toBe(2500.0);
+      expect(res.model.canLog).toMatchObject({
+        format: 1,
+        totalFrames: 25_000,
+        retainedFrames: 25_000,
+        latestMs: 2500.0,
+      });
     });
   });
 });

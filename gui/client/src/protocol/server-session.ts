@@ -202,6 +202,8 @@ export interface CanSummary {
   kept_frames: number;
   oldest_seq: number | null;
   latest_seq: number;
+  /** True when the launcher reported a C++ `CanRingLog` budget on `can_status` (WS tail drops are not history loss). */
+  ring_log_backed?: boolean;
   dropped: CanDropCounts;
 }
 
@@ -247,6 +249,7 @@ export const readCanSummary = (value: unknown, path: string, u?: Unreadable): Ca
     kept_frames: field(f, path, 'kept_frames', soft(nonNegativeInteger, 0, u)),
     oldest_seq: field(f, path, 'oldest_seq', soft(nullable(nonNegativeInteger), null, u)),
     latest_seq: field(f, path, 'latest_seq', soft(nonNegativeInteger, 0, u)),
+    ring_log_backed: field(f, path, 'ring_log_backed', soft(boolean, false, u)),
     dropped: field(f, path, 'dropped', (v, p) => readCanDropCounts(v, p, u)),
   };
 };
@@ -671,6 +674,7 @@ export const readSessionSummary: Reader<SessionSummary> = (value, path) => {
                 kept_frames: 0,
                 oldest_seq: null,
                 latest_seq: 0,
+                ring_log_backed: false,
                 dropped: {
                   total: 0,
                   queue: 0,

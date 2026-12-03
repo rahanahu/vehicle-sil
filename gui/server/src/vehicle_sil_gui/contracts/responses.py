@@ -468,3 +468,17 @@ class CanBucketsResponse(ContractModel):
     approximate: StrictBool
     complete: StrictBool
     cursor_seq: NonNegInt | None
+
+
+class CanLatestApiEntry(ContractModel):
+    latest: CanQueryFrameItem
+    prev_data: StrictStr | None
+    count: PosInt
+    last_interval_ms: FiniteNumber | None
+    last_at_ms: NonNegFiniteNumber | None
+
+
+class CanLatestResponse(ContractModel):
+    retention: CanRetentionResponse
+    entries: list[CanLatestApiEntry]
+    overflow: NonNegInt

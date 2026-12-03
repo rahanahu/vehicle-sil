@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | `src/index.ts` | `@vehicle-sil/gui-client` | 公開 API（下の「[公開 API](#公開-api)」）。互換を保証するのはここと `./elements` |
 | `src/elements/index.ts`（`dist/index.js` を import する `dist/elements.js`） | `@vehicle-sil/gui-client/elements` | 17 個の `vsil-*` カスタム要素、`pageIntent`（`reset()` を含む）、`setReasonText`、および要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM を要します。本体の入口はこれを import しません |
-| `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui.md](gui.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
+| `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`readFaults`、`buildModel`、`modelMetadata`、`valueAt`、`isFaultActiveAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui.md](gui.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
 | `types/frameworks/react.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
 | `types/frameworks/vue.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
 | `types/frameworks/svelte.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/svelte` | `AllElementContracts` から導出された Svelte 5 向け型専用の `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし） |
@@ -42,7 +42,7 @@
 | --- | --- |
 | 関数 | `createClient(options)` |
 | 型 | `ClientOptions`（`baseUrl`、`token`、`origin`、`http`、`socket`、`answerTimeoutMs`、`batchMs`、`watchPeriodMs`、`onError`） |
-| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`） |
+| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`、`getCanLatest()`） |
 | 定数 | `DEFAULT_LIMITS` |
 
 ### 正面の口
@@ -124,7 +124,7 @@
 | 関数 | `createCanQueryController`、`createLazyCanFrame`、`decodeCanRawFrameJ1939`、`formatCanRawFrameData`、`formatCanRawFrameId`、`isCanFrameExtended`、`isCanFrameFd`、`isCanFrameRtr`、`decodeJ1939Id`、`decodeJ1939Cached`、`formatCanDataHex`、`formatCanIdHex`、`formatCanIdHexCached`、`parseCanHexId`（`J1939Decoded`、`J1939DaKind`） |
 | 定数 | `CAN_WATCH_PERIOD_MS`（`100`）、`MAX_WINDOW_ROWS`（`4_000`）、`MAX_CLIENT_CAN_FRAMES`（`4_000`）、`J1939_DECODE_CACHE_CAPACITY`（`2_048`）、`CAN_FLAG_EXTENDED`、`CAN_FLAG_RTR`、`CAN_FLAG_FD`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT` |
 
-`client.can`（`createCanQueryController` とともに `/can` ライブ CAN モニター画面の基盤となっています）は、`watch()` が有効な間だけ `watch_can` / `unwatch_can` で遅延購読し、実行ごとに遅延整形のコンパクトなレコードを 4,000 行のスライディングウィンドウに保持して、再接続や実行切り替え後も自動で再購読します。`createCanQueryController` はこのライブ末尾とキャンセル可能な REST ページング（`GET /api/runs/{run_id}/can/{summary,frames,buckets}` に対する `getCanSummary`、`queryCanFrames`、`getCanBuckets`）、疎スキャン継続（`scan_limited`）、および実行中・完了後をまたぐ時間バケット密度表示を組み合わせます。
+`client.can`（`createCanQueryController` とともに `/can` ライブ CAN モニター画面の基盤となっています）は、`watch()` が有効な間だけ `watch_can` / `unwatch_can` で遅延購読し、実行ごとに遅延整形のコンパクトなレコードを 4,000 行のスライディングウィンドウに保持し、WebSocket 更新の `ring_log_backed`・`kept_frames`・`oldest_seq` を `CanSnapshot`（`ringLogBacked`、`serverTailEvicted`、`droppedTotal`）へそのまま投影して、再接続や実行切り替え後も自動で再購読します。`createCanQueryController` はこのライブ末尾とキャンセル可能な REST ページング（`GET /api/runs/{run_id}/can/{summary,frames,buckets,latest}` に対する `getCanSummary`、`queryCanFrames`、`getCanBuckets`、`getCanLatest`）、疎スキャン継続（`scan_limited`）、時間バケット密度表示、および保持済み記録全体の ID 別最新値要約を実行中・完了後をまたいで組み合わせます。
 
 ### 変数とコンポーネントの接続（`bind`）
 

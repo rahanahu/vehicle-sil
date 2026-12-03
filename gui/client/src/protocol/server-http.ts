@@ -836,6 +836,44 @@ export const readCanBuckets = (value: unknown): CanBucketsResponse => {
   };
 };
 
+/** One per-`(network, extended, id)` latest entry returned by `GET api/runs/{run_id}/can/latest`. */
+export interface CanLatestApiEntry {
+  latest: CanQueryFrameItem;
+  prev_data: string | null;
+  count: number;
+  last_interval_ms: number | null;
+  last_at_ms: number | null;
+}
+
+/** Answer of `GET api/runs/{run_id}/can/latest`. */
+export interface CanLatestResponse {
+  retention: CanRetention;
+  entries: CanLatestApiEntry[];
+  overflow: number;
+}
+
+const readCanLatestApiEntry = (value: unknown, path: string): CanLatestApiEntry => {
+  const f = object(value, path);
+  return {
+    latest: field(f, path, 'latest', readCanQueryFrameItem),
+    prev_data: field(f, path, 'prev_data', nullable(string)),
+    count: field(f, path, 'count', positiveInteger),
+    last_interval_ms: field(f, path, 'last_interval_ms', nullable(number)),
+    last_at_ms: field(f, path, 'last_at_ms', nullable(number)),
+  };
+};
+
+/** Reads the answer of `GET api/runs/{run_id}/can/latest`. */
+export const readCanLatest = (value: unknown): CanLatestResponse => {
+  const path = 'can_latest';
+  const f = object(value, path);
+  return {
+    retention: field(f, path, 'retention', readCanRetention),
+    entries: field(f, path, 'entries', array(readCanLatestApiEntry)),
+    overflow: field(f, path, 'overflow', nonNegativeInteger),
+  };
+};
+
 function appendCanFilterParams(query: URLSearchParams, params: CanFilterParams): void {
   if (params.networks) {
     for (const net of params.networks) {
@@ -881,6 +919,11 @@ function appendCanFilterParams(query: URLSearchParams, params: CanFilterParams):
 /** Builds the relative path for `GET api/runs/{run_id}/can/summary`. */
 export function buildCanSummaryPath(runId: string): string {
   return `api/runs/${encodeURIComponent(runId)}/can/summary`;
+}
+
+/** Builds the relative path for `GET api/runs/{run_id}/can/latest`. */
+export function buildCanLatestPath(runId: string): string {
+  return `api/runs/${encodeURIComponent(runId)}/can/latest`;
 }
 
 /** Builds the relative path + query string for `GET api/runs/{run_id}/can/frames`. */

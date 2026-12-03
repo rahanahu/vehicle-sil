@@ -823,6 +823,98 @@ class CanLogUnitTest(unittest.TestCase):
                 self.assertEqual(b_260["cursor_seq"], 256)
                 self.assertEqual(sum(x["count"] for x in b_260["buckets"]), 256)
 
+    def test_latest_multi_chunk_order_overflow_and_timeline_fallback(self) -> None:
+        from vehicle_sil_control.timeline import Timeline
+
+        chunks = [
+            [
+                _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x180, data=b"\x10\x00"),
+                _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x100, data=b"\x01"),
+                _RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x180, data=b"\x18\xF4"),
+            ],
+            [
+                _RawFrame(at_ns=200_000_000, net_idx=1, can_id=0x100, data=b"\xAA\xBB"),
+                _RawFrame(at_ns=2_499_900_000, net_idx=0, can_id=0x100, data=b"\xFF"),
+                _RawFrame(at_ns=2_500_000_000, net_idx=0, can_id=0x777, extended=True, fd=True, data=b"\xBE\xEF"),
+            ],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tl_path = pathlib.Path(tmp) / "run.timeline.json"
+            p = write_test_canlog(pathlib.Path(tmp) / "run.timeline.canlog", ["CAN0", "CAN1"], chunks)
+            with CanLogReader(p) as r:
+                res = r.latest()
+                self.assertEqual(res["overflow"], 0)
+                self.assertEqual(res["retention"]["retained_frames"], 6)
+                # First-seen (network, extended, id) order preserved across chunks, including stalled early 0x180
+                keys = [(e["latest"]["network"], e["latest"]["extended"], e["latest"]["id"]) for e in res["entries"]]
+                self.assertEqual(
+                    keys,
+                    [
+                        ("CAN0", False, 0x180),
+                        ("CAN0", False, 0x100),
+                        ("CAN1", False, 0x100),
+                        ("CAN0", True, 0x777),
+                    ],
+                )
+                e180, e100, e100_b1, e777 = res["entries"]
+                self.assertEqual(e180["latest"]["data"], "18F4")
+                self.assertEqual(e180["prev_data"], "1000")
+                self.assertEqual(e180["count"], 2)
+                self.assertAlmostEqual(e180["last_interval_ms"], 49.0)
+                self.assertAlmostEqual(e180["last_at_ms"], 50.0)
+
+                self.assertEqual(e100["latest"]["data"], "FF")
+                self.assertEqual(e100["prev_data"], "01")
+                self.assertEqual(e100["count"], 2)
+                self.assertAlmostEqual(e100["last_interval_ms"], 2489.9)
+
+                self.assertEqual(e100_b1["prev_data"], None)
+                self.assertEqual(e100_b1["count"], 1)
+                self.assertIsNone(e100_b1["last_interval_ms"])
+
+                self.assertEqual(e777["latest"]["data"], "BEEF")
+                self.assertTrue(e777["latest"]["fd"])
+                self.assertIsNotNone(e777["latest"]["j1939"])
+
+                # max_keys caps distinct entries without evicting existing keys
+                capped = r.latest(max_keys=2)
+                self.assertEqual(len(capped["entries"]), 2)
+                self.assertEqual(capped["overflow"], 2)
+                self.assertEqual([e["latest"]["id"] for e in capped["entries"]], [0x180, 0x100])
+
+                with self.assertRaises(CanLogError):
+                    r.latest(max_keys=0)
+
+            # Timeline.can_latest() uses sibling .canlog when present, and falls back to inline when absent
+            tl_doc = {
+                "vehicle_sil_timeline": 2,
+                "vehicle_sil": "0.1.0",
+                "file": "sim.yaml",
+                "recorded_to_ms": 2500.0,
+                "variables": [],
+                "steps": [],
+                "series": [],
+                "lines": [],
+                "findings": [],
+                "limits": {"dropped": []},
+                "can_frames": [
+                    {"at_ms": 1.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "01"},
+                    {"at_ms": 5.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "02"},
+                ],
+            }
+            tl_path.write_text(json.dumps(tl_doc), encoding="utf-8")
+            with Timeline.load(tl_path) as tl:
+                from_sidecar = tl.can_latest()
+                self.assertEqual(len(from_sidecar["entries"]), 4)
+            p.unlink()
+            with Timeline.load(tl_path) as tl_inline:
+                from_inline = tl_inline.can_latest()
+                self.assertEqual(len(from_inline["entries"]), 1)
+                self.assertEqual(from_inline["entries"][0]["latest"]["data"], "02")
+                self.assertEqual(from_inline["entries"][0]["prev_data"], "01")
+                self.assertEqual(from_inline["entries"][0]["count"], 2)
+                self.assertAlmostEqual(from_inline["entries"][0]["last_interval_ms"], 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

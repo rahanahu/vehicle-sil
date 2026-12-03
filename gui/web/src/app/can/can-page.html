@@ -157,7 +157,7 @@
     @if (isReplay()) {
       @if (replayModel(); as replay) {
         <span class="sub tabnum meta-item" data-testid="can-total-frames" i18n
-          >総フレーム: <strong>{{ replay.frames.length }}</strong></span
+          >総フレーム: <strong>{{ replayTotalFrames() }}</strong></span
         >
         @if (availableBuses().length > 0) {
           <span class="sub tabnum meta-item" data-testid="can-buses">
@@ -171,7 +171,7 @@
         >総フレーム: <strong>{{ s.total_frames }}</strong></span
       >
       <span class="sub tabnum meta-item" data-testid="can-buffered-frames" i18n
-        >保持中: <strong>{{ displayFrames().length }}</strong></span
+        >保持中: <strong>{{ liveBufferedFrames() }}</strong></span
       >
       @if (availableBuses().length > 0) {
         <span class="sub tabnum meta-item" data-testid="can-buses">
@@ -328,17 +328,17 @@
         />
       }
 
-      @if (replay.recordingState === 'not-recorded') {
+      @if (replayRecordingState() === 'not-recorded') {
         <p class="pad mb2 banner t-err" role="status" data-testid="can-banner-not-recorded" i18n>
           このタイムラインには CAN フレームが記録されていません（CAN 記録オフで実行されました）。
         </p>
-      } @else if (replay.recordingState === 'empty') {
+      } @else if (replayRecordingState() === 'empty') {
         <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-empty-recorded" i18n>
           CAN 記録は有効でしたが、記録された CAN フレームは 0 件です。
         </p>
       }
 
-      @if (replay.recordingState === 'recorded' || replay.recordingState === 'empty') {
+      @if (replayRecordingState() === 'recorded' || replayRecordingState() === 'empty') {
         <p class="sub mb2" data-testid="can-observation-note" i18n>
           表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU
           が受信・処理したことを示すものではありません。
@@ -472,7 +472,7 @@
     </div>
   }
 
-  @if (!isReplay() && serverRetention(); as retention) {
+  @if (hasServerRingLog() && serverRetention(); as retention) {
     @if (retention.dropped_frames > 0) {
       <p class="pad mb2 banner t-ter" role="status" data-testid="can-retention-evicted">
         @if (retentionOldestMs(); as oldestMs) {
@@ -490,12 +490,12 @@
       </p>
     }
   }
-  @if (!isReplay() && externalMonitor() === null && queryState().requestedEvicted) {
+  @if (isQueryBacked() && queryState().requestedEvicted) {
     <p class="pad mb2 banner t-err" role="status" data-testid="can-requested-evicted" i18n>
       指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。
     </p>
   }
-  @if (!isReplay() && externalMonitor() === null && queryState().progress; as prog) {
+  @if (isQueryBacked() && queryState().progress; as prog) {
     @if (prog.active) {
       <div class="row between pad mb2 banner t-sec" role="status" data-testid="can-scan-progress">
         <span class="tabnum" i18n
@@ -515,10 +515,9 @@
     }
   }
   @if (
-    !isReplay() &&
-    externalMonitor() === null &&
+    isQueryBacked() &&
     queryState().buckets.length > 0 &&
-    (visibility() === 'recording' || visibility() === 'ended')
+    (isServerReplay() || visibility() === 'recording' || visibility() === 'ended')
   ) {
     <app-can-density-bar
       [buckets]="queryState().buckets"

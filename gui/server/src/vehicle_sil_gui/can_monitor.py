@@ -478,9 +478,10 @@ class CanMonitorManager:
             networks = ev["networks"]
             if state == "ended":
                 # Keep mon.state active until _supervise() finishes reaping the child process.
-                mon.store.on_status(state, networks, max_bytes=ev.get("max_bytes"))
+                # Standalone external passive monitor has no C++ CanRingLog (ring_log_backed=False).
+                mon.store.on_status(state, networks, max_bytes=None)
                 return
-            changed = mon.store.on_status(state, networks, max_bytes=ev.get("max_bytes"))
+            changed = mon.store.on_status(state, networks, max_bytes=None)
             if state == "recording" and mon.state == "connecting":
                 mon.state = "recording"
                 changed = True

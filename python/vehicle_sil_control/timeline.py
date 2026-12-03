@@ -1811,6 +1811,63 @@ class Timeline:
                 raise TimelineError(str(exc)) from exc
         return self._inline_can_summary()
 
+    def can_latest(self, *, max_keys: int = 4096) -> dict[str, Any]:
+        """Return per-``(network, extended, id)`` latest-value summary across the CAN recording.
+
+        Uses the sibling ``.canlog`` binary file when present; otherwise aggregates
+        inline ``can_frames`` from ``timeline.json``.
+        """
+        if not _is_strict_int(max_keys) or max_keys < 1:
+            raise TimelineError(f"max_keys must be a positive integer, got {max_keys!r}")
+        reader = self._get_can_log_reader()
+        if reader is not None:
+            try:
+                return reader.latest(max_keys=max_keys)
+            except CanLogError as exc:
+                raise TimelineError(str(exc)) from exc
+
+        retention = self._inline_can_summary()["retention"]
+        by_key: dict[tuple[str, bool, int], list[Any]] = {}
+        overflow = 0
+        for idx, fr in enumerate(self._can_frames):
+            seq = idx + 1
+            key = (fr["network"], bool(fr["extended"]), int(fr["id"]))
+            t_ms = fr["at_ms"]
+            finite_at_ms = float(t_ms) if _is_finite_number(t_ms) else None
+            existing = by_key.get(key)
+            if existing is None:
+                if len(by_key) >= max_keys:
+                    overflow += 1
+                    continue
+                by_key[key] = [seq, fr, None, 1, None, finite_at_ms]
+            else:
+                existing[2] = existing[1]["data"]
+                existing[0] = seq
+                existing[1] = fr
+                existing[3] += 1
+                if finite_at_ms is not None:
+                    if existing[5] is not None:
+                        existing[4] = finite_at_ms - existing[5]
+                    existing[5] = finite_at_ms
+
+        entries_out: list[dict[str, Any]] = []
+        for seq, fr, prev_data, count, last_interval_ms, last_at_ms in by_key.values():
+            item = dict(fr)
+            item["seq"] = seq
+            item["at_ns"] = int(round(fr["at_ms"] * 1_000_000)) if _is_finite_number(fr["at_ms"]) else None
+            entries_out.append({
+                "latest": item,
+                "prev_data": None if prev_data is None else str(prev_data).upper(),
+                "count": count,
+                "last_interval_ms": last_interval_ms,
+                "last_at_ms": last_at_ms,
+            })
+        return {
+            "retention": retention,
+            "entries": entries_out,
+            "overflow": overflow,
+        }
+
     def can_buckets(
         self,
         *,
