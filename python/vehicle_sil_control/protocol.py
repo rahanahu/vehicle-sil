@@ -10,6 +10,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .sim_time import SimTime
+
 EVENTS_FORMAT: int = 4
 REQUEST_VERSION: int = 1
 REQUEST_VERSION_KEY: str = "vehicle_sil_run_request"
@@ -65,9 +67,19 @@ def validate_name_sequence(seq: Sequence[str], name: str, *, kind: str = "partic
     return out
 
 
-def validate_record_after_fail_ms(value: Any) -> int:
+def validate_ms_int(value: Any, name: str) -> int:
+    if isinstance(value, SimTime):
+        raise TypeError(
+            f"{name} must be an int (milliseconds), got {value!r}; "
+            f"Launch/Serve *_ms arguments take integer milliseconds (SimTime is for Control / Control.sim)"
+        )
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError("record_after_fail_ms must be an int")
+        raise TypeError(f"{name} must be an int (milliseconds), got {type(value).__name__}")
+    return value
+
+
+def validate_record_after_fail_ms(value: Any) -> int:
+    value = validate_ms_int(value, "record_after_fail_ms")
     if value < RECORD_AFTER_FAIL_MS_MIN or value > RECORD_AFTER_FAIL_MS_MAX:
         raise ValueError(
             f"record_after_fail_ms must be between {RECORD_AFTER_FAIL_MS_MIN} and {RECORD_AFTER_FAIL_MS_MAX}, got {value}"

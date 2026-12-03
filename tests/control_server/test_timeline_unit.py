@@ -1367,6 +1367,8 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         set_reason: str = "",
         set_applied_writes: int | None = None,
         set_failed_write: int | None = None,
+        include_dashboard: bool = False,
+        empty_snapshot: bool = False,
     ) -> tuple[int, str, str]:
         schema = [
             _MockVar("ecu.connected", "bool", "input", builtin=True),
@@ -1383,6 +1385,23 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             {"ecu.connected": True, "engine.throttle": 50.0, "engine.mode": 1, "peer.steps": 50},
             _enums={"engine.mode": {0: "off", 1: "run"}},
         )
+        dash_schema = [
+            _MockVar("ecu.connected", "bool", "input", builtin=True),
+            _MockVar("dash.display_rpm", "real", "output", unit="rpm", builtin=False),
+            _MockVar("dash.lamp", "enum", "output", items={"off": 0, "warn": 1}, builtin=False),
+            _MockVar("peer.steps", "integer", "output", builtin=True),
+        ]
+        dash_peer = _MockPeer("Dashboard", "inc-2", True, dash_schema)
+        dash_vals = _MockValues(
+            "Dashboard",
+            "inc-2",
+            500_000_000,
+            42,
+            {"ecu.connected": True, "dash.display_rpm": 1200.0, "dash.lamp": 1, "peer.steps": 50},
+            _enums={"dash.lamp": {0: "off", 1: "warn"}},
+        )
+        all_peers = [peer_obj, dash_peer] if include_dashboard else [peer_obj]
+        all_vals = {"Engine": vals_obj, "Dashboard": dash_vals} if include_dashboard else {"Engine": vals_obj}
         time_state = _MockTimeState()
 
         class _FakeSim:
@@ -1427,13 +1446,16 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 pass
 
             def peers(self) -> list[_MockPeer]:
-                return [peer_obj]
+                return list(all_peers)
 
             def peer(self, name: str) -> _MockPeer:
-                return peer_obj
+                for p in all_peers:
+                    if p.participant == name:
+                        return p
+                raise KeyError(name)
 
             def values(self, name: str) -> _MockValues:
-                return vals_obj
+                return all_vals[name]
 
             def write(self, writes: Any, **kwargs: Any) -> int:
                 return 7
@@ -1456,17 +1478,26 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 )
 
             def snapshot(self, peers: Any = (), builtin: bool = True) -> _MockSnapshot:
-                if builtin:
-                    return _MockSnapshot(time=time_state, values={"Engine": vals_obj}, consistent=True)
-                filtered = _MockValues(
-                    vals_obj.peer,
-                    vals_obj.incarnation,
-                    vals_obj.time,
-                    vals_obj.sequence,
-                    {k: v for k, v in vals_obj.values.items() if not k.startswith(("ecu.", "peer."))},
-                    _enums=vals_obj._enums,
-                )
-                return _MockSnapshot(time=time_state, values={"Engine": filtered}, consistent=True)
+                if empty_snapshot:
+                    return _MockSnapshot(time=time_state, values={}, consistent=True)
+                selected_names = list(peers) if peers else list(all_vals)
+                out_vals: dict[str, _MockValues] = {}
+                for pname in selected_names:
+                    vobj = all_vals.get(pname)
+                    if vobj is None:
+                        continue
+                    if builtin:
+                        out_vals[pname] = vobj
+                    else:
+                        out_vals[pname] = _MockValues(
+                            vobj.peer,
+                            vobj.incarnation,
+                            vobj.time,
+                            vobj.sequence,
+                            {k: v for k, v in vobj.values.items() if not k.startswith(("ecu.", "peer."))},
+                            _enums=vobj._enums,
+                        )
+                return _MockSnapshot(time=time_state, values=out_vals, consistent=True)
 
             def operation(self, seq: int) -> _MockOperation:
                 return _MockOperation(
@@ -1610,6 +1641,91 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         lines = [json.loads(ln) for ln in out.strip().splitlines()]
         self.assertEqual([x["kind"] for x in lines], ["peer", "values", "event", "operation", "peer_removed"])
+
+    def test_snapshot_var_filter_text_json_and_errors(self) -> None:
+        # Single-peer --var filtering (text & JSON, including enum text filtering).
+        rc, out, err = self._run_with_mock(["snapshot", "Engine", "--no-builtin", "--var", "engine.throttle"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("engine.throttle=50", out)
+        self.assertNotIn("engine.mode", out)
+        self.assertNotIn("ecu.connected", out)
+
+        rc, out, err = self._run_with_mock(["snapshot", "Engine", "--no-builtin", "--var", "engine.throttle", "--json"])
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["values"]["Engine"]["values"], {"engine.throttle": 50.0})
+        self.assertEqual(data["values"]["Engine"]["text"], {})
+
+        # Repeatable --var across multiple peers (including one peer with no matching vars).
+        rc, out, err = self._run_with_mock(
+            ["snapshot", "Engine", "Dashboard", "--no-builtin", "--var", "engine.throttle", "--json"],
+            include_dashboard=True,
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["values"]["Engine"]["values"], {"engine.throttle": 50.0})
+        self.assertEqual(data["values"]["Engine"]["text"], {})
+        self.assertEqual(data["values"]["Dashboard"]["values"], {})
+        self.assertEqual(data["values"]["Dashboard"]["text"], {})
+
+        rc, out, err = self._run_with_mock(
+            [
+                "snapshot",
+                "Engine",
+                "Dashboard",
+                "--no-builtin",
+                "--var",
+                "engine.mode",
+                "--var",
+                "dash.lamp",
+                "--json",
+            ],
+            include_dashboard=True,
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["values"]["Engine"]["values"], {"engine.mode": 1})
+        self.assertEqual(data["values"]["Engine"]["text"], {"engine.mode": "run"})
+        self.assertEqual(data["values"]["Dashboard"]["values"], {"dash.lamp": 1})
+        self.assertEqual(data["values"]["Dashboard"]["text"], {"dash.lamp": "warn"})
+
+        # Peer-qualified <peer>.<var> disambiguates shared variable names across peers.
+        rc, out, err = self._run_with_mock(
+            ["snapshot", "Engine", "Dashboard", "--var", "Engine.ecu.connected", "--json"],
+            include_dashboard=True,
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["values"]["Engine"]["values"], {"ecu.connected": True})
+        self.assertEqual(data["values"]["Dashboard"]["values"], {})
+
+        # Built-in variable combined with --no-builtin is valid in schema and filtered out cleanly (matches show).
+        rc, out, err = self._run_with_mock(
+            ["snapshot", "Engine", "--no-builtin", "--var", "ecu.connected", "--json"]
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["values"]["Engine"]["values"], {})
+
+        # Pre-start empty snapshot still validates against peer schemas.
+        rc, out, err = self._run_with_mock(
+            ["snapshot", "Engine", "--var", "engine.throttle", "--json"],
+            empty_snapshot=True,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["values"], {})
+
+        # Unknown variables and mismatched peer prefixes fail with exit code 2.
+        for argv in (
+            ["snapshot", "Engine", "--var", "no.such.var"],
+            ["snapshot", "Engine", "Dashboard", "--var", "no.such.var", "--json"],
+            ["snapshot", "--var", "no.such.var"],
+            ["snapshot", "Engine", "Dashboard", "--var", "Engine.dash.display_rpm"],
+        ):
+            with self.subTest(argv=argv):
+                rc, _, err = self._run_with_mock(argv, include_dashboard=True)
+                self.assertEqual(rc, 2)
+                self.assertIn("unknown variable", err)
 
     def test_inline_timeline_can_regressions_b4_b5_od1_od2(self) -> None:
         doc = {

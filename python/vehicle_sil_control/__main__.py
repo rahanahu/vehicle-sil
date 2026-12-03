@@ -604,6 +604,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("snapshot", help="read simulation time and latest values of peers together")
     p.add_argument("peers", nargs="*", help="peer names to read (default: all peers with an agent)")
     p.add_argument("--no-builtin", action="store_true", help="exclude vehicle-sil built-in variables")
+    p.add_argument(
+        "--var",
+        action="append",
+        default=[],
+        help="show only the named variable (<name> or <peer>.<name>, repeatable)",
+    )
     _add_json_flag(p)
 
     p = sub.add_parser("operation", help="read the current status of a write operation")
@@ -1117,6 +1123,44 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                     return 1
             elif args.command == "snapshot":
                 snap = c.snapshot(peers=args.peers, builtin=not args.no_builtin)
+                wanted_vars = set(args.var) if args.var else None
+                if wanted_vars is not None:
+                    requested_peers = set(args.peers) if args.peers else None
+                    known_names: set[str] = set()
+                    for p in c.peers():
+                        if requested_peers is not None:
+                            if p.participant not in requested_peers:
+                                continue
+                        elif not p.has_agent:
+                            continue
+                        for v in p.schema:
+                            known_names.add(v.name)
+                            known_names.add(f"{p.participant}.{v.name}")
+                    for peer_name, vals in snap.values.items():
+                        for k in vals.values:
+                            known_names.add(k)
+                            known_names.add(f"{peer_name}.{k}")
+                    unknown = list(dict.fromkeys(name for name in args.var if name not in known_names))
+                    if unknown:
+                        if len(args.peers) == 1:
+                            scope = f" for peer {args.peers[0]!r}"
+                        elif len(args.peers) > 1:
+                            scope = f" for peers {', '.join(repr(p) for p in args.peers)}"
+                        else:
+                            scope = ""
+                        raise ValueError(f"unknown variable(s){scope}: {', '.join(unknown)}")
+                filtered_by_peer = {
+                    peer_name: (
+                        dict(vals.values)
+                        if wanted_vars is None
+                        else {
+                            k: v
+                            for k, v in vals.values.items()
+                            if k in wanted_vars or f"{peer_name}.{k}" in wanted_vars
+                        }
+                    )
+                    for peer_name, vals in snap.values.items()
+                }
                 if use_json:
                     _dump_json({
                         "consistent": bool(snap.consistent),
@@ -1128,10 +1172,10 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                                 "time_ns": _time_ns(vals.time),
                                 "time_ms": _time_ms(vals.time),
                                 "sequence": vals.sequence,
-                                "values": dict(vals.values),
+                                "values": filtered_by_peer[peer_name],
                                 "text": {
                                     k: vals.text(k)
-                                    for k in vals.values
+                                    for k in filtered_by_peer[peer_name]
                                     if vals.text(k) is not None
                                 },
                             }
@@ -1149,7 +1193,7 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                     for peer_name, vals in snap.values.items():
                         pairs = " ".join(
                             f"{k}={_fmt_scalar(v, vals.text(k))}"
-                            for k, v in vals.values.items()
+                            for k, v in filtered_by_peer[peer_name].items()
                         )
                         print(f"{peer_name}\t{_fmt_ms(vals.time)}\t{pairs}")
             elif args.command == "operation":

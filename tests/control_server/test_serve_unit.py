@@ -3166,6 +3166,90 @@ class ServeUnitTest(unittest.TestCase):
         run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
         self.assertEqual(run_cmds[0]["intent"], {"record_can": True, "can_max_bytes": 131_072})
 
+    def test_ms_arguments_reject_sim_time_with_actionable_hint(self) -> None:
+        from vehicle_sil_control import ms, ns, s
+        from vehicle_sil_control.serve import _build_run_intent
+
+        # Per-run *_ms intent arguments reject SimTime with explicit int-ms / Control boundary guidance.
+        for kw, sample in (
+            ("stop_at_ms", ms(500)),
+            ("late_tolerance_ms", ms(25)),
+            ("record_after_fail_ms", s(1)),
+            ("stop_at_ms", ns(1000)),
+        ):
+            with self.subTest(phase="build_run_intent", kw=kw, sample=sample):
+                with self.assertRaises(TypeError) as ctx:
+                    _build_run_intent(**{kw: sample})  # type: ignore[arg-type]
+                msg = str(ctx.exception)
+                self.assertIn(f"{kw} must be an int (milliseconds)", msg)
+                self.assertIn(repr(sample), msg)
+                self.assertIn("Control / Control.sim", msg)
+
+        # Non-SimTime bad types still raise TypeError without spawning subprocesses.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
+            for kw in ("stop_at_ms", "late_tolerance_ms", "record_after_fail_ms"):
+                with self.subTest(phase="launch_per_run_simtime", kw=kw):
+                    with self.assertRaises(TypeError) as ctx:
+                        Launch("/fake/launch", "sim.yaml", **{kw: ms(500)})  # type: ignore[arg-type]
+                    msg = str(ctx.exception)
+                    self.assertIn(f"{kw} must be an int (milliseconds)", msg)
+                    self.assertIn("SimTime(500 ms)", msg)
+                    self.assertIn("Control / Control.sim", msg)
+                for bad in (True, False, 500.0, "500"):
+                    with self.assertRaises(TypeError) as ctx:
+                        Launch("/fake/launch", "sim.yaml", **{kw: bad})  # type: ignore[arg-type]
+                    self.assertIn(f"{kw} must be an int", str(ctx.exception))
+
+            # Host *_ms arguments on Serve and Launch also reject SimTime consistently before spawn.
+            for kw in (
+                "timeout_ms",
+                "describe_timeout_ms",
+                "participant_start_timeout_ms",
+                "participant_stop_timeout_ms",
+                "events_stall_ms",
+            ):
+                with self.subTest(phase="host_ms_simtime", kw=kw):
+                    for cls in (Serve, Launch):
+                        with self.assertRaises(TypeError) as ctx:
+                            cls("/fake/launch", "sim.yaml", **{kw: s(5)})  # type: ignore[arg-type]
+                        msg = str(ctx.exception)
+                        self.assertIn(f"{kw} must be an int (milliseconds)", msg)
+                        self.assertIn("SimTime(5000 ms)", msg)
+                        self.assertIn("Control / Control.sim", msg)
+            popen_mock.assert_not_called()
+
+        # Serve.start() rejects SimTime on per-run *_ms args and preserves int ms wire format.
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": 2, "t_ms": 2, "run": "r-ms", "id": cmd["id"],
+                })
+                proc.stdout.push_event({
+                    "event": "result", "seq": 3, "t_ms": 5, "run": "r-ms",
+                    "launcher_ends": False,
+                    "status": {"instance": "0123456789abcdef", "status_rev": 1, "launcher_state": "ready"},
+                    "result": {"result": "passed", "ok": True},
+                })
+
+        fake_proc = _FakeProcess(["/fake/launch", "serve", "--", "sim.yaml"], handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
+            with Serve("/fake/launch", "sim.yaml") as srv:
+                for kw in ("stop_at_ms", "late_tolerance_ms", "record_after_fail_ms"):
+                    with self.subTest(phase="serve_start_simtime", kw=kw):
+                        with self.assertRaises(TypeError) as ctx:
+                            srv.start(**{kw: ms(250)})  # type: ignore[arg-type]
+                        msg = str(ctx.exception)
+                        self.assertIn(f"{kw} must be an int (milliseconds)", msg)
+                        self.assertIn("SimTime(250 ms)", msg)
+                        self.assertIn("Control / Control.sim", msg)
+                run = srv.start(stop_at_ms=500, late_tolerance_ms=25, record_after_fail_ms=300)
+                self.assertEqual(run.wait(timeout=5.0)["result"], "passed")
+        run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
+        self.assertEqual(
+            run_cmds[0]["intent"],
+            {"stop_at_ms": 500, "late_tolerance_ms": 25, "record_after_fail_ms": 300},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
