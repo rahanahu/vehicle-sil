@@ -23,7 +23,7 @@ export default {
           root: web,
           dir: client,
           include: ['src/**/*.spec.ts'],
-          exclude: ['src/elements/**', 'src/protocol-contract.spec.ts'],
+          exclude: ['src/elements/**', 'src/**/*.browser.spec.ts', 'src/protocol-contract.spec.ts'],
           environment: 'node',
           globals: true,
         },
@@ -33,7 +33,7 @@ export default {
           name: 'browser',
           root: web,
           dir: client,
-          include: ['src/elements/**/*.spec.ts'],
+          include: ['src/elements/**/*.spec.ts', 'src/**/*.browser.spec.ts'],
           globals: true,
           browser: {
             enabled: true,

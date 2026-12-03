@@ -522,7 +522,7 @@ async function check(packageDir, checkDir, tsc) {
   const tProbe = performance.now();
   const probe =
     `const m = await import('${NAME}');` +
-    "for (const name of ['createClient', 'takeToken', 'WriteError', 'parseServerUrl', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText', 'parseBusGateVariable', 'computeBusGateState', 'busGateWritesForMode', 'discoverPeerBusGates', 'discoverBusGateNetworks']) " +
+    "for (const name of ['createClient', 'takeToken', 'WriteError', 'parseServerUrl', 'createMomentary', 'bindMomentary', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText', 'parseBusGateVariable', 'computeBusGateState', 'busGateWritesForMode', 'discoverPeerBusGates', 'discoverBusGateNetworks']) " +
     "if (typeof m[name] !== 'function') throw new Error('not exported: ' + name);" +
     // Without a DOM the element's file defines only its functions that need none.
     `const tl = await import('${NAME}/timeline');` +

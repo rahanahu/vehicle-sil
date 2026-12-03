@@ -62,7 +62,7 @@ module.exports = defineConfig([
   },
   {
     // The parts are custom elements: they need the DOM. Nothing outside src/elements imports them, so Node never loads them.
-    files: ['src/elements/**/*.ts'],
+    files: ['src/elements/**/*.ts', 'src/**/*.browser.spec.ts'],
     rules: { 'no-restricted-globals': 'off' },
   },
   {
@@ -113,7 +113,7 @@ module.exports = defineConfig([
   },
   {
     // The tests of the parts run in a browser and use its test API (vitest/browser); the parts themselves import nothing
-    files: ['src/elements/**/*.spec.ts'],
+    files: ['src/elements/**/*.spec.ts', 'src/**/*.browser.spec.ts'],
     rules: { 'no-restricted-imports': 'off' },
   },
   {

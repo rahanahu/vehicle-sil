@@ -387,6 +387,14 @@ export { createWaveforms } from './waveforms';
 export type { Waveforms, WaveformSeries } from './waveforms';
 export { createVariableEditor } from './variable-editor';
 export type { VariableEditor, VariableEditorOptions, VariableEditorState } from './variable-editor';
+export { bindMomentary, createMomentary } from './momentary';
+export type {
+  BindMomentaryOptions,
+  MomentaryControl,
+  MomentaryOptions,
+  MomentaryReleaseOptions,
+  MomentaryState,
+} from './momentary';
 export {
   buildScenarioParamRows,
   caseOptionsFor,

@@ -1,0 +1,1105 @@
+// Momentary (press-and-hold) variable controller and optional DOM binder.
+//
+// `createMomentary` is DOM-independent (runs in Node 22+ and browsers) and owns multi-source reference counting,
+// single-slot serialized HTTP writes via `front.low.variables.enqueue()`, pause/end/run-switch cleanup, pagehide
+// `keepalive: true` bypass, and same-run reconnect compensation.
+//
+// `bindMomentary` is a thin optional DOM adapter wiring Pointer, Keyboard, and page-exit events to a MomentaryControl.
+import { clientErrorSink } from './client';
+import { sameData } from './front-compose';
+import {
+  ActionError,
+  type Front,
+  type FrontStatus,
+  type Link,
+  type Reason,
+  type RunState,
+  type VariableView,
+} from './front-types';
+import { refOf, writeFailure } from './front-variable';
+import { Writable, rethrowLater, type Readable } from './values';
+import type { WriteValue } from './variable-state';
+import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN, type VariableRef } from './variables';
+
+const DEFAULT_SOURCE = 'default';
+
+const MOMENTARY_OPTION_FIELDS = new Set([
+  'on',
+  'off',
+  'allowWhilePaused',
+  'releaseOnReconnect',
+  'periodMs',
+  'onError',
+]);
+
+const RELEASE_OPTION_FIELDS = new Set(['keepalive']);
+
+const BIND_OPTION_FIELDS = new Set([
+  'activeClass',
+  'syncDisabled',
+  'releaseOnPageExit',
+  'pointerCapture',
+  'keys',
+  'keyTarget',
+  'shouldHandleKey',
+]);
+
+export interface MomentaryOptions {
+  /** Value written while held (default: `true`). */
+  on?: WriteValue;
+  /** Value written on release (default: `false`). */
+  off?: WriteValue;
+  /** Allow holding while `status.run === 'paused'` (enqueues writes without awaiting `applied()`, default: `false`). */
+  allowWhilePaused?: boolean;
+  /** Send one compensating `off` write when reconnecting online to the same `(instance, run_id)` after an unconfirmed release (default: `true`). */
+  releaseOnReconnect?: boolean;
+  /** Polling interval for the underlying variable subscription (`20..60_000` ms). */
+  periodMs?: number;
+  /** Called when an `enqueue` write fails (converted to `ActionError`). */
+  onError?: (error: ActionError) => void;
+}
+
+export interface MomentaryReleaseOptions {
+  /** Forward `keepalive: true` to `fetch()` and bypass single-slot serialization (intended for `pagehide`). */
+  keepalive?: boolean;
+}
+
+export interface MomentaryState {
+  readonly pressed: boolean;
+  readonly writing: boolean;
+  readonly enabled: boolean;
+  readonly reason: Reason | null;
+  readonly problem: Reason | null;
+  readonly view: VariableView;
+}
+
+export interface MomentaryControl {
+  readonly state: Readable<MomentaryState>;
+  press(source?: string | symbol): void;
+  release(source?: string | symbol, options?: MomentaryReleaseOptions): void;
+  releaseAll(options?: MomentaryReleaseOptions): void;
+  close(): void;
+}
+
+export interface BindMomentaryOptions {
+  /** CSS class toggled while `state.pressed` is true (default: `'active'`; pass `null` to disable). */
+  activeClass?: string | null;
+  /** Sync `element.disabled = !state.enabled` when `'disabled' in element` (default: `true`). */
+  syncDisabled?: boolean;
+  /** Release on `window` `blur`, `document` `visibilitychange` (`hidden`), and `window` `pagehide` (`keepalive: true`) (default: `true`). */
+  releaseOnPageExit?: boolean;
+  /** Call `element.setPointerCapture(pointerId)` on `pointerdown` (default: `true`). */
+  pointerCapture?: boolean;
+  /** `KeyboardEvent.code` values bound to this control (e.g. `['KeyA', 'ArrowLeft']`). */
+  keys?: readonly string[];
+  /** `EventTarget` to listen for keyboard events on (default: resolved `window`). */
+  keyTarget?: EventTarget | null;
+  /** Predicate called before handling a matching `keydown` event. */
+  shouldHandleKey?: (event: KeyboardEvent) => boolean;
+}
+
+function assertPlainObject(
+  value: unknown,
+  fnName: string,
+  allowedFields: ReadonlySet<string>,
+): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new ActionError(
+      'invalid-argument',
+      `the options of ${fnName} must be an object`,
+      'refused',
+    );
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new ActionError(
+      'invalid-argument',
+      `the options of ${fnName} must be a plain object`,
+      'refused',
+    );
+  }
+  const candidate = value as Record<string, unknown>;
+  const unknown = Object.keys(candidate).filter((k) => !allowedFields.has(k));
+  if (unknown.length > 0) {
+    throw new ActionError(
+      'unknown-field',
+      `the options of ${fnName} have ${unknown.join(', ')}, which ${fnName} does not know: the fields are ${[...allowedFields].join(', ')}`,
+      'refused',
+    );
+  }
+  return candidate;
+}
+
+function isWriteValue(value: unknown): value is WriteValue {
+  return (
+    typeof value === 'boolean' ||
+    typeof value === 'string' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  );
+}
+
+function isEventTargetLike(value: unknown): value is EventTarget {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as EventTarget).addEventListener === 'function' &&
+    typeof (value as EventTarget).removeEventListener === 'function'
+  );
+}
+
+function validateRef(ref: unknown): VariableRef {
+  if (typeof ref === 'string') return refOf(ref);
+  if (typeof ref !== 'object' || ref === null || Array.isArray(ref)) {
+    throw new ActionError(
+      'invalid-argument',
+      'ref must be a "ECU.variable" string or a { peer, name } object',
+      'refused',
+    );
+  }
+  const candidate = ref as Record<string, unknown>;
+  const peer = candidate['peer'];
+  const name = candidate['name'];
+  if (
+    typeof peer !== 'string' ||
+    peer.length === 0 ||
+    typeof name !== 'string' ||
+    name.length === 0
+  ) {
+    throw new ActionError(
+      'invalid-argument',
+      'ref must have non-empty string peer and name fields',
+      'refused',
+    );
+  }
+  return refOf({ peer, name });
+}
+
+interface NormalizedMomentaryOptions {
+  readonly on: WriteValue;
+  readonly off: WriteValue;
+  readonly allowWhilePaused: boolean;
+  readonly releaseOnReconnect: boolean;
+  readonly periodMs?: number;
+  readonly onError?: (error: ActionError) => void;
+}
+
+function validateMomentaryOptions(options: unknown): NormalizedMomentaryOptions {
+  if (options === undefined) {
+    return {
+      on: true,
+      off: false,
+      allowWhilePaused: false,
+      releaseOnReconnect: true,
+    };
+  }
+  const candidate = assertPlainObject(options, 'createMomentary', MOMENTARY_OPTION_FIELDS);
+
+  const on = candidate['on'];
+  if (on !== undefined && !isWriteValue(on)) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.on must be a boolean, string, or finite number',
+      'refused',
+    );
+  }
+  const off = candidate['off'];
+  if (off !== undefined && !isWriteValue(off)) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.off must be a boolean, string, or finite number',
+      'refused',
+    );
+  }
+  const allowWhilePaused = candidate['allowWhilePaused'];
+  if (allowWhilePaused !== undefined && typeof allowWhilePaused !== 'boolean') {
+    throw new ActionError(
+      'invalid-argument',
+      'options.allowWhilePaused must be a boolean',
+      'refused',
+    );
+  }
+  const releaseOnReconnect = candidate['releaseOnReconnect'];
+  if (releaseOnReconnect !== undefined && typeof releaseOnReconnect !== 'boolean') {
+    throw new ActionError(
+      'invalid-argument',
+      'options.releaseOnReconnect must be a boolean',
+      'refused',
+    );
+  }
+  const periodMs = candidate['periodMs'];
+  if (
+    periodMs !== undefined &&
+    (typeof periodMs !== 'number' ||
+      !Number.isFinite(periodMs) ||
+      periodMs < WATCH_PERIOD_MS_MIN ||
+      periodMs > WATCH_PERIOD_MS_MAX)
+  ) {
+    throw new ActionError(
+      'invalid-argument',
+      `options.periodMs must be a finite number of milliseconds between ${WATCH_PERIOD_MS_MIN} and ${WATCH_PERIOD_MS_MAX}`,
+      'refused',
+    );
+  }
+  const onError = candidate['onError'];
+  if (onError !== undefined && typeof onError !== 'function') {
+    throw new ActionError('invalid-argument', 'options.onError must be a function', 'refused');
+  }
+
+  return {
+    on: on ?? true,
+    off: off ?? false,
+    allowWhilePaused: allowWhilePaused ?? false,
+    releaseOnReconnect: releaseOnReconnect ?? true,
+    ...(periodMs !== undefined ? { periodMs } : {}),
+    ...(onError !== undefined ? { onError: onError as (error: ActionError) => void } : {}),
+  };
+}
+
+function validateReleaseOptions(options: unknown, fnName: string): { keepalive: boolean } {
+  if (options === undefined) return { keepalive: false };
+  const candidate = assertPlainObject(options, fnName, RELEASE_OPTION_FIELDS);
+  const keepalive = candidate['keepalive'];
+  if (keepalive !== undefined && typeof keepalive !== 'boolean') {
+    throw new ActionError('invalid-argument', 'options.keepalive must be a boolean', 'refused');
+  }
+  return { keepalive: keepalive ?? false };
+}
+
+function validateSource(source: unknown): string | symbol {
+  if (source === undefined) return DEFAULT_SOURCE;
+  if (typeof source !== 'string' && typeof source !== 'symbol') {
+    throw new ActionError('invalid-argument', 'source must be a string or symbol', 'refused');
+  }
+  return source;
+}
+
+interface NormalizedBindOptions {
+  readonly activeClass: string | null;
+  readonly syncDisabled: boolean;
+  readonly releaseOnPageExit: boolean;
+  readonly pointerCapture: boolean;
+  readonly keys: readonly string[];
+  readonly keyTarget: EventTarget | null | undefined;
+  readonly shouldHandleKey: (event: KeyboardEvent) => boolean;
+}
+
+function defaultShouldHandleKey(event: KeyboardEvent): boolean {
+  if (event.ctrlKey || event.metaKey || event.altKey) return false;
+  const target = event.target as {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+  } | null;
+  if (target && typeof target === 'object') {
+    if (target.isContentEditable === true) return false;
+    const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return false;
+  }
+  return true;
+}
+
+function validateBindOptions(options: unknown): NormalizedBindOptions {
+  if (options === undefined) {
+    return {
+      activeClass: 'active',
+      syncDisabled: true,
+      releaseOnPageExit: true,
+      pointerCapture: true,
+      keys: [],
+      keyTarget: undefined,
+      shouldHandleKey: defaultShouldHandleKey,
+    };
+  }
+  const candidate = assertPlainObject(options, 'bindMomentary', BIND_OPTION_FIELDS);
+
+  const activeClass = candidate['activeClass'];
+  if (
+    activeClass !== undefined &&
+    activeClass !== null &&
+    (typeof activeClass !== 'string' || activeClass.length === 0 || /\s/.test(activeClass))
+  ) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.activeClass must be a non-empty class name without whitespace, or null',
+      'refused',
+    );
+  }
+  const syncDisabled = candidate['syncDisabled'];
+  if (syncDisabled !== undefined && typeof syncDisabled !== 'boolean') {
+    throw new ActionError('invalid-argument', 'options.syncDisabled must be a boolean', 'refused');
+  }
+  const releaseOnPageExit = candidate['releaseOnPageExit'];
+  if (releaseOnPageExit !== undefined && typeof releaseOnPageExit !== 'boolean') {
+    throw new ActionError(
+      'invalid-argument',
+      'options.releaseOnPageExit must be a boolean',
+      'refused',
+    );
+  }
+  const pointerCapture = candidate['pointerCapture'];
+  if (pointerCapture !== undefined && typeof pointerCapture !== 'boolean') {
+    throw new ActionError(
+      'invalid-argument',
+      'options.pointerCapture must be a boolean',
+      'refused',
+    );
+  }
+  const keys = candidate['keys'];
+  let normalizedKeys: readonly string[] = [];
+  if (keys !== undefined) {
+    if (!Array.isArray(keys) || !keys.every((k) => typeof k === 'string' && k.length > 0)) {
+      throw new ActionError(
+        'invalid-argument',
+        'options.keys must be an array of non-empty strings',
+        'refused',
+      );
+    }
+    normalizedKeys = [...keys];
+  }
+  const keyTarget = candidate['keyTarget'];
+  if (keyTarget !== undefined && keyTarget !== null && !isEventTargetLike(keyTarget)) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.keyTarget must be an EventTarget or null',
+      'refused',
+    );
+  }
+  const shouldHandleKey = candidate['shouldHandleKey'];
+  if (shouldHandleKey !== undefined && typeof shouldHandleKey !== 'function') {
+    throw new ActionError(
+      'invalid-argument',
+      'options.shouldHandleKey must be a function',
+      'refused',
+    );
+  }
+
+  return {
+    activeClass: activeClass === undefined ? 'active' : activeClass,
+    syncDisabled: syncDisabled ?? true,
+    releaseOnPageExit: releaseOnPageExit ?? true,
+    pointerCapture: pointerCapture ?? true,
+    keys: normalizedKeys,
+    keyTarget: keyTarget as EventTarget | null | undefined,
+    shouldHandleKey:
+      (shouldHandleKey as ((event: KeyboardEvent) => boolean) | undefined) ??
+      defaultShouldHandleKey,
+  };
+}
+
+function linkFallbackReason(link: Link): Reason {
+  switch (link) {
+    case 'rejected':
+      return {
+        code: 'rejected',
+        message: 'the server refused the token: open the URL that the server printed again',
+      };
+    case 'incompatible':
+      return {
+        code: 'incompatible',
+        message: 'the server speaks another version of the GUI protocol',
+      };
+    case 'offline':
+      return {
+        code: 'offline',
+        message: 'the connection to the GUI server is down',
+      };
+    default:
+      return {
+        code: 'connecting',
+        message: 'the client is still connecting to the GUI server',
+      };
+  }
+}
+
+function runFallbackReason(run: RunState): Reason {
+  switch (run) {
+    case 'none':
+      return { code: 'not-running', message: 'no run is going: start one first' };
+    case 'ended':
+      return { code: 'ended', message: 'the run has ended: start a new one to write again' };
+    case 'crashed':
+      return { code: 'crashed', message: 'the launcher ended without a result: start again' };
+    case 'stopping':
+      return { code: 'stopping', message: 'the run is stopping' };
+    case 'waiting':
+      return { code: 'waiting', message: 'the run is waiting for participants to join' };
+    default:
+      return { code: 'starting', message: 'the run is starting' };
+  }
+}
+
+function isRunTerminalOrAbsent(run: RunState): boolean {
+  return run === 'ended' || run === 'crashed' || run === 'none';
+}
+
+/** Creates a DOM-independent press-and-hold (momentary) controller for a single writable ECU variable. */
+export function createMomentary(
+  front: Front,
+  ref: string | VariableRef,
+  options?: MomentaryOptions,
+): MomentaryControl {
+  if (
+    typeof front !== 'object' ||
+    front === null ||
+    typeof front.variable !== 'function' ||
+    !front.status ||
+    typeof front.status.get !== 'function' ||
+    typeof front.status.subscribe !== 'function' ||
+    !front.low?.variables ||
+    typeof front.low.variables.enqueue !== 'function'
+  ) {
+    throw new ActionError(
+      'invalid-argument',
+      'createMomentary requires a Front instance',
+      'refused',
+    );
+  }
+
+  const named = validateRef(ref);
+  const opts = validateMomentaryOptions(options);
+  const variable = front.variable(named);
+  const errorSink = clientErrorSink(front.low) ?? rethrowLater;
+
+  const sources = new Set<string | symbol>();
+  let closed = false;
+  let inFlight = false;
+  let inFlightTarget: 'on' | 'off' | null = null;
+  let desired: 'on' | 'off' | null = null;
+  let lastSentValue: 'on' | 'off' | null = null;
+  let runGeneration = 0;
+  let needsReconnectRelease = false;
+  let reconnectReleaseRunKey: string | null = null;
+  let awaitingOffline = false;
+  let problem: Reason | null = null;
+
+  const readRunKey = (): string | null => {
+    const sessionApi = front.low.session;
+    const target =
+      typeof sessionApi?.currentTarget === 'function' ? sessionApi.currentTarget() : null;
+    if (target) return `${target.instance}\0${target.run_id}`;
+    const sessionId = sessionApi?.session?.get?.()?.id ?? null;
+    return sessionId !== null ? `\0${sessionId}` : null;
+  };
+
+  let activeRunKey: string | null = readRunKey();
+
+  const availabilityOf = (
+    status: FrontStatus,
+    view: VariableView,
+  ): { enabled: boolean; reason: Reason | null } => {
+    if (closed) {
+      return {
+        enabled: false,
+        reason: { code: 'closed', message: 'this momentary control is closed' },
+      };
+    }
+    if (status.link !== 'online') {
+      return {
+        enabled: false,
+        reason: status.problem ?? view.why ?? linkFallbackReason(status.link),
+      };
+    }
+    if (status.run !== 'running' && status.run !== 'paused') {
+      return {
+        enabled: false,
+        reason: view.why ?? runFallbackReason(status.run),
+      };
+    }
+    if (!view.can_write) {
+      return {
+        enabled: false,
+        reason: view.why ?? {
+          code: 'not-writable',
+          message: 'this variable cannot be written now',
+        },
+      };
+    }
+    if (status.run === 'paused' && !opts.allowWhilePaused) {
+      return {
+        enabled: false,
+        reason: {
+          code: 'paused',
+          message: 'the simulation is paused: resume to hold this control',
+        },
+      };
+    }
+    return { enabled: true, reason: null };
+  };
+
+  const canSendOffNow = (
+    status: FrontStatus = front.status.get(),
+    view: VariableView = variable.get(),
+  ): boolean =>
+    status.link === 'online' &&
+    (status.run === 'running' || status.run === 'paused') &&
+    view.can_write;
+
+  const read = (): MomentaryState => {
+    const status = front.status.get();
+    const view = variable.get();
+    const { enabled, reason } = availabilityOf(status, view);
+    return {
+      pressed: sources.size > 0 && enabled,
+      writing: inFlight || desired !== null,
+      enabled,
+      reason,
+      problem,
+      view,
+    };
+  };
+
+  const state = new Writable<MomentaryState>(read(), sameData, errorSink);
+
+  const publish = (): void => {
+    state.set(read());
+  };
+
+  const reportError = (failure: ActionError): void => {
+    if (!opts.onError) return;
+    try {
+      opts.onError(failure);
+    } catch (callbackError) {
+      try {
+        errorSink(callbackError);
+      } catch (sinkError) {
+        rethrowLater(sinkError);
+      }
+    }
+  };
+
+  const armReconnectRelease = (runKey: string | null, currentlyCanSendOff: boolean): void => {
+    if (!opts.releaseOnReconnect || closed || runKey === null) return;
+    if (isRunTerminalOrAbsent(front.status.get().run)) return;
+    needsReconnectRelease = true;
+    reconnectReleaseRunKey = runKey;
+    awaitingOffline = currentlyCanSendOff;
+  };
+
+  const clearReconnectRelease = (): void => {
+    needsReconnectRelease = false;
+    reconnectReleaseRunKey = null;
+    awaitingOffline = false;
+  };
+
+  const pump = (): void => {
+    if (inFlight || desired === null) return;
+    const target = desired;
+
+    // Skip redundant sends once settled.
+    if (
+      (target === 'on' && lastSentValue === 'on') ||
+      (target === 'off' && lastSentValue !== 'on' && !needsReconnectRelease)
+    ) {
+      desired = null;
+      publish();
+      return;
+    }
+
+    const status = front.status.get();
+    const view = variable.get();
+    const canSend =
+      target === 'on'
+        ? !closed && availabilityOf(status, view).enabled
+        : canSendOffNow(status, view);
+
+    if (!canSend) {
+      if (target === 'off' && (lastSentValue === 'on' || needsReconnectRelease)) {
+        if (opts.releaseOnReconnect) {
+          armReconnectRelease(activeRunKey, false);
+        } else {
+          lastSentValue = null;
+        }
+      }
+      desired = null;
+      publish();
+      return;
+    }
+
+    const gen = runGeneration;
+    const flightRunKey = activeRunKey;
+    desired = null;
+    inFlight = true;
+    inFlightTarget = target;
+    if (target === 'off') {
+      clearReconnectRelease();
+    }
+    if (!closed) {
+      problem = null;
+    }
+
+    const value = target === 'on' ? opts.on : opts.off;
+    let requestPromise: Promise<unknown>;
+    try {
+      requestPromise = front.low.variables.enqueue({ [named.peer]: { [named.name]: value } });
+    } catch (syncError) {
+      requestPromise = Promise.reject(syncError);
+    }
+    void requestPromise.then(
+      () => {
+        if (gen !== runGeneration) return;
+        inFlight = false;
+        inFlightTarget = null;
+        lastSentValue = target;
+        if (!closed) {
+          problem = null;
+        }
+        publish();
+        pump();
+      },
+      (error: unknown) => {
+        if (gen !== runGeneration) return;
+        const failure = writeFailure(error);
+        inFlight = false;
+        inFlightTarget = null;
+
+        if (target === 'on') {
+          if (failure.outcome === 'unknown') {
+            // The 'on' write may have been applied on the ECU.
+            lastSentValue = 'on';
+            if (sources.size === 0 && desired === null) {
+              desired = 'off';
+            }
+          }
+        } else {
+          // The 'off' write did not confirm; the ECU may still hold 'on'.
+          lastSentValue = null;
+          if (
+            !closed &&
+            sources.size === 0 &&
+            flightRunKey !== null &&
+            flightRunKey === activeRunKey
+          ) {
+            armReconnectRelease(flightRunKey, canSendOffNow());
+          }
+        }
+
+        if (!closed) {
+          problem = { code: failure.code, message: failure.message };
+          publish();
+          reportError(failure);
+        } else {
+          publish();
+        }
+        pump();
+      },
+    );
+    publish();
+  };
+
+  const syncLifecycle = (): void => {
+    if (closed) return;
+
+    const nextKey = readRunKey();
+    if (activeRunKey !== null && nextKey !== activeRunKey) {
+      runGeneration += 1;
+      inFlight = false;
+      inFlightTarget = null;
+      sources.clear();
+      desired = null;
+      lastSentValue = null;
+      clearReconnectRelease();
+      problem = null;
+    }
+    activeRunKey = nextKey;
+
+    const status = front.status.get();
+    const view = variable.get();
+
+    if (isRunTerminalOrAbsent(status.run)) {
+      if (inFlight) {
+        runGeneration += 1;
+        inFlight = false;
+        inFlightTarget = null;
+      }
+      sources.clear();
+      desired = null;
+      lastSentValue = null;
+      clearReconnectRelease();
+      publish();
+      return;
+    }
+
+    const canOff = canSendOffNow(status, view);
+    if (!canOff && awaitingOffline) {
+      awaitingOffline = false;
+    }
+
+    const { enabled } = availabilityOf(status, view);
+    if (!enabled) {
+      const hadActive =
+        sources.size > 0 || lastSentValue === 'on' || inFlightTarget === 'on' || desired === 'on';
+      sources.clear();
+      if (hadActive) {
+        if (inFlight) {
+          if (inFlightTarget === 'on') {
+            desired = 'off';
+          } else if (desired === 'on') {
+            desired = null;
+          }
+        } else if (canOff) {
+          desired = 'off';
+          publish();
+          pump();
+          return;
+        } else {
+          desired = null;
+          if (lastSentValue === 'on' && status.run !== 'stopping') {
+            if (opts.releaseOnReconnect) {
+              armReconnectRelease(activeRunKey, false);
+            } else {
+              lastSentValue = null;
+            }
+          }
+        }
+      } else if (desired === 'on') {
+        desired = null;
+      }
+    }
+
+    if (
+      needsReconnectRelease &&
+      !awaitingOffline &&
+      sources.size === 0 &&
+      canOff &&
+      reconnectReleaseRunKey !== null &&
+      reconnectReleaseRunKey === activeRunKey
+    ) {
+      desired = 'off';
+      publish();
+      pump();
+      return;
+    }
+
+    publish();
+  };
+
+  const stopVariable = variable.subscribe(
+    syncLifecycle,
+    opts.periodMs !== undefined ? { periodMs: opts.periodMs } : undefined,
+  );
+  const stopStatus = front.status.subscribe(syncLifecycle);
+  const stopSession = front.low.session?.session?.subscribe?.(syncLifecycle);
+
+  // Reflect any state already established by subscribing to the variable.
+  syncLifecycle();
+
+  const fireKeepaliveOff = (): void => {
+    desired = null;
+    clearReconnectRelease();
+    const status = front.status.get();
+    if (
+      (status.run === 'running' || status.run === 'paused') &&
+      status.link !== 'rejected' &&
+      status.link !== 'incompatible'
+    ) {
+      runGeneration += 1;
+      inFlight = false;
+      inFlightTarget = null;
+      lastSentValue = 'off';
+      try {
+        void front.low.variables
+          .enqueue({ [named.peer]: { [named.name]: opts.off } }, { keepalive: true })
+          .catch(() => undefined);
+      } catch {
+        // Suppress synchronous transport errors during page unload.
+      }
+    }
+    publish();
+  };
+
+  const press = (source?: string | symbol): void => {
+    const key = validateSource(source);
+    if (closed) return;
+    syncLifecycle();
+    const status = front.status.get();
+    const view = variable.get();
+    if (!availabilityOf(status, view).enabled) return;
+    sources.add(key);
+    clearReconnectRelease();
+    problem = null;
+    desired = 'on';
+    publish();
+    pump();
+  };
+
+  const release = (source?: string | symbol, releaseOptions?: MomentaryReleaseOptions): void => {
+    const key = validateSource(source);
+    const { keepalive } = validateReleaseOptions(releaseOptions, 'release');
+    if (closed) return;
+    const removed = sources.delete(key);
+    if (sources.size > 0) return;
+    const shouldRelease =
+      removed ||
+      lastSentValue === 'on' ||
+      inFlightTarget === 'on' ||
+      desired === 'on' ||
+      needsReconnectRelease;
+    if (!shouldRelease) return;
+    if (keepalive) {
+      fireKeepaliveOff();
+      return;
+    }
+    desired = 'off';
+    publish();
+    pump();
+  };
+
+  const releaseAll = (releaseOptions?: MomentaryReleaseOptions): void => {
+    const { keepalive } = validateReleaseOptions(releaseOptions, 'releaseAll');
+    if (closed) return;
+    const hadSources = sources.size > 0;
+    sources.clear();
+    const shouldRelease =
+      hadSources ||
+      lastSentValue === 'on' ||
+      inFlightTarget === 'on' ||
+      desired === 'on' ||
+      needsReconnectRelease;
+    if (!shouldRelease) {
+      publish();
+      return;
+    }
+    if (keepalive) {
+      fireKeepaliveOff();
+      return;
+    }
+    desired = 'off';
+    publish();
+    pump();
+  };
+
+  const close = (): void => {
+    if (closed) return;
+    const wasActive =
+      sources.size > 0 || lastSentValue === 'on' || inFlightTarget === 'on' || desired === 'on';
+    const canOff = canSendOffNow();
+    closed = true;
+    stopVariable();
+    stopStatus();
+    stopSession?.();
+    sources.clear();
+    clearReconnectRelease();
+    if (wasActive && canOff) {
+      desired = 'off';
+      publish();
+      pump();
+      return;
+    }
+    desired = null;
+    publish();
+  };
+
+  return {
+    state: state.readonly(),
+    press,
+    release,
+    releaseAll,
+    close,
+  };
+}
+
+/** Wires Pointer, optional Keyboard, and page-exit events on a DOM element to a MomentaryControl. */
+export function bindMomentary(
+  control: MomentaryControl,
+  element: HTMLElement,
+  options?: BindMomentaryOptions,
+): () => void {
+  if (
+    typeof control !== 'object' ||
+    control === null ||
+    !control.state ||
+    typeof control.state.get !== 'function' ||
+    typeof control.state.subscribe !== 'function' ||
+    typeof control.press !== 'function' ||
+    typeof control.release !== 'function' ||
+    typeof control.releaseAll !== 'function'
+  ) {
+    throw new ActionError(
+      'invalid-argument',
+      'bindMomentary requires a MomentaryControl instance',
+      'refused',
+    );
+  }
+  if (!isEventTargetLike(element)) {
+    throw new ActionError(
+      'invalid-argument',
+      'bindMomentary requires an HTMLElement (EventTarget)',
+      'refused',
+    );
+  }
+
+  const opts = validateBindOptions(options);
+  const g = globalThis as { window?: Window; document?: Document };
+  const doc = element.ownerDocument ?? (typeof g.document !== 'undefined' ? g.document : null);
+  const win =
+    element.ownerDocument?.defaultView ?? (typeof g.window !== 'undefined' ? g.window : null);
+
+  const pointerIds = new Set<number>();
+  const heldKeys = new Set<string>();
+  const keySet = opts.keys.length > 0 ? new Set(opts.keys) : null;
+  const keyboardTarget = keySet ? (opts.keyTarget !== undefined ? opts.keyTarget : win) : null;
+  let unbound = false;
+
+  const tryReleaseCapture = (pointerId: number): void => {
+    if (!opts.pointerCapture) return;
+    try {
+      const hasCapture =
+        typeof element.hasPointerCapture === 'function'
+          ? element.hasPointerCapture(pointerId)
+          : true;
+      if (hasCapture) {
+        element.releasePointerCapture?.(pointerId);
+      }
+    } catch {
+      // Capture may already be released or unsupported on synthetic targets.
+    }
+  };
+
+  const onPointerDown = (event: Event): void => {
+    const pe = event as PointerEvent;
+    if (pe.pointerType === 'mouse' && pe.button !== 0) return;
+    if (!control.state.get().enabled) return;
+    const pointerId = pe.pointerId;
+    pointerIds.add(pointerId);
+    if (opts.pointerCapture) {
+      try {
+        element.setPointerCapture?.(pointerId);
+      } catch {
+        // Synthetic events or detached elements may reject setPointerCapture.
+      }
+    }
+    control.press(`pointer:${pointerId}`);
+  };
+
+  const onPointerEnd = (event: Event): void => {
+    const pe = event as PointerEvent;
+    const pointerId = pe.pointerId;
+    if (!pointerIds.delete(pointerId)) return;
+    if (event.type !== 'lostpointercapture') {
+      tryReleaseCapture(pointerId);
+    }
+    control.release(`pointer:${pointerId}`);
+  };
+
+  const onContextMenu = (): void => {
+    if (pointerIds.size === 0) return;
+    const ids = [...pointerIds];
+    pointerIds.clear();
+    for (const id of ids) {
+      tryReleaseCapture(id);
+      control.release(`pointer:${id}`);
+    }
+  };
+
+  const onKeyDown = (event: Event): void => {
+    const ke = event as KeyboardEvent;
+    if (ke.repeat) return;
+    if (!keySet || !keySet.has(ke.code)) return;
+    if (!opts.shouldHandleKey(ke)) return;
+    if (!control.state.get().enabled) return;
+    if (heldKeys.has(ke.code)) return;
+    heldKeys.add(ke.code);
+    control.press(`key:${ke.code}`);
+  };
+
+  const onKeyUp = (event: Event): void => {
+    const ke = event as KeyboardEvent;
+    if (!heldKeys.delete(ke.code)) return;
+    control.release(`key:${ke.code}`);
+  };
+
+  const clearLocalTracking = (): void => {
+    for (const id of pointerIds) {
+      tryReleaseCapture(id);
+    }
+    pointerIds.clear();
+    heldKeys.clear();
+  };
+
+  const onWindowBlur = (): void => {
+    clearLocalTracking();
+    control.releaseAll();
+  };
+
+  const onVisibilityChange = (): void => {
+    if (doc?.visibilityState !== 'hidden') return;
+    clearLocalTracking();
+    control.releaseAll();
+  };
+
+  const onPageHide = (): void => {
+    clearLocalTracking();
+    control.releaseAll({ keepalive: true });
+  };
+
+  const applyState = (s: MomentaryState): void => {
+    if (opts.activeClass !== null) {
+      element.classList?.toggle(opts.activeClass, s.pressed);
+    }
+    if (opts.syncDisabled && 'disabled' in element) {
+      (element as HTMLElement & { disabled: boolean }).disabled = !s.enabled;
+    }
+    if (!s.pressed) {
+      clearLocalTracking();
+    }
+  };
+
+  element.addEventListener('pointerdown', onPointerDown);
+  element.addEventListener('pointerup', onPointerEnd);
+  element.addEventListener('pointercancel', onPointerEnd);
+  element.addEventListener('lostpointercapture', onPointerEnd);
+  element.addEventListener('contextmenu', onContextMenu);
+
+  if (keyboardTarget) {
+    keyboardTarget.addEventListener('keydown', onKeyDown);
+    keyboardTarget.addEventListener('keyup', onKeyUp);
+  }
+
+  if (opts.releaseOnPageExit) {
+    win?.addEventListener('blur', onWindowBlur);
+    win?.addEventListener('pagehide', onPageHide);
+    doc?.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  const stopState = control.state.subscribe(applyState);
+  applyState(control.state.get());
+
+  return (): void => {
+    if (unbound) return;
+    unbound = true;
+
+    element.removeEventListener('pointerdown', onPointerDown);
+    element.removeEventListener('pointerup', onPointerEnd);
+    element.removeEventListener('pointercancel', onPointerEnd);
+    element.removeEventListener('lostpointercapture', onPointerEnd);
+    element.removeEventListener('contextmenu', onContextMenu);
+
+    if (keyboardTarget) {
+      keyboardTarget.removeEventListener('keydown', onKeyDown);
+      keyboardTarget.removeEventListener('keyup', onKeyUp);
+    }
+
+    if (opts.releaseOnPageExit) {
+      win?.removeEventListener('blur', onWindowBlur);
+      win?.removeEventListener('pagehide', onPageHide);
+      doc?.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    stopState();
+
+    if (opts.activeClass !== null) {
+      element.classList?.remove(opts.activeClass);
+    }
+
+    const trackedPointers = [...pointerIds];
+    const trackedKeys = [...heldKeys];
+    pointerIds.clear();
+    heldKeys.clear();
+    for (const id of trackedPointers) {
+      tryReleaseCapture(id);
+      control.release(`pointer:${id}`);
+    }
+    for (const code of trackedKeys) {
+      control.release(`key:${code}`);
+    }
+  };
+}
