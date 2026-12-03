@@ -131,6 +131,7 @@ export VEHICLE_SIL_CONTROL_SERVER=127.0.0.1:8510
 python -m vehicle_sil_control peers --json
 python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
+python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --var engine.speed --json
 
 # Paused flow: queue the write first, advance time, then inspect the operation seq returned by `set --json`
 python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
@@ -148,7 +149,7 @@ python -m vehicle_sil_control stop --json
 
 ## 5. Boundary rules and pitfalls
 
-- **`SimTime` is mandatory on `Control` / `c.sim`**: Every time or duration argument (`at`, `step`, `duration`, `max_duration`) must be a `SimTime` (`ms(x)`, `s(x)`, `ns(x)`, `SimTime.from_ms/from_s/from_ns`; read `.ns`, `.ms`, `.s`). Passing a bare `int` raises `TypeError`.
+- **`SimTime` on `Control` / `c.sim` vs `*_ms: int` on `Launch` / `Serve`**: Every virtual-time or duration argument on `Control` / `c.sim` (`at`, `step`, `duration`, `max_duration`) requires a `SimTime` (`ms(x)`, `s(x)`, `ns(x)`, `SimTime.from_ms/from_s/from_ns`; read `.ns`, `.ms`, `.s`) and rejects bare `int` with `TypeError`. Conversely, all `*_ms` arguments on `Launch`, `Serve`, and `Serve.start` (`stop_at_ms`, `late_tolerance_ms`, `record_after_fail_ms`, `timeout_ms`, `describe_timeout_ms`, `participant_start_timeout_ms`, `participant_stop_timeout_ms`, `events_stall_ms`) take integer milliseconds (`int`, matching the JSON wire format) and reject `SimTime` with `TypeError` (pass `stop_at_ms=2000`, not `stop_at_ms=ms(2000)`).
 - **Avoid `at == paused_now` after simulation start**: Once paused at virtual time `P` after step 0, some ECUs have already executed their step at `P`. A write with `at=P` (or without `at`) can return `late` (default `late="reject"`) or vary across runs—and `write_and_apply()` forwards `at` unchanged (`step=...` advances time so `done` does not deadlock, it does not shift `at`). Schedule `at=P + ns(1)` (or pass `late="apply_next"`) together with `write_and_apply(..., at=P + ns(1), step=...)`. Only the pre-start `--start-paused` hold accepts `at=ms(0)` before step 0.
 - **Do not `wait(seq, until="done")` while paused**: Queued writes are decided inside an ECU step. Calling `wait(seq, until="done")` on a paused simulation blocks until timeout. Use `write_and_apply(..., step=...)`, or `wait(seq, until="queued")` → advance time → `wait(seq, until="done")`.
 - **Bind `Control` to one run**: Against `Serve`, always obtain `Control` via `run.control()` (or `Control.for_current_run()` / `--run`). Unbound calls fail with `run-required`; stale handles fail with `run-changed`.

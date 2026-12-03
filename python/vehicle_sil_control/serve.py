@@ -37,6 +37,7 @@ from .protocol import (
     serve_run_command,
     serve_run_scenario_payload,
     stop_command_line,
+    validate_ms_int,
     validate_name_sequence,
     validate_record_after_fail_ms,
     write_request_file,
@@ -219,13 +220,9 @@ def _build_run_intent(
             raise TypeError("strict must be a bool")
         intent_dict["strict"] = strict
     if stop_at_ms is not None:
-        if isinstance(stop_at_ms, bool) or not isinstance(stop_at_ms, int):
-            raise TypeError("stop_at_ms must be an int")
-        intent_dict["stop_at_ms"] = stop_at_ms
+        intent_dict["stop_at_ms"] = validate_ms_int(stop_at_ms, "stop_at_ms")
     if late_tolerance_ms is not None:
-        if isinstance(late_tolerance_ms, bool) or not isinstance(late_tolerance_ms, int):
-            raise TypeError("late_tolerance_ms must be an int")
-        intent_dict["late_tolerance_ms"] = late_tolerance_ms
+        intent_dict["late_tolerance_ms"] = validate_ms_int(late_tolerance_ms, "late_tolerance_ms")
     if after_scenario is not None:
         if not isinstance(after_scenario, str):
             raise TypeError("after_scenario must be a str")
@@ -683,8 +680,8 @@ class Serve:
             ("participant_stop_timeout_ms", participant_stop_timeout_ms),
             ("events_stall_ms", events_stall_ms),
         ):
-            if opt_val is not None and (isinstance(opt_val, bool) or not isinstance(opt_val, int)):
-                raise TypeError(f"{opt_name} must be an int")
+            if opt_val is not None:
+                validate_ms_int(opt_val, opt_name)
 
         command: List[str] = [os.fspath(launcher), "serve"]
         if once:
