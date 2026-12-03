@@ -1233,3 +1233,268 @@ test('suppresses false drop banner for ring_log_backed live runs (>4k frames) an
   await expect(page.getByTestId('can-dropped-banner')).toHaveCount(0);
   await expect.poll(() => wsSent.filter((t) => t === 'watch_can').length).toBeGreaterThanOrEqual(2);
 });
+
+test('CAN replay auto-scrolls trace viewport on ?at= and fault quick-jump, and keeps 29-bit J1939 Timeline actions visible at 1440x900', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const total = 120;
+  const allItems = Array.from({ length: total }, (_, idx) => {
+    const seq = idx + 1;
+    const atMs = idx * 10;
+    return {
+      seq,
+      at_ns: atMs * 1_000_000,
+      at_ms: atMs,
+      network: 'PowertrainCAN',
+      id: 0x0cf00400,
+      id_hex: '0x0CF00400',
+      extended: true,
+      dlc: 8,
+      data: '1122334455667788',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 3,
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x00,
+        sa_hex: '0x00',
+        da: null,
+        da_hex: null,
+        da_kind: 'none',
+        pdu1: false,
+      },
+    };
+  });
+  const retention = {
+    available: true,
+    recording: false,
+    closed: true,
+    clean_close: true,
+    max_bytes: 67_108_864,
+    retained_bytes: total * 32,
+    chunk_count: 1,
+    total_frames: total,
+    retained_frames: total,
+    dropped_frames: 0,
+    untimed_dropped: 0,
+    oldest_seq: 1,
+    latest_seq: total,
+    oldest_at_ns: 0,
+    latest_at_ns: (total - 1) * 10_000_000,
+    oldest_ms: 0,
+    latest_ms: (total - 1) * 10,
+  };
+
+  await page.route('**/api/timeline/run-scroll-e2e', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        vehicle_sil_timeline: 2,
+        file: 'simulation.yaml',
+        recorded_to_ms: 1190,
+        scenario: {
+          name: 'CAN Replay Scroll & J1939 Inspector',
+          status: 'failed',
+          failed_at_ms: 1000,
+        },
+        variables: [],
+        steps: [
+          {
+            index: 1,
+            kind: 'expect',
+            status: 'failed',
+            start_ms: 1000,
+            at_ms: 1000,
+            failed: { at_ms: 1000 },
+          },
+        ],
+        series: [],
+        faults: [
+          {
+            index: 0,
+            placement: 'can_bus_simulator',
+            network: 'PowertrainCAN',
+            participant: 'Engine',
+            direction: 'tx',
+            requested_start_ms: 700,
+            requested_end_ms: 900,
+            effective_start_ms: 700,
+            effective_end_ms: 900,
+            end_reason: 'scheduled_end',
+            applied: true,
+            matched_controllers: 1,
+            drop_counts: { tx_canceled: 12, rx_suppressed: 0 },
+          },
+        ],
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: total,
+          retained_frames: total,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: total,
+          oldest_ms: 0,
+          latest_ms: (total - 1) * 10,
+        },
+        can_frames: [],
+        limits: { dropped: [] },
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-scroll-e2e/can/summary', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        format: 1,
+        retention,
+        networks: [
+          {
+            name: 'PowertrainCAN',
+            total_frames: total,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            dropped_from_ns: null,
+            dropped_before_ns: null,
+            dropped_from_ms: null,
+            dropped_before_ms: null,
+          },
+        ],
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-scroll-e2e/can/buckets*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention,
+        from_ns: 0,
+        to_ns: 1_190_000_000,
+        from_ms: 0,
+        to_ms: 1190,
+        buckets: [{ from_ms: 0, to_ms: 1190, count: total }],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-scroll-e2e/can/frames*', (route) => {
+    const url = new URL(route.request().url());
+    const direction = url.searchParams.get('direction');
+    const fromMs = url.searchParams.get('from_ms');
+    const beforeSeq = url.searchParams.get('before_seq');
+    let items = allItems;
+    if (direction === 'forward' && fromMs !== null) {
+      const threshold = Number(fromMs);
+      items = allItems.filter((item) => item.at_ms >= threshold);
+    } else if (direction === 'backward' && beforeSeq !== null) {
+      const limitSeq = Number(beforeSeq);
+      items = allItems.filter((item) => item.seq < limitSeq);
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention,
+        networks: ['PowertrainCAN'],
+        items,
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+      }),
+    });
+  });
+
+  await page.goto(`/can?timeline=api/timeline/run-scroll-e2e&at=1000#token=${guiToken()}`);
+  await expect(page.getByTestId('can-replay-banner')).toBeVisible();
+  await expect(page.getByTestId('inspector-time')).toHaveText('1000.000');
+
+  const expectRowVisibleInsideViewport = async (seq: number) => {
+    const row = page.locator(`[data-testid="can-row"][data-seq="${seq}"]`);
+    await expect(row).toBeVisible();
+    await expect(row).toHaveClass(/selected/);
+    await expect
+      .poll(async () => {
+        const vpBox = await page.getByTestId('can-table-wrapper').boundingBox();
+        const rowBox = await row.boundingBox();
+        if (!vpBox || !rowBox) return false;
+        return rowBox.y >= vpBox.y && rowBox.y + rowBox.height <= vpBox.y + vpBox.height + 2;
+      })
+      .toBe(true);
+  };
+
+  // Initial ?at=1000 scrolls the left trace viewport so row #101 is visible inside it.
+  await expect
+    .poll(() => page.getByTestId('can-table-wrapper').evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(200);
+  await expectRowVisibleInsideViewport(101);
+
+  // 29-bit J1939 decode is shown AND the Timeline action button stays inside the 1440x900 viewport without page scroll.
+  await expect(page.getByTestId('inspector-j1939')).toBeVisible();
+  const timelineBtn = page.getByTestId('can-open-timeline-tab');
+  await expect(timelineBtn).toBeVisible();
+  const btnBox = await timelineBtn.boundingBox();
+  expect(btnBox).not.toBeNull();
+  expect(btnBox!.y).toBeGreaterThanOrEqual(0);
+  expect(btnBox!.y + btnBox!.height).toBeLessThanOrEqual(900);
+
+  // Clicking the Fault quick-jump chip jumps to 700 ms (row #71) and scrolls the trace table to show row #71.
+  await page.getByTestId('can-fault-chip').first().click();
+  await expect(page.getByTestId('inspector-time')).toHaveText('700.000');
+  await expectRowVisibleInsideViewport(71);
+});
+
+test('idle /can banner matches Run screen Advanced options wording and one-click enables CAN recording on /run', async ({
+  page,
+}) => {
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw)) as { type?: string };
+      if (msg.type === 'auth') {
+        const ok = { ok: true, reason: null, message: null, caution: null };
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            vehicle_sil_gui: 5,
+            version: '0.1.0',
+            instance: 'e2e-idle-cta',
+            stream_seq: 1,
+            runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+            allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+            replay: null,
+            session: null,
+          }),
+        );
+        ws.send(JSON.stringify({ type: 'synced', stream_seq: 2, run_id: null, last_seq: 0 }));
+      }
+    });
+  });
+
+  await page.goto(`/can#token=${guiToken()}`);
+  const banner = page.getByTestId('can-banner-unattached');
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText(/詳細オプション|Advanced options/);
+  await expect(banner).toContainText(
+    /仮想時刻付き CAN フレームを記録|Record virtual-time CAN frames/,
+  );
+
+  const cta = page.getByTestId('can-enable-recording-cta');
+  await expect(cta).toBeVisible();
+  await cta.click();
+
+  await expect(page).toHaveURL(/\/(?:#.*)?$/);
+  await expect(page.getByTestId('advanced-options')).toHaveJSProperty('open', true);
+  await expect(page.getByTestId('record-can').locator('input[type="checkbox"]')).toBeChecked();
+  expect(new URL(page.url()).searchParams.has('recordCan')).toBe(false);
+});

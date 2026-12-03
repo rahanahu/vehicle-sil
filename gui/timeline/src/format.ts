@@ -120,3 +120,13 @@ export function isRoundedInteger(val: unknown, info?: RawVariable | null): boole
     !Number.isSafeInteger(val),
   );
 }
+
+/** Splits `<prefix>.<signal>` at the last dot so the rail can show the prefix and trailing signal name separately. */
+export function splitVariableName(name: string): { prefix: string; tail: string } | null {
+  const idx = name.lastIndexOf('.');
+  if (idx <= 0 || idx === name.length - 1) return null;
+  return {
+    prefix: name.slice(0, idx + 1),
+    tail: name.slice(idx + 1),
+  };
+}

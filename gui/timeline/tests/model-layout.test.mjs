@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { compareText, fmtMs, fmtValue } from '../src/format.ts';
+import { compareText, fmtMs, fmtValue, splitVariableName } from '../src/format.ts';
 import { text as i18nText } from '../src/i18n.ts';
 import {
   decimate,
@@ -21,7 +21,7 @@ import {
 } from '../src/layout.ts';
 import { buildModel } from '../src/model.ts';
 import { readTimeline } from '../src/reader.ts';
-import { axisLabels } from '../src/waveform-svg.ts';
+import { axisLabels, clampLaneHeadWidth, laneHeadBounds } from '../src/waveform-svg.ts';
 import {
   FIXTURES,
   REFERENCES,
@@ -835,5 +835,197 @@ test('integer lanes render integer y-axis labels while keeping visual waveform p
     for (const yVal of ys) {
       assert.ok(yVal > 4 && yVal < 72, `expected visual padding inside (4, 72), got y=${yVal}`);
     }
+  });
+});
+
+test('splitVariableName separates prefix and trailing signal name without altering plain names', () => {
+  assert.deepEqual(splitVariableName('Dashboard.dash.display_speed_kph'), {
+    prefix: 'Dashboard.dash.',
+    tail: 'display_speed_kph',
+  });
+  assert.deepEqual(splitVariableName('Transmission.trans.engine_comm_lost'), {
+    prefix: 'Transmission.trans.',
+    tail: 'engine_comm_lost',
+  });
+  assert.deepEqual(splitVariableName('ECU.mode'), { prefix: 'ECU.', tail: 'mode' });
+  assert.equal(splitVariableName('plain_signal'), null);
+  assert.equal(splitVariableName('.leading'), null);
+  assert.equal(splitVariableName('trailing.'), null);
+});
+
+test('laneHeadBounds and clampLaneHeadWidth keep safe bounds across compact and wide charts', () => {
+  assert.deepEqual(laneHeadBounds(800, false), {
+    stacked: false,
+    defaultWidth: 220,
+    min: 120,
+    max: 520,
+  });
+  assert.deepEqual(laneHeadBounds(800, true), {
+    stacked: false,
+    defaultWidth: 196,
+    min: 120,
+    max: 520,
+  });
+  assert.deepEqual(laneHeadBounds(600, true), {
+    stacked: false,
+    defaultWidth: 132,
+    min: 120,
+    max: 498,
+  });
+  assert.equal(laneHeadBounds(400, true).stacked, true);
+  assert.equal(laneHeadBounds(600, false).stacked, true);
+  assert.equal(clampLaneHeadWidth(50, 800, false), 120);
+  assert.equal(clampLaneHeadWidth(900, 800, false), 520);
+  assert.equal(clampLaneHeadWidth(310, 800, false), 310);
+});
+
+test('timeline renders split prefix/tail signal names and supports pointer + keyboard left-rail resizing', async () => {
+  await withMockDom(async ({ Element }) => {
+    const tl = makeDynamicTimeline({
+      variables: [
+        {
+          name: 'Dashboard.dash.display_speed_kph',
+          participant: 'Dashboard',
+          type: 'real',
+          causality: 'output',
+          unit: 'km/h',
+          min: 0,
+          max: 240,
+          items: [],
+          ecu_step_ms: 10,
+          written: false,
+          watched: true,
+        },
+        {
+          name: 'plain_counter',
+          participant: 'Dashboard',
+          type: 'integer',
+          causality: 'output',
+          unit: '',
+          min: 0,
+          max: 10,
+          items: [],
+          ecu_step_ms: 10,
+          written: false,
+          watched: true,
+        },
+      ],
+      series: [
+        makeSeries('Dashboard.dash.display_speed_kph', 'sampled', [
+          [0, 0],
+          [50, 60],
+        ]),
+        makeSeries('plain_counter', 'sampled', [
+          [0, 1],
+          [50, 2],
+        ]),
+      ],
+    });
+    const el = new Element();
+    el.isConnected = true;
+    el.data = tl;
+    el.connectedCallback();
+    await Promise.resolve();
+
+    const chart = el._shadow.getElementById('chart');
+    const codes = findNodes(chart, (n) => n.className?.includes('var-name'));
+    const speedCode = codes.find((n) => n.textContent === 'Dashboard.dash.display_speed_kph');
+    assert.ok(speedCode, 'expected full variable name in textContent');
+    assert.equal(speedCode.getAttribute('title'), 'Dashboard.dash.display_speed_kph');
+    const prefixNode = findNodes(speedCode, (n) => n.className === 'var-prefix')[0];
+    const tailNode = findNodes(speedCode, (n) => n.className === 'var-tail')[0];
+    assert.equal(prefixNode?.textContent, 'Dashboard.dash.');
+    assert.equal(tailNode?.textContent, 'display_speed_kph');
+
+    const plainCode = codes.find((n) => n.textContent === 'plain_counter');
+    assert.ok(plainCode);
+    assert.equal(findNodes(plainCode, (n) => n.className === 'var-prefix').length, 0);
+
+    // Dragging the rail resizer widens --_lane-head-custom and shrinks SVG plot width.
+    const initialSvgWidth = Number(
+      findNodes(chart, (n) => n.tagName === 'svg')[0].getAttribute('width'),
+    );
+    const resizer = el._shadow.getElementById('rail-resizer');
+    assert.ok(resizer, 'expected #rail-resizer inside #chart');
+    assert.equal(resizer.getAttribute('role'), 'separator');
+
+    chart.dispatchEvent({
+      type: 'pointerdown',
+      button: 0,
+      pointerId: 1,
+      clientX: 220,
+      target: resizer,
+      preventDefault() {},
+    });
+    chart.dispatchEvent({
+      type: 'pointermove',
+      pointerId: 1,
+      clientX: 320,
+      target: resizer,
+    });
+    chart.dispatchEvent({
+      type: 'pointerup',
+      pointerId: 1,
+      clientX: 320,
+      target: resizer,
+    });
+
+    assert.equal(chart.style.getPropertyValue('--_lane-head-custom'), '320px');
+    const widenedSvgWidth = Number(
+      findNodes(chart, (n) => n.tagName === 'svg')[0].getAttribute('width'),
+    );
+    assert.equal(widenedSvgWidth, initialSvgWidth - 100);
+
+    // Keyboard ArrowRight / ArrowLeft and Home adjust and reset the rail width.
+    const resizerAfterDrag = el._shadow.getElementById('rail-resizer');
+    chart.dispatchEvent({
+      type: 'keydown',
+      key: 'ArrowRight',
+      shiftKey: false,
+      target: resizerAfterDrag,
+      preventDefault() {},
+    });
+    assert.equal(chart.style.getPropertyValue('--_lane-head-custom'), '336px');
+
+    chart.dispatchEvent({
+      type: 'keydown',
+      key: 'Home',
+      shiftKey: false,
+      target: el._shadow.getElementById('rail-resizer'),
+      preventDefault() {},
+    });
+    assert.equal(chart.style.getPropertyValue('--_lane-head-custom'), '');
+    assert.equal(
+      Number(findNodes(chart, (n) => n.tagName === 'svg')[0].getAttribute('width')),
+      initialSvgWidth,
+    );
+
+    // Double-click also resets a custom width.
+    chart.dispatchEvent({
+      type: 'pointerdown',
+      button: 0,
+      pointerId: 2,
+      clientX: 220,
+      target: el._shadow.getElementById('rail-resizer'),
+      preventDefault() {},
+    });
+    chart.dispatchEvent({
+      type: 'pointermove',
+      pointerId: 2,
+      clientX: 280,
+      target: el._shadow.getElementById('rail-resizer'),
+    });
+    chart.dispatchEvent({
+      type: 'pointerup',
+      pointerId: 2,
+      clientX: 280,
+      target: el._shadow.getElementById('rail-resizer'),
+    });
+    assert.equal(chart.style.getPropertyValue('--_lane-head-custom'), '280px');
+    chart.dispatchEvent({
+      type: 'dblclick',
+      target: el._shadow.getElementById('rail-resizer'),
+    });
+    assert.equal(chart.style.getPropertyValue('--_lane-head-custom'), '');
   });
 });

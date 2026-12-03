@@ -211,6 +211,10 @@ export class RunPage {
   protected readonly initialTimelineCursor = signal<number | null>(
     parseFiniteNonNegativeMs(this.route?.snapshot.queryParamMap.get('at') ?? null),
   );
+  /** クエリ引数 `?recordCan=1`（`/can` からの導線）で CAN 録画有効化を待機中か。 */
+  private readonly pendingRecordCan = signal(
+    this.route?.snapshot.queryParamMap.get('recordCan') === '1',
+  );
   /** 言語を変える前の選択（なければ null）。 */
   private readonly carried = readRunChoices(this.language.take('run'));
   private readonly tabButtons = viewChildren<ElementRef<HTMLButtonElement>>('subtabBtn');
@@ -930,6 +934,9 @@ export class RunPage {
   constructor() {
     this.route?.queryParamMap?.pipe(takeUntilDestroyed()).subscribe((params) => {
       this.initialTimelineCursor.set(parseFiniteNonNegativeMs(params.get('at')));
+      if (params.get('recordCan') === '1') {
+        this.pendingRecordCan.set(true);
+      }
     });
     this.route?.fragment?.pipe(takeUntilDestroyed()).subscribe((fragment) => {
       if (fragment && !fragment.startsWith('token=')) this.jumpTo(fragment);
@@ -960,6 +967,25 @@ export class RunPage {
           this.advancedOpen.set(true);
         }
         prevHasAdvanced = active;
+      });
+    });
+    effect(() => {
+      if (!this.pendingRecordCan()) return;
+      const file = this.selected();
+      if (this.running()) {
+        untracked(() => {
+          this.pendingRecordCan.set(false);
+          this.clearRecordCanQueryParam();
+        });
+        return;
+      }
+      if (file === null) return;
+      untracked(() => {
+        this.activeTab.set('overview');
+        this.recordCan.set(true);
+        this.advancedOpen.set(true);
+        this.pendingRecordCan.set(false);
+        this.clearRecordCanQueryParam();
       });
     });
     let lastSessionId: string | null = null;
@@ -1120,6 +1146,17 @@ export class RunPage {
       void this.router?.navigate([], {
         relativeTo: this.route,
         queryParams: { at: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      });
+    }
+  }
+
+  private clearRecordCanQueryParam(): void {
+    if (this.route?.snapshot.queryParamMap.has('recordCan')) {
+      void this.router?.navigate([], {
+        relativeTo: this.route,
+        queryParams: { recordCan: null },
         queryParamsHandling: 'merge',
         replaceUrl: true,
       });
