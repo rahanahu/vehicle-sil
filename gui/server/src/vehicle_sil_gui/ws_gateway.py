@@ -352,10 +352,11 @@ class WsGateway:
             watch.sent_seq = 0
             watch.last_dropped_total = 0
         res = session.can_trace.read_after(watch.sent_seq)
-        if not res.frames and res.client_dropped == 0 and res.dropped["total"] == watch.last_dropped_total:
+        drop_activity = res.dropped["total"] + res.dropped["untimed"]
+        if not res.frames and res.client_dropped == 0 and drop_activity == watch.last_dropped_total:
             return None
         watch.sent_seq = res.cursor
-        watch.last_dropped_total = res.dropped["total"]
+        watch.last_dropped_total = drop_activity
         if res.has_more:
             self._can_tick_now.set()
         return encode({
@@ -385,7 +386,10 @@ class WsGateway:
                         watch.sent_seq = 0
                         watch.last_dropped_total = 0
                     store = session.can_trace
-                    has_new = store.latest_seq > watch.sent_seq or store.dropped_total != watch.last_dropped_total
+                    has_new = (
+                        store.latest_seq > watch.sent_seq
+                        or store.drop_activity_total != watch.last_dropped_total
+                    )
                     if not has_new:
                         continue
                     if watch.due <= now:

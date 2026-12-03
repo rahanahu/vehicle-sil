@@ -700,11 +700,11 @@ When a run is started with `record_can: true` and the launcher supports `can-liv
 | `state` | `"off"`, `"waiting"`, `"recording"`, or `"ended"` |
 | `reason` | Non-null only when `state` is `"off"`: `"not-requested"`, `"unsupported"` (launcher lacks `can-live`), or `"no-can-networks"` |
 | `networks` | Ordered list of CAN network names indexed by `net_idx` in `can_frames` |
-| `total_frames` | Total timed frames ingested by the server during this run |
+| `total_frames` | Total timed frames observed during this run (`kept_frames + dropped.total`, matching `GET api/runs/<run_id>/can/summary`'s `retention.total_frames`) |
 | `kept_frames` | Number of frames currently retained in the server ring buffer |
 | `oldest_seq` | Lowest `frame_seq` still retained in the server ring buffer (`null` when `kept_frames` is 0) |
 | `latest_seq` | Highest `frame_seq` assigned in this run (`0` before any frame) |
-| `dropped` | `{total, queue, stream, untimed, buffer, by_network}` (`by_network` maps network name to `{total, queue, stream, untimed, buffer}` for networks with `total > 0`) |
+| `dropped` | `{total, queue, stream, untimed, buffer, by_network}` (`total` counts timed frames dropped — `queue`, `stream`, `buffer`, or canonical sequence gaps, excluding `untimed` — matching `retention.dropped_frames`; `by_network` maps network name to `{total, queue, stream, untimed, buffer}` for networks with `total > 0` or `untimed > 0`) |
 
 - `dropped.queue`: frames overwritten in the launcher's fixed capture ring.
 - `dropped.stream`: frames dropped from `can_batch` by the launcher because its reader was slow.
