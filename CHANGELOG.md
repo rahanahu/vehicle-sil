@@ -4,6 +4,49 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.9.0-rc.1] - 2026-12-03
+
+Builds on 0.8.0 with **(1) AI-assisted workflows, Code Mode Python SDK, and offline `.canlog` / timeline tooling** (typed `SimTime`, high-level Python SDK helpers, stdlib offline `Timeline` analyzer and CLI, structured failure diagnostics, and bundled user skills), **(2) unified CAN monitoring, `.canlog` ring buffer, and fault/bus-gate controls** (live passive SIL Kit CAN monitor, chunked `.canlog` ring buffer and server-backed CAN replay, standalone external monitor attach, selective CAN fault injection, per-bus directional ECU connection gates, and dynamic scenario execution during free-run), and **(3) Precision Workbench GUI redesign and performance improvements** (2-tier workbench shell, high-density ECU view, `vehicle-sil.yaml` project config, and lazy-loaded CAN replay). **This release includes breaking Python Control API changes**—see **Breaking changes** below. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, and ECUs built with the C++ libraries together.
+
+### Breaking changes
+
+- **Python Control API (`vehicle_sil_control`) requires typed `SimTime`**: virtual-time arguments on `Control` and `Control.sim` now require `SimTime` (`ms()`, `s()`, `ns()`, `SimTime.from_*()`; bare `int`/`float` raises `TypeError`), returned time fields use `SimTime`, and `Operation.target(peer)` raises `KeyError(peer)` instead of `StopIteration` (#559).
+
+### Added
+
+- **AI workflow, Code Mode Python SDK, and offline Timeline CLI**:
+  - High-level Python SDK helpers (`check_config()`/`CheckResult`, `Launch.id`/`control()`/`timeline()`, `RunHandle.timeline()`, `WriteError`, `Operation` helpers, `step_and_wait()`, `run_until_and_wait()`, `write_and_apply()`, `step_until()`) (#559), backed by C++ server-side deterministic `GetSnapshot` settle and pre-validation (#598).
+  - Stdlib-only offline `Timeline` analyzer (`Timeline.load()`, `diff_timelines()`, `decode_j1939_id()`) and lazy-gRPC `python -S -m vehicle_sil_control --json` CLI (#556, #567).
+  - Structured failure diagnostics (`failure`, `end_detail`, `rerun_args`) in `run --json` and `test --json` (#558), plus official user-facing AI skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`) bundled in the tools and template archives with [docs/ai-workflow.md](docs/ai-workflow.md) (#562).
+- **CAN monitoring, `.canlog` ring buffer, and standalone attach**:
+  - Live passive SIL Kit CAN trace monitor (`watch_can`, J1939 PDU1/PDU2 decoding, per-ID Latest Values view, post-run CAN replay, and timeline cross-navigation) (#563, #566, #567).
+  - Unified C++ chunked `.canlog` ring buffer (`CanRingLog`), server-backed `/api/runs/{run_id}/can/{summary,frames,buckets,latest}` REST endpoints, authoritative WS CAN state (`can_status`), virtualized CAN UI, and bounded-memory C++/Python `.canlog` analytics with `Timeline` parity (#583, #599, #600).
+  - Standalone passive CAN monitor (`vehicle_sil_launch monitor` / GUI `/api/can-monitor`) for attaching to external SIL Kit registries (#597).
+- **CAN fault injection and per-bus directional ECU connection gates**:
+  - Selective CAN fault injection and J1939 `BamTx` abort across `can_netsim`, launcher, scenario runner, Control API, and timeline fault bands (#574, #580, #584).
+  - Per-bus directional (`rx`/`tx`) ECU connection gates across ECU runtime, peer, Control API, launcher, and GUI bus-gate controls (#582, #584, #595).
+- **Dynamic scenario execution during free-run**: execute scenarios dynamically within an active free-run session (#564).
+- **GUI Workbench redesign, project config, and `@vehicle-sil/gui-client` improvements**:
+  - Precision Workbench theme with 2-tier header and high-density ECU workbench, decluttered Run sub-tabs, timeline expect/marker UX, and `vehicle-sil.yaml` project configuration (#557, #561, #570, #571, #577).
+  - `@vehicle-sil/gui-client` and `<vehicle-sil-timeline>` URL auth, wait helpers, typed elements, and timeline exports (#560).
+
+### Changed
+
+- **Lazy-loaded CAN replay `/can/latest` and cached aggregation**: defer `/can/latest` until the Latest Values view is opened and cache completed-log aggregation per reader for faster initial Trace and `?at=` replay loads (#603).
+- **GUI inspection cache reuse and lifecycle hardening**: reuse recent `check` `ConfigInspection` cache on GUI run start and `prepare` (#575, #591), unify variable numeric validation and draft/invalid lifecycle (#596), and remove unreachable `RunCanRecorder` timeline consumer (#587).
+- **Faster Windows startup and CI execution**: parallelize participant process startup on Windows (#578) and speed up GUI, Clang sanitizer/TSan, and CTest CI workflows (#569, #572, #573, #576).
+- **Documentation structure**: split [docs/timeline.md](docs/timeline.md) and [docs/simulation-connect.md](docs/simulation-connect.md) out of [docs/simulation-run.md](docs/simulation-run.md) (#565).
+
+### Fixed
+
+- Stamp current step time for `ecu.log()` in receive handlers (#555).
+- Join `EventStream` and POSIX stdin threads cleanly on normal launcher exit (#579).
+- Preserve paused telemetry on GUI disconnect and align CAN drop totals (#588).
+- Apply Tier 2 idle speed override off `/run` via `RunCommands` (#586).
+- Align CAN query `requested_evicted` and `has_more` parity (#590).
+- Include pre-focus CAN context frames on server replay `jumpToTime` (`?at=<ms>`) (#602).
+- Stabilize CAN monitor, mat-select E2E, CAN fault acceptance, and raw step transport tests (#568, #581).
+
 ## [0.8.0] - 2026-11-30
 
 Builds on 0.7.0 with **(1) protocol and schema cleanups across the GUI, launcher JSON outputs, and timeline format** (`vehicle_sil_gui: 5`, timeline format v2, `check --json` v2, `run --json` v3, `test --json` v2, and stricter CLI/config validation), **(2) Control API and ECU ergonomics** (centralized enum-by-name writes in `Hub`, initial variable values in `--describe` and `check --json`, and richer end-cause, invalid-write, and paused-wait diagnostics), and **(3) GUI usability improvements** (real-time default speed for GUI-started runs, scenario titles in the Run screen, and timeline JSON download). **This release includes breaking wire, CLI, configuration, and C++ header/API changes**—see **Breaking changes** below. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, and ECUs built with the C++ libraries together.
