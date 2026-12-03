@@ -27,6 +27,7 @@ import {
   readServerProblem,
   safeInteger,
 } from './server-common';
+import { CanMonitorSummary, readCanMonitorSummary } from './server-session';
 
 /** Bounded server CAN trace buffer and WebSocket streaming limits (`limits.can` of `GET api/app`). */
 export interface CanServerLimits {
@@ -917,3 +918,33 @@ export function buildCanBucketsQueryPath(
   const base = `api/runs/${encodeURIComponent(runId)}/can/buckets`;
   return qs ? `${base}?${qs}` : base;
 }
+
+/** Body of `POST api/can-monitor`: attach a standalone passive CAN monitor to a local external SIL Kit registry. */
+export interface CanMonitorStartRequest {
+  /** Loopback SIL Kit registry URI (`silkit://<loopback-host>:<port>`). */
+  registry_uri: string;
+  /** 1..32 unique non-empty CAN network names to observe passively. */
+  networks: string[];
+  /** Optional SIL Kit participant name for the passive monitor. */
+  participant_name?: string;
+}
+
+/** Answer of `GET api/can-monitor`, `POST api/can-monitor`, and `POST api/can-monitor/stop`. */
+export interface CanMonitorResponse {
+  instance: string;
+  monitor: CanMonitorSummary | null;
+}
+
+export const readCanMonitorResponse = (value: unknown): CanMonitorResponse => {
+  const path = 'response';
+  const f = object(value, path);
+  return {
+    instance: field(f, path, 'instance', nonEmptyString),
+    monitor: field(
+      f,
+      path,
+      'monitor',
+      nullable((v, p) => readCanMonitorSummary(v, p)),
+    ),
+  };
+};

@@ -489,10 +489,19 @@ export class SessionFeed implements ClientSession {
           selectedRaw.push(rawMessage);
           break;
         case 'can_status':
+          if (message.monitor != null) {
+            selectedBatch.push(message);
+            selectedRaw.push(rawMessage);
+            break;
+          }
           if (!session || message.run_id !== session.id) {
             continue;
           }
           session = { ...session, can: message.can };
+          selectedBatch.push(message);
+          selectedRaw.push(rawMessage);
+          break;
+        case 'can_frames':
           selectedBatch.push(message);
           selectedRaw.push(rawMessage);
           break;

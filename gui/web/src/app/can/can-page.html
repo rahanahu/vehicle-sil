@@ -92,6 +92,16 @@
           <button
             type="button"
             class="tool-btn"
+            data-testid="can-external-toggle"
+            [attr.aria-pressed]="externalPanelOpen() || isExternalActive()"
+            (click)="toggleExternalPanel()"
+            i18n
+          >
+            外部接続
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
             data-testid="can-pause-follow"
             [disabled]="!isLiveRunning() && !pausedFollow()"
             [attr.aria-pressed]="pausedFollow()"
@@ -169,8 +179,107 @@
           <code lang="en">{{ availableBuses().join(', ') }}</code>
         </span>
       }
+      @if (externalMonitor(); as ext) {
+        <span class="sub tabnum meta-item" data-testid="can-external-provenance">
+          <ng-container i18n>外部レジストリ:</ng-container>
+          <code lang="en">{{ ext.registry_uri }}</code>
+        </span>
+        @if (hasUntimedFrames()) {
+          <span class="sub meta-item" data-testid="can-untimed-note" i18n
+            >時刻なし (非同期送信) — Time: —</span
+          >
+        }
+      }
     }
   </section>
+
+  @if (!isReplay() && externalPanelOpen()) {
+    <section
+      class="box filter-bar gap-b"
+      data-testid="can-external-panel"
+      aria-label="外部 SIL Kit レジストリ接続"
+      i18n-aria-label
+    >
+      <div class="row filters-row">
+        <label class="f-ctl f-data">
+          <span class="f-lbl" i18n>Registry URI</span>
+          <input
+            #extUriInput
+            type="text"
+            class="f-in pw-mono"
+            data-testid="can-external-uri"
+            [placeholder]="'silkit://127.0.0.1:8500'"
+            [disabled]="isExternalActive() || externalBusy()"
+            [value]="externalUri()"
+            (input)="externalUri.set(extUriInput.value)"
+          />
+        </label>
+        <label class="f-ctl">
+          <span class="f-lbl" i18n>Networks</span>
+          <input
+            #extNetInput
+            type="text"
+            class="f-in pw-mono"
+            data-testid="can-external-networks"
+            [placeholder]="'CAN1'"
+            [disabled]="isExternalActive() || externalBusy()"
+            [value]="externalNetworks()"
+            (input)="externalNetworks.set(extNetInput.value)"
+          />
+        </label>
+        <label class="f-ctl">
+          <span class="f-lbl" i18n>参加者名</span>
+          <input
+            #extNameInput
+            type="text"
+            class="f-in pw-mono"
+            data-testid="can-external-name"
+            placeholder="任意"
+            i18n-placeholder
+            [disabled]="isExternalActive() || externalBusy()"
+            [value]="externalParticipantName()"
+            (input)="externalParticipantName.set(extNameInput.value)"
+          />
+        </label>
+        @if (isExternalActive()) {
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="can-external-disconnect"
+            [disabled]="externalBusy()"
+            (click)="disconnectExternal()"
+            i18n
+          >
+            切断
+          </button>
+        } @else {
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="can-external-connect"
+            [disabled]="
+              externalBusy() || (monitor.appLoaded() && !monitor.supportsExternalMonitor())
+            "
+            (click)="connectExternal()"
+            i18n
+          >
+            接続
+          </button>
+        }
+      </div>
+      @if (monitor.appLoaded() && !monitor.supportsExternalMonitor()) {
+        <p class="sub count-bar" data-testid="can-external-unsupported" i18n>
+          このランチャーはスタンドアロン外部 CAN モニター（can-monitor）に対応していません。
+        </p>
+      }
+    </section>
+  }
+
+  @if (!isReplay() && externalErrorMessage(); as extErr) {
+    <p class="pad mb2 banner t-err" role="alert" data-testid="can-external-error">
+      {{ extErr }}
+    </p>
+  }
 
   @if (isReplay()) {
     @if (replayLoading()) {
@@ -209,7 +318,7 @@
         </div>
       </div>
 
-      @if (replay.faults.length > 0 || activeFaults().length > 0) {
+      @if (externalMonitor() === null && (replay.faults.length > 0 || activeFaults().length > 0)) {
         <app-can-fault-banner
           [faults]="replay.faults"
           [activeFaults]="activeFaults()"
@@ -294,9 +403,19 @@
           </p>
         }
         @case ('ended') {
-          <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-ended" i18n>
-            実行は終了しました。記録されたフレームを表示しています。
-          </p>
+          @if (externalMonitor()?.state !== 'failed') {
+            <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-ended">
+              @if (externalMonitor() !== null) {
+                <ng-container i18n
+                  >外部接続は終了しました。受信したフレームを表示しています。</ng-container
+                >
+              } @else {
+                <ng-container i18n
+                  >実行は終了しました。記録されたフレームを表示しています。</ng-container
+                >
+              }
+            </p>
+          }
         }
       }
     }
@@ -371,12 +490,12 @@
       </p>
     }
   }
-  @if (!isReplay() && queryState().requestedEvicted) {
+  @if (!isReplay() && externalMonitor() === null && queryState().requestedEvicted) {
     <p class="pad mb2 banner t-err" role="status" data-testid="can-requested-evicted" i18n>
       指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。
     </p>
   }
-  @if (!isReplay() && queryState().progress; as prog) {
+  @if (!isReplay() && externalMonitor() === null && queryState().progress; as prog) {
     @if (prog.active) {
       <div class="row between pad mb2 banner t-sec" role="status" data-testid="can-scan-progress">
         <span class="tabnum" i18n
@@ -397,6 +516,7 @@
   }
   @if (
     !isReplay() &&
+    externalMonitor() === null &&
     queryState().buckets.length > 0 &&
     (visibility() === 'recording' || visibility() === 'ended')
   ) {

@@ -1,6 +1,8 @@
 // 実ランチャー（vehicle_sil_launch）+ 実 ECU / 標準 SIL Kit Participant によるライブ CAN トレース E2E 試験。
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { guiToken } from '../support/gui-server';
 import {
@@ -221,4 +223,143 @@ test('Acceptance 2: failing scenario opens CAN replay focused at 50 ms failure w
     `カーソル: ${chosenMs.toFixed(1)} ms`,
     { timeout: RUN_TIMEOUT },
   );
+});
+
+async function killChild(proc: ChildProcessWithoutNullStreams | null): Promise<void> {
+  if (!proc || proc.exitCode !== null) return;
+  proc.kill('SIGTERM');
+  await Promise.race([
+    new Promise<void>((r) => proc.once('exit', () => r())),
+    new Promise<void>((r) => setTimeout(r, 3000)),
+  ]);
+  if (proc.exitCode === null) proc.kill('SIGKILL');
+}
+
+test('attaches to a standalone external SIL Kit simulation via /can without a Run, displays untimed frames, and detaches cleanly', async ({
+  page,
+}) => {
+  const launcher = process.env['VEHICLE_SIL_GUI_LAUNCHER'];
+  test.skip(!launcher, 'requires VEHICLE_SIL_GUI_LAUNCHER');
+  const buildRoot = resolve(dirname(launcher!), '../..');
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const registryExe =
+    ['Debug', 'Release', 'RelWithDebInfo']
+      .map((cfg) => join(buildRoot, cfg, `sil-kit-registry${exe}`))
+      .find((candidate) => existsSync(candidate)) ??
+    join(buildRoot, 'Debug', `sil-kit-registry${exe}`);
+  const peerExe = join(buildRoot, 'tests', 'launch', `silkit_can_demo_peer${exe}`);
+  test.skip(
+    !existsSync(registryExe) || !existsSync(peerExe),
+    'requires built sil-kit-registry and silkit_can_demo_peer',
+  );
+
+  const workDir = mkdtempSync(join(tmpdir(), 'vehicle-sil-e2e-ext-can-'));
+  const silkitCfg = join(workDir, 'loopback_silkit.json');
+  writeFileSync(
+    silkitCfg,
+    '{"Middleware":{"AcceptorUris":["tcp://127.0.0.1:0"],"EnableDomainSockets":false}}\n',
+    'utf-8',
+  );
+
+  let regProc: ChildProcessWithoutNullStreams | null = null;
+  let writerProc: ChildProcessWithoutNullStreams | null = null;
+  try {
+    regProc = spawn(registryExe, ['--listen-uri', 'silkit://127.0.0.1:0'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let regOut = '';
+    regProc.stdout.on('data', (chunk: Buffer) => {
+      regOut += chunk.toString('utf-8');
+    });
+    regProc.stderr.on('data', (chunk: Buffer) => {
+      regOut += chunk.toString('utf-8');
+    });
+
+    let extUri = '';
+    await expect
+      .poll(
+        () => {
+          const line = regOut
+            .split(/\r?\n/)
+            .find((l) => l.includes('SIL Kit Registry listening on '));
+          if (line) {
+            extUri = line.split('SIL Kit Registry listening on ')[1]?.trim() ?? '';
+          }
+          return extUri;
+        },
+        { timeout: RUN_TIMEOUT },
+      )
+      .toMatch(/^silkit:\/\/127\.0\.0\.1:\d+$/);
+
+    writerProc = spawn(
+      peerExe,
+      [
+        '--role',
+        'writer',
+        '--mode',
+        'autonomous-async',
+        '--name',
+        'CanWriter',
+        '--registry-uri',
+        extUri,
+        '--network',
+        'CAN1',
+        '--period-ms',
+        '5',
+        '--silkit-config',
+        silkitCfg,
+        '--stdin-control',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    let writerOut = '';
+    writerProc.stdout.on('data', (chunk: Buffer) => {
+      writerOut += chunk.toString('utf-8');
+    });
+    await expect.poll(() => writerOut, { timeout: RUN_TIMEOUT }).toContain('READY');
+
+    // Run page navigation -> /can without starting any managed Run
+    await page.locator('a[href="/can"]').first().click();
+    await expect(page).toHaveURL(/\/can$/);
+    await page.getByTestId('can-external-toggle').click();
+    await expect(page.getByTestId('can-external-panel')).toBeVisible();
+    await page.getByTestId('can-external-uri').fill(extUri);
+    await page.getByTestId('can-external-networks').fill('CAN1');
+    await page.getByTestId('can-external-connect').click();
+
+    await expect(page.getByTestId('can-external-provenance')).toContainText(extUri, {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(page.getByTestId('can-visibility-badge')).toHaveAttribute(
+      'data-visibility',
+      'recording',
+      { timeout: RUN_TIMEOUT },
+    );
+
+    // Send 8 autonomous untimed CAN FD frames and verify GUI displays explicit untimed provenance (—)
+    writerProc.stdin.write('send 8\n');
+    await expect
+      .poll(async () => await page.getByTestId('can-row').count(), { timeout: RUN_TIMEOUT })
+      .toBeGreaterThanOrEqual(8);
+    await expect(page.getByTestId('can-untimed-note')).toBeVisible();
+    await expect(page.getByTestId('can-row').first().locator('td').nth(0)).toHaveText('—');
+    await expect(page.getByTestId('can-row').first().locator('td').nth(2)).toHaveText('CAN1');
+    await expect(page.getByTestId('can-row').first().locator('td').nth(3)).toHaveText('0x003');
+
+    await page.getByTestId('can-external-disconnect').click();
+    await expect(page.getByTestId('can-visibility-badge')).toHaveAttribute(
+      'data-visibility',
+      'ended',
+      { timeout: RUN_TIMEOUT },
+    );
+    expect(writerProc.exitCode).toBeNull();
+  } finally {
+    if (writerProc && writerProc.exitCode === null) {
+      writerProc.stdin.write('stop\n');
+      writerProc.stdin.end();
+      await killChild(writerProc);
+    }
+    await killChild(regProc);
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });

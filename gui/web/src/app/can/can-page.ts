@@ -25,6 +25,7 @@ import {
   CanVisibilityState,
   MAX_WINDOW_ROWS,
   createCanQueryController,
+  errorMessage,
   isCanLatestStale,
   isRunActive,
   parseCanHexId,
@@ -360,17 +361,47 @@ export class CanPage {
     computation: () => null,
   });
 
+  /** 外部 SIL Kit レジストリ接続パネルの状態と入力。 */
+  protected readonly externalPanelOpen = signal(false);
+  protected readonly externalUri = signal('silkit://127.0.0.1:8500');
+  protected readonly externalNetworks = signal('CAN1');
+  protected readonly externalParticipantName = signal('');
+  protected readonly externalBusy = signal(false);
+  protected readonly externalActionError = signal<string | null>(null);
+
   protected readonly snapshot = this.monitor.snapshot;
   protected readonly summary = this.monitor.summary;
+  protected readonly externalMonitor = this.monitor.monitor;
+  protected readonly isExternalActive = computed(() => {
+    const state = this.externalMonitor()?.state;
+    return state === 'connecting' || state === 'recording';
+  });
+  protected readonly externalErrorMessage = computed<string | null>(() => {
+    const actionErr = this.externalActionError();
+    if (actionErr) return actionErr;
+    const ext = this.externalMonitor();
+    if (ext?.state === 'failed') {
+      return ext.error || $localize`外部 SIL Kit レジストリへの接続に失敗しました。`;
+    }
+    return null;
+  });
+  protected readonly hasUntimedFrames = computed(() =>
+    this.displayFrames().some((frame) => frame.atMs === null),
+  );
   protected readonly visibility = this.monitor.visibility;
-  /** ライブ実行が進行中かつ記録待ち/記録中であるか（停止済み・終了後は追従一時停止を発火させない）。 */
-  protected readonly isLiveRunning = computed(
-    () =>
-      !this.isReplay() &&
+  /** ライブ実行または外部 CAN モニターが進行中であるか（停止済み・終了後は追従一時停止を発火させない）。 */
+  protected readonly isLiveRunning = computed(() => {
+    if (this.isReplay()) return false;
+    const ext = this.externalMonitor();
+    if (ext !== null) {
+      return ext.state === 'connecting' || ext.state === 'recording';
+    }
+    return (
       isRunActive(this.server.session()) &&
       this.visibility() !== 'ended' &&
-      this.visibility() !== 'unattached',
-  );
+      this.visibility() !== 'unattached'
+    );
+  });
   protected readonly pausedFollow = computed(
     () => this.isLiveRunning() && this.monitor.pausedFollow(),
   );
@@ -378,12 +409,15 @@ export class CanPage {
 
   /** サーバー履歴（scrollback）を表示中か。 */
   protected readonly isScrollback = computed(
-    () => !this.isReplay() && this.queryState().mode === 'scrollback',
+    () =>
+      !this.isReplay() &&
+      this.externalMonitor() === null &&
+      this.queryState().mode === 'scrollback',
   );
 
-  /** サーバーから取得した最新の保持・押し出しメタデータ（リプレイ時は null）。 */
+  /** サーバーから取得した最新の保持・押し出しメタデータ（リプレイ・外部接続時は null）。 */
   protected readonly serverRetention = computed(() =>
-    this.isReplay() ? null : this.queryState().retention,
+    this.isReplay() || this.externalMonitor() !== null ? null : this.queryState().retention,
   );
 
   /** サーバーリングバッファに残っている最古時刻（ms）。 */
@@ -444,13 +478,15 @@ export class CanPage {
   /** 表示中のフレーム列（リプレイ / サーバー履歴 / ライブ 10 Hz スナップショット）。 */
   protected readonly displayFrames = computed<readonly CanFrame[]>(() => {
     if (this.isReplay()) return this.replayModel()?.frames ?? [];
-    if (this.queryState().mode === 'scrollback') return this.queryState().frames;
+    if (this.externalMonitor() === null && this.queryState().mode === 'scrollback') {
+      return this.queryState().frames;
+    }
     return this.throttledLive().frames;
   });
 
   /** サーバー側に現在の表示ウィンドウより古いフレームが存在し得るか。 */
   protected readonly hasServerOlder = computed(() => {
-    if (this.isReplay()) return false;
+    if (this.isReplay() || this.externalMonitor() !== null) return false;
     const runId = this.monitor.runId();
     const v = this.visibility();
     if (!runId || (v !== 'recording' && v !== 'ended')) return false;
@@ -470,7 +506,7 @@ export class CanPage {
 
   /** クライアント 4,000 件ウィンドウを超える履歴がサーバーに存在し、フィルター時にサーバー検索すべきか。 */
   protected readonly hasDeepServerHistory = computed(() => {
-    if (this.isReplay()) return false;
+    if (this.isReplay() || this.externalMonitor() !== null) return false;
     const runId = this.monitor.runId();
     const v = this.visibility();
     if (!runId || (v !== 'recording' && v !== 'ended')) return false;
@@ -510,7 +546,7 @@ export class CanPage {
     const names = new Set<string>(
       this.isReplay() ? (this.replayModel()?.networks ?? []) : (this.summary()?.networks ?? []),
     );
-    if (!this.isReplay()) {
+    if (!this.isReplay() && this.externalMonitor() === null) {
       for (const net of this.queryState().networkSummaries) {
         if (net.name) names.add(net.name);
       }
@@ -608,14 +644,16 @@ export class CanPage {
     this.isReplay() ? findNearestFrameMatch(this.filteredFrames(), this.focusAtMs()) : null,
   );
 
-  /** リプレイタイムラインに含まれる通信障害一覧。 */
+  /** リプレイタイムラインに含まれる通信障害一覧（外部モニター接続時は表示しない）。 */
   protected readonly replayFaults = computed<readonly CanReplayFault[]>(() =>
-    this.isReplay() ? (this.replayModel()?.faults ?? []) : [],
+    this.isReplay() && this.externalMonitor() === null ? (this.replayModel()?.faults ?? []) : [],
   );
 
   /** 現在のリプレイカーソル時刻で有効な通信障害一覧（半開区間 `[effectiveStartMs, effectiveEndMs)`）。 */
   protected readonly activeFaults = computed<readonly CanReplayFault[]>(() =>
-    this.isReplay() ? activeFaultsAt(this.replayFaults(), this.replayCursorAtMs()) : [],
+    this.isReplay() && this.externalMonitor() === null
+      ? activeFaultsAt(this.replayFaults(), this.replayCursorAtMs())
+      : [],
   );
 
   /** 有効な障害にタップ位置非対称性（RX 遮断・両方向遮断・ECU ゲート）が含まれるか。 */
@@ -645,6 +683,9 @@ export class CanPage {
       return m ? (m.durationMs ?? m.maxAtMs) : null;
     }
     const maxFrame = this.throttledLive().maxAtMs;
+    if (this.externalMonitor() !== null) {
+      return maxFrame;
+    }
     const simMs = this.pausedFollow() ? this.monitor.pausedSimMs() : this.simTime.simMs();
     const validSim = simMs !== null && Number.isFinite(simMs) ? simMs : null;
     if (validSim === null) return maxFrame;
@@ -744,8 +785,13 @@ export class CanPage {
   /** 状態バッジの識別値。 */
   protected readonly badgeVisibility = computed<CanVisibilityState | 'replay' | 'replay-error'>(
     () => {
-      if (!this.isReplay()) return this.visibility();
-      return this.replayError() ? 'replay-error' : 'replay';
+      if (this.isReplay()) {
+        return this.replayError() ? 'replay-error' : 'replay';
+      }
+      if (this.externalMonitor()?.state === 'failed') {
+        return 'not-recording';
+      }
+      return this.visibility();
     },
   );
 
@@ -755,6 +801,19 @@ export class CanPage {
       if (this.replayLoading()) return $localize`読み込み中`;
       if (this.replayError()) return $localize`読み込みエラー`;
       return $localize`リプレイ`;
+    }
+    const ext = this.externalMonitor();
+    if (ext) {
+      switch (ext.state) {
+        case 'connecting':
+          return $localize`外部接続中`;
+        case 'recording':
+          return $localize`外部監視中`;
+        case 'failed':
+          return $localize`接続失敗`;
+        case 'ended':
+          return $localize`切断済み`;
+      }
     }
     const v: CanVisibilityState = this.visibility();
     switch (v) {
@@ -786,6 +845,9 @@ export class CanPage {
   protected readonly inspectorTimelineUrl = computed<string | null>(() => {
     if (this.isReplay()) {
       return this.replayModel()?.sourceUrl ?? null;
+    }
+    if (this.externalMonitor() !== null) {
+      return null;
     }
     return normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null);
   });
@@ -844,12 +906,18 @@ export class CanPage {
       this.queryController.dispose();
     });
 
-    // 実行切替・記録開始/終了時にサーバーの保持統計と密度バケットを同期する（リプレイ時は停止）
+    // 実行切替・記録開始/終了時にサーバーの保持統計と密度バケットを同期する（リプレイ・外部接続時は停止）
     effect(() => {
       if (this.isReplay()) {
         this.clearServerFilterTimer();
         this.lastFetchedOverviewKey = null;
         this.queryController.dispose();
+        return;
+      }
+      if (this.externalMonitor() !== null) {
+        this.clearServerFilterTimer();
+        this.lastFetchedOverviewKey = null;
+        this.queryController.setRun(null);
         return;
       }
       const runId = this.monitor.runId();
@@ -892,7 +960,7 @@ export class CanPage {
       this.serverFilterTimer = setTimeout(() => {
         this.serverFilterTimer = null;
         if (this.isLiveRunning() && !this.pausedFollow()) {
-          this.monitor.pauseFollow(this.simTime.simMs());
+          this.monitor.pauseFollow(this.externalMonitor() !== null ? null : this.simTime.simMs());
         }
         this.renderWindow.set(MAX_WINDOW_ROWS);
         void this.queryController.queryLatest(filter);
@@ -1220,7 +1288,7 @@ export class CanPage {
     if (this.pausedFollow()) {
       this.resumeFollow();
     } else {
-      this.monitor.pauseFollow(this.simTime.simMs());
+      this.monitor.pauseFollow(this.externalMonitor() !== null ? null : this.simTime.simMs());
     }
   }
 
@@ -1229,6 +1297,60 @@ export class CanPage {
     this.queryController.returnToLive();
     this.renderWindow.set(DEFAULT_RENDER_WINDOW);
     this.monitor.resumeFollow();
+  }
+
+  protected toggleExternalPanel(): void {
+    this.externalPanelOpen.update((open) => !open);
+  }
+
+  protected async connectExternal(): Promise<void> {
+    const uri = this.externalUri().trim();
+    const networks = [
+      ...new Set(
+        this.externalNetworks()
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0),
+      ),
+    ];
+    if (!uri) {
+      this.externalActionError.set(
+        $localize`Registry URI を入力してください（例: silkit://127.0.0.1:8500）。`,
+      );
+      return;
+    }
+    if (networks.length === 0) {
+      this.externalActionError.set(
+        $localize`監視する CAN ネットワーク名を 1 つ以上入力してください。`,
+      );
+      return;
+    }
+    const name = this.externalParticipantName().trim();
+    this.externalActionError.set(null);
+    this.externalBusy.set(true);
+    try {
+      await this.monitor.startExternalMonitor({
+        registry_uri: uri,
+        networks,
+        ...(name ? { participant_name: name } : {}),
+      });
+    } catch (error) {
+      this.externalActionError.set(errorMessage(error));
+    } finally {
+      this.externalBusy.set(false);
+    }
+  }
+
+  protected async disconnectExternal(): Promise<void> {
+    this.externalActionError.set(null);
+    this.externalBusy.set(true);
+    try {
+      await this.monitor.stopExternalMonitor();
+    } catch (error) {
+      this.externalActionError.set(errorMessage(error));
+    } finally {
+      this.externalBusy.set(false);
+    }
   }
 
   protected returnToLiveTail(): void {
@@ -1275,7 +1397,7 @@ export class CanPage {
   }
 
   protected jumpToBucketMs(targetMs: number): void {
-    if (this.isReplay()) return;
+    if (this.isReplay() || this.externalMonitor() !== null) return;
     this.clearServerFilterTimer();
     if (this.isLiveRunning() && !this.pausedFollow()) {
       this.monitor.pauseFollow(this.simTime.simMs());
@@ -1354,7 +1476,7 @@ export class CanPage {
     const nearBottom = el.scrollHeight - el.clientHeight - top < 24;
     const scrolledUp = top < this.lastScrollTop - 4;
     if (this.isLiveRunning() && !nearBottom && scrolledUp && !this.pausedFollow()) {
-      this.monitor.pauseFollow(this.simTime.simMs());
+      this.monitor.pauseFollow(this.externalMonitor() !== null ? null : this.simTime.simMs());
     }
     if (
       !this.isReplay() &&

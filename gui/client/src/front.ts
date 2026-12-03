@@ -330,6 +330,18 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       low.recording().catch((error: unknown) => {
         throw actionError(error);
       }),
+    canMonitor: () =>
+      low.canMonitor().catch((error: unknown) => {
+        throw actionError(error);
+      }),
+    startCanMonitor: (request) =>
+      low.startCanMonitor(request).catch((error: unknown) => {
+        throw actionError(error);
+      }),
+    stopCanMonitor: () =>
+      low.stopCanMonitor().catch((error: unknown) => {
+        throw actionError(error);
+      }),
     synced: (waitOptions) =>
       waitUntil(
         status,

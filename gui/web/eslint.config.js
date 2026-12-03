@@ -68,6 +68,7 @@ const DISPLAY_ONLY_FILES = [
   'src/app/run/run-status.ts',
   'src/app/run/run-outcome.ts',
   'src/app/run/run-session.ts',
+  'src/app/core/session/can-monitor.ts',
   'src/app/core/session/simulation-time.ts',
   'src/app/run/run-page.ts',
   'src/app/run/run-page.html',

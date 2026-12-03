@@ -18,6 +18,9 @@ import type { ConnectionState } from './connection';
 import {
   CanDropCounts,
   CanFramesMessage,
+  CanMonitorMeta,
+  CanMonitorState,
+  CanMonitorSummary,
   CanNetworkDrops,
   CanServerLimits,
   CanState,
@@ -28,7 +31,15 @@ import {
 } from './protocol';
 import { ErrorSink, Readable, Writable, rethrowLater } from './values';
 
-export type { CanDropCounts, CanNetworkDrops, CanState, CanSummary };
+export type {
+  CanDropCounts,
+  CanMonitorMeta,
+  CanMonitorState,
+  CanMonitorSummary,
+  CanNetworkDrops,
+  CanState,
+  CanSummary,
+};
 
 /** Default maximum number of CAN frames retained in the client-side sliding window per run. */
 export const MAX_WINDOW_ROWS = 4_000;
@@ -303,6 +314,8 @@ export interface CanSnapshot {
   visibility: CanVisibilityState;
   /** Latest server CAN trace summary for the run (`null` when no session exists). */
   summary: CanSummary | null;
+  /** External standalone CAN monitor metadata when attached to an external SIL Kit registry (`null` for Run sessions). */
+  monitor: CanMonitorMeta | null;
   /** Bounded sliding window of received CAN frames (newest last, at most `MAX_WINDOW_ROWS`). */
   frames: readonly CanFrame[];
   /** Incremental per-`(network, extended, id)` latest entries decoupled from ring eviction. */
@@ -394,6 +407,17 @@ function cloneSummary(summary: CanSummary): CanSummary {
   };
 }
 
+function cloneMonitorMeta(meta: CanMonitorMeta): CanMonitorMeta {
+  return {
+    id: meta.id,
+    registry_uri: meta.registry_uri,
+    networks: [...meta.networks],
+    participant_name: meta.participant_name,
+    state: meta.state,
+    error: meta.error,
+  };
+}
+
 /**
  * Internal implementation of `ClientCan`, wired into `SessionFeed` and `Connection` in `client.ts`.
  */
@@ -401,6 +425,8 @@ export class CanFeed implements ClientCan {
   private instanceId: string | null = null;
   private runId: string | null = null;
   private summary: CanSummary | null = null;
+  private monitor: CanMonitorMeta | null = null;
+  private switchedFromMonitor = false;
   private readonly ring: CanFrameRing;
   private ringSnapshot: () => readonly CanFrame[] = EMPTY_FRAMES_GETTER;
   private networkTable: string[] = [];
@@ -536,6 +562,7 @@ export class CanFeed implements ClientCan {
     this.instanceId = instance;
     const switchedRun = instanceChanged || runId !== this.runId;
     this.helloReceived = true;
+    this.switchedFromMonitor = false;
     if (switchedRun) {
       this.resetRunState(runId);
     }
@@ -577,10 +604,19 @@ export class CanFeed implements ClientCan {
     sessionId: string | null,
     instanceChanged: boolean,
   ): () => void {
+    const serverChanged =
+      instance !== null && this.instanceId !== null && this.instanceId !== instance;
     if (instance !== null) this.instanceId = instance;
-    const changed = instanceChanged || sessionId !== this.runId;
+    if (this.monitor !== null && sessionId === null && !serverChanged) {
+      return () => undefined;
+    }
+    const wasMonitor = this.monitor !== null;
+    const changed = serverChanged || (instanceChanged && !wasMonitor) || sessionId !== this.runId;
     if (!changed) return () => undefined;
     this.resetRunState(sessionId);
+    if (wasMonitor && sessionId !== null) {
+      this.switchedFromMonitor = true;
+    }
     return this.snapshotValue.setDeferred(this.buildSnapshot());
   }
 
@@ -615,23 +651,46 @@ export class CanFeed implements ClientCan {
           break;
         }
         case 'hello': {
-          const nextRunId = message.session?.id ?? null;
-          if (this.onHello(message.instance, nextRunId)) {
+          const helloMonitor = message.can_monitor ?? null;
+          if (helloMonitor !== null) {
+            this.onHello(message.instance, helloMonitor.id);
+            this.monitor = cloneMonitorMeta(helloMonitor);
+            this.summary = cloneSummary(helloMonitor.can);
             dirty = true;
-          }
-          if (message.session?.can) {
-            this.summary = cloneSummary(message.session.can);
-            dirty = true;
-          } else if (nextRunId === null && this.summary !== null) {
-            this.summary = null;
-            dirty = true;
+          } else {
+            const nextRunId = message.session?.id ?? null;
+            if (this.onHello(message.instance, nextRunId)) {
+              dirty = true;
+            }
+            if (this.monitor !== null) {
+              this.monitor = null;
+              dirty = true;
+            }
+            if (message.session?.can) {
+              this.summary = cloneSummary(message.session.can);
+              dirty = true;
+            } else if (nextRunId === null && this.summary !== null) {
+              this.summary = null;
+              dirty = true;
+            }
           }
           break;
         }
         case 'session': {
           const nextRunId = message.session.id;
+          const wasMonitor = this.monitor !== null || this.switchedFromMonitor;
+          this.switchedFromMonitor = false;
           if (nextRunId !== this.runId) {
             this.resetRunState(nextRunId);
+            if (wasMonitor && this.watchers.size > 0 && this.helloReceived) {
+              this.sendWatch(0);
+            }
+            dirty = true;
+          } else if (wasMonitor) {
+            this.monitor = null;
+            if (this.watchers.size > 0 && this.helloReceived) {
+              this.sendWatch(0);
+            }
             dirty = true;
           }
           if (message.session.can) {
@@ -656,8 +715,24 @@ export class CanFeed implements ClientCan {
   }
 
   private applyCanStatus(message: CanStatusMessage): boolean {
+    const incomingMonitor = message.monitor ?? null;
+    if (incomingMonitor !== null) {
+      if (message.run_id !== this.runId) {
+        this.resetRunState(message.run_id);
+        this.monitor = cloneMonitorMeta(incomingMonitor);
+        this.summary = cloneSummary(message.can);
+        if (this.watchers.size > 0 && this.helloReceived) {
+          this.sendWatch(0);
+        }
+        return true;
+      }
+      this.monitor = cloneMonitorMeta(incomingMonitor);
+      this.summary = cloneSummary(message.can);
+      return true;
+    }
     if (this.runId !== null && message.run_id !== this.runId) return false;
     if (this.runId === null) this.runId = message.run_id;
+    this.monitor = null;
     this.summary = cloneSummary(message.can);
     return true;
   }
@@ -755,6 +830,8 @@ export class CanFeed implements ClientCan {
     }
     this.runId = nextRunId;
     this.summary = null;
+    this.monitor = null;
+    this.switchedFromMonitor = false;
     this.ring.clear();
     this.ringSnapshot = EMPTY_FRAMES_GETTER;
     this.networkTable = [];
@@ -804,6 +881,7 @@ export class CanFeed implements ClientCan {
       runId: this.runId,
       visibility: deriveVisibility(this.connected, this.runId, this.summary),
       summary: this.summary,
+      monitor: this.monitor,
       get frames(): readonly CanFrame[] {
         return getFrames();
       },

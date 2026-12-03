@@ -5,6 +5,8 @@ import type { GuiClient } from './client';
 import type { RunTarget } from './session';
 import type {
   AfterScenario,
+  CanMonitorResponse,
+  CanMonitorStartRequest,
   CheckResult,
   CheckScenarioParam,
   ConfigList,
@@ -431,6 +433,12 @@ export interface Front {
   configs(): Promise<ConfigList>;
   /** Returns applied writes recorded in the current or last run as scenario YAML (`GET api/recording`). */
   recording(): Promise<Recording | null>;
+  /** Returns current or last standalone external CAN monitor summary (`GET api/can-monitor`). */
+  canMonitor(): Promise<CanMonitorResponse>;
+  /** Attaches a passive standalone CAN monitor to a local external SIL Kit registry (`POST api/can-monitor`). */
+  startCanMonitor(request: CanMonitorStartRequest): Promise<CanMonitorResponse>;
+  /** Disconnects the active standalone external CAN monitor (`POST api/can-monitor/stop`). */
+  stopCanMonitor(): Promise<CanMonitorResponse>;
   /**
    * Waits until `status.link === 'online'`. Rejects immediately on `rejected`, `incompatible`, `offline`, or `close()`.
    * Defaults `timeoutMs` to `answerTimeoutMs` (or `ANSWER_TIMEOUT_MS`). Failures do not write to `status.problem`.

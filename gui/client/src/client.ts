@@ -16,6 +16,8 @@ import {
   CanBucketsResponse,
   CanFramesQueryParams,
   CanFramesQueryResponse,
+  CanMonitorResponse,
+  CanMonitorStartRequest,
   CanRequestOptions,
   CanRunSummaryResponse,
   CheckRequest,
@@ -39,6 +41,7 @@ import {
   readAppInfo,
   readCanBuckets,
   readCanFramesQuery,
+  readCanMonitorResponse,
   readCanRunSummary,
   readCheckResponse,
   readConfigList,
@@ -225,6 +228,12 @@ export interface GuiClient {
    * YAML (null if there has been no run yet). Not written to a file.
    */
   recording(): Promise<Recording | null>;
+  /** `GET api/can-monitor`: current or last standalone external CAN monitor summary. */
+  canMonitor(): Promise<CanMonitorResponse>;
+  /** `POST api/can-monitor`: attach a passive standalone CAN monitor to a local external SIL Kit registry. */
+  startCanMonitor(request: CanMonitorStartRequest): Promise<CanMonitorResponse>;
+  /** `POST api/can-monitor/stop`: disconnect the active standalone external CAN monitor (idempotent). */
+  stopCanMonitor(): Promise<CanMonitorResponse>;
   /** `GET api/runs/{run_id}/can/summary`: retention stats and per-network drop summary for a run's CAN log. */
   getCanSummary(runId: string, options?: CanRequestOptions): Promise<CanRunSummaryResponse>;
   /** `GET api/runs/{run_id}/can/frames`: cursor-paged, server-filtered CAN frames for live or finished runs. */
@@ -613,6 +622,11 @@ export function buildClient(options: ClientOptions): ClientParts {
         readScenarioList,
       ),
     recording: () => call({ method: 'GET', path: 'api/recording' }, readRecording),
+    canMonitor: () => call({ method: 'GET', path: 'api/can-monitor' }, readCanMonitorResponse),
+    startCanMonitor: (body) =>
+      call({ method: 'POST', path: 'api/can-monitor', body }, readCanMonitorResponse),
+    stopCanMonitor: () =>
+      call({ method: 'POST', path: 'api/can-monitor/stop', body: {} }, readCanMonitorResponse),
     getCanSummary: (runId, reqOptions) =>
       call(
         {

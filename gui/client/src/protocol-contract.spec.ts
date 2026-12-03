@@ -314,7 +314,7 @@ function validateAgainstSchema(
 }
 
 describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client builders and readers', () => {
-  it('covers all 20 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
+  it('covers all 23 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
     const { openapi } = await protocolSchemas(protocolDir());
     expect(openapi['openapi']).toBe('3.1.0');
     const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
@@ -340,6 +340,9 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ['get', '/api/runs/{run_id}/can/summary'],
       ['get', '/api/runs/{run_id}/can/frames'],
       ['get', '/api/runs/{run_id}/can/buckets'],
+      ['get', '/api/can-monitor'],
+      ['post', '/api/can-monitor'],
+      ['post', '/api/can-monitor/stop'],
     ];
     for (const [method, route] of expectedRoutes) {
       expect(paths[route]?.[method], `${method.toUpperCase()} ${route}`).toBeDefined();
@@ -366,6 +369,35 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         'api/stop-session': { instance: 'inst-1', run_id: 'inst-1-1' },
         'api/time': { run_id: 'inst-1-1', command: { command: 'pause' } },
         'api/write': { run_id: 'inst-1-1', operation: 1 },
+        'api/can-monitor': {
+          instance: 'inst-1',
+          monitor: {
+            id: 'can-monitor-1',
+            registry_uri: 'silkit://127.0.0.1:8500',
+            networks: ['CAN1'],
+            participant_name: null,
+            state: 'recording',
+            error: null,
+            can: {
+              state: 'recording',
+              reason: null,
+              networks: ['CAN1'],
+              total_frames: 0,
+              kept_frames: 0,
+              oldest_seq: null,
+              latest_seq: 0,
+              dropped: {
+                total: 0,
+                queue: 0,
+                stream: 0,
+                untimed: 0,
+                buffer: 0,
+                by_network: {},
+              },
+            },
+          },
+        },
+        'api/can-monitor/stop': { instance: 'inst-1', monitor: null },
       };
       done({ ok: true, body: replies[path] ?? {} });
       return () => undefined;
@@ -495,6 +527,12 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         speed: 'max',
         start_paused: true,
       });
+      await idleClient.canMonitor();
+      await idleClient.startCanMonitor({
+        registry_uri: 'silkit://127.0.0.1:8500',
+        networks: ['CAN1'],
+      });
+      await idleClient.stopCanMonitor();
 
       const postRequests = recorded.filter((r) => r.method === 'POST');
       expect(postRequests.map((r) => r.path)).toEqual(
@@ -508,6 +546,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           'api/time',
           'api/write',
           'api/run',
+          'api/can-monitor',
+          'api/can-monitor/stop',
         ]),
       );
       for (const req of postRequests) {
@@ -659,6 +699,61 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     };
     expect(validateAgainstSchema(wsServer, wsServer, runtimeFrame, 'ws-runtime')).toEqual([]);
     expect(readServerMessage(runtimeFrame)).toMatchObject({ type: 'runtime' });
+
+    // Validate optional standalone external CAN monitor fields on `hello` and `can_status`
+    const monitorMeta = {
+      id: 'can-monitor-1',
+      registry_uri: 'silkit://127.0.0.1:8500',
+      networks: ['CAN1'],
+      participant_name: null,
+      state: 'recording',
+      error: null,
+    };
+    const monitorCanSummary = {
+      state: 'recording',
+      reason: null,
+      networks: ['CAN1'],
+      total_frames: 1,
+      kept_frames: 1,
+      oldest_seq: 1,
+      latest_seq: 1,
+      dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+    };
+    const helloWithMonitor = {
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
+      instance: 'inst-1',
+      stream_seq: 1,
+      session: null,
+      allowed: runningResp.allowed,
+      replay: null,
+      runtime: runningResp.runtime,
+      can_monitor: { ...monitorMeta, can: monitorCanSummary },
+    };
+    expect(validateAgainstSchema(wsServer, wsServer, helloWithMonitor, 'ws-hello-monitor')).toEqual(
+      [],
+    );
+    expect(readServerMessage(helloWithMonitor)).toMatchObject({
+      type: 'hello',
+      can_monitor: { id: 'can-monitor-1', registry_uri: 'silkit://127.0.0.1:8500' },
+    });
+    const canStatusWithMonitor = {
+      type: 'can_status',
+      stream_seq: 5,
+      run_id: 'can-monitor-1',
+      can: monitorCanSummary,
+      monitor: monitorMeta,
+    };
+    expect(
+      validateAgainstSchema(wsServer, wsServer, canStatusWithMonitor, 'ws-can-status-monitor'),
+    ).toEqual([]);
+    expect(readServerMessage(canStatusWithMonitor)).toMatchObject({
+      type: 'can_status',
+      run_id: 'can-monitor-1',
+      monitor: { id: 'can-monitor-1', state: 'recording' },
+    });
+
     exampleTypes.add('runtime');
     expect([...exampleTypes].sort()).toEqual(schemaTypes);
   });
