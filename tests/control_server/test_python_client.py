@@ -1487,7 +1487,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                     c.wait(1, until=bad_until)  # type: ignore[arg-type]
             self.assertEqual(len(wait_requests), 2)
 
-    def test_write_and_apply_pre_validates_step_upper_bound_and_at(self):
+    def test_write_and_apply_pre_validates_step_bounds(self):
         from concurrent import futures
         import grpc
         import vehicle_sil_control
@@ -1501,6 +1501,7 @@ class ClientSdkUnitTest(unittest.TestCase):
             "pause_target_ns": None,
             "running": True,
             "ended": False,
+            "controller_step_ms": 1,
         }
         calls = []
 
@@ -1540,7 +1541,9 @@ class ClientSdkUnitTest(unittest.TestCase):
                     if state_box["pause_target_ns"] is not None and state_box["pause_target_ns"] > state_box["now_ns"]
                     else state_box["now_ns"]
                 )
-                step_ms = (request.duration_ns + 1_000_000 - 1) // 1_000_000
+                raw_ms = (request.duration_ns + 1_000_000 - 1) // 1_000_000
+                c_step = state_box["controller_step_ms"]
+                step_ms = ((raw_ms + c_step - 1) // c_step) * c_step
                 state_box["now_ns"] = base + step_ms * 1_000_000
                 state_box["pause_target_ns"] = None
                 return self._time_reply()
@@ -1584,37 +1587,16 @@ class ClientSdkUnitTest(unittest.TestCase):
                     c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, step=huge_step)
                 self.assertEqual(calls, [])
 
-            # at > now + ceil_ms(step) raises ValueError BEFORE Write (no leaked write, no 30s hang).
+            # Controller time_step_ms rounding: step=ms(1) rounds up to 10 ms on the server, so
+            # at=ms(5) at now=ms(0) is valid and must NOT be rejected client-side.
+            state_box["now_ns"] = ms(0).ns
+            state_box["controller_step_ms"] = 10
             calls.clear()
-            with self.assertRaises(ValueError) as far_ctx:
-                c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(150), step=ms(10))
-            self.assertIn("step", str(far_ctx.exception))
-            self.assertEqual([name for name, _ in calls], ["GetTime"])
-
-            # Sub-ms step: ceil_ms(500_000 ns) = 1 ms -> at=101ms + 1ns is rejected before Write.
-            calls.clear()
-            with self.assertRaises(ValueError):
-                c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(101) + ns(1), step=ns(500_000))
-            self.assertEqual([name for name, _ in calls], ["GetTime"])
-
-            # Sub-ms step: ceil_ms(500_000 ns) = 1 ms -> at=101ms IS allowed.
-            calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(101), step=ns(500_000))
+            op = c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(5), step=ms(1))
             self.assertTrue(op.ok)
             self.assertIn("Write", [name for name, _ in calls])
-
-            # Boundary: at == now + step is allowed.
-            state_box["now_ns"] = ms(200).ns
-            calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 55.0}}, at=ms(210), step=ms(10))
-            self.assertTrue(op.ok)
-
-            # pause_target > now shifts the base of step() in C++, so at <= pause_target + step is allowed.
-            state_box["now_ns"] = ms(200).ns
-            state_box["pause_target_ns"] = ms(500).ns
-            calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 60.0}}, at=ms(505), step=ms(10))
-            self.assertTrue(op.ok)
+            self.assertEqual(state_box["now_ns"], ms(10).ns)
+            state_box["controller_step_ms"] = 1
 
             # Exact upper bound step == ms(STEP_MS_MAX) passes pre-validation.
             state_box["now_ns"] = ms(0).ns
@@ -1838,6 +1820,76 @@ class ClientSdkUnitTest(unittest.TestCase):
         # 1 initial + 2 (step 1: stale then disconnect detected) + 1 (step 2: Aux skipped)
         # + 1 (step 3: Aux reconnected fresh) + 2 (step 4: Aux re-tracked, stale then fresh) = 7.
         self.assertEqual(world.snapshot_calls, 7)
+
+        # 5) Regression for Finding 1.1a: pre-loop ListPeers (triggered by an already-offline peer)
+        #    must NOT suppress mid-settle disconnect detection for another peer that lags on read 1
+        #    and disconnects before read 2.
+        world.now_ns = ms(0).ns
+        world.peers = {
+            "Engine": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "e1", "sample_time_ns": 0, "val": 1},
+            "Aux": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "a1", "sample_time_ns": 0, "val": 1},
+            "Offline": {"connected": False, "has_agent": True, "virtual_time": True, "incarnation": "o1", "sample_time_ns": None, "val": 0},
+        }
+
+        def offline_plus_mid_settle_disconnect(w, snap_in_step):
+            if w.now_ns == ms(10).ns and snap_in_step == 1:
+                w.peers["Aux"]["sample_time_ns"] = ms(0).ns
+            elif w.now_ns == ms(10).ns and snap_in_step == 2:
+                w.peers["Aux"]["connected"] = False
+                w.peers["Aux"]["sample_time_ns"] = None
+
+        world.on_snapshot = offline_plus_mid_settle_disconnect
+        world.reset_counts()
+        with Control(f"127.0.0.1:{port}") as c:
+            res = c.step_until(
+                lambda snap: False,
+                step=ms(10),
+                max_duration=ms(20),
+                peers=["Engine", "Aux", "Offline"],
+            )
+        world.on_snapshot = None
+        self.assertEqual(res.steps, 2)
+        # 1 initial + 2 (step 1: Aux lags then disconnect detected on read 2) + 1 (step 2: Aux & Offline skipped) = 4.
+        self.assertEqual(world.snapshot_calls, 4)
+        # 1 initial schema + 1 pre-loop for Offline + 1 mid-settle for Aux (0 on step 2) = 3.
+        self.assertEqual(world.list_peers_calls, 3)
+
+        # 6) Regression for Finding 1.1b: two lagging peers disconnecting on consecutive retries
+        #    within the same settle loop are BOTH detected immediately without stalling 50 ms.
+        world.now_ns = ms(0).ns
+        world.peers = {
+            "Engine": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "e1", "sample_time_ns": 0, "val": 1},
+            "Aux1": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "a1", "sample_time_ns": 0, "val": 1},
+            "Aux2": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "a2", "sample_time_ns": 0, "val": 1},
+        }
+
+        def staggered_mid_settle_disconnects(w, snap_in_step):
+            if w.now_ns == ms(10).ns and snap_in_step == 1:
+                w.peers["Aux1"]["sample_time_ns"] = ms(0).ns
+                w.peers["Aux2"]["sample_time_ns"] = ms(0).ns
+            elif w.now_ns == ms(10).ns and snap_in_step == 2:
+                w.peers["Aux1"]["connected"] = False
+                w.peers["Aux1"]["sample_time_ns"] = None
+                w.peers["Aux2"]["sample_time_ns"] = ms(0).ns
+            elif w.now_ns == ms(10).ns and snap_in_step == 3:
+                w.peers["Aux2"]["connected"] = False
+                w.peers["Aux2"]["sample_time_ns"] = None
+
+        world.on_snapshot = staggered_mid_settle_disconnects
+        world.reset_counts()
+        with Control(f"127.0.0.1:{port}") as c:
+            res = c.step_until(
+                lambda snap: False,
+                step=ms(10),
+                max_duration=ms(20),
+                peers=["Engine", "Aux1", "Aux2"],
+            )
+        world.on_snapshot = None
+        self.assertEqual(res.steps, 2)
+        # 1 initial + 3 (step 1: read 1 both lag, read 2 Aux1 disconnects, read 3 Aux2 disconnects) + 1 (step 2) = 5.
+        self.assertEqual(world.snapshot_calls, 5)
+        # 1 initial schema + 1 read 2 (Aux1) + 1 read 3 (Aux2), 0 on step 2 = 3.
+        self.assertEqual(world.list_peers_calls, 3)
 
 
 if __name__ == "__main__":

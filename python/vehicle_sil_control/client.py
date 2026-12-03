@@ -787,9 +787,9 @@ class Control:
         """Write variables, optionally advance simulation time by `step`, wait until applied, and raise `WriteError` on failure.
 
         When `step` is provided (for paused stepping workflows):
-        1. Validates `late`, `ms(0) < step <= ms(STEP_MS_MAX)`, checks `sim.time()` is paused, and
-           verifies `at` (when given) is reachable within the stepped window before sending any
-           write so invalid arguments or a non-paused simulation never leak a queued write into an ECU.
+        1. Validates `late`, `ms(0) < step <= ms(STEP_MS_MAX)`, and checks `sim.time()` is paused
+           before sending any write so invalid arguments or a non-paused simulation never leak a
+           queued write into an ECU.
         2. Sends the write and waits until `until="queued"`.
         3. Calls `raise_for_status(allow_queued=True)` so invalid/late/rejected targets fail immediately
            instead of hanging until timeout.
@@ -801,7 +801,6 @@ class Control:
         at_t = require_sim_time(at, name="at", allow_none=True)
         step_t = require_sim_time(step, name="step", allow_none=True)
         _resolve_late_policy(late)
-        step_ms: Optional[int] = None
         if step_t is not None:
             if step_t <= SimTime(0):
                 raise ValueError(f"step must be positive, got {step_t}")
@@ -812,7 +811,6 @@ class Control:
         deadline = (_monotonic() + budget) if budget is not None else None
 
         if step_t is not None:
-            assert step_ms is not None
             _remaining_timeout(deadline, default=30.0, label="write_and_apply")
             state = self.sim.time()
             if not state.available:
@@ -829,19 +827,6 @@ class Control:
                     "(omit step=... while running, or pause first)",
                     reason=reason,
                 )
-            if at_t is not None:
-                base = (
-                    state.pause_target
-                    if (state.pause_target is not None and state.pause_target > state.now)
-                    else state.now
-                )
-                effective_step = SimTime(step_ms * _NS_PER_MS)
-                step_end = base + effective_step
-                if at_t > step_end:
-                    raise ValueError(
-                        f"at ({at_t}) is beyond the stepped time {step_end} ({base} + {effective_step}); "
-                        "pass a larger step or use sim.run_until_and_wait()"
-                    )
 
         seq = self.write(writes, at=at_t, late=late)
         if step_t is not None:
@@ -982,11 +967,13 @@ class Control:
         if not expected_peers:
             return snap
 
-        refreshed_peers = False
+        # Peers confirmed connected+VT while absent from `snap.values` during this settle call, so
+        # we avoid spamming `ListPeers` for a genuinely-unsampled peer while still re-checking any
+        # peer that was present and later disconnects mid-settle.
+        checked_missing: set[str] = set()
 
         def _filter_with_list_peers(s_obj: Snapshot) -> None:
-            nonlocal expected_peers, refreshed_peers
-            refreshed_peers = True
+            nonlocal expected_peers
             by_name = self._record_peer_meta(self._call(self._stub.ListPeers, pb.ListPeersRequest()).peers)
             filtered: List[str] = []
             for p in expected_peers:
@@ -995,6 +982,8 @@ class Control:
                     if p not in s_obj.values:
                         inactive_peers.add(p)
                     continue
+                if p not in s_obj.values:
+                    checked_missing.add(p)
                 filtered.append(p)
             expected_peers = filtered
 
@@ -1027,6 +1016,7 @@ class Control:
             snap = self.snapshot(peers=peers, builtin=builtin)
             if not snap.time.paused:
                 break
+            checked_missing.difference_update(snap.values.keys())
             expected_peers = [
                 p
                 for p in expected_peers
@@ -1035,9 +1025,9 @@ class Control:
             ]
             if not expected_peers:
                 break
-            if not refreshed_peers and any(
-                (v := snap.values.get(p)) is None
-                or (v.time < target_now and self._peer_virtual_time.get((p, v.incarnation)) is None)
+            if any(
+                ((v := snap.values.get(p)) is None and p not in checked_missing)
+                or (v is not None and v.time < target_now and self._peer_virtual_time.get((p, v.incarnation)) is None)
                 for p in expected_peers
             ):
                 _filter_with_list_peers(snap)
