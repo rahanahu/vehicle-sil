@@ -1032,8 +1032,10 @@ TEST_CASE(can_log_requested_evicted_from_ns_and_boundary_parity)
         CHECK(rb.items.empty());
     }
 
-    // 3. Evicted ring subsequently cut off to 0 retained frames (dropped_frames > 0, retained_frames == 0,
-    //    oldest_seq == 0): matches CanLogReader.query() (oldest_seq > 1 guard -> requested_evicted = false).
+    // 3. All-evicted ring (dropped_frames > 0, retained_frames == 0, oldest_seq == 0):
+    //    both CanRingLog and CanLogFileReader must set requested_evicted = true whenever a cursor
+    //    or valid from_ns is requested (matching Python CanLogReader and GUI CanTraceStore),
+    //    while unbounded/empty/inverted/UINT64_MAX queries keep requested_evicted = false.
     {
         CanRingOptions opts;
         opts.max_bytes = 2500;
@@ -1050,17 +1052,47 @@ TEST_CASE(can_log_requested_evicted_from_ns_and_boundary_parity)
         CHECK_EQ(sum.retention.retained_frames, std::uint64_t{0});
         CHECK_EQ(sum.retention.oldest_seq, std::uint64_t{0});
 
-        CanQueryRequest q1;
-        q1.after_seq = 1;
-        CHECK(!ring.query(q1).requested_evicted);
+        const fs::path all_evicted_path = tmp.dir / "all_evicted.canlog";
+        CHECK(ring.write_file(all_evicted_path).empty());
+        CanLogFileReader reader;
+        CHECK(reader.open(all_evicted_path).empty());
 
-        CanQueryRequest q2;
-        q2.before_seq = 50;
-        CHECK(!ring.query(q2).requested_evicted);
+        const auto verify_all_evicted = [&](const auto& src) {
+            CanQueryRequest q1;
+            q1.after_seq = 1;
+            CHECK(src.query(q1).requested_evicted);
 
-        CanQueryRequest q3;
-        q3.filter.from_ns = 0;
-        CHECK(!ring.query(q3).requested_evicted);
+            CanQueryRequest q1_zero;
+            q1_zero.after_seq = 0;
+            CHECK(src.query(q1_zero).requested_evicted);
+
+            CanQueryRequest q2;
+            q2.before_seq = 50;
+            CHECK(src.query(q2).requested_evicted);
+
+            CanQueryRequest q3;
+            q3.filter.from_ns = 0;
+            CHECK(src.query(q3).requested_evicted);
+
+            // Unbounded query, inverted time range, before_seq == 0, and UINT64_MAX stay false.
+            CHECK(!src.query(CanQueryRequest{}).requested_evicted);
+
+            CanQueryRequest q_inv;
+            q_inv.filter.from_ns = 50'000'000LL;
+            q_inv.filter.to_ns = 10'000'000LL;
+            CHECK(!src.query(q_inv).requested_evicted);
+
+            CanQueryRequest q_bzero;
+            q_bzero.before_seq = 0;
+            CHECK(!src.query(q_bzero).requested_evicted);
+
+            CanQueryRequest q_max;
+            q_max.after_seq = std::numeric_limits<std::uint64_t>::max();
+            CHECK(!src.query(q_max).requested_evicted);
+        };
+
+        verify_all_evicted(ring);
+        verify_all_evicted(reader);
     }
 
     // 4. Synthetic .canlog with dropped_frames > 0 while oldest_seq == 1 (non-head drop):

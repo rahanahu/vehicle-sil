@@ -592,13 +592,18 @@ class CanTraceStore:
         oldest_seq = retention["oldest_seq"]
         oldest_at_ns = retention["oldest_at_ns"]
         requested_evicted = False
-        if retention["dropped_frames"] > 0 and oldest_seq > 1:
-            if after_seq is not None and after_seq < oldest_seq - 1:
-                requested_evicted = True
-            if before_seq is not None and before_seq <= oldest_seq:
-                requested_evicted = True
-            if from_ns is not None and oldest_at_ns is not None and from_ns < oldest_at_ns:
-                requested_evicted = True
+        if retention["dropped_frames"] > 0:
+            valid_from_ns = from_ns is not None and (to_ns is None or from_ns <= to_ns)
+            if retention["retained_frames"] == 0:
+                if after_seq is not None or (before_seq is not None and before_seq > 0) or valid_from_ns:
+                    requested_evicted = True
+            elif oldest_seq > 1:
+                if after_seq is not None and after_seq < oldest_seq - 1:
+                    requested_evicted = True
+                if before_seq is not None and before_seq > 0 and before_seq <= oldest_seq:
+                    requested_evicted = True
+                if valid_from_ns and oldest_at_ns is not None and from_ns < oldest_at_ns:
+                    requested_evicted = True
 
         net_set = set(networks) if networks is not None else None
         id_set = set(can_ids) if can_ids is not None else None
@@ -676,7 +681,7 @@ class CanTraceStore:
         latest_ns = retention["latest_at_ns"]
         range_from_ns = from_ns if from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
         range_to_ns = to_ns if to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
-        if range_from_ns > range_to_ns:
+        if not self._frames or oldest_ns is None or latest_ns is None or range_from_ns > range_to_ns:
             return {
                 "retention": retention,
                 "from_ns": range_from_ns,

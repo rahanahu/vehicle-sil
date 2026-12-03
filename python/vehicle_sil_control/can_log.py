@@ -916,6 +916,13 @@ class CanLogReader:
             impossible = True
         if da_set is not None and len(da_set) == 0:
             impossible = True
+        if da_set and da_kind is not None:
+            if da_kind == "none":
+                impossible = True
+            elif da_kind == "global" and 0xFF not in da_set:
+                impossible = True
+            elif da_kind == "specific" and all(d == 0xFF for d in da_set):
+                impossible = True
 
         id_bloom_candidates: list[tuple[tuple[int, int, int], ...]] = []
         if id_set is not None:
@@ -1074,14 +1081,18 @@ class CanLogReader:
 
         retention = self._retention_dict()
         requested_evicted = False
-        if self._dropped_frames > 0 and self._oldest_seq > 1:
-            if after_seq is not None and after_seq < self._oldest_seq - 1:
-                requested_evicted = True
-            if before_seq is not None and before_seq <= self._oldest_seq:
-                requested_evicted = True
-            oldest_ns = self.oldest_at_ns
-            if flt.from_ns is not None and oldest_ns is not None and flt.from_ns < oldest_ns:
-                requested_evicted = True
+        if self._dropped_frames > 0:
+            if self._retained_frames == 0:
+                if after_seq is not None or before_seq is not None or flt.from_ns is not None:
+                    requested_evicted = True
+            elif self._oldest_seq > 1:
+                if after_seq is not None and after_seq < self._oldest_seq - 1:
+                    requested_evicted = True
+                if before_seq is not None and before_seq <= self._oldest_seq:
+                    requested_evicted = True
+                oldest_ns = self.oldest_at_ns
+                if flt.from_ns is not None and oldest_ns is not None and flt.from_ns < oldest_ns:
+                    requested_evicted = True
 
         if not self._chunks or flt.impossible:
             return {
@@ -1274,6 +1285,7 @@ class CanLogReader:
         bucket_count: int = 120,
         scan_limit_chunks: int | None = None,
         after_seq: int | None = None,
+        exact: bool = False,
     ) -> dict[str, Any]:
         """Compute time-bucket density counts across ``[from_ns, to_ns]`` for matching CAN frames."""
         self._require_open()
@@ -1287,6 +1299,8 @@ class CanLogReader:
             raise CanLogError(
                 f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
             )
+        if not isinstance(exact, bool):
+            raise CanLogError(f"exact must be a bool, got {exact!r}")
 
         flt = self._compile_filter(
             network=network,
@@ -1314,7 +1328,13 @@ class CanLogReader:
         latest_ns = self.latest_at_ns
         range_from_ns = flt.from_ns if flt.from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
         range_to_ns = flt.to_ns if flt.to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
-        if range_from_ns > range_to_ns:
+        if (
+            not self._chunks
+            or self._retained_frames == 0
+            or oldest_ns is None
+            or latest_ns is None
+            or range_from_ns > range_to_ns
+        ):
             return {
                 "retention": retention,
                 "from_ns": range_from_ns,
@@ -1340,71 +1360,94 @@ class CanLogReader:
             idx = ((at_ns - range_from_ns) * bucket_count) // span
             return bucket_count - 1 if idx >= bucket_count else idx
 
+        approximate = False
         complete = True
         cursor_seq: int | None = None
         eff_scan_limit = scan_limit_chunks if (scan_limit_chunks is not None and scan_limit_chunks > 0) else None
         scanned_chunks = 0
 
-        if self._chunks and not flt.impossible:
-            min_seq = max(self._oldest_seq, (after_seq + 1) if after_seq is not None else self._oldest_seq)
-            ci_lo, ci_hi = self._chunk_range_for_seq(min_seq, self._latest_seq)
+        if not flt.impossible:
             unfiltered = flt.is_unfiltered
+            # Fast O(chunks) header-only approximate path matching C++ run_buckets_engine().
+            if not exact and unfiltered and after_seq is None:
+                approximate = True
+                for chunk in self._chunks:
+                    if chunk.frame_count == 0 or chunk.max_at_ns < range_from_ns or chunk.min_at_ns > range_to_ns:
+                        continue
+                    first_b = _bucket_index(max(chunk.min_at_ns, range_from_ns))
+                    last_b = _bucket_index(min(chunk.max_at_ns, range_to_ns))
+                    num_b = last_b - first_b + 1
+                    per, rem = divmod(chunk.frame_count, num_b)
+                    chunk_first_seq = chunk.first_seq
+                    chunk_last_seq = chunk.last_seq
+                    for b in range(first_b, last_b + 1):
+                        add = per + (1 if (b - first_b) < rem else 0)
+                        if add == 0:
+                            continue
+                        counts[b] += add
+                        if first_seqs[b] == 0 or chunk_first_seq < first_seqs[b]:
+                            first_seqs[b] = chunk_first_seq
+                        if chunk_last_seq > last_seqs[b]:
+                            last_seqs[b] = chunk_last_seq
+            else:
+                min_seq = max(self._oldest_seq, (after_seq + 1) if after_seq is not None else self._oldest_seq)
+                ci_lo, ci_hi = self._chunk_range_for_seq(min_seq, self._latest_seq)
 
-            for ci in range(ci_lo, ci_hi):
-                chunk = self._chunks[ci]
-                if chunk.max_at_ns < range_from_ns or chunk.min_at_ns > range_to_ns:
-                    continue
-                if not flt.chunk_may_match(chunk):
-                    continue
-
-                # O(1) header-only fast path when unfiltered and whole chunk lies inside one bucket.
-                if (
-                    unfiltered
-                    and chunk.first_seq >= min_seq
-                    and chunk.min_at_ns >= range_from_ns
-                    and chunk.max_at_ns <= range_to_ns
-                ):
-                    b_lo = _bucket_index(chunk.min_at_ns)
-                    b_hi = _bucket_index(chunk.max_at_ns)
-                    if b_lo == b_hi:
-                        counts[b_lo] += chunk.frame_count
-                        if first_seqs[b_lo] == 0:
-                            first_seqs[b_lo] = chunk.first_seq
-                        last_seqs[b_lo] = chunk.last_seq
+                for ci in range(ci_lo, ci_hi):
+                    chunk = self._chunks[ci]
+                    if chunk.max_at_ns < range_from_ns or chunk.min_at_ns > range_to_ns:
+                        continue
+                    if not flt.chunk_may_match(chunk):
                         continue
 
-                if eff_scan_limit is not None and scanned_chunks >= eff_scan_limit:
-                    complete = False
-                    cursor_seq = chunk.first_seq - 1
-                    break
+                    # O(1) header-only fast path when unfiltered and whole chunk lies inside one bucket.
+                    if (
+                        unfiltered
+                        and chunk.first_seq >= min_seq
+                        and chunk.min_at_ns >= range_from_ns
+                        and chunk.max_at_ns <= range_to_ns
+                    ):
+                        b_lo = _bucket_index(chunk.min_at_ns)
+                        b_hi = _bucket_index(chunk.max_at_ns)
+                        if b_lo == b_hi:
+                            counts[b_lo] += chunk.frame_count
+                            if first_seqs[b_lo] == 0:
+                                first_seqs[b_lo] = chunk.first_seq
+                            last_seqs[b_lo] = chunk.last_seq
+                            continue
 
-                payload = self._read_chunk_payload(chunk)
-                scanned_chunks += 1
-                mv = memoryview(payload)
-                off = 0
-                base_seq = chunk.first_seq
-                for idx in range(chunk.frame_count):
-                    if off + FRAME_HEADER_SIZE > len(mv):
-                        raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
-                    at_ns, cid, net_idx, flags_dlc, data_len = _FRAME_PREFIX_STRUCT.unpack_from(mv, off)
-                    off += FRAME_HEADER_SIZE + data_len
-                    if off > len(mv) or data_len > 64:
-                        raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
-                    seq = base_seq + idx
-                    if seq < min_seq:
-                        continue
-                    if at_ns < range_from_ns or at_ns > range_to_ns:
-                        continue
-                    ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
-                    rtr_flag = bool(flags_dlc & FRAME_FLAG_RTR)
-                    fd_flag = bool(flags_dlc & FRAME_FLAG_FD)
-                    if not flt.matches_record(at_ns, cid, net_idx, ext, rtr_flag, fd_flag):
-                        continue
-                    b = _bucket_index(at_ns)
-                    counts[b] += 1
-                    if first_seqs[b] == 0:
-                        first_seqs[b] = seq
-                    last_seqs[b] = seq
+                    if eff_scan_limit is not None and scanned_chunks >= eff_scan_limit:
+                        complete = False
+                        cursor_seq = chunk.first_seq - 1
+                        break
+
+                    payload = self._read_chunk_payload(chunk)
+                    scanned_chunks += 1
+                    mv = memoryview(payload)
+                    off = 0
+                    base_seq = chunk.first_seq
+                    for idx in range(chunk.frame_count):
+                        if off + FRAME_HEADER_SIZE > len(mv):
+                            raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
+                        at_ns, cid, net_idx, flags_dlc, data_len = _FRAME_PREFIX_STRUCT.unpack_from(mv, off)
+                        off += FRAME_HEADER_SIZE + data_len
+                        if off > len(mv) or data_len > 64:
+                            raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
+                        seq = base_seq + idx
+                        if seq < min_seq:
+                            continue
+                        if at_ns < range_from_ns or at_ns > range_to_ns:
+                            continue
+                        ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
+                        rtr_flag = bool(flags_dlc & FRAME_FLAG_RTR)
+                        fd_flag = bool(flags_dlc & FRAME_FLAG_FD)
+                        if not flt.matches_record(at_ns, cid, net_idx, ext, rtr_flag, fd_flag):
+                            continue
+                        b = _bucket_index(at_ns)
+                        counts[b] += 1
+                        if first_seqs[b] == 0:
+                            first_seqs[b] = seq
+                        last_seqs[b] = seq
 
         bucket_list: list[dict[str, Any]] = []
         for b in range(bucket_count):
@@ -1427,7 +1470,7 @@ class CanLogReader:
             "from_ms": range_from_ns / _NS_PER_MS,
             "to_ms": range_to_ns / _NS_PER_MS,
             "buckets": bucket_list,
-            "approximate": False,
+            "approximate": approximate,
             "complete": complete,
             "cursor_seq": cursor_seq,
         }

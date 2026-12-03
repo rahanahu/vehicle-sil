@@ -665,20 +665,31 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
         return res;
     }
 
-    if (retention.dropped_frames > 0 && retention.oldest_seq > 1)
+    if (retention.dropped_frames > 0)
     {
-        if (req.after_seq && *req.after_seq + 1 < retention.oldest_seq)
+        const bool valid_from_ns =
+            req.filter.from_ns && (!req.filter.to_ns || *req.filter.from_ns <= *req.filter.to_ns);
+        if (retention.retained_frames == 0)
         {
-            res.requested_evicted = true;
+            if (req.after_seq || (req.before_seq && *req.before_seq > 0) || valid_from_ns)
+            {
+                res.requested_evicted = true;
+            }
         }
-        if (req.before_seq && *req.before_seq <= retention.oldest_seq)
+        else if (retention.oldest_seq > 1)
         {
-            res.requested_evicted = true;
-        }
-        if (req.filter.from_ns && (!req.filter.to_ns || *req.filter.from_ns <= *req.filter.to_ns) &&
-            retention.oldest_at_ns && *req.filter.from_ns < *retention.oldest_at_ns)
-        {
-            res.requested_evicted = true;
+            if (req.after_seq && *req.after_seq + 1 < retention.oldest_seq)
+            {
+                res.requested_evicted = true;
+            }
+            if (req.before_seq && *req.before_seq > 0 && *req.before_seq <= retention.oldest_seq)
+            {
+                res.requested_evicted = true;
+            }
+            if (valid_from_ns && retention.oldest_at_ns && *req.filter.from_ns < *retention.oldest_at_ns)
+            {
+                res.requested_evicted = true;
+            }
         }
     }
 

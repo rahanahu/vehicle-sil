@@ -1825,6 +1825,7 @@ class Timeline:
         bucket_count: int = 120,
         scan_limit_chunks: int | None = None,
         after_seq: int | None = None,
+        exact: bool = False,
     ) -> dict[str, Any]:
         """Compute time-bucket CAN frame density across ``[from_ms, to_ms]`` / ``[from_ns, to_ns]``.
 
@@ -1837,6 +1838,8 @@ class Timeline:
             raise TimelineError(f"after_seq must be a non-negative integer, got {after_seq!r}")
         if scan_limit_chunks is not None and (not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0):
             raise TimelineError(f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}")
+        if not isinstance(exact, bool):
+            raise TimelineError(f"exact must be a bool, got {exact!r}")
         if from_ns is not None and from_ms is not None:
             raise TimelineError("cannot specify both from_ns and from_ms")
         if to_ns is not None and to_ms is not None:
@@ -1904,6 +1907,7 @@ class Timeline:
                     bucket_count=bucket_count,
                     scan_limit_chunks=scan_limit_chunks,
                     after_seq=after_seq,
+                    exact=exact,
                 )
             except CanLogError as exc:
                 raise TimelineError(str(exc)) from exc
@@ -1914,7 +1918,12 @@ class Timeline:
         latest_ns = retention["latest_at_ns"]
         range_from_ns = explicit_from_ns if explicit_from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
         range_to_ns = explicit_to_ns if explicit_to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
-        if range_from_ns > range_to_ns:
+        if (
+            retention["retained_frames"] == 0
+            or oldest_ns is None
+            or latest_ns is None
+            or range_from_ns > range_to_ns
+        ):
             return {
                 "retention": retention,
                 "from_ns": range_from_ns,
