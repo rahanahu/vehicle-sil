@@ -9,6 +9,7 @@
 | Watch and change values in the browser | "[Use the GUI](#use-the-gui)" |
 | Build your own screen and have the GUI server serve it | The guide [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | Look up the arguments, the exit codes and how the GUI stops | "[Arguments and exit codes](#arguments-and-exit-codes)", "[Stopping and exiting](#stopping-and-exiting)" |
+| Set project-wide GUI defaults (`vehicle-sil.yaml`) | "[Project configuration (`vehicle-sil.yaml`)](#project-configuration-vehicle-silyaml)" |
 | See what the GUI protects against, and what it does not | "[Security](#security)" |
 | Describe the layout of the Variables screen in a file | "[Dashboard files](#dashboard-files)" |
 | Monitor live, latest, replay, or external SIL Kit CAN traffic | "[The CAN monitor screen (`/can`)](#the-can-monitor-screen-can)" |
@@ -276,6 +277,37 @@ vehicle-sil-gui [options] [<configuration file>]
 - Relative executable paths in the configuration file are relative to the directory that contains the configuration file (the launcher's rule).
 - If you start without `--web` and there is no build of the sample screens (`npm run build` in `gui/web`), the server shows a page with the build instructions.
 
+### Project configuration (`vehicle-sil.yaml`)
+
+An optional `vehicle-sil.yaml` file at `--root` configures project-wide defaults for `vehicle-sil-gui` (the default simulation file and root-relative locations for scenarios, dashboard, and recordings). When `vehicle-sil.yaml` is absent, legacy sibling resolution applies (`scenarios/` and `<configuration>.dashboard.yaml` next to each configuration file).
+
+```yaml
+# yaml-language-server: $schema=schema/project.schema.json
+vehicle_sil_project: 1
+simulation: configs/bench/simulation.yaml
+paths:
+  scenarios:
+    - scenarios/common
+    - configs/bench/scenarios
+  dashboard: dashboards/bench.dashboard.yaml
+  recordings: recordings
+```
+
+| Key | Required | Details |
+|---|---|---|
+| `vehicle_sil_project` | Yes | Format version. Always integer `1`. |
+| `simulation` | No | Default simulation configuration file under `--root` (root-relative `.yaml` or `.yml` path; must contain `vehicle_sil_simulation` and cannot name `vehicle-sil.yaml` itself). Used when `vehicle-sil-gui` starts without a `<configuration file>` positional argument; an explicit CLI `<configuration file>` takes precedence. |
+| `paths` | No | Mapping of optional root-relative project paths (`scenarios`, `dashboard`, `recordings`). May be empty (`{}`). |
+| `paths.scenarios` | No | Root-relative scenario directory string or non-empty list of up to 32 directories under `--root`, scanned in order (duplicates are deduplicated) instead of the default sibling `scenarios/` directory next to each configuration file. Directories that do not exist yet are allowed. |
+| `paths.dashboard` | No | Root-relative dashboard YAML file (`.yaml` or `.yml`, not `vehicle-sil.yaml` itself) under `--root`. When set, overrides `<configuration>.dashboard.yaml` for configurations under `--root`; custom `panels:` listed inside that dashboard file still resolve relative to the dashboard file's own directory. |
+| `paths.recordings` | No | Root-relative directory under `--root` exposed as `recording.directory` in `GET api/recording`. May not exist yet. |
+
+- **Path rules**: every path in `vehicle-sil.yaml` is resolved relative to `--root` using `/` separators. Leading or trailing `/`, empty segments (`//`), `.` or `..`, backslashes (`\`), `:` / drive letters, hidden `.`-prefixed segments, and paths escaping `--root` are rejected.
+- **Symbolic links**: for directory paths (`paths.scenarios` and `paths.recordings`), symbolic links anywhere in the existing directory chain under `--root` are rejected. For file paths (`simulation`, `paths.dashboard`) and `vehicle-sil.yaml` itself, broken symlinks or symlinks leading outside `--root`, to hidden paths, to non-YAML/non-regular targets, or to `vehicle-sil.yaml` itself are rejected.
+- **Save protection**: `vehicle-sil.yaml`, the configured `paths.dashboard` file, and files inside `paths.scenarios` directories cannot be overwritten or created through `POST api/config`, even with `--allow-command-changes` (see "[Security](#security)").
+- **Reading limits and errors**: UTF-8 without NUL bytes, at most 64 KiB, single YAML document (`---` rejected), no YAML aliases (`&name` / `*name`), no custom tags, nesting depth up to 8, up to 1000 values, and scalar length up to 1024 characters; duplicate keys and unknown keys are rejected. An invalid `vehicle-sil.yaml` or a missing/non-simulation `simulation` target causes `vehicle-sil-gui` to exit with exit code `2` at startup.
+- **Editor completion**: the JSON Schema is [schema/project.schema.json](../schema/project.schema.json) (bundled as `schema/project.schema.json` in both the project template and prebuilt tools archives). Put `# yaml-language-server: $schema=schema/project.schema.json` on the first line of `vehicle-sil.yaml` for editor completion and validation.
+
 ### Hot Start and Cold Start
 
 The GUI server can pre-warm a resident `vehicle_sil_launch serve` process through `POST api/prepare` (Hot Start) when a configuration is eligible, and falls back to per-run Cold Start (`serve --once`) automatically otherwise.
@@ -338,9 +370,12 @@ scripts/run-gui.py
 - A build keeps each bridge in a directory of its own (`build/<preset>/bridges/<name>/`), and the launcher looks for a bridge next to itself or on `PATH`. The script puts the directories of the bridges that the launcher's build has first on the GUI server's `PATH`, so that a run connected outside (`--connect`) and the list of connections find them. A launcher outside `build/` has its bridges next to it.
 - On Windows, Ctrl+C stops everything. If only this script's process ends (a tool ends it, or you use End task), the GUI server and the running simulation keep running. To stop it from a tool, stop the whole process tree (`taskkill /T /PID <pid>`).
 
-### Workbench
+### Alternate Workbench sample app (repository only)
 
-Build the alternate Workbench screen and start it from the repository root.
+> [!NOTE]
+> The standard `vehicle-sil-gui` screen (including the prebuilt tools archive) already includes the built-in **Workbench** high-density view (`Standard` / `Workbench` toggle, `S` / `M` / `L` density, filter chips, and per-bus gates) on the **Variables** screen (`/variables`; see "[Standard and Workbench views](#standard-and-workbench-views)"). You do **not** need to build `gui/web/workbench` to use it.
+
+`gui/web/workbench` is a separate, repository-only English-language sample application built on `@vehicle-sil/gui-client` (not included in the prebuilt tools archive). To build and start it from the repository root:
 
 ~~~sh
 npm --prefix gui/web/workbench ci
@@ -403,7 +438,8 @@ The GUI server can start processes (the launcher starts the commands in the conf
   - Writes from the screen pass the same checks as the rest of the API (token, `Host`, `Origin`), and only values whose type and range fit reach writable variables in the variable list.
 - **Scenarios**: the server passes to the launcher only scenarios in its list (`.yaml` / `.yml` in `scenarios` next to the configuration file, or in the root-relative directories listed under `paths.scenarios` in `vehicle-sil.yaml`). `..`, absolute paths, NUL, names that are too long, names that start with `.`, and symbolic links (files, and the scenario directories and the directories above them) are not listed and are rejected if requested. For a scenario to save, the server only returns the YAML as a string; it writes no file.
 - **Connecting a network outside**: a target of `connect` (where a network of the file is connected to a real bus) reaches the launcher only if the last `POST api/connections` of that network of that file listed it as usable, written exactly so, and the file has not changed since; a run compares right before it starts the launcher (otherwise 400 `target-not-listed`; `none` needs no list). So a target that the screen sends can only be a device that the launcher found on this computer, and the list is made only for the network that the screen asks about. A bridge written in the configuration file (`role: bridge`, which `enable` or a variant may take in) is part of the file's contents, like any other command in it, and is not compared (see "Connecting a network outside" in [gui/protocol/README.md](../gui/protocol/README.md#connecting-a-network-outside-connect-time_policy-apiconnections)).
-- **Dashboard files and custom panels**: the server reads and serves dashboard files (`.dashboard.yaml` next to the configuration file) and custom panels (`.js` / `.mjs` in `panels/`) only from inside the root, as for configuration files. Dashboard files are read with YAML's safe loader, with limits on size, nesting and number of values, and aliases (`*name`) are not allowed. Panels are served from the same origin, so the CSP (`script-src 'self'`) is not relaxed. Panel module URLs carry a random value created at each start instead of the token (see "[Custom panels](#custom-panels)").
+- **Project configuration (`vehicle-sil.yaml`)**: optional project-level defaults at `--root` are read with YAML's safe loader under bounded size/depth/node limits without aliases or tags, enforce strict `--root` confinement and symlink checks on all configured paths, and cannot be overwritten through `POST api/config` (see "[Project configuration (`vehicle-sil.yaml`)](#project-configuration-vehicle-silyaml)").
+- **Dashboard files and custom panels**: the server reads and serves dashboard files (`.dashboard.yaml` next to the configuration file, or `paths.dashboard` from `vehicle-sil.yaml`) and custom panels (`.js` / `.mjs` in `panels/`) only from inside the root, as for configuration files. Dashboard files are read with YAML's safe loader, with limits on size, nesting and number of values, and aliases (`*name`) are not allowed. Panels are served from the same origin, so the CSP (`script-src 'self'`) is not relaxed. Panel module URLs carry a random value created at each start instead of the token (see "[Custom panels](#custom-panels)").
 - **Timeline files**: the files of scenario runs are in a temporary directory of the server (on POSIX, readable by you only), served only with the token (`api/timeline/<run_id>`), and removed when the server stops. The timeline page at `timeline/` is served without the token, as the screen's files are; it reads the token where the screens keep it, or receives it from an open same-origin GUI tab over `BroadcastChannel` when `sessionStorage` was not copied (see "[Timeline of a scenario run](#timeline-of-a-scenario-run)"). The token is never part of its address or browser history.
 - **Screen files**: the server serves only the files in the directory the person who started it named (`--web`; otherwise the sample screens) (see "[Files served with `--web`](#files-served-with---web)"). That screen runs on the same origin with the token and can do everything the GUI can (with `--allow-command-changes`, that includes running any command as you). Give `--web` only screens you trust (as with the root, read what you received from others first).
 - **Concurrent runs**: one server runs one run at a time. If several starts are requested at the same time, only one starts. Two servers can run two runs.
@@ -542,6 +578,7 @@ Select and run a scenario ([scenario.md](scenario.md); a file that sets ECU vari
 | Virtual-time CAN frames | When the launcher supports `record-can` (on a scenario run, or on a manual run when the launcher also supports `manual-timeline`), the **Record virtual-time CAN frames** checkbox in the **Configuration file** card opts into passively recording virtual-timestamped CAN frames from configured `can` networks (off by default; `record_can` and optional `can_max_bytes` in `api/check`, `api/run`, and `session.intent`). Grounded virtual timestamps apply to time-synchronized virtual-time participants; frames arriving with `timestamp < 0` (such as from unsynchronized senders before step 0) are dropped and counted per network in `limits.can_dropped[].untimed_dropped`. Once virtual time is running (`t >= 0`), SIL Kit stamps frames from unsynchronized/real-time senders or external bridges with the controller's current virtual step time before `AddFrameHandler` runs. The inline `timeline.json` preview keeps at most 10,000 frames per network and 20,000 in all (`limits.can_dropped[]` and a notice in the **CAN frames** drawer say how many went and from which time; see "[Limits](timeline.md#limits)" in timeline.md), while the C++ CAN ring buffer and sibling `.canlog` sidecar retain 64 MiB by default (`can_max_bytes` in `65536..4294967296`, queried live and post-run via `/api/runs/{run_id}/can/{summary,frames,buckets}` in the virtual-scrolled CAN monitor; see "[Binary CAN ring log (`.canlog`, format 1)](timeline.md#binary-can-ring-log-canlog-format-1)"). To capture every frame without any ring eviction, record in an ECU with `spy::Scope::on_frame` (see "[Limitations](control-api.md#limitations)" in control-api.md). |
 
 - Scenario files elsewhere cannot be selected (see "[Security](#security)").
+- **Dynamic scenarios during a free-run (`run_scenario`)**: starting a scenario on demand during an active free-run (`--allow-scenarios` / `allow_scenarios: true` and stdin `run_scenario`) is supported only via the CLI (`vehicle_sil_launch run --stdin-commands --allow-scenarios` / `serve`) and the Python API (`Launch` / `Serve` / `RunHandle.run_scenario()`); it cannot be started from the browser GUI. In the GUI, choose the scenario before starting the run (and select **Pause and hand over to manual control** if you want to continue manually after a passing scenario). See "[Runs with dynamic scenarios (`--allow-scenarios`)](simulation-run.md#runs-with-dynamic-scenarios---allow-scenarios)" in simulation-run.md and "[Python](control-api.md#python)" in control-api.md.
 - The step table advances with the launcher's `scenario_step` events. When the result arrives, it shows every step, including those that did not run. A screen opened during the run shows the same table.
 - A scenario cannot start paused (**Start paused** is disabled), and **Pause and hand over to manual control** cannot be combined with **Stop at (virtual ms)**.
 - Pause, step, speed changes and stop work as in a run without a scenario (the scenario result does not change). The GUI sends them as commands on the launcher's stdin; a Control Server client's time calls get the same answers.
@@ -711,8 +748,8 @@ An Angular app in `gui/web`. It is built only on the client library and its Angu
 | Follow the run | See the phase, the state and exit code of each participant, the log, the findings and the result. |
 | Control time | Start at a chosen speed, start paused, pause, resume, step and change the speed, and see the virtual time, the current speed, the actual speed and the lateness behind real time (see "[Time control](#time-control)"). |
 | See the connection to the Control Server | See, for each participant, the state of the connection that reads and writes variables (the launcher's `control-links`). |
-| See and write ECU variables | The Variables screen lists the variables of the current run by ECU, each with a widget that fits its type, and can filter them by name (see "[The Variables screen and widgets](#the-variables-screen-and-widgets)"). |
-| Describe the layout of the variables in a file | Write `<name>.dashboard.yaml` next to the configuration file, and the Variables screen lays them out as written (see "[Dashboard files](#dashboard-files)"). |
+| See and write ECU variables | The Variables screen (`/variables`) offers both **Standard** (dashboard/widget cards) and high-density **Workbench** (`S` / `M` / `L` density, filter chips, pinning, changed tracking) views, ECU selector pills, name filtering, and per-bus directional gates (see "[The Variables screen and widgets](#the-variables-screen-and-widgets)"). |
+| Describe the layout of the variables in a file | Write `<name>.dashboard.yaml` next to the configuration file (or set `paths.dashboard` in `vehicle-sil.yaml`), and the Variables screen lays them out as written (see "[Dashboard files](#dashboard-files)"). |
 | Design the networks | The Network design screen writes `networks` and the `network_names` of the participants into the text of a configuration file, with the check of that text beside it (see "[The Network design screen](#the-network-design-screen)"). |
 | Monitor CAN / J1939 traffic | The CAN monitor screen (`/can`) shows opt-in live traces, per-ID latest values, server-backed scrollback and post-run timeline replays, and passive external SIL Kit registry attachments in Raw CAN or explicit J1939 mode (see "[The CAN monitor screen (`/can`)](#the-can-monitor-screen-can)"). |
 | Place widgets you wrote yourself | Place custom elements on the dashboard (see "[Custom panels](#custom-panels)"). |
@@ -822,8 +859,21 @@ The **Variables** screen (in the navigation) lays out the variables of the curre
 | No run, or variables cannot be read and written | The screen shows the reason (a launcher without a Control Server, a GUI server without gRPC, cannot connect). |
 
 - The configuration file is the one of the current run or the last run. Without a run, it is the one given at startup.
-- The field at the top filters by name (it shows the variables for which every space-separated word is contained in the ECU name or the variable name).
+- The toolbar at the top provides ECU selector pills (**All** or one participant ECU), **Filter by name** (shows variables matching every space-separated word), and the **Standard** / **Workbench** view toggle.
 - While a run started paused waits before the first step, you can still write from widgets (parameters included; applied in the step at time 0; resume on the Run screen).
+
+#### Standard and Workbench views
+
+The standard `vehicle-sil-gui` screen includes two built-in layouts on `/variables`, switched from the **Standard** / **Workbench** toggle at the top right (saved in browser `localStorage` under `vehicle-sil-variables-view-mode`; defaults to **Standard**).
+
+| View | Best for | Controls and layout |
+|---|---|---|
+| **Standard** | Focused dashboards, charts, and custom panels | Lays out widgets according to the dashboard file (`<name>.dashboard.yaml` or `paths.dashboard` in `vehicle-sil.yaml`) or the automatic per-ECU dashboard, with monitoring variables in collapsed **<ECU> monitoring** sections and support for custom panels. |
+| **Workbench** | Monitoring and editing large numbers of ECU I/O variables at once | High-density multi-column grid grouped by ECU. Each row displays a compact direction/kind badge (`DI`, `DO`, `AI`, `AO`, `IN`, `OUT`), variable name, current value or inline control (switch, slider/number input, enum choice), pin button, and write status, with `ecu.connected` in the ECU header and compact **Per-bus directional gates** directly below it. |
+
+- **Display density (`S` / `M` / `L`)**: in **Workbench** view, the density selector adjusts column width, row spacing, font size, and inline slider/bar width (`M` by default; saved in `localStorage` under `vehicle-sil-variables-density`).
+- **Workbench filter chips**: narrow the dense grid by **All**, **Inputs**, **Outputs**, **★ Pinned** (variables pinned with the star button; saved in `localStorage` under `vehicle-sil-variables-pins`), or **Changed** (variables whose observed value differs from their initial value in the current run), each with a live count.
+- **Name search**: in **Workbench** view, **Filter by name** matches ECU name, variable name, description, badge (`DI`, `DO`, `AI`, `AO`, `IN`, `OUT`), `ecu.connected`, and per-bus gates (`ecu.bus.<net>.{connected,tx,rx}`).
 
 #### Monitoring variables
 
@@ -1037,7 +1087,7 @@ To add a control to the status bar, place an element with the attribute `runStat
 
 A feature of the sample screens (your own screen does not get it automatically; it can read the file's contents with `client.dashboard(file)` and use them).
 
-Put `<configuration file name without extension>.dashboard.yaml` (for `simulation.yaml`, `simulation.dashboard.yaml`) next to the configuration file, and the Variables screen lays out the variables as it says. Write it by hand or have an AI write it. For an example, see [examples/ecu_main/simulation.dashboard.yaml](../examples/ecu_main/simulation.dashboard.yaml).
+Put `<configuration file name without extension>.dashboard.yaml` (for `simulation.yaml`, `simulation.dashboard.yaml`) next to the configuration file—or point `paths.dashboard` in `vehicle-sil.yaml` at a shared dashboard YAML under `--root` (see "[Project configuration (`vehicle-sil.yaml`)](#project-configuration-vehicle-silyaml)")—and the Variables screen lays out the variables as it says. Write it by hand or have an AI write it. For an example, see [examples/ecu_main/simulation.dashboard.yaml](../examples/ecu_main/simulation.dashboard.yaml).
 
 ```yaml
 vehicle_sil_dashboard: 1

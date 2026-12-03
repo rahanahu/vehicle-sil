@@ -66,6 +66,7 @@ TIMELINE = json.loads((SCHEMA_DIR / "timeline.schema.json").read_text(encoding="
 RUN_REQUEST = json.loads((SCHEMA_DIR / "run-request.schema.json").read_text(encoding="utf-8"))
 CONTROL_METRICS = json.loads((SCHEMA_DIR / "control-metrics.schema.json").read_text(encoding="utf-8"))
 BENCHMARK_REPORT = json.loads((SCHEMA_DIR / "benchmark-report.schema.json").read_text(encoding="utf-8"))
+PROJECT = json.loads((SCHEMA_DIR / "project.schema.json").read_text(encoding="utf-8"))
 TIMELINE_REFERENCES = ROOT / "tests" / "launch" / "timeline"
 TIMELINE_PAGE_FIXTURES = ROOT / "gui" / "timeline" / "tests" / "fixtures"
 MODELINE = re.compile(r"^# yaml-language-server: \$schema=(\S+)$")
@@ -81,6 +82,7 @@ TEMPLATE_SCHEMA_SOURCES = {
     "scenario-template.schema.json": "schema/scenario-template.schema.json",
     "run-request.schema.json": "schema/run-request.schema.json",
     "dashboard.schema.json": "gui/protocol/dashboard.schema.json",
+    "project.schema.json": "schema/project.schema.json",
 }
 # Definitions in scenario-template.schema.json that intentionally keep template-specific wording/patterns
 # (templates allow relative '..' segments that do not escape the root scenario directory).
@@ -143,6 +145,7 @@ KINDS = {
     "vehicle_sil_scenario": "scenario.schema.json",
     "vehicle_sil_scenario_template": "scenario-template.schema.json",
     "vehicle_sil_dashboard": "dashboard.schema.json",
+    "vehicle_sil_project": "project.schema.json",
 }
 
 
@@ -282,6 +285,13 @@ def template_mappings() -> dict[str, dict]:
     return {
         "template top": SCENARIO_TEMPLATE,
         "template parameter": definitions["parameter_def"],
+    }
+
+
+def project_mappings() -> dict[str, dict]:
+    return {
+        "top": PROJECT,
+        "paths": PROJECT["properties"]["paths"],
     }
 
 
@@ -1178,7 +1188,7 @@ class SchemaFiles(unittest.TestCase):
     maxDiff = None
 
     def test_the_schemas_are_json_schemas(self):
-        for schema in (SIMULATION, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST, CONTROL_METRICS, BENCHMARK_REPORT):
+        for schema in (SIMULATION, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST, CONTROL_METRICS, BENCHMARK_REPORT, PROJECT):
             jsonschema.Draft7Validator.check_schema(schema)
             self.assertEqual(schema["$schema"], "http://json-schema.org/draft-07/schema#")
 
@@ -1198,6 +1208,7 @@ class SchemaFiles(unittest.TestCase):
             ("simulation", SIMULATION, simulation_mappings()),
             ("scenario", SCENARIO, scenario_mappings()),
             ("scenario-template", SCENARIO_TEMPLATE, template_mappings()),
+            ("project", PROJECT, project_mappings()),
         ):
             for where, mapping in mappings.items():
                 if where != "step":
@@ -1259,6 +1270,7 @@ class SchemaFiles(unittest.TestCase):
             "simulation.schema.json": SIMULATION,
             "scenario.schema.json": SCENARIO,
             "scenario-template.schema.json": SCENARIO_TEMPLATE,
+            "project.schema.json": PROJECT,
         }
         seen = {schema: 0 for schema in KINDS.values()}
         for path in yaml_files():
@@ -1274,9 +1286,10 @@ class SchemaFiles(unittest.TestCase):
         self.assertGreater(seen["simulation.schema.json"], 3)
         self.assertGreater(seen["scenario.schema.json"], 3)
         self.assertGreater(seen["scenario-template.schema.json"], 0)
+        self.assertGreater(seen["project.schema.json"], 0)
 
     def test_the_yaml_of_the_documents_is_valid(self):
-        seen = {"simulation": 0, "scenario": 0, "scenario-template": 0}
+        seen = {"simulation": 0, "scenario": 0, "scenario-template": 0, "project": 0}
         found = set()
         for path in documents():
             name = path.relative_to(ROOT).as_posix()
@@ -1298,6 +1311,8 @@ class SchemaFiles(unittest.TestCase):
                 elif whole == "scenario.schema.json" or (whole is None and set(data) <= keys_of(SCENARIO)
                                                          and "steps" in data):
                     kind, schema = "scenario", SCENARIO
+                elif whole == "project.schema.json":
+                    kind, schema = "project", PROJECT
                 else:
                     continue
                 seen[kind] += 1
@@ -1315,6 +1330,7 @@ class SchemaFiles(unittest.TestCase):
         self.assertGreater(seen["simulation"], 3)
         self.assertGreater(seen["scenario"], 3)
         self.assertGreater(seen["scenario-template"], 0)
+        self.assertGreaterEqual(seen["project"], 2)
         self.assertEqual(found, set(MISTAKES_IN_DOCUMENTS), "a block of MISTAKES_IN_DOCUMENTS is not in the documents "
                                                              "any more: correct the list")
 
@@ -3268,6 +3284,155 @@ class BenchmarkReportSchema(unittest.TestCase):
             partial_rsp_report = copy.deepcopy(generated)
             partial_rsp_report["provenance"]["build"] = partial_rsp_prov
             self.assertEqual(problems(BENCHMARK_REPORT, partial_rsp_report), [])
+
+
+PROJECT_SAMPLES = [
+    ("minimal", "vehicle_sil_project: 1\n", "valid"),
+    ("empty paths mapping", "vehicle_sil_project: 1\npaths: {}\n", "valid"),
+    (
+        "all fields with list scenarios",
+        "vehicle_sil_project: 1\n"
+        "simulation: configs/bench/simulation.yaml\n"
+        "paths:\n"
+        "  scenarios:\n"
+        "    - scenarios/common\n"
+        "    - configs/bench/scenarios\n"
+        "  dashboard: dashboards/bench.dashboard.yaml\n"
+        "  recordings: recordings\n",
+        "valid",
+    ),
+    (
+        "string form of paths.scenarios and yml/YAML suffixes",
+        "vehicle_sil_project: 1\n"
+        "simulation: sim.YML\n"
+        "paths:\n"
+        "  scenarios: shared/sc\n"
+        "  dashboard: dashboards/main.YAML\n"
+        "  recordings: out/recordings\n",
+        "valid",
+    ),
+    (
+        "duplicate entries in paths.scenarios are accepted and deduplicated",
+        "vehicle_sil_project: 1\npaths:\n  scenarios: [scenarios/common, scenarios/common]\n",
+        "valid",
+    ),
+    (
+        "max 32 scenario directories",
+        "vehicle_sil_project: 1\npaths:\n  scenarios: [" + ", ".join(f"d{i}" for i in range(32)) + "]\n",
+        "valid",
+    ),
+    (
+        "nested file named vehicle-sil.yaml is allowed",
+        "vehicle_sil_project: 1\nsimulation: sub/vehicle-sil.yaml\n",
+        "valid",
+    ),
+    ("missing version", "simulation: simulation.yaml\n", "invalid"),
+    ("wrong version 2", "vehicle_sil_project: 2\n", "invalid"),
+    ("wrong version 0", "vehicle_sil_project: 0\n", "invalid"),
+    ("string version", "vehicle_sil_project: '1'\n", "invalid"),
+    ("boolean version", "vehicle_sil_project: true\n", "invalid"),
+    ("unknown top-level key", "vehicle_sil_project: 1\nextra: true\n", "invalid"),
+    ("$schema key is rejected", "vehicle_sil_project: 1\n$schema: schema/project.schema.json\n", "invalid"),
+    ("paths as list", "vehicle_sil_project: 1\npaths: []\n", "invalid"),
+    ("unknown key under paths", "vehicle_sil_project: 1\npaths:\n  unknown: x\n", "invalid"),
+    ("empty scenarios list", "vehicle_sil_project: 1\npaths:\n  scenarios: []\n", "invalid"),
+    (
+        "more than 32 scenario directories",
+        "vehicle_sil_project: 1\npaths:\n  scenarios: [" + ", ".join(f"d{i}" for i in range(33)) + "]\n",
+        "invalid",
+    ),
+    ("empty scenarios string", "vehicle_sil_project: 1\npaths:\n  scenarios: ''\n", "invalid"),
+    ("whitespace-only scenarios string", "vehicle_sil_project: 1\npaths:\n  scenarios: '   '\n", "invalid"),
+    ("numeric scenario entry", "vehicle_sil_project: 1\npaths:\n  scenarios: [123]\n", "invalid"),
+    ("mapping scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: {a: b}\n", "invalid"),
+    ("non-string dashboard", "vehicle_sil_project: 1\npaths:\n  dashboard: 42\n", "invalid"),
+    ("non-string recordings", "vehicle_sil_project: 1\npaths:\n  recordings: true\n", "invalid"),
+    ("non-string simulation", "vehicle_sil_project: 1\nsimulation: []\n", "invalid"),
+    ("non-YAML simulation", "vehicle_sil_project: 1\nsimulation: notes.txt\n", "invalid"),
+    ("non-YAML dashboard", "vehicle_sil_project: 1\npaths:\n  dashboard: notes.txt\n", "invalid"),
+    ("simulation cannot name vehicle-sil.yaml", "vehicle_sil_project: 1\nsimulation: vehicle-sil.yaml\n", "invalid"),
+    ("simulation cannot name VEHICLE-SIL.YAML", "vehicle_sil_project: 1\nsimulation: VEHICLE-SIL.YAML\n", "invalid"),
+    ("dashboard cannot name vehicle-sil.yaml", "vehicle_sil_project: 1\npaths:\n  dashboard: vehicle-sil.yaml\n", "invalid"),
+    ("parent traversal in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: ../outside\n", "invalid"),
+    ("nested parent traversal in simulation", "vehicle_sil_project: 1\nsimulation: a/../sim.yaml\n", "invalid"),
+    ("dot segment in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: ./scenarios\n", "invalid"),
+    ("trailing slash in recordings", "vehicle_sil_project: 1\npaths:\n  recordings: recordings/\n", "invalid"),
+    ("empty segment in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: scenarios//a\n", "invalid"),
+    ("absolute path in simulation", "vehicle_sil_project: 1\nsimulation: /etc/sim.yaml\n", "invalid"),
+    ("drive letter in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: 'C:/scenarios'\n", "invalid"),
+    ("colon in recordings", "vehicle_sil_project: 1\npaths:\n  recordings: 'rec:stream'\n", "invalid"),
+    ("backslash in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: 'scenarios\\\\common'\n", "invalid"),
+    ("hidden directory in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: .hidden/scenarios\n", "invalid"),
+    ("hidden file in dashboard", "vehicle_sil_project: 1\npaths:\n  dashboard: dashboards/.secret.yaml\n", "invalid"),
+    ("oversized path > 1024 chars", "vehicle_sil_project: 1\nsimulation: " + "a" * 1025 + ".yaml\n", "invalid"),
+]
+
+
+class ProjectSchema(unittest.TestCase):
+    maxDiff = None
+
+    @staticmethod
+    def _import_project_modules():
+        gui_src = str(ROOT / "gui" / "server" / "src")
+        added = gui_src not in sys.path
+        if added:
+            sys.path.insert(0, gui_src)
+        try:
+            from vehicle_sil_gui import paths as gui_paths
+            from vehicle_sil_gui import project as gui_project
+            return gui_paths, gui_project
+        finally:
+            if added and gui_src in sys.path:
+                sys.path.remove(gui_src)
+
+    def test_samples_match_schema_and_project_loader(self):
+        gui_paths, gui_project = self._import_project_modules()
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-project-schema-") as tmp:
+            root = Path(tmp)
+            cfg_root = gui_paths.ConfigRoot(root)
+            for what, text, verdict in PROJECT_SAMPLES:
+                with self.subTest(sample=what, verdict=verdict):
+                    said = problems(PROJECT, load(text))
+                    (root / "vehicle-sil.yaml").write_text(text, encoding="utf-8", newline="\n")
+                    if verdict == "valid":
+                        self.assertEqual(said, [], f"{what}: schema should accept\n{text}")
+                        loaded = gui_project.load_project(cfg_root)
+                        self.assertIsNotNone(loaded, f"{what}: load_project() returned None")
+                    else:
+                        self.assertNotEqual(said, [], f"{what}: schema should refuse\n{text}")
+                        with self.assertRaises(
+                            gui_project.ProjectConfigError,
+                            msg=f"{what}: schema refused it but load_project() accepted it\n{text}",
+                        ):
+                            gui_project.load_project(cfg_root)
+
+    def test_template_project_file_is_valid_and_loads(self):
+        tpl_project = ROOT / "template" / "vehicle-sil.yaml"
+        self.assertTrue(tpl_project.is_file(), "template/vehicle-sil.yaml must exist")
+        text = tpl_project.read_text(encoding="utf-8")
+        self.assertEqual(problems(PROJECT, load(text)), [])
+        gui_paths, gui_project = self._import_project_modules()
+        cfg_root = gui_paths.ConfigRoot(ROOT / "template")
+        loaded = gui_project.load_project(cfg_root)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded.simulation, "simulation.live.yaml")
+        self.assertEqual(loaded.scenarios, ("scenarios",))
+        self.assertIsNone(loaded.dashboard)
+        self.assertIsNone(loaded.recordings)
+        # Verify the configured default simulation resolves as a valid simulation configuration.
+        self.assertEqual(cfg_root.configuration(loaded.simulation).relative, "simulation.live.yaml")
+
+    def test_every_key_is_in_gui_documents(self):
+        gui_pages = pages("gui.md")
+        self.assertEqual(len(gui_pages), 2, "docs/gui.md or docs/ja/gui.md is missing")
+        for path in gui_pages:
+            doc = path.relative_to(ROOT).as_posix()
+            spans = set(re.findall(r"`([^`\n]+)`", path.read_text(encoding="utf-8")))
+            for key in keys_of(PROJECT):
+                self.assertIn(key, spans, f"{doc} has no `{key}`")
+            for key in keys_of(PROJECT["properties"]["paths"]):
+                self.assertIn(f"paths.{key}", spans, f"{doc} has no `paths.{key}`")
 
 
 if __name__ == "__main__":

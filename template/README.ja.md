@@ -183,7 +183,8 @@ Windows では `uv venv` にも `--managed-python` を付けます。run の起�
 | `scenarios/throttle_step.yaml` | スロットルを踏んで、回転数と表示を確認するシナリオです。 |
 | `simulation.dashboard.yaml` | GUI の「変数」の画面の配置です。 |
 | `simulation.live.yaml`、`simulation.live.dashboard.yaml` | ECU を見ながら操作するための設定ファイルと、その画面の配置です。 |
-| `schema/` | 上の 3 種類の YAML の JSON Schema です。 |
+| `vehicle-sil.yaml` | プロジェクト単位の GUI 既定設定（プロジェクトルート相対の `simulation` と `paths.*`、任意）です。 |
+| `schema/` | シミュレーション・シナリオ・ダッシュボード・実行要求・プロジェクト設定ファイル用の JSON Schema です。 |
 | `.agents/skills/` | AI コーディングエージェント向けの利用者公式スキル（`vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`）です。 |
 | `get_tools.py` | ツール（`vehicle_sil_launch` と GUI）を、バージョンと SHA-256 を確認して `tools/` にダウンロードします。 |
 
