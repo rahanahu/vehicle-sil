@@ -57,7 +57,7 @@ from .run_state import (
     validate_write_target,
     variables_ending as _variables_ending,
 )
-from .runtime import LauncherRuntime, RunHandle, RunSpec, ServeRuntime
+from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
 from .source import Source
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
@@ -569,19 +569,17 @@ class RunManager:
         disable = tuple(req.disable or ())
         enable = tuple(req.enable or ())
         manual = tuple(req.manual or ())
-        hot_decision = None
-        if not self.runtime.has_reusable_resident(config.relative, want_control=want_control):
-            checked_stamp = self._configs.stamp(config.relative)
-            inspection = await self._configs.cached_inspection_async(
+
+        async def cached_hot_decision() -> HotDecision | None:
+            inspection = await self._configs.cached_inspection(
                 config.relative,
-                checked_stamp,
                 variant=req.variant,
                 disable=disable,
                 enable=enable,
                 manual=manual,
             )
-            if inspection is not None:
-                hot_decision = inspection.hot
+            return inspection.hot if inspection is not None else None
+
         await self.runtime.prepare(
             config.relative,
             variant=req.variant,
@@ -589,7 +587,7 @@ class RunManager:
             enable=enable,
             manual=manual,
             want_control=want_control,
-            hot_decision=hot_decision,
+            cached_hot_decision=cached_hot_decision,
         )
         return {"instance": self.instance}
 
@@ -644,7 +642,7 @@ class RunManager:
         inspection = (
             None
             if self.runtime.has_reusable_resident(config.relative, want_control=want_control_hint)
-            else await self._configs.cached_inspection_async(
+            else await self._configs.cached_inspection(
                 config.relative,
                 checked_stamp,
                 variant=req.variant,
