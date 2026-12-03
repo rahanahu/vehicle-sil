@@ -187,6 +187,9 @@ export class Connection implements ClientConnection {
   private steadyTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private batchTimer: ReturnType<typeof setTimeout> | undefined;
+  private autoBatchMs: number = BATCH_MS;
+  private batchTimerStartedAt = 0;
+  private batchTimerDeadline = 0;
   private flushQueued = false;
   private flushing = false;
   private flushAgain = false;
@@ -290,10 +293,40 @@ export class Connection implements ClientConnection {
     };
   }
 
+  /**
+   * Adjusts the implicit batching interval when `options.batchMs` was not explicitly set.
+   * Clamped to `[BATCH_MS_MIN, BATCH_MS]`; `null` restores `BATCH_MS`.
+   */
+  setAutoBatchMs(periodMs: number | null): void {
+    if (this.options.batchMs !== undefined) return;
+    const next =
+      periodMs === null ? BATCH_MS : Math.min(BATCH_MS, Math.max(BATCH_MS_MIN, periodMs));
+    if (next === this.autoBatchMs) return;
+    this.autoBatchMs = next;
+    if (this.batchTimer !== undefined && !this.flushQueued && this.pending.length > 0) {
+      const desiredDeadline = this.batchTimerStartedAt + next;
+      if (desiredDeadline < this.batchTimerDeadline) {
+        clearTimeout(this.batchTimer);
+        const remaining = desiredDeadline - Date.now();
+        if (remaining <= 0) {
+          this.batchTimer = undefined;
+          this.batchTimerStartedAt = 0;
+          this.batchTimerDeadline = 0;
+          this.scheduleImmediateFlush();
+        } else {
+          this.batchTimerDeadline = desiredDeadline;
+          this.batchTimer = setTimeout(() => this.flush(), remaining);
+        }
+      }
+    }
+  }
+
   /** Passes on the batched notifications without waiting. Re-entrant calls drain iteratively in order. */
   flush(): void {
     clearTimeout(this.batchTimer);
     this.batchTimer = undefined;
+    this.batchTimerStartedAt = 0;
+    this.batchTimerDeadline = 0;
     this.flushQueued = false;
     if (this.flushing) {
       this.flushAgain = true;
@@ -332,6 +365,8 @@ export class Connection implements ClientConnection {
   private dropPending(): void {
     clearTimeout(this.batchTimer);
     this.batchTimer = undefined;
+    this.batchTimerStartedAt = 0;
+    this.batchTimerDeadline = 0;
     this.flushQueued = false;
     this.flushAgain = false;
     this.pending = [];
@@ -409,14 +444,18 @@ export class Connection implements ClientConnection {
         if (this.lastCloseValue.get() !== null) this.lastCloseValue.set(null);
         if (!current()) return;
         this.pending.push(message);
-        const batchMs = this.options.batchMs ?? BATCH_MS;
+        const batchMs = this.options.batchMs ?? this.autoBatchMs;
         if (batchMs <= 0) {
           this.scheduleImmediateFlush();
         } else {
           if (isImmediateMessage(message)) {
             this.scheduleImmediateFlush();
           }
-          this.batchTimer ??= setTimeout(() => this.flush(), batchMs);
+          if (this.batchTimer === undefined) {
+            this.batchTimerStartedAt = Date.now();
+            this.batchTimerDeadline = this.batchTimerStartedAt + batchMs;
+            this.batchTimer = setTimeout(() => this.flush(), batchMs);
+          }
         }
       },
       close: (code, reason) => {

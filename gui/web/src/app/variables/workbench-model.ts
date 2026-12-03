@@ -144,6 +144,41 @@ export function storePins(win: Window | null | undefined, pins: ReadonlySet<stri
 }
 
 /**
+ * Orders live variable peers to match the participant declaration order from
+ * `session.check.participants` (`simulation.yaml` order), appending any peers
+ * not present in `participantNames` in their original (connection) order.
+ */
+export function orderPeersByParticipants(
+  peers: readonly VariablePeer[],
+  participantNames: readonly string[] | null | undefined,
+): readonly VariablePeer[] {
+  if (!participantNames || participantNames.length === 0 || peers.length <= 1) {
+    return peers;
+  }
+  const rank = new Map<string, number>();
+  participantNames.forEach((name, idx) => {
+    if (!rank.has(name)) rank.set(name, idx);
+  });
+  const ordered = peers.map((peer, index) => ({
+    peer,
+    index,
+    order: rank.get(peer.name) ?? Number.MAX_SAFE_INTEGER,
+  }));
+  ordered.sort((a, b) => a.order - b.order || a.index - b.index);
+  return ordered.map((entry) => entry.peer);
+}
+
+/**
+ * Counts displayed controls in a dense ECU group using the same basis as `countItems`
+ * in Standard view (variable rows + optional `ecu.connected` toggle + per-bus gates).
+ */
+export function countDenseGroupItems(
+  group: Pick<DenseEcuGroup, 'items' | 'connection' | 'busGates'>,
+): number {
+  return group.items.length + (group.connection ? 1 : 0) + group.busGates.length;
+}
+
+/**
  * Collects distinct participant ECU names in display order from live variable peers and any
  * additional peers referenced by a custom dashboard spec.
  */
@@ -318,10 +353,17 @@ export function filterDenseGroups(
 
   const filteredGroups: DenseEcuGroup[] = [];
   for (const group of groups) {
-    total += group.items.length;
+    total += countDenseGroupItems(group);
     if (options.selectedEcu !== null && group.peer !== options.selectedEcu) continue;
 
     const queryMatched = group.items.filter((item) => matchesDenseQuery(item, words));
+    const matchedConnection =
+      group.connection !== null && matchesConnectionQuery(group, words) ? group.connection : null;
+    const matchedBusGates = group.busGates.filter((gate) => matchesBusGateQuery(gate, words));
+    const matchedBuiltinCount = (matchedConnection ? 1 : 0) + matchedBusGates.length;
+
+    all += matchedBuiltinCount;
+    input += matchedBuiltinCount;
     for (const item of queryMatched) {
       all += 1;
       if (item.info.writable) input += 1;
@@ -333,20 +375,19 @@ export function filterDenseGroups(
     const items = queryMatched.filter((item) =>
       matchesWorkbenchFilter(item, options.filter, options.pins, options.changed),
     );
-    shown += items.length;
-    const matchedBusGates = group.busGates.filter((gate) => matchesBusGateQuery(gate, words));
-    const keepConnectionOnly =
-      group.connection !== null &&
-      (options.filter === 'all' || options.filter === 'input') &&
-      matchesConnectionQuery(group, words);
-    const keepBusGatesOnly =
-      matchedBusGates.length > 0 && (options.filter === 'all' || options.filter === 'input');
-    if (items.length > 0 || keepConnectionOnly || keepBusGatesOnly) {
-      filteredGroups.push({
-        ...group,
-        busGates: words.length > 0 ? matchedBusGates : group.busGates,
-        items,
-      });
+    const includeBuiltins = options.filter === 'all' || options.filter === 'input';
+    const visibleConnection = includeBuiltins ? matchedConnection : null;
+    const visibleBusGates = includeBuiltins ? matchedBusGates : [];
+    const nextGroup: DenseEcuGroup = {
+      ...group,
+      connection: visibleConnection,
+      busGates: visibleBusGates,
+      items,
+    };
+    const groupShown = countDenseGroupItems(nextGroup);
+    shown += groupShown;
+    if (groupShown > 0) {
+      filteredGroups.push(nextGroup);
     }
   }
 

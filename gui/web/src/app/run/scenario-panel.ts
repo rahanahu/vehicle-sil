@@ -349,6 +349,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
     th {
       font: var(--mat-sys-label-medium);
       color: var(--mat-sys-on-surface-variant);
+      white-space: nowrap;
     }
     .text {
       overflow-wrap: anywhere;

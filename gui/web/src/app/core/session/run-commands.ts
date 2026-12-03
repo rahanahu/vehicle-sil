@@ -62,6 +62,10 @@ export class RunCommands {
   /** 開始の応答を待っている間に、止めるよう頼んだ。 */
   readonly stopWhileStarting = computed(() => this.starting() && this.stopping() !== null);
 
+  private readonly activeFileState = signal<string | null>(null);
+  /** Active configuration file selected on the Run or Design page, shared across routes. */
+  readonly activeFile = this.activeFileState.asReadonly();
+
   private readonly draftState = signal<LaunchDraft | null>(null);
   /** Latest configuration file and intent selected on the Run page, if any. */
   readonly launchDraft = this.draftState.asReadonly();
@@ -124,6 +128,11 @@ export class RunCommands {
   /** 待たずに止める（participant を強制終了する）。 */
   forceStop(target?: RunTarget): void {
     this.send('force_stop', () => this.front.run.forceStop(target));
+  }
+
+  /** Update the shared active configuration file selected across Run and Design views. */
+  setActiveFile(file: string | null): void {
+    this.activeFileState.set(file);
   }
 
   /** Publish the Run page's selected file, intent, and whether page validation currently blocks start. */

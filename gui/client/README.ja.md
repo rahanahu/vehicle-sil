@@ -36,14 +36,14 @@
 
 パッケージのサブパス（`package.json` の `exports`）:
 
-| import パス                        | 用途                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@vehicle-sil/gui-client`          | 高水準 `connect()` / `createFront()`、`parseServerUrl()`、低水準 `createClient()`、`watch()`、`until()`、`createWaveforms()`、`createVariableEditor()`、`createMomentary()`、`bindMomentary()`、`createCanQueryController()`、`MAX_WINDOW_ROWS`、遅延/キャッシュ付き CAN 補助関数、シナリオパラメーター/ケース補助関数、バス別ゲート補助関数（`busGateWritesForMode`、`computeBusGateState`、`discoverPeerBusGates`、`parseBusGateVariable`）、`DashboardPanelProps`、`ActionError`、`WriteError`、プロトコル型 |
-| `@vehicle-sil/gui-client/elements` | 17 種の `vsil-*` カスタム要素を登録し、`pageIntent`、`setReasonText`、要素クラス、`VsilElementContracts`、書き込みイベント詳細型（`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）を公開                                                                                                                                                                                                                                                                                                     |
-| `@vehicle-sil/gui-client/timeline` | DOM がある環境で `<vehicle-sil-timeline>` を登録し、ヘッドレスのタイムライン解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）と要素・イベント・モデル型を公開（Node でも実行可能）                                                                                                                                                                                                                               |
-| `@vehicle-sil/gui-client/react`    | React 18・19 向けの型専用 JSX 要素宣言（`react` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `@vehicle-sil/gui-client/vue`      | Vue 3 向けの型専用 `GlobalComponents` 宣言（`vue` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `@vehicle-sil/gui-client/svelte`   | Svelte 5 向けの型専用 `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| import パス                        | 用途                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@vehicle-sil/gui-client`          | 高水準 `connect()` / `createFront()`、`parseServerUrl()`、低水準 `createClient()`、`watch()`、`watchVariables()`、`until()`、`createWaveforms()`、`createVariableEditor()`、`createMomentary()`、`bindMomentary()`、`createCanQueryController()`、`MAX_WINDOW_ROWS`、遅延/キャッシュ付き CAN 補助関数、シナリオパラメーター/ケース補助関数、バス別ゲート補助関数（`busGateWritesForMode`、`computeBusGateState`、`discoverPeerBusGates`、`parseBusGateVariable`）、`DashboardPanelProps`、`ActionError`、`WriteError`、プロトコル型 |
+| `@vehicle-sil/gui-client/elements` | 17 種の `vsil-*` カスタム要素を登録し、`pageIntent`、`setReasonText`、要素クラス、`VsilElementContracts`、書き込みイベント詳細型（`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）を公開                                                                                                                                                                                                                                                                                                                         |
+| `@vehicle-sil/gui-client/timeline` | DOM がある環境で `<vehicle-sil-timeline>` を登録し、ヘッドレスのタイムライン解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）と要素・イベント・モデル型を公開（Node でも実行可能）                                                                                                                                                                                                                                                   |
+| `@vehicle-sil/gui-client/react`    | React 18・19 向けの型専用 JSX 要素宣言（`react` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `@vehicle-sil/gui-client/vue`      | Vue 3 向けの型専用 `GlobalComponents` 宣言（`vue` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `@vehicle-sil/gui-client/svelte`   | Svelte 5 向けの型専用 `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 - **開発サーバー（Vite、`ng serve` など）**: `/api/`、`/vsil/`、`/ws` を `vehicle-sil-gui` へプロキシし、`--dev-origin http://127.0.0.1:<port>` 付きで起動します（ローカル開発では `--no-auth` も併用できます。[docs/ja/gui.md](../../docs/ja/gui.md#開発サーバーを使う) の「開発サーバーを使う」）。
 
@@ -58,16 +58,16 @@
 
 3 つのオプションはすべて camelCase に統一されています（`ConnectOptions` は `ClientOptions` に `waitForSync` を加えた型）:
 
-| オプション                  | 型・範囲                                   | 既定値                                                      | 用途                                                                                                                                             |
-| --------------------------- | ------------------------------------------ | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `baseUrl`                   | `string`（オプション指定時は必須）         | `connect()` ではサーバーのルート                            | GUI サーバーのルート URL（`http://127.0.0.1:<port>/`）。`#token=...` を含む場合は `parseServerUrl()` で自動分離（矛盾する `token` 指定はエラー） |
-| `token`                     | `string \| null \| (() => string \| null)` | `connect()` では `takeToken(window)`                        | `#token=...` のトークン。`--no-auth` サーバーでは省略または `null`                                                                               |
-| `waitForSync`               | `boolean`（`ConnectOptions` のみ）         | `false`                                                     | `true` のとき、`connect()` は `loadApp()` の後に `front.synced()` の完了まで待ってから解決する                                                   |
-| `origin`                    | `string`                                   | Node では `baseUrl` の origin、ブラウザ / Worker では未指定 | `Origin` ヘッダーの上書き（ブラウザや Web Worker では渡さない）                                                                                  |
-| `answerTimeoutMs`           | 有限 `number > 0`                          | `5000`（`ANSWER_TIMEOUT_MS`）                               | 時間コマンド応答、`front.synced()` の既定タイムアウト、および `run`/`time`/`write` の初回 WS 同期の待機上限                                      |
-| `batchMs`                   | 有限 `number` `0..1000`                    | `100`（`BATCH_MS`）                                         | 受信 WebSocket 通知のバッチ間隔（`0` はマイクロタスクでフラッシュ。制御フレーム `synced`、`operation`、`error`、`command` は常に即時フラッシュ） |
-| `watchPeriodMs`             | 有限 `number` `20..60_000`                 | `100`（`WATCH_PERIOD_MS`）                                  | 変数 watch の既定ポーリング間隔（`WATCH_PERIODS_MS` へ切り下げてサーバー上限内に丸める）                                                         |
-| `http`, `socket`, `onError` | トランスポート / エラー受け                | `fetch`、`WebSocket`、`console.error`                       | 通信差し替え、購読者例外の受け口                                                                                                                 |
+| オプション                  | 型・範囲                                   | 既定値                                                       | 用途                                                                                                                                                                                                                                                                                    |
+| --------------------------- | ------------------------------------------ | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `baseUrl`                   | `string`（オプション指定時は必須）         | `connect()` ではサーバーのルート                             | GUI サーバーのルート URL（`http://127.0.0.1:<port>/`）。`#token=...` を含む場合は `parseServerUrl()` で自動分離（矛盾する `token` 指定はエラー）                                                                                                                                        |
+| `token`                     | `string \| null \| (() => string \| null)` | `connect()` では `takeToken(window)`                         | `#token=...` のトークン。`--no-auth` サーバーでは省略または `null`                                                                                                                                                                                                                      |
+| `waitForSync`               | `boolean`（`ConnectOptions` のみ）         | `false`                                                      | `true` のとき、`connect()` は `loadApp()` の後に `front.synced()` の完了まで待ってから解決する                                                                                                                                                                                          |
+| `origin`                    | `string`                                   | Node では `baseUrl` の origin、ブラウザ / Worker では未指定  | `Origin` ヘッダーの上書き（ブラウザや Web Worker では渡さない）                                                                                                                                                                                                                         |
+| `answerTimeoutMs`           | 有限 `number > 0`                          | `5000`（`ANSWER_TIMEOUT_MS`）                                | 時間コマンド応答、`front.synced()` の既定タイムアウト、および `run`/`time`/`write` の初回 WS 同期の待機上限                                                                                                                                                                             |
+| `batchMs`                   | 有限 `number` `0..1000`                    | `100`（`BATCH_MS`）。より短い watch の `periodMs` へ自動追従 | 受信 WebSocket 通知のバッチ間隔（`0` はマイクロタスクでフラッシュ。制御フレーム `synced`、`operation`、`error`、`command` は常に即時フラッシュ）。省略時は有効な変数 watch の最短周期（上限 `BATCH_MS`）へ自動短縮し、解除で `100` ms に復帰する。明示指定した `batchMs` は上書きしない |
+| `watchPeriodMs`             | 有限 `number` `20..60_000`                 | `100`（`WATCH_PERIOD_MS`）                                   | 変数 watch の既定ポーリング間隔（`WATCH_PERIODS_MS` へ切り下げてサーバー上限内に丸める）                                                                                                                                                                                                |
+| `http`, `socket`, `onError` | トランスポート / エラー受け                | `fetch`、`WebSocket`、`console.error`                        | 通信差し替え、購読者例外の受け口                                                                                                                                                                                                                                                        |
 
 未知のキーや旧 snake_case キー（`base_url`、`timeout_ms` など）は実行時に `ActionError('unknown-field', ..., 'refused')` で即拒否されます。
 
@@ -108,7 +108,7 @@ try {
   - `run`: `'none' | 'starting' | 'waiting' | 'running' | 'paused' | 'stopping' | 'ended' | 'crashed'`。
   - `result`: `run` が `'ended'` または `'crashed'` のとき `{ end, scenario, ok, message }`。
   - `problem`: `{ code, message } | null` — 接続エラーを最優先し、それ以外はランチャー異常終了・実行失敗・直近の操作失敗のうち最新のもの（変数書き込み失敗は `variable.get().problem` に出ます）。
-- **`clock`**: `{ sim_ms, speed, actual_speed, pacing }`（`pacing`: `'not-paced' | 'on-time' | 'late'`）。`sim_ms` は頻繁に更新されるため `status` から分離しています。
+- **`clock`**: `{ sim_ms, speed, actual_speed, pacing }`（`pacing`: `'not-paced' | 'on-time' | 'late'`）。`sim_ms` は頻繁に更新されるため `status` から分離しています。実行がアクティブな間は、受信した `values` フレームに含まれるより新しい `sim_ms` も取り込むため、高頻度な変数 watch に対して時計表示が遅れません。実行切り替え時にリセットされ、終了・異常終了・後処理中（`finishing`）のセッション時刻を超えることはありません。
 - **`controls`**: `{ start, stop, force_stop, pause, resume, step, run_until, speed, save }`。各項目は `{ ok, reason, caution }` で、`reason` と `caution` は `{ code, message } | null` です。英語の `message` ではなく `code` で分岐してください。全 `controls.*.reason.code` と `caution.code` の網羅表（および `--time-policy` 優先順位・`free` 既定速度）は [docs/ja/gui.md](../../docs/ja/gui.md#操作の理由コード注意コードと---time-policy) の「操作の理由コード・注意コードと `--time-policy`」を参照してください。
 
 ### `run`、`time`、`until()`
@@ -155,7 +155,7 @@ stop();
 - **`write(value, options?): Promise<WriteResult>`**: `enqueue(value, options).then((q) => q.applied({ timeoutMs, signal }))` の糖衣です。`applied()` が仮想時間ステップでの適用を待つため、`paused` 中に `await throttle.write(...)` を待つと仮想時間が進むまで完了しません。一時停止中は `enqueue()` → `step()` / `runUntil()` → `applied()` の順で使ってください（下のレシピ 3）。
 - **`FrontWriteOptions`**: `{ atMs?, late?: 'reject' | 'apply', timeoutMs?, keepalive?, signal? }`。未知のキーは即座に `ActionError('unknown-field', ..., 'refused')` で拒否されます。
 - **仮想時間連動ウォッチドッグ（`timeoutMs`）**: 既定 `WRITE_TIMEOUT_MS`（10,000 ms）。`0` より大きい有限の数値である必要があります（`Infinity` は `invalid-argument` で拒否されます）。接続が健全で対象 ECU が接続中かつ実行が `paused` または `holding` の間はウォッチドッグが**一時停止**するため、一時停止中の書き込みやマルチレート予約 `atMs` 書き込みが誤タイムアウトしません（一時停止中の実時間上限が必要なら `signal: AbortSignal.timeout(ms)` を渡します）。実行中は低速再生（`speed < 1`）に合わせて予算を拡大し `sim_ms` が進むたびにリセットされる一方、WS 切断・ECU 切断・仮想時間停止時は有限時間で確実に reject します。
-- **ポーリング周期と責務境界**: 最初の `subscribe()` で watch が始まり、最後の解除で止まります（`close()` はありません）。`{ periodMs }` を渡すと購読中のみ最短周期へ昇格し、解除で元の周期へ戻ります。`watchPeriodMs` / `periodMs` を `20` ms（`batchMs: 16` または `0`）にするとライブ UI の応答性が上がりますが、最新値ポーリングは 20 ms 未満のパルスの捕捉を保証**しません**。ステップ精度の決定論的記録には `--timeline` または `Spy` を使ってください（[docs/ja/gui.md](../../docs/ja/gui.md#ライブポーリングと決定論的記録の使い分け) の「ライブポーリングと決定論的記録の使い分け」）。
+- **ポーリング周期と責務境界**: 最初の `subscribe()` で watch が始まり、最後の解除で止まります（`close()` はありません）。`{ periodMs }` を渡すと購読中のみ最短周期へ昇格し、解除で元の周期へ戻ります。`batchMs` を省略した接続では、WebSocket バッチ間隔も有効な watch の最短周期（最小 `20` ms）へ自動追従し、watch 終了で `100` ms に戻ります。`watchPeriodMs` / `periodMs` を `20` ms にするとライブ UI の応答性が上がりますが、最新値ポーリングは 20 ms 未満のパルスの捕捉を保証**しません**。ステップ精度の決定論的記録には `--timeline` または `Spy` を使ってください（[docs/ja/gui.md](../../docs/ja/gui.md#ライブポーリングと決定論的記録の使い分け) の「ライブポーリングと決定論的記録の使い分け」）。
 - **保持入力と再入注意**: `pagehide` からの解除書き込みには `{ keepalive: true }` を渡し、`subscribe()` コールバック内で無防備な再入書き込みを行わないでください（[docs/ja/gui.md](../../docs/ja/gui.md#保持入力切断復帰バス観測) の「保持入力・切断復帰・バス観測」）。
 
 ### 外部接続と構成ファイルのテキスト編集
@@ -165,6 +165,7 @@ stop();
 
 ### 再利用可能なビュー補助関数・カスタムパネル・タイムライン解析
 
+- **複数変数の同期購読（`watchVariables`）**: `watchVariables(front, refs, listener, { periodMs?, immediate? }?)` は、名前付きマップで指定した `"ECU.variable"` 文字列や `{ peer, name }` 参照群を**1 本**の内部 watch 購読にまとめ、1 回の `values` フレームごとに `{ sim_ms, paused, values, views }`（型 `VariableGroupSnapshot<T>`）で `listener(snapshot)` を 1 回だけ呼び出します。変数間の描画ティアリングやコールバック順依存を防ぎます。既定で登録直後に 1 回同期呼び出しし（`immediate: true`）、べき等な `stop()` を返します。Node 22+ 対応かつ tree-shaking 可能です。
 - **ライブ波形（`createWaveforms`）**: `createWaveforms(frontOrClient, options?)` は `Front` と `GuiClient` のどちらでも受け取り、選択順でリングバッファー履歴（既定 600 点/信号）を保持します。`waves.setSignals(refs)` には `"ECU.variable"` 文字列または `{ peer, name }` の `VariableRef` を渡せます。
 - **型付き変数エディター（`createVariableEditor`）**: `createVariableEditor(front, ref, { periodMs?, visible? }?)` は `"ECU.variable"` または `{ peer, name }` に型付きエディターを接続し、数値・真偽値・列挙値の書き込みを `VariableInfo` に照らして検証します（`visible` の既定値は `false`。`editor.setVisible(true)` または `{ visible: true }` で購読を開始し、終了時に `editor.close()` を呼びます）。
 - **モーメンタリ操作（`createMomentary`、`bindMomentary`）**: `createMomentary(front, ref, { on?, off?, allowWhilePaused?, releaseOnReconnect?, periodMs?, onError? }?)` は DOM 非依存の `MomentaryControl`（`state`、`press(source?)`、`release(source?, { keepalive? }?)`、`releaseAll({ keepalive? }?)`、`close()`）を提供し、複数入力ソースの参照カウント、単一スロット直列化 `enqueue()` 書き込み（高速タップ時の HTTP 追い越しや一時停止中のハングを防止）、一時停止・終了時の安全解放、`pagehide` の `keepalive: true` バイパス、および同一実行への再接続補償を行います。ブラウザでは `bindMomentary(control, element, { activeClass?, syncDisabled?, releaseOnPageExit?, pointerCapture?, keys?, keyTarget?, shouldHandleKey? }?)` がポインターキャプチャ、キーボード操作、`blur` / `visibilitychange` / `pagehide`、`active` / `disabled` 同期を配線し、冪等な `unbind()` 関数を返します（下のレシピ 6）。
@@ -289,28 +290,30 @@ try {
 }
 ```
 
-### 5. ライブポーリング周期の調整（`watchPeriodMs`、`batchMs`、`subscribe({ periodMs })`）
+### 5. ライブポーリング周期の調整と複数変数の同期購読（`watchVariables`、`periodMs`、`batchMs`）
 
-既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。高応答なゲージやアニメーション向けには、`connect()` の `watchPeriodMs` / `batchMs` を下げるか、特定変数の購読中だけ短縮します:
+既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。`batchMs` を省略した接続（`--web` 画面での `await connect()` を含む）では、より短い周期（`{ periodMs: 20 }`）の watch を開くと WebSocket バッチ間隔も自動で短縮し、watch を閉じると 100 ms に戻ります。複数変数を 1 フレーム 1 スナップショットでティアリングなく受け取るには `watchVariables()` を使います:
 
 ```ts
-import { connect } from '@vehicle-sil/gui-client';
+import { connect, watchVariables } from '@vehicle-sil/gui-client';
 
-const client = await connect({
-  baseUrl: 'http://127.0.0.1:8765/',
-  token,
-  watchPeriodMs: 100, // ほとんどの変数の既定周期
-  batchMs: 16, // 受信 WebSocket フレームを約 60 Hz でフラッシュ
-});
+// batchMs を省略すると、下の watch が有効な間だけ自動で 20 ms バッチへ短縮される
+const client = await connect();
 
-// このパネルを表示中だけ engine.speed を 20 ms 周期へ昇格する
-const stop = client.variable('Engine.engine.speed').subscribe(
-  (view) => {
-    if (view.value !== null) console.log(view.sim_ms, view.text, view.unit);
+const stop = watchVariables(
+  client,
+  {
+    speed: 'Engine.engine.speed',
+    throttle: 'Engine.engine.throttle',
+  },
+  ({ sim_ms, paused, values, views }) => {
+    if (values.speed !== null) {
+      console.log(sim_ms, paused, views.speed.text, views.speed.unit, values.throttle);
+    }
   },
   { periodMs: 20 },
 );
-// stop() を呼ぶと自動的に元の遅い周期へ戻る
+// stop() を呼ぶと購読が解除され、既定の 100 ms バッチへ自動的に戻る
 ```
 
 ### 6. モーメンタリ UI ボタン（`true -> false`）と `paused` / `running` 状態の扱い
