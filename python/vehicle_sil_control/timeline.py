@@ -1724,17 +1724,26 @@ class Timeline:
             max_ms = t_ms if max_ms is None else max(max_ms, t_ms)
 
         drop_by_net: dict[str, Mapping[str, Any]] = {}
+        extra_dropped = 0
+        extra_untimed = 0
         for d in self._limits.get("can_dropped") or []:
-            if isinstance(d, Mapping) and isinstance(d.get("network"), str):
+            if not isinstance(d, Mapping):
+                continue
+            if isinstance(d.get("network"), str):
                 net = d["network"]
                 if net not in net_counts:
                     net_order.append(net)
                     net_counts[net] = 0
                 drop_by_net[net] = d
+            else:
+                if _is_strict_int(d.get("dropped")) and d["dropped"] > 0:
+                    extra_dropped += d["dropped"]
+                if _is_strict_int(d.get("untimed_dropped")) and d["untimed_dropped"] > 0:
+                    extra_untimed += d["untimed_dropped"]
 
         networks_out: list[dict[str, Any]] = []
-        total_dropped = 0
-        total_untimed = 0
+        total_dropped = extra_dropped
+        total_untimed = extra_untimed
         for net in net_order:
             d = drop_by_net.get(net, {})
             drp = d.get("dropped", 0) if _is_strict_int(d.get("dropped")) else 0
@@ -1825,6 +1834,7 @@ class Timeline:
         bucket_count: int = 120,
         scan_limit_chunks: int | None = None,
         after_seq: int | None = None,
+        exact: bool = False,
     ) -> dict[str, Any]:
         """Compute time-bucket CAN frame density across ``[from_ms, to_ms]`` / ``[from_ns, to_ns]``.
 
@@ -1837,6 +1847,8 @@ class Timeline:
             raise TimelineError(f"after_seq must be a non-negative integer, got {after_seq!r}")
         if scan_limit_chunks is not None and (not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0):
             raise TimelineError(f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}")
+        if not isinstance(exact, bool):
+            raise TimelineError(f"exact must be a bool, got {exact!r}")
         if from_ns is not None and from_ms is not None:
             raise TimelineError("cannot specify both from_ns and from_ms")
         if to_ns is not None and to_ms is not None:
@@ -1904,6 +1916,7 @@ class Timeline:
                     bucket_count=bucket_count,
                     scan_limit_chunks=scan_limit_chunks,
                     after_seq=after_seq,
+                    exact=exact,
                 )
             except CanLogError as exc:
                 raise TimelineError(str(exc)) from exc
@@ -1914,7 +1927,12 @@ class Timeline:
         latest_ns = retention["latest_at_ns"]
         range_from_ns = explicit_from_ns if explicit_from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
         range_to_ns = explicit_to_ns if explicit_to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
-        if range_from_ns > range_to_ns:
+        if (
+            retention["retained_frames"] == 0
+            or oldest_ns is None
+            or latest_ns is None
+            or range_from_ns > range_to_ns
+        ):
             return {
                 "retention": retention,
                 "from_ns": range_from_ns,
@@ -2081,7 +2099,58 @@ class Timeline:
             )
             return res
 
+        summary = self._inline_can_summary()
+        retention = summary["retention"]
+        known_nets = [n["name"] for n in summary["networks"]]
         need_j1939 = pgn is not None or sa is not None or da is not None or da_kind is not None
+
+        req_min_seq = (after_seq + 1) if after_seq is not None else 1
+        req_max_seq = (before_seq - 1) if before_seq is not None else None
+        impossible = req_max_seq is not None and req_min_seq > req_max_seq
+        if need_j1939 and extended is False:
+            impossible = True
+        if can_id is not None and extended is False and can_id > 0x7FF:
+            impossible = True
+        if da is not None and da_kind is not None:
+            if da_kind == "none":
+                impossible = True
+            elif da_kind == "global" and da != 0xFF:
+                impossible = True
+            elif da_kind == "specific" and da == 0xFF:
+                impossible = True
+        if net_filter is not None and not (net_filter & set(known_nets)):
+            impossible = True
+
+        if impossible:
+            return {
+                "retention": retention,
+                "networks": known_nets,
+                "items": [],
+                "total": 0,
+                "limit": limit,
+                "truncated": False,
+                "has_more": False,
+                "scan_limited": False,
+                "cursor_seq": None,
+                "scanned_chunks": 0,
+                "skipped_chunks": 0,
+                "total_chunks_in_range": 0,
+                "requested_evicted": False,
+            }
+
+        requested_evicted = False
+        if retention["dropped_frames"] > 0:
+            if retention["retained_frames"] == 0:
+                if (
+                    (after_seq is not None and after_seq < retention["total_frames"])
+                    or before_seq is not None
+                    or start is not None
+                ):
+                    requested_evicted = True
+            else:
+                if start is not None and retention["oldest_ms"] is not None and start < retention["oldest_ms"]:
+                    requested_evicted = True
+
         matched: list[dict[str, Any]] = []
         for idx, fr in enumerate(self._can_frames):
             seq = idx + 1
@@ -2121,7 +2190,6 @@ class Timeline:
             item["at_ns"] = int(round(item["at_ms"] * 1_000_000))
             matched.append(item)
 
-        summary = self._inline_can_summary()
         total = len(matched)
         has_more = total > limit
         if direction == "backward":
@@ -2131,8 +2199,8 @@ class Timeline:
             items = matched[:limit]
             cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
         return {
-            "retention": summary["retention"],
-            "networks": [n["name"] for n in summary["networks"]],
+            "retention": retention,
+            "networks": known_nets,
             "items": items,
             "total": total,
             "limit": limit,
@@ -2143,7 +2211,7 @@ class Timeline:
             "scanned_chunks": 0,
             "skipped_chunks": 0,
             "total_chunks_in_range": 0,
-            "requested_evicted": False,
+            "requested_evicted": requested_evicted,
         }
 
     def diff(

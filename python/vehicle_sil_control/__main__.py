@@ -435,7 +435,10 @@ def _print_timeline_can_summary(data: dict[str, Any]) -> None:
 
 def _print_timeline_can_buckets(data: dict[str, Any]) -> None:
     buckets = data.get("buckets", [])
-    status = "complete" if data.get("complete", True) else f"partial (cursor_seq={data.get('cursor_seq')})"
+    parts = ["complete" if data.get("complete", True) else f"partial (cursor_seq={data.get('cursor_seq')})"]
+    if data.get("approximate"):
+        parts.append("approximate")
+    status = ", ".join(parts)
     print(
         f"can_buckets ({len(buckets)}, {_fmt_num_ms(data.get('from_ms'))}..{_fmt_num_ms(data.get('to_ms'))}, {status}):"
     )
@@ -680,6 +683,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="aggregate matching CAN frames into N time buckets (1..500)",
     )
+    tp.add_argument(
+        "--exact",
+        action="store_true",
+        default=False,
+        help="with --buckets, decode every chunk for exact counts instead of header-level approximation",
+    )
     _add_json_flag(tp)
 
     tp = tl_sub.add_parser("diff", help="compare two timeline files over their common time range")
@@ -787,6 +796,8 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
                     raise ValueError(
                         f"--da-kind global only matches destination address 0xFF (conflicts with --da {args.da})"
                     )
+            if args.exact and args.buckets is None:
+                raise ValueError("--exact can only be used with --buckets")
             extended: bool | None = True if args.extended else (False if args.standard else None)
             if _is_can_log_file(args.file):
                 with CanLogReader(args.file) as reader:
@@ -806,6 +817,7 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
                             bucket_count=args.buckets,
                             scan_limit_chunks=args.scan_limit_chunks,
                             after_seq=args.after_seq,
+                            exact=args.exact,
                         )
                     else:
                         result = reader.query(
@@ -849,6 +861,7 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
                             bucket_count=args.buckets,
                             scan_limit_chunks=args.scan_limit_chunks,
                             after_seq=args.after_seq,
+                            exact=args.exact,
                         )
                     else:
                         result = tl.can_frames(

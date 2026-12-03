@@ -591,20 +591,72 @@ class CanTraceStore:
         retention = self._retention_dict()
         oldest_seq = retention["oldest_seq"]
         oldest_at_ns = retention["oldest_at_ns"]
-        requested_evicted = False
-        if retention["dropped_frames"] > 0 and oldest_seq > 1:
-            if after_seq is not None and after_seq < oldest_seq - 1:
-                requested_evicted = True
-            if before_seq is not None and before_seq <= oldest_seq:
-                requested_evicted = True
-            if from_ns is not None and oldest_at_ns is not None and from_ns < oldest_at_ns:
-                requested_evicted = True
 
         net_set = set(networks) if networks is not None else None
         id_set = set(can_ids) if can_ids is not None else None
         pgn_set = set(pgns) if pgns is not None else None
         sa_set = set(sas) if sas is not None else None
         da_set = set(das) if das is not None else None
+
+        req_min_seq = (after_seq + 1) if after_seq is not None else 1
+        req_max_seq = (before_seq - 1) if before_seq is not None else None
+        impossible = (
+            (before_seq is not None and before_seq <= 0)
+            or (req_max_seq is not None and req_min_seq > req_max_seq)
+            or (from_ns is not None and to_ns is not None and from_ns > to_ns)
+        )
+        need_j1939 = pgn_set is not None or sa_set is not None or da_set is not None or da_kind is not None
+        if need_j1939 and extended is False:
+            impossible = True
+        if net_set is not None and not any(n in self._net_to_idx for n in net_set):
+            impossible = True
+        if id_set is not None and (len(id_set) == 0 or (extended is False and all(cid > 0x7FF for cid in id_set))):
+            impossible = True
+        if pgn_set is not None and len(pgn_set) == 0:
+            impossible = True
+        if sa_set is not None and len(sa_set) == 0:
+            impossible = True
+        if da_set is not None and len(da_set) == 0:
+            impossible = True
+        if da_set and da_kind is not None:
+            if da_kind == "none":
+                impossible = True
+            elif da_kind == "global" and 0xFF not in da_set:
+                impossible = True
+            elif da_kind == "specific" and all(d == 0xFF for d in da_set):
+                impossible = True
+
+        if impossible:
+            return {
+                "retention": retention,
+                "networks": list(self._networks),
+                "items": [],
+                "has_more": False,
+                "scan_limited": False,
+                "cursor_seq": None,
+                "scanned_chunks": 0,
+                "skipped_chunks": 0,
+                "total_chunks_in_range": 0,
+                "requested_evicted": False,
+            }
+
+        requested_evicted = False
+        if retention["dropped_frames"] > 0:
+            if retention["retained_frames"] == 0:
+                max_seen_seq = max(self._latest_seq, retention["total_frames"], retention["dropped_frames"])
+                if (
+                    (after_seq is not None and after_seq < max_seen_seq)
+                    or before_seq is not None
+                    or from_ns is not None
+                ):
+                    requested_evicted = True
+            elif oldest_seq > 1:
+                if after_seq is not None and after_seq < oldest_seq - 1:
+                    requested_evicted = True
+                if before_seq is not None and before_seq <= oldest_seq:
+                    requested_evicted = True
+                if from_ns is not None and oldest_at_ns is not None and from_ns < oldest_at_ns:
+                    requested_evicted = True
 
         matched: list[dict[str, Any]] = []
         for seq, (entry, _) in self._frames.items():
@@ -676,7 +728,7 @@ class CanTraceStore:
         latest_ns = retention["latest_at_ns"]
         range_from_ns = from_ns if from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
         range_to_ns = to_ns if to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
-        if range_from_ns > range_to_ns:
+        if not self._frames or oldest_ns is None or latest_ns is None or range_from_ns > range_to_ns:
             return {
                 "retention": retention,
                 "from_ns": range_from_ns,

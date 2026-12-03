@@ -1233,7 +1233,18 @@ class TimelineCliSubprocessTest(unittest.TestCase):
 
                 r_bk = self._run_cli_s("timeline", "can", target, "--buckets", "5", "--json")
                 self.assertEqual(r_bk.returncode, 0, r_bk.stderr)
-                self.assertEqual(sum(x["count"] for x in json.loads(r_bk.stdout)["buckets"]), 4)
+                bk_json = json.loads(r_bk.stdout)
+                self.assertTrue(bk_json["approximate"])
+                self.assertEqual(sum(x["count"] for x in bk_json["buckets"]), 4)
+
+                r_bk_exact = self._run_cli_s("timeline", "can", target, "--buckets", "5", "--exact", "--json")
+                self.assertEqual(r_bk_exact.returncode, 0, r_bk_exact.stderr)
+                bk_exact_json = json.loads(r_bk_exact.stdout)
+                self.assertFalse(bk_exact_json["approximate"])
+                self.assertEqual(sum(x["count"] for x in bk_exact_json["buckets"]), 4)
+
+                r_bad_exact = self._run_cli_s("timeline", "can", target, "--exact", "--json")
+                self.assertEqual(r_bad_exact.returncode, 2)
 
                 r_bk_txt = self._run_cli_s("timeline", "can", target, "--buckets", "5")
                 self.assertEqual(r_bk_txt.returncode, 0, r_bk_txt.stderr)
@@ -1643,6 +1654,24 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         q_zero = tl.can_frames(limit=0)
         self.assertTrue(q_zero["has_more"])
         self.assertIsNone(q_zero["cursor_seq"])
+
+        # Inline all-evicted timeline (limits.can_dropped > 0, can_frames == []) matches CanLogReader requested_evicted.
+        for drop_entry in ({"network": "CAN_A", "dropped": 143}, {"dropped": 143}):
+            ev_tl = Timeline.from_dict(
+                _minimal_timeline(can_frames=[], limits={"dropped": [], "can_dropped": [drop_entry]})
+            )
+            self.assertEqual(ev_tl.can_summary()["retention"]["dropped_frames"], 143)
+            self.assertTrue(ev_tl.can_frames(after_seq=0)["requested_evicted"])
+            self.assertTrue(ev_tl.can_frames(after_seq=142)["requested_evicted"])
+            self.assertTrue(ev_tl.can_frames(before_seq=50, direction="backward")["requested_evicted"])
+            self.assertTrue(ev_tl.can_frames(from_ms=0.0)["requested_evicted"])
+            self.assertFalse(ev_tl.can_frames()["requested_evicted"])
+            self.assertFalse(ev_tl.can_frames(after_seq=143)["requested_evicted"])
+            self.assertFalse(ev_tl.can_frames(after_seq=(1 << 64) - 1)["requested_evicted"])
+            self.assertFalse(ev_tl.can_frames(before_seq=1, direction="backward")["requested_evicted"])
+            self.assertFalse(ev_tl.can_frames(after_seq=50, before_seq=10)["requested_evicted"])
+            self.assertFalse(ev_tl.can_frames(da=0x10, da_kind="none", from_ms=0.0)["requested_evicted"])
+            self.assertEqual(ev_tl.can_buckets(bucket_count=5)["buckets"], [])
 
 
 class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
