@@ -25,7 +25,7 @@ from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
-from .can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits, parse_can_query_params
+from .can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits, CanTraceStore, parse_can_query_params
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
 from .contracts import PrepareRequest, RunRequest, StopSessionRequest
 from .hub import Hub, encode
@@ -322,16 +322,36 @@ class RunManager:
         return path
 
     def _find_run_by_id(self, run_id: str) -> Run | None:
-        if self.current is not None and self.current.session.id == run_id:
+        if (
+            self.current is not None
+            and self.current.session.id == run_id
+            and not self.current.session.staged
+            and not self.current.session.discarded
+        ):
             return self.current
         for run in self._runs:
-            if run.session.id == run_id:
+            if run.session.id == run_id and not run.session.staged and not run.session.discarded:
                 return run
         return None
 
-    async def _try_live_can_rpc(self, run_id: str, method_name: str, kwargs: dict[str, Any]) -> dict[str, Any] | None:
+    def _can_session_for(self, run_id: str) -> Session | None:
         run = self._find_run_by_id(run_id)
-        if run is None or run.session.state != "running":
+        return run.session if run is not None else None
+
+    async def _try_live_can_rpc(
+        self,
+        run: Run | None,
+        run_id: str,
+        method_name: str,
+        kwargs: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if (
+            run is None
+            or run.session.id != run_id
+            or run.session.staged
+            or run.session.discarded
+            or run.session.state != "running"
+        ):
             return None
         source = run.variables.source
         if source is None:
@@ -360,42 +380,66 @@ class RunManager:
             res.pop("truncated", None)
             return res
 
-    def _has_current_can_session(self, run_id: str) -> bool:
-        return self.session is not None and self.session.id == run_id
-
     @staticmethod
     def _is_missing_timeline_error(exc: BaseException) -> bool:
         return isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError)
+
+    async def _query_can_run(
+        self,
+        run_id: str,
+        *,
+        op: str,
+        rpc_method: str | None,
+        params: dict[str, Any],
+        from_trace: Callable[[CanTraceStore, bool], dict[str, Any]],
+    ) -> dict[str, Any]:
+        # Pin the Run and Session belonging to run_id before any await so a newer run replacing
+        # self.current while RPC/disk I/O is suspended can never leak its session.can_trace here.
+        run = self._find_run_by_id(run_id)
+        session = run.session if run is not None else None
+        if rpc_method is not None:
+            live = await self._try_live_can_rpc(run, run_id, rpc_method, params)
+            if live is not None:
+                return live
+        try:
+            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, op, **params)
+        except CanLogError as exc:
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
+        if disk is not None:
+            return disk
+        if session is not None and session.state == "running":
+            try:
+                return from_trace(session.can_trace, True)
+            except ValueError as exc:
+                raise Refused(400, "invalid-field", str(exc)) from None
+        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
+        if tl_entry is not None:
+            try:
+                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], op, params)
+            except (FileNotFoundError, TimelineError) as exc:
+                if not self._is_missing_timeline_error(exc):
+                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
+            else:
+                if inline["retention"]["total_frames"] > 0 or session is None:
+                    return inline
+        if session is not None:
+            try:
+                return from_trace(session.can_trace, False)
+            except ValueError as exc:
+                raise Refused(400, "invalid-field", str(exc)) from None
+        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
 
     async def get_can_summary(self, run_id: str) -> dict[str, Any]:
         """Returns normalized CAN retention & network summary for ``run_id`` (live RPC -> .canlog -> fallback)."""
         if not run_id:
             raise Refused(400, "invalid-field", "run_id must be a non-empty string")
-        live = await self._try_live_can_rpc(run_id, "can_summary", {})
-        if live is not None:
-            return live
-        try:
-            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "summary")
-        except CanLogError as exc:
-            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
-        if disk is not None:
-            return disk
-        is_current = self._has_current_can_session(run_id)
-        if is_current and self.session is not None and self.session.state == "running":
-            return self.session.can_trace.can_summary(provisional_ring_log=True)
-        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
-        if tl_entry is not None:
-            try:
-                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "summary", {})
-            except (FileNotFoundError, TimelineError) as exc:
-                if not self._is_missing_timeline_error(exc):
-                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
-            else:
-                if inline["retention"]["total_frames"] > 0 or not is_current:
-                    return inline
-        if is_current and self.session is not None:
-            return self.session.can_trace.can_summary()
-        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+        return await self._query_can_run(
+            run_id,
+            op="summary",
+            rpc_method="can_summary",
+            params={},
+            from_trace=lambda trace, provisional: trace.can_summary(provisional_ring_log=provisional),
+        )
 
     async def query_can_frames(self, run_id: str, raw_query: Any) -> dict[str, Any]:
         """Queries filtered, cursor-paged CAN frames for ``run_id`` (live RPC -> .canlog -> fallback)."""
@@ -405,31 +449,13 @@ class RunManager:
             params = parse_can_query_params(raw_query, for_buckets=False)
         except ValueError as exc:
             raise Refused(400, "invalid-field", str(exc)) from None
-        live = await self._try_live_can_rpc(run_id, "query_can_frames", params)
-        if live is not None:
-            return live
-        try:
-            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "query", **params)
-        except CanLogError as exc:
-            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
-        if disk is not None:
-            return disk
-        is_current = self._has_current_can_session(run_id)
-        if is_current and self.session is not None and self.session.state == "running":
-            return self.session.can_trace.query(**params, provisional_ring_log=True)
-        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
-        if tl_entry is not None:
-            try:
-                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "query", params)
-            except (FileNotFoundError, TimelineError) as exc:
-                if not self._is_missing_timeline_error(exc):
-                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
-            else:
-                if inline["retention"]["total_frames"] > 0 or not is_current:
-                    return inline
-        if is_current and self.session is not None:
-            return self.session.can_trace.query(**params)
-        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+        return await self._query_can_run(
+            run_id,
+            op="query",
+            rpc_method="query_can_frames",
+            params=params,
+            from_trace=lambda trace, provisional: trace.query(**params, provisional_ring_log=provisional),
+        )
 
     async def get_can_buckets(self, run_id: str, raw_query: Any) -> dict[str, Any]:
         """Computes CAN frame time-bucket density for ``run_id`` (live RPC -> .canlog -> fallback)."""
@@ -439,64 +465,25 @@ class RunManager:
             params = parse_can_query_params(raw_query, for_buckets=True)
         except ValueError as exc:
             raise Refused(400, "invalid-field", str(exc)) from None
-        live = await self._try_live_can_rpc(run_id, "can_buckets", params)
-        if live is not None:
-            return live
-        try:
-            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "buckets", **params)
-        except CanLogError as exc:
-            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
-        if disk is not None:
-            return disk
-        is_current = self._has_current_can_session(run_id)
-        if is_current and self.session is not None and self.session.state == "running":
-            try:
-                return self.session.can_trace.buckets(**params, provisional_ring_log=True)
-            except ValueError as exc:
-                raise Refused(400, "invalid-field", str(exc)) from None
-        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
-        if tl_entry is not None:
-            try:
-                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "buckets", params)
-            except (FileNotFoundError, TimelineError) as exc:
-                if not self._is_missing_timeline_error(exc):
-                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
-            else:
-                if inline["retention"]["total_frames"] > 0 or not is_current:
-                    return inline
-        if is_current and self.session is not None:
-            try:
-                return self.session.can_trace.buckets(**params)
-            except ValueError as exc:
-                raise Refused(400, "invalid-field", str(exc)) from None
-        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+        return await self._query_can_run(
+            run_id,
+            op="buckets",
+            rpc_method="can_buckets",
+            params=params,
+            from_trace=lambda trace, provisional: trace.buckets(**params, provisional_ring_log=provisional),
+        )
 
     async def get_can_latest(self, run_id: str) -> dict[str, Any]:
         """Computes per-`(network, extended, id)` latest CAN frame summary for ``run_id`` (.canlog -> fallback)."""
         if not run_id:
             raise Refused(400, "invalid-field", "run_id must be a non-empty string")
-        try:
-            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "latest")
-        except CanLogError as exc:
-            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
-        if disk is not None:
-            return disk
-        is_current = self._has_current_can_session(run_id)
-        if is_current and self.session is not None and self.session.state == "running":
-            return self.session.can_trace.latest(provisional_ring_log=True)
-        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
-        if tl_entry is not None:
-            try:
-                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "latest", {})
-            except (FileNotFoundError, TimelineError) as exc:
-                if not self._is_missing_timeline_error(exc):
-                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
-            else:
-                if inline["retention"]["total_frames"] > 0 or not is_current:
-                    return inline
-        if is_current and self.session is not None:
-            return self.session.can_trace.latest()
-        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+        return await self._query_can_run(
+            run_id,
+            op="latest",
+            rpc_method=None,
+            params={},
+            from_trace=lambda trace, provisional: trace.latest(provisional_ring_log=provisional),
+        )
 
     # ------------------------------------------------------------ prepare, start, stop, time, write
 

@@ -6,11 +6,12 @@ import asyncio
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 
-from conftest import is_ended, is_synced
+from conftest import is_ended, is_synced, scaled
 from fake_runtime import DEFAULT_FEATURES, in_process_gui
 from vehicle_sil_gui.can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits, CanTraceStore, check_can_watch
 from vehicle_sil_gui.session import Session
@@ -1547,5 +1548,376 @@ def test_can_trace_query_early_stops_and_ws_can_frames_avoids_spurious_tick_wake
             await run.finish()
 
     asyncio.run(check_no_spurious_wakeup())
+
+
+@pytest.mark.parametrize("pause_at", ["query_can_log", "file_of", "inline_timeline"])
+def test_can_queries_isolated_across_run_switch_during_disk_await(
+    monkeypatch: pytest.MonkeyPatch, pause_at: str
+) -> None:
+    """Mid-flight CAN queries for Run A must never return Run B's data if Run B starts during an await."""
+    from vehicle_sil_gui import contracts as C
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            sock = await g.client.ws()
+            await sock.until(is_synced)
+
+            # Start Run A with distinct network CAN_A and frame ID 0x111
+            st_a, started_a = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st_a == 200
+            rid_a = started_a["run_id"]
+            run_a = g.runtime.runs[-1]
+            await run_a.started.wait()
+            run_a.emit("run_start", run=rid_a, id=1)
+            run_a.emit("can_status", run=rid_a, state="recording", networks=["CAN_A"])
+            run_a.emit(
+                "can_batch",
+                run=rid_a,
+                networks=["CAN_A"],
+                frames=[[5.0, 0, 0x111, 0, 2, "AAAA"]],
+                seqs=[1],
+            )
+            if pause_at == "inline_timeline":
+                assert run_a.spec.timeline is not None
+                run_a.spec.timeline.write_text(
+                    json.dumps({
+                        "vehicle_sil_timeline": 2,
+                        "vehicle_sil": "0.1.0",
+                        "file": "simulation.yaml",
+                        "variant": None,
+                        "params": [],
+                        "time_step_ms": 5,
+                        "scenario": None,
+                        "recorded_to_ms": 10,
+                        "variables": [],
+                        "steps": [],
+                        "series": [],
+                        "lines": [],
+                        "findings": [],
+                        "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+                        "can_frames": [],
+                    }),
+                    encoding="utf-8",
+                )
+            run_a.emit("can_status", run=rid_a, state="ended", networks=["CAN_A"])
+            run_a.emit("result", run=rid_a, result={"result": "passed", "ok": True, "findings": []})
+            await run_a.finish()
+            await sock.until(is_ended)
+            assert g.server.runs.session is not None and g.server.runs.session.id == rid_a
+
+            # Install a deterministic barrier pausing all 4 endpoints for Run A inside the threadpool await.
+            loop = asyncio.get_running_loop()
+            all_entered = asyncio.Event()
+            release = threading.Event()
+            lock = threading.Lock()
+            entered_count = 0
+
+            def pause_for_run_a() -> None:
+                nonlocal entered_count
+                with lock:
+                    entered_count += 1
+                    if entered_count == 4:
+                        loop.call_soon_threadsafe(all_entered.set)
+                assert release.wait(timeout=scaled(10.0)), f"timed out waiting for barrier release ({pause_at})"
+
+            timelines = g.server.runs.timelines
+            if pause_at == "query_can_log":
+                orig_qcl = timelines.query_can_log
+
+                def wrapped_qcl(run_id: str, op: str, **kwargs):
+                    if run_id == rid_a:
+                        pause_for_run_a()
+                    return orig_qcl(run_id, op, **kwargs)
+
+                monkeypatch.setattr(timelines, "query_can_log", wrapped_qcl)
+            elif pause_at == "file_of":
+                orig_file_of = timelines.file_of
+
+                def wrapped_file_of(run_id: str):
+                    if run_id == rid_a:
+                        pause_for_run_a()
+                    return orig_file_of(run_id)
+
+                monkeypatch.setattr(timelines, "file_of", wrapped_file_of)
+            else:
+                orig_inline = g.server.runs._query_inline_timeline
+
+                def wrapped_inline(path: Path, op: str, params: dict):
+                    pause_for_run_a()
+                    return orig_inline(path, op, params)
+
+                monkeypatch.setattr(g.server.runs, "_query_inline_timeline", wrapped_inline)
+
+            endpoints = [
+                ("summary", f"api/runs/{rid_a}/can/summary"),
+                ("frames", f"api/runs/{rid_a}/can/frames"),
+                ("buckets", f"api/runs/{rid_a}/can/buckets?bucket_count=2"),
+                ("latest", f"api/runs/{rid_a}/can/latest"),
+            ]
+            tasks: dict[str, asyncio.Task[tuple[int, dict]]] = {}
+            run_b = None
+            rid_b = None
+            try:
+                tasks = {name: asyncio.create_task(g.client.get(url)) for name, url in endpoints}
+                await asyncio.wait_for(all_entered.wait(), timeout=scaled(5.0))
+
+                # While all 4 Run A requests are suspended, start Run B with distinct network CAN_B and IDs 0x222/0x333.
+                st_b, started_b = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+                assert st_b == 200
+                rid_b = started_b["run_id"]
+                assert rid_b != rid_a
+                run_b = g.runtime.runs[-1]
+                await run_b.started.wait()
+                run_b.emit("run_start", run=rid_b, id=2)
+                run_b.emit("can_status", run=rid_b, state="recording", networks=["CAN_B"])
+                run_b.emit(
+                    "can_batch",
+                    run=rid_b,
+                    networks=["CAN_B"],
+                    frames=[
+                        [50.0, 0, 0x222, 0, 2, "BBBB"],
+                        [60.0, 0, 0x333, 0, 2, "CCCC"],
+                    ],
+                    seqs=[1, 2],
+                )
+                await sock.until(
+                    lambda m: m["type"] == "can_status"
+                    and m.get("run_id") == rid_b
+                    and m["can"]["state"] == "recording"
+                )
+                assert g.server.runs.session is not None and g.server.runs.session.id == rid_b
+                assert g.server.runs.session.can_trace.kept_frames == 2
+            finally:
+                release.set()
+
+            results = {name: await task for name, task in tasks.items()}
+
+            # Verify every endpoint returned Run A's data and NEVER Run B's data.
+            st_sum, body_sum = results["summary"]
+            assert st_sum == 200, body_sum
+            C.CanRunSummaryResponse.model_validate(body_sum)
+            assert body_sum["retention"]["total_frames"] == 1
+            assert [n["name"] for n in body_sum["networks"]] == ["CAN_A"]
+
+            st_frm, body_frm = results["frames"]
+            assert st_frm == 200, body_frm
+            C.CanFramesQueryResponse.model_validate(body_frm)
+            assert body_frm["networks"] == ["CAN_A"]
+            assert [(it["network"], it["id"], it["data"]) for it in body_frm["items"]] == [("CAN_A", 0x111, "AAAA")]
+
+            st_bkt, body_bkt = results["buckets"]
+            assert st_bkt == 200, body_bkt
+            C.CanBucketsResponse.model_validate(body_bkt)
+            assert body_bkt["retention"]["total_frames"] == 1
+            assert body_bkt["from_ms"] == 5.0 and body_bkt["to_ms"] == 5.0
+            assert sum(b["count"] for b in body_bkt["buckets"]) == 1
+
+            st_lat, body_lat = results["latest"]
+            assert st_lat == 200, body_lat
+            C.CanLatestResponse.model_validate(body_lat)
+            assert [(e["latest"]["network"], e["latest"]["id"], e["latest"]["data"]) for e in body_lat["entries"]] == [
+                ("CAN_A", 0x111, "AAAA"),
+            ]
+
+            # Stop hooks before finishing Run B and checking post-replacement requests.
+            monkeypatch.undo()
+
+            # A fresh query for replaced Run A without disk files must return 404 (never Run B's data).
+            if pause_at != "inline_timeline":
+                for name, url in endpoints:
+                    st_nf, body_nf = await g.client.get(url)
+                    assert (st_nf, body_nf["error"]["code"]) == (404, "not-found"), (pause_at, name, st_nf, body_nf)
+
+            if run_b is not None and rid_b is not None:
+                run_b.emit("can_status", run=rid_b, state="ended", networks=["CAN_B"])
+                run_b.emit("result", run=rid_b, result={"result": "passed", "ok": True, "findings": []})
+                await run_b.finish()
+                await sock.until(is_ended)
+            await sock.close()
+
+    asyncio.run(scenario())
+
+
+def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
+    """Mid-flight live CAN RPC fallback must bind strictly to Run A and never read Run B or staged runs."""
+    from vehicle_sil_gui import contracts as C
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            sock = await g.client.ws()
+            await sock.until(is_synced)
+
+            # Start Run A with CAN_A / 0x111 and a live RPC source that pauses and then fails on run shutdown.
+            st_a, started_a = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st_a == 200
+            rid_a = started_a["run_id"]
+            run_a = g.runtime.runs[-1]
+            await run_a.started.wait()
+            run_a.emit("run_start", run=rid_a, id=1)
+            run_a.emit("can_status", run=rid_a, state="recording", networks=["CAN_A"])
+            run_a.emit(
+                "can_batch",
+                run=rid_a,
+                networks=["CAN_A"],
+                frames=[[5.0, 0, 0x111, 0, 2, "AAAA"]],
+                seqs=[1],
+            )
+            await sock.until(
+                lambda m: m["type"] == "can_status" and m.get("run_id") == rid_a and m["can"]["state"] == "recording"
+            )
+
+            rpc_all_entered = asyncio.Event()
+            rpc_release = asyncio.Event()
+            rpc_entered = 0
+
+            class PausingFailingSourceA:
+                async def _pause_and_fail(self) -> dict:
+                    nonlocal rpc_entered
+                    rpc_entered += 1
+                    if rpc_entered == 3:
+                        rpc_all_entered.set()
+                    await asyncio.wait_for(rpc_release.wait(), timeout=scaled(10.0))
+                    raise RuntimeError("Run A control server closed")
+
+                async def can_summary(self, *, timeout_s: float = 5.0) -> dict:
+                    return await self._pause_and_fail()
+
+                async def query_can_frames(self, **kwargs) -> dict:
+                    return await self._pause_and_fail()
+
+                async def can_buckets(self, **kwargs) -> dict:
+                    return await self._pause_and_fail()
+
+                async def close(self) -> None:
+                    return None
+
+            active_a = g.server.runs.current
+            assert active_a is not None and active_a.session.id == rid_a
+            active_a.variables.source = PausingFailingSourceA()
+
+            b_rpc_called = False
+
+            class SourceB:
+                async def can_summary(self, *, timeout_s: float = 5.0) -> dict:
+                    nonlocal b_rpc_called
+                    b_rpc_called = True
+                    raise AssertionError("Run A request must never invoke Run B live RPC")
+
+                async def query_can_frames(self, **kwargs) -> dict:
+                    nonlocal b_rpc_called
+                    b_rpc_called = True
+                    raise AssertionError("Run A request must never invoke Run B live RPC")
+
+                async def can_buckets(self, **kwargs) -> dict:
+                    nonlocal b_rpc_called
+                    b_rpc_called = True
+                    raise AssertionError("Run A request must never invoke Run B live RPC")
+
+                async def close(self) -> None:
+                    return None
+
+            run_b = None
+            rid_b = None
+            try:
+                t_sum = asyncio.create_task(g.client.get(f"api/runs/{rid_a}/can/summary"))
+                t_frm = asyncio.create_task(g.client.get(f"api/runs/{rid_a}/can/frames"))
+                t_bkt = asyncio.create_task(g.client.get(f"api/runs/{rid_a}/can/buckets?bucket_count=2"))
+                await asyncio.wait_for(rpc_all_entered.wait(), timeout=scaled(5.0))
+
+                # Finish Run A and start Run B while Run A's live RPC calls are suspended.
+                run_a.emit("can_status", run=rid_a, state="ended", networks=["CAN_A"])
+                run_a.emit("result", run=rid_a, result={"result": "passed", "ok": True, "findings": []})
+                await run_a.finish()
+                await sock.until(is_ended)
+
+                st_b, started_b = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+                assert st_b == 200
+                rid_b = started_b["run_id"]
+                run_b = g.runtime.runs[-1]
+                await run_b.started.wait()
+                active_b = g.server.runs.current
+                assert active_b is not None and active_b.session.id == rid_b
+                active_b.variables.source = SourceB()
+                run_b.emit("run_start", run=rid_b, id=2)
+                run_b.emit("can_status", run=rid_b, state="recording", networks=["CAN_B"])
+                run_b.emit(
+                    "can_batch",
+                    run=rid_b,
+                    networks=["CAN_B"],
+                    frames=[[50.0, 0, 0x222, 0, 2, "BBBB"]],
+                    seqs=[1],
+                )
+                await sock.until(
+                    lambda m: m["type"] == "can_status"
+                    and m.get("run_id") == rid_b
+                    and m["can"]["state"] == "recording"
+                )
+            finally:
+                rpc_release.set()
+
+            (st_sum, body_sum), (st_frm, body_frm), (st_bkt, body_bkt) = await asyncio.gather(t_sum, t_frm, t_bkt)
+            assert b_rpc_called is False
+
+            assert st_sum == 200, body_sum
+            C.CanRunSummaryResponse.model_validate(body_sum)
+            assert [n["name"] for n in body_sum["networks"]] == ["CAN_A"]
+            assert body_sum["retention"]["total_frames"] == 1
+
+            assert st_frm == 200, body_frm
+            C.CanFramesQueryResponse.model_validate(body_frm)
+            assert [(it["network"], it["id"], it["data"]) for it in body_frm["items"]] == [("CAN_A", 0x111, "AAAA")]
+
+            assert st_bkt == 200, body_bkt
+            C.CanBucketsResponse.model_validate(body_bkt)
+            assert body_bkt["from_ms"] == 5.0 and body_bkt["to_ms"] == 5.0
+            assert sum(b["count"] for b in body_bkt["buckets"]) == 1
+
+            if g.server.runs.current is not None:
+                g.server.runs.current.variables.source = None
+            if run_b is not None and rid_b is not None:
+                run_b.emit("can_status", run=rid_b, state="ended", networks=["CAN_B"])
+                run_b.emit("result", run=rid_b, result={"result": "passed", "ok": True, "findings": []})
+                await run_b.finish()
+                await sock.until(is_ended)
+
+            # Uncommitted staged runs must never be exposed by _find_run_by_id / _can_session_for / REST endpoints.
+            staged_started = asyncio.Event()
+            orig_start_run = g.runtime.start_run
+
+            async def staged_start_run(spec):
+                handle = await orig_start_run(spec)
+                handle.waits_for_check = True
+                orig_start = handle.start
+
+                def notify_start(sink) -> None:
+                    orig_start(sink)
+                    staged_started.set()
+
+                handle.start = notify_start
+                return handle
+
+            g.runtime.start_run = staged_start_run  # type: ignore[method-assign]
+            staged_task = asyncio.create_task(g.client.post("api/run", {"file": "simulation.yaml", "record_can": True}))
+            await asyncio.wait_for(staged_started.wait(), timeout=scaled(5.0))
+            run_c = g.runtime.runs[-1]
+            staged_runs = [r for r in g.server.runs._runs if r.session.staged]
+            assert len(staged_runs) == 1
+            staged_id = staged_runs[0].session.id
+            assert g.server.runs._find_run_by_id(staged_id) is None
+            assert g.server.runs._can_session_for(staged_id) is None
+            for sub in ("summary", "frames", "buckets", "latest"):
+                st_st, body_st = await g.client.get(f"api/runs/{staged_id}/can/{sub}")
+                assert (st_st, body_st["error"]["code"]) == (404, "not-found"), (sub, st_st, body_st)
+
+            run_c.emit("check", check={"result": "passed", "ok": True, "findings": []})
+            st_c, started_c = await staged_task
+            assert st_c == 200 and started_c["run_id"] == staged_id
+            run_c.emit("result", run=staged_id, result={"result": "passed", "ok": True, "findings": []})
+            await run_c.finish()
+            await sock.until(is_ended)
+            await sock.close()
+
+    asyncio.run(scenario())
+
 
 
