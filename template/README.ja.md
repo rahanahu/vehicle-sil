@@ -228,7 +228,7 @@ ECU とツールは、同じバージョンの vehicle-sil にそろえます。
 | 3 | `cmake --build --preset linux` でビルドし直します（Windows は `windows`）。 |
 | 4 | 形式 1 の設定ファイルはローカルのエディターで開いて `vehicle_sil_simulation: 2` に変更します。`stop_at_ms`、`speed`、`late_tolerance_ms` は実行時の引数か要求ファイルへ移します。`start_timeout_ms` と `stop_timeout_ms` は `--participant-start-timeout-ms` と `--participant-stop-timeout-ms` へ移します。刻みを固定する場合は `time_step_ms` を設定ファイルに残します。 |
 
-`get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、コピーしたファイルを 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
+`get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、コピーしたファイルを 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。更新された公式スキルは `tools/vehicle-sil-tools-<version>-<platform>/skills/` へ展開されますが、`.agents/skills/` と `.claude/skills/` は利用者の編集やリンクを黙って上書きしないため変更されません。公式スキルを使う場合は差分を確認したうえで `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` を `.agents/skills/` へコピーしてください（手順は「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0-rc.1/docs/ja/ai-workflow.md#既存プロジェクトでのスキル更新)」を参照してください）。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
 
 ## 次に読むもの
 
