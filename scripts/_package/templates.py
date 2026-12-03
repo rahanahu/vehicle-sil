@@ -124,8 +124,10 @@ Put `bin` on PATH, then, next to your simulation.yaml:
 {python_usage}
 
 To use the bundled agent skills in an existing project, copy `skills/vehicle-sil-*` into `<project>/.agents/skills/`
-(projects created from the template already include them there). For Claude Code, link each skill under
-`.claude/skills/<name>` (`ln -s ../../.agents/skills/<name> .claude/skills/<name>`).
+(projects created from the template already include them there). When upgrading via `get_tools.py`, `.agents/skills/`
+is left untouched so local edits and links are preserved—review any local changes and copy `skills/vehicle-sil-*` into
+`<project>/.agents/skills/` to update. For Claude Code, link each skill under `.claude/skills/<name>`
+(`ln -s ../../.agents/skills/<name> .claude/skills/<name>`).
 
 Documentation: https://github.com/rahanahu/vehicle-sil/tree/v{version} (README.md, docs/howto/first-ecu.md,
 docs/simulation-run.md, docs/gui.md, docs/control-api.md, docs/ai-workflow.md, docs/ethernet-bridge.md).

@@ -2,10 +2,11 @@
 name: vehicle-sil-scenarios
 description: >-
   Author, validate, and run vehicle-sil simulation configurations (simulation.yaml)
-  and YAML test scenarios (vehicle_sil_scenario: 1). Use when creating or editing
-  scenarios, discovering ECU variables and ranges via check --json, running single
-  scenarios or batch test suites, or choosing between YAML scenarios, Control CLI,
-  and Python Code Mode.
+  and YAML test scenarios (vehicle_sil_scenario: 1), including selective CAN faults
+  and per-bus ECU gates (ecu.bus.<net>.{connected,tx,rx}). Use when creating or
+  editing scenarios, discovering ECU and built-in variables via check --json,
+  running single scenarios or batch test suites, or choosing between YAML scenarios,
+  Control CLI, and Python Code Mode.
 ---
 
 # Vehicle-SIL Scenarios and Configuration
@@ -38,9 +39,12 @@ res = check_config("vehicle_sil_launch", "simulation.yaml")  # add variant=... i
 assert res.ok, res.findings
 for var in res.variables(include_builtin=False):
     print(var)  # participant, name, type, causality, min, max, unit, items, initial
+
+# Built-in bus-control variables (ecu.connected, ecu.bus.<net>.{connected,tx,rx}) are hidden by default:
+bus_vars = [v for v in res.variables(include_builtin=True) if v.get("builtin")]
 ```
 
-Use `res.variables(participant="Engine", writable=True)` to list only writable variables. Inspect these fields from `participants[].variables[]`:
+Use `res.variables(participant="Engine", writable=True)` to list only writable ECU variables, or `include_builtin=True` to confirm exact `ecu.bus.<net>.{connected,tx,rx}` names. In raw `check --json`, these built-ins appear in `participants[].variables[]` with `"builtin": true`. (Runtime-only `peer.*` and `j1939.<net>.*` monitoring variables are absent from `check --json` and are readable only via Control API / GUI, not YAML scenarios.) Inspect these fields:
 
 - Full variable reference in YAML: `<participant>.<variable>` (for example, `Engine.engine.throttle`).
 - `causality`:
@@ -110,6 +114,41 @@ steps:
 Condition operators: bare value (equality), `eq`, `ne`, `ge`, `le`, `gt`, `lt`, and `near` with `tolerance`. Any operator can compare against another runtime signal via `{ variable: P.other }`.
 
 Top-level reuse keys: `only: [variantA, ...]` restricts variants; `cases: { low: { params: {...} }, high: { params: {...} } }` defines named cases; `end_ms` holds until a fixed virtual time after all steps pass.
+
+### Communication cuts: `faults:` vs `ecu.bus.<net>.*`
+
+Choose the mechanism by **when** the cut is triggered and **what** bus layer you need:
+
+| Mechanism | Use when | Scope & constraints |
+|---|---|---|
+| Top-level `faults:` | Pre-scheduled virtual-time CAN cuts `[from_ms, until_ms)` declared before run start (in `simulation.yaml`, a **static** scenario, or a run request) | CAN only; auto-starts `vehicle_sil_can_bus_simulator` (adds `1 × step_sim` wire latency); works without a Control link / `ecu_main`; cancels frames already queued in the simulator. **Rejected in dynamic `run_scenario`** (`scenario-faults-dynamic`). |
+| `set: { <P>.ecu.bus.<net>.{rx,tx,connected}: false \| true }` | Conditional or mid-run cuts (for example after `wait_until`, in Python Code Mode, or inside dynamic `run_scenario`) | Single bus `<net>` on CAN, LIN, or Ethernet; requires an ECU Control link; does not start `vehicle_sil_can_bus_simulator`. |
+| `set: { <P>.ecu.connected: false \| true }` | Cutting all buses of an ECU at once, or when you specifically want J1939 `announce_again()` on reconnect | Neither `faults:` nor `ecu.bus.<net>.*` triggers J1939 `announce_again()` on reconnect. |
+
+```yaml
+# Pre-scheduled CAN cut (static scenario, simulation.yaml, or run request; NOT dynamic run_scenario)
+faults:
+  - network: J1939_CAN
+    participant: Dashboard
+    direction: rx
+    from_ms: 200
+    until_ms: 800
+```
+
+```yaml
+# Conditional mid-run cut (works in static and dynamic scenarios on CAN/LIN/Ethernet)
+steps:
+  - wait_until: { Dashboard.dashboard.engine_speed: { ge: 1000 } }
+    timeout_ms: 500
+  - set: { Dashboard.ecu.bus.J1939_CAN.rx: false }
+  - expect: { Dashboard.dashboard.engine_lost: true }
+    within_ms: 400
+  - set: { Dashboard.ecu.bus.J1939_CAN.rx: true }
+```
+
+**Testing tips for bus cuts**:
+- To test receiver timeout/loss detection without stalling the sender's TX buffer (`TxConfirmation` is withheld while TX is cut), inject an **`rx`-only cut on the receiver** (`direction: rx` or `ecu.bus.<net>.rx: false`) rather than cutting TX on the sender.
+- A bus-cut ECU keeps its Control link open and keeps reporting variables—assert an explicit receiver timeout/loss variable (`engine_lost: true`), not Control disconnect.
 
 ## 4. Validate, run, and test loop
 

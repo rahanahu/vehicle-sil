@@ -4,15 +4,16 @@ description: >-
   Diagnose failed vehicle-sil simulation runs and scenario tests with low-context,
   progressive inspection. Use when vehicle_sil_launch run or test fails, times out,
   or aborts, to triage failure and end_detail JSON fields, rerun only the failing
-  case with --timeline, drill down with python -S -m vehicle_sil_control timeline,
-  and verify fixes with timeline diff.
+  case with --timeline (--record-events, --record-can producing .canlog sidecars),
+  drill down with python -S -m vehicle_sil_control timeline, and verify fixes with
+  timeline diff.
 ---
 
 # Vehicle-SIL Failure Debugging
 
 Diagnose failed runs and scenario tests progressively while keeping context small.
 
-**Core rule: never read a raw `*.timeline.json` file in full.** Timeline files can contain tens of thousands of samples. Always triage `run --json` / `test --json` first, record a timeline only for the failing case, and query it with bounded `vehicle_sil_control timeline` commands (stdlib-only, `python -S` safe, zero gRPC dependencies).
+**Core rule: never read raw `*.timeline.json` or binary `*.canlog` files in full.** Timeline files can contain tens of thousands of samples, and `.canlog` files are compact binary CAN ring logs. Always triage `run --json` / `test --json` first, record a timeline only for the failing case, and query both files with bounded `vehicle_sil_control timeline` commands (stdlib-only, `python -S` safe, zero gRPC dependencies).
 
 ## 1. Triage from `run --json` or `test --json` first
 
@@ -33,7 +34,7 @@ If `failure` or `end_detail` already identifies the bug (for example, a rejected
 
 When you need time-series history, ECU logs, or CAN traffic, re-run **only** the single failing case with `--timeline`.
 
-**Flag-placement rule for `rerun_args`**: When a configuration filename starts with `-`, `rerun_args` ends with `["--", "<config>"]`. Always insert extra flags (`--timeline`, `--record`, `--record-events`, `--record-can`, `--record-after-fail-ms`) **immediately after `"run"`** (or before `"--"`), never blindly at the end.
+**Flag-placement rule for `rerun_args`**: When a configuration filename starts with `-`, `rerun_args` ends with `["--", "<config>"]`. Always insert extra flags (`--timeline`, `--record`, `--record-events`, `--record-can`, `--can-max-bytes`, `--record-after-fail-ms`) **immediately after `"run"`** (or before `"--"`), never blindly at the end.
 
 ```python
 import subprocess
@@ -55,10 +56,11 @@ vehicle_sil_launch run --timeline fail.timeline.json --record-events --record-ca
 ```
 
 Choose recording flags deliberately:
-- Plain `--timeline <file>`: records steps, input lines, and variables referenced by the scenario.
+- Plain `--timeline <file>`: records steps, input lines, variables referenced by the scenario, and any `faults[]` intervals (`placement: "can_bus_simulator"` from `faults:` rules or `placement: "ecu_gate"` from `ecu.bus.<net>.{connected,tx,rx} = false`).
 - `--record <P.var>` (repeatable): adds signals not referenced by the scenario.
 - `--record-events`: records virtual-timestamped `Ecu::log()` / J1939 address-claim / `ecu.connected` events.
 - `--record-can`: records virtual-timestamped CAN frames across all CAN networks (essential when `traffic` reports `delivered: false` or `not_counted`).
+  - **`.timeline.json` + `.canlog` pair**: `--timeline fail.timeline.json --record-can` writes **both** `fail.timeline.json` (where inline `can_frames[]` is a **capped preview** of up to `10,000` frames/network, `20,000` total) and a sibling binary ring log `fail.timeline.canlog` (default `64 MiB`, adjustable with `--can-max-bytes` from `65536` up to `4294967296`; suffix `.json` is replaced by `.canlog`). **Always keep both files together** when copying, archiving, or comparing—if `.canlog` is missing or moved away, offline queries silently fall back to the capped inline preview.
 - `--record-after-fail-ms <ms>`: continues recording briefly after failure to see whether a signal was merely late.
 
 ## 3. Progressive offline timeline drill-down (`python -S`)
@@ -66,7 +68,7 @@ Choose recording flags deliberately:
 Set `PYTHONPATH=<tools>/python` (for prebuilt tools) or `PYTHONPATH=python` (inside a repository checkout). All `timeline` subcommands use only the Python standard library.
 
 ```sh
-# 1. Compact overview: scenario status, failures, per-variable min/max/final, event & CAN counts, dropped limits
+# 1. Compact overview: scenario status, failures, per-variable min/max/final, faults, event & CAN counts, limits
 python -S -m vehicle_sil_control timeline summary fail.timeline.json --json
 
 # 2. Slice around the first failure (bounded per-series limit; includes zero-order-hold initial values)
@@ -81,16 +83,24 @@ python -S -m vehicle_sil_control timeline stats fail.timeline.json --participant
 python -S -m vehicle_sil_control timeline events fail.timeline.json --level warning --json
 python -S -m vehicle_sil_control timeline events fail.timeline.json --participant Engine --contains fault --json
 
-# 5. Filter CAN / J1939 frames (only present when recorded with --record-can)
-python -S -m vehicle_sil_control timeline can fail.timeline.json --pgn 0xF004 --json
-python -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --sa 0x00 --from-ms 0 --to-ms 500 --json
+# 5a. Check CAN recording and retention range FIRST (reads sibling .canlog automatically, or pass .canlog directly)
+python -S -m vehicle_sil_control timeline can fail.timeline.json --summary --json
+
+# 5b. Narrow CAN / J1939 frames to the target window, network, PGN, or source address
+python -S -m vehicle_sil_control timeline can fail.timeline.json \
+  --network J1939_CAN --pgn 0xFF10 --from-ms 150 --to-ms 350 --json
 ```
 
-Check `limits` in `summary` and `dropped_gaps` in `window`/`stats`. If points, events, or CAN frames were dropped at limits, re-run with a narrower variable list or shorter duration before drawing conclusions across a dropped gap.
+Check `limits` in `summary` and `dropped_gaps` in `window`/`stats`. If points, events, or CAN frames were dropped at limits, re-run with a narrower variable list, larger `--can-max-bytes`, or shorter duration before drawing conclusions across a dropped gap.
+
+**Distinguish three different CAN findings** before diagnosing a bus issue:
+1. **Not recorded or outside retention window** — `retention.available == false` (`--record-can` was off), `requested_evicted == true` / target time `< retention.oldest_ms` / `retention.dropped_frames > 0` (ring eviction, or `.canlog` missing so only capped inline `can_frames[]` remained), or `scan_limited == true` (page forward with `--after-seq <cursor_seq>`). Do **not** claim "no frame was sent": restore the sibling `.canlog` or re-run with `--record-can` and a larger `--can-max-bytes`.
+2. **Within retention window, no matching frame** — `retention.available == true`, `requested_evicted == false`, `scan_limited == false`, `untimed_dropped == 0`, target time falls inside `[retention.oldest_ms, retention.latest_ms]`, and `items` is empty. The passive bus observer genuinely saw no matching frame on the bus (sender never transmitted, or a `tx`/`both` fault or ECU gate canceled it before the bus).
+3. **Frame on bus, target ECU reception unconfirmed** — `--record-can` taps the simulated bus passively (`vehicle_sil_can_tap_<network>`). Seeing a frame in `timeline can` proves bus transmission only, **not** that the target ECU received or processed it: an `rx`-only fault (`faults[]` with `direction: "rx"`, `drop_counts.rx_suppressed > 0`), a per-bus gate (`placement: "ecu_gate"`, e.g. `ecu.bus.<net>.rx == false`), an ID/PGN/SA/DA filter mismatch, or ECU logic can still discard it. Always cross-check `faults[]` (in `timeline summary`/`window`), `events[]`, and target ECU variables.
 
 ## 4. Verify the fix with `timeline diff`
 
-After fixing the ECU, configuration, or scenario, re-run the same case to a second timeline file and compare:
+After fixing the ECU, configuration, or scenario, re-run the same case to a second timeline file (keeping each `.timeline.json` together with its sibling `.canlog`) and compare:
 
 ```sh
 python -S -m vehicle_sil_control timeline diff fail.timeline.json fixed.timeline.json --json
@@ -102,14 +112,19 @@ From Python (stdlib-only):
 ```python
 from vehicle_sil_control import Timeline, diff_timelines
 
-tl = Timeline.load("fail.timeline.json")
-print(tl.summary()["failures"])
-print(tl.value_at("Engine.engine.speed", 200.0))
+with Timeline.load("fail.timeline.json") as tl:
+    print(tl.summary()["failures"])
+    print(tl.value_at("Engine.engine.speed", 200.0))
 delta = diff_timelines("fail.timeline.json", "fixed.timeline.json", atol=1e-6)
-print(delta["identical"], delta["variables"])
+print(delta["identical"], delta["variables"], delta["can"])
 ```
 
-Inspect `identical` and per-series entries under `variables.items[]` (`first_divergence_ms`, `max_abs_diff`, `final_before`, `final_after`) to confirm the fix resolved the failure without unintended regressions on unrelated variables, events, or bus traffic.
+Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`, `final_before`, `final_after`), `events`, `can`, and `faults` to confirm the fix resolved the failure without unintended regressions.
+
+**Do not misinterpret uncomparable ranges in `timeline diff` as behavior changes:**
+- Check `can.requested_evicted_before`, `can.requested_evicted_after`, and `can.scan_limited`: if any is `true`, `identical` is forced `false` because CAN comparison was incomplete across evicted or un-scanned chunks.
+- Check `can.source_before` vs `can.source_after` (`"can_log"` vs `"inline_preview"`): a mismatch usually means one run lost its `.canlog` sidecar or omitted `--record-can`.
+- Check `common_end_ms`, `end_time_diff_ms`, and `limits.dropped` gaps before treating missing tail or gap intervals as behavioral differences.
 
 ## 5. Failure symptom triage map
 
@@ -120,5 +135,5 @@ Inspect `identical` and per-series entries under `variables.items[]` (`first_div
 | `end_detail.failed_participant != null` | Required ECU crashed or exited non-zero | Inspect `participants[]` (`exit_code`, `signal`) and `--log-dir` logs. |
 | `failure.writes[].applied == false` | Write rejected (range, read-only, late, disconnected) | Read `failure.writes[].reason`; re-check variable schema via `check --json`. |
 | `failure.conditions[]` shows `actual` still moving at `sample_ms` | Response slower than `timeout_ms` / `within_ms` or step lag | Check `timeline stats` `last_change_ms` and `window --around-failure` with `--record-after-fail-ms`. |
-| `failure.conditions[]` shows `actual` stuck at initial value | Bus frame not delivered, address-claim conflict, or ECU logic | Check `traffic.networks[].delivered`, `control_link.state`, and rerun with `--record-events --record-can`. |
+| `failure.conditions[]` shows `actual` stuck at initial value | Bus frame not delivered, `faults[]`/gate cut, address-claim conflict, or ECU logic | Check `traffic.networks[].delivered`, `control_link.state`, `faults[]` in `timeline summary`, and `timeline can --summary --json` before filtering frames. |
 | `result == "incomplete"` (exit 5) | `--stop-at-ms` cut off scenario before completion | Increase or omit `--stop-at-ms` when running with `--scenario`. |
