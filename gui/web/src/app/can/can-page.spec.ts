@@ -3113,13 +3113,17 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     expect(latestRows()[2].textContent).toContain('0x777');
     expect(latestRows()[2].textContent).toContain('BEEF');
 
-    // Navigating ?at=25 on the same server replay jumps Trace without erasing/corrupting Latest (B1),
+    // Navigating ?at=25 on the same server replay jumps Trace with pre-focus context without erasing/corrupting Latest (B1),
     // and clearing ?at back to null re-queries the tail!
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-25k', at: '25' }));
     TestBed.tick();
     httpMock
       .expectOne(
-        (r) => r.url.startsWith('api/runs/run-25k/can/frames') && r.url.includes('from_ms=25'),
+        (r) =>
+          r.url.startsWith('api/runs/run-25k/can/frames') &&
+          r.url.includes('direction=forward') &&
+          r.url.includes('from_ms=25') &&
+          r.url.includes('limit=250'),
       )
       .flush({
         retention: retention25k,
@@ -3149,9 +3153,48 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         requested_evicted: false,
       });
     await settle();
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-25k/can/frames') &&
+          r.url.includes('direction=backward') &&
+          r.url.includes('before_seq=250') &&
+          r.url.includes('limit=250'),
+      )
+      .flush({
+        retention: retention25k,
+        networks: ['CAN0'],
+        items: [
+          {
+            seq: 249,
+            at_ns: 24_900_000,
+            at_ms: 24.9,
+            network: 'CAN0',
+            id: 0x180,
+            id_hex: '0x180',
+            extended: false,
+            dlc: 2,
+            data: '1700',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 249,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 10,
+        requested_evicted: false,
+      });
+    await settle();
     expect(latestRows()).toHaveLength(3);
     expect(latestRows()[1].getAttribute('data-status')).toBe('changed');
     expect(latestRows()[2].textContent).toContain('0x777');
+    byId('view-trace')?.click();
+    await settle();
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['249', '250']);
 
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-25k' }));
     TestBed.tick();
@@ -3239,6 +3282,200 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     httpMock.expectNone('api/timeline/run-fallback');
     expect(byId('can-dropped-banner')).not.toBeNull();
     expect(text('can-total-frames')).toContain('1');
+  });
+
+  it('loads pre-focus and post-focus frames when opening server replay directly with ?at=50', async () => {
+    const doc = {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 100,
+      scenario: null,
+      variables: [],
+      steps: [],
+      series: [],
+      limits: { dropped: [] },
+      can_log: {
+        format: 1,
+        max_bytes: 67_108_864,
+        total_frames: 10,
+        retained_frames: 10,
+        dropped_frames: 0,
+        untimed_dropped: 0,
+        oldest_seq: 1,
+        latest_seq: 10,
+        oldest_ms: 10.0,
+        latest_ms: 100.0,
+      },
+      can_frames: [],
+    };
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 1_024,
+      chunk_count: 1,
+      total_frames: 10,
+      retained_frames: 10,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 10,
+      oldest_at_ns: 10_000_000,
+      latest_at_ns: 100_000_000,
+      oldest_ms: 10.0,
+      latest_ms: 100.0,
+    };
+
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-focus', at: '50' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-focus').flush(JSON.stringify(doc));
+    await settle();
+
+    httpMock.expectOne('api/runs/run-focus/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 10,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-focus/can/buckets'))
+      .flush({
+        retention,
+        from_ns: 10_000_000,
+        to_ns: 100_000_000,
+        from_ms: 10.0,
+        to_ms: 100.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    httpMock.expectOne('api/runs/run-focus/can/latest').flush({
+      retention,
+      entries: [],
+      overflow: 0,
+    });
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-focus/can/frames') &&
+          r.url.includes('direction=forward') &&
+          r.url.includes('from_ms=50') &&
+          r.url.includes('limit=250'),
+      )
+      .flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [
+          {
+            seq: 5,
+            at_ns: 50_000_000,
+            at_ms: 50.0,
+            network: 'J1939_CAN',
+            id: 0x18ff1000,
+            id_hex: '0x18FF1000',
+            extended: true,
+            dlc: 8,
+            data: '0102030405060708',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          {
+            seq: 6,
+            at_ns: 60_000_000,
+            at_ms: 60.0,
+            network: 'J1939_CAN',
+            id: 0x18ff1000,
+            id_hex: '0x18FF1000',
+            extended: true,
+            dlc: 8,
+            data: '1112131415161718',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+      });
+    await settle();
+
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-focus/can/frames') &&
+          r.url.includes('direction=backward') &&
+          r.url.includes('before_seq=5') &&
+          r.url.includes('limit=250'),
+      )
+      .flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [
+          {
+            seq: 3,
+            at_ns: 30_000_000,
+            at_ms: 30.0,
+            network: 'J1939_CAN',
+            id: 0x18ff1000,
+            id_hex: '0x18FF1000',
+            extended: true,
+            dlc: 8,
+            data: 'AA00000000000000',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          {
+            seq: 4,
+            at_ns: 40_000_000,
+            at_ms: 40.0,
+            network: 'J1939_CAN',
+            id: 0x18ff1000,
+            id_hex: '0x18FF1000',
+            extended: true,
+            dlc: 8,
+            data: 'BB00000000000000',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+      });
+    await settle();
+
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['3', '4', '5', '6']);
+    const nearest = fixture.nativeElement.querySelector(
+      '[data-testid="can-row"][data-focus-nearest="true"]',
+    ) as HTMLElement | null;
+    expect(nearest?.getAttribute('data-seq')).toBe('5');
   });
 
   it('toggles watch_can / unwatch_can across live <-> replay via watchManual without leaking DestroyRef callbacks', async () => {

@@ -1017,4 +1017,247 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     expect(ctrl.state().latestOverflow).toBe(0);
     ctrl.dispose();
   });
+
+  it('fetches pre-focus context frames on jumpToTime when contextBefore > 0', async () => {
+    const receivedParams: Record<string, unknown>[] = [];
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params = {}) {
+        receivedParams.push({ ...params });
+        if (params.direction === 'forward') {
+          return {
+            retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
+            networks: ['J1939_CAN'],
+            items: [makeQueryItem(50, 50), makeQueryItem(51, 60), makeQueryItem(52, 70)],
+            has_more: true,
+            scan_limited: false,
+            cursor_seq: 52,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 4,
+            requested_evicted: false,
+          };
+        }
+        return {
+          retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
+          networks: ['J1939_CAN'],
+          items: [makeQueryItem(47, 20), makeQueryItem(48, 30), makeQueryItem(49, 40)],
+          has_more: true,
+          scan_limited: false,
+          cursor_seq: 47,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 4,
+          requested_evicted: true,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { pageSize: 10 });
+    ctrl.setRun('run-context');
+
+    await ctrl.jumpToTime(50, {
+      filter: { networks: ['J1939_CAN'], from_ns: 10_000_000, to_ms: 40 },
+      contextBefore: 4,
+    });
+
+    expect(receivedParams).toHaveLength(2);
+    expect(receivedParams[0]).toMatchObject({
+      networks: ['J1939_CAN'],
+      direction: 'forward',
+      from_ms: 50,
+      limit: 6,
+    });
+    expect(receivedParams[0]['from_ns']).toBeUndefined();
+    expect(receivedParams[0]['to_ms']).toBeUndefined();
+
+    expect(receivedParams[1]).toMatchObject({
+      networks: ['J1939_CAN'],
+      direction: 'backward',
+      before_seq: 50,
+      limit: 4,
+    });
+    expect(receivedParams[1]['from_ns']).toBeUndefined();
+    expect(receivedParams[1]['from_ms']).toBeUndefined();
+    expect(receivedParams[1]['to_ns']).toBeUndefined();
+    expect(receivedParams[1]['to_ms']).toBeUndefined();
+
+    const st = ctrl.state();
+    expect(st.loading).toBe(false);
+    expect(st.frames.map((f) => f.seq)).toEqual([47, 48, 49, 50, 51, 52]);
+    expect(st.frames.map((f) => f.atMs)).toEqual([20, 30, 40, 50, 60, 70]);
+    expect(st.frames.map((f) => f.deltaMs)).toEqual([null, 10, 10, 10, 10, 10]);
+    expect(st.hasOlder).toBe(true);
+    expect(st.hasNewer).toBe(true);
+    expect(st.requestedEvicted).toBe(true);
+    ctrl.dispose();
+  });
+
+  it('skips backward pre-context fetch when firstForwardSeq <= oldestAvailable, falls back when forward empty, and preserves behavior when omitted', async () => {
+    const calls: {
+      direction?: string;
+      before_seq?: number;
+      from_ms?: number;
+      to_ms?: number;
+      limit?: number;
+    }[] = [];
+    let mode: 'at-oldest' | 'empty-forward' | 'omitted' | 'window-cap' = 'at-oldest';
+
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params = {}) {
+        calls.push({
+          direction: params.direction,
+          before_seq: params.before_seq,
+          from_ms: params.from_ms,
+          to_ms: params.to_ms,
+          limit: params.limit,
+        });
+        if (mode === 'at-oldest') {
+          return {
+            retention: makeRetention({ oldest_seq: 10, latest_seq: 30 }),
+            networks: ['CAN0'],
+            items: [makeQueryItem(10, 50), makeQueryItem(11, 60)],
+            has_more: false,
+            scan_limited: false,
+            cursor_seq: null,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 1,
+            requested_evicted: false,
+          };
+        }
+        if (mode === 'empty-forward') {
+          if (params.direction === 'forward') {
+            return {
+              retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }),
+              networks: ['CAN0'],
+              items: [],
+              has_more: false,
+              scan_limited: false,
+              cursor_seq: null,
+              scanned_chunks: 1,
+              skipped_chunks: 0,
+              total_chunks_in_range: 1,
+              requested_evicted: false,
+            };
+          }
+          return {
+            retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }),
+            networks: ['CAN0'],
+            items: [makeQueryItem(19, 190), makeQueryItem(20, 200)],
+            has_more: true,
+            scan_limited: false,
+            cursor_seq: 19,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 2,
+            requested_evicted: false,
+          };
+        }
+        if (mode === 'omitted') {
+          return {
+            retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
+            networks: ['CAN0'],
+            items: [makeQueryItem(50, 50), makeQueryItem(51, 60)],
+            has_more: false,
+            scan_limited: false,
+            cursor_seq: null,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 1,
+            requested_evicted: false,
+          };
+        }
+        // window-cap: maxWindowRows=3, pageSize=5, contextBefore=4 -> beforeBudget clamped to 2, forwardPageSize=3
+        if (params.direction === 'forward') {
+          return {
+            retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
+            networks: ['CAN0'],
+            items: [makeQueryItem(20, 50), makeQueryItem(21, 60), makeQueryItem(22, 70)],
+            has_more: false,
+            scan_limited: false,
+            cursor_seq: null,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 1,
+            requested_evicted: false,
+          };
+        }
+        return {
+          retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
+          networks: ['CAN0'],
+          items: [makeQueryItem(18, 30), makeQueryItem(19, 40)],
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { pageSize: 10 });
+    ctrl.setRun('run-context-edge');
+
+    // 1. firstForwardSeq === oldestAvailable (10) -> skip backward fetch, hasOlder = false
+    mode = 'at-oldest';
+    await ctrl.jumpToTime(50, { contextBefore: 5 });
+    expect(calls).toEqual([{ direction: 'forward', from_ms: 50, limit: 5 }]);
+    expect(ctrl.state().frames.map((f) => f.seq)).toEqual([10, 11]);
+    expect(ctrl.state().hasOlder).toBe(false);
+    expect(ctrl.state().hasNewer).toBe(false);
+
+    // 2. Empty forward scan -> backward fallback uses full pageSize (10)
+    calls.length = 0;
+    mode = 'empty-forward';
+    await ctrl.jumpToTime(999, { contextBefore: 5 });
+    expect(calls).toEqual([
+      { direction: 'forward', from_ms: 999, limit: 5 },
+      { direction: 'backward', to_ms: 999, limit: 10 },
+    ]);
+    expect(ctrl.state().frames.map((f) => f.seq)).toEqual([19, 20]);
+    expect(ctrl.state().hasOlder).toBe(true);
+    expect(ctrl.state().hasNewer).toBe(false);
+
+    // 3. Omitted or <= 0 contextBefore -> single forward fetch only (unchanged)
+    calls.length = 0;
+    mode = 'omitted';
+    await ctrl.jumpToTime(50);
+    await ctrl.jumpToTime(50, { contextBefore: 0 });
+    expect(calls).toEqual([
+      { direction: 'forward', from_ms: 50, limit: 10 },
+      { direction: 'forward', from_ms: 50, limit: 10 },
+    ]);
+    expect(ctrl.state().hasOlder).toBe(true);
+    expect(ctrl.state().hasNewer).toBe(false);
+    ctrl.dispose();
+
+    // 4. maxWindowRows < pageSize -> beforeBudget clamped to maxWindowRows - 1 so focus frame stays in window
+    calls.length = 0;
+    mode = 'window-cap';
+    const small = createCanQueryController(mockClient, { maxWindowRows: 3, pageSize: 5 });
+    small.setRun('run-context-cap');
+    await small.jumpToTime(50, { contextBefore: 4 });
+    expect(calls).toEqual([
+      { direction: 'forward', from_ms: 50, limit: 3 },
+      { direction: 'backward', before_seq: 20, limit: 2 },
+    ]);
+    expect(small.state().frames.map((f) => f.seq)).toEqual([18, 19, 20]);
+    expect(small.state().hasOlder).toBe(false);
+    expect(small.state().hasNewer).toBe(true);
+    small.dispose();
+  });
 });
