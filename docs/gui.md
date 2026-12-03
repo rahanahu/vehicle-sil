@@ -807,6 +807,7 @@ The screen opens a configuration file as text, and edits `networks` (add and rem
 | Channels of the participants | For each participant, the networks that its executable reports (by name; `can` and `j1939` of one name are one channel), the MAC it reports (or "not reported"), and the network to connect it to. Every network is offered, whatever its kind: a kind that does not fit is a finding. Connecting to the executable's own name writes no line. |
 | Text | The YAML text. Edit it by hand and the tables are read again. Comments and the spelling of every value the tables do not touch are kept (`007` and `0x1F` stay text, as the launcher reads them), and so are the indentation width and the line ends (CRLF). The tables may tidy what the YAML library cannot keep: the alignment of a comment at the end of a line, a run of blank lines (it becomes one) and the folding of a `>-` text. Everything the tables do not write (`command`, `variables`, `variants`, `external` and so on) is edited here. |
 
+- The selected configuration file is shared with the **Run** screen: when there are no unsaved edits, the Network design screen automatically follows the configuration file selected or running on **Run**, and never overwrites unsaved edits.
 - The check passing does not mean that every connection is verified: a participant whose description is not read (**Not described**) or that has `describe: false` has unknown channels. The screen says how many participants were not described, and offers **Describe the ECUs again** for those that are in the saved file. That reads the saved file's ECUs: a participant that you added in the text, or whose `command` you changed, cannot be checked until you save the file (press **Save**; if the server does not save, download it and put it in place).
 - With `variants`, the tables edit only the common part, and the check runs with the variant you choose. A line that the chosen variant overrides is shown as such, and its selection is disabled (edit it in the text).
 - A configuration file in JSON (the text starts with `{`) and a text that is not YAML are edited in the text only.
@@ -859,7 +860,7 @@ The **Variables** screen (in the navigation) lays out the variables of the curre
 | No run, or variables cannot be read and written | The screen shows the reason (a launcher without a Control Server, a GUI server without gRPC, cannot connect). |
 
 - The configuration file is the one of the current run or the last run. Without a run, it is the one given at startup.
-- The toolbar at the top provides ECU selector pills (**All** or one participant ECU), **Filter by name** (shows variables matching every space-separated word), and the **Standard** / **Workbench** view toggle.
+- The toolbar at the top provides ECU selector pills (**All** or one participant ECU, ordered by the simulation configuration's participant declaration order with unlisted connected peers appended in connection order), **Filter by name** (shows variables matching every space-separated word), and the **Standard** / **Workbench** view toggle. Both views use the same variable count basis (including `ecu.connected` and per-bus gates).
 - While a run started paused waits before the first step, you can still write from widgets (parameters included; applied in the step at time 0; resume on the Run screen).
 
 #### Standard and Workbench views

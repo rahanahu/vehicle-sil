@@ -1,14 +1,15 @@
 import {
   Component,
   DOCUMENT,
+  ElementRef,
   computed,
   effect,
   inject,
   linkedSignal,
   resource,
   signal,
+  untracked,
   viewChild,
-  ElementRef,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
@@ -20,6 +21,7 @@ import {
   CheckResult,
   Finding,
   errorMessage,
+  isRunActive,
   severityRank,
 } from '@vehicle-sil/gui-client';
 import { AuthToken } from '../core/auth/auth-token';
@@ -30,7 +32,11 @@ import { ServerInfo } from '../core/session/server-info';
 import { checkOutcomeLabel, checkStatusLabel } from '../widgets/check-labels';
 import { controlLine } from '../widgets/control-labels';
 import { FindingsList } from '../widgets/findings-list';
-import { selectableConfigPaths, simulationConfigPaths } from '../run/run-choices';
+import {
+  resolvePreferredFile,
+  selectableConfigPaths,
+  simulationConfigPaths,
+} from '../run/run-choices';
 import {
   ChannelView,
   DesignerModel,
@@ -116,12 +122,22 @@ export class DesignPage {
   protected readonly simulationConfigs = computed(() =>
     this.configs.hasValue() ? simulationConfigPaths(this.configs.value().files) : [],
   );
-  private readonly chosen = signal<string | null>(null);
-  /** 選んでいる構成ファイル: 選んだもの、起動のときに渡されたもの、一覧の最初、の順。 */
-  protected readonly file = computed(() => {
+  /** Run 側で選択・実行中のアクティブな構成ファイル。 */
+  private readonly syncedFile = computed(() => {
     const listed = this.simulationConfigs();
-    return this.chosen() ?? this.info.initialFile() ?? listed[0] ?? null;
+    const session = this.connection.session();
+    const runningFile = session && isRunActive(session) ? session.file : null;
+    const active = runningFile ?? this.commands.activeFile();
+    if (active !== null && (!this.configs.hasValue() || listed.includes(active))) {
+      return active;
+    }
+    return resolvePreferredFile(listed, session?.file ?? null, this.info.initialFile());
   });
+  /**
+   * 選んでいる構成ファイル: Run 側で選択・実行中のファイルに自動追従するが、
+   * 未保存の編集（`changed()`）があるときは上書きしない。
+   */
+  protected readonly file = signal<string | null>(null);
   protected readonly configOptions = computed(() =>
     this.configs.hasValue() ? selectableConfigPaths(this.configs.value().files, this.file()) : [],
   );
@@ -291,6 +307,20 @@ export class DesignPage {
   private readonly editor = viewChild<ElementRef<HTMLTextAreaElement>>('editor');
 
   constructor() {
+    // Run 側で選択・実行中のファイルへ自動追従する（未保存編集があるときは上書きしない）
+    let lastSyncedFile: string | null | undefined = undefined;
+    effect(() => {
+      const next = this.syncedFile();
+      untracked(() => {
+        if (next === lastSyncedFile) return;
+        lastSyncedFile = next;
+        const current = this.file();
+        if (current !== null && this.changed()) return;
+        if (current !== next) {
+          this.file.set(next);
+        }
+      });
+    });
     // ファイルを選び直したら、前のファイルの編集の失敗は消す
     effect(() => {
       this.file();
@@ -318,7 +348,8 @@ export class DesignPage {
       change.source.value = this.file();
       return;
     }
-    this.chosen.set(change.value);
+    this.file.set(change.value);
+    this.commands.setActiveFile(change.value);
   }
 
   protected selectVariant(name: string | null): void {

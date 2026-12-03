@@ -1170,4 +1170,20 @@ test.describe('the screen at every width', () => {
     expect(targetBox).not.toBeNull();
     expect(targetBox!.y).toBeGreaterThanOrEqual(barBox!.y + barBox!.height - 1);
   });
+
+  test('shares active configuration file selection between Run and Design screens', async ({
+    page,
+  }) => {
+    await choose(page, 'forever.yaml');
+    await page.locator('a[href="/design"]').first().click();
+    await expect(page.getByTestId('design-file')).toContainText('forever.yaml');
+
+    // Switching the configuration on Design updates the shared selection for Run as well
+    await page.getByTestId('design-file').click();
+    await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
+    await expect(page.getByTestId('design-file')).toContainText('simulation.yaml');
+
+    await page.locator('a[href="/"]').first().click();
+    await expect(page.getByTestId('config-select')).toContainText('simulation.yaml');
+  });
 });

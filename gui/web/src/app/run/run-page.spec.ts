@@ -2,10 +2,12 @@ import { TestBed } from '@angular/core/testing';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { FakeWebSockets, protocolExamples, repoSchemas } from '@vehicle-sil/gui-client/testing';
+import { RunCommands } from '../core/session/run-commands';
 import {
   CHECK_DELAY_MS,
   MANUAL_STAYS,
   RECORD_AFTER_FAIL_MS_MAX,
+  RunPage,
   STOP_AT_MS_MAX,
   readRunChoices,
 } from './run-page';
@@ -730,6 +732,57 @@ describe('RunPage', () => {
     expect(page.selected()).toBe('simulation.yaml');
     expect(page.scenarioChoice()).toBe(firstScenario);
     expect(page.recordAfterFailMs()).toBe('500');
+  });
+
+  it('publishes selected config file to RunCommands.activeFile and restores it on remount', async () => {
+    const commands = TestBed.inject(RunCommands);
+    const fixture = await openWithFiles();
+    const page = harness.runPage<{
+      selected: () => string | null;
+      selectFile: (file: string) => void;
+    }>(fixture);
+    expect(commands.activeFile()).toBeNull();
+
+    page.selectFile('simulation.yaml');
+    TestBed.tick();
+    expect(commands.activeFile()).toBe('simulation.yaml');
+    expect(page.selected()).toBe('simulation.yaml');
+
+    // Remounting RunPage (e.g. after navigating to Design and back) preserves the shared active file
+    fixture.destroy();
+    commands.setActiveFile('forever.yaml');
+    const remounted = TestBed.createComponent(RunPage);
+    TestBed.tick();
+    const remountedPage = remounted.componentInstance as unknown as {
+      selected: () => string | null;
+    };
+    expect(remountedPage.selected()).toBe('forever.yaml');
+    remounted.destroy();
+  });
+
+  it('inserts a space between running-session labels and values such as Scenario: None', async () => {
+    const fixture = await openWithFiles();
+    const messages = server('ws-pass') as Record<string, unknown>[];
+    const runningSession = structuredClone(messages[3]) as {
+      session: {
+        intent: Record<string, unknown>;
+        scenario: null;
+      };
+    };
+    runningSession.session.intent = {
+      ...runningSession.session.intent,
+      variant: 'fast',
+      record: ['Engine.engine.speed'],
+      record_after_fail_ms: 250,
+    };
+    harness.fake.last().send(runningSession);
+    await advance(BATCH_MS);
+    await settle();
+
+    expect(text(fixture, 'session-scenario')).toBe('シナリオ: なし');
+    expect(text(fixture, 'session-variant')).toBe('バリアント: fast');
+    expect(text(fixture, 'session-record')).toBe('追加で記録する信号: Engine.engine.speed');
+    expect(text(fixture, 'session-record-after-fail')).toBe('失敗後の追加記録 (ms): 250');
   });
 });
 

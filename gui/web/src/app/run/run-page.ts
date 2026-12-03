@@ -277,7 +277,7 @@ export class RunPage {
   );
 
   /** 利用者が選んだファイル。選ぶまでは null で、preferredFile に従う。 */
-  private readonly chosen = signal<string | null>(this.carried?.chosen ?? null);
+  private readonly chosen = signal<string | null>(this.carried?.chosen ?? this.run.activeFile());
   /**
    * 選んでいる構成ファイル（root からの相対）。利用者が選んだら、後から届いたセッションの知らせなどで変えない。
    */
@@ -932,6 +932,9 @@ export class RunPage {
   );
 
   constructor() {
+    if (this.carried?.chosen) {
+      this.run.setActiveFile(this.carried.chosen);
+    }
     this.route?.queryParamMap?.pipe(takeUntilDestroyed()).subscribe((params) => {
       this.initialTimelineCursor.set(parseFiniteNonNegativeMs(params.get('at')));
       if (params.get('recordCan') === '1') {
@@ -1071,6 +1074,7 @@ export class RunPage {
       this.run.setDraftSpeed(undefined);
     }
     this.chosen.set(file);
+    this.run.setActiveFile(file);
   }
 
   protected selectVariant(variant: string | null): void {

@@ -1,14 +1,21 @@
 import { VariableInfo, VariablePeer } from '@vehicle-sil/gui-client';
-import { DashboardSpec } from '../widgets/dashboard-spec';
+import {
+  DashboardSpec,
+  autoDashboard,
+  countItems,
+  filterDashboard,
+} from '../widgets/dashboard-spec';
 import {
   DENSITY_STORAGE_KEY,
   PINS_STORAGE_KEY,
   VIEW_MODE_STORAGE_KEY,
   buildDenseGroups,
   collectEcuNames,
+  countDenseGroupItems,
   denseBadgeOf,
   filterDashboardByPeer,
   filterDenseGroups,
+  orderPeersByParticipants,
   readStoredDensity,
   readStoredPins,
   readStoredViewMode,
@@ -171,9 +178,9 @@ describe('workbench-model', () => {
       pins,
       changed,
     });
-    expect(allResult.total).toBe(3);
-    expect(allResult.shown).toBe(3);
-    expect(allResult.counts).toEqual({ all: 3, input: 2, output: 1, pinned: 1, changed: 1 });
+    expect(allResult.total).toBe(4);
+    expect(allResult.shown).toBe(4);
+    expect(allResult.counts).toEqual({ all: 4, input: 3, output: 1, pinned: 1, changed: 1 });
 
     const pinnedResult = filterDenseGroups(groups, {
       selectedEcu: null,
@@ -202,8 +209,8 @@ describe('workbench-model', () => {
       pins,
       changed,
     });
-    expect(ecuInputResult.shown).toBe(1);
-    expect(ecuInputResult.counts).toEqual({ all: 2, input: 1, output: 1, pinned: 1, changed: 0 });
+    expect(ecuInputResult.shown).toBe(2);
+    expect(ecuInputResult.counts).toEqual({ all: 3, input: 2, output: 1, pinned: 1, changed: 0 });
   });
 
   it('retains connection-only ECU groups in All and Input filters when query matches peer or ecu.connected', () => {
@@ -391,5 +398,135 @@ describe('workbench-model', () => {
       changed: empty,
     });
     expect(outputOnly.groups).toEqual([]);
+    expect(outputOnly.shown).toBe(0);
+  });
+
+  it('matches Standard countItems across unfiltered, ecu.bus, ecu.connected, and variable queries', () => {
+    const busVars = (net: string): VariableInfo[] => [
+      makeVar({
+        name: `ecu.bus.${net}.connected`,
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: true,
+      }),
+      makeVar({
+        name: `ecu.bus.${net}.tx`,
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: true,
+      }),
+      makeVar({
+        name: `ecu.bus.${net}.rx`,
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: true,
+      }),
+    ];
+    const peers: VariablePeer[] = [
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVar({
+            name: 'ecu.connected',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          ...busVars('PowertrainCAN'),
+          makeVar({ name: 'engine.throttle', type: 'real', role: 'input', writable: true }),
+          makeVar({ name: 'engine.speed', type: 'real', role: 'output', writable: false }),
+        ],
+      },
+      {
+        name: 'Transmission',
+        connected: true,
+        variables: [
+          makeVar({
+            name: 'ecu.connected',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          ...busVars('PowertrainCAN'),
+          ...busVars('BodyCAN'),
+          makeVar({ name: 'trans.gear', type: 'integer', role: 'output', writable: false }),
+        ],
+      },
+    ];
+
+    const standard = autoDashboard(peers, (p) => `${p} monitoring`);
+    const groups = buildDenseGroups(peers);
+    const empty = new Set<string>();
+
+    // Standard: 3 regular items + 2 ecu.connected + 3 busGates = 8
+    expect(countItems(standard)).toBe(8);
+
+    for (const query of ['', 'ecu.bus', 'ecu.connected', 'BodyCAN', 'engine.speed']) {
+      const stdFiltered = filterDashboard(standard, query);
+      const wbFiltered = filterDenseGroups(groups, {
+        selectedEcu: null,
+        query,
+        filter: 'all',
+        pins: empty,
+        changed: empty,
+      });
+      expect(wbFiltered.total, `total for query=${query}`).toBe(countItems(standard));
+      expect(wbFiltered.shown, `shown for query=${query}`).toBe(countItems(stdFiltered));
+      expect(wbFiltered.counts.all, `counts.all for query=${query}`).toBe(countItems(stdFiltered));
+      expect(
+        wbFiltered.groups.reduce((sum, g) => sum + countDenseGroupItems(g), 0),
+        `sum of ECU badges for query=${query}`,
+      ).toBe(wbFiltered.shown);
+    }
+
+    // Specifically verify ecu.bus shows 3 of 8 (not 0 of 3) and hides non-matching connection toggles
+    const busSearch = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: 'ecu.bus',
+      filter: 'all',
+      pins: empty,
+      changed: empty,
+    });
+    expect(busSearch.total).toBe(8);
+    expect(busSearch.shown).toBe(3);
+    expect(busSearch.counts).toEqual({ all: 3, input: 3, output: 0, pinned: 0, changed: 0 });
+    expect(busSearch.groups.every((g) => g.connection === null)).toBe(true);
+    expect(busSearch.groups.map((g) => countDenseGroupItems(g))).toEqual([1, 2]);
+  });
+
+  it('orders peers by check.participants declaration order and appends unlisted peers in connection order', () => {
+    const peers: VariablePeer[] = [
+      { name: 'ExternalProbe', connected: true, variables: [makeVar({ name: 'p' })] },
+      { name: 'Transmission', connected: true, variables: [makeVar({ name: 'g' })] },
+      { name: 'Dashboard', connected: true, variables: [makeVar({ name: 'd' })] },
+      { name: 'ExtraNode', connected: true, variables: [makeVar({ name: 'e' })] },
+      { name: 'Engine', connected: true, variables: [makeVar({ name: 'r' })] },
+    ];
+
+    expect(
+      orderPeersByParticipants(peers, ['Engine', 'Transmission', 'Dashboard']).map((p) => p.name),
+    ).toEqual(['Engine', 'Transmission', 'Dashboard', 'ExternalProbe', 'ExtraNode']);
+
+    // Falls back to connection order when check participants are absent or empty
+    expect(orderPeersByParticipants(peers, []).map((p) => p.name)).toEqual([
+      'ExternalProbe',
+      'Transmission',
+      'Dashboard',
+      'ExtraNode',
+      'Engine',
+    ]);
+    expect(orderPeersByParticipants(peers, null).map((p) => p.name)).toEqual([
+      'ExternalProbe',
+      'Transmission',
+      'Dashboard',
+      'ExtraNode',
+      'Engine',
+    ]);
   });
 });

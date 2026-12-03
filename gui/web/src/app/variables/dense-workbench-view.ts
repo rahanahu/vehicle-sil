@@ -7,6 +7,7 @@ import {
   WorkbenchDensity,
   WorkbenchFilter,
   WorkbenchFilterCounts,
+  countDenseGroupItems,
 } from './workbench-model';
 
 interface FilterChipSpec {
@@ -86,7 +87,7 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
             <header class="ecu-head">
               <div class="ecu-title-row">
                 <h2 class="ecu-title" data-testid="workbench-ecu-title">{{ group.peer }}</h2>
-                <span class="ecu-count pw-mono">{{ group.items.length }}</span>
+                <span class="ecu-count pw-mono">{{ groupCount(group) }}</span>
               </div>
               @if (group.connection; as connection) {
                 <app-bus-connection [ref]="connection" />
@@ -305,5 +306,9 @@ export class DenseWorkbenchView {
 
   protected countOf(id: WorkbenchFilter): number {
     return this.counts()[id];
+  }
+
+  protected groupCount(group: DenseEcuGroup): number {
+    return countDenseGroupItems(group);
   }
 }

@@ -5,6 +5,7 @@ import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testin
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
+import { RunCommands } from '../core/session/run-commands';
 import { DESIGN_CHECK_DELAY_MS, DesignPage } from './design-page';
 
 describe('DesignPage', () => {
@@ -471,5 +472,112 @@ describe('DesignPage', () => {
     req.flush(response('config'));
     await settle();
     expect(element(fixture).querySelector('[data-testid="no-simulation-configs"]')).toBeNull();
+  });
+
+  it('opens the shared active config file from Run and follows changes when unedited', async () => {
+    const commands = TestBed.inject(RunCommands);
+    commands.setActiveFile('simulation.yaml');
+    const fixture = TestBed.createComponent(DesignPage);
+    TestBed.tick();
+    fake.last().open();
+    const messages = server('ws-pass') as { type: string }[];
+    for (const m of messages.slice(0, 3)) fake.last().send(m);
+    await advance(BATCH_MS);
+    http.expectOne('api/app').flush({ ...response('app'), initial_file: 'bad-lines.yaml' });
+    http.expectOne('api/configs').flush(response('configs'));
+    await settle();
+
+    const first = http.expectOne((r) => r.url.startsWith('api/config?'));
+    expect(first.request.url).toContain('file=simulation.yaml');
+    first.flush({ ...(response('config') as object), file: 'simulation.yaml' });
+    await settle();
+    await advance(DESIGN_CHECK_DELAY_MS);
+    http.expectOne('api/check').flush(response('check-text'));
+    await settle();
+
+    // Unedited DesignPage follows a subsequent activeFile update from Run
+    commands.setActiveFile('forever.yaml');
+    await settle();
+    const second = http.expectOne((r) => r.url.startsWith('api/config?'));
+    expect(second.request.url).toContain('file=forever.yaml');
+    second.flush({
+      ...(response('config') as object),
+      file: 'forever.yaml',
+      text: 'vehicle_sil_simulation: 2\n# forever\n',
+    });
+    await settle();
+    expect(
+      (element(fixture).querySelector('[data-testid="design-text"]') as HTMLTextAreaElement).value,
+    ).toContain('# forever');
+
+    // Unedited DesignPage also follows a newly started session from the server
+    fake.last().send(messages[3]);
+    await advance(BATCH_MS);
+    await settle();
+    const third = http.expectOne((r) => r.url.startsWith('api/config?'));
+    expect(third.request.url).toContain('file=simulation.yaml');
+    third.flush({
+      ...(response('config') as object),
+      file: 'simulation.yaml',
+      text: 'vehicle_sil_simulation: 2\n# running session\n',
+    });
+    await settle();
+    expect(
+      (element(fixture).querySelector('[data-testid="design-text"]') as HTMLTextAreaElement).value,
+    ).toContain('# running session');
+  });
+
+  it('never overwrites unsaved edits when the active Run config or running session changes', async () => {
+    const commands = TestBed.inject(RunCommands);
+    const fixture = await openWith();
+    const area = element(fixture).querySelector(
+      '[data-testid="design-text"]',
+    ) as HTMLTextAreaElement;
+    const edited = 'vehicle_sil_simulation: 2\n# unsaved user edit\n';
+    area.value = edited;
+    area.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    await advance(DESIGN_CHECK_DELAY_MS);
+    http.expectOne('api/check').flush(response('check-text'));
+    await settle();
+
+    // Changing Run's activeFile must not switch away or clobber dirty draft
+    commands.setActiveFile('simulation.yaml');
+    await settle();
+    http.expectNone((r) => r.url.startsWith('api/config?'));
+    expect(area.value).toBe(edited);
+
+    // Starting a running session for another config must also not clobber dirty draft
+    const messages = server('ws-pass');
+    fake.last().send(messages[3]);
+    await advance(BATCH_MS);
+    await settle();
+    http.expectNone((r) => r.url.startsWith('api/config?'));
+    expect(area.value).toBe(edited);
+
+    // Saving the dirty file keeps the user on their edited file instead of jumping away
+    (element(fixture).querySelector('[data-testid="save"]') as HTMLButtonElement).click();
+    TestBed.tick();
+    const saved = http.expectOne((r) => r.method === 'POST' && r.url === 'api/config');
+    expect(saved.request.body).toMatchObject({ file: 'bad-lines.yaml', text: edited });
+    saved.flush({ file: 'bad-lines.yaml', stamp: 'a'.repeat(64) });
+    await settle();
+    http.expectNone((r) => r.method === 'GET' && r.url.startsWith('api/config?'));
+    expect(area.value).toBe(edited);
+  });
+
+  it('updates RunCommands.activeFile when choosing a configuration file on DesignPage', async () => {
+    const commands = TestBed.inject(RunCommands);
+    const fixture = await openWith();
+    const page = fixture.componentInstance as unknown as {
+      selectFile: (change: { value: string; source: { value: string | null } }) => void;
+    };
+    const source = { value: 'simulation.yaml' as string | null };
+    page.selectFile({ value: 'simulation.yaml', source });
+    await settle();
+
+    expect(commands.activeFile()).toBe('simulation.yaml');
+    const req = http.expectOne((r) => r.url.startsWith('api/config?'));
+    expect(req.request.url).toContain('file=simulation.yaml');
   });
 });

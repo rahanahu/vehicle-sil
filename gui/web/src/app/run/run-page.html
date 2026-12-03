@@ -121,8 +121,9 @@
   <!-- 開始と停止の失敗は、いつも持ち主の英語の文（failureLine） -->
   <p class="action-error" role="alert" data-testid="action-error">
     @if (actionError(); as error) {
-      <ng-container i18n>操作を受け付けられませんでした:</ng-container>
-      <span lang="en">{{ error.text }}</span>
+      <ng-container i18n>操作を受け付けられませんでした:</ng-container>&ngsp;<span lang="en">{{
+        error.text
+      }}</span>
     }
   </p>
 
@@ -355,8 +356,9 @@
             @if (running()) {
               @if (sessionVariant(); as variant) {
                 <p class="file" data-testid="session-variant">
-                  <ng-container i18n>バリアント:</ng-container>
-                  <code lang="en">{{ variant }}</code>
+                  <ng-container i18n>バリアント:</ng-container>&ngsp;<code lang="en">{{
+                    variant
+                  }}</code>
                 </p>
               }
             } @else if (availableVariants().length > 0) {
@@ -375,7 +377,7 @@
             }
             @if (running()) {
               <p class="file" data-testid="session-scenario">
-                <ng-container i18n>シナリオ:</ng-container>
+                <ng-container i18n>シナリオ:</ng-container>&ngsp;
                 @if (session()?.scenario; as scenario) {
                   <code>{{ scenario.file }}</code>
                   @if (scenario.case) {
@@ -389,14 +391,16 @@
               </p>
               @if (sessionRecordSignals().length > 0) {
                 <p class="file record-session" data-testid="session-record">
-                  <ng-container i18n>追加で記録する信号:</ng-container>
-                  <code lang="en">{{ sessionRecordSignals().join(', ') }}</code>
+                  <ng-container i18n>追加で記録する信号:</ng-container>&ngsp;<code lang="en">{{
+                    sessionRecordSignals().join(', ')
+                  }}</code>
                 </p>
               }
               @if (sessionRecordAfterFailMs(); as tailMs) {
                 <p class="file record-session" data-testid="session-record-after-fail">
-                  <ng-container i18n>失敗後の追加記録 (ms):</ng-container>
-                  <code lang="en">{{ tailMs }}</code>
+                  <ng-container i18n>失敗後の追加記録 (ms):</ng-container>&ngsp;<code lang="en">{{
+                    tailMs
+                  }}</code>
                 </p>
               }
               @if (sessionRecordEvents()) {
@@ -500,8 +504,10 @@
               }
             } @else if (scenarios.error(); as error) {
               <p class="error" role="alert">
-                <ng-container i18n>シナリオの一覧を取得できませんでした:</ng-container>
-                <span lang="en">{{ error.message }}</span>
+                <ng-container i18n>シナリオの一覧を取得できませんでした:</ng-container>&ngsp;<span
+                  lang="en"
+                  >{{ error.message }}</span
+                >
               </p>
             }
 

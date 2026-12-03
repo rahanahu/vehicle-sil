@@ -542,17 +542,22 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
     ...overrides,
   });
 
+  let sampleCheck: Record<string, unknown>;
+
   beforeAll(async () => {
-    const base = (await httpExamples()).find((e) => e.name === 'app')?.response as Record<
-      string,
-      unknown
-    >;
+    const all = await httpExamples();
+    const base = all.find((e) => e.name === 'app')?.response as Record<string, unknown>;
     app = { ...base, variables: { available: true, reason: null } };
+    sampleCheck = (
+      all.find((e) => e.name === 'check-passed')?.response as {
+        check: Record<string, unknown>;
+      }
+    ).check;
   });
 
   async function mount(
     peers: { name: string; connected: boolean; variables: VariableInfo[] }[],
-    options: { writable?: boolean } = {},
+    options: { writable?: boolean; checkParticipants?: readonly string[] } = {},
   ) {
     vi.useFakeTimers();
     streamSeq = 1;
@@ -629,7 +634,15 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
         },
         timeline_url: null,
         intent: { start_paused: false },
-        check: null,
+        check: options.checkParticipants
+          ? {
+              ...structuredClone(sampleCheck),
+              participants: options.checkParticipants.map((name) => ({
+                ...structuredClone((sampleCheck['participants'] as Record<string, unknown>[])[0]),
+                name,
+              })),
+            }
+          : null,
         participants: [],
         findings: [],
         result: null,
@@ -1874,5 +1887,133 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
     expect(
       q<HTMLElement>('[data-variable="Engine/engine.offset"]')!.getAttribute('data-error'),
     ).toBeNull();
+  });
+
+  it('orders ECU pills and sections by session.check.participants in both Standard and Workbench views with connection-order fallback', async () => {
+    // Connect in scrambled order relative to simulation.yaml declaration order
+    const peers = [
+      {
+        name: 'ExternalProbe',
+        connected: true,
+        variables: [makeVar({ name: 'probe.v', type: 'real', role: 'output', writable: false })],
+      },
+      {
+        name: 'Transmission',
+        connected: true,
+        variables: [
+          makeVar({ name: 'trans.gear', type: 'integer', role: 'output', writable: false }),
+        ],
+      },
+      {
+        name: 'Dashboard',
+        connected: true,
+        variables: [makeVar({ name: 'dash.rpm', type: 'real', role: 'output', writable: false })],
+      },
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVar({ name: 'engine.speed', type: 'real', role: 'output', writable: false }),
+        ],
+      },
+    ];
+    await mount(peers, { checkParticipants: ['Engine', 'Transmission', 'Dashboard'] });
+
+    const expectedOrder = ['Engine', 'Transmission', 'Dashboard', 'ExternalProbe'];
+    expect(qAll('[data-testid="ecu-pill"]').map((b) => b.textContent?.trim())).toEqual(
+      expectedOrder,
+    );
+    expect(qAll('[data-testid="dashboard-section"]').map((h) => h.textContent?.trim())).toEqual(
+      expectedOrder,
+    );
+
+    q<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
+    TestBed.tick();
+    expect(
+      qAll('[data-testid="workbench-ecu-section"]').map((s) => s.getAttribute('data-ecu')),
+    ).toEqual(expectedOrder);
+  });
+
+  it('shows matching total and filtered counts between Standard and Workbench including ecu.bus search', async () => {
+    const busVars = (net: string): VariableInfo[] => [
+      makeVar({
+        name: `ecu.bus.${net}.connected`,
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: true,
+      }),
+      makeVar({
+        name: `ecu.bus.${net}.tx`,
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: true,
+      }),
+      makeVar({
+        name: `ecu.bus.${net}.rx`,
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: true,
+      }),
+    ];
+    await mount([
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVar({
+            name: 'ecu.connected',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          ...busVars('PowertrainCAN'),
+          makeVar({ name: 'engine.speed', type: 'real', role: 'output', writable: false }),
+        ],
+      },
+      {
+        name: 'Transmission',
+        connected: true,
+        variables: [
+          makeVar({
+            name: 'ecu.connected',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          ...busVars('PowertrainCAN'),
+          ...busVars('BodyCAN'),
+          makeVar({ name: 'trans.gear', type: 'integer', role: 'output', writable: false }),
+        ],
+      },
+    ]);
+
+    // 2 regular + 2 ecu.connected + 3 busGates = 7 in Standard
+    const stdTotalText = q('[data-testid="variables-count"]')!.textContent?.trim();
+    expect(stdTotalText).toBe('7 個の変数');
+
+    const filterInput = q<HTMLInputElement>('[data-testid="variables-filter"]')!;
+    filterInput.value = 'ecu.bus';
+    filterInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    const stdBusSearchText = q('[data-testid="variables-count"]')!.textContent?.trim();
+    expect(stdBusSearchText).toBe('7 個中 3 個');
+
+    // Switch to Workbench: exact same filtered count and non-zero ECU badges
+    q<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
+    TestBed.tick();
+    expect(q('[data-testid="variables-count"]')!.textContent?.trim()).toBe(stdBusSearchText);
+    expect(qAll('.ecu-count').map((n) => n.textContent?.trim())).toEqual(['1', '2']);
+    expect(qAll('app-bus-gates')).toHaveLength(2);
+
+    // Clear search: exact same total count as Standard
+    filterInput.value = '';
+    filterInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    expect(q('[data-testid="variables-count"]')!.textContent?.trim()).toBe(stdTotalText);
   });
 });
