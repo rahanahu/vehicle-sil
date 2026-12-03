@@ -5,6 +5,7 @@ import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { CHECK_DELAY_MS } from './run-page';
+import { RunCommands } from '../core/session/run-commands';
 import { createRunPageHarness } from './run-page-test-harness';
 
 describe('RunPage: scenarios, handover, variants, and parameters', () => {
@@ -620,14 +621,27 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     )!;
     expect(pauseRadio.checked).toBe(true);
 
-    // Clicking rerun sends session.intent directly to POST /api/run
+    // Selecting an idle Tier 2 speed before clicking rerun must not alter session.intent.speed or wipe draftSpeed
+    button(fixture, 'header-speed-2').click();
+    TestBed.tick();
+    await advance(CHECK_DELAY_MS);
+    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
+    await settle();
+    expect(button(fixture, 'header-speed-2').getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking rerun sends session.intent directly to POST /api/run without consuming draftSpeed
+    const runCommands = TestBed.inject(RunCommands);
+    expect(runCommands.draftSpeed()).toBe(2);
     button(fixture, 'scenario-rerun').click();
     const rerunReq = harness.http.expectOne('api/run');
     expect(rerunReq.request.body).toEqual({
       file: 'bad-lines.yaml',
       ...endedIntent,
     });
+    expect(runCommands.draftSpeed()).toBe(2);
     rerunReq.flush(response('run'));
+    await settle();
+    expect(button(fixture, 'header-speed-2').getAttribute('aria-pressed')).toBe('true');
   });
 
   it('clears parameter overrides and invalid drafts on case switch, variant case invalidation, and external session sync', async () => {
@@ -1075,6 +1089,14 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(text(fixture, 'stale-run-result')).toContain(firstScenario);
 
     // 1-click failure tail rerun sets recordAfterFailMs='500' and starts with record_after_fail_ms: 500
+    // without overwriting session.intent.speed or wiping an unrelated idle draftSpeed
+    const runCommands = TestBed.inject(RunCommands);
+    button(fixture, 'header-speed-5').click();
+    TestBed.tick();
+    await advance(CHECK_DELAY_MS);
+    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
+    await settle();
+    expect(runCommands.draftSpeed()).toBe(5);
     const tailBtn = button(fixture, 'rerun-with-tail');
     expect(tailBtn.textContent).toContain('+500 ms');
     tailBtn.click();
@@ -1083,8 +1105,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       file: 'bad-lines.yaml',
       variant: 'small',
       scenario: firstScenario,
+      speed: 1,
       record_after_fail_ms: 500,
     });
+    expect(runCommands.draftSpeed()).toBe(5);
     runReq.flush(response('run'));
     expect(page.recordAfterFailMs()).toBe('500');
 
