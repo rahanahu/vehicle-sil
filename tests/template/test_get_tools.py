@@ -123,21 +123,23 @@ def test_path_lines(tmp: Path) -> None:
          ],
          ["Command Prompt:", "PowerShell:"]),
         ("windows-x86_64", WINDOWS, windows, without,
-         lambda py: [
-             "with the line of your shell:",
-             "Command Prompt:     set \"PATH=",
-             "PowerShell:         $env:PATH = \"",
-             "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
-             f'Command Prompt:     if defined PYTHONPATH (set "PYTHONPATH={py};%PYTHONPATH%") else (set "PYTHONPATH={py}")',
-             f'PowerShell:         $env:PYTHONPATH = if ($env:PYTHONPATH) {{ "{py};$env:PYTHONPATH" }} else {{ "{py}" }}',
-         ],
+         lambda py: (
+             lambda win_py: [
+                 "with the line of your shell:",
+                 "Command Prompt:     set \"PATH=",
+                 "PowerShell:         $env:PATH = \"",
+                 "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
+                 f'Command Prompt:     if defined PYTHONPATH (set "PYTHONPATH={win_py};%PYTHONPATH%") else (set "PYTHONPATH={win_py}")',
+                 f'PowerShell:         $env:PYTHONPATH = if ($env:PYTHONPATH) {{ "{win_py};$env:PYTHONPATH" }} else {{ "{win_py}" }}',
+             ]
+         )(str(py).replace("/", "\\") if sys.platform == "win32" else str(py)),
          ["MSYS2", "cygpath", "export"]),
         ("linux-x86_64", LINUX, linux, msys,
          lambda py: [
              "in each new shell:",
              "export PATH=\"",
              "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
-             f'export PYTHONPATH="{py}${{PYTHONPATH:+:$PYTHONPATH}}"',
+             f'export PYTHONPATH="{py.as_posix()}${{PYTHONPATH:+:$PYTHONPATH}}"',
          ],
          ["MSYS2", "cygpath", "Command Prompt:", "PowerShell:"]),
     ]
