@@ -5,10 +5,10 @@
 // serve --once with record_can). Internal.
 #pragma once
 
+#include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
-#include "vehicle_sil/scenario/can_log.hpp"
 
 #include <silkit/services/can/CanDatatypes.hpp>
 
@@ -29,7 +29,7 @@ struct CanTapOptions
 {
     bool live = false;
     /// Optional binary chunked CAN ring buffer (single source of truth when non-null).
-    std::shared_ptr<scenario::CanRingLog> ring_log{};
+    std::shared_ptr<can_log::CanRingLog> ring_log{};
     bool accept_untimed = false;
 };
 
@@ -118,7 +118,7 @@ public:
     [[nodiscard]] bool recording() const noexcept;
 
     /// Authoritative binary chunked CAN ring buffer passed to tap() (null if not attached).
-    [[nodiscard]] std::shared_ptr<scenario::CanRingLog> ring_log() const noexcept { return ring_log_; }
+    [[nodiscard]] std::shared_ptr<can_log::CanRingLog> ring_log() const noexcept { return ring_log_; }
 
     /// Networks registered by tap(), indexed by CapturedCanFrame::net_idx.
     [[nodiscard]] const std::vector<std::string>& can_networks() const noexcept { return networks_; }
@@ -168,7 +168,7 @@ private:
         std::mutex mutex;
         bool closed = false;
         ConsumerRing live{};
-        std::shared_ptr<scenario::CanRingLog> ring_log{};
+        std::shared_ptr<can_log::CanRingLog> ring_log{};
         bool ring_active = false;
         bool ring_gated = false;
         std::vector<CapturedCanFrame> ring_staged{};
@@ -183,7 +183,7 @@ private:
                          const SilKit::Services::Can::CanFrameEvent& event) noexcept;
 
     std::vector<std::string> networks_{};
-    std::shared_ptr<scenario::CanRingLog> ring_log_{};
+    std::shared_ptr<can_log::CanRingLog> ring_log_{};
     std::shared_ptr<State> state_{};
     bool tapped_ = false;
 };

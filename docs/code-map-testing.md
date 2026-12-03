@@ -173,7 +173,7 @@ Set on the tests of command-line parsing and of writing to stdout and stderr (`u
 
 | Also set on | Details |
 |---|---|
-| `core`, `lin`, `step`, `can`, `can_bridge`, `eth`, `j1939`, `peer`, `testkit`, `ecu`, `simulation`, `control`, `control_server`, `launch`, `config`, `scenario`, `runner`, `process`, `vector_xl` | Unit tests and boundary checks |
+| `core`, `lin`, `step`, `can`, `can_log`, `can_bridge`, `eth`, `j1939`, `peer`, `testkit`, `ecu`, `simulation`, `control`, `control_server`, `launch`, `config`, `scenario`, `runner`, `process`, `vector_xl` | Unit tests and boundary checks |
 | `template.get_tools` | Tests the template's `get_tools.py`, and `template` and `version` of `scripts/package.py`, with locally built archives |
 | `param_service.demo` | The only example run that has it |
 
@@ -267,6 +267,7 @@ These tests read the sources' `#include` lines and similar, and check the bounda
 | `config.no_silkit_boundary` | `libs/config` includes no SIL Kit header, directly or indirectly, and of the core headers only those of `vehicle_sil::sim_base` (`cmake/VehicleSilCheckNoSilKit.cmake`) |
 | `config.includes_no_runtime` | Every header and source of `libs/config` includes no header under `vehicle_sil/launch/`, `vehicle_sil/scenario/` or `vehicle_sil/runner/`, no `child_process.hpp` or `process.hpp`, directly or through the headers it includes; a failure names the chain (`DIR` and `FORBIDDEN_PREFIXES` of `cmake/VehicleSilCheckIncludes.cmake`; a new file in the directory is checked without a list) |
 | `config.include_check_rejects_a_forbidden_include` | The check above fails on a directory of fixtures that reaches them, and names the chain |
+| `can_log.no_silkit_boundary`, `can_log.includes_no_upper_layers` | `libs/can_log` includes no SIL Kit header (and of `core` only `vehicle_sil::sim_base`) and reaches no upper or sibling layer (`scenario`, `config`, `control`, `control_grpc`, `launch`, `runner`, `process`, `ecu`, `can`, `j1939`) |
 | `scenario.no_silkit_boundary` | `libs/scenario` includes no SIL Kit header, directly or indirectly, and of the core headers only those of `vehicle_sil::sim_base` (`cmake/VehicleSilCheckNoSilKit.cmake`) |
 | `scenario.includes_no_runtime` | Every header and source of `libs/scenario` includes no header under `vehicle_sil/launch/` or `vehicle_sil/runner/`, no `child_process.hpp` or `process.hpp`, directly or through the headers it includes; a failure names the chain (`DIR` and `FORBIDDEN_PREFIXES` of `cmake/VehicleSilCheckIncludes.cmake`) |
 | `scenario.include_check_rejects_a_forbidden_include` | The check above fails on a directory of fixtures that reaches them, and names the chain |

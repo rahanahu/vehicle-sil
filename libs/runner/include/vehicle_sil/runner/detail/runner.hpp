@@ -78,7 +78,7 @@ public:
     [[nodiscard]] bool timeline_open() const;
 
     /// Binary chunked CAN ring buffer of this run (valid after prepare() when plan().record_can is true; else null).
-    [[nodiscard]] std::shared_ptr<scenario::CanRingLog> can_log() const;
+    [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const;
 
     /// run --timeline: writes `text` (the timeline of the run that is over, as the caller made
     /// it) to the timeline file, and says where it is. Nothing if the file was not opened (no

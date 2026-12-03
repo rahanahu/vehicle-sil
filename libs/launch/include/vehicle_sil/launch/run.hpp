@@ -25,9 +25,9 @@
 namespace vehicle_sil::control {
 class Hub;
 } // namespace vehicle_sil::control
-namespace vehicle_sil::scenario {
+namespace vehicle_sil::can_log {
 class CanRingLog;
-} // namespace vehicle_sil::scenario
+} // namespace vehicle_sil::can_log
 
 namespace vehicle_sil::launch {
 
@@ -118,7 +118,7 @@ public:
     virtual ~ControlEndpoint() = default;
     /// Optional live CAN ring buffer served by GetCanSummary / QueryCanFrames / GetCanBuckets.
     /// Called on the main thread before start(); default no-op for endpoints without CAN queries.
-    virtual void set_can_log(std::shared_ptr<scenario::CanRingLog> /*can_log*/) {}
+    virtual void set_can_log(std::shared_ptr<can_log::CanRingLog> /*can_log*/) {}
     /// Starts listening on `hub`, the run's (never null), and keeps it for as long as the server
     /// uses it (as RunObservers::before_start says of the hub); says where it listens. Throws
     /// std::exception if it cannot listen.

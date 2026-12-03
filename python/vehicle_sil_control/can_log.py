@@ -2,7 +2,7 @@
 """Standard-library-only reader for vehicle-sil binary CAN log files (``.canlog``, format 1).
 
 Reads chunked binary CAN recordings produced by ``vehicle_sil_launch`` (and C++
-``vehicle_sil::scenario::CanRingLog``) with single-read index loading, SplitMix64
+``vehicle_sil::can_log::CanRingLog``) with single-read index loading, SplitMix64
 Bloom / exact SA chunk pruning, CRC-32 verification, unclean-close forward chunk
 recovery, monotonic ``frame_seq`` cursor paging, and time-bucket density aggregation.
 
@@ -18,11 +18,12 @@ import math
 import os
 import pathlib
 import shutil
+import stat
 import struct
 import subprocess
 import threading
 import zlib
-from typing import Any, BinaryIO, Literal, Sequence, Union
+from typing import Any, BinaryIO, Literal, NamedTuple, Sequence, Union
 
 CAN_LOG_MAGIC: bytes = b"VSLCAN01"
 CAN_LOG_FOOTER_MAGIC: bytes = b"VSLEND01"
@@ -73,6 +74,108 @@ _PathLike = Union[str, os.PathLike[str]]
 
 class CanLogError(ValueError):
     """Raised when a ``.canlog`` file is invalid/corrupt or a query argument is out of range."""
+
+
+class CanFileIdentity(NamedTuple):
+    """OS-level regular-file identity ``(dev, ino, size, mtime_ns)``."""
+
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+
+
+def current_path_identity(path: _PathLike) -> CanFileIdentity | None:
+    """Return ``CanFileIdentity`` for a regular file at ``path`` (following symlinks), or ``None``."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
+        return None
+    return CanFileIdentity(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _fstat_identity(fp: BinaryIO) -> CanFileIdentity | None:
+    try:
+        st = os.fstat(fp.fileno())
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
+        return None
+    return CanFileIdentity(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _open_canlog_readonly(path: pathlib.Path) -> BinaryIO:
+    """Open ``path`` unbuffered for positional reads, enabling ``FILE_SHARE_DELETE`` on Windows."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        create_file.restype = ctypes.c_void_p
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+        get_file_type = kernel32.GetFileType
+        get_file_type.argtypes = [ctypes.c_void_p]
+        get_file_type.restype = ctypes.c_uint32
+
+        generic_read = 0x80000000
+        share_all = 0x00000001 | 0x00000002 | 0x00000004  # READ | WRITE | DELETE
+        open_existing = 3
+        file_attribute_normal = 0x00000080
+        file_type_disk = 0x0001
+        invalid_handle = ctypes.c_void_p(-1).value
+
+        handle = create_file(
+            os.fspath(path),
+            generic_read,
+            share_all,
+            None,
+            open_existing,
+            file_attribute_normal,
+            None,
+        )
+        if handle is None or handle == invalid_handle:
+            err = ctypes.get_last_error() or 2
+            raise OSError(0, ctypes.FormatError(err), os.fspath(path), err)
+        if get_file_type(handle) != file_type_disk:
+            close_handle(handle)
+            raise OSError(22, "not a regular disk file", os.fspath(path))
+        try:
+            fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except BaseException:
+            close_handle(handle)
+            raise
+        try:
+            return os.fdopen(fd, "rb", buffering=0)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(22, "not a regular file", os.fspath(path))
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+        return os.fdopen(fd, "rb", buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -738,14 +841,14 @@ class CanLogReader:
     def __init__(self, path: _PathLike, *, launcher: _PathLike | None = None) -> None:
         """Open and validate a ``.canlog`` file at ``path``."""
         self._path = pathlib.Path(path)
-        self._resolved_path = self._path.resolve()
+        self._abs_path = pathlib.Path(os.path.abspath(self._path))
         self._launcher = launcher
+        self._io_lock = threading.Lock()
         self._fp: BinaryIO | None = None
-        self._file_id: tuple[int, int, int, int] | None = None
+        self._open_file_id: CanFileIdentity | None = None
         try:
-            self._fp = open(self._path, "rb")
-            st = os.fstat(self._fp.fileno())
-            self._file_id = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            self._fp = _open_canlog_readonly(self._path)
+            id_before = _fstat_identity(self._fp)
         except OSError as exc:
             if self._fp is not None:
                 try:
@@ -754,16 +857,19 @@ class CanLogReader:
                     self._fp = None
             raise CanLogError(f"cannot open CAN log file {self._path}: {exc}") from exc
 
+        if id_before is None:
+            self.close()
+            raise CanLogError(f"cannot open CAN log file {self._path}: not a regular file")
+
         try:
-            self._fp.seek(0, os.SEEK_END)
-            self._file_size = self._fp.tell()
+            self._open_file_id = id_before
+            self._file_size = id_before.size
             if self._file_size < FILE_HEADER_SIZE:
                 raise CanLogError(
                     f"CAN log file {self._path} is too small ({self._file_size} bytes < {FILE_HEADER_SIZE})"
                 )
 
-            self._fp.seek(0)
-            hdr_bytes = self._fp.read(FILE_HEADER_SIZE)
+            hdr_bytes = self._pread_bytes(0, FILE_HEADER_SIZE)
             if len(hdr_bytes) != FILE_HEADER_SIZE:
                 raise CanLogError(f"CAN log file {self._path} header is truncated")
 
@@ -805,8 +911,7 @@ class CanLogReader:
 
             # Parse Network Table.
             net_table_len = chunks_offset - network_table_offset
-            self._fp.seek(network_table_offset)
-            net_bytes = self._fp.read(net_table_len)
+            net_bytes = self._pread_bytes(network_table_offset, net_table_len)
             if len(net_bytes) != net_table_len:
                 raise CanLogError(f"truncated network table in {self._path}")
 
@@ -860,8 +965,7 @@ class CanLogReader:
         if self._file_size < self._chunks_offset + FILE_FOOTER_SIZE:
             return False
         footer_off = self._file_size - FILE_FOOTER_SIZE
-        self._fp.seek(footer_off)
-        footer_bytes = self._fp.read(FILE_FOOTER_SIZE)
+        footer_bytes = self._pread_bytes(footer_off, FILE_FOOTER_SIZE)
         if len(footer_bytes) != FILE_FOOTER_SIZE:
             return False
 
@@ -891,9 +995,8 @@ class CanLogReader:
         ):
             raise CanLogError(f"inconsistent footer offsets in {self._path}")
 
-        # Single read of the entire EOF chunk index + drop table.
-        self._fp.seek(index_offset)
-        index_bytes = self._fp.read(chunk_count * CHUNK_HEADER_SIZE)
+        # Single positional read of the EOF chunk index, then per-network drop table.
+        index_bytes = self._pread_bytes(index_offset, chunk_count * CHUNK_HEADER_SIZE)
         if len(index_bytes) != chunk_count * CHUNK_HEADER_SIZE:
             raise CanLogError(f"truncated chunk index in {self._path}")
 
@@ -912,7 +1015,7 @@ class CanLogReader:
             prev_last_seq = meta.last_seq
             chunks.append(meta)
 
-        drop_bytes = self._fp.read(network_count * DROP_ENTRY_SIZE)
+        drop_bytes = self._pread_bytes(drop_table_offset, network_count * DROP_ENTRY_SIZE)
         if len(drop_bytes) != network_count * DROP_ENTRY_SIZE:
             raise CanLogError(f"truncated per-network drop table in {self._path}")
 
@@ -950,8 +1053,7 @@ class CanLogReader:
         prev_last_seq = 0
 
         while pos + CHUNK_HEADER_SIZE <= self._file_size:
-            self._fp.seek(pos)
-            hdr_bytes = self._fp.read(CHUNK_HEADER_SIZE)
+            hdr_bytes = self._pread_bytes(pos, CHUNK_HEADER_SIZE)
             if len(hdr_bytes) != CHUNK_HEADER_SIZE:
                 break
             if hdr_bytes[:4] != CAN_LOG_CHUNK_MAGIC:
@@ -966,7 +1068,7 @@ class CanLogReader:
                 break
             if prev_last_seq and meta.first_seq <= prev_last_seq:
                 break
-            payload = self._fp.read(meta.payload_size)
+            payload = self._pread_bytes(pos + CHUNK_HEADER_SIZE, meta.payload_size)
             if len(payload) != meta.payload_size:
                 break
             if (zlib.crc32(payload) & 0xFFFFFFFF) != meta.payload_crc32:
@@ -1057,13 +1159,44 @@ class CanLogReader:
         """Maximum virtual timestamp (ns) across retained chunks, or None if empty."""
         return self._latest_at_ns
 
+    @property
+    def is_open(self) -> bool:
+        """True while the underlying OS file handle is open."""
+        return self._fp is not None
+
+    @property
+    def open_file_identity(self) -> CanFileIdentity | None:
+        """OS file identity ``(dev, ino, size, mtime_ns)`` captured when opened, or ``None`` if closed."""
+        return self._open_file_id if self._fp is not None else None
+
+    def live_handle_identity(self) -> CanFileIdentity | None:
+        """Live ``fstat`` identity of the currently open OS handle, or ``None`` if closed."""
+        fp = self._fp
+        return None if fp is None else _fstat_identity(fp)
+
+    def current_path_identity(self) -> CanFileIdentity | None:
+        """Current regular-file identity at the opened path on disk, or ``None`` if closed or missing."""
+        if self._fp is None:
+            return None
+        return current_path_identity(self._abs_path)
+
+    def has_changed_on_disk(self) -> bool:
+        """True when closed, when the path on disk changed, or when the open handle mutated in place."""
+        open_id = self.open_file_identity
+        if open_id is None:
+            return True
+        if self.live_handle_identity() != open_id:
+            return True
+        return self.current_path_identity() != open_id
+
     def close(self) -> None:
         """Close the underlying binary file handle."""
-        if self._fp is not None:
-            try:
-                self._fp.close()
-            finally:
-                self._fp = None
+        with self._io_lock:
+            fp = self._fp
+            self._fp = None
+            self._open_file_id = None
+        if fp is not None:
+            fp.close()
 
     def __enter__(self) -> CanLogReader:
         return self
@@ -1072,21 +1205,57 @@ class CanLogReader:
         self.close()
 
     def _require_open(self) -> BinaryIO:
-        if self._fp is None:
+        fp = self._fp
+        if fp is None:
             raise CanLogError(f"CAN log reader for {self._path} is closed")
-        return self._fp
+        return fp
+
+    def _pread_bytes(self, offset: int, size: int) -> bytes:
+        fp = self._require_open()
+        if size <= 0:
+            return b""
+        if hasattr(os, "pread"):
+            try:
+                fd = fp.fileno()
+                parts: list[bytes] = []
+                rem = size
+                cur = offset
+                while rem > 0:
+                    chunk = os.pread(fd, rem, cur)
+                    if not chunk:
+                        break
+                    if len(chunk) == size:
+                        return chunk
+                    parts.append(chunk)
+                    got = len(chunk)
+                    rem -= got
+                    cur += got
+                return b"".join(parts)
+            except (OSError, ValueError) as exc:
+                raise CanLogError(f"failed reading CAN log file {self._path}: {exc}") from exc
+        with self._io_lock:
+            fp = self._require_open()
+            try:
+                fp.seek(offset)
+                parts = []
+                rem = size
+                while rem > 0:
+                    chunk = fp.read(rem)
+                    if not chunk:
+                        break
+                    if len(chunk) == size:
+                        return chunk
+                    parts.append(chunk)
+                    rem -= len(chunk)
+                return b"".join(parts)
+            except (OSError, ValueError) as exc:
+                raise CanLogError(f"failed reading CAN log file {self._path}: {exc}") from exc
 
     def _cli_path_if_unchanged(self) -> str | None:
         """Return resolved path for C++ CLI delegation only if it still refers to the opened file."""
-        if self._fp is None or self._file_id is None:
+        if self.has_changed_on_disk():
             return None
-        try:
-            st = os.stat(self._resolved_path)
-        except OSError:
-            return None
-        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != self._file_id:
-            return None
-        return str(self._resolved_path)
+        return str(self._abs_path)
 
     def _retention_dict(self) -> dict[str, Any]:
         oldest_ns = self.oldest_at_ns
@@ -1112,7 +1281,7 @@ class CanLogReader:
         }
 
     def _read_chunk_payload(self, chunk: ChunkMeta) -> bytes:
-        fp = self._require_open()
+        self._require_open()
         if chunk.codec != CODEC_NONE:
             raise CanLogError(
                 f"unsupported chunk codec {chunk.codec} at offset {chunk.file_offset} in {self._path}"
@@ -1122,8 +1291,7 @@ class CanLogReader:
                 f"uncompressed chunk size mismatch ({chunk.payload_size} != {chunk.uncompressed_size}) "
                 f"at offset {chunk.file_offset}"
             )
-        fp.seek(chunk.file_offset + CHUNK_HEADER_SIZE)
-        payload = fp.read(chunk.payload_size)
+        payload = self._pread_bytes(chunk.file_offset + CHUNK_HEADER_SIZE, chunk.payload_size)
         if len(payload) != chunk.payload_size:
             raise CanLogError(
                 f"truncated chunk payload at offset {chunk.file_offset} in {self._path}"
@@ -1755,7 +1923,7 @@ class CanLogReader:
                             if exact:
                                 cli_opts.append("--exact")
                             cpp_res = _run_can_log_cli_json(cli_exe, "buckets", cli_opts, [cli_path])
-                            if cpp_res is not None:
+                            if cpp_res is not None and not self.has_changed_on_disk():
                                 return cpp_res
 
                 for ci in range(ci_lo, ci_hi):
@@ -1933,7 +2101,7 @@ class CanLogReader:
                 if max_ids is not None:
                     cli_opts.extend(("--max-ids", str(max_ids)))
                 cpp_res = _run_can_log_cli_json(cli_exe, "stats", cli_opts, [cli_path])
-                if cpp_res is not None:
+                if cpp_res is not None and not self.has_changed_on_disk():
                     return cpp_res
 
         per_net = [0] * len(self._networks)
@@ -2255,7 +2423,11 @@ def diff_can_logs(
                 cpp_res = _run_can_log_cli_json(
                     cli_exe, "diff", cli_opts, [cli_path_a, cli_path_b]
                 )
-                if cpp_res is not None:
+                if (
+                    cpp_res is not None
+                    and not before.has_changed_on_disk()
+                    and not after.has_changed_on_disk()
+                ):
                     return cpp_res
 
     unified_nets: list[str] = list(before._networks)

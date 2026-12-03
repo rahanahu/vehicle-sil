@@ -59,7 +59,7 @@ TEST_CASE(can_recorder_accept_untimed_controls_capture_vs_rejection_and_ring_evi
     // 1. Default Run recording (accept_untimed = false): negative timestamps are rejected and counted
     //    in untimed_dropped for both CanRingLog and live consumers.
     {
-        auto ring_log = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN_A", "CAN_B"});
+        auto ring_log = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_A", "CAN_B"});
         RunCanRecorder rec;
         RunCanRecorder::TapOptions opts{};
         opts.live = true;
@@ -147,7 +147,7 @@ TEST_CASE(can_recorder_accept_untimed_controls_capture_vs_rejection_and_ring_evi
     // 4. Even if accept_untimed = true were combined with a CanRingLog, untimed frames never enter
     //    CanRingLog with a fabricated 0ms timestamp.
     {
-        auto ring_log = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN_A"});
+        auto ring_log = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_A"});
         RunCanRecorder rec;
         RunCanRecorder::TapOptions opts{};
         opts.live = true;

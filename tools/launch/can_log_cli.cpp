@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "can_log_cli.hpp"
 
+#include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/json/json_writer.hpp"
 #include "vehicle_sil/process/paths.hpp"
-#include "vehicle_sil/scenario/can_log.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +23,7 @@ namespace vehicle_sil::launch_cli {
 
 namespace {
 
-using namespace vehicle_sil::scenario;
+using namespace vehicle_sil::can_log;
 
 constexpr double kNsPerMs = 1'000'000.0;
 

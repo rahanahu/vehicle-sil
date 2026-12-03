@@ -1348,7 +1348,7 @@ int monitor(const cli::Args& args, const std::vector<std::string>& arguments)
 }
 
 /// `can-log <summary|query|buckets|stats|diff> [options] [--] <file> [<file2>]`.
-int can_log(const cli::Args& args)
+int can_log_command(const cli::Args& args)
 {
     const launch_cli::CanLogCliOutput out = launch_cli::run_can_log_cli(args);
     if (!out.stderr_text.empty())
@@ -1492,7 +1492,7 @@ int main(int argc, char** argv)
                : isTest        ? test(args)
                : isConnections ? connections(args)
                : isMonitor     ? monitor(args, arguments)
-               : isCanLog      ? can_log(args)
+               : isCanLog      ? can_log_command(args)
                                : check(args);
     }
     catch (const cli::UsageError& e)
