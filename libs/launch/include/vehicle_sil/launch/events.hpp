@@ -39,7 +39,7 @@ inline constexpr int kEventsFormat = 4;
 inline constexpr int kVersionFormat = 1;
 /// What this launcher can do, by name, for a reader that asks "is it there" instead of comparing
 /// versions (`version --json`'s "features"). Names are only added.
-inline constexpr std::array<std::string_view, 47> kFeatures{"events",
+inline constexpr std::array<std::string_view, 48> kFeatures{"events",
                                                             "stdin-commands",
                                                             "check-variables",
                                                             "speed",
@@ -85,7 +85,8 @@ inline constexpr std::array<std::string_view, 47> kFeatures{"events",
                                                             "can-live",
                                                             "faults",
                                                             "can-ring-log",
-                                                            "can-monitor"};
+                                                            "can-monitor",
+                                                            "can-log-cli"};
 
 /// `version`: "vehicle_sil_launch <version>\n".
 [[nodiscard]] std::string format_version_text();

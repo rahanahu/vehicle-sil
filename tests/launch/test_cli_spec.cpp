@@ -4,13 +4,18 @@
 // scanning, version argument parsing, and usage diagnostic formatting (tools/launch/cli_spec.*).
 // No child processes.
 
+#include "can_log_cli.hpp"
 #include "cli_spec.hpp"
 #include "launch_test_util.hpp"
 
 #include "vehicle_sil/launch/events.hpp"
+#include "vehicle_sil/scenario/can_log.hpp"
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +41,7 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
     CHECK(parse_subcommand("test") == Subcommand::Test);
     CHECK(parse_subcommand("connections") == Subcommand::Connections);
     CHECK(parse_subcommand("monitor") == Subcommand::Monitor);
+    CHECK(parse_subcommand("can-log") == Subcommand::CanLog);
     CHECK(parse_subcommand("version") == Subcommand::Version);
     CHECK(!parse_subcommand("").has_value());
     CHECK(!parse_subcommand("CHECK").has_value());
@@ -44,6 +50,7 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
 
     CHECK(command_kind(Subcommand::None) == launch::CommandKind::Check);
     CHECK(command_kind(Subcommand::Check) == launch::CommandKind::Check);
+    CHECK(command_kind(Subcommand::CanLog) == launch::CommandKind::Check);
     CHECK(command_kind(Subcommand::Version) == launch::CommandKind::Check);
     CHECK(command_kind(Subcommand::Run) == launch::CommandKind::Run);
     CHECK(command_kind(Subcommand::Serve) == launch::CommandKind::Run);
@@ -58,6 +65,7 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
     CHECK(contains(usage_hint(Subcommand::Test), "vehicle_sil_launch test"));
     CHECK(contains(usage_hint(Subcommand::Connections), "vehicle_sil_launch connections"));
     CHECK(contains(usage_hint(Subcommand::Monitor), "vehicle_sil_launch monitor"));
+    CHECK(contains(usage_hint(Subcommand::CanLog), "vehicle_sil_launch can-log"));
     CHECK(contains(usage_hint(Subcommand::Version), "vehicle_sil_launch version"));
 }
 
@@ -78,7 +86,7 @@ TEST_CASE(cli_spec_help_text_and_features_reflect_control_server_flag)
     // Non-control subcommands have identical help regardless of control server build flag.
     for (const Subcommand sub :
          {Subcommand::None, Subcommand::Check, Subcommand::Test, Subcommand::Connections, Subcommand::Monitor,
-          Subcommand::Version})
+          Subcommand::CanLog, Subcommand::Version})
     {
         check_text(help_text(sub, true), help_text(sub, false), "help_text");
     }
@@ -301,4 +309,157 @@ TEST_CASE(cli_spec_rejects_run_only_options_on_test_with_clear_guidance)
     CHECK(!find_test_run_only_option_error({"--strict", "--strict", "--timeline", "out.json", "sim.yaml"}).has_value());
     // Value of a valid test option is not misread as a flag.
     CHECK(!find_test_run_only_option_error({"--param", "x=1", "sim.yaml"}).has_value());
+}
+
+TEST_CASE(can_log_cli_runs_summary_query_buckets_stats_diff_and_validates_usage)
+{
+    namespace fs = std::filesystem;
+    using namespace vehicle_sil::scenario;
+
+    static std::atomic<std::uint64_t> counter{0};
+    const fs::path dir = fs::temp_directory_path() /
+                         ("vsil_can_log_cli_test_" + std::to_string(counter.fetch_add(1)));
+    fs::create_directories(dir);
+    struct Guard
+    {
+        fs::path path;
+        ~Guard()
+        {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } guard{dir};
+
+    const fs::path file_a = dir / "a.canlog";
+    const fs::path file_b = dir / "b.canlog";
+
+    const std::array<std::uint8_t, 8> d8{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    const std::array<std::uint8_t, 8> d8_b{0xFF, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    {
+        CanRingOptions opts;
+        opts.chunk_target_bytes = 64;
+        CanRingLog ra({"J1939_CAN", "AUX_CAN"}, opts);
+        CanRingLog rb({"J1939_CAN", "AUX_CAN"}, opts);
+        for (int i = 0; i < 12; ++i)
+        {
+            const SimTime at{SimDuration{static_cast<std::int64_t>(i + 1) * 1'000'000LL}};
+            const std::uint16_t net = (i % 3 == 0) ? 1 : 0;
+            const std::uint32_t id = (net == 1) ? 0x123u : 0x0CF00400u;
+            const bool ext = (net == 0);
+            ra.append(at, net, id, ext, false, false, 8, d8);
+            rb.append(at, net, id, ext, false, false, 8, (i == 5) ? d8_b : d8);
+        }
+        ra.close();
+        rb.close();
+        CHECK(ra.write_file(file_a).empty());
+        CHECK(rb.write_file(file_b).empty());
+    }
+
+    auto invoke = [](std::vector<std::string> argv) -> CanLogCliOutput {
+        const CommandSpec spec = command_spec(Subcommand::CanLog);
+        const cli::Args parsed(argv, spec.value_options, spec.flags, spec.repeatable);
+        return run_can_log_cli(parsed);
+    };
+
+    // summary --json & text
+    {
+        const CanLogCliOutput out = invoke({"summary", file_a.string(), "--json"});
+        CHECK_EQ(out.exit_code, cli::kExitOk);
+        CHECK(out.stderr_text.empty());
+        CHECK(contains(out.stdout_text, "\"format\":1"));
+        CHECK(contains(out.stdout_text, "\"total_frames\":12"));
+        CHECK(contains(out.stdout_text, "\"J1939_CAN\""));
+
+        const CanLogCliOutput txt = invoke({"summary", file_a.string()});
+        CHECK_EQ(txt.exit_code, cli::kExitOk);
+        CHECK(contains(txt.stdout_text, "retained=12"));
+    }
+
+    // query --json (with filter and --limit 0)
+    {
+        const CanLogCliOutput out = invoke({"query", file_a.string(), "--pgn", "0xF004", "--limit", "5", "--json"});
+        CHECK_EQ(out.exit_code, cli::kExitOk);
+        CHECK(contains(out.stdout_text, "\"has_more\":true"));
+        CHECK(contains(out.stdout_text, "\"cursor_seq\":"));
+
+        const CanLogCliOutput zero = invoke({"query", file_a.string(), "--limit", "0", "--json"});
+        CHECK_EQ(zero.exit_code, cli::kExitOk);
+        CHECK(contains(zero.stdout_text, "\"items\":[]"));
+        CHECK(contains(zero.stdout_text, "\"has_more\":true"));
+        CHECK(contains(zero.stdout_text, "\"cursor_seq\":null"));
+    }
+
+    // buckets --exact --json
+    {
+        const CanLogCliOutput out =
+            invoke({"buckets", file_a.string(), "--bucket-count", "4", "--exact", "--network", "AUX_CAN", "--json"});
+        CHECK_EQ(out.exit_code, cli::kExitOk);
+        CHECK(contains(out.stdout_text, "\"approximate\":false"));
+        CHECK(contains(out.stdout_text, "\"complete\":true"));
+    }
+
+    // stats --max-ids --json
+    {
+        const CanLogCliOutput out = invoke({"stats", file_a.string(), "--max-ids", "1", "--json"});
+        CHECK_EQ(out.exit_code, cli::kExitOk);
+        CHECK(contains(out.stdout_text, "\"scanned_frames\":12"));
+        CHECK(contains(out.stdout_text, "\"by_pgn\":"));
+        CHECK(contains(out.stdout_text, "\"pgn_hex\":\"0xF004\""));
+        CHECK(contains(out.stdout_text, "\"complete\":true"));
+    }
+
+    // diff --json (identical and diverging + time-bounded)
+    {
+        const CanLogCliOutput same = invoke({"diff", file_a.string(), file_a.string(), "--json"});
+        CHECK_EQ(same.exit_code, cli::kExitOk);
+        CHECK(contains(same.stdout_text, "\"identical\":true"));
+
+        const CanLogCliOutput different = invoke({"diff", file_a.string(), file_b.string(), "--max-diffs", "5", "--json"});
+        CHECK_EQ(different.exit_code, cli::kExitOk);
+        CHECK(contains(different.stdout_text, "\"identical\":false"));
+        CHECK(contains(different.stdout_text, "\"only_before\":["));
+        CHECK(contains(different.stdout_text, "\"only_after\":["));
+
+        const CanLogCliOutput win =
+            invoke({"diff", file_a.string(), file_b.string(), "--from-ns", "1000000", "--to-ns", "5000000", "--json"});
+        CHECK_EQ(win.exit_code, cli::kExitOk);
+        CHECK(contains(win.stdout_text, "\"identical\":true"));
+    }
+
+    // Missing file returns exit code kExitSetupFailed with error on stderr (not a UsageError).
+    {
+        const CanLogCliOutput missing = invoke({"summary", (dir / "does_not_exist.canlog").string(), "--json"});
+        CHECK_EQ(missing.exit_code, cli::kExitSetupFailed);
+        CHECK(!missing.stderr_text.empty());
+    }
+
+    // UsageError on missing action, unknown action, wrong positional count, bad da-kind.
+    auto expect_usage_error = [&](std::vector<std::string> argv) {
+        bool threw = false;
+        try
+        {
+            (void)invoke(std::move(argv));
+        }
+        catch (const cli::UsageError&)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+    };
+    // Contradictory --da + --da-kind yields 0 items cleanly (matching CanLogFileReader / CanLogReader).
+    {
+        const CanLogCliOutput empty =
+            invoke({"query", file_a.string(), "--da", "0x21", "--da-kind", "none", "--json"});
+        CHECK_EQ(empty.exit_code, cli::kExitOk);
+        CHECK(contains(empty.stdout_text, "\"items\":[]"));
+    }
+
+    expect_usage_error({});
+    expect_usage_error({"bogus", file_a.string()});
+    expect_usage_error({"summary"});
+    expect_usage_error({"summary", file_a.string(), file_b.string()});
+    expect_usage_error({"diff", file_a.string()});
+    expect_usage_error({"query", file_a.string(), "--da-kind", "bogus"});
+    expect_usage_error({"query", file_a.string(), "--direction", "sideways"});
+    expect_usage_error({"query", file_a.string(), "--extended", "maybe"});
 }

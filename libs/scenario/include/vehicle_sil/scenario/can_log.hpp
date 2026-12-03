@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vehicle_sil::scenario {
@@ -300,6 +301,74 @@ struct CanBucketsResult
     std::uint32_t skipped_chunks = 0;
 };
 
+struct CanIdStats
+{
+    std::string network{};
+    std::uint32_t id = 0;
+    bool extended = false;
+    std::uint64_t count = 0;
+    std::int64_t first_at_ns = 0;
+    std::int64_t last_at_ns = 0;
+};
+
+struct CanPgnStats
+{
+    std::string network{};
+    std::uint32_t pgn = 0;
+    std::uint64_t count = 0;
+    std::vector<std::uint8_t> sources{};
+    std::int64_t first_at_ns = 0;
+    std::int64_t last_at_ns = 0;
+};
+
+struct CanStatsResult
+{
+    CanRetention retention{};
+    std::vector<CanNetworkSummary> can_networks{};
+    std::vector<std::pair<std::string, std::uint64_t>> by_network{};
+    std::vector<CanIdStats> by_id{};
+    std::vector<CanPgnStats> by_pgn{};
+    std::uint64_t scanned_frames = 0;
+    std::uint32_t scanned_chunks = 0;
+    bool complete = true;
+};
+
+struct CanDiffOptions
+{
+    std::optional<std::int64_t> from_ns{};
+    std::optional<std::int64_t> to_ns{};
+    std::size_t max_diffs = 20;
+};
+
+struct CanDiffFrame
+{
+    std::int64_t at_ns = 0;
+    std::string network{};
+    std::uint32_t id = 0;
+    std::uint8_t flags = 0; ///< kCanFrameFlag*
+    std::uint8_t dlc = 0;
+    std::uint8_t data_len = 0;
+    std::array<std::uint8_t, 64> data{};
+
+    [[nodiscard]] constexpr bool extended() const noexcept { return (flags & kCanFrameFlagExtended) != 0; }
+    [[nodiscard]] constexpr bool rtr() const noexcept { return (flags & kCanFrameFlagRtr) != 0; }
+    [[nodiscard]] constexpr bool fd() const noexcept { return (flags & kCanFrameFlagFd) != 0; }
+};
+
+struct CanDiffResult
+{
+    bool identical = true;
+    bool requested_evicted_before = false;
+    bool requested_evicted_after = false;
+    std::vector<CanDiffFrame> only_before{};
+    std::vector<CanDiffFrame> only_after{};
+    std::uint64_t total_before = 0;
+    std::uint64_t total_after = 0;
+    std::uint32_t fast_skipped_chunks = 0;
+    std::uint32_t scanned_chunks_before = 0;
+    std::uint32_t scanned_chunks_after = 0;
+};
+
 // ---- in-memory chunked ring buffer -------------------------------------------------------------
 
 /// Thread-safe, byte-budgeted binary chunked ring buffer for CAN frames.
@@ -408,6 +477,16 @@ public:
     [[nodiscard]] CanQueryResult query(const CanQueryRequest& request) const;
     /// Computes time-bucket density. Throws `std::runtime_error` if an on-disk chunk fails read or CRC-32 verification.
     [[nodiscard]] CanBucketsResult buckets(const CanBucketsRequest& request) const;
+    /// Aggregates per-network, per-ID, and per-PGN statistics across 100% of retained chunks with
+    /// zero per-frame allocations. Throws `std::runtime_error` on chunk read or CRC-32 failure.
+    [[nodiscard]] CanStatsResult stats() const;
+
+    /// Compares two opened `.canlog` files over `[options.from_ns, options.to_ns]` across 100% of
+    /// overlapping chunks using CRC-32 + byte-exact chunk fast-skip and timestamp-watermark flushing.
+    /// Sets `identical = false` whenever any frame differs or either side evicted frames in range.
+    /// Throws `std::runtime_error` on chunk read or CRC-32 failure.
+    friend CanDiffResult diff_can_logs(const CanLogFileReader& before, const CanLogFileReader& after,
+                                       const CanDiffOptions& options);
 
 private:
     bool open_ = false;
@@ -417,5 +496,8 @@ private:
     std::vector<CanNetworkSummary> network_summaries_{};
     std::vector<CanChunkHeader> chunk_index_{};
 };
+
+[[nodiscard]] CanDiffResult diff_can_logs(const CanLogFileReader& before, const CanLogFileReader& after,
+                                          const CanDiffOptions& options = {});
 
 } // namespace vehicle_sil::scenario

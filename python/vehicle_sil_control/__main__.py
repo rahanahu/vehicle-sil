@@ -305,6 +305,30 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
                 rem = by_id.get("total", 0) - len(by_id.get("items", []))
                 print(f"  ... ({rem} more CAN IDs)")
 
+    faults_block = data.get("faults", {})
+    if faults_block.get("total", 0) > 0:
+        print(
+            f"faults: {faults_block['total']} "
+            f"(applied={faults_block.get('applied', 0)}, unapplied={faults_block.get('unapplied', 0)}, "
+            f"tx_canceled={faults_block.get('tx_canceled', 0)}, rx_suppressed={faults_block.get('rx_suppressed', 0)})"
+        )
+        for f in faults_block.get("items", []):
+            target = f"{f['participant']}/{f['controller']}" if f.get("controller") else f.get("participant", "")
+            if f.get("applied"):
+                win = f"{_fmt_num_ms(f.get('effective_start_ms'))}..{_fmt_num_ms(f.get('effective_end_ms'))}"
+            else:
+                req_end = _fmt_num_ms(f.get("requested_end_ms")) if f.get("requested_end_ms") is not None else "open"
+                win = f"unapplied (req {_fmt_num_ms(f.get('requested_start_ms'))}..{req_end})"
+            dc = f.get("drop_counts") or {}
+            print(
+                f"  #{f.get('index')} [{f.get('placement')}] {f.get('network')} {target} "
+                f"dir={f.get('direction')} {win} reason={f.get('end_reason')} "
+                f"tx={dc.get('tx_canceled', 0)} rx={dc.get('rx_suppressed', 0)} matched={f.get('matched_controllers', 0)}"
+            )
+        if faults_block.get("truncated"):
+            rem = faults_block.get("total", 0) - len(faults_block.get("items", []))
+            print(f"  ... ({rem} more faults)")
+
     for warn in data.get("warnings", []):
         print(f"WARNING [{warn.get('kind')}]: {warn.get('message')}")
 
@@ -357,13 +381,34 @@ def _print_timeline_window(data: dict[str, Any]) -> None:
         for ev in ev_block["items"]:
             print(f"    {_fmt_num_ms(ev['at_ms'])}\t{ev['participant']}\t{ev['level']}\t{ev['text']}")
     can_block = data.get("can_frames")
-    if can_block is not None and can_block.get("total", 0) > 0:
-        trunc = f" (showing {len(can_block['items'])}/{can_block['total']})" if can_block.get("truncated") else ""
-        print(f"  can_frames ({can_block['total']}){trunc}:")
-        for fr in can_block["items"]:
-            j_info = _fmt_j1939(fr.get("j1939"))
-            j_s = f" {j_info}" if j_info else ""
-            print(f"    {_fmt_num_ms(fr['at_ms'])}\t{fr['network']}\t{fr['id_hex']}\tdlc={fr['dlc']}\t{fr['data']}{j_s}")
+    if can_block is not None:
+        can_items = can_block.get("items", [])
+        can_total = can_block.get("total")
+        if (can_total is not None and can_total > 0) or (
+            can_total is None and (can_items or can_block.get("truncated"))
+        ):
+            if can_total is not None:
+                trunc = f" (showing {len(can_items)}/{can_total})" if can_block.get("truncated") else ""
+                print(f"  can_frames ({can_total}){trunc}:")
+            else:
+                trunc = " (more available)" if can_block.get("truncated") else ""
+                print(f"  can_frames (showing {len(can_items)}){trunc}:")
+            for fr in can_items:
+                j_info = _fmt_j1939(fr.get("j1939"))
+                j_s = f" {j_info}" if j_info else ""
+                print(f"    {_fmt_num_ms(fr['at_ms'])}\t{fr['network']}\t{fr['id_hex']}\tdlc={fr['dlc']}\t{fr['data']}{j_s}")
+    fault_block = data.get("faults")
+    if fault_block is not None and fault_block.get("total", 0) > 0:
+        trunc = f" (showing {len(fault_block['items'])}/{fault_block['total']})" if fault_block.get("truncated") else ""
+        print(f"  faults ({fault_block['total']}){trunc}:")
+        for f in fault_block["items"]:
+            target = f"{f['participant']}/{f['controller']}" if f.get("controller") else f.get("participant", "")
+            win = (
+                f"{_fmt_num_ms(f.get('effective_start_ms'))}..{_fmt_num_ms(f.get('effective_end_ms'))}"
+                if f.get("applied")
+                else f"unapplied (req {_fmt_num_ms(f.get('requested_start_ms'))})"
+            )
+            print(f"    #{f.get('index')}\t{f.get('placement')}\t{f.get('network')}\t{target}\t{f.get('direction')}\t{win}")
 
 
 def _print_timeline_stats(data: dict[str, Any]) -> None:
@@ -490,6 +535,13 @@ def _print_timeline_diff(data: dict[str, Any]) -> None:
     cblock = data.get("can", {})
     if cblock.get("total", 0) > 0:
         print(f"can_diffs: -{cblock['total_before']} / +{cblock['total_after']}")
+    if cblock.get("scan_limited"):
+        print("can_diffs: scan_limited (CAN comparison incomplete)")
+    if cblock.get("requested_evicted_before") or cblock.get("requested_evicted_after"):
+        print("can_diffs: evicted (CAN comparison incomplete due to ring eviction)")
+    fblock = data.get("faults", {})
+    if fblock.get("total", 0) > 0:
+        print(f"fault_diffs: -{fblock['total_before']} / +{fblock['total_after']}")
 
 
 def _add_json_flag(parser: argparse.ArgumentParser) -> None:

@@ -109,6 +109,24 @@ def read_page_file(directory: Path, name: str) -> bytes | None:
     return body if len(body) <= MAX_PAGE_FILE_BYTES else None
 
 
+class _ReaderEntry:
+    """Cached ``CanLogReader`` with its own lock so disk scans never hold ``Timelines._lock``."""
+
+    __slots__ = ("path", "reader", "lock", "closed")
+
+    def __init__(self, path: Path, reader: CanLogReader) -> None:
+        self.path = path
+        self.reader = reader
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def close(self) -> None:
+        with self.lock:
+            if not self.closed:
+                self.closed = True
+                self.reader.close()
+
+
 class Timelines:
     """The temporary directory and the files in it. Its methods touch the disk: call them off the event loop."""
 
@@ -121,18 +139,22 @@ class Timelines:
         self.directory: Path | None = None
         self.ready: OrderedDict[str, tuple[Path, str]] = OrderedDict()  # run_id -> (file, name), oldest first
         self._can_logs: dict[str, Path] = {}  # run_id -> sibling .canlog path
-        self._can_readers: OrderedDict[str, tuple[Path, CanLogReader]] = OrderedDict()
+        self._can_readers: OrderedDict[str, _ReaderEntry] = OrderedDict()
         self._failed: set[str] = set()
 
-    def _close_reader_locked(self, key: str) -> None:
+    def _detach_reader_locked(self, key: str, to_close: list[_ReaderEntry]) -> None:
         entry = self._can_readers.pop(key, None)
         if entry is not None:
-            entry[1].close()
+            to_close.append(entry)
 
-    def _close_all_readers_locked(self) -> None:
-        for _, reader in self._can_readers.values():
-            reader.close()
+    def _detach_all_readers_locked(self, to_close: list[_ReaderEntry]) -> None:
+        to_close.extend(self._can_readers.values())
         self._can_readers.clear()
+
+    @staticmethod
+    def _close_entries(entries: list[_ReaderEntry]) -> None:
+        for entry in entries:
+            entry.close()
 
     def new_file(self) -> Path:
         """A name for the next run's file (the launcher creates the file). Makes the directory on first use."""
@@ -147,6 +169,9 @@ class Timelines:
         """The run has ended: keeps its file (and sibling ``.canlog`` if written) when the launcher wrote a
         whole one (usable, and the file is not empty), and removes older files beyond ``kept`` (evicting
         passing runs before failed ones); otherwise removes them. Returns whether kept."""
+        to_close: list[_ReaderEntry] = []
+        to_remove: list[Path] = []
+        kept = False
         with self._lock:
             sidecar = can_log_path_for(path)
             try:
@@ -154,50 +179,50 @@ class Timelines:
             except OSError:
                 kept = False
             if not kept:
-                self._close_reader_locked(str(run_id))
+                self._detach_reader_locked(str(run_id), to_close)
                 self._can_logs.pop(str(run_id), None)
-                _remove(path)
-                _remove(sidecar)
-                return False
-            stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(scenario.replace("\\", "/")).stem) or "scenario"
-            key = str(run_id)
-            prev = self.ready.get(key)
-            if prev is not None and prev[0] != path:
-                self._close_reader_locked(key)
-                prev_sidecar = self._can_logs.pop(key, None)
-                _remove(prev[0])
-                if prev_sidecar is not None:
-                    _remove(prev_sidecar)
+                to_remove.extend((path, sidecar))
+            else:
+                stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(scenario.replace("\\", "/")).stem) or "scenario"
+                key = str(run_id)
+                prev = self.ready.get(key)
+                if prev is not None and prev[0] != path:
+                    self._detach_reader_locked(key, to_close)
+                    prev_sidecar = self._can_logs.pop(key, None)
+                    to_remove.append(prev[0])
+                    to_remove.append(prev_sidecar if prev_sidecar is not None else can_log_path_for(prev[0]))
+                self.ready[key] = (path, f"{stem}.timeline.json")
+                self.ready.move_to_end(key)
+                self._detach_reader_locked(key, to_close)
+                try:
+                    has_sidecar = sidecar.is_file() and sidecar.stat().st_size > 0
+                except OSError:
+                    has_sidecar = False
+                if has_sidecar:
+                    self._can_logs[key] = sidecar
                 else:
-                    _remove(can_log_path_for(prev[0]))
-            self.ready[key] = (path, f"{stem}.timeline.json")
-            self.ready.move_to_end(key)
-            self._close_reader_locked(key)
-            try:
-                has_sidecar = sidecar.is_file() and sidecar.stat().st_size > 0
-            except OSError:
-                has_sidecar = False
-            if has_sidecar:
-                self._can_logs[key] = sidecar
-            else:
-                self._can_logs.pop(key, None)
-                _remove(sidecar)
-            if failed:
-                self._failed.add(key)
-            else:
-                self._failed.discard(key)
-            while len(self.ready) > self.kept:
-                # Prefer keeping failed runs when evicting; never evict the run that just finished.
-                victim = next((rid for rid in self.ready if rid != key and rid not in self._failed), None)
-                if victim is None:
-                    victim = next(iter(self.ready))
-                old, _ = self.ready.pop(victim)
-                self._close_reader_locked(victim)
-                old_sidecar = self._can_logs.pop(victim, None)
-                self._failed.discard(victim)
-                _remove(old)
-                _remove(old_sidecar if old_sidecar is not None else can_log_path_for(old))
-            return True
+                    self._can_logs.pop(key, None)
+                    to_remove.append(sidecar)
+                if failed:
+                    self._failed.add(key)
+                else:
+                    self._failed.discard(key)
+                while len(self.ready) > self.kept:
+                    # Prefer keeping failed runs when evicting; never evict the run that just finished.
+                    victim = next((rid for rid in self.ready if rid != key and rid not in self._failed), None)
+                    if victim is None:
+                        victim = next(iter(self.ready))
+                    old, _ = self.ready.pop(victim)
+                    self._detach_reader_locked(victim, to_close)
+                    old_sidecar = self._can_logs.pop(victim, None)
+                    self._failed.discard(victim)
+                    to_remove.append(old)
+                    to_remove.append(old_sidecar if old_sidecar is not None else can_log_path_for(old))
+        # Close detached readers outside self._lock (never nesting locks) before unlinking files.
+        self._close_entries(to_close)
+        for p in to_remove:
+            _remove(p)
+        return kept
 
     def file_of(self, run_id: str) -> tuple[Path, str] | None:
         """(the file, the name it is served under) of a run whose file is kept."""
@@ -219,51 +244,101 @@ class Timelines:
     ) -> dict[str, Any] | None:
         """Run ``summary``, ``query``, ``buckets``, or ``latest`` on a kept run's cached ``CanLogReader`` (thread-safe).
 
+        Acquires ``self._lock`` only for cache lookup/insertion, releasing it before any ``.canlog``
+        file open or chunk scan so concurrent registry operations and other runs never block.
         Returns ``None`` if ``run_id`` has no kept ``.canlog`` file.
         """
         key = str(run_id)
-        with self._lock:
-            if self._closed:
-                return None
-            path = self._can_logs.get(key)
-            if path is None or not path.is_file():
-                self._close_reader_locked(key)
-                self._can_logs.pop(key, None)
-                return None
-            cached = self._can_readers.get(key)
-            if cached is None or cached[0] != path:
-                self._close_reader_locked(key)
-                from vehicle_sil_control.can_log import CanLogReader
+        for _ in range(2):
+            to_close: list[_ReaderEntry] = []
+            entry: _ReaderEntry | None = None
+            open_path: Path | None = None
+            with self._lock:
+                if self._closed:
+                    return None
+                path = self._can_logs.get(key)
+                if path is None or not path.is_file():
+                    self._detach_reader_locked(key, to_close)
+                    self._can_logs.pop(key, None)
+                else:
+                    cached = self._can_readers.get(key)
+                    if cached is not None and cached.path == path:
+                        entry = cached
+                        self._can_readers.move_to_end(key)
+                    else:
+                        open_path = path
+            self._close_entries(to_close)
+            if entry is None:
+                if open_path is None:
+                    return None
+                from vehicle_sil_control.can_log import CanLogError, CanLogReader
 
-                reader = CanLogReader(path)
-                self._can_readers[key] = (path, reader)
-                while len(self._can_readers) > self.kept:
-                    _, (_, evicted_reader) = self._can_readers.popitem(last=False)
-                    evicted_reader.close()
-            else:
-                reader = cached[1]
-                self._can_readers.move_to_end(key)
-            if op == "summary":
-                return reader.summary()
-            if op == "query":
-                return reader.query(**kwargs)
-            if op == "latest":
-                return reader.latest(**kwargs)
-            return reader.buckets(**kwargs)
+                try:
+                    new_reader = CanLogReader(open_path)
+                except CanLogError as exc:
+                    if isinstance(exc.__cause__, FileNotFoundError):
+                        with self._lock:
+                            if self._closed:
+                                return None
+                            if self._can_logs.get(key) != open_path:
+                                continue
+                    raise
+                new_entry = _ReaderEntry(open_path, new_reader)
+                evicted: list[_ReaderEntry] = []
+                use_new = False
+                with self._lock:
+                    if not self._closed and self._can_logs.get(key) == open_path:
+                        existing = self._can_readers.get(key)
+                        if existing is not None and existing.path == open_path:
+                            entry = existing
+                            self._can_readers.move_to_end(key)
+                        else:
+                            if existing is not None:
+                                evicted.append(existing)
+                            self._can_readers[key] = new_entry
+                            self._can_readers.move_to_end(key)
+                            entry = new_entry
+                            use_new = True
+                            while len(self._can_readers) > self.kept:
+                                _, ev = self._can_readers.popitem(last=False)
+                                if ev is not new_entry:
+                                    evicted.append(ev)
+                self._close_entries(evicted)
+                if not use_new:
+                    new_entry.close()
+                if entry is None:
+                    return None
+
+            with entry.lock:
+                if entry.closed:
+                    # Evicted or replaced concurrently between lookup and acquiring entry.lock; retry once.
+                    continue
+                if op == "summary":
+                    return entry.reader.summary()
+                if op == "query":
+                    return entry.reader.query(**kwargs)
+                if op == "latest":
+                    return entry.reader.latest(**kwargs)
+                return entry.reader.buckets(**kwargs)
+        return None
 
     def remove_all(self) -> None:
+        to_close: list[_ReaderEntry] = []
+        directory: Path | None = None
         with self._lock:
             self._closed = True
-            self._close_all_readers_locked()
+            self._detach_all_readers_locked(to_close)
             self.ready.clear()
             self._can_logs.clear()
             self._failed.clear()
-            if self.directory is not None:
-                shutil.rmtree(self.directory, ignore_errors=True)
-                if self.directory.exists():
-                    log.warning("the timeline files in %s could not all be removed: remove the directory by hand",
-                                self.directory)
-                self.directory = None
+            directory = self.directory
+            self.directory = None
+        self._close_entries(to_close)
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+            if directory.exists():
+                log.warning("the timeline files in %s could not all be removed: remove the directory by hand",
+                            directory)
 
 
 def remove_timeline_with_sidecar(path: Path | None) -> None:

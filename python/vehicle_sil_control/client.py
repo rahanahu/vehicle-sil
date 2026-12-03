@@ -14,11 +14,15 @@ import grpc
 
 from . import __version__
 from ._stubs import pb, rpc
-from .can_log import _decode_j1939_id, _format_can_id_hex
+from .can_log import normalize_can_filter_args
 from .grpc_helpers import (
     REASON_KEY,
     RUN_KEY,
     add_proto_peer_write,
+    build_can_filter_proto,
+    can_buckets_from_proto as _can_buckets_from_proto,
+    can_frames_from_proto as _can_frames_from_proto,
+    can_summary_from_proto as _can_summary_from_proto,
     enum_name as _enum_name,
     from_proto_value as _value,
     proto_target_fields,
@@ -1189,60 +1193,6 @@ class Control:
         return _can_buckets_from_proto(reply, req_from_ns=eff_from_ns, req_to_ns=eff_to_ns)
 
 
-def _merge_str_filter(single: Union[str, Sequence[str], None], many: Union[str, Sequence[str], None], name: str) -> List[str]:
-    out: List[str] = []
-    for raw in (single, many):
-        if raw is None:
-            continue
-        if isinstance(raw, str):
-            out.append(raw)
-        elif isinstance(raw, bytes):
-            raise TypeError(f"{name} must be str or sequence of str, not bytes")
-        else:
-            for item in raw:
-                if not isinstance(item, str):
-                    raise TypeError(f"{name} elements must be str, got {type(item).__name__}")
-                out.append(item)
-    return list(dict.fromkeys(out))
-
-
-def _merge_int_filter(single: Optional[int], many: Optional[Sequence[int]], name: str, lo: int, hi: int) -> List[int]:
-    out: List[int] = []
-    items: List[Any] = []
-    if single is not None:
-        items.append(single)
-    if many is not None:
-        if isinstance(many, (str, bytes)):
-            raise TypeError(f"{name} must be a sequence of int")
-        items.extend(many)
-    for val in items:
-        if isinstance(val, bool) or not isinstance(val, int):
-            raise TypeError(f"{name} must be an int, got {type(val).__name__}")
-        if val < lo or val > hi:
-            raise ValueError(f"{name} must be between {lo} and {hi}, got {val}")
-        out.append(val)
-    return list(dict.fromkeys(out))
-
-
-def _resolve_bound_ns(
-    val_ns: Optional[int],
-    val_ms: Optional[float],
-    ns_name: str,
-    ms_name: str,
-) -> Optional[int]:
-    if val_ns is not None and val_ms is not None:
-        raise ValueError(f"cannot specify both {ns_name} and {ms_name}")
-    if val_ns is not None:
-        if isinstance(val_ns, bool) or not isinstance(val_ns, int):
-            raise TypeError(f"{ns_name} must be an int")
-        return val_ns
-    if val_ms is not None:
-        if isinstance(val_ms, bool) or not isinstance(val_ms, (int, float)) or not math.isfinite(val_ms):
-            raise ValueError(f"{ms_name} must be a finite number")
-        return int(round(float(val_ms) * _NS_PER_MS))
-    return None
-
-
 def _build_can_filter(
     proto_pb: Any,
     *,
@@ -1265,35 +1215,43 @@ def _build_can_filter(
     from_ms: Optional[float] = None,
     to_ms: Optional[float] = None,
 ) -> Tuple[Any, Optional[int], Optional[int]]:
-    eff_from_ns = _resolve_bound_ns(from_ns, from_ms, "from_ns", "from_ms")
-    eff_to_ns = _resolve_bound_ns(to_ns, to_ms, "to_ns", "to_ms")
-    if eff_from_ns is not None and eff_to_ns is not None and eff_from_ns > eff_to_ns:
-        raise ValueError(f"from_ns ({eff_from_ns}) must be <= to_ns ({eff_to_ns})")
-    if da_kind is not None and da_kind not in ("specific", "global", "none"):
-        raise ValueError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
-    for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
-        if flag_val is not None and not isinstance(flag_val, bool):
-            raise TypeError(f"{flag_name} must be a bool")
-
-    flt = proto_pb.CanFilter(
-        networks=_merge_str_filter(network, networks, "networks"),
-        can_ids=_merge_int_filter(can_id, can_ids, "can_ids", 0, 0x1FFFFFFF),
-        pgns=_merge_int_filter(pgn, pgns, "pgns", 0, 0x3FFFF),
-        sas=_merge_int_filter(sa, sas, "sas", 0, 0xFF),
-        das=_merge_int_filter(da, das, "das", 0, 0xFF),
-        da_kind=da_kind or "",
+    norm = normalize_can_filter_args(
+        network=network,
+        networks=networks,
+        can_id=can_id,
+        can_ids=can_ids,
+        extended=extended,
+        rtr=rtr,
+        fd=fd,
+        pgn=pgn,
+        pgns=pgns,
+        sa=sa,
+        sas=sas,
+        da=da,
+        das=das,
+        da_kind=da_kind,  # type: ignore[arg-type]
+        from_ns=from_ns,
+        to_ns=to_ns,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        error_cls=ValueError,
+        flag_error_cls=TypeError,
     )
-    if extended is not None:
-        flt.extended = extended
-    if rtr is not None:
-        flt.rtr = rtr
-    if fd is not None:
-        flt.fd = fd
-    if eff_from_ns is not None:
-        flt.from_ns = eff_from_ns
-    if eff_to_ns is not None:
-        flt.to_ns = eff_to_ns
-    return flt, eff_from_ns, eff_to_ns
+    flt = build_can_filter_proto(
+        proto_pb,
+        networks=sorted(norm.networks) if norm.networks else None,
+        can_ids=sorted(norm.can_ids) if norm.can_ids else None,
+        extended=norm.extended,
+        rtr=norm.rtr,
+        fd=norm.fd,
+        pgns=sorted(norm.pgns) if norm.pgns else None,
+        sas=sorted(norm.sas) if norm.sas else None,
+        das=sorted(norm.das) if norm.das else None,
+        da_kind=norm.da_kind,
+        from_ns=norm.from_ns,
+        to_ns=norm.to_ns,
+    )
+    return flt, norm.from_ns, norm.to_ns
 
 
 def _build_can_query_request(
@@ -1374,139 +1332,3 @@ def _build_can_buckets_request(
     if after_seq is not None:
         req.after_seq = after_seq
     return req, eff_from_ns, eff_to_ns
-
-
-def _can_retention_from_proto(r: Any) -> Dict[str, Any]:
-    oldest_at_ns = int(r.oldest_at_ns) if r.HasField("oldest_at_ns") else None
-    latest_at_ns = int(r.latest_at_ns) if r.HasField("latest_at_ns") else None
-    return {
-        "available": bool(r.available),
-        "recording": bool(r.recording),
-        "closed": bool(r.closed),
-        "clean_close": bool(r.clean_close),
-        "max_bytes": int(r.max_bytes),
-        "retained_bytes": int(r.retained_bytes),
-        "chunk_count": int(r.chunk_count),
-        "total_frames": int(r.total_frames),
-        "retained_frames": int(r.retained_frames),
-        "dropped_frames": int(r.dropped_frames),
-        "untimed_dropped": int(r.untimed_dropped),
-        "oldest_seq": int(r.oldest_seq),
-        "latest_seq": int(r.latest_seq),
-        "oldest_at_ns": oldest_at_ns,
-        "latest_at_ns": latest_at_ns,
-        "oldest_ms": (oldest_at_ns / _NS_PER_MS) if oldest_at_ns is not None else None,
-        "latest_ms": (latest_at_ns / _NS_PER_MS) if latest_at_ns is not None else None,
-    }
-
-
-def _can_summary_from_proto(reply: Any) -> Dict[str, Any]:
-    retention = _can_retention_from_proto(reply.retention)
-    networks: List[Dict[str, Any]] = []
-    for n in reply.networks:
-        d_from = int(n.dropped_from_ns) if n.HasField("dropped_from_ns") else None
-        d_before = int(n.dropped_before_ns) if n.HasField("dropped_before_ns") else None
-        networks.append({
-            "name": str(n.name),
-            "total_frames": int(n.total_frames),
-            "dropped_frames": int(n.dropped_frames),
-            "untimed_dropped": int(n.untimed_dropped),
-            "dropped_from_ns": d_from,
-            "dropped_before_ns": d_before,
-            "dropped_from_ms": (d_from / _NS_PER_MS) if d_from is not None else None,
-            "dropped_before_ms": (d_before / _NS_PER_MS) if d_before is not None else None,
-        })
-    return {
-        "format": 1 if retention["available"] else None,
-        "retention": retention,
-        "networks": networks,
-    }
-
-
-def _can_frames_from_proto(reply: Any, *, requested_limit: Optional[int] = None) -> Dict[str, Any]:
-    retention = _can_retention_from_proto(reply.retention)
-    networks = [str(name) for name in reply.networks]
-    if requested_limit == 0:
-        has_more = bool(reply.items) or bool(reply.has_more)
-        items: List[Dict[str, Any]] = []
-        cursor_seq: Optional[int] = None
-    else:
-        has_more = bool(reply.has_more)
-        cursor_seq = int(reply.cursor_seq) if reply.HasField("cursor_seq") else None
-        items = []
-        for rec in reply.items:
-            flags = int(rec.flags)
-            extended = bool(flags & 1)
-            rtr = bool(flags & 2)
-            fd = bool(flags & 4)
-            at_ns = int(rec.at_ns)
-            cid = int(rec.id)
-            net_idx = int(rec.net_idx)
-            net_name = networks[net_idx] if net_idx < len(networks) else ""
-            items.append({
-                "seq": int(rec.seq),
-                "at_ns": at_ns,
-                "at_ms": at_ns / _NS_PER_MS,
-                "network": net_name,
-                "id": cid,
-                "id_hex": _format_can_id_hex(cid, extended),
-                "extended": extended,
-                "dlc": int(rec.dlc),
-                "data": bytes(rec.data).hex().upper(),
-                "rtr": rtr,
-                "fd": fd,
-                "j1939": _decode_j1939_id(cid) if extended else None,
-            })
-    return {
-        "retention": retention,
-        "networks": networks,
-        "items": items,
-        "has_more": has_more,
-        "scan_limited": bool(reply.scan_limited),
-        "cursor_seq": cursor_seq,
-        "scanned_chunks": int(reply.scanned_chunks),
-        "skipped_chunks": int(reply.skipped_chunks),
-        "total_chunks_in_range": int(reply.total_chunks_in_range),
-        "requested_evicted": bool(reply.requested_evicted),
-    }
-
-
-def _can_buckets_from_proto(
-    reply: Any,
-    *,
-    req_from_ns: Optional[int] = None,
-    req_to_ns: Optional[int] = None,
-) -> Dict[str, Any]:
-    retention = _can_retention_from_proto(reply.retention)
-    buckets: List[Dict[str, Any]] = []
-    for b in reply.buckets:
-        b_from = int(b.from_ns)
-        b_to = int(b.to_ns)
-        buckets.append({
-            "from_ns": b_from,
-            "to_ns": b_to,
-            "from_ms": b_from / _NS_PER_MS,
-            "to_ms": b_to / _NS_PER_MS,
-            "count": int(b.count),
-            "first_seq": int(b.first_seq),
-            "last_seq": int(b.last_seq),
-        })
-    if buckets:
-        range_from_ns = buckets[0]["from_ns"]
-        range_to_ns = buckets[-1]["to_ns"]
-    else:
-        range_from_ns = req_from_ns if req_from_ns is not None else (retention["oldest_at_ns"] or 0)
-        range_to_ns = req_to_ns if req_to_ns is not None else (
-            retention["latest_at_ns"] if retention["latest_at_ns"] is not None else range_from_ns
-        )
-    return {
-        "retention": retention,
-        "from_ns": range_from_ns,
-        "to_ns": range_to_ns,
-        "from_ms": range_from_ns / _NS_PER_MS,
-        "to_ms": range_to_ns / _NS_PER_MS,
-        "buckets": buckets,
-        "approximate": bool(reply.approximate),
-        "complete": bool(reply.complete),
-        "cursor_seq": int(reply.cursor_seq) if reply.HasField("cursor_seq") else None,
-    }

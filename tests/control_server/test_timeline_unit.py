@@ -336,7 +336,9 @@ class TimelineValidationAndFixturesTest(unittest.TestCase):
         self.assertEqual(tl.value_at("Engine.engine.speed", 150.0), 1400)
         self.assertEqual(tl.value_at("Engine.engine.speed", 349.0), 1400)
         self.assertEqual(tl.value_at("Engine.engine.speed", 350.0), 2100)
-        self.assertEqual(tl.value_at("Engine.engine.speed", 1000.0), 2100)
+        self.assertEqual(tl.value_at("Engine.engine.speed", 500.0), 2100)  # inclusive of sampled.last_ms=500
+        self.assertIsNone(tl.value_at("Engine.engine.speed", 500.1))  # past sampled.last_ms horizon
+        self.assertIsNone(tl.value_at("Engine.engine.speed", 1000.0))
         self.assertIsNone(tl.value_at("Engine.engine.speed", 100.0, kind="written"))
         self.assertIsNone(tl.value_at("Unknown.var", 100.0))
 
@@ -1672,6 +1674,336 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             self.assertFalse(ev_tl.can_frames(after_seq=50, before_seq=10)["requested_evicted"])
             self.assertFalse(ev_tl.can_frames(da=0x10, da_kind="none", from_ms=0.0)["requested_evicted"])
             self.assertEqual(ev_tl.can_buckets(bucket_count=5)["buckets"], [])
+
+    def test_self_raw_eliminated_and_to_dict_isolation(self) -> None:
+        valid_fault = {
+            "index": 0,
+            "placement": "participant",
+            "network": "CAN0",
+            "participant": "Engine",
+            "direction": "tx",
+            "requested_start_ms": 10,
+            "requested_end_ms": 50,
+            "effective_start_ms": 10,
+            "effective_end_ms": 50,
+                    "end_reason": "expired",
+                    "drop_counts": {"tx_canceled": 2, "rx_suppressed": 0},
+                    "matched_controllers": 1,
+                }
+        src = _minimal_timeline(
+            recorded_to_ms=200,
+            variables=[{"name": "Engine.rpm", "type": "f64", "recorded": True, "written": False, "watched": False}],
+            series=[{"variable": "Engine.rpm", "source": "sampled", "points": [[0, 800], [100, 1200]], "last_ms": 200}],
+            can_frames=[{"at_ms": 10.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 2, "data": "AABB"}],
+            faults=[valid_fault],
+            custom_extension={"vendor": "test", "flags": [1, 2]},
+        )
+        tl = Timeline.from_dict(src)
+        self.assertFalse(hasattr(tl, "_raw"))
+        # Mutating caller's dict after from_dict does not affect Timeline.
+        src["custom_extension"]["flags"].append(99)
+        src["faults"][0]["placement"] = "mutated"
+        reconstructed = tl.to_dict()
+        self.assertEqual(reconstructed["custom_extension"], {"vendor": "test", "flags": [1, 2]})
+        self.assertEqual(reconstructed["faults"][0]["placement"], "participant")
+        # Mutating returned to_dict() does not mutate Timeline.
+        reconstructed["custom_extension"]["flags"].append(42)
+        self.assertEqual(tl.to_dict()["custom_extension"], {"vendor": "test", "flags": [1, 2]})
+        # Round-trip equality.
+        tl2 = Timeline.from_dict(tl.to_dict())
+        self.assertTrue(tl.diff(tl2)["identical"])
+
+    def test_sampled_last_ms_horizon_and_diff_right_limit(self) -> None:
+        # Both timelines span recorded_to_ms=200 so common_end_ms=200, while a's sampled series stops at last_ms=100.
+        a = Timeline.from_dict(
+            _minimal_timeline(
+                recorded_to_ms=200,
+                variables=[{"name": "V.x", "type": "f64", "recorded": True, "written": False, "watched": False}],
+                series=[{"variable": "V.x", "source": "sampled", "points": [[0, 10], [50, 20]], "last_ms": 100}],
+            )
+        )
+        b = Timeline.from_dict(
+            _minimal_timeline(
+                recorded_to_ms=200,
+                variables=[{"name": "V.x", "type": "f64", "recorded": True, "written": False, "watched": False}],
+                series=[{"variable": "V.x", "source": "sampled", "points": [[0, 10], [50, 20]], "last_ms": 200}],
+            )
+        )
+        # Value is defined at last_ms == 100.0 and None strictly past 100.0.
+        self.assertEqual(a.value_at("V.x", 100.0), 20)
+        self.assertIsNone(a.value_at("V.x", 100.0001))
+        self.assertEqual(b.value_at("V.x", 150.0), 20)
+
+        d = a.diff(b)
+        self.assertFalse(d["identical"])
+        self.assertEqual(len(d["variables"]["items"]), 1)
+        div = d["variables"]["items"][0]
+        t_first = div["first_divergence_ms"]
+        # Must report right-limit > 100.0 where a.value_at == None and b.value_at == 20 (NOT t == 100.0!).
+        self.assertGreater(t_first, 100.0)
+        self.assertIsNone(div["before_at_first"])
+        self.assertEqual(div["after_at_first"], 20)
+        self.assertEqual(a.value_at("V.x", t_first), div["before_at_first"])
+        self.assertEqual(b.value_at("V.x", t_first), div["after_at_first"])
+
+    def test_tristate_applied_in_window_include_not_applied(self) -> None:
+        # 1. Existing applied_unknown fixture has applied=None on the failed write.
+        au = Timeline.load(_GUI_FIXTURES_DIR / "applied_unknown.timeline.json")
+        w_au = au.window(from_ms=0.0, to_ms=100.0, variables=["Body.mode"], include_not_applied=True)
+        wr_au = next(s for s in w_au["series"] if s["source"] == "written")
+        self.assertTrue(len(wr_au["points"]) >= 1)
+        self.assertIsNone(wr_au["points"][0]["applied"])
+
+        # 2. Mixed True / False / None in a single written series.
+        mixed = Timeline.from_dict(
+            _minimal_timeline(
+                recorded_to_ms=100,
+                variables=[{"name": "Body.mode", "type": "i32", "recorded": True, "written": True, "watched": False}],
+                steps=[
+                    {"index": 0, "at_ms": 10, "action": "write", "status": "passed"},
+                    {
+                        "index": 1,
+                        "at_ms": 20,
+                        "action": "write",
+                        "status": "failed",
+                        "failed": {
+                            "writes": [
+                                {"variable": "Body.mode", "point": 1, "applied": False},
+                                {"variable": "Body.mode", "point": 2, "applied": None},
+                            ]
+                        },
+                    },
+                ],
+                series=[
+                    {
+                        "variable": "Body.mode",
+                        "source": "written",
+                        "points": [[10, 1], [20, 2], [30, 3]],
+                        "not_applied_from": 1,
+                    }
+                ],
+            )
+        )
+        w = mixed.window(from_ms=0.0, to_ms=50.0, variables=["Body.mode"], include_not_applied=True)
+        pts = next(s for s in w["series"] if s["source"] == "written")["points"]
+        self.assertEqual([p["applied"] for p in pts], [True, False, None])
+
+    def test_faults_strict_schema_validation_summary_window_diff_and_cli(self) -> None:
+        valid_fault = {
+            "index": 0,
+            "placement": "participant",
+            "network": "CAN0",
+            "participant": "Engine",
+            "controller": "CAN0",
+            "direction": "tx",
+            "requested_start_ms": 10,
+            "requested_end_ms": 50,
+            "effective_start_ms": 10,
+            "effective_end_ms": 50,
+            "end_reason": "expired",
+            "drop_counts": {"tx_canceled": 3, "rx_suppressed": 1},
+            "matched_controllers": 1,
+        }
+        tl_a = Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, faults=[valid_fault]))
+        self.assertEqual(len(tl_a.faults), 1)
+        self.assertEqual(tl_a.faults[0]["index"], 0)
+        self.assertEqual(tl_a.faults[0]["drop_counts"]["tx_canceled"], 3)
+
+        # summary / window / diff parity
+        s_a = tl_a.summary()
+        self.assertEqual(s_a["faults"]["total"], 1)
+        self.assertEqual(s_a["faults"]["tx_canceled"], 3)
+        self.assertEqual(s_a["faults"]["rx_suppressed"], 1)
+        self.assertEqual(len(tl_a.window(from_ms=0.0, to_ms=60.0)["faults"]["items"]), 1)
+        self.assertEqual(len(tl_a.window(from_ms=60.0, to_ms=100.0)["faults"]["items"]), 0)
+
+        tl_b = Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, faults=[]))
+        d = tl_a.diff(tl_b)
+        self.assertFalse(d["identical"])
+        self.assertEqual(len(d["faults"]["only_before"]), 1)
+        self.assertEqual(d["faults"]["only_after"], [])
+
+        # Strict schema validation rejects malformed fault entries.
+        bad_faults: list[Any] = [
+            "not-a-dict",
+            {k: v for k, v in valid_fault.items() if k != "index"},
+            {k: v for k, v in valid_fault.items() if k != "drop_counts"},
+            {**valid_fault, "direction": "sideways"},
+            {**valid_fault, "requested_start_ms": 10.5},  # must be int, not float
+            {**valid_fault, "requested_start_ms": True},  # bool is not int
+            {**valid_fault, "requested_start_ms": -1},  # negative
+            {**valid_fault, "requested_end_ms": 5},  # < requested_start_ms
+            {**valid_fault, "effective_start_ms": "10"},
+            {**valid_fault, "effective_end_ms": 5},  # < effective_start_ms
+            {**valid_fault, "drop_counts": {"tx_canceled": 1}},  # missing rx_suppressed
+            {**valid_fault, "drop_counts": {"tx_canceled": -1, "rx_suppressed": 0}},
+            {**valid_fault, "matched_controllers": [123]},
+        ]
+        for bad in bad_faults:
+            with self.subTest(bad=bad):
+                with self.assertRaises(TimelineError):
+                    Timeline.from_dict(_minimal_timeline(faults=[bad]))
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(_minimal_timeline(faults="not-a-list"))  # type: ignore[arg-type]
+
+        # CLI subprocess under python -S prints faults in summary/window/diff.
+        with tempfile.TemporaryDirectory() as tmp:
+            pa = pathlib.Path(tmp) / "fa.timeline.json"
+            pb = pathlib.Path(tmp) / "fb.timeline.json"
+            pa.write_text(json.dumps(tl_a.to_dict()), encoding="utf-8")
+            pb.write_text(json.dumps(tl_b.to_dict()), encoding="utf-8")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(_PYTHON_DIR)
+            res_sum = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "summary", str(pa)],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res_sum.returncode, 0, res_sum.stderr)
+            self.assertIn("faults", res_sum.stdout.lower())
+
+            res_diff = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pa), str(pb)],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res_diff.returncode, 0, res_diff.stderr)
+            self.assertIn("fault", res_diff.stdout.lower())
+
+    def test_canlog_backed_summary_window_diff_and_plural_filters(self) -> None:
+        this_dir = str(pathlib.Path(__file__).resolve().parent)
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        from test_can_log_unit import _RawFrame, write_test_canlog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # 270 chunks (>256) in .canlog sidecar while inline preview has only 1 frame.
+            chunks = [
+                [
+                    _RawFrame(
+                        at_ns=(c + 1) * 1_000_000,
+                        net_idx=c & 1,
+                        can_id=0x0CF00400 if (c & 1) == 0 else 0x123,
+                        extended=(c & 1) == 0,
+                        dlc=4,
+                        data=bytes([c & 0xFF, 1, 2, 3]),
+                    )
+                ]
+                for c in range(270)
+            ]
+            tl_a_path = tmp_dir / "a.timeline.json"
+            write_test_canlog(tmp_dir / "a.timeline.canlog", ["J1939_CAN", "AUX_CAN"], chunks)
+            tl_doc = _minimal_timeline(
+                recorded_to_ms=300,
+                can_frames=[{"at_ms": 270.0, "network": "AUX_CAN", "id": 0x123, "extended": False, "dlc": 4, "data": "0D010203"}],
+                can_log={"format": 1, "max_bytes": 67108864, "total_frames": 270, "retained_frames": 270, "dropped_frames": 0, "untimed_dropped": 0, "chunk_count": 270},
+            )
+            tl_a_path.write_text(json.dumps(tl_doc), encoding="utf-8")
+
+            with Timeline.load(tl_a_path) as tl_a:
+                # summary() scans 100% of .canlog chunks (270 frames, not inline preview's 1 frame).
+                s = tl_a.summary()
+                self.assertEqual(s["can"]["total"], 270)
+                self.assertEqual(s["can"]["by_network"], {"J1939_CAN": 135, "AUX_CAN": 135})
+
+                # window(include_can=True, limit=5) returns truncated items + exact int total for window!
+                w = tl_a.window(from_ms=10.0, to_ms=50.0, include_can=True, limit=5)
+                self.assertEqual(len(w["can_frames"]["items"]), 5)
+                self.assertTrue(w["can_frames"]["truncated"])
+                self.assertIsInstance(w["can_frames"]["total"], int)
+                self.assertEqual(w["can_frames"]["total"], 41)  # 10..50 ms inclusive = 41 frames
+
+                # Plural and nanosecond kwargs on can_frames() and can_buckets().
+                q_ns = tl_a.can_frames(networks=["AUX_CAN"], can_ids=[0x123], from_ns=10_000_000, to_ns=20_000_000)
+                self.assertTrue(all(f["network"] == "AUX_CAN" and 10_000_000 <= f["at_ns"] <= 20_000_000 for f in q_ns["items"]))
+                b_ns = tl_a.can_buckets(networks=["J1939_CAN"], from_ns=1_000_000, to_ns=100_000_000, bucket_count=5)
+                self.assertEqual(sum(x["count"] for x in b_ns["buckets"]), 50)
+
+                # 270-chunk Timeline self-diff MUST return identical=True!
+                d_self = tl_a.diff(tl_a)
+                self.assertTrue(d_self["identical"])
+                self.assertEqual(d_self["can"]["total_before"], 0)
+                self.assertEqual(d_self["can"]["total_after"], 0)
+                self.assertFalse(d_self["can"]["scan_limited"])
+
+            # Evicted .canlog sidecar forces Timeline.diff() identical=False!
+            tl_ev_path = tmp_dir / "ev.timeline.json"
+            write_test_canlog(
+                tmp_dir / "ev.timeline.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+                first_seq=21,
+                total_frames=21,
+                net_drops=[(21, 20, 0, 1_000_000, 50_000_000)],
+            )
+            tl_ev_path.write_text(
+                json.dumps(
+                    _minimal_timeline(
+                        recorded_to_ms=100,
+                        can_frames=[],
+                        can_log={"format": 1, "max_bytes": 1024, "total_frames": 21, "retained_frames": 1, "dropped_frames": 20, "untimed_dropped": 0, "chunk_count": 1},
+                    )
+                ),
+                encoding="utf-8",
+            )
+            with Timeline.load(tl_ev_path) as tl_ev:
+                d_ev = tl_ev.diff(tl_ev)
+                self.assertFalse(d_ev["identical"])
+                self.assertTrue(d_ev["can"]["requested_evicted_before"])
+                self.assertTrue(d_ev["can"]["requested_evicted_after"])
+
+            # B1: Unclean-close evicted .canlog sidecar with oldest_at_ns == 0 MUST force Timeline.diff identical=False!
+            tl_ev_u_path = tmp_dir / "ev_unclean.timeline.json"
+            write_test_canlog(
+                tmp_dir / "ev_unclean.timeline.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=0, net_idx=0, can_id=0x100, data=b"\x01")]],
+                first_seq=78,
+                total_frames=80,
+                write_footer=False,
+            )
+            tl_ev_u_path.write_text(
+                json.dumps(
+                    _minimal_timeline(
+                        recorded_to_ms=100,
+                        can_frames=[],
+                        can_log={"format": 1, "max_bytes": 600, "total_frames": 80, "retained_frames": 1, "dropped_frames": 77, "untimed_dropped": 0, "chunk_count": 1},
+                    )
+                ),
+                encoding="utf-8",
+            )
+            with Timeline.load(tl_ev_u_path) as tl_ev_u:
+                d_ev_u = tl_ev_u.diff(tl_ev_u)
+                self.assertFalse(d_ev_u["identical"])
+                self.assertTrue(d_ev_u["can"]["requested_evicted_before"])
+                self.assertTrue(d_ev_u["can"]["requested_evicted_after"])
+
+        # B3: Handover inline timeline (limits.can_dropped == [], can_log.retained_frames > len(can_frames))
+        # must report summary()["can"]["complete"] is True and self-diff identical is True.
+        ho_doc = _minimal_timeline(
+            recorded_to_ms=50,
+            can_frames=[
+                {"at_ms": 10.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "01"},
+                {"at_ms": 40.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "02"},
+            ],
+            limits={"points_per_series": 100000, "points_total": 1000000, "dropped": [], "can_dropped": []},
+            can_log={"format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50, "dropped_frames": 0, "untimed_dropped": 0},
+        )
+        ho_tl = Timeline.from_dict(ho_doc)
+        self.assertTrue(ho_tl.summary()["can"]["complete"])
+        ho_diff = ho_tl.diff(Timeline.from_dict(ho_doc))
+        self.assertTrue(ho_diff["identical"])
+        self.assertFalse(ho_diff["can"]["requested_evicted_before"])
+
+        # Synthetic inline timeline omitting limits.can_dropped still detects retained_frames > len(can_frames).
+        synth_doc = _minimal_timeline(
+            recorded_to_ms=50,
+            can_frames=[{"at_ms": 10.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "01"}],
+            limits={"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+            can_log={"format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50, "dropped_frames": 0, "untimed_dropped": 0},
+        )
+        synth_tl = Timeline.from_dict(synth_doc)
+        self.assertFalse(synth_tl.summary()["can"]["complete"])
+        self.assertFalse(synth_tl.diff(Timeline.from_dict(synth_doc))["identical"])
 
 
 class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):

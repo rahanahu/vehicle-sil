@@ -351,101 +351,14 @@ class RunManager:
             if op == "summary":
                 return tl.can_summary()
             if op == "buckets":
-                return tl.can_buckets(
-                    network=params.get("networks"),
-                    can_ids=params.get("can_ids"),
-                    extended=params.get("extended"),
-                    rtr=params.get("rtr"),
-                    fd=params.get("fd"),
-                    pgns=params.get("pgns"),
-                    sas=params.get("sas"),
-                    das=params.get("das"),
-                    da_kind=params.get("da_kind"),
-                    from_ns=params.get("from_ns"),
-                    to_ns=params.get("to_ns"),
-                    bucket_count=params.get("bucket_count", 120),
-                    scan_limit_chunks=params.get("scan_limit_chunks"),
-                    after_seq=params.get("after_seq"),
-                )
-            # op == "query"
-            summary = tl.can_summary()
-            retention = summary["retention"]
-            networks_list = [n["name"] for n in summary["networks"]]
-            from_ms = params["from_ns"] / 1_000_000 if params.get("from_ns") is not None else None
-            to_ms = params["to_ns"] / 1_000_000 if params.get("to_ns") is not None else None
-            # Reuse CanTraceStore filtering semantics when multi-value filters are present.
-            net_set = set(params["networks"]) if params.get("networks") is not None else None
-            id_set = set(params["can_ids"]) if params.get("can_ids") is not None else None
-            pgn_set = set(params["pgns"]) if params.get("pgns") is not None else None
-            sa_set = set(params["sas"]) if params.get("sas") is not None else None
-            da_set = set(params["das"]) if params.get("das") is not None else None
-            ext_f = params.get("extended")
-            rtr_f = params.get("rtr")
-            fd_f = params.get("fd")
-            da_kind_f = params.get("da_kind")
-            after_seq = params.get("after_seq")
-            before_seq = params.get("before_seq")
-            direction = params.get("direction", "forward")
-            limit = params.get("limit", 500)
-
-            all_inline = tl.can_frames(limit=max(1, retention["retained_frames"] + 1))["items"]
-            matched: list[dict[str, Any]] = []
-            for idx, fr in enumerate(all_inline):
-                seq = fr.get("seq", idx + 1)
-                if after_seq is not None and seq <= after_seq:
-                    continue
-                if before_seq is not None and seq >= before_seq:
-                    continue
-                if from_ms is not None and fr["at_ms"] < from_ms:
-                    continue
-                if to_ms is not None and fr["at_ms"] > to_ms:
-                    continue
-                if net_set is not None and fr["network"] not in net_set:
-                    continue
-                if id_set is not None and fr["id"] not in id_set:
-                    continue
-                if ext_f is not None and fr["extended"] is not ext_f:
-                    continue
-                if rtr_f is not None and fr["rtr"] is not rtr_f:
-                    continue
-                if fd_f is not None and fr["fd"] is not fd_f:
-                    continue
-                if pgn_set is not None or sa_set is not None or da_set is not None or da_kind_f is not None:
-                    j = fr.get("j1939")
-                    if j is None:
-                        continue
-                    if pgn_set is not None and j["pgn"] not in pgn_set:
-                        continue
-                    if sa_set is not None and j["sa"] not in sa_set:
-                        continue
-                    if da_set is not None and (j["da"] is None or j["da"] not in da_set):
-                        continue
-                    if da_kind_f is not None and j["da_kind"] != da_kind_f:
-                        continue
-                item = dict(fr)
-                item["seq"] = seq
-                item.setdefault("at_ns", int(round(fr["at_ms"] * 1_000_000)))
-                matched.append(item)
-
-            has_more = len(matched) > limit
-            if direction == "backward":
-                items = matched[-limit:] if limit > 0 else []
-                cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
-            else:
-                items = matched[:limit]
-                cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
-            return {
-                "retention": retention,
-                "networks": networks_list,
-                "items": items,
-                "has_more": has_more,
-                "scan_limited": False,
-                "cursor_seq": cursor_seq,
-                "scanned_chunks": 0,
-                "skipped_chunks": 0,
-                "total_chunks_in_range": 0,
-                "requested_evicted": False,
-            }
+                return tl.can_buckets(**params)
+            if op == "latest":
+                return tl.can_latest(**params)
+            res = tl.can_frames(**params)
+            res.pop("total", None)
+            res.pop("limit", None)
+            res.pop("truncated", None)
+            return res
 
     def _has_current_can_session(self, run_id: str) -> bool:
         return self.session is not None and self.session.id == run_id
@@ -558,11 +471,6 @@ class RunManager:
                 raise Refused(400, "invalid-field", str(exc)) from None
         raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
 
-    @staticmethod
-    def _inline_can_latest(path: Path) -> dict[str, Any]:
-        with Timeline.load(path) as tl:
-            return tl.can_latest()
-
     async def get_can_latest(self, run_id: str) -> dict[str, Any]:
         """Computes per-`(network, extended, id)` latest CAN frame summary for ``run_id`` (.canlog -> fallback)."""
         if not run_id:
@@ -579,7 +487,7 @@ class RunManager:
         tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
         if tl_entry is not None:
             try:
-                inline = await asyncio.to_thread(self._inline_can_latest, tl_entry[0])
+                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "latest", {})
             except (FileNotFoundError, TimelineError) as exc:
                 if not self._is_missing_timeline_error(exc):
                     raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
