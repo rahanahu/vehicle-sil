@@ -27,7 +27,6 @@ using runner::CapturedCanFrame;
 
 struct CanTapOptions
 {
-    bool timeline = true;
     bool live = false;
     /// Optional binary chunked CAN ring buffer (single source of truth when non-null).
     std::shared_ptr<scenario::CanRingLog> ring_log{};
@@ -45,22 +44,21 @@ struct CanTapOptions
 ///   completely unaffected.
 /// - Callback state lives in std::shared_ptr<State> guarded by a leaf std::mutex (no other lock
 ///   is ever taken while holding it, and callbacks never touch RunCanRecorder, RunnerImpl,
-///   RunEvents, RunOutput, or TimeCommands). Fixed-capacity rings are pre-allocated once in
-///   tap() so on_frame() performs zero heap allocations; when a ring is full, the oldest slot is
-///   overwritten and counted in per-network queue_dropped.
+///   RunEvents, RunOutput, or TimeCommands). The live consumer's fixed-capacity ring is
+///   pre-allocated once in tap() so live pushes in on_frame() perform zero heap allocations; when
+///   the ring is full, the oldest slot is overwritten and counted in per-network queue_dropped.
 /// - untap() marks closed = true under state->mutex before close_connection(), so any late SIL Kit
 ///   callback on a detached closing thread returns safely without dangling references.
-/// - Timeline and live consumers have independent lifecycles:
-///   - Timeline: timeline_begins() on the start window thread; take_timeline() on the scenario
-///     thread (RunScenario) or main thread (RunRecorder); timeline_ends() / take_timeline_and_end()
-///     at scenario completion / handover or RunRecorder::finish().
+/// - Ring log and live consumers have independent lifecycles:
+///   - Ring log (`CanRingLog`): ring_begins() on the start window thread; optional scenario
+///     boundary gating via flush_ring_before() / release_ring_gating() on the scenario thread;
+///     ring_ends() at scenario completion or run teardown.
 ///   - Live: live_begins() on the start window thread; take_live() on the main thread
 ///     (RunWatch::watch(), continuing across after_scenario: pause handover); take_live_and_end() /
 ///     live_ends() on the main thread (RunWatch::settle()).
 class RunCanRecorder
 {
 public:
-    static constexpr std::size_t kTimelineRingCapacity = 16384;
     static constexpr std::size_t kLiveRingCapacity = 4096;
     static constexpr std::size_t kDefaultLiveBatchFrames = 512;
 
@@ -114,7 +112,6 @@ public:
     void untap() noexcept;
 
     [[nodiscard]] bool tapped() const noexcept { return tapped_; }
-    [[nodiscard]] bool timeline_recording() const noexcept;
     [[nodiscard]] bool live_recording() const noexcept;
     [[nodiscard]] bool ring_recording() const noexcept;
     [[nodiscard]] bool recording() const noexcept;
@@ -140,12 +137,6 @@ public:
     void release_ring_gating(bool flush_staged) noexcept;
     /// Stops recording into `ring_log` and discards any uncommitted gated frames.
     void ring_ends() noexcept;
-
-    // --- Timeline consumer ---
-    void timeline_begins() noexcept;
-    void timeline_ends() noexcept;
-    [[nodiscard]] Taken take_timeline();
-    [[nodiscard]] Taken take_timeline_and_end();
 
     // --- Live consumer ---
     void live_begins() noexcept;
@@ -175,7 +166,6 @@ private:
     {
         std::mutex mutex;
         bool closed = false;
-        ConsumerRing timeline{};
         ConsumerRing live{};
         std::shared_ptr<scenario::CanRingLog> ring_log{};
         bool ring_active = false;

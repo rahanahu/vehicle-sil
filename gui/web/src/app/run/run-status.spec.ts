@@ -905,4 +905,22 @@ describe('RunStatus', () => {
     expect(query('outcome')?.textContent).toContain('異常終了');
     expect(query('outcome')?.textContent).not.toContain('引き継ぎ');
   });
+
+  it('highlights the effective idle launch speed matching draftSpeed and same-file fallback', async () => {
+    // Ended session on a different config file does not leak its speed into sim.yaml
+    await show(sessionViewFrom(summary({ ...ENDED, file: 'other.yaml', speed: 5 })));
+    expect(query('header-speed-1')?.getAttribute('aria-pressed')).toBe('true');
+    expect(query('header-speed-5')?.getAttribute('aria-pressed')).toBe('false');
+
+    // Ended session on the same config file falls back to its speed when draftSpeed is unset
+    await show(sessionViewFrom(summary({ ...ENDED, file: 'sim.yaml', speed: 5 })));
+    expect(query('header-speed-5')?.getAttribute('aria-pressed')).toBe('true');
+
+    // Selecting a Tier 2 idle speed overrides the highlighted speed
+    (query('header-speed-2') as HTMLButtonElement).click();
+    await settle();
+    expect(host.backend.draftSpeed()).toBe(2);
+    expect(query('header-speed-2')?.getAttribute('aria-pressed')).toBe('true');
+    expect(query('header-speed-5')?.getAttribute('aria-pressed')).toBe('false');
+  });
 });

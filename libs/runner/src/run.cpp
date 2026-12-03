@@ -460,7 +460,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         if ((can_log_ != nullptr || want_live_can) && !ctx_.plan.can_networks.empty())
         {
             can_recorder_.tap(connection->controller->runtime(), ctx_.plan.can_networks,
-                              RunCanRecorder::TapOptions{.timeline = false, .live = want_live_can, .ring_log = can_log_});
+                              RunCanRecorder::TapOptions{.live = want_live_can, .ring_log = can_log_});
         }
         if (ctx_.scenario != nullptr)
         {
