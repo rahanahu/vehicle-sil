@@ -2217,4 +2217,59 @@ describe('client.variables.bind', () => {
       demand.close();
     });
   });
+
+  it('clearInvalid clears only client-side invalid status across bindings while preserving in-flight writes and server errors', async () => {
+    const first = client.variables.bind(ref('engine.demand'));
+    const second = client.variables.bind(ref('engine.demand'));
+    await deliver(hello(), synced());
+
+    // Clears client-side invalid status across shared bindings
+    first.reject('out of range');
+    expect(first.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'out of range' });
+    expect(second.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'out of range' });
+    first.clearInvalid();
+    expect(first.state.get().writeStatus).toEqual({ kind: 'idle' });
+    expect(second.state.get().writeStatus).toEqual({ kind: 'idle' });
+
+    // Leaves in-flight sending/pending untouched when reject() then clearInvalid() runs
+    first.write(40);
+    expect(first.state.get().writeStatus).toEqual({ kind: 'sending' });
+    expect(first.state.get().pending).toBe(40);
+    first.clearInvalid();
+    expect(first.state.get().writeStatus).toEqual({ kind: 'sending' });
+    first.reject('bad draft');
+    expect(first.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'bad draft' });
+    expect(first.state.get().pending).toBe(40);
+    first.clearInvalid();
+    expect(first.state.get().writeStatus).toEqual({ kind: 'idle' });
+    expect(first.state.get().pending).toBe(40);
+
+    // Settle in-flight write with server refusal, then verify clearInvalid is a no-op
+    const [req] = requests();
+    req.flush(
+      { error: { code: 'not-writable', message: 'refused by server', detail: null } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    // Refusal occurred while shown was null after reject(), so start a fresh write that fails on server
+    first.write(50);
+    const [req2] = requests();
+    req2.flush(
+      { error: { code: 'not-writable', message: 'refused by server', detail: null } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.state.get().writeStatus).toMatchObject({
+      kind: 'refused',
+      message: 'refused by server',
+    });
+    first.clearInvalid();
+    expect(first.state.get().writeStatus).toMatchObject({
+      kind: 'refused',
+      message: 'refused by server',
+    });
+
+    first.close();
+    second.close();
+  });
 });

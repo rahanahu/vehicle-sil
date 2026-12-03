@@ -318,4 +318,74 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
       true,
     );
   });
+
+  it('preserves uncommitted drafts in NumberWidget and SliderWidget across unrelated same-run variables updates, but resets on actual schema change', async () => {
+    const numFixture = await render(NumberWidget, 'engine.offset');
+    const numField = element<HTMLInputElement>(numFixture, 'input[data-testid="widget-control"]');
+    numField.value = '42';
+    numField.dispatchEvent(new Event('input'));
+    numFixture.detectChanges();
+
+    const sliderFixture = TestBed.createComponent(SliderWidget);
+    sliderFixture.componentRef.setInput('ref', ref('engine.demand'));
+    sliderFixture.detectChanges();
+    const sliderField = element<HTMLInputElement>(
+      sliderFixture,
+      '[data-testid="slider-number-input"]',
+    );
+    sliderField.value = '77';
+    sliderField.dispatchEvent(new Event('input'));
+    sliderFixture.detectChanges();
+
+    // Unrelated peer update in the same run allocates fresh VariableInfo objects with unchanged schema
+    await deliver(numFixture, {
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        state: 'ready',
+        reason: null,
+        peers: [
+          { name: 'Engine', connected: true, variables: SCHEMA.map((v) => ({ ...v })) },
+          {
+            name: 'Dashboard',
+            connected: false,
+            variables: [variable('dash.lamp', { type: 'bool' })],
+          },
+        ],
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
+    });
+    sliderFixture.detectChanges();
+    expect(numField.value).toBe('42');
+    expect(sliderField.value).toBe('77');
+
+    // Actual schema change (e.g. max changes 100 -> 200 on engine.demand) resets only the affected widget's draft
+    await deliver(numFixture, {
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        state: 'ready',
+        reason: null,
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            variables: SCHEMA.map((v) =>
+              v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
+            ),
+          },
+        ],
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
+    });
+    sliderFixture.detectChanges();
+    expect(numField.value).toBe('42');
+    expect(sliderField.value).toBe('');
+  });
 });

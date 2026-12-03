@@ -217,5 +217,19 @@ describe('the condition of a value and whether it can be written', () => {
 
     expect(parseVariableNumber(realVar, '１２．５')).toEqual({ value: 12.5 });
     expect(parseVariableNumber(realVar, '1e20')).toEqual({ value: 1e20 });
+
+    // Negative zero normalizes to +0; non-finite bounds fail closed as invalid-range
+    const zeroFromText = parseVariableNumber(realVar, '-0');
+    expect('value' in zeroFromText && Object.is(zeroFromText.value, 0)).toBe(true);
+    const zeroFromNum = validateVariableNumber(intVar, -0);
+    expect('value' in zeroFromNum && Object.is(zeroFromNum.value, 0)).toBe(true);
+    expect(validateVariableNumber({ type: 'real', min: Number.NaN, max: 10 }, 5)).toEqual({
+      problem: 'invalid-range',
+    });
+    expect(
+      validateVariableNumber({ type: 'real', min: 0, max: Number.POSITIVE_INFINITY }, 5),
+    ).toEqual({
+      problem: 'invalid-range',
+    });
   });
 });

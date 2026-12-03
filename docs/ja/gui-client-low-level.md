@@ -132,14 +132,14 @@
 | --- | --- |
 | メソッド | `client.variables.bind(ref, options)` |
 | 型 | `BindOptions`（`periodMs`、`history`、`needsRange`、`needsValue`、`visible`） |
-| 型 | `VariableBinding`（`ref`、`state`、`history()`、`write(value)`、`reject(message)`、`setVisible(visible)`、`close()`） |
+| 型 | `VariableBinding`（`ref`、`state`、`history()`、`write(value)`、`reject(message)`、`clearInvalid()`、`setVisible(visible)`、`close()`） |
 | 型 | `BoundVariable`（`ref`、`info`、`reading`、`availability`、`condition`、`block`、`launcherReason`（`Reason`）、`writeStatus`、`pending`） |
-| 型 | `ValueCondition`、`WriteBlock`、`WriteStatus`、`WriteValue` |
-| 関数 | `isWriteError`、`hasRange` |
+| 型 | `ValueCondition`、`WriteBlock`、`WriteStatus`、`WriteValue`、`NumberValidationProblem`、`NumberValidationResult` |
+| 関数 | `isWriteError`、`hasRange`、`normalizeNumberText`、`validateVariableNumber`、`parseVariableNumber` |
 | 関数 | `valueCondition`（`ConditionInput`）、`writeBlock`（`WriteBlockInput`） |
 | 定数 | `DROPPED_MESSAGE` |
 
-`valueCondition`、`writeBlock`、`hasRange` は、`bind` が組み立てに使っている純粋な関数です。
+`valueCondition`、`writeBlock`、`hasRange`、`normalizeNumberText`、`validateVariableNumber`、`parseVariableNumber` は、`bind` や数値入力部品が状態の組み立てと送信前検証に使う純粋な関数です。
 
 ### `Readable`（読み取り専用の値）
 

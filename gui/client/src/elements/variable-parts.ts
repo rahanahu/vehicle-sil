@@ -34,11 +34,31 @@ function parseFiniteAttr(raw: string | null): number | null {
 }
 
 function parseStepAttr(raw: string | null): string | null {
-  if (raw === null || raw.trim() === '') return null;
-  const trimmed = raw.trim();
+  if (raw === null) return null;
+  const trimmed = normalizeNumberText(raw);
+  if (trimmed === '') return null;
   if (trimmed === 'any') return 'any';
   const n = Number(trimmed);
   return Number.isFinite(n) && n > 0 ? String(n) : null;
+}
+
+function decimalPlaces(n: number): number {
+  const s = String(n).toLowerCase();
+  const expIdx = s.indexOf('e');
+  const mantissa = expIdx >= 0 ? s.slice(0, expIdx) : s;
+  const exp = expIdx >= 0 ? Number(s.slice(expIdx + 1)) : 0;
+  const dotIdx = mantissa.indexOf('.');
+  const fracLen = dotIdx >= 0 ? mantissa.length - dotIdx - 1 : 0;
+  return Math.max(0, fracLen - exp);
+}
+
+function addWithoutFloatDrift(base: number, delta: number): number {
+  const raw = base + delta;
+  if (!Number.isFinite(raw)) return raw;
+  const places = Math.max(decimalPlaces(base), decimalPlaces(delta));
+  if (places === 0) return raw === 0 ? 0 : raw;
+  const rounded = Number(raw.toFixed(Math.min(12, places)));
+  return rounded === 0 ? 0 : rounded;
 }
 
 function enumKey(items: readonly { name: string; value: number }[] | null | undefined): string {
@@ -789,6 +809,7 @@ export class VsilNumberElement extends WritingVariablePart {
       type: 'text',
       inputmode: 'decimal',
       autocomplete: 'off',
+      role: 'spinbutton',
       'aria-describedby': note.id,
     });
     const unit = h('span', { class: 'vsil-unit', 'aria-hidden': 'true' });
@@ -804,6 +825,19 @@ export class VsilNumberElement extends WritingVariablePart {
       editing = false;
       validationError = null;
     });
+
+    const syncAriaValueNow = (): void => {
+      const normalized = normalizeNumberText(input.value);
+      const parsed = normalized === '' ? Number.NaN : Number(normalized);
+      if (Number.isFinite(parsed)) {
+        input.setAttribute('aria-valuenow', String(parsed === 0 ? 0 : parsed));
+      } else {
+        input.removeAttribute('aria-valuenow');
+      }
+    };
+
+    const effectiveStep = (v: VariableView): string =>
+      attrStep ?? (v.step !== null ? String(v.step) : v.info?.type === 'integer' ? '1' : 'any');
 
     const syncNote = (v: VariableView): void => {
       if (validationError !== null && v.can_write && !v.problem) {
@@ -824,6 +858,7 @@ export class VsilNumberElement extends WritingVariablePart {
       const busy = v.writing || sending || trackLifecycle.hasQueued();
       if (!editing && !busy) {
         input.value = typeof v.value === 'number' ? String(v.value) : '';
+        syncAriaValueNow();
       }
     };
 
@@ -839,12 +874,73 @@ export class VsilNumberElement extends WritingVariablePart {
         validationError = null;
         const current = variable.get();
         input.value = typeof current.value === 'number' ? String(current.value) : '';
+        syncAriaValueNow();
+        syncNote(current);
+        return;
+      }
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        if (
+          !alive() ||
+          event.isComposing ||
+          composing ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey ||
+          input.disabled ||
+          sending
+        ) {
+          return;
+        }
+        const current = variable.get();
+        if (!current.can_write) return;
+        const effectiveMin = attrMin ?? current.min;
+        const effectiveMax = attrMax ?? current.max;
+        if (
+          effectiveMin !== null &&
+          effectiveMax !== null &&
+          Number.isFinite(effectiveMin) &&
+          Number.isFinite(effectiveMax) &&
+          effectiveMin > effectiveMax
+        ) {
+          return;
+        }
+        const stepStr = effectiveStep(current);
+        const parsedStep = stepStr === 'any' ? 1 : Number(stepStr);
+        const stepSize = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : 1;
+        const delta = event.key === 'ArrowUp' ? stepSize : -stepSize;
+        const normalized = normalizeNumberText(input.value);
+        const fromInput = normalized === '' ? Number.NaN : Number(normalized);
+        const base = Number.isFinite(fromInput)
+          ? fromInput
+          : typeof current.value === 'number' && Number.isFinite(current.value)
+            ? current.value
+            : effectiveMin !== null && Number.isFinite(effectiveMin)
+              ? effectiveMin
+              : 0;
+        let next = addWithoutFloatDrift(base, delta);
+        if (effectiveMin !== null && Number.isFinite(effectiveMin) && next < effectiveMin) {
+          next = effectiveMin;
+        }
+        if (effectiveMax !== null && Number.isFinite(effectiveMax) && next > effectiveMax) {
+          next = effectiveMax;
+        }
+        if (current.info?.type === 'integer') {
+          next = Math.min(Number.MAX_SAFE_INTEGER, Math.max(Number.MIN_SAFE_INTEGER, next));
+        }
+        if (!Number.isFinite(next)) return;
+        next = next === 0 ? 0 : next;
+        event.preventDefault();
+        editing = true;
+        validationError = null;
+        input.value = String(next);
+        syncAriaValueNow();
         syncNote(current);
       }
     });
     input.addEventListener('input', () => {
       editing = true;
       validationError = null;
+      syncAriaValueNow();
       syncNote(variable.get());
     });
 
@@ -857,12 +953,10 @@ export class VsilNumberElement extends WritingVariablePart {
       const effectiveMin = attrMin ?? current.min;
       const effectiveMax = attrMax ?? current.max;
       const normalized = normalizeNumberText(input.value);
-      const result = input.validity.badInput
-        ? ({ problem: 'not-a-number' } as const)
-        : parseVariableNumber(
-            { type: current.info?.type ?? 'real', min: effectiveMin, max: effectiveMax },
-            input.value,
-          );
+      const result = parseVariableNumber(
+        { type: current.info?.type ?? 'real', min: effectiveMin, max: effectiveMax },
+        input.value,
+      );
 
       if ('problem' in result) {
         let message: string;
@@ -951,12 +1045,21 @@ export class VsilNumberElement extends WritingVariablePart {
     return (v: VariableView) => {
       const effectiveMin = attrMin ?? v.min;
       const effectiveMax = attrMax ?? v.max;
-      if (effectiveMin !== null) input.min = String(effectiveMin);
-      else input.removeAttribute('min');
-      if (effectiveMax !== null) input.max = String(effectiveMax);
-      else input.removeAttribute('max');
-      input.step =
-        attrStep ?? (v.step !== null ? String(v.step) : v.info?.type === 'integer' ? '1' : 'any');
+      if (effectiveMin !== null && Number.isFinite(effectiveMin)) {
+        input.min = String(effectiveMin);
+        input.setAttribute('aria-valuemin', String(effectiveMin));
+      } else {
+        input.removeAttribute('min');
+        input.removeAttribute('aria-valuemin');
+      }
+      if (effectiveMax !== null && Number.isFinite(effectiveMax)) {
+        input.max = String(effectiveMax);
+        input.setAttribute('aria-valuemax', String(effectiveMax));
+      } else {
+        input.removeAttribute('max');
+        input.removeAttribute('aria-valuemax');
+      }
+      input.step = effectiveStep(v);
       unit.textContent = v.unit;
       unit.hidden = !v.unit;
       if (!v.can_write || v.problem) validationError = null;

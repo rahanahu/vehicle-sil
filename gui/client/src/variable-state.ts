@@ -218,6 +218,12 @@ export function validateVariableNumber(
   if (info.type === 'integer' && !Number.isSafeInteger(value)) {
     return { problem: 'not-integer' };
   }
+  if (
+    (info.min !== null && !Number.isFinite(info.min)) ||
+    (info.max !== null && !Number.isFinite(info.max))
+  ) {
+    return { problem: 'invalid-range' };
+  }
   if (info.min !== null && info.max !== null && info.min > info.max) {
     return { problem: 'invalid-range' };
   }
@@ -227,7 +233,7 @@ export function validateVariableNumber(
   if (info.max !== null && value > info.max) {
     return { problem: 'above' };
   }
-  return { value };
+  return { value: value === 0 ? 0 : value };
 }
 
 /**

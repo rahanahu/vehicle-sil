@@ -1580,7 +1580,7 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
       '整数を入れてください',
     );
 
-    // Switch back to Workbench: Escape clears the row's error, re-submitting re-shows it
+    // Switch back to Workbench: Escape clears the shared invalid status so neither remount nor Standard view resurrects it
     q<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
     TestBed.tick();
     const offsetRow2 = q<HTMLElement>('[data-variable="Engine/engine.offset"]')!;
@@ -1593,13 +1593,45 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
     expect(offsetRow2.getAttribute('data-error')).toBeNull();
     expect(offsetRow2.querySelector('[data-testid="dense-error"]')).toBeNull();
 
-    offsetInput2.value = '9007199254740992';
-    offsetInput2.dispatchEvent(new Event('input'));
-    offsetInput2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    // Unmount and remount via Workbench filter toggle (Output -> All) must not resurrect dismissed error
+    q<HTMLButtonElement>('[data-testid="workbench-filter-output"]')!.click();
     TestBed.tick();
-    expect(offsetRow2.getAttribute('data-error')).toBe('true');
+    q<HTMLButtonElement>('[data-testid="workbench-filter-all"]')!.click();
+    TestBed.tick();
+    expect(
+      q<HTMLElement>('[data-variable="Engine/engine.offset"]')!.getAttribute('data-error'),
+    ).toBeNull();
 
-    // Blocking clears displayed invalid error; unblocking afterwards does not zombie-reappear it
+    // Switching to Standard view after Escape also sees cleared shared VariableBinder status
+    q<HTMLButtonElement>('[data-testid="view-mode-standard"]')!.click();
+    TestBed.tick();
+    for (const block of await fixture.getDeferBlocks()) {
+      await block.render(DeferBlockState.Complete);
+    }
+    TestBed.tick();
+    expect(
+      q<HTMLElement>('[data-variable="Engine/engine.offset"]')!.getAttribute('data-write'),
+    ).toBe('idle');
+    expect(
+      q<HTMLElement>('[data-variable="Engine/engine.offset"]')!
+        .querySelector('[data-testid="widget-error"]')
+        ?.textContent?.trim(),
+    ).toBe('');
+
+    // Return to Workbench and re-submit invalid unsafe integer
+    q<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
+    TestBed.tick();
+    const offsetRow3 = q<HTMLElement>('[data-variable="Engine/engine.offset"]')!;
+    const offsetInput3 = offsetRow3.querySelector<HTMLInputElement>(
+      '[data-testid="dense-number-input"]',
+    )!;
+    offsetInput3.value = '9007199254740992';
+    offsetInput3.dispatchEvent(new Event('input'));
+    offsetInput3.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    TestBed.tick();
+    expect(offsetRow3.getAttribute('data-error')).toBe('true');
+
+    // Blocking clears shared invalid error; unblocking + filter remount must not resurrect it
     fake.last().send({
       type: 'event',
       stream_seq: streamSeq++,
@@ -1625,7 +1657,7 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
     });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     TestBed.tick();
-    expect(offsetRow2.getAttribute('data-error')).toBeNull();
+    expect(offsetRow3.getAttribute('data-error')).toBeNull();
 
     fake.last().send({
       type: 'event',
@@ -1652,12 +1684,45 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
     });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     TestBed.tick();
-    expect(offsetRow2.getAttribute('data-error')).toBeNull();
+    expect(offsetRow3.getAttribute('data-error')).toBeNull();
+
+    q<HTMLButtonElement>('[data-testid="workbench-filter-output"]')!.click();
+    TestBed.tick();
+    q<HTMLButtonElement>('[data-testid="workbench-filter-all"]')!.click();
+    TestBed.tick();
+    const offsetRow4 = q<HTMLElement>('[data-variable="Engine/engine.offset"]')!;
+    const offsetInput4 = offsetRow4.querySelector<HTMLInputElement>(
+      '[data-testid="dense-number-input"]',
+    )!;
+    expect(offsetRow4.getAttribute('data-error')).toBeNull();
+
+    // Uncommitted draft survives an unrelated same-run variables broadcast
+    offsetInput4.value = '－５';
+    offsetInput4.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    fake.last().send({
+      type: 'variables',
+      stream_seq: streamSeq++,
+      run_id: '1',
+      variables: {
+        state: 'ready',
+        reason: null,
+        peers: samplePeers().map((p) => ({
+          ...p,
+          connected: p.name === 'Body' ? false : p.connected,
+        })),
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+    expect(offsetInput4.value).toBe('－５');
 
     // Full-width signed integer is normalized and written cleanly
-    offsetInput2.value = '－５';
-    offsetInput2.dispatchEvent(new Event('input'));
-    offsetInput2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    offsetInput4.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
     TestBed.tick();
     const writeReq = http.expectOne('api/write');
     expect(writeReq.request.body).toEqual({

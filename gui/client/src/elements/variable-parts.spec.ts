@@ -885,6 +885,15 @@ describe('<vsil-slider>', () => {
     variable.cell.set(viewOf({ value: 5, text: '5', min: 5, max: 5, step: 1 }));
     expect(part.querySelector('input')!.disabled).toBe(true);
     expect(part.dataset['reason']).toBe('no-range');
+
+    // Full-width min/max/step attributes are normalized consistently
+    part.setAttribute('min', '０');
+    part.setAttribute('max', '１００');
+    part.setAttribute('step', '５');
+    await settle();
+    const inputFw = part.querySelector('input')!;
+    expect(inputFw.disabled).toBe(false);
+    expect([inputFw.min, inputFw.max, inputFw.step]).toEqual(['0', '100', '5']);
   });
 });
 
@@ -1028,6 +1037,98 @@ describe('<vsil-number>', () => {
     realForm.dispatchEvent(new Event('submit', { cancelable: true }));
     await settle();
     expect(realVar.enqueue).toHaveBeenLastCalledWith(12.5);
+  });
+
+  it('exposes spinbutton ARIA semantics and supports IME-safe ArrowUp/ArrowDown stepping with clamping and no float drift', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-number', front, { variable: 'Engine.e.level' });
+    const variable = front.variables.get('Engine.e.level')!;
+    variable.cell.set(
+      viewOf({
+        value: 10,
+        text: '10',
+        min: 0,
+        max: 20,
+        step: 5,
+        info: infoOf({ type: 'integer', min: 0, max: 20, step: 5 }),
+      }),
+    );
+
+    const input = part.querySelector('input')!;
+    expect(input.getAttribute('role')).toBe('spinbutton');
+    expect(input.getAttribute('aria-valuemin')).toBe('0');
+    expect(input.getAttribute('aria-valuemax')).toBe('20');
+    expect(input.getAttribute('aria-valuenow')).toBe('10');
+
+    // ArrowUp steps by 5 and clamps at max=20
+    const up1 = new KeyboardEvent('keydown', { key: 'ArrowUp', cancelable: true });
+    input.dispatchEvent(up1);
+    expect(up1.defaultPrevented).toBe(true);
+    expect(input.value).toBe('15');
+    expect(input.getAttribute('aria-valuenow')).toBe('15');
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', cancelable: true }));
+    expect(input.value).toBe('20');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', cancelable: true }));
+    expect(input.value).toBe('20');
+
+    // ArrowDown steps down and clamps at min=0
+    input.value = '3';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', cancelable: true }));
+    expect(input.value).toBe('0');
+    expect(input.getAttribute('aria-valuenow')).toBe('0');
+
+    // Ignored during IME composition and with modifier keys
+    input.dispatchEvent(new CompositionEvent('compositionstart'));
+    const imeUp = new KeyboardEvent('keydown', { key: 'ArrowUp', cancelable: true });
+    input.dispatchEvent(imeUp);
+    expect(imeUp.defaultPrevented).toBe(false);
+    expect(input.value).toBe('0');
+    input.dispatchEvent(new CompositionEvent('compositionend'));
+
+    for (const mod of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+      const modUp = new KeyboardEvent('keydown', { key: 'ArrowUp', cancelable: true, ...mod });
+      input.dispatchEvent(modUp);
+      expect(modUp.defaultPrevented).toBe(false);
+      expect(input.value).toBe('0');
+    }
+
+    // Empty / non-finite clears aria-valuenow
+    input.value = 'abc';
+    input.dispatchEvent(new Event('input'));
+    expect(input.hasAttribute('aria-valuenow')).toBe(false);
+
+    // Decimal stepping avoids float drift (0.1 + 0.2 === 0.3) and step="any" defaults to 1
+    const decPart = await mount('vsil-number', front, {
+      variable: 'Engine.e.ratio',
+      step: '0.2',
+    });
+    const decVar = front.variables.get('Engine.e.ratio')!;
+    decVar.cell.set(
+      viewOf({
+        value: 0.1,
+        text: '0.1',
+        min: null,
+        max: null,
+        step: null,
+        info: infoOf({ type: 'real', min: null, max: null, step: null }),
+      }),
+    );
+    const decInput = decPart.querySelector('input')!;
+    expect(decInput.hasAttribute('aria-valuemin')).toBe(false);
+    expect(decInput.hasAttribute('aria-valuemax')).toBe(false);
+    decInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', cancelable: true }));
+    expect(decInput.value).toBe('0.3');
+    expect(decInput.getAttribute('aria-valuenow')).toBe('0.3');
+
+    decPart.step = 'any';
+    await settle();
+    const anyInput = decPart.querySelector('input')!;
+    anyInput.value = '2.5';
+    anyInput.dispatchEvent(new Event('input'));
+    anyInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', cancelable: true }));
+    expect(anyInput.value).toBe('3.5');
   });
 
   it('enqueues valid submit, disables controls while sending, emits lifecycle events, and handles failures', async () => {

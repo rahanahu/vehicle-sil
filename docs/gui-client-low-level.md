@@ -132,14 +132,14 @@ Both `front.time` and `client.time` send commands with the known run ID and serv
 | --- | --- |
 | Method | `client.variables.bind(ref, options)` |
 | Type | `BindOptions` (`periodMs`, `history`, `needsRange`, `needsValue`, `visible`) |
-| Type | `VariableBinding` (`ref`, `state`, `history()`, `write(value)`, `reject(message)`, `setVisible(visible)`, `close()`) |
+| Type | `VariableBinding` (`ref`, `state`, `history()`, `write(value)`, `reject(message)`, `clearInvalid()`, `setVisible(visible)`, `close()`) |
 | Type | `BoundVariable` (`ref`, `info`, `reading`, `availability`, `condition`, `block`, `launcherReason` (a `Reason`), `writeStatus`, `pending`) |
-| Type | `ValueCondition`, `WriteBlock`, `WriteStatus`, `WriteValue` |
-| Function | `isWriteError`, `hasRange` |
+| Type | `ValueCondition`, `WriteBlock`, `WriteStatus`, `WriteValue`, `NumberValidationProblem`, `NumberValidationResult` |
+| Function | `isWriteError`, `hasRange`, `normalizeNumberText`, `validateVariableNumber`, `parseVariableNumber` |
 | Function | `valueCondition` (`ConditionInput`), `writeBlock` (`WriteBlockInput`) |
 | Constant | `DROPPED_MESSAGE` |
 
-`valueCondition`, `writeBlock`, and `hasRange` are the pure functions that `bind` builds its state with.
+`valueCondition`, `writeBlock`, `hasRange`, `normalizeNumberText`, `validateVariableNumber`, and `parseVariableNumber` are the pure functions that `bind` and numeric editors build their state and pre-write validation with.
 
 ### `Readable` (read-only value)
 

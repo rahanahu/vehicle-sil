@@ -64,6 +64,23 @@ interface DraftResetKey {
 }
 
 /**
+ * Compares editing-relevant schema fields structurally so unrelated same-run `type: "variables"`
+ * updates (which allocate fresh `VariableInfo` objects) do not wipe uncommitted drafts.
+ */
+function sameEditableSchema(a: VariableInfo | undefined, b: VariableInfo | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.type === b.type &&
+    a.min === b.min &&
+    a.max === b.max &&
+    a.step === b.step &&
+    a.writable === b.writable &&
+    a.role === b.role
+  );
+}
+
+/**
  * 数値入力の未確定の下書き（draft）。書けなくなったとき（実行終了・シナリオ実行中・切断など）、
  * または対象の変数・定義・実行（instance + session）が替わったときに初期値へ戻す。
  */
@@ -98,7 +115,10 @@ export function variableDraft(
     },
     {
       equal: (a, b) =>
-        a.blocked === b.blocked && a.key === b.key && a.info === b.info && a.session === b.session,
+        a.blocked === b.blocked &&
+        a.key === b.key &&
+        sameEditableSchema(a.info, b.info) &&
+        a.session === b.session,
     },
   );
 
@@ -108,7 +128,7 @@ export function variableDraft(
       if (next.blocked || !previous) return initial;
       if (
         next.key !== previous.source.key ||
-        next.info !== previous.source.info ||
+        !sameEditableSchema(next.info, previous.source.info) ||
         next.session !== previous.source.session
       ) {
         return initial;

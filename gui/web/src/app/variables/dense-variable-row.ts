@@ -6,14 +6,9 @@ import {
   input,
   linkedSignal,
   output,
+  untracked,
 } from '@angular/core';
-import {
-  VariableValue,
-  WriteBlock,
-  WriteStatus,
-  WriteValue,
-  isWriteError,
-} from '@vehicle-sil/gui-client';
+import { VariableValue, WriteBlock, WriteValue, isWriteError } from '@vehicle-sil/gui-client';
 import { blockText, numberProblemText, roleLabel, writeText } from '../widgets/labels';
 import { bindVariable } from '../widgets/variable-binding';
 import { parseNumber, variableDraft } from '../widgets/variable-state';
@@ -520,26 +515,6 @@ export class DenseVariableRow {
   /** Uncommitted user text in the numeric input, reset on block/key/info/session transitions. */
   protected readonly draft = variableDraft(this.variable, null);
 
-  /**
-   * Dismissed client-side `invalid` status object (from shared `VariableBinder`), cleared when a
-   * new rejection/write occurs and set automatically when the row becomes blocked so stale invalid
-   * errors neither persist while blocked nor reappear on unblock.
-   */
-  private readonly dismissedInvalid = linkedSignal<
-    { blocked: boolean; status: WriteStatus },
-    WriteStatus | null
-  >({
-    source: () => ({
-      blocked: this.blocked(),
-      status: this.variable.writeStatus(),
-    }),
-    computation: (next, previous) => {
-      if (next.status.kind !== 'invalid') return null;
-      if (next.blocked) return next.status;
-      return previous?.value === next.status ? previous.value : null;
-    },
-  });
-
   /** Live/pending value currently shown on the control. */
   private readonly shownValue = computed(() => {
     const dragging = this.variable.block() === null ? this.dragging() : null;
@@ -594,7 +569,6 @@ export class DenseVariableRow {
   protected readonly writeError = computed(() => {
     const status = this.variable.writeStatus();
     if (!isWriteError(status)) return null;
-    if (status.kind === 'invalid' && this.dismissedInvalid() === status) return null;
     const rendered = writeText(status);
     return rendered.english ? `${rendered.text} ${rendered.english}` : rendered.text;
   });
@@ -606,6 +580,11 @@ export class DenseVariableRow {
   });
 
   constructor() {
+    effect(() => {
+      if (this.blocked()) {
+        untracked(() => this.variable.clearInvalid());
+      }
+    });
     effect(() => {
       const reading = this.variable.reading()?.value;
       const pending = this.variable.pending();
@@ -626,7 +605,7 @@ export class DenseVariableRow {
   protected releaseSlider(value: number): void {
     this.dragging.set(null);
     this.draft.set(null);
-    this.dismissInvalid();
+    this.variable.clearInvalid();
     if (!this.blocked() && Number.isFinite(value)) {
       this.variable.write(value);
     }
@@ -646,7 +625,7 @@ export class DenseVariableRow {
 
   protected cancelDraft(): void {
     this.draft.set(null);
-    this.dismissInvalid();
+    this.variable.clearInvalid();
   }
 
   protected chooseEnum(raw: string): void {
@@ -657,20 +636,13 @@ export class DenseVariableRow {
     }
   }
 
-  private dismissInvalid(): void {
-    const status = this.variable.writeStatus();
-    if (status.kind === 'invalid') {
-      this.dismissedInvalid.set(status);
-    }
-  }
-
   private submitDraft(): void {
     const raw = this.draft();
     if (raw === null) return;
     const info = this.variable.info() ?? this.item().info;
     if (this.blocked()) {
       this.draft.set(null);
-      this.dismissInvalid();
+      this.variable.clearInvalid();
       return;
     }
     const parsed = parseNumber(info, raw);

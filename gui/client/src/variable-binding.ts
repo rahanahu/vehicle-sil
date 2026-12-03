@@ -120,6 +120,12 @@ export interface VariableBinding {
    */
   reject(message: string): void;
   /**
+   * Clears a client-side `invalid` write status back to `idle`. Does nothing for any other status
+   * (`sending`, `queued`, `applied`, `refused`, `failed`, `dropped`, `no-answer`, `closed`) and
+   * leaves in-flight writes and pending values alone.
+   */
+  clearInvalid(): void;
+  /**
    * Whether to receive values (widgets that watch only while visible call it whenever they show or hide). While false,
    * reading is undefined.
    */
@@ -325,6 +331,17 @@ export class VariableBinder {
     if (!entry) return;
     entry.shown = null;
     entry.status = { kind: 'invalid', message };
+    this.changed(entry);
+  }
+
+  /**
+   * Clears a client-side `invalid` status back to `idle`. Never clears server/transport errors or
+   * in-flight write tracking (`sending`, `queued`, `last`, `pending`).
+   */
+  clearInvalid(ref: VariableRef): void {
+    const entry = this.entry(ref);
+    if (!entry || entry.status.kind !== 'invalid') return;
+    entry.status = IDLE;
     this.changed(entry);
   }
 
@@ -563,6 +580,10 @@ class Binding implements VariableBinding {
 
   reject(message: string): void {
     if (this.open) this.binder.reject(this.ref, message);
+  }
+
+  clearInvalid(): void {
+    if (this.open) this.binder.clearInvalid(this.ref);
   }
 
   setVisible(visible: boolean): void {
