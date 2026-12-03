@@ -24,7 +24,12 @@ if TYPE_CHECKING:
 
 
 def can_log_path_for(timeline_path: str | os.PathLike[str]) -> Path:
-    """Derive the sibling ``.canlog`` path from a timeline path (stdlib-only, mirrors ``can_log.py``)."""
+    """Derive the sibling ``.canlog`` path from a timeline path (stdlib-only, mirrors ``can_log.py``).
+
+    Must stay stdlib-only without importing ``vehicle_sil_control`` at module import time because
+    ``tests/template/test_get_tools.py`` loads this file directly via ``importlib.util.spec_from_file_location``
+    under bare system ``python3`` outside ``.venv``.
+    """
     path = Path(timeline_path)
     name = path.name
     if name.lower().endswith(".json"):

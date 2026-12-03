@@ -70,21 +70,26 @@ def test_can_trace_store_network_remapping_null_at_ms_and_drop_breakdown() -> No
     summary = store.summary()
     assert summary["state"] == "recording"
     assert summary["networks"] == ["CAN_A", "CAN_B"]
-    assert summary["total_frames"] == 3
+    assert summary["total_frames"] == 10  # 3 kept + 4 queue + 3 stream (untimed excluded)
     assert summary["kept_frames"] == 3
     assert summary["oldest_seq"] == 1
     assert summary["latest_seq"] == 3
     assert summary["dropped"] == {
-        "total": 10,
+        "total": 7,  # 4 queue + 3 stream (untimed excluded, matching REST can_summary())
         "queue": 4,
         "stream": 3,
         "untimed": 3,
         "buffer": 0,
         "by_network": {
             "CAN_A": {"total": 6, "queue": 4, "stream": 2, "untimed": 0, "buffer": 0},
-            "CAN_B": {"total": 4, "queue": 0, "stream": 1, "untimed": 3, "buffer": 0},
+            "CAN_B": {"total": 1, "queue": 0, "stream": 1, "untimed": 3, "buffer": 0},
         },
     }
+    rest = store.can_summary()
+    assert summary["total_frames"] == rest["retention"]["total_frames"]
+    assert summary["kept_frames"] == rest["retention"]["retained_frames"]
+    assert summary["dropped"]["total"] == rest["retention"]["dropped_frames"]
+    assert summary["dropped"]["untimed"] == rest["retention"]["untimed_dropped"]
 
     res = store.read_after(0)
     assert res.networks == ["CAN_A", "CAN_B"]
@@ -307,7 +312,7 @@ def test_session_ingests_can_events_without_generic_ws_events_or_seq_gaps() -> N
     assert [m["type"] for m in m4] == ["event"]
     assert sess.last_seq == 4
     assert sess.problems == []
-    assert sess.summary()["can"]["total_frames"] == 1
+    assert sess.summary()["can"]["total_frames"] == 6
     assert sess.summary()["can"]["dropped"]["total"] == 5
 
     # Invalid CAN event produces bad-event problem
@@ -798,6 +803,186 @@ def test_can_trace_store_canonical_seqs_query_and_buckets() -> None:
     ev_bk = evicted_store.buckets(bucket_count=4)
     C.CanBucketsResponse.model_validate(ev_bk)
     assert ev_bk["buckets"] == [] and ev_bk["approximate"] is False and ev_bk["complete"] is True
+
+
+def test_can_trace_store_can_summary_accounts_queue_and_stream_drops_per_network() -> None:
+    from vehicle_sil_gui import contracts as C
+
+    # Regression for C-4: 1..500 received -> 200 stream drops on CAN0 -> 701..1000 received
+    store = CanTraceStore(record_can=True, supported=True)
+    store.on_status("recording", ["CAN0"])
+    store.add_batch(
+        ["CAN0"],
+        [[float(i), 0, 0x100, 0, 1, "AA"] for i in range(1, 501)],
+        seqs=list(range(1, 501)),
+    )
+    store.add_dropped({}, {"CAN0": 200}, {})
+    store.add_batch(
+        ["CAN0"],
+        [[float(i), 0, 0x100, 0, 1, "BB"] for i in range(701, 1001)],
+        seqs=list(range(701, 1001)),
+    )
+
+    summary = store.can_summary()
+    C.CanRunSummaryResponse.model_validate(summary)
+    ret = summary["retention"]
+    assert ret["total_frames"] == 1000
+    assert ret["retained_frames"] == 800
+    assert ret["dropped_frames"] == 200
+    assert len(summary["networks"]) == 1
+    net0 = summary["networks"][0]
+    assert net0["name"] == "CAN0"
+    assert net0["dropped_frames"] == 200
+    assert net0["total_frames"] == 1000  # 800 retained + 200 dropped == retention.total_frames
+    ws_summary = store.summary()
+    C.CanSummary.model_validate(ws_summary)
+    assert ws_summary["total_frames"] == ret["total_frames"] == 1000
+    assert ws_summary["kept_frames"] == ret["retained_frames"] == 800
+    assert ws_summary["dropped"]["total"] == ret["dropped_frames"] == 200
+    assert ws_summary["dropped"]["by_network"]["CAN0"]["total"] == net0["dropped_frames"] == 200
+
+    # Multi-network mixed queue, stream, buffer, untimed, and trailing drops
+    mixed = CanTraceStore(
+        record_can=True,
+        supported=True,
+        limits=CanLimits(max_frames=100, max_frames_per_network=8),
+    )
+    mixed.on_status("recording", ["CAN0", "CAN1"])
+    mixed.add_batch(
+        ["CAN0", "CAN1"],
+        [[float(i), 0, 0x100, 0, 1, "01"] for i in range(1, 11)]
+        + [[float(i), 1, 0x200, 0, 1, "02"] for i in range(11, 16)],
+        seqs=list(range(1, 16)),
+    )
+    # CAN0: 10 arrived -> 8 retained, 2 buffer evicted; CAN1: 5 arrived -> 5 retained
+    # Add trailing queue/stream/untimed drops with no subsequent batch
+    mixed.add_dropped({"CAN0": 5, "CAN1": 7}, {"CAN0": 3}, {"CAN0": 4, "CAN1": 1})
+
+    mixed_summary = mixed.can_summary()
+    C.CanRunSummaryResponse.model_validate(mixed_summary)
+    mret = mixed_summary["retention"]
+    by_net = {n["name"]: n for n in mixed_summary["networks"]}
+    assert by_net["CAN0"]["dropped_frames"] == 10  # 2 buffer + 5 queue + 3 stream
+    assert by_net["CAN0"]["total_frames"] == 18  # 8 retained + 10 dropped (untimed excluded)
+    assert by_net["CAN0"]["untimed_dropped"] == 4
+    assert by_net["CAN1"]["dropped_frames"] == 7  # 7 queue
+    assert by_net["CAN1"]["total_frames"] == 12  # 5 retained + 7 dropped (untimed excluded)
+    assert by_net["CAN1"]["untimed_dropped"] == 1
+    assert mret["retained_frames"] == 13
+    assert mret["dropped_frames"] == 17
+    assert mret["total_frames"] == 30
+    assert mret["untimed_dropped"] == 5
+    assert sum(n["total_frames"] for n in mixed_summary["networks"]) == mret["total_frames"]
+
+    # WS summary() must match REST can_summary() on total_frames, kept_frames, dropped.total, untimed, and per-network
+    ws_mixed = mixed.summary()
+    C.CanSummary.model_validate(ws_mixed)
+    assert ws_mixed["total_frames"] == mret["total_frames"] == 30
+    assert ws_mixed["kept_frames"] == mret["retained_frames"] == 13
+    assert ws_mixed["dropped"]["total"] == mret["dropped_frames"] == 17
+    assert ws_mixed["dropped"]["queue"] == 12
+    assert ws_mixed["dropped"]["stream"] == 3
+    assert ws_mixed["dropped"]["buffer"] == 2
+    assert ws_mixed["dropped"]["untimed"] == mret["untimed_dropped"] == 5
+    assert ws_mixed["dropped"]["by_network"] == {
+        "CAN0": {"total": 10, "queue": 5, "stream": 3, "untimed": 4, "buffer": 2},
+        "CAN1": {"total": 7, "queue": 7, "stream": 0, "untimed": 1, "buffer": 0},
+    }
+    assert ws_mixed["kept_frames"] + ws_mixed["dropped"]["total"] == ws_mixed["total_frames"]
+
+    # Pure-untimed drops (no timed frames or timed drops) still appear in by_network and advance drop_activity_total
+    untimed_only = CanTraceStore(record_can=True, supported=True)
+    untimed_only.on_status("recording", ["CAN_U"])
+    assert untimed_only.drop_activity_total == 0
+    untimed_only.add_dropped({}, {}, {"CAN_U": 3})
+    ws_u = untimed_only.summary()
+    rest_u = untimed_only.can_summary()
+    C.CanSummary.model_validate(ws_u)
+    C.CanRunSummaryResponse.model_validate(rest_u)
+    assert ws_u["total_frames"] == rest_u["retention"]["total_frames"] == 0
+    assert ws_u["dropped"]["total"] == rest_u["retention"]["dropped_frames"] == 0
+    assert ws_u["dropped"]["untimed"] == rest_u["retention"]["untimed_dropped"] == 3
+    assert ws_u["dropped"]["by_network"] == {
+        "CAN_U": {"total": 0, "queue": 0, "stream": 0, "untimed": 3, "buffer": 0},
+    }
+    assert untimed_only.drop_activity_total == 3
+
+    # B1: unattributed canonical sequence gap followed by trailing queue/stream drops must not swallow drops,
+    # and a subsequent canonical batch whose gap matches those drops must absorb them without double-counting.
+    gapped = CanTraceStore(record_can=True, supported=True)
+    gapped.on_status("recording", ["CAN0"])
+    gapped.add_batch(["CAN0"], [[10.0, 0, 0x100, 0, 1, "AA"]], seqs=[6])
+    assert gapped.total_frames == 6
+    assert gapped.dropped_total == 5
+    assert gapped.drop_activity_total == 5
+
+    gapped.add_dropped({"CAN0": 3}, {}, {})
+    ws_gap = gapped.summary()
+    rest_gap = gapped.can_summary()
+    C.CanSummary.model_validate(ws_gap)
+    C.CanRunSummaryResponse.model_validate(rest_gap)
+    assert ws_gap["total_frames"] == rest_gap["retention"]["total_frames"] == 9
+    assert ws_gap["kept_frames"] == rest_gap["retention"]["retained_frames"] == 1
+    assert ws_gap["dropped"]["total"] == rest_gap["retention"]["dropped_frames"] == 8
+    assert ws_gap["dropped"]["queue"] == 3
+    assert gapped.drop_activity_total == 8
+
+    # Next batch at seq=10 has gap=3 (seqs 7..9), fully absorbed by the 3 unabsorbed queue drops (no double-count).
+    gapped.add_batch(["CAN0"], [[20.0, 0, 0x100, 0, 1, "BB"]], seqs=[10])
+    ws_gap2 = gapped.summary()
+    rest_gap2 = gapped.can_summary()
+    assert ws_gap2["total_frames"] == rest_gap2["retention"]["total_frames"] == 10
+    assert ws_gap2["kept_frames"] == rest_gap2["retention"]["retained_frames"] == 2
+    assert ws_gap2["dropped"]["total"] == rest_gap2["retention"]["dropped_frames"] == 8
+    assert gapped.drop_activity_total == 8
+
+
+def test_ws_watch_can_delivers_untimed_and_post_gap_trailing_drop_updates() -> None:
+    async def scenario() -> None:
+        async with in_process_gui(can_limits=CanLimits(ws_period_ms_min=50, ws_period_ms_default=50)) as g:
+            sock = await g.client.ws()
+            await sock.until(is_synced)
+            await sock.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
+            st, started = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st == 200
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            run.emit("run_start", run=started["run_id"], id=1)
+            run.emit("can_status", run=started["run_id"], state="recording", networks=["CAN_U", "CAN0"])
+            run.emit("can_dropped", run=started["run_id"], count=3, queue={}, stream={}, untimed={"CAN_U": 3})
+
+            got = await sock.until(lambda m: m["type"] == "can_frames" and m["dropped"]["untimed"] == 3)
+            msg = got[-1]
+            assert msg["frames"] == []
+            assert msg["dropped"]["total"] == 0
+            assert msg["dropped"]["untimed"] == 3
+            assert msg["dropped"]["by_network"] == {
+                "CAN_U": {"total": 0, "queue": 0, "stream": 0, "untimed": 3, "buffer": 0},
+            }
+
+            # Canonical gap (seqs=[6], gap=5) followed by trailing queue drop (3): WsGateway must wake and deliver!
+            run.emit(
+                "can_batch",
+                run=started["run_id"],
+                networks=["CAN0"],
+                frames=[[10.0, 0, 0x100, 0, 1, "AA"]],
+                seqs=[6],
+            )
+            got_seq6 = await sock.until(lambda m: m["type"] == "can_frames" and m["latest_seq"] == 6)
+            assert got_seq6[-1]["dropped"]["total"] == 5
+
+            run.emit("can_dropped", run=started["run_id"], count=3, queue={"CAN0": 3}, stream={}, untimed={})
+            got_trail = await sock.until(lambda m: m["type"] == "can_frames" and m["dropped"]["queue"] == 3)
+            assert got_trail[-1]["frames"] == []
+            assert got_trail[-1]["dropped"]["total"] == 8
+            assert got_trail[-1]["dropped"]["by_network"]["CAN0"]["total"] == 3
+
+            run.emit("result", run=started["run_id"], result={"result": "passed", "ok": True})
+            await run.finish()
+            await sock.until(is_ended)
+            await sock.close()
+
+    asyncio.run(scenario())
 
 
 def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path) -> None:

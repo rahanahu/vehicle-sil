@@ -521,7 +521,16 @@ def _write_minimal_canlog(path: Path, frames: list[tuple[int, int, int, int, byt
 
 
 def test_can_log_sidecar_lifecycle_caching_and_eviction() -> None:
+    from vehicle_sil_control.can_log import can_log_path_for as canonical_can_log_path_for
     from vehicle_sil_gui.timelines import can_log_path_for, remove_timeline_with_sidecar
+
+    for sample_path in (
+        "a.timeline.json",
+        "dir/B.JSON",
+        "dir/no_ext",
+        Path("/tmp/run.timeline.json"),
+    ):
+        assert can_log_path_for(sample_path) == canonical_can_log_path_for(sample_path)
 
     timelines = Timelines(kept=2)
     try:

@@ -591,6 +591,7 @@ export function buildClient(options: ClientOptions): ClientParts {
       time.dispose();
       variables.dispose();
       can.dispose();
+      binder.dispose();
     },
     loadApp: () => call({ method: 'GET', path: 'api/app' }, readAppInfo, (info) => app.set(info)),
     configs: () => call({ method: 'GET', path: 'api/configs' }, readConfigList),

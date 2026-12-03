@@ -2,9 +2,8 @@ import { Component, computed, inject, linkedSignal, signal } from '@angular/core
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
-import { RunTarget, Speed } from '@vehicle-sil/gui-client';
+import { RunTarget, Speed, normalizeNumberText } from '@vehicle-sil/gui-client';
 import { MeasurePipe } from '../core/format/measure-pipe';
-import { numberText } from '../core/format/number-text';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { controlLine, reasonLine } from '../widgets/control-labels';
 import { failureLine, latenessText, speedLabel } from './labels';
@@ -290,7 +289,7 @@ export class TimePanel {
   /** ステップ送りの量の欄の文字（SimulationTime と共有し、画面を移っても保つ）。 */
   protected readonly stepText = this.time.stepText;
   private readonly stepMs = computed(() => {
-    const text = numberText(this.stepText());
+    const text = normalizeNumberText(this.stepText());
     const ms = Number(text);
     const { min_ms, max_ms } = this.controls().step;
     return /^\d+$/.test(text) && ms >= min_ms && ms <= max_ms ? ms : null;

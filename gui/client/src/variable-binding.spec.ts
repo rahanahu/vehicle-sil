@@ -2217,4 +2217,172 @@ describe('client.variables.bind', () => {
       demand.close();
     });
   });
+
+  it('clearInvalid clears only client-side invalid status across bindings while preserving in-flight writes and server errors', async () => {
+    const first = client.variables.bind(ref('engine.demand'));
+    const second = client.variables.bind(ref('engine.demand'));
+    await deliver(hello(), synced());
+
+    // Clears client-side invalid status across shared bindings
+    first.reject('out of range');
+    expect(first.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'out of range' });
+    expect(second.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'out of range' });
+    first.clearInvalid();
+    expect(first.state.get().writeStatus).toEqual({ kind: 'idle' });
+    expect(second.state.get().writeStatus).toEqual({ kind: 'idle' });
+
+    // Leaves in-flight sending/pending untouched when reject() then clearInvalid() runs
+    first.write(40);
+    expect(first.state.get().writeStatus).toEqual({ kind: 'sending' });
+    expect(first.state.get().pending).toBe(40);
+    first.clearInvalid();
+    expect(first.state.get().writeStatus).toEqual({ kind: 'sending' });
+    first.reject('bad draft');
+    expect(first.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'bad draft' });
+    expect(first.state.get().pending).toBe(40);
+    first.clearInvalid();
+    expect(first.state.get().writeStatus).toEqual({ kind: 'idle' });
+    expect(first.state.get().pending).toBe(40);
+
+    // Settle in-flight write with server refusal, then verify clearInvalid is a no-op
+    const [req] = requests();
+    req.flush(
+      { error: { code: 'not-writable', message: 'refused by server', detail: null } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    first.write(50);
+    const [req2] = requests();
+    req2.flush(
+      { error: { code: 'not-writable', message: 'refused by server', detail: null } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.state.get().writeStatus).toMatchObject({
+      kind: 'refused',
+      message: 'refused by server',
+    });
+    first.clearInvalid();
+    expect(first.state.get().writeStatus).toMatchObject({
+      kind: 'refused',
+      message: 'refused by server',
+    });
+
+    first.close();
+    second.close();
+  });
+
+  it('automatically clears invalid status on shared block or editable schema change even while all bindings are closed', async () => {
+    await deliver(hello(), synced());
+
+    // 1. Unrelated same-run variables broadcast preserves invalid status while unmounted
+    const b1 = client.variables.bind(ref('engine.demand'));
+    b1.reject('must be <= 100');
+    expect(b1.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'must be <= 100' });
+    b1.close();
+
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        ...variables('ready'),
+        peers: [{ name: 'Engine', connected: true, variables: SCHEMA.map((v) => ({ ...v })) }],
+      },
+    });
+    const b2 = client.variables.bind(ref('engine.demand'));
+    expect(b2.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'must be <= 100' });
+    b2.close();
+
+    // 2. Mid-run editable schema change (max 100 -> 200) while unmounted clears invalid status
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        ...variables('ready'),
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            variables: SCHEMA.map((v) =>
+              v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
+            ),
+          },
+        ],
+      },
+    });
+    const b3 = client.variables.bind(ref('engine.demand'));
+    expect(b3.state.get().writeStatus).toEqual({ kind: 'idle' });
+
+    // 3. Shared launcher block -> unblock while unmounted clears invalid status (no zombie error)
+    b3.reject('must be <= 200');
+    expect(b3.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'must be <= 200' });
+    b3.close();
+
+    await deliver(
+      launcherEvent(10, {
+        ...runningState,
+        allowed: {
+          write: {
+            ok: false,
+            reason: 'scenario-running',
+            message: 'scenario plays',
+            caution: null,
+          },
+        },
+      }),
+    );
+    await deliver(launcherEvent(11, runningState));
+
+    const b4 = client.variables.bind(ref('engine.demand'));
+    expect(b4.state.get().writeStatus).toEqual({ kind: 'idle' });
+
+    // 4. reject() is ignored while write-blocked; server refused status survives unmounted block -> unblock
+    await deliver(
+      launcherEvent(12, {
+        ...runningState,
+        allowed: {
+          write: {
+            ok: false,
+            reason: 'scenario-running',
+            message: 'scenario plays',
+            caution: null,
+          },
+        },
+      }),
+    );
+    b4.reject('ignored while blocked');
+    expect(b4.state.get().writeStatus).toEqual({ kind: 'idle' });
+
+    await deliver(launcherEvent(13, runningState));
+    b4.write(50);
+    const [req] = requests();
+    req.flush(
+      { error: { code: 'not-writable', message: 'refused by server', detail: null } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(b4.state.get().writeStatus).toMatchObject({ kind: 'refused' });
+    b4.close();
+
+    await deliver(
+      launcherEvent(14, {
+        ...runningState,
+        allowed: {
+          write: {
+            ok: false,
+            reason: 'scenario-running',
+            message: 'scenario plays',
+            caution: null,
+          },
+        },
+      }),
+    );
+    await deliver(launcherEvent(15, runningState));
+    const b5 = client.variables.bind(ref('engine.demand'));
+    expect(b5.state.get().writeStatus).toMatchObject({
+      kind: 'refused',
+      message: 'refused by server',
+    });
+    b5.close();
+  });
 });

@@ -1,18 +1,11 @@
-import {
-  ChangeDetectionStrategy,
-  Component,
-  computed,
-  input,
-  linkedSignal,
-  signal,
-} from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, input, linkedSignal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatSliderModule } from '@angular/material/slider';
 import { VariableRef } from '@vehicle-sil/gui-client';
 import { numberProblemText } from './labels';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
-import { parseNumber } from './variable-state';
+import { parseNumber, variableDraft } from './variable-state';
 
 /**
  * スライダー: 範囲（min と max）が決まっている、書ける数。動かしている間は書かず、放したとき（キーボードでは
@@ -214,8 +207,8 @@ export class SliderWidget {
       ? `${this.variable.id}-slider-hint ${this.variable.id}-why`
       : `${this.variable.id}-why`,
   );
-  /** 数値入力欄に入れている文字。 */
-  protected readonly draft = signal('');
+  /** 数値入力欄に入れている文字（実行・変数・ブロックの変化で初期化する）。 */
+  protected readonly draft = variableDraft(this.variable, '');
 
   /**
    * 動かしている途中の位置（放したら null）。スライダーを動かせなくなったら（実行が終わった、切れた、など）捨てる:

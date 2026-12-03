@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, computed, input, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
@@ -6,7 +6,7 @@ import { VariableRef } from '@vehicle-sil/gui-client';
 import { numberProblemText } from './labels';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
-import { parseNumber } from './variable-state';
+import { parseNumber, variableDraft } from './variable-state';
 
 /**
  * 数値の入力: 書ける数（範囲がなくてもよい）。入れて Enter か「書く」で書く（全角の数字も受ける）。型（整数）と範囲は送る前に確かめ、
@@ -99,8 +99,8 @@ export class NumberWidget {
   protected readonly text = computed(() =>
     this.variable.text(this.variable.pending() ?? this.variable.reading()?.value),
   );
-  /** 欄に入れている文字。 */
-  protected readonly draft = signal('');
+  /** 欄に入れている文字（実行・変数・ブロックの変化で初期化する）。 */
+  protected readonly draft = variableDraft(this.variable, '');
 
   /** 「書く」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */
   protected send(event: Event): void {

@@ -157,6 +157,13 @@ class Variables:
         self._last: tuple[bool, int] | None = None  # the last read: (standing, the time)
         self._per_call: int | None = None  # at most this many peers in one call (None: any): more did not fit
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
+        self._live_sample_gen = 0
+        # Peer name -> `_live_sample_gen` when `on_peers` armed it after a same-incarnation disconnect,
+        # disconnected/unknown -> connected transition, or unchanged-state Hub link-replacement re-announcement:
+        # the Hub may omit `snapshot` (`sample is None`) until a new live sample arrives, and an in-flight
+        # `refresh()` started before that generation (or a stale pre-disconnect `on_samples` push while
+        # disconnected) must not clear the entry.
+        self._awaiting_live_sample: dict[str, int] = {}
         self._read_failures = 0  # reads in a row that gave nothing
         self.was_ready = False
         self._schema_timer: asyncio.TimerHandle | None = None
@@ -308,6 +315,7 @@ class Variables:
         for name in removed:
             self.peers.pop(name, None)
             self._too_large.discard(name)
+            self._awaiting_live_sample.pop(name, None)
             self._told_availability.pop(name, None)
             if self._since_lost is not None:
                 self._since_lost.discard(name)
@@ -315,10 +323,14 @@ class Variables:
             if not isinstance(info.name, str) or not 0 < len(info.name) <= self.limits.name_chars:
                 continue
             peer = self.peers.get(info.name)
+            was_existing = peer is not None
+            was_connected = peer.connected if peer is not None else False
+            prev_sim_state = peer.simulation_state if peer is not None else ""
             if peer is None:
                 if len(self.peers) >= self.limits.peers:
                     continue
                 peer = self.peers[info.name] = _Peer(info.name)
+            same_incarnation = was_existing and peer.incarnation == info.incarnation
             if peer.incarnation != info.incarnation:  # another process under the name: its values are not these
                 peer.sample, peer.decoded, peer.read = None, None, None
                 # nor its availability: it starts from what it declares, or from what the source told of it already
@@ -326,8 +338,19 @@ class Variables:
                 peer.states = list(told[1]) if told is not None and told[0] == info.incarnation else None
                 peer.version += 1
                 self._too_large.discard(peer.name)
+                self._awaiting_live_sample.pop(peer.name, None)
             peer.incarnation, peer.connected = info.incarnation, info.connected
+            peer.simulation_state = info.simulation_state
             self._take_schema(peer, info.variables)
+            pure_sim_state_update = (
+                same_incarnation
+                and was_connected
+                and info.connected
+                and info.simulation_state != prev_sim_state
+            )
+            if same_incarnation and not pure_sim_state_update:
+                self._live_sample_gen += 1
+                self._awaiting_live_sample[peer.name] = self._live_sample_gen
             peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
                              for v in info.variables]
             show_peer_availability(peer)
@@ -382,6 +405,8 @@ class Variables:
             peer = self._take_sample(name, sample)
             if peer is not None:
                 peer.read = None
+                if peer.connected:
+                    self._awaiting_live_sample.pop(name, None)
 
     def _take_sample(self, name: str, sample: Sample) -> _Peer | None:
         """The peer whose latest sample this now is (None: not taken)."""
@@ -414,6 +439,7 @@ class Variables:
                 return
             self._news = False
             epoch = self._epoch
+            live_sample_gen = self._live_sample_gen
             try:
                 read = await self._read(source, [p.name for p in peers if p.name not in self._too_large])
             except Exception:  # a source that breaks its word (SourceError only): not the end of reading
@@ -425,7 +451,12 @@ class Variables:
             if time is not None:
                 # A standstill that was called over while this was read (a command, news of the time) is not
                 # called standing by an answer that may be from before that.
-                self._take_read(time, samples, standing and epoch == self._epoch)
+                self._take_read(
+                    time,
+                    samples,
+                    standing and epoch == self._epoch,
+                    live_sample_gen=live_sample_gen,
+                )
             self._count_read(time is not None, error)
 
     async def _read(self, source: Source, names: list[str]) \
@@ -482,11 +513,19 @@ class Variables:
                 self._set_state(READY, f"the values cannot be read from the control server ({error.kind}: {error}): "
                                        "those shown are the last that were read; it is tried again")
 
-    def _take_read(self, time: TimeInfo, samples: dict[str, Sample | None], standing: bool) -> None:
+    def _take_read(
+        self,
+        time: TimeInfo,
+        samples: dict[str, Sample | None],
+        standing: bool,
+        *,
+        live_sample_gen: int | None = None,
+    ) -> None:
         if (standing, time.now_ns) != self._last:
             self._last = (standing, time.now_ns)
             self._epoch += 1  # it moved, or stands elsewhere: what was read standing before is not "now" any more
         read = _Read(time.now_ns, standing, self._epoch, asyncio.get_running_loop().time())
+        read_gen = self._live_sample_gen if live_sample_gen is None else live_sample_gen
         for name, sample in samples.items():
             peer = self.peers.get(name)
             if peer is None:
@@ -494,10 +533,17 @@ class Variables:
             if sample is not None:
                 self._take_sample(name, sample)
             # The read speaks for the peer only if what is kept is what was read (not when the sample was not
-            # taken: another incarnation or schema than the one known here).
+            # taken: another incarnation or schema than the one known here). When the Hub omits `snapshot`
+            # (`sample is None`) for a disconnected peer or a same-incarnation reconnect before its first live
+            # sample, `peer.sample` keeps the last known values and the read still stands for this peer.
             mine = peer.sample
-            same = mine is None if sample is None else mine is not None and \
-                (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
+            if sample is None:
+                same = mine is None or not peer.connected or name in self._awaiting_live_sample
+            else:
+                same = mine is not None and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
+                armed_gen = self._awaiting_live_sample.get(name)
+                if same and peer.connected and armed_gen is not None and read_gen >= armed_gen:
+                    self._awaiting_live_sample.pop(name, None)
             peer.read = read if same else None
 
     def _stands(self, read: _Read | None) -> bool:
