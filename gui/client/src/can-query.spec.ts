@@ -1130,6 +1130,160 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     ctrl.dispose();
   });
 
+  it('clears latestLoading on non-superseded AbortError/HttpError(aborted), discards stale run rejections, and guards re-entrant subscribers', async () => {
+    // 1. Non-superseded AbortError and HttpError(0, 'aborted') must NOT wedge latestLoading=true.
+    const abortErr = new Error('transport aborted');
+    abortErr.name = 'AbortError';
+    const failures: unknown[] = [abortErr, new HttpError(0, 'aborted', null)];
+    let abortCalls = 0;
+
+    const abortClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        throw new Error('unused');
+      },
+      async getCanLatest() {
+        abortCalls += 1;
+        const next = failures.shift();
+        if (next) throw next;
+        return {
+          retention: makeRetention({ total_frames: 1, retained_frames: 1 }),
+          entries: [
+            {
+              latest: { ...makeQueryItem(1, 1.0), id: 0x444, id_hex: '0x444', data: '11' },
+              prev_data: null,
+              count: 1,
+              last_interval_ms: null,
+              last_at_ms: 1.0,
+            },
+          ],
+          overflow: 0,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(abortClient);
+    ctrl.setRun('run-abort');
+    expect(await ctrl.loadLatest()).toBeNull();
+    expect(ctrl.state().latestLoading).toBe(false);
+    expect(ctrl.state().latestLoaded).toBe(false);
+    expect(ctrl.state().latestError).toBe('transport aborted');
+
+    expect(await ctrl.loadLatest()).toBeNull();
+    expect(ctrl.state().latestLoading).toBe(false);
+    expect(ctrl.state().latestLoaded).toBe(false);
+    expect(ctrl.state().latestError).toContain('aborted');
+
+    // Recovery on retry after external aborts.
+    expect(await ctrl.loadLatest()).not.toBeNull();
+    expect(abortCalls).toBe(3);
+    expect(ctrl.state().latestLoading).toBe(false);
+    expect(ctrl.state().latestLoaded).toBe(true);
+    expect(ctrl.state().latestError).toBeNull();
+    ctrl.dispose();
+
+    // 2. Late stale rejection from an old run after run switch must not set latestError on the new run.
+    const pending: {
+      runId: string;
+      resolve: (value: CanLatestResponse) => void;
+      reject: (err: unknown) => void;
+    }[] = [];
+    const switchClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        throw new Error('unused');
+      },
+      getCanLatest(runId) {
+        return new Promise<CanLatestResponse>((resolve, reject) => {
+          pending.push({ runId, resolve, reject });
+        });
+      },
+    };
+    const ctrl2 = createCanQueryController(switchClient);
+    ctrl2.setRun('run-old');
+    const oldP = ctrl2.loadLatest();
+    const oldReq = pending.shift()!;
+    ctrl2.setRun('run-new');
+    const newP = ctrl2.loadLatest();
+    const newReq = pending.shift()!;
+
+    oldReq.reject(new Error('old run 500'));
+    expect(await oldP).toBeNull();
+    expect(ctrl2.state().runId).toBe('run-new');
+    expect(ctrl2.state().latestLoading).toBe(true);
+    expect(ctrl2.state().latestError).toBeNull();
+
+    newReq.resolve({
+      retention: makeRetention({ total_frames: 1, retained_frames: 1 }),
+      entries: [],
+      overflow: 0,
+    });
+    expect(await newP).not.toBeNull();
+    expect(ctrl2.state().latestLoaded).toBe(true);
+    expect(ctrl2.state().latestError).toBeNull();
+    ctrl2.dispose();
+
+    // 3. Re-entrant subscriber calling loadLatest() or setRun() inside patch({ latestLoading: true })
+    // must not invoke getCanLatest() twice or with a stale runId.
+    const seenCalls: { runId: string; aborted: boolean }[] = [];
+    const reentrantClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        throw new Error('unused');
+      },
+      async getCanLatest(runId, opts) {
+        seenCalls.push({ runId, aborted: Boolean(opts?.signal?.aborted) });
+        return {
+          retention: makeRetention({ total_frames: 1, retained_frames: 1 }),
+          entries: [],
+          overflow: 0,
+        };
+      },
+    };
+    const ctrl3 = createCanQueryController(reentrantClient);
+    ctrl3.setRun('run-1');
+    let triggeredOnce = false;
+    const unsub1 = ctrl3.subscribe((st) => {
+      if (st.latestLoading && !triggeredOnce) {
+        triggeredOnce = true;
+        void ctrl3.loadLatest();
+      }
+    });
+    await ctrl3.loadLatest();
+    unsub1();
+    expect(seenCalls).toEqual([{ runId: 'run-1', aborted: false }]);
+
+    seenCalls.length = 0;
+    ctrl3.setRun('run-a');
+    let switchedOnce = false;
+    const unsub2 = ctrl3.subscribe((st) => {
+      if (st.latestLoading && !switchedOnce) {
+        switchedOnce = true;
+        ctrl3.setRun('run-b');
+      }
+    });
+    expect(await ctrl3.loadLatest()).toBeNull();
+    unsub2();
+    expect(seenCalls).toEqual([]);
+    expect(ctrl3.state().runId).toBe('run-b');
+    ctrl3.dispose();
+  });
+
   it('fetches pre-focus context frames on jumpToTime when contextBefore > 0', async () => {
     const receivedParams: Record<string, unknown>[] = [];
     const mockClient: CanQueryClient = {

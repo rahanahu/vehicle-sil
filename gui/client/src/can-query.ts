@@ -612,10 +612,14 @@ class CanQueryControllerImpl implements CanQueryController {
     const ac = new AbortController();
     this.latestAbort = ac;
     this.patch({ latestLoading: true, latestError: null });
+    if (gen !== this.latestGen || this.store.get().runId !== runId) {
+      return null;
+    }
 
     let settled = false;
     const promise = (async (): Promise<CanLatestResponse | null> => {
       try {
+        if (gen !== this.latestGen || this.store.get().runId !== runId) return null;
         const resp = await this.client.getCanLatest!(runId, { signal: ac.signal });
         if (gen !== this.latestGen || this.store.get().runId !== runId) return null;
         this.patch({
@@ -628,7 +632,7 @@ class CanQueryControllerImpl implements CanQueryController {
         });
         return resp;
       } catch (error) {
-        if (isAbortError(error) || gen !== this.latestGen || this.store.get().runId !== runId) {
+        if (gen !== this.latestGen || this.store.get().runId !== runId) {
           return null;
         }
         this.patch({

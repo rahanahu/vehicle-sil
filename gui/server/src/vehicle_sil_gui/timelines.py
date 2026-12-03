@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 from collections import OrderedDict
@@ -113,6 +114,17 @@ _DEFAULT_LATEST_MAX_KEYS = 4096
 _MAX_LATEST_CACHE_KEYS = 4
 
 
+def _path_file_id(path: Path) -> tuple[int, int, int, int] | None:
+    """Return ``(st_dev, st_ino, st_size, st_mtime_ns)`` for a regular file at ``path``, or None."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def _clone_latest_result(result: dict[str, Any]) -> dict[str, Any]:
     """Return a deep-safe copy of a ``CanLogReader.latest()`` payload so callers cannot mutate cache state."""
     entries_out: list[dict[str, Any]] = []
@@ -132,14 +144,19 @@ def _clone_latest_result(result: dict[str, Any]) -> dict[str, Any]:
 class _ReaderEntry:
     """Cached ``CanLogReader`` with its own lock so disk scans never hold ``Timelines._lock``."""
 
-    __slots__ = ("path", "reader", "lock", "closed", "_latest_file_id", "_latest_cache")
+    __slots__ = ("path", "reader", "file_id", "lock", "closed", "_latest_cache")
 
     def __init__(self, path: Path, reader: CanLogReader) -> None:
         self.path = path
         self.reader = reader
+        fd_id = self._fd_file_id()
+        reader_file_id = getattr(reader, "_file_id", None)
+        if isinstance(reader_file_id, tuple) and len(reader_file_id) == 4:
+            self.file_id: tuple[int, int, int, int] | None = reader_file_id if fd_id == reader_file_id else None
+        else:
+            self.file_id = fd_id
         self.lock = threading.Lock()
         self.closed = False
-        self._latest_file_id: tuple[int, int, int, int] | None = None
         self._latest_cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
 
     def _fd_file_id(self) -> tuple[int, int, int, int] | None:
@@ -154,7 +171,7 @@ class _ReaderEntry:
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
     def latest(self, **kwargs: Any) -> dict[str, Any]:
-        """Return cached ``reader.latest()`` for completed logs when the open fd stat is unchanged.
+        """Return cached ``reader.latest()`` for completed logs when the open fd stat matches open time.
 
         Must be called with ``self.lock`` held and ``self.closed`` False.
         """
@@ -170,23 +187,23 @@ class _ReaderEntry:
             return self.reader.latest(**kwargs)
 
         before_id = self._fd_file_id()
-        if before_id is not None and before_id == self._latest_file_id:
+        if self.file_id is not None and before_id == self.file_id:
             cached = self._latest_cache.get(cache_key)
             if cached is not None:
                 self._latest_cache.move_to_end(cache_key)
                 return _clone_latest_result(cached)
-        elif before_id != self._latest_file_id:
+        else:
             self._latest_cache.clear()
-            self._latest_file_id = None
 
         result = self.reader.latest(**kwargs)
         after_id = self._fd_file_id()
-        if before_id is not None and after_id == before_id:
-            self._latest_file_id = before_id
+        if self.file_id is not None and before_id == self.file_id and after_id == self.file_id:
             self._latest_cache[cache_key] = _clone_latest_result(result)
             self._latest_cache.move_to_end(cache_key)
             while len(self._latest_cache) > _MAX_LATEST_CACHE_KEYS:
                 self._latest_cache.popitem(last=False)
+        else:
+            self._latest_cache.clear()
         return result
 
     def close(self) -> None:
@@ -194,7 +211,6 @@ class _ReaderEntry:
             if not self.closed:
                 self.closed = True
                 self._latest_cache.clear()
-                self._latest_file_id = None
                 self.reader.close()
 
 
@@ -328,15 +344,23 @@ class Timelines:
                 if self._closed:
                     return None
                 path = self._can_logs.get(key)
-                if path is None or not path.is_file():
+                current_id = _path_file_id(path) if path is not None else None
+                if path is None or current_id is None:
                     self._detach_reader_locked(key, to_close)
                     self._can_logs.pop(key, None)
                 else:
                     cached = self._can_readers.get(key)
-                    if cached is not None and cached.path == path:
+                    if (
+                        cached is not None
+                        and cached.path == path
+                        and cached.file_id is not None
+                        and cached.file_id == current_id
+                    ):
                         entry = cached
                         self._can_readers.move_to_end(key)
                     else:
+                        if cached is not None:
+                            self._detach_reader_locked(key, to_close)
                         open_path = path
             self._close_entries(to_close)
             if entry is None:
@@ -360,7 +384,12 @@ class Timelines:
                 with self._lock:
                     if not self._closed and self._can_logs.get(key) == open_path:
                         existing = self._can_readers.get(key)
-                        if existing is not None and existing.path == open_path:
+                        if (
+                            existing is not None
+                            and existing.path == open_path
+                            and existing.file_id is not None
+                            and existing.file_id == new_entry.file_id
+                        ):
                             entry = existing
                             self._can_readers.move_to_end(key)
                         else:

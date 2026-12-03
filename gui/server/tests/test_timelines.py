@@ -811,13 +811,70 @@ def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_cha
         entry = timelines._can_readers["run-1"]
         assert len(entry._latest_cache) == _MAX_LATEST_CACHE_KEYS
 
-        # 3. Open fd stat change invalidates the cache and forces a fresh scan.
+        # 3. Open fd / path stat change invalidates and reopens cleanly:
+        #    (a) mtime bump via os.utime forces reopen & rescan
         prev_calls = len(calls)
         st = os.stat(c1)
         os.utime(c1, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
         res_after_utime = timelines.query_can_log("run-1", "latest")
         assert res_after_utime is not None
-        assert len(calls) == prev_calls + 1, "mtime change on open fd must invalidate cache"
+        assert len(calls) == prev_calls + 1, "mtime change must invalidate cache and reopen"
+        assert entry.closed is True, "stale reader entry must be closed when reopened"
+        entry = timelines._can_readers["run-1"]
+
+        #    (b) atomic os.replace() at the same path (new inode) returns fresh entries
+        c1_tmp = c1.with_name(c1.name + ".tmp")
+        _write_minimal_canlog(
+            c1_tmp,
+            [
+                (10_000_000, 0, 0x777, 2, b"\xCA\xFE"),
+                (20_000_000, 0, 0x778, 1, b"\x42"),
+            ],
+        )
+        os.replace(c1_tmp, c1)
+        res_after_replace = timelines.query_can_log("run-1", "latest")
+        assert res_after_replace is not None
+        assert [e["latest"]["id"] for e in res_after_replace["entries"]] == [0x777, 0x778]
+        assert entry.closed is True
+        entry = timelines._can_readers["run-1"]
+
+        #    (c) in-place overwrite & truncation of >16 KiB .canlog (same inode, beyond BufferedReader)
+        large_v1 = [(i * 1_000_000, 0, 0x100, 8, bytes([1, i & 0xFF, 0, 0, 0, 0, 0, 0])) for i in range(1, 1001)]
+        _write_minimal_canlog(c1, large_v1)
+        ino_before = os.stat(c1).st_ino
+        res_large_v1 = timelines.query_can_log("run-1", "latest")
+        assert res_large_v1 is not None
+        assert res_large_v1["retention"]["total_frames"] == 1000
+        assert [e["latest"]["id"] for e in res_large_v1["entries"]] == [0x100]
+
+        large_v2 = [(i * 1_000_000, 0, 0x100, 8, bytes([2, i & 0xFF, 0, 0, 0, 0, 0, 0])) for i in range(1, 1001)]
+        large_v2.extend(
+            (i * 1_000_000, 0, 0x200, 8, bytes([3, i & 0xFF, 0, 0, 0, 0, 0, 0])) for i in range(1001, 1201)
+        )
+        _write_minimal_canlog(c1, large_v2)
+        assert os.stat(c1).st_ino == ino_before, "Path.write_bytes overwrites in-place on the same inode"
+        res_large_v2 = timelines.query_can_log("run-1", "latest")
+        assert res_large_v2 is not None
+        assert res_large_v2["retention"]["total_frames"] == 1200
+        assert [e["latest"]["id"] for e in res_large_v2["entries"]] == [0x100, 0x200]
+        assert res_large_v2["entries"][0]["latest"]["data"].startswith("02")
+
+        # In-place truncation must raise CanLogError rather than serving stale buffered/cached frames.
+        from vehicle_sil_control.can_log import CanLogError
+
+        c1.write_bytes(b"short")
+        with pytest.raises(CanLogError):
+            timelines.query_can_log("run-1", "latest")
+
+        # Restore a valid log for invalid max_keys passthrough & eviction checks.
+        _write_minimal_canlog(c1, [(1_000_000, 0, 0x100, 2, b"\x01\x02")])
+        assert timelines.query_can_log("run-1", "latest") is not None
+        entry = timelines._can_readers["run-1"]
+
+        #    (d) invalid max_keys (0, bool) bypass cache and raise CanLogError
+        for bad_max_keys in (0, -1, True, False):
+            with pytest.raises(CanLogError):
+                timelines.query_can_log("run-1", "latest", max_keys=bad_max_keys)
 
         # 4. Eviction / close clears the reader entry's latest cache.
         for rid in ("run-2", "run-3"):
@@ -828,7 +885,6 @@ def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_cha
             assert timelines.finish(rid, p, True, f"{rid}.yaml") is True
         assert entry.closed is True
         assert entry._latest_cache == {}
-        assert entry._latest_file_id is None
 
         # 5. Live CanTraceStore.latest() is never cached: new frames reflect immediately.
         store = CanTraceStore(record_can=True)
