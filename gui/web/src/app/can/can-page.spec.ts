@@ -3817,7 +3817,7 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         scenario: {
           name: 'scroll check',
           status: 'failed',
-          failed_at_ms: 1050,
+          failed_at_ms: 1190,
         },
         variables: [],
         steps: [
@@ -3825,9 +3825,9 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
             index: 1,
             kind: 'expect',
             status: 'failed',
-            start_ms: 1050,
-            at_ms: 1050,
-            failed: { at_ms: 1050 },
+            start_ms: 1190,
+            at_ms: 1190,
+            failed: { at_ms: 1190 },
           },
         ],
         series: [],
@@ -3940,8 +3940,11 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           requested_evicted: false,
         });
       }
-      await vi.advanceTimersByTimeAsync(120);
       await settle();
+      for (let i = 0; i < 4; i++) {
+        await vi.advanceTimersByTimeAsync(20);
+        await settle();
+      }
     };
 
     await flushJumpRequests();
@@ -3970,11 +3973,68 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     expect(text('inspector-time')).toBe('600.000');
     expect(byId('can-table-wrapper')!.scrollTop).toBeGreaterThan(200);
 
-    // Clicking the failure jump button scrolls forward to 1050 ms.
+    // Clicking the failure jump button scrolls all the way to the very last frame (1190 ms, #120)
+    // without stopping short by the sticky header height.
     byId('can-replay-failure-btn')?.click();
     TestBed.tick();
     await flushJumpRequests();
-    expect(text('inspector-time')).toBe('1050.000');
-    expect(byId('can-table-wrapper')!.scrollTop).toBeGreaterThan(500);
+    expect(text('inspector-time')).toBe('1190.000');
+    const finalVp = byId('can-table-wrapper')!;
+    const finalMaxScroll = Math.max(0, finalVp.scrollHeight - finalVp.clientHeight);
+    expect(finalVp.scrollTop).toBeGreaterThanOrEqual(finalMaxScroll - 4);
+    const lastRow = finalVp.querySelector<HTMLElement>('[data-testid="can-row"][data-seq="120"]');
+    expect(lastRow).not.toBeNull();
+    const vpRect = finalVp.getBoundingClientRect();
+    const headerRect = finalVp.querySelector('thead')!.getBoundingClientRect();
+    const rowRect = lastRow!.getBoundingClientRect();
+    expect(rowRect.top).toBeGreaterThanOrEqual(headerRect.bottom - 1);
+    expect(rowRect.bottom).toBeLessThanOrEqual(vpRect.bottom + 1);
+  });
+
+  it('clears pendingFocusScroll after retry exhaustion so revealing a hidden viewport never yanks later manual scroll', async () => {
+    const hostEl = fixture.nativeElement as HTMLElement;
+    hostEl.style.display = 'none';
+    try {
+      const frames = Array.from({ length: 120 }, (_, i) => ({
+        at_ms: i * 10,
+        network: 'CAN0',
+        id: 0x100,
+        extended: false,
+        dlc: 1,
+        data: 'AA',
+      }));
+      queryParams$.next(convertToParamMap({ timeline: 'api/timeline/hidden-vp', at: '900' }));
+      TestBed.tick();
+      httpMock.expectOne('api/timeline/hidden-vp').flush(
+        JSON.stringify({
+          vehicle_sil_timeline: 2,
+          file: 'simulation.yaml',
+          recorded_to_ms: 1190,
+          scenario: null,
+          variables: [],
+          steps: [],
+          series: [],
+          can_frames: frames,
+          limits: { dropped: [] },
+        }),
+      );
+      await settle();
+
+      // Exhaust all 12 * 16ms retries while hidden (vpSize === 0).
+      await vi.advanceTimersByTimeAsync(400);
+      await settle();
+
+      // Reveal viewport and simulate a user manual scroll: it must stay where the user scrolled.
+      hostEl.style.display = '';
+      await settle();
+      const vp = byId('can-table-wrapper')!;
+      vp.scrollTop = 200;
+      vp.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(100);
+      await settle();
+      expect(vp.scrollTop).toBe(200);
+    } finally {
+      hostEl.style.display = '';
+    }
   });
 });

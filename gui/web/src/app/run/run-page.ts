@@ -971,6 +971,7 @@ export class RunPage {
     });
     effect(() => {
       if (!this.pendingRecordCan()) return;
+      if (!this.run.ready()) return;
       const file = this.selected();
       if (this.running()) {
         untracked(() => {

@@ -1298,7 +1298,7 @@ test('CAN replay auto-scrolls trace viewport on ?at= and fault quick-jump, and k
         scenario: {
           name: 'CAN Replay Scroll & J1939 Inspector',
           status: 'failed',
-          failed_at_ms: 1000,
+          failed_at_ms: 1190,
         },
         variables: [],
         steps: [
@@ -1306,9 +1306,9 @@ test('CAN replay auto-scrolls trace viewport on ?at= and fault quick-jump, and k
             index: 1,
             kind: 'expect',
             status: 'failed',
-            start_ms: 1000,
-            at_ms: 1000,
-            failed: { at_ms: 1000 },
+            start_ms: 1190,
+            at_ms: 1190,
+            failed: { at_ms: 1190 },
           },
         ],
         series: [],
@@ -1426,10 +1426,13 @@ test('CAN replay auto-scrolls trace viewport on ?at= and fault quick-jump, and k
     await expect(row).toHaveClass(/selected/);
     await expect
       .poll(async () => {
-        const vpBox = await page.getByTestId('can-table-wrapper').boundingBox();
+        const vp = page.getByTestId('can-table-wrapper');
+        const vpBox = await vp.boundingBox();
+        const headerBox = await vp.locator('thead').boundingBox();
         const rowBox = await row.boundingBox();
         if (!vpBox || !rowBox) return false;
-        return rowBox.y >= vpBox.y && rowBox.y + rowBox.height <= vpBox.y + vpBox.height + 2;
+        const minY = headerBox ? headerBox.y + headerBox.height - 1 : vpBox.y;
+        return rowBox.y >= minY && rowBox.y + rowBox.height <= vpBox.y + vpBox.height + 1;
       })
       .toBe(true);
   };
@@ -1453,6 +1456,11 @@ test('CAN replay auto-scrolls trace viewport on ?at= and fault quick-jump, and k
   await page.getByTestId('can-fault-chip').first().click();
   await expect(page.getByTestId('inspector-time')).toHaveText('700.000');
   await expectRowVisibleInsideViewport(71);
+
+  // Clicking the Failure time button jumps to the very last frame (1190 ms, row #120) without clipping below the viewport.
+  await page.getByTestId('can-replay-failure-btn').click();
+  await expect(page.getByTestId('inspector-time')).toHaveText('1190.000');
+  await expectRowVisibleInsideViewport(120);
 });
 
 test('idle /can banner matches Run screen Advanced options wording and one-click enables CAN recording on /run', async ({

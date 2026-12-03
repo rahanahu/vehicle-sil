@@ -1289,26 +1289,32 @@ export class CanPage {
           this.scheduleFocusScrollRetry();
           return;
         }
-        const expectedContentHeight = rows.length * CAN_TRACE_ROW_PX;
+        const headerHeight =
+          el.querySelector('thead')?.getBoundingClientRect().height || CAN_TRACE_HEADER_PX;
+        const visibleBodyHeight = Math.max(CAN_TRACE_ROW_PX, vpSize - headerHeight);
         const rawTarget = Math.max(
           0,
-          renderedIdx * CAN_TRACE_ROW_PX - Math.max(0, (vpSize - CAN_TRACE_ROW_PX) / 2),
+          renderedIdx * CAN_TRACE_ROW_PX - Math.max(0, (visibleBodyHeight - CAN_TRACE_ROW_PX) / 2),
         );
-        const expectedMaxScroll = Math.max(0, expectedContentHeight - vpSize);
-        const clampedTarget = Math.min(rawTarget, expectedMaxScroll);
+        // scrollTop=0 時点の CDK スペーサー高さは rows.length * rowPx（thead 分は末尾描画後に伸びる）
+        const spacerMaxScroll = Math.max(0, rows.length * CAN_TRACE_ROW_PX - vpSize);
+        const requiredSpacerScroll = Math.min(rawTarget, spacerMaxScroll);
         const actualMaxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-        if (clampedTarget > 0 && actualMaxScroll + CAN_TRACE_ROW_PX < clampedTarget) {
+        if (requiredSpacerScroll > 0 && actualMaxScroll + CAN_TRACE_ROW_PX < requiredSpacerScroll) {
           // CDK の _totalContentHeight が DOM のスペーサーへ反映される前なので次フレームで再試行する
           this.scheduleFocusScrollRetry();
           return;
         }
-        const effectiveTarget = Math.min(clampedTarget, actualMaxScroll);
-        this.lastScrollTop = effectiveTarget;
+        const expectedMaxScroll = Math.max(
+          0,
+          rows.length * CAN_TRACE_ROW_PX + headerHeight - vpSize,
+        );
+        const clampedTarget = Math.min(rawTarget, Math.max(expectedMaxScroll, actualMaxScroll));
+        this.lastScrollTop = Math.min(clampedTarget, actualMaxScroll);
         viewport.scrollToOffset(clampedTarget);
         this.lastScrollTop = el.scrollTop;
         this.syncTraceHeaderOffset();
-        const settled =
-          effectiveTarget <= 1 || Math.abs(el.scrollTop - effectiveTarget) <= CAN_TRACE_ROW_PX;
+        const settled = clampedTarget <= 1 || Math.abs(el.scrollTop - clampedTarget) <= 4;
         if (settled || this.focusScrollRetryCount >= MAX_FOCUS_SCROLL_RETRIES) {
           this.clearFocusScroll();
         } else {
@@ -1729,10 +1735,11 @@ export class CanPage {
   }
 
   private scheduleFocusScrollRetry(): void {
-    if (
-      this.focusScrollRetryTimer !== null ||
-      this.focusScrollRetryCount >= MAX_FOCUS_SCROLL_RETRIES
-    ) {
+    if (this.focusScrollRetryTimer !== null) {
+      return;
+    }
+    if (this.focusScrollRetryCount >= MAX_FOCUS_SCROLL_RETRIES) {
+      this.clearFocusScroll();
       return;
     }
     this.focusScrollRetryCount += 1;
