@@ -154,6 +154,14 @@ void hyphenCheck;
     <vsil-timeline :client="front" />
     <vsil-connect :client="front" network="CAN1" file="bench.yaml" />
     <vsil-outside :client="front" />
+    <vsil-bus-gates
+      :client="front"
+      peer="Engine"
+      network="CAN1"
+      :period-ms="50"
+      @vsil-write-queued="onWriteQueued"
+      @vsil-write-result="onWriteResult"
+    />
     <vehicle-sil-timeline
       :compact="true"
       lang="ja"

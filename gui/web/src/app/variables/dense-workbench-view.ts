@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, input, model, output } from '@angular/core';
 import { BusConnection } from '../widgets/bus-connection';
+import { BusGates } from '../widgets/bus-gates';
 import { DenseObservation, DenseVariableRow } from './dense-variable-row';
 import {
   DenseEcuGroup,
@@ -29,7 +30,7 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
 @Component({
   selector: 'app-dense-workbench-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [BusConnection, DenseVariableRow],
+  imports: [BusConnection, BusGates, DenseVariableRow],
   host: {
     '[attr.data-density]': 'density()',
     'data-testid': 'dense-workbench-view',
@@ -91,6 +92,10 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
                 <app-bus-connection [ref]="connection" />
               }
             </header>
+
+            @if (group.busGates.length > 0) {
+              <app-bus-gates [gates]="group.busGates" [compact]="true" />
+            }
 
             @if (group.items.length > 0) {
               <div class="dense-grid" data-testid="workbench-grid">

@@ -1,11 +1,15 @@
 import {
+  BusGateNetwork,
   DashboardFile,
   DashboardPanelModule,
+  ECU_CONNECTED_VARIABLE,
   HISTORY_MAX,
   VariableInfo,
   VariablePeer,
   VariableRef,
+  discoverPeerBusGates,
   hasRange,
+  parseBusGateVariable,
 } from '@vehicle-sil/gui-client';
 
 export { hasRange };
@@ -78,6 +82,10 @@ export interface DashboardSection {
    * 見出しに置く「バスにつなぐ」のスイッチ（その ECU の `ecu.connected`）。外れている間は、まとまりに印と文が出る。
    */
   connection?: VariableRef;
+  /**
+   * バスごとの送受信ゲート（`ecu.bus.<net>.{connected,tx,rx}`）。監視セクションへ埋め込まず、ECU セクション直下にまとめる。
+   */
+  busGates?: readonly BusGateNetwork[];
   /** 最初は畳んでおく（畳んでいる間は部品を作らず、値も受け取らない）。 */
   collapsed?: boolean;
 }
@@ -95,7 +103,7 @@ export interface DashboardSpec {
 }
 
 /** vehicle-sil がどの ECU にも付ける入力: false の間、ECU はすべてのバスから外れる。 */
-export const CONNECTED_VARIABLE = 'ecu.connected';
+export const CONNECTED_VARIABLE = ECU_CONNECTED_VARIABLE;
 
 /**
  * Whether a variable is a built-in monitoring variable added by vehicle-sil rather than one the
@@ -103,6 +111,23 @@ export const CONNECTED_VARIABLE = 'ecu.connected';
  */
 export function isMonitoring(variable: Pick<VariableInfo, 'builtin'>): boolean {
   return variable.builtin;
+}
+
+/** バスごとの送受信ゲート変数（bool の `ecu.bus.<net>.{connected,tx,rx}`）か。 */
+export function isPerBusGateVariable(variable: Pick<VariableInfo, 'name' | 'type'>): boolean {
+  if (variable.type !== 'bool') return false;
+  return parseBusGateVariable(variable.name)?.kind === 'bus';
+}
+
+/** バスごとの送受信ゲートを検索語と照合するためのテキスト。 */
+export function busGateSearchText(gate: BusGateNetwork): string {
+  return [
+    gate.peer,
+    gate.network,
+    gate.connected ?? `ecu.bus.${gate.network}.connected`,
+    gate.tx ?? `ecu.bus.${gate.network}.tx`,
+    gate.rx ?? `ecu.bus.${gate.network}.rx`,
+  ].join(' ');
 }
 
 /** 見出しの「バスにつなぐ」のスイッチにする変数か（書ける bool の `ecu.connected`）。 */
@@ -143,6 +168,7 @@ export function autoDashboard(
   peers: readonly VariablePeer[],
   monitoringTitle: (peer: string) => string,
 ): DashboardSpec {
+  const peerGatesByName = new Map(discoverPeerBusGates(peers).map((g) => [g.peer, g.networks]));
   const sections: DashboardSection[] = [];
   for (const peer of peers) {
     const item = (variable: VariableInfo): DashboardItem => ({
@@ -151,14 +177,16 @@ export function autoDashboard(
       widget: defaultWidget(variable),
     });
     const connection = peer.variables.find(isConnection);
-    const rest = peer.variables.filter((v) => v !== connection);
+    const busGates = peerGatesByName.get(peer.name) ?? [];
+    const rest = peer.variables.filter((v) => v !== connection && !isPerBusGateVariable(v));
     const app = rest.filter((v) => !isMonitoring(v));
     const monitoring = rest.filter(isMonitoring);
-    if (app.length > 0 || connection) {
+    if (app.length > 0 || connection || busGates.length > 0) {
       sections.push({
         title: peer.name,
         items: app.map(item),
         ...(connection ? { connection: { peer: peer.name, name: connection.name } } : {}),
+        ...(busGates.length > 0 ? { busGates } : {}),
       });
     }
     if (monitoring.length > 0) {
@@ -194,19 +222,33 @@ export function filterDashboard(spec: DashboardSpec, query: string): DashboardSp
     ...spec,
     sections: spec.sections
       .map((section) => {
-        const { connection, ...rest } = section;
-        const kept =
+        const { connection, busGates, ...rest } = section;
+        const keptConnection =
           connection && matchesText(`${connection.peer} ${connection.name}`) ? { connection } : {};
-        return { ...rest, ...kept, items: section.items.filter(matches) };
+        const matchedGates = busGates?.filter((gate) => matchesText(busGateSearchText(gate)));
+        const keptBusGates =
+          matchedGates && matchedGates.length > 0 ? { busGates: matchedGates } : {};
+        return {
+          ...rest,
+          ...keptConnection,
+          ...keptBusGates,
+          items: section.items.filter(matches),
+        };
       })
-      .filter((section) => section.items.length > 0 || section.connection),
+      .filter(
+        (section) =>
+          section.items.length > 0 ||
+          section.connection ||
+          (section.busGates && section.busGates.length > 0),
+      ),
   };
 }
 
-/** 部品の数（見出しのスイッチも 1 つと数える）。 */
+/** 部品の数（見出しのスイッチ・バスゲートも 1 つと数える）。 */
 export function countItems(spec: DashboardSpec): number {
   return spec.sections.reduce(
-    (sum, section) => sum + section.items.length + (section.connection ? 1 : 0),
+    (sum, section) =>
+      sum + section.items.length + (section.connection ? 1 : 0) + (section.busGates?.length ?? 0),
     0,
   );
 }
@@ -316,10 +358,12 @@ export function fileDashboard(
   const infos = new Map<string, VariableInfo>();
   for (const peer of peers) for (const v of peer.variables) infos.set(key(peer.name, v.name), v);
   const autoDone = new Set<string>();
+  const peerGatesByName = new Map(discoverPeerBusGates(peers).map((g) => [g.peer, g.networks]));
   const sections: DashboardSection[] = [];
   for (const section of file.sections) {
     const items: DashboardEntry[] = [];
     const monitoring: DashboardSection[] = [];
+    const sectionBusGates: BusGateNetwork[] = [];
     let connection: VariableRef | undefined;
     for (const item of section.items) {
       if ('variable' in item) {
@@ -350,6 +394,20 @@ export function fileDashboard(
           connection = { peer: item.auto, name: own.name };
           rest = rest.filter((v) => v !== own);
         }
+        const peerGates = peerGatesByName.get(item.auto) ?? [];
+        const autoBusGates = peerGates.filter((net) => {
+          const names = [net.connected, net.tx, net.rx].filter((n): n is string => n !== null);
+          return names.length > 0 && names.every((n) => !placed.has(key(item.auto, n)));
+        });
+        if (autoBusGates.length > 0) {
+          const groupedNames = new Set(
+            autoBusGates.flatMap((net) =>
+              [net.connected, net.tx, net.rx].filter((n): n is string => n !== null),
+            ),
+          );
+          sectionBusGates.push(...autoBusGates);
+          rest = rest.filter((v) => !(v.type === 'bool' && groupedNames.has(v.name)));
+        }
         const entry = (v: VariableInfo): DashboardItem => ({
           peer: item.auto,
           name: v.name,
@@ -372,6 +430,7 @@ export function fileDashboard(
       items,
       ...(section.collapsed ? { collapsed: true } : {}),
       ...(connection ? { connection } : {}),
+      ...(sectionBusGates.length > 0 ? { busGates: sectionBusGates } : {}),
     });
     sections.push(...monitoring);
   }

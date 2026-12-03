@@ -471,4 +471,65 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
       widget: 'switch',
     });
   });
+
+  it('groups ecu.bus.<net>.{connected,tx,rx} as structured busGates instead of collapsed monitoring and matches search queries', () => {
+    const busPeers: VariablePeer[] = [
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          info({ name: 'ecu.connected', type: 'bool', builtin: true }),
+          info({ name: 'ecu.bus.CAN1.connected', type: 'bool', builtin: true }),
+          info({ name: 'ecu.bus.CAN1.tx', type: 'bool', builtin: true }),
+          info({ name: 'ecu.bus.CAN1.rx', type: 'bool', builtin: true }),
+          info({ name: 'ecu.bus.LIN.body.connected', type: 'bool', builtin: true }),
+          info({ name: 'ecu.bus.LIN.body.tx', type: 'bool', builtin: true }),
+          info({ name: 'ecu.bus.LIN.body.rx', type: 'bool', builtin: true }),
+          info({ name: 'engine.speed', type: 'integer', ...OUTPUT }),
+          info({ name: 'peer.steps', type: 'integer', builtin: true, ...OUTPUT }),
+        ],
+      },
+      {
+        name: 'Gateway',
+        connected: true,
+        variables: [
+          info({ name: 'ecu.bus.ETH0.connected', type: 'bool', builtin: true }),
+          info({ name: 'ecu.bus.ETH0.tx', type: 'bool', builtin: true }),
+          info({ name: 'ecu.bus.ETH0.rx', type: 'bool', builtin: true }),
+        ],
+      },
+    ];
+
+    const spec = autoDashboard(busPeers, monitoring);
+    expect(spec.sections.map((s) => s.title)).toEqual(['Engine', 'Engine monitoring', 'Gateway']);
+
+    const engine = spec.sections[0];
+    expect(engine.connection).toEqual({ peer: 'Engine', name: 'ecu.connected' });
+    expect(engine.busGates?.map((g) => g.network)).toEqual(['CAN1', 'LIN.body']);
+    expect(engine.items).toEqual([{ peer: 'Engine', name: 'engine.speed', widget: 'graph' }]);
+
+    // Per-bus gate variables must NOT be buried in collapsed monitoring
+    const engineMon = spec.sections[1];
+    expect(engineMon.collapsed).toBe(true);
+    expect(engineMon.items).toEqual([{ peer: 'Engine', name: 'peer.steps', widget: 'graph' }]);
+
+    // ECU with only per-bus gates still gets its own section
+    const gateway = spec.sections[2];
+    expect(gateway.busGates?.map((g) => g.network)).toEqual(['ETH0']);
+
+    // Search queries (`ecu.bus`, `<net>`, `rx`, `tx`) keep matching sections and busGates
+    expect(filterDashboard(spec, 'ecu.bus').sections.map((s) => s.title)).toEqual([
+      'Engine',
+      'Gateway',
+    ]);
+    expect(filterDashboard(spec, 'LIN.body').sections[0].busGates?.map((g) => g.network)).toEqual([
+      'LIN.body',
+    ]);
+    expect(filterDashboard(spec, 'engine rx').sections[0].busGates?.map((g) => g.network)).toEqual([
+      'CAN1',
+      'LIN.body',
+    ]);
+    expect(filterDashboard(spec, 'eth0 tx').sections.map((s) => s.title)).toEqual(['Gateway']);
+    expect(countItems(spec)).toBe(6); // 1 app + 1 conn + 2 gates + 1 mon + 1 gateway gate
+  });
 });

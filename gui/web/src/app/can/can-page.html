@@ -209,6 +209,16 @@
         </div>
       </div>
 
+      @if (replay.faults.length > 0 || activeFaults().length > 0) {
+        <app-can-fault-banner
+          [faults]="replay.faults"
+          [activeFaults]="activeFaults()"
+          [cursorAtMs]="replayCursorAtMs()"
+          [tapAsymmetry]="tapAsymmetryActive()"
+          (jumpToFault)="focusAtFault($event)"
+        />
+      }
+
       @if (replay.recordingState === 'not-recorded') {
         <p class="pad mb2 banner t-err" role="status" data-testid="can-banner-not-recorded" i18n>
           このタイムラインには CAN フレームが記録されていません（CAN 記録オフで実行されました）。

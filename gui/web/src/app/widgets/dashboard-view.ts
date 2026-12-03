@@ -23,6 +23,7 @@ import {
 } from './dashboard-spec';
 import { itemProblemText, missingParticipantText } from './labels';
 import { BusConnection } from './bus-connection';
+import { BusGates } from './bus-gates';
 import { PanelHost } from './panel-host';
 import { WIDGETS } from './widgets';
 
@@ -50,7 +51,7 @@ type Cell =
 @Component({
   selector: 'app-dashboard-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [BusConnection, NgComponentOutlet, PanelHost],
+  imports: [BusConnection, BusGates, NgComponentOutlet, PanelHost],
   template: `
     @for (section of sections(); track section.key) {
       <section class="section" [attr.aria-labelledby]="section.id + '-title'">
@@ -74,6 +75,9 @@ type Cell =
         }
         @if (section.connection; as connection) {
           <app-bus-connection [ref]="connection" />
+        }
+        @if (section.busGates.length > 0) {
+          <app-bus-gates [gates]="section.busGates" />
         }
         @if (section.open) {
           <div class="grid" [id]="section.id + '-items'">
@@ -331,6 +335,7 @@ export class DashboardView {
       title: section.title,
       collapsed: section.collapsed === true,
       connection: section.connection ?? null,
+      busGates: section.busGates ?? [],
       cells: section.items.map((item): Cell => {
         if (isPanel(item))
           return { kind: 'panel', key: unique(`panel\u0000${item.panel}`), panel: item };

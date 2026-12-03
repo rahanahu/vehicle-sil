@@ -37,12 +37,16 @@ import { GUI_CLIENT } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
 import { CanDensityBar } from './can-density-bar';
+import { CanFaultBanner } from './can-fault-banner';
 import {
+  CanReplayFault,
   CanReplayLoadResult,
   CanReplayLoader,
   CanReplayModel,
+  activeFaultsAt,
   buildStandaloneTimelineUrl,
   findNearestFrameMatch,
+  hasTapAsymmetryFault,
   normalizeTimelineApiPath,
   parseCanModeParam,
   parseCanViewParam,
@@ -236,7 +240,14 @@ export interface DropBreakdownItem {
 @Component({
   selector: 'app-can-page',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [CanDensityBar, MatButtonModule, MatCardModule, RouterLink, ScrollingModule],
+  imports: [
+    CanDensityBar,
+    CanFaultBanner,
+    MatButtonModule,
+    MatCardModule,
+    RouterLink,
+    ScrollingModule,
+  ],
   templateUrl: './can-page.html',
   styleUrl: './can-page.css',
 })
@@ -299,6 +310,8 @@ export class CanPage {
 
   /** リプレイ時のフォーカス仮想時刻（`?at=<ms>`）。 */
   protected readonly focusAtMs = signal<number | null>(null);
+  /** リプレイ時の現在カーソル仮想時刻（`?at=<ms>`・行選択・障害ジャンプチップに連動）。 */
+  protected readonly replayCursorAtMs = signal<number | null>(null);
   private readonly focusRequestSeq = signal(0);
 
   /** 表示ビュー: 時系列 Trace（既定）または ID 別最新値。 */
@@ -594,6 +607,19 @@ export class CanPage {
   protected readonly focusMatch = computed(() =>
     this.isReplay() ? findNearestFrameMatch(this.filteredFrames(), this.focusAtMs()) : null,
   );
+
+  /** リプレイタイムラインに含まれる通信障害一覧。 */
+  protected readonly replayFaults = computed<readonly CanReplayFault[]>(() =>
+    this.isReplay() ? (this.replayModel()?.faults ?? []) : [],
+  );
+
+  /** 現在のリプレイカーソル時刻で有効な通信障害一覧（半開区間 `[effectiveStartMs, effectiveEndMs)`）。 */
+  protected readonly activeFaults = computed<readonly CanReplayFault[]>(() =>
+    this.isReplay() ? activeFaultsAt(this.replayFaults(), this.replayCursorAtMs()) : [],
+  );
+
+  /** 有効な障害にタップ位置非対称性（RX 遮断・両方向遮断・ECU ゲート）が含まれるか。 */
+  protected readonly tapAsymmetryActive = computed(() => hasTapAsymmetryFault(this.activeFaults()));
 
   /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（リング押し出しから独立）。 */
   protected readonly allLatestEntries = computed<readonly CanLatestEntry[]>(() =>
@@ -943,6 +969,7 @@ export class CanPage {
           if (modeParam) this.mode.set(modeParam);
           const nextAt = parseFiniteNonNegativeMs(params.get('at'));
           this.focusAtMs.set(nextAt);
+          this.replayCursorAtMs.set(nextAt);
           if (nextAt !== null) this.focusRequestSeq.update((v) => v + 1);
 
           const rawTimeline = params.get('timeline');
@@ -1125,6 +1152,7 @@ export class CanPage {
     this.replayError.set(null);
     this.replayLoading.set(true);
     this.focusAtMs.set(null);
+    this.replayCursorAtMs.set(null);
     this.replayVersion.update((v) => v + 1);
     this.focusAppliedKey = null;
     this.pendingFocusScroll = false;
@@ -1160,6 +1188,18 @@ export class CanPage {
     this.focusAppliedKey = null;
     this.pendingFocusScroll = true;
     this.focusAtMs.set(at);
+    this.replayCursorAtMs.set(at);
+    this.focusRequestSeq.update((v) => v + 1);
+  }
+
+  protected focusAtFault(fault: CanReplayFault): void {
+    const at = fault.effectiveStartMs ?? fault.requestedStartMs;
+    if (!Number.isFinite(at) || at < 0) return;
+    this.viewKind.set('trace');
+    this.focusAppliedKey = null;
+    this.pendingFocusScroll = true;
+    this.focusAtMs.set(at);
+    this.replayCursorAtMs.set(at);
     this.focusRequestSeq.update((v) => v + 1);
   }
 
@@ -1256,6 +1296,11 @@ export class CanPage {
   protected selectFrame(frame: CanFrame): void {
     this.selectedFrame.set(frame);
     this.selectedLatestMeta.set(null);
+    if (this.isReplay()) {
+      this.replayCursorAtMs.set(
+        frame.atMs !== null && Number.isFinite(frame.atMs) ? frame.atMs : null,
+      );
+    }
   }
 
   protected selectLatestRow(row: CanLatestRow): void {
@@ -1269,6 +1314,10 @@ export class CanPage {
       count: row.entry.count,
       lastIntervalMs: row.entry.lastIntervalMs,
     });
+    if (this.isReplay()) {
+      const at = row.entry.latestFrame.atMs;
+      this.replayCursorAtMs.set(at !== null && Number.isFinite(at) ? at : null);
+    }
   }
 
   protected isLatestRowSelected(row: CanLatestRow): boolean {
@@ -1404,6 +1453,7 @@ export class CanPage {
     this.replayError.set(null);
     this.replayLoading.set(false);
     this.focusAtMs.set(null);
+    this.replayCursorAtMs.set(null);
     this.focusAppliedKey = null;
     this.pendingFocusScroll = false;
   }

@@ -160,6 +160,25 @@ export function PositiveReact19({ front }: { front: Front }) {
       <vsil-timeline client={front} />
       <vsil-connect client={front} network="CAN1" file="bench.yaml" />
       <vsil-outside client={front} />
+      <vsil-bus-gates
+        client={front}
+        peer="Engine"
+        network="CAN1"
+        period-ms={50}
+        onvsil-write-queued={(e) => {
+          const seq: number = e.detail.seq;
+          void seq;
+        }}
+        onvsil-write-result={(e) => {
+          if (e.detail.ok) {
+            const at: number | null = e.detail.appliedAtMs;
+            void at;
+          } else {
+            const code: string = e.detail.error.code;
+            void code;
+          }
+        }}
+      />
       <vehicle-sil-timeline
         compact={true}
         lang="ja"

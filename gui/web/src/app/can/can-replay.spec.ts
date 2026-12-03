@@ -5,8 +5,10 @@ import { firstValueFrom } from 'rxjs';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import {
   CanReplayLoader,
+  activeFaultsAt,
   buildStandaloneTimelineUrl,
   findNearestFrameMatch,
+  hasTapAsymmetryFault,
   isValidTimelineApiPath,
   normalizeTimelineApiPath,
   parseCanModeParam,
@@ -341,6 +343,119 @@ describe('can-replay', () => {
         expect(localRes.model.sourceUrl).toBeNull();
         expect(localRes.model.frames).toHaveLength(1);
       }
+    });
+  });
+
+  describe('faults[] parsing, activeFaultsAt, and hasTapAsymmetryFault', () => {
+    it('keeps legacy format-2 timelines without faults[] working with faults: []', () => {
+      const res = parseCanReplayTimeline(baseTimeline({ can_frames: [] }));
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.model.faults).toEqual([]);
+      expect(activeFaultsAt(res.model.faults, 50)).toEqual([]);
+      expect(hasTapAsymmetryFault([])).toBe(false);
+    });
+
+    it('parses faults[] safely and evaluates half-open [start, end), point faults, unapplied faults, and tap asymmetry', () => {
+      const res = parseCanReplayTimeline(
+        baseTimeline({
+          can_frames: [],
+          faults: [
+            {
+              index: 0,
+              placement: 'can_bus_simulator',
+              network: 'CAN1',
+              participant: 'Brake',
+              controller: 'CanCtrl0',
+              direction: 'rx',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 5 },
+              matched_controllers: 1,
+            },
+            {
+              index: 1,
+              placement: 'can_bus_simulator',
+              network: 'CAN1',
+              participant: 'Engine',
+              controller: null,
+              direction: 'tx',
+              requested_start_ms: 200,
+              requested_end_ms: 300,
+              effective_start_ms: 200,
+              effective_end_ms: 300,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 3, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
+            {
+              index: 2,
+              placement: 'ecu_gate',
+              network: 'CAN2',
+              participant: 'Gateway',
+              direction: 'tx',
+              requested_start_ms: 350,
+              requested_end_ms: 350,
+              effective_start_ms: 350,
+              effective_end_ms: 350,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 1, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
+            {
+              index: 3,
+              placement: 'can_bus_simulator',
+              network: 'CAN1',
+              participant: 'Missing',
+              direction: 'both',
+              requested_start_ms: 400,
+              requested_end_ms: null,
+              effective_start_ms: null,
+              effective_end_ms: null,
+              end_reason: 'unapplied',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+              matched_controllers: 0,
+            },
+          ],
+        }),
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      const faults = res.model.faults;
+      expect(faults).toHaveLength(4);
+      expect(faults[0]).toMatchObject({
+        index: 0,
+        placement: 'can_bus_simulator',
+        network: 'CAN1',
+        participant: 'Brake',
+        controller: 'CanCtrl0',
+        direction: 'rx',
+        applied: true,
+        dropCounts: { txCanceled: 0, rxSuppressed: 5 },
+      });
+      expect(faults[3].applied).toBe(false);
+
+      // Before start -> empty
+      expect(activeFaultsAt(faults, 99.9)).toEqual([]);
+      // At effectiveStartMs -> active (rx => tap asymmetry true)
+      const at100 = activeFaultsAt(faults, 100);
+      expect(at100.map((f) => f.index)).toEqual([0]);
+      expect(hasTapAsymmetryFault(at100)).toBe(true);
+      // At effectiveEndMs (200) -> half-open excludes fault 0, includes fault 1 (bus sim tx => asymmetry false)
+      const at200 = activeFaultsAt(faults, 200);
+      expect(at200.map((f) => f.index)).toEqual([1]);
+      expect(hasTapAsymmetryFault(at200)).toBe(false);
+      // Point fault (350 === 350) with placement ecu_gate -> active at 350, asymmetry true
+      const at350 = activeFaultsAt(faults, 350);
+      expect(at350.map((f) => f.index)).toEqual([2]);
+      expect(hasTapAsymmetryFault(at350)).toBe(true);
+      expect(activeFaultsAt(faults, 350.1)).toEqual([]);
+      // Unapplied fault is never active
+      expect(activeFaultsAt(faults, 400)).toEqual([]);
+      expect(activeFaultsAt(faults, null)).toEqual([]);
     });
   });
 });

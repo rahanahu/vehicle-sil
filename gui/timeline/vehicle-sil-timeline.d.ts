@@ -25,6 +25,7 @@ export type VehicleSilTimelinePart =
   | 'steps'
   | 'events'
   | 'can'
+  | 'faults'
   | 'readout'
   | 'legend'
   | 'tables';
@@ -126,6 +127,37 @@ export interface VehicleSilTimelineFocusOptions {
   trailMs?: number;
 }
 
+/** Drop counts reported for a selective CAN fault rule. */
+export interface VehicleSilTimelineFaultDropCounts {
+  txCanceled: number;
+  rxSuppressed: number;
+}
+
+/** Parsed selective communication fault telemetry entry in `TimelineModel`, `load`, and `opencan` events. */
+export interface VehicleSilTimelineFault {
+  index: number;
+  placement: string;
+  network: string;
+  participant: string;
+  controller: string | null;
+  direction: string;
+  requestedStartMs: number;
+  requestedEndMs: number | null;
+  effectiveStartMs: number | null;
+  effectiveEndMs: number | null;
+  endReason: string;
+  dropCounts: VehicleSilTimelineFaultDropCounts;
+  matchedControllers: number;
+  /** True when both `effectiveStartMs` and `effectiveEndMs` are finite numbers with `effectiveEndMs >= effectiveStartMs`. */
+  applied: boolean;
+}
+
+/** Event detail emitted by `opencan` when jumping from a fault to the CAN inspector. */
+export interface VehicleSilTimelineOpenCanDetail {
+  atMs: number;
+  fault: VehicleSilTimelineFault;
+}
+
 export interface VehicleSilTimelineLoadDetail {
   /** The file's name (file-name, or the name the server gives), or null. */
   file: string | null;
@@ -150,6 +182,8 @@ export interface VehicleSilTimelineLoadDetail {
   failure: VehicleSilTimelineLoadFailure | null;
   /** Variables present in the timeline with failure-relevance and activity flags. */
   variables: VehicleSilTimelineLoadVariable[];
+  /** Parsed selective communication fault telemetry entries (empty array when absent). */
+  faults?: VehicleSilTimelineFault[];
 }
 
 export interface VehicleSilTimelineErrorDetail {
@@ -166,6 +200,7 @@ export interface VehicleSilTimelineEventMap {
   stepselect: CustomEvent<{ step: number | null }>;
   viewchange: CustomEvent<{ from: number; to: number }>;
   variablehide: CustomEvent<{ variable: string }>;
+  opencan: CustomEvent<VehicleSilTimelineOpenCanDetail>;
 }
 
 export interface VehicleSilTimelineElement extends HTMLElement {
@@ -513,6 +548,30 @@ export interface TimelineDocumentCanFrame {
   fd?: boolean;
 }
 
+/** Serialized drop counts inside a timeline fault entry. */
+export interface TimelineDocumentFaultDropCounts {
+  tx_canceled?: number;
+  rx_suppressed?: number;
+}
+
+/** Serialized selective communication fault telemetry entry in a timeline document. */
+export interface TimelineDocumentFault {
+  index?: number;
+  placement?: string;
+  network?: string;
+  participant?: string;
+  controller?: string | null;
+  direction?: string;
+  requested_start_ms?: number;
+  requested_end_ms?: number | null;
+  effective_start_ms?: number | null;
+  effective_end_ms?: number | null;
+  end_reason?: string;
+  drop_counts?: TimelineDocumentFaultDropCounts | null;
+  matched_controllers?: number;
+  [key: string]: unknown;
+}
+
 /** Scenario header inside a timeline document (null for manual runs). */
 export interface TimelineScenario {
   name?: string | null;
@@ -541,6 +600,7 @@ export interface TimelineDocument {
   limits?: TimelineDocumentLimits;
   events?: TimelineDocumentEcuEvent[];
   can_frames?: TimelineDocumentCanFrame[];
+  faults?: TimelineDocumentFault[];
   [key: string]: unknown;
 }
 
@@ -790,6 +850,7 @@ export interface TimelineModel {
   eventsDropped: TimelineDroppedEvents[];
   canFrames: TimelineCanFrame[];
   canDropped: TimelineDroppedCan[];
+  faults: VehicleSilTimelineFault[];
   late: boolean;
   domain: TimelineView;
 }

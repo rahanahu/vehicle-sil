@@ -58,6 +58,20 @@ export function checkVanillaNegative(): void {
     void bad;
   });
 
+  const busGates = document.createElement('vsil-bus-gates');
+  // @ts-expect-error periodMs rejects boolean
+  busGates.periodMs = true;
+  busGates.addEventListener('vsil-write-queued', (e) => {
+    // @ts-expect-error seq is number, not string
+    const bad: string = e.detail.seq;
+    void bad;
+  });
+  busGates.addEventListener('vsil-write-result', (e) => {
+    // @ts-expect-error appliedAtMs does not exist before narrowing ok === true
+    const bad: number | null = e.detail.appliedAtMs;
+    void bad;
+  });
+
   const time = document.createElement('vsil-time-controls');
   // @ts-expect-error stepMs rejects boolean
   time.stepMs = false;

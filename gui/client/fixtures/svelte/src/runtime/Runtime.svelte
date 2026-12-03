@@ -105,6 +105,14 @@
   <vsil-run-controls id="rc" client={rcClient} intent={rcIntent}></vsil-run-controls>
   <button id="clear-client" type="button" onclick={clearClient}>Clear client</button>
   <vsil-time-controls id="tc" client={front} stepMs={25} speeds="1 5 max"></vsil-time-controls>
+  <vsil-bus-gates
+    id="bg"
+    client={front}
+    peer="E"
+    network="CAN1"
+    onvsil-write-queued={onQueuedFor('bg')}
+    onvsil-write-result={onResultFor('bg')}
+  ></vsil-bus-gates>
   <vehicle-sil-timeline
     id="tl"
     style="display: block; width: 700px"

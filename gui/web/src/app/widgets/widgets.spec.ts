@@ -9,6 +9,7 @@ import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { provideVisibleNow, VisibleNow } from '../testing/visible-now';
 import { Visibility } from './visibility';
 import { BusConnection } from './bus-connection';
+import { BusGates } from './bus-gates';
 import { GraphWidget } from './graph-widget';
 import { LampWidget } from './lamp-widget';
 import { NumberWidget } from './number-widget';
@@ -38,6 +39,9 @@ const variable = (name: string, fields: object) => ({
 
 const SCHEMA = [
   variable('ecu.connected', { type: 'bool', builtin: true }),
+  variable('ecu.bus.CAN1.connected', { type: 'bool', builtin: true }),
+  variable('ecu.bus.CAN1.tx', { type: 'bool', builtin: true }),
+  variable('ecu.bus.CAN1.rx', { type: 'bool', builtin: true }),
   variable('engine.demand', { unit: '%', min: 0, max: 100 }),
   variable('engine.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
   variable('engine.enabled', { type: 'bool' }),
@@ -777,5 +781,163 @@ describe('variable widgets', () => {
     expect(text(fixture, 'widget-error')).toMatch(
       /^✗ 書けなくなったので、待たせていた値は送っていません/,
     );
+  });
+
+  it('BusGates dispatches one atomic batch write per mode switch, shows RX-safe hint and ecu.connected override, and resets on run switch / disconnect', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [
+      {
+        peer: 'Engine',
+        peerConnected: true,
+        network: 'CAN1',
+        hasEcuConnected: true,
+        ecuConnectedWritable: true,
+        connected: 'ecu.bus.CAN1.connected',
+        tx: 'ecu.bus.CAN1.tx',
+        rx: 'ecu.bus.CAN1.rx',
+        complete: true,
+        writable: true,
+      },
+    ]);
+    fixture.detectChanges();
+    fake.sockets[0].open();
+    await deliver(
+      fixture,
+      hello('ready', '1'),
+      synced('1'),
+      values(100, false, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    expect(text(fixture, 'bus-gates-rx-hint')).toContain('TxConfirmation');
+    expect(text(fixture, 'bus-gate-status')).toContain('接続中');
+    expect(
+      element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-connected"]').getAttribute(
+        'aria-pressed',
+      ),
+    ).toBe('true');
+
+    // Click "RXのみ遮断": dispatches ONE atomic batch write for connected, tx, rx
+    element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-rx-cut"]').click();
+    fixture.detectChanges();
+    const rxRequests = writes();
+    expect(rxRequests).toHaveLength(1);
+    expect(rxRequests[0].request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: {
+        Engine: {
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': false,
+        },
+      },
+    });
+    rxRequests[0].flush({ run_id: '1', operation: 10 });
+    await deliver(
+      fixture,
+      operation(10, 'applied', true, { applied_at_ms: 120 }),
+      values(120, false, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': false,
+      }),
+    );
+    expect(text(fixture, 'bus-gate-status')).toContain('RX遮断 (TX維持)');
+    expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: 接続');
+    expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: 遮断');
+
+    // Parent ecu.connected = false overrides per-bus gate -> no misleading Connected badge
+    await deliver(
+      fixture,
+      values(140, false, {
+        'ecu.connected': false,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+    expect(text(fixture, 'bus-gate-status')).toContain('ECU全体断中');
+    expect(text(fixture, 'bus-gate-status')).not.toContain('接続中');
+    expect(text(fixture, 'bus-gate-ecu-override')).toContain('ecu.connected = false');
+    expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: 遮断');
+    expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: 遮断');
+
+    // Start a pending write, then switch run_id -> pending/displayed state resets cleanly
+    element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-disconnected"]').click();
+    fixture.detectChanges();
+    const pendingReqs = writes();
+    expect(pendingReqs).toHaveLength(1);
+    expect(text(fixture, 'bus-gate-write')).toContain('送っています');
+
+    await deliver(fixture, hello('ready', '2'), synced('2'));
+    expect(text(fixture, 'bus-gate-write')).toBe('');
+    expect(text(fixture, 'bus-gate-status')).toContain('状態未取得');
+    expect(text(fixture, 'bus-gate-ecu-override')).toBe('');
+
+    // Stale response from run 1 is ignored after reset
+    pendingReqs[0].flush({ run_id: '1', operation: 11 });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-write')).toBe('');
+  });
+
+  it('BusGates computes effective TX/RX cleanly when hasEcuConnected is false', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [
+      {
+        peer: 'Engine',
+        peerConnected: true,
+        network: 'CAN1',
+        hasEcuConnected: false,
+        ecuConnectedWritable: false,
+        connected: 'ecu.bus.CAN1.connected',
+        tx: 'ecu.bus.CAN1.tx',
+        rx: 'ecu.bus.CAN1.rx',
+        complete: true,
+        writable: true,
+      },
+    ]);
+    fixture.detectChanges();
+    fake.sockets[0].open();
+    await deliver(
+      fixture,
+      hello('ready', '1'),
+      synced('1'),
+      values(100, false, {
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    const row = element<HTMLLIElement>(fixture, '[data-testid="bus-gate-row"]');
+    expect(row.dataset['mode']).toBe('connected');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('true');
+    expect(row.dataset['ecuDisconnected']).toBe('false');
+    expect(text(fixture, 'bus-gate-status')).toContain('接続中');
+    expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: 接続');
+    expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: 接続');
+
+    await deliver(
+      fixture,
+      values(120, false, {
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': false,
+      }),
+    );
+    expect(row.dataset['mode']).toBe('rx-cut');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('false');
+    expect(text(fixture, 'bus-gate-status')).toContain('RX遮断 (TX維持)');
+    expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: 接続');
+    expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: 遮断');
   });
 });

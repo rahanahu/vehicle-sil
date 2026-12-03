@@ -55,6 +55,8 @@ export interface TimelineState {
   canFilter: CanFilterState;
   /** Index of the explicitly selected CAN frame row, or null. */
   selectedCanIndex: number | null;
+  /** Index of the explicitly selected fault entry, or null. */
+  selectedFaultIndex: number | null;
   readouts: ReadoutBinding[];
   width: number;
   /** The name of the file shown (null for data without a name, or none). */
@@ -142,6 +144,7 @@ export function newState(): TimelineState {
       showAll: false,
     },
     selectedCanIndex: null,
+    selectedFaultIndex: null,
     readouts: [],
     width: 0,
     file: null,

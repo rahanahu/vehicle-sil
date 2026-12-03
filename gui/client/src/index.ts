@@ -380,4 +380,26 @@ export type {
   ParamRow,
   SelectionGuidance,
 } from './scenario-params';
+export {
+  BUS_GATE_MODES,
+  ECU_BUS_PREFIX,
+  ECU_CONNECTED_VARIABLE,
+  busGateVariableName,
+  busGateWritesForMode,
+  computeBusGateState,
+  discoverBusGateNetworks,
+  discoverPeerBusGates,
+  isBusGateVariableName,
+  parseBusGateVariable,
+} from './bus-gates';
+export type {
+  BusGateAxis,
+  BusGateFilter,
+  BusGateMode,
+  BusGateNetwork,
+  BusGateState,
+  BusGateTargetMode,
+  ParsedBusGateVariable,
+  PeerBusGates,
+} from './bus-gates';
 export type { DashboardPanelProps } from './panel';

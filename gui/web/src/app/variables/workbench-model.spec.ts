@@ -293,4 +293,103 @@ describe('workbench-model', () => {
     expect(valuesDiffer(null, null)).toBe(false);
     expect(valuesDiffer(null, 0)).toBe(true);
   });
+
+  it('groups ecu.bus.<net>.{connected,tx,rx} into busGates on DenseEcuGroup and matches ecu.bus / net / rx / tx queries', () => {
+    const peers: VariablePeer[] = [
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVar({
+            name: 'ecu.connected',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'ecu.bus.CAN1.connected',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'ecu.bus.CAN1.tx',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'ecu.bus.CAN1.rx',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'ecu.bus.LIN1.connected',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'ecu.bus.LIN1.tx',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'ecu.bus.LIN1.rx',
+            type: 'bool',
+            role: 'input',
+            writable: true,
+            builtin: true,
+          }),
+          makeVar({ name: 'rpm', type: 'real', role: 'output', writable: false }),
+        ],
+      },
+    ];
+
+    const groups = buildDenseGroups(peers);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].connection).toEqual({ peer: 'Engine', name: 'ecu.connected' });
+    expect(groups[0].busGates.map((g) => g.network)).toEqual(['CAN1', 'LIN1']);
+    expect(groups[0].items.map((i) => i.info.name)).toEqual(['rpm']);
+
+    const empty = new Set<string>();
+    for (const q of ['ecu.bus', 'CAN1', 'rx', 'tx', 'engine lin1']) {
+      const res = filterDenseGroups(groups, {
+        selectedEcu: null,
+        query: q,
+        filter: 'all',
+        pins: empty,
+        changed: empty,
+      });
+      expect(res.groups, `query=${q}`).toHaveLength(1);
+      expect(res.groups[0].busGates.length, `query=${q}`).toBeGreaterThan(0);
+    }
+
+    const onlyCan1 = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: 'CAN1',
+      filter: 'input',
+      pins: empty,
+      changed: empty,
+    });
+    expect(onlyCan1.groups[0].busGates.map((g) => g.network)).toEqual(['CAN1']);
+
+    // Output filter does not retain bus-gate-only groups
+    const outputOnly = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: 'CAN1',
+      filter: 'output',
+      pins: empty,
+      changed: empty,
+    });
+    expect(outputOnly.groups).toEqual([]);
+  });
 });

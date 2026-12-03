@@ -21,6 +21,8 @@
 <vsil-number periodMs={true}></vsil-number>
 <vsil-slider onvsil-write-queued={(e) => expectString(e.detail.seq)}></vsil-slider>
 <vsil-switch onvsil-write-queued={(e) => expectString(e.detail.seq)}></vsil-switch>
+<vsil-bus-gates periodMs={true} onvsil-write-queued={(e) => expectString(e.detail.seq)}
+></vsil-bus-gates>
 <vsil-write
   onvsil-write-result={(e) => (!e.detail.ok ? expectBoolean(e.detail.error.code) : undefined)}
 ></vsil-write>

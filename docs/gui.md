@@ -562,7 +562,7 @@ When the launcher's `features` have `timeline`, the GUI server records the timel
 - **Inspecting completed or `--speed max` runs**: Because live polling (`variables` / `watch`) samples at real-time intervals, completed runs and `--speed max` runs should be inspected via `timeline_url` / `GET api/timeline/<run_id>` (which holds every virtual-time step sample recorded during the run).
 - The files are kept up to `--keep-runs` (default 4; failed runs are retained ahead of older passing ones) and removed when the server stops. To keep one permanently, fetch `api/timeline/<run_id>` with the token before it is evicted, or run the scenario with `vehicle_sil_launch run --scenario <scenario> --timeline <file>` yourself.
 - The server API is top-level `timeline_url` of the summary and `GET api/timeline/<run_id>` (see "Timeline of a scenario run (`api/timeline`)" in [gui/protocol/README.md](../gui/protocol/README.md#timeline-of-a-scenario-run-apitimeline)); in the library, `front.timelineUrl` and `session.timelineUrl`.
-- The **Scenario** card also has **Show the timeline here**, which spans the full content width once a timeline is available, offers a same-tab expanded view (full-viewport overlay closable with `Esc`, avoiding separate-tab auth issues in isolated WebViews), and renders `<vehicle-sil-timeline>` (`hide="header summary help tables toolbar"`; see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)"). When a scenario fails, it auto-expands with a single compact navigation bar, an above-the-fold failure summary strip, a zoom-preserving **Jump to failure** action, explicit pre-failure window presets (`-150 ms`, `-300 ms`, **Around failure** when a post-failure tail was recorded, **Whole run**), and a signal filter bar (search, **All** / **Related to failure** / **Changed near failure** / **Inputs** / **Outputs** presets, participant chips, inline hide `×`, and inline restore chips). When virtual-time ECU events were recorded, a compact severity tick strip (grouping simultaneous timestamps with `×N`) and a synchronized **ECU events** table (participant/level/text filters, **Visible range only** toggle, `Δt` column, and click-to-pin cursor correlation; plus a dropped-events notice when `limits.events_dropped` is non-empty) appear below the waveforms even in embedded mode. When virtual-time CAN frames were recorded, a synchronized **CAN frames** drawer (network dropdown, ID/PGN/hex search, **Visible range only** toggle, stateless 29-bit J1939 `P`/`PGN`/`SA→DA` decode, `Δt` column, 500-row initial pagination, nearest-frame cursor highlight, click-to-pin correlation, and a dropped/untimed-frame notice when `limits.can_dropped` is non-empty) also appears below the waveforms without adding SVG elements to the chart. Filtering and hiding signals only change display and never reset zoom, cursor, or selected event; switching to another run resets all selection, cursor, viewport, and filter state. Clicking **Show in timeline** on any step row opens and jumps to that step (preserving zoom when zoomed in).
+- The **Scenario** card also has **Show the timeline here**, which spans the full content width once a timeline is available, offers a same-tab expanded view (full-viewport overlay closable with `Esc`, avoiding separate-tab auth issues in isolated WebViews), and renders `<vehicle-sil-timeline>` (`hide="header summary help tables toolbar"`; see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)"). When a scenario fails, it auto-expands with a single compact navigation bar, an above-the-fold failure summary strip, a zoom-preserving **Jump to failure** action, explicit pre-failure window presets (`-150 ms`, `-300 ms`, **Around failure** when a post-failure tail was recorded, **Whole run**), and a signal filter bar (search, **All** / **Related to failure** / **Changed near failure** / **Inputs** / **Outputs** presets, participant chips, inline hide `×`, and inline restore chips). When virtual-time ECU events were recorded, a compact severity tick strip (grouping simultaneous timestamps with `×N`) and a synchronized **ECU events** table (participant/level/text filters, **Visible range only** toggle, `Δt` column, and click-to-pin cursor correlation; plus a dropped-events notice when `limits.events_dropped` is non-empty) appear below the waveforms even in embedded mode. When virtual-time CAN frames were recorded, a synchronized **CAN frames** drawer (network dropdown, ID/PGN/hex search, **Visible range only** toggle, stateless 29-bit J1939 `P`/`PGN`/`SA→DA` decode, `Δt` column, 500-row initial pagination, nearest-frame cursor highlight, click-to-pin correlation, and a dropped/untimed-frame notice when `limits.can_dropped` is non-empty) also appears below the waveforms without adding SVG elements to the chart. When selective communication faults (`faults[]`, from `can_bus_simulator` rules or `ecu_gate` per-bus gate `false` intervals) are present, shaded fault bands span the waveform lanes, a stacked **Faults** strip and `#summary-faults` count banner appear, and a **Communication faults** drawer lists all applied and unapplied faults with **Open CAN** jump actions (`opencan` -> `/can?timeline=api/timeline/<run_id>&at=<ms>`). Filtering and hiding signals only change display and never reset zoom, cursor, or selected event; switching to another run resets all selection, cursor, viewport, and filter state. Clicking **Show in timeline** on any step row opens and jumps to that step (preserving zoom when zoomed in).
 
 ### Logic analyzer
 
@@ -585,6 +585,7 @@ The timeline reads like a logic analyzer: one lane per variable over virtual tim
 | **Show the failure**, **Whole run**, **Zoom out**, ◀, ▶, **Unpin cursor**, **Clear Δt**, **Participants** | The toolbar of the timeline page and of the element (`hide="toolbar"` removes it). ◀ and ▶ move the view by a quarter of its span. **Show the failure** appears for a failed run and keeps the zoom; **Unpin cursor** and **Clear Δt** appear while there is something to clear. |
 | ◀, ▶, **Zoom out**, **Whole run**, **Unpin**, and on a failure **Jump to failure**, `-150 ms`, `-300 ms`, **Around failure** | The bar of the views on the Run screen, which hide the toolbar. They also have the filter bar of the signals: `/` puts the focus in its search, and `F` jumps to the failure. |
 | **Visible range only**, **Show all (N)** | In the **ECU events** and **CAN frames** tables: show only the rows in the view, and show every matching row (a table shows the first 500; changing a filter goes back to 500). A click on a row pins the cursor at its time. |
+| Click or press `Enter`/`Space` on a fault bar in **Faults**, or **Open CAN** in **Communication faults** | Pins the cursor at the fault start (`effective_start_ms ?? requested_start_ms`) and emits `opencan` (`{ atMs, fault }`) to open `/can?timeline=api/timeline/<run_id>&at=<ms>`. |
 
 | What you see | Meaning |
 |---|---|
@@ -598,6 +599,7 @@ The timeline reads like a logic analyzer: one lane per variable over virtual tim
 | Orange with a dashed outline | Points dropped at the file's limits |
 | Line with a triangle at the top, dashed purple line | The pinned cursor, and the `Δt` reference |
 | Ticks of the ECU events | Blue info, orange warning, red error |
+| Shaded vertical band across lanes, and stacked bar in **Faults** | Applied selective communication fault (`faults[]`), styled by placement (`can_bus_simulator` vs `ecu_gate`) and direction (`tx`, `rx`, `both`) |
 
 These are the light colours; the dark ones are lighter shades of the same. To change them, see the custom properties in "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)".
 
@@ -801,6 +803,14 @@ The input `ecu.connected`, which every ECU has, becomes the **Connect to the bus
 - In a dashboard file, the switch goes in the heading of a section laid out with `auto:` (one per section; the switch of a second ECU in it appears as a switch widget).
 - With `variable: Engine.ecu.connected`, you can place it as a switch widget like any other variable.
 
+#### Per-bus directional gates (`ecu.bus.<net>.{connected,tx,rx}`)
+
+Both the **Standard** dashboard view (`dashboard-spec.ts` / `dashboard-view.ts`) and the **Workbench** view (`workbench-model.ts` / `dense-workbench-view.ts`) group boolean `ecu.bus.<net>.{connected,tx,rx}` variables into structured per-bus gate controls (`<app-bus-gates>`) directly under each ECU section instead of placing them in collapsed monitoring sections, while keeping `ecu.connected` in the section header. Search queries such as `ecu.bus`, `<net>`, `rx`, and `tx` keep matching those ECU sections and bus gates.
+
+- **Atomic per-bus mode switching**: each bus row renders 4 mutually exclusive mode buttons (**Connect**, **Cut RX only**, **Cut TX only**, **Disconnect both**), a status badge (**Connected**, **RX cut (TX active)**, **TX cut**, **TX and RX cut**, or **ECU disconnected**), and effective `TX`/`RX` indicators. Selecting a mode dispatches one atomic batched `POST /api/write` (`client.variables.enqueue`) for `connected`, `tx`, and `rx` together so transitions have no intermediate 1-step glitches.
+- **RX-only TX-buffer protection**: when testing receive timeouts, choose **Cut RX only** (`connected: true, tx: true, rx: false`) so `TX` stays active and sender `TxConfirmation` mailboxes do not stall.
+- **Parent `ecu.connected = false` override**: when the ECU-wide `ecu.connected` switch is `false`, all per-bus gates are overridden (effective TX and RX are both cut), and the row explicitly shows **ECU disconnected** with an override warning rather than a misleading "Connected" status. Pending and displayed write states reset cleanly on run stop, `run_id` change, or disconnect.
+
 #### Widget kinds
 
 | Widget | Kind (`WidgetKind`) | Details |
@@ -948,6 +958,13 @@ The `VariableBinding` that `bindVariable` returns holds the following as signals
 - One component may call `bindVariable` any number of times (a widget that draws 2 variables, for example).
 - A widget that needs a range uses `bindVariable(this.ref, { needsRange: true })`; one that moves from the current value uses `needsValue: true`. While the condition is not met, `block` holds the reason (`no-range`, `no-value`).
 - The value display (`value-widget.ts`) is the smallest model; for a writing widget, the switch (`switch-widget.ts`) is the model.
+
+### CAN monitor and replay
+
+The **CAN** screen (`/can`) shows either the live CAN bus trace (streaming via `watch_can` plus server-backed `.canlog` scrollback and density buckets) or a post-run replay loaded from `?timeline=api/timeline/<run_id>` (for example, jumped from Timeline faults with `&at=<ms>`) or from a local `.timeline.json` file.
+
+- **Replay cursor and fault quick-jump chips**: when a replayed timeline contains `faults[]`, compact fault quick-jump chips (`#<n> <network> <target> <direction> <window>`) appear above the trace table (dashed outline for unapplied faults). Clicking a chip jumps to `effectiveStartMs ?? requestedStartMs` in Trace view, selects the nearest frame, and updates the active replay cursor. Selecting a frame row in Trace or Latest view, or clicking **Failure time**, also updates the replay cursor (`returnToLive()` or loading another file clears it).
+- **Active faults and Tap placement asymmetry banner**: whenever one or more applied faults cover the current replay cursor (`[effectiveStartMs, effectiveEndMs)`, or `atMs === start` for zero-width point faults), a status banner lists each active fault's placement (`can_bus_simulator` or `ecu_gate`), network, participant/controller, direction, effective window, and `TX canceled` / `RX suppressed` drop counts. When any active fault has `direction: rx`, `direction: both`, or `placement: ecu_gate`, the banner displays a **Tap placement asymmetry (Bus Observer View)** warning explaining that `can_frames[]` is recorded at the virtual bus tap, so frames sent by other nodes may still appear even though they never reached the blocked ECU.
 
 ### Time control wrapper
 
@@ -1294,7 +1311,7 @@ The meanings of `condition.kind` are below. For the meanings of the values of `b
 
 ### Styling parts and subscribing to write events
 
-`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-write>` emit bubbling, composed custom events (`vsil-write-queued` and `vsil-write-result`) and update `data-write-status` (`idle`, `sending`, `queued`, `applied`, `failed`) so your page can log write outcomes, show toasts, or style pending and failed writes without replacing the parts:
+`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` emit bubbling, composed custom events (`vsil-write-queued` and `vsil-write-result`) and update `data-write-status` (`idle`, `sending`, `queued`, `applied`, `failed`) so your page can log write outcomes, show toasts, or style pending and failed writes without replacing the parts:
 
 ```js
 // Subscribe directly on a part or on a parent container (both events bubble and are composed).
@@ -1384,7 +1401,7 @@ Every option below can be changed after the element is on the page. The element 
 | `from`, `to` | `from`, `to` | number (ms) | Around the failure, else the whole run | The part of the run shown |
 | `variables` | `variables` | Names separated by commas or spaces; an array of strings | All | The lanes to draw, in this order: a variable name, or a prefix ending in `*`. Without it, the inputs of the scenario come first, then the others |
 | | `labels` | object | `null` | A label for a variable, by its name, shown in its lane above the name |
-| `hide` | `hide` | Words separated by spaces (or commas) | none | The parts to leave out: `header`, `summary`, `toolbar`, `help`, `steps` (the lane of the steps), `events` (the ECU events strip and drawer), `can` (the CAN frames drawer), `readout`, `legend`, `tables` |
+| `hide` | `hide` | Words separated by spaces (or commas) | none | The parts to leave out: `header`, `summary`, `toolbar`, `help`, `steps` (the lane of the steps), `events` (the ECU events strip and drawer), `can` (the CAN frames drawer), `faults` (the fault bands, Faults strip, summary, and drawer), `readout`, `legend`, `tables` |
 | `compact` | `compact` | boolean (presence enables; `compact="false"` disables and removes the attribute) | off | Narrower lane heads, lower number lanes and smaller text, for a small box |
 | `theme` | `theme` | `light`, `dark`, `auto` | `auto` | The colours. `auto` takes the `color-scheme` of the page around the element: with `light dark` (as the sample screens and the timeline page declare), the browser's light or dark setting; where the page declares none, light |
 
@@ -1392,12 +1409,13 @@ The getters of `cursor`, `step`, `from` and `to` return what the element shows n
 
 | Event | When | `detail` |
 |---|---|---|
-| `load` | A file is shown | `{ file, scenario, status, start, end, recordedTo, stepCount, failure, variables }` (`status` as the file writes it; `start` and `end`: the whole run in ms; `variables`: metadata including `relatedToFailure` and `changedNearFailure`) |
+| `load` | A file is shown | `{ file, manual, scenario, status, start, end, recordedTo, stepCount, eventCount, canFrameCount, failure, variables, faults }` (`status` as the file writes it; `start` and `end`: the whole run in ms; `variables`: metadata including `relatedToFailure` and `changedNearFailure`; `faults`: parsed `faults[]` entries, empty when absent) |
 | `error` | A file cannot be shown. The element shows the reason too | `{ message, status }` (`status`: the HTTP status, or `null`) |
 | `cursorchange` | The user moves or pins the cursor (the pointer, the arrow keys, jump methods) | `{ cursor }` |
 | `stepselect` | The user chooses a step (on the chart, its number in the table, or `jumpToFailure()` / `focusStep()`) | `{ step }` |
 | `viewchange` | The user zooms or moves the view (including `jumpToFailure()`, `focusStep()`, `resetView()`, `pan()`, `zoomOut()`) | `{ from, to }` |
 | `variablehide` | The user clicks a variable lane's hide (`×`) button (bubbles, cancelable; call `preventDefault()` when the host manages `variables`) | `{ variable }` |
+| `opencan` | The user activates a fault bar in the **Faults** strip or clicks **Open CAN** in the **Communication faults** drawer (pins cursor at fault start; standalone `page.js` navigates to `../can?timeline=api/timeline/<run_id>&at=<ms>` for same-origin `/api/timeline/<id>` sources) | `{ atMs, fault }` |
 
 - The events are `CustomEvent`. `load` and `error` do not bubble; the others do.
 - A change made through a property or an attribute raises no event. So a screen can keep two timelines, or a timeline and its own chart, in step without a loop: `a.addEventListener('viewchange', (e) => Object.assign(b, e.detail));`.
@@ -1642,7 +1660,7 @@ If the launcher has a Control Server, the screen end-to-end tests also check tha
 |---|---|
 | [external-api.md](external-api.md) | Tag-pinned index of external API specs, OpenAPI/JSON Schemas, manuals, and runnable examples |
 | [Build your own screen for the browser GUI](howto/gui-screen.md) | How to build a screen that shows one variable, starting from the screen template |
-| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 16 parts, 5 frameworks) |
+| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 17 parts, 5 frameworks) |
 | [gui-client-low-level.md](gui-client-low-level.md) | Low-level `createClient()` API, full exports, `variables.bind()`, and lifecycle |
 | [gui/protocol/README.md](../gui/protocol/README.md) | The server's HTTP and WebSocket API |
 | [gui/web/README.md](../gui/web/README.md) | Developing the sample screens |

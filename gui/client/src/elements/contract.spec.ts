@@ -134,6 +134,12 @@ const _writableVsil: CheckWritable = {
   'vsil-outside': (el, p) => {
     el.client = p.client;
   },
+  'vsil-bus-gates': (el, p) => {
+    el.client = p.client;
+    el.peer = p.peer;
+    el.network = p.network;
+    el.periodMs = p.periodMs;
+  },
 };
 
 const _writableTimeline = (
@@ -178,12 +184,17 @@ const _writeEventsMatch: AssertExact<
   VsilElementContracts['vsil-write']['events'],
   VsilWriteEventMap
 > = true;
+const _busGatesEventsMatch: AssertExact<
+  VsilElementContracts['vsil-bus-gates']['events'],
+  VsilWriteEventMap
+> = true;
 const _typedWriteListeners = (
   slider: VsilElementContracts['vsil-slider']['element'],
   numberEl: VsilElementContracts['vsil-number']['element'],
   selectEl: VsilElementContracts['vsil-select']['element'],
   switchEl: VsilElementContracts['vsil-switch']['element'],
   write: VsilElementContracts['vsil-write']['element'],
+  busGates: VsilElementContracts['vsil-bus-gates']['element'],
 ) => {
   const onQueued = (e: CustomEvent<WriteQueuedInfo>) => {
     const seq: number = e.detail.seq;
@@ -218,6 +229,10 @@ const _typedWriteListeners = (
   write.removeEventListener('vsil-write-queued', onQueued);
   write.addEventListener('vsil-write-result', onResult);
   write.removeEventListener('vsil-write-result', onResult);
+  busGates.addEventListener('vsil-write-queued', onQueued);
+  busGates.removeEventListener('vsil-write-queued', onQueued);
+  busGates.addEventListener('vsil-write-result', onResult);
+  busGates.removeEventListener('vsil-write-result', onResult);
 };
 
 void [
@@ -230,6 +245,7 @@ void [
   _selectEventsMatch,
   _switchEventsMatch,
   _writeEventsMatch,
+  _busGatesEventsMatch,
   _typedWriteListeners,
 ];
 
@@ -250,6 +266,7 @@ const ALL_VSIL_TAGS: (keyof VsilElementContracts)[] = [
   'vsil-timeline',
   'vsil-connect',
   'vsil-outside',
+  'vsil-bus-gates',
 ];
 
 afterEach(() => {
@@ -257,7 +274,7 @@ afterEach(() => {
 });
 
 describe('vsil-* element contracts and property reflection', () => {
-  it('exposes a camelCase getter/setter pair for all 41 observedAttributes across the 16 parts', () => {
+  it('exposes a camelCase getter/setter pair for all observedAttributes across all parts', () => {
     let totalObserved = 0;
     for (const tag of ALL_VSIL_TAGS) {
       const ctor = customElements.get(tag) as
@@ -272,7 +289,7 @@ describe('vsil-* element contracts and property reflection', () => {
         expect(hasAccessor(el, prop), `${tag}.${prop} (from ${attr})`).toBe(true);
       }
     }
-    expect(totalObserved).toBe(41);
+    expect(totalObserved).toBe(44);
   });
 
   it('reflects vsil-run-controls label properties to attributes and rendered buttons', async () => {
@@ -557,5 +574,25 @@ describe('vsil-* element contracts and property reflection', () => {
     const caseSel = document.createElement('vsil-case-select');
     caseSel.file = 'alt.yaml';
     expect(caseSel.file).toBe('alt.yaml');
+
+    const busGates = document.createElement('vsil-bus-gates');
+    busGates.client = front;
+    busGates.peer = 'Engine';
+    busGates.network = 'CAN1';
+    busGates.periodMs = 50;
+    document.body.append(busGates);
+    await settle();
+    expect([busGates.peer, busGates.network, busGates.periodMs]).toEqual(['Engine', 'CAN1', '50']);
+    expect([
+      busGates.getAttribute('peer'),
+      busGates.getAttribute('network'),
+      busGates.getAttribute('period-ms'),
+    ]).toEqual(['Engine', 'CAN1', '50']);
+    busGates.peer = '';
+    busGates.network = null;
+    busGates.periodMs = null;
+    expect(busGates.hasAttribute('peer')).toBe(false);
+    expect(busGates.hasAttribute('network')).toBe(false);
+    expect(busGates.hasAttribute('period-ms')).toBe(false);
   });
 });

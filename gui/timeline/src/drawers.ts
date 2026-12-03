@@ -3,6 +3,15 @@ import { h } from './dom.ts';
 import { eventSeverityClass, filterCanFrames, filterEcuEvents } from './events-can.ts';
 import type { CanTraceMode, J1939DestFilterMode } from './events-can.ts';
 import { fmtMs } from './format.ts';
+import { faultDirectionWord, faultEndReasonWord, faultPlacementWord } from './i18n.ts';
+import {
+  faultDirectionClass,
+  faultEffectiveText,
+  faultPlacementClass,
+  faultTargetLabel,
+  faultWindowText,
+  isFaultActiveAt,
+} from './layout.ts';
 import { isNum } from './types.ts';
 import type { TimelineModel } from './types.ts';
 
@@ -21,8 +30,10 @@ export const CAN_FRAMES_PAGE_LIMIT = 500;
 
 export type PinCursorCallback = (
   atMs: number,
-  options?: { eventIndex?: number | null; canIndex?: number | null },
+  options?: { eventIndex?: number | null; canIndex?: number | null; faultIndex?: number | null },
 ) => void;
+
+export type OpenCanCallback = (faultIndex: number) => void;
 
 /** Computes the Δt string for an event timestamp relative to the active reference/pinned/hover cursor. */
 export function eventDeltaText(c: TimelineContext, atMs: number): string {
@@ -790,5 +801,176 @@ export function syncCanFramesCursor(c: TimelineContext): void {
     row.setAttribute('aria-selected', isSelected || isAtCursor ? 'true' : 'false');
     const deltaCell = row.querySelectorAll('.can-delta')[0];
     if (deltaCell) deltaCell.textContent = eventDeltaText(c, frAt);
+  }
+}
+
+/** Renders the selective communication faults drawer listing all applied and unapplied faults. */
+export function renderFaultsDrawer(
+  c: TimelineContext,
+  m: TimelineModel,
+  onPin: PinCursorCallback,
+  onOpenCan: OpenCanCallback,
+): void {
+  const box = c.$('faults-drawer');
+  if (!box) return;
+  if (m.faults.length === 0) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  const pinnedAt = c.state.pinned && c.state.pinnedCursor !== null ? c.state.pinnedCursor : null;
+  const rows = m.faults.map((fault) => {
+    const jumpAt = fault.effectiveStartMs ?? fault.requestedStartMs;
+    const isSelected = c.state.selectedFaultIndex === fault.index;
+    const isAtCursor = pinnedAt !== null && isFaultActiveAt(fault, pinnedAt);
+    const cls = [
+      'fault-row',
+      fault.applied ? 'applied' : 'unapplied',
+      isSelected ? 'selected' : '',
+      isAtCursor ? 'active-at-cursor' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const target = faultTargetLabel(fault);
+    const pinRow = () => onPin(jumpAt, { faultIndex: fault.index });
+    const openBtn = h('button', {
+      type: 'button',
+      class: 'fault-open-can',
+      'data-testid': 'fault-open-can',
+      'data-fault-index': fault.index,
+      'aria-label': c.t('faults.openCanLabel', {
+        at: fmtMs(jumpAt),
+        index: fault.index,
+        target,
+        network: fault.network,
+      }),
+      text: c.t('faults.openCan'),
+      onclick: (e) => {
+        e.stopPropagation();
+        onOpenCan(fault.index);
+      },
+    });
+    return h(
+      'tr',
+      {
+        class: cls,
+        'data-testid': 'fault-row',
+        'data-fault-index': fault.index,
+        'data-applied': fault.applied ? 'true' : 'false',
+        'data-placement': fault.placement,
+        'data-direction': fault.direction,
+        'aria-selected': isSelected || isAtCursor ? 'true' : 'false',
+        title: c.t('faults.pinRow', { at: fmtMs(jumpAt) }),
+        onclick: pinRow,
+      },
+      h('td', { class: 'num', text: String(fault.index) }),
+      h(
+        'td',
+        {},
+        h('span', {
+          class: `fault-badge ${faultPlacementClass(fault.placement)}`,
+          text: faultPlacementWord(fault.placement, c.t),
+        }),
+      ),
+      h('td', {}, h('code', { text: fault.network })),
+      h('td', {}, h('code', { text: target })),
+      h(
+        'td',
+        {},
+        h('span', {
+          class: `fault-badge ${faultDirectionClass(fault.direction)}`,
+          text: faultDirectionWord(fault.direction, c.t),
+        }),
+      ),
+      h('td', {
+        class: 'num',
+        text: faultWindowText(fault.requestedStartMs, fault.requestedEndMs, c.t),
+      }),
+      h(
+        'td',
+        { class: 'num' },
+        h('span', {
+          class: `fault-effective${fault.applied ? '' : ' unapplied'}`,
+          'data-testid': 'fault-effective',
+          text: faultEffectiveText(fault, c.t),
+        }),
+      ),
+      h('td', { text: faultEndReasonWord(fault.endReason, c.t) }),
+      h('td', {
+        class: 'num',
+        text: c.t('faults.drops', {
+          tx: fault.dropCounts.txCanceled,
+          rx: fault.dropCounts.rxSuppressed,
+        }),
+      }),
+      h('td', { class: 'num', text: String(fault.matchedControllers) }),
+      h('td', {}, openBtn),
+    );
+  });
+
+  const panel = h(
+    'details',
+    { class: 'faults-panel', open: true, 'data-testid': 'faults-panel' },
+    h('summary', {
+      id: 'faults-summary',
+      text: c.t('faults.drawerCount', { total: m.faults.length }),
+    }),
+    h(
+      'div',
+      { class: 'table-wrap faults-wrap' },
+      h(
+        'table',
+        { class: 'faults-table small', 'data-testid': 'faults-table' },
+        h(
+          'thead',
+          {},
+          h(
+            'tr',
+            {},
+            h('th', { scope: 'col', text: c.t('faults.colIndex') }),
+            h('th', { scope: 'col', text: c.t('faults.colPlacement') }),
+            h('th', { scope: 'col', text: c.t('faults.colNetwork') }),
+            h('th', { scope: 'col', text: c.t('faults.colTarget') }),
+            h('th', { scope: 'col', text: c.t('faults.colDirection') }),
+            h('th', { scope: 'col', text: c.t('faults.colRequested') }),
+            h('th', { scope: 'col', text: c.t('faults.colEffective') }),
+            h('th', { scope: 'col', text: c.t('faults.colEndReason') }),
+            h('th', { scope: 'col', text: c.t('faults.colDrops') }),
+            h('th', { scope: 'col', text: c.t('faults.colMatched') }),
+            h('th', { scope: 'col', text: c.t('faults.colAction') }),
+          ),
+        ),
+        h('tbody', { id: 'faults-body' }, ...rows),
+      ),
+    ),
+  );
+  box.replaceChildren(panel);
+}
+
+/** Updates active/selected row highlights in `#faults-body` and `.fault-bar` when cursor changes. */
+export function syncFaultsCursor(c: TimelineContext): void {
+  const m = c.state.model;
+  if (!m || m.faults.length === 0) return;
+  const pinnedAt = c.state.pinned && c.state.pinnedCursor !== null ? c.state.pinnedCursor : null;
+  const byIdx = new Map(m.faults.map((f) => [f.index, f]));
+  const tbody = c.$('faults-body');
+  if (tbody) {
+    for (const row of tbody.querySelectorAll('tr[data-fault-index]')) {
+      const idx = Number(row.getAttribute('data-fault-index'));
+      const fault = byIdx.get(idx);
+      const isSelected = c.state.selectedFaultIndex === idx;
+      const isAtCursor = Boolean(pinnedAt !== null && fault && isFaultActiveAt(fault, pinnedAt));
+      row.classList.toggle('selected', isSelected);
+      row.classList.toggle('active-at-cursor', isAtCursor);
+      row.setAttribute('aria-selected', isSelected || isAtCursor ? 'true' : 'false');
+    }
+  }
+  const chart = c.$('chart');
+  if (chart) {
+    for (const bar of chart.querySelectorAll('[data-fault-bar]')) {
+      const idx = Number(bar.getAttribute('data-fault-index'));
+      bar.classList.toggle('selected', c.state.selectedFaultIndex === idx);
+    }
   }
 }

@@ -1,0 +1,554 @@
+import { ActionError, WriteError } from '../index';
+import type {
+  OperationView,
+  QueuedOperation,
+  SessionView,
+  VariableInfo,
+  VariablePeer,
+  WatchValues,
+} from '../index';
+import { fakeFront } from './fake-front';
+import type { FakeFront } from './fake-front';
+import { setReasonText } from './index';
+import type { WriteOutcome, WriteQueuedInfo } from './index';
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function boolVar(name: string, overrides: Partial<VariableInfo> = {}): VariableInfo {
+  return {
+    name,
+    type: 'bool',
+    role: 'input',
+    writable: true,
+    builtin: true,
+    unit: '',
+    min: null,
+    max: null,
+    step: null,
+    description: '',
+    enum: null,
+    ...overrides,
+  };
+}
+
+function busPeer(
+  name: string,
+  networks: readonly string[],
+  options: { connected?: boolean; includeEcuConnected?: boolean } = {},
+): VariablePeer {
+  const vars: VariableInfo[] = [];
+  if (options.includeEcuConnected !== false) {
+    vars.push(boolVar('ecu.connected'));
+  }
+  for (const net of networks) {
+    vars.push(
+      boolVar(`ecu.bus.${net}.connected`),
+      boolVar(`ecu.bus.${net}.tx`),
+      boolVar(`ecu.bus.${net}.rx`),
+    );
+  }
+  return {
+    name,
+    connected: options.connected ?? true,
+    variables: vars,
+  };
+}
+
+function reading(value: boolean) {
+  return { value, sampleMs: 100, simMs: 100, paused: false };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+async function mount(
+  front: FakeFront,
+  attributes: Record<string, string> = {},
+): Promise<HTMLElementTagNameMap['vsil-bus-gates']> {
+  const part = document.createElement('vsil-bus-gates');
+  for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
+  part.client = front;
+  document.body.append(part);
+  await settle();
+  return part;
+}
+
+function startRunning(
+  front: FakeFront,
+  peers: VariablePeer[],
+  values: WatchValues,
+  session = 'r1',
+) {
+  front.cells.status.patch({ link: 'online', run: 'running' });
+  front.cells.watchValues.set(values);
+  front.cells.variablesState.set({
+    session,
+    status: 'ready',
+    reason: null,
+    peers,
+    availability: new Map(),
+    peersOmitted: 0,
+    variablesOmitted: 0,
+  });
+}
+
+afterEach(() => {
+  document.body.replaceChildren();
+  setReasonText(null);
+});
+
+describe('<vsil-bus-gates>', () => {
+  it('renders per-ECU/per-bus rows in schema order including dotted networks with accessible mode groups', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Gateway', ['ETH.0', 'CAN1']), busPeer('Body', ['CAN1'])], {
+      Gateway: {
+        'ecu.connected': reading(true),
+        'ecu.bus.ETH.0.connected': reading(true),
+        'ecu.bus.ETH.0.tx': reading(true),
+        'ecu.bus.ETH.0.rx': reading(false),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(false),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+      Body: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const part = await mount(front);
+    const rows = [...part.querySelectorAll<HTMLLIElement>('li.vsil-bus-row')];
+    expect(rows.map((r) => `${r.dataset['peer']}/${r.dataset['network']}`)).toEqual([
+      'Gateway/ETH.0',
+      'Gateway/CAN1',
+      'Body/CAN1',
+    ]);
+
+    expect(rows[0]!.dataset['mode']).toBe('rx-cut');
+    expect(rows[0]!.dataset['effectiveTx']).toBe('true');
+    expect(rows[0]!.dataset['effectiveRx']).toBe('false');
+    expect(rows[0]!.dataset['ecuDisconnected']).toBe('false');
+
+    expect(rows[1]!.dataset['mode']).toBe('tx-cut');
+    expect(rows[1]!.dataset['effectiveTx']).toBe('false');
+    expect(rows[1]!.dataset['effectiveRx']).toBe('true');
+
+    expect(rows[2]!.dataset['mode']).toBe('connected');
+    expect(rows[2]!.dataset['effectiveTx']).toBe('true');
+    expect(rows[2]!.dataset['effectiveRx']).toBe('true');
+
+    // Verify accessible role="group", 4 mode buttons, visible labels, and aria-pressed state.
+    const group = rows[0]!.querySelector('[role="group"]')!;
+    expect(group.getAttribute('aria-label')).toContain('Gateway');
+    expect(group.getAttribute('aria-label')).toContain('ETH.0');
+    const buttons = [...group.querySelectorAll('button')];
+    expect(buttons.map((b) => b.textContent)).toEqual([
+      'Connected',
+      'Cut RX (TX safe)',
+      'Cut TX (RX-only)',
+      'Disconnect',
+    ]);
+    expect(buttons.map((b) => b.getAttribute('aria-pressed'))).toEqual([
+      'false',
+      'true',
+      'false',
+      'false',
+    ]);
+    await expect.element(buttons[1]!).toHaveAccessibleName('Cut RX (TX safe) — Gateway ETH.0');
+    await expect.element(buttons[2]!).toHaveAccessibleName('Cut TX (RX-only) — Gateway ETH.0');
+  });
+
+  it('filters by peer and network attributes and forwards/validates period-ms', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Gateway', ['CAN1', 'CAN2']), busPeer('Body', ['CAN1'])], {
+      Gateway: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+        'ecu.bus.CAN2.connected': reading(true),
+        'ecu.bus.CAN2.tx': reading(true),
+        'ecu.bus.CAN2.rx': reading(true),
+      },
+      Body: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const part = await mount(front, { peer: 'Gateway', network: 'CAN2', 'period-ms': '50' });
+    const rows = [...part.querySelectorAll<HTMLLIElement>('li.vsil-bus-row')];
+    expect(rows.map((r) => `${r.dataset['peer']}/${r.dataset['network']}`)).toEqual([
+      'Gateway/CAN2',
+    ]);
+    expect(front.watchCalls).toHaveLength(1);
+    expect(front.watchCalls[0]!.options).toEqual({ periodMs: 50 });
+    expect(front.watchCalls[0]!.refs).toEqual([
+      { peer: 'Gateway', name: 'ecu.connected' },
+      { peer: 'Gateway', name: 'ecu.bus.CAN2.connected' },
+      { peer: 'Gateway', name: 'ecu.bus.CAN2.tx' },
+      { peer: 'Gateway', name: 'ecu.bus.CAN2.rx' },
+    ]);
+
+    for (const bad of ['10', '60001', 'abc']) {
+      const badPart = await mount(fakeFront(), { 'period-ms': bad });
+      expect(badPart.dataset['error']).toBe('invalid-argument');
+      expect(badPart.querySelector('[role=alert]')?.textContent).toContain('period-ms');
+    }
+  });
+
+  it('sends one atomic multi-variable write batch and emits vsil-write-queued then vsil-write-result', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN.1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN.1.connected': reading(true),
+        'ecu.bus.CAN.1.tx': reading(true),
+        'ecu.bus.CAN.1.rx': reading(true),
+      },
+    });
+
+    const enq = deferred<QueuedOperation>();
+    const app = deferred<OperationView>();
+    front.enqueueBatch.mockReturnValueOnce(enq.promise);
+
+    const part = await mount(front);
+    const log: string[] = [];
+    const queued: WriteQueuedInfo[] = [];
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-queued', (e) => {
+      expect(e.bubbles).toBe(true);
+      expect(e.composed).toBe(true);
+      queued.push(e.detail);
+      log.push(`queued:${e.detail.seq}`);
+    });
+    part.addEventListener('vsil-write-result', (e) => {
+      expect(e.bubbles).toBe(true);
+      expect(e.composed).toBe(true);
+      results.push(e.detail);
+      log.push(`result:${e.detail.seq ?? 'none'}:${e.detail.ok ? 'ok' : 'err'}`);
+    });
+
+    // Clicking the already-active exact mode is a clean no-op.
+    part.querySelector<HTMLButtonElement>('button[data-mode="connected"]')!.click();
+    await settle();
+    expect(front.enqueueBatch).not.toHaveBeenCalled();
+
+    // Switching to Cut RX sends one atomic batch for all 3 variables.
+    const rxCutBtn = part.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    rxCutBtn.click();
+    expect(part.dataset['writeStatus']).toBe('sending');
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+    expect(front.enqueueBatch).toHaveBeenCalledWith({
+      Engine: {
+        'ecu.bus.CAN.1.connected': true,
+        'ecu.bus.CAN.1.tx': true,
+        'ecu.bus.CAN.1.rx': false,
+      },
+    });
+    // While sending, buttons stay focusable with aria-disabled="true" and ignore clicks.
+    expect(rxCutBtn.getAttribute('aria-disabled')).toBe('true');
+    part.querySelector<HTMLButtonElement>('button[data-mode="tx-cut"]')!.click();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+
+    enq.resolve({ session: 'r1', seq: 7, applied: () => app.promise });
+    await settle();
+    expect(part.dataset['writeStatus']).toBe('queued');
+    expect(queued).toEqual([
+      { session: 'r1', seq: 7, peer: 'Engine', name: 'ecu.bus.CAN.1', value: 'rx-cut' },
+    ]);
+
+    app.resolve({
+      session: 'r1',
+      seq: 7,
+      state: 'applied',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          appliedAtMs: 250,
+          late: false,
+          reason: null,
+          appliedWrites: 3,
+          failedWrite: null,
+        },
+      },
+    });
+    await settle();
+    expect(part.dataset['writeStatus']).toBe('applied');
+    expect(results).toEqual([
+      {
+        ok: true,
+        session: 'r1',
+        seq: 7,
+        peer: 'Engine',
+        name: 'ecu.bus.CAN.1',
+        value: 'rx-cut',
+        appliedAtMs: 250,
+        late: false,
+      },
+    ]);
+    expect(log).toEqual(['queued:7', 'result:7:ok']);
+  });
+
+  it('surfaces WriteError failures as concrete ActionError in vsil-write-result without unhandled rejection', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    front.enqueueBatch.mockRejectedValueOnce(
+      new WriteError('refused', 'server busy', 'write-busy'),
+    );
+    const part = await mount(front);
+    const queued: WriteQueuedInfo[] = [];
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-queued', (e) => queued.push(e.detail));
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    part.querySelector<HTMLButtonElement>('button[data-mode="disconnected"]')!.click();
+    await settle();
+    await settle();
+
+    expect(queued).toEqual([]);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(false);
+    if (!results[0]!.ok) {
+      expect(results[0]!.error).toBeInstanceOf(ActionError);
+      expect(results[0]!.error.code).toBe('write-busy');
+      expect(results[0]!.error.outcome).toBe('refused');
+      expect(results[0]!.peer).toBe('Engine');
+      expect(results[0]!.name).toBe('ecu.bus.CAN1');
+      expect(results[0]!.value).toBe('disconnected');
+    }
+    expect(part.dataset['writeStatus']).toBe('failed');
+    expect(part.querySelector<HTMLElement>('.vsil-note')!.textContent).toBe('server busy');
+  });
+
+  it('shows explicit warning when parent ecu.connected === false overrides bus gates', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(false),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(false),
+      },
+    });
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const warning = row.querySelector<HTMLElement>('.vsil-bus-override')!;
+    const rxCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+
+    expect(row.dataset['ecuDisconnected']).toBe('true');
+    expect(row.dataset['effectiveTx']).toBe('false');
+    expect(row.dataset['effectiveRx']).toBe('false');
+    expect(row.dataset['mode']).toBe('rx-cut');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(warning.hidden).toBe(false);
+    expect(warning.textContent).toContain('ecu.connected = false');
+    expect(rxCutBtn.getAttribute('aria-describedby')).toContain(warning.id);
+
+    // Reconnecting ecu.connected clears the override warning and restores effective TX.
+    front.cells.watchValues.set({
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(false),
+      },
+    });
+    expect(row.dataset['ecuDisconnected']).toBe('false');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('false');
+    expect(warning.hidden).toBe(true);
+  });
+
+  it('preserves keyboard focus on mode buttons across live value updates', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const part = await mount(front);
+    const btn = part.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    btn.focus();
+    expect(document.activeElement).toBe(btn);
+
+    front.cells.watchValues.set({
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(false),
+      },
+    });
+    expect(document.activeElement).toBe(btn);
+    expect(btn.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('cleanly resets pending and displayed state on run stop, run_id change, and disconnect', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(false),
+      },
+    });
+
+    const enq1 = deferred<QueuedOperation>();
+    front.enqueueBatch.mockReturnValueOnce(enq1.promise);
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    expect(row.dataset['mode']).toBe('rx-cut');
+
+    // Start a write so pending state is 'sending'.
+    row.querySelector<HTMLButtonElement>('button[data-mode="connected"]')!.click();
+    expect(part.dataset['writeStatus']).toBe('sending');
+    expect(row.dataset['writeStatus']).toBe('sending');
+
+    // 1. run_id change resets pending & displayed state; stale rejection does not overwrite idle.
+    front.cells.variablesState.patch({ session: 'r2' });
+    expect(part.dataset['writeStatus']).toBe('idle');
+    expect(row.dataset['writeStatus']).toBe('idle');
+    expect(row.dataset['mode']).toBe('unknown');
+    expect(row.dataset['effectiveTx']).toBe('unknown');
+    expect(row.dataset['effectiveRx']).toBe('unknown');
+
+    enq1.reject(new WriteError('no-answer', 'old run ended'));
+    await settle();
+    expect(part.dataset['writeStatus']).toBe('idle');
+    expect(row.dataset['writeStatus']).toBe('idle');
+
+    // New values arrive for r2.
+    front.cells.watchValues.set({
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(false),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+    expect(row.dataset['mode']).toBe('tx-cut');
+
+    // 2. Disconnect resets displayed state & disables writes cleanly.
+    front.cells.status.patch({ link: 'offline' });
+    expect(row.dataset['mode']).toBe('unknown');
+    expect(row.dataset['effectiveTx']).toBe('unknown');
+    expect(row.dataset['canWrite']).toBe('false');
+    expect(row.dataset['reason']).toBe('disconnected');
+
+    // Reconnect restores watch and live state.
+    front.cells.status.patch({ link: 'online' });
+    expect(row.dataset['mode']).toBe('tx-cut');
+    expect(row.dataset['canWrite']).toBe('true');
+
+    // 3. Run stop resets displayed & pending state cleanly.
+    front.cells.status.patch({ run: 'ended' });
+    front.cells.variablesState.patch({ status: 'ended' });
+    expect(row.dataset['mode']).toBe('unknown');
+    expect(row.dataset['canWrite']).toBe('false');
+    expect(row.dataset['reason']).toBe('ended');
+
+    front.cells.status.patch({ run: 'none' });
+    front.cells.variablesState.patch({ status: 'off', session: null, peers: [] });
+    expect(part.dataset['empty']).toBe('true');
+    expect(part.querySelectorAll('li.vsil-bus-row')).toHaveLength(0);
+  });
+
+  it('respects launcher allowed.write refusal and cleans up all subscriptions on removal', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+    front.cells.session.set({
+      launcherState: {
+        rev: 1,
+        allowed: {
+          write: { ok: false, reason: 'scenario-running', message: 'A scenario is running.' },
+        },
+      },
+    } as unknown as SessionView);
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const btn = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    expect(row.dataset['canWrite']).toBe('false');
+    expect(row.dataset['reason']).toBe('scenario-running');
+    expect(btn.getAttribute('aria-disabled')).toBe('true');
+    btn.click();
+    expect(front.enqueueBatch).not.toHaveBeenCalled();
+
+    setReasonText(() => 'Szenario läuft.');
+    front.cells.status.patch({ run: 'running' });
+    expect(row.querySelector<HTMLElement>('.vsil-note')!.textContent).toBe('Szenario läuft.');
+
+    part.remove();
+    expect(front.subscriptions()).toBe(0);
+    expect(part.dataset['empty']).toBeUndefined();
+    expect(part.dataset['canWrite']).toBeUndefined();
+    expect(part.dataset['writeStatus']).toBeUndefined();
+  });
+
+  it('computes live effective TX/RX when a peer exposes ecu.bus.<net>.* without ecu.connected', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Standalone', ['CAN1'], { includeEcuConnected: false })], {
+      Standalone: {
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const effective = row.querySelector<HTMLElement>('.vsil-bus-effective')!;
+    expect(row.dataset['mode']).toBe('connected');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('true');
+    expect(row.dataset['ecuDisconnected']).toBe('false');
+    expect(effective.textContent).toBe('TX on, RX on');
+
+    front.cells.watchValues.set({
+      Standalone: {
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(false),
+      },
+    });
+    expect(row.dataset['mode']).toBe('rx-cut');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('false');
+    expect(effective.textContent).toBe('TX on, RX off');
+  });
+});

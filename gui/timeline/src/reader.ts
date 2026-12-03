@@ -9,6 +9,7 @@ import type {
   ScalarValue,
   SeriesGap,
   SeriesModel,
+  VehicleSilTimelineFault,
 } from './types.ts';
 
 export type ReadTimelineResult =
@@ -181,4 +182,76 @@ export function gapOf(
   );
   if (!d || !isNum(d.dropped_from_ms) || !isNum(d.dropped_before_ms)) return null;
   return { from: d.dropped_from_ms, before: d.dropped_before_ms, dropped: d.dropped };
+}
+
+/**
+ * Parses optional `timeline.faults[]` entries into normalized fault models.
+ * Returns `[]` when `raw` is absent or not an array (backward-compatible with format-2 files without `faults`).
+ */
+export function readFaults(raw: unknown): VehicleSilTimelineFault[] {
+  if (!Array.isArray(raw)) return [];
+  const faults: VehicleSilTimelineFault[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!isObject(item)) continue;
+    const requestedStartMs =
+      isNum(item['requested_start_ms']) && item['requested_start_ms'] >= 0
+        ? item['requested_start_ms']
+        : null;
+    if (requestedStartMs === null) continue;
+    const rawIndex = item['index'];
+    const index =
+      Number.isInteger(rawIndex) && (rawIndex as number) >= 0
+        ? (rawIndex as number)
+        : faults.length;
+    const requestedEndMs =
+      isNum(item['requested_end_ms']) && item['requested_end_ms'] >= 0
+        ? item['requested_end_ms']
+        : null;
+    const effectiveStartMs =
+      isNum(item['effective_start_ms']) && item['effective_start_ms'] >= 0
+        ? item['effective_start_ms']
+        : null;
+    const effectiveEndMs =
+      isNum(item['effective_end_ms']) && item['effective_end_ms'] >= 0
+        ? item['effective_end_ms']
+        : null;
+    const applied =
+      effectiveStartMs !== null && effectiveEndMs !== null && effectiveEndMs >= effectiveStartMs;
+    const rawDrop = isObject(item['drop_counts']) ? item['drop_counts'] : null;
+    const txCanceled =
+      rawDrop && isNum(rawDrop['tx_canceled']) && rawDrop['tx_canceled'] >= 0
+        ? Math.trunc(rawDrop['tx_canceled'])
+        : 0;
+    const rxSuppressed =
+      rawDrop && isNum(rawDrop['rx_suppressed']) && rawDrop['rx_suppressed'] >= 0
+        ? Math.trunc(rawDrop['rx_suppressed'])
+        : 0;
+    const matchedControllers =
+      isNum(item['matched_controllers']) && item['matched_controllers'] >= 0
+        ? Math.trunc(item['matched_controllers'])
+        : 0;
+    const rawController = item['controller'];
+    const controller =
+      typeof rawController === 'string' && rawController.trim().length > 0
+        ? rawController.trim()
+        : null;
+    faults.push({
+      index,
+      placement: typeof item['placement'] === 'string' ? item['placement'] : '',
+      network: typeof item['network'] === 'string' ? item['network'] : '',
+      participant: typeof item['participant'] === 'string' ? item['participant'] : '',
+      controller,
+      direction: typeof item['direction'] === 'string' ? item['direction'] : '',
+      requestedStartMs,
+      requestedEndMs,
+      effectiveStartMs,
+      effectiveEndMs,
+      endReason: typeof item['end_reason'] === 'string' ? item['end_reason'] : '',
+      dropCounts: { txCanceled, rxSuppressed },
+      matchedControllers,
+      applied,
+    });
+  }
+  return faults;
 }

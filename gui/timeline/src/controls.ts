@@ -6,8 +6,10 @@ import {
   renderCanFramesRows,
   renderEcuEventsChrome,
   renderEcuEventsRows,
+  renderFaultsDrawer,
   syncCanFramesCursor,
   syncEcuEventsCursor,
+  syncFaultsCursor,
 } from './drawers.ts';
 import {
   callStackFrames,
@@ -17,8 +19,15 @@ import {
   stepFile,
   stepTitle,
 } from './format.ts';
+import { faultDirectionWord, faultEndReasonWord, faultPlacementWord } from './i18n.ts';
 import {
   failureJumpView,
+  faultDirectionClass,
+  faultEffectiveText,
+  faultPlacementClass,
+  faultReadoutText,
+  faultTargetLabel,
+  isFaultActiveAt,
   makeScale,
   panView,
   readoutText,
@@ -39,17 +48,56 @@ import type {
   RawStep,
   TimelineModel,
   TimelineView,
+  VehicleSilTimelineFault,
   VehicleSilTimelineFocusOptions,
 } from './types.ts';
 import {
   axisLane,
   eventsLane,
+  faultsLane,
   lanesToDraw,
   plotWidth,
   renderHiddenVars,
   stepLane,
   variableLane,
 } from './waveform-svg.ts';
+
+/** Per-instance guard preventing duplicate `opencan` dispatch when a browser fires `click` right after `pointerup`. */
+const suppressedFaultClick = new WeakMap<TimelineContext, number | null>();
+
+function suppressNextFaultClick(c: TimelineContext, faultIndex: number): void {
+  suppressedFaultClick.set(c, faultIndex);
+  queueMicrotask(() => {
+    if (suppressedFaultClick.get(c) === faultIndex) suppressedFaultClick.set(c, null);
+  });
+}
+
+/** The fault of an index, or undefined. */
+export function faultOf(
+  c: TimelineContext,
+  index: number | null,
+): VehicleSilTimelineFault | undefined {
+  return c.state.model && index !== null
+    ? c.state.model.faults.find((f) => f.index === index)
+    : undefined;
+}
+
+/** Focuses the cursor at a fault's start time and dispatches `opencan`. */
+export function activateFaultImpl(c: TimelineContext, faultIndex: number): boolean {
+  const fault = faultOf(c, faultIndex);
+  if (!fault) return false;
+  const atMs = fault.effectiveStartMs ?? fault.requestedStartMs;
+  pinCursorImpl(c, atMs, { faultIndex: fault.index });
+  c.emit(
+    'opencan',
+    {
+      atMs,
+      fault: { ...fault, dropCounts: { ...fault.dropCounts } },
+    },
+    true,
+  );
+  return true;
+}
 
 /** The step of an index, or undefined. */
 export function stepOf(c: TimelineContext, index: number | null): RawStep | undefined {
@@ -237,9 +285,12 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
     if (steps) steps.title = steps.textContent = '';
     const evReadout = c.$('cursor-events');
     if (evReadout) evReadout.title = evReadout.textContent = '';
+    const faultReadout = c.$('cursor-faults');
+    if (faultReadout) faultReadout.title = faultReadout.textContent = '';
     updateStepDetails(c);
     syncEcuEventsCursor(c);
     syncCanFramesCursor(c);
+    syncFaultsCursor(c);
     return;
   }
   const scale = makeScale(st.view[0], st.view[1], st.width);
@@ -304,10 +355,18 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
       .map((ev) => `${ev.participant} [${ev.level}]: ${ev.text}`)
       .join(' · ');
   }
+  const faultReadout = c.$('cursor-faults');
+  if (faultReadout) {
+    const atFaults = m.faults.filter((fault) => isFaultActiveAt(fault, at));
+    faultReadout.title = faultReadout.textContent = atFaults
+      .map((fault) => faultReadoutText(fault, c.t))
+      .join(' | ');
+  }
   const inspected = hoveredStep ?? (hoveredStep === undefined ? stepOf(c, st.step) : null);
   updateStepDetails(c, inspected ?? active.find((step) => isObject(step.watch)) ?? active[0]);
   syncEcuEventsCursor(c);
   syncCanFramesCursor(c);
+  syncFaultsCursor(c);
 }
 
 /** Moves the cursor as the user does, and says so. */
@@ -333,6 +392,17 @@ export function renderChart(c: TimelineContext): void {
   renderParticipants(c, m, redraw);
   renderHiddenVars(c, redraw);
   const children: HTMLElement[] = [axisLane(c, m, scale)];
+  if (m.faults.some((fault) => fault.applied)) {
+    children.push(
+      faultsLane(c, m, scale, (faultIndex, fromClick) => {
+        if (fromClick && suppressedFaultClick.get(c) === faultIndex) {
+          suppressedFaultClick.set(c, null);
+          return;
+        }
+        activateFaultImpl(c, faultIndex);
+      }),
+    );
+  }
   const { inputs, others, groups, missing } = lanesToDraw(c, m);
   // A name of the variables property that matches nothing is said, not dropped in silence.
   const note = c.$('chart-note');
@@ -392,6 +462,12 @@ export function renderChart(c: TimelineContext): void {
       role: 'tooltip',
       hidden: true,
     }),
+    h('div', {
+      id: 'fault-tooltip',
+      class: 'fault-tooltip small',
+      role: 'tooltip',
+      hidden: true,
+    }),
   );
   const detailsEl = c.$('step-details');
   if (detailsEl) delete detailsEl.dataset['step'];
@@ -418,13 +494,17 @@ export function renderChart(c: TimelineContext): void {
 export function renderAll(c: TimelineContext): void {
   const m = c.state.model;
   if (!m) return;
-  const pin = (atMs: number, opts?: { eventIndex?: number | null; canIndex?: number | null }) => {
+  const pin = (
+    atMs: number,
+    opts?: { eventIndex?: number | null; canIndex?: number | null; faultIndex?: number | null },
+  ) => {
     pinCursorImpl(c, atMs, opts);
   };
   renderHeader(c, m);
   renderSummary(c, m);
   renderParticipants(c, m, () => renderChart(c));
   renderTables(c, m, (st, scroll) => showStep(c, st, scroll));
+  renderFaultsDrawer(c, m, pin, (faultIndex) => activateFaultImpl(c, faultIndex));
   renderEcuEventsChrome(c, m, pin);
   renderCanFramesChrome(c, m, pin);
   renderChart(c);
@@ -488,6 +568,7 @@ export function jumpToFailureImpl(
   c.state.step = f.step.index;
   c.state.selectedEventIndex = null;
   c.state.selectedCanIndex = null;
+  c.state.selectedFaultIndex = null;
   if (targetAt !== null) {
     c.state.cursor = targetAt;
     c.state.pinned = true;
@@ -527,6 +608,7 @@ export function focusStepImpl(
   c.state.step = st.index;
   c.state.selectedEventIndex = null;
   c.state.selectedCanIndex = null;
+  c.state.selectedFaultIndex = null;
   if (targetAt !== null) {
     c.state.cursor = targetAt;
     c.state.pinned = true;
@@ -554,6 +636,7 @@ export function focusClusterImpl(
   c.state.step = st.index;
   c.state.selectedEventIndex = null;
   c.state.selectedCanIndex = null;
+  c.state.selectedFaultIndex = null;
   c.state.cursor = clusterAt;
   c.state.pinned = true;
   c.state.pinnedCursor = clusterAt;
@@ -584,6 +667,7 @@ export function focusClusterImpl(
 export interface PinCursorOptions {
   eventIndex?: number | null;
   canIndex?: number | null;
+  faultIndex?: number | null;
   flushedView?: boolean;
 }
 
@@ -611,6 +695,11 @@ export function pinCursorImpl(
     c.state.selectedCanIndex = options.canIndex ?? null;
   } else {
     c.state.selectedCanIndex = null;
+  }
+  if (options && 'faultIndex' in options) {
+    c.state.selectedFaultIndex = options.faultIndex ?? null;
+  } else {
+    c.state.selectedFaultIndex = null;
   }
   const [v0, v1] = c.state.view;
   if (clamped < v0 || clamped > v1) {
@@ -755,6 +844,92 @@ export function showStepTooltip(c: TimelineContext, step: RawStep, anchorEl: Ele
   }
 }
 
+/** Hides the floating hover/focus readout tooltip for fault strip bars. */
+export function hideFaultTooltip(c: TimelineContext): void {
+  const tip = c.$('fault-tooltip');
+  if (!tip) return;
+  tip.hidden = true;
+  delete tip.dataset['fault'];
+  tip.style.removeProperty('--tip-x');
+  tip.style.removeProperty('--tip-y');
+}
+
+/** Shows and positions the floating hover/focus readout for a fault bar. */
+export function showFaultTooltip(
+  c: TimelineContext,
+  fault: VehicleSilTimelineFault,
+  anchorEl: Element | null,
+): void {
+  const tip = c.$('fault-tooltip');
+  const chart = c.$('chart');
+  if (!tip || !chart) return;
+  const sig = `${fault.index}:${c.language}`;
+  if (tip.hidden || tip.dataset['fault'] !== sig) {
+    const target = faultTargetLabel(fault);
+    const dropsText = c.t('faults.drops', {
+      tx: fault.dropCounts.txCanceled,
+      rx: fault.dropCounts.rxSuppressed,
+    });
+    const matchedText = c.t('faults.matched', { count: fault.matchedControllers });
+    tip.replaceChildren(
+      h(
+        'div',
+        { class: 'fault-tooltip-head' },
+        h('span', {
+          class: `fault-badge ${faultPlacementClass(fault.placement)}`,
+          text: faultPlacementWord(fault.placement, c.t),
+        }),
+        h('code', { text: fault.network }),
+        h('code', { text: target }),
+        h('span', {
+          class: `fault-badge ${faultDirectionClass(fault.direction)}`,
+          text: faultDirectionWord(fault.direction, c.t),
+        }),
+      ),
+      h('div', {
+        class: 'fault-tooltip-meta',
+        text: `${faultEffectiveText(fault, c.t)} · ${faultEndReasonWord(fault.endReason, c.t)}`,
+      }),
+      h('div', {
+        class: 'fault-tooltip-meta muted',
+        text: `${dropsText} · ${matchedText}`,
+      }),
+    );
+    tip.dataset['fault'] = sig;
+  }
+  tip.hidden = false;
+  const faultReadout = c.$('cursor-faults');
+  if (faultReadout) {
+    const text = faultReadoutText(fault, c.t);
+    faultReadout.title = faultReadout.textContent = text;
+  }
+  const rectEl =
+    anchorEl && typeof anchorEl.querySelector === 'function'
+      ? (anchorEl.querySelector('.fault-bar-rect') ?? anchorEl)
+      : anchorEl;
+  if (
+    rectEl &&
+    typeof rectEl.getBoundingClientRect === 'function' &&
+    typeof chart.getBoundingClientRect === 'function'
+  ) {
+    tip.style.setProperty('--tip-x', '6px');
+    tip.style.setProperty('--tip-y', '4px');
+    const chartRect = chart.getBoundingClientRect();
+    const anchorRect = rectEl.getBoundingClientRect();
+    const chartW = chart.clientWidth || chartRect.width || 0;
+    const tipW = tip.offsetWidth || 260;
+    const tipH = tip.offsetHeight || 64;
+    const anchorCenterX = anchorRect.left - chartRect.left + anchorRect.width / 2;
+    const anchorTop = anchorRect.top - chartRect.top;
+    const anchorBottom = anchorRect.bottom - chartRect.top;
+    const left = Math.min(Math.max(6, anchorCenterX - tipW / 2), Math.max(6, chartW - tipW - 6));
+    const below = anchorBottom + 6;
+    const top = anchorTop - tipH - 6 >= 4 ? anchorTop - tipH - 6 : below;
+    tip.style.setProperty('--tip-x', `${Math.round(left)}px`);
+    tip.style.setProperty('--tip-y', `${Math.round(top)}px`);
+  }
+}
+
 /**
  * Persistent pointer handler attached once to `#chart` (which renderChart never detaches),
  * so Shift+drag panning keeps pointer capture smoothly across full redraws.
@@ -768,6 +943,7 @@ export function attachChartPointer(c: TimelineContext): void {
   let downStep: RawStep | null = null;
   let downClusterAt: number | null = null;
   let downEventAt: number | null = null;
+  let downFaultIndex: number | null = null;
   let downShift = false;
   let panOrigin: TimelineView | null = null;
   let sel: SVGElement | null = null;
@@ -785,6 +961,16 @@ export function attachChartPointer(c: TimelineContext): void {
       ? (el.closest('[data-step-point]') as HTMLElement | null)
       : null;
   };
+  const faultBarOf = (target: EventTarget | null): HTMLElement | null => {
+    const el = target as Element | null;
+    return el && typeof el.closest === 'function'
+      ? (el.closest('[data-fault-bar]') as HTMLElement | null)
+      : null;
+  };
+  const faultIndexOf = (el: HTMLElement | null): number | null => {
+    if (!el) return null;
+    return parseNumber(el.dataset?.['faultIndex'] ?? el.getAttribute('data-fault-index'));
+  };
   const xFromClient = (clientX: number, plotLeft: number) =>
     Math.min(c.state.width, Math.max(0, clientX - plotLeft));
   const clearDrag = () => {
@@ -801,6 +987,7 @@ export function attachChartPointer(c: TimelineContext): void {
     downStep = null;
     downClusterAt = null;
     downEventAt = null;
+    downFaultIndex = null;
     downShift = false;
     panOrigin = null;
     activeSvg = null;
@@ -817,6 +1004,7 @@ export function attachChartPointer(c: TimelineContext): void {
     const svg = typeof plot.querySelector === 'function' ? plot.querySelector('svg') : null;
     if (!svg) return;
     hideStepTooltip(c);
+    hideFaultTooltip(c);
     chart.removeAttribute('data-hover');
     chart.removeAttribute('data-pinned-hover');
     const r = svg.getBoundingClientRect();
@@ -839,6 +1027,8 @@ export function attachChartPointer(c: TimelineContext): void {
         ? (targetEl.closest('[data-event-at]') as HTMLElement | null)
         : null;
     downEventAt = eventEl ? parseNumber(eventEl.dataset['eventAt']) : null;
+    const faultEl = faultBarOf(targetEl);
+    downFaultIndex = faultIndexOf(faultEl);
     const stepEl =
       targetEl && typeof targetEl.closest === 'function'
         ? (targetEl.closest('[data-step]') as HTMLElement | null)
@@ -855,6 +1045,7 @@ export function attachChartPointer(c: TimelineContext): void {
     if (!c.state.model || !c.state.view) return;
     if (down !== null && downShift && panOrigin) {
       hideStepTooltip(c);
+      hideFaultTooltip(c);
       const dx = e.clientX - downClientX;
       if (Math.abs(dx) > 2) {
         const span = panOrigin[1] - panOrigin[0];
@@ -865,6 +1056,7 @@ export function attachChartPointer(c: TimelineContext): void {
     }
     if (down !== null) {
       hideStepTooltip(c);
+      hideFaultTooltip(c);
       const x = xFromClient(e.clientX, downPlotLeft);
       if (!downShift && Math.abs(x - down) > 4 && activeSvg) {
         if (!sel) sel = s('rect', { class: 'selection', y: 0, height: activeHeight }, activeSvg);
@@ -876,6 +1068,7 @@ export function attachChartPointer(c: TimelineContext): void {
     const plot = plotOf(e.target);
     if (!plot) {
       hideStepTooltip(c);
+      hideFaultTooltip(c);
       chart.removeAttribute('data-hover');
       chart.removeAttribute('data-pinned-hover');
       return;
@@ -889,6 +1082,13 @@ export function attachChartPointer(c: TimelineContext): void {
       showStepTooltip(c, pointStep, pointStepEl);
     } else {
       hideStepTooltip(c);
+    }
+    const hoveredFaultEl = faultBarOf(e.target);
+    const hoveredFault = hoveredFaultEl ? (faultOf(c, faultIndexOf(hoveredFaultEl)) ?? null) : null;
+    if (hoveredFault) {
+      showFaultTooltip(c, hoveredFault, hoveredFaultEl);
+    } else {
+      hideFaultTooltip(c);
     }
     const svg = typeof plot.querySelector === 'function' ? plot.querySelector('svg') : null;
     if (!svg) return;
@@ -913,30 +1113,40 @@ export function attachChartPointer(c: TimelineContext): void {
         scale.t(x),
         stepEl ? (stepOf(c, Number(stepEl.dataset['step'])) ?? null) : null,
       );
+      if (hoveredFault) showFaultTooltip(c, hoveredFault, hoveredFaultEl);
     }
   });
 
   chart.addEventListener('pointerleave', () => {
     hideStepTooltip(c);
+    hideFaultTooltip(c);
     chart.removeAttribute('data-hover');
     chart.removeAttribute('data-pinned-hover');
   });
 
   chart.addEventListener('focusin', (ev) => {
     const pointStepEl = pointStepOf(ev.target);
-    if (!pointStepEl) {
+    if (pointStepEl) {
+      const step = stepOf(
+        c,
+        Number(pointStepEl.dataset['step'] ?? pointStepEl.getAttribute('data-step')),
+      );
+      if (step) showStepTooltip(c, step, pointStepEl);
+    } else {
       hideStepTooltip(c);
-      return;
     }
-    const step = stepOf(
-      c,
-      Number(pointStepEl.dataset['step'] ?? pointStepEl.getAttribute('data-step')),
-    );
-    if (step) showStepTooltip(c, step, pointStepEl);
+    const focusedFaultEl = faultBarOf(ev.target);
+    if (focusedFaultEl) {
+      const fault = faultOf(c, faultIndexOf(focusedFaultEl));
+      if (fault) showFaultTooltip(c, fault, focusedFaultEl);
+    } else {
+      hideFaultTooltip(c);
+    }
   });
 
   chart.addEventListener('focusout', () => {
     hideStepTooltip(c);
+    hideFaultTooltip(c);
   });
 
   chart.addEventListener('pointerup', (ev) => {
@@ -954,9 +1164,11 @@ export function attachChartPointer(c: TimelineContext): void {
     const savedStep = downStep;
     const savedClusterAt = downClusterAt;
     const savedEventAt = downEventAt;
+    const savedFaultIndex = downFaultIndex;
     clearDrag();
 
     if (dragged) {
+      if (savedFaultIndex !== null) suppressNextFaultClick(c, savedFaultIndex);
       if (savedShift && savedOrigin) {
         const span = savedOrigin[1] - savedOrigin[0];
         const delta = -(dx / Math.max(1, c.state.width)) * span;
@@ -970,15 +1182,20 @@ export function attachChartPointer(c: TimelineContext): void {
     const scale = makeScale(c.state.view[0], c.state.view[1], c.state.width);
     const tVal = scale.t(x);
     if (savedShift) {
+      if (savedFaultIndex !== null) suppressNextFaultClick(c, savedFaultIndex);
       if (c.state.refCursor !== null && Math.abs(scale.x(c.state.refCursor) - x) <= 6) {
         c.state.refCursor = null;
       } else {
         c.state.refCursor = tVal;
       }
       updateCursor(c);
+    } else if (savedFaultIndex !== null) {
+      suppressNextFaultClick(c, savedFaultIndex);
+      activateFaultImpl(c, savedFaultIndex);
     } else if (savedClusterAt !== null && savedStep) {
       c.state.selectedEventIndex = null;
       c.state.selectedCanIndex = null;
+      c.state.selectedFaultIndex = null;
       focusClusterImpl(c, savedClusterAt, savedStep.index);
     } else if (savedEventAt !== null) {
       const firstEv = c.state.model.events.find((evItem) => evItem.atMs === savedEventAt);
@@ -986,6 +1203,7 @@ export function attachChartPointer(c: TimelineContext): void {
     } else if (savedStep) {
       c.state.selectedEventIndex = null;
       c.state.selectedCanIndex = null;
+      c.state.selectedFaultIndex = null;
       const targetAt =
         savedStep.status === 'failed'
           ? (savedStep.failed?.at_ms ?? savedStep.at_ms ?? savedStep.start_ms)
@@ -997,11 +1215,13 @@ export function attachChartPointer(c: TimelineContext): void {
       } else {
         syncEcuEventsCursor(c);
         syncCanFramesCursor(c);
+        syncFaultsCursor(c);
       }
       showStep(c, savedStep, false, { preserveZoom: true });
     } else {
       c.state.selectedEventIndex = null;
       c.state.selectedCanIndex = null;
+      c.state.selectedFaultIndex = null;
       c.state.pinned = true;
       c.state.pinnedCursor = tVal;
       moveCursor(c, tVal);
@@ -1089,6 +1309,7 @@ export function attachControls(c: TimelineContext): void {
     c.state.pinnedCursor = null;
     c.state.selectedEventIndex = null;
     c.state.selectedCanIndex = null;
+    c.state.selectedFaultIndex = null;
     updateCursor(c);
   });
   c.$('clear-ref')?.addEventListener('click', () => {
@@ -1128,6 +1349,7 @@ export function attachControls(c: TimelineContext): void {
     if (!c.state.model || !c.state.view) return;
     if (e.key === 'Escape') {
       hideStepTooltip(c);
+      hideFaultTooltip(c);
       if (c.state.pinned || c.state.refCursor !== null) {
         e.preventDefault();
         c.state.pinned = false;
@@ -1135,6 +1357,7 @@ export function attachControls(c: TimelineContext): void {
         c.state.refCursor = null;
         c.state.selectedEventIndex = null;
         c.state.selectedCanIndex = null;
+        c.state.selectedFaultIndex = null;
         updateCursor(c);
       }
       return;
@@ -1160,6 +1383,7 @@ export function attachControls(c: TimelineContext): void {
     );
     c.state.selectedEventIndex = null;
     c.state.selectedCanIndex = null;
+    c.state.selectedFaultIndex = null;
     if (c.state.pinned) c.state.pinnedCursor = next;
     moveCursor(c, next);
   });

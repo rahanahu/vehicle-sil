@@ -143,6 +143,14 @@
 <vsil-timeline client={front}></vsil-timeline>
 <vsil-connect client={front} network="CAN1" file="bench.yaml"></vsil-connect>
 <vsil-outside client={front}></vsil-outside>
+<vsil-bus-gates
+  client={front}
+  peer="Engine"
+  network="CAN1"
+  period-ms={50}
+  onvsil-write-queued={onWriteQueued}
+  onvsil-write-result={onWriteResult}
+></vsil-bus-gates>
 <vehicle-sil-timeline
   compact={true}
   lang="ja"

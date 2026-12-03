@@ -22,6 +22,7 @@ function expectString(value: string) {
     <vsil-number :periodMs="true" />
     <vsil-slider @vsil-write-queued="(e) => expectString(e.detail.seq)" />
     <vsil-switch @vsil-write-queued="(e) => expectString(e.detail.seq)" />
+    <vsil-bus-gates :periodMs="true" @vsil-write-queued="(e) => expectString(e.detail.seq)" />
     <vsil-write
       @vsil-write-result="(e) => (!e.detail.ok ? expectBoolean(e.detail.error.code) : undefined)"
     />

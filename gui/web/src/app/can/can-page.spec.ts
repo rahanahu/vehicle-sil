@@ -1245,6 +1245,148 @@ describe('CanPage replay & cross-navigation', () => {
     expect(comp.renderedFrames()).toHaveLength(331);
     expect(text('inspector-time')).toBe('10.000');
   });
+
+  it('tracks replay cursor dynamically for active faults, renders Tap asymmetry warning, and clears on returnToLive or file reload', async () => {
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/fault-run', at: '120' }));
+    await settle();
+    httpMock.expectOne('api/timeline/fault-run').flush(
+      JSON.stringify(
+        timelineDoc({
+          recorded_to_ms: 400,
+          can_frames: [
+            { at_ms: 50, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: '1122' },
+            { at_ms: 120, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: '3344' },
+            { at_ms: 200, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: '5566' },
+            { at_ms: 250, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: '7788' },
+          ],
+          faults: [
+            {
+              index: 0,
+              placement: 'can_bus_simulator',
+              network: 'CAN1',
+              participant: 'Brake',
+              controller: 'CanCtrl0',
+              direction: 'rx',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 4 },
+              matched_controllers: 1,
+            },
+            {
+              index: 1,
+              placement: 'can_bus_simulator',
+              network: 'CAN1',
+              participant: 'Engine',
+              controller: null,
+              direction: 'tx',
+              requested_start_ms: 220,
+              requested_end_ms: 280,
+              effective_start_ms: 220,
+              effective_end_ms: 280,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 2, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
+          ],
+        }),
+      ),
+    );
+    await settle();
+
+    // At ?at=120 (inside [100, 200) rx fault): banner + Tap asymmetry warning + fault details shown
+    expect(byId('can-replay-fault-chips')).not.toBeNull();
+    const banner = byId('can-fault-banner');
+    expect(banner).not.toBeNull();
+    expect(banner?.getAttribute('data-tap-asymmetry')).toBe('true');
+    expect(byId('can-tap-asymmetry-warning')?.textContent).toContain('Bus Observer View');
+    expect(text('can-fault-target')).toBe('Brake / CanCtrl0');
+    expect(text('can-fault-drops')).toContain('RX 抑止: 4');
+
+    // Click frame row at 200 ms (half-open boundary: outside [100, 200) and before [220, 280)) -> banner hidden
+    rows()[2].click();
+    await settle();
+    expect(byId('can-fault-banner')).toBeNull();
+
+    // Click frame row at 250 ms (inside [220, 280) bus-sim tx fault) -> banner shown WITHOUT Tap asymmetry warning
+    rows()[3].click();
+    await settle();
+    expect(byId('can-fault-banner')).not.toBeNull();
+    expect(byId('can-fault-banner')?.getAttribute('data-tap-asymmetry')).toBe('false');
+    expect(byId('can-tap-asymmetry-warning')).toBeNull();
+    expect(text('can-fault-drops')).toContain('TX キャンセル: 2');
+
+    // Click fault #1 quick-jump chip -> jumps back into [100, 200) rx fault
+    const chips = [...el().querySelectorAll<HTMLButtonElement>('[data-testid="can-fault-chip"]')];
+    expect(chips).toHaveLength(2);
+    chips[0].click();
+    await settle();
+    expect(byId('can-fault-banner')?.getAttribute('data-tap-asymmetry')).toBe('true');
+    expect(byId('can-tap-asymmetry-warning')).not.toBeNull();
+
+    // returnToLive() clears active fault banner & cursor cleanly
+    const navSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    byId('can-back-live')?.click();
+    await settle();
+    expect(navSpy).toHaveBeenCalledWith(['/can'], {
+      queryParams: { timeline: null, at: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+    expect(byId('can-fault-banner')).toBeNull();
+    expect(byId('can-replay-fault-chips')).toBeNull();
+  });
+
+  it('renders duplicate fault.index entries cleanly without Angular tracking errors', async () => {
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/dup-faults', at: '120' }));
+    await settle();
+    httpMock.expectOne('api/timeline/dup-faults').flush(
+      JSON.stringify(
+        timelineDoc({
+          recorded_to_ms: 300,
+          can_frames: [
+            { at_ms: 120, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: '1122' },
+          ],
+          faults: [
+            {
+              index: 0,
+              placement: 'can_bus_simulator',
+              network: 'CAN1',
+              participant: 'Brake',
+              direction: 'rx',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 2 },
+              matched_controllers: 1,
+            },
+            {
+              index: 0,
+              placement: 'ecu_gate',
+              network: 'CAN2',
+              participant: 'Gateway',
+              direction: 'both',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 1, rx_suppressed: 1 },
+              matched_controllers: 1,
+            },
+          ],
+        }),
+      ),
+    );
+    await settle();
+
+    expect(el().querySelectorAll('[data-testid="can-fault-chip"]')).toHaveLength(2);
+    expect(el().querySelectorAll('[data-testid="can-active-fault-item"]')).toHaveLength(2);
+  });
 });
 
 describe('CanPage live update throttling (10 Hz)', () => {

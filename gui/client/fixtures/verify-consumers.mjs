@@ -341,7 +341,8 @@ async function runChromiumSmokePage(browser, { name, bundlePath }) {
         Boolean(document.querySelector('#num button')) &&
         Boolean(document.querySelector('#val output')) &&
         Boolean(document.querySelector('#rc button')) &&
-        Boolean(document.querySelector('#tc input')),
+        Boolean(document.querySelector('#tc input')) &&
+        Boolean(document.querySelector('#bg button[data-mode="rx-cut"]')),
       undefined,
       { timeout: 10_000 },
     );
@@ -358,6 +359,8 @@ async function runChromiumSmokePage(browser, { name, bundlePath }) {
       const sw = document.querySelector('#sw');
       const sel = document.querySelector('#sel');
       const num = document.querySelector('#num');
+      const bg = document.querySelector('#bg');
+      const bgRow = bg.querySelector('li.vsil-bus-row');
       return {
         wFalseAttr: wFalse.getAttribute('value'),
         wFalseProp: wFalse.value,
@@ -387,6 +390,16 @@ async function runChromiumSmokePage(browser, { name, bundlePath }) {
         tlCompact: tl.compact,
         tlCompactAttr: tl.hasAttribute('compact'),
         tlVariables: tl.variables,
+        bgRow: {
+          peer: bgRow?.dataset['peer'] ?? null,
+          network: bgRow?.dataset['network'] ?? null,
+          mode: bgRow?.dataset['mode'] ?? null,
+          effectiveTx: bgRow?.dataset['effectiveTx'] ?? null,
+          effectiveRx: bgRow?.dataset['effectiveRx'] ?? null,
+          ecuDisconnected: bgRow?.dataset['ecuDisconnected'] ?? null,
+          connectedPressed:
+            bg.querySelector('button[data-mode="connected"]')?.getAttribute('aria-pressed') ?? null,
+        },
         loads: window.__vsilSmoke.loads,
       };
     });
@@ -422,6 +435,19 @@ async function runChromiumSmokePage(browser, { name, bundlePath }) {
     assertEq(initial.tlCompact, true, 'vehicle-sil-timeline compact=true property');
     assertEq(initial.tlCompactAttr, true, 'vehicle-sil-timeline compact=true attribute');
     assertEq(initial.tlVariables, ['Body.level'], 'vehicle-sil-timeline variables array prop');
+    assertEq(
+      initial.bgRow,
+      {
+        peer: 'E',
+        network: 'CAN1',
+        mode: 'connected',
+        effectiveTx: 'true',
+        effectiveRx: 'true',
+        ecuDisconnected: 'false',
+        connectedPressed: 'true',
+      },
+      'vsil-bus-gates initial row state',
+    );
     assertEq(initial.loads[0].status, 'passed', 'vehicle-sil-timeline load event status');
     if (typeof initial.loads[0].end !== 'number' || initial.loads[0].end < 8020) {
       throw new ConsumerFailure(
@@ -672,6 +698,85 @@ async function runChromiumSmokePage(browser, { name, bundlePath }) {
       if (qIdx < 0 || rIdx < 0 || qIdx >= rIdx) {
         throw new ConsumerFailure(
           `[runtime:${name}] expected queued:${seq} before result:${seq}, got ${JSON.stringify(afterTypedInputs.eventLog)}`,
+        );
+      }
+    }
+
+    // Exercise atomic multi-variable bus gate switch on <vsil-bus-gates>.
+    await page.locator('#bg button[data-mode="rx-cut"]').click();
+    await page.waitForFunction(
+      () => (window.__vsilSmoke?.resultEvents?.filter((e) => e.source === 'bg').length ?? 0) >= 1,
+      undefined,
+      { timeout: 5_000 },
+    );
+    const afterBusGate = await page.evaluate(() => {
+      const bg = document.querySelector('#bg');
+      const row = bg.querySelector('li.vsil-bus-row');
+      return {
+        busWrites: window.__vsilSmoke.busWrites,
+        queuedEvents: window.__vsilSmoke.queuedEvents.filter((e) => e.source === 'bg'),
+        resultEvents: window.__vsilSmoke.resultEvents.filter((e) => e.source === 'bg'),
+        eventLog: window.__vsilSmoke.eventLog,
+        row: {
+          mode: row?.dataset['mode'] ?? null,
+          effectiveTx: row?.dataset['effectiveTx'] ?? null,
+          effectiveRx: row?.dataset['effectiveRx'] ?? null,
+          rxCutPressed:
+            bg.querySelector('button[data-mode="rx-cut"]')?.getAttribute('aria-pressed') ?? null,
+        },
+      };
+    });
+    assertEq(
+      afterBusGate.busWrites,
+      [
+        {
+          peer: 'E',
+          writes: {
+            'ecu.bus.CAN1.connected': true,
+            'ecu.bus.CAN1.tx': true,
+            'ecu.bus.CAN1.rx': false,
+          },
+        },
+      ],
+      'vsil-bus-gates sends one atomic multi-variable write batch',
+    );
+    assertEq(
+      afterBusGate.queuedEvents,
+      [{ source: 'bg', session: 's1', seq: 8, peer: 'E', name: 'ecu.bus.CAN1', value: 'rx-cut' }],
+      'vsil-bus-gates emits vsil-write-queued',
+    );
+    assertEq(
+      afterBusGate.resultEvents,
+      [
+        {
+          source: 'bg',
+          ok: true,
+          peer: 'E',
+          name: 'ecu.bus.CAN1',
+          value: 'rx-cut',
+          seq: 8,
+          appliedAtMs: 180,
+          late: false,
+        },
+      ],
+      'vsil-bus-gates emits vsil-write-result',
+    );
+    assertEq(
+      afterBusGate.row,
+      {
+        mode: 'rx-cut',
+        effectiveTx: 'true',
+        effectiveRx: 'false',
+        rxCutPressed: 'true',
+      },
+      'vsil-bus-gates updates row state and aria-pressed after applied write',
+    );
+    {
+      const qIdx = afterBusGate.eventLog.indexOf('queued:8');
+      const rIdx = afterBusGate.eventLog.indexOf('result:8');
+      if (qIdx < 0 || rIdx < 0 || qIdx >= rIdx) {
+        throw new ConsumerFailure(
+          `[runtime:${name}] expected queued:8 before result:8, got ${JSON.stringify(afterBusGate.eventLog)}`,
         );
       }
     }

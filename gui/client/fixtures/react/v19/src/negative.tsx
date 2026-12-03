@@ -56,6 +56,15 @@ export function NegativeReact19() {
           void bad;
         }}
       />
+      {/* @ts-expect-error period-ms rejects boolean */}
+      <vsil-bus-gates period-ms={true} />
+      <vsil-bus-gates
+        onvsil-write-queued={(e) => {
+          // @ts-expect-error seq is number, not string
+          const bad: string = e.detail.seq;
+          void bad;
+        }}
+      />
       {/* @ts-expect-error lang requires string */}
       <vehicle-sil-timeline lang={123} />
       {/* @ts-expect-error compact rejects number */}

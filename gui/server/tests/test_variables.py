@@ -856,3 +856,121 @@ def test_builtin_metadata_propagates_across_grpc_source_and_variables(control_en
     assert [(item["name"], item["builtin"]) for item in v_unit.summary()["peers"][0]["variables"]] == [
         ("a", True), ("b", False), ("c", False), ("d", False), ("e", False),
     ]
+
+
+def test_ecu_bus_gate_builtins_schema_watch_and_batched_write(control_env: dict) -> None:
+    import fake_control
+    from vehicle_sil_gui import control
+    from vehicle_sil_gui.contracts import VariablesSummary, WsValuesMessage
+    from vehicle_sil_gui.variables import Rejected, Variables, Watch
+
+    def gate_var(name: str) -> dict:
+        return {"name": name, "type": "bool", "causality": "input", "unit": "", "min": None, "max": None,
+                "step": None, "description": "", "items": [], "builtin": True}
+
+    gate_names = (
+        "ecu.connected",
+        "ecu.bus.CAN1.connected",
+        "ecu.bus.CAN1.tx",
+        "ecu.bus.CAN1.rx",
+        "ecu.bus.LIN1.connected",
+        "ecu.bus.LIN1.tx",
+        "ecu.bus.LIN1.rx",
+    )
+    grpc_server = fake_control.FakeControl({"Engine": [gate_var(n) for n in gate_names]})
+    addr = grpc_server.start()
+
+    async def main() -> None:
+        ready = asyncio.Event()
+        applied = asyncio.Event()
+        sent: list[dict] = []
+
+        def emit(messages: list[dict]) -> None:
+            sent.extend(messages)
+            for msg in messages:
+                if msg["type"] == "variables" and msg["variables"]["state"] == "ready":
+                    ready.set()
+                if msg["type"] == "operation" and msg["done"] and msg["state"] == "applied":
+                    applied.set()
+
+        v = Variables("r-bus-gates", emit)
+        v.expect()
+        v.connect(control.GrpcSource(control.load(), addr, None))
+        try:
+            async with asyncio.timeout(5.0):
+                await ready.wait()
+            summary = v.summary()
+            VariablesSummary.model_validate(summary)
+            by_name = {item["name"]: item for item in summary["peers"][0]["variables"]}
+            for name in gate_names:
+                assert by_name[name]["type"] == "bool"
+                assert by_name[name]["role"] == "input"
+                assert by_name[name]["writable"] is True
+                assert by_name[name]["builtin"] is True
+
+            # Non-boolean values for bus gate variables are rejected before reaching the control server.
+            for bad_val in (0, 1, "false", None):
+                with pytest.raises(Rejected) as exc:
+                    v.check_write({"writes": {"Engine": {"ecu.bus.CAN1.tx": bad_val}}})
+                assert (exc.value.status, exc.value.code) == (400, "invalid-field")
+
+            # Batched write sets connected, tx, and rx in one operation.
+            batch = {
+                "writes": {
+                    "Engine": {
+                        "ecu.bus.CAN1.connected": True,
+                        "ecu.bus.CAN1.tx": False,
+                        "ecu.bus.CAN1.rx": True,
+                        "ecu.bus.LIN1.connected": True,
+                    }
+                }
+            }
+            writes, at_ns, late = v.check_write(batch)
+            assert at_ns is None and late == "reject"
+            assert writes == [
+                ("Engine", "ecu.bus.CAN1.connected", True),
+                ("Engine", "ecu.bus.CAN1.tx", False),
+                ("Engine", "ecu.bus.CAN1.rx", True),
+                ("Engine", "ecu.bus.LIN1.connected", True),
+            ]
+            op_seq = await v.write(writes, at_ns, late)
+            assert op_seq == 1
+
+            grpc_server.step(10)
+            grpc_server.set_time(10, paused=True)
+            async with asyncio.timeout(5.0):
+                await applied.wait()
+
+            op_msg = next(m for m in sent if m["type"] == "operation" and m["seq"] == op_seq and m["done"])
+            assert op_msg["peers"]["Engine"]["applied_writes"] == 4
+            assert op_msg["peers"]["Engine"]["failed_write"] is None
+
+            watch = Watch(
+                id=1,
+                wanted=[
+                    ("Engine", "ecu.bus.CAN1.connected"),
+                    ("Engine", "ecu.bus.CAN1.tx"),
+                    ("Engine", "ecu.bus.CAN1.rx"),
+                ],
+                period_s=0.05,
+                now=0.0,
+                render=lambda _: None,
+            )
+            await v.refresh({"Engine"})
+            values_msg = v.values_message(watch)
+            WsValuesMessage.model_validate(values_msg)
+            assert values_msg["paused"] is True
+            assert values_msg["sim_ms"] == 10
+            assert values_msg["peers"]["Engine"]["values"] == {
+                "ecu.bus.CAN1.connected": True,
+                "ecu.bus.CAN1.tx": False,
+                "ecu.bus.CAN1.rx": True,
+            }
+        finally:
+            await v.close()
+
+    try:
+        asyncio.run(main())
+    finally:
+        grpc_server.stop()
+

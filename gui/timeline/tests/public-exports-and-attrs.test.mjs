@@ -405,8 +405,11 @@ import type {
   TimelineVariable,
   VehicleSilTimelineAttributes,
   VehicleSilTimelineElement,
+  VehicleSilTimelineFault,
   VehicleSilTimelineLoadDetail,
   VehicleSilTimelineMessages,
+  VehicleSilTimelineOpenCanDetail,
+  VehicleSilTimelinePart,
   VehicleSilTimelineProperties,
 } from './vehicle-sil-timeline.js';
 
@@ -452,8 +455,15 @@ if (parsed.timeline) {
   // @ts-expect-error compact HTML attribute does not accept boolean false
   const attrsBad: VehicleSilTimelineAttributes = { compact: false };
   const propsOk: VehicleSilTimelineProperties = { compact: false, lang: 'en', data: doc };
+  const faultList: VehicleSilTimelineFault[] = model.faults;
+  const metaFaults: VehicleSilTimelineFault[] | undefined = meta.faults;
+  const faultPart: VehicleSilTimelinePart = 'faults';
+  el.addEventListener('opencan', (ev) => {
+    const detail: VehicleSilTimelineOpenCanDetail = ev.detail;
+    void [detail.atMs, detail.fault.placement, detail.fault.dropCounts.txCanceled];
+  });
 
-  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk];
+  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, metaFaults, faultPart];
 }
 `,
     );

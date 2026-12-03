@@ -54,6 +54,26 @@
       "source": "言語（Language）: {$language}",
       "target": "Language: {$language}"
     },
+    "7654879803174676168": {
+      "source": "CAN フレーム密度オーバービュー",
+      "target": "CAN frame density overview"
+    },
+    "8506758913293782504": {
+      "source": "記録タイムライン密度",
+      "target": "Recorded timeline density"
+    },
+    "8189563170558837319": {
+      "source": "概算",
+      "target": "Approx."
+    },
+    "4103458713447149964": {
+      "source": "集計中…",
+      "target": "Aggregating…"
+    },
+    "5220769903784474095": {
+      "source": "時刻へジャンプ",
+      "target": "Jump to timestamp"
+    },
     "870048647450167629": {
       "source": "CAN モニター",
       "target": "CAN monitor"
@@ -134,6 +154,26 @@
       "source": "フォーカス: {$INTERPOLATION} ms",
       "target": "Focus: {$INTERPOLATION} ms"
     },
+    "canFaultChipsAria": {
+      "source": "注入された通信障害へ移動",
+      "target": "Jump to injected communication faults"
+    },
+    "canFaultChipsLabel": {
+      "source": "通信障害:",
+      "target": "Faults:"
+    },
+    "canActiveFaultsHeading": {
+      "source": "時刻 {$INTERPOLATION} ms で通信障害が有効です（{$INTERPOLATION_1} 件）",
+      "target": "Communication fault active at {$INTERPOLATION} ms ({$INTERPOLATION_1})"
+    },
+    "canTapAsymmetryWarning": {
+      "source": "{$START_TAG_STRONG}観測点の非対称性（Bus Observer View）:{$CLOSE_TAG_STRONG}{$START_TAG_CODE}can_frames[]{$CLOSE_TAG_CODE} は仮想バス上のタップ点で記録された観測ビューです。RX 遮断や ECU ゲート遮断が有効な区間では、他ノードが送信したフレームがここに表示されていても、遮断対象の ECU には到達していない場合があります。 ",
+      "target": "{$START_TAG_STRONG}Tap placement asymmetry (Bus Observer View):{$CLOSE_TAG_STRONG} {$START_TAG_CODE}can_frames[]{$CLOSE_TAG_CODE} is recorded at the virtual bus tap. While an RX cut or ECU gate fault is active, frames sent by other nodes may still appear here even though they never reached the blocked ECU. "
+    },
+    "canFaultDropCounts": {
+      "source": "TX キャンセル: {$INTERPOLATION} / RX 抑止: {$INTERPOLATION_1}",
+      "target": "TX canceled: {$INTERPOLATION} / RX suppressed: {$INTERPOLATION_1}"
+    },
     "179202585638307441": {
       "source": " このタイムラインには CAN フレームが記録されていません（CAN 記録オフで実行されました）。 ",
       "target": " No CAN frames were recorded in this timeline (CAN recording was off for this run). "
@@ -197,6 +237,26 @@
     "4842077879709358630": {
       "source": "{$INTERPOLATION} 件の CAN フレームが欠落しました:",
       "target": "{$INTERPOLATION} CAN frames were dropped:"
+    },
+    "7128091296798364678": {
+      "source": "リングバッファ容量上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました（保持開始: {$INTERPOLATION_1} ms）。",
+      "target": "Evicted {$INTERPOLATION} older frames due to ring buffer capacity (retained from {$INTERPOLATION_1} ms)."
+    },
+    "2154536716846091389": {
+      "source": "リングバッファ容量上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました。",
+      "target": "Evicted {$INTERPOLATION} older frames due to ring buffer capacity."
+    },
+    "7271040504720783109": {
+      "source": " 指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。 ",
+      "target": " Part of the requested range was already evicted from the ring buffer and could not be loaded. "
+    },
+    "624020286002609580": {
+      "source": "履歴を検索中… {$INTERPOLATION} / {$INTERPOLATION_1} チャンク走査済み （{$INTERPOLATION_2} スキップ）",
+      "target": "Scanning history… {$INTERPOLATION} / {$INTERPOLATION_1} chunks scanned ({$INTERPOLATION_2} skipped)"
+    },
+    "999330325748055859": {
+      "source": " キャンセル ",
+      "target": " Cancel "
     },
     "5891640015117818241": {
       "source": " 表示バッファ上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました。 ",
@@ -297,6 +357,14 @@
     "3694987559736047611": {
       "source": " さらに表示 ",
       "target": " Load earlier "
+    },
+    "300822777020077534": {
+      "source": " 新しいフレームを読み込む ",
+      "target": " Load newer frames "
+    },
+    "7872881865245278517": {
+      "source": " 最新末尾へ戻る ",
+      "target": " Return to live tail "
     },
     "6114924418406179054": {
       "source": " 最新 {$INTERPOLATION} 件に戻す ",
@@ -573,6 +641,34 @@
     "3543400303505679840": {
       "source": "更新中",
       "target": "Active"
+    },
+    "canFaultPlacementEcuGate": {
+      "source": "ECU ゲート (ecu_gate)",
+      "target": "ECU gate (ecu_gate)"
+    },
+    "canFaultPlacementBusSim": {
+      "source": "バスシミュレーター (can_bus_simulator)",
+      "target": "Bus simulator (can_bus_simulator)"
+    },
+    "canFaultDirectionRx": {
+      "source": "RX 遮断 (rx)",
+      "target": "Cut RX (rx)"
+    },
+    "canFaultDirectionTx": {
+      "source": "TX 遮断 (tx)",
+      "target": "Cut TX (tx)"
+    },
+    "canFaultDirectionBoth": {
+      "source": "送受信遮断 (both)",
+      "target": "Cut TX and RX (both)"
+    },
+    "canFaultUnappliedWindow": {
+      "source": "未適用（要求: {$start} ms）",
+      "target": "Not applied (requested: {$start} ms)"
+    },
+    "canFaultChipUnapplied": {
+      "source": "{$start} ms (未適用)",
+      "target": "{$start} ms (not applied)"
     },
     "7698381377817405864": {
       "source": "シミュレーション制御",
@@ -2662,6 +2758,90 @@
       "source": "この ECU はバスから外れています（CAN、LIN、イーサネットに送らず、受けません。ステップは動き続けます）。",
       "target": "This ECU is disconnected from the bus (it does not send or receive on CAN, LIN or Ethernet; its steps keep running)."
     },
+    "busGateModeConnected": {
+      "source": "接続",
+      "target": "Connect"
+    },
+    "busGateModeRxCut": {
+      "source": "RXのみ遮断",
+      "target": "Cut RX only"
+    },
+    "busGateModeTxCut": {
+      "source": "TXのみ遮断",
+      "target": "Cut TX only"
+    },
+    "busGateModeDisconnected": {
+      "source": "両方遮断",
+      "target": "Disconnect both"
+    },
+    "busGateEffectiveTxOn": {
+      "source": "TX: 接続",
+      "target": "TX: on"
+    },
+    "busGateEffectiveRxOn": {
+      "source": "RX: 接続",
+      "target": "RX: on"
+    },
+    "busGateEffectiveTxOff": {
+      "source": "TX: 遮断",
+      "target": "TX: cut"
+    },
+    "busGateEffectiveRxOff": {
+      "source": "RX: 遮断",
+      "target": "RX: cut"
+    },
+    "busGateEffectiveTxUnknown": {
+      "source": "TX: —",
+      "target": "TX: —"
+    },
+    "busGateEffectiveRxUnknown": {
+      "source": "RX: —",
+      "target": "RX: —"
+    },
+    "busGateStatusEcuDisconnected": {
+      "source": "ECU全体断中",
+      "target": "ECU disconnected"
+    },
+    "busGateStatusConnected": {
+      "source": "接続中",
+      "target": "Connected"
+    },
+    "busGateStatusRxCut": {
+      "source": "RX遮断 (TX維持)",
+      "target": "RX cut (TX active)"
+    },
+    "busGateStatusTxCut": {
+      "source": "TX遮断",
+      "target": "TX cut"
+    },
+    "busGateStatusDisconnected": {
+      "source": "送受信遮断",
+      "target": "TX and RX cut"
+    },
+    "busGateStatusUnknown": {
+      "source": "状態未取得",
+      "target": "State unknown"
+    },
+    "busGatesHeading": {
+      "source": "バスごとの送受信ゲート",
+      "target": "Per-bus gates"
+    },
+    "busGatesRxSafeHint": {
+      "source": " 受信タイムアウト試験では「RXのみ遮断」を使うと、送信側の TxConfirmation メールボックス詰まりを防げます。 ",
+      "target": " For receive-timeout tests, use \"Cut RX only\" to keep TX active and avoid stalling sender TxConfirmation mailboxes. "
+    },
+    "busGateEcuOverrideNote": {
+      "source": "ECU 全体がバスから外れているため（{$START_TAG_CODE}ecu.connected = false{$CLOSE_TAG_CODE}）、このバスの送受信はすべて遮断されています。",
+      "target": "The whole ECU is disconnected from all buses ({$START_TAG_CODE}ecu.connected = false{$CLOSE_TAG_CODE}), so both TX and RX on this bus are cut."
+    },
+    "busGateGroupLabel": {
+      "source": "{$peer} {$network} のバスゲート",
+      "target": "{$peer} {$network} bus gate"
+    },
+    "busGateModeButtonAria": {
+      "source": "{$mode}（{$peer} {$network}）",
+      "target": "{$mode} ({$peer} {$network})"
+    },
     "4407124656831693694": {
       "source": "誤り",
       "target": "Error"
@@ -3045,54 +3225,6 @@
     "7912602377845951306": {
       "source": "未使用",
       "target": "Not in use"
-    },
-    "7654879803174676168": {
-      "source": "CAN フレーム密度オーバービュー",
-      "target": "CAN frame density overview"
-    },
-    "8506758913293782504": {
-      "source": "記録タイムライン密度",
-      "target": "Recorded timeline density"
-    },
-    "8189563170558837319": {
-      "source": "概算",
-      "target": "Approx."
-    },
-    "4103458713447149964": {
-      "source": "集計中…",
-      "target": "Aggregating…"
-    },
-    "5220769903784474095": {
-      "source": "時刻へジャンプ",
-      "target": "Jump to timestamp"
-    },
-    "7128091296798364678": {
-      "source": "リングバッファ容量上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました（保持開始: {$INTERPOLATION_1} ms）。",
-      "target": "Evicted {$INTERPOLATION} older frames due to ring buffer capacity (retained from {$INTERPOLATION_1} ms)."
-    },
-    "2154536716846091389": {
-      "source": "リングバッファ容量上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました。",
-      "target": "Evicted {$INTERPOLATION} older frames due to ring buffer capacity."
-    },
-    "7271040504720783109": {
-      "source": " 指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。 ",
-      "target": " Part of the requested range was already evicted from the ring buffer and could not be loaded. "
-    },
-    "624020286002609580": {
-      "source": "履歴を検索中… {$INTERPOLATION} / {$INTERPOLATION_1} チャンク走査済み （{$INTERPOLATION_2} スキップ）",
-      "target": "Scanning history… {$INTERPOLATION} / {$INTERPOLATION_1} chunks scanned ({$INTERPOLATION_2} skipped)"
-    },
-    "999330325748055859": {
-      "source": " キャンセル ",
-      "target": " Cancel "
-    },
-    "300822777020077534": {
-      "source": " 新しいフレームを読み込む ",
-      "target": " Load newer frames "
-    },
-    "7872881865245278517": {
-      "source": " 最新末尾へ戻る ",
-      "target": " Return to live tail "
     }
   }
 }

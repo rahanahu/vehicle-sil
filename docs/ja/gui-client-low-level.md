@@ -2,7 +2,7 @@
 
 [English](../gui-client-low-level.md)
 
-`@vehicle-sil/gui-client` の低水準リファレンスです。`createClient()`、`GuiClient`、公開 API の全一覧、プロトコルに近い ECU 変数の watch・書き込み、コンポーネント向け `bind`、ライフサイクルの詳細、開発者向けテスト手順をまとめています。入門手順、`connect()` と `createFront()` の選び方、高水準レシピ、5 フレームワーク対応の 16 部品（`@vehicle-sil/gui-client/elements`）については、まず [gui/client/README.ja.md](../../gui/client/README.ja.md) を参照してください。
+`@vehicle-sil/gui-client` の低水準リファレンスです。`createClient()`、`GuiClient`、公開 API の全一覧、プロトコルに近い ECU 変数の watch・書き込み、コンポーネント向け `bind`、ライフサイクルの詳細、開発者向けテスト手順をまとめています。入門手順、`connect()` と `createFront()` の選び方、高水準レシピ、5 フレームワーク対応の 17 部品（`@vehicle-sil/gui-client/elements`）については、まず [gui/client/README.ja.md](../../gui/client/README.ja.md) を参照してください。
 
 正面の口（`connect()` / `createFront()`）は `createClient()` の上に作られており、同じインスタンスを `front.low` として公開しています。生のイベント、ログ、指摘、participant の状態、複数変数の同時 `enqueue()` / `write()`、あるいは `variables.bind()` が必要なときに、この低水準 API を使います。
 
@@ -21,7 +21,7 @@
 | エントリーポイント | 名前 | 中身 |
 | --- | --- | --- |
 | `src/index.ts` | `@vehicle-sil/gui-client` | 公開 API（下の「[公開 API](#公開-api)」）。互換を保証するのはここと `./elements` |
-| `src/elements/index.ts`（`dist/index.js` を import する `dist/elements.js`） | `@vehicle-sil/gui-client/elements` | 16 個の `vsil-*` カスタム要素、`pageIntent`（`reset()` を含む）、`setReasonText`、および要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM を要します。本体の入口はこれを import しません |
+| `src/elements/index.ts`（`dist/index.js` を import する `dist/elements.js`） | `@vehicle-sil/gui-client/elements` | 17 個の `vsil-*` カスタム要素、`pageIntent`（`reset()` を含む）、`setReasonText`、および要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM を要します。本体の入口はこれを import しません |
 | `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui.md](gui.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
 | `types/frameworks/react.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
 | `types/frameworks/vue.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
@@ -189,7 +189,9 @@
 | --- | --- |
 | 関数 | `createWaveforms(clientOrFront, options?)`、`createVariableEditor(front, ref, options?)` |
 | 関数（シナリオ補助） | `checkSelectionGuidance`、`caseOptionsFor`、`buildScenarioParamRows`、`parseScenarioParamText`、`controlKindFor`、`coerceSelectParamValue`、`normalizeProvenance`、`formatParamValue`、`isParamRecord` |
-| 型 | `Waveforms`、`WaveformSeries`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`CaseOption`、`ParamControlKind`、`ParamProvenance`、`ParamRow`、`SelectionGuidance`、`DashboardPanelProps` |
+| 関数（バスゲート補助） | `busGateVariableName`、`parseBusGateVariable`、`isBusGateVariableName`、`discoverPeerBusGates`、`discoverBusGateNetworks`、`computeBusGateState`、`busGateWritesForMode` |
+| 定数（バスゲート補助） | `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES` |
+| 型 | `Waveforms`、`WaveformSeries`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`CaseOption`、`ParamControlKind`、`ParamProvenance`、`ParamRow`、`SelectionGuidance`、`BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter`、`DashboardPanelProps` |
 
 `createWaveforms` は `Front` と `GuiClient` のどちらでも受け取り、選択順に各信号の履歴を返します。`setSignals()` には `"ECU.variable"` 文字列または `VariableRef` を渡せます。選択を変更しても共通の信号の履歴を保持し、実行が替わると履歴を消します。既定は信号ごとに 600 点です。点の描画と別タブ間の同期は画面で行います。
 
@@ -607,7 +609,7 @@ throttle.close();
 
 | 知りたいこと | ドキュメント |
 | --- | --- |
-| 入門、正面の口 `connect()`、レシピ、16 部品、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
+| 入門、正面の口 `connect()`、レシピ、17 部品、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
 | GUI に自分のコードを足す道（カスタムパネル、自分の画面、ツール）の使い分け | [docs/ja/gui.md](gui.md#自分の画面を作る) の「自分の画面を作る」 |
 | 自分の画面を作り、GUI サーバーに配信させる手順 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | サーバーの API（HTTP と WebSocket の形、バージョンと互換のルール、認証） | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) |

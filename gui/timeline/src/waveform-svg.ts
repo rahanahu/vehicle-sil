@@ -15,10 +15,17 @@ import {
   decimate,
   defaultFit,
   estimateTextWidth,
+  faultAriaLabel,
+  faultBandGeometry,
+  faultDirectionClass,
+  faultPlacementClass,
+  faultReadoutText,
+  faultTargetLabel,
   holdSegments,
   keptValue,
   laneKind,
   laneRange,
+  layoutFaultItems,
   layoutStepItems,
   mergeEqual,
   niceTicks,
@@ -29,10 +36,12 @@ import {
   truncateLabel,
   unapplied,
 } from './layout.ts';
+import { faultDirectionWord } from './i18n.ts';
 import { statusClass } from './summary-tables.ts';
 import {
   BAND_HEIGHT,
   COMPACT_NUMBER_HEIGHT,
+  FAULT_ROW,
   KNOWN,
   LANE_NUMBER_HEIGHT,
   STEP_ROW,
@@ -183,6 +192,160 @@ export function commonFront(svg: SVGElement, m: TimelineModel, scale: Scale, hei
   }
 }
 
+/**
+ * Draws semi-transparent shaded vertical fault bands across a waveform lane for applied faults.
+ * Unapplied faults (`effectiveStartMs === null || effectiveEndMs === null`) are skipped cleanly,
+ * and every band sets `pointer-events="none"` so cursor pinning and drag zoom are never blocked.
+ */
+export function drawFaultBands(
+  svg: SVGElement,
+  m: TimelineModel,
+  scale: Scale,
+  height: number,
+): void {
+  if (!m.faults.length) return;
+  for (const fault of m.faults) {
+    const geom = faultBandGeometry(fault, scale);
+    if (!geom) continue;
+    const cls = [
+      'fault-band',
+      faultPlacementClass(fault.placement),
+      faultDirectionClass(fault.direction),
+      geom.zeroWidth ? 'fault-zero-width' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    s(
+      'rect',
+      {
+        class: cls,
+        'data-testid': 'fault-band',
+        'data-fault-index': fault.index,
+        'data-placement': fault.placement,
+        'data-direction': fault.direction,
+        'pointer-events': 'none',
+        'aria-hidden': 'true',
+        x: geom.x,
+        y: 0,
+        width: geom.width,
+        height,
+      },
+      svg,
+    );
+  }
+}
+
+/**
+ * Compact stacked Faults strip in the waveform where each applied fault bar is clickable
+ * and keyboard-accessible, focusing the cursor at `effectiveStartMs` and dispatching `opencan`.
+ */
+export function faultsLane(
+  c: TimelineContext,
+  m: TimelineModel,
+  scale: Scale,
+  onActivateFault: (faultIndex: number, fromClick?: boolean) => void,
+): HTMLElement {
+  const { items, rows, count } = layoutFaultItems(m.faults, scale);
+  const rowCount = Math.max(1, count);
+  const height = rowCount * FAULT_ROW + 6;
+  const head = h(
+    'div',
+    {},
+    h('strong', { text: c.t('faults.stripLabel') }),
+    h('div', { class: 'readout small', id: 'cursor-faults' }),
+  );
+  const { lane, svg } = laneShell(head, height, scale, 'faults');
+  svg.setAttribute('aria-label', c.t('faults.stripLabel'));
+  commonBack(svg, m, scale, height);
+  const bh = FAULT_ROW - 5;
+  items.forEach((it, idx) => {
+    const fault = it.fault;
+    const y = rows[idx] * FAULT_ROW + 3;
+    const selected = c.state.selectedFaultIndex === fault.index ? ' selected' : '';
+    const cls = [
+      'fault-bar',
+      faultPlacementClass(fault.placement),
+      faultDirectionClass(fault.direction),
+      it.zeroWidth ? 'fault-zero-width' : '',
+      selected ? 'selected' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const g = s(
+      'g',
+      {
+        class: cls,
+        'data-testid': 'fault-bar',
+        'data-fault-bar': 'true',
+        'data-fault-index': fault.index,
+        'data-fault-row': rows[idx],
+        'data-placement': fault.placement,
+        'data-direction': fault.direction,
+        tabindex: '0',
+        role: 'button',
+        'aria-label': faultAriaLabel(fault, c.t),
+      },
+      svg,
+    );
+    s(
+      'rect',
+      {
+        class: 'fault-bar-rect',
+        x: it.x,
+        y,
+        width: it.width,
+        height: bh,
+        rx: 3,
+      },
+      g,
+    );
+    if (it.zeroWidth) {
+      const cx = it.x + it.width / 2;
+      s('line', { class: 'fault-zero-tick', x1: cx, x2: cx, y1: y - 1, y2: y + bh + 1 }, g);
+    }
+    if (it.width >= 26) {
+      const shortText = `${faultDirectionWord(fault.direction, c.t)} ${faultTargetLabel(fault)}`;
+      const display = truncateLabel(shortText, it.width - 8);
+      s(
+        'text',
+        {
+          class: 'fault-bar-label',
+          x: it.x + 4,
+          y: y + bh - 4,
+          text: display,
+        },
+        g,
+      );
+    }
+    tooltip(g, faultReadoutText(fault, c.t));
+    g.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onActivateFault(fault.index, true);
+    });
+    g.addEventListener('keydown', (e) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === 'Enter') {
+        ke.preventDefault();
+        ke.stopPropagation();
+        onActivateFault(fault.index, false);
+      } else if (ke.key === ' ') {
+        ke.preventDefault();
+        ke.stopPropagation();
+      }
+    });
+    g.addEventListener('keyup', (e) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === ' ') {
+        ke.preventDefault();
+        ke.stopPropagation();
+        onActivateFault(fault.index, false);
+      }
+    });
+  });
+  commonFront(svg, m, scale, height);
+  return lane;
+}
+
 export function axisLane(c: TimelineContext, m: TimelineModel, scale: Scale): HTMLElement {
   const height = 22;
   const { lane, svg } = laneShell(
@@ -292,6 +455,7 @@ export function stepLane(
   );
   const { lane, svg } = laneShell(head, height, scale, 'steps');
   commonBack(svg, m, scale, height);
+  drawFaultBands(svg, m, scale, height);
 
   // Draw simultaneous-timestamp tie lines and clickable/focusable ×N badges.
   clusterBadgeBoxes.forEach(({ cl, x, badge, bw, bx }, ci) => {
@@ -471,6 +635,7 @@ export function eventsLane(
   );
   const { lane, svg } = laneShell(head, height, scale, 'ecu-events');
   commonBack(svg, m, scale, height);
+  drawFaultBands(svg, m, scale, height);
   const visible = m.eventGroups.filter((grp) => grp.atMs >= scale.t0 && grp.atMs <= scale.t1);
   let lastBadgeRight = -Infinity;
   for (const grp of visible) {
@@ -704,6 +869,7 @@ export function variableLane(
   c.state.readouts.push({ el: readout, hoverValue, hoverExpect, v });
   svg.setAttribute('aria-label', c.t('lane.label', { name: label ?? v.name }));
   commonBack(svg, m, scale, height);
+  drawFaultBands(svg, m, scale, height);
   if (strip) drawLines(c, svg, m, v, scale);
   const area = { y0: strip + 4, y1: height - 4 };
   for (const [source, gap] of Object.entries(v.gaps)) {
