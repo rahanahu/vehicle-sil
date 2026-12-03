@@ -15,6 +15,7 @@ import type {
   BusGateNetwork,
   BusGateTargetMode,
   Front,
+  FrontStatus,
   Link,
   OperationView,
   QueuedOperation,
@@ -100,7 +101,8 @@ function readBoolValue(
   name: string | null,
 ): boolean | null {
   if (!values || name === null) return null;
-  const raw = values[peer]?.[name]?.value;
+  const peerValues = Object.hasOwn(values, peer) ? values[peer] : undefined;
+  const raw = peerValues && Object.hasOwn(peerValues, name) ? peerValues[name]?.value : undefined;
   return typeof raw === 'boolean' ? raw : null;
 }
 
@@ -139,6 +141,11 @@ function effectiveData(value: boolean | null): string {
   return value === null ? 'unknown' : String(value);
 }
 
+interface PendingWrite {
+  readonly token: number;
+  readonly mode: BusGateTargetMode;
+}
+
 interface RowDom {
   readonly key: string;
   readonly peer: string;
@@ -148,11 +155,24 @@ interface RowDom {
   readonly effective: HTMLSpanElement;
   readonly overrideNote: HTMLElement;
   readonly note: HTMLElement;
-  sendingToken: number;
+  sending: PendingWrite | null;
+  queued: PendingWrite[];
   shownToken: number;
   shownStatus: LocalWriteStatus;
-  queuedCount: number;
   problem: Reason | null;
+}
+
+function pendingModeOf(row: Pick<RowDom, 'sending' | 'queued'>): BusGateTargetMode | null {
+  return row.sending?.mode ?? row.queued[row.queued.length - 1]?.mode ?? null;
+}
+
+function removeQueued(row: RowDom, token: number): void {
+  const idx = row.queued.findIndex((item) => item.token === token);
+  if (idx >= 0) row.queued.splice(idx, 1);
+}
+
+function isSessionStopped(sessionView: SessionView | null): boolean {
+  return sessionView?.state === 'ended' || sessionView?.state === 'crashed';
 }
 
 /**
@@ -273,11 +293,18 @@ export class VsilBusGatesElement extends Part {
     root.append(list, emptyNote);
 
     const varsApi = client.low?.variables;
-    const sessionReadable = client.low?.session?.session;
+    const sessionApi = client.low?.session;
+    const sessionReadable = sessionApi?.session;
+    const currentInstance = (): string | null =>
+      sessionApi && typeof sessionApi.currentTarget === 'function'
+        ? (sessionApi.currentTarget()?.instance ?? null)
+        : null;
 
     let activeWatch: VariableWatch | null = null;
     let stopWatchValues: (() => void) | null = null;
     let activeWatchKey = '';
+    let watchNeedsSeed = false;
+    let staleWatchValues: WatchValues | null = null;
     let latestValues: WatchValues | null = null;
 
     let nextToken = 0;
@@ -287,8 +314,10 @@ export class VsilBusGatesElement extends Part {
     const rowMap = new Map<string, RowDom>();
     let currentRows: BusGateNetwork[] = [];
 
+    let lastInstance: string | null = currentInstance();
     let lastSession: string | null = varsApi?.state.get().session ?? null;
     let lastRun: RunState = client.status.get().run;
+    let lastSessionStopped = isSessionStopped(sessionReadable?.get() ?? null);
     let lastLink: Link = client.status.get().link;
     let lastVarsStatus: VariablesStatus = varsApi?.state.get().status ?? 'unknown';
 
@@ -298,6 +327,8 @@ export class VsilBusGatesElement extends Part {
       activeWatch?.close();
       activeWatch = null;
       activeWatchKey = '';
+      watchNeedsSeed = false;
+      staleWatchValues = null;
       latestValues = null;
     };
 
@@ -307,15 +338,17 @@ export class VsilBusGatesElement extends Part {
     };
 
     const resetPendingAndDisplayed = (): void => {
+      if (latestValues !== null) staleWatchValues = latestValues;
       boundaryGen += 1;
       shownToken = 0;
       shownStatus = 'idle';
+      watchNeedsSeed = true;
       latestValues = null;
       for (const row of rowMap.values()) {
-        row.sendingToken = 0;
+        row.sending = null;
+        row.queued.length = 0;
         row.shownToken = 0;
         row.shownStatus = 'idle';
-        row.queuedCount = 0;
         row.problem = null;
       }
       syncHostWriteStatus();
@@ -323,10 +356,10 @@ export class VsilBusGatesElement extends Part {
 
     const blockReasonFor = (
       row: BusGateNetwork,
+      s: FrontStatus,
       varsState: VariablesState,
       sessionView: SessionView | null,
     ): Reason | null => {
-      const s = client.status.get();
       if (s.link === 'rejected' || s.link === 'incompatible') {
         return { code: s.link, message: s.problem?.message ?? s.link };
       }
@@ -339,10 +372,15 @@ export class VsilBusGatesElement extends Part {
       if (s.link === 'connecting') {
         return { code: 'connecting', message: 'connecting to the GUI server' };
       }
-      if (varsState.status === 'ended' || s.run === 'ended' || s.run === 'crashed') {
+      if (
+        varsState.status === 'ended' ||
+        s.run === 'ended' ||
+        s.run === 'crashed' ||
+        isSessionStopped(sessionView)
+      ) {
         return { code: 'ended', message: 'the run has ended: start a new one to write again' };
       }
-      if (varsState.status !== 'ready' || s.run === 'none') {
+      if (varsState.status !== 'ready' || s.run === 'none' || s.run === 'starting') {
         return {
           code: 'not-ready',
           message: 'the variables are not available now (no run, or the run has no Control Server)',
@@ -357,58 +395,67 @@ export class VsilBusGatesElement extends Part {
           message: 'the ECU is not connected to the Control Server now',
         };
       }
-      if (sessionView?.launcherState) {
-        const answer = launcherAnswer(sessionView.launcherState, 'write');
+      if (sessionView !== null) {
+        const answer = launcherAnswer(sessionView.launcherState ?? null, 'write');
         if (answer.reason) return answer.reason;
       }
       return null;
     };
 
-    const isDisplayLive = (varsState: VariablesState): boolean => {
-      const s = client.status.get();
-      if (OFFLINE_LINKS.has(s.link)) return false;
+    const isDisplayLive = (
+      s: FrontStatus,
+      varsState: VariablesState,
+      sessionView: SessionView | null,
+    ): boolean => {
+      if (s.link !== 'online') return false;
       if (RUN_STOP_STATES.has(s.run)) return false;
-      if (INACTIVE_VAR_STATUSES.has(varsState.status)) return false;
+      if (isSessionStopped(sessionView)) return false;
       return varsState.status === 'ready';
     };
 
     const switchMode = (rowDom: RowDom, targetMode: BusGateTargetMode): void => {
       if (!alive() || !varsApi) return;
+      if (rowDom.sending !== null) return;
       const btn = rowDom.buttons.get(targetMode);
       if (!btn || btn.getAttribute('aria-disabled') === 'true') return;
       const net = currentRows.find((r) => rowKeyOf(r.peer, r.network) === rowDom.key);
       if (!net) return;
+      const s = client.status.get();
       const varsState = varsApi.state.get();
       const sessionView = sessionReadable?.get() ?? null;
-      if (blockReasonFor(net, varsState, sessionView) !== null) return;
+      if (blockReasonFor(net, s, varsState, sessionView) !== null) return;
 
       const writes = busGateWritesForMode(net.network, targetMode);
-      const values = isDisplayLive(varsState) ? latestValues : null;
-      const curConnected = readBoolValue(values, net.peer, net.connected);
-      const curTx = readBoolValue(values, net.peer, net.tx);
-      const curRx = readBoolValue(values, net.peer, net.rx);
-      if (
-        rowDom.sendingToken === 0 &&
-        rowDom.queuedCount === 0 &&
-        net.connected !== null &&
-        net.tx !== null &&
-        net.rx !== null &&
-        curConnected === writes[net.connected] &&
-        curTx === writes[net.tx] &&
-        curRx === writes[net.rx]
-      ) {
-        return;
+      const pendingMode = pendingModeOf(rowDom);
+      if (pendingMode !== null) {
+        if (pendingMode === targetMode) return;
+      } else {
+        const values = isDisplayLive(s, varsState, sessionView) ? latestValues : null;
+        const curConnected = readBoolValue(values, net.peer, net.connected);
+        const curTx = readBoolValue(values, net.peer, net.tx);
+        const curRx = readBoolValue(values, net.peer, net.rx);
+        if (
+          net.connected !== null &&
+          net.tx !== null &&
+          net.rx !== null &&
+          curConnected === writes[net.connected] &&
+          curTx === writes[net.tx] &&
+          curRx === writes[net.rx]
+        ) {
+          return;
+        }
       }
 
       const token = ++nextToken;
       const gen = boundaryGen;
       shownToken = token;
       shownStatus = 'sending';
-      rowDom.sendingToken = token;
+      rowDom.sending = { token, mode: targetMode };
       rowDom.shownToken = token;
       rowDom.shownStatus = 'sending';
       rowDom.problem = null;
       render();
+      if (!alive() || gen !== boundaryGen) return;
 
       const eventName = `ecu.bus.${net.network}`;
       void (async () => {
@@ -416,7 +463,7 @@ export class VsilBusGatesElement extends Part {
         try {
           queued = await varsApi.enqueue({ [net.peer]: writes });
         } catch (error: unknown) {
-          if (rowDom.sendingToken === token) rowDom.sendingToken = 0;
+          if (rowDom.sending?.token === token) rowDom.sending = null;
           if (!alive()) return;
           const actionErr = toActionError(error);
           if (gen === boundaryGen) {
@@ -437,10 +484,10 @@ export class VsilBusGatesElement extends Part {
           this.#emitWriteEvent('vsil-write-result', detail, alive);
           return;
         }
-        if (rowDom.sendingToken === token) rowDom.sendingToken = 0;
+        if (rowDom.sending?.token === token) rowDom.sending = null;
         if (!alive()) return;
         if (gen === boundaryGen) {
-          rowDom.queuedCount += 1;
+          rowDom.queued.push({ token, mode: targetMode });
           if (rowDom.shownToken === token) rowDom.shownStatus = 'queued';
           if (shownToken === token) shownStatus = 'queued';
           render();
@@ -460,7 +507,7 @@ export class VsilBusGatesElement extends Part {
           const operation = await queued.applied();
           if (!alive()) return;
           if (gen === boundaryGen) {
-            rowDom.queuedCount = Math.max(0, rowDom.queuedCount - 1);
+            removeQueued(rowDom, token);
             if (rowDom.shownToken === token) {
               rowDom.shownStatus = 'applied';
               rowDom.problem = null;
@@ -468,7 +515,9 @@ export class VsilBusGatesElement extends Part {
             if (shownToken === token) shownStatus = 'applied';
             render();
           }
-          const peerResult = operation.peers[net.peer];
+          const peerResult = Object.hasOwn(operation.peers, net.peer)
+            ? operation.peers[net.peer]
+            : undefined;
           const okDetail: WriteOutcome = {
             ok: true,
             session: operation.session,
@@ -484,7 +533,7 @@ export class VsilBusGatesElement extends Part {
           if (!alive()) return;
           const actionErr = toActionError(error);
           if (gen === boundaryGen) {
-            rowDom.queuedCount = Math.max(0, rowDom.queuedCount - 1);
+            removeQueued(rowDom, token);
             if (rowDom.shownToken === token) {
               rowDom.shownStatus = 'failed';
               rowDom.problem = { code: actionErr.code, message: actionErr.message };
@@ -553,10 +602,10 @@ export class VsilBusGatesElement extends Part {
         effective,
         overrideNote,
         note,
-        sendingToken: 0,
+        sending: null,
+        queued: [],
         shownToken: 0,
         shownStatus: 'idle',
-        queuedCount: 0,
         problem: null,
       };
 
@@ -589,12 +638,24 @@ export class VsilBusGatesElement extends Part {
       }
       const refs = watchRefsFor(rows);
       const nextKey = watchKeyOf(refs);
-      if (nextKey === activeWatchKey && activeWatch !== null) return;
+      if (nextKey === activeWatchKey && activeWatch !== null) {
+        if (watchNeedsSeed) {
+          watchNeedsSeed = false;
+          const current = activeWatch.values.get();
+          if (current !== staleWatchValues) {
+            staleWatchValues = null;
+            latestValues = current;
+          }
+        }
+        return;
+      }
       closeWatch();
       activeWatchKey = nextKey;
       activeWatch = varsApi.watch(refs, periodMs !== undefined ? { periodMs } : undefined);
       latestValues = activeWatch.values.get();
       stopWatchValues = activeWatch.values.subscribe((vals) => {
+        watchNeedsSeed = false;
+        staleWatchValues = null;
         latestValues = vals;
         render();
       });
@@ -614,18 +675,31 @@ export class VsilBusGatesElement extends Part {
       const s = client.status.get();
       const sessionView = sessionReadable?.get() ?? null;
 
+      const instance = currentInstance();
+      const sessionStopped = isSessionStopped(sessionView);
+      const instanceChanged = instance !== lastInstance;
       const sessionChanged = varsState.session !== lastSession;
       const runBoundary =
         s.run !== lastRun && (RUN_STOP_STATES.has(s.run) || RUN_STOP_STATES.has(lastRun));
+      const sessionBoundary = sessionStopped !== lastSessionStopped;
       const disconnected = s.link !== lastLink && OFFLINE_LINKS.has(s.link);
       const varsInactive =
         varsState.status !== lastVarsStatus && INACTIVE_VAR_STATUSES.has(varsState.status);
 
-      if (sessionChanged || runBoundary || disconnected || varsInactive) {
+      if (
+        instanceChanged ||
+        sessionChanged ||
+        runBoundary ||
+        sessionBoundary ||
+        disconnected ||
+        varsInactive
+      ) {
         resetPendingAndDisplayed();
       }
+      lastInstance = instance;
       lastSession = varsState.session;
       lastRun = s.run;
+      lastSessionStopped = sessionStopped;
       lastLink = s.link;
       lastVarsStatus = varsState.status;
 
@@ -639,7 +713,7 @@ export class VsilBusGatesElement extends Part {
         : [];
       currentRows = rows;
 
-      const live = isDisplayLive(varsState);
+      const live = isDisplayLive(s, varsState, sessionView);
       syncWatch(rows, live);
 
       // Reconcile <li> nodes in place so updates to values/attributes never destroy a focused button.
@@ -673,10 +747,11 @@ export class VsilBusGatesElement extends Part {
         const busRx = readBoolValue(values, row.peer, row.rx);
         const state = computeBusGateState(ecuConnected, busConnected, busTx, busRx);
 
-        const block = blockReasonFor(row, varsState, sessionView);
+        const block = blockReasonFor(row, s, varsState, sessionView);
         const canWrite = block === null;
         if (canWrite) anyWritable = true;
-        const busy = rowDom.sendingToken !== 0;
+        const busy = rowDom.sending !== null;
+        const pressedMode = pendingModeOf(rowDom) ?? state.mode;
 
         setData(rowDom.li, 'mode', state.mode);
         setData(rowDom.li, 'effectiveTx', effectiveData(state.effectiveTx));
@@ -693,7 +768,7 @@ export class VsilBusGatesElement extends Part {
           ? reasonText(rowDom.problem)
           : block
             ? reasonText(block)
-            : busy || rowDom.queuedCount > 0
+            : busy || rowDom.queued.length > 0
               ? 'writing…'
               : '';
         rowDom.note.textContent = noteText;
@@ -706,7 +781,7 @@ export class VsilBusGatesElement extends Part {
           : rowDom.note.id;
 
         for (const [mode, btn] of rowDom.buttons) {
-          btn.setAttribute('aria-pressed', String(state.mode === mode));
+          btn.setAttribute('aria-pressed', String(pressedMode === mode));
           btn.setAttribute('aria-disabled', String(!canWrite || busy));
           btn.setAttribute('aria-describedby', describedBy);
         }

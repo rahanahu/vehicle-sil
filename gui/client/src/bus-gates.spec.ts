@@ -341,4 +341,37 @@ describe('busGateWritesForMode', () => {
       expect(state.mode).toBe(mode);
     }
   });
+
+  it('distinguishes canonical disconnected writes from non-canonical tx=false,rx=false readings and handles peers without ecu.connected', () => {
+    const writes = busGateWritesForMode('CAN1', 'disconnected');
+    expect(writes).toEqual({
+      'ecu.bus.CAN1.connected': false,
+      'ecu.bus.CAN1.tx': true,
+      'ecu.bus.CAN1.rx': true,
+    });
+    // Non-canonical (connected=true, tx=false, rx=false) computes mode='disconnected' but differs from canonical writes.
+    expect(computeBusGateState(true, true, false, false).mode).toBe('disconnected');
+    expect(writes['ecu.bus.CAN1.connected']).toBe(false);
+
+    const peers: VariablePeer[] = [
+      {
+        name: 'Standalone',
+        connected: true,
+        variables: [
+          boolVar('ecu.bus.CAN1.connected'),
+          boolVar('ecu.bus.CAN1.tx'),
+          boolVar('ecu.bus.CAN1.rx'),
+        ],
+      },
+    ];
+    const [net] = discoverBusGateNetworks(peers);
+    expect(net).toMatchObject({
+      peer: 'Standalone',
+      network: 'CAN1',
+      hasEcuConnected: false,
+      ecuConnectedWritable: false,
+      complete: true,
+      writable: true,
+    });
+  });
 });

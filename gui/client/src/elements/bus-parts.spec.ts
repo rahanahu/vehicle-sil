@@ -551,4 +551,333 @@ describe('<vsil-bus-gates>', () => {
     expect(row.dataset['effectiveRx']).toBe('false');
     expect(effective.textContent).toBe('TX on, RX off');
   });
+
+  it('reflects pendingMode in aria-pressed while sending and queued (paused), reverting on failure', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const enq = deferred<QueuedOperation>();
+    const app = deferred<OperationView>();
+    front.enqueueBatch.mockReturnValueOnce(enq.promise);
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const connectedBtn = row.querySelector<HTMLButtonElement>('button[data-mode="connected"]')!;
+    const rxCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // While sending: aria-pressed reflects pendingMode without mutating observed data-mode.
+    rxCutBtn.click();
+    expect(row.dataset['mode']).toBe('connected');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // While queued (e.g. paused waiting for next ECU step): aria-pressed remains on rx-cut.
+    enq.resolve({ session: 'r1', seq: 11, applied: () => app.promise });
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('queued');
+    expect(row.dataset['mode']).toBe('connected');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Failure clears pendingMode so aria-pressed reverts to observed mode.
+    app.reject(new WriteError('failed', 'step rejected', 'invalid'));
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('failed');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('handles overlapping queued clicks cleanly, allows reverting to observed mode, and preserves newer pendingMode', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const enq1 = deferred<QueuedOperation>();
+    const app1 = deferred<OperationView>();
+    const enq2 = deferred<QueuedOperation>();
+    const app2 = deferred<OperationView>();
+    const enq3 = deferred<QueuedOperation>();
+    const enq4 = deferred<QueuedOperation>();
+    const app4 = deferred<OperationView>();
+    front.enqueueBatch
+      .mockReturnValueOnce(enq1.promise)
+      .mockReturnValueOnce(enq2.promise)
+      .mockReturnValueOnce(enq3.promise)
+      .mockReturnValueOnce(enq4.promise);
+
+    const part = await mount(front);
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const connectedBtn = row.querySelector<HTMLButtonElement>('button[data-mode="connected"]')!;
+    const rxCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    const txCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="tx-cut"]')!;
+    const discBtn = row.querySelector<HTMLButtonElement>('button[data-mode="disconnected"]')!;
+
+    // Queue write #1 (rx-cut).
+    rxCutBtn.click();
+    enq1.resolve({ session: 'r1', seq: 1, applied: () => app1.promise });
+    await settle();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Duplicate click matching queued tail rx-cut is suppressed.
+    rxCutBtn.click();
+    await settle();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+
+    // Reverting to observed mode (connected) supersedes queued rx-cut.
+    connectedBtn.click();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(2);
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+    enq2.resolve({ session: 'r1', seq: 2, applied: () => app2.promise });
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('queued');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Write #1 settles first: #2 is still queued, so status stays queued and connected stays pressed.
+    app1.resolve({
+      session: 'r1',
+      seq: 1,
+      state: 'applied',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          appliedAtMs: 110,
+          late: false,
+          reason: null,
+          appliedWrites: 3,
+          failedWrite: null,
+        },
+      },
+    });
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('queued');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(results).toHaveLength(1);
+
+    // Write #3 (disconnected) fails during enqueue: preserves #2's queued pendingMode (connected).
+    discBtn.click();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(3);
+    expect(discBtn.getAttribute('aria-pressed')).toBe('true');
+    enq3.reject(new WriteError('refused', 'busy', 'write-busy'));
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('failed');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(discBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Queue write #4 (tx-cut), then settle #2: tx-cut stays pressed while #4 is still queued.
+    txCutBtn.click();
+    enq4.resolve({ session: 'r1', seq: 4, applied: () => app4.promise });
+    await settle();
+    app2.resolve({
+      session: 'r1',
+      seq: 2,
+      state: 'applied',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          appliedAtMs: 120,
+          late: false,
+          reason: null,
+          appliedWrites: 3,
+          failedWrite: null,
+        },
+      },
+    });
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('queued');
+    expect(txCutBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Write #4 settles: pendingMode clears back to observed mode (connected).
+    app4.resolve({
+      session: 'r1',
+      seq: 4,
+      state: 'applied',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          appliedAtMs: 130,
+          late: false,
+          reason: null,
+          appliedWrites: 3,
+          failedWrite: null,
+        },
+      },
+    });
+    await settle();
+    expect(txCutBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('requires link=online for live watch, blocks run=starting and ended session, and guards re-entrant removal', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    expect(front.watchCalls).toHaveLength(1);
+    expect(row.dataset['mode']).toBe('connected');
+
+    // Disconnect -> offline closes watch; reconnecting (link='connecting') suppresses pre-sync watch reopening.
+    front.cells.status.patch({ link: 'offline' });
+    expect(row.dataset['mode']).toBe('unknown');
+    front.cells.status.patch({ link: 'connecting' });
+    expect(row.dataset['mode']).toBe('unknown');
+    expect(row.dataset['canWrite']).toBe('false');
+    expect(row.dataset['reason']).toBe('connecting');
+    expect(front.watchCalls).toHaveLength(1);
+
+    // Syncing back online reopens watch cleanly.
+    front.cells.status.patch({ link: 'online' });
+    expect(front.watchCalls).toHaveLength(2);
+    expect(row.dataset['mode']).toBe('connected');
+
+    // run='starting' blocks writes as not-ready and closes live display.
+    front.cells.status.patch({ run: 'starting' });
+    expect(row.dataset['mode']).toBe('unknown');
+    expect(row.dataset['canWrite']).toBe('false');
+    expect(row.dataset['reason']).toBe('not-ready');
+    row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!.click();
+    expect(front.enqueueBatch).not.toHaveBeenCalled();
+
+    // Back to running, then session.state='ended' blocks as ended even before variables.status transitions.
+    front.cells.status.patch({ run: 'running' });
+    expect(row.dataset['canWrite']).toBe('true');
+    front.cells.session.set({ state: 'ended' } as unknown as SessionView);
+    expect(row.dataset['mode']).toBe('unknown');
+    expect(row.dataset['canWrite']).toBe('false');
+    expect(row.dataset['reason']).toBe('ended');
+
+    // Re-entrant removal inside vsil-write-queued does not throw or emit post-close events.
+    front.cells.session.set({
+      state: 'running',
+      launcherState: {
+        rev: 1,
+        allowed: { write: { ok: true, reason: null, message: null, caution: null } },
+      },
+    } as unknown as SessionView);
+    const enq = deferred<QueuedOperation>();
+    const appliedSpy = vi.fn(async () => {
+      throw new Error('should not be awaited after removal');
+    });
+    front.enqueueBatch.mockReturnValueOnce(enq.promise);
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-queued', () => part.remove());
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!.click();
+    enq.resolve({ session: 'r1', seq: 9, applied: appliedSpy });
+    await settle();
+    expect(appliedSpy).not.toHaveBeenCalled();
+    expect(results).toEqual([]);
+    expect(front.subscriptions()).toBe(0);
+  });
+
+  it('re-seeds fresh watch values on a live session boundary change without resurrecting stale values across double resets', async () => {
+    const front = fakeFront();
+    const peer = busPeer('Engine', ['CAN1']);
+    const r1Values: WatchValues = {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(false),
+      },
+    };
+    startRunning(front, [peer], r1Values);
+
+    let currentWatchValues: WatchValues = r1Values;
+    const origWatch = front.low.variables.watch;
+    front.low.variables.watch = (refs, options) => {
+      const w = origWatch(refs, options);
+      return {
+        ...w,
+        values: {
+          get: () => currentWatchValues,
+          subscribe: w.values.subscribe,
+        },
+      };
+    };
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    expect(row.dataset['mode']).toBe('rx-cut');
+
+    // Consecutive live session switches r1 -> r2 -> r3 while watch still returns r1Values must stay unknown.
+    front.cells.variablesState.patch({ session: 'r2' });
+    expect(row.dataset['mode']).toBe('unknown');
+    front.cells.variablesState.patch({ session: 'r3' });
+    expect(row.dataset['mode']).toBe('unknown');
+
+    // Switch to r4 with fresh values already present in activeWatch.values -> immediately re-seeds.
+    currentWatchValues = {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(false),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    };
+    front.cells.variablesState.patch({ session: 'r4' });
+    expect(row.dataset['mode']).toBe('disconnected');
+  });
+
+  it('blocks writes with reason=unsupported when session.launcherState is null and opens no pre-sync watch when mounted connecting', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+    front.cells.status.patch({ link: 'connecting' });
+    front.cells.session.set({
+      state: 'running',
+      launcherState: null,
+    } as unknown as SessionView);
+
+    const part = await mount(front);
+    expect(front.watchCalls).toHaveLength(0);
+
+    // Once synced online, watch opens, but launcherState === null still blocks writes as unsupported.
+    front.cells.status.patch({ link: 'online' });
+    expect(front.watchCalls).toHaveLength(1);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const rxCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    expect(row.dataset['canWrite']).toBe('false');
+    expect(row.dataset['reason']).toBe('unsupported');
+    expect(rxCutBtn.getAttribute('aria-disabled')).toBe('true');
+    rxCutBtn.click();
+    expect(front.enqueueBatch).not.toHaveBeenCalled();
+  });
 });

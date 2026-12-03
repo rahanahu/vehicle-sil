@@ -801,10 +801,9 @@ describe('variable widgets', () => {
     ]);
     fixture.detectChanges();
     fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
     await deliver(
       fixture,
-      hello('ready', '1'),
-      synced('1'),
       values(100, false, {
         'ecu.connected': true,
         'ecu.bus.CAN1.connected': true,
@@ -905,10 +904,9 @@ describe('variable widgets', () => {
     ]);
     fixture.detectChanges();
     fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
     await deliver(
       fixture,
-      hello('ready', '1'),
-      synced('1'),
       values(100, false, {
         'ecu.bus.CAN1.connected': true,
         'ecu.bus.CAN1.tx': true,
@@ -939,5 +937,397 @@ describe('variable widgets', () => {
     expect(text(fixture, 'bus-gate-status')).toContain('RX遮断 (TX維持)');
     expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: 接続');
     expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: 遮断');
+  });
+
+  it('BusGates matches block priority, closes watch when not live or hidden, suppresses pre-sync reconnect watch, and resets on instance change', async () => {
+    const visible = TestBed.inject(Visibility) as unknown as VisibleNow;
+    const fixture = TestBed.createComponent(BusGates);
+    const readOnlyGate = {
+      peer: 'Engine',
+      peerConnected: true,
+      network: 'CAN1',
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      connected: 'ecu.bus.CAN1.connected',
+      tx: 'ecu.bus.CAN1.tx',
+      rx: 'ecu.bus.CAN1.rx',
+      complete: true,
+      writable: false,
+    };
+    fixture.componentRef.setInput('gates', [readOnlyGate]);
+    fixture.detectChanges();
+
+    // 1. Connecting link takes priority over read-only with localized connecting message and no watch opened yet.
+    expect(text(fixture, 'bus-gate-block')).toContain('サーバーと揃うまで、操作できません');
+    expect(
+      fake.sockets[0].sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ),
+    ).toHaveLength(0);
+
+    // Opening socket and delivering hello BEFORE synced stays connecting (non-live display and 0 watches).
+    fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'));
+    expect(text(fixture, 'bus-gate-block')).toContain('サーバーと揃うまで、操作できません');
+    expect(text(fixture, 'bus-gate-status')).toContain('状態未取得');
+    expect(
+      fake.sockets[0].sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ),
+    ).toHaveLength(0);
+
+    // Syncing online opens watch and displays live readings; read-only stays disabled with quiet block text.
+    await deliver(fixture, synced('1'));
+    await deliver(
+      fixture,
+      values(100, false, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+    const firstWatch = fake.sockets[0].sent.find(
+      (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+    ) as { id: number } | undefined;
+    expect(firstWatch).toBeDefined();
+    expect(text(fixture, 'bus-gate-block')).toBe('');
+    expect(text(fixture, 'bus-gate-status')).toContain('接続中');
+    expect(
+      element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-rx-cut"]').getAttribute(
+        'aria-disabled',
+      ),
+    ).toBe('true');
+
+    // 2. Hiding the widget (!visible) closes the active watch immediately; showing reopens it.
+    visible.tell(false);
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(fake.sockets[0].sent).toContainEqual({ type: 'unwatch', id: firstWatch!.id });
+    visible.tell(true);
+    await Promise.resolve();
+    fixture.detectChanges();
+    const watchesAfterShow = fake.sockets[0].sent.filter(
+      (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+    ) as { id: number }[];
+    expect(watchesAfterShow).toHaveLength(2);
+    const secondWatch = watchesAfterShow[1]!;
+
+    // 3. Disconnect closes watch and suppresses pre-sync watch reopening while reconnecting before synced.
+    fake.sockets[0].close();
+    await vi.advanceTimersByTimeAsync(2000);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-status')).toContain('状態未取得');
+    expect(text(fixture, 'bus-gate-block')).toContain('サーバーとの接続が切れている');
+    const reconnectSocket = fake.sockets[fake.sockets.length - 1]!;
+    reconnectSocket.open();
+    reconnectSocket.send({ ...hello('ready', '1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-block')).toContain('サーバーと揃うまで、操作できません');
+    expect(text(fixture, 'bus-gate-status')).toContain('状態未取得');
+    expect(
+      reconnectSocket.sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ),
+    ).toHaveLength(0);
+    reconnectSocket.send({ ...synced('1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    const reconnectWatch = reconnectSocket.sent.find(
+      (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+    ) as { id: number } | undefined;
+    expect(reconnectWatch).toBeDefined();
+
+    // 4. Starting run blocks as not-ready and closes active watch.
+    const startingHello = hello('ready', '1');
+    startingHello.session.launcher_state.phase = 'starting';
+    reconnectSocket.send({ ...startingHello, stream_seq: nextStreamSeq++ });
+    reconnectSocket.send({ ...synced('1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-block')).toContain('いまは書けません');
+    expect(reconnectSocket.sent).toContainEqual({ type: 'unwatch', id: reconnectWatch!.id });
+
+    // Restore running, then ended session reports ended BEFORE read-only and closes watch.
+    reconnectSocket.send({ ...hello('ready', '1'), stream_seq: nextStreamSeq++ });
+    reconnectSocket.send({ ...synced('1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    const watchesBeforeEnd = reconnectSocket.sent.filter(
+      (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+    ) as { id: number }[];
+    const thirdWatch = watchesBeforeEnd[watchesBeforeEnd.length - 1]!;
+    const endedHello = hello('ready', '1');
+    endedHello.session.state = 'ended';
+    endedHello.session.launcher.running = false;
+    reconnectSocket.send({ ...endedHello, stream_seq: nextStreamSeq++ });
+    reconnectSocket.send({ ...synced('1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-block')).toContain('実行が終わった');
+    expect(reconnectSocket.sent).toContainEqual({ type: 'unwatch', id: thirdWatch.id });
+
+    // 5. Token rejection distinguishes 'rejected' from generic 'disconnected'.
+    reconnectSocket.send({
+      type: 'error',
+      run_id: null,
+      code: 'unauthorized',
+      message: 'bad token',
+      detail: null,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-block')).toContain('refused the token');
+    expect(text(fixture, 'bus-gate-block')).not.toContain('サーバーとの接続が切れている');
+    expect(secondWatch.id).toBeGreaterThan(firstWatch!.id);
+  });
+
+  it('BusGates distinguishes incompatible protocol and resets pending writes on instance change while retaining writes across gates filter', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    const can1Gate = {
+      peer: 'Engine',
+      peerConnected: true,
+      network: 'CAN1',
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      connected: 'ecu.bus.CAN1.connected',
+      tx: 'ecu.bus.CAN1.tx',
+      rx: 'ecu.bus.CAN1.rx',
+      complete: true,
+      writable: true,
+    };
+    fixture.componentRef.setInput('gates', [can1Gate]);
+    fixture.detectChanges();
+    fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
+    await deliver(
+      fixture,
+      values(100, true, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    // Queue a write on CAN1, then hide CAN1 via gates filter and restore it -> in-flight write is retained.
+    element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-rx-cut"]').click();
+    fixture.detectChanges();
+    const req1 = writes();
+    expect(req1).toHaveLength(1);
+    req1[0].flush({ run_id: '1', operation: 31 });
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-write')).toContain('受け付けました');
+
+    fixture.componentRef.setInput('gates', []);
+    fixture.detectChanges();
+    fixture.componentRef.setInput('gates', [can1Gate]);
+    fixture.detectChanges();
+    expect(
+      element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-rx-cut"]').getAttribute(
+        'aria-pressed',
+      ),
+    ).toBe('true');
+    expect(text(fixture, 'bus-gate-write')).toContain('受け付けました');
+
+    // Server instance change (even with same run_id) cleanly resets pending write state.
+    const nextInstanceHello = hello('ready', '1');
+    nextInstanceHello.instance = 'y';
+    await deliver(fixture, nextInstanceHello, synced('1'));
+    expect(text(fixture, 'bus-gate-write')).toBe('');
+
+    // Protocol incompatibility is distinguished from generic disconnect.
+    const badProto = hello('ready', '1');
+    badProto.vehicle_sil_gui = 999;
+    await deliver(fixture, badProto);
+    expect(text(fixture, 'bus-gate-block')).toContain('protocol');
+    expect(text(fixture, 'bus-gate-block')).not.toContain('サーバーとの接続が切れている');
+  });
+
+  it('BusGates ignores rapid synchronous double-clicks while busy, suppresses duplicate queued tail, allows reverting to observed mode, and preserves newer pendingMode', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [
+      {
+        peer: 'Engine',
+        peerConnected: true,
+        network: 'CAN1',
+        hasEcuConnected: true,
+        ecuConnectedWritable: true,
+        connected: 'ecu.bus.CAN1.connected',
+        tx: 'ecu.bus.CAN1.tx',
+        rx: 'ecu.bus.CAN1.rx',
+        complete: true,
+        writable: true,
+      },
+    ]);
+    fixture.detectChanges();
+    fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
+    await deliver(
+      fixture,
+      values(100, true, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    const connectedBtn = element<HTMLButtonElement>(
+      fixture,
+      '[data-testid="bus-gate-mode-connected"]',
+    );
+    const rxBtn = element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-rx-cut"]');
+    const txBtn = element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-tx-cut"]');
+    const discBtn = element<HTMLButtonElement>(
+      fixture,
+      '[data-testid="bus-gate-mode-disconnected"]',
+    );
+
+    // Rapid synchronous double-click before detectChanges(): second click is ignored while busy.
+    rxBtn.click();
+    txBtn.click();
+    fixture.detectChanges();
+    const req1 = writes();
+    expect(req1).toHaveLength(1);
+    req1[0].flush({ run_id: '1', operation: 21 });
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(rxBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Re-clicking rx-cut while already queued is suppressed as a no-op.
+    rxBtn.click();
+    fixture.detectChanges();
+    expect(writes()).toHaveLength(0);
+
+    // Clicking connected (the observed mode!) supersedes queued rx-cut.
+    connectedBtn.click();
+    fixture.detectChanges();
+    const req2 = writes();
+    expect(req2).toHaveLength(1);
+    req2[0].flush({ run_id: '1', operation: 22 });
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(text(fixture, 'bus-gate-write')).toContain('受け付けました');
+
+    // Write #1 settles first: #2 is still queued, so connected stays pressed and status stays queued.
+    await deliver(fixture, operation(21, 'applied', true, { applied_at_ms: 110 }));
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(text(fixture, 'bus-gate-write')).toContain('受け付けました');
+
+    // Write #3 (disconnected) fails during enqueue: #2's queued pendingMode (connected) is preserved.
+    discBtn.click();
+    fixture.detectChanges();
+    const req3 = writes();
+    expect(req3).toHaveLength(1);
+    req3[0].flush({ code: 'write-busy', message: 'busy' }, { status: 409, statusText: 'Conflict' });
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-write')).toContain('サーバーが断りました');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(discBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Queue write #4 (tx-cut), settle #2, then destroy component while #4 is in flight (re-entrant safety).
+    txBtn.click();
+    fixture.detectChanges();
+    const req4 = writes();
+    expect(req4).toHaveLength(1);
+    req4[0].flush({ run_id: '1', operation: 24 });
+    await Promise.resolve();
+    fixture.detectChanges();
+    await deliver(fixture, operation(22, 'applied', true, { applied_at_ms: 120 }));
+    expect(txBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(text(fixture, 'bus-gate-write')).toContain('受け付けました');
+
+    fixture.destroy();
+    await deliver(fixture, operation(24, 'applied', true, { applied_at_ms: 130 }));
+  });
+
+  it('BusGates suppresses pre-sync watch when mounted mid-reconnect after hello (before synced) and never resurrects stale values on double live boundary reset', async () => {
+    const first = TestBed.createComponent(BusGates);
+    const gate = {
+      peer: 'Engine',
+      peerConnected: true,
+      network: 'CAN1',
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      connected: 'ecu.bus.CAN1.connected',
+      tx: 'ecu.bus.CAN1.tx',
+      rx: 'ecu.bus.CAN1.rx',
+      complete: true,
+      writable: true,
+    };
+    first.componentRef.setInput('gates', [gate]);
+    first.detectChanges();
+    fake.sockets[0].open();
+    await deliver(first, hello('ready', '1'), synced('1'));
+    first.destroy();
+
+    fake.sockets[0].close();
+    await vi.advanceTimersByTimeAsync(2000);
+    const reconnectSocket = fake.sockets[fake.sockets.length - 1]!;
+
+    // Deliver hello BEFORE mounting BusGates (so Connection has already cleared lastClose, while synced has not arrived).
+    reconnectSocket.open();
+    reconnectSocket.send({ ...hello('ready', '1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [gate]);
+    fixture.detectChanges();
+    await Promise.resolve();
+
+    expect(text(fixture, 'bus-gate-block')).toContain('サーバーと揃うまで、操作できません');
+    expect(
+      reconnectSocket.sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ),
+    ).toHaveLength(0);
+
+    // Once synced arrives, watch opens cleanly and receives live values.
+    reconnectSocket.send({ ...synced('1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    const watchMsg = reconnectSocket.sent.find(
+      (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+    ) as { id: number } | undefined;
+    expect(watchMsg).toBeDefined();
+
+    reconnectSocket.send({
+      ...values(100, false, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': false,
+      }),
+      watch_id: watchMsg!.id,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    const row = element<HTMLLIElement>(fixture, '[data-testid="bus-gate-row"]');
+    expect(row.dataset['mode']).toBe('rx-cut');
+
+    // Consecutive live boundary resets (r1 -> r2 -> r3) while watch still returns r1 values must stay unknown.
+    const activeWatch = (
+      fixture.componentInstance as unknown as { activeWatch: { values: { get: () => unknown } } }
+    ).activeWatch;
+    const staleR1 = activeWatch.values.get();
+    const origGet = activeWatch.values.get;
+    activeWatch.values.get = () => staleR1;
+    reconnectSocket.send({ ...hello('ready', '2'), stream_seq: nextStreamSeq++ });
+    reconnectSocket.send({ ...synced('2'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(row.dataset['mode']).toBe('unknown');
+
+    reconnectSocket.send({ ...hello('ready', '3'), stream_seq: nextStreamSeq++ });
+    reconnectSocket.send({ ...synced('3'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(row.dataset['mode']).toBe('unknown');
+    activeWatch.values.get = origGet;
   });
 });

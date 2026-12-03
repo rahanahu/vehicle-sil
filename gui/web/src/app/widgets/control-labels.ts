@@ -4,6 +4,9 @@ import { Control, OperationName } from '@vehicle-sil/gui-client';
 /** 送った時刻の命令に、ランチャーがまだ答えていない（command の事象が来ていない）。 */
 export const WAITING_TEXT = $localize`送った命令へのランチャーの答えを待っています。`;
 
+/** サーバーと揃うまで操作できないときの文。 */
+export const CONNECTING_TEXT = $localize`サーバーと揃うまで、操作できません。`;
+
 /**
  * 正面の口が言う、操作できない理由（`controls.<op>.reason`）の、画面の言葉。持ち主（ランチャー、GUI サーバー、
  * 接続）の理由の code から引き、op（どの操作の理由か）で言い分ける。表にない code は、理由の英語の文をそのまま出す。
@@ -47,9 +50,7 @@ function screenText(op: OperationName, reason: { code: string; message: string }
     case 'starting':
       return $localize`開始の応答を待っています。`;
     case 'connecting':
-      return op === 'start'
-        ? $localize`サーバーと揃うまで、開始できません。`
-        : $localize`サーバーと揃うまで、操作できません。`;
+      return op === 'start' ? $localize`サーバーと揃うまで、開始できません。` : CONNECTING_TEXT;
     case 'offline':
       return $localize`サーバーとの接続が切れています。つなぎ直したら、もう一度押してください。`;
     case 'busy':
