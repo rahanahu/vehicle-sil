@@ -287,6 +287,114 @@ def test_peers_read_by_different_calls_are_paused_together_only_at_one_time(monk
     asyncio.run(main())
 
 
+def test_disconnected_peer_omitted_snapshot_preserves_sample_standstill_and_throttle(monkeypatch) -> None:
+    advance = install_fake_clock(monkeypatch)
+
+    async def main() -> None:
+        v, source, _ = make()
+        v.on_peers([BODY], [])
+        v.on_synced()
+        source.time = standing(100)
+        source.values = {"Engine": sample(90, 9, rpm=1200), "Body": body(90, 9)}
+        await v.refresh()
+        assert (message(v)["paused"], message(v)["sim_ms"]) == (True, 100)
+        assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1200
+
+        # Engine disconnects: same incarnation keeps peer.sample per protocol, while Hub's GetSnapshot
+        # omits Engine's snapshot (returns None) because the peer is disconnected.
+        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA)], [])
+        source.values["Engine"] = None
+        source.time = standing(110)
+        source.values["Body"] = body(100, 10)
+        v.on_time(standing(110))
+        del source.reads[:]
+        await v.refresh()
+        m = message(v)
+        assert source.reads == [["Engine", "Body"]]
+        assert (m["paused"], m["sim_ms"]) == (True, 110)
+        assert m["peers"]["Engine"]["sample_ms"] == 90
+        assert m["peers"]["Engine"]["values"]["rpm"] == 1200
+        assert m["peers"]["Body"]["sample_ms"] == 100
+
+        # While paused, STANDING_READ_S throttling must hold (no 50 Hz GetSnapshot spam).
+        advance(0.02)
+        await v.refresh()
+        advance(0.02)
+        await v.refresh()
+        assert len(source.reads) == 1
+
+        # Once STANDING_READ_S elapses, a single standstill re-check runs and re-engages the throttle.
+        advance(variables_mod.STANDING_READ_S + 0.05)
+        await v.refresh()
+        assert len(source.reads) == 2
+        assert (message(v)["paused"], message(v)["sim_ms"]) == (True, 110)
+        assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1200
+        advance(0.02)
+        await v.refresh()
+        assert len(source.reads) == 2
+        await v.close()
+    asyncio.run(main())
+
+
+def test_same_incarnation_reconnect_before_sample_preserves_standstill_and_incarnation_guard(monkeypatch) -> None:
+    advance = install_fake_clock(monkeypatch)
+
+    async def main() -> None:
+        v, source, _ = make()
+        v.on_peers([BODY], [])
+        v.on_synced()
+        source.time = standing(100)
+        source.values = {"Engine": sample(90, 9, rpm=1500), "Body": body(90, 9)}
+        await v.refresh()
+        assert (message(v)["paused"], message(v)["sim_ms"]) == (True, 100)
+
+        # Engine disconnects and reconnects under the same incarnation before producing a new sample:
+        # Hub clears has_live_sample so GetSnapshot omits Engine's snapshot (None).
+        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        source.values["Engine"] = None
+        source.time = standing(110)
+        source.values["Body"] = body(100, 10)
+        v.on_time(standing(110))
+        del source.reads[:]
+        await v.refresh()
+        m = message(v)
+        assert source.reads == [["Engine", "Body"]]
+        assert (m["paused"], m["sim_ms"]) == (True, 110)
+        assert m["peers"]["Engine"]["sample_ms"] == 90
+        assert m["peers"]["Engine"]["values"]["rpm"] == 1500
+
+        # Throttled until STANDING_READ_S passes.
+        advance(0.02)
+        await v.refresh()
+        assert len(source.reads) == 1
+
+        # Invalid-incarnation sample arriving from GetSnapshot is still rejected (paused becomes False).
+        source.values["Engine"] = ListSample("wrong-inc", 110 * MS, 1, [0.0, 9999, 0, False, 0, 0.0])
+        advance(variables_mod.STANDING_READ_S + 0.05)
+        await v.refresh()
+        assert message(v)["paused"] is False
+        assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1500
+
+        # Once a valid live sample arrives for the reconnected incarnation, it updates normally and
+        # an unexpected None afterwards (without disconnect/reconnect) still drops paused to False.
+        source.values["Engine"] = sample(110, 11, rpm=1600)
+        await v.refresh()
+        assert (message(v)["paused"], message(v)["peers"]["Engine"]["values"]["rpm"]) == (True, 1600)
+
+        source.values["Engine"] = None
+        advance(variables_mod.STANDING_READ_S + 0.05)
+        await v.refresh()
+        assert message(v)["paused"] is False
+
+        # Direct same-incarnation re-announcement (True -> True link replacement before sample) also holds standstill.
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        await v.refresh()
+        assert (message(v)["paused"], message(v)["peers"]["Engine"]["values"]["rpm"]) == (True, 1600)
+        await v.close()
+    asyncio.run(main())
+
+
 def test_a_command_passed_on_ends_paused_until_it_is_read_again() -> None:
     async def main() -> None:
         v, source, _ = make()

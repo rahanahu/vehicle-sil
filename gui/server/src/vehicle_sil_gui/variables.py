@@ -157,6 +157,9 @@ class Variables:
         self._last: tuple[bool, int] | None = None  # the last read: (standing, the time)
         self._per_call: int | None = None  # at most this many peers in one call (None: any): more did not fit
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
+        # Peers whose retained `peer.sample` (same incarnation) predates a disconnect or same-incarnation
+        # re-announcement: the Hub may omit `snapshot` (`sample is None`) until a new live sample arrives.
+        self._awaiting_live_sample: set[str] = set()
         self._read_failures = 0  # reads in a row that gave nothing
         self.was_ready = False
         self._schema_timer: asyncio.TimerHandle | None = None
@@ -308,6 +311,7 @@ class Variables:
         for name in removed:
             self.peers.pop(name, None)
             self._too_large.discard(name)
+            self._awaiting_live_sample.discard(name)
             self._told_availability.pop(name, None)
             if self._since_lost is not None:
                 self._since_lost.discard(name)
@@ -315,10 +319,12 @@ class Variables:
             if not isinstance(info.name, str) or not 0 < len(info.name) <= self.limits.name_chars:
                 continue
             peer = self.peers.get(info.name)
+            was_existing = peer is not None
             if peer is None:
                 if len(self.peers) >= self.limits.peers:
                     continue
                 peer = self.peers[info.name] = _Peer(info.name)
+            same_incarnation = was_existing and peer.incarnation == info.incarnation
             if peer.incarnation != info.incarnation:  # another process under the name: its values are not these
                 peer.sample, peer.decoded, peer.read = None, None, None
                 # nor its availability: it starts from what it declares, or from what the source told of it already
@@ -326,8 +332,13 @@ class Variables:
                 peer.states = list(told[1]) if told is not None and told[0] == info.incarnation else None
                 peer.version += 1
                 self._too_large.discard(peer.name)
+                self._awaiting_live_sample.discard(peer.name)
             peer.incarnation, peer.connected = info.incarnation, info.connected
             self._take_schema(peer, info.variables)
+            if same_incarnation and peer.sample is not None:
+                self._awaiting_live_sample.add(peer.name)
+            elif peer.sample is None:
+                self._awaiting_live_sample.discard(peer.name)
             peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
                              for v in info.variables]
             show_peer_availability(peer)
@@ -392,6 +403,7 @@ class Variables:
             return None
         peer.sample, peer.decoded = sample, None
         peer.version += 1
+        self._awaiting_live_sample.discard(name)
         return peer
 
     # ---- reading from the source. Everything that asks the source for values or for their time goes through
@@ -494,10 +506,16 @@ class Variables:
             if sample is not None:
                 self._take_sample(name, sample)
             # The read speaks for the peer only if what is kept is what was read (not when the sample was not
-            # taken: another incarnation or schema than the one known here).
+            # taken: another incarnation or schema than the one known here). When the Hub omits `snapshot`
+            # (`sample is None`) for a disconnected peer or a same-incarnation reconnect before its first live
+            # sample, `peer.sample` keeps the last known values and the read still stands for this peer.
             mine = peer.sample
-            same = mine is None if sample is None else mine is not None and \
-                (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
+            if sample is None:
+                same = mine is None or not peer.connected or name in self._awaiting_live_sample
+            else:
+                same = mine is not None and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
+                if same:
+                    self._awaiting_live_sample.discard(name)
             peer.read = read if same else None
 
     def _stands(self, read: _Read | None) -> bool:

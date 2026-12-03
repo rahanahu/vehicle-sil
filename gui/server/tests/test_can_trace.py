@@ -774,6 +774,70 @@ def test_can_trace_store_canonical_seqs_query_and_buckets() -> None:
     assert sum(item["count"] for item in b["buckets"]) == 3
 
 
+def test_can_trace_store_can_summary_accounts_queue_and_stream_drops_per_network() -> None:
+    from vehicle_sil_gui import contracts as C
+
+    # Regression for C-4: 1..500 received -> 200 stream drops on CAN0 -> 701..1000 received
+    store = CanTraceStore(record_can=True, supported=True)
+    store.on_status("recording", ["CAN0"])
+    store.add_batch(
+        ["CAN0"],
+        [[float(i), 0, 0x100, 0, 1, "AA"] for i in range(1, 501)],
+        seqs=list(range(1, 501)),
+    )
+    store.add_dropped({}, {"CAN0": 200}, {})
+    store.add_batch(
+        ["CAN0"],
+        [[float(i), 0, 0x100, 0, 1, "BB"] for i in range(701, 1001)],
+        seqs=list(range(701, 1001)),
+    )
+
+    summary = store.can_summary()
+    C.CanRunSummaryResponse.model_validate(summary)
+    ret = summary["retention"]
+    assert ret["total_frames"] == 1000
+    assert ret["retained_frames"] == 800
+    assert ret["dropped_frames"] == 200
+    assert len(summary["networks"]) == 1
+    net0 = summary["networks"][0]
+    assert net0["name"] == "CAN0"
+    assert net0["dropped_frames"] == 200
+    assert net0["total_frames"] == 1000  # 800 retained + 200 dropped == retention.total_frames
+
+    # Multi-network mixed queue, stream, buffer, untimed, and trailing drops
+    mixed = CanTraceStore(
+        record_can=True,
+        supported=True,
+        limits=CanLimits(max_frames=100, max_frames_per_network=8),
+    )
+    mixed.on_status("recording", ["CAN0", "CAN1"])
+    mixed.add_batch(
+        ["CAN0", "CAN1"],
+        [[float(i), 0, 0x100, 0, 1, "01"] for i in range(1, 11)]
+        + [[float(i), 1, 0x200, 0, 1, "02"] for i in range(11, 16)],
+        seqs=list(range(1, 16)),
+    )
+    # CAN0: 10 arrived -> 8 retained, 2 buffer evicted; CAN1: 5 arrived -> 5 retained
+    # Add trailing queue/stream/untimed drops with no subsequent batch
+    mixed.add_dropped({"CAN0": 5, "CAN1": 7}, {"CAN0": 3}, {"CAN0": 4, "CAN1": 1})
+
+    mixed_summary = mixed.can_summary()
+    C.CanRunSummaryResponse.model_validate(mixed_summary)
+    mret = mixed_summary["retention"]
+    by_net = {n["name"]: n for n in mixed_summary["networks"]}
+    assert by_net["CAN0"]["dropped_frames"] == 10  # 2 buffer + 5 queue + 3 stream
+    assert by_net["CAN0"]["total_frames"] == 18  # 8 retained + 10 dropped (untimed excluded)
+    assert by_net["CAN0"]["untimed_dropped"] == 4
+    assert by_net["CAN1"]["dropped_frames"] == 7  # 7 queue
+    assert by_net["CAN1"]["total_frames"] == 12  # 5 retained + 7 dropped (untimed excluded)
+    assert by_net["CAN1"]["untimed_dropped"] == 1
+    assert mret["retained_frames"] == 13
+    assert mret["dropped_frames"] == 17
+    assert mret["total_frames"] == 30
+    assert mret["untimed_dropped"] == 5
+    assert sum(n["total_frames"] for n in mixed_summary["networks"]) == mret["total_frames"]
+
+
 def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path) -> None:
     from test_timelines import _write_minimal_canlog
     from vehicle_sil_gui import contracts as C

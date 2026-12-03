@@ -164,7 +164,6 @@ class CanTraceStore:
         self._drop_stream = 0
         self._drop_untimed = 0
         self._drop_buffer = 0
-        self._net_total: dict[str, int] = {}
         self._net_drops: dict[str, _NetDrops] = {}
 
     @property
@@ -271,7 +270,6 @@ class CanTraceStore:
                 self._latest_seq += 1
                 self._total_frames += 1
                 seq = self._latest_seq
-            self._net_total[net_name] = self._net_total.get(net_name, 0) + 1
             est_bytes = _FRAME_OVERHEAD_BYTES + len(data_hex)
 
             if max_frames <= 0 or max_per_net <= 0 or est_bytes > max_bytes:
@@ -447,15 +445,16 @@ class CanTraceStore:
         latest_ns = int(round(latest_ms * _NS_PER_MS)) if latest_ms is not None else None
         retained = len(self._frames)
         dropped = max(0, self._total_frames - retained, self._drop_buffer + self._drop_queue + self._drop_stream)
+        total_frames = max(self._total_frames, retained + dropped)
         return {
-            "available": self.state != "off" or self._total_frames > 0,
+            "available": self.state != "off" or total_frames > 0,
             "recording": self.state == "recording",
             "closed": self.state == "ended",
             "clean_close": True,
             "max_bytes": self._ring_max_bytes if self._ring_max_bytes is not None else self.limits.max_bytes,
             "retained_bytes": self._bytes,
             "chunk_count": 1 if retained > 0 else 0,
-            "total_frames": self._total_frames,
+            "total_frames": total_frames,
             "retained_frames": retained,
             "dropped_frames": dropped,
             "untimed_dropped": self._drop_untimed,
@@ -470,13 +469,14 @@ class CanTraceStore:
     def can_summary(self) -> dict[str, Any]:
         """Normalized CAN summary matching `CanLogReader.summary()` / `CanRunSummaryResponse`."""
         networks_out: list[dict[str, Any]] = []
-        for net in self._networks:
+        for idx, net in enumerate(self._networks):
             drops = self._net_drops.get(net)
             dropped_frames = (drops.queue + drops.stream + drops.buffer) if drops else 0
             untimed = drops.untimed if drops else 0
+            retained = len(self._by_net[idx])
             networks_out.append({
                 "name": net,
-                "total_frames": self._net_total.get(net, 0),
+                "total_frames": retained + dropped_frames,
                 "dropped_frames": dropped_frames,
                 "untimed_dropped": untimed,
                 "dropped_from_ns": None,
