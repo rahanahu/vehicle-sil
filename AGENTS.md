@@ -127,6 +127,10 @@ These steps are a trial. They are advice: no CI check enforces them, and their e
   - Reuse what exists before you add something.
   - Stop when the request and the constraints are met. Put further improvements in a separate task.
   - When you review, check for unnecessary complexity as well as for what is missing.
+- **Slice PRs by responsibility and contract, not by disjoint files.** Do not split parallel work strictly by layer or non-overlapping files when a fix spans layers; use cross-layer or ordered dependent PRs so parallel convenience never distorts system boundaries.
+- **Establish truth upstream instead of guessing downstream.** Have the owning layer (for example, C++ simulation/control for virtual time, peer liveness, and settle semantics; server or log readers for retention state) publish authoritative facts rather than compensating with downstream heuristics, polling, or shadow state machines.
+- **Reuse existing C++ implementations for heavy data work.** Keep heavy CAN-log analytics, scanning, and diffs in existing C++ implementations (or C++ CLI accelerators / compact streaming paths), leaving the Python SDK and GUI server focused on API translation, orchestration, and transport—while keeping bare-Python startup paths (such as `timelines.py` under `template.get_tools`) free of eager heavy dependencies.
+- **Fix view bugs on existing state boundaries before inventing controllers.** Extend or unify `gui/client` and Angular UI behavior directly on existing models (`Front`, `WriteBlock`, `@vehicle-sil/gui-client`) rather than introducing shadow view-controller abstractions.
 - **Placement note.** For a `feat` or `refactor`, record this line in the local plan or working notes; do not copy placement notes into the pull request description. If the type changes while you work (a `fix` turns into a `feat`), write it then. When the change reads or interprets data that another place already reads, you can add a second line that names those readers and the way you looked (search terms, code-map page).
 
   ```text
