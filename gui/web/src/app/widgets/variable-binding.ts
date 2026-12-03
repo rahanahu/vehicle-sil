@@ -26,7 +26,7 @@ import {
 import { GUI_CLIENT } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { VALUE_WORDS } from './labels';
-import { formatValue } from './variable-state';
+import { formatValue, sameEditableSchema } from './variable-state';
 import { Visibility } from './visibility';
 
 export type { WriteValue } from '@vehicle-sil/gui-client';
@@ -96,6 +96,9 @@ export interface VariableBinding {
 let nextId = 0;
 
 const sameRef = (a: VariableRef, b: VariableRef) => a.peer === b.peer && a.name === b.name;
+/** 変数全体に掛かる書けない理由か（部品固有の `no-range` / `no-value` を除く）。 */
+const isSharedBlock = (block: WriteBlock | null): boolean =>
+  block !== null && block !== 'no-range' && block !== 'no-value';
 
 /**
  * 部品と変数をつなぐ。部品のコンポーネントの field の初期化で呼ぶ（注入の文脈が要る。部品が壊れるとつながりを
@@ -142,21 +145,22 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
       }),
     );
     const initial = opened.state.get();
-    let wasBlocked = initial.block !== null;
+    let wasBlocked = isSharedBlock(initial.block);
+    let lastInfo = initial.info;
     const stop = opened.state.subscribe((next) => {
       state.set(next);
-      const blocked = next.block !== null;
+      const blocked = isSharedBlock(next.block);
       const becameBlocked = blocked && !wasBlocked;
+      const schemaChanged = !sameEditableSchema(lastInfo, next.info);
       wasBlocked = blocked;
-      if (becameBlocked) opened.clearInvalid();
+      lastInfo = next.info;
+      if (becameBlocked || schemaChanged) opened.clearInvalid();
     });
     bound.set(opened);
     state.set(initial);
     // すでに変数全体が書けない状態（部品固有の no-range / no-value を除く）で結び直した場合は、
     // 以前の未送信エラー（invalid）を残さない
-    if (initial.block !== null && initial.block !== 'no-range' && initial.block !== 'no-value') {
-      opened.clearInvalid();
-    }
+    if (wasBlocked) opened.clearInvalid();
     onCleanup(() => {
       stop();
       opened.close();

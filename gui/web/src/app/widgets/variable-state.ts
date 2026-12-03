@@ -62,7 +62,10 @@ interface DraftResetKey {
  * Compares editing-relevant schema fields structurally so unrelated same-run `type: "variables"`
  * updates (which allocate fresh `VariableInfo` objects) do not wipe uncommitted drafts.
  */
-function sameEditableSchema(a: VariableInfo | undefined, b: VariableInfo | undefined): boolean {
+export function sameEditableSchema(
+  a: VariableInfo | undefined,
+  b: VariableInfo | undefined,
+): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return (

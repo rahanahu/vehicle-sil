@@ -1,17 +1,40 @@
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
-import { Type } from '@angular/core';
+import { Component, Type, input, viewChild } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { BATCH_MS, VariableRef } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
-import { provideVisibleNow } from '../testing/visible-now';
+import { VisibleNow, provideVisibleNow } from '../testing/visible-now';
 import { numberProblemText } from './labels';
 import { NumberWidget } from './number-widget';
 import { SliderWidget } from './slider-widget';
+import { bindVariable } from './variable-binding';
 import { parseNumber } from './variable-state';
 import { Visibility } from './visibility';
+
+@Component({
+  selector: 'app-test-needs-value-sibling',
+  template: '',
+})
+class NeedsValueSibling {
+  readonly ref = input.required<VariableRef>();
+  readonly variable = bindVariable(this.ref, { needsValue: true });
+}
+
+@Component({
+  selector: 'app-test-number-with-sibling',
+  imports: [NumberWidget, NeedsValueSibling],
+  template: `
+    <app-number-widget [ref]="ref()" />
+    <app-test-needs-value-sibling [ref]="ref()" />
+  `,
+})
+class NumberWithNeedsValueSiblingHost {
+  readonly ref = input.required<VariableRef>();
+  readonly sibling = viewChild.required(NeedsValueSibling);
+}
 
 const variable = (name: string, fields: object = {}) => ({
   name,
@@ -489,5 +512,72 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     sliderFixture.detectChanges();
     expect(numField.value).toBe('42');
     expect(sliderField.value).toBe('');
+  });
+
+  it('clears stale invalid status on mid-run editable schema changes while preserving it on unrelated updates and sibling no-value transitions', async () => {
+    const fixture = await render(NumberWithNeedsValueSiblingHost, 'engine.demand');
+    const sibling = fixture.componentInstance.sibling();
+
+    // Deliver a live reading so the needsValue sibling transitions from no-value to unblocked
+    await deliver(fixture, values(100, { 'engine.demand': 20 }));
+    expect(sibling.variable.block()).toBeNull();
+
+    // Submit out-of-range value (> max=100) on NumberWidget
+    const field = element<HTMLInputElement>(fixture, 'input[data-testid="widget-control"]');
+    field.value = '150';
+    field.dispatchEvent(new Event('input'));
+    field.form!.requestSubmit();
+    fixture.detectChanges();
+    expect(text(fixture, 'widget-error')).toBe('✗ 100 以下にしてください');
+
+    // Hiding the needsValue sibling moves its block null -> 'no-value', which must NOT clear
+    // the shared invalid status on the visible NumberWidget
+    const visibility = TestBed.inject(Visibility) as unknown as VisibleNow;
+    visibility.tell(false);
+    fixture.detectChanges();
+    expect(sibling.variable.block()).toBe('no-value');
+    expect(text(fixture, 'widget-error')).toBe('✗ 100 以下にしてください');
+
+    // Unrelated same-run variables broadcast (unchanged editable schema) preserves invalid status
+    await deliver(fixture, {
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        state: 'ready',
+        reason: null,
+        peers: [{ name: 'Engine', connected: true, variables: SCHEMA.map((v) => ({ ...v })) }],
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
+    });
+    expect(text(fixture, 'widget-error')).toBe('✗ 100 以下にしてください');
+
+    // Actual mid-run editable schema change (max 100 -> 200 while staying unblocked) clears both
+    // the draft and the stale invalid status from the old bounds
+    await deliver(fixture, {
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        state: 'ready',
+        reason: null,
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            variables: SCHEMA.map((v) =>
+              v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
+            ),
+          },
+        ],
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
+    });
+    expect(field.value).toBe('');
+    expect(text(fixture, 'widget-error')).toBe('');
   });
 });
