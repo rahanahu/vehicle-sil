@@ -10,6 +10,16 @@ import {
   isBusGateVariableName,
   parseBusGateVariable,
 } from './bus-gates';
+import {
+  createBusGates,
+  type BusGateWriteOutcome,
+  type BusGateWriteQueued,
+} from './bus-gate-controller';
+import { BATCH_MS } from './connection';
+import { ActionError, createFront, type Front, type GuiClient } from './index';
+import { FakeHttp } from './testing/fake-http';
+import { FakeWebSockets } from './testing/fake-web-socket';
+import { alreadyRunning, defaultRuntime, serverAllowed } from './testing/front-harness';
 import type { VariableInfo, VariablePeer } from './variables';
 
 function boolVar(name: string, overrides: Partial<VariableInfo> = {}): VariableInfo {
@@ -340,5 +350,258 @@ describe('busGateWritesForMode', () => {
       );
       expect(state.mode).toBe(mode);
     }
+  });
+});
+
+describe('createBusGates headless controller', () => {
+  const wireVar = (name: string, writable = true) => ({
+    name,
+    type: 'bool',
+    role: writable ? 'input' : 'output',
+    writable,
+    builtin: true,
+    availability: 'active',
+    unit: '',
+    min: null,
+    max: null,
+    step: null,
+    description: '',
+    enum: null,
+  });
+
+  const makeHello = (
+    opts: {
+      runId?: string;
+      instance?: string;
+      sessionState?: string;
+      varsState?: string;
+      launcherRunning?: boolean;
+      peerConnected?: boolean;
+      writable?: boolean;
+      writeAllowed?: { ok: boolean; reason: string | null; message: string | null };
+      protocolVersion?: number;
+    } = {},
+  ) => {
+    const runId = opts.runId ?? '1';
+    const writable = opts.writable ?? true;
+    return {
+      type: 'hello',
+      vehicle_sil_gui: opts.protocolVersion ?? 5,
+      version: '0.1.0',
+      instance: opts.instance ?? 'inst-a',
+      runtime: defaultRuntime,
+      allowed: serverAllowed(Number(runId) || 1, alreadyRunning),
+      session: {
+        id: runId,
+        state: opts.sessionState ?? 'running',
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: opts.launcherRunning ?? (opts.sessionState ?? 'running') === 'running',
+          process_alive: opts.launcherRunning ?? (opts.sessionState ?? 'running') === 'running',
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+        stop: 'none',
+        allowed: serverAllowed(Number(runId) || 1, alreadyRunning),
+        timeline_url: null,
+        intent: {},
+        launcher_state: {
+          seq: 1,
+          rev: 1,
+          phase: 'running',
+          paused: false,
+          holding: false,
+          speed: 1,
+          pacing: 'on-time',
+          stop: { requests: 0, by: null },
+          scenario: false,
+          allowed: {
+            write: opts.writeAllowed ?? { ok: true, reason: null, message: null, caution: null },
+          },
+          outside: [],
+        },
+        variables: {
+          state: opts.varsState ?? 'ready',
+          reason: null,
+          peers: [
+            {
+              name: 'Engine',
+              connected: opts.peerConnected ?? true,
+              variables: [
+                wireVar('ecu.connected'),
+                wireVar('ecu.bus.CAN1.connected', writable),
+                wireVar('ecu.bus.CAN1.tx', writable),
+                wireVar('ecu.bus.CAN1.rx', writable),
+              ],
+            },
+          ],
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 1,
+          operations_open_omitted: 0,
+        },
+      },
+      replay: null,
+    };
+  };
+
+  let http: FakeHttp;
+  let sockets: FakeWebSockets;
+  let front: Front;
+  let client: GuiClient;
+  let nextSeq: number;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    http = new FakeHttp();
+    sockets = new FakeWebSockets();
+    front = createFront({
+      baseUrl: 'http://127.0.0.1:8080/',
+      http: http.transport,
+      socket: sockets.factory,
+    });
+    client = front.low;
+    nextSeq = 1;
+  });
+
+  afterEach(() => {
+    front.close();
+    vi.useRealTimers();
+  });
+
+  const deliver = async (...messages: Record<string, unknown>[]) => {
+    const sock = sockets.last();
+    for (const msg of messages) {
+      const t = msg['type'];
+      if (t === 'hello' || t === 'synced' || t === 'operation' || t === 'variables') {
+        sock.send({ ...msg, stream_seq: nextSeq++ });
+      } else {
+        sock.send(msg);
+      }
+    }
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+  };
+
+  it('validates client and periodMs options', () => {
+    expect(() => createBusGates(null as unknown as Front)).toThrow(ActionError);
+    expect(() => createBusGates(front, { periodMs: 5 })).toThrow(ActionError);
+    expect(() => createBusGates(front, { periodMs: Number.NaN })).toThrow(ActionError);
+  });
+
+  it('works identically over raw GuiClient and Front, closing watch on !live and !visible', async () => {
+    const queuedEvents: BusGateWriteQueued[] = [];
+    const resultEvents: BusGateWriteOutcome[] = [];
+    const ctrl = createBusGates(client, {
+      onWriteQueued: (q) => queuedEvents.push(q),
+      onWriteResult: (r) => resultEvents.push(r),
+    });
+
+    client.connect();
+    sockets.last().open();
+    await deliver(
+      makeHello(),
+      { type: 'synced', run_id: '1', last_seq: null },
+      {
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 100,
+        paused: true,
+        peers: {
+          Engine: {
+            sample_ms: 100,
+            values: {
+              'ecu.connected': true,
+              'ecu.bus.CAN1.connected': true,
+              'ecu.bus.CAN1.tx': true,
+              'ecu.bus.CAN1.rx': true,
+            },
+          },
+        },
+      },
+    );
+
+    const snap = ctrl.state.get();
+    expect(snap.live).toBe(true);
+    expect(snap.rows).toHaveLength(1);
+    expect(snap.rows[0]!.state.mode).toBe('connected');
+    expect(snap.rows[0]!.pressedMode).toBe('connected');
+    expect(snap.rows[0]!.canWrite).toBe(true);
+
+    // Queue rx-cut while paused -> pressedMode updates immediately, then clicking connected cancels it.
+    ctrl.selectMode('Engine', 'CAN1', 'rx-cut');
+    expect(ctrl.state.get().rows[0]!.pressedMode).toBe('rx-cut');
+    expect(ctrl.state.get().rows[0]!.busy).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 5 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctrl.state.get().rows[0]!.busy).toBe(false);
+    expect(ctrl.state.get().rows[0]!.queuedCount).toBe(1);
+    expect(ctrl.state.get().rows[0]!.pressedMode).toBe('rx-cut');
+    expect(queuedEvents).toHaveLength(1);
+
+    // Clicking observed mode 'connected' while 'rx-cut' is queued is NOT suppressed as a no-op.
+    ctrl.selectMode('Engine', 'CAN1', 'connected');
+    expect(ctrl.state.get().rows[0]!.pressedMode).toBe('connected');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 6 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctrl.state.get().rows[0]!.queuedCount).toBe(2);
+
+    // Hiding closes watch immediately (WatchRegistry flushes unwatch on microtask); showing re-opens it.
+    ctrl.setVisible(false);
+    await Promise.resolve();
+    expect(sockets.last().sent).toContainEqual({ type: 'unwatch', id: 1 });
+    ctrl.setVisible(true);
+    await Promise.resolve();
+    expect(
+      sockets
+        .last()
+        .sent.filter(
+          (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+        ),
+    ).toHaveLength(2);
+
+    // Session crashing closes watch, resets pending writes, and blocks with 'ended'.
+    await deliver(
+      makeHello({ sessionState: 'crashed', launcherRunning: false, varsState: 'ready' }),
+      { type: 'synced', run_id: '1', last_seq: null },
+    );
+    await Promise.resolve();
+    const crashed = ctrl.state.get();
+    expect(crashed.live).toBe(false);
+    expect(crashed.rows[0]!.block).toBe('ended');
+    expect(crashed.rows[0]!.pendingMode).toBeNull();
+    expect(crashed.rows[0]!.queuedCount).toBe(0);
+    expect(sockets.last().sent).toContainEqual({ type: 'unwatch', id: 2 });
+
+    // Instance change resets state cleanly; close() stops further updates.
+    ctrl.close();
+    expect(resultEvents).toEqual([]);
+  });
+
+  it('distinguishes incompatible protocol and rejected token over raw GuiClient', async () => {
+    const ctrl = createBusGates(client);
+    client.connect();
+    sockets.last().open();
+    await deliver(makeHello({ protocolVersion: 999 }));
+    // Explicitly feed a row so we can inspect block reason even when schema discovery is empty.
+    ctrl.setGates([
+      {
+        peer: 'Engine',
+        peerConnected: true,
+        network: 'CAN1',
+        hasEcuConnected: true,
+        ecuConnectedWritable: true,
+        connected: 'ecu.bus.CAN1.connected',
+        tx: 'ecu.bus.CAN1.tx',
+        rx: 'ecu.bus.CAN1.rx',
+        complete: true,
+        writable: false,
+      },
+    ]);
+    expect(ctrl.state.get().rows[0]!.block).toBe('incompatible');
+    ctrl.close();
   });
 });

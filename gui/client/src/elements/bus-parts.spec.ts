@@ -551,4 +551,158 @@ describe('<vsil-bus-gates>', () => {
     expect(row.dataset['effectiveRx']).toBe('false');
     expect(effective.textContent).toBe('TX on, RX off');
   });
+
+  it('reflects pendingMode in aria-pressed while sending and queued (paused), reverting on failure', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const enq = deferred<QueuedOperation>();
+    const app = deferred<OperationView>();
+    front.enqueueBatch.mockReturnValueOnce(enq.promise);
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const connectedBtn = row.querySelector<HTMLButtonElement>('button[data-mode="connected"]')!;
+    const rxCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // While sending: aria-pressed optimistically selects rx-cut while observed data-mode stays connected.
+    rxCutBtn.click();
+    expect(row.dataset['mode']).toBe('connected');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // While queued (e.g. paused waiting for next ECU step): aria-pressed remains on rx-cut.
+    enq.resolve({ session: 'r1', seq: 11, applied: () => app.promise });
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('queued');
+    expect(row.dataset['mode']).toBe('connected');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Failure clears pendingMode so aria-pressed reverts to observed mode.
+    app.reject(new WriteError('failed', 'step rejected', 'invalid'));
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('failed');
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('handles overlapping queued clicks cleanly without losing pendingMode or duplicating identical queued mode', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const enq1 = deferred<QueuedOperation>();
+    const app1 = deferred<OperationView>();
+    const enq2 = deferred<QueuedOperation>();
+    const app2 = deferred<OperationView>();
+    const enq3 = deferred<QueuedOperation>();
+    front.enqueueBatch
+      .mockReturnValueOnce(enq1.promise)
+      .mockReturnValueOnce(enq2.promise)
+      .mockReturnValueOnce(enq3.promise);
+
+    const part = await mount(front);
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const rxCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    const txCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="tx-cut"]')!;
+    const discBtn = row.querySelector<HTMLButtonElement>('button[data-mode="disconnected"]')!;
+
+    // Queue write #1 (rx-cut)
+    rxCutBtn.click();
+    enq1.resolve({ session: 'r1', seq: 1, applied: () => app1.promise });
+    await settle();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+    expect(rxCutBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Re-clicking already-queued rx-cut is a clean no-op.
+    rxCutBtn.click();
+    await settle();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+
+    // Switching to tx-cut while #1 is queued dispatches write #2.
+    txCutBtn.click();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(2);
+    expect(txCutBtn.getAttribute('aria-pressed')).toBe('true');
+    enq2.resolve({ session: 'r1', seq: 2, applied: () => app2.promise });
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('queued');
+    expect(txCutBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Write #1 settles first: #2 is still queued, so status stays queued and tx-cut stays pressed.
+    app1.resolve({
+      session: 'r1',
+      seq: 1,
+      state: 'applied',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          appliedAtMs: 110,
+          late: false,
+          reason: null,
+          appliedWrites: 3,
+          failedWrite: null,
+        },
+      },
+    });
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('queued');
+    expect(txCutBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(results).toHaveLength(1);
+
+    // Starting write #3 (disconnected) which fails during enqueue preserves #2's queued pendingMode (tx-cut).
+    discBtn.click();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(3);
+    expect(discBtn.getAttribute('aria-pressed')).toBe('true');
+    enq3.reject(new WriteError('refused', 'busy', 'write-busy'));
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('failed');
+    expect(txCutBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(discBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Write #2 finally settles: pendingMode clears and reverts to observed values.
+    app2.resolve({
+      session: 'r1',
+      seq: 2,
+      state: 'applied',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          appliedAtMs: 120,
+          late: false,
+          reason: null,
+          appliedWrites: 3,
+          failedWrite: null,
+        },
+      },
+    });
+    await settle();
+    expect(txCutBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      row
+        .querySelector<HTMLButtonElement>('button[data-mode="connected"]')!
+        .getAttribute('aria-pressed'),
+    ).toBe('true');
+  });
 });

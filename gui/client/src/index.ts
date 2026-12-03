@@ -402,4 +402,15 @@ export type {
   ParsedBusGateVariable,
   PeerBusGates,
 } from './bus-gates';
+export { createBusGates } from './bus-gate-controller';
+export type {
+  BusGateBlockKind,
+  BusGateController,
+  BusGateRowState,
+  BusGateWriteOutcome,
+  BusGateWriteQueued,
+  BusGateWriteStatusKind,
+  BusGatesOptions,
+  BusGatesSnapshot,
+} from './bus-gate-controller';
 export type { DashboardPanelProps } from './panel';

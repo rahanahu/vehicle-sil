@@ -1,42 +1,14 @@
-// The `<vsil-bus-gates>` custom element: watches `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}`
-// and switches per-bus directional gates with one atomic multi-variable `POST /api/write` batch.
-import {
-  ActionError,
-  BUS_GATE_MODES,
-  ECU_CONNECTED_VARIABLE,
-  WATCH_PERIODS_MS,
-  WriteError,
-  busGateWritesForMode,
-  computeBusGateState,
-  discoverBusGateNetworks,
-  launcherAnswer,
-} from '../index';
-import type {
-  BusGateNetwork,
-  BusGateTargetMode,
-  Front,
-  Link,
-  OperationView,
-  QueuedOperation,
-  Reason,
-  RunState,
-  SessionView,
-  VariableRef,
-  VariableWatch,
-  VariablesState,
-  VariablesStatus,
-  WatchValues,
-} from '../index';
+// The `<vsil-bus-gates>` custom element: thin DOM view adapter over `createBusGates()`.
+// Watches `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}` and switches per-bus directional gates
+// with one atomic multi-variable `POST /api/write` batch.
+import { ActionError, BUS_GATE_MODES, WATCH_PERIODS_MS, createBusGates } from '../index';
+import type { BusGateNetwork, BusGateTargetMode, BusGatesSnapshot, Front } from '../index';
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
 import { Part, h, isQuietReason, setData } from './part';
 import { reasonText } from './reasons';
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
-
-const RUN_STOP_STATES = new Set<RunState>(['none', 'starting', 'ended', 'crashed']);
-const OFFLINE_LINKS = new Set<Link>(['offline', 'rejected', 'incompatible']);
-const INACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['unknown', 'off', 'failed', 'ended']);
 
 const MODE_LABELS: Record<BusGateTargetMode, string> = {
   connected: 'Connected',
@@ -49,87 +21,6 @@ const OVERRIDE_WARNING_TEXT =
   'ECU disconnected (ecu.connected = false): overrides bus gates (TX and RX blocked)';
 
 let busIds = 0;
-
-type LocalWriteStatus = 'idle' | 'sending' | 'queued' | 'applied' | 'failed';
-
-function failedOutcome(operation: OperationView | null): 'refused' | 'unknown' {
-  if (!operation) return 'refused';
-  if (operation.state === 'unknown' || operation.state === 'mixed') return 'unknown';
-  for (const peer of Object.values(operation.peers)) {
-    if (
-      peer.state === 'unknown' ||
-      peer.state === 'applied' ||
-      (peer.appliedWrites !== null && peer.appliedWrites > 0)
-    ) {
-      return 'unknown';
-    }
-  }
-  return 'refused';
-}
-
-function toActionError(error: unknown): ActionError {
-  if (error instanceof ActionError) return error;
-  if (error instanceof WriteError) {
-    const outcome =
-      error.kind === 'no-answer' || error.kind === 'closed'
-        ? 'unknown'
-        : error.kind === 'failed'
-          ? failedOutcome(error.operation)
-          : 'refused';
-    return new ActionError(error.code ?? error.kind, error.message, outcome);
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  const obj = error !== null && typeof error === 'object' ? error : null;
-  const code: unknown = obj ? Reflect.get(obj, 'code') : undefined;
-  const kind: unknown = obj ? Reflect.get(obj, 'kind') : undefined;
-  const outcome: unknown = obj ? Reflect.get(obj, 'outcome') : undefined;
-  const resolvedCode =
-    typeof code === 'string' && code !== ''
-      ? code
-      : typeof kind === 'string' && kind !== ''
-        ? kind
-        : 'error';
-  const resolvedOutcome =
-    outcome === 'unknown' || kind === 'no-answer' || kind === 'closed' ? 'unknown' : 'refused';
-  return new ActionError(resolvedCode, message, resolvedOutcome);
-}
-
-function readBoolValue(
-  values: WatchValues | null,
-  peer: string,
-  name: string | null,
-): boolean | null {
-  if (!values || name === null) return null;
-  const raw = values[peer]?.[name]?.value;
-  return typeof raw === 'boolean' ? raw : null;
-}
-
-function rowKeyOf(peer: string, network: string): string {
-  return `${peer}\u0000${network}`;
-}
-
-function watchRefsFor(rows: readonly BusGateNetwork[]): VariableRef[] {
-  const refs: VariableRef[] = [];
-  const seen = new Set<string>();
-  const add = (peer: string, name: string | null) => {
-    if (name === null) return;
-    const key = `${peer}\u0000${name}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    refs.push({ peer, name });
-  };
-  for (const row of rows) {
-    if (row.hasEcuConnected) add(row.peer, ECU_CONNECTED_VARIABLE);
-    add(row.peer, row.connected);
-    add(row.peer, row.tx);
-    add(row.peer, row.rx);
-  }
-  return refs;
-}
-
-function watchKeyOf(refs: readonly VariableRef[]): string {
-  return refs.map((r) => `${r.peer}\u0000${r.name}`).join('\u0001');
-}
 
 function effectiveText(value: boolean | null): string {
   return value === null ? '-' : value ? 'on' : 'off';
@@ -148,11 +39,6 @@ interface RowDom {
   readonly effective: HTMLSpanElement;
   readonly overrideNote: HTMLElement;
   readonly note: HTMLElement;
-  sendingToken: number;
-  shownToken: number;
-  shownStatus: LocalWriteStatus;
-  queuedCount: number;
-  problem: Reason | null;
 }
 
 /**
@@ -272,240 +158,47 @@ export class VsilBusGatesElement extends Part {
     emptyNote.hidden = true;
     root.append(list, emptyNote);
 
-    const varsApi = client.low?.variables;
-    const sessionReadable = client.low?.session?.session;
-
-    let activeWatch: VariableWatch | null = null;
-    let stopWatchValues: (() => void) | null = null;
-    let activeWatchKey = '';
-    let latestValues: WatchValues | null = null;
-
-    let nextToken = 0;
-    let boundaryGen = 0;
-    let shownToken = 0;
-    let shownStatus: LocalWriteStatus = 'idle';
     const rowMap = new Map<string, RowDom>();
-    let currentRows: BusGateNetwork[] = [];
 
-    let lastSession: string | null = varsApi?.state.get().session ?? null;
-    let lastRun: RunState = client.status.get().run;
-    let lastLink: Link = client.status.get().link;
-    let lastVarsStatus: VariablesStatus = varsApi?.state.get().status ?? 'unknown';
-
-    const closeWatch = (): void => {
-      stopWatchValues?.();
-      stopWatchValues = null;
-      activeWatch?.close();
-      activeWatch = null;
-      activeWatchKey = '';
-      latestValues = null;
-    };
-
-    const syncHostWriteStatus = (): void => {
-      if (!alive()) return;
-      setData(this, 'writeStatus', shownToken > 0 ? shownStatus : 'idle');
-    };
-
-    const resetPendingAndDisplayed = (): void => {
-      boundaryGen += 1;
-      shownToken = 0;
-      shownStatus = 'idle';
-      latestValues = null;
-      for (const row of rowMap.values()) {
-        row.sendingToken = 0;
-        row.shownToken = 0;
-        row.shownStatus = 'idle';
-        row.queuedCount = 0;
-        row.problem = null;
-      }
-      syncHostWriteStatus();
-    };
-
-    const blockReasonFor = (
-      row: BusGateNetwork,
-      varsState: VariablesState,
-      sessionView: SessionView | null,
-    ): Reason | null => {
-      const s = client.status.get();
-      if (s.link === 'rejected' || s.link === 'incompatible') {
-        return { code: s.link, message: s.problem?.message ?? s.link };
-      }
-      if (s.link === 'offline') {
-        return {
-          code: 'disconnected',
-          message: 'the connection to the GUI server is down: wait until it is back',
+    const controller = createBusGates(client, {
+      peer: peerFilter,
+      network: networkFilter,
+      ...(periodMs !== undefined ? { periodMs } : {}),
+      onWriteQueued: (info) => {
+        const detail: WriteQueuedInfo = {
+          session: info.session,
+          seq: info.seq,
+          peer: info.peer,
+          name: info.name,
+          value: info.mode,
         };
-      }
-      if (s.link === 'connecting') {
-        return { code: 'connecting', message: 'connecting to the GUI server' };
-      }
-      if (varsState.status === 'ended' || s.run === 'ended' || s.run === 'crashed') {
-        return { code: 'ended', message: 'the run has ended: start a new one to write again' };
-      }
-      if (varsState.status !== 'ready' || s.run === 'none') {
-        return {
-          code: 'not-ready',
-          message: 'the variables are not available now (no run, or the run has no Control Server)',
-        };
-      }
-      if (!row.writable) {
-        return { code: 'read-only', message: 'this bus gate cannot be written' };
-      }
-      if (!row.peerConnected) {
-        return {
-          code: 'peer-disconnected',
-          message: 'the ECU is not connected to the Control Server now',
-        };
-      }
-      if (sessionView?.launcherState) {
-        const answer = launcherAnswer(sessionView.launcherState, 'write');
-        if (answer.reason) return answer.reason;
-      }
-      return null;
-    };
-
-    const isDisplayLive = (varsState: VariablesState): boolean => {
-      const s = client.status.get();
-      if (OFFLINE_LINKS.has(s.link)) return false;
-      if (RUN_STOP_STATES.has(s.run)) return false;
-      if (INACTIVE_VAR_STATUSES.has(varsState.status)) return false;
-      return varsState.status === 'ready';
-    };
-
-    const switchMode = (rowDom: RowDom, targetMode: BusGateTargetMode): void => {
-      if (!alive() || !varsApi) return;
-      const btn = rowDom.buttons.get(targetMode);
-      if (!btn || btn.getAttribute('aria-disabled') === 'true') return;
-      const net = currentRows.find((r) => rowKeyOf(r.peer, r.network) === rowDom.key);
-      if (!net) return;
-      const varsState = varsApi.state.get();
-      const sessionView = sessionReadable?.get() ?? null;
-      if (blockReasonFor(net, varsState, sessionView) !== null) return;
-
-      const writes = busGateWritesForMode(net.network, targetMode);
-      const values = isDisplayLive(varsState) ? latestValues : null;
-      const curConnected = readBoolValue(values, net.peer, net.connected);
-      const curTx = readBoolValue(values, net.peer, net.tx);
-      const curRx = readBoolValue(values, net.peer, net.rx);
-      if (
-        rowDom.sendingToken === 0 &&
-        rowDom.queuedCount === 0 &&
-        net.connected !== null &&
-        net.tx !== null &&
-        net.rx !== null &&
-        curConnected === writes[net.connected] &&
-        curTx === writes[net.tx] &&
-        curRx === writes[net.rx]
-      ) {
-        return;
-      }
-
-      const token = ++nextToken;
-      const gen = boundaryGen;
-      shownToken = token;
-      shownStatus = 'sending';
-      rowDom.sendingToken = token;
-      rowDom.shownToken = token;
-      rowDom.shownStatus = 'sending';
-      rowDom.problem = null;
-      render();
-
-      const eventName = `ecu.bus.${net.network}`;
-      void (async () => {
-        let queued: QueuedOperation;
-        try {
-          queued = await varsApi.enqueue({ [net.peer]: writes });
-        } catch (error: unknown) {
-          if (rowDom.sendingToken === token) rowDom.sendingToken = 0;
-          if (!alive()) return;
-          const actionErr = toActionError(error);
-          if (gen === boundaryGen) {
-            if (rowDom.shownToken === token) {
-              rowDom.shownStatus = 'failed';
-              rowDom.problem = { code: actionErr.code, message: actionErr.message };
+        this.#emitWriteEvent('vsil-write-queued', detail, alive);
+      },
+      onWriteResult: (outcome) => {
+        const detail: WriteOutcome = outcome.ok
+          ? {
+              ok: true,
+              session: outcome.session,
+              seq: outcome.seq,
+              peer: outcome.peer,
+              name: outcome.name,
+              value: outcome.mode,
+              appliedAtMs: outcome.appliedAtMs,
+              late: outcome.late,
             }
-            if (shownToken === token) shownStatus = 'failed';
-            render();
-          }
-          const detail: WriteOutcome = {
-            ok: false,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            error: actionErr,
-          };
-          this.#emitWriteEvent('vsil-write-result', detail, alive);
-          return;
-        }
-        if (rowDom.sendingToken === token) rowDom.sendingToken = 0;
-        if (!alive()) return;
-        if (gen === boundaryGen) {
-          rowDom.queuedCount += 1;
-          if (rowDom.shownToken === token) rowDom.shownStatus = 'queued';
-          if (shownToken === token) shownStatus = 'queued';
-          render();
-        }
+          : {
+              ok: false,
+              peer: outcome.peer,
+              name: outcome.name,
+              value: outcome.mode,
+              error: outcome.error,
+              ...(outcome.seq !== undefined ? { seq: outcome.seq } : {}),
+            };
+        this.#emitWriteEvent('vsil-write-result', detail, alive);
+      },
+    });
 
-        const queuedDetail: WriteQueuedInfo = {
-          session: queued.session,
-          seq: queued.seq,
-          peer: net.peer,
-          name: eventName,
-          value: targetMode,
-        };
-        this.#emitWriteEvent('vsil-write-queued', queuedDetail, alive);
-        if (!alive()) return;
-
-        try {
-          const operation = await queued.applied();
-          if (!alive()) return;
-          if (gen === boundaryGen) {
-            rowDom.queuedCount = Math.max(0, rowDom.queuedCount - 1);
-            if (rowDom.shownToken === token) {
-              rowDom.shownStatus = 'applied';
-              rowDom.problem = null;
-            }
-            if (shownToken === token) shownStatus = 'applied';
-            render();
-          }
-          const peerResult = operation.peers[net.peer];
-          const okDetail: WriteOutcome = {
-            ok: true,
-            session: operation.session,
-            seq: operation.seq,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            appliedAtMs: peerResult?.appliedAtMs ?? null,
-            late: peerResult?.late ?? false,
-          };
-          this.#emitWriteEvent('vsil-write-result', okDetail, alive);
-        } catch (error: unknown) {
-          if (!alive()) return;
-          const actionErr = toActionError(error);
-          if (gen === boundaryGen) {
-            rowDom.queuedCount = Math.max(0, rowDom.queuedCount - 1);
-            if (rowDom.shownToken === token) {
-              rowDom.shownStatus = 'failed';
-              rowDom.problem = { code: actionErr.code, message: actionErr.message };
-            }
-            if (shownToken === token) shownStatus = 'failed';
-            render();
-          }
-          const errDetail: WriteOutcome = {
-            ok: false,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            error: actionErr,
-            seq: queued.seq,
-          };
-          this.#emitWriteEvent('vsil-write-result', errDetail, alive);
-        }
-      })();
-    };
-
-    const createRowDom = (row: BusGateNetwork): RowDom => {
+    const createRowDom = (key: string, gate: BusGateNetwork): RowDom => {
       const id = ++busIds;
       const overrideNote = h(
         'small',
@@ -519,7 +212,7 @@ export class VsilBusGatesElement extends Part {
       const group = h('span', {
         class: 'vsil-bus-modes',
         role: 'group',
-        'aria-label': `${row.peer} ${row.network} bus gate`,
+        'aria-label': `${gate.peer} ${gate.network} bus gate`,
       });
       const buttons = new Map<BusGateTargetMode, HTMLButtonElement>();
       const li = h(
@@ -528,9 +221,9 @@ export class VsilBusGatesElement extends Part {
         h(
           'span',
           { class: 'vsil-bus-label' },
-          h('span', { class: 'vsil-peer' }, row.peer),
+          h('span', { class: 'vsil-peer' }, gate.peer),
           ' ',
-          h('span', { class: 'vsil-network' }, row.network),
+          h('span', { class: 'vsil-network' }, gate.network),
         ),
         ' ',
         group,
@@ -541,23 +234,18 @@ export class VsilBusGatesElement extends Part {
         ' ',
         note,
       );
-      setData(li, 'peer', row.peer);
-      setData(li, 'network', row.network);
+      setData(li, 'peer', gate.peer);
+      setData(li, 'network', gate.network);
 
       const rowDom: RowDom = {
-        key: rowKeyOf(row.peer, row.network),
-        peer: row.peer,
-        network: row.network,
+        key,
+        peer: gate.peer,
+        network: gate.network,
         li,
         buttons,
         effective,
         overrideNote,
         note,
-        sendingToken: 0,
-        shownToken: 0,
-        shownStatus: 'idle',
-        queuedCount: 0,
-        problem: null,
       };
 
       for (const mode of BUS_GATE_MODES) {
@@ -567,14 +255,17 @@ export class VsilBusGatesElement extends Part {
           {
             type: 'button',
             'data-mode': mode,
-            'aria-label': `${label} — ${row.peer} ${row.network}`,
+            'aria-label': `${label} — ${gate.peer} ${gate.network}`,
             'aria-pressed': 'false',
             'aria-disabled': 'true',
             'aria-describedby': note.id,
           },
           label,
         );
-        btn.addEventListener('click', () => switchMode(rowDom, mode));
+        btn.addEventListener('click', () => {
+          if (btn.getAttribute('aria-disabled') === 'true') return;
+          controller.selectMode(gate.peer, gate.network, mode);
+        });
         buttons.set(mode, btn);
         group.append(btn);
       }
@@ -582,68 +273,11 @@ export class VsilBusGatesElement extends Part {
       return rowDom;
     };
 
-    const syncWatch = (rows: readonly BusGateNetwork[], shouldWatch: boolean): void => {
-      if (!varsApi || !shouldWatch || rows.length === 0) {
-        closeWatch();
-        return;
-      }
-      const refs = watchRefsFor(rows);
-      const nextKey = watchKeyOf(refs);
-      if (nextKey === activeWatchKey && activeWatch !== null) return;
-      closeWatch();
-      activeWatchKey = nextKey;
-      activeWatch = varsApi.watch(refs, periodMs !== undefined ? { periodMs } : undefined);
-      latestValues = activeWatch.values.get();
-      stopWatchValues = activeWatch.values.subscribe((vals) => {
-        latestValues = vals;
-        render();
-      });
-    };
-
-    const render = (): void => {
+    const render = (snapshot: BusGatesSnapshot): void => {
       if (!alive()) return;
-      const varsState: VariablesState = varsApi?.state.get() ?? {
-        session: null,
-        status: 'off',
-        reason: null,
-        peers: [],
-        availability: new Map(),
-        peersOmitted: 0,
-        variablesOmitted: 0,
-      };
-      const s = client.status.get();
-      const sessionView = sessionReadable?.get() ?? null;
-
-      const sessionChanged = varsState.session !== lastSession;
-      const runBoundary =
-        s.run !== lastRun && (RUN_STOP_STATES.has(s.run) || RUN_STOP_STATES.has(lastRun));
-      const disconnected = s.link !== lastLink && OFFLINE_LINKS.has(s.link);
-      const varsInactive =
-        varsState.status !== lastVarsStatus && INACTIVE_VAR_STATUSES.has(varsState.status);
-
-      if (sessionChanged || runBoundary || disconnected || varsInactive) {
-        resetPendingAndDisplayed();
-      }
-      lastSession = varsState.session;
-      lastRun = s.run;
-      lastLink = s.link;
-      lastVarsStatus = varsState.status;
-
-      const showSchema =
-        s.run !== 'none' &&
-        varsState.status !== 'off' &&
-        varsState.status !== 'unknown' &&
-        varsState.status !== 'failed';
-      const rows = showSchema
-        ? discoverBusGateNetworks(varsState.peers, { peer: peerFilter, network: networkFilter })
-        : [];
-      currentRows = rows;
-
-      const live = isDisplayLive(varsState);
-      syncWatch(rows, live);
 
       // Reconcile <li> nodes in place so updates to values/attributes never destroy a focused button.
-      const keepKeys = new Set(rows.map((r) => rowKeyOf(r.peer, r.network)));
+      const keepKeys = new Set(snapshot.rows.map((r) => r.key));
       for (const [key, dom] of rowMap) {
         if (!keepKeys.has(key)) {
           dom.li.remove();
@@ -651,92 +285,73 @@ export class VsilBusGatesElement extends Part {
         }
       }
 
-      let anyWritable = false;
-      const values = live ? latestValues : null;
-
-      rows.forEach((row, index) => {
-        const key = rowKeyOf(row.peer, row.network);
-        let rowDom = rowMap.get(key);
+      snapshot.rows.forEach((row, index) => {
+        let rowDom = rowMap.get(row.key);
         if (!rowDom) {
-          rowDom = createRowDom(row);
-          rowMap.set(key, rowDom);
+          rowDom = createRowDom(row.key, row.gate);
+          rowMap.set(row.key, rowDom);
         }
         if (list.children[index] !== rowDom.li) {
           list.insertBefore(rowDom.li, list.children[index] ?? null);
         }
 
-        const ecuConnected = row.hasEcuConnected
-          ? readBoolValue(values, row.peer, ECU_CONNECTED_VARIABLE)
-          : true;
-        const busConnected = readBoolValue(values, row.peer, row.connected);
-        const busTx = readBoolValue(values, row.peer, row.tx);
-        const busRx = readBoolValue(values, row.peer, row.rx);
-        const state = computeBusGateState(ecuConnected, busConnected, busTx, busRx);
-
-        const block = blockReasonFor(row, varsState, sessionView);
-        const canWrite = block === null;
-        if (canWrite) anyWritable = true;
-        const busy = rowDom.sendingToken !== 0;
-
+        const { state } = row;
         setData(rowDom.li, 'mode', state.mode);
         setData(rowDom.li, 'effectiveTx', effectiveData(state.effectiveTx));
         setData(rowDom.li, 'effectiveRx', effectiveData(state.effectiveRx));
         setData(rowDom.li, 'ecuDisconnected', String(state.overriddenByEcu));
-        setData(rowDom.li, 'canWrite', String(canWrite));
-        setData(rowDom.li, 'reason', block ? block.code : null);
-        setData(rowDom.li, 'writeStatus', rowDom.shownToken > 0 ? rowDom.shownStatus : 'idle');
+        setData(rowDom.li, 'canWrite', String(row.canWrite));
+        setData(rowDom.li, 'reason', row.blockReason ? row.blockReason.code : null);
+        setData(rowDom.li, 'writeStatus', row.writeStatusKind);
 
         rowDom.effective.textContent = `TX ${effectiveText(state.effectiveTx)}, RX ${effectiveText(state.effectiveRx)}`;
         rowDom.overrideNote.hidden = !state.overriddenByEcu;
 
-        const noteText = rowDom.problem
-          ? reasonText(rowDom.problem)
-          : block
-            ? reasonText(block)
-            : busy || rowDom.queuedCount > 0
+        const noteText = row.writeProblem
+          ? reasonText(row.writeProblem)
+          : row.blockReason
+            ? reasonText(row.blockReason)
+            : row.busy || row.queuedCount > 0
               ? 'writing…'
               : '';
         rowDom.note.textContent = noteText;
         rowDom.note.hidden =
           noteText === '' ||
-          (rowDom.problem === null && block !== null && isQuietReason(block.code));
+          (row.writeProblem === null &&
+            row.blockReason !== null &&
+            isQuietReason(row.blockReason.code));
 
         const describedBy = state.overriddenByEcu
           ? `${rowDom.overrideNote.id} ${rowDom.note.id}`
           : rowDom.note.id;
 
         for (const [mode, btn] of rowDom.buttons) {
-          btn.setAttribute('aria-pressed', String(state.mode === mode));
-          btn.setAttribute('aria-disabled', String(!canWrite || busy));
+          btn.setAttribute('aria-pressed', String(row.pressedMode === mode));
+          btn.setAttribute('aria-disabled', String(row.disabled));
           btn.setAttribute('aria-describedby', describedBy);
         }
       });
 
-      list.hidden = rows.length === 0;
-      const showEmpty = live && rows.length === 0;
+      list.hidden = snapshot.rows.length === 0;
+      const showEmpty = snapshot.live && snapshot.rows.length === 0;
       emptyNote.textContent = showEmpty ? 'No matching bus gates' : '';
       emptyNote.hidden = !showEmpty;
 
-      setData(this, 'empty', String(rows.length === 0));
-      setData(this, 'canWrite', String(anyWritable));
-      syncHostWriteStatus();
+      setData(this, 'empty', String(snapshot.rows.length === 0));
+      setData(this, 'canWrite', String(snapshot.canWrite));
+      setData(this, 'writeStatus', snapshot.writeStatus);
     };
 
+    const stopState = controller.state.subscribe(render);
     this.own(() => {
-      closeWatch();
+      stopState();
+      controller.close();
       rowMap.clear();
       setData(this, 'empty', null);
       setData(this, 'canWrite', null);
       setData(this, 'writeStatus', null);
     });
 
-    if (varsApi) {
-      this.own(varsApi.state.subscribe(() => render()));
-    }
-    this.own(client.status.subscribe(() => render()));
-    if (sessionReadable) {
-      this.own(sessionReadable.subscribe(() => render()));
-    }
-    render();
+    render(controller.state.get());
   }
 }
