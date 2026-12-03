@@ -202,7 +202,8 @@ def stage_licenses(s: Step, build: Path, licenses: Path, web_licenses: Path, bun
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(silkit / rel, target)
     (licenses / "sil-kit" / "ThirdParty" / "rapidyaml-notices.txt").write_text(
-        "The notices in rapidyaml.hpp, the amalgamated rapidyaml of SIL Kit (also used by vehicle_sil_launch):\n\n"
+        "The notices in rapidyaml.hpp, the amalgamated rapidyaml of SIL Kit (also used by vehicle_sil_launch and "
+        "vehicle_sil_can_bus_simulator):\n\n"
         + license_comments(silkit / RAPIDYAML), encoding="utf-8")
     web_dir = licenses / "web"
     web_dir.mkdir()

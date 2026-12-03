@@ -155,6 +155,10 @@ class PackageWindowsExportTest(unittest.TestCase):
         launcher.parent.mkdir(parents=True)
         launcher.write_bytes(b"MZ-launcher")
 
+        can_sim = build / "tools" / "can_bus_simulator" / "vehicle_sil_can_bus_simulator.exe"
+        can_sim.parent.mkdir(parents=True)
+        can_sim.write_bytes(b"MZ-can-sim")
+
         bridge = build / "bridges" / "ethernet" / "vehicle_sil_ethernet_bridge.exe"
         bridge.parent.mkdir(parents=True)
         bridge.write_bytes(b"MZ-bridge")
@@ -197,22 +201,34 @@ class PackageWindowsExportTest(unittest.TestCase):
             tag="test-win-export",
         )
 
+        recorded_cmds: list[list[str]] = []
+
+        def recording_run(step_self, command, cwd=None, env=None, check=True, capture=False, timeout=None):
+            recorded_cmds.append([str(c) for c in command])
+            return fake_run(step_self, command, cwd=cwd, env=env, check=check, capture=capture, timeout=timeout)
+
         stdout = io.StringIO()
         with (
             mock.patch.object(pkg_common, "WINDOWS", True),
             mock.patch.object(pkg_common, "PLATFORM", "windows-x86_64"),
             mock.patch.object(pkg_common, "EXE", ".exe"),
             mock.patch.object(pkg_common, "LAUNCHER", "vehicle_sil_launch.exe"),
+            mock.patch.object(pkg_common, "CAN_BUS_SIMULATOR", "vehicle_sil_can_bus_simulator.exe"),
             mock.patch.object(pkg_common, "ETHERNET_BRIDGE", "vehicle_sil_ethernet_bridge.exe"),
             mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
             mock.patch.object(pkg_common, "need", fake_need),
-            mock.patch.object(pkg_common.Step, "run", fake_run),
+            mock.patch.object(pkg_common.Step, "run", recording_run),
             contextlib.redirect_stdout(stdout),
         ):
             rc = pkg_tools.tools_command(args)
 
         self.assertEqual(rc, 0, stdout.getvalue())
+        self.assertTrue(
+            any(cmd[:2] == ["cmake", "--build"] and "vehicle_sil_can_bus_simulator" in cmd for cmd in recorded_cmds),
+            recorded_cmds,
+        )
         self.assertTrue((build_only / "bin" / "vehicle_sil_launch.exe").is_file())
+        self.assertTrue((build_only / "bin" / "vehicle_sil_can_bus_simulator.exe").is_file())
         self.assertTrue((build_only / "bin" / "vehicle_sil_ethernet_bridge.exe").is_file())
         self.assertEqual((build_only / "compiler.txt").read_text(encoding="ascii").strip(), "GNU")
         self.assertTrue((build_only / "licenses" / "msys2" / "PACKAGES.txt").is_file())
@@ -871,6 +887,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         prebuilt = self.dir / f"prebuilt-{suffix}"
         (prebuilt / "bin").mkdir(parents=True)
         (prebuilt / "bin" / f"vehicle_sil_launch{exe}").write_bytes(b"MZ-launch" if windows else b"ELF-launch")
+        (prebuilt / "bin" / f"vehicle_sil_can_bus_simulator{exe}").write_bytes(b"MZ-can-sim" if windows else b"ELF-can-sim")
         (prebuilt / "bin" / f"vehicle_sil_ethernet_bridge{exe}").write_bytes(b"MZ-eth" if windows else b"ELF-eth")
         if not windows:
             (prebuilt / "bin" / "vehicle_sil_socketcan_bridge").write_bytes(b"ELF-can")
@@ -930,6 +947,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                     (gen_dir / "control_pb2.py").write_text("# stub\n", encoding="utf-8")
             elif prog == f"vehicle_sil_launch{exe}" and "version" in cmd:
                 stdout = f'{{"vehicle_sil": "{version}", "features": ["control-server"]}}\n'
+            elif prog == f"vehicle_sil_can_bus_simulator{exe}" and "--version" in cmd:
+                stdout = f"vehicle-sil CAN bus simulator {version} (SIL Kit 4.0.57)\n"
             elif prog == "readelf":
                 stdout = " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
             elif prog == "objdump":
@@ -964,6 +983,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             mock.patch.object(pkg_common, "PLATFORM", platform),
             mock.patch.object(pkg_common, "EXE", exe),
             mock.patch.object(pkg_common, "LAUNCHER", f"vehicle_sil_launch{exe}"),
+            mock.patch.object(pkg_common, "CAN_BUS_SIMULATOR", f"vehicle_sil_can_bus_simulator{exe}"),
             mock.patch.object(pkg_common, "ETHERNET_BRIDGE", f"vehicle_sil_ethernet_bridge{exe}"),
             mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
             mock.patch.object(pkg_common, "need", lambda tool, why: f"/usr/bin/{tool}"),
@@ -1002,6 +1022,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertNotIn("aiohttp", ctl_reqs)
 
         readme = (stage / "README.md").read_text(encoding="utf-8")
+        self.assertTrue((stage / "bin" / "vehicle_sil_can_bus_simulator").is_file())
+        self.assertIn("| `bin/vehicle_sil_can_bus_simulator` |", readme)
         self.assertIn("requirements-control.txt", readme)
         self.assertIn("PYTHONPATH=<tools>/python uv run --no-project --no-build", readme)
         self.assertIn(f"--python '{pkg_common.python_versions()}'", readme)
@@ -1046,7 +1068,9 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
 
     def test_tools_prebuilt_windows_renders_cmd_python_commands(self) -> None:
         stage, _ = self._run_prebuilt_tools(windows=True)
+        self.assertTrue((stage / "bin" / "vehicle_sil_can_bus_simulator.exe").is_file())
         readme = (stage / "README.md").read_text(encoding="utf-8")
+        self.assertIn("| `bin/vehicle_sil_can_bus_simulator.exe` |", readme)
         py_ver = pkg_common.python_versions()
         self.assertIn('set "PYTHONPATH=<tools>\\python"', readme)
         self.assertIn(
@@ -1058,6 +1082,94 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertNotIn("python3 -S", readme)
         self.assertNotIn(f"--python '{py_ver}'", readme)
         self.assertNotIn("PYTHONPATH=<tools>/python uv run", readme)
+
+    def test_tools_archives_can_bus_simulator_and_rejects_missing_prebuilt(self) -> None:
+        import tarfile
+        import zipfile
+
+        version = pkg_version.project_version()
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                exe = ".exe" if windows else ""
+                stage, recorded = self._run_prebuilt_tools(windows=windows)
+                self.assertTrue(
+                    any(
+                        Path(cmd[0]).name == f"vehicle_sil_can_bus_simulator{exe}" and "--version" in cmd
+                        for cmd in recorded
+                    ),
+                    recorded,
+                )
+                if windows:
+                    top = f"vehicle-sil-tools-{version}-windows-x86_64"
+                    with zipfile.ZipFile(self.dir / "dist-win" / f"{top}.zip") as zf:
+                        self.assertIn(f"{top}/bin/vehicle_sil_can_bus_simulator.exe", zf.namelist())
+                else:
+                    top = f"vehicle-sil-tools-{version}-linux-x86_64"
+                    self.assertTrue(
+                        any(
+                            Path(cmd[0]).name == "readelf" and cmd[-1].endswith("vehicle_sil_can_bus_simulator")
+                            for cmd in recorded
+                        ),
+                        recorded,
+                    )
+                    with tarfile.open(self.dir / "dist-linux" / f"{top}.tar.gz", "r:gz") as tf:
+                        self.assertIn(f"{top}/bin/vehicle_sil_can_bus_simulator", tf.getnames())
+
+        # Missing vehicle_sil_can_bus_simulator in --prebuilt raises Usage.
+        prebuilt_missing = self.dir / "prebuilt-missing-sim"
+        (prebuilt_missing / "bin").mkdir(parents=True)
+        (prebuilt_missing / "bin" / "vehicle_sil_launch").write_bytes(b"ELF")
+        (prebuilt_missing / "bin" / "vehicle_sil_ethernet_bridge").write_bytes(b"ELF")
+        (prebuilt_missing / "bin" / "vehicle_sil_socketcan_bridge").write_bytes(b"ELF")
+        (prebuilt_missing / "compiler.txt").write_text("GNU\n", encoding="ascii")
+        for rel in pkg_deps.GRPC_LICENSES:
+            p = prebuilt_missing / "licenses" / "grpc" / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("MIT\n", encoding="utf-8")
+
+        web_parent = self.dir / "web-missing-sim"
+        web = web_parent / "browser"
+        web.mkdir(parents=True)
+        (web / "index.html").write_text("<app-root></app-root>\n", encoding="utf-8")
+        (web_parent / "3rdpartylicenses.txt").write_text("MIT\n", encoding="utf-8")
+        client_dir = self.dir / "client-missing-sim"
+        client_dir.mkdir(parents=True)
+        client = client_dir / "vehicle-sil-gui-client.mjs"
+        client.write_text("export {};\n", encoding="utf-8")
+        (client_dir / "vehicle-sil-gui-elements.mjs").write_text("export {};\n", encoding="utf-8")
+        client_pkg = client_dir / f"vehicle-sil-gui-client-{version}.tgz"
+        client_pkg.write_bytes(b"tgz")
+        timeline = client_dir / "vehicle-sil-timeline.js"
+        timeline.write_text("// tl\n", encoding="utf-8")
+
+        args = argparse.Namespace(
+            build_dir=str(self.dir / "build-missing-sim"),
+            no_build=False,
+            build_only=None,
+            prebuilt=str(prebuilt_missing),
+            web=str(web),
+            client=str(client),
+            client_package=str(client_pkg),
+            timeline=str(timeline),
+            out=str(self.dir / "dist-missing-sim"),
+            jobs=1,
+            cmake_arg=None,
+            allow_missing_licenses=False,
+            shared_runtime=False,
+            tag="test-missing-sim",
+        )
+        with (
+            mock.patch.object(pkg_common, "WINDOWS", False),
+            mock.patch.object(pkg_common, "PLATFORM", "linux-x86_64"),
+            mock.patch.object(pkg_common, "EXE", ""),
+            mock.patch.object(pkg_common, "LAUNCHER", "vehicle_sil_launch"),
+            mock.patch.object(pkg_common, "CAN_BUS_SIMULATOR", "vehicle_sil_can_bus_simulator"),
+            mock.patch.object(pkg_common, "ETHERNET_BRIDGE", "vehicle_sil_ethernet_bridge"),
+            mock.patch.object(pkg_common, "need", lambda tool, why: f"/usr/bin/{tool}"),
+        ):
+            with self.assertRaises(pkg_common.Usage) as ctx:
+                pkg_tools.tools_command(args)
+        self.assertIn("vehicle_sil_can_bus_simulator", str(ctx.exception))
 
     def test_verify_command_checks_control_requirements_and_stdlib_import(self) -> None:
         source = read_package_sources()
@@ -1474,6 +1586,45 @@ class PackageVerifyChecksTest(unittest.TestCase):
             self.assertIn("--json", cmd)
             self.assertNotIn("--list-interfaces", cmd)
             self.assertNotIn("--list-channels", cmd)
+
+    def test_check_can_bus_simulator_alone_validates_version_output(self) -> None:
+        def make_fake_run(stdout: str):
+            def fake_run(step_self, command, cwd=None, env=None, check=True, capture=False, timeout=None):
+                cmd = [str(c) for c in command]
+                self.assertEqual(cmd[-1], "--version")
+                self.assertEqual(env["PATH"], pkg_common.minimal_path())
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+            return fake_run
+
+        with (
+            mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+            mock.patch.object(pkg_common.Step, "run", make_fake_run("vehicle-sil CAN bus simulator 0.9.0-rc.1 (SIL Kit 4.0.57)\n")),
+        ):
+            step = pkg_common.Step("test", "can-sim-ok")
+            try:
+                note = pkg_verify.check_can_bus_simulator_alone(step, Path("vehicle_sil_can_bus_simulator"), "0.9.0-rc.1")
+            finally:
+                step.close()
+        self.assertIn("vehicle_sil_can_bus_simulator --version", note)
+        self.assertIn("0.9.0-rc.1", note)
+
+        for label, bad_out in (
+            ("wrong_version", "vehicle-sil CAN bus simulator 0.8.0 (SIL Kit 4.0.57)\n"),
+            ("missing_silkit", "vehicle-sil CAN bus simulator 0.9.0-rc.1\n"),
+            ("empty", ""),
+        ):
+            with (
+                self.subTest(label=label),
+                mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+                mock.patch.object(pkg_common.Step, "run", make_fake_run(bad_out)),
+            ):
+                step = pkg_common.Step("test", f"can-sim-{label}")
+                try:
+                    with self.assertRaises(pkg_common.StepFailed):
+                        pkg_verify.check_can_bus_simulator_alone(step, Path("vehicle_sil_can_bus_simulator"), "0.9.0-rc.1")
+                finally:
+                    step.close()
 
 
 class PackageModularizationTest(unittest.TestCase):

@@ -73,6 +73,18 @@ def check_socketcan_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     return f"{bridge.name} --describe and --list-targets --json ({count} CAN interface{'' if count == 1 else 's'})"
 
 
+def check_can_bus_simulator_alone(s: Step, simulator: Path, version: str) -> str:
+    """Runs the CAN bus simulator as a user's computer does, with a PATH of the system's directories only:
+    --version, which prints the vehicle-sil and SIL Kit versions without connecting to a registry. Returns a note
+    for the summary."""
+    env = dict(os.environ, PATH=common.minimal_path())
+    p = s.run([simulator, "--version"], env=env, capture=True, timeout=60)
+    out = p.stdout.strip()
+    if not re.match(rf"^vehicle-sil CAN bus simulator {re.escape(version)} \(SIL Kit .+\)$", out):
+        raise StepFailed(f"{simulator.name} --version does not report vehicle-sil {version}: {out!r}")
+    return f"{simulator.name} --version ({out})"
+
+
 def check_client_package_manifest(client_pkg: Path, version: str) -> None:
     """Verify the staged npm client tarball's package/package.json name and version."""
     try:
@@ -245,7 +257,8 @@ def verify_command(args: argparse.Namespace) -> int:
         pkg_tools.copy_template(project)
         s.run([sys.executable, "-I", project / "get_tools.py", "--archive", archive, "--sha256", common.sha256_of(archive)],
               cwd=project)
-        for path in ["VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md", f"bin/{common.LAUNCHER}", f"bin/{common.ETHERNET_BRIDGE}",
+        for path in ["VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md", f"bin/{common.LAUNCHER}",
+                     f"bin/{common.CAN_BUS_SIMULATOR}", f"bin/{common.ETHERNET_BRIDGE}",
                      "bin/vehicle-sil-gui", "python/requirements.txt", "python/requirements-control.txt",
                      "python/vehicle_sil_gui/web/index.html",
                      *(f"python/vehicle_sil_gui/timeline/{name}" for name in common.TIMELINE_PAGE),
@@ -286,6 +299,7 @@ def verify_command(args: argparse.Namespace) -> int:
         if info.get("vehicle_sil") != version or "control-server" not in info.get("features", []):
             raise StepFailed(f"the archive's launcher is not vehicle-sil {version} with its control server: {info}")
         s.notes.append(f"PATH={env['PATH']}")
+        s.notes.append(check_can_bus_simulator_alone(s, tools / "bin" / common.CAN_BUS_SIMULATOR, version))
         s.notes.append(check_bridge_alone(s, tools / "bin" / common.ETHERNET_BRIDGE, version))
         if not common.WINDOWS:
             s.notes.append(check_socketcan_bridge_alone(s, tools / "bin" / common.SOCKETCAN_BRIDGE, version))
@@ -341,6 +355,70 @@ def verify_command(args: argparse.Namespace) -> int:
                 raise StepFailed(f"standalone template multi-case test did not pass both cases:\n{p_test.stdout[-500:]}")
         finally:
             shutil.rmtree(cases_dir, ignore_errors=True)
+        # Selective CAN fault injection: vehicle_sil_can_bus_simulator is found next to vehicle_sil_launch in bin/
+        # (strip any PATH directory that already holds a simulator, as connect() does for the Ethernet bridge).
+        fault_dir = project / "scenarios_fault"
+        fault_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            fault_scenario = fault_dir / "can_fault.yaml"
+            fault_timeline = fault_dir / "can_fault.timeline.json"
+            fault_scenario.write_text(
+                "vehicle_sil_scenario: 1\n"
+                "name: can fault check\n"
+                "faults:\n"
+                "  - network: J1939_CAN\n"
+                "    participant: Engine\n"
+                "    direction: tx\n"
+                "    from_ms: 150\n"
+                "    until_ms: 600\n"
+                "steps:\n"
+                "  - wait_until: { Dashboard.dashboard.engine_lost: true }\n"
+                "    timeout_ms: 600\n"
+                "  - wait_until: { Dashboard.dashboard.engine_lost: false }\n"
+                "    timeout_ms: 500\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            no_sim_path = [
+                d for d in os.environ.get("PATH", "").split(os.pathsep)
+                if d and not (Path(d) / common.CAN_BUS_SIMULATOR).is_file()
+            ]
+            no_sim_env = dict(os.environ, PATH=os.pathsep.join(no_sim_path))
+            p_check = s.run(
+                [launch, "check", "--json", "simulation.yaml", "--scenario", "scenarios_fault/can_fault.yaml"],
+                cwd=project, env=no_sim_env, check=False, capture=True, timeout=300,
+            )
+            try:
+                checked = json.loads(p_check.stdout)
+            except json.JSONDecodeError:
+                raise StepFailed(
+                    f"check --scenario can_fault.yaml wrote no JSON (exit code {p_check.returncode}): "
+                    f"{p_check.stdout[:300]!r}"
+                ) from None
+            fault_errors = [
+                f"{f.get('code')}: {f.get('message')}"
+                for f in checked.get("findings", [])
+                if f.get("severity") == "error"
+            ]
+            if p_check.returncode != 0 or fault_errors:
+                raise StepFailed(
+                    f"check --scenario can_fault.yaml failed (exit {p_check.returncode}): "
+                    + "; ".join(fault_errors)[:600]
+                )
+            s.run(
+                [launch, "run", "--speed", "max", "simulation.yaml", "--scenario", "scenarios_fault/can_fault.yaml",
+                 "--timeline", str(fault_timeline)],
+                cwd=project, env=no_sim_env, timeout=300,
+            )
+            tl = json.loads(fault_timeline.read_text(encoding="utf-8"))
+            fault_runs = tl.get("faults") or []
+            if len(fault_runs) != 1 or fault_runs[0].get("placement") != "can_bus_simulator" or (
+                    (fault_runs[0].get("drop_counts") or {}).get("tx_canceled", 0) <= 0):
+                raise StepFailed(
+                    f"fault scenario timeline does not report can_bus_simulator tx_canceled drops: {fault_runs!r}"
+                )
+        finally:
+            shutil.rmtree(fault_dir, ignore_errors=True)
 
     def connect(s: Step) -> None:
         # check --connect on the template with an Ethernet network added: the launcher finds the bridge next to it
@@ -424,6 +502,7 @@ def verify_command(args: argparse.Namespace) -> int:
 
 __all__ = [
     "check_bridge_alone",
+    "check_can_bus_simulator_alone",
     "check_client_package_manifest",
     "check_socketcan_bridge_alone",
     "stop",

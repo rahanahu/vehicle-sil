@@ -161,8 +161,8 @@ namespace detail {
 /// vehicle_sil_launch (<launcher_dir>) nor on PATH", or "not on PATH" if `launcher_dir` is empty.
 [[nodiscard]] std::string tool_not_found(const std::filesystem::path& launcher_dir);
 
-/// What to do about the bridge executable `tool` that find_tool() does not find: build it (where
-/// the docs say how) and put it where the launcher looks.
+/// What to do about a companion executable `tool` (bridge or CAN bus simulator) that find_tool()
+/// does not find: build it (where the docs say how) and put it where the launcher looks.
 [[nodiscard]] std::string tool_missing_fix(std::string_view tool);
 
 } // namespace vehicle_sil::config

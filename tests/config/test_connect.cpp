@@ -281,3 +281,18 @@ TEST_CASE(networks_are_joined_through_participants)
     CHECK(!networks_are_joined(p, "A", "D"));
     CHECK(!networks_are_joined({}, "A", "B"));
 }
+
+TEST_CASE(tool_missing_fix_names_the_guide_for_each_tool)
+{
+    check_text(tool_missing_fix("vehicle_sil_vector_xl_bridge"),
+               "build it with the Vector XL Driver Library (docs/bridges.md) and put it next to vehicle_sil_launch, or its "
+               "directory on PATH");
+    check_text(tool_missing_fix("vehicle_sil_socketcan_bridge"),
+               "build it on Linux (docs/socketcan-bridge.md) and put it next to vehicle_sil_launch, or its directory on PATH");
+    check_text(tool_missing_fix("vehicle_sil_ethernet_bridge"),
+               "build it (docs/ethernet-bridge.md) and put it next to vehicle_sil_launch, or its directory on PATH");
+    check_text(tool_missing_fix(kCanBusSimulatorTool),
+               "build it (docs/build.md; docs/simulation-run.md) and put it next to vehicle_sil_launch, or its directory on PATH");
+    check_text(tool_missing_fix("vehicle_sil_future_tool"),
+               "build it (docs/build.md) and put it next to vehicle_sil_launch, or its directory on PATH");
+}

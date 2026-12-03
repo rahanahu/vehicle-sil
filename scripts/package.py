@@ -9,17 +9,18 @@ Commands:
               configure  a Release build of vehicle_sil_launch with its control server (gRPC) in build/package-<platform>,
                          with VEHICLE_SIL_STATIC=ON: SIL Kit, the C++ runtime and gRPC (built here at the pinned
                          version, never a system one) linked into the launcher; SIL Kit and the C++ runtime into
-                         the Ethernet bridge
-              build      cmake --build --target vehicle_sil_launch vehicle_sil_ethernet_bridge (Linux: and
-                         vehicle_sil_socketcan_bridge)
+                         the CAN bus simulator and the bridges
+              build      cmake --build --target vehicle_sil_launch vehicle_sil_can_bus_simulator
+                         vehicle_sil_ethernet_bridge (Linux: and vehicle_sil_socketcan_bridge)
               compiler   the build was made with GCC (MinGW-w64 included): the archive this repository hands out is
                          not made with another compiler (anyone may build so for themselves)
               python     python/requirements.txt (uv export of the GUI server with gRPC, pinned with hashes from uv.lock),
                          python/requirements-control.txt (uv export of vehicle-sil-control[grpc], control-only, pinned
                          with hashes from uv.lock), and the gRPC stubs of the Control API (uv run ... python -m
                          vehicle_sil_control.generate)
-              stage      bin/ (the launcher, the Ethernet bridge vehicle_sil_ethernet_bridge, on Linux the SocketCAN
-                         bridge vehicle_sil_socketcan_bridge, the libraries they need, vehicle-sil-gui), python/ (vehicle_sil_gui with the
+              stage      bin/ (the launcher, the CAN bus simulator vehicle_sil_can_bus_simulator, the Ethernet bridge
+                         vehicle_sil_ethernet_bridge, on Linux the SocketCAN bridge vehicle_sil_socketcan_bridge, the
+                         libraries they need, vehicle-sil-gui), python/ (vehicle_sil_gui with the
                          built screen, the timeline page of gui/timeline and the client library with the parts, vehicle_sil_control with the stubs), client/ (the bundled client library, the parts and
                          its npm package), gui_starter/ (examples/gui_starter: a screen of your own made of
                          parts, served with vehicle-sil-gui --web; the server serves the library and the parts to it under vsil/),
@@ -27,7 +28,8 @@ Commands:
                          README.md, VERSION. Windows: every DLL the executables load that is not Windows' own, found
                          with objdump, and the MSYS2 license files of their packages
               portable   the staged launcher runs with a PATH of the system's directories only, is this version, and
-                         its version --json lists control-server; the staged bridge answers --describe and
+                         its version --json lists control-server; the staged CAN bus simulator answers --version with
+                         this version; the staged bridge answers --describe and
                          --list-targets --json (a list, or the error library-missing where Npcap or libpcap is
                          not installed) and links no pcap library (it loads Npcap or libpcap at run time). Linux:
                          the executables need only the C library (no libstdc++, no other .so); prints the newest
@@ -36,12 +38,14 @@ Commands:
             The screen and the client library are built by scripts/verify-web.py (or in gui/web: npm ci, npm run build,
             npm run build:client, npm run pack:client); --web, --client and --client-package name them.
   verify    checks a tools archive as a user uses it, in a new empty directory: copies template/ there, unpacks the
-            archive with the template's get_tools.py (--archive, its SHA-256), runs the launcher and the Ethernet
-            bridge with a PATH of the system's directories only (nothing else may be needed), builds the template
+            archive with the template's get_tools.py (--archive, its SHA-256), runs the launcher, the CAN bus
+            simulator and the Ethernet bridge (Linux: and the SocketCAN bridge) with a PATH of the system's
+            directories only (nothing else may be needed), builds the template
             against this working tree (FETCHCONTENT_SOURCE_DIR_VEHICLE_SIL: no network for vehicle-sil), runs check,
-            run and run --scenario with the archive's launcher, runs check --connect on the template with an
-            Ethernet network added (the launcher finds the bridge next to it in bin/ and runs its --describe; no
-            adapter is opened), checks stdlib-only `Launch`/`Serve` import (`python -S`) from the archive's `python/`,
+            run, run --scenario (including a selective CAN fault scenario that launches vehicle_sil_can_bus_simulator
+            from bin/ and verifies timeline fault telemetry) with the archive's launcher, runs check --connect on the
+            template with an Ethernet network added (the launcher finds the bridge next to it in bin/ and runs its
+            --describe; no adapter is opened), checks stdlib-only `Launch`/`Serve` import (`python -S`) from the archive's `python/`,
             runs examples/launch_control/write_before_start.py with the archive's Python client and control-only
             `python/requirements-control.txt` against `run --control` (gRPC: the client's release check, write before
             the start, step, read back), and

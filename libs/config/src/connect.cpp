@@ -433,9 +433,11 @@ std::string tool_not_found(const std::filesystem::path& launcher_dir)
 
 std::string tool_missing_fix(std::string_view tool)
 {
-    const char* how = tool == kXlTool        ? "build it with the Vector XL Driver Library (docs/bridges.md)"
-                      : tool == kSocketCanTool ? "build it on Linux (docs/socketcan-bridge.md)"
-                                               : "build it (docs/ethernet-bridge.md)";
+    const char* how = tool == kXlTool                ? "build it with the Vector XL Driver Library (docs/bridges.md)"
+                      : tool == kSocketCanTool       ? "build it on Linux (docs/socketcan-bridge.md)"
+                      : tool == kEthernetTool        ? "build it (docs/ethernet-bridge.md)"
+                      : tool == kCanBusSimulatorTool ? "build it (docs/build.md; docs/simulation-run.md)"
+                                                     : "build it (docs/build.md)";
     return std::string(how) + " and put it next to vehicle_sil_launch, or its directory on PATH";
 }
 
