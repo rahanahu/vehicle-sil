@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -12,6 +12,7 @@ from . import process
 from .launcher import command_line, stop_command_line
 from .runtime_protocol import (
     ConfigInspection,
+    HotDecision,
     RunSpec,
     accept_execution_status,
     decode_stdout_event,
@@ -89,7 +90,8 @@ class LauncherRuntime(Protocol):
 
     async def prepare(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                       enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),
-                      want_control: bool = True) -> dict: ...
+                      want_control: bool = True,
+                      cached_hot_decision: Callable[[], Awaitable[HotDecision | None]] | None = None) -> dict: ...
 
     async def inspect_config(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                              enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),

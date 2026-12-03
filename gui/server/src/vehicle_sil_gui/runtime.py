@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import json  # noqa: F401 - kept for callers/tests inspecting runtime.json
 import logging
 from pathlib import Path
@@ -326,6 +326,7 @@ class ServeRuntime:
         want_control: bool = True,
         need_metadata: bool = True,
         allow_prepare_on_resident: bool = True,
+        cached_hot_decision: Callable[[], Awaitable[HotDecision | None]] | None = None,
     ) -> tuple[ConfigInspection, _Resident | None]:
         guard = _pre_launch_hot_guard(manual=manual)
         if guard is not None:
@@ -368,6 +369,12 @@ class ServeRuntime:
             await self._reset_resident(resident, config)
             if self._closing:
                 raise Refused(503, "shutting-down", "the GUI server is stopping")
+        elif not need_metadata and cached_hot_decision is not None:
+            decision = await cached_hot_decision()
+            if self._closing:
+                raise Refused(503, "shutting-down", "the GUI server is stopping")
+            if decision is not None:
+                return ConfigInspection(hot=decision), None
 
         return await self._run_file_only_check(
             config, variant=variant, disable=disable, enable=enable, manual=manual,
@@ -414,6 +421,7 @@ class ServeRuntime:
         enable: tuple[str, ...] = (),
         manual: tuple[str, ...] = (),
         want_control: bool = True,
+        cached_hot_decision: Callable[[], Awaitable[HotDecision | None]] | None = None,
     ) -> dict:
         if self._closing:
             raise Refused(503, "shutting-down", "the GUI server is stopping")
@@ -432,6 +440,7 @@ class ServeRuntime:
                 manual=manual,
                 want_control=want_control,
                 need_metadata=False,
+                cached_hot_decision=cached_hot_decision,
             )
             decision = inspection.hot
             if not decision.hot:

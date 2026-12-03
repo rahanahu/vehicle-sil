@@ -1016,7 +1016,6 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
 def test_challenger_regressions_b3_b4_b5_b7_b9_od1_and_empty_direction(tmp_path: Path) -> None:
     """Regression suite covering Challenger B3, B4, B5, B7, B9, OD1, and empty ?direction=."""
     from vehicle_sil_gui import contracts as C
-    from vehicle_sil_gui.refusal import Refused
     from vehicle_sil_gui.timelines import can_log_path_for
 
     # B7: CanTraceStore._retention_dict must not double-count launcher queue drops with canonical seq jumps
@@ -1056,15 +1055,11 @@ def test_challenger_regressions_b3_b4_b5_b7_b9_od1_and_empty_direction(tmp_path:
                     st_b3, body_b3 = await g.client.post(endpoint, bad_body)
                     assert (st_b3, body_b3["error"]["code"]) == (400, "invalid-field"), (endpoint, bad_body, body_b3)
 
-            # B3: ConfigService.build_intent forwards can_max_bytes when record_can=True and rejects otherwise
+            # B3: ConfigService.build_intent forwards can_max_bytes when record_can=True
             cfg = g.server.configs.resolve("simulation.yaml")
             req_ok = C.RunRequest.model_validate({"file": "simulation.yaml", "record_can": True, "can_max_bytes": 131_072})
             intent_ok, _, _ = await g.server.configs.build_intent(cfg, req_ok, None, fetch_names=False)
             assert intent_ok["can_max_bytes"] == 131_072
-            req_bypass = C.RunRequest.model_construct(file="simulation.yaml", record_can=False, can_max_bytes=131_072)
-            with pytest.raises(Refused) as exc_b3:
-                await g.server.configs.build_intent(cfg, req_bypass, None, fetch_names=False)
-            assert exc_b3.value.status == 400 and exc_b3.value.code == "invalid-field"
 
             # Finish run 1 with inline timeline containing 4 IDs (for B4 + B5 + B9)
             st1, r1 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})

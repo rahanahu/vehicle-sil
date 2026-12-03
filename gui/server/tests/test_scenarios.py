@@ -111,6 +111,44 @@ def test_the_scenario_of_a_request_file_is_from_the_directory_of_the_configurati
                               "a/b/scenarios/-x.yaml") == "scenarios/-x.yaml"
 
 
+def test_resolve_scenario_and_list_without_titles_skip_reading_scenario_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6: list_scenarios_detailed(read_titles=False) and resolve_scenario() do not open scenario files for titles."""
+    from vehicle_sil_gui import scenarios as scenarios_mod
+
+    root = tmp_path / "root"
+    (root / "bench" / "scenarios").mkdir(parents=True)
+    (root / "bench" / "sim.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+    (root / "bench" / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 1\nname: alpha\n", encoding="utf-8")
+    (root / "bench" / "scenarios" / "b.yaml").write_text("vehicle_sil_scenario: 1\nname: beta\n", encoding="utf-8")
+    cfg = ConfigRoot(root)
+    config = cfg.resolve("bench/sim.yaml")
+
+    def forbid_title(_path: Path) -> str | None:
+        raise AssertionError("scenario_title must not be called when read_titles=False")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(scenarios_mod, "scenario_title", forbid_title)
+        _, _, _, found, files, truncated = scenarios_mod.list_scenarios_detailed(cfg, config, read_titles=False)
+        assert (found, truncated) == (True, False)
+        assert [(f["path"], f["title"]) for f in files] == [
+            ("bench/scenarios/a.yaml", None),
+            ("bench/scenarios/b.yaml", None),
+        ]
+        assert resolve_scenario(cfg, config, "bench/scenarios/b.yaml") == "bench/scenarios/b.yaml"
+        with pytest.raises(PathRejected) as exc:
+            resolve_scenario(cfg, config, "bench/scenarios/missing.yaml")
+        assert exc.value.code == "scenario-not-listed"
+
+    # Default read_titles=True still extracts titles.
+    _, _, _, _, titled, _ = scenarios_mod.list_scenarios_detailed(cfg, config)
+    assert [(f["path"], f["title"]) for f in titled] == [
+        ("bench/scenarios/a.yaml", "alpha"),
+        ("bench/scenarios/b.yaml", "beta"),
+    ]
+
+
 def test_the_listing_and_a_check_with_a_scenario(gui) -> None:
     async def talk(c: Client) -> None:
         status, body = await c.get("api/scenarios?file=simulation.yaml")

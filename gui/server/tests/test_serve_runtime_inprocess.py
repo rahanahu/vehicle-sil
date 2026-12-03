@@ -2221,3 +2221,237 @@ def test_check_inspection_reuse_skips_file_only_check_and_keeps_resident_prepare
             await sock.close()
 
     asyncio.run(run())
+
+
+def test_prepare_reuses_check_inspection_cache_and_keeps_resident_prepare(tmp_path: Path) -> None:
+    """A2: POST /api/prepare reuses cached ConfigInspection to skip check --file-only, while preserving
+    fail-closed resident prepare validation and cache-miss fallback."""
+    from vehicle_sil_gui.config_service import file_sha256
+    from vehicle_sil_gui.runtime import HotDecision
+
+    async def real_hash_check(
+        argv: list[str],
+        request: Path,
+        descriptions: Path | None = None,
+        text: bytes | None = None,
+    ) -> tuple[int, dict]:
+        rel = argv[-1]
+        res = default_check_result(rel)
+        cfg_path = tmp_path / "cfg" / rel
+        res["file_sha256"] = file_sha256(cfg_path)
+        if rel == "fixed.yaml":
+            res["hot_eligibility"] = {
+                "eligible": False,
+                "reason": "fixed-registry",
+                "message": "configuration uses a fixed registry_uri",
+            }
+        if "--compare-commands" in argv:
+            res["commands"] = "same"
+        return 0, res
+
+    async def run() -> None:
+        async with _serve_gui(tmp_path, variables=False, check_runner=real_hash_check) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+
+            def counts() -> tuple[int, int]:
+                if not log_path.exists():
+                    return 0, 0
+                entries = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+                file_only = sum(1 for e in entries if e.get("cmd") == "check-file-only")
+                prepares = sum(
+                    1 for e in entries if isinstance(e.get("cmd"), dict) and e["cmd"].get("command") == "prepare"
+                )
+                return file_only, prepares
+
+            # 1. POST /api/check -> POST /api/prepare on a.yaml (no resident yet):
+            #    skips check-file-only subprocess and still sends authoritative prepare to serve.
+            st_chk, _ = await c.post("api/check", {"file": "a.yaml"})
+            assert st_chk == 200
+            st_prep, body = await c.post("api/prepare", {"file": "a.yaml"})
+            assert st_prep == 200 and body == {"instance": server.instance}
+            assert rt.status()["state"] == "ready"
+            assert rt.resident_starts == 1
+            assert counts() == (0, 1)
+
+            # 2. Repeated POST /api/prepare on active reusable resident: uses resident prepare, 0 check-file-only.
+            st_prep2, _ = await c.post("api/prepare", {"file": "a.yaml"})
+            assert st_prep2 == 200
+            assert rt.resident_starts == 1
+            assert counts() == (0, 2)
+
+            # 3. Direct rt.prepare(..., cached_hot_decision=...) while reusable resident exists:
+            #    under _lock, skips callback and runs resident prepare (fail-closed) with 0 check-file-only.
+            cb_calls = 0
+
+            async def _hot_cb() -> HotDecision:
+                nonlocal cb_calls
+                cb_calls += 1
+                return HotDecision(True)
+
+            await rt.prepare("a.yaml", want_control=False, cached_hot_decision=_hot_cb)
+            assert cb_calls == 0
+            assert rt.resident_starts == 1
+            assert counts() == (0, 3)
+
+            # 4. Cached cold config (fixed.yaml): skips check-file-only, resets resident, reports cold.
+            st_chk_fixed, _ = await c.post("api/check", {"file": "fixed.yaml"})
+            assert st_chk_fixed == 200
+            st_prep_fixed, _ = await c.post("api/prepare", {"file": "fixed.yaml"})
+            assert st_prep_fixed == 200
+            assert rt.status()["state"] == "cold"
+            assert rt.status()["reason"] == "fixed-registry"
+            assert rt.resident_pid is None
+            assert counts() == (0, 3)
+
+            # 5. Cache miss on b.yaml -> falls back to check-file-only subprocess, then prepares resident.
+            st_prep_b, _ = await c.post("api/prepare", {"file": "b.yaml"})
+            assert st_prep_b == 200
+            assert rt.status()["state"] == "ready"
+            assert rt.resident_starts == 2
+            assert counts() == (1, 4)
+
+            # 6. Save b.yaml (invalidates inspection cache & releases resident) -> prepare falls back to check-file-only.
+            st_get, got = await c.get("api/config?file=b.yaml")
+            assert st_get == 200
+            st_save, _ = await c.post(
+                "api/config",
+                {"file": "b.yaml", "text": got["text"] + "# edited\n", "stamp": got["stamp"]},
+            )
+            assert st_save == 200
+            st_prep_b2, _ = await c.post("api/prepare", {"file": "b.yaml"})
+            assert st_prep_b2 == 200
+            assert rt.status()["state"] == "ready"
+            assert counts() == (2, 5)
+
+            # 7. Fail-closed TOCTOU (hot -> cold): if cached_hot_decision returns hot=True for fixed.yaml,
+            #    serve prepare rejects it and resets the resident cleanly without leaking preparing state.
+            st_toctou = await rt.prepare("fixed.yaml", want_control=False, cached_hot_decision=_hot_cb)
+            assert cb_calls == 1
+            assert st_toctou["state"] == "cold" and st_toctou["reason"] == "fixed-registry"
+            assert rt.resident_pid is None
+            assert counts() == (2, 6)
+
+            # 8. Pre-launch guard (manual override) short-circuits before invoking cached_hot_decision.
+            st_manual = await rt.prepare(
+                "a.yaml", manual=("Engine",), want_control=False, cached_hot_decision=_hot_cb,
+            )
+            assert cb_calls == 1
+            assert st_manual["state"] == "cold" and st_manual["reason"] == "manual-participants"
+            assert counts() == (2, 6)
+            await sock.close()
+
+    asyncio.run(run())
+
+
+def test_prepare_revalidates_cold_to_hot_edit_under_runtime_lock(tmp_path: Path) -> None:
+    """Concurrent cold -> hot edits while ServeRuntime._lock is held must not stick on stale cached cold status."""
+    from vehicle_sil_gui.config_service import file_sha256
+
+    async def real_hash_check(
+        argv: list[str],
+        request: Path,
+        descriptions: Path | None = None,
+        text: bytes | None = None,
+    ) -> tuple[int, dict]:
+        rel = argv[-1]
+        res = default_check_result(rel)
+        cfg_path = tmp_path / "cfg" / rel
+        raw_text = cfg_path.read_text(encoding="utf-8")
+        res["file_sha256"] = file_sha256(cfg_path)
+        if "registry_uri:" in raw_text:
+            res["hot_eligibility"] = {
+                "eligible": False,
+                "reason": "fixed-registry",
+                "message": "configuration uses a fixed registry_uri",
+            }
+        return 0, res
+
+    async def run() -> None:
+        async with _serve_gui(tmp_path, variables=False, check_runner=real_hash_check) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            fixed_path = tmp_path / "cfg" / "fixed.yaml"
+
+            def counts() -> tuple[int, int]:
+                if not log_path.exists():
+                    return 0, 0
+                entries = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+                file_only = sum(1 for e in entries if e.get("cmd") == "check-file-only")
+                prepares = sum(
+                    1 for e in entries if isinstance(e.get("cmd"), dict) and e["cmd"].get("command") == "prepare"
+                )
+                return file_only, prepares
+
+            # 1. Cache cold (fixed-registry) status for fixed.yaml and verify cache hit.
+            st_chk, _ = await c.post("api/check", {"file": "fixed.yaml"})
+            assert st_chk == 200
+            st_prep0, _ = await c.post("api/prepare", {"file": "fixed.yaml"})
+            assert st_prep0 == 200
+            assert rt.status()["state"] == "cold" and rt.status()["reason"] == "fixed-registry"
+            assert counts() == (0, 0)
+
+            # 2. Hold ServeRuntime._lock while a new POST /api/prepare blocks on it, then edit fixed.yaml cold -> hot.
+            async with rt._lock:
+                prep_task = asyncio.create_task(c.post("api/prepare", {"file": "fixed.yaml"}))
+                for _ in range(100):
+                    if getattr(rt._lock, "_waiters", None):
+                        break
+                    await asyncio.sleep(0.01)
+                assert getattr(rt._lock, "_waiters", None), "POST /api/prepare did not reach ServeRuntime._lock"
+                fixed_path.write_text(
+                    "vehicle_sil_simulation: 1\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+                    encoding="utf-8",
+                )
+
+            st_prep1, _ = await prep_task
+            assert st_prep1 == 200
+            assert rt.status()["state"] == "ready"
+            assert rt.status()["mode"] == "hot"
+            assert rt.status()["config"] == "fixed.yaml"
+            assert rt.resident_pid is not None
+            assert counts() == (1, 1)
+
+            # 3. Same-stamp in-place cold -> hot edit (identical mtime_ns and size) while ServeRuntime._lock is held:
+            #    SHA-256 revalidation inside _lock must still invalidate the cached cold decision.
+            cold_text = (
+                "vehicle_sil_simulation: 1\n"
+                "registry_uri: silkit://127.0.0.1:8500\n"
+                "participants:\n  - name: Engine\n    command: [echo, ok]\n"
+            )
+            hot_same_len = (
+                "vehicle_sil_simulation: 1\n"
+                "# edited_uri: silkit://127.0.0.1:8500\n"
+                "participants:\n  - name: Engine\n    command: [echo, ok]\n"
+            )
+            assert len(cold_text.encode("utf-8")) == len(hot_same_len.encode("utf-8"))
+            await rt.release_config("fixed.yaml")
+            fixed_path.write_text(cold_text, encoding="utf-8")
+            st_chk2, _ = await c.post("api/check", {"file": "fixed.yaml"})
+            assert st_chk2 == 200
+            st_prep2, _ = await c.post("api/prepare", {"file": "fixed.yaml"})
+            assert st_prep2 == 200
+            assert rt.status()["state"] == "cold" and rt.status()["reason"] == "fixed-registry"
+            assert counts() == (1, 1)
+
+            st_before = fixed_path.stat()
+            async with rt._lock:
+                prep_task2 = asyncio.create_task(c.post("api/prepare", {"file": "fixed.yaml"}))
+                for _ in range(100):
+                    if getattr(rt._lock, "_waiters", None):
+                        break
+                    await asyncio.sleep(0.01)
+                assert getattr(rt._lock, "_waiters", None), "POST /api/prepare did not reach ServeRuntime._lock"
+                fixed_path.write_text(hot_same_len, encoding="utf-8")
+                os.utime(fixed_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+            st_prep3, _ = await prep_task2
+            assert st_prep3 == 200
+            assert rt.status()["state"] == "ready"
+            assert rt.status()["mode"] == "hot"
+            assert rt.resident_pid is not None
+            assert counts() == (2, 2)
+
+    asyncio.run(run())

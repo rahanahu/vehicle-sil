@@ -291,9 +291,11 @@ class ConfigService:
         except PathRejected as e:
             raise refusal_of(e) from None
 
-    def resolve_scenario(self, config: ConfigFile, wanted: object) -> str | None:
+    async def resolve_scenario(self, config: ConfigFile, wanted: object) -> str | None:
+        if wanted is None:
+            return None
         try:
-            return resolve_scenario(self.root, config, wanted)
+            return await asyncio.to_thread(resolve_scenario, self.root, config, wanted)
         except PathRejected as e:
             raise refusal_of(e) from None
 
@@ -434,7 +436,6 @@ class ConfigService:
         for kept in (self._names, self._networks, self._targets):
             for key in [k for k in kept if k[0] == config.relative]:
                 del kept[key]
-        self._forget_inspections_for_file(config.relative, config.absolute)
 
     async def check(self, body: dict) -> dict:
         if "text" in body:
@@ -446,7 +447,7 @@ class ConfigService:
             raise Refused(400, code, message) from None
         config = self.resolve(body.get("file"))
         await self._ensure_usable()
-        scenario = self.resolve_scenario(config, body.get("scenario"))
+        scenario = await self.resolve_scenario(config, body.get("scenario"))
         intent, disable, manual = await self.build_intent(config, req, scenario)
         code, result = await self._in_check_queue(lambda: self._check_and_guard(config.relative, intent))
         return {"file": config.relative, "disable": disable, "manual": manual,
@@ -518,31 +519,44 @@ class ConfigService:
         cached = self._networks.get((relative, variant))
         return cached[1] if cached and cached[0] == current_stamp else None
 
-    def cached_inspection(
+    async def cached_inspection(
         self,
         relative: str,
-        current_stamp: tuple,
+        current_stamp: tuple | None = None,
         *,
         variant: str | None = None,
         disable: Sequence[str] = (),
         enable: Sequence[str] = (),
         manual: Sequence[str] = (),
     ) -> ConfigInspection | None:
-        """Returns a cached ConfigInspection matching file identity, overrides, env, and launcher, or None."""
+        """Returns a verified cached ConfigInspection matching file identity, hash, overrides, env, and launcher."""
         key = _inspection_key(relative, variant=variant, disable=disable, enable=enable, manual=manual)
         entry = self._inspections.get(key)
-        if entry is None or entry.stamp != current_stamp:
-            return None
-        current = self._file_identity(relative)
         if (
-            current is None
-            or current[0] != entry.resolved_path
-            or current[1] != entry.file_stat
+            entry is None
+            or (current_stamp is not None and entry.stamp != current_stamp)
             or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
             or entry.launcher_path != self.launcher.path
-            or entry.launcher_stamp != self.launcher._stamp
+            or entry.launcher_stamp != self.launcher.stamp
             or entry.inspection.file_sha256 is None
-            or file_sha256(current[0]) != entry.inspection.file_sha256
+        ):
+            return None
+
+        def _verify_on_disk() -> bool:
+            current = self._file_identity(relative)
+            if current is None or current[0] != entry.resolved_path or current[1] != entry.file_stat:
+                return False
+            if file_sha256(current[0]) != entry.inspection.file_sha256:
+                return False
+            return self._file_identity(relative) == current
+
+        if not await asyncio.to_thread(_verify_on_disk):
+            return None
+        if (
+            self._inspections.get(key) is not entry
+            or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
+            or entry.launcher_path != self.launcher.path
+            or entry.launcher_stamp != self.launcher.stamp
         ):
             return None
         guard = pre_launch_hot_guard(manual=tuple(manual))
@@ -579,9 +593,6 @@ class ConfigService:
     ) -> tuple[dict, list[str], list[str]]:
         """Builds the request file's keys: (intent, disable, manual), validating request combinations & participants."""
         record = list(dict.fromkeys(req.record)) if req.record else []
-        if req.can_max_bytes is not None and not req.record_can:
-            raise Refused(400, "invalid-field",
-                          "can_max_bytes requires record_can: true: set record_can to true, or omit can_max_bytes")
         if req.after_scenario == "pause":
             if scenario is None:
                 raise Refused(400, "invalid-field",
@@ -827,7 +838,7 @@ class ConfigService:
         ]:
             del self._inspections[key]
 
-    def _update_inspection_cache(
+    async def _update_inspection_cache(
         self,
         insp_key: _InspectionKey,
         relative: str,
@@ -853,7 +864,7 @@ class ConfigService:
             or after[1][:2] != stamp
             or os.environ.get("VEHICLE_SIL_TRACE") != trace_env
             or self.launcher.path != launcher_path
-            or self.launcher._stamp != launcher_stamp
+            or self.launcher.stamp != launcher_stamp
         ):
             self._inspections.pop(insp_key, None)
             return
@@ -862,7 +873,22 @@ class ConfigService:
         except Refused:
             self._inspections.pop(insp_key, None)
             return
-        if inspection.file_sha256 is None or file_sha256(after[0]) != inspection.file_sha256:
+        if inspection.file_sha256 is None:
+            self._inspections.pop(insp_key, None)
+            return
+        try:
+            digest = await asyncio.to_thread(file_sha256, after[0])
+        except BaseException:
+            self._inspections.pop(insp_key, None)
+            raise
+        after_hash = self._file_identity(relative)
+        if (
+            digest != inspection.file_sha256
+            or after_hash != after
+            or os.environ.get("VEHICLE_SIL_TRACE") != trace_env
+            or self.launcher.path != launcher_path
+            or self.launcher.stamp != launcher_stamp
+        ):
             self._inspections.pop(insp_key, None)
             return
         remember(
@@ -899,7 +925,7 @@ class ConfigService:
         before = self._file_identity(relative)
         trace_env = os.environ.get("VEHICLE_SIL_TRACE")
         launcher_path = self.launcher.path
-        launcher_stamp = self.launcher._stamp
+        launcher_stamp = self.launcher.stamp
         try:
             code, result = await self._run_launcher_check(argv, request, descriptions)
         except BaseException:
@@ -910,7 +936,7 @@ class ConfigService:
             remember(self._names, (relative, intent.get("variant")), (stamp, names))
         if result.get("result") == "passed":
             remember(self._networks, (relative, intent.get("variant")), (stamp, network_names(result)))
-        self._update_inspection_cache(
+        await self._update_inspection_cache(
             insp_key,
             relative,
             stamp,
@@ -972,8 +998,8 @@ class ConfigService:
 
     async def _list_targets(self, relative: str, network: str) -> tuple[int, dict]:
         stamp = self.stamp(relative)
-        sha256 = file_sha256(self.resolve(relative).absolute)
         self._targets.pop((relative, network), None)
+        sha256 = await asyncio.to_thread(file_sha256, self.resolve(relative).absolute)
         try:
             code, out, err = await process.run_to_end(
                 connections_command(self.launcher, relative, network),
