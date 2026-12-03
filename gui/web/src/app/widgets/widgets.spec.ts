@@ -1244,4 +1244,56 @@ describe('variable widgets', () => {
     fixture.destroy();
     await deliver(fixture, operation(24, 'applied', true, { applied_at_ms: 130 }));
   });
+
+  it('BusGates suppresses pre-sync watch when mounted while offline and transitioning to connecting', async () => {
+    // Establish a connection via ServerConnection, go live, then drop it offline BEFORE mounting BusGates.
+    const first = TestBed.createComponent(BusGates);
+    const gate = {
+      peer: 'Engine',
+      peerConnected: true,
+      network: 'CAN1',
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      connected: 'ecu.bus.CAN1.connected',
+      tx: 'ecu.bus.CAN1.tx',
+      rx: 'ecu.bus.CAN1.rx',
+      complete: true,
+      writable: true,
+    };
+    first.componentRef.setInput('gates', [gate]);
+    first.detectChanges();
+    fake.sockets[0].open();
+    await deliver(first, hello('ready', '1'), synced('1'));
+    first.destroy();
+
+    fake.sockets[0].close();
+    await vi.advanceTimersByTimeAsync(2000);
+    const reconnectSocket = fake.sockets[fake.sockets.length - 1]!;
+
+    // Mount a fresh BusGates while offline, then transition to connecting (open + hello without synced).
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [gate]);
+    fixture.detectChanges();
+    reconnectSocket.open();
+    reconnectSocket.send({ ...hello('ready', '1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+
+    expect(text(fixture, 'bus-gate-block')).toContain('サーバーと揃うまで、操作できません');
+    expect(
+      reconnectSocket.sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ),
+    ).toHaveLength(0);
+
+    // Once synced arrives, watch opens cleanly.
+    reconnectSocket.send({ ...synced('1'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(
+      reconnectSocket.sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ),
+    ).toHaveLength(1);
+  });
 });

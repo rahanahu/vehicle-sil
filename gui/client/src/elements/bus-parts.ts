@@ -293,16 +293,22 @@ export class VsilBusGatesElement extends Part {
 
     const varsApi = client.low?.variables;
     const sessionApi = client.low?.session;
+    const connApi = client.low?.connection;
     const sessionReadable = sessionApi?.session;
     const currentInstance = (): string | null =>
       sessionApi && typeof sessionApi.currentTarget === 'function'
         ? (sessionApi.currentTarget()?.instance ?? null)
         : null;
+    const hasClosedBefore = (): boolean =>
+      connApi !== undefined &&
+      typeof connApi.lastClose?.get === 'function' &&
+      connApi.lastClose.get() !== null;
 
     let activeWatch: VariableWatch | null = null;
     let stopWatchValues: (() => void) | null = null;
     let activeWatchKey = '';
     let watchNeedsSeed = false;
+    let staleWatchValues: WatchValues | null = null;
     let latestValues: WatchValues | null = null;
 
     let nextToken = 0;
@@ -318,7 +324,7 @@ export class VsilBusGatesElement extends Part {
     let lastSessionStopped = isSessionStopped(sessionReadable?.get() ?? null);
     let lastLink: Link = client.status.get().link;
     let lastVarsStatus: VariablesStatus = varsApi?.state.get().status ?? 'unknown';
-    let needsSync = OFFLINE_LINKS.has(lastLink);
+    let needsSync = OFFLINE_LINKS.has(lastLink) || (lastLink === 'connecting' && hasClosedBefore());
 
     const closeWatch = (): void => {
       stopWatchValues?.();
@@ -327,6 +333,7 @@ export class VsilBusGatesElement extends Part {
       activeWatch = null;
       activeWatchKey = '';
       watchNeedsSeed = false;
+      staleWatchValues = null;
       latestValues = null;
     };
 
@@ -336,9 +343,12 @@ export class VsilBusGatesElement extends Part {
     };
 
     const resetPendingAndDisplayed = (): void => {
+      const prevValues = latestValues;
       boundaryGen += 1;
       shownToken = 0;
       shownStatus = 'idle';
+      staleWatchValues = prevValues;
+      watchNeedsSeed = true;
       latestValues = null;
       for (const row of rowMap.values()) {
         row.sending = null;
@@ -511,7 +521,9 @@ export class VsilBusGatesElement extends Part {
             if (shownToken === token) shownStatus = 'applied';
             render();
           }
-          const peerResult = operation.peers[net.peer];
+          const peerResult = Object.hasOwn(operation.peers, net.peer)
+            ? operation.peers[net.peer]
+            : undefined;
           const okDetail: WriteOutcome = {
             ok: true,
             session: operation.session,
@@ -638,8 +650,12 @@ export class VsilBusGatesElement extends Part {
       const nextKey = watchKeyOf(refs);
       if (nextKey === activeWatchKey && activeWatch !== null) {
         if (seedFromCache && watchNeedsSeed) {
+          const current = activeWatch.values.get();
           watchNeedsSeed = false;
-          latestValues = activeWatch.values.get();
+          if (current !== staleWatchValues) {
+            staleWatchValues = null;
+            latestValues = current;
+          }
         }
         return;
       }
@@ -650,6 +666,7 @@ export class VsilBusGatesElement extends Part {
       if (seedFromCache) latestValues = activeWatch.values.get();
       stopWatchValues = activeWatch.values.subscribe((vals) => {
         watchNeedsSeed = false;
+        staleWatchValues = null;
         latestValues = vals;
         render();
       });

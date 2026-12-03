@@ -794,4 +794,47 @@ describe('<vsil-bus-gates>', () => {
     expect(results).toEqual([]);
     expect(front.subscriptions()).toBe(0);
   });
+
+  it('re-seeds fresh watch values on a live session boundary change without keeping unknown', async () => {
+    const front = fakeFront();
+    const peer = busPeer('Engine', ['CAN1']);
+    const r1Values: WatchValues = {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(false),
+      },
+    };
+    startRunning(front, [peer], r1Values);
+
+    let currentWatchValues: WatchValues = r1Values;
+    const origWatch = front.low.variables.watch;
+    front.low.variables.watch = (refs, options) => {
+      const w = origWatch(refs, options);
+      return {
+        ...w,
+        values: {
+          get: () => currentWatchValues,
+          subscribe: w.values.subscribe,
+        },
+      };
+    };
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    expect(row.dataset['mode']).toBe('rx-cut');
+
+    // Switch session while staying live with the same watched ref key and fresh values already in activeWatch.values.
+    currentWatchValues = {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(false),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    };
+    front.cells.variablesState.patch({ session: 'r2' });
+    expect(row.dataset['mode']).toBe('disconnected');
+  });
 });

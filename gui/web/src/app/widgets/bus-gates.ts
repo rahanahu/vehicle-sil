@@ -605,7 +605,10 @@ export class BusGates {
   private boundaryGen = 0;
   private nextToken = 0;
   private lastBoundaryKey: string | null = null;
-  private needsSync = false;
+  private needsSync =
+    OFFLINE_LINKS.has(this.front.status.get().link) ||
+    (this.front.status.get().link === 'connecting' &&
+      this.client.connection.lastClose.get() !== null);
   private alive = true;
 
   /** Live values may be displayed only while synced online and the variable API is ready. */
@@ -799,7 +802,8 @@ export class BusGates {
     let finalStatus: WriteStatus;
     try {
       const operation = await queuedOp.applied();
-      finalStatus = { kind: 'applied', atMs: operation.peers[peer]?.appliedAtMs ?? null };
+      const peerResult = Object.hasOwn(operation.peers, peer) ? operation.peers[peer] : undefined;
+      finalStatus = { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null };
     } catch (error: unknown) {
       finalStatus = writeStatusFromError(error);
     }
@@ -922,9 +926,15 @@ export class BusGates {
   }
 
   private resetState(live: boolean): void {
+    const prevValues = this.latestValues();
     this.boundaryGen += 1;
-    this.latestValues.set(live ? (this.activeWatch?.values.get() ?? null) : null);
     this.rowWrites.set(new Map());
+    if (!live) {
+      this.latestValues.set(null);
+      return;
+    }
+    const current = this.activeWatch?.values.get() ?? null;
+    this.latestValues.set(current !== null && current !== prevValues ? current : null);
   }
 
   private syncWatch(
