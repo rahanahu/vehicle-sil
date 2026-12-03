@@ -9,7 +9,7 @@ import {
   type VariableInfo,
   type VariableRef,
 } from './variables';
-import type { WriteValue } from './variable-state';
+import { validateVariableNumber, type WriteValue } from './variable-state';
 
 const READBACK_MS = 500;
 const EDITOR_OPTION_FIELDS = new Set(['periodMs', 'visible']);
@@ -214,13 +214,12 @@ export function createVariableEditor(
         typeof value === 'boolean'
           ? info.type === 'bool'
           : typeof value === 'string'
-            ? info.type === 'enum' && info.enum?.some((item) => item.name === value)
-            : Number.isFinite(value) &&
-              (info.type === 'real' ||
-                (info.type === 'integer' && Number.isInteger(value)) ||
-                (info.type === 'enum' && info.enum?.some((item) => item.value === value))) &&
-              (info.min === null || value >= info.min) &&
-              (info.max === null || value <= info.max);
+            ? info.type === 'enum' && Boolean(info.enum?.some((item) => item.name === value))
+            : (info.type === 'real' ||
+                info.type === 'integer' ||
+                (info.type === 'enum' &&
+                  Boolean(info.enum?.some((item) => item.value === value)))) &&
+              'value' in validateVariableNumber(info, value);
       if (!valid) {
         binding.reject('the edit does not match the variable type or range');
         return false;

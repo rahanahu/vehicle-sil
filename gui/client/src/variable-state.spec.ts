@@ -1,7 +1,10 @@
 import {
   hasRange,
   isWriteError,
+  normalizeNumberText,
+  parseVariableNumber,
   sameCondition,
+  validateVariableNumber,
   valueCondition,
   writeBlock,
 } from './variable-state';
@@ -175,5 +178,44 @@ describe('the condition of a value and whether it can be written', () => {
     expect(hasRange({ min: 0, max: 100 })).toBe(true);
     expect(hasRange({ min: null, max: 100 })).toBe(false);
     expect(hasRange({ min: 5, max: 5 })).toBe(false);
+  });
+
+  it('normalizes and validates variable numbers consistently (safe integers, full-width, bounds)', () => {
+    expect(normalizeNumberText('　－１２．５　')).toBe('-12.5');
+    expect(normalizeNumberText('  ＋４２ ')).toBe('+42');
+
+    const intVar = { type: 'integer', min: null, max: null };
+    const rangedInt = { type: 'integer', min: 1, max: 10 };
+    const realVar = { type: 'real', min: null, max: null };
+
+    expect(parseVariableNumber(intVar, '')).toEqual({ problem: 'not-a-number' });
+    expect(parseVariableNumber(intVar, '　')).toEqual({ problem: 'not-a-number' });
+    expect(parseVariableNumber(intVar, 'Infinity')).toEqual({ problem: 'not-a-number' });
+    expect(parseVariableNumber(intVar, '2.5')).toEqual({ problem: 'not-integer' });
+    expect(parseVariableNumber(intVar, '1e20')).toEqual({ problem: 'not-integer' });
+    expect(parseVariableNumber(intVar, '１ｅ２０')).toEqual({ problem: 'not-integer' });
+    expect(validateVariableNumber(intVar, Number.MAX_SAFE_INTEGER + 1)).toEqual({
+      problem: 'not-integer',
+    });
+    expect(validateVariableNumber(intVar, -(Number.MAX_SAFE_INTEGER + 1))).toEqual({
+      problem: 'not-integer',
+    });
+    expect(validateVariableNumber(intVar, Number.MAX_SAFE_INTEGER)).toEqual({
+      value: Number.MAX_SAFE_INTEGER,
+    });
+    expect(validateVariableNumber(intVar, Number.MIN_SAFE_INTEGER)).toEqual({
+      value: Number.MIN_SAFE_INTEGER,
+    });
+    expect(parseVariableNumber(intVar, '　－４２　')).toEqual({ value: -42 });
+
+    expect(parseVariableNumber(rangedInt, '0')).toEqual({ problem: 'below' });
+    expect(parseVariableNumber(rangedInt, '１１')).toEqual({ problem: 'above' });
+    expect(parseVariableNumber({ type: 'integer', min: 10, max: 5 }, '7')).toEqual({
+      problem: 'invalid-range',
+    });
+    expect(parseVariableNumber({ type: 'integer', min: 5, max: 5 }, '5')).toEqual({ value: 5 });
+
+    expect(parseVariableNumber(realVar, '１２．５')).toEqual({ value: 12.5 });
+    expect(parseVariableNumber(realVar, '1e20')).toEqual({ value: 1e20 });
   });
 });

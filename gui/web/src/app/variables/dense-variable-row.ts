@@ -3,33 +3,23 @@ import {
   Component,
   computed,
   effect,
-  inject,
   input,
   linkedSignal,
   output,
 } from '@angular/core';
 import {
-  VariableInfo,
   VariableValue,
   WriteBlock,
+  WriteStatus,
   WriteValue,
   isWriteError,
 } from '@vehicle-sil/gui-client';
-import { EcuVariables } from '../core/session/ecu-variables';
-import { ServerConnection } from '../core/session/server-connection';
 import { blockText, numberProblemText, roleLabel, writeText } from '../widgets/labels';
 import { bindVariable } from '../widgets/variable-binding';
-import { parseNumber } from '../widgets/variable-state';
+import { parseNumber, variableDraft } from '../widgets/variable-state';
 import { DenseVariableItem } from './workbench-model';
 
 type WriteBlockKey = WriteBlock | null;
-
-interface DraftResetKey {
-  readonly blocked: boolean;
-  readonly key: string;
-  readonly info: VariableInfo | undefined;
-  readonly session: string | null;
-}
 
 export interface DenseObservation {
   readonly key: string;
@@ -480,9 +470,6 @@ export function splitSignalName(name: string): readonly string[] {
   `,
 })
 export class DenseVariableRow {
-  private readonly server = inject(ServerConnection);
-  private readonly variables = inject(EcuVariables);
-
   readonly item = input.required<DenseVariableItem>();
   readonly pinned = input(false);
   readonly changed = input(false);
@@ -490,14 +477,6 @@ export class DenseVariableRow {
   readonly observed = output<DenseObservation>();
 
   protected readonly variable = bindVariable(() => this.item().ref);
-
-  private readonly sessionKey = computed(() => {
-    const sessionId = this.variables.session();
-    this.server.session();
-    if (sessionId === null) return null;
-    const instance = this.server.currentTarget()?.instance ?? '';
-    return `${instance}:${sessionId}`;
-  });
 
   protected readonly unit = computed(() => this.item().info.unit || '');
   protected readonly blocked = computed(() => this.variable.block() !== null);
@@ -532,19 +511,6 @@ export class DenseVariableRow {
     return span > 0 ? span / 100 : 1;
   });
 
-  private readonly draftResetSource = computed<DraftResetKey>(
-    () => ({
-      blocked: this.variable.block() !== null,
-      key: this.item().key,
-      info: this.variable.info(),
-      session: this.sessionKey(),
-    }),
-    {
-      equal: (a, b) =>
-        a.blocked === b.blocked && a.key === b.key && a.info === b.info && a.session === b.session,
-    },
-  );
-
   /** Slider drag preview cleared automatically when writing becomes blocked. */
   protected readonly dragging = linkedSignal<WriteBlockKey, number | null>({
     source: () => this.variable.block(),
@@ -552,34 +518,25 @@ export class DenseVariableRow {
   });
 
   /** Uncommitted user text in the numeric input, reset on block/key/info/session transitions. */
-  protected readonly draft = linkedSignal<DraftResetKey, string | null>({
-    source: this.draftResetSource,
-    computation: (next, previous) => {
-      if (next.blocked || !previous) return null;
-      if (
-        next.key !== previous.source.key ||
-        next.info !== previous.source.info ||
-        next.session !== previous.source.session
-      ) {
-        return null;
-      }
-      return previous.value;
-    },
-  });
+  protected readonly draft = variableDraft(this.variable, null);
 
-  /** Client-side numeric validation error, cleared on Escape, slider release, valid submit, or block/run change. */
-  private readonly localError = linkedSignal<DraftResetKey, string | null>({
-    source: this.draftResetSource,
+  /**
+   * Dismissed client-side `invalid` status object (from shared `VariableBinder`), cleared when a
+   * new rejection/write occurs and set automatically when the row becomes blocked so stale invalid
+   * errors neither persist while blocked nor reappear on unblock.
+   */
+  private readonly dismissedInvalid = linkedSignal<
+    { blocked: boolean; status: WriteStatus },
+    WriteStatus | null
+  >({
+    source: () => ({
+      blocked: this.blocked(),
+      status: this.variable.writeStatus(),
+    }),
     computation: (next, previous) => {
-      if (next.blocked || !previous) return null;
-      if (
-        next.key !== previous.source.key ||
-        next.info !== previous.source.info ||
-        next.session !== previous.source.session
-      ) {
-        return null;
-      }
-      return previous.value;
+      if (next.status.kind !== 'invalid') return null;
+      if (next.blocked) return next.status;
+      return previous?.value === next.status ? previous.value : null;
     },
   });
 
@@ -635,10 +592,9 @@ export class DenseVariableRow {
   });
 
   protected readonly writeError = computed(() => {
-    const local = this.localError();
-    if (local !== null) return local;
     const status = this.variable.writeStatus();
     if (!isWriteError(status)) return null;
+    if (status.kind === 'invalid' && this.dismissedInvalid() === status) return null;
     const rendered = writeText(status);
     return rendered.english ? `${rendered.text} ${rendered.english}` : rendered.text;
   });
@@ -670,7 +626,7 @@ export class DenseVariableRow {
   protected releaseSlider(value: number): void {
     this.dragging.set(null);
     this.draft.set(null);
-    this.localError.set(null);
+    this.dismissInvalid();
     if (!this.blocked() && Number.isFinite(value)) {
       this.variable.write(value);
     }
@@ -690,7 +646,7 @@ export class DenseVariableRow {
 
   protected cancelDraft(): void {
     this.draft.set(null);
-    this.localError.set(null);
+    this.dismissInvalid();
   }
 
   protected chooseEnum(raw: string): void {
@@ -701,22 +657,28 @@ export class DenseVariableRow {
     }
   }
 
+  private dismissInvalid(): void {
+    const status = this.variable.writeStatus();
+    if (status.kind === 'invalid') {
+      this.dismissedInvalid.set(status);
+    }
+  }
+
   private submitDraft(): void {
     const raw = this.draft();
     if (raw === null) return;
     const info = this.variable.info() ?? this.item().info;
     if (this.blocked()) {
       this.draft.set(null);
-      this.localError.set(null);
+      this.dismissInvalid();
       return;
     }
     const parsed = parseNumber(info, raw);
     if ('problem' in parsed) {
-      this.localError.set(numberProblemText(parsed.problem, info));
+      this.variable.reject(numberProblemText(parsed.problem, info));
       return;
     }
     this.draft.set(null);
-    this.localError.set(null);
     this.variable.write(parsed.value);
   }
 }

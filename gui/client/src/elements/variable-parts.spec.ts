@@ -870,6 +870,21 @@ describe('<vsil-slider>', () => {
     await settle();
     expect(part.querySelector('input')!.disabled).toBe(true);
     expect(part.dataset['reason']).toBe('no-range');
+
+    // Degenerate range (min === max) disables slider consistently with hasRange()
+    part.min = 5;
+    part.max = 5;
+    await settle();
+    expect(part.querySelector('input')!.disabled).toBe(true);
+    expect(part.dataset['reason']).toBe('no-range');
+    expect(note(part)).toBe('this variable has no range to set');
+
+    part.min = null;
+    part.max = null;
+    await settle();
+    variable.cell.set(viewOf({ value: 5, text: '5', min: 5, max: 5, step: 1 }));
+    expect(part.querySelector('input')!.disabled).toBe(true);
+    expect(part.dataset['reason']).toBe('no-range');
   });
 });
 
@@ -958,6 +973,61 @@ describe('<vsil-number>', () => {
     expect(variable.enqueue).not.toHaveBeenCalled();
     expect(note(part)).toContain('at most 6');
     expect(results).toHaveLength(4);
+  });
+
+  it('rejects unsafe integers and normalizes full-width digits and signs consistently with gui/web', async () => {
+    const front = fakeFront();
+    const intPart = await mount('vsil-number', front, { variable: 'Engine.e.count' });
+    const intVar = front.variables.get('Engine.e.count')!;
+    intVar.cell.set(
+      viewOf({
+        value: 0,
+        text: '0',
+        min: null,
+        max: null,
+        info: infoOf({ type: 'integer', min: null, max: null }),
+      }),
+    );
+
+    const intResults: WriteOutcome[] = [];
+    intPart.addEventListener('vsil-write-result', (e) => intResults.push(e.detail));
+    const intForm = intPart.querySelector('form')!;
+    const intInput = intPart.querySelector('input')!;
+
+    for (const unsafe of ['1e20', String(Number.MAX_SAFE_INTEGER + 1), '-9007199254740992']) {
+      intInput.value = unsafe;
+      intForm.dispatchEvent(new Event('submit', { cancelable: true }));
+      expect(intVar.enqueue).not.toHaveBeenCalled();
+      expect(note(intPart)).toContain('whole number');
+    }
+    expect(intResults).toHaveLength(3);
+
+    // Full-width signed integer with surrounding full-width spaces is accepted
+    intInput.value = '　－４２　';
+    intInput.dispatchEvent(new Event('input'));
+    intForm.dispatchEvent(new Event('submit', { cancelable: true }));
+    await settle();
+    expect(intVar.enqueue).toHaveBeenLastCalledWith(-42);
+
+    // Full-width decimal on real variable is normalized and enqueued
+    const realPart = await mount('vsil-number', front, { variable: 'Engine.e.demand' });
+    const realVar = front.variables.get('Engine.e.demand')!;
+    realVar.cell.set(
+      viewOf({
+        value: 10,
+        text: '10',
+        min: 0,
+        max: 100,
+        info: infoOf({ type: 'real', min: 0, max: 100 }),
+      }),
+    );
+    const realForm = realPart.querySelector('form')!;
+    const realInput = realPart.querySelector('input')!;
+    realInput.value = '１２．５';
+    realInput.dispatchEvent(new Event('input'));
+    realForm.dispatchEvent(new Event('submit', { cancelable: true }));
+    await settle();
+    expect(realVar.enqueue).toHaveBeenLastCalledWith(12.5);
   });
 
   it('enqueues valid submit, disables controls while sending, emits lifecycle events, and handles failures', async () => {
