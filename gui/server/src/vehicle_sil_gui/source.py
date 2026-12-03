@@ -43,6 +43,7 @@ class PeerInfo:
     incarnation: str  # changes when another process takes the name: a sample belongs to one incarnation
     connected: bool
     variables: list[dict] = field(default_factory=list)
+    simulation_state: str = ""
 
 
 class Sample(Protocol):

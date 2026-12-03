@@ -881,8 +881,37 @@ def test_can_trace_store_can_summary_accounts_queue_and_stream_drops_per_network
     }
     assert untimed_only.drop_activity_total == 3
 
+    # B1: unattributed canonical sequence gap followed by trailing queue/stream drops must not swallow drops,
+    # and a subsequent canonical batch whose gap matches those drops must absorb them without double-counting.
+    gapped = CanTraceStore(record_can=True, supported=True)
+    gapped.on_status("recording", ["CAN0"])
+    gapped.add_batch(["CAN0"], [[10.0, 0, 0x100, 0, 1, "AA"]], seqs=[6])
+    assert gapped.total_frames == 6
+    assert gapped.dropped_total == 5
+    assert gapped.drop_activity_total == 5
 
-def test_ws_watch_can_delivers_untimed_only_drop_updates() -> None:
+    gapped.add_dropped({"CAN0": 3}, {}, {})
+    ws_gap = gapped.summary()
+    rest_gap = gapped.can_summary()
+    C.CanSummary.model_validate(ws_gap)
+    C.CanRunSummaryResponse.model_validate(rest_gap)
+    assert ws_gap["total_frames"] == rest_gap["retention"]["total_frames"] == 9
+    assert ws_gap["kept_frames"] == rest_gap["retention"]["retained_frames"] == 1
+    assert ws_gap["dropped"]["total"] == rest_gap["retention"]["dropped_frames"] == 8
+    assert ws_gap["dropped"]["queue"] == 3
+    assert gapped.drop_activity_total == 8
+
+    # Next batch at seq=10 has gap=3 (seqs 7..9), fully absorbed by the 3 unabsorbed queue drops (no double-count).
+    gapped.add_batch(["CAN0"], [[20.0, 0, 0x100, 0, 1, "BB"]], seqs=[10])
+    ws_gap2 = gapped.summary()
+    rest_gap2 = gapped.can_summary()
+    assert ws_gap2["total_frames"] == rest_gap2["retention"]["total_frames"] == 10
+    assert ws_gap2["kept_frames"] == rest_gap2["retention"]["retained_frames"] == 2
+    assert ws_gap2["dropped"]["total"] == rest_gap2["retention"]["dropped_frames"] == 8
+    assert gapped.drop_activity_total == 8
+
+
+def test_ws_watch_can_delivers_untimed_and_post_gap_trailing_drop_updates() -> None:
     async def scenario() -> None:
         async with in_process_gui(can_limits=CanLimits(ws_period_ms_min=50, ws_period_ms_default=50)) as g:
             sock = await g.client.ws()
@@ -893,7 +922,7 @@ def test_ws_watch_can_delivers_untimed_only_drop_updates() -> None:
             run = g.runtime.runs[-1]
             await run.started.wait()
             run.emit("run_start", run=started["run_id"], id=1)
-            run.emit("can_status", run=started["run_id"], state="recording", networks=["CAN_U"])
+            run.emit("can_status", run=started["run_id"], state="recording", networks=["CAN_U", "CAN0"])
             run.emit("can_dropped", run=started["run_id"], count=3, queue={}, stream={}, untimed={"CAN_U": 3})
 
             got = await sock.until(lambda m: m["type"] == "can_frames" and m["dropped"]["untimed"] == 3)
@@ -904,6 +933,23 @@ def test_ws_watch_can_delivers_untimed_only_drop_updates() -> None:
             assert msg["dropped"]["by_network"] == {
                 "CAN_U": {"total": 0, "queue": 0, "stream": 0, "untimed": 3, "buffer": 0},
             }
+
+            # Canonical gap (seqs=[6], gap=5) followed by trailing queue drop (3): WsGateway must wake and deliver!
+            run.emit(
+                "can_batch",
+                run=started["run_id"],
+                networks=["CAN0"],
+                frames=[[10.0, 0, 0x100, 0, 1, "AA"]],
+                seqs=[6],
+            )
+            got_seq6 = await sock.until(lambda m: m["type"] == "can_frames" and m["latest_seq"] == 6)
+            assert got_seq6[-1]["dropped"]["total"] == 5
+
+            run.emit("can_dropped", run=started["run_id"], count=3, queue={"CAN0": 3}, stream={}, untimed={})
+            got_trail = await sock.until(lambda m: m["type"] == "can_frames" and m["dropped"]["queue"] == 3)
+            assert got_trail[-1]["frames"] == []
+            assert got_trail[-1]["dropped"]["total"] == 8
+            assert got_trail[-1]["dropped"]["by_network"]["CAN0"]["total"] == 3
 
             run.emit("result", run=started["run_id"], result={"result": "passed", "ok": True})
             await run.finish()

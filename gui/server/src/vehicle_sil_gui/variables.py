@@ -158,10 +158,11 @@ class Variables:
         self._per_call: int | None = None  # at most this many peers in one call (None: any): more did not fit
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
         self._live_sample_gen = 0
-        # Peer name -> `_live_sample_gen` when `on_peers` armed it after a same-incarnation disconnect or
-        # disconnected/unknown -> connected transition: the Hub may omit `snapshot` (`sample is None`) until
-        # a new live sample arrives, and an in-flight `refresh()` started before that generation (or a stale
-        # pre-disconnect `on_samples` push while disconnected) must not clear the entry.
+        # Peer name -> `_live_sample_gen` when `on_peers` armed it after a same-incarnation disconnect,
+        # disconnected/unknown -> connected transition, or unchanged-state Hub link-replacement re-announcement:
+        # the Hub may omit `snapshot` (`sample is None`) until a new live sample arrives, and an in-flight
+        # `refresh()` started before that generation (or a stale pre-disconnect `on_samples` push while
+        # disconnected) must not clear the entry.
         self._awaiting_live_sample: dict[str, int] = {}
         self._read_failures = 0  # reads in a row that gave nothing
         self.was_ready = False
@@ -324,6 +325,7 @@ class Variables:
             peer = self.peers.get(info.name)
             was_existing = peer is not None
             was_connected = peer.connected if peer is not None else False
+            prev_sim_state = peer.simulation_state if peer is not None else ""
             if peer is None:
                 if len(self.peers) >= self.limits.peers:
                     continue
@@ -338,8 +340,15 @@ class Variables:
                 self._too_large.discard(peer.name)
                 self._awaiting_live_sample.pop(peer.name, None)
             peer.incarnation, peer.connected = info.incarnation, info.connected
+            peer.simulation_state = info.simulation_state
             self._take_schema(peer, info.variables)
-            if same_incarnation and (not info.connected or not was_connected):
+            pure_sim_state_update = (
+                same_incarnation
+                and was_connected
+                and info.connected
+                and info.simulation_state != prev_sim_state
+            )
+            if same_incarnation and not pure_sim_state_update:
                 self._live_sample_gen += 1
                 self._awaiting_live_sample[peer.name] = self._live_sample_gen
             peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None

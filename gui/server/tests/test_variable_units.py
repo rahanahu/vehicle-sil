@@ -387,13 +387,26 @@ def test_same_incarnation_reconnect_before_sample_preserves_standstill_and_incar
         await v.refresh()
         assert message(v)["paused"] is False
 
-        # A SIL Kit simulation_state update (True -> True) for an already-connected peer that already has a live
-        # sample must NOT re-arm _awaiting_live_sample; unexpected None still drops paused to False.
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        # A SIL Kit simulation_state change (Running -> Paused) for an already-connected peer with a live sample
+        # must NOT re-arm _awaiting_live_sample; unexpected None still drops paused to False.
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running")], [])
         assert "Engine" not in v._awaiting_live_sample
         await v.refresh()
         assert message(v)["paused"] is False
         assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1600
+
+        # Restore live sample, then verify unchanged-state same-incarnation Hub link replacement (True -> True
+        # with the same simulation_state) DOES arm _awaiting_live_sample and holds standstill.
+        source.values["Engine"] = sample(110, 12, rpm=1650)
+        await v.refresh()
+        assert (message(v)["paused"], message(v)["peers"]["Engine"]["values"]["rpm"]) == (True, 1650)
+
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running")], [])
+        assert "Engine" in v._awaiting_live_sample
+        source.values["Engine"] = None
+        advance(variables_mod.STANDING_READ_S + 0.05)
+        await v.refresh()
+        assert (message(v)["paused"], message(v)["peers"]["Engine"]["values"]["rpm"]) == (True, 1650)
         await v.close()
     asyncio.run(main())
 
@@ -403,6 +416,7 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
 
     async def main() -> None:
         v, source, _ = make()
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running")], [])
         v.on_synced()
         source.time = standing(100)
         source.values = {"Engine": sample(90, 9, rpm=1200)}
@@ -410,9 +424,9 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
         assert (message(v)["paused"], message(v)["peers"]["Engine"]["values"]["rpm"]) == (True, 1200)
         assert "Engine" not in v._awaiting_live_sample
 
-        # 1. Repeated connected True -> True peer announcement (e.g. SIL Kit simulation_state Running -> Paused)
-        #    must NOT arm _awaiting_live_sample for an already-connected peer with a live sample.
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        # 1. Pure SIL Kit simulation_state transition (Running -> Paused) on an already-connected peer with a live
+        #    sample must NOT arm _awaiting_live_sample.
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Paused")], [])
         assert "Engine" not in v._awaiting_live_sample
         source.values["Engine"] = None
         advance(variables_mod.STANDING_READ_S + 0.05)
@@ -426,7 +440,7 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
 
         # 2. Stale pre-disconnect Watch push (on_samples) arriving after on_peers(connected=False)
         #    must NOT clear _awaiting_live_sample while peer.connected is False.
-        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA, simulation_state="Paused")], [])
         assert "Engine" in v._awaiting_live_sample
         v.on_samples({"Engine": sample(100, 11, rpm=1350)})
         assert "Engine" in v._awaiting_live_sample
@@ -441,10 +455,11 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
         assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1350
         assert "Engine" in v._awaiting_live_sample
 
-        # Reconnect (False -> True): remains armed even if a True -> True SIL Kit state update arrives before a sample.
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        # Reconnect (False -> True, even with simulation_state change): arms _awaiting_live_sample,
+        # and a subsequent SIL Kit simulation_state change before first sample preserves the armed generation.
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running")], [])
         armed_gen = v._awaiting_live_sample["Engine"]
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Paused")], [])
         assert v._awaiting_live_sample.get("Engine") == armed_gen
         advance(variables_mod.STANDING_READ_S + 0.05)
         await v.refresh()
@@ -461,7 +476,7 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
     asyncio.run(main())
 
 
-@pytest.mark.parametrize("mode", ["F->T", "on_lost->T", "newer-pre-disconnect"])
+@pytest.mark.parametrize("mode", ["F->T", "T->T", "on_lost->T", "newer-pre-disconnect"])
 def test_inflight_refresh_before_same_incarnation_reconnect_does_not_clear_awaiting_live_sample(
     monkeypatch, mode: str
 ) -> None:
@@ -485,12 +500,14 @@ def test_inflight_refresh_before_same_incarnation_reconnect_does_not_clear_await
         inflight = asyncio.create_task(v.refresh())
         await settle()
 
-        # While the RPC is in flight, on_peers delivers F->T or watch-stream on_lost -> F->T same-incarnation
-        # reconnect and Hub clears has_live_sample (subsequent GetSnapshot returns None).
+        # While the RPC is in flight, on_peers delivers F->T, unchanged-state T->T link replacement,
+        # or watch-stream on_lost -> F->T and Hub clears has_live_sample (subsequent GetSnapshot returns None).
         if mode == "on_lost->T":
             v.on_lost("transient stream drop", fatal=False)
             v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
             v.on_synced()
+        elif mode == "T->T":
+            v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
         else:
             v.on_peers([PeerInfo("Engine", "a", False, SCHEMA)], [])
             v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])

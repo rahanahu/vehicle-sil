@@ -162,12 +162,13 @@ class CanTraceStore:
         self._by_net: dict[int, deque[int]] = {}
         self._bytes = 0
         self._ring_max_bytes: int | None = None
-        self._total_frames = 0
         self._latest_seq = 0
         self._drop_queue = 0
         self._drop_stream = 0
         self._drop_untimed = 0
         self._drop_buffer = 0
+        self._drop_gap = 0
+        self._unabsorbed_timed_drops = 0
         self._net_drops: dict[str, _NetDrops] = {}
 
     @property
@@ -176,9 +177,8 @@ class CanTraceStore:
 
     def _timed_drop_and_total(self) -> tuple[int, int]:
         """Returns ``(dropped_frames, total_frames)`` for timed frames (excluding ``untimed``)."""
-        retained = len(self._frames)
-        dropped = max(0, self._total_frames - retained, self._drop_buffer + self._drop_queue + self._drop_stream)
-        total_frames = max(self._total_frames, retained + dropped)
+        dropped = self._drop_buffer + self._drop_queue + self._drop_stream + self._drop_gap
+        total_frames = len(self._frames) + dropped
         return dropped, total_frames
 
     @property
@@ -282,11 +282,14 @@ class CanTraceStore:
                 seq = int(seqs[idx])
                 if seq <= self._latest_seq:
                     continue
+                gap = seq - self._latest_seq - 1
+                if gap > 0:
+                    absorbed = min(gap, self._unabsorbed_timed_drops)
+                    self._unabsorbed_timed_drops -= absorbed
+                    self._drop_gap += gap - absorbed
                 self._latest_seq = seq
-                self._total_frames = max(self._total_frames + 1, seq)
             else:
                 self._latest_seq += 1
-                self._total_frames += 1
                 seq = self._latest_seq
             est_bytes = _FRAME_OVERHEAD_BYTES + len(data_hex)
 
@@ -330,11 +333,13 @@ class CanTraceStore:
             if count > 0:
                 self._register_network(net)
                 self._drop_queue += count
+                self._unabsorbed_timed_drops += count
                 self._drops_of(net).queue += count
         for net, count in stream.items():
             if count > 0:
                 self._register_network(net)
                 self._drop_stream += count
+                self._unabsorbed_timed_drops += count
                 self._drops_of(net).stream += count
         for net, count in untimed.items():
             if count > 0:

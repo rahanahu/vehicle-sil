@@ -167,6 +167,8 @@ class GrpcSource:
         self._closed = False
         # read by the reader, taken by the loop (under _lock)
         self._peers: dict[str, object] = {}
+        self._disconnected: dict[str, object] = {}  # peers that observed connected=False before _take()
+        self._peer_states: dict[str, tuple[str, bool, str]] = {}  # per-stream (incarnation, connected, simulation_state)
         self._removed: set[str] = set()
         self._values: dict[str, object] = {}
         self._operations: dict[int, object] = {}
@@ -451,6 +453,7 @@ class GrpcSource:
         with self._lock:
             self._scheduled = False
             peers, self._peers = self._peers, {}
+            disconnected, self._disconnected = self._disconnected, {}
             removed, self._removed = self._removed, set()
             values, self._values = self._values, {}
             operations, self._operations = self._operations, {}
@@ -466,6 +469,15 @@ class GrpcSource:
                 self._cond.notify_all()
             return
         try:
+            if disconnected:
+                # Preserve intermediate connected=False transitions coalesced with connected=True in one batch.
+                reconnected = [
+                    self._peer(p)
+                    for name, p in disconnected.items()
+                    if name in peers and peers[name].connected
+                ]
+                if reconnected:
+                    sink.on_peers(reconnected, [])
             if peers or removed:
                 sink.on_peers([self._peer(p) for p in peers.values()], sorted(removed))
             for a in availability.values():  # after the peers: the incarnation it is of may be one of them
@@ -501,7 +513,13 @@ class GrpcSource:
                       "description": v.description, "enum": [(i.name, i.value) for i in v.items],
                       "builtin": bool(v.builtin), "availability": self._declared(v)}
                      for v in p.schema]
-        return PeerInfo(p.participant, p.incarnation, p.connected, variables)
+        return PeerInfo(
+            p.participant,
+            p.incarnation,
+            p.connected,
+            variables,
+            simulation_state=getattr(p, "simulation_state", "") or "",
+        )
 
     def _declared(self, v) -> str | None:
         """The state a VariableInfo starts with; None: it does not report (UNSPECIFIED)."""
@@ -638,6 +656,8 @@ class GrpcSource:
         """Reads the stream to its end; whether it got as far as the first full state."""
         synced = False
         dropped_seen = 0
+        with self._cond:
+            self._peer_states.clear()
         for update in call:
             kind = update.WhichOneof("kind")
             with self._cond:
@@ -647,10 +667,32 @@ class GrpcSource:
                 if kind == "values":  # not asked for; a server that sends them anyway is taken at its word
                     self._values[update.values.peer] = update.values
                 elif kind == "peer":
-                    self._peers[update.peer.participant] = update.peer
-                    self._removed.discard(update.peer.participant)
+                    name = update.peer.participant
+                    prev = self._peer_states.get(name)
+                    sim_state = getattr(update.peer, "simulation_state", "") or ""
+                    curr = (update.peer.incarnation, bool(update.peer.connected), sim_state)
+                    self._peer_states[name] = curr
+                    self._peers[name] = update.peer
+                    self._removed.discard(name)
+                    if not update.peer.connected:
+                        self._disconnected[name] = update.peer
+                        self._values.pop(name, None)
+                    elif prev is not None:
+                        prev_inc, prev_conn, prev_sim = prev
+                        pure_sim_state = (
+                            prev_inc == curr[0]
+                            and prev_conn
+                            and name not in self._disconnected
+                            and prev_sim != curr[2]
+                        )
+                        if not pure_sim_state:
+                            # Incarnation change, F -> T reconnect, or unchanged-state Hub link replacement:
+                            # discard any buffered pre-reconnect values from earlier in this batch.
+                            self._values.pop(name, None)
                 elif kind == "removed_peer":
                     self._peers.pop(update.removed_peer, None)
+                    self._disconnected.pop(update.removed_peer, None)
+                    self._peer_states.pop(update.removed_peer, None)
                     self._values.pop(update.removed_peer, None)
                     self._availability.pop(update.removed_peer, None)
                     self._removed.add(update.removed_peer)

@@ -102,13 +102,14 @@ class _Read:
 
 
 class _Peer:
-    __slots__ = ("name", "incarnation", "connected", "variables", "index", "types", "slots", "sample", "decoded",
-                 "version", "read", "declared", "states")
+    __slots__ = ("name", "incarnation", "connected", "simulation_state", "variables", "index", "types", "slots",
+                 "sample", "decoded", "version", "read", "declared", "states")
 
     def __init__(self, name: str):
         self.name = name
         self.incarnation = ""
         self.connected = False
+        self.simulation_state = ""
         self.variables: list[dict] = []  # as the summary shows them
         self.index: dict[str, dict] = {}  # by name
         self.types: list[str] = []  # of every variable the source has for it, in the source's order
