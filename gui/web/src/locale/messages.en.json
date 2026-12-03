@@ -218,9 +218,13 @@
       "source": " CAN 記録を開始しました。仮想バス上のフレームが届くのを待っています。 ",
       "target": " CAN recording started. Waiting for frames on the virtual bus. "
     },
-    "2944791794095733912": {
-      "source": " 実行は終了しました。記録されたフレームを表示しています。 ",
-      "target": " The run ended. Showing the recorded frames. "
+    "6933669305632089024": {
+      "source": "外部接続は終了しました。受信したフレームを表示しています。",
+      "target": "External monitor disconnected. Showing received frames."
+    },
+    "2083466364739490959": {
+      "source": "実行は終了しました。記録されたフレームを表示しています。",
+      "target": "The run ended. Showing the recorded frames."
     },
     "7191993769079233810": {
       "source": "追従を一時停止中（+{$INTERPOLATION} 件の新着）— シミュレーションと記録は継続しています。",
@@ -3229,6 +3233,74 @@
     "7912602377845951306": {
       "source": "未使用",
       "target": "Not in use"
+    },
+    "2294044301445424782": {
+      "source": " 外部接続 ",
+      "target": " External attach "
+    },
+    "1585983363518429726": {
+      "source": "外部レジストリ:",
+      "target": "External registry:"
+    },
+    "5736206032389882690": {
+      "source": "時刻なし (非同期送信) — Time: —",
+      "target": "Untimed (asynchronous) — Time: —"
+    },
+    "8275434322351113824": {
+      "source": "外部 SIL Kit レジストリ接続",
+      "target": "External SIL Kit registry attach"
+    },
+    "2664467639764778345": {
+      "source": "Registry URI",
+      "target": "Registry URI"
+    },
+    "1925218593942075988": {
+      "source": "Networks",
+      "target": "Networks"
+    },
+    "3553278379313277519": {
+      "source": "参加者名",
+      "target": "Participant"
+    },
+    "2449188085720541481": {
+      "source": " 切断 ",
+      "target": " Disconnect "
+    },
+    "8188722294316131505": {
+      "source": " 接続 ",
+      "target": " Connect "
+    },
+    "8847034727859295180": {
+      "source": " このランチャーはスタンドアロン外部 CAN モニター（can-monitor）に対応していません。 ",
+      "target": " This launcher does not support standalone external CAN monitor (can-monitor). "
+    },
+    "1774519206660698041": {
+      "source": "外部 SIL Kit レジストリへの接続に失敗しました。",
+      "target": "Failed to connect to the external SIL Kit registry."
+    },
+    "6837938088720755855": {
+      "source": "外部接続中",
+      "target": "Connecting"
+    },
+    "3490035059681101888": {
+      "source": "外部監視中",
+      "target": "External monitor"
+    },
+    "5157982884052026762": {
+      "source": "接続失敗",
+      "target": "Connection failed"
+    },
+    "2733031749929064051": {
+      "source": "切断済み",
+      "target": "Disconnected"
+    },
+    "4001050361888376788": {
+      "source": "Registry URI を入力してください（例: silkit://127.0.0.1:8500）。",
+      "target": "Enter a Registry URI (e.g. silkit://127.0.0.1:8500)."
+    },
+    "1850733118754003061": {
+      "source": "監視する CAN ネットワーク名を 1 つ以上入力してください。",
+      "target": "Enter at least one CAN network name to monitor."
     }
   }
 }

@@ -24,6 +24,7 @@
 | 全部の機種で、シナリオをまとめて実行する | [`test`](#シナリオをまとめて実行するvehicle_sil_launch-test) |
 | 1 つのランチャープロセスで順に実行を繰り返す | [`serve`](#1-つのランチャーで順に実行するvehicle_sil_launch-serve) |
 | Vector SIL Kit Dashboard で participant・CAN トポロジー・Metrics を観測する | [`--external-registry`](#vector-sil-kit-dashboard-で実行を観測する--external-registry) |
+| 外部のループバック SIL Kit registry に受動接続して CAN フレームを監視する | [`monitor`](#外部レジストリの受動-can-監視vehicle_sil_launch-monitor) |
 | v0.6.0 の CLI からの破壊的変更と移行方法 | [v0.6.0 の CLI からの移行](#v060-の-cli-からの移行) |
 
 ## 実行の流れ
@@ -1577,6 +1578,38 @@ participants:
 ```
 
   `UpdateInterval` は実時間の秒単位（最小 `1` 秒）で測られるため、周期メトリクスを確認するときは実時間で 1〜2 秒以上動くように速度付き（`--speed 1` や GUI の対話実行）で動かしてください。数ミリ秒で終わる `--speed max` の実行では、最初の周期送信の前に実行が終わります。
+
+## 外部レジストリの受動 CAN 監視（`vehicle_sil_launch monitor`）
+
+`vehicle_sil_launch monitor` は、シミュレーションを起動・統制せずに外部のループバック SIL Kit registry へ受動的に接続し、指定したネットワーク上の CAN / CAN FD フレームをテキストまたは NDJSON で出力します（`version --json` の feature `can-monitor`）。
+
+```sh
+vehicle_sil_launch monitor --registry silkit://127.0.0.1:8500 --network CAN1
+vehicle_sil_launch monitor --registry silkit://127.0.0.1:8500 --network CAN1 --network CAN2 --json --stdin-commands
+```
+
+| オプション | 意味 |
+|---|---|
+| `--registry <uri>` | 必須。ループバックの SIL Kit registry URI（`127.x.x.x`、`[::1]`、`localhost`、具体的なポート `1`〜`65535`、`/path`・`?query`・`#fragment` 不可）。 |
+| `--network <name>` | 必須・複数指定可（制御文字を含まない空でない一意な名前を `1`〜`32` 個）。受動的にタップする CAN ネットワーク名を明示する。 |
+| `--name <participant>` | 任意の SIL Kit participant 名（制御文字不可。既定: `vehicle_sil_can_monitor_<pid>`）。 |
+| `--json[=true\|false]` | 人向けテキスト行の代わりに、Events v4 NDJSON（`hello`、`can_status`、`can_batch`、`can_dropped`、`heartbeat`）を標準出力へストリーム出力する（[スタンドアロン CAN モニター（`monitor --json`）](simulation-events.md#スタンドアロン-can-モニターmonitor---json)）。 |
+| `--stdin-commands[=true\|false]` | 標準入力から JSON `{"command":"stop"}` を受け取り、標準入力 EOF で正常終了する。 |
+| `--timeout-ms <ms>` | 実時間で `<ms>` ミリ秒経過後に自動停止する（`1`〜`86400000`）。 |
+| `--events-stall-ms <ms>` | `--json` の標準出力書き込みが `<ms>` ミリ秒まったく進まないときに中断する（`1000`〜`86400000`、既定 `30000`）。 |
+
+- **非干渉の受動接続（`autonomous-nosync`）**: `monitor` は `TimeSyncService` を持たない `OperationMode::Autonomous`（仮想時刻同期なし、`listen_on_network: false`）で SIL Kit に参加するため、協調仮想時刻シミュレーションの進行を止めたり遅らせたりしません。各 CAN タップは純粋な RX 専用オブザーバーであり、`SetBaudRate()` や `SendFrame()` を一切呼び出しません。
+- **`--network` 名の明示が必須**: SIL Kit は受動参加側へ稼働中 CAN バス一覧を自動通知しないため、監視したいネットワーク名をすべて `--network` で明示する必要があります。
+- **事前参加と実行中の途中参加（late join）**: `monitor` は participant 起動完了前にライブキャプチャリングを有効化するため、事前参加では最初のフレームから捕捉できます。実行中のシミュレーションや外部レジストリへの途中参加では、ピアが活発に動いていれば通常 ~2〜9 ms でピアハンドシェイクが完了し、同期ピアがステップ間でスリープしている場合は最大 1 ステップ程度かかります。ハンドシェイク完了前に流れたフレームは遡って観測できません。
+- **仮想時刻と時刻なしフレーム**: 仮想時刻同期 participant が送出したフレームには仮想時刻が付きます（`--json` では `at_ms >= 0`、テキスト出力では小数 3 桁のミリ秒）。仮想時刻を持たない非同期送信元からのフレーム（SIL Kit の `timestamp < 0`）も破棄せず保持し、`--json` では `at_ms: null`、テキスト出力では `-` として出力します（`<time_ms or ->  <bus>  <STD|EXT>[ FD][ RTR]  <0xID>  [<dlc>][  <hex>]`）。
+- **バス観測と ECU 受信の区別**: 出力されるフレームは仮想 CAN バス上の受動的な観測結果であり、特定の宛先 ECU が受信・処理したことを示すものではありません。
+
+| 終了コード | 意味 |
+|---|---|
+| 0 | 正常停止（`{"command":"stop"}`、`--stdin-commands` 時の標準入力 EOF、または `--timeout-ms` 到達） |
+| 3 | 外部 registry への接続またはランタイム起動の失敗 |
+| 4 | 使い方の誤りまたは引数検証エラー |
+| 130 | OS シグナルによる中断（`SIGINT`、`SIGTERM`、Ctrl+C） |
 
 ## v0.6.0 の CLI からの移行
 

@@ -251,6 +251,52 @@ export const readCanSummary = (value: unknown, path: string, u?: Unreadable): Ca
   };
 };
 
+/** Standalone external CAN monitor lifecycle state. */
+export type CanMonitorState = Open<'connecting' | 'recording' | 'ended' | 'failed'>;
+
+/** Metadata for one standalone external CAN monitor attachment (`hello.can_monitor` / `can_status.monitor`). */
+export interface CanMonitorMeta {
+  id: string;
+  registry_uri: string;
+  networks: string[];
+  participant_name: string | null;
+  state: CanMonitorState;
+  error: string | null;
+}
+
+/** Full summary of a standalone external CAN monitor (metadata + bounded `CanSummary`). */
+export interface CanMonitorSummary extends CanMonitorMeta {
+  can: CanSummary;
+}
+
+export const readCanMonitorMeta = (
+  value: unknown,
+  path: string,
+  u?: Unreadable,
+): CanMonitorMeta => {
+  const f = object(value, path);
+  return {
+    id: field(f, path, 'id', nonEmptyString),
+    registry_uri: field(f, path, 'registry_uri', nonEmptyString),
+    networks: field(f, path, 'networks', soft(items(string, u), [], u)),
+    participant_name: field(f, path, 'participant_name', soft(nullable(string), null, u)),
+    state: field(f, path, 'state', lenient(string, 'ended', u)),
+    error: field(f, path, 'error', soft(nullable(string), null, u)),
+  };
+};
+
+export const readCanMonitorSummary = (
+  value: unknown,
+  path: string,
+  u?: Unreadable,
+): CanMonitorSummary => {
+  const f = object(value, path);
+  return {
+    ...readCanMonitorMeta(f, path, u),
+    can: field(f, path, 'can', (v, p) => readCanSummary(v, p, u)),
+  };
+};
+
 /**
  * Root-relative intent of a started run (`session.intent`). Suitable for passing directly to
  * `front.run.start(session.intent, { file: session.file })` to re-run with the same choices.

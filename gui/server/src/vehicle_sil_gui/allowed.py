@@ -28,6 +28,7 @@ class Facts:
     save: bool = True  # POST api/config saves (not --no-save)
     command_changes_allowed: bool = False  # it also saves what changes the commands that run (--allow-command-changes)
     auth: bool = True  # token authentication is enabled (not --no-auth)
+    can_monitor_active: bool = False  # standalone external CAN monitor is active
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,8 @@ def allowed_start(facts: Facts, running: bool) -> dict:
     if facts.starting:
         return _answer("starting", "a run is starting: wait until it has started, "
                                    "then stop it before starting another")
+    if facts.can_monitor_active:
+        return _answer("already-running", "an external CAN monitor is active: disconnect it before starting a simulation")
     if not facts.launcher_usable:
         return _answer("launcher-unusable", facts.launcher_message or "the launcher is not usable")
     return _answer()

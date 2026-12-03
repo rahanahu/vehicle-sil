@@ -340,11 +340,12 @@ void docs(const Options& o)
     // The version and what this launcher can do; it reads no file.
     const Captured version = launch(o, {"version", "--json"});
     expect_code(version, 0, "version --json");
+    require(contains(version.standard_output, "\"can-monitor\""), "version --json lists can-monitor");
     // A build with the control server lists three more features, last; the docs show a build without.
     std::string features = version.standard_output;
     replace_all(features, ",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n", "\n");
-    expect_text(without_versions(features),
-                without_versions(block_after(o.docs, "<!-- vehicle_sil_launch version --json -->")), "version --json");
+    const std::string expectedVersionDoc = block_after(o.docs, "<!-- vehicle_sil_launch version --json -->");
+    expect_text(without_versions(features), without_versions(expectedVersionDoc), "version --json");
     for (const std::vector<std::string>& args :
          {std::vector<std::string>{"version"}, {"--version"}})
     {
@@ -629,8 +630,8 @@ void usage(const Options& o)
         require(err.rfind("error: " + error + "\nusage: vehicle_sil_launch ", 0) == 0,
                 "for the error '" + error + "' vehicle_sil_launch wrote:\n" + err);
     };
-    expect_usage({}, "no command: give check <file>, run <file>, serve <file>, test <file>, connections <file> or version");
-    expect_usage({"start", "x.yaml"}, "unknown command 'start': the commands are check, run, serve, test, connections and version");
+    expect_usage({}, "no command: give check <file>, run <file>, serve <file>, test <file>, connections <file>, monitor or version");
+    expect_usage({"start", "x.yaml"}, "unknown command 'start': the commands are check, run, serve, test, connections, monitor and version");
     // Pre-command option syntax is rejected (options must follow <command>).
     for (const std::vector<std::string>& preOpt :
          {std::vector<std::string>{"--json", "run", "a.yaml"},
@@ -640,7 +641,7 @@ void usage(const Options& o)
     {
         expect_usage(preOpt,
                      "expected a command first: vehicle_sil_launch <command> [options] (got '" + preOpt.front() +
-                         "'; the commands are check, run, serve, test, connections and version)");
+                         "'; the commands are check, run, serve, test, connections, monitor and version)");
     }
     expect_usage({"check"}, "check needs the configuration file: vehicle_sil_launch check <file>");
     expect_usage({"check", "a.yaml", "b.yaml"}, "check takes one file, not 2");
@@ -798,6 +799,8 @@ void usage(const Options& o)
              {{"test", "--help"}, "Usage: vehicle_sil_launch test "},
              {{"test", "x.yaml", "s.yaml", "--help"}, "Usage: vehicle_sil_launch test "},
              {{"connections", "--help"}, "Usage: vehicle_sil_launch connections "},
+             {{"monitor", "--help"}, "Usage: vehicle_sil_launch monitor "},
+             {{"monitor", "-h"}, "Usage: vehicle_sil_launch monitor "},
              {{"version", "--help"}, "Usage: vehicle_sil_launch version "}})
     {
         const Captured help = launch(o, args);

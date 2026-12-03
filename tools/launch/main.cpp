@@ -55,6 +55,7 @@
 #include "vehicle_sil/launch/control_metrics_format.hpp"
 #include "vehicle_sil/launch/error_result.hpp"
 #include "vehicle_sil/launch/events.hpp"
+#include "vehicle_sil/launch/monitor.hpp"
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/run.hpp"
 #include "vehicle_sil/launch/serve.hpp"
@@ -948,6 +949,26 @@ void join_stdin_reader()
     }
 }
 
+void close_events_output() noexcept
+{
+#ifdef _WIN32
+    if (g_events_handle != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(g_events_handle);
+        g_events_handle = INVALID_HANDLE_VALUE;
+    }
+#else
+    for (int* fd : {&g_events_fd, &g_events_wake_read_fd, &g_events_wake_write_fd})
+    {
+        if (*fd >= 0)
+        {
+            ::close(*fd);
+            *fd = -1;
+        }
+    }
+#endif
+}
+
 void shutdown_threads()
 {
     request_stdin_stop();
@@ -958,22 +979,7 @@ void shutdown_threads()
         cancel_events_write();
         if (shared().events->shutdown())
         {
-#ifdef _WIN32
-            if (g_events_handle != INVALID_HANDLE_VALUE)
-            {
-                CloseHandle(g_events_handle);
-                g_events_handle = INVALID_HANDLE_VALUE;
-            }
-#else
-            for (int* fd : {&g_events_fd, &g_events_wake_read_fd, &g_events_wake_write_fd})
-            {
-                if (*fd >= 0)
-                {
-                    ::close(*fd);
-                    *fd = -1;
-                }
-            }
-#endif
+            close_events_output();
         }
     }
     g_end.withdraw();
@@ -1027,6 +1033,21 @@ void start_reading_serve_commands(launch::Serve* serve)
         if (read_stdin_to_end(input))
         {
             serve->end_of_input();
+        }
+    });
+}
+
+/// monitor --stdin-commands: reads standard input on `StdinReader` (joined by `shutdown_threads()`)
+/// and triggers `stop` on `{"command":"stop"}` or stdin EOF.
+void start_reading_monitor_commands(std::shared_ptr<launch::MonitorStop> stop)
+{
+    start_stdin_thread([stop = std::move(stop)] {
+        launch::CommandInput input([&stop](const runner::Command& command) {
+            launch::handle_monitor_stdin_command(command, *stop, note_from_thread);
+        });
+        if (read_stdin_to_end(input))
+        {
+            stop->request_stop();
         }
     });
 }
@@ -1286,6 +1307,45 @@ int test(const cli::Args& args)
     return code;
 }
 
+int monitor(const cli::Args& args, const std::vector<std::string>& arguments)
+{
+    const launch::MonitorRequest request = launch_cli::build_monitor_request(args);
+    bool output_joined = true;
+    launch::MonitorHostOptions host;
+    host.arguments = arguments;
+    host.event_stream_options.stall_timeout = launch_cli::events_stall_timeout(arguments);
+    host.err = note_from_thread;
+    host.main_err = [](std::string_view line) { write_stderr_line_without_waiting(std::string(line)); };
+    host.signal_interrupted = [] { return g_end.requested() && g_end.source() > 0; };
+    host.output_joined = &output_joined;
+
+    if (!take_stdout_for_events())
+    {
+        return usage_error(
+            request.json
+                ? "monitor --json needs a standard output to write the events to, and there is none (it is "
+                  "closed): start vehicle_sil_launch with its standard output as a pipe or a file"
+                : "monitor needs a standard output to write its output to, and there is none (it is "
+                  "closed): start vehicle_sil_launch with its standard output as a pipe or a file",
+            false, Subcommand::Monitor, "", nullptr);
+    }
+    host.out = write_events;
+    host.cancel_write = cancel_events_write;
+
+    watch_interrupts();
+    auto stop = std::make_shared<launch::MonitorStop>();
+    if (request.stdin_commands)
+    {
+        start_reading_monitor_commands(stop);
+    }
+    const int code = launch::run_monitor(request, std::move(stop), std::move(host));
+    if (output_joined)
+    {
+        close_events_output();
+    }
+    return code;
+}
+
 /// `version [--json[=true|false]]` and `--version [--json[=true|false]]`: nothing else on its command line.
 int version(const std::vector<std::string>& rest)
 {
@@ -1320,8 +1380,9 @@ int main(int argc, char** argv)
     const std::vector<std::string> arguments = cli::utf8_arguments(argc, argv);
     if (arguments.empty())
     {
-        return usage_error("no command: give check <file>, run <file>, serve <file>, test <file>, connections <file> or version",
-                           false, Subcommand::None, "", nullptr);
+        return usage_error(
+            "no command: give check <file>, run <file>, serve <file>, test <file>, connections <file>, monitor or version",
+            false, Subcommand::None, "", nullptr);
     }
     const std::string& first = arguments.front();
     if (first == "--help" || first == "-h")
@@ -1337,14 +1398,14 @@ int main(int argc, char** argv)
     if (!first.empty() && first[0] == '-')
     {
         return usage_error("expected a command first: vehicle_sil_launch <command> [options] (got '" + first +
-                               "'; the commands are check, run, serve, test, connections and version)",
+                               "'; the commands are check, run, serve, test, connections, monitor and version)",
                            false, Subcommand::None, "", nullptr);
     }
     const std::optional<Subcommand> parsed = launch_cli::parse_subcommand(first);
     if (!parsed)
     {
         return usage_error("unknown command '" + first +
-                               "': the commands are check, run, serve, test, connections and version",
+                               "': the commands are check, run, serve, test, connections, monitor and version",
                            false, Subcommand::None, "", nullptr);
     }
     const Subcommand subcommand = *parsed;
@@ -1369,11 +1430,12 @@ int main(int argc, char** argv)
     const bool isServe = subcommand == Subcommand::Serve;
     const bool isTest = subcommand == Subcommand::Test;
     const bool isConnections = subcommand == Subcommand::Connections;
-    const bool json = !isServe && scan.json;
+    const bool isMonitor = subcommand == Subcommand::Monitor;
+    const bool json = !isServe && !isMonitor && scan.json;
     const std::string& file = scan.file;
     launch::EventStream* stream = nullptr;
     std::string serve_instance;
-    if (isRun || isTest)
+    if (isRun || isTest || isMonitor)
     {
         ignore_broken_pipes();
     }
@@ -1406,6 +1468,7 @@ int main(int argc, char** argv)
                : isServe       ? serve(args, stream, serve_instance)
                : isTest        ? test(args)
                : isConnections ? connections(args)
+               : isMonitor     ? monitor(args, arguments)
                                : check(args);
     }
     catch (const cli::UsageError& e)

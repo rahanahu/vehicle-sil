@@ -304,6 +304,23 @@ def serve_command(launcher: Launcher, file: str, control_credentials: Path | Non
     return argv + ["--", file]
 
 
+def monitor_command(
+    launcher: Launcher,
+    registry_uri: str,
+    networks: Sequence[str],
+    *,
+    participant_name: str | None = None,
+) -> list[str]:
+    """Builds the standalone passive CAN monitor (`vehicle_sil_launch monitor`) invocation."""
+    argv = launcher.prefix + ["monitor", "--registry", registry_uri]
+    for net in networks:
+        argv += ["--network", net]
+    argv += ["--json", "--stdin-commands"]
+    if participant_name is not None:
+        argv += ["--name", participant_name]
+    return argv
+
+
 def with_participant_timeouts(argv: list[str], start_timeout_ms: int, stop_timeout_ms: int) -> list[str]:
     """Inserts non-default participant start/stop timeout options before the trailing `-- <file>`."""
     options: list[str] = []

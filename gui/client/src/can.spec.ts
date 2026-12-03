@@ -847,4 +847,280 @@ describe('ClientCan / CanFeed', () => {
     expect(snap.frames[63].seq).toBe(100);
     expect(snap.clientEvicted).toBe(36);
   });
+
+  it('handles external monitor attach via hello.can_monitor & can_status.monitor, untimed frames, Run <-> Monitor switching, and HTTP helpers', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets = new FakeWebSockets();
+      const requests: { method: string; path: string; body?: unknown }[] = [];
+      const monitorSummary = {
+        id: 'can-monitor-1',
+        registry_uri: 'silkit://127.0.0.1:8500',
+        networks: ['CAN1'],
+        participant_name: 'ExtMon',
+        state: 'recording' as const,
+        error: null,
+        can: makeCanSummary({ state: 'recording', networks: ['CAN1'] }),
+      };
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'tok',
+        http: (req, done) => {
+          requests.push({ method: req.method, path: req.path, body: req.body });
+          if (req.path === 'api/can-monitor' && req.method === 'GET') {
+            done({ ok: true, body: { instance: 'inst-1', monitor: null } });
+          } else if (req.path === 'api/can-monitor' && req.method === 'POST') {
+            done({ ok: true, body: { instance: 'inst-1', monitor: monitorSummary } });
+          } else if (req.path === 'api/can-monitor/stop' && req.method === 'POST') {
+            done({
+              ok: true,
+              body: {
+                instance: 'inst-1',
+                monitor: {
+                  ...monitorSummary,
+                  state: 'ended',
+                  can: makeCanSummary({ state: 'ended', networks: ['CAN1'] }),
+                },
+              },
+            });
+          } else {
+            done({ ok: true, body: {} });
+          }
+        },
+        socket: sockets.factory,
+      });
+
+      // HTTP helpers
+      const initial = await client.canMonitor();
+      expect(initial.monitor).toBeNull();
+      const started = await client.startCanMonitor({
+        registry_uri: 'silkit://127.0.0.1:8500',
+        networks: ['CAN1'],
+        participant_name: 'ExtMon',
+      });
+      expect(started.monitor?.id).toBe('can-monitor-1');
+      expect(started.monitor?.registry_uri).toBe('silkit://127.0.0.1:8500');
+      const stopped = await client.stopCanMonitor();
+      expect(stopped.monitor?.state).toBe('ended');
+      expect(requests.map((r) => `${r.method} ${r.path}`)).toEqual([
+        'GET api/can-monitor',
+        'POST api/can-monitor',
+        'POST api/can-monitor/stop',
+      ]);
+
+      // WS lifecycle: hello -> Run -> Monitor -> untimed frames -> Run switch -> hello.can_monitor reconnect
+      client.connect();
+      const sock = sockets.last();
+      sock.open();
+      const stop = client.can.watch({ periodMs: 50 });
+
+      sock.send(
+        makeHelloPayload(
+          'inst-1',
+          makeSessionPayload(
+            'run-1',
+            makeCanSummary({ state: 'recording', networks: ['RUN_BUS'] }),
+          ),
+        ),
+      );
+      sock.send({
+        type: 'can_frames',
+        run_id: 'run-1',
+        networks: ['RUN_BUS'],
+        frames: [[1, 10.0, 0, 0x100, 0, 2, '1122']],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 1,
+        has_more: false,
+      });
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().runId).toBe('run-1');
+      expect(client.can.state().monitor).toBeNull();
+      expect(client.can.state().frames).toHaveLength(1);
+      expect(client.can.state().latest).toHaveLength(1);
+
+      // Switch Run -> External Monitor via can_status.monitor
+      const watchBeforeMonitor = sock.sent.filter(
+        (m) => (m as { type?: string }).type === 'watch_can',
+      ).length;
+      sock.send({
+        type: 'can_status',
+        stream_seq: 5,
+        run_id: 'can-monitor-1',
+        can: makeCanSummary({ state: 'recording', networks: ['CAN1'] }),
+        monitor: {
+          id: 'can-monitor-1',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: 'ExtMon',
+          state: 'recording',
+          error: null,
+        },
+      });
+      sock.send({
+        type: 'can_frames',
+        run_id: 'can-monitor-1',
+        networks: ['CAN1'],
+        frames: [[1, null, 0, 0x123, 4, 4, 'DEADBEEF']],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 1,
+        has_more: false,
+      });
+      vi.advanceTimersByTime(100);
+
+      const monSnap = client.can.state();
+      expect(monSnap.runId).toBe('can-monitor-1');
+      expect(monSnap.monitor).toMatchObject({
+        id: 'can-monitor-1',
+        registry_uri: 'silkit://127.0.0.1:8500',
+        state: 'recording',
+      });
+      expect(monSnap.frames).toHaveLength(1);
+      expect(monSnap.frames[0]).toMatchObject({
+        seq: 1,
+        atMs: null,
+        deltaMs: null,
+        network: 'CAN1',
+        id: 0x123,
+        fd: true,
+        dataHex: 'DEADBEEF',
+      });
+      expect(monSnap.maxAtMs).toBeNull();
+      expect(monSnap.latest).toHaveLength(1);
+      expect(monSnap.latest[0].lastAtMs).toBeNull();
+      const watchAfterMonitor = sock.sent.filter(
+        (m) => (m as { type?: string }).type === 'watch_can',
+      );
+      expect(watchAfterMonitor.length).toBe(watchBeforeMonitor + 1);
+      expect(watchAfterMonitor.at(-1)).toEqual({
+        type: 'watch_can',
+        run_id: 'can-monitor-1',
+        after_seq: 0,
+        period_ms: 50,
+      });
+
+      // Switch Monitor -> Run via session frame resets frames/latest/monitor and re-sends watch_can
+      sock.send({
+        type: 'session',
+        stream_seq: 6,
+        session: makeSessionPayload(
+          'run-2',
+          makeCanSummary({ state: 'recording', networks: ['RUN_BUS'] }),
+        ),
+      });
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().runId).toBe('run-2');
+      expect(client.can.state().monitor).toBeNull();
+      expect(client.can.state().frames).toEqual([]);
+      expect(client.can.state().latest).toEqual([]);
+      expect(sock.sent.filter((m) => (m as { type?: string }).type === 'watch_can').at(-1)).toEqual(
+        {
+          type: 'watch_can',
+          run_id: 'run-2',
+          after_seq: 0,
+          period_ms: 50,
+        },
+      );
+
+      // Reconnect hello with can_monitor restores external monitor metadata and watches it
+      sock.close(1006, 'drop');
+      vi.advanceTimersByTime(2000);
+      const sock2 = sockets.last();
+      sock2.open();
+      sock2.send({
+        ...makeHelloPayload('inst-1', null),
+        can_monitor: monitorSummary,
+      });
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().runId).toBe('can-monitor-1');
+      expect(client.can.state().monitor?.registry_uri).toBe('silkit://127.0.0.1:8500');
+      expect(sock2.sent.filter((m) => (m as { type?: string }).type === 'watch_can')).toEqual([
+        { type: 'watch_can', run_id: 'can-monitor-1', after_seq: 0, period_ms: 50 },
+      ]);
+
+      stop();
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears switchedFromMonitor on hello switch to Run so later session updates do not resend watch_can', () => {
+    vi.useFakeTimers();
+    const sockets = new FakeWebSockets();
+    const client = createClient({
+      baseUrl: 'http://127.0.0.1:8765/',
+      token: 'tok',
+      http: (_req, done) => {
+        done({ ok: true, body: {} });
+      },
+      socket: sockets.factory,
+    });
+    const monitorSummary = {
+      id: 'can-monitor-1',
+      registry_uri: 'silkit://127.0.0.1:8500',
+      networks: ['CAN1'],
+      participant_name: null,
+      state: 'recording' as const,
+      error: null,
+      can: makeCanSummary({ state: 'recording', networks: ['CAN1'] }),
+    };
+
+    try {
+      client.connect();
+      const sock1 = sockets.last();
+      sock1.open();
+      const stop = client.can.watch({ periodMs: 50 });
+      sock1.send({
+        ...makeHelloPayload('inst-1', null),
+        can_monitor: monitorSummary,
+      });
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().runId).toBe('can-monitor-1');
+
+      // Reconnect hello while an active Run has replaced Monitor
+      sock1.close(1006, 'drop');
+      vi.advanceTimersByTime(2000);
+      const sock2 = sockets.last();
+      sock2.open();
+      sock2.send(
+        makeHelloPayload(
+          'inst-1',
+          makeSessionPayload(
+            'run-2',
+            makeCanSummary({ state: 'recording', networks: ['RUN_BUS'] }),
+          ),
+        ),
+      );
+      vi.advanceTimersByTime(100);
+
+      expect(client.can.state().runId).toBe('run-2');
+      expect(client.can.state().monitor).toBeNull();
+      const watchCountAfterHello = sock2.sent.filter(
+        (m: unknown) => (m as { type?: string }).type === 'watch_can',
+      ).length;
+      expect(watchCountAfterHello).toBe(1);
+
+      // Subsequent session update for the same run-2 must NOT re-send watch_can
+      sock2.send({
+        type: 'session',
+        stream_seq: 3,
+        session: makeSessionPayload(
+          'run-2',
+          makeCanSummary({ state: 'recording', networks: ['RUN_BUS'], total_frames: 5 }),
+        ),
+      });
+      vi.advanceTimersByTime(100);
+
+      expect(
+        sock2.sent.filter((m: unknown) => (m as { type?: string }).type === 'watch_can').length,
+      ).toBe(watchCountAfterHello);
+
+      stop();
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -44,6 +44,7 @@ from stub_launcher_parts.common import (  # noqa: E402
 )
 from stub_launcher_parts.connections import handle_connections as _handle_connections  # noqa: E402
 from stub_launcher_parts.inspect import inspect_config  # noqa: E402
+from stub_launcher_parts.monitor import handle_monitor as _handle_monitor  # noqa: E402
 from stub_launcher_parts.run import execute_run as _execute_run  # noqa: E402
 from stub_launcher_parts.serve import serve_main as _serve_main  # noqa: E402
 
@@ -89,6 +90,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv[:1] == ["serve"]:
         return _serve_main(argv)
+
+    if argv[:1] == ["monitor"]:
+        return _handle_monitor(argv)
 
     sys.stderr.write(f"stub_launcher: unsupported command: {argv!r}\n")
     return 2

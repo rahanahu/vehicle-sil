@@ -22,6 +22,7 @@ constexpr const char* kTopLevelHelp =
     "  test <config>       Run scenarios across variants in one batch and print a summary table\n"
     "  serve <file>        Stay running for <file> and execute runs from stdin JSON commands (NDJSON events)\n"
     "  connections <file>  List real-bus targets for each network of <file> on this computer\n"
+    "  monitor             Attach passively to an external loopback SIL Kit registry and monitor CAN traffic\n"
     "  version             Print vehicle_sil_launch version (--json: also formats and features)\n"
     "\n"
     "Run 'vehicle_sil_launch <command> --help' for command-specific options and examples.\n"
@@ -250,6 +251,28 @@ constexpr const char* kConnectionsHelp =
     "Exit codes: 0 listed, 1 bridge list failed / config errors / target unusable / unknown --connect network, 3 unreadable file, 4 usage error\n"
     "Docs: docs/simulation-run.md, docs/simulation-config.md\n";
 
+constexpr const char* kMonitorHelp =
+    "Usage: vehicle_sil_launch monitor --registry <uri> --network <name>... [options]\n"
+    "\n"
+    "Attach passively to an external loopback SIL Kit registry in Autonomous mode (without virtual-time\n"
+    "synchronisation or bitrate configuration) and observe CAN / CAN FD frames on the specified networks.\n"
+    "\n"
+    "Examples:\n"
+    "  vehicle_sil_launch monitor --registry silkit://127.0.0.1:8500 --network CAN1\n"
+    "  vehicle_sil_launch monitor --registry silkit://127.0.0.1:8500 --network CAN1 --network CAN2 --json --stdin-commands\n"
+    "\n"
+    "Options:\n"
+    "  --registry <uri>                    Loopback SIL Kit registry URI (e.g. silkit://127.0.0.1:8500; required)\n"
+    "  --network <name>                    CAN network name to tap passively (1..32 unique names; repeatable)\n"
+    "  --name <participant>                Explicit SIL Kit participant name (default: vehicle_sil_can_monitor_<pid>)\n"
+    "  --json[=true|false]                 Stream Events v4 NDJSON (hello, can_status, can_batch, can_dropped) to stdout\n"
+    "  --stdin-commands[=true|false]       Read JSON {\"command\":\"stop\"} on stdin; stop on stdin EOF\n"
+    "  --timeout-ms <ms>                   Stop monitoring automatically after <ms> (1..86400000)\n"
+    "  --events-stall-ms <ms>              Abort --json if event stdout stalls for <ms> (1000..86400000; default: 30000)\n"
+    "  --help, -h                          Show this help\n"
+    "\n"
+    "Exit codes: 0 stopped/completed, 3 registry connect/runtime error, 4 usage error, 130 interrupted\n";
+
 constexpr const char* kVersionHelp =
     "Usage: vehicle_sil_launch version [--json]\n"
     "       vehicle_sil_launch --version [--json]\n"
@@ -286,6 +309,10 @@ std::optional<Subcommand> parse_subcommand(std::string_view token)
     {
         return Subcommand::Connections;
     }
+    if (token == "monitor")
+    {
+        return Subcommand::Monitor;
+    }
     if (token == "version")
     {
         return Subcommand::Version;
@@ -304,6 +331,8 @@ launch::CommandKind command_kind(Subcommand subcommand)
         return launch::CommandKind::Test;
     case Subcommand::Connections:
         return launch::CommandKind::Connections;
+    case Subcommand::Monitor:
+        return launch::CommandKind::Monitor;
     case Subcommand::None:
     case Subcommand::Check:
     case Subcommand::Version:
@@ -326,6 +355,8 @@ std::string_view usage_hint(Subcommand subcommand)
         return "usage: vehicle_sil_launch test [options] [--] <config> [<scenario-or-dir>...] (see 'vehicle_sil_launch test --help')";
     case Subcommand::Connections:
         return "usage: vehicle_sil_launch connections [options] [--] <file> (see 'vehicle_sil_launch connections --help')";
+    case Subcommand::Monitor:
+        return "usage: vehicle_sil_launch monitor --registry <uri> --network <name>... [options] (see 'vehicle_sil_launch monitor --help')";
     case Subcommand::Version:
         return "usage: vehicle_sil_launch version [--json] (see 'vehicle_sil_launch version --help')";
     case Subcommand::None:
@@ -348,6 +379,8 @@ const char* help_text(Subcommand subcommand, bool control_server_enabled)
         return kTestHelp;
     case Subcommand::Connections:
         return kConnectionsHelp;
+    case Subcommand::Monitor:
+        return kMonitorHelp;
     case Subcommand::Version:
         return kVersionHelp;
     case Subcommand::None:
@@ -397,6 +430,10 @@ CommandSpec command_spec(Subcommand subcommand)
     static constexpr std::string_view kConnectionsFlags[] = {"json"};
     static constexpr std::string_view kConnectionsRepeatable[] = {"connect"};
 
+    static constexpr std::string_view kMonitorValues[] = {"registry", "name", "timeout-ms", "events-stall-ms"};
+    static constexpr std::string_view kMonitorFlags[] = {"json", "stdin-commands"};
+    static constexpr std::string_view kMonitorRepeatable[] = {"network"};
+
     switch (subcommand)
     {
     case Subcommand::Check:
@@ -409,6 +446,8 @@ CommandSpec command_spec(Subcommand subcommand)
         return {kTestValues, kTestFlags, kTestRepeatable};
     case Subcommand::Connections:
         return {kConnectionsValues, kConnectionsFlags, kConnectionsRepeatable};
+    case Subcommand::Monitor:
+        return {kMonitorValues, kMonitorFlags, kMonitorRepeatable};
     case Subcommand::Version:
     case Subcommand::None:
         return {{}, {}, {}};

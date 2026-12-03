@@ -75,8 +75,11 @@ void RunCanRecorder::push_ring(ConsumerRing& ring, const CapturedCanFrame& frame
     if (evicted.net_idx < ring.queue_dropped.size())
     {
         ++ring.queue_dropped[evicted.net_idx];
-        auto& oldest = ring.queue_dropped_from[evicted.net_idx];
-        oldest = oldest ? std::min(*oldest, evicted.at) : evicted.at;
+        if (!evicted.untimed())
+        {
+            auto& oldest = ring.queue_dropped_from[evicted.net_idx];
+            oldest = oldest ? std::min(*oldest, evicted.at) : evicted.at;
+        }
     }
     ring.storage[ring.head] = frame;
     ring.head = (ring.head + 1) % cap;
@@ -141,6 +144,7 @@ void RunCanRecorder::tap(ParticipantRuntime& runtime, std::vector<std::string> n
     init_ring(state->live, options.live, kLiveRingCapacity, networks.size());
     state->ring_log = options.ring_log;
     state->ring_active = false;
+    state->accept_untimed = options.accept_untimed;
     networks_ = std::move(networks);
     ring_log_ = std::move(options.ring_log);
     state_ = state;
@@ -378,6 +382,7 @@ void RunCanRecorder::initialize_for_test(std::vector<std::string> networks, TapO
     init_ring(state->live, options.live, kLiveRingCapacity, networks.size());
     state->ring_log = options.ring_log;
     state->ring_active = false;
+    state->accept_untimed = options.accept_untimed;
     networks_ = std::move(networks);
     ring_log_ = std::move(options.ring_log);
     state_ = std::move(state);
@@ -406,9 +411,11 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
     {
         return;
     }
-    // Reject untimed frames (event.timestamp < 0, e.g. before the controller's first step) rather
-    // than fabricating a virtual timestamp.
-    if (event.timestamp.count() < 0)
+    const bool is_untimed = event.timestamp.count() < 0;
+    // Reject untimed frames (event.timestamp < 0, e.g. before the controller's first step) during
+    // Run recording rather than fabricating a virtual timestamp; standalone monitor opts in via
+    // accept_untimed to surface them explicitly as untimed (at_ms: null).
+    if (is_untimed && !state.accept_untimed)
     {
         if (state.ring_active && state.ring_log)
         {
@@ -421,7 +428,7 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
         return;
     }
     CapturedCanFrame f{};
-    f.at = from_silkit_time(event.timestamp);
+    f.at = is_untimed ? SimTime{} : from_silkit_time(event.timestamp);
     f.net_idx = net_idx;
     const sk::CanFrame& in = event.frame;
     const bool extended = (in.flags & can_flag(sk::CanFrameFlag::Ide)) != 0;
@@ -430,7 +437,8 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
     f.id = in.canId & (extended ? 0x1FFFFFFFu : 0x7FFu);
     f.flags = static_cast<std::uint8_t>((extended ? CapturedCanFrame::kFlagExtended : 0u) |
                                         (rtr ? CapturedCanFrame::kFlagRtr : 0u) |
-                                        (fd ? CapturedCanFrame::kFlagFd : 0u));
+                                        (fd ? CapturedCanFrame::kFlagFd : 0u) |
+                                        (is_untimed ? CapturedCanFrame::kFlagUntimed : 0u));
     f.dlc = static_cast<std::uint8_t>(std::min<std::uint16_t>(in.dlc, 15u));
     const std::size_t max_len = fd ? std::size_t{64} : std::size_t{8};
     const std::size_t len = rtr ? std::size_t{0} : std::min<std::size_t>(in.dataField.size(), max_len);
@@ -438,6 +446,18 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
     if (len > 0)
     {
         std::copy_n(in.dataField.data(), len, f.data.begin());
+    }
+    if (is_untimed)
+    {
+        if (state.ring_active && state.ring_log)
+        {
+            state.ring_log->note_untimed_dropped(net_idx);
+        }
+        if (state.live.active)
+        {
+            push_ring(state.live, f);
+        }
+        return;
     }
     if (state.ring_active && state.ring_log)
     {

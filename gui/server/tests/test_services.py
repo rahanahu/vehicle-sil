@@ -33,18 +33,19 @@ def _simple_root(tmp_path: Path) -> Path:
     return root
 
 
-def test_route_specs_cover_all_20_api_endpoints_and_match_aiohttp_router() -> None:
+def test_route_specs_cover_all_23_api_endpoints_and_match_aiohttp_router() -> None:
     specs = route_specs()
-    assert len(specs) == 20
-    assert len({(s.method, s.path) for s in specs}) == 20
-    assert len({s.operation_id for s in specs}) == 20
+    assert len(specs) == 23
+    assert len({(s.method, s.path) for s in specs}) == 23
+    assert len({s.operation_id for s in specs}) == 23
     for spec in specs:
         assert spec.path.startswith("/api/")
         assert spec.tags
         assert hasattr(GuiServer, spec.handler)
         if spec.method == "POST":
             assert spec.request_model is not None
-            assert spec.request_body_required is True
+            if spec.path != "/api/can-monitor/stop":
+                assert spec.request_body_required is True
         if spec.path != "/api/timeline/{run_id}":
             assert spec.response_model is not None
     write_spec = next(s for s in specs if s.path == "/api/write")

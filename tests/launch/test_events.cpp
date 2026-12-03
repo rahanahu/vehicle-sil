@@ -1844,13 +1844,14 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "dynamic-scenarios",
     "can-live",
     "faults",
-    "can-ring-log"
+    "can-ring-log",
+    "can-monitor"
   ]
 }
 )");
     // A build with the control server adds its features last.
     const std::string with = format_version_json({kControlServerFeature, kScenarioControlFeature, kScenarioTimeFeature});
-    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"can-ring-log\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
+    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"can-ring-log\",\n    \"can-monitor\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
 }
 
 TEST_CASE(event_stream_formats_prepare_and_status_replies)
@@ -2417,6 +2418,58 @@ can_batch "run":"run-43","networks":["CAN_A"],"frames":[[10,0,256,0,1,"42"],[20,
               std::string::npos);
         CHECK(sawRev2);
         CHECK(sawStopCmd);
+    }
+
+    // 3. Top-level standalone monitor stream (no open_run() window): untimed frames emit at_ms: null
+    //    while masking wire flags to 0..7 (extended | rtr | fd, never leaking kFlagUntimed).
+    {
+        Sink sink;
+        EventStream& stream = sink.start();
+        stream.hello(1234, "", {"monitor", "--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--json"},
+                     "0123456789abcdef");
+        stream.can_status("recording", {"CAN1"});
+
+        CapturedCanFrame untimedFd{};
+        untimedFd.at = SimTime{99ms}; // must be ignored because kFlagUntimed is set
+        untimedFd.net_idx = 0;
+        untimedFd.id = 0x18FEF100u;
+        untimedFd.flags =
+            CapturedCanFrame::kFlagExtended | CapturedCanFrame::kFlagFd | CapturedCanFrame::kFlagUntimed;
+        untimedFd.dlc = 8;
+        untimedFd.data_len = 8;
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            untimedFd.data[i] = static_cast<std::uint8_t>(0xA0u + i);
+        }
+
+        CapturedCanFrame timedStd{};
+        timedStd.at = SimTime{} + std::chrono::microseconds(7'500);
+        timedStd.net_idx = 0;
+        timedStd.id = 0x003u;
+        timedStd.flags = CapturedCanFrame::kFlagFd;
+        timedStd.dlc = 5;
+        timedStd.data_len = 5;
+        const std::array<std::uint8_t, 5> canStr{'C', 'A', 'N', ' ', '1'};
+        std::copy(canStr.begin(), canStr.end(), timedStd.data.begin());
+
+        const std::vector<CapturedCanFrame> batch{untimedFd, timedStd};
+        stream.can_batch({"CAN1"}, batch);
+        stream.can_status("ended", {"CAN1"});
+        CHECK(stream.wait_written(vehicle_sil::test::scaled_timeout(10s)));
+        sink.stop();
+
+        const auto lines = sink.lines();
+        CHECK_EQ(lines.size(), std::size_t{4});
+        CHECK(lines[0].find(R"("event":"hello")") != std::string::npos);
+        CHECK(lines[0].find(R"("file":null)") != std::string::npos);
+        CHECK(lines[1].find(R"("run":)") == std::string::npos);
+        CHECK(lines[1].find(R"("event":"can_status")") != std::string::npos);
+        CHECK(lines[1].find(R"("state":"recording","networks":["CAN1"]})") != std::string::npos);
+        CHECK(lines[2].find(R"("run":)") == std::string::npos);
+        CHECK(lines[2].find(
+                  R"("networks":["CAN1"],"frames":[[null,0,419361024,5,8,"A0A1A2A3A4A5A6A7"],[7.5,0,3,4,5,"43414E2031"]]})") !=
+              std::string::npos);
+        CHECK(lines[3].find(R"("state":"ended","networks":["CAN1"]})") != std::string::npos);
     }
 }
 

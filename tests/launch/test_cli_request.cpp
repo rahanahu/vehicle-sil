@@ -613,3 +613,167 @@ TEST_CASE(cli_request_connections_options_and_diagnostics)
                    }),
                    "--network needs the name of a network"));
 }
+
+TEST_CASE(cli_request_monitor_options_and_validation)
+{
+    // Minimal valid monitor request (default participant name left empty for PID auto-naming).
+    {
+        const cli::Args args =
+            parse_args(Subcommand::Monitor, {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1"});
+        const launch::MonitorRequest req = build_monitor_request(args);
+        check_text(req.registry_uri, "silkit://127.0.0.1:8500");
+        CHECK_EQ(req.networks.size(), std::size_t{1});
+        check_text(req.networks[0], "CAN1");
+        CHECK(req.participant_name.empty());
+        CHECK(!req.json);
+        CHECK(!req.stdin_commands);
+        CHECK(!req.timeout_ms.has_value());
+    }
+
+    // Full options with IPv6 loopback, multiple networks, explicit name, flags, and timeout bounds.
+    {
+        const cli::Args args = parse_args(
+            Subcommand::Monitor,
+            {"--registry", "silkit://[::1]:8500", "--network", "CAN_A", "--network", "CAN_B", "--name", "ExtMon",
+             "--json", "--stdin-commands", "--timeout-ms", "86400000"});
+        const launch::MonitorRequest req = build_monitor_request(args);
+        check_text(req.registry_uri, "silkit://[::1]:8500");
+        CHECK_EQ(req.networks.size(), std::size_t{2});
+        check_text(req.networks[0], "CAN_A");
+        check_text(req.networks[1], "CAN_B");
+        check_text(req.participant_name, "ExtMon");
+        CHECK(req.json);
+        CHECK(req.stdin_commands);
+        CHECK(req.timeout_ms == std::optional<std::chrono::milliseconds>(86'400'000));
+    }
+    {
+        const cli::Args args = parse_args(
+            Subcommand::Monitor,
+            {"--registry", "silkit://localhost:8500", "--network", "CAN1", "--timeout-ms", "1"});
+        const launch::MonitorRequest req = build_monitor_request(args);
+        CHECK(req.timeout_ms == std::optional<std::chrono::milliseconds>(1));
+    }
+
+    // 32 unique networks accepted; 33 rejected.
+    {
+        std::vector<std::string> raw{"--registry", "silkit://127.0.0.1:8500"};
+        for (int i = 1; i <= 32; ++i)
+        {
+            raw.push_back("--network");
+            raw.push_back("CAN_" + std::to_string(i));
+        }
+        const launch::MonitorRequest req32 = build_monitor_request(parse_args(Subcommand::Monitor, raw));
+        CHECK_EQ(req32.networks.size(), std::size_t{32});
+
+        raw.push_back("--network");
+        raw.push_back("CAN_33");
+        CHECK(contains(expect_usage_error([&] {
+                           static_cast<void>(build_monitor_request(parse_args(Subcommand::Monitor, raw)));
+                       }),
+                       "at most 32"));
+    }
+
+    // Usage rejections: registry URI, missing/empty/duplicate/control-char networks, explicit name, timeout, positionals.
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(parse_args(Subcommand::Monitor, {"--network", "CAN1"})));
+                   }),
+                   "monitor requires --registry"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor, {"--registry", "silkit://8.8.8.8:8500", "--network", "CAN1"})));
+                   }),
+                   "loopback address"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor, {"--registry", "silkit://0.0.0.0:8500", "--network", "CAN1"})));
+                   }),
+                   "loopback address"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor, {"--registry", "silkit://127.0.0.1:0", "--network", "CAN1"})));
+                   }),
+                   "--registry must be silkit://<loopback-host>:<port>"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor, {"--registry", "silkit://127.0.0.1:8500/sim", "--network", "CAN1"})));
+                   }),
+                   "--registry must be silkit://<loopback-host>:<port>"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor, {"--registry", "silkit://127.0.0.1:8500"})));
+                   }),
+                   "at least one --network"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor, {"--registry", "silkit://127.0.0.1:8500", "--network="})));
+                   }),
+                   "--network must not be empty"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--network", "CAN1"})));
+                   }),
+                   "--network CAN1 is given twice"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", std::string("CAN\n1")})));
+                   }),
+                   "control characters"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", std::string("CAN\0X", 5)})));
+                   }),
+                   "control characters"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--name="})));
+                   }),
+                   "--name must not be empty"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--name", "bad\tname"})));
+                   }),
+                   "--name must not contain control characters"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--timeout-ms", "0"})));
+                   }),
+                   "--timeout-ms must be between 1 and 86400000"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--timeout-ms", "86400001"})));
+                   }),
+                   "--timeout-ms must be between 1 and 86400000"));
+    {
+        const auto stall_ok = build_monitor_request(parse_args(
+            Subcommand::Monitor,
+            {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--json", "--events-stall-ms", "2500"}));
+        CHECK(stall_ok.json);
+    }
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1",
+                                       "--events-stall-ms", "999"})));
+                   }),
+                   "--events-stall-ms must be from 1000 to 86400000"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1",
+                                       "--events-stall-ms", "86400001"})));
+                   }),
+                   "--events-stall-ms must be from 1000 to 86400000"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "sim.yaml"})));
+                   }),
+                   "no positional arguments"));
+}

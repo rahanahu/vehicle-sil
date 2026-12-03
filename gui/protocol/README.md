@@ -100,12 +100,15 @@ Every `api/` request has these conditions:
 | `GET api/runs/<run_id>/can/summary` | CAN recording retention summary and per-network drop counts for a live or kept run ("Querying CAN history" below) | — |
 | `GET api/runs/<run_id>/can/frames` | Filtered, `frame_seq`-cursor-paged CAN frames (`network`, `can_id`, `extended`, `rtr`, `fd`, `pgn`, `sa`, `da`, `da_kind`, `from_ns`/`from_ms`, `to_ns`/`to_ms`, `direction`, `after_seq`, `before_seq`, `limit`, `scan_limit_chunks`) | — |
 | `GET api/runs/<run_id>/can/buckets` | Equal-width time-bucketed CAN frame counts (same filter params plus `bucket_count`, `scan_limit_chunks`, `after_seq`) | — |
+| `GET api/can-monitor` | Current or last standalone external CAN monitor summary: `{instance, monitor}` (`monitor` is `CanMonitorSummary \| null`; "Standalone external CAN monitor (`api/can-monitor`)" below) | — |
+| `POST api/can-monitor` `{registry_uri, networks, participant_name}` | `{instance, monitor}`: attach a passive standalone CAN monitor (`vehicle_sil_launch monitor`) to a local loopback SIL Kit registry (`409 already-running` when a run or monitor is active; `400 unsupported` when launcher lacks `can-monitor`) | — |
+| `POST api/can-monitor/stop` (`{}` or empty body) | `{instance, monitor}`: gracefully disconnect the active standalone external CAN monitor (idempotent) | — |
 
 - The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), whether variables can be read and written (`variables`: `available`, and `reason` if not), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s`, and for live CAN trace `can` (`max_frames`, `max_frames_per_network`, `max_bytes`, `ws_batch_frames`, `ws_period_ms_min`, `ws_period_ms_default`, `ws_period_ms_max`) and others.
 - Each file in `api/configs` has `path` (relative to the root, separated by `/`), `modified`, `size` and `simulation` (whether it starts with `vehicle_sil_simulation`). The list as a whole has `truncated`.
 - `check` in the `api/check` response is the result of `check --json` as is. The response is 200 even if the check fails.
-- For `api/write`, see "ECU variables" below; for `api/scenarios` and `scenario`, "Scenarios"; for `api/recording`, "Recording actions (`api/recording`)"; for `api/timeline`, "Timeline of a scenario run (`api/timeline`)"; for `api/dashboard`, "Dashboard files". The `file` of `api/dashboard` goes through the same checks as for `api/check` (`invalid-path`, `outside-root`, `not-a-configuration`, `file-not-found`).
-- Once the server has begun to shut down, `api/prepare`, `api/run`, `api/check`, `api/describe`, `POST api/config`, `api/connections`, `api/time` and `api/write` return 503 `shutting-down`.
+- For `api/write`, see "ECU variables" below; for `api/can-monitor`, "Standalone external CAN monitor (`api/can-monitor`)"; for `api/scenarios` and `scenario`, "Scenarios"; for `api/recording`, "Recording actions (`api/recording`)"; for `api/timeline`, "Timeline of a scenario run (`api/timeline`)"; for `api/dashboard`, "Dashboard files". The `file` of `api/dashboard` goes through the same checks as for `api/check` (`invalid-path`, `outside-root`, `not-a-configuration`, `file-not-found`).
+- Once the server has begun to shut down, `api/prepare`, `api/run`, `api/check`, `api/describe`, `POST api/config`, `api/connections`, `api/time`, `api/write`, and `POST api/can-monitor` return 503 `shutting-down`.
 
 ### `disable` and `manual`
 
@@ -207,7 +210,7 @@ To stop a run, use `POST api/stop-session` with `{"run_id": <string>, "instance"
 
 ### Time commands (`api/time`)
 
-Machine-readable contracts: `openapi.yaml` (all 17 `/api/*` HTTP endpoints, including `POST /api/time` with required `run_id` and `instance`, `TimeCommandAck`, and `ErrorResponse`) and `schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event), alongside `schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, and `schemas/cli-json.schema.json`. All schemas are generated offline from `gui/server/src/vehicle_sil_gui/contracts/` and `server.route_specs()` into `build/gui-protocol/` without starting a server (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
+Machine-readable contracts: `openapi.yaml` (all 23 `/api/*` HTTP endpoints, including `POST /api/time` with required `run_id` and `instance`, `TimeCommandAck`, `POST /api/can-monitor`, `/api/runs/{run_id}/can/{summary,frames,buckets}`, and `ErrorResponse`) and `schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event), alongside `schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, and `schemas/cli-json.schema.json`. All schemas are generated offline from `gui/server/src/vehicle_sil_gui/contracts/` and `server.route_specs()` into `build/gui-protocol/` without starting a server (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
 
 The body is one of the following commands, together with required `instance` and `run_id` and the optional `id` field described below.
 
@@ -261,7 +264,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 404 | `not-found` | No such API or screen file |
 | 404 | `no-timeline` | `api/timeline/<run_id>`: the server has no timeline file of that run (see "Timeline of a scenario run (`api/timeline`)") |
 | 405 | `method-not-allowed` | A method other than `GET` on a screen file |
-| 409 | `already-running` | `api/run`: a run is running |
+| 409 | `already-running` | `api/run`: a run or standalone external CAN monitor is active; `POST api/can-monitor`: a simulation run or standalone external CAN monitor is already active |
 | 409 | `starting` | `api/run`: another `api/run` is starting a run (the launcher has not been registered yet) |
 | 422 | `check-failed` | `api/run`: the check of what the run is made of did not pass, so no run was started (`detail` holds `{result, findings}`; "Check and start" above). Example: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`, `api/write`: no run is running |
@@ -291,7 +294,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 
 - `api/check` and `api/run` take the same fields: `file`, `$schema`, `vehicle_sil_run_request`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `variant`, `params`, `disable`, `enable`, `manual`, `strict`, `connect`, `time_policy`, `speed`, `start_paused`, `stop_at_ms` and `late_tolerance_ms`. With `text`, `api/check` takes only `file`, `$schema`, `vehicle_sil_run_request`, `variant`, `strict` and `text`. `api/describe` takes `file` and `variant`. `POST api/config` takes `file`, `text` and `stamp` (`stamp` is required, and may be `null`). `api/connections` takes `file` and `network`. Any other field (a misspelled one, or a key of the launcher's side) and any `null` give 400 `invalid-field`, and the message names every unknown field and the fields the request takes, so that a field is never ignored without notice.
 - Fields covered by `invalid-field`: `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `after_scenario` (also `"pause"` without `scenario` or together with `stop_at_ms`), `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `variant`, `params`, `enable`, `strict`, `connect`, `time_policy`, `network`, `force`, `disable`, `manual` (also the same name twice), `command`, `ms`, `at_ms`, `value`, `id`, `run_id` and `instance` of `api/stop-session`, `api/time`, and `api/write`, `writes`, `at_ms` and `late` of `api/write`, and values that do not fit the variable's type or range. For a variable value, `detail` holds `{peer, name}`.
-- Case of `unsupported`: `api/write` sent when the launcher lacks `control-server`. (The server requires `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario` and `manual-participants` when it starts, so `api/time` has no such case.)
+- Case of `unsupported`: `api/write` sent when the launcher lacks `control-server`, or `POST api/can-monitor` when the launcher lacks `can-monitor`. (The server requires `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario` and `manual-participants` when it starts, so `api/time` has no such case.)
 
 The example files. The GUI server's tests check the other codes.
 
@@ -332,7 +335,7 @@ After connecting, first send `{"type": "auth", "token": "...", "instance": "..."
 
 After authentication, the server sends, in this order:
 
-1. `hello`: `instance`, `stream_seq`, `session` (the summary, or `null`), `allowed` (the same as `session.allowed` when there is a run; with no run, what the server accepts), `replay` (`after_stream_seq`: where the replay starts; `null` means from the beginning), `runtime` (`{mode, state, config, reason, message}`). The screen rebuilds its state from this summary.
+1. `hello`: `instance`, `stream_seq`, `session` (the summary, or `null`), `allowed` (the same as `session.allowed` when there is a run; with no run, what the server accepts), `replay` (`after_stream_seq`: where the replay starts; `null` means from the beginning), `runtime` (`{mode, state, config, reason, message}`), and optional `can_monitor` (`CanMonitorSummary | null`: populated when a standalone external CAN monitor is the active CAN source). The screen rebuilds its state from this summary.
 2. `dropped` (if any): the number of log lines after `after_stream_seq` that the server cannot send because it no longer keeps them (per source).
 3. `event`: the kept log lines after `after_stream_seq`, in `stream_seq` and `seq` order.
 4. `synced`: `{stream_seq, run_id, last_seq}`. The end of the replay.
@@ -359,7 +362,7 @@ After authentication, a screen can send variable `watch` and `unwatch` messages 
 | `values` | `{watch_id, run_id, sim_ms, paused, peers}`. The last values of the watched variables ("ECU variables" below; outside `stream_seq`) | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`. The result of a write changed ("ECU variables" below). Sent to every connection, never dropped | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`. Whether the ECUs use their variables changed ("ECU variables" below). Sent to every connection | `ws-availability.json` ("Availability" below) |
-| `can_status` | `{stream_seq, run_id, can}`. Live CAN trace state or network list changed ("Live CAN trace" below). Sent to every connection | `ws-can.json` |
+| `can_status` | `{stream_seq, run_id, can, monitor?}`. Live CAN trace state or network list changed ("Live CAN trace" below; optional `monitor` carries `CanMonitorMeta` for a standalone external CAN monitor). Sent to every connection | `ws-can.json` |
 | `can_frames` | `{run_id, networks, frames, dropped, client_dropped, latest_seq, has_more}`. Throttled live CAN frame batch for connections that sent `watch_can` ("Live CAN trace" below; outside `stream_seq`) | `ws-can.json` |
 
 The server sends `session` at these times:
@@ -691,7 +694,7 @@ When a run is started with `record_can: true` and the launcher supports `can-liv
 
 ### Status (`session.can`, `can_status`)
 
-`session.can` (in `hello`, `session`, and `api/session`) and `{"type": "can_status", "stream_seq", "run_id", "can"}` share the same `CanSummary` shape:
+`session.can` (in `hello`, `session`, and `api/session`), `can_monitor.can` (in `hello` and `api/can-monitor`), and `{"type": "can_status", "stream_seq", "run_id", "can", "monitor"?}` share the same `CanSummary` shape:
 
 `{"state", "reason", "networks", "total_frames", "kept_frames", "oldest_seq", "latest_seq", "dropped"}`
 
@@ -700,7 +703,7 @@ When a run is started with `record_can: true` and the launcher supports `can-liv
 | `state` | `"off"`, `"waiting"`, `"recording"`, or `"ended"` |
 | `reason` | Non-null only when `state` is `"off"`: `"not-requested"`, `"unsupported"` (launcher lacks `can-live`), or `"no-can-networks"` |
 | `networks` | Ordered list of CAN network names indexed by `net_idx` in `can_frames` |
-| `total_frames` | Total timed frames observed during this run (`kept_frames + dropped.total`, matching `GET api/runs/<run_id>/can/summary`'s `retention.total_frames`) |
+| `total_frames` | Total frames observed during this run or external monitor session (`kept_frames + dropped.total`, matching `GET api/runs/<run_id>/can/summary`'s `retention.total_frames` for simulation runs) |
 | `kept_frames` | Number of frames currently retained in the server ring buffer |
 | `oldest_seq` | Lowest `frame_seq` still retained in the server ring buffer (`null` when `kept_frames` is 0) |
 | `latest_seq` | Highest `frame_seq` assigned in this run (`0` before any frame) |
@@ -746,6 +749,22 @@ The three read-only CAN query endpoints share one normalized response model acro
 | `GET api/runs/<run_id>/can/summary` | None | `{format, retention, networks}` (`retention`: `available`, `recording`, `closed`, `clean_close`, `max_bytes`, `retained_bytes`, `chunk_count`, `total_frames`, `retained_frames`, `dropped_frames`, `untimed_dropped`, `oldest_seq`, `latest_seq`, `oldest_at_ns`, `latest_at_ns`, `oldest_ms`, `latest_ms`; `networks`: per-network `total_frames`, `dropped_frames`, `untimed_dropped`, `dropped_from_*`, `dropped_before_*`) |
 | `GET api/runs/<run_id>/can/frames` | Optional `network` (repeatable), `can_id` (repeatable, decimal or `0x` hex), `extended`, `rtr`, `fd`, `pgn` (repeatable), `sa` (repeatable), `da` (repeatable), `da_kind` (`specific`\|`global`\|`none`), `from_ns`/`from_ms`, `to_ns`/`to_ms`, `direction` (`forward`\|`backward`), `after_seq`, `before_seq`, `limit` (`0..2000`, default `500`), `scan_limit_chunks` (`1..256`, default `64`) | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}` (`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`, always ascending `seq`) |
 | `GET api/runs/<run_id>/can/buckets` | Same filter parameters plus `bucket_count` (`1..500`, default `120`), `scan_limit_chunks`, `after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}` (`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`) |
+
+### Standalone external CAN monitor (`api/can-monitor`)
+
+When the launcher advertises the `can-monitor` feature, clients can attach a passive standalone CAN monitor (`vehicle_sil_launch monitor`) to a local external SIL Kit registry without starting a simulation run:
+
+| Endpoint | Request body | Response |
+|---|---|---|
+| `GET api/can-monitor` | — | `{instance, monitor}` (`CanMonitorSummary \| null`) |
+| `POST api/can-monitor` | `{registry_uri, networks, participant_name?}` | `{instance, monitor}` (`CanMonitorSummary`) |
+| `POST api/can-monitor/stop` | `{}` (optional / empty body allowed) | `{instance, monitor}` (`CanMonitorSummary \| null`) |
+
+- **Request validation (`POST api/can-monitor`)**: `registry_uri` must be a loopback `silkit://<loopback-host>:<port>` URI (`1`–`65535`, no path/query/fragment); `networks` must contain `1`–`32` unique non-empty strings without control characters; optional `participant_name` (omit-only, non-empty string without control characters). Invalid values or unknown fields return `400 invalid-field`.
+- **Mutual exclusion (`409 already-running`)**: `POST api/can-monitor` returns `409 already-running` if a simulation run or another standalone external monitor is already active. Conversely, `POST api/run` returns `409 already-running` (and `allowed.start` has `ok: false`, `reason: "already-running"`) while an external monitor is active.
+- **Feature gate (`400 unsupported`)**: `POST api/can-monitor` returns `400 unsupported` when the configured launcher does not advertise `"can-monitor"` in `version --json`.
+- **Summary and WebSocket notifications**: `CanMonitorMeta` is `{id, registry_uri, networks, participant_name, state, error}` (`id`: `"can-monitor-<n>"`, `state`: `"connecting" | "recording" | "ended" | "failed"`, `error`: string or `null`), and `CanMonitorSummary` adds `can` (`CanSummary`). State changes broadcast `can_status` with `run_id: monitor.id`, `can`, and `monitor: CanMonitorMeta`; `hello` carries `can_monitor: CanMonitorSummary | null` when the external monitor is the active (or most recently started) CAN source. Subscribed `watch_can` clients receive `can_frames` from the active source with `run_id` set to the monitor's `id`, and untimed external frames arrive with `at_ms: null` in the 7-element frame tuple.
+- **Graceful stop**: `POST api/can-monitor/stop` sends `{"command":"stop"}` + stdin EOF to `vehicle_sil_launch monitor` with bounded signal/process-group termination fallback and is idempotent when no monitor is active.
 
 ## Scenarios
 

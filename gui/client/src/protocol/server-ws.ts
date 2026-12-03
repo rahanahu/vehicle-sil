@@ -38,9 +38,13 @@ import {
 } from './server-common';
 import {
   CanDropCounts,
+  CanMonitorMeta,
+  CanMonitorSummary,
   CanSummary,
   SessionSummary,
   readCanDropCounts,
+  readCanMonitorMeta,
+  readCanMonitorSummary,
   readCanSummary,
   readSessionSummary,
 } from './server-session';
@@ -305,6 +309,8 @@ export interface CanStatusMessage {
   stream_seq: number;
   run_id: string;
   can: CanSummary;
+  /** Present when the CAN trace comes from a standalone external monitor rather than a simulation run. */
+  monitor?: CanMonitorMeta | null;
 }
 
 /** The `can_frames` notification (outside `stream_seq`): throttled live CAN frames for a watching client. */
@@ -387,6 +393,8 @@ export type ServerMessage =
       allowed: ServerAllowed;
       replay: Replay | null;
       runtime: RuntimeStatus;
+      /** Active or most recent standalone external CAN monitor summary when it owns the CAN feed. */
+      can_monitor?: CanMonitorSummary | null;
     }
   | { type: 'runtime'; stream_seq: number; runtime: RuntimeStatus }
   /**
@@ -450,6 +458,16 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
         allowed: field(f, path, 'allowed', readServerAllowed),
         replay: field(f, path, 'replay', nullable(readReplay)),
         runtime: field(f, path, 'runtime', readRuntimeStatus),
+        ...(f['can_monitor'] === undefined
+          ? {}
+          : {
+              can_monitor: field(
+                f,
+                path,
+                'can_monitor',
+                nullable((v, p) => readCanMonitorSummary(v, p)),
+              ),
+            }),
       };
     case 'runtime':
       return {
@@ -566,6 +584,16 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
         stream_seq: readStreamSeq(),
         run_id: field(f, path, 'run_id', nonEmptyString),
         can: field(f, path, 'can', (v, p) => readCanSummary(v, p)),
+        ...(f['monitor'] === undefined
+          ? {}
+          : {
+              monitor: field(
+                f,
+                path,
+                'monitor',
+                nullable((v, p) => readCanMonitorMeta(v, p)),
+              ),
+            }),
       };
     case 'can_frames':
       return {

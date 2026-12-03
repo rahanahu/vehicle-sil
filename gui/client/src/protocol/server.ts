@@ -27,6 +27,7 @@ export {
   readAppInfo,
   readCanBuckets,
   readCanFramesQuery,
+  readCanMonitorResponse,
   readCanRetention,
   readCanRunSummary,
   readCheckResponse,
@@ -48,6 +49,8 @@ export type {
   CanFilterParams,
   CanFramesQueryParams,
   CanFramesQueryResponse,
+  CanMonitorResponse,
+  CanMonitorStartRequest,
   CanNetworkSummary,
   CanQueryFrameItem,
   CanQueryJ1939,
@@ -92,6 +95,8 @@ export type {
 
 export {
   readCanDropCounts,
+  readCanMonitorMeta,
+  readCanMonitorSummary,
   readCanSummary,
   readRunResponse,
   readSessionAllowed,
@@ -102,6 +107,9 @@ export {
 } from './server-session';
 export type {
   CanDropCounts,
+  CanMonitorMeta,
+  CanMonitorState,
+  CanMonitorSummary,
   CanNetworkDrops,
   CanState,
   CanSummary,

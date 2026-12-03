@@ -9,6 +9,7 @@ if(NOT TARGET rapidyaml)
 endif()
 
 add_library(vehicle_sil_runner STATIC
+  src/can_monitor_session.cpp
   src/control_rules.cpp
   src/host_addresses.cpp
   src/run.cpp

@@ -680,3 +680,156 @@ test.describe('in English', () => {
     }
   });
 });
+
+test('attaches to external SIL Kit registry via mocked /api/can-monitor, shows untimed frames, disconnects, and displays 409 error banner', async ({
+  page,
+}) => {
+  let wsRoute: WebSocketRoute | undefined;
+  let attachCalls = 0;
+
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    ws.connectToServer();
+    wsRoute = ws;
+  });
+
+  await page.route('**/api/app', async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as {
+      launcher?: { version?: { features?: string[] } | null };
+    };
+    const features = body.launcher?.version?.features;
+    if (Array.isArray(features) && !features.includes('can-monitor')) {
+      features.push('can-monitor');
+    }
+    await route.fulfill({ response, json: body });
+  });
+
+  const spuriousMonitorRunQueries: string[] = [];
+  await page.route('**/api/runs/can-monitor-1/can/**', async (route) => {
+    spuriousMonitorRunQueries.push(route.request().url());
+    await route.continue();
+  });
+
+  const monitorMeta = {
+    id: 'can-monitor-1',
+    registry_uri: 'silkit://127.0.0.1:8500',
+    networks: ['CAN1'],
+    participant_name: null,
+    state: 'recording',
+    error: null,
+  };
+  const recordingCan = {
+    state: 'recording',
+    reason: null,
+    networks: ['CAN1'],
+    total_frames: 1,
+    kept_frames: 1,
+    oldest_seq: 1,
+    latest_seq: 1,
+    dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+  };
+
+  await page.route('**/api/can-monitor', async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue();
+      return;
+    }
+    attachCalls += 1;
+    if (attachCalls === 1) {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: {
+            code: 'already-running',
+            message:
+              'a simulation run is active: stop the run before attaching an external CAN monitor',
+            detail: null,
+          },
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        instance: 'mock-inst',
+        monitor: { ...monitorMeta, can: recordingCan },
+      }),
+    });
+    wsRoute?.send(
+      JSON.stringify({
+        type: 'can_status',
+        stream_seq: 90001,
+        run_id: 'can-monitor-1',
+        can: recordingCan,
+        monitor: monitorMeta,
+      }),
+    );
+    wsRoute?.send(
+      JSON.stringify({
+        type: 'can_frames',
+        run_id: 'can-monitor-1',
+        networks: ['CAN1'],
+        frames: [[1, null, 0, 0x123, 4, 8, '0102030405060708']],
+        dropped: recordingCan.dropped,
+        client_dropped: 0,
+        latest_seq: 1,
+        has_more: false,
+      }),
+    );
+  });
+
+  await page.route('**/api/can-monitor/stop', async (route) => {
+    const endedCan = { ...recordingCan, state: 'ended' };
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        instance: 'mock-inst',
+        monitor: { ...monitorMeta, state: 'ended', can: endedCan },
+      }),
+    });
+    wsRoute?.send(
+      JSON.stringify({
+        type: 'can_status',
+        stream_seq: 90002,
+        run_id: 'can-monitor-1',
+        can: endedCan,
+        monitor: { ...monitorMeta, state: 'ended' },
+      }),
+    );
+  });
+
+  await page.goto(`/can#token=${guiToken()}`);
+  await expect(page.getByTestId('can-external-toggle')).toBeVisible();
+  await page.getByTestId('can-external-toggle').click();
+  await expect(page.getByTestId('can-external-panel')).toBeVisible();
+
+  await page.getByTestId('can-external-uri').fill('silkit://127.0.0.1:8500');
+  await page.getByTestId('can-external-networks').fill('CAN1');
+
+  // 1. Mutually-exclusive 409 surfaces explicit error banner
+  await page.getByTestId('can-external-connect').click();
+  await expect(page.getByTestId('can-external-error')).toBeVisible();
+  await expect(page.getByTestId('can-external-error')).toContainText('a simulation run is active');
+
+  // 2. Successful attach shows external provenance, untimed frame '—', untimed info note, and hides CanDensityBar
+  await page.getByTestId('can-external-connect').click();
+  await expect(page.getByTestId('can-external-error')).toBeHidden();
+  await expect(page.locator('app-can-density-bar')).toBeHidden();
+  await expect(page.getByTestId('can-external-provenance')).toContainText(
+    'silkit://127.0.0.1:8500',
+  );
+  await expect(page.getByTestId('can-untimed-note')).toBeVisible();
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  await expect(page.getByTestId('can-row').first()).toContainText('0x123');
+  await expect(page.getByTestId('can-row').first()).toContainText('—');
+
+  // 3. Disconnect transitions cleanly to ended state without issuing /api/runs/can-monitor-1/can/* queries
+  await page.getByTestId('can-external-disconnect').click();
+  await expect(page.getByTestId('can-external-connect')).toBeVisible();
+  await expect(page.getByTestId('can-banner-ended')).toBeVisible();
+  expect(spuriousMonitorRunQueries).toEqual([]);
+});

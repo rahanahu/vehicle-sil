@@ -1097,7 +1097,14 @@ void EventStream::can_batch(const std::vector<std::string>& networks,
         for (const runner::CapturedCanFrame& f : frames)
         {
             w.begin_array({});
-            w.real({}, static_cast<double>(to_ns(f.at)) / 1'000'000.0);
+            if (f.untimed())
+            {
+                w.null({});
+            }
+            else
+            {
+                w.real({}, static_cast<double>(to_ns(f.at)) / 1'000'000.0);
+            }
             w.unsigned_integer({}, f.net_idx);
             const std::uint32_t id = f.id & (f.extended() ? 0x1FFFFFFFu : 0x7FFu);
             w.unsigned_integer({}, id);

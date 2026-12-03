@@ -1,6 +1,14 @@
 import { DestroyRef, Injectable, computed, inject, linkedSignal, signal } from '@angular/core';
-import { CanFrame, CanLatestEntry, CanSnapshot, CanWatchOptions } from '@vehicle-sil/gui-client';
-import { GUI_CLIENT } from './gui-client';
+import {
+  CanFrame,
+  CanLatestEntry,
+  CanMonitorMeta,
+  CanMonitorResponse,
+  CanMonitorStartRequest,
+  CanSnapshot,
+  CanWatchOptions,
+} from '@vehicle-sil/gui-client';
+import { GUI_CLIENT, readableSignal } from './gui-client';
 import { ServerConnection } from './server-connection';
 
 /**
@@ -13,22 +21,32 @@ import { ServerConnection } from './server-connection';
  */
 @Injectable({ providedIn: 'root' })
 export class CanMonitor {
-  private readonly client = inject(GUI_CLIENT).can;
+  private readonly guiClient = inject(GUI_CLIENT);
   // WebSocket 接続を始めさせる（CAN 状態とフレームは WebSocket で届く）
   private readonly server = inject(ServerConnection);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly client = this.guiClient.can;
+  private readonly appInfo = readableSignal(this.guiClient.app);
 
   private readonly liveSnapshot = signal<CanSnapshot>(this.client.state());
   private readonly pausedAtSeq = signal(0);
 
   /** クライアントが保持している最新のライブ CAN スナップショット。 */
   readonly snapshot = this.liveSnapshot.asReadonly();
-  /** いまの（または最後の）実行の識別子。 */
+  /** いまの（または最後の）実行または外部モニターの識別子。 */
   readonly runId = computed(() => this.liveSnapshot().runId);
   /** 接続状態とサーバー要約から導出した表示状態。 */
   readonly visibility = computed(() => this.liveSnapshot().visibility);
   /** サーバーの CAN トレース要約（実行がなければ null）。 */
   readonly summary = computed(() => this.liveSnapshot().summary);
+  /** スタンドアロン外部 SIL Kit CAN モニターのメタデータ（通常実行時は null）。 */
+  readonly monitor = computed<CanMonitorMeta | null>(() => this.liveSnapshot().monitor);
+  /** サーバー情報（GET api/app）が取得済みか。 */
+  readonly appLoaded = computed(() => this.appInfo() !== null);
+  /** 接続中のランチャーがスタンドアロン外部 CAN モニター（`can-monitor`）に対応しているか。 */
+  readonly supportsExternalMonitor = computed(
+    () => this.appInfo()?.launcher.features.includes('can-monitor') ?? false,
+  );
   /** `watch()` が有効か。 */
   readonly watching = computed(() => this.liveSnapshot().watching);
 
@@ -158,5 +176,15 @@ export class CanMonitor {
       this.frozenSimMs.set(null);
       this.pausedAtSeq.set(this.liveSnapshot().latestSeq);
     }
+  }
+
+  /** ローカル外部 SIL Kit レジストリへスタンドアロン CAN モニターを接続する（`POST api/can-monitor`）。 */
+  startExternalMonitor(request: CanMonitorStartRequest): Promise<CanMonitorResponse> {
+    return this.guiClient.startCanMonitor(request);
+  }
+
+  /** スタンドアロン外部 CAN モニターを切断する（`POST api/can-monitor/stop`）。 */
+  stopExternalMonitor(): Promise<CanMonitorResponse> {
+    return this.guiClient.stopCanMonitor();
   }
 }

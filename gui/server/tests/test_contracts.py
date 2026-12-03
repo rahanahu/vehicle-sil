@@ -414,7 +414,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 20
+    assert len(specs) == 23
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -627,13 +627,27 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
             "complete": True,
             "cursor_seq": None,
         },
+        ("GET", "/api/can-monitor"): {"instance": "0123456789abcdef", "monitor": None},
+        ("POST", "/api/can-monitor"): {
+            "instance": "0123456789abcdef",
+            "monitor": {
+                "id": "can-monitor-1",
+                "registry_uri": "silkit://127.0.0.1:8500",
+                "networks": ["CAN1"],
+                "participant_name": None,
+                "state": "connecting",
+                "error": None,
+                "can": session_summary["can"],
+            },
+        },
+        ("POST", "/api/can-monitor/stop"): {"instance": "0123456789abcdef", "monitor": None},
     }
     assert set(http_responses) == set(http_resp_models)
     for route, payload in http_responses.items():
         validated = http_resp_models[route].model_validate(payload)
         http_resp_models[route].model_validate(validated.model_dump(mode="json", exclude_unset=True))
 
-    # 17th route: GET /api/timeline/{run_id} validated against schema/timeline.schema.json
+    # 23rd route: GET /api/timeline/{run_id} validated against schema/timeline.schema.json
     timeline_schema = json.loads((REPOSITORY / "schema" / "timeline.schema.json").read_text(encoding="utf-8"))
     timeline_validator = jsonschema.validators.validator_for(timeline_schema)(timeline_schema)
     timeline_validator.validate({
@@ -664,6 +678,8 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/stop-session"): [{"run_id": "1", "instance": "0123456789abcdef", "force": False}],
         ("POST", "/api/time"): [{"command": "step", "ms": 25, "id": 1, "run_id": "1", "instance": "0123456789abcdef"}],
         ("POST", "/api/write"): [{"run_id": "1", "instance": "0123456789abcdef", "writes": {"Engine": {"engine.demand": 40}}}],
+        ("POST", "/api/can-monitor"): [{"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]}],
+        ("POST", "/api/can-monitor/stop"): [{}],
     }
     assert set(http_requests) == set(http_req_models)
     for route, payloads in http_requests.items():

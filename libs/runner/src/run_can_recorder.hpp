@@ -30,6 +30,7 @@ struct CanTapOptions
     bool live = false;
     /// Optional binary chunked CAN ring buffer (single source of truth when non-null).
     std::shared_ptr<scenario::CanRingLog> ring_log{};
+    bool accept_untimed = false;
 };
 
 /// Passive CAN observer on the launcher's SimulationController participant.
@@ -171,6 +172,7 @@ private:
         bool ring_active = false;
         bool ring_gated = false;
         std::vector<CapturedCanFrame> ring_staged{};
+        bool accept_untimed = false;
     };
 
     static void init_ring(ConsumerRing& ring, bool enabled, std::size_t capacity, std::size_t net_count);

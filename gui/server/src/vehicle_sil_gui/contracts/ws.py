@@ -28,7 +28,16 @@ from .base import (
     _OmitOnlyMixin,
 )
 from .events import LauncherEventPayload
-from .session import CanDropCounts, CanSummary, OperationRecord, SessionSummary, SessionWsSummary, VariablesSummary
+from .session import (
+    CanDropCounts,
+    CanMonitorMeta,
+    CanMonitorSummary,
+    CanSummary,
+    OperationRecord,
+    SessionSummary,
+    SessionWsSummary,
+    VariablesSummary,
+)
 
 
 # ------------------------------------------------------------ WebSocket Client -> Server (5 frames)
@@ -127,6 +136,7 @@ class WsHelloMessage(ContractModel):
     allowed: ServerAllowed
     replay: ReplayInfo | None
     runtime: RuntimeStatus
+    can_monitor: CanMonitorSummary | None = None
 
 
 class WsSyncedMessage(ContractModel):
@@ -225,6 +235,7 @@ class WsCanStatusMessage(ContractModel):
     stream_seq: NonNegInt
     run_id: NonEmptyStr
     can: CanSummary
+    monitor: CanMonitorMeta | None = None
 
 
 class WsCanFramesMessage(ContractModel):

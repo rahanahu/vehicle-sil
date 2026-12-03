@@ -24,6 +24,7 @@ This reference describes what `vehicle_sil_launch run <file>` does and in which 
 | Running several scenarios on every variant | [`test`](#running-several-scenarios-vehicle_sil_launch-test) |
 | Keeping one launcher process for sequential runs | [`serve`](#running-sequentially-in-one-launcher-vehicle_sil_launch-serve) |
 | Observing participants, CAN topology and Metrics in Vector SIL Kit Dashboard | [`--external-registry`](#observing-runs-in-vector-sil-kit-dashboard---external-registry) |
+| Passively monitoring CAN frames on an external loopback SIL Kit registry | [`monitor`](#passive-external-can-monitoring-vehicle_sil_launch-monitor) |
 | Breaking changes and migration from v0.6.0 CLI usage | [Migrating from v0.6.0 CLI](#migrating-from-v060-cli) |
 
 ## How a run proceeds
@@ -1577,6 +1578,38 @@ participants:
 ```
 
   `UpdateInterval` is measured in wall-clock seconds (minimum `1` second), so run paced (`--speed 1`, or an interactive GUI run) for at least 1–2 wall-clock seconds when inspecting periodic metrics; unpaced `--speed max` runs that finish in milliseconds complete before the first periodic flush.
+
+## Passive external CAN monitoring (`vehicle_sil_launch monitor`)
+
+`vehicle_sil_launch monitor` attaches passively to an external loopback SIL Kit registry without starting or coordinating a simulation, and prints or streams observed CAN / CAN FD frames on the named networks (feature `can-monitor` in `version --json`).
+
+```sh
+vehicle_sil_launch monitor --registry silkit://127.0.0.1:8500 --network CAN1
+vehicle_sil_launch monitor --registry silkit://127.0.0.1:8500 --network CAN1 --network CAN2 --json --stdin-commands
+```
+
+| Option | Meaning |
+|---|---|
+| `--registry <uri>` | Required. Loopback SIL Kit registry URI (`127.x.x.x`, `[::1]`, `localhost`, concrete port `1`–`65535`, no `/path`, `?query`, or `#fragment`). |
+| `--network <name>` | Required, repeatable (`1`–`32` unique non-empty names without control characters). Explicit CAN network names to tap passively. |
+| `--name <participant>` | Optional SIL Kit participant name without control characters (default: `vehicle_sil_can_monitor_<pid>`). |
+| `--json[=true\|false]` | Stream Events v4 NDJSON (`hello`, `can_status`, `can_batch`, `can_dropped`, `heartbeat`) to stdout instead of human-readable text lines (see "[Standalone CAN monitor (`monitor --json`)](simulation-events.md#standalone-can-monitor-monitor---json)"). |
+| `--stdin-commands[=true\|false]` | Read JSON `{"command":"stop"}` on stdin and stop cleanly on stdin EOF. |
+| `--timeout-ms <ms>` | Stop monitoring automatically after `<ms>` wall-clock milliseconds (`1`–`86400000`). |
+| `--events-stall-ms <ms>` | Abort `--json` if writing events to stdout makes no progress for `<ms>` milliseconds (`1000`–`86400000`; default `30000`). |
+
+- **Non-intrusive passive attachment (`autonomous-nosync`)**: `monitor` joins SIL Kit in `OperationMode::Autonomous` with **no** `TimeSyncService` (`virtual_time` disabled, `listen_on_network: false`). It never paces, pauses, or blocks coordinated virtual-time runs. Each CAN tap is strictly RX-only: it never calls `SetBaudRate()` or `SendFrame()`.
+- **Explicit `--network` names required**: SIL Kit does not expose a discoverable list of active CAN buses to a passive participant, so every network to observe must be passed explicitly with `--network`.
+- **Pre-start join and mid-run late join**: `monitor` enables its live capture ring before completing participant startup, so pre-start joins capture from the first frame. Mid-run late joins to an already running simulation or external registry typically complete peer handshake in ~2–9 ms when peers are active, or up to one simulation step when synchronous peers are sleeping between steps; frames transmitted before handshake completion are not observed retroactively.
+- **Virtual timestamps vs untimed frames**: Frames emitted by time-synchronized participants carry their virtual timestamp (`at_ms >= 0` in `--json`, `<ms>` with 3 decimal places in text output). Frames from untimed or asynchronous senders (SIL Kit `timestamp < 0`) are preserved rather than dropped, appearing with `at_ms: null` in `--json` and `-` in text output (`<time_ms or ->  <bus>  <STD|EXT>[ FD][ RTR]  <0xID>  [<dlc>][  <hex>]`).
+- **Bus observation vs ECU reception**: Observed frames reflect passive traffic on the virtual CAN bus and do not confirm that a specific target ECU received or processed them.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Stopped cleanly (`{"command":"stop"}`, stdin EOF with `--stdin-commands`, or `--timeout-ms` elapsed) |
+| 3 | External registry connection or runtime startup failure |
+| 4 | Usage or argument validation error |
+| 130 | Interrupted by an OS signal (`SIGINT`, `SIGTERM`, Ctrl+C) |
 
 ## Migrating from v0.6.0 CLI
 

@@ -13,7 +13,7 @@ GUI サーバー API、ランチャー CLI / イベント、Control API、およ
 | リソース | パス | 内容 |
 |---|---|---|
 | プロトコル仕様 | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) | HTTP・WebSocket プロトコル v5（`vehicle_sil_gui: 5`）の正本仕様: 認証・Origin・実行の対象指定（`instance` + `run_id`）・`/api/time`・`/api/stop-session`・`/api/write`・再接続リプレイ・順序などの振る舞い不変条件・上限 |
-| OpenAPI 3.1.0（全 20 エンドポイント） | `build/gui-protocol/openapi.yaml`（生成物） | 全 20 個の `/api/*` HTTP エンドポイントを網羅するオフライン生成の機械可読契約（`run_id` と `instance` を必須とする `TimeCommandRequest`、`TimeCommandAck`、`ErrorResponse`、ステータスコード、および `/api/runs/{run_id}/can/{summary,frames,buckets}`）。ビルド済みツールアーカイブでは `protocol/openapi.yaml` として同梱 |
+| OpenAPI 3.1.0（全 23 エンドポイント） | `build/gui-protocol/openapi.yaml`（生成物） | 全 23 個の `/api/*` HTTP エンドポイントを網羅するオフライン生成の機械可読契約（`run_id` と `instance` を必須とする `TimeCommandRequest`、`TimeCommandAck`、`CanMonitorStartRequest`/`CanMonitorResponse`、`ErrorResponse`、ステータスコード、および `/api/runs/{run_id}/can/{summary,frames,buckets}`）。ビルド済みツールアーカイブでは `protocol/openapi.yaml` として同梱 |
 | WebSocket サーバーフレームスキーマ | `build/gui-protocol/schemas/ws-server.schema.json`（生成物） | サーバーからクライアントへの全 15 種類の WebSocket フレーム（`hello`、`synced`、`session`、`event`、`allowed`、`runtime`、`variables`、`values`、`operation`、`availability`、`dropped`、`resync`、`error`、`can_status`、`can_frames`）の Draft 2020-12 JSON Schema |
 | WebSocket クライアントフレームスキーマ | `build/gui-protocol/schemas/ws-client.schema.json`（生成物） | クライアントからサーバーへの全 5 種類の WebSocket フレーム（`auth`、`watch`、`unwatch`、`watch_can`、`unwatch_can`）の Draft 2020-12 JSON Schema |
 | WebSocket `command` イベントスキーマ | `build/gui-protocol/schemas/ws-command-event.schema.json`（生成物） | 非同期 WebSocket `command` イベント（`accepted`、`reason`、`message`、`id`、`asked_run`）の Draft 2020-12 JSON Schema |
