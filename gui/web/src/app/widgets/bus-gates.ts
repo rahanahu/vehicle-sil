@@ -17,12 +17,16 @@ import {
   BusGateState,
   BusGateTargetMode,
   ECU_CONNECTED_VARIABLE,
+  FrontStatus,
+  Link,
+  QueuedOperation,
   Reason,
+  RunState,
+  SessionView,
   VariableRef,
   VariableWatch,
   VariablesStatus,
   WatchValues,
-  WriteBlock,
   WriteError,
   WriteStatus,
   busGateWritesForMode,
@@ -31,17 +35,23 @@ import {
   launcherAnswer,
 } from '@vehicle-sil/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
-import { GUI_CLIENT } from '../core/session/gui-client';
+import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
+import { CONNECTING_TEXT } from './control-labels';
 import { ReasonLine, blockText, writeText } from './labels';
 import { Visibility } from './visibility';
 
 type BusGateStatusKind = 'ecu-disconnected' | BusGateMode;
 
+interface PendingWrite {
+  readonly token: number;
+  readonly mode: BusGateTargetMode;
+}
+
 interface RowWriteState {
-  readonly sendingToken: number;
+  readonly sending: PendingWrite | null;
+  readonly queued: readonly PendingWrite[];
   readonly shownToken: number;
-  readonly pendingMode: BusGateTargetMode | null;
   readonly status: WriteStatus;
 }
 
@@ -74,7 +84,15 @@ const MODE_LABELS: Readonly<Record<BusGateTargetMode, string>> = {
   disconnected: $localize`:@@busGateModeDisconnected:両方遮断`,
 };
 
+const RUN_STOP_STATES = new Set<RunState>(['none', 'starting', 'ended', 'crashed']);
+const OFFLINE_LINKS = new Set<Link>(['offline', 'rejected', 'incompatible']);
 const INACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['unknown', 'off', 'failed', 'ended']);
+const EMPTY_REASON_LINE: ReasonLine = { text: '', english: false };
+
+function pendingModeOf(write: RowWriteState | undefined): BusGateTargetMode | null {
+  if (!write) return null;
+  return write.sending?.mode ?? write.queued[write.queued.length - 1]?.mode ?? null;
+}
 
 let nextBusGateRowId = 0;
 
@@ -560,6 +578,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
   `,
 })
 export class BusGates {
+  private readonly front = inject(GUI_FRONT);
   private readonly client = inject(GUI_CLIENT);
   private readonly variables = inject(EcuVariables);
   private readonly server = inject(ServerConnection);
@@ -572,52 +591,33 @@ export class BusGates {
 
   protected readonly modes = BUS_GATE_MODES;
 
+  private readonly frontStatus = readableSignal(this.front.status);
   private readonly visible = signal(false);
   private readonly latestValues = signal<WatchValues | null>(null);
   private readonly rowWrites = signal<ReadonlyMap<string, RowWriteState>>(new Map());
   private readonly rowIds = new Map<string, string>();
 
+  private currentGates: readonly BusGateNetwork[] = [];
   private activeWatch: VariableWatch | null = null;
   private stopWatchSub: (() => void) | null = null;
   private activeWatchKey = '';
+  private watchNeedsSeed = false;
   private boundaryGen = 0;
   private nextToken = 0;
   private lastBoundaryKey: string | null = null;
+  private needsSync = false;
   private alive = true;
 
-  /** Live values may be displayed only while connected and the variable API is ready. */
-  private readonly isDisplayLive = computed(() => {
-    const conn = this.server.connectionState();
-    const status = this.variables.status();
-    const session = this.server.session();
-    if (conn === 'closed') return false;
-    if (INACTIVE_VAR_STATUSES.has(status) || status !== 'ready') return false;
-    if (session && (session.state === 'ended' || session.state === 'crashed')) return false;
-    return true;
-  });
-
-  /** Composite key identifying run / connection / active-state boundaries for clean resets. */
-  private readonly boundaryKey = computed(() => {
-    const instance = this.server.currentTarget()?.instance ?? '';
-    const sessionId = this.variables.session() ?? '';
-    const conn = this.server.connectionState();
-    const varsStatus = this.variables.status();
-    const runState = this.server.session()?.state ?? 'none';
-    const activeBucket =
-      conn === 'closed' ||
-      INACTIVE_VAR_STATUSES.has(varsStatus) ||
-      runState === 'ended' ||
-      runState === 'crashed'
-        ? 'inactive'
-        : 'active';
-    return `${instance}\u0000${sessionId}\u0000${activeBucket}`;
-  });
+  /** Live values may be displayed only while synced online and the variable API is ready. */
+  private readonly isDisplayLive = computed(() =>
+    this.isLiveNow(this.frontStatus(), this.variables.status(), this.server.session()),
+  );
 
   protected readonly rows = computed<readonly BusGateRowView[]>(() => {
     const live = this.isDisplayLive();
     const values = live ? this.latestValues() : null;
     const writes = this.rowWrites();
-    const connOpen = this.server.connectionState() === 'open';
+    const status = this.frontStatus();
     const varsStatus = this.variables.status();
     const session = this.server.session();
     const launcher = launcherAnswer(session?.launcherState ?? null, 'write');
@@ -634,14 +634,14 @@ export class BusGates {
       const state = computeBusGateState(ecuConnected, busConnected, busTx, busRx);
 
       const writeState = writes.get(key);
-      const busy = (writeState?.sendingToken ?? 0) !== 0;
-      const block = this.blockFor(gate, connOpen, varsStatus, launcher.reason);
-      const blockLine = blockText(block, block === 'launcher' ? launcher.reason : null);
+      const busy = writeState?.sending != null;
+      const block = this.blockLineFor(gate, status, varsStatus, session, launcher.reason);
+      const blockLine = block ?? EMPTY_REASON_LINE;
       const writeStatus: WriteStatus = writeState?.status ?? { kind: 'idle' };
       const writeLine = writeText(writeStatus);
       const writeErr = isWriteError(writeStatus);
       const statusDisplay = statusDisplayOf(state);
-      const pressedMode: BusGateMode = writeState?.pendingMode ?? state.mode;
+      const pressedMode: BusGateMode = pendingModeOf(writeState) ?? state.mode;
 
       const describedIds: string[] = [];
       if (state.overriddenByEcu) describedIds.push(`${id}-override`);
@@ -679,27 +679,21 @@ export class BusGates {
     });
 
     this.destroyRef.onDestroy(
-      this.visibility.observe(this.host.nativeElement, (shown) => this.visible.set(shown)),
+      this.visibility.observe(this.host.nativeElement, (shown) => {
+        this.visible.set(shown);
+        this.syncLiveState();
+      }),
     );
 
-    // Reset pending/displayed state cleanly on run stop, run_id change, or disconnect.
-    effect(() => {
-      const nextKey = this.boundaryKey();
-      if (this.lastBoundaryKey === null) {
-        this.lastBoundaryKey = nextKey;
-        return;
-      }
-      if (nextKey !== this.lastBoundaryKey) {
-        this.lastBoundaryKey = nextKey;
-        untracked(() => this.resetState());
-      }
-    });
+    // Keep boundary resets and watch lifecycle synchronous with link / run / variable transitions.
+    this.destroyRef.onDestroy(this.front.status.subscribe(() => this.syncLiveState()));
+    this.destroyRef.onDestroy(this.client.variables.state.subscribe(() => this.syncLiveState()));
+    this.destroyRef.onDestroy(this.client.session.session.subscribe(() => this.syncLiveState()));
 
-    // Watch `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}` while visible (gui-client re-subscribes on reconnect/run start).
+    // Watch `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}` while visible and live.
     effect(() => {
-      const gates = this.gates();
-      const shouldWatch = this.visible() && gates.length > 0;
-      untracked(() => this.syncWatch(gates, shouldWatch));
+      this.currentGates = this.gates();
+      untracked(() => this.syncLiveState());
     });
   }
 
@@ -713,37 +707,54 @@ export class BusGates {
   }
 
   protected selectMode(row: BusGateRowView, targetMode: BusGateTargetMode): void {
-    if (row.disabled || !this.alive) return;
+    if (!this.alive) return;
+    this.syncLiveState();
+    const gate = this.gates().find((g) => rowKeyOf(g.peer, g.network) === row.key);
+    if (!gate) return;
 
-    const writes = busGateWritesForMode(row.gate.network, targetMode);
-    const values = this.isDisplayLive() ? this.latestValues() : null;
-    const curConnected = readBoolValue(values, row.gate.peer, row.gate.connected);
-    const curTx = readBoolValue(values, row.gate.peer, row.gate.tx);
-    const curRx = readBoolValue(values, row.gate.peer, row.gate.rx);
-    const currentWrite = this.rowWrites().get(row.key);
-    if (
-      (currentWrite?.sendingToken ?? 0) === 0 &&
-      (currentWrite?.pendingMode ?? null) === null &&
-      row.gate.connected !== null &&
-      row.gate.tx !== null &&
-      row.gate.rx !== null &&
-      curConnected === writes[row.gate.connected] &&
-      curTx === writes[row.gate.tx] &&
-      curRx === writes[row.gate.rx]
-    ) {
+    const status = this.front.status.get();
+    const varsState = this.client.variables.state.get();
+    const session = this.client.session.session.get();
+    const launcher = launcherAnswer(session?.launcherState ?? null, 'write');
+    if (this.blockLineFor(gate, status, varsState.status, session, launcher.reason) !== null) {
       return;
+    }
+
+    const currentWrite = this.rowWrites().get(row.key);
+    if (currentWrite?.sending) return;
+
+    const writes = busGateWritesForMode(gate.network, targetMode);
+    const pendingMode = pendingModeOf(currentWrite);
+    if (pendingMode !== null) {
+      if (pendingMode === targetMode) return;
+    } else {
+      const values = this.isLiveNow(status, varsState.status, session) ? this.latestValues() : null;
+      const curConnected = readBoolValue(values, gate.peer, gate.connected);
+      const curTx = readBoolValue(values, gate.peer, gate.tx);
+      const curRx = readBoolValue(values, gate.peer, gate.rx);
+      if (
+        gate.connected !== null &&
+        gate.tx !== null &&
+        gate.rx !== null &&
+        curConnected === writes[gate.connected] &&
+        curTx === writes[gate.tx] &&
+        curRx === writes[gate.rx]
+      ) {
+        return;
+      }
     }
 
     const token = ++this.nextToken;
     const gen = this.boundaryGen;
-    this.updateRowWrite(row.key, {
-      sendingToken: token,
+    this.mutateRowWrite(row.key, (existing) => ({
+      sending: { token, mode: targetMode },
+      queued: existing?.queued ?? [],
       shownToken: token,
-      pendingMode: targetMode,
       status: { kind: 'sending' },
-    });
+    }));
+    if (!this.alive || gen !== this.boundaryGen) return;
 
-    void this.dispatchBatchWrite(row.key, row.gate.peer, writes, targetMode, token, gen);
+    void this.dispatchBatchWrite(row.key, gate.peer, writes, targetMode, token, gen);
   }
 
   private async dispatchBatchWrite(
@@ -754,45 +765,98 @@ export class BusGates {
     token: number,
     gen: number,
   ): Promise<void> {
+    let queuedOp: QueuedOperation;
     try {
-      const queued = await this.client.variables.enqueue({ [peer]: writes });
-      if (!this.alive || gen !== this.boundaryGen) return;
-      this.patchRowWrite(key, token, {
-        sendingToken: 0,
-        pendingMode: targetMode,
-        status: { kind: 'queued', seq: queued.seq },
-      });
-
-      const operation = await queued.applied();
-      if (!this.alive || gen !== this.boundaryGen) return;
-      const peerResult = operation.peers[peer];
-      this.patchRowWrite(key, token, {
-        sendingToken: 0,
-        pendingMode: null,
-        status: { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null },
-      });
+      queuedOp = await this.client.variables.enqueue({ [peer]: writes });
     } catch (error: unknown) {
       if (!this.alive || gen !== this.boundaryGen) return;
-      this.patchRowWrite(key, token, {
-        sendingToken: 0,
-        pendingMode: null,
-        status: writeStatusFromError(error),
-      });
+      this.mutateRowWrite(key, (existing) =>
+        existing
+          ? {
+              ...existing,
+              sending: existing.sending?.token === token ? null : existing.sending,
+              status: existing.shownToken === token ? writeStatusFromError(error) : existing.status,
+            }
+          : existing,
+      );
+      return;
     }
+    if (!this.alive || gen !== this.boundaryGen) return;
+    this.mutateRowWrite(key, (existing) =>
+      existing
+        ? {
+            ...existing,
+            sending: existing.sending?.token === token ? null : existing.sending,
+            queued: [...existing.queued, { token, mode: targetMode }],
+            status:
+              existing.shownToken === token
+                ? { kind: 'queued', seq: queuedOp.seq }
+                : existing.status,
+          }
+        : existing,
+    );
+
+    let finalStatus: WriteStatus;
+    try {
+      const operation = await queuedOp.applied();
+      finalStatus = { kind: 'applied', atMs: operation.peers[peer]?.appliedAtMs ?? null };
+    } catch (error: unknown) {
+      finalStatus = writeStatusFromError(error);
+    }
+    if (!this.alive || gen !== this.boundaryGen) return;
+    this.mutateRowWrite(key, (existing) =>
+      existing
+        ? {
+            ...existing,
+            queued: existing.queued.filter((item) => item.token !== token),
+            status: existing.shownToken === token ? finalStatus : existing.status,
+          }
+        : existing,
+    );
   }
 
-  private blockFor(
-    gate: BusGateNetwork,
-    connOpen: boolean,
+  private isLiveNow(
+    status: FrontStatus,
     varsStatus: VariablesStatus,
+    session: SessionView | null,
+  ): boolean {
+    if (status.link !== 'online') return false;
+    if (RUN_STOP_STATES.has(status.run)) return false;
+    if (session?.state === 'ended' || session?.state === 'crashed') return false;
+    return varsStatus === 'ready';
+  }
+
+  private blockLineFor(
+    gate: BusGateNetwork,
+    status: FrontStatus,
+    varsStatus: VariablesStatus,
+    session: SessionView | null,
     launcherReason: Reason | null,
-  ): WriteBlock | null {
-    if (!gate.writable) return 'read-only';
-    if (!connOpen) return 'disconnected';
-    if (varsStatus === 'ended') return 'ended';
-    if (varsStatus !== 'ready') return 'not-ready';
-    if (!this.variables.peerConnected(gate.peer)) return 'peer-disconnected';
-    if (launcherReason !== null) return 'launcher';
+  ): ReasonLine | null {
+    if (status.link === 'rejected' || status.link === 'incompatible') {
+      return status.problem
+        ? { text: status.problem.message, english: true }
+        : blockText('disconnected', null);
+    }
+    if (status.link === 'offline') return blockText('disconnected', null);
+    if (status.link === 'connecting') return { text: CONNECTING_TEXT, english: false };
+    if (
+      varsStatus === 'ended' ||
+      status.run === 'ended' ||
+      status.run === 'crashed' ||
+      session?.state === 'ended' ||
+      session?.state === 'crashed'
+    ) {
+      return blockText('ended', null);
+    }
+    if (varsStatus !== 'ready' || status.run === 'none' || status.run === 'starting') {
+      return blockText('not-ready', null);
+    }
+    if (!gate.writable) return blockText('read-only', null);
+    if (!gate.peerConnected || !this.variables.peerConnected(gate.peer)) {
+      return blockText('peer-disconnected', null);
+    }
+    if (launcherReason !== null) return blockText('launcher', launcherReason);
     return null;
   }
 
@@ -805,49 +869,91 @@ export class BusGates {
     return existing;
   }
 
-  private updateRowWrite(key: string, next: RowWriteState): void {
+  private mutateRowWrite(
+    key: string,
+    update: (existing: RowWriteState | undefined) => RowWriteState | undefined,
+  ): void {
     this.rowWrites.update((current) => {
+      const existing = current.get(key);
+      const next = update(existing);
+      if (next === existing || next === undefined) return current;
       const map = new Map(current);
       map.set(key, next);
       return map;
     });
   }
 
-  private patchRowWrite(
-    key: string,
-    token: number,
-    patch: Partial<Omit<RowWriteState, 'shownToken'>>,
-  ): void {
-    this.rowWrites.update((current) => {
-      const existing = current.get(key);
-      if (!existing || existing.shownToken !== token) return current;
-      const map = new Map(current);
-      map.set(key, { ...existing, ...patch });
-      return map;
-    });
+  private syncLiveState(): void {
+    if (!this.alive) return;
+    const status = this.front.status.get();
+    const varsState = this.client.variables.state.get();
+    const session = this.client.session.session.get();
+    if (status.link === 'online') this.needsSync = false;
+    else if (OFFLINE_LINKS.has(status.link)) this.needsSync = true;
+
+    const live = this.isLiveNow(status, varsState.status, session);
+    const instance = this.client.session.currentTarget()?.instance ?? '';
+    const sessionId = varsState.session ?? session?.id ?? '';
+    const activeBucket =
+      OFFLINE_LINKS.has(status.link) ||
+      RUN_STOP_STATES.has(status.run) ||
+      INACTIVE_VAR_STATUSES.has(varsState.status) ||
+      session?.state === 'ended' ||
+      session?.state === 'crashed'
+        ? 'inactive'
+        : 'active';
+    const nextKey = `${instance}\u0000${sessionId}\u0000${activeBucket}`;
+    if (this.lastBoundaryKey === null) {
+      this.lastBoundaryKey = nextKey;
+    } else if (nextKey !== this.lastBoundaryKey) {
+      this.lastBoundaryKey = nextKey;
+      this.resetState(live);
+    }
+    const canWatch =
+      live ||
+      (status.link === 'connecting' &&
+        !this.needsSync &&
+        !RUN_STOP_STATES.has(status.run) &&
+        session?.state !== 'ended' &&
+        session?.state !== 'crashed' &&
+        varsState.status === 'ready');
+    const shouldWatch = this.visible() && canWatch && this.currentGates.length > 0;
+    this.syncWatch(this.currentGates, shouldWatch, live);
   }
 
-  private resetState(): void {
+  private resetState(live: boolean): void {
     this.boundaryGen += 1;
-    this.latestValues.set(this.isDisplayLive() ? (this.activeWatch?.values.get() ?? null) : null);
+    this.latestValues.set(live ? (this.activeWatch?.values.get() ?? null) : null);
     this.rowWrites.set(new Map());
   }
 
-  private syncWatch(gates: readonly BusGateNetwork[], shouldWatch: boolean): void {
+  private syncWatch(
+    gates: readonly BusGateNetwork[],
+    shouldWatch: boolean,
+    seedFromCache: boolean,
+  ): void {
     if (!shouldWatch || gates.length === 0) {
       this.closeWatch();
       return;
     }
     const refs = watchRefsFor(gates);
     const nextKey = watchKeyOf(refs);
-    if (nextKey === this.activeWatchKey && this.activeWatch !== null) return;
+    if (nextKey === this.activeWatchKey && this.activeWatch !== null) {
+      if (seedFromCache && this.watchNeedsSeed) {
+        this.watchNeedsSeed = false;
+        this.latestValues.set(this.activeWatch.values.get());
+      }
+      return;
+    }
     this.closeWatch();
     this.activeWatchKey = nextKey;
     const watch = this.client.variables.watch(refs);
     this.activeWatch = watch;
-    this.latestValues.set(watch.values.get());
+    this.watchNeedsSeed = !seedFromCache;
+    if (seedFromCache) this.latestValues.set(watch.values.get());
     this.stopWatchSub = watch.values.subscribe((vals) => {
       if (!this.alive) return;
+      this.watchNeedsSeed = false;
       this.latestValues.set(vals);
     });
   }
@@ -858,5 +964,7 @@ export class BusGates {
     this.activeWatch?.close();
     this.activeWatch = null;
     this.activeWatchKey = '';
+    this.watchNeedsSeed = false;
+    this.latestValues.set(null);
   }
 }
