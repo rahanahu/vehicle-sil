@@ -32,9 +32,11 @@ TEST_CASE(control_server_time_state_tells_not_started_from_ended)
     over.pause_target = SimTime{} + std::chrono::milliseconds(40);
     over.speed = 2.0;
     over.ended = true;
+    over.time_step = std::chrono::milliseconds(10);
     time_to_proto(over, wire);
     CHECK(!wire.running() && wire.ended());
     CHECK(wire.now_ns() == 30'000'000 && wire.pause_target_ns() == 40'000'000 && wire.speed() == 2.0);
+    CHECK_EQ(wire.time_step_ns(), std::int64_t{10'000'000});
 }
 
 TEST_CASE(control_server_peer_info_tells_whether_it_has_an_agent)
@@ -43,17 +45,25 @@ TEST_CASE(control_server_peer_info_tells_whether_it_has_an_agent)
     engine.participant = "Engine";
     engine.incarnation = "1";
     engine.connected = true;
+    engine.step = std::chrono::milliseconds(5);
+    engine.sample_period = std::chrono::milliseconds(10);
     control_grpc::SimulationSnapshot snapshot;
     snapshot.participants = {{"Engine", "Running"}, {"Body", "ReadyToRun"}};
     v1::PeerInfo wire;
     to_proto(engine, wire); // a peer of the hub has an agent
     CHECK(wire.has_agent() && wire.simulation_state().empty());
+    CHECK_EQ(wire.step_ns(), std::int64_t{5'000'000});
+    CHECK_EQ(wire.sample_period_ns(), std::int64_t{10'000'000});
     wire.Clear();
     peer_to_proto("Engine", &engine, &snapshot, wire);
     CHECK(wire.has_agent() && wire.connected() && wire.simulation_state() == "Running");
+    CHECK_EQ(wire.step_ns(), std::int64_t{5'000'000});
+    CHECK_EQ(wire.sample_period_ns(), std::int64_t{10'000'000});
     wire.Clear();
     peer_to_proto("Body", nullptr, &snapshot, wire);
     CHECK(!wire.has_agent() && !wire.connected() && wire.participant() == "Body" && wire.simulation_state() == "ReadyToRun");
+    CHECK_EQ(wire.step_ns(), std::int64_t{0});
+    CHECK_EQ(wire.sample_period_ns(), std::int64_t{0});
     wire.Clear();
     peer_to_proto("Engine", &engine, nullptr, wire); // no simulation coordinated
     CHECK(wire.has_agent() && wire.simulation_state().empty());

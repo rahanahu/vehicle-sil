@@ -54,14 +54,15 @@ public:
     std::function<void()> on_state;
     bool fails = false;
 
-    void set(SimTime now, bool paused, bool ended = false)
+    void set(SimTime now, bool paused, bool ended = false, bool running = true, SimDuration time_step = 10ms)
     {
         const std::lock_guard lock(mutex);
         view.available = true;
         view.now = now;
         view.paused = paused;
-        view.running = !ended;
+        view.running = running && !ended;
         view.ended = ended;
+        view.time_step = time_step;
     }
 
     [[nodiscard]] control_grpc::TimeView state() const override
@@ -105,7 +106,8 @@ struct FedPeer
     /// `virtual_time` false: an agent in real time (its hello says so); `extra`: more outputs
     /// after "value".
     FedPeer(control::Hub& h, const std::string& name, const std::string& incarnation, bool virtual_time = true,
-            const std::vector<std::string>& extra = {}) :
+            const std::vector<std::string>& extra = {}, SimDuration step = SimDuration::zero(),
+            SimDuration sample_period = SimDuration::zero()) :
       hub(h)
     {
         double value = 0.0;
@@ -119,6 +121,8 @@ struct FedPeer
         outputs = 1 + extra.size();
         control::PeerHello hello{name, incarnation, agent.schema(), 4};
         hello.virtual_time = virtual_time;
+        hello.step = step;
+        hello.sample_period = sample_period;
         connection = hub.agent_connected(hello, std::make_shared<SilentLink>());
     }
 
@@ -142,7 +146,8 @@ struct Client
     {
     }
 
-    grpc::Status snapshot(const std::vector<std::string>& peers, v1::GetSnapshotReply& reply) const
+    grpc::Status snapshot(const std::vector<std::string>& peers, v1::GetSnapshotReply& reply,
+                          std::uint32_t settle_timeout_ms = 0) const
     {
         grpc::ClientContext context;
         context.set_deadline(std::chrono::system_clock::now() + 20s);
@@ -151,6 +156,7 @@ struct Client
         {
             request.add_peers(peer);
         }
+        request.set_settle_timeout_ms(settle_timeout_ms);
         reply.Clear();
         return stub->GetSnapshot(&context, request, &reply);
     }
@@ -570,4 +576,195 @@ TEST_CASE(control_server_snapshot_and_values_omit_stale_values_of_disconnected_p
     CHECK(client.snapshot({"Engine"}, snap).ok());
     CHECK(snap.values(0).has_snapshot() && snap.values(0).snapshot().values(0).d() == 44.5);
     CHECK(get_values("Engine", vals).ok() && vals.has_values() && vals.snapshot().values(0).d() == 44.5);
+}
+
+TEST_CASE(control_server_snapshot_liveness_step_and_settle)
+{
+    SetTime time;
+    time.set(at(10ms), true, false, true, 5ms);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time, .max_waiting_calls = 1});
+    FedPeer engine(server.hub(), "Engine", "e1", true, {}, 10ms, 10ms);
+    FedPeer dash(server.hub(), "Dash", "d1", true, {}, 5ms, 10ms);
+    FedPeer rt(server.hub(), "Device", "r1", false, {}, 5ms, 10ms);
+    FedPeer gridless(server.hub(), "Gridless", "g1", true, {}, 0ms, 0ms);
+    engine.sample(at(0ms), 1.0);
+    dash.sample(at(0ms), 2.0);
+    rt.sample(at(0ms), 3.0);
+    const Client client(server);
+    v1::GetSnapshotReply reply;
+
+    // PeerInfo forwards step_ns & sample_period_ns; TimeState forwards time_step_ns.
+    v1::ListPeersReply peers_reply;
+    CHECK(client.peers(peers_reply).ok());
+    CHECK_EQ(peers_reply.peers_size(), 4);
+    for (const auto& p : peers_reply.peers())
+    {
+        if (p.participant() == "Dash")
+        {
+            CHECK_EQ(p.step_ns(), ns(5ms));
+            CHECK_EQ(p.sample_period_ns(), ns(10ms));
+        }
+        else if (p.participant() == "Engine")
+        {
+            CHECK_EQ(p.step_ns(), ns(10ms));
+            CHECK_EQ(p.sample_period_ns(), ns(10ms));
+        }
+    }
+
+    // Non-blocking read at 10ms: consistent == true, settled == false (Engine & Dash both schedule at 10ms).
+    CHECK(client.snapshot({"Engine", "Dash", "Device", "Gridless", "Nobody"}, reply, 0).ok());
+    CHECK(reply.consistent());
+    CHECK(!reply.settled());
+    CHECK_EQ(reply.time().time_step_ns(), ns(5ms));
+    CHECK(reply.values(0).connected() && reply.values(0).virtual_time());   // Engine
+    CHECK(reply.values(2).connected() && !reply.values(2).virtual_time());  // Device (RT)
+    CHECK(!reply.values(4).connected() && !reply.values(4).virtual_time()); // Nobody (unknown)
+
+    // Pre-start hold (--start-paused: paused=true, running=false) settles immediately with 0 wait.
+    time.set(at(0ms), true, false, false, 5ms);
+    CHECK(client.snapshot({"Engine", "Dash"}, reply, 2000).ok());
+    CHECK(reply.consistent() && reply.settled());
+
+    // Unsampled step (5ms: Dash has step=5ms/sample_period=10ms -> skips 5ms; Engine off-grid) settles immediately.
+    time.set(at(5ms), true, false, true, 5ms);
+    CHECK(client.snapshot({"Engine", "Dash", "Device", "Gridless", "Nobody"}, reply, 2000).ok());
+    CHECK(reply.consistent() && reply.settled());
+
+    // Scheduled step (10ms): settle_timeout_ms > 0 waits event-driven until both Engine & Dash arrive.
+    time.set(at(10ms), true, false, true, 5ms);
+    std::thread feed([&] {
+        std::this_thread::sleep_for(15ms);
+        engine.sample(at(10ms), 10.0);
+        std::this_thread::sleep_for(15ms);
+        dash.sample(at(10ms), 20.0);
+    });
+    CHECK(client.snapshot({"Engine", "Dash", "Device", "Gridless", "Nobody"}, reply, 5000).ok());
+    feed.join();
+    CHECK(reply.consistent() && reply.settled());
+    CHECK_EQ(reply.values(0).snapshot().time_ns(), ns(10ms));
+    CHECK_EQ(reply.values(1).snapshot().time_ns(), ns(10ms));
+
+    // Timeout returns DEADLINE_EXCEEDED when scheduled peer never delivers.
+    time.set(at(20ms), true, false, true, 5ms);
+    const auto timed_out = client.snapshot({"Engine"}, reply, 50);
+    CHECK(timed_out.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+
+    // Mid-wait disconnect wakes GetSnapshot immediately and reports connected == false, settled == true.
+    std::thread drop_dash([&] {
+        std::this_thread::sleep_for(15ms);
+        server.hub().agent_disconnected(dash.connection);
+    });
+    CHECK(client.snapshot({"Dash"}, reply, 5000).ok());
+    drop_dash.join();
+    CHECK(reply.consistent() && reply.settled());
+    CHECK(!reply.values(0).connected() && !reply.values(0).has_snapshot());
+
+    // Mid-wait unpause exits promptly with fresh state (paused == false, consistent == false, settled == false).
+    std::thread unpauser([&] {
+        std::this_thread::sleep_for(15ms);
+        time.set(at(20ms), false, false, true, 5ms);
+    });
+    CHECK(client.snapshot({"Engine"}, reply, 5000).ok());
+    unpauser.join();
+    CHECK(!reply.time().paused() && !reply.consistent() && !reply.settled());
+
+    // WaitingCall slot limit (max_waiting_calls == 1): hold the sole slot with a Watch.
+    time.set(at(20ms), true, false, true, 5ms);
+    grpc::ClientContext watch_ctx;
+    v1::WatchRequest wreq;
+    wreq.set_values(true);
+    auto watch_reader = client.stub->Watch(&watch_ctx, wreq);
+    v1::Update first;
+    CHECK(watch_reader->Read(&first));
+
+    // Fast paths consume 0 WaitingCall slots: non-blocking (0ms) and already-settled/off-grid reads succeed.
+    CHECK(client.snapshot({"Engine"}, reply, 0).ok());
+    CHECK(client.snapshot({"Device", "Gridless", "Nobody"}, reply, 500).ok());
+    CHECK(reply.consistent() && reply.settled());
+    // Slow path (unsettled Engine at 20ms with settle_timeout_ms > 0) hits max_waiting_calls -> RESOURCE_EXHAUSTED.
+    const auto full = client.snapshot({"Engine"}, reply, 500);
+    CHECK(full.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED);
+
+    watch_ctx.TryCancel();
+    static_cast<void>(watch_reader->Finish());
+}
+
+TEST_CASE(control_server_snapshot_settle_real_silkit)
+{
+    InProcessRegistry registry;
+    SimulationControllerOptions controlOptions;
+    controlOptions.registry_uri = registry.uri;
+    controlOptions.required_participants = {"Engine", "Dash"};
+    controlOptions.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+    SimulationController controller(controlOptions);
+    const auto time = control_grpc::time_control_of(controller);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = time.get()});
+    control_silkit::HubTransport hub_link(server.hub(), controller.runtime());
+
+    double engine_v = 0.0;
+    double dash_v = 0.0;
+    PeerOptions engine_opts = coordinated("Engine", registry.uri, 10ms);
+    engine_opts.monitor = false;
+    Peer engine(engine_opts);
+    engine.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    engine.output("v", &engine_v);
+    engine.on_step([&](SimTime t) { engine_v = static_cast<double>(to_ns(t) / 1'000'000); });
+
+    PeerOptions dash_opts = coordinated("Dash", registry.uri, 5ms);
+    dash_opts.monitor = false;
+    Peer dash(dash_opts);
+    dash.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    dash.output("v", &dash_v);
+    dash.on_step([&](SimTime t) { dash_v = static_cast<double>(to_ns(t) / 1'000'000); });
+
+    // Default AgentTransportOptions{} (step == 0) must auto-fill hello.step from ParticipantRuntime::virtual_time_step().
+    auto engine_link = std::make_unique<control_silkit::AgentTransport>(engine.agent(), engine.runtime());
+    auto dash_link = std::make_unique<control_silkit::AgentTransport>(dash.agent(), dash.runtime());
+    start_together(controller, {&engine, &dash});
+    CHECK(time->wait_paused(20s) == SimTime{});
+
+    const Client client(server);
+    v1::ListPeersReply peers;
+    CHECK(client.peers(peers).ok());
+    CHECK_EQ(peers.peers_size(), 2);
+    for (const auto& p : peers.peers())
+    {
+        CHECK(p.virtual_time());
+        CHECK_EQ(p.sample_period_ns(), ns(10ms));
+        CHECK_EQ(p.step_ns(), p.participant() == "Engine" ? ns(10ms) : ns(5ms));
+    }
+
+    // Step 5ms at a time up to 40ms: at 5,15,25,35 neither schedules a sample (0 wait, previous 10ms sample);
+    // at 0,10,20,30,40 both schedule a sample and settle deterministically to exact t == now.
+    v1::GetSnapshotReply reply;
+    CHECK(client.snapshot({}, reply, 5000).ok());
+    CHECK(reply.consistent() && reply.settled());
+    CHECK_EQ(reply.time().time_step_ns(), ns(5ms));
+    CHECK_EQ(reply.values(0).snapshot().time_ns(), ns(0ms));
+    CHECK_EQ(reply.values(1).snapshot().time_ns(), ns(0ms));
+
+    for (int step_i = 1; step_i <= 8; ++step_i)
+    {
+        time->step(5ms);
+        const auto paused = time->wait_paused(20s);
+        CHECK(paused == at(5ms * step_i));
+        CHECK(client.snapshot({}, reply, 5000).ok());
+        CHECK(reply.consistent() && reply.settled());
+        const SimTime expected_sample = at(10ms * (step_i / 2));
+        for (const auto& pv : reply.values())
+        {
+            CHECK(pv.connected() && pv.virtual_time() && pv.has_snapshot());
+            CHECK_EQ(pv.snapshot().time_ns(), to_ns(expected_sample));
+            // Index 0 is built-in `ecu.connected` (bool); index 1 is application output `v` (double).
+            CHECK_EQ(pv.snapshot().values_size(), 2);
+            CHECK(pv.snapshot().values(0).b());
+            CHECK_EQ(pv.snapshot().values(1).d(), static_cast<double>(to_ns(expected_sample) / 1'000'000));
+        }
+    }
+
+    controller.stop("done");
+    engine.stop();
+    dash.stop();
+    engine_link.reset();
+    dash_link.reset();
 }

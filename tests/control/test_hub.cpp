@@ -1974,3 +1974,110 @@ TEST_CASE(control_hub_disconnect_tap_and_latest_of_stale_guard)
     hub.agent_disconnected(engine_v2.connection);
     CHECK((disconnects == std::vector<std::string>{"Engine/e1", "Engine/e1", "Body/b1"}));
 }
+
+TEST_CASE(control_hub_schedules_sample_at_and_wait_settled)
+{
+    // Invalid / off-grid / step == 0 cases never schedule a sample.
+    CHECK(!schedules_sample_at(SimTime{} - 1ms, 10ms, 10ms));
+    CHECK(!schedules_sample_at(at(0ms), 0ms, 10ms));
+    CHECK(!schedules_sample_at(at(0ms), -5ms, 10ms));
+    CHECK(!schedules_sample_at(at(5ms), 10ms, 10ms));
+    CHECK(!schedules_sample_at(at(15ms), 10ms, 0ms));
+
+    // sample_period == 0: every step on grid.
+    CHECK(schedules_sample_at(at(0ms), 10ms, 0ms));
+    CHECK(schedules_sample_at(at(10ms), 10ms, 0ms));
+    CHECK(schedules_sample_at(at(20ms), 10ms, 0ms));
+
+    // step == sample_period.
+    CHECK(schedules_sample_at(at(0ms), 10ms, 10ms));
+    CHECK(schedules_sample_at(at(10ms), 10ms, 10ms));
+    CHECK(!schedules_sample_at(at(15ms), 10ms, 10ms));
+
+    // sample_period > step (5ms step, 10ms sample_period): samples at 0, 10, 20...; skips 5, 15...
+    CHECK(schedules_sample_at(at(0ms), 5ms, 10ms));
+    CHECK(!schedules_sample_at(at(5ms), 5ms, 10ms));
+    CHECK(schedules_sample_at(at(10ms), 5ms, 10ms));
+    CHECK(!schedules_sample_at(at(15ms), 5ms, 10ms));
+    CHECK(schedules_sample_at(at(20ms), 5ms, 10ms));
+
+    // Cross-check schedules_sample_at against actual Agent::on_step_end() for non-divisible ratios.
+    for (const auto [step, sp] : std::vector<std::pair<SimDuration, SimDuration>>{
+             {3ms, 10ms}, {5ms, 10ms}, {7ms, 10ms}, {25ms, 10ms}, {10ms, 0ms}})
+    {
+        double v = 0.0;
+        Agent agent(AgentOptions{.sample_period = sp});
+        agent.output("x", &v);
+        agent.complete_schema();
+        bool sampled = false;
+        agent.set_step_sink([&](SimTime, const Snapshot* s) { sampled = s != nullptr; });
+        for (int k = 0; k < 50; ++k)
+        {
+            const SimTime t = SimTime{} + step * k;
+            sampled = false;
+            agent.on_step_begin(t);
+            agent.on_step_end(t);
+            CHECK_EQ(schedules_sample_at(t, step, sp), sampled);
+        }
+    }
+
+    // PeerHello.{step, sample_period} forward to PeerInfo and LatestValues; unknown peer reports
+    // connected == false and virtual_time == false.
+    Hub hub;
+    double x = 0.0;
+    Agent a;
+    a.output("x", &x);
+    a.complete_schema();
+    struct NoopLink final : AgentLink
+    {
+        bool send(const Command&) override { return true; }
+    };
+
+    PeerHello dash_hello{"Dash", "d1", a.schema(), 4};
+    dash_hello.virtual_time = true;
+    dash_hello.step = 5ms;
+    dash_hello.sample_period = 10ms;
+    const auto dash_conn = hub.agent_connected(dash_hello, std::make_shared<NoopLink>());
+
+    PeerHello rt_hello{"Device", "r1", a.schema(), 4};
+    rt_hello.virtual_time = false;
+    rt_hello.step = 5ms;
+    rt_hello.sample_period = 10ms;
+    static_cast<void>(hub.agent_connected(rt_hello, std::make_shared<NoopLink>()));
+
+    const auto peers = hub.peers();
+    CHECK_EQ(peers.size(), std::size_t{2});
+    CHECK(peers[0].participant == "Dash" && peers[0].step == 5ms && peers[0].sample_period == 10ms);
+
+    const auto unknown = hub.latest_of({"Nobody"});
+    CHECK_EQ(unknown.size(), std::size_t{1});
+    CHECK(!unknown[0].connected && !unknown[0].virtual_time && unknown[0].snapshot == nullptr);
+
+    // Unsampled step (5ms) and off-grid step (7ms) settle immediately without waiting.
+    CHECK(hub.wait_settled({}, at(5ms), 0ms));
+    CHECK(hub.wait_settled({}, at(7ms), 0ms));
+    CHECK(hub.wait_settled({"Device", "Nobody"}, at(10ms), 0ms));
+
+    // Scheduled step (10ms) for Dash is unsettled until sample arrives (event-driven wakeup).
+    CHECK(!hub.wait_settled({"Dash"}, at(10ms), 0ms));
+    CHECK(!hub.wait_settled({"Dash"}, at(10ms), 10ms)); // times out cleanly
+
+    std::thread publisher([&] {
+        std::this_thread::sleep_for(15ms);
+        hub.agent_values(dash_conn, Snapshot{at(10ms), 1, {Value{1.0}}});
+    });
+    const auto settled_ok = hub.wait_settled({"Dash"}, at(10ms), scaled_timeout(2000ms));
+    publisher.join();
+    CHECK(settled_ok);
+    CHECK(all_settled_at(hub.latest_of({"Dash"}), at(10ms)));
+
+    // Mid-wait disconnect wakes wait_settled() immediately.
+    CHECK(!hub.wait_settled({"Dash"}, at(20ms), 0ms));
+    std::thread disconnector([&] {
+        std::this_thread::sleep_for(15ms);
+        hub.agent_disconnected(dash_conn);
+    });
+    CHECK(hub.wait_settled({"Dash"}, at(20ms), scaled_timeout(2000ms)));
+    disconnector.join();
+    CHECK(all_settled_at(hub.latest_of({"Dash"}), at(20ms)));
+}

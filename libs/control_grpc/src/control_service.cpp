@@ -91,7 +91,8 @@ public:
 
     static grpc::Status too_many_waiting()
     {
-        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "too many calls wait at the same time (Watch, WaitOperation, WaitPaused)");
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                            "too many calls wait at the same time (Watch, WaitOperation, WaitPaused, GetSnapshot)");
     }
 
     /// The wait of WaitOperation and WaitPaused, as a calling place of max_waiting_calls: calls
@@ -571,6 +572,11 @@ public:
                             auto* pv = out.mutable_values();
                             pv->set_peer(v->peer);
                             pv->set_incarnation(v->incarnation);
+                            pv->set_connected(true);
+                            if (const auto agent = agents.find(v->peer); agent != agents.end())
+                            {
+                                pv->set_virtual_time(agent->second.virtual_time);
+                            }
                             detail::to_proto(*v->snapshot, *pv->mutable_snapshot());
                         }
                         else if (const auto* e = std::get_if<EventUpdate>(&update))
@@ -731,31 +737,77 @@ public:
                 return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                                     "at most " + std::to_string(options_.max_peers_per_request) + " peers in one request");
             }
+            const std::vector<std::string> requested_peers(request->peers().begin(), request->peers().end());
             // The time first, then the values (no lock is held across the two). The hub's samples
             // only get newer, and when the gate says P, the hub has every step before P (the
             // gate's step and the transport's handler run on one thread). So the values are never
             // older than the time, and they are those of the moment P if the time stood still at
             // P and none of them is of a step after P: whatever happened between the two reads.
             TimeView time;
-            if (options_.time != nullptr)
-            {
-                try
+            std::vector<LatestValues> values;
+            bool consistent = false;
+            bool settled = false;
+            const auto read_once = [&]() -> grpc::Status {
+                time = TimeView{};
+                if (options_.time != nullptr)
                 {
-                    time = options_.time->state();
+                    try
+                    {
+                        time = options_.time->state();
+                    }
+                    catch (const std::exception& e)
+                    {
+                        return error_status(e);
+                    }
                 }
-                catch (const std::exception& e)
+                values = hub_.latest_of(requested_peers);
+                consistent = time.available && time.paused && !time.ended && none_after(values, time.now);
+                settled = consistent && (!time.running || all_settled_at(values, time.now));
+                return grpc::Status::OK;
+            };
+            if (const auto status = read_once(); !status.ok())
+            {
+                return status;
+            }
+            // Slow path only when the caller asked to settle AND the simulation is paused+running
+            // with at least one scheduled connected virtual-time peer not yet at time.now.
+            // Non-blocking, non-paused, pre-start hold, or already-settled reads take zero
+            // WaitingCall slots and return immediately.
+            if (request->settle_timeout_ms() > 0 && time.available && time.paused && time.running && !time.ended && consistent
+                && !settled)
+            {
+                const SimTime target_now = time.now;
+                constexpr auto kSettleSlice = std::chrono::milliseconds(20);
+                const auto wait_status =
+                    wait_in_slices(context, request->settle_timeout_ms(), "the snapshot did not settle in time",
+                                   [&](std::chrono::milliseconds slice) -> std::optional<grpc::Status> {
+                                       static_cast<void>(hub_.wait_settled(requested_peers, target_now, std::min(slice, kSettleSlice)));
+                                       if (const auto status = read_once(); !status.ok())
+                                       {
+                                           return status;
+                                       }
+                                       if (settled || !consistent || !time.available || !time.paused || !time.running || time.ended
+                                           || time.now != target_now)
+                                       {
+                                           return grpc::Status::OK;
+                                       }
+                                       return std::nullopt;
+                                   });
+                if (!wait_status.ok())
                 {
-                    return error_status(e);
+                    return wait_status;
                 }
             }
-            const auto values = hub_.latest_of({request->peers().begin(), request->peers().end()});
             detail::time_to_proto(time, *reply->mutable_time());
-            reply->set_consistent(time.available && time.paused && !time.ended && none_after(values, time.now));
+            reply->set_consistent(consistent);
+            reply->set_settled(settled);
             for (const auto& v : values)
             {
                 auto* out = reply->add_values();
                 out->set_peer(v.participant);
                 out->set_incarnation(v.incarnation);
+                out->set_connected(v.connected);
+                out->set_virtual_time(v.virtual_time);
                 if (v.connected && v.snapshot)
                 {
                     detail::to_proto(*v.snapshot, *out->mutable_snapshot());

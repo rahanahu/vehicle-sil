@@ -559,6 +559,8 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     entry.mapped = std::move(mapped);
     entry.info.connected = true;
     entry.info.virtual_time = hello.virtual_time;
+    entry.info.step = hello.step;
+    entry.info.sample_period = hello.sample_period;
     entry.connection = id;
     entry.max_pending = hello.max_pending;
     announce_peer(entry);
@@ -576,6 +578,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
         entry.availability_version = 0;
         announce_availability(entry);
     }
+    values_changed_.notify_all();
     lock.unlock();
     if (old_link)
     {
@@ -644,6 +647,7 @@ void Hub::agent_disconnected(ConnectionId id)
         {
             disconnect_tap_(entry.info.participant, entry.info.incarnation);
         }
+        values_changed_.notify_all();
     }
     forget_finished();
     lock.unlock();
@@ -808,6 +812,7 @@ void Hub::agent_values(ConnectionId id, Snapshot snapshot)
     }
     entry.latest = std::make_shared<const Snapshot>(std::move(snapshot));
     entry.has_live_sample = true;
+    values_changed_.notify_all();
     if (values_tap_)
     {
         values_tap_(entry.info.participant, entry.info.incarnation, entry.latest);
@@ -931,7 +936,8 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers) 
         for (const auto& [name, entry] : peers_)
         {
             const auto live = entry.info.connected && entry.has_live_sample ? entry.latest : nullptr;
-            out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected});
+            out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
+                                       entry.info.step, entry.info.sample_period});
         }
         return out;
     }
@@ -944,6 +950,8 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers) 
             values.connected = it->second.info.connected;
             values.snapshot = it->second.info.connected && it->second.has_live_sample ? it->second.latest : nullptr;
             values.virtual_time = it->second.info.virtual_time;
+            values.step = it->second.info.step;
+            values.sample_period = it->second.info.sample_period;
         }
     }
     return out;
@@ -953,6 +961,81 @@ bool none_after(const std::vector<LatestValues>& values, SimTime now) noexcept
 {
     return std::none_of(values.begin(), values.end(),
                         [&](const LatestValues& v) { return v.virtual_time && v.snapshot != nullptr && v.snapshot->time > now; });
+}
+
+bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period) noexcept
+{
+    const std::int64_t p = to_ns(now);
+    const std::int64_t s = step.count();
+    const std::int64_t sp = sample_period.count();
+    if (p < 0 || s <= 0 || (p % s) != 0)
+    {
+        return false;
+    }
+    if (p == 0 || sp <= 0)
+    {
+        return true;
+    }
+    // Inductive invariant of Agent::on_step_end(): after step (p - s),
+    // next_sample_ == (floor((p - s) / sp) + 1) * sp, so step p samples iff floor(p / sp) > floor((p - s) / sp).
+    return (p / sp) > ((p - s) / sp);
+}
+
+bool all_settled_at(const std::vector<LatestValues>& values, SimTime now) noexcept
+{
+    return std::all_of(values.begin(), values.end(), [&](const LatestValues& v) {
+        if (!v.connected || !v.virtual_time)
+        {
+            return true;
+        }
+        if (!schedules_sample_at(now, v.step, v.sample_period))
+        {
+            return true;
+        }
+        return v.snapshot != nullptr && v.snapshot->time >= now;
+    });
+}
+
+bool Hub::wait_settled(const std::vector<std::string>& peers, SimTime paused_at,
+                       std::chrono::milliseconds timeout) const
+{
+    const auto is_peer_settled = [&](const PeerEntry& entry) noexcept {
+        if (!entry.info.connected || !entry.info.virtual_time)
+        {
+            return true;
+        }
+        if (!schedules_sample_at(paused_at, entry.info.step, entry.info.sample_period))
+        {
+            return true;
+        }
+        return entry.has_live_sample && entry.latest != nullptr && entry.latest->time >= paused_at;
+    };
+    const auto all_settled = [&]() noexcept {
+        if (peers.empty())
+        {
+            return std::all_of(peers_.begin(), peers_.end(),
+                               [&](const auto& kv) { return is_peer_settled(kv.second); });
+        }
+        for (const auto& name : peers)
+        {
+            const auto it = peers_.find(name);
+            if (it != peers_.end() && !is_peer_settled(it->second))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    std::unique_lock lock(mutex_);
+    if (all_settled())
+    {
+        return true;
+    }
+    if (timeout <= std::chrono::milliseconds::zero())
+    {
+        return false;
+    }
+    return values_changed_.wait_for(lock, timeout, all_settled);
 }
 
 bool Hub::forget_peer(const std::string& peer)
@@ -966,6 +1049,7 @@ bool Hub::forget_peer(const std::string& peer)
     settle_open(peer, it->second.info.incarnation, TargetStatus::Unknown, TargetStatus::Unknown, "the peer was forgotten");
     for_subscribers(peer, [&](Subscription& s) { s.put_peer(it->second.info, true); });
     peers_.erase(it);
+    values_changed_.notify_all();
     forget_finished();
     return true;
 }

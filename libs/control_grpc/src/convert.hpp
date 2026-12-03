@@ -178,6 +178,8 @@ inline void to_proto(const PeerInfo& in, v1::PeerInfo& out)
         }
     }
     out.set_virtual_time(in.virtual_time);
+    out.set_step_ns(in.step.count());
+    out.set_sample_period_ns(in.sample_period.count());
 }
 
 inline void to_proto(const OperationRequest& in, v1::WriteRequest& out)
@@ -294,6 +296,7 @@ inline void time_to_proto(const control_grpc::TimeView& in, v1::TimeState& out)
     }
     out.set_running(in.running);
     out.set_ended(in.ended);
+    out.set_time_step_ns(in.time_step.count());
 }
 
 /// A peer as ListPeers and Watch report it: the hub's peer (`agent`, if it has one) with its SIL

@@ -62,6 +62,10 @@ struct PeerHello
     /// The agent's steps run on the simulation's time (false: in real time; its samples carry
     /// another clock, see none_after()).
     bool virtual_time = true;
+    /// Fixed virtual-time step size of the agent (0 if real-time or unspecified).
+    SimDuration step{};
+    /// Variable sampling period of the agent (0: every step).
+    SimDuration sample_period{};
 };
 
 struct PeerInfo
@@ -79,6 +83,10 @@ struct PeerInfo
     /// The mappings of the peer's variable map that do not fit what its agent announced (what is
     /// wrong and how to correct it). They are not applied: those variables are seen as announced.
     std::vector<std::string> map_problems{};
+    /// PeerHello::step of its incarnation (0 if real-time or unspecified).
+    SimDuration step{};
+    /// PeerHello::sample_period of its incarnation (0: every step).
+    SimDuration sample_period{};
 };
 
 /// One write of a client: a variable of a peer.
@@ -209,8 +217,10 @@ struct LatestValues
     std::string participant;
     std::string incarnation;                  ///< of the sample's schema; "" if the hub has no such peer
     std::shared_ptr<const Snapshot> snapshot; ///< nullptr: no live sample (none yet since connect, disconnected, or unknown)
-    bool virtual_time = true;                 ///< PeerInfo::virtual_time (true if the hub has no such peer)
+    bool virtual_time = false;                ///< PeerInfo::virtual_time (false if the hub has no such peer)
     bool connected = false;                   ///< PeerInfo::connected (false if the hub has no such peer)
+    SimDuration step{};                       ///< PeerInfo::step (0 if unknown, real-time, or unspecified)
+    SimDuration sample_period{};              ///< PeerInfo::sample_period (0: every step)
 };
 
 /// Whether no sample in `values` of a peer on the simulation's time (LatestValues::virtual_time)
@@ -218,6 +228,15 @@ struct LatestValues
 /// still at `now`, their values are then those of that moment (see Hub::latest_of()); a peer in
 /// real time is not looked at (its samples carry another clock).
 [[nodiscard]] bool none_after(const std::vector<LatestValues>& values, SimTime now) noexcept;
+
+/// Whether a virtual-time agent with fixed `step` and `sample_period` starting at T = 0 executes
+/// and publishes a sample at simulation time `now`. Returns false if `now < 0`, `step <= 0`
+/// (step grid unknown), or `now` is not on the `step` grid. Matches `Agent::on_step_end()`.
+[[nodiscard]] bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period) noexcept;
+
+/// Whether every connected virtual-time peer in `values` that schedules a sample at `now`
+/// (schedules_sample_at()) already has a live sample at or after `now`.
+[[nodiscard]] bool all_settled_at(const std::vector<LatestValues>& values, SimTime now) noexcept;
 
 struct SubscriptionOptions
 {
@@ -382,6 +401,11 @@ public:
     /// the time was read (with a transport on a time-synchronised participant: every step that
     /// started before that time), and none_after() tells whether they hold anything later.
     [[nodiscard]] std::vector<LatestValues> latest_of(const std::vector<std::string>& peers) const;
+    /// Waits up to `timeout` until every requested connected virtual-time peer that schedules a
+    /// sample at `paused_at` has a live sample at or after `paused_at` (or disconnects / leaves).
+    /// `peers` empty waits on all known peers in the hub. Returns true if settled before `timeout`.
+    [[nodiscard]] bool wait_settled(const std::vector<std::string>& peers, SimTime paused_at,
+                                    std::chrono::milliseconds timeout) const;
     /// Removes a disconnected peer (subscribers get a PeerUpdate with removed); its open commands
     /// become Unknown. @returns false if it is connected or unknown.
     bool forget_peer(const std::string& peer);
@@ -507,6 +531,7 @@ private:
     HubOptions options_;
     mutable std::mutex mutex_;
     std::condition_variable changed_;
+    mutable std::condition_variable values_changed_;
     std::uint64_t next_seq_;
     ConnectionId next_connection_ = 1;
     std::map<std::string, PeerEntry, std::less<>> peers_;

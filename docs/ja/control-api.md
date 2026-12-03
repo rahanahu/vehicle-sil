@@ -690,7 +690,7 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
 高レベルなステップ・書き込みヘルパーを使うと、2 往復の定型記述を省き、失敗した書き込みを即時に検出できます。
 
 - `c.sim.step_and_wait(duration, *, timeout=None)` と `c.sim.run_until_and_wait(at, *, timeout=None)` は `step()`/`run_until()` と `wait_paused()` を 1 呼出にまとめ、停止後の `TimeState` を返します。
-- `c.write_and_apply(writes, *, at=None, step=None, late="reject", timeout=None)` は書き込みを送り、失敗した宛先があればヒント付きの `WriteError`（`ControlError` のサブクラス、`operation` と `failed` を保持）を送出します。一時停止中に `step` を指定した場合、`until="queued"` の直後に `raise_for_status(allow_queued=True)` で `invalid`/`late`/`rejected` を即時検出してタイムアウト待ちを防いだうえで `sim.step_and_wait(step)`、`wait(until="done")`、`raise_for_status()` を実行します。
+- `c.write_and_apply(writes, *, at=None, step=None, late="reject", timeout=None)` は書き込みを送り、失敗した宛先があればヒント付きの `WriteError`（`ControlError` のサブクラス、`operation` と `failed` を保持）を送出します。`late` は `"reject"` または `"apply_next"` のみ受け付け、未知の文字列は RPC 送信前に `ValueError` を送出します。一時停止中に `step` を指定した場合、送信前に `ms(0) < step <= ms(STEP_MS_MAX)`、`sim.time()` が一時停止中であること、および `at`（指定され、かつサーバーが `TimeState.time_step` を返す場合）が切り上げ後の停止時刻を超えないことを事前検証し、その後 `until="queued"` の直後に `raise_for_status(allow_queued=True)` で `invalid`/`late`/`rejected` を即時検出してタイムアウト待ちを防いだうえで `sim.step_and_wait(step)`、`wait(until="done")`、`raise_for_status()` を実行します。
 - `Operation.target(peer)` は未存在時に `KeyError(peer)` を送出し、`Operation.ok`、`Operation.failed_targets(allow_queued=False)`、`Operation.raise_for_status(allow_queued=False)` で書き込み結果を検証できます。
 
 `c.wait(seq, until="done", timeout=30.0)` は、操作 `seq` を最大 `timeout` 秒（実時間）待ち（gRPC の `WaitOperation`）、その操作を返します。
@@ -766,6 +766,8 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 | `has_agent` | Agent が接続したことがあるかです（既定は偽）。 |
 | `simulation_state` | SIL Kit の状態です。 |
 | `virtual_time` | Agent がシミュレーションの時刻で動くかです（Agent の hello のとおり。偽は実時間の Peer か、Agent がない）。 |
+| `step` | 固定の仮想時間ステップ幅です（`PeerInfo.step_ns`。実時間・Agent なし・未指定時は `None`）。 |
+| `sample_period` | 変数のサンプリング周期です（`PeerInfo.sample_period_ns`。毎ステップは `SimTime(0)`、Agent なしは `None`）。 |
 
 | 変数（`schema` の各要素）のフィールド | 意味 |
 |---|---|
@@ -830,7 +832,7 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
     print(snap.time.now, snap.values["Engine"].values["engine.speed"])
 ```
 
-`snapshot(peers=(), builtin=True)`（gRPC の `GetSnapshot`）は、時間の状態（`sim.time()` と同じ `TimeState`）と、Peer ごとの最後の値（`values()` と同じ `Values`。列挙名逆引きの `Values.text()` も利用可能）を、Server が 1 回で読んで返します。`builtin=False` を渡すとアプリケーション宣言変数のみ（`not v.builtin`）に絞れます。実行間の決定性を比較する場合は `builtin=True` のまま、壁時計の 2 変数（`peer.speed` と `peer.app_time_max_us`）だけ除外してください。Server は、時間の状態を先に読み、その後で全 Peer の値を同じ瞬間に読みます。
+`snapshot(peers=(), builtin=True, *, settle=False, timeout=None)`（gRPC の `GetSnapshot`）は、時間の状態（`sim.time()` と同じ `TimeState`、`time_step` を含む）、Peer ごとの最新のライブ値（`Snapshot.values`、`values()` と同じ `Values`。列挙名逆引きの `Values.text()` も利用可能）、Peer ごとの生存メタデータ（`Snapshot.peers`、要求した各 Peer の `PeerSnapshot(peer, incarnation, connected, virtual_time, values)`）、および `consistent` / `settled` を、Server が 1 回で読んで返します。`builtin=False` を渡すとアプリケーション宣言変数のみ（`not v.builtin`）に絞れます。実行間の決定性を比較する場合は `builtin=True` のまま、壁時計の 2 変数（`peer.speed` と `peer.app_time_max_us`）だけ除外してください。Server は、時間の状態を先に読み、その後で全 Peer の値を同じ瞬間に読みます。
 
 保証は、シミュレーションの時刻で動く Peer について、Server が時間を操作できる（`time.available`）ときのものです。
 
@@ -843,8 +845,8 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 - 値のほうが時刻より新しいことはあります（読む間にシミュレーションが進んだ分）。
 - `consistent` が真のとき、値は、止まっている時刻のものです（`time.now` より前のステップは全部、後のステップは 1 つもない）。
 - 止まるのを待って（`sim.wait_paused()`）から呼び、その間にだれもシミュレーションを進めなければ、`consistent` は真です。
-- ちょうど `time.now` に始まるステップの値は、入っているかどうか決まりません（止まっている間に受信します）。どちらかは `Values.time` でわかります。
-- そのため、止まった直後は、同じ時刻でも、ちょうどその時刻のステップの値を受信する前と後の 2 通りのレスポンスがありえます（どちらも `consistent` は真）。
+- 既定の `settle=False`（`settle_timeout_ms = 0`）では、ちょうど `time.now` に始まるステップの値が入っているかどうか決まりません（止まっている間に受信します）。どちらかは `Values.time` と `Snapshot.settled` でわかります。
+- `settle=True`（`settle_timeout_ms > 0`、`timeout` で上限指定、既定 30 秒）を渡すと、Server は要求された接続済みの仮想時間 Peer のうち `step` と `sample_period` から `time.now` でサンプルを発行する予定の Peer すべてが届くまでイベント駆動で待機し、`settled == True` で返します。非整列な停止時刻、サンプルを打たないステップ（`sample_period > step`）、`--start-paused` の開始前停止（`running == False`）、切断済み Peer、Agent のない Peer、実時間の Peer では待機せず即座に返します。待機中に予定 Peer が未着のまま期限が切れた場合は `DEADLINE_EXCEEDED` を返します。
 
 前提と限界は、次のとおりです。
 
@@ -853,8 +855,8 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 | 保証の前提 | ECU が値をステップの中から送信していることです（`ecu_main` で作った ECU は、そうします）。 |
 | 前提が破れたとき | ランチャーが警告 `control-link-late-values` を表示し、`consistent` が真でも、値が欠けていることがあります。 |
 | 「ステップの値」 | その時刻より前に読んだ最後のサンプルです（Agent が読むのは `sample_period` ごとで、ステップより長いことがあります）。 |
-| 実時間の Peer（`peers()` の `virtual_time` が偽）の値 | 保証がありません（`consistent` は、その値を見ずに決めます）。 |
-| 切断された Peer | 古い最後の値は `GetSnapshot` や `GetValues` でライブ値として返しません（再接続後に新しいサンプルが届く前も同じ）。`GetSnapshotReply.values` では `snapshot` が省かれ、`GetValues` は `has_values = false`、Python の `snapshot().values` にも入りません（接続しているかは `c.peers()` で確認します）。 |
+| 実時間の Peer（`peers()` の `virtual_time` が偽）の値 | 保証がありません（`consistent` と `settled` は、その値を見ずに決めます）。 |
+| 切断された Peer | 古い最後の値は `GetSnapshot` や `GetValues` でライブ値として返しません（再接続後に新しいサンプルが届く前も同じ）。`GetSnapshotReply.values` では `snapshot` が省かれて `connected = false` となり、`GetValues` は `has_values = false`、Python の `snapshot().values` にも入りません（接続しているかは `snapshot().peers[name].connected` または `c.peers()` で確認します）。 |
 
 `values` に入る Peer は、次のとおりです。
 
@@ -894,8 +896,8 @@ if res.matched:
 
 | ルール | 内容 |
 |---|---|
-| 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回のスナップショット（`steps == 0`）と各 `step_and_wait()` 後に `predicate` を評価し、真になるか `elapsed >= max_duration` まで進めます（最後のステップは `max_duration` を超えないよう切り詰めます）。 |
-| サンプルの鮮度 | `now` より前に始まったステップの値は必ず含まれます（`consistent` が真）。ちょうど `now` に始まるステップのサンプルについては、`step_until()` はバックオフ付きで最大 50 ms（実時間、`timeout` の範囲内）まで `Values.time >= now` の到着を待つため、非整列な `step` でもハングしません。`now` 時点のステップまで含めた厳密な決定性には、`step` を対象 Peer の `step_ms` と `sample_period`（既定 10 ms）の倍数に合わせてください。 |
+| 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回の確定済みスナップショット（`steps == 0`）と各 `step_and_wait()` 後に `predicate` を評価し、真になるか `elapsed >= max_duration` まで進めます（最後のステップは `max_duration` を超えないよう切り詰めます）。 |
+| サンプルの鮮度 | `snapshot(..., settle=True)` を呼ぶため、`now` より前に始まったステップの値は必ず含まれ（`consistent == True`）、`step` と `sample_period` から `now` でサンプルを発行する接続済みの仮想時間 Peer はクライアント側のポーリングなしでサーバー側で決定的に待機・確定されます。非整列なステップ、サンプルを打たないステップ（`sample_period > step`）、切断済み Peer、Agent のない Peer、実時間の Peer では待機せず即座に返ります。 |
 | 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。`max_duration` が達しうる時刻より後の `stop_at_ms` を実行に渡してください。 |
 
 ### タイムラインをオフラインで解析する（`Timeline`）

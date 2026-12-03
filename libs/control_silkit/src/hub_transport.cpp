@@ -317,6 +317,8 @@ struct HubTransport::State
         peer.schema = std::move(hello.schema);
         peer.max_pending = hello.max_pending;
         peer.virtual_time = hello.virtual_time;
+        peer.step = hello.step;
+        peer.sample_period = hello.sample_period;
         std::shared_ptr<Link> replaced;
         try
         {
@@ -400,14 +402,6 @@ struct HubTransport::State
             ++link->info.late_messages;
             names[link->info.participant].late_messages = link->info.late_messages;
         }
-        for (const auto& result : step.results)
-        {
-            hub->agent_result(link->connection, result);
-        }
-        if (!step.events.empty())
-        {
-            hub->agent_events(link->connection, step.events);
-        }
         if (step.has_values)
         {
             take_values(*link, step.values);
@@ -415,6 +409,14 @@ struct HubTransport::State
         if (step.has_availability)
         {
             take_availability(*link, step.availability);
+        }
+        for (const auto& result : step.results)
+        {
+            hub->agent_result(link->connection, result);
+        }
+        if (!step.events.empty())
+        {
+            hub->agent_events(link->connection, step.events);
         }
         if (step.final)
         {

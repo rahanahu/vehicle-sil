@@ -344,6 +344,12 @@ public:
 
     [[nodiscard]] bool uses_virtual_time() const noexcept { return time_sync_ != nullptr; }
 
+    /// Fixed virtual-time step size when uses_virtual_time() is true; SimDuration::zero() otherwise.
+    [[nodiscard]] SimDuration virtual_time_step() const noexcept
+    {
+        return options_.virtual_time ? options_.virtual_time->step : SimDuration::zero();
+    }
+
     /// Start time of the step that is running or ran last; SimTime{} before the first step.
     [[nodiscard]] SimTime now() const noexcept { return SimTime{SimDuration{now_ns_.load(std::memory_order_acquire)}}; }
 

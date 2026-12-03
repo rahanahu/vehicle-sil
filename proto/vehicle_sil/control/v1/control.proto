@@ -139,6 +139,11 @@ message PeerInfo {
   // its hello says); false: in real time, or no agent (has_agent false). GetSnapshotReply.consistent
   // looks only at the peers with virtual_time.
   bool virtual_time = 8;
+  // Fixed virtual-time step size of this peer's agent in nanoseconds (0 if real-time, no agent,
+  // or unspecified).
+  sint64 step_ns = 9;
+  // Variable sampling period of this peer's agent in nanoseconds (0: every step, or no agent).
+  sint64 sample_period_ns = 10;
 }
 
 message ListPeersRequest {}
@@ -290,6 +295,8 @@ message PeerValues {
   string peer = 1;
   string incarnation = 2;
   Snapshot snapshot = 3;
+  bool connected = 4;    // its agent is currently connected (false if disconnected or unknown)
+  bool virtual_time = 5; // its agent runs on the simulation's time (false if real-time or unknown)
 }
 
 // The availability of all variables of a peer now, in the order of the schema of its incarnation
@@ -323,6 +330,7 @@ message TimeState {
   optional double speed = 5;
   bool running = 6; // the simulation has started and not ended
   bool ended = 7;   // the simulation ran and is over (running is false before the start too)
+  sint64 time_step_ns = 8; // controller step size in nanoseconds (0 if unavailable or not yet attached)
 }
 
 // A participant of the coordinated simulation and its SIL Kit lifecycle state.
@@ -352,6 +360,13 @@ message GetSnapshotRequest {
   // Empty: every peer that has an agent. At most the server's max_peers_per_request (1024 by
   // default).
   repeated string peers = 1;
+  // Wall-clock milliseconds to wait for virtual-time peers that schedule a sample at the paused
+  // time `time.now_ns` to publish it before replying (0: return immediately without waiting).
+  // Returns immediately without taking a waiting slot when the simulation is not paused and
+  // running, when all scheduled peers are already settled, or when a later sample already arrived.
+  // Bounded by the server's max_wait; returns DEADLINE_EXCEEDED if the wait expires while still
+  // paused at the same time with a scheduled peer unsettled.
+  uint32 settle_timeout_ms = 2;
 }
 
 // The time state and the latest values of several peers, read in one go: the time first, then
@@ -367,17 +382,23 @@ message GetSnapshotReply {
   // the launcher reports the warning control-link-late-values and this does not hold). "Every
   // sample of a step" means the latest sample taken before that time: an agent samples every
   // sample period, which may be longer than its step. Whether a peer runs on the simulation's
-  // time: PeerInfo.virtual_time (ListPeers, Watch). For one that does not, nothing is promised.
+  // time: PeerInfo.virtual_time (ListPeers, Watch) or PeerValues.virtual_time. For one that does
+  // not, nothing is promised.
   // - Always: the values are not older than the time. Every sample of a step that started before
   //   time.now_ns is in them. They may be newer.
   // - consistent: the time stood still at time.now_ns (time.paused) and no entry of a peer on the
   //   simulation's time has a sample of a step after time.now_ns. The values are then those of that moment: every step before
   //   now_ns, none after it. A step that starts exactly at now_ns may or may not be in them yet
-  //   (see Snapshot.time_ns; its sample arrives while the time stands still).
+  //   (see Snapshot.time_ns and settled; its sample arrives while the time stands still).
   // Not consistent: the simulation runs or has ended, it went on during the call and a sample of
   // a later step came in, or the server does not control the time. The values of a peer that
   // does not run on the simulation's time are not looked at (they carry another clock).
   bool consistent = 3;
+  // True when consistent is true and every requested connected virtual-time peer with a known
+  // step size (step_ns > 0) either is in the pre-start hold (time.running == false), does not
+  // schedule a sample at time.now_ns given its step_ns and sample_period_ns, or already has a
+  // live sample with Snapshot.time_ns >= time.now_ns.
+  bool settled = 4;
 }
 message PauseRequest {
   optional sint64 at_ns = 1; // absent: at the step held for pacing, if any, else the next gate step

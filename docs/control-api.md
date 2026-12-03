@@ -690,7 +690,7 @@ When a run is started with `record_can=True` (`--record-can`), `Control` exposes
 High-level stepping and write helpers eliminate common two-round-trip boilerplate and fail fast on rejected writes:
 
 - `c.sim.step_and_wait(duration, *, timeout=None)` and `c.sim.run_until_and_wait(at, *, timeout=None)` combine `step()`/`run_until()` with `wait_paused()` and return the settled `TimeState`.
-- `c.write_and_apply(writes, *, at=None, step=None, late="reject", timeout=None)` sends a write and raises `WriteError` (a subclass of `ControlError` carrying `operation` and `failed` targets with actionable hints) if any target fails. When `step` is given (paused stepping mode), it waits for `until="queued"`, checks `raise_for_status(allow_queued=True)` immediately so `invalid`/`late`/`rejected` writes fail without waiting for timeout, calls `sim.step_and_wait(step)`, waits for `until="done"`, and calls `raise_for_status()`.
+- `c.write_and_apply(writes, *, at=None, step=None, late="reject", timeout=None)` sends a write and raises `WriteError` (a subclass of `ControlError` carrying `operation` and `failed` targets with actionable hints) if any target fails. `late` must be `"reject"` or `"apply_next"` (unknown strings raise `ValueError` before any RPC). When `step` is given (paused stepping mode), it pre-validates `ms(0) < step <= ms(STEP_MS_MAX)`, checks that `sim.time()` is paused, and verifies that `at` (when given and `TimeState.time_step` is reported) does not exceed the rounded step pause time before sending any write; it then waits for `until="queued"`, checks `raise_for_status(allow_queued=True)` immediately so `invalid`/`late`/`rejected` writes fail without waiting for timeout, calls `sim.step_and_wait(step)`, waits for `until="done"`, and calls `raise_for_status()`.
 - `Operation.target(peer)` raises `KeyError(peer)` if absent; `Operation.ok`, `Operation.failed_targets(allow_queued=False)`, and `Operation.raise_for_status(allow_queued=False)` inspect and enforce write outcomes.
 
 `c.wait(seq, until="done", timeout=30.0)` waits up to `timeout` wall-clock seconds for the operation `seq` (gRPC `WaitOperation`) and returns it:
@@ -766,6 +766,8 @@ Use the `vehicle_sil_control` of the same vehicle-sil release as the launcher. M
 | `has_agent` | Whether an Agent has ever connected (false by default). |
 | `simulation_state` | The SIL Kit state. |
 | `virtual_time` | Whether the Agent runs on the simulation's time, as the Agent's hello says. False means a real-time peer, or no Agent. |
+| `step` | Fixed virtual-time step size (`PeerInfo.step_ns`; `None` if real-time, no Agent, or unspecified). |
+| `sample_period` | Variable sampling period (`PeerInfo.sample_period_ns`; `SimTime(0)` for every step, `None` if no Agent). |
 
 | Variable field (each element of `schema`) | Meaning |
 |---|---|
@@ -830,7 +832,7 @@ if snap.consistent:                       # the values are those of the paused t
     print(snap.time.now, snap.values["Engine"].values["engine.speed"])
 ```
 
-`snapshot(peers=(), builtin=True)` (gRPC `GetSnapshot`) returns the time state (the same `TimeState` as `sim.time()`) and the latest values of each peer (the same `Values` as `values()`, including `Values.text()` for enum names), which the server reads in one go. Pass `builtin=False` to include only application-declared variables (`not v.builtin`); for determinism comparisons across runs, keep `builtin=True` and exclude only the two wall-clock variables (`peer.speed` and `peer.app_time_max_us`). The server reads the time state first, then the values of all peers at the same instant.
+`snapshot(peers=(), builtin=True, *, settle=False, timeout=None)` (gRPC `GetSnapshot`) returns the time state (the same `TimeState` as `sim.time()`, including `time_step`), the latest live values of each peer (`Snapshot.values`, the same `Values` as `values()`, including `Values.text()` for enum names), per-peer liveness metadata (`Snapshot.peers`, mapping each requested peer to `PeerSnapshot(peer, incarnation, connected, virtual_time, values)`), and `consistent` / `settled`, which the server reads in one go. Pass `builtin=False` to include only application-declared variables (`not v.builtin`); for determinism comparisons across runs, keep `builtin=True` and exclude only the two wall-clock variables (`peer.speed` and `peer.app_time_max_us`). The server reads the time state first, then the values of all peers at the same instant.
 
 The guarantees apply to peers that run on the simulation's time, while the server can control time (`time.available`).
 
@@ -843,8 +845,8 @@ The guarantees apply to peers that run on the simulation's time, while the serve
 - The values can be newer than the time, by as much as the simulation advanced during the read.
 - When `consistent` is true, the values are those of the time at which the simulation is stopped: from every step before `time.now`, and from none after it.
 - If you call `snapshot()` after waiting for the stop (`sim.wait_paused()`), and nobody advances the simulation in between, `consistent` is true.
-- Whether the values of a step that starts exactly at `time.now` are included is not defined, because they are received while the simulation is stopped. `Values.time` tells you which.
-- So, right after a stop, the same time can give 2 different responses: before and after the values of the step at exactly that time arrive. `consistent` is true for both.
+- With the default `settle=False` (`settle_timeout_ms = 0`), whether the values of a step that starts exactly at `time.now` are included is not defined, because they are received while the simulation is stopped. `Values.time` and `Snapshot.settled` tell you which.
+- With `settle=True` (`settle_timeout_ms > 0`, bounded by `timeout`, default 30 s), the server waits event-driven until every requested connected virtual-time peer that schedules a sample at `time.now` (according to its `step` and `sample_period`) has published it, then returns with `settled == True`. Off-grid pauses, unsampled steps (`sample_period > step`), the `--start-paused` pre-start hold (`running == False`), disconnected peers, peers without an Agent, and real-time peers return immediately with zero wait. If the wait expires while still paused with a scheduled peer unsettled, the call fails with `DEADLINE_EXCEEDED`.
 
 Assumptions and limits:
 
@@ -853,8 +855,8 @@ Assumptions and limits:
 | Assumption of the guarantees | The ECU sends its values from inside its step. ECUs built with `ecu_main` do. |
 | If the assumption does not hold | The launcher prints the warning `control-link-late-values`, and values may be missing even when `consistent` is true. |
 | "The values of a step" | The last sample read before that time. An Agent reads every `sample_period`, which can be longer than a step. |
-| Values of real-time peers (`virtual_time` false in `peers()`) | No guarantee. `consistent` is decided without looking at them. |
-| Disconnected peers | Their stale last values are not returned as live values by `GetSnapshot` or `GetValues` (nor after a reconnect until a new sample arrives): `GetSnapshotReply.values` omits `snapshot`, `GetValues` returns `has_values = false`, and Python `snapshot().values` leaves the peer out. Check with `c.peers()` whether a peer is connected. |
+| Values of real-time peers (`virtual_time` false in `peers()`) | No guarantee. `consistent` and `settled` are decided without looking at them. |
+| Disconnected peers | Their stale last values are not returned as live values by `GetSnapshot` or `GetValues` (nor after a reconnect until a new sample arrives): `GetSnapshotReply.values` omits `snapshot` and sets `connected = false`, `GetValues` returns `has_values = false`, and Python `snapshot().values` leaves the peer out. Check `snapshot().peers[name].connected` or `c.peers()` to see whether a peer is connected. |
 
 Which peers `values` contains:
 
@@ -894,8 +896,8 @@ if res.matched:
 
 | Rule | Details |
 |---|---|
-| Return value | `StepUntilResult(matched, time, steps, snapshot, samples)`. `predicate` is evaluated on the initial snapshot (`steps == 0`) and after each `step_and_wait()` until `predicate` is truthy or `elapsed >= max_duration` (clamping the final step to `max_duration`). |
-| Sample freshness | Every step strictly before `now` is guaranteed present (`consistent` is `True`). For samples stamped exactly at `now`, `step_until()` polls with backoff up to 50 ms wall-clock (bounded by `timeout`) for `Values.time >= now` to arrive so off-grid `step` sizes never hang. For strict cross-run determinism on the step at `now`, choose `step` as a multiple of the target peers' `step_ms` and `sample_period` (10 ms by default). |
+| Return value | `StepUntilResult(matched, time, steps, snapshot, samples)`. `predicate` is evaluated on the initial settled snapshot (`steps == 0`) and after each `step_and_wait()` until `predicate` is truthy or `elapsed >= max_duration` (clamping the final step to `max_duration`). |
+| Sample freshness | Calls `snapshot(..., settle=True)` so every step strictly before `now` is present (`consistent == True`) and every connected virtual-time peer that schedules a sample at `now` (given its `step` and `sample_period`) is deterministically settled by the server with zero client-side polling. Off-grid steps, unsampled steps (`sample_period > step`), disconnected peers, peers without an Agent, and real-time peers return immediately without stalling. |
 | The end of the run | Once the simulation has ended, `step()` raises `ControlError`. Give the run a `stop_at_ms` later than `max_duration` can reach. |
 
 ### Analyze timelines offline (`Timeline`)

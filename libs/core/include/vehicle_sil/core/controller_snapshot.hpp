@@ -28,6 +28,7 @@ struct TimeView
     std::optional<double> speed{};
     bool running = false;
     bool ended = false; ///< the simulation ran and is over (it will not stand still again)
+    SimDuration time_step{}; ///< controller step size (0 if unavailable or not yet attached)
 
     bool operator==(const TimeView&) const = default;
 };

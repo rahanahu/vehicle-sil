@@ -15,6 +15,7 @@ TimeView time_view_of(SimulationController& controller, bool holding, bool ended
 {
     TimeView v;
     v.available = true;
+    v.time_step = controller.time_step();
     const TimeState s = controller.time_state();
     v.speed = s.speed;
     if (ended)

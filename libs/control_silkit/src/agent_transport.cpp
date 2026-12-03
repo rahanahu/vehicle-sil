@@ -252,7 +252,9 @@ AgentTransport::AgentTransport(control::Agent& agent, ParticipantRuntime& runtim
     hello.participant = runtime.name();
     hello.session = state->session;
     hello.virtual_time = runtime.uses_virtual_time();
-    hello.step = options.step > SimDuration::zero() ? options.step : SimDuration::zero();
+    hello.step = options.step > SimDuration::zero()
+                     ? options.step
+                     : (runtime.uses_virtual_time() ? runtime.virtual_time_step() : SimDuration::zero());
     hello.sample_period = agent.options().sample_period;
     hello.max_pending = agent.options().max_pending;
     hello.schema = agent.schema();
