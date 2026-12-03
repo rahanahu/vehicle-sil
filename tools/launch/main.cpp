@@ -43,6 +43,7 @@
 // events' two threads write the one stream, whose windows give each run's lines its run ID. The
 // signal handler asks the launcher's end and, through a pointer that main takes back after each
 // run, the current run's stop requests (launch::LauncherEnd; serve.hpp says why no request is lost).
+#include "can_log_cli.hpp"
 #include "cli_request.hpp"
 #include "cli_spec.hpp"
 
@@ -1346,6 +1347,26 @@ int monitor(const cli::Args& args, const std::vector<std::string>& arguments)
     return code;
 }
 
+/// `can-log <summary|query|buckets|stats|diff> [options] [--] <file> [<file2>]`.
+int can_log(const cli::Args& args)
+{
+    const launch_cli::CanLogCliOutput out = launch_cli::run_can_log_cli(args);
+    if (!out.stderr_text.empty())
+    {
+        std::string_view err = out.stderr_text;
+        while (!err.empty() && (err.back() == '\n' || err.back() == '\r'))
+        {
+            err.remove_suffix(1);
+        }
+        write_stderr_line(err);
+    }
+    if (!out.stdout_text.empty())
+    {
+        return write_or_fail(out.stdout_text, out.exit_code);
+    }
+    return out.exit_code;
+}
+
 /// `version [--json[=true|false]]` and `--version [--json[=true|false]]`: nothing else on its command line.
 int version(const std::vector<std::string>& rest)
 {
@@ -1381,7 +1402,7 @@ int main(int argc, char** argv)
     if (arguments.empty())
     {
         return usage_error(
-            "no command: give check <file>, run <file>, serve <file>, test <file>, connections <file>, monitor or version",
+            "no command: give check <file>, run <file>, serve <file>, test <file>, connections <file>, monitor, can-log <action> or version",
             false, Subcommand::None, "", nullptr);
     }
     const std::string& first = arguments.front();
@@ -1398,14 +1419,14 @@ int main(int argc, char** argv)
     if (!first.empty() && first[0] == '-')
     {
         return usage_error("expected a command first: vehicle_sil_launch <command> [options] (got '" + first +
-                               "'; the commands are check, run, serve, test, connections, monitor and version)",
+                               "'; the commands are check, run, serve, test, connections, monitor, can-log and version)",
                            false, Subcommand::None, "", nullptr);
     }
     const std::optional<Subcommand> parsed = launch_cli::parse_subcommand(first);
     if (!parsed)
     {
         return usage_error("unknown command '" + first +
-                               "': the commands are check, run, serve, test, connections, monitor and version",
+                               "': the commands are check, run, serve, test, connections, monitor, can-log and version",
                            false, Subcommand::None, "", nullptr);
     }
     const Subcommand subcommand = *parsed;
@@ -1420,7 +1441,8 @@ int main(int argc, char** argv)
         return version(rest);
     }
     const CommandSpec spec = launch_cli::command_spec(subcommand);
-    const CommandScan scan = launch_cli::scan_command_args(spec, rest, subcommand == Subcommand::Test);
+    const CommandScan scan =
+        launch_cli::scan_command_args(spec, rest, subcommand == Subcommand::Test || subcommand == Subcommand::CanLog);
     if (scan.help)
     {
         return write_stdout(launch_cli::help_text(subcommand, kControlServerEnabled)) ? cli::kExitOk
@@ -1431,7 +1453,8 @@ int main(int argc, char** argv)
     const bool isTest = subcommand == Subcommand::Test;
     const bool isConnections = subcommand == Subcommand::Connections;
     const bool isMonitor = subcommand == Subcommand::Monitor;
-    const bool json = !isServe && !isMonitor && scan.json;
+    const bool isCanLog = subcommand == Subcommand::CanLog;
+    const bool json = !isServe && !isMonitor && !isCanLog && scan.json;
     const std::string& file = scan.file;
     launch::EventStream* stream = nullptr;
     std::string serve_instance;
@@ -1469,6 +1492,7 @@ int main(int argc, char** argv)
                : isTest        ? test(args)
                : isConnections ? connections(args)
                : isMonitor     ? monitor(args, arguments)
+               : isCanLog      ? can_log(args)
                                : check(args);
     }
     catch (const cli::UsageError& e)

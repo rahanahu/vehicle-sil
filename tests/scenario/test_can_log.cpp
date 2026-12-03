@@ -1602,3 +1602,310 @@ TEST_CASE(can_log_has_more_false_positive_guard_and_scan_limit)
         CHECK_EQ(max_seq, std::uint64_t{38});
     }
 }
+
+TEST_CASE(can_log_slice_by_8_crc32_matches_bitwise_reference_across_lengths_and_alignments)
+{
+    auto ref_crc32 = [](std::span<const std::uint8_t> bytes) noexcept -> std::uint32_t {
+        std::uint32_t crc = 0xFFFFFFFFu;
+        for (std::uint8_t b : bytes)
+        {
+            crc ^= b;
+            for (int bit = 0; bit < 8; ++bit)
+            {
+                const std::uint32_t mask = -(crc & 1u);
+                crc = (crc >> 1) ^ (0xEDB88320u & mask);
+            }
+        }
+        return ~crc;
+    };
+
+    std::vector<std::uint8_t> buf(65536 + 16);
+    for (std::size_t i = 0; i < buf.size(); ++i)
+    {
+        buf[i] = static_cast<std::uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+
+    // Lengths 0..128 at all offsets 0..7 (covering unaligned prefix, 8-byte loops, and tail).
+    for (std::size_t offset = 0; offset < 8; ++offset)
+    {
+        for (std::size_t len = 0; len <= 128; ++len)
+        {
+            const std::span<const std::uint8_t> s(buf.data() + offset, len);
+            CHECK_EQ(can_log_crc32(s), ref_crc32(s));
+        }
+    }
+    // 64 KiB payload check.
+    const std::span<const std::uint8_t> large(buf.data() + 3, 65536);
+    CHECK_EQ(can_log_crc32(large), ref_crc32(large));
+}
+
+TEST_CASE(can_log_file_reader_stats_covers_all_chunks_and_j1939_pgns)
+{
+    TempDirGuard guard{unique_temp_dir("stats")};
+    const fs::path file = guard.dir / "stats.canlog";
+
+    CanRingOptions opts;
+    opts.max_bytes = 4 * 1024 * 1024;
+    opts.chunk_target_bytes = 256; // Forces >30 chunks
+    CanRingLog ring({"J1939_CAN", "AUX_CAN"}, opts);
+
+    const std::array<std::uint8_t, 8> d8{1, 2, 3, 4, 5, 6, 7, 8};
+    // 300 frames across multiple chunks:
+    // - 150x J1939 PDU2 EEC1 (PGN 0xF004, SA 0x00 and 0x03) on J1939_CAN
+    // - 100x J1939 PDU1 PropA (PGN 0xEF00, DA 0x21, SA 0x10) on J1939_CAN
+    // - 50x Standard ID 0x123 on AUX_CAN
+    for (int i = 0; i < 300; ++i)
+    {
+        const SimTime at = from_ns(static_cast<std::int64_t>(i + 1) * 1'000'000LL);
+        if (i < 100)
+        {
+            ring.append(at, 0, 0x0CF00400u, true, false, false, 8, d8);
+        }
+        else if (i < 150)
+        {
+            ring.append(at, 0, 0x0CF00403u, true, false, false, 8, d8);
+        }
+        else if (i < 250)
+        {
+            ring.append(at, 0, 0x18EF2110u, true, false, false, 8, d8);
+        }
+        else
+        {
+            ring.append(at, 1, 0x123u, false, false, false, 4, std::span(d8).first(4));
+        }
+    }
+    ring.close();
+    CHECK(ring.write_file(file).empty());
+
+    CanLogFileReader reader;
+    CHECK(reader.open(file).empty());
+    CHECK(reader.is_open());
+    const std::uint32_t expected_chunks = reader.summary().retention.chunk_count;
+    CHECK(expected_chunks > 20);
+
+    const CanStatsResult st = reader.stats();
+    CHECK(st.complete);
+    CHECK_EQ(st.scanned_frames, std::uint64_t{300});
+    CHECK_EQ(st.scanned_chunks, expected_chunks);
+    CHECK_EQ(st.by_network.size(), std::size_t{2});
+    CHECK(st.by_network[0].first == "J1939_CAN");
+    CHECK_EQ(st.by_network[0].second, std::uint64_t{250});
+    CHECK(st.by_network[1].first == "AUX_CAN");
+    CHECK_EQ(st.by_network[1].second, std::uint64_t{50});
+
+    // 4 distinct (network, id, extended) entries sorted by count desc:
+    // 0x0CF00400 (100), 0x18EF2110 (100), 0x0CF00403 (50), 0x123 (50).
+    CHECK_EQ(st.by_id.size(), std::size_t{4});
+    CHECK_EQ(st.by_id[0].count, std::uint64_t{100});
+    CHECK_EQ(st.by_id[1].count, std::uint64_t{100});
+    CHECK_EQ(st.by_id[2].count, std::uint64_t{50});
+    CHECK_EQ(st.by_id[3].count, std::uint64_t{50});
+
+    // 2 distinct J1939 PGNs: 0xF004 (150, SAs {0x00, 0x03}) and 0xEF00 (100, SAs {0x10}).
+    CHECK_EQ(st.by_pgn.size(), std::size_t{2});
+    CHECK_EQ(st.by_pgn[0].pgn, std::uint32_t{0x0F004u});
+    CHECK_EQ(st.by_pgn[0].count, std::uint64_t{150});
+    CHECK(st.by_pgn[0].sources == std::vector<std::uint8_t>({0x00u, 0x03u}));
+    CHECK_EQ(st.by_pgn[0].first_at_ns, 1'000'000LL);
+    CHECK_EQ(st.by_pgn[0].last_at_ns, 150'000'000LL);
+
+    CHECK_EQ(st.by_pgn[1].pgn, std::uint32_t{0x0EF00u});
+    CHECK_EQ(st.by_pgn[1].count, std::uint64_t{100});
+    CHECK(st.by_pgn[1].sources == std::vector<std::uint8_t>({0x10u}));
+    CHECK_EQ(st.by_pgn[1].first_at_ns, 151'000'000LL);
+    CHECK_EQ(st.by_pgn[1].last_at_ns, 250'000'000LL);
+
+    // Unclean-close forward recovery must tally per-network total_frames matching retained chunks.
+    {
+        const fs::path unclean = guard.dir / "stats_unclean.canlog";
+        fs::copy_file(file, unclean, fs::copy_options::overwrite_existing);
+        const std::uintmax_t sz = fs::file_size(unclean);
+        CHECK(sz > 64);
+        fs::resize_file(unclean, sz - 32); // Truncate footer -> triggers forward chunk recovery
+
+        CanLogFileReader r_unclean;
+        CHECK(r_unclean.open(unclean).empty());
+        const CanStatsResult st_u = r_unclean.stats();
+        CHECK(!st_u.retention.clean_close);
+        CHECK(!st_u.complete);
+        CHECK_EQ(st_u.scanned_frames, std::uint64_t{300});
+        CHECK_EQ(st_u.can_networks.size(), std::size_t{2});
+        CHECK_EQ(st_u.can_networks[0].total_frames, std::uint64_t{250});
+        CHECK_EQ(st_u.can_networks[1].total_frames, std::uint64_t{50});
+    }
+}
+
+TEST_CASE(can_log_diff_fast_skip_network_order_watermark_and_eviction)
+{
+    TempDirGuard guard{unique_temp_dir("diff")};
+    const std::array<std::uint8_t, 8> d8{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::array<std::uint8_t, 8> d8_alt{9, 8, 7, 6, 5, 4, 3, 2};
+
+    auto write_ring = [&](const fs::path& p, CanRingLog& ring) {
+        ring.close();
+        CHECK(ring.write_file(p).empty());
+    };
+
+    // 1. >264 chunks identical self-diff -> 100% fast-skipped, identical == true, 0 chunks decoded.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 4 * 1024 * 1024;
+        opts.chunk_target_bytes = 256; // 10 frames/chunk -> ~300 chunks for 3000 frames (>256!)
+        CanRingLog ring({"CAN_A", "CAN_B"}, opts);
+        for (int i = 0; i < 3000; ++i)
+        {
+            ring.append(from_ns(static_cast<std::int64_t>(i + 1) * 1'000'000LL), static_cast<std::uint16_t>(i & 1),
+                        0x100u + static_cast<std::uint32_t>(i % 8), false, false, false, 8, d8);
+        }
+        const fs::path p = guard.dir / "many_chunks.canlog";
+        write_ring(p, ring);
+
+        CanLogFileReader r1;
+        CanLogFileReader r2;
+        CHECK(r1.open(p).empty());
+        CHECK(r2.open(p).empty());
+        const std::uint32_t chunks_count = r1.summary().retention.chunk_count;
+        CHECK(chunks_count >= 270);
+
+        const CanDiffResult d = diff_can_logs(r1, r2);
+        CHECK(d.identical);
+        CHECK(!d.requested_evicted_before);
+        CHECK(!d.requested_evicted_after);
+        CHECK_EQ(d.total_before, std::uint64_t{0});
+        CHECK_EQ(d.total_after, std::uint64_t{0});
+        CHECK_EQ(d.fast_skipped_chunks, chunks_count);
+        CHECK_EQ(d.scanned_chunks_before, std::uint32_t{0});
+        CHECK_EQ(d.scanned_chunks_after, std::uint32_t{0});
+        CHECK(d.only_before.empty());
+        CHECK(d.only_after.empty());
+    }
+
+    // 2. Same frames written with reversed network table order -> identical == true (network name comparison).
+    {
+        CanRingOptions opts;
+        opts.chunk_target_bytes = 64;
+        CanRingLog ra({"CAN_A", "CAN_B"}, opts);
+        CanRingLog rb({"CAN_B", "CAN_A"}, opts);
+        for (int i = 0; i < 20; ++i)
+        {
+            const SimTime at = from_ns(static_cast<std::int64_t>(i) * 1'000'000LL);
+            const std::uint16_t na = static_cast<std::uint16_t>(i & 1);
+            const std::uint16_t nb = static_cast<std::uint16_t>(1 - na);
+            ra.append(at, na, 0x200u, false, false, false, 8, d8);
+            rb.append(at, nb, 0x200u, false, false, false, 8, d8);
+        }
+        const fs::path pa = guard.dir / "net_order_a.canlog";
+        const fs::path pb = guard.dir / "net_order_b.canlog";
+        write_ring(pa, ra);
+        write_ring(pb, rb);
+
+        CanLogFileReader r_a;
+        CanLogFileReader r_b;
+        CHECK(r_a.open(pa).empty());
+        CHECK(r_b.open(pb).empty());
+        const CanDiffResult d = diff_can_logs(r_a, r_b);
+        CHECK(d.identical);
+        CHECK_EQ(d.total_before, std::uint64_t{0});
+        CHECK_EQ(d.total_after, std::uint64_t{0});
+    }
+
+    // 3. Single-frame modification + from_ns/to_ns bounds + max_diffs cap.
+    {
+        CanRingOptions opts;
+        opts.chunk_target_bytes = 256; // ~10 frames/chunk -> ~12 chunks for 120 frames
+        CanRingLog ra({"CAN0"}, opts);
+        CanRingLog rb({"CAN0"}, opts);
+        for (int i = 0; i < 120; ++i)
+        {
+            const SimTime at = from_ns(static_cast<std::int64_t>(i) * 1'000'000LL);
+            ra.append(at, 0, 0x100u, false, false, false, 8, d8);
+            rb.append(at, 0, 0x100u, false, false, false, 8, (i == 55 || i == 95) ? d8_alt : d8);
+        }
+        const fs::path pa = guard.dir / "mod_a.canlog";
+        const fs::path pb = guard.dir / "mod_b.canlog";
+        write_ring(pa, ra);
+        write_ring(pb, rb);
+
+        CanLogFileReader r_a;
+        CanLogFileReader r_b;
+        CHECK(r_a.open(pa).empty());
+        CHECK(r_b.open(pb).empty());
+
+        // Full diff with max_diffs = 1 caps sample list at 1 while still detecting identical == false and exact totals = 2.
+        CanDiffOptions opt1;
+        opt1.max_diffs = 1;
+        const CanDiffResult d1 = diff_can_logs(r_a, r_b, opt1);
+        CHECK(!d1.identical);
+        CHECK_EQ(d1.total_before, std::uint64_t{2});
+        CHECK_EQ(d1.total_after, std::uint64_t{2});
+        CHECK_EQ(d1.only_before.size(), std::size_t{1});
+        CHECK_EQ(d1.only_after.size(), std::size_t{1});
+        CHECK_EQ(d1.only_before[0].at_ns, 55'000'000LL);
+        CHECK_EQ(d1.only_after[0].at_ns, 55'000'000LL);
+        CHECK(d1.fast_skipped_chunks >= 8); // >=8 of ~12 chunks untouched
+
+        // Window [0..50 ms] excludes both diffs -> identical == true.
+        CanDiffOptions opt_win;
+        opt_win.from_ns = 0;
+        opt_win.to_ns = 50'000'000LL;
+        const CanDiffResult dw = diff_can_logs(r_a, r_b, opt_win);
+        CHECK(dw.identical);
+        CHECK_EQ(dw.total_before, std::uint64_t{0});
+        CHECK_EQ(dw.total_after, std::uint64_t{0});
+    }
+
+    // 4. Evicted frames force identical == false even when diffing a file against itself!
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 600;
+        opts.chunk_target_bytes = 120;
+        CanRingLog ring({"CAN0"}, opts);
+        for (int i = 0; i < 80; ++i)
+        {
+            ring.append(from_ns(static_cast<std::int64_t>(i + 1) * 1'000'000LL), 0, 0x100u, false, false, false, 8, d8);
+        }
+        const fs::path p = guard.dir / "evicted.canlog";
+        write_ring(p, ring);
+
+        CanLogFileReader r1;
+        CanLogFileReader r2;
+        CHECK(r1.open(p).empty());
+        CHECK(r2.open(p).empty());
+        CHECK(r1.summary().retention.dropped_frames > 0);
+
+        const CanDiffResult d = diff_can_logs(r1, r2);
+        CHECK(!d.identical);
+        CHECK(d.requested_evicted_before);
+        CHECK(d.requested_evicted_after);
+        CHECK(d.only_before.empty());
+        CHECK(d.only_after.empty());
+
+        // Restricting from_ns strictly past dropped_before_ns avoids the evicted region -> identical == true.
+        const auto oldest = r1.summary().retention.oldest_at_ns;
+        CHECK(oldest.has_value());
+        CanDiffOptions opt_after;
+        opt_after.from_ns = *oldest + 1;
+        const CanDiffResult d_after = diff_can_logs(r1, r2, opt_after);
+        CHECK(d_after.identical);
+        CHECK(!d_after.requested_evicted_before);
+        CHECK(!d_after.requested_evicted_after);
+
+        // Unclean-close evicted .canlog lacks per-network drop bounds, so diff must stay conservative
+        // (identical == false) for any [from_ns, to_ns], even past oldest_at_ns.
+        const fs::path p_unclean = guard.dir / "evicted_unclean.canlog";
+        fs::copy_file(p, p_unclean, fs::copy_options::overwrite_existing);
+        const std::uintmax_t sz = fs::file_size(p_unclean);
+        CHECK(sz > 64);
+        fs::resize_file(p_unclean, sz - 32);
+        CanLogFileReader ru1;
+        CanLogFileReader ru2;
+        CHECK(ru1.open(p_unclean).empty());
+        CHECK(ru2.open(p_unclean).empty());
+        CHECK(!ru1.summary().retention.clean_close);
+        CHECK(ru1.summary().retention.dropped_frames > 0);
+        const CanDiffResult du = diff_can_logs(ru1, ru2, opt_after);
+        CHECK(!du.identical);
+        CHECK(du.requested_evicted_before);
+        CHECK(du.requested_evicted_after);
+    }
+}

@@ -579,3 +579,170 @@ def test_can_log_sidecar_lifecycle_caching_and_eviction() -> None:
         timelines.remove_all()
     assert timelines._can_readers == {}
 
+
+def test_timelines_query_can_log_releases_global_lock_during_disk_io(monkeypatch) -> None:
+    """Narrowed Timelines._lock must not block metadata lookups or other runs during slow .canlog I/O."""
+    import threading
+
+    from vehicle_sil_control.can_log import CanLogReader
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    timelines = Timelines(kept=4)
+    try:
+        for rid, can_id in (("run-1", 0x101), ("run-2", 0x202)):
+            p = timelines.new_file()
+            c = can_log_path_for(p)
+            p.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
+            _write_minimal_canlog(c, [(1_000_000, 0, can_id, 2, b"\xAA\xBB")])
+            assert timelines.finish(rid, p, True, f"{rid}.yaml") is True
+
+        # Prime run-1 reader, then pause inside run-1's buckets() to simulate a long disk scan.
+        assert timelines.query_can_log("run-1", "summary") is not None
+        entered = threading.Event()
+        release = threading.Event()
+        orig_buckets = CanLogReader.buckets
+
+        def slow_buckets(self, *args, **kwargs):
+            if self.path == timelines.can_log_path("run-1"):
+                entered.set()
+                assert release.wait(timeout=5.0), "timed out waiting for non-blocking checks"
+            return orig_buckets(self, *args, **kwargs)
+
+        monkeypatch.setattr(CanLogReader, "buckets", slow_buckets)
+
+        result_holder: list[dict | None] = []
+        err_holder: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                result_holder.append(timelines.query_can_log("run-1", "buckets", bucket_count=4))
+            except BaseException as exc:  # pragma: no cover
+                err_holder.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        assert entered.wait(timeout=5.0), "slow buckets did not start"
+
+        try:
+            # While run-1 is inside disk I/O, Timelines._lock MUST be free for metadata and other runs.
+            assert timelines.file_of("run-2") is not None
+            assert timelines.can_log_path("run-2") is not None
+            _ = timelines.new_file()
+            r2 = timelines.query_can_log("run-2", "query", limit=10)
+            assert r2 is not None and [it["id"] for it in r2["items"]] == [0x202]
+            r2_b = timelines.query_can_log("run-2", "buckets", bucket_count=4)
+            assert r2_b is not None and sum(b["count"] for b in r2_b["buckets"]) == 1
+        finally:
+            release.set()
+            t.join(timeout=5.0)
+
+        assert not err_holder, err_holder
+        assert len(result_holder) == 1 and result_holder[0] is not None
+        assert sum(b["count"] for b in result_holder[0]["buckets"]) == 1
+
+        # Concurrent eviction while a reader is busy waits cleanly on the per-reader lock before closing.
+        evict_entered = threading.Event()
+        evict_release = threading.Event()
+
+        def slow_buckets_for_evict(self, *args, **kwargs):
+            if self.path == timelines.can_log_path("run-1"):
+                evict_entered.set()
+                assert evict_release.wait(timeout=5.0)
+            return orig_buckets(self, *args, **kwargs)
+
+        monkeypatch.setattr(CanLogReader, "buckets", slow_buckets_for_evict)
+        evict_res: list[dict | None] = []
+        t2 = threading.Thread(target=lambda: evict_res.append(timelines.query_can_log("run-1", "buckets", bucket_count=2)))
+        t2.start()
+        assert evict_entered.wait(timeout=5.0)
+        # Trigger removal in background thread while t2 holds entry.lock, then release t2.
+        t_rm = threading.Thread(target=timelines.remove_all)
+        t_rm.start()
+        evict_release.set()
+        t2.join(timeout=5.0)
+        t_rm.join(timeout=5.0)
+        assert len(evict_res) == 1 and evict_res[0] is not None
+    finally:
+        timelines.remove_all()
+
+
+def test_timelines_query_can_log_handles_concurrent_eviction_before_open(monkeypatch) -> None:
+    """Evicting and unlinking a run between _lock release and CanLogReader(path) must return None, not 500."""
+    from vehicle_sil_control.can_log import CanLogReader
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    timelines = Timelines(kept=1)
+    try:
+        p1 = timelines.new_file()
+        c1 = can_log_path_for(p1)
+        p1.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
+        _write_minimal_canlog(c1, [(1_000_000, 0, 0x101, 2, b"\xAA\xBB")])
+        assert timelines.finish("run-1", p1, True, "run-1.yaml") is True
+
+        orig_init = CanLogReader.__init__
+        fired = False
+
+        def evict_then_init(self, path, *args, **kwargs):
+            nonlocal fired
+            if not fired and path == c1:
+                fired = True
+                # Simulate another run finishing & evicting run-1 (unlinking c1) right before open().
+                p2 = timelines.new_file()
+                c2 = can_log_path_for(p2)
+                p2.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
+                _write_minimal_canlog(c2, [(2_000_000, 0, 0x202, 2, b"\xCC\xDD")])
+                assert timelines.finish("run-2", p2, True, "run-2.yaml") is True
+                assert not c1.exists()
+            return orig_init(self, path, *args, **kwargs)
+
+        monkeypatch.setattr(CanLogReader, "__init__", evict_then_init)
+        assert timelines.query_can_log("run-1", "summary") is None
+        assert fired is True
+        # run-2 remains cleanly queryable (including latest).
+        s2 = timelines.query_can_log("run-2", "summary")
+        assert s2 is not None and s2["retention"]["total_frames"] == 1
+        l2 = timelines.query_can_log("run-2", "latest")
+        assert l2 is not None and [e["latest"]["id"] for e in l2["entries"]] == [0x202]
+    finally:
+        timelines.remove_all()
+
+
+def test_query_inline_timeline_delegates_to_timeline_can_methods(tmp_path: Path) -> None:
+    from vehicle_sil_gui.run_manager import RunManager
+
+    tl_path = tmp_path / "inline.timeline.json"
+    tl_path.write_text(
+        json.dumps(
+            {
+                "vehicle_sil_timeline": 2,
+                "vehicle_sil": "0.1.0",
+                "file": "sim.yaml",
+                "variant": None,
+                "params": [],
+                "time_step_ms": 5,
+                "scenario": None,
+                "recorded_to_ms": 100,
+                "variables": [],
+                "steps": [],
+                "series": [],
+                "lines": [],
+                "findings": [],
+                "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": [], "can_dropped": []},
+                "can_frames": [
+                    {"at_ms": 10.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 2, "data": "0102"},
+                    {"at_ms": 20.0, "network": "CAN1", "id": 0x0CF00400, "extended": True, "dlc": 8, "data": "11" * 8},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = RunManager._query_inline_timeline(tl_path, "summary", {})
+    assert summary["retention"]["total_frames"] == 2
+    frames = RunManager._query_inline_timeline(tl_path, "query", {"pgns": [0xF004], "limit": 10})
+    assert [it["id"] for it in frames["items"]] == [0x0CF00400]
+    buckets = RunManager._query_inline_timeline(tl_path, "buckets", {"bucket_count": 4, "networks": ["CAN0"]})
+    assert sum(b["count"] for b in buckets["buckets"]) == 1
+    latest = RunManager._query_inline_timeline(tl_path, "latest", {})
+    assert [e["latest"]["id"] for e in latest["entries"]] == [0x100, 0x0CF00400]
+
+

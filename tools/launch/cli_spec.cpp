@@ -23,6 +23,7 @@ constexpr const char* kTopLevelHelp =
     "  serve <file>        Stay running for <file> and execute runs from stdin JSON commands (NDJSON events)\n"
     "  connections <file>  List real-bus targets for each network of <file> on this computer\n"
     "  monitor             Attach passively to an external loopback SIL Kit registry and monitor CAN traffic\n"
+    "  can-log <action>    Inspect, query, bucket, summarize, or diff offline .canlog v1 files\n"
     "  version             Print vehicle_sil_launch version (--json: also formats and features)\n"
     "\n"
     "Run 'vehicle_sil_launch <command> --help' for command-specific options and examples.\n"
@@ -273,6 +274,44 @@ constexpr const char* kMonitorHelp =
     "\n"
     "Exit codes: 0 stopped/completed, 3 registry connect/runtime error, 4 usage error, 130 interrupted\n";
 
+constexpr const char* kCanLogHelp =
+    "Usage: vehicle_sil_launch can-log summary <file> [--json]\n"
+    "       vehicle_sil_launch can-log query <file> [options] [--json]\n"
+    "       vehicle_sil_launch can-log buckets <file> [options] [--json]\n"
+    "       vehicle_sil_launch can-log stats <file> [--max-ids <n>] [--json]\n"
+    "       vehicle_sil_launch can-log diff <file1> <file2> [--from-ns <ns>] [--to-ns <ns>] [--max-diffs <n>] [--json]\n"
+    "\n"
+    "Inspect, query, aggregate, and compare offline binary .canlog v1 files using C++ CanLogFileReader.\n"
+    "\n"
+    "Filter options (query, buckets):\n"
+    "  --network <name>                    Filter by CAN network name (repeatable)\n"
+    "  --can-id <id>                       Filter by CAN ID in decimal or 0x hex (repeatable)\n"
+    "  --extended[=true|false]             Filter by 29-bit extended vs 11-bit standard frames\n"
+    "  --rtr[=true|false]                  Filter by RTR flag\n"
+    "  --fd[=true|false]                   Filter by CAN FD flag\n"
+    "  --pgn <pgn>                         Filter by 18-bit J1939 PGN (decimal or 0x hex; repeatable)\n"
+    "  --sa <sa>                           Filter by J1939 source address 0..255 (repeatable)\n"
+    "  --da <da>                           Filter by J1939 PDU1 destination address 0..255 (repeatable)\n"
+    "  --da-kind specific|global|none      Filter by J1939 DA kind\n"
+    "  --from-ns <ns>                      Lower virtual timestamp bound in nanoseconds (query, buckets, diff)\n"
+    "  --to-ns <ns>                        Upper virtual timestamp bound in nanoseconds (query, buckets, diff)\n"
+    "\n"
+    "Paging & aggregation options:\n"
+    "  --direction forward|backward        Scan direction for query (default: forward; items always ascending)\n"
+    "  --after-seq <seq>                   Return frames/buckets strictly after frame_seq <seq> (query, buckets)\n"
+    "  --before-seq <seq>                  Return frames strictly before frame_seq <seq> (query)\n"
+    "  --limit <n>                         Max frames to return for query (0..2000; default: 500)\n"
+    "  --scan-limit-chunks <n>             Max decoded chunks per call (0..256; query default 64, buckets 256)\n"
+    "  --bucket-count <n>                  Number of equal-width time buckets (1..500; default: 120)\n"
+    "  --exact[=true|false]                Force exact per-frame decoding in buckets\n"
+    "  --max-ids <n>                       Cap by_id/by_standard_id/by_pgn items in stats output\n"
+    "  --max-diffs <n>                     Cap only_before/only_after items in diff output (default: 20)\n"
+    "  --json[=true|false]                 Write structured JSON to stdout\n"
+    "  --help, -h                          Show this help\n"
+    "\n"
+    "Exit codes: 0 ok, 3 unreadable/corrupt file, 4 usage error\n"
+    "Docs: docs/timeline.md, docs/control-api.md\n";
+
 constexpr const char* kVersionHelp =
     "Usage: vehicle_sil_launch version [--json]\n"
     "       vehicle_sil_launch --version [--json]\n"
@@ -313,6 +352,10 @@ std::optional<Subcommand> parse_subcommand(std::string_view token)
     {
         return Subcommand::Monitor;
     }
+    if (token == "can-log")
+    {
+        return Subcommand::CanLog;
+    }
     if (token == "version")
     {
         return Subcommand::Version;
@@ -335,6 +378,7 @@ launch::CommandKind command_kind(Subcommand subcommand)
         return launch::CommandKind::Monitor;
     case Subcommand::None:
     case Subcommand::Check:
+    case Subcommand::CanLog:
     case Subcommand::Version:
         return launch::CommandKind::Check;
     }
@@ -357,6 +401,8 @@ std::string_view usage_hint(Subcommand subcommand)
         return "usage: vehicle_sil_launch connections [options] [--] <file> (see 'vehicle_sil_launch connections --help')";
     case Subcommand::Monitor:
         return "usage: vehicle_sil_launch monitor --registry <uri> --network <name>... [options] (see 'vehicle_sil_launch monitor --help')";
+    case Subcommand::CanLog:
+        return "usage: vehicle_sil_launch can-log <summary|query|buckets|stats|diff> [options] [--] <file> [<file2>] (see 'vehicle_sil_launch can-log --help')";
     case Subcommand::Version:
         return "usage: vehicle_sil_launch version [--json] (see 'vehicle_sil_launch version --help')";
     case Subcommand::None:
@@ -381,6 +427,8 @@ const char* help_text(Subcommand subcommand, bool control_server_enabled)
         return kConnectionsHelp;
     case Subcommand::Monitor:
         return kMonitorHelp;
+    case Subcommand::CanLog:
+        return kCanLogHelp;
     case Subcommand::Version:
         return kVersionHelp;
     case Subcommand::None:
@@ -434,6 +482,12 @@ CommandSpec command_spec(Subcommand subcommand)
     static constexpr std::string_view kMonitorFlags[] = {"json", "stdin-commands"};
     static constexpr std::string_view kMonitorRepeatable[] = {"network"};
 
+    static constexpr std::string_view kCanLogValues[] = {
+        "da-kind", "from-ns", "to-ns", "direction", "after-seq", "before-seq",
+        "limit", "scan-limit-chunks", "bucket-count", "max-ids", "max-diffs"};
+    static constexpr std::string_view kCanLogFlags[] = {"json", "extended", "rtr", "fd", "exact"};
+    static constexpr std::string_view kCanLogRepeatable[] = {"network", "can-id", "pgn", "sa", "da"};
+
     switch (subcommand)
     {
     case Subcommand::Check:
@@ -448,6 +502,8 @@ CommandSpec command_spec(Subcommand subcommand)
         return {kConnectionsValues, kConnectionsFlags, kConnectionsRepeatable};
     case Subcommand::Monitor:
         return {kMonitorValues, kMonitorFlags, kMonitorRepeatable};
+    case Subcommand::CanLog:
+        return {kCanLogValues, kCanLogFlags, kCanLogRepeatable};
     case Subcommand::Version:
     case Subcommand::None:
         return {{}, {}, {}};

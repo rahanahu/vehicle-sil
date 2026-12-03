@@ -41,8 +41,12 @@ from vehicle_sil_control.can_log import (  # noqa: E402
     FRAME_FLAG_RTR,
     CanLogError,
     CanLogReader,
+    NormalizedCanFilter,
     can_log_path_for,
+    decode_j1939_id,
+    diff_can_logs,
     id_bloom_bits,
+    normalize_can_filter_args,
     pgn_bloom_bits,
     splitmix64,
 )
@@ -818,7 +822,7 @@ class CanLogUnitTest(unittest.TestCase):
             ]
             p_260 = write_test_canlog(pathlib.Path(tmp) / "c260.canlog", ["CAN0"], c260)
             with CanLogReader(p_260) as r:
-                b_260 = r.buckets(bucket_count=10, exact=True)
+                b_260 = r.buckets(bucket_count=10, exact=True, use_cpp=False)
                 self.assertFalse(b_260["complete"])
                 self.assertEqual(b_260["cursor_seq"], 256)
                 self.assertEqual(sum(x["count"] for x in b_260["buckets"]), 256)
@@ -914,6 +918,429 @@ class CanLogUnitTest(unittest.TestCase):
                 self.assertEqual(from_inline["entries"][0]["prev_data"], "01")
                 self.assertEqual(from_inline["entries"][0]["count"], 2)
                 self.assertAlmostEqual(from_inline["entries"][0]["last_interval_ms"], 4.0)
+
+    def test_decode_j1939_id_and_canonical_filter_normalizer(self) -> None:
+        # PDU2 (PF >= 240, including PS == 0xFF) has da=None and da_kind="none".
+        eec1 = decode_j1939_id(0x0CF00400)
+        self.assertEqual(eec1["pgn"], 0x0F004)
+        self.assertEqual(eec1["pgn_hex"], "0xF004")
+        self.assertEqual(eec1["sa"], 0x00)
+        self.assertIsNone(eec1["da"])
+        self.assertEqual(eec1["da_kind"], "none")
+
+        pdu2_ff = decode_j1939_id(0x18FEFF05)
+        self.assertEqual(pdu2_ff["pgn"], 0x0FEFF)
+        self.assertIsNone(pdu2_ff["da"])
+        self.assertEqual(pdu2_ff["da_kind"], "none")
+
+        # PDU1 specific vs global.
+        spec = decode_j1939_id(0x18EF2110)
+        self.assertEqual((spec["pgn"], spec["da"], spec["sa"], spec["da_kind"]), (0xEF00, 0x21, 0x10, "specific"))
+        glob = decode_j1939_id(0x18EFFF10)
+        self.assertEqual((glob["pgn"], glob["da"], glob["sa"], glob["da_kind"]), (0xEF00, 0xFF, 0x10, "global"))
+
+        # Single canonical normalizer validates plural/singular and respects custom error_cls.
+        nf = normalize_can_filter_args(
+            networks=["CAN_B", "CAN_A", "CAN_A"],
+            can_ids=[0x200, 0x100, 0x100],
+            pgn=0xF004,
+            sa=0x00,
+            from_ms=12.5,
+            to_ms=25.0,
+        )
+        self.assertIsInstance(nf, NormalizedCanFilter)
+        self.assertEqual(nf.networks, frozenset({"CAN_B", "CAN_A"}))
+        self.assertEqual(nf.can_ids, frozenset({0x200, 0x100}))
+        self.assertEqual(nf.pgns, frozenset({0xF004}))
+        self.assertEqual(nf.sas, frozenset({0x00}))
+        self.assertEqual(nf.from_ns, 12_500_000)
+        self.assertEqual(nf.to_ns, 25_000_000)
+
+        class _CustomErr(ValueError):
+            pass
+
+        with self.assertRaises(_CustomErr):
+            normalize_can_filter_args(network="CAN_A", networks=["CAN_B"], error_cls=_CustomErr)
+        with self.assertRaises(_CustomErr):
+            normalize_can_filter_args(from_ms=1.0, from_ns=1000, error_cls=_CustomErr)
+        # Contradictory da + da_kind marks filter impossible without raising; invalid da_kind raises error_cls.
+        nf_imp = normalize_can_filter_args(da=0x21, da_kind="global", error_cls=_CustomErr)
+        self.assertTrue(nf_imp.impossible)
+        with self.assertRaises(_CustomErr):
+            normalize_can_filter_args(da_kind="bogus", error_cls=_CustomErr)  # type: ignore[arg-type]
+        with self.assertRaises(_CustomErr):
+            normalize_can_filter_args(extended="yes", error_cls=_CustomErr)  # type: ignore[arg-type]
+
+    def test_zero_dict_stats_and_diff_over_264_chunks_and_evicted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # 270 chunks (> 256 cap!) with mixed standard + J1939 PDU1/PDU2 frames.
+            chunks_270: list[list[_RawFrame]] = []
+            for c in range(270):
+                t = (c + 1) * 1_000_000
+                if c % 3 == 0:
+                    fr = _RawFrame(at_ns=t, net_idx=0, can_id=0x0CF00400, extended=True, dlc=8, data=b"\x11" * 8)
+                elif c % 3 == 1:
+                    fr = _RawFrame(at_ns=t, net_idx=0, can_id=0x18EF2110, extended=True, dlc=8, data=b"\x22" * 8)
+                else:
+                    fr = _RawFrame(at_ns=t, net_idx=1, can_id=0x123, extended=False, dlc=4, data=b"\xAA\xBB\xCC\xDD")
+                chunks_270.append([fr])
+
+            p_270 = write_test_canlog(tmp_dir / "c270.canlog", ["J1939_CAN", "AUX_CAN"], chunks_270)
+            with CanLogReader(p_270) as r:
+                self.assertEqual(r.chunk_count, 270)
+                st = r.stats(use_cpp=False)
+                self.assertTrue(st["complete"])
+                self.assertEqual(st["scanned_chunks"], 270)
+                self.assertEqual(st["scanned_frames"], 270)
+                self.assertEqual(st["by_network"], {"J1939_CAN": 180, "AUX_CAN": 90})
+                self.assertEqual(st["by_id"]["total"], 3)
+                self.assertEqual(len(st["by_id"]["items"]), 3)
+                self.assertEqual(st["by_pgn"]["total"], 2)
+                pgns = {x["pgn"]: x for x in st["by_pgn"]["items"]}
+                self.assertEqual(pgns[0xF004]["count"], 90)
+                self.assertEqual(pgns[0xF004]["sources"], ["0x00"])
+                self.assertEqual(pgns[0xEF00]["count"], 90)
+                self.assertEqual(pgns[0xEF00]["sources"], ["0x10"])
+
+                # max_ids truncation
+                st_trunc = r.stats(max_ids=1, use_cpp=False)
+                self.assertEqual(len(st_trunc["by_id"]["items"]), 1)
+                self.assertEqual(len(st_trunc["by_pgn"]["items"]), 1)
+                self.assertEqual(st_trunc["by_id"]["total"], 3)
+                self.assertEqual(st_trunc["by_pgn"]["total"], 2)
+                self.assertTrue(st_trunc["by_id"]["truncated"])
+                self.assertTrue(st_trunc["by_pgn"]["truncated"])
+
+                # 270-chunk self-diff MUST return identical=True with 100% fast-skipped chunks!
+                d_self = diff_can_logs(r, r, use_cpp=False)
+                self.assertTrue(d_self["identical"])
+                self.assertEqual(d_self["total_before"], 0)
+                self.assertEqual(d_self["total_after"], 0)
+                self.assertEqual(d_self["fast_skipped_chunks"], 270)
+                self.assertEqual(d_self["scanned_chunks_before"], 0)
+                self.assertEqual(d_self["scanned_chunks_after"], 0)
+                self.assertFalse(d_self["requested_evicted_before"])
+                self.assertFalse(d_self["requested_evicted_after"])
+
+            # Reversed network table order with identical logical frames -> identical=True.
+            chunks_rev = [
+                [
+                    _RawFrame(
+                        at_ns=fr.at_ns,
+                        net_idx=1 - fr.net_idx,
+                        can_id=fr.can_id,
+                        extended=fr.extended,
+                        dlc=fr.dlc,
+                        data=fr.data,
+                    )
+                    for fr in ch
+                ]
+                for ch in chunks_270[:12]
+            ]
+            p_fwd = write_test_canlog(tmp_dir / "fwd.canlog", ["J1939_CAN", "AUX_CAN"], chunks_270[:12])
+            p_rev = write_test_canlog(tmp_dir / "rev.canlog", ["AUX_CAN", "J1939_CAN"], chunks_rev)
+            with CanLogReader(p_fwd) as rf, CanLogReader(p_rev) as rr:
+                d_rev = diff_can_logs(rf, rr, use_cpp=False)
+                self.assertTrue(d_rev["identical"])
+                self.assertEqual(d_rev["total_before"], 0)
+                self.assertEqual(d_rev["total_after"], 0)
+
+            # Diverging multi-chunk diff (tests suffix-min watermark flushing + max_diffs + time bounds).
+            chunks_mod = [list(ch) for ch in chunks_270[:12]]
+            chunks_mod[5] = [_RawFrame(at_ns=6_000_000, net_idx=1, can_id=0x123, dlc=4, data=b"\xDE\xAD\xBE\xEF")]
+            chunks_mod[9] = [_RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x0CF00400, extended=True, dlc=8, data=b"\x99" * 8)]
+            p_mod = write_test_canlog(tmp_dir / "mod.canlog", ["J1939_CAN", "AUX_CAN"], chunks_mod)
+            with CanLogReader(p_fwd) as rf, CanLogReader(p_mod) as rm:
+                d_mod = diff_can_logs(rf, rm, max_diffs=1, use_cpp=False)
+                self.assertFalse(d_mod["identical"])
+                self.assertEqual(d_mod["total_before"], 2)
+                self.assertEqual(d_mod["total_after"], 2)
+                self.assertEqual(len(d_mod["only_before"]), 1)
+                self.assertEqual(len(d_mod["only_after"]), 1)
+                self.assertEqual(d_mod["only_before"][0]["at_ns"], 6_000_000)
+                self.assertEqual(d_mod["only_after"][0]["data"], "DEADBEEF")
+                self.assertGreaterEqual(d_mod["fast_skipped_chunks"], 10)
+
+                d_win = diff_can_logs(rf, rm, from_ns=1_000_000, to_ns=5_000_000, use_cpp=False)
+                self.assertTrue(d_win["identical"])
+                self.assertEqual(d_win["total_before"], 0)
+                self.assertEqual(d_win["total_after"], 0)
+
+            # Evicted .canlog self-diff MUST force identical=False!
+            p_ev = write_test_canlog(
+                tmp_dir / "evicted.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+                first_seq=11,
+                total_frames=11,
+                net_drops=[(11, 10, 0, 1_000_000, 50_000_000)],
+            )
+            with CanLogReader(p_ev) as rev:
+                d_ev = diff_can_logs(rev, rev, use_cpp=False)
+                self.assertFalse(d_ev["identical"])
+                self.assertTrue(d_ev["requested_evicted_before"])
+                self.assertTrue(d_ev["requested_evicted_after"])
+                self.assertEqual(d_ev["only_before"], [])
+                self.assertEqual(d_ev["only_after"], [])
+
+                # Restricting from_ns strictly past dropped_before_ns avoids evicted region -> identical=True.
+                d_ev_after = diff_can_logs(rev, rev, from_ns=50_000_001, use_cpp=False)
+                self.assertTrue(d_ev_after["identical"])
+                self.assertFalse(d_ev_after["requested_evicted_before"])
+                self.assertFalse(d_ev_after["requested_evicted_after"])
+
+            # Unclean-close evicted .canlog with oldest_at_ns == 0 MUST force identical=False even with from_ns=0.
+            p_ev_unclean = write_test_canlog(
+                tmp_dir / "evicted_unclean.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=0, net_idx=0, can_id=0x100, data=b"\x01")]],
+                first_seq=78,
+                total_frames=80,
+                write_footer=False,
+            )
+            with CanLogReader(p_ev_unclean) as rev_u:
+                self.assertFalse(rev_u.clean_close)
+                d_ev_u = diff_can_logs(rev_u, rev_u, from_ns=0, to_ns=100_000_000, use_cpp=False)
+                self.assertFalse(d_ev_u["identical"])
+                self.assertTrue(d_ev_u["requested_evicted_before"])
+                self.assertTrue(d_ev_u["requested_evicted_after"])
+
+    def test_cpp_cli_accelerator_parity_and_transparent_fallback(self) -> None:
+        # Locate built vehicle_sil_launch binary if available in the repo build tree.
+        candidates = [
+            _REPO_ROOT / "build" / "linux-gcc-debug" / "tools" / "launch" / "vehicle_sil_launch",
+            _REPO_ROOT / "build" / "linux-gcc-release" / "tools" / "launch" / "vehicle_sil_launch",
+            _REPO_ROOT / "build" / "linux-clang-debug" / "tools" / "launch" / "vehicle_sil_launch",
+        ]
+        cli_bin = next((c for c in candidates if c.is_file() and os.access(c, os.X_OK)), None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            chunks_a = [
+                [
+                    _RawFrame(at_ns=(c * 10 + i) * 1_000_000, net_idx=i & 1, can_id=0x0CF00400 if i & 1 == 0 else 0x123,
+                              extended=(i & 1 == 0), dlc=4, data=bytes([c & 0xFF, i, 0xAA, 0xBB]))
+                    for i in range(4)
+                ]
+                for c in range(40)
+            ]
+            chunks_b = [list(ch) for ch in chunks_a]
+            chunks_b[17][2] = _RawFrame(at_ns=172_000_000, net_idx=0, can_id=0x0CF00400, extended=True, dlc=4, data=b"\xDE\xAD\xBE\xEF")
+            pa = write_test_canlog(tmp_dir / "a.canlog", ["J1939_CAN", "AUX_CAN"], chunks_a)
+            pb = write_test_canlog(tmp_dir / "b.canlog", ["J1939_CAN", "AUX_CAN"], chunks_b)
+
+            # Fallback when VEHICLE_SIL_LAUNCH points to a nonexistent path.
+            old_env = os.environ.get("VEHICLE_SIL_LAUNCH")
+            try:
+                os.environ["VEHICLE_SIL_LAUNCH"] = str(tmp_dir / "no_such_launcher")
+                self.assertIsNone(can_log.find_can_log_cli())
+                with CanLogReader(pa) as ra:
+                    st_fb = ra.stats(use_cpp=True)
+                    self.assertEqual(st_fb["scanned_frames"], 160)
+                    b_fb = ra.buckets(bucket_count=8, exact=True, use_cpp=True)
+                    self.assertEqual(sum(x["count"] for x in b_fb["buckets"]), 160)
+
+                if cli_bin is not None:
+                    os.environ["VEHICLE_SIL_LAUNCH"] = str(cli_bin)
+                    found = can_log.find_can_log_cli()
+                    self.assertEqual(found, str(cli_bin))
+                    with CanLogReader(pa) as ra, CanLogReader(pb) as rb:
+                        self.assertEqual(ra.stats(use_cpp=True), ra.stats(use_cpp=False))
+                        self.assertEqual(
+                            ra.buckets(bucket_count=8, exact=True, network="J1939_CAN", use_cpp=True),
+                            ra.buckets(bucket_count=8, exact=True, network="J1939_CAN", use_cpp=False),
+                        )
+                        self.assertEqual(
+                            diff_can_logs(ra, ra, use_cpp=True),
+                            diff_can_logs(ra, ra, use_cpp=False),
+                        )
+                        self.assertEqual(
+                            diff_can_logs(ra, rb, max_diffs=5, use_cpp=True),
+                            diff_can_logs(ra, rb, max_diffs=5, use_cpp=False),
+                        )
+
+                    # Unclean-close parity: C++ forward recovery matches Python per-network total_frames & stats.
+                    p_unclean = write_test_canlog(
+                        tmp_dir / "unclean.canlog", ["J1939_CAN", "AUX_CAN"], chunks_a[:4], write_footer=False
+                    )
+                    with CanLogReader(p_unclean) as ru:
+                        self.assertFalse(ru.clean_close)
+                        st_cpp = ru.stats(use_cpp=True)
+                        st_py = ru.stats(use_cpp=False)
+                        self.assertEqual(st_cpp, st_py)
+                        self.assertEqual(st_cpp["networks"][0]["total_frames"], 8)
+                        self.assertEqual(st_cpp["networks"][1]["total_frames"], 8)
+
+                    # Leading-dash filenames and leading-dash network names pass cleanly via '--' and '--network='.
+                    p_dash = write_test_canlog(tmp_dir / "-dash.canlog", ["-BUS", "CAN1"], chunks_a[:4])
+                    with CanLogReader(p_dash) as rd:
+                        self.assertEqual(rd.stats(use_cpp=True), rd.stats(use_cpp=False))
+                        self.assertEqual(
+                            rd.buckets(bucket_count=4, exact=True, network="-BUS", use_cpp=True),
+                            rd.buckets(bucket_count=4, exact=True, network="-BUS", use_cpp=False),
+                        )
+                        self.assertEqual(
+                            diff_can_logs(rd, rd, use_cpp=True),
+                            diff_can_logs(rd, rd, use_cpp=False),
+                        )
+
+                    # B1 parity: unclean-close evicted .canlog with oldest_at_ns == 0 forces identical=False in C++ & Python.
+                    p_ev_u = write_test_canlog(
+                        tmp_dir / "ev_unclean_cpp.canlog",
+                        ["CAN0"],
+                        [[_RawFrame(at_ns=0, net_idx=0, can_id=0x100, data=b"\x01")]],
+                        first_seq=78,
+                        total_frames=80,
+                        write_footer=False,
+                    )
+                    with CanLogReader(p_ev_u) as reu:
+                        du_cpp = diff_can_logs(reu, reu, from_ns=0, to_ns=100_000_000, use_cpp=True)
+                        du_py = diff_can_logs(reu, reu, from_ns=0, to_ns=100_000_000, use_cpp=False)
+                        self.assertEqual(du_cpp, du_py)
+                        self.assertFalse(du_cpp["identical"])
+                        self.assertTrue(du_cpp["requested_evicted_before"])
+                        self.assertTrue(du_cpp["requested_evicted_after"])
+
+                    # B2: relative path survives os.chdir(), and os.replace() falls back to the opened fd cleanly.
+                    sub_a = tmp_dir / "sub_a"
+                    sub_b = tmp_dir / "sub_b"
+                    sub_a.mkdir()
+                    sub_b.mkdir()
+                    p_rel_target = write_test_canlog(
+                        sub_a / "rel.canlog",
+                        ["CAN0"],
+                        [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x111, data=b"\x11")] for _ in range(70)],
+                    )
+                    p_replacement = write_test_canlog(
+                        sub_a / "replacement.canlog",
+                        ["CAN0"],
+                        [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x777, data=b"\x77")] for _ in range(70)],
+                    )
+                    orig_cwd = os.getcwd()
+                    try:
+                        os.chdir(sub_a)
+                        with CanLogReader("rel.canlog") as r_rel:
+                            os.chdir(sub_b)
+                            # After chdir, resolved path still points to sub_a/rel.canlog -> C++ CLI works!
+                            self.assertIsNotNone(r_rel._cli_path_if_unchanged())
+                            st_rel_cpp = r_rel.stats(use_cpp=True)
+                            st_rel_py = r_rel.stats(use_cpp=False)
+                            self.assertEqual(st_rel_cpp, st_rel_py)
+                            self.assertEqual([x["id"] for x in st_rel_cpp["by_id"]["items"]], [0x111])
+                            self.assertEqual(
+                                r_rel.buckets(bucket_count=4, exact=True, use_cpp=True),
+                                r_rel.buckets(bucket_count=4, exact=True, use_cpp=False),
+                            )
+
+                            # After atomic os.replace(), fstat != stat -> falls back to opened fd (0x111, NOT 0x777)!
+                            os.replace(p_replacement, p_rel_target)
+                            self.assertIsNone(r_rel._cli_path_if_unchanged())
+                            st_after_auto = r_rel.stats()
+                            self.assertEqual([x["id"] for x in st_after_auto["by_id"]["items"]], [0x111])
+                            st_after_cpp = r_rel.stats(use_cpp=True)
+                            self.assertEqual([x["id"] for x in st_after_cpp["by_id"]["items"]], [0x111])
+                            self.assertTrue(diff_can_logs(r_rel, r_rel)["identical"])
+                    finally:
+                        os.chdir(orig_cwd)
+            finally:
+                if old_env is None:
+                    os.environ.pop("VEHICLE_SIL_LAUNCH", None)
+                else:
+                    os.environ["VEHICLE_SIL_LAUNCH"] = old_env
+
+    def test_grpc_helpers_stdlib_only_converters(self) -> None:
+        from types import SimpleNamespace
+        from vehicle_sil_control import grpc_helpers
+
+        class _FakeFilter:
+            def __init__(self, **kw: Any) -> None:
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+        class _FakePb:
+            CanFilter = _FakeFilter
+
+        flt = grpc_helpers.build_can_filter_proto(
+            _FakePb,
+            networks=("CAN_A",),
+            can_ids=(0x100,),
+            extended=True,
+            rtr=False,
+            fd=True,
+            pgns=(0xF004,),
+            sas=(0x00,),
+            das=(0xFF,),
+            da_kind="global",
+            from_ns=1_000_000,
+            to_ns=2_000_000,
+        )
+        self.assertEqual(flt.networks, ["CAN_A"])
+        self.assertEqual(flt.can_ids, [0x100])
+        self.assertTrue(flt.extended)
+        self.assertFalse(flt.rtr)
+        self.assertTrue(flt.fd)
+        self.assertEqual(flt.da_kind, "global")
+        self.assertEqual(flt.from_ns, 1_000_000)
+        self.assertEqual(flt.to_ns, 2_000_000)
+
+        class _FakeProto:
+            def __init__(self, present: set[str], **kw: Any) -> None:
+                self._present = present
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+            def HasField(self, name: str) -> bool:
+                return name in self._present
+
+        ret_pb = _FakeProto(
+            {"oldest_at_ns", "latest_at_ns"},
+            available=True,
+            recording=False,
+            closed=True,
+            clean_close=True,
+            max_bytes=1024,
+            retained_bytes=128,
+            chunk_count=1,
+            total_frames=2,
+            retained_frames=2,
+            dropped_frames=0,
+            untimed_dropped=0,
+            oldest_seq=1,
+            latest_seq=2,
+            oldest_at_ns=1_000_000,
+            latest_at_ns=2_000_000,
+        )
+        ret = grpc_helpers.can_retention_from_proto(ret_pb)
+        self.assertEqual(ret["total_frames"], 2)
+        self.assertEqual(ret["oldest_at_ns"], 1_000_000)
+
+        fr_pb = SimpleNamespace(
+            seq=1,
+            at_ns=1_000_000,
+            net_idx=0,
+            id=0x0CF00400,
+            flags=1,  # extended
+            dlc=8,
+            data=b"\x01\x02\x03\x04\x05\x06\x07\x08",
+        )
+        q_pb = _FakeProto(
+            {"retention", "cursor_seq"},
+            retention=ret_pb,
+            networks=["J1939_CAN"],
+            items=[fr_pb],
+            has_more=True,
+            scan_limited=False,
+            cursor_seq=1,
+            scanned_chunks=1,
+            skipped_chunks=0,
+            total_chunks_in_range=1,
+            requested_evicted=False,
+        )
+        q_dict = grpc_helpers.can_frames_from_proto(q_pb)
+        self.assertEqual(q_dict["items"][0]["network"], "J1939_CAN")
+        self.assertEqual(q_dict["items"][0]["j1939"]["pgn"], 0xF004)
+        self.assertEqual(q_dict["cursor_seq"], 1)
 
 
 if __name__ == "__main__":

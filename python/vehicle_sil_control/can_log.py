@@ -11,11 +11,16 @@ Uses only the Python standard library (safe under ``python -S``).
 from __future__ import annotations
 
 import bisect
+from collections import Counter
 import dataclasses
+import json
 import math
 import os
 import pathlib
+import shutil
 import struct
+import subprocess
+import threading
 import zlib
 from typing import Any, BinaryIO, Literal, Sequence, Union
 
@@ -109,6 +114,21 @@ def _decode_j1939_id(can_id: int) -> dict[str, Any]:
     }
 
 
+def decode_j1939_id(can_id: int) -> dict[str, Any]:
+    """Decode a 29-bit extended CAN identifier into priority, PGN, SA, DA, DA kind, and PDU1 flag.
+
+    Performs pure bit-field extraction on the 29-bit integer ``can_id`` (0..0x1FFFFFFF):
+    bits 28..26 = priority, bit 25 = EDP, bit 24 = DP, bits 23..16 = PF, bits 15..8 = PS,
+    bits 7..0 = SA. When ``PF < 240`` (``pdu1=True``), ``da = PS``, ``da_hex = f"0x{PS:02X}"``,
+    ``da_kind`` is ``"global"`` if ``PS == 0xFF`` else ``"specific"``, and the low 8 bits of
+    ``pgn`` are zero; otherwise (``pdu1=False``, PDU2), ``PS`` is a Group Extension in ``pgn``,
+    ``da = None``, ``da_hex = None``, and ``da_kind = "none"``.
+    """
+    if not _is_strict_int(can_id) or can_id < 0 or can_id > 0x1FFFFFFF:
+        raise ValueError(f"29-bit CAN ID must be an integer in 0..0x1FFFFFFF, got {can_id!r}")
+    return _decode_j1939_id(can_id)
+
+
 def splitmix64(x: int) -> int:
     """Canonical 64-bit SplitMix64 hash matching C++ ``vehicle_sil::scenario::can_log``."""
     x = (x + 0x9E3779B97F4A7C15) & _MASK64
@@ -155,22 +175,22 @@ def can_log_path_for(timeline_path: _PathLike) -> pathlib.Path:
     return path.with_name(name + ".canlog")
 
 
-def _ms_to_ns(value: Any, name: str) -> int:
+def _ms_to_ns(value: Any, name: str, *, error_cls: type[Exception] = CanLogError) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise CanLogError(f"{name} must be a finite number, got {value!r}")
+        raise error_cls(f"{name} must be a finite number, got {value!r}")
     if isinstance(value, int):
         return value * _NS_PER_MS
     if not math.isfinite(value):
-        raise CanLogError(f"{name} must be a finite number, got {value!r}")
+        raise error_cls(f"{name} must be a finite number, got {value!r}")
     scaled = value * _NS_PER_MS
     if not math.isfinite(scaled):
-        raise CanLogError(f"{name} is out of range, got {value!r}")
+        raise error_cls(f"{name} is out of range, got {value!r}")
     return int(round(scaled))
 
 
-def _validate_ns(value: Any, name: str) -> int:
+def _validate_ns(value: Any, name: str, *, error_cls: type[Exception] = CanLogError) -> int:
     if not _is_strict_int(value):
-        raise CanLogError(f"{name} must be an integer, got {value!r}")
+        raise error_cls(f"{name} must be an integer, got {value!r}")
     return value
 
 
@@ -180,13 +200,14 @@ def _resolve_time_bound(
     ms_val: float | None,
     ns_name: str,
     ms_name: str,
+    error_cls: type[Exception] = CanLogError,
 ) -> int | None:
     if ns_val is not None and ms_val is not None:
-        raise CanLogError(f"cannot specify both {ns_name} and {ms_name}")
+        raise error_cls(f"cannot specify both {ns_name} and {ms_name}")
     if ns_val is not None:
-        return _validate_ns(ns_val, ns_name)
+        return _validate_ns(ns_val, ns_name, error_cls=error_cls)
     if ms_val is not None:
-        return _ms_to_ns(ms_val, ms_name)
+        return _ms_to_ns(ms_val, ms_name, error_cls=error_cls)
     return None
 
 
@@ -195,24 +216,26 @@ def _normalize_str_set(
     plural: Union[str, Sequence[str], None],
     single_name: str,
     plural_name: str,
-) -> set[str] | None:
+    *,
+    error_cls: type[Exception] = CanLogError,
+) -> frozenset[str] | None:
     if single is not None and plural is not None:
-        raise CanLogError(f"cannot specify both {single_name} and {plural_name}")
+        raise error_cls(f"cannot specify both {single_name} and {plural_name}")
     raw = single if single is not None else plural
     if raw is None:
         return None
     if isinstance(raw, str):
-        return {raw}
-    if isinstance(raw, Sequence):
-        out: set[str] = set()
-        for item in raw:
-            if not isinstance(item, str):
-                raise CanLogError(f"{plural_name} entries must be strings, got {item!r}")
-            out.add(item)
-        return out
-    raise CanLogError(
-        f"{plural_name} must be a string, sequence of strings, or None, got {type(raw).__name__}"
-    )
+        return frozenset((raw,))
+    if isinstance(raw, bytes) or not isinstance(raw, Sequence):
+        raise error_cls(
+            f"{plural_name} must be a string, sequence of strings, or None, got {type(raw).__name__}"
+        )
+    out: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise error_cls(f"{plural_name} entries must be strings, got {item!r}")
+        out.add(item)
+    return frozenset(out)
 
 
 def _normalize_int_set(
@@ -221,27 +244,274 @@ def _normalize_int_set(
     single_name: str,
     plural_name: str,
     max_val: int,
-) -> set[int] | None:
+    *,
+    error_cls: type[Exception] = CanLogError,
+) -> frozenset[int] | None:
     if single is not None and plural is not None:
-        raise CanLogError(f"cannot specify both {single_name} and {plural_name}")
+        raise error_cls(f"cannot specify both {single_name} and {plural_name}")
     if single is not None:
         if not _is_strict_int(single) or single < 0 or single > max_val:
-            raise CanLogError(
+            raise error_cls(
                 f"{single_name} must be an integer in 0..{max_val:#x}, got {single!r}"
             )
-        return {single}
+        return frozenset((single,))
     if plural is None:
         return None
     if isinstance(plural, (str, bytes)) or not isinstance(plural, Sequence):
-        raise CanLogError(f"{plural_name} must be a sequence of integers, got {type(plural).__name__}")
+        raise error_cls(f"{plural_name} must be a sequence of integers, got {type(plural).__name__}")
     out: set[int] = set()
     for item in plural:
         if not _is_strict_int(item) or item < 0 or item > max_val:
-            raise CanLogError(
+            raise error_cls(
                 f"{plural_name} entries must be integers in 0..{max_val:#x}, got {item!r}"
             )
         out.add(item)
-    return out
+    return frozenset(out)
+
+
+@dataclasses.dataclass(frozen=True)
+class NormalizedCanFilter:
+    """Validated, canonical CAN filter shared across ``CanLogReader``, ``Timeline``, and ``Control``."""
+
+    networks: frozenset[str] | None
+    can_ids: frozenset[int] | None
+    extended: bool | None
+    rtr: bool | None
+    fd: bool | None
+    pgns: frozenset[int] | None
+    sas: frozenset[int] | None
+    das: frozenset[int] | None
+    da_kind: Literal["specific", "global", "none"] | None
+    from_ns: int | None
+    to_ns: int | None
+    need_j1939: bool
+    impossible: bool
+
+
+def normalize_can_filter_args(
+    *,
+    network: Union[str, Sequence[str], None] = None,
+    networks: Union[str, Sequence[str], None] = None,
+    can_id: int | None = None,
+    can_ids: Sequence[int] | None = None,
+    extended: bool | None = None,
+    rtr: bool | None = None,
+    fd: bool | None = None,
+    pgn: int | None = None,
+    pgns: Sequence[int] | None = None,
+    sa: int | None = None,
+    sas: Sequence[int] | None = None,
+    da: int | None = None,
+    das: Sequence[int] | None = None,
+    da_kind: Literal["specific", "global", "none"] | None = None,
+    from_ns: int | None = None,
+    to_ns: int | None = None,
+    from_ms: float | None = None,
+    to_ms: float | None = None,
+    error_cls: type[Exception] = CanLogError,
+    flag_error_cls: type[Exception] | None = None,
+) -> NormalizedCanFilter:
+    """Validate and normalize singular/plural CAN filter kwargs and ns/ms time bounds once."""
+    eff_from_ns = _resolve_time_bound(
+        ns_val=from_ns, ms_val=from_ms, ns_name="from_ns", ms_name="from_ms", error_cls=error_cls
+    )
+    eff_to_ns = _resolve_time_bound(
+        ns_val=to_ns, ms_val=to_ms, ns_name="to_ns", ms_name="to_ms", error_cls=error_cls
+    )
+    if eff_from_ns is not None and eff_to_ns is not None and eff_from_ns > eff_to_ns:
+        raise error_cls(f"from_ns ({eff_from_ns}) must be <= to_ns ({eff_to_ns})")
+
+    flag_exc = flag_error_cls or error_cls
+    for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
+        if flag_val is not None and not isinstance(flag_val, bool):
+            raise flag_exc(f"{flag_name} must be a bool or None, got {flag_val!r}")
+
+    if da_kind is not None and (
+        not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")
+    ):
+        raise error_cls(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
+
+    net_set = _normalize_str_set(network, networks, "network", "networks", error_cls=error_cls)
+    id_set = _normalize_int_set(can_id, can_ids, "can_id", "can_ids", 0x1FFFFFFF, error_cls=error_cls)
+    pgn_set = _normalize_int_set(pgn, pgns, "pgn", "pgns", 0x3FFFF, error_cls=error_cls)
+    sa_set = _normalize_int_set(sa, sas, "sa", "sas", 0xFF, error_cls=error_cls)
+    da_set = _normalize_int_set(da, das, "da", "das", 0xFF, error_cls=error_cls)
+
+    need_j1939 = (
+        pgn_set is not None
+        or sa_set is not None
+        or da_set is not None
+        or da_kind is not None
+    )
+    impossible = False
+    if need_j1939 and extended is False:
+        impossible = True
+    if net_set is not None and len(net_set) == 0:
+        impossible = True
+    if id_set is not None:
+        if len(id_set) == 0:
+            impossible = True
+        elif extended is False and all(cid > 0x7FF for cid in id_set):
+            impossible = True
+    if pgn_set is not None and len(pgn_set) == 0:
+        impossible = True
+    if sa_set is not None and len(sa_set) == 0:
+        impossible = True
+    if da_set is not None and len(da_set) == 0:
+        impossible = True
+    if da_set and da_kind is not None:
+        if da_kind == "none":
+            impossible = True
+        elif da_kind == "global" and 0xFF not in da_set:
+            impossible = True
+        elif da_kind == "specific" and all(d == 0xFF for d in da_set):
+            impossible = True
+
+    return NormalizedCanFilter(
+        networks=net_set,
+        can_ids=id_set,
+        extended=extended,
+        rtr=rtr,
+        fd=fd,
+        pgns=pgn_set,
+        sas=sa_set,
+        das=da_set,
+        da_kind=da_kind,
+        from_ns=eff_from_ns,
+        to_ns=eff_to_ns,
+        need_j1939=need_j1939,
+        impossible=impossible,
+    )
+
+
+# ---- Optional C++ `vehicle_sil_launch can-log` CLI accelerator ---------------------------------
+
+# Empirical crossover thresholds where C++ `vehicle_sil_launch can-log` beats pure-Python zero-dict
+# even after subprocess spawn (Linux ~1.1 ms, Windows ~15-40 ms).
+_CPP_STATS_MIN_CHUNKS: int = 64
+_CPP_STATS_MIN_BYTES: int = 4 * 1024 * 1024
+_CPP_EXACT_BUCKETS_MIN_CHUNKS: int = 32
+_CPP_DIFF_MIN_DIVERGING_CHUNKS: int = 32
+_CPP_DIFF_MIN_DIVERGING_BYTES: int = 2 * 1024 * 1024
+
+_CLI_PROBE_LOCK = threading.Lock()
+_CLI_PROBE_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _launcher_supports_can_log_cli(executable: str) -> bool:
+    try:
+        st = os.stat(executable)
+    except OSError:
+        return False
+    cache_key = (executable, st.st_mtime_ns, st.st_size)
+    with _CLI_PROBE_LOCK:
+        cached = _CLI_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    supported = False
+    try:
+        proc = subprocess.run(
+            [executable, "version", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            payload = json.loads(proc.stdout)
+            features = payload.get("features") if isinstance(payload, dict) else None
+            supported = isinstance(features, list) and "can-log-cli" in features
+    except (OSError, subprocess.SubprocessError, ValueError):
+        supported = False
+    with _CLI_PROBE_LOCK:
+        _CLI_PROBE_CACHE[cache_key] = supported
+    return supported
+
+
+def find_can_log_cli(launcher: _PathLike | None = None) -> str | None:
+    """Return a ``vehicle_sil_launch`` executable supporting ``can-log-cli``, or ``None``.
+
+    Checks an explicit ``launcher`` path first, then ``VEHICLE_SIL_LAUNCH``, then ``PATH``.
+    """
+    candidates: list[str] = []
+    if launcher is not None:
+        p = os.fspath(launcher)
+        if p:
+            candidates.append(p)
+    else:
+        env_path = os.environ.get("VEHICLE_SIL_LAUNCH", "").strip()
+        if env_path:
+            candidates.append(env_path)
+        which_path = shutil.which("vehicle_sil_launch")
+        if which_path:
+            candidates.append(which_path)
+
+    for cand in candidates:
+        resolved = shutil.which(cand) or cand
+        if os.path.isfile(resolved) and _launcher_supports_can_log_cli(resolved):
+            return resolved
+    return None
+
+
+def _run_can_log_cli_json(
+    executable: str,
+    action: str,
+    options: Sequence[str],
+    positionals: Sequence[str],
+    *,
+    timeout_s: float = 120.0,
+) -> dict[str, Any] | None:
+    try:
+        proc = subprocess.run(
+            [executable, "can-log", *options, "--json", "--", action, *positionals],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _filter_to_cli_args(norm: NormalizedCanFilter) -> list[str]:
+    argv: list[str] = []
+    if norm.networks is not None:
+        for name in sorted(norm.networks):
+            argv.append(f"--network={name}")
+    if norm.can_ids is not None:
+        for cid in sorted(norm.can_ids):
+            argv.extend(("--can-id", str(cid)))
+    if norm.extended is not None:
+        argv.append(f"--extended={'true' if norm.extended else 'false'}")
+    if norm.rtr is not None:
+        argv.append(f"--rtr={'true' if norm.rtr else 'false'}")
+    if norm.fd is not None:
+        argv.append(f"--fd={'true' if norm.fd else 'false'}")
+    if norm.pgns is not None:
+        for pgn in sorted(norm.pgns):
+            argv.extend(("--pgn", str(pgn)))
+    if norm.sas is not None:
+        for sa in sorted(norm.sas):
+            argv.extend(("--sa", str(sa)))
+    if norm.das is not None:
+        for da in sorted(norm.das):
+            argv.extend(("--da", str(da)))
+    if norm.da_kind is not None:
+        argv.extend(("--da-kind", norm.da_kind))
+    if norm.from_ns is not None:
+        argv.extend(("--from-ns", str(norm.from_ns)))
+    if norm.to_ns is not None:
+        argv.extend(("--to-ns", str(norm.to_ns)))
+    return argv
 
 
 @dataclasses.dataclass(frozen=True)
@@ -465,13 +735,23 @@ class CanLogReader:
     to forward chunk recovery and sets ``clean_close = False``.
     """
 
-    def __init__(self, path: _PathLike) -> None:
+    def __init__(self, path: _PathLike, *, launcher: _PathLike | None = None) -> None:
         """Open and validate a ``.canlog`` file at ``path``."""
         self._path = pathlib.Path(path)
+        self._resolved_path = self._path.resolve()
+        self._launcher = launcher
         self._fp: BinaryIO | None = None
+        self._file_id: tuple[int, int, int, int] | None = None
         try:
             self._fp = open(self._path, "rb")
+            st = os.fstat(self._fp.fileno())
+            self._file_id = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
         except OSError as exc:
+            if self._fp is not None:
+                try:
+                    self._fp.close()
+                finally:
+                    self._fp = None
             raise CanLogError(f"cannot open CAN log file {self._path}: {exc}") from exc
 
         try:
@@ -796,6 +1076,18 @@ class CanLogReader:
             raise CanLogError(f"CAN log reader for {self._path} is closed")
         return self._fp
 
+    def _cli_path_if_unchanged(self) -> str | None:
+        """Return resolved path for C++ CLI delegation only if it still refers to the opened file."""
+        if self._fp is None or self._file_id is None:
+            return None
+        try:
+            st = os.stat(self._resolved_path)
+        except OSError:
+            return None
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != self._file_id:
+            return None
+        return str(self._resolved_path)
+
     def _retention_dict(self) -> dict[str, Any]:
         oldest_ns = self.oldest_at_ns
         latest_ns = self.latest_at_ns
@@ -865,33 +1157,40 @@ class CanLogReader:
         to_ns: int | None = None,
         from_ms: float | None = None,
         to_ms: float | None = None,
-    ) -> _CompiledFilter:
-        eff_from_ns = _resolve_time_bound(ns_val=from_ns, ms_val=from_ms, ns_name="from_ns", ms_name="from_ms")
-        eff_to_ns = _resolve_time_bound(ns_val=to_ns, ms_val=to_ms, ns_name="to_ns", ms_name="to_ms")
-        if eff_from_ns is not None and eff_to_ns is not None and eff_from_ns > eff_to_ns:
-            raise CanLogError(f"from_ns ({eff_from_ns}) must be <= to_ns ({eff_to_ns})")
+        _normalized: NormalizedCanFilter | None = None,
+    ) -> tuple[NormalizedCanFilter, _CompiledFilter]:
+        norm = (
+            _normalized
+            if _normalized is not None
+            else normalize_can_filter_args(
+                network=network,
+                networks=networks,
+                can_id=can_id,
+                can_ids=can_ids,
+                extended=extended,
+                rtr=rtr,
+                fd=fd,
+                pgn=pgn,
+                pgns=pgns,
+                sa=sa,
+                sas=sas,
+                da=da,
+                das=das,
+                da_kind=da_kind,
+                from_ns=from_ns,
+                to_ns=to_ns,
+                from_ms=from_ms,
+                to_ms=to_ms,
+                error_cls=CanLogError,
+            )
+        )
 
-        for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
-            if flag_val is not None and not isinstance(flag_val, bool):
-                raise CanLogError(f"{flag_name} must be a bool or None, got {flag_val!r}")
-
-        if da_kind is not None and (
-            not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")
-        ):
-            raise CanLogError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
-
-        net_set = _normalize_str_set(network, networks, "network", "networks")
-        id_set = _normalize_int_set(can_id, can_ids, "can_id", "can_ids", 0x1FFFFFFF)
-        pgn_set = _normalize_int_set(pgn, pgns, "pgn", "pgns", 0x3FFFF)
-        sa_set = _normalize_int_set(sa, sas, "sa", "sas", 0xFF)
-        da_set = _normalize_int_set(da, das, "da", "das", 0xFF)
-
-        impossible = False
+        impossible = norm.impossible
         net_indices: frozenset[int] | None = None
         net_mask_low = 0
         has_high_net = False
-        if net_set is not None:
-            resolved = [self._net_name_to_idx[n] for n in net_set if n in self._net_name_to_idx]
+        if norm.networks is not None:
+            resolved = [self._net_name_to_idx[n] for n in norm.networks if n in self._net_name_to_idx]
             if not resolved:
                 impossible = True
             net_indices = frozenset(resolved)
@@ -901,37 +1200,13 @@ class CanLogReader:
                 else:
                     has_high_net = True
 
-        need_j1939 = (
-            pgn_set is not None
-            or sa_set is not None
-            or da_set is not None
-            or da_kind is not None
-        )
-        if need_j1939 and extended is False:
-            impossible = True
-        if id_set is not None and len(id_set) == 0:
-            impossible = True
-        if pgn_set is not None and len(pgn_set) == 0:
-            impossible = True
-        if sa_set is not None and len(sa_set) == 0:
-            impossible = True
-        if da_set is not None and len(da_set) == 0:
-            impossible = True
-        if da_set and da_kind is not None:
-            if da_kind == "none":
-                impossible = True
-            elif da_kind == "global" and 0xFF not in da_set:
-                impossible = True
-            elif da_kind == "specific" and all(d == 0xFF for d in da_set):
-                impossible = True
-
         id_bloom_candidates: list[tuple[tuple[int, int, int], ...]] = []
-        if id_set is not None:
-            for cid in id_set:
+        if norm.can_ids is not None:
+            for cid in norm.can_ids:
                 variants: list[tuple[int, int, int]] = []
-                if extended is not True and cid <= 0x7FF:
+                if norm.extended is not True and cid <= 0x7FF:
                     variants.append(id_bloom_bits(cid, False))
-                if extended is not False:
+                if norm.extended is not False:
                     variants.append(id_bloom_bits(cid, True))
                 if variants:
                     id_bloom_candidates.append(tuple(variants))
@@ -939,28 +1214,29 @@ class CanLogReader:
                 impossible = True
 
         pgn_bloom_candidates = (
-            tuple(pgn_bloom_bits(p) for p in pgn_set) if pgn_set is not None else ()
+            tuple(pgn_bloom_bits(p) for p in norm.pgns) if norm.pgns is not None else ()
         )
 
-        return _CompiledFilter(
+        compiled = _CompiledFilter(
             net_indices=net_indices,
             net_mask_low=net_mask_low,
             has_high_net_filter=has_high_net,
             impossible=impossible,
-            can_ids=frozenset(id_set) if id_set is not None else None,
+            can_ids=norm.can_ids,
             id_bloom_candidates=tuple(id_bloom_candidates),
-            extended=extended,
-            rtr=rtr,
-            fd=fd,
-            pgns=frozenset(pgn_set) if pgn_set is not None else None,
+            extended=norm.extended,
+            rtr=norm.rtr,
+            fd=norm.fd,
+            pgns=norm.pgns,
             pgn_bloom_candidates=pgn_bloom_candidates,
-            sas=frozenset(sa_set) if sa_set is not None else None,
-            das=frozenset(da_set) if da_set is not None else None,
-            da_kind=da_kind,
-            need_j1939=need_j1939,
-            from_ns=eff_from_ns,
-            to_ns=eff_to_ns,
+            sas=norm.sas,
+            das=norm.das,
+            da_kind=norm.da_kind,
+            need_j1939=norm.need_j1939,
+            from_ns=norm.from_ns,
+            to_ns=norm.to_ns,
         )
+        return norm, compiled
 
     def _chunk_range_for_seq(self, min_seq: int, max_seq: int) -> tuple[int, int]:
         if not self._chunks or min_seq > max_seq:
@@ -1038,6 +1314,7 @@ class CanLogReader:
         before_seq: int | None = None,
         limit: int = 500,
         scan_limit_chunks: int | None = None,
+        _normalized: NormalizedCanFilter | None = None,
     ) -> dict[str, Any]:
         """Query CAN frames with metadata chunk skipping and monotonic ``frame_seq`` cursor paging.
 
@@ -1059,7 +1336,7 @@ class CanLogReader:
                 f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
             )
 
-        flt = self._compile_filter(
+        _norm, flt = self._compile_filter(
             network=network,
             networks=networks,
             can_id=can_id,
@@ -1078,6 +1355,7 @@ class CanLogReader:
             to_ns=to_ns,
             from_ms=from_ms,
             to_ms=to_ms,
+            _normalized=_normalized,
         )
 
         retention = self._retention_dict()
@@ -1307,6 +1585,8 @@ class CanLogReader:
         scan_limit_chunks: int | None = None,
         after_seq: int | None = None,
         exact: bool = False,
+        _normalized: NormalizedCanFilter | None = None,
+        use_cpp: bool | None = None,
     ) -> dict[str, Any]:
         """Compute time-bucket density counts across ``[from_ns, to_ns]`` for matching CAN frames."""
         self._require_open()
@@ -1323,7 +1603,7 @@ class CanLogReader:
         if not isinstance(exact, bool):
             raise CanLogError(f"exact must be a bool, got {exact!r}")
 
-        flt = self._compile_filter(
+        norm, flt = self._compile_filter(
             network=network,
             networks=networks,
             can_id=can_id,
@@ -1342,6 +1622,7 @@ class CanLogReader:
             to_ns=to_ns,
             from_ms=from_ms,
             to_ms=to_ms,
+            _normalized=_normalized,
         )
 
         retention = self._retention_dict()
@@ -1447,6 +1728,35 @@ class CanLogReader:
             else:
                 min_seq = max(self._oldest_seq, (after_seq + 1) if after_seq is not None else self._oldest_seq)
                 ci_lo, ci_hi = self._chunk_range_for_seq(min_seq, self._latest_seq)
+
+                if use_cpp is not False:
+                    cand_chunks = 0
+                    for ci in range(ci_lo, ci_hi):
+                        ch = self._chunks[ci]
+                        if ch.max_at_ns < range_from_ns or ch.min_at_ns > range_to_ns:
+                            continue
+                        if flt.chunk_may_match(ch):
+                            cand_chunks += 1
+                            if cand_chunks >= _CPP_EXACT_BUCKETS_MIN_CHUNKS:
+                                break
+                    if use_cpp is True or cand_chunks >= _CPP_EXACT_BUCKETS_MIN_CHUNKS:
+                        cli_path = self._cli_path_if_unchanged()
+                        cli_exe = find_can_log_cli(self._launcher) if cli_path is not None else None
+                        if cli_exe is not None and cli_path is not None:
+                            cli_opts = [
+                                *_filter_to_cli_args(norm),
+                                "--bucket-count",
+                                str(bucket_count),
+                                "--scan-limit-chunks",
+                                str(eff_scan_limit),
+                            ]
+                            if after_seq is not None:
+                                cli_opts.extend(("--after-seq", str(after_seq)))
+                            if exact:
+                                cli_opts.append("--exact")
+                            cpp_res = _run_can_log_cli_json(cli_exe, "buckets", cli_opts, [cli_path])
+                            if cpp_res is not None:
+                                return cpp_res
 
                 for ci in range(ci_lo, ci_hi):
                     chunk = self._chunks[ci]
@@ -1595,3 +1905,557 @@ class CanLogReader:
             "entries": entries_out,
             "overflow": overflow,
         }
+
+    def stats(
+        self,
+        *,
+        max_ids: int | None = None,
+        use_cpp: bool | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate per-network, per-ID, and per-PGN statistics across 100% of retained chunks.
+
+        Streams binary chunk payloads directly via ``memoryview`` / ``struct.unpack_from`` with zero
+        per-frame dict allocations and decodes J1939 fields once per unique extended ID. Delegates
+        heavy multi-chunk scans to ``vehicle_sil_launch can-log stats --json`` when available.
+        """
+        self._require_open()
+        if max_ids is not None and (not _is_strict_int(max_ids) or max_ids < 0):
+            raise CanLogError(f"max_ids must be a non-negative integer or None, got {max_ids!r}")
+
+        if use_cpp is True or (
+            use_cpp is None
+            and (len(self._chunks) >= _CPP_STATS_MIN_CHUNKS or self._retained_bytes >= _CPP_STATS_MIN_BYTES)
+        ):
+            cli_path = self._cli_path_if_unchanged()
+            cli_exe = find_can_log_cli(self._launcher) if cli_path is not None else None
+            if cli_exe is not None and cli_path is not None:
+                cli_opts: list[str] = []
+                if max_ids is not None:
+                    cli_opts.extend(("--max-ids", str(max_ids)))
+                cpp_res = _run_can_log_cli_json(cli_exe, "stats", cli_opts, [cli_path])
+                if cpp_res is not None:
+                    return cpp_res
+
+        per_net = [0] * len(self._networks)
+        id_acc: dict[tuple[int, int, bool], list[int]] = {}
+        scanned_frames = 0
+        scanned_chunks = 0
+        unpack_from = _FRAME_PREFIX_STRUCT.unpack_from
+
+        for chunk in self._chunks:
+            payload = self._read_chunk_payload(chunk)
+            scanned_chunks += 1
+            mv = memoryview(payload)
+            mv_len = len(mv)
+            off = 0
+            for idx in range(chunk.frame_count):
+                if off + FRAME_HEADER_SIZE > mv_len:
+                    raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
+                at_ns, cid, net_idx, flags_dlc, data_len = unpack_from(mv, off)
+                off += FRAME_HEADER_SIZE + data_len
+                if off > mv_len or data_len > 64:
+                    raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
+                scanned_frames += 1
+                if net_idx < len(per_net):
+                    per_net[net_idx] += 1
+                ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
+                key = (net_idx, cid, ext)
+                acc = id_acc.get(key)
+                if acc is None:
+                    id_acc[key] = [1, at_ns, at_ns]
+                else:
+                    acc[0] += 1
+                    if at_ns < acc[1]:
+                        acc[1] = at_ns
+                    if at_ns > acc[2]:
+                        acc[2] = at_ns
+
+        by_network: dict[str, int] = {
+            name: per_net[i] for i, name in enumerate(self._networks) if per_net[i] > 0
+        }
+
+        id_groups: list[dict[str, Any]] = []
+        pgn_acc: dict[tuple[str, int], dict[str, Any]] = {}
+        for (net_idx, cid, ext), (cnt, first_ns, last_ns) in id_acc.items():
+            net_name = self._networks[net_idx] if net_idx < len(self._networks) else ""
+            j1939 = _decode_j1939_id(cid) if ext else None
+            id_groups.append({
+                "network": net_name,
+                "id": cid,
+                "id_hex": _format_can_id_hex(cid, ext),
+                "extended": ext,
+                "count": cnt,
+                "first_at_ns": first_ns,
+                "last_at_ns": last_ns,
+                "first_ms": first_ns / _NS_PER_MS,
+                "last_ms": last_ns / _NS_PER_MS,
+                "j1939": j1939,
+            })
+            if j1939 is not None:
+                pgn_val = j1939["pgn"]
+                pkey = (net_name, pgn_val)
+                pgrp = pgn_acc.get(pkey)
+                if pgrp is None:
+                    pgn_acc[pkey] = {
+                        "network": net_name,
+                        "pgn": pgn_val,
+                        "pgn_hex": j1939["pgn_hex"],
+                        "count": cnt,
+                        "sources": {j1939["sa_hex"]},
+                        "first_at_ns": first_ns,
+                        "last_at_ns": last_ns,
+                    }
+                else:
+                    pgrp["count"] += cnt
+                    pgrp["sources"].add(j1939["sa_hex"])
+                    if first_ns < pgrp["first_at_ns"]:
+                        pgrp["first_at_ns"] = first_ns
+                    if last_ns > pgrp["last_at_ns"]:
+                        pgrp["last_at_ns"] = last_ns
+
+        id_groups.sort(key=lambda g: (-g["count"], g["network"], g["id"], g["extended"]))
+        std_groups = [g for g in id_groups if not g["extended"]]
+        pgn_groups: list[dict[str, Any]] = []
+        for g in sorted(pgn_acc.values(), key=lambda g: (-g["count"], g["network"], g["pgn"])):
+            pgn_groups.append({
+                "network": g["network"],
+                "pgn": g["pgn"],
+                "pgn_hex": g["pgn_hex"],
+                "count": g["count"],
+                "sources": sorted(g["sources"]),
+                "first_at_ns": g["first_at_ns"],
+                "last_at_ns": g["last_at_ns"],
+                "first_ms": g["first_at_ns"] / _NS_PER_MS,
+                "last_ms": g["last_at_ns"] / _NS_PER_MS,
+            })
+
+        def _pack(items: list[dict[str, Any]]) -> dict[str, Any]:
+            total = len(items)
+            sliced = items if max_ids is None else items[:max_ids]
+            return {
+                "items": sliced,
+                "total": total,
+                "limit": max_ids,
+                "truncated": max_ids is not None and total > max_ids,
+            }
+
+        return {
+            "format": self._format_version,
+            "source": "can_log",
+            "complete": self._dropped_frames == 0 and self._clean_close,
+            "retention": self._retention_dict(),
+            "networks": [st.to_dict() for st in self._net_stats],
+            "total": self._retained_frames,
+            "scanned_frames": scanned_frames,
+            "scanned_chunks": scanned_chunks,
+            "by_network": by_network,
+            "by_id": _pack(id_groups),
+            "by_standard_id": _pack(std_groups),
+            "by_pgn": _pack(pgn_groups),
+        }
+
+    def frame_counts_in_range(self, from_ns: int, to_ns: int) -> Counter[tuple[Any, ...]]:
+        """Stream retained frames in ``[from_ns, to_ns]`` into a canonical frame-tuple multiset."""
+        self._require_open()
+        counts: Counter[tuple[Any, ...]] = Counter()
+        nets = self._networks
+        unpack_from = _FRAME_PREFIX_STRUCT.unpack_from
+        for chunk in self._chunks:
+            if chunk.frame_count == 0 or chunk.max_at_ns < from_ns or chunk.min_at_ns > to_ns:
+                continue
+            payload = self._read_chunk_payload(chunk)
+            mv = memoryview(payload)
+            mv_len = len(mv)
+            off = 0
+            for idx in range(chunk.frame_count):
+                if off + FRAME_HEADER_SIZE > mv_len:
+                    raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
+                at_ns, cid, net_idx, flags_dlc, data_len = unpack_from(mv, off)
+                dstart = off + FRAME_HEADER_SIZE
+                off = dstart + data_len
+                if off > mv_len or data_len > 64:
+                    raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
+                if at_ns < from_ns or at_ns > to_ns:
+                    continue
+                net_name = nets[net_idx] if net_idx < len(nets) else ""
+                counts[(
+                    at_ns / _NS_PER_MS,
+                    net_name,
+                    cid,
+                    bool(flags_dlc & FRAME_FLAG_EXTENDED),
+                    flags_dlc & 0x0F,
+                    payload[dstart:off].hex().upper(),
+                    bool(flags_dlc & FRAME_FLAG_RTR),
+                    bool(flags_dlc & FRAME_FLAG_FD),
+                )] += 1
+        return counts
+
+
+def _reader_evicted_in_range(
+    reader: CanLogReader,
+    from_ns: int | None,
+    to_ns: int | None,
+) -> bool:
+    if reader._dropped_frames == 0:
+        return False
+    if not reader._clean_close or reader._retained_frames == 0 or from_ns is None:
+        return True
+    if reader._oldest_at_ns is not None and from_ns < reader._oldest_at_ns:
+        return True
+    for st in reader._net_stats:
+        if st.dropped_frames == 0:
+            continue
+        starts_before_to = to_ns is None or st.dropped_from_ns is None or st.dropped_from_ns <= to_ns
+        ends_after_from = st.dropped_before_ns is None or st.dropped_before_ns >= from_ns
+        if starts_before_to and ends_after_from:
+            return True
+    return False
+
+
+def _make_diff_frame_dict(
+    key: tuple[int, int, int, int, int, bytes],
+    unified_nets: list[str],
+) -> dict[str, Any]:
+    at_ns, net_idx, cid, flags, dlc, data_bytes = key
+    extended = bool(flags & FRAME_FLAG_EXTENDED)
+    rtr = bool(flags & FRAME_FLAG_RTR)
+    fd = bool(flags & FRAME_FLAG_FD)
+    net_name = unified_nets[net_idx] if net_idx < len(unified_nets) else ""
+    return {
+        "at_ns": at_ns,
+        "at_ms": at_ns / _NS_PER_MS,
+        "network": net_name,
+        "id": cid,
+        "id_hex": _format_can_id_hex(cid, extended),
+        "extended": extended,
+        "dlc": dlc,
+        "data": data_bytes.hex().upper(),
+        "rtr": rtr,
+        "fd": fd,
+        "j1939": _decode_j1939_id(cid) if extended else None,
+    }
+
+
+def diff_can_logs(
+    before: CanLogReader,
+    after: CanLogReader,
+    *,
+    from_ns: int | None = None,
+    to_ns: int | None = None,
+    max_diffs: int = 20,
+    launcher: _PathLike | None = None,
+    use_cpp: bool | None = None,
+) -> dict[str, Any]:
+    """Compare two ``CanLogReader`` instances across 100% of chunks in ``[from_ns, to_ns]``.
+
+    Uses chunk-level CRC-32 + exact payload byte-compare fast-skip and suffix-min timestamp
+    watermark flushing so memory stays O(1 chunk) with no 256-chunk cap. Sets ``identical=False``
+    whenever any frame differs OR either side evicted frames in ``[from_ns, to_ns]``.
+    Delegates heavily diverging multi-chunk diffs to ``vehicle_sil_launch can-log diff --json``
+    when available.
+    """
+    if not isinstance(before, CanLogReader) or not isinstance(after, CanLogReader):
+        raise CanLogError("before and after must be CanLogReader instances")
+    before._require_open()
+    after._require_open()
+    if from_ns is not None:
+        from_ns = _validate_ns(from_ns, "from_ns")
+    if to_ns is not None:
+        to_ns = _validate_ns(to_ns, "to_ns")
+    if not _is_strict_int(max_diffs) or max_diffs < 0:
+        raise CanLogError(f"max_diffs must be a non-negative integer, got {max_diffs!r}")
+    if from_ns is not None and to_ns is not None and from_ns > to_ns:
+        return {
+            "identical": True,
+            "source_before": "can_log",
+            "source_after": "can_log",
+            "scan_limited": False,
+            "requested_evicted_before": False,
+            "requested_evicted_after": False,
+            "only_before": [],
+            "only_after": [],
+            "total_before": 0,
+            "total_after": 0,
+            "total": 0,
+            "limit": max_diffs,
+            "truncated": False,
+            "fast_skipped_chunks": 0,
+            "scanned_chunks_before": 0,
+            "scanned_chunks_after": 0,
+        }
+
+    evicted_before = _reader_evicted_in_range(before, from_ns, to_ns)
+    evicted_after = _reader_evicted_in_range(after, from_ns, to_ns)
+
+    def _select_chunks(chunks: list[ChunkMeta]) -> list[ChunkMeta]:
+        out: list[ChunkMeta] = []
+        for ch in chunks:
+            if ch.frame_count == 0:
+                continue
+            if from_ns is not None and ch.max_at_ns < from_ns:
+                continue
+            if to_ns is not None and ch.min_at_ns > to_ns:
+                continue
+            out.append(ch)
+        return out
+
+    chunks_a = _select_chunks(before._chunks)
+    chunks_b = _select_chunks(after._chunks)
+    same_networks = before._networks == after._networks
+
+    def _fully_inside(ch: ChunkMeta) -> bool:
+        return (from_ns is None or ch.min_at_ns >= from_ns) and (to_ns is None or ch.max_at_ns <= to_ns)
+
+    if use_cpp is not False:
+        diverging_chunks = 0
+        diverging_bytes = 0
+        if not same_networks:
+            diverging_chunks = len(chunks_a) + len(chunks_b)
+            diverging_bytes = sum(c.payload_size for c in chunks_a) + sum(c.payload_size for c in chunks_b)
+        else:
+            min_len = min(len(chunks_a), len(chunks_b))
+            for idx in range(min_len):
+                ca = chunks_a[idx]
+                cb = chunks_b[idx]
+                if not (
+                    _fully_inside(ca)
+                    and _fully_inside(cb)
+                    and ca.frame_count == cb.frame_count
+                    and ca.payload_size == cb.payload_size
+                    and ca.payload_crc32 == cb.payload_crc32
+                    and ca.min_at_ns == cb.min_at_ns
+                    and ca.max_at_ns == cb.max_at_ns
+                ):
+                    diverging_chunks += 2
+                    diverging_bytes += ca.payload_size + cb.payload_size
+            for ca in chunks_a[min_len:]:
+                diverging_chunks += 1
+                diverging_bytes += ca.payload_size
+            for cb in chunks_b[min_len:]:
+                diverging_chunks += 1
+                diverging_bytes += cb.payload_size
+
+        if use_cpp is True or (
+            diverging_chunks >= _CPP_DIFF_MIN_DIVERGING_CHUNKS
+            or diverging_bytes >= _CPP_DIFF_MIN_DIVERGING_BYTES
+        ):
+            cli_path_a = before._cli_path_if_unchanged()
+            cli_path_b = after._cli_path_if_unchanged()
+            cli_exe = (
+                find_can_log_cli(launcher or before._launcher or after._launcher)
+                if (cli_path_a is not None and cli_path_b is not None)
+                else None
+            )
+            if cli_exe is not None and cli_path_a is not None and cli_path_b is not None:
+                cli_opts = ["--max-diffs", str(max_diffs)]
+                if from_ns is not None:
+                    cli_opts.extend(("--from-ns", str(from_ns)))
+                if to_ns is not None:
+                    cli_opts.extend(("--to-ns", str(to_ns)))
+                cpp_res = _run_can_log_cli_json(
+                    cli_exe, "diff", cli_opts, [cli_path_a, cli_path_b]
+                )
+                if cpp_res is not None:
+                    return cpp_res
+
+    unified_nets: list[str] = list(before._networks)
+    net_to_unified: dict[str, int] = {name: i for i, name in enumerate(unified_nets)}
+    map_a = list(range(len(before._networks)))
+    map_b: list[int] = []
+    for name in after._networks:
+        uid = net_to_unified.get(name)
+        if uid is None:
+            uid = len(unified_nets)
+            unified_nets.append(name)
+            net_to_unified[name] = uid
+        map_b.append(uid)
+
+    inf_ns = (1 << 63) - 1
+
+    def _suffix_min(chunks: list[ChunkMeta]) -> list[int]:
+        smin = [inf_ns] * (len(chunks) + 1)
+        for k in range(len(chunks) - 1, -1, -1):
+            v = chunks[k].min_at_ns
+            smin[k] = v if v < smin[k + 1] else smin[k + 1]
+        return smin
+
+    smin_a = _suffix_min(chunks_a)
+    smin_b = _suffix_min(chunks_b)
+
+    balance: dict[tuple[int, int, int, int, int, bytes], int] = {}
+    only_before: list[dict[str, Any]] = []
+    only_after: list[dict[str, Any]] = []
+    total_before = 0
+    total_after = 0
+    fast_skipped = 0
+    scanned_a = 0
+    scanned_b = 0
+    unpack_from = _FRAME_PREFIX_STRUCT.unpack_from
+
+    def _key_sort(item: tuple[tuple[int, int, int, int, int, bytes], int]) -> tuple[Any, ...]:
+        k = item[0]
+        return (k[0], unified_nets[k[1]] if k[1] < len(unified_nets) else "", k[2], k[5], k[3], k[4])
+
+    def _flush(watermark: int, *, flush_all: bool = False) -> None:
+        nonlocal total_before, total_after
+        if not balance:
+            return
+        to_remove: list[tuple[int, int, int, int, int, bytes]] = []
+        batch_b: list[tuple[tuple[int, int, int, int, int, bytes], int]] = []
+        batch_a: list[tuple[tuple[int, int, int, int, int, bytes], int]] = []
+        need_b = len(only_before) < max_diffs
+        need_a = len(only_after) < max_diffs
+        for k, cnt in balance.items():
+            if flush_all or k[0] < watermark:
+                to_remove.append(k)
+                if cnt > 0:
+                    total_before += cnt
+                    if need_b:
+                        batch_b.append((k, cnt))
+                elif cnt < 0:
+                    acnt = -cnt
+                    total_after += acnt
+                    if need_a:
+                        batch_a.append((k, acnt))
+        for k in to_remove:
+            del balance[k]
+        if batch_b:
+            batch_b.sort(key=_key_sort)
+            for k, cnt in batch_b:
+                rem = max_diffs - len(only_before)
+                if rem <= 0:
+                    break
+                take = cnt if cnt < rem else rem
+                d = _make_diff_frame_dict(k, unified_nets)
+                only_before.append(d)
+                for _ in range(take - 1):
+                    dup = dict(d)
+                    if d["j1939"] is not None:
+                        dup["j1939"] = dict(d["j1939"])
+                    only_before.append(dup)
+        if batch_a:
+            batch_a.sort(key=_key_sort)
+            for k, cnt in batch_a:
+                rem = max_diffs - len(only_after)
+                if rem <= 0:
+                    break
+                take = cnt if cnt < rem else rem
+                d = _make_diff_frame_dict(k, unified_nets)
+                only_after.append(d)
+                for _ in range(take - 1):
+                    dup = dict(d)
+                    if d["j1939"] is not None:
+                        dup["j1939"] = dict(d["j1939"])
+                    only_after.append(dup)
+
+    def _ingest(chunk: ChunkMeta, payload: bytes, net_map: list[int], delta: int) -> None:
+        mv = memoryview(payload)
+        mv_len = len(mv)
+        off = 0
+        fallback_net = len(unified_nets)
+        for idx in range(chunk.frame_count):
+            if off + FRAME_HEADER_SIZE > mv_len:
+                raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
+            at_ns, cid, raw_net, flags_dlc, data_len = unpack_from(mv, off)
+            dstart = off + FRAME_HEADER_SIZE
+            off = dstart + data_len
+            if off > mv_len or data_len > 64:
+                raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
+            if from_ns is not None and at_ns < from_ns:
+                continue
+            if to_ns is not None and at_ns > to_ns:
+                continue
+            u_net = net_map[raw_net] if raw_net < len(net_map) else fallback_net
+            k = (at_ns, u_net, cid, flags_dlc & 0x70, flags_dlc & 0x0F, payload[dstart:off])
+            prev = balance.get(k)
+            if prev is None:
+                balance[k] = delta
+            else:
+                nxt = prev + delta
+                if nxt == 0:
+                    del balance[k]
+                else:
+                    balance[k] = nxt
+
+    ia = 0
+    ib = 0
+    na = len(chunks_a)
+    nb = len(chunks_b)
+    last_wm = -(1 << 63)
+
+    while ia < na or ib < nb:
+        if ia < na and ib < nb:
+            ca = chunks_a[ia]
+            cb = chunks_b[ib]
+            if (
+                same_networks
+                and _fully_inside(ca)
+                and _fully_inside(cb)
+                and ca.frame_count == cb.frame_count
+                and ca.payload_size == cb.payload_size
+                and ca.payload_crc32 == cb.payload_crc32
+                and ca.min_at_ns == cb.min_at_ns
+                and ca.max_at_ns == cb.max_at_ns
+            ):
+                pa = before._read_chunk_payload(ca)
+                pb = after._read_chunk_payload(cb)
+                if pa == pb:
+                    fast_skipped += 1
+                    ia += 1
+                    ib += 1
+                    wm = smin_a[ia] if smin_a[ia] < smin_b[ib] else smin_b[ib]
+                    if balance and wm > last_wm:
+                        _flush(wm)
+                        last_wm = wm
+                    continue
+                scanned_a += 1
+                scanned_b += 1
+                _ingest(ca, pa, map_a, 1)
+                _ingest(cb, pb, map_b, -1)
+                ia += 1
+                ib += 1
+                wm = smin_a[ia] if smin_a[ia] < smin_b[ib] else smin_b[ib]
+                if balance and wm > last_wm:
+                    _flush(wm)
+                    last_wm = wm
+                continue
+
+        if ia < na and (ib >= nb or chunks_a[ia].min_at_ns <= chunks_b[ib].min_at_ns):
+            ca = chunks_a[ia]
+            pa = before._read_chunk_payload(ca)
+            scanned_a += 1
+            _ingest(ca, pa, map_a, 1)
+            ia += 1
+        else:
+            cb = chunks_b[ib]
+            pb = after._read_chunk_payload(cb)
+            scanned_b += 1
+            _ingest(cb, pb, map_b, -1)
+            ib += 1
+
+        wm = smin_a[ia] if smin_a[ia] < smin_b[ib] else smin_b[ib]
+        if balance and wm > last_wm:
+            _flush(wm)
+            last_wm = wm
+
+    _flush(inf_ns, flush_all=True)
+    diff_total = total_before + total_after
+    identical = diff_total == 0 and not evicted_before and not evicted_after
+    return {
+        "identical": identical,
+        "source_before": "can_log",
+        "source_after": "can_log",
+        "scan_limited": False,
+        "requested_evicted_before": evicted_before,
+        "requested_evicted_after": evicted_after,
+        "only_before": only_before,
+        "only_after": only_after,
+        "total_before": total_before,
+        "total_after": total_after,
+        "total": diff_total,
+        "limit": max_diffs,
+        "truncated": total_before > max_diffs or total_after > max_diffs,
+        "fast_skipped_chunks": fast_skipped,
+        "scanned_chunks_before": scanned_a,
+        "scanned_chunks_after": scanned_b,
+    }

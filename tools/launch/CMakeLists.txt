@@ -6,6 +6,7 @@ endif()
 # Pure CLI subcommand definitions, help text, option scanning, and CLI/--request conversion.
 # Kept in tools/launch (outside libs/launch) and linked by in-process unit tests in tests/launch.
 add_library(vehicle_sil_launch_cli STATIC
+  can_log_cli.cpp
   cli_spec.cpp
   cli_request.cpp)
 target_include_directories(vehicle_sil_launch_cli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

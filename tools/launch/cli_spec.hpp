@@ -26,6 +26,7 @@ enum class Subcommand
     Test,
     Connections,
     Monitor,
+    CanLog,
     Version,
 };
 
