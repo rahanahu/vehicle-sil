@@ -283,6 +283,8 @@ export class CanPage {
   private lastObservedPaused = this.monitor.pausedFollow();
   private lastFetchedOverviewKey: string | null = null;
   private lastServerFilterKey = '';
+  private summaryProbeGen = 0;
+  private bufferDropReprobedRunId: string | null = null;
   private pendingLiveSlice: LiveDisplaySlice | null = null;
 
   protected readonly queryState = signal<CanQueryState>(this.queryController.state());
@@ -311,12 +313,41 @@ export class CanPage {
   protected readonly replayLoading = signal(false);
   protected readonly replayError = signal<string | null>(null);
   private readonly replayVersion = signal(0);
-  /** 現在のセッション／リプレイが C++ `CanRingLog` または `.canlog`（format >= 1）で裏付けられているか。 */
-  protected readonly hasServerRingLog = signal(false);
+  /** ライブ実行ごとのサーバー `CanRingLog` 判定状態（`unknown` / `ring-log` / `fallback`）。 */
+  private readonly liveRingLogBacking = signal<{
+    readonly runId: string | null;
+    readonly state: 'unknown' | 'ring-log' | 'fallback';
+  }>({ runId: null, state: 'unknown' });
   /** サーバー上の `.canlog` 経由でリプレイ中の実行 ID（ローカルファイル／フォールバック時は null）。 */
   private readonly serverReplayRunId = signal<string | null>(null);
+  /** サーバーリプレイの `.canlog` 可否プローブが進行中か。 */
+  private readonly replayProbePending = signal(false);
   protected readonly isServerReplay = computed(
     () => this.isReplay() && this.serverReplayRunId() !== null,
+  );
+  private readonly liveRingLogState = computed<'unknown' | 'ring-log' | 'fallback'>(() => {
+    const runId = this.monitor.runId();
+    const backing = this.liveRingLogBacking();
+    return runId !== null && backing.runId === runId ? backing.state : 'unknown';
+  });
+  /** 現在のセッション／リプレイが C++ `CanRingLog` または `.canlog`（format >= 1）で裏付けられているか。 */
+  protected readonly hasServerRingLog = computed(() =>
+    this.isReplay() ? this.isServerReplay() : this.liveRingLogState() === 'ring-log',
+  );
+  /** ライブ実行で `CanRingLog` 不在が確定しており、`summary.dropped.buffer` を実欠落として警告すべきか。 */
+  private readonly showLiveBufferDrop = computed(
+    () =>
+      !this.isReplay() &&
+      this.visibility() !== 'unattached' &&
+      this.liveRingLogState() === 'fallback',
+  );
+  /** `can_log` メタデータ付きサーバーリプレイの `.canlog` プローブ完了待ちでインライン打ち切り表示を抑止すべきか。 */
+  private readonly suppressReplayInlineDrops = computed(
+    () =>
+      this.isReplay() &&
+      !this.isServerReplay() &&
+      this.replayProbePending() &&
+      this.replayModel()?.canLog !== null,
   );
   /** `CanQueryController` の状態（保持統計・バケット・スクロールバック）を画面に反映する対象か。 */
   protected readonly isQueryBacked = computed(() => !this.isReplay() || this.isServerReplay());
@@ -743,6 +774,7 @@ export class CanPage {
         : [];
     }
     if (this.isReplay()) {
+      if (this.suppressReplayInlineDrops()) return [];
       const dropped = this.replayModel()?.dropped;
       if (!dropped || dropped.total <= 0) return [];
       const items: DropBreakdownItem[] = [];
@@ -756,7 +788,7 @@ export class CanPage {
     }
     const summaryDrops = this.summary()?.dropped;
     const clientDropped = this.snapshot().clientDropped;
-    const ringLogBacked = this.hasServerRingLog();
+    const includeBufferDrop = this.showLiveBufferDrop();
     const items: DropBreakdownItem[] = [];
     if ((summaryDrops?.queue ?? 0) > 0) {
       items.push({ key: 'queue', label: $localize`キュー超過`, count: summaryDrops!.queue });
@@ -767,9 +799,9 @@ export class CanPage {
     if ((summaryDrops?.untimed ?? 0) > 0) {
       items.push({ key: 'untimed', label: $localize`時刻なし除外`, count: summaryDrops!.untimed });
     }
-    // C++ CanRingLog が裏付けている場合、Python CanTraceStore (4,000 件 WS 末尾窓) の buffer 押し出しは
-    // データ欠落ではないため除外する。CanRingLog がない（スタンドアロン外部モニター等）場合は従来どおり警告する。
-    if (!ringLogBacked && (summaryDrops?.buffer ?? 0) > 0) {
+    // C++ CanRingLog が裏付けている（または確認中・切断中の）場合、Python CanTraceStore (4,000 件 WS 末尾窓) の
+    // buffer 押し出しはデータ欠落ではないため除外する。CanRingLog 不在が確定した（スタンドアロン外部モニター等）場合のみ警告する。
+    if (includeBufferDrop && (summaryDrops?.buffer ?? 0) > 0) {
       items.push({
         key: 'buffer',
         label: $localize`サーバーバッファ上限`,
@@ -792,10 +824,11 @@ export class CanPage {
       return this.serverRetention()?.untimed_dropped ?? 0;
     }
     if (this.isReplay()) {
+      if (this.suppressReplayInlineDrops()) return 0;
       return this.replayModel()?.droppedCount ?? 0;
     }
     const summaryDrops = this.summary()?.dropped;
-    if (this.hasServerRingLog()) {
+    if (!this.showLiveBufferDrop()) {
       const nonBufferTotal = Math.max(0, (summaryDrops?.total ?? 0) - (summaryDrops?.buffer ?? 0));
       const bucketSum =
         (summaryDrops?.queue ?? 0) + (summaryDrops?.stream ?? 0) + (summaryDrops?.untimed ?? 0);
@@ -927,26 +960,85 @@ export class CanPage {
       if (!runId || (vis !== 'recording' && vis !== 'ended')) {
         this.clearServerFilterTimer();
         this.lastFetchedOverviewKey = null;
-        this.hasServerRingLog.set(false);
+        this.summaryProbeGen += 1;
+        // 一時的な WS 切断（unattached）では同一 runId の 'ring-log' 判定を保持し、誤欠落バナーの再出現を防ぐ。
+        if (
+          !runId ||
+          vis === 'not-recording' ||
+          untracked(() => this.liveRingLogBacking().runId) !== runId
+        ) {
+          this.liveRingLogBacking.set({ runId: null, state: 'unknown' });
+          this.bufferDropReprobedRunId = null;
+        }
         this.queryController.setRun(null);
         return;
       }
-      if (untracked(() => this.queryState().runId) !== runId) {
-        this.hasServerRingLog.set(false);
+      const prevBacking = untracked(() => this.liveRingLogBacking());
+      if (prevBacking.runId !== runId) {
+        this.liveRingLogBacking.set({ runId, state: 'unknown' });
+        this.bufferDropReprobedRunId = null;
       }
       this.queryController.setRun(runId);
       const overviewKey = `${runId}:${vis}`;
       if (overviewKey !== this.lastFetchedOverviewKey) {
         this.lastFetchedOverviewKey = overviewKey;
+        const probeGen = ++this.summaryProbeGen;
         const filter = untracked(() => this.serverFilterParams());
         void this.queryController.refreshSummary().then((resp) => {
-          if (this.isReplay() || this.monitor.runId() !== runId) return;
-          this.hasServerRingLog.set(
-            Boolean(resp && resp.format !== null && resp.retention.available),
-          );
+          if (
+            this.isReplay() ||
+            this.monitor.runId() !== runId ||
+            this.summaryProbeGen !== probeGen ||
+            this.lastFetchedOverviewKey !== overviewKey
+          ) {
+            return;
+          }
+          this.liveRingLogBacking.set({
+            runId,
+            state:
+              resp && resp.format !== null && resp.retention.available ? 'ring-log' : 'fallback',
+          });
         });
         void this.queryController.loadBuckets(filter);
       }
+    });
+
+    // 起動直後の Control Server gRPC 接続競合で最初の summary が fallback (format: null) となった場合でも、
+    // WS 末尾押し出し (dropped.buffer > 0) が初めて発生した時点で 1 度だけ summary を再確認し誤固定を防ぐ。
+    effect(() => {
+      if (this.isReplay()) return;
+      const runId = this.monitor.runId();
+      const vis = this.visibility();
+      const bufferDrops = this.summary()?.dropped.buffer ?? 0;
+      const backing = this.liveRingLogBacking();
+      if (
+        !runId ||
+        vis !== 'recording' ||
+        bufferDrops <= 0 ||
+        backing.runId !== runId ||
+        backing.state !== 'fallback' ||
+        this.bufferDropReprobedRunId === runId
+      ) {
+        return;
+      }
+      this.bufferDropReprobedRunId = runId;
+      const expectedKey = this.lastFetchedOverviewKey;
+      const probeGen = ++this.summaryProbeGen;
+      this.liveRingLogBacking.set({ runId, state: 'unknown' });
+      void this.queryController.refreshSummary().then((resp) => {
+        if (
+          this.isReplay() ||
+          this.monitor.runId() !== runId ||
+          this.summaryProbeGen !== probeGen ||
+          this.lastFetchedOverviewKey !== expectedKey
+        ) {
+          return;
+        }
+        this.liveRingLogBacking.set({
+          runId,
+          state: resp && resp.format !== null && resp.retention.available ? 'ring-log' : 'fallback',
+        });
+      });
     });
 
     // クライアント保持上限を超える長期記録（およびサーバーリプレイ）でフィルターが変わったらサーバー側クエリと密度バーを更新する
@@ -1105,6 +1197,7 @@ export class CanPage {
       const model = this.replayModel();
       const reqSeq = this.focusRequestSeq();
       if (atMs === null || !model) return;
+      if (this.replayProbePending() && model.canLog !== null) return;
       const serverBacked = this.isServerReplay();
       if (serverBacked && this.queryState().loading) return;
       const filtered = this.filteredFrames();
@@ -1564,7 +1657,7 @@ export class CanPage {
   private probeServerReplay(runId: string, version: number): void {
     this.clearServerFilterTimer();
     this.serverReplayRunId.set(null);
-    this.hasServerRingLog.set(false);
+    this.replayProbePending.set(true);
     this.queryController.setRun(null);
     this.queryController.setRun(runId);
     void this.queryController.refreshSummary().then((resp) => {
@@ -1575,11 +1668,11 @@ export class CanPage {
       ) {
         return;
       }
+      this.replayProbePending.set(false);
       if (!resp || resp.format === null || !resp.retention.available) {
         this.queryController.setRun(null);
         return;
       }
-      this.hasServerRingLog.set(true);
       this.serverReplayRunId.set(runId);
       const filter = untracked(() => this.serverFilterParams());
       this.lastServerFilterKey = JSON.stringify(filter);
@@ -1599,8 +1692,9 @@ export class CanPage {
   private resetQueryForReplayTransition(): void {
     this.clearServerFilterTimer();
     this.lastFetchedOverviewKey = null;
+    this.summaryProbeGen += 1;
     this.serverReplayRunId.set(null);
-    this.hasServerRingLog.set(false);
+    this.replayProbePending.set(false);
     this.queryController.setRun(null);
   }
 

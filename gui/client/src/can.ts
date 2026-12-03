@@ -73,7 +73,7 @@ export interface CanRawFrame {
   readonly id: number;
   /** Raw bitmask flags (`1 = extended`, `2 = rtr`, `4 = fd`). */
   readonly flags: number;
-  /** Payload length / DLC (`0..64`). */
+  /** CAN / CAN FD 4-bit Data Length Code (`0..15`). */
   readonly dlc: number;
   /** Compact hex payload string as sent on the wire (e.g. `"010203"`). */
   readonly dataHex: string;
@@ -103,7 +103,7 @@ export interface CanFrame {
   rtr: boolean;
   /** True for CAN FD frames (`flags & 4`). */
   fd: boolean;
-  /** Payload length in bytes (`0..64`). */
+  /** CAN / CAN FD 4-bit Data Length Code (`0..15`). */
   dlc: number;
   /** Compact hex payload string as sent on the wire (e.g. `"010203"`). */
   dataHex: string;
@@ -675,6 +675,7 @@ export class CanFeed implements ClientCan {
     }
 
     let addedCount = 0;
+    const prevClientLatestSeq = this.latestSeq;
     const netIdxMap = this.mapBatchNetworks(message.networks);
     for (const tuple of message.frames) {
       const [seq, atMs, batchNetIdx, id, flags, dlc, dataHex] = tuple;
@@ -717,10 +718,14 @@ export class CanFeed implements ClientCan {
     }
 
     if (this.summary !== null) {
+      const prevLatestSeq = this.summary.latest_seq;
+      const prevKeptFrames = this.summary.kept_frames;
+      const prevOldestSeq = this.summary.oldest_seq;
       const prevBufferDrops = this.summary.dropped.buffer;
+      const prevUpstreamDrops = this.summary.dropped.queue + this.summary.dropped.stream;
       const nextSummary = cloneSummary(this.summary);
       nextSummary.networks = [...message.networks];
-      nextSummary.latest_seq = Math.max(nextSummary.latest_seq, message.latest_seq);
+      nextSummary.latest_seq = Math.max(prevLatestSeq, message.latest_seq);
       nextSummary.total_frames = Math.max(nextSummary.total_frames, nextSummary.latest_seq);
       nextSummary.dropped = {
         ...message.dropped,
@@ -732,34 +737,58 @@ export class CanFeed implements ClientCan {
       const maxCap =
         serverMaxFrames !== undefined && Number.isFinite(serverMaxFrames) && serverMaxFrames >= 0
           ? Math.floor(serverMaxFrames)
-          : Number.POSITIVE_INFINITY;
+          : MAX_WINDOW_ROWS;
       const upperKept = Math.min(
         maxCap,
         Math.max(0, nextSummary.latest_seq - message.dropped.buffer),
       );
-      if (message.dropped.queue === 0 && message.dropped.stream === 0) {
-        nextSummary.kept_frames = upperKept;
+      const deltaLatest = Math.max(0, nextSummary.latest_seq - prevLatestSeq);
+      const deltaBuffer = Math.max(0, message.dropped.buffer - prevBufferDrops);
+      const deltaUpstream = Math.max(
+        0,
+        message.dropped.queue + message.dropped.stream - prevUpstreamDrops,
+      );
+      const minKept = Math.min(
+        upperKept,
+        message.frames.length > 0 ? Math.min(maxCap, message.frames.length) : 0,
+      );
+      if (deltaLatest === 0 && deltaBuffer === 0) {
+        nextSummary.kept_frames = Math.min(upperKept, prevKeptFrames);
         if (nextSummary.kept_frames === 0) {
           nextSummary.oldest_seq = null;
-        } else if (message.dropped.buffer === 0) {
-          nextSummary.oldest_seq = nextSummary.oldest_seq ?? 1;
-        } else {
-          const derivedOldest = nextSummary.latest_seq - nextSummary.kept_frames + 1;
-          nextSummary.oldest_seq =
-            nextSummary.oldest_seq !== null
-              ? Math.max(nextSummary.oldest_seq, derivedOldest)
-              : derivedOldest;
         }
       } else {
-        const deltaBuffer = Math.max(0, message.dropped.buffer - prevBufferDrops);
-        nextSummary.kept_frames = Math.min(
-          upperKept,
-          Math.max(0, nextSummary.kept_frames + addedCount + message.client_dropped - deltaBuffer),
-        );
+        const exactNoEvictDelta =
+          prevClientLatestSeq === prevLatestSeq &&
+          !message.has_more &&
+          message.client_dropped === 0 &&
+          deltaBuffer === 0;
+        const deltaIngested = exactNoEvictDelta
+          ? addedCount
+          : Math.max(0, deltaLatest - deltaUpstream);
+        const estimatedKept = prevKeptFrames + deltaIngested - deltaBuffer;
+        nextSummary.kept_frames = Math.max(minKept, Math.min(upperKept, estimatedKept));
         if (nextSummary.kept_frames === 0) {
           nextSummary.oldest_seq = null;
-        } else if (nextSummary.oldest_seq === null && message.frames.length > 0) {
-          nextSummary.oldest_seq = message.frames[0][0];
+        } else if (prevOldestSeq === null) {
+          if (
+            message.dropped.buffer === 0 &&
+            message.client_dropped === 0 &&
+            message.frames.length > 0
+          ) {
+            nextSummary.oldest_seq = message.frames[0][0];
+          } else {
+            nextSummary.oldest_seq = Math.max(
+              1,
+              nextSummary.latest_seq - nextSummary.kept_frames + 1,
+            );
+          }
+        } else if (deltaBuffer > 0) {
+          let candidateOldest = Math.min(nextSummary.latest_seq, prevOldestSeq + deltaBuffer);
+          if (message.frames.length > 0 && message.frames[0][0] < candidateOldest) {
+            candidateOldest = Math.max(prevOldestSeq, message.frames[0][0]);
+          }
+          nextSummary.oldest_seq = candidateOldest;
         }
       }
       this.summary = nextSummary;

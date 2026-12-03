@@ -428,8 +428,15 @@ describe('CanPage', () => {
   });
 
   it('displays exact drop breakdown banner whenever server or client drops occur', async () => {
+    const httpMock = TestBed.inject(HttpTestingController);
     fake.last().open();
     sendHello(baseCanSummary());
+    await advance();
+    // Simulate legacy / standalone server without CanRingLog so buffer drops are real data loss
+    httpMock
+      .expectOne('api/runs/run-1/can/summary')
+      .flush('not found', { status: 404, statusText: 'Not Found' });
+    await settle();
     sendFrames([[1, 0.0, 0, 0x123, 0, 1, '01']], {
       clientDropped: 4,
       dropped: {
@@ -442,6 +449,11 @@ describe('CanPage', () => {
       },
     });
     await advance();
+    // One-shot re-probe on first dropped.buffer > 0 also confirms no CanRingLog
+    httpMock
+      .expectOne('api/runs/run-1/can/summary')
+      .flush('not found', { status: 404, statusText: 'Not Found' });
+    await settle();
 
     expect(byId('can-dropped-banner')).not.toBeNull();
     expect(text('can-dropped-banner')).toContain('14');
@@ -1530,6 +1542,11 @@ describe('CanPage replay & cross-navigation', () => {
     );
     await settle();
 
+    // Before .canlog summary probe resolves, inline preview limits.can_dropped must NOT flash a false banner
+    // and the wrong late inline frame must NOT be prematurely selected in Inspector (C-1e)
+    expect(byId('can-dropped-banner')).toBeNull();
+    expect(byId('can-inspector')).toBeNull();
+
     // Server probes summary and discovers format: 1 (.canlog)
     httpMock.expectOne('api/runs/run-big/can/summary').flush({
       format: 1,
@@ -2428,6 +2445,14 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
     await vi.advanceTimersByTimeAsync(BATCH_MS + LIVE_UPDATE_THROTTLE_MS);
     await settle();
 
+    // First dropped.buffer > 0 after fallback triggers one-shot re-probe; still format: null -> confirmed standalone
+    httpMock.expectOne('api/runs/run-standalone/can/summary').flush({
+      format: null,
+      retention: fallbackRetention,
+      networks: [],
+    });
+    await settle();
+
     // Without CanRingLog, buffer eviction IS real data loss and must still show can-dropped-banner
     expect(byId('can-dropped-banner')).not.toBeNull();
     expect(text('can-dropped-banner')).toContain('1001');
@@ -2436,6 +2461,144 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
     ).toContain('1001');
     // And can-retention-evicted must not duplicate the same CanTraceStore drop
     expect(byId('can-retention-evicted')).toBeNull();
+
+    // Further dropped.buffer increments do NOT re-probe again for the same run
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-standalone',
+      networks: ['J1939_CAN'],
+      frames: [[5_002, 5_002, 0, 0x0cf00400, 1, 8, '0102030405060708']],
+      latest_seq: 5_002,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 1_002, queue: 0, stream: 0, untimed: 0, buffer: 1_002, by_network: {} },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS + LIVE_UPDATE_THROTTLE_MS);
+    await settle();
+    httpMock.expectNone('api/runs/run-standalone/can/summary');
+    expect(text('can-dropped-banner')).toContain('1002');
+  });
+
+  it('prevents false buffer-drop flashes before summary, on WS disconnect, on recording->ended race, and recovers from startup gRPC fallback race (C-1 B-2)', async () => {
+    startRun('run-races');
+    // Pre-probe dropped.buffer arrives before GET api/runs/run-races/can/summary resolves (C-1a)
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-races',
+      networks: ['J1939_CAN'],
+      frames: [[5_001, 5_001, 0, 0x0cf00400, 1, 8, '0102030405060708']],
+      latest_seq: 5_001,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 500, queue: 0, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS + LIVE_UPDATE_THROTTLE_MS);
+    await settle();
+
+    // While summary is still in-flight ('unknown'), can-dropped-banner must NOT flash
+    expect(byId('can-dropped-banner')).toBeNull();
+    const initialSummaryReq = httpMock.expectOne('api/runs/run-races/can/summary');
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-races/can/buckets'))
+      .flush({
+        retention: makeRetention({ dropped_frames: 0 }),
+        from_ns: 0,
+        to_ns: 5_000_000_000,
+        from_ms: 0,
+        to_ms: 5_000,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+
+    // Startup gRPC race: initial summary returns format: null -> triggers one-shot re-probe because dropped.buffer > 0 (C-1c)
+    initialSummaryReq.flush({
+      format: null,
+      retention: makeRetention({ dropped_frames: 500 }),
+      networks: [],
+    });
+    await settle();
+    // Still 'unknown' during the one-shot re-probe -> no false flash
+    expect(byId('can-dropped-banner')).toBeNull();
+
+    // Re-probe succeeds once Control Server gRPC is attached (format: 1) -> latches 'ring-log'
+    httpMock.expectOne('api/runs/run-races/can/summary').flush({
+      format: 1,
+      retention: makeRetention({ dropped_frames: 0 }),
+      networks: [],
+    });
+    await settle();
+    expect(byId('can-dropped-banner')).toBeNull();
+
+    // Transient WS disconnect must NOT pop up can-dropped-banner for dropped.buffer (C-1b)
+    fake.last().close(1006, 'dropped');
+    await settle();
+    expect(byId('can-dropped-banner')).toBeNull();
+
+    // Reconnect and transition recording -> ended while recording summary is still in flight (Reviewer #58 #2)
+    await vi.advanceTimersByTimeAsync(2_000);
+    startRun('run-races');
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    const recordingSummaryReq = httpMock.expectOne('api/runs/run-races/can/summary');
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-races/can/buckets'))
+      .flush({
+        retention: makeRetention({ dropped_frames: 0 }),
+        from_ns: 0,
+        to_ns: 5_000_000_000,
+        from_ms: 0,
+        to_ms: 5_000,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+
+    // End run before recordingSummaryReq resolves -> supersedes/aborts recordingSummaryReq
+    fake.last().send({
+      type: 'can_status',
+      stream_seq: 99,
+      run_id: 'run-races',
+      can: {
+        state: 'ended',
+        reason: null,
+        networks: ['J1939_CAN'],
+        total_frames: 5_001,
+        kept_frames: 4_000,
+        oldest_seq: 1_002,
+        latest_seq: 5_001,
+        dropped: { total: 500, queue: 0, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    expect(recordingSummaryReq.cancelled).toBe(true);
+    // Aborted recording probe must NOT clobber 'ring-log' or flash can-dropped-banner
+    expect(byId('can-dropped-banner')).toBeNull();
+
+    httpMock.expectOne('api/runs/run-races/can/summary').flush({
+      format: 1,
+      retention: makeRetention({ dropped_frames: 0, recording: false, closed: true }),
+      networks: [],
+    });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-races/can/buckets'))
+      .flush({
+        retention: makeRetention({ dropped_frames: 0, recording: false, closed: true }),
+        from_ns: 0,
+        to_ns: 5_000_000_000,
+        from_ms: 0,
+        to_ms: 5_000,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    await settle();
+    expect(byId('can-dropped-banner')).toBeNull();
   });
 
   it('resets CanQueryController scrollback state cleanly across replay -> returnToLive() and WS disconnect (C-3)', async () => {

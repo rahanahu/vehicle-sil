@@ -943,4 +943,193 @@ describe('ClientCan / CanFeed', () => {
     expect(feed.state().summary?.kept_frames).toBe(3_500);
     expect(feed.state().summary?.oldest_seq).toBe(1_101);
   });
+
+  it('handles queue/stream drops, has_more bursts, late-join catchup, canonical seq gaps, and default maxCap without corrupting summary (C-4 B-1)', () => {
+    const makeFeed = (limits?: () => { max_frames?: number }) => {
+      const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+      const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+      const feed = new CanFeed(
+        {
+          send: () => true,
+          onBatch: (listener) => {
+            listeners.push(listener);
+            return () => undefined;
+          },
+        },
+        undefined,
+        limits ?? (() => ({})),
+      );
+      return { feed, emit };
+    };
+
+    // 1A: queue drop + large buffer burst with has_more=true must NOT collapse to 0 / null
+    {
+      const { feed, emit } = makeFeed(() => ({ max_frames: 4_000 }));
+      emit([
+        makeHelloPayload(
+          'inst-1',
+          makeSessionPayload(
+            'run-burst',
+            makeCanSummary({
+              total_frames: 4_005,
+              kept_frames: 4_000,
+              oldest_seq: 6,
+              latest_seq: 4_005,
+              dropped: { total: 5, queue: 5, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+            }),
+          ),
+        ),
+      ]);
+      const burstFrames = Array.from(
+        { length: 512 },
+        (_, i) => [10_006 + i, i * 1.0, 0, 0x100, 0, 1, 'aa'] as const,
+      );
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-burst',
+          networks: ['J1939_CAN'],
+          frames: burstFrames,
+          dropped: {
+            total: 10_005,
+            queue: 5,
+            stream: 0,
+            untimed: 0,
+            buffer: 10_000,
+            by_network: {},
+          },
+          client_dropped: 0,
+          latest_seq: 14_005,
+          has_more: true,
+        },
+      ]);
+      expect(feed.state().summary?.kept_frames).toBe(4_000);
+      expect(feed.state().summary?.oldest_seq).toBe(10_006);
+    }
+
+    // 1B: late-join catchup when hello already reported kept_frames must NOT double-count
+    {
+      const { feed, emit } = makeFeed(() => ({ max_frames: 4_000 }));
+      emit([
+        makeHelloPayload(
+          'inst-1',
+          makeSessionPayload(
+            'run-catchup',
+            makeCanSummary({
+              total_frames: 1_500,
+              kept_frames: 1_000,
+              oldest_seq: 1,
+              latest_seq: 1_500,
+              dropped: { total: 500, queue: 500, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+            }),
+          ),
+        ),
+      ]);
+      const catchupFrames = Array.from(
+        { length: 512 },
+        (_, i) => [1 + i, i * 1.0, 0, 0x100, 0, 1, 'bb'] as const,
+      );
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-catchup',
+          networks: ['J1939_CAN'],
+          frames: catchupFrames,
+          dropped: { total: 500, queue: 500, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+          client_dropped: 0,
+          latest_seq: 1_500,
+          has_more: true,
+        },
+      ]);
+      expect(feed.state().summary?.kept_frames).toBe(1_000);
+      expect(feed.state().summary?.oldest_seq).toBe(1);
+    }
+
+    // 1C: steady stream after a queue drop advances oldest_seq cleanly on buffer eviction
+    {
+      const { feed, emit } = makeFeed(() => ({ max_frames: 4_000 }));
+      emit([
+        makeHelloPayload(
+          'inst-1',
+          makeSessionPayload(
+            'run-steady',
+            makeCanSummary({
+              total_frames: 4_001,
+              kept_frames: 4_000,
+              oldest_seq: 2,
+              latest_seq: 4_001,
+              dropped: { total: 1, queue: 1, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+            }),
+          ),
+        ),
+      ]);
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-steady',
+          networks: ['J1939_CAN'],
+          frames: [[4_501, 4_501, 0, 0x100, 0, 1, 'cc']],
+          dropped: { total: 501, queue: 1, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+          client_dropped: 0,
+          latest_seq: 4_501,
+          has_more: false,
+        },
+      ]);
+      expect(feed.state().summary?.kept_frames).toBe(4_000);
+      expect(feed.state().summary?.oldest_seq).toBe(502);
+
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-steady',
+          networks: ['J1939_CAN'],
+          frames: [[5_001, 5_001, 0, 0x100, 0, 1, 'dd']],
+          dropped: { total: 1_001, queue: 1, stream: 0, untimed: 0, buffer: 1_000, by_network: {} },
+          client_dropped: 0,
+          latest_seq: 5_001,
+          has_more: false,
+        },
+      ]);
+      expect(feed.state().summary?.kept_frames).toBe(4_000);
+      expect(feed.state().summary?.oldest_seq).toBe(1_002);
+    }
+
+    // 1D & 1F: canonical seqs gaps & default limits (omitted max_frames -> MAX_WINDOW_ROWS cap)
+    {
+      const { feed, emit } = makeFeed();
+      emit([makeHelloPayload('inst-1', makeSessionPayload('run-gap', makeCanSummary()))]);
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-gap',
+          networks: ['J1939_CAN'],
+          frames: [
+            [100, 100.0, 0, 0x100, 0, 1, '01'],
+            [101, 101.0, 0, 0x100, 0, 1, '02'],
+          ],
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+          client_dropped: 0,
+          latest_seq: 101,
+          has_more: false,
+        },
+      ]);
+      expect(feed.state().summary?.kept_frames).toBe(2);
+      expect(feed.state().summary?.oldest_seq).toBe(100);
+
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-gap',
+          networks: ['J1939_CAN'],
+          frames: [[5_000, 5_000.0, 0, 0x100, 0, 1, '03']],
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+          client_dropped: 0,
+          latest_seq: 5_000,
+          has_more: false,
+        },
+      ]);
+      expect(feed.state().summary?.kept_frames).toBe(3);
+      expect(feed.state().summary?.oldest_seq).toBe(100);
+    }
+  });
 });
