@@ -16,6 +16,7 @@ import {
   MAX_WINDOW_ROWS,
   createLazyCanFrame,
 } from './can';
+import { CanLatestEntry, buildCanLatestEntry } from './can-latest';
 import { HttpError, errorMessage } from './http';
 import type {
   CanBucketItem,
@@ -24,6 +25,8 @@ import type {
   CanFilterParams,
   CanFramesQueryParams,
   CanFramesQueryResponse,
+  CanLatestApiEntry,
+  CanLatestResponse,
   CanNetworkSummary,
   CanQueryFrameItem,
   CanRequestOptions,
@@ -86,6 +89,12 @@ export interface CanQueryState {
   readonly bucketsLoading: boolean;
   /** True when server reported approximate bucket counts (e.g. chunk-level or partial). */
   readonly bucketsApproximate: boolean;
+  /** Per-`(network, extended, id)` latest entries from `GET api/runs/{run_id}/can/latest`. */
+  readonly latestEntries: readonly CanLatestEntry[];
+  /** Unseen keys skipped on the server beyond its `max_keys` cap for `/can/latest`. */
+  readonly latestOverflow: number;
+  /** True while `loadLatest()` is in flight. */
+  readonly latestLoading: boolean;
   /** Last non-cancellation error message (`null` when healthy). */
   readonly error: string | null;
 }
@@ -103,6 +112,7 @@ export interface CanQueryClient {
     params?: CanBucketsQueryParams,
     options?: CanRequestOptions,
   ): Promise<CanBucketsResponse>;
+  getCanLatest?(runId: string, options?: CanRequestOptions): Promise<CanLatestResponse>;
 }
 
 /** Options for `createCanQueryController`. */
@@ -151,6 +161,8 @@ export interface CanQueryController {
   dispose(): void;
   /** Fetches `GET api/runs/{run_id}/can/summary` and updates `retention` & `networkSummaries`. */
   refreshSummary(): Promise<CanRunSummaryResponse | null>;
+  /** Fetches `GET api/runs/{run_id}/can/latest` and updates `latestEntries`, `latestOverflow`, and `retention`. */
+  loadLatest(): Promise<CanLatestResponse | null>;
   /** Fetches `GET api/runs/{run_id}/can/buckets` (with cancellable continuation if `!complete`). */
   loadBuckets(
     filter?: CanFilterParams,
@@ -185,6 +197,7 @@ export interface CanQueryController {
 const EMPTY_FRAMES: readonly CanFrame[] = Object.freeze([]);
 const EMPTY_BUCKETS: readonly CanBucketItem[] = Object.freeze([]);
 const EMPTY_NETWORKS: readonly CanNetworkSummary[] = Object.freeze([]);
+const EMPTY_LATEST_ENTRIES: readonly CanLatestEntry[] = Object.freeze([]);
 const EMPTY_FILTER: Readonly<CanFilterParams> = Object.freeze({});
 
 function isAbortError(error: unknown): boolean {
@@ -255,6 +268,55 @@ function queryItemsToLazyFrames(items: readonly CanQueryFrameItem[]): CanFrame[]
       },
       networkTable,
     );
+  }
+  return out;
+}
+
+function canLatestApiEntriesToLatestEntries(
+  items: readonly CanLatestApiEntry[],
+): readonly CanLatestEntry[] {
+  if (items.length === 0) return EMPTY_LATEST_ENTRIES;
+  const networkTable: string[] = [];
+  const networkIndex = new Map<string, number>();
+  const out = new Array<CanLatestEntry>(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const entry = items[i];
+    const item = entry.latest;
+    let netIdx = -1;
+    if (item.network) {
+      const existing = networkIndex.get(item.network);
+      if (existing !== undefined) {
+        netIdx = existing;
+      } else {
+        netIdx = networkTable.length;
+        networkTable.push(item.network);
+        networkIndex.set(item.network, netIdx);
+      }
+    }
+    const flags =
+      (item.extended ? CAN_FLAG_EXTENDED : 0) |
+      (item.rtr ? CAN_FLAG_RTR : 0) |
+      (item.fd ? CAN_FLAG_FD : 0);
+    const latestFrame = createLazyCanFrame(
+      {
+        seq: item.seq,
+        atMs: item.at_ms,
+        deltaMs: null,
+        netIdx,
+        id: item.id,
+        flags,
+        dlc: item.dlc,
+        dataHex: item.data,
+      },
+      networkTable,
+    );
+    out[i] = buildCanLatestEntry({
+      latestFrame,
+      prevDataHex: entry.prev_data,
+      count: entry.count,
+      lastIntervalMs: entry.last_interval_ms,
+      lastAtMs: entry.last_at_ms,
+    });
   }
   return out;
 }
@@ -403,6 +465,8 @@ class CanQueryControllerImpl implements CanQueryController {
   private summaryAbort: AbortController | null = null;
   private bucketsGen = 0;
   private bucketsAbort: AbortController | null = null;
+  private latestGen = 0;
+  private latestAbort: AbortController | null = null;
 
   constructor(
     private readonly client: CanQueryClient,
@@ -515,6 +579,33 @@ class CanQueryControllerImpl implements CanQueryController {
       return null;
     } finally {
       if (this.summaryAbort === ac) this.summaryAbort = null;
+    }
+  }
+
+  async loadLatest(): Promise<CanLatestResponse | null> {
+    const runId = this.store.get().runId;
+    if (runId === null || typeof this.client.getCanLatest !== 'function') return null;
+    this.abortLatest();
+    const gen = ++this.latestGen;
+    const ac = new AbortController();
+    this.latestAbort = ac;
+    this.patch({ latestLoading: true });
+    try {
+      const resp = await this.client.getCanLatest(runId, { signal: ac.signal });
+      if (gen !== this.latestGen || this.store.get().runId !== runId) return null;
+      this.patch({
+        retention: resp.retention,
+        latestEntries: canLatestApiEntriesToLatestEntries(resp.entries),
+        latestOverflow: resp.overflow,
+        latestLoading: false,
+      });
+      return resp;
+    } catch (error) {
+      if (isAbortError(error) || gen !== this.latestGen) return null;
+      this.patch({ latestLoading: false });
+      return null;
+    } finally {
+      if (this.latestAbort === ac) this.latestAbort = null;
     }
   }
 
@@ -1059,10 +1150,19 @@ class CanQueryControllerImpl implements CanQueryController {
     }
   }
 
+  private abortLatest(): void {
+    this.latestGen += 1;
+    if (this.latestAbort) {
+      this.latestAbort.abort();
+      this.latestAbort = null;
+    }
+  }
+
   private abortAll(): void {
     this.abortQuery();
     this.abortSummary();
     this.abortBuckets();
+    this.abortLatest();
   }
 
   private patch(update: Partial<CanQueryState>): void {
@@ -1086,6 +1186,9 @@ class CanQueryControllerImpl implements CanQueryController {
       bucketsRangeMs: null,
       bucketsLoading: false,
       bucketsApproximate: false,
+      latestEntries: EMPTY_LATEST_ENTRIES,
+      latestOverflow: 0,
+      latestLoading: false,
       error: null,
     };
   }

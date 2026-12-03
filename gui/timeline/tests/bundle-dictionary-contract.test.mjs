@@ -36,7 +36,9 @@ test('the one file is what the sources make, gives the same functions and CSS, a
   assert.equal(fs.readFileSync(STYLES_OUT, 'utf8').replace(/\r\n/g, '\n'), buildStylesSource());
   const one = run(iife);
   assert.equal(typeof one.VehicleSilTimeline?.readTimeline, 'function');
+  assert.equal(typeof one.VehicleSilTimeline?.readFaults, 'function');
   assert.equal(typeof one.VehicleSilTimeline?.buildModel, 'function');
+  assert.equal(typeof one.VehicleSilTimeline?.isFaultActiveAt, 'function');
   assert.equal(typeof one.VehicleSilTimeline?.decodeJ1939Id, 'function');
   assert.deepEqual(Object.keys(one.VehicleSilTimelineMessages).sort(), ['en', 'ja']);
   assert.equal(one.VehicleSilTimelineStyles, undefined);
@@ -48,9 +50,11 @@ test('the one file is what the sources make, gives the same functions and CSS, a
   assert.match(esm, /\bexport\s*\{/);
   for (const name of [
     'readTimeline',
+    'readFaults',
     'buildModel',
     'modelMetadata',
     'valueAt',
+    'isFaultActiveAt',
     'decodeJ1939Id',
     'filterCanFrames',
     'filterEcuEvents',

@@ -29,6 +29,7 @@ import {
   failureJumpView,
   holdSegments,
   initialView,
+  isFaultActiveAt,
   laneKind,
   laneRange,
   layoutStepItems,
@@ -49,7 +50,7 @@ import {
 } from './layout.ts';
 import { LANGUAGES, MESSAGES } from './messages.ts';
 import { buildModel, modelMetadata, variableChangedNear } from './model.ts';
-import { readTimeline } from './reader.ts';
+import { readFaults, readTimeline } from './reader.ts';
 import { FORMAT, KNOWN } from './types.ts';
 
 export type {
@@ -142,7 +143,9 @@ const api: Record<string, unknown> & { Element?: TimelineElementConstructor } = 
   text,
   statusWord,
   readTimeline,
+  readFaults,
   buildModel,
+  isFaultActiveAt,
   makeScale,
   initialView,
   panView,
@@ -201,9 +204,11 @@ if (typeof document !== 'undefined' && typeof customElements !== 'undefined') {
 
 export {
   readTimeline,
+  readFaults,
   buildModel,
   modelMetadata,
   valueAt,
+  isFaultActiveAt,
   decodeJ1939Id,
   filterCanFrames,
   filterEcuEvents,

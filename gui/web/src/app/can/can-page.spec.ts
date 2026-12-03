@@ -1,6 +1,6 @@
 import { HttpClient, provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
-import { DOCUMENT, ErrorHandler, inject } from '@angular/core';
+import { DOCUMENT, DestroyRef, ErrorHandler, inject } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { BATCH_MS, CanSummary, createFront } from '@vehicle-sil/gui-client';
@@ -433,7 +433,8 @@ describe('CanPage', () => {
     sendFrames([[1, 0.0, 0, 0x123, 0, 1, '01']], {
       clientDropped: 4,
       dropped: {
-        total: 10,
+        // Canonical protocol v5: dropped.total = queue + stream + buffer (+ gap), excluding untimed
+        total: 9,
         queue: 3,
         stream: 2,
         untimed: 1,
@@ -2383,6 +2384,7 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
           kept_frames: 4_000,
           oldest_seq: 1_001,
           latest_seq: 5_000,
+          ring_log_backed: true,
           dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
         },
       },
@@ -2658,5 +2660,619 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
       cursor_seq: null,
     });
     await settle();
+  });
+});
+
+describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), and watchManual lifecycle', () => {
+  let fake: FakeWebSockets;
+  let httpMock: HttpTestingController;
+  let queryParams$: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
+  let fixture: ComponentFixture<CanPage>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+    fake = new FakeWebSockets();
+    queryParams$ = new BehaviorSubject(convertToParamMap({}));
+    const activatedRouteStub = {
+      queryParamMap: queryParams$.asObservable(),
+      get snapshot() {
+        return { queryParamMap: queryParams$.value };
+      },
+    };
+    await TestBed.configureTestingModule({
+      imports: [CanPage],
+      providers: [
+        provideRouter([]),
+        { provide: ActivatedRoute, useValue: activatedRouteStub },
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting(),
+        { provide: SOCKET_FACTORY, useValue: fake.factory },
+      ],
+    }).compileComponents();
+    httpMock = TestBed.inject(HttpTestingController);
+    fixture = TestBed.createComponent(CanPage);
+    TestBed.tick();
+  });
+
+  afterEach(() => {
+    httpMock.match((req) => req.url === 'api/app' || req.url.startsWith('api/runs/'));
+    httpMock.verify();
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
+    sessionStorage.clear();
+  });
+
+  const el = () => fixture.nativeElement as HTMLElement;
+  const byId = (testId: string) => el().querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+  const text = (testId: string) => byId(testId)?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  const rows = () => [...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-row"]')];
+  const latestRows = () => [
+    ...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-latest-row"]'),
+  ];
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) {
+      await Promise.resolve();
+    }
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+    TestBed.tick();
+  };
+
+  function sentTypes(): string[] {
+    return fake
+      .last()
+      .sent.map((raw) => (typeof raw === 'string' ? JSON.parse(raw) : raw) as { type?: string })
+      .map((m) => m.type ?? '');
+  }
+
+  function sendLiveHello(
+    runId: string,
+    ringLogBacked: boolean,
+    canExtra: Partial<CanSummary> = {},
+  ) {
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: {
+        id: runId,
+        run_t0_ms: 0,
+        file: 'simulation.yaml',
+        speed: 'max',
+        state: 'running',
+        phase: 'running',
+        stop: 'none',
+        last_seq: 1,
+        last_t_ms: 0,
+        time: null,
+        last_command: null,
+        launcher_state: null,
+        allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+        timeline_url: null,
+        intent: { record_can: true },
+        check: null,
+        participants: [],
+        findings: [],
+        result: null,
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+        log: {},
+        problems: [],
+        problems_omitted: 0,
+        scenario: null,
+        can: {
+          state: 'recording',
+          reason: null,
+          networks: ['CAN0'],
+          total_frames: 0,
+          kept_frames: 0,
+          oldest_seq: null,
+          latest_seq: 0,
+          ring_log_backed: ringLogBacked,
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+          ...canExtra,
+        },
+      },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: runId, last_seq: 1 });
+  }
+
+  it('suppresses false buffer-drop banner when ring_log_backed=true (including disconnect/reconnect) and warns on legacy fallback', async () => {
+    fake.last().open();
+    sendLiveHello('run-ring', true);
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-ring',
+      networks: ['CAN0'],
+      frames: [[4_500, 450.0, 0, 0x100, 0, 2, 'AABB']],
+      dropped: { total: 500, queue: 0, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+      client_dropped: 0,
+      kept_frames: 4_000,
+      oldest_seq: 501,
+      latest_seq: 4_500,
+      has_more: false,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    // Even BEFORE /can/summary responds (startup window / --no-variables), ZERO false red drop banner!
+    expect(byId('can-dropped-banner')).toBeNull();
+    expect(text('can-total-frames')).toContain('4500');
+
+    // Flushing provisional /can/summary AND /can/buckets with dropped_frames=0 keeps both banners clean (B2)
+    const provisionalRetention = {
+      available: true,
+      recording: true,
+      closed: false,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 200_000,
+      chunk_count: 4,
+      total_frames: 4_500,
+      retained_frames: 4_500,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 4_500,
+      oldest_at_ns: 0,
+      latest_at_ns: 450_000_000,
+      oldest_ms: 0,
+      latest_ms: 450,
+    };
+    httpMock.expectOne('api/runs/run-ring/can/summary').flush({
+      format: 1,
+      retention: provisionalRetention,
+      networks: [],
+    });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-ring/can/buckets'))
+      .flush({
+        retention: provisionalRetention,
+        from_ns: 0,
+        to_ns: 450_000_000,
+        from_ms: 0,
+        to_ms: 450,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    await settle();
+    expect(byId('can-dropped-banner')).toBeNull();
+    expect(byId('can-retention-evicted')).toBeNull();
+    expect(text('can-buffered-frames')).toContain('4500');
+
+    // Transient WS disconnect must NOT flash false drop banner and resets queryController
+    fake.last().close(1006);
+    await settle();
+    expect(byId('can-dropped-banner')).toBeNull();
+
+    // Reconnect into a legacy/standalone run with ring_log_backed=false -> true buffer drop banner shown!
+    await vi.advanceTimersByTimeAsync(2_000);
+    fake.last().open();
+    sendLiveHello('run-legacy', false);
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-legacy',
+      networks: ['CAN0'],
+      frames: [[4_200, 420.0, 0, 0x100, 0, 2, 'CCDD']],
+      dropped: { total: 200, queue: 0, stream: 0, untimed: 0, buffer: 200, by_network: {} },
+      client_dropped: 0,
+      kept_frames: 4_000,
+      oldest_seq: 201,
+      latest_seq: 4_200,
+      has_more: false,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    expect(byId('can-dropped-banner')).not.toBeNull();
+    expect(text('can-dropped-banner')).toContain('200');
+    expect(byId('can-retention-evicted')).toBeNull();
+  });
+
+  it('routes >20k server .canlog replay without inline drop flicker, shows accurate post-20k Latest entries, and falls back without double-fetching', async () => {
+    const bigDoc = {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 2500,
+      scenario: { file: 'scenarios/long.yaml', name: 'long canlog run', status: 'passed' },
+      variables: [],
+      steps: [],
+      series: [],
+      limits: {
+        dropped: [],
+        can_dropped: [{ network: 'CAN0', dropped: 5_000, untimed_dropped: 0 }],
+      },
+      can_log: {
+        format: 1,
+        max_bytes: 67_108_864,
+        total_frames: 25_000,
+        retained_frames: 25_000,
+        dropped_frames: 0,
+        untimed_dropped: 0,
+        oldest_seq: 1,
+        latest_seq: 25_000,
+        oldest_ms: 0.1,
+        latest_ms: 2500.0,
+      },
+      // Truncated inline preview stops at frame 20,000 with stale payload 00 and no 0x777 ID
+      can_frames: [{ at_ms: 1.0, network: 'CAN0', id: 0x100, extended: false, dlc: 1, data: '00' }],
+    };
+
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-25k' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-25k').flush(JSON.stringify(bigDoc));
+    await settle();
+
+    // While /can/summary is pending, replay stays loading with ZERO false inline drop banner
+    expect(byId('can-replay-loading')).not.toBeNull();
+    expect(byId('can-dropped-banner')).toBeNull();
+
+    const retention25k = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 1_000_000,
+      chunk_count: 10,
+      total_frames: 25_000,
+      retained_frames: 25_000,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 25_000,
+      oldest_at_ns: 100_000,
+      latest_at_ns: 2_500_000_000,
+      oldest_ms: 0.1,
+      latest_ms: 2500.0,
+    };
+    httpMock.expectOne('api/runs/run-25k/can/summary').flush({
+      format: 1,
+      retention: retention25k,
+      networks: [
+        {
+          name: 'CAN0',
+          total_frames: 25_000,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-25k/can/buckets'))
+      .flush({
+        retention: retention25k,
+        from_ns: 100_000,
+        to_ns: 2_500_000_000,
+        from_ms: 0.1,
+        to_ms: 2500.0,
+        buckets: [
+          {
+            from_ns: 100_000,
+            to_ns: 2_500_000_000,
+            from_ms: 0.1,
+            to_ms: 2500.0,
+            count: 25_000,
+            first_seq: 1,
+            last_seq: 25_000,
+          },
+        ],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    httpMock.expectOne('api/runs/run-25k/can/latest').flush({
+      retention: retention25k,
+      entries: [
+        {
+          latest: {
+            seq: 500,
+            at_ns: 50_000_000,
+            at_ms: 50.0,
+            network: 'CAN0',
+            id: 0x180,
+            id_hex: '0x180',
+            extended: false,
+            dlc: 2,
+            data: '18F4',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          prev_data: '1800',
+          count: 251,
+          last_interval_ms: 0.2,
+          last_at_ms: 50.0,
+        },
+        {
+          latest: {
+            seq: 24_999,
+            at_ns: 2_499_900_000,
+            at_ms: 2499.9,
+            network: 'CAN0',
+            id: 0x100,
+            id_hex: '0x100',
+            extended: false,
+            dlc: 1,
+            data: 'FF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          prev_data: 'FE',
+          count: 24_748,
+          last_interval_ms: 0.1,
+          last_at_ms: 2499.9,
+        },
+        {
+          latest: {
+            seq: 25_000,
+            at_ns: 2_500_000_000,
+            at_ms: 2500.0,
+            network: 'CAN0',
+            id: 0x777,
+            id_hex: '0x777',
+            extended: false,
+            dlc: 2,
+            data: 'BEEF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          prev_data: null,
+          count: 1,
+          last_interval_ms: null,
+          last_at_ms: 2500.0,
+        },
+      ],
+      overflow: 0,
+    });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-25k/can/frames'))
+      .flush({
+        retention: retention25k,
+        networks: ['CAN0'],
+        items: [
+          {
+            seq: 24_999,
+            at_ns: 2_499_900_000,
+            at_ms: 2499.9,
+            network: 'CAN0',
+            id: 0x100,
+            id_hex: '0x100',
+            extended: false,
+            dlc: 1,
+            data: 'FF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          {
+            seq: 25_000,
+            at_ns: 2_500_000_000,
+            at_ms: 2500.0,
+            network: 'CAN0',
+            id: 0x777,
+            id_hex: '0x777',
+            extended: false,
+            dlc: 2,
+            data: 'BEEF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 24_999,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 10,
+        requested_evicted: false,
+      });
+    await settle();
+
+    expect(byId('can-dropped-banner')).toBeNull();
+    expect(byId('can-density-bar')).not.toBeNull();
+    expect(text('can-total-frames')).toContain('25000');
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['24999', '25000']);
+
+    // Switch to Latest view -> MUST reflect full .canlog /can/latest (including early stalled 0x180 + post-20k 0x100/0x777)!
+    byId('view-latest')?.click();
+    await settle();
+    expect(latestRows()).toHaveLength(3);
+    expect(latestRows()[0].getAttribute('data-status')).toBe('stale');
+    expect(latestRows()[0].textContent).toContain('0x180');
+    expect(latestRows()[0].textContent).toContain('18F4');
+    expect(latestRows()[1].getAttribute('data-status')).toBe('changed');
+    expect(latestRows()[1].textContent).toContain('0x100');
+    expect(latestRows()[1].textContent).toContain('24748');
+    expect(latestRows()[2].getAttribute('data-status')).toBe('active');
+    expect(latestRows()[2].textContent).toContain('0x777');
+    expect(latestRows()[2].textContent).toContain('BEEF');
+
+    // Navigating ?at=25 on the same server replay jumps Trace without erasing/corrupting Latest (B1),
+    // and clearing ?at back to null re-queries the tail!
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-25k', at: '25' }));
+    TestBed.tick();
+    httpMock
+      .expectOne(
+        (r) => r.url.startsWith('api/runs/run-25k/can/frames') && r.url.includes('from_ms=25'),
+      )
+      .flush({
+        retention: retention25k,
+        networks: ['CAN0'],
+        items: [
+          {
+            seq: 250,
+            at_ns: 25_000_000,
+            at_ms: 25.0,
+            network: 'CAN0',
+            id: 0x180,
+            id_hex: '0x180',
+            extended: false,
+            dlc: 2,
+            data: '1800',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 250,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 10,
+        requested_evicted: false,
+      });
+    await settle();
+    expect(latestRows()).toHaveLength(3);
+    expect(latestRows()[1].getAttribute('data-status')).toBe('changed');
+    expect(latestRows()[2].textContent).toContain('0x777');
+
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-25k' }));
+    TestBed.tick();
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-25k/can/frames') && r.url.includes('direction=backward'),
+      )
+      .flush({
+        retention: retention25k,
+        networks: ['CAN0'],
+        items: [
+          {
+            seq: 25_000,
+            at_ns: 2_500_000_000,
+            at_ms: 2500.0,
+            network: 'CAN0',
+            id: 0x777,
+            id_hex: '0x777',
+            extended: false,
+            dlc: 2,
+            data: 'BEEF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 25_000,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 10,
+        requested_evicted: false,
+      });
+    await settle();
+
+    // B4: Missing .canlog sidecar (/can/summary falls back to inline JSON with format=1, chunk_count=0):
+    // MUST route to onFallback() using in-memory doc (ZERO 2nd fetch), show can-dropped-banner, ZERO false can-retention-evicted!
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-missing-sidecar' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-missing-sidecar').flush(JSON.stringify(bigDoc));
+    await settle();
+    httpMock.expectOne('api/runs/run-missing-sidecar/can/summary').flush({
+      format: 1,
+      retention: {
+        available: true,
+        recording: false,
+        closed: true,
+        clean_close: true,
+        max_bytes: 67_108_864,
+        retained_bytes: 0,
+        chunk_count: 0,
+        total_frames: 5_001,
+        retained_frames: 1,
+        dropped_frames: 5_000,
+        untimed_dropped: 0,
+        oldest_seq: 1,
+        latest_seq: 1,
+        oldest_at_ns: 1_000_000,
+        latest_at_ns: 1_000_000,
+        oldest_ms: 1.0,
+        latest_ms: 1.0,
+      },
+      networks: [],
+    });
+    await settle();
+    httpMock.expectNone('api/timeline/run-missing-sidecar');
+    expect(byId('can-dropped-banner')).not.toBeNull();
+    expect(text('can-dropped-banner')).toContain('5000');
+    expect(byId('can-retention-evicted')).toBeNull();
+
+    // Fallback when /can/summary returns 404: reuses already-fetched timeline with ZERO second api/timeline fetch
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-fallback' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-fallback').flush(JSON.stringify(bigDoc));
+    await settle();
+    httpMock
+      .expectOne('api/runs/run-fallback/can/summary')
+      .flush(
+        { error: { code: 'not-found', message: 'gone' } },
+        { status: 404, statusText: 'Not Found' },
+      );
+    await settle();
+    httpMock.expectNone('api/timeline/run-fallback');
+    expect(byId('can-dropped-banner')).not.toBeNull();
+    expect(text('can-total-frames')).toContain('1');
+  });
+
+  it('toggles watch_can / unwatch_can across live <-> replay via watchManual without leaking DestroyRef callbacks', async () => {
+    fake.last().open();
+    sendLiveHello('run-toggle', true);
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    const destroyRef = fixture.debugElement.injector.get(DestroyRef);
+    const onDestroySpy = vi.spyOn(destroyRef, 'onDestroy');
+
+    for (let i = 1; i <= 5; i++) {
+      queryParams$.next(convertToParamMap({ timeline: `api/timeline/r-${i}` }));
+      TestBed.tick();
+      httpMock.expectOne(`api/timeline/r-${i}`).flush(
+        JSON.stringify({
+          vehicle_sil_timeline: 2,
+          file: 'simulation.yaml',
+          recorded_to_ms: 10,
+          scenario: null,
+          variables: [],
+          steps: [],
+          series: [],
+          limits: { dropped: [] },
+        }),
+      );
+      await settle();
+      expect(sentTypes().at(-1)).toBe('unwatch_can');
+
+      queryParams$.next(convertToParamMap({}));
+      await settle();
+      expect(sentTypes().at(-1)).toBe('watch_can');
+    }
+
+    expect(onDestroySpy).not.toHaveBeenCalled();
   });
 });

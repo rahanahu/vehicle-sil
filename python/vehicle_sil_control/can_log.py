@@ -1513,3 +1513,85 @@ class CanLogReader:
             "complete": complete,
             "cursor_seq": cursor_seq,
         }
+
+    def latest(self, *, max_keys: int = 4096) -> dict[str, Any]:
+        """Compute per-``(network, extended, id)`` latest-value summary across all retained chunks.
+
+        Preserves first-seen insertion order and bounds distinct keys via ``max_keys`` without
+        evicting existing entries (matching ``CanLatestAccumulator`` semantics). Scans raw binary
+        chunk records without allocating per-frame dicts or decoding J1939, constructing at most
+        ``max_keys`` frame dicts at the end.
+        """
+        self._require_open()
+        if not _is_strict_int(max_keys) or max_keys < 1:
+            raise CanLogError(f"max_keys must be a positive integer, got {max_keys!r}")
+
+        retention = self._retention_dict()
+        by_key: dict[tuple[int, bool, int], list[Any]] = {}
+        overflow = 0
+
+        for chunk in self._chunks:
+            payload = self._read_chunk_payload(chunk)
+            mv = memoryview(payload)
+            off = 0
+            base_seq = chunk.first_seq
+            for idx in range(chunk.frame_count):
+                if off + FRAME_HEADER_SIZE > len(mv):
+                    raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
+                at_ns, cid, net_idx, flags_dlc, data_len = _FRAME_PREFIX_STRUCT.unpack_from(mv, off)
+                data_start = off + FRAME_HEADER_SIZE
+                off = data_start + data_len
+                if off > len(mv) or data_len > 64:
+                    raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
+                ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
+                key = (net_idx, ext, cid)
+                at_ms = at_ns / _NS_PER_MS
+                existing = by_key.get(key)
+                if existing is None:
+                    if len(by_key) >= max_keys:
+                        overflow += 1
+                        continue
+                    by_key[key] = [
+                        base_seq + idx,
+                        at_ns,
+                        net_idx,
+                        cid,
+                        flags_dlc,
+                        payload[data_start:off],
+                        None,
+                        1,
+                        None,
+                        at_ms,
+                    ]
+                else:
+                    existing[6] = existing[5]
+                    existing[0] = base_seq + idx
+                    existing[1] = at_ns
+                    existing[4] = flags_dlc
+                    existing[5] = payload[data_start:off]
+                    existing[7] += 1
+                    existing[8] = at_ms - existing[9]
+                    existing[9] = at_ms
+
+        entries_out: list[dict[str, Any]] = []
+        for state in by_key.values():
+            seq, at_ns, net_idx, cid, flags_dlc, data_bytes, prev_bytes, count, last_interval_ms, last_at_ms = state
+            ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
+            rtr_flag = bool(flags_dlc & FRAME_FLAG_RTR)
+            fd_flag = bool(flags_dlc & FRAME_FLAG_FD)
+            dlc = flags_dlc & 0x0F
+            entries_out.append({
+                "latest": self._make_frame_dict(
+                    seq, at_ns, net_idx, cid, ext, rtr_flag, fd_flag, dlc, data_bytes
+                ),
+                "prev_data": None if prev_bytes is None else prev_bytes.hex().upper(),
+                "count": count,
+                "last_interval_ms": last_interval_ms,
+                "last_at_ms": last_at_ms,
+            })
+
+        return {
+            "retention": retention,
+            "entries": entries_out,
+            "overflow": overflow,
+        }

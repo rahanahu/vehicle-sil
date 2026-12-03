@@ -833,3 +833,391 @@ test('attaches to external SIL Kit registry via mocked /api/can-monitor, shows u
   await expect(page.getByTestId('can-banner-ended')).toBeVisible();
   expect(spuriousMonitorRunQueries).toEqual([]);
 });
+
+test('suppresses false drop banner for ring_log_backed live runs (>4k frames) and serves accurate >20k server .canlog replay Latest view', async ({
+  page,
+}) => {
+  const wsSent: string[] = [];
+  let wsRoute: WebSocketRoute | undefined;
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    wsRoute = ws;
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw)) as { type?: string };
+      if (msg.type) wsSent.push(msg.type);
+      if (msg.type === 'auth') {
+        const ok = { ok: true, reason: null, message: null, caution: null };
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            vehicle_sil_gui: 5,
+            version: '0.1.0',
+            instance: 'e2e-ssot',
+            stream_seq: 1,
+            runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+            allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+            replay: null,
+            session: {
+              id: 'run-ring-e2e',
+              run_t0_ms: 0,
+              file: 'simulation.yaml',
+              speed: 'max',
+              state: 'running',
+              phase: 'running',
+              stop: 'none',
+              last_seq: 1,
+              last_t_ms: 0,
+              time: null,
+              last_command: null,
+              launcher_state: null,
+              allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+              timeline_url: null,
+              intent: { record_can: true },
+              check: null,
+              participants: [],
+              findings: [],
+              result: null,
+              launcher: {
+                mode: 'cold',
+                pid: 1,
+                running: true,
+                process_alive: true,
+                exit_code: null,
+                signal: null,
+                silent_s: null,
+              },
+              log: {},
+              problems: [],
+              problems_omitted: 0,
+              scenario: null,
+              can: {
+                state: 'recording',
+                reason: null,
+                networks: ['CAN0'],
+                total_frames: 4500,
+                kept_frames: 4000,
+                oldest_seq: 501,
+                latest_seq: 4500,
+                ring_log_backed: true,
+                dropped: {
+                  total: 500,
+                  queue: 0,
+                  stream: 0,
+                  untimed: 0,
+                  buffer: 500,
+                  by_network: {},
+                },
+              },
+            },
+          }),
+        );
+        ws.send(
+          JSON.stringify({ type: 'synced', stream_seq: 2, run_id: 'run-ring-e2e', last_seq: 1 }),
+        );
+      } else if (msg.type === 'watch_can') {
+        ws.send(
+          JSON.stringify({
+            type: 'can_frames',
+            run_id: 'run-ring-e2e',
+            networks: ['CAN0'],
+            frames: [[4500, 450.0, 0, 0x100, 0, 2, '1122']],
+            dropped: { total: 500, queue: 0, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+            client_dropped: 0,
+            kept_frames: 4000,
+            oldest_seq: 501,
+            latest_seq: 4500,
+            has_more: false,
+          }),
+        );
+      }
+    });
+  });
+
+  const retention25k = {
+    available: true,
+    recording: false,
+    closed: true,
+    clean_close: true,
+    max_bytes: 67_108_864,
+    retained_bytes: 1_000_000,
+    chunk_count: 10,
+    total_frames: 25_000,
+    retained_frames: 25_000,
+    dropped_frames: 0,
+    untimed_dropped: 0,
+    oldest_seq: 1,
+    latest_seq: 25_000,
+    oldest_at_ns: 100_000,
+    latest_at_ns: 2_500_000_000,
+    oldest_ms: 0.1,
+    latest_ms: 2500.0,
+  };
+  await page.route('**/api/runs/run-ring-e2e/can/summary', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        format: 1,
+        retention: {
+          ...retention25k,
+          recording: true,
+          closed: false,
+          total_frames: 4500,
+          retained_frames: 4500,
+          latest_seq: 4500,
+          latest_ms: 450.0,
+        },
+        networks: [],
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-ring-e2e/can/buckets**', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retention25k,
+        from_ns: 0,
+        to_ns: 450_000_000,
+        from_ms: 0,
+        to_ms: 450,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      }),
+    }),
+  );
+  await page.route('**/api/timeline/run-25k-e2e', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        vehicle_sil_timeline: 2,
+        file: 'simulation.yaml',
+        recorded_to_ms: 2500,
+        scenario: { file: 'scenarios/long.yaml', name: 'e2e 25k canlog', status: 'passed' },
+        variables: [],
+        steps: [],
+        series: [],
+        limits: {
+          dropped: [],
+          can_dropped: [{ network: 'CAN0', dropped: 5000, untimed_dropped: 0 }],
+        },
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: 25_000,
+          retained_frames: 25_000,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 25_000,
+          oldest_ms: 0.1,
+          latest_ms: 2500.0,
+        },
+        can_frames: [
+          { at_ms: 1.0, network: 'CAN0', id: 0x100, extended: false, dlc: 1, data: '00' },
+        ],
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-25k-e2e/can/summary', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        format: 1,
+        retention: retention25k,
+        networks: [
+          {
+            name: 'CAN0',
+            total_frames: 25_000,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            dropped_from_ns: null,
+            dropped_before_ns: null,
+            dropped_from_ms: null,
+            dropped_before_ms: null,
+          },
+        ],
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-25k-e2e/can/buckets**', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retention25k,
+        from_ns: 100_000,
+        to_ns: 2_500_000_000,
+        from_ms: 0.1,
+        to_ms: 2500.0,
+        buckets: [
+          {
+            from_ns: 100_000,
+            to_ns: 2_500_000_000,
+            from_ms: 0.1,
+            to_ms: 2500.0,
+            count: 25_000,
+            first_seq: 1,
+            last_seq: 25_000,
+          },
+        ],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-25k-e2e/can/latest', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retention25k,
+        entries: [
+          {
+            latest: {
+              seq: 500,
+              at_ns: 50_000_000,
+              at_ms: 50.0,
+              network: 'CAN0',
+              id: 0x180,
+              id_hex: '0x180',
+              extended: false,
+              dlc: 2,
+              data: '18F4',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+            prev_data: '1800',
+            count: 251,
+            last_interval_ms: 0.2,
+            last_at_ms: 50.0,
+          },
+          {
+            latest: {
+              seq: 24_999,
+              at_ns: 2_499_900_000,
+              at_ms: 2499.9,
+              network: 'CAN0',
+              id: 0x100,
+              id_hex: '0x100',
+              extended: false,
+              dlc: 1,
+              data: 'FF',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+            prev_data: 'FE',
+            count: 24_748,
+            last_interval_ms: 0.1,
+            last_at_ms: 2499.9,
+          },
+          {
+            latest: {
+              seq: 25_000,
+              at_ns: 2_500_000_000,
+              at_ms: 2500.0,
+              network: 'CAN0',
+              id: 0x777,
+              id_hex: '0x777',
+              extended: false,
+              dlc: 2,
+              data: 'BEEF',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+            prev_data: null,
+            count: 1,
+            last_interval_ms: null,
+            last_at_ms: 2500.0,
+          },
+        ],
+        overflow: 0,
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-25k-e2e/can/frames**', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retention25k,
+        networks: ['CAN0'],
+        items: [
+          {
+            seq: 24_999,
+            at_ns: 2_499_900_000,
+            at_ms: 2499.9,
+            network: 'CAN0',
+            id: 0x100,
+            id_hex: '0x100',
+            extended: false,
+            dlc: 1,
+            data: 'FF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          {
+            seq: 25_000,
+            at_ns: 2_500_000_000,
+            at_ms: 2500.0,
+            network: 'CAN0',
+            id: 0x777,
+            id_hex: '0x777',
+            extended: false,
+            dlc: 2,
+            data: 'BEEF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 24_999,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 10,
+        requested_evicted: false,
+      }),
+    }),
+  );
+
+  // 1. Live ring_log_backed run with 4,500 frames (500 Python WS-tail evictions): 0 false red drop banner!
+  await page.goto(`/can#token=${guiToken()}`);
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  await expect(page.getByTestId('can-total-frames')).toContainText('4500');
+  await expect(page.getByTestId('can-dropped-banner')).toHaveCount(0);
+  expect(wsRoute).toBeDefined();
+
+  // 2. Navigate to >20k server .canlog replay: density bar shown, 0 false drop banner, post-20k Latest accurate, unwatch_can sent
+  await page.goto('/can?timeline=api/timeline/run-25k-e2e');
+  await expect(page.getByTestId('can-replay-banner')).toBeVisible();
+  await expect(page.getByTestId('can-density-bar')).toBeVisible();
+  await expect(page.getByTestId('can-dropped-banner')).toHaveCount(0);
+  await expect(page.getByTestId('can-total-frames')).toContainText('25000');
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+
+  await page.getByTestId('view-latest').click();
+  await expect(page.getByTestId('can-latest-row')).toHaveCount(3);
+  await expect(page.getByTestId('can-latest-row').nth(0)).toHaveAttribute('data-status', 'stale');
+  await expect(page.getByTestId('can-latest-row').nth(0)).toContainText('0x180');
+  await expect(page.getByTestId('can-latest-row').nth(1)).toContainText('FF');
+  await expect(page.getByTestId('can-latest-row').nth(2)).toContainText('0x777');
+  await expect(
+    page.getByTestId('can-latest-row').nth(2).getByTestId('latest-data').locator('.byte'),
+  ).toHaveText(['BE', 'EF']);
+
+  // 3. Return to live -> re-subscribes watch_can and restores live view cleanly without false drop banner
+  await page.getByTestId('can-back-live').click();
+  await expect(page.getByTestId('can-replay-banner')).toHaveCount(0);
+  await expect(page.getByTestId('can-dropped-banner')).toHaveCount(0);
+  await expect.poll(() => wsSent.filter((t) => t === 'watch_can').length).toBeGreaterThanOrEqual(2);
+});

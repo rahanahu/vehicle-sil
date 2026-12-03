@@ -399,8 +399,6 @@ class WsGateway:
             return None
         watch.sent_seq = res.cursor
         watch.last_dropped_total = drop_activity
-        if res.has_more:
-            self._can_tick_now.set()
         return encode({
             "type": "can_frames",
             "run_id": source_id,
@@ -408,6 +406,8 @@ class WsGateway:
             "frames": res.frames,
             "dropped": res.dropped,
             "client_dropped": res.client_dropped,
+            "kept_frames": res.kept_frames,
+            "oldest_seq": res.oldest_seq,
             "latest_seq": res.latest_seq,
             "has_more": res.has_more,
         })

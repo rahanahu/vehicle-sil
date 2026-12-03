@@ -100,6 +100,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/runs/<run_id>/can/summary` | 実行中または保持中の実行の CAN 記録保持要約とネットワーク別破棄数（下の「CAN 履歴の照会」） | — |
 | `GET api/runs/<run_id>/can/frames` | 条件絞り込みと `frame_seq` カーソルページング付きの CAN フレーム照会（`network`、`can_id`、`extended`、`rtr`、`fd`、`pgn`、`sa`、`da`、`da_kind`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_seq`、`before_seq`、`limit`、`scan_limit_chunks`） | — |
 | `GET api/runs/<run_id>/can/buckets` | 等幅の時間バケットごとの CAN フレーム件数集計（同フィルターに加え `bucket_count`、`scan_limit_chunks`、`after_seq`） | — |
+| `GET api/runs/<run_id>/can/latest` | 保持済み記録全体に対する `(network, extended, id)` ごとの最新 CAN フレーム要約（初出順・最大 4,096 キー） | — |
 | `GET api/can-monitor` | 現在または直近のスタンドアロン外部 CAN モニターの要約: `{instance, monitor}`（`monitor` は `CanMonitorSummary \| null`。下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」） | — |
 | `POST api/can-monitor` `{registry_uri, networks, participant_name}` | `{instance, monitor}`: ローカルのループバック SIL Kit レジストリへ受動的なスタンドアロン CAN モニター（`vehicle_sil_launch monitor`）を接続する（実行またはモニター稼働中は `409 already-running`、ランチャーが `can-monitor` 未対応なら `400 unsupported`） | — |
 | `POST api/can-monitor/stop`（`{}` または空本文） | `{instance, monitor}`: 稼働中のスタンドアロン外部 CAN モニターを正常切断する（冪等） | — |
@@ -210,7 +211,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 ### 時間のコマンド（`api/time`）
 
-機械可読の契約定義: `openapi.yaml`（`run_id` と `instance` を必須とする `POST /api/time`、`TimeCommandAck`、`POST /api/can-monitor`、`/api/runs/{run_id}/can/{summary,frames,buckets}`、`ErrorResponse` を含む全 23 個の `/api/*` HTTP エンドポイント）と `schemas/ws-command-event.schema.json`（非同期に届く WebSocket の `command` イベント）、あわせて `schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/cli-json.schema.json`。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフラインで `build/gui-protocol/` へ生成され（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
+機械可読の契約定義: `openapi.yaml`（`run_id` と `instance` を必須とする `POST /api/time`、`TimeCommandAck`、`POST /api/can-monitor`、`/api/runs/{run_id}/can/{summary,frames,buckets,latest}`、`ErrorResponse` を含む全 24 個の `/api/*` HTTP エンドポイント）と `schemas/ws-command-event.schema.json`（非同期に届く WebSocket の `command` イベント）、あわせて `schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/cli-json.schema.json`。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフラインで `build/gui-protocol/` へ生成され（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
 
 本文は次のいずれかのコマンドに、必須の `instance` と `run_id`、および下の任意の `id` を合わせたものです。
 
@@ -696,7 +697,7 @@ participant ごとの `state` は次のとおりです。
 
 `session.can`（`hello`、`session`、`api/session` に含まれる）、`can_monitor.can`（`hello`、`api/can-monitor` に含まれる）、および `{"type": "can_status", "stream_seq", "run_id", "can", "monitor"?}` は同じ `CanSummary` の形を持ちます:
 
-`{"state", "reason", "networks", "total_frames", "kept_frames", "oldest_seq", "latest_seq", "dropped"}`
+`{"state", "reason", "networks", "total_frames", "kept_frames", "oldest_seq", "latest_seq", "ring_log_backed", "dropped"}`
 
 | フィールド | 内容 |
 |---|---|
@@ -707,6 +708,7 @@ participant ごとの `state` は次のとおりです。
 | `kept_frames` | 現在サーバーのリングバッファに保持されているフレーム数 |
 | `oldest_seq` | サーバーのリングバッファに残っている最小の `frame_seq`（`kept_frames` が 0 なら `null`） |
 | `latest_seq` | この実行で採番された最大の `frame_seq`（フレーム受信前は `0`） |
+| `ring_log_backed` | ランチャーが `can_status` で正の C++ `CanRingLog` バイト上限を通知したとき `true`（この場合 `dropped.buffer` は WS 末尾バッファの押し出しのみを表し、完全な履歴は `CanRingLog` / `.canlog` に残る）。それ以外は `false` |
 | `dropped` | `{total, queue, stream, untimed, buffer, by_network}`（`total` は欠落した時刻付きフレーム数 — `queue`、`stream`、`buffer`、または正規シーケンス欠番を含み `untimed` は除く — で `retention.dropped_frames` と一致。`by_network` は `total > 0` または `untimed > 0` のネットワークごとの `{total, queue, stream, untimed, buffer}`） |
 
 - `dropped.queue`: ランチャーの固定長キャプチャリングで上書きされたフレーム数。
@@ -723,7 +725,7 @@ WebSocket 接続は認証後にオプトインできます:
 - `{"type": "unwatch_can"}`: この接続への CAN フレーム配信を止めます（購読していなければ何もしません）。
 - 変数の watch と同様、`watch_can` は同じ WebSocket 接続上で実行をまたいで継続し（実行が切り替わるとカーソルを `0` に戻す）、接続が閉じると消えます。
 
-購読中の接続には、サーバーが `{"type": "can_frames", "run_id", "networks", "frames", "dropped", "client_dropped", "latest_seq", "has_more"}` を送ります（`stream_seq` の対象外）:
+購読中の接続には、サーバーが `{"type": "can_frames", "run_id", "networks", "frames", "dropped", "client_dropped", "kept_frames", "oldest_seq", "latest_seq", "has_more"}` を送ります（`stream_seq` の対象外）:
 
 | フィールド | 内容 |
 |---|---|
@@ -732,6 +734,8 @@ WebSocket 接続は認証後にオプトインできます:
 | `frames` | 7 要素のコンパクトタプル `[frame_seq, at_ms, net_idx, id, flags, dlc, data_hex]` の配列（最大 `limits.can.ws_batch_frames` 件） |
 | `dropped` | サーバー・ランチャー側のドロップ集計（`session.can.dropped` と同じ形） |
 | `client_dropped` | 受信が遅いこの WebSocket 接続について、未送信滞留上限 `limits.can.ws_batch_frames * 8` を超えたため読み飛ばされた生存保持フレーム数 |
+| `kept_frames` | サーバーのライブ末尾リングバッファに現在保持されている正確なフレーム数 |
+| `oldest_seq` | サーバーのライブ末尾リングバッファに現在残っている正確な最小 `frame_seq`（`kept_frames` が 0 なら `null`） |
 | `latest_seq` | この実行でサーバーが採番した最大の `frame_seq` |
 | `has_more` | このバッチの後にも保持中のフレームが残っていれば `true` |
 
@@ -749,6 +753,7 @@ WebSocket 接続は認証後にオプトインできます:
 | `GET api/runs/<run_id>/can/summary` | なし | `{format, retention, networks}`（`retention`: `available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`、`networks`: ネットワークごとの `total_frames`、`dropped_frames`、`untimed_dropped`、`dropped_from_*`、`dropped_before_*`） |
 | `GET api/runs/<run_id>/can/frames` | 省略可能: `network`（複数可）、`can_id`（複数可、10 進または `0x` 16 進）、`extended`、`rtr`、`fd`、`pgn`（複数可）、`sa`（複数可）、`da`（複数可）、`da_kind`（`specific`\|`global`\|`none`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_seq`、`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}`（`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`、常に `seq` 昇順） |
 | `GET api/runs/<run_id>/can/buckets` | 同フィルターに加え `bucket_count`（`1..500`、既定 `120`）、`scan_limit_chunks`、`after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}`（`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`） |
+| `GET api/runs/<run_id>/can/latest` | — | `{retention, entries, overflow}`（`entries[]`: 初出 `(network, extended, id)` 順・最大 4,096 キーの `{latest, prev_data, count, last_interval_ms, last_at_ms}`） |
 
 ### スタンドアロン外部 CAN モニター（`api/can-monitor`）
 

@@ -321,6 +321,8 @@ export interface CanFramesMessage {
   frames: CanFrameTuple[];
   dropped: CanDropCounts;
   client_dropped: number;
+  kept_frames?: number;
+  oldest_seq?: number | null;
   latest_seq: number;
   has_more: boolean;
 }
@@ -603,6 +605,12 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
         frames: field(f, path, 'frames', array(readCanFrameTuple)),
         dropped: field(f, path, 'dropped', (v, p) => readCanDropCounts(v, p)),
         client_dropped: field(f, path, 'client_dropped', nonNegativeInteger),
+        ...(f['kept_frames'] === undefined
+          ? {}
+          : { kept_frames: field(f, path, 'kept_frames', nonNegativeInteger) }),
+        ...(f['oldest_seq'] === undefined
+          ? {}
+          : { oldest_seq: field(f, path, 'oldest_seq', nullable(nonNegativeInteger)) }),
         latest_seq: field(f, path, 'latest_seq', nonNegativeInteger),
         has_more: field(f, path, 'has_more', boolean),
       };

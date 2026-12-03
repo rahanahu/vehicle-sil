@@ -84,7 +84,7 @@ export interface CanRawFrame {
   readonly id: number;
   /** Raw bitmask flags (`1 = extended`, `2 = rtr`, `4 = fd`). */
   readonly flags: number;
-  /** Payload length / DLC (`0..64`). */
+  /** CAN / CAN FD 4-bit Data Length Code (`0..15`). */
   readonly dlc: number;
   /** Compact hex payload string as sent on the wire (e.g. `"010203"`). */
   readonly dataHex: string;
@@ -114,7 +114,7 @@ export interface CanFrame {
   rtr: boolean;
   /** True for CAN FD frames (`flags & 4`). */
   fd: boolean;
-  /** Payload length in bytes (`0..64`). */
+  /** CAN / CAN FD 4-bit Data Length Code (`0..15`). */
   dlc: number;
   /** Compact hex payload string as sent on the wire (e.g. `"010203"`). */
   dataHex: string;
@@ -316,6 +316,25 @@ export interface CanSnapshot {
   summary: CanSummary | null;
   /** External standalone CAN monitor metadata when attached to an external SIL Kit registry (`null` for Run sessions). */
   monitor: CanMonitorMeta | null;
+  /**
+   * True when the server reports that this run is backed by C++ `CanRingLog` / `.canlog`
+   * (authoritative from WS `session.can.ring_log_backed` / `can_status`). When `true`,
+   * `summary.dropped.buffer` represents bounded WS-tail eviction (`serverTailEvicted`),
+   * not lost run history.
+   */
+  ringLogBacked: boolean;
+  /**
+   * Frames evicted from the server's bounded WS live-tail ring buffer while `ringLogBacked` is
+   * `true` (history remains queryable via `CanRingLog`/`.canlog`). Always `0` when
+   * `ringLogBacked` is `false` (where buffer drops are included in `droppedTotal`).
+   */
+  serverTailEvicted: number;
+  /**
+   * Effective lost/unrecorded frame count for this client: launcher queue/stream/untimed drops,
+   * canonical sequence gaps, and `clientDropped`, plus `summary.dropped.buffer` only when
+   * `ringLogBacked` is `false`.
+   */
+  droppedTotal: number;
   /** Bounded sliding window of received CAN frames (newest last, at most `MAX_WINDOW_ROWS`). */
   frames: readonly CanFrame[];
   /** Incremental per-`(network, extended, id)` latest entries decoupled from ring eviction. */
@@ -390,6 +409,25 @@ function deriveVisibility(
     default:
       return 'not-recording';
   }
+}
+
+function computeDroppedTotal(
+  dropped: CanDropCounts | undefined,
+  ringLogBacked: boolean,
+  clientDropped: number,
+): number {
+  if (!dropped) return clientDropped;
+  if (ringLogBacked) {
+    const nonBufferTotal = Math.max(0, dropped.total - dropped.buffer);
+    return (
+      Math.max(nonBufferTotal, dropped.queue + dropped.stream) + dropped.untimed + clientDropped
+    );
+  }
+  return (
+    Math.max(dropped.total, dropped.queue + dropped.stream + dropped.buffer) +
+    dropped.untimed +
+    clientDropped
+  );
 }
 
 function cloneSummary(summary: CanSummary): CanSummary {
@@ -795,7 +833,15 @@ export class CanFeed implements ClientCan {
       const nextSummary = cloneSummary(this.summary);
       nextSummary.networks = [...message.networks];
       nextSummary.latest_seq = Math.max(nextSummary.latest_seq, message.latest_seq);
-      nextSummary.total_frames = Math.max(nextSummary.total_frames, nextSummary.latest_seq);
+      if (message.kept_frames !== undefined) {
+        nextSummary.kept_frames = message.kept_frames;
+        nextSummary.total_frames = message.kept_frames + message.dropped.total;
+      } else {
+        nextSummary.total_frames = Math.max(nextSummary.total_frames, nextSummary.latest_seq);
+      }
+      if (message.oldest_seq !== undefined) {
+        nextSummary.oldest_seq = message.oldest_seq;
+      }
       nextSummary.dropped = {
         ...message.dropped,
         by_network: Object.fromEntries(
@@ -877,11 +923,21 @@ export class CanFeed implements ClientCan {
 
   private buildSnapshot(): CanSnapshot {
     const getFrames = this.ringSnapshot;
+    const ringLogBacked = this.summary?.ring_log_backed === true;
+    const serverTailEvicted = ringLogBacked ? (this.summary?.dropped.buffer ?? 0) : 0;
+    const droppedTotal = computeDroppedTotal(
+      this.summary?.dropped,
+      ringLogBacked,
+      this.clientDropped,
+    );
     return {
       runId: this.runId,
       visibility: deriveVisibility(this.connected, this.runId, this.summary),
       summary: this.summary,
       monitor: this.monitor,
+      ringLogBacked,
+      serverTailEvicted,
+      droppedTotal,
       get frames(): readonly CanFrame[] {
         return getFrames();
       },

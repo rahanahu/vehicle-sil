@@ -314,7 +314,7 @@ function validateAgainstSchema(
 }
 
 describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client builders and readers', () => {
-  it('covers all 23 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
+  it('covers all 24 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
     const { openapi } = await protocolSchemas(protocolDir());
     expect(openapi['openapi']).toBe('3.1.0');
     const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
@@ -340,6 +340,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ['get', '/api/runs/{run_id}/can/summary'],
       ['get', '/api/runs/{run_id}/can/frames'],
       ['get', '/api/runs/{run_id}/can/buckets'],
+      ['get', '/api/runs/{run_id}/can/latest'],
       ['get', '/api/can-monitor'],
       ['post', '/api/can-monitor'],
       ['post', '/api/can-monitor/stop'],

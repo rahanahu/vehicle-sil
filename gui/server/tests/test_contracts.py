@@ -414,7 +414,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 23
+    assert len(specs) == 24
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -627,6 +627,50 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
             "complete": True,
             "cursor_seq": None,
         },
+        ("GET", "/api/runs/{run_id}/can/latest"): {
+            "retention": {
+                "available": True,
+                "recording": False,
+                "closed": True,
+                "clean_close": True,
+                "max_bytes": 67_108_864,
+                "retained_bytes": 1024,
+                "chunk_count": 1,
+                "total_frames": 10,
+                "retained_frames": 10,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 10,
+                "oldest_at_ns": 0,
+                "latest_at_ns": 100_000_000,
+                "oldest_ms": 0.0,
+                "latest_ms": 100.0,
+            },
+            "entries": [
+                {
+                    "latest": {
+                        "seq": 10,
+                        "at_ns": 100_000_000,
+                        "at_ms": 100.0,
+                        "network": "CAN0",
+                        "id": 0x100,
+                        "id_hex": "0x100",
+                        "extended": False,
+                        "dlc": 2,
+                        "data": "AABB",
+                        "rtr": False,
+                        "fd": False,
+                        "j1939": None,
+                    },
+                    "prev_data": "1122",
+                    "count": 10,
+                    "last_interval_ms": 10.0,
+                    "last_at_ms": 100.0,
+                },
+            ],
+            "overflow": 0,
+        },
         ("GET", "/api/can-monitor"): {"instance": "0123456789abcdef", "monitor": None},
         ("POST", "/api/can-monitor"): {
             "instance": "0123456789abcdef",
@@ -647,7 +691,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         validated = http_resp_models[route].model_validate(payload)
         http_resp_models[route].model_validate(validated.model_dump(mode="json", exclude_unset=True))
 
-    # 23rd route: GET /api/timeline/{run_id} validated against schema/timeline.schema.json
+    # 24th route: GET /api/timeline/{run_id} validated against schema/timeline.schema.json
     timeline_schema = json.loads((REPOSITORY / "schema" / "timeline.schema.json").read_text(encoding="utf-8"))
     timeline_validator = jsonschema.validators.validator_for(timeline_schema)(timeline_schema)
     timeline_validator.validate({
@@ -722,7 +766,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         {"type": "can_frames", "run_id": "1", "networks": ["J1939_CAN"],
          "frames": [[1, 12.5, 0, 0x0CF00400, 1, 8, "0000001027000000"], [2, None, 0, 0x123, 0, 2, "AABB"]],
          "dropped": {"total": 0, "queue": 0, "stream": 0, "untimed": 0, "buffer": 0, "by_network": {}},
-         "client_dropped": 0, "latest_seq": 2, "has_more": False},
+         "client_dropped": 0, "kept_frames": 2, "oldest_seq": 1, "latest_seq": 2, "has_more": False},
     ]
     assert len({m["type"] for m in ws_server_frames}) == 15
     for msg in ws_server_frames:

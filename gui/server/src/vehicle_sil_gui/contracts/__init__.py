@@ -1,7 +1,7 @@
 """Single-source-of-truth Pydantic v2 wire contracts for the GUI server (`vehicle_sil_gui: 5`).
 
 Zero `aiohttp` imports and zero I/O. Provides `OmitOnly` + `ContractJsonSchemaGenerator`,
-strictly typed HTTP (23 endpoints), WebSocket (20 frames), CLI (`--json`), and Events v4 models,
+strictly typed HTTP (24 endpoints), WebSocket (20 frames), CLI (`--json`), and Events v4 models,
 the centralized `ErrorCode` catalog, and strict JSON / validation formatting helpers.
 Shared numeric and enum constants are imported from stdlib-only `vehicle_sil_control.protocol`.
 """
@@ -172,6 +172,8 @@ from .responses import (
     CanBucketsResponse,
     CanFramesQueryResponse,
     CanJ1939Decoded,
+    CanLatestApiEntry,
+    CanLatestResponse,
     CanNetworkSummaryItem,
     CanQueryFrameItem,
     CanRetentionResponse,
@@ -307,6 +309,8 @@ __all__ = [
     "CanFramesQueryResponse",
     "CanId",
     "CanJ1939Decoded",
+    "CanLatestApiEntry",
+    "CanLatestResponse",
     "CanMaxBytes",
     "CanMonitorMeta",
     "CanMonitorResponse",

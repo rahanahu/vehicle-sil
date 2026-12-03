@@ -83,6 +83,8 @@ class CanReadResult:
     dropped: dict[str, Any]
     client_dropped: int
     cursor: int
+    kept_frames: int
+    oldest_seq: int | None
     latest_seq: int
     has_more: bool
 
@@ -214,6 +216,11 @@ class CanTraceStore:
         """Monotonic counter covering both timed drops and untimed rejections (for WS watch wakeups)."""
         return self.dropped_total + self._drop_untimed
 
+    @property
+    def ring_log_backed(self) -> bool:
+        """True when the launcher reported a positive C++ ``CanRingLog`` byte budget on ``can_status``."""
+        return self._ring_max_bytes is not None and self._ring_max_bytes > 0
+
     def _register_network(self, name: str) -> int:
         idx = self._net_to_idx.get(name)
         if idx is None:
@@ -237,9 +244,9 @@ class CanTraceStore:
         max_bytes: int | None = None,
     ) -> bool:
         """Applies a launcher `can_status` event and returns whether summary metadata changed."""
-        before = (self.state, self.reason, tuple(self._networks))
+        before = (self.state, self.reason, tuple(self._networks), self.ring_log_backed)
         if max_bytes is not None:
-            self._ring_max_bytes = max_bytes
+            self._ring_max_bytes = max_bytes if max_bytes > 0 else None
         for net in networks:
             self._register_network(net)
         if state == "recording":
@@ -252,7 +259,7 @@ class CanTraceStore:
             if self.state != "off" or self.total_frames > 0:
                 self.state = "ended"
                 self.reason = None
-        return (self.state, self.reason, tuple(self._networks)) != before
+        return (self.state, self.reason, tuple(self._networks), self.ring_log_backed) != before
 
     def add_batch(
         self,
@@ -375,6 +382,7 @@ class CanTraceStore:
             "kept_frames": len(self._frames),
             "oldest_seq": self.oldest_seq,
             "latest_seq": self._latest_seq,
+            "ring_log_backed": self.ring_log_backed,
             "dropped": self.dropped_dict(),
         }
 
@@ -389,6 +397,8 @@ class CanTraceStore:
         limit = self.limits.ws_batch_frames if batch_size is None else max(1, batch_size)
         backlog_cap = self.limits.ws_batch_frames * 8 if max_backlog is None else max_backlog
         dropped = self.dropped_dict()
+        kept_frames = len(self._frames)
+        oldest_seq = self.oldest_seq
         if after_seq >= self._latest_seq:
             return CanReadResult(
                 networks=list(self._networks),
@@ -396,6 +406,8 @@ class CanTraceStore:
                 dropped=dropped,
                 client_dropped=0,
                 cursor=after_seq,
+                kept_frames=kept_frames,
+                oldest_seq=oldest_seq,
                 latest_seq=self._latest_seq,
                 has_more=False,
             )
@@ -406,22 +418,25 @@ class CanTraceStore:
                 dropped=dropped,
                 client_dropped=0,
                 cursor=self._latest_seq,
+                kept_frames=0,
+                oldest_seq=None,
                 latest_seq=self._latest_seq,
                 has_more=False,
             )
 
-        oldest = next(iter(self._frames))
+        oldest = oldest_seq
+        assert oldest is not None
         effective_start = max(after_seq, oldest - 1)
         span = self._latest_seq - effective_start
 
         if effective_start < oldest:
-            kept_count = len(self._frames)
+            kept_count = kept_frames
             skip_count = (kept_count - backlog_cap) if (backlog_cap > 0 and kept_count > backlog_cap) else 0
             frames = [pair[0] for pair in islice(self._frames.values(), skip_count, skip_count + limit)]
             has_more = (skip_count + len(frames)) < kept_count
             cursor = frames[-1][0] if (has_more and frames) else self._latest_seq
             client_dropped = skip_count
-        elif (backlog_cap <= 0 or span <= backlog_cap) and span <= len(self._frames):
+        elif (backlog_cap <= 0 or span <= backlog_cap) and span <= kept_frames:
             frames = []
             cursor = effective_start
             has_more = False
@@ -452,11 +467,13 @@ class CanTraceStore:
             dropped=dropped,
             client_dropped=client_dropped,
             cursor=cursor,
+            kept_frames=kept_frames,
+            oldest_seq=oldest_seq,
             latest_seq=self._latest_seq,
             has_more=has_more,
         )
 
-    def _retention_dict(self) -> dict[str, Any]:
+    def _retention_dict(self, *, provisional_ring_log: bool = False) -> dict[str, Any]:
         oldest_ms: float | None = None
         latest_ms: float | None = None
         for entry, _ in self._frames.values():
@@ -469,6 +486,8 @@ class CanTraceStore:
         latest_ns = int(round(latest_ms * _NS_PER_MS)) if latest_ms is not None else None
         retained = len(self._frames)
         dropped, total_frames = self._timed_drop_and_total()
+        if provisional_ring_log and self.ring_log_backed:
+            dropped = max(0, dropped - self._drop_buffer)
         return {
             "available": self.state != "off" or total_frames > 0,
             "recording": self.state == "recording",
@@ -489,17 +508,34 @@ class CanTraceStore:
             "latest_ms": latest_ms,
         }
 
-    def can_summary(self) -> dict[str, Any]:
-        """Normalized CAN summary matching `CanLogReader.summary()` / `CanRunSummaryResponse`."""
+    def can_summary(self, *, provisional_ring_log: bool = False) -> dict[str, Any]:
+        """Normalized CAN summary matching `CanLogReader.summary()` / `CanRunSummaryResponse`.
+
+        When ``provisional_ring_log`` is True and ``self.ring_log_backed`` is True (live startup
+        before Control Server gRPC connects, or ``--no-variables``), reports ``format: 1`` and
+        excludes Python WS-tail ``buffer`` evictions from ``dropped_frames`` so REST callers do
+        not misclassify WS-tail eviction as C++ ``CanRingLog`` eviction or fallback loss.
+        """
+        ring_provisional = provisional_ring_log and self.ring_log_backed
         networks_out: list[dict[str, Any]] = []
         for idx, net in enumerate(self._networks):
             drops = self._net_drops.get(net)
-            dropped_frames = drops.total if drops else 0
-            untimed = drops.untimed if drops else 0
+            if drops is None:
+                dropped_frames = 0
+                untimed = 0
+                net_dropped_all = 0
+            elif ring_provisional:
+                dropped_frames = drops.queue + drops.stream
+                untimed = drops.untimed
+                net_dropped_all = drops.total
+            else:
+                dropped_frames = drops.total
+                untimed = drops.untimed
+                net_dropped_all = drops.total
             retained = len(self._by_net[idx])
             networks_out.append({
                 "name": net,
-                "total_frames": retained + dropped_frames,
+                "total_frames": retained + net_dropped_all,
                 "dropped_frames": dropped_frames,
                 "untimed_dropped": untimed,
                 "dropped_from_ns": None,
@@ -507,9 +543,10 @@ class CanTraceStore:
                 "dropped_from_ms": None,
                 "dropped_before_ms": None,
             })
+        retention = self._retention_dict(provisional_ring_log=provisional_ring_log)
         return {
-            "format": None,
-            "retention": self._retention_dict(),
+            "format": 1 if ring_provisional else None,
+            "retention": retention,
             "networks": networks_out,
         }
 
@@ -608,10 +645,12 @@ class CanTraceStore:
         before_seq: int | None = None,
         limit: int = 500,
         scan_limit_chunks: int | None = None,
+        provisional_ring_log: bool = False,
     ) -> dict[str, Any]:
         """Normalized CAN frame query over the in-memory tail store (matches `CanFramesQueryResponse`)."""
         _ = scan_limit_chunks
-        retention = self._retention_dict()
+        retention = self._retention_dict(provisional_ring_log=provisional_ring_log)
+        raw_dropped, _ = self._timed_drop_and_total()
         oldest_seq = retention["oldest_seq"]
         oldest_at_ns = retention["oldest_at_ns"]
 
@@ -664,9 +703,9 @@ class CanTraceStore:
             }
 
         requested_evicted = False
-        if retention["dropped_frames"] > 0:
+        if raw_dropped > 0:
             if retention["retained_frames"] == 0:
-                max_seen_seq = max(self._latest_seq, retention["total_frames"], retention["dropped_frames"])
+                max_seen_seq = max(self._latest_seq, retention["total_frames"], raw_dropped)
                 if (
                     (after_seq is not None and after_seq < max_seen_seq)
                     or before_seq is not None
@@ -681,35 +720,63 @@ class CanTraceStore:
                 if from_ns is not None and oldest_at_ns is not None and from_ns < oldest_at_ns:
                     requested_evicted = True
 
-        matched: list[dict[str, Any]] = []
-        for seq, (entry, _) in self._frames.items():
-            if after_seq is not None and seq <= after_seq:
-                continue
-            if before_seq is not None and seq >= before_seq:
-                continue
-            if self._matches_entry(
-                entry,
-                net_set=net_set,
-                id_set=id_set,
-                extended=extended,
-                rtr=rtr,
-                fd=fd,
-                pgn_set=pgn_set,
-                sa_set=sa_set,
-                da_set=da_set,
-                da_kind=da_kind,
-                from_ns=from_ns,
-                to_ns=to_ns,
-            ):
-                matched.append(self._entry_to_query_item(entry))
-
-        has_more = len(matched) > limit
+        selected: list[list[Any]] = []
+        has_more = False
         if direction == "backward":
-            items = matched[-limit:] if limit > 0 else []
-            cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
+            for seq, (entry, _) in reversed(self._frames.items()):
+                if before_seq is not None and seq >= before_seq:
+                    continue
+                if after_seq is not None and seq <= after_seq:
+                    break
+                if self._matches_entry(
+                    entry,
+                    net_set=net_set,
+                    id_set=id_set,
+                    extended=extended,
+                    rtr=rtr,
+                    fd=fd,
+                    pgn_set=pgn_set,
+                    sa_set=sa_set,
+                    da_set=da_set,
+                    da_kind=da_kind,
+                    from_ns=from_ns,
+                    to_ns=to_ns,
+                ):
+                    if len(selected) < limit:
+                        selected.append(entry)
+                    else:
+                        has_more = True
+                        break
+            selected.reverse()
+            items = [self._entry_to_query_item(entry) for entry in selected]
+            cursor_seq = items[0]["seq"] if (has_more and items) else None
         else:
-            items = matched[:limit]
-            cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
+            for seq, (entry, _) in self._frames.items():
+                if after_seq is not None and seq <= after_seq:
+                    continue
+                if before_seq is not None and seq >= before_seq:
+                    break
+                if self._matches_entry(
+                    entry,
+                    net_set=net_set,
+                    id_set=id_set,
+                    extended=extended,
+                    rtr=rtr,
+                    fd=fd,
+                    pgn_set=pgn_set,
+                    sa_set=sa_set,
+                    da_set=da_set,
+                    da_kind=da_kind,
+                    from_ns=from_ns,
+                    to_ns=to_ns,
+                ):
+                    if len(selected) < limit:
+                        selected.append(entry)
+                    else:
+                        has_more = True
+                        break
+            items = [self._entry_to_query_item(entry) for entry in selected]
+            cursor_seq = items[-1]["seq"] if (has_more and items) else None
 
         return {
             "retention": retention,
@@ -741,12 +808,13 @@ class CanTraceStore:
         bucket_count: int = 120,
         scan_limit_chunks: int | None = None,
         after_seq: int | None = None,
+        provisional_ring_log: bool = False,
     ) -> dict[str, Any]:
         """Normalized time-bucket density aggregation over the in-memory tail store."""
         _ = scan_limit_chunks
         if from_ns is not None and to_ns is not None and from_ns > to_ns:
             raise ValueError(f"from_ns ({from_ns}) must be <= to_ns ({to_ns})")
-        retention = self._retention_dict()
+        retention = self._retention_dict(provisional_ring_log=provisional_ring_log)
         oldest_ns = retention["oldest_at_ns"]
         latest_ns = retention["latest_at_ns"]
         range_from_ns = from_ns if from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
@@ -795,8 +863,8 @@ class CanTraceStore:
                 sa_set=sa_set,
                 da_set=da_set,
                 da_kind=da_kind,
-                from_ns=range_from_ns,
-                to_ns=range_to_ns,
+                from_ns=None,
+                to_ns=None,
             ):
                 continue
             if span == 0 or at_ns <= range_from_ns:
@@ -834,6 +902,53 @@ class CanTraceStore:
             "approximate": False,
             "complete": True,
             "cursor_seq": None,
+        }
+
+    def latest(
+        self,
+        *,
+        max_keys: int = 4096,
+        provisional_ring_log: bool = False,
+    ) -> dict[str, Any]:
+        """Per-`(network, extended, id)` latest-value summary over the in-memory tail store."""
+        if not isinstance(max_keys, int) or isinstance(max_keys, bool) or max_keys < 1:
+            raise ValueError(f"max_keys must be a positive integer, got {max_keys!r}")
+        retention = self._retention_dict(provisional_ring_log=provisional_ring_log)
+        by_key: dict[tuple[int, bool, int], list[Any]] = {}
+        overflow = 0
+        for entry, _ in self._frames.values():
+            _seq, at_ms, net_idx, can_id, flags, _dlc, _data_hex = entry
+            ext = bool(flags & 1)
+            key = (net_idx, ext, can_id)
+            finite_at_ms = float(at_ms) if at_ms is not None and math.isfinite(float(at_ms)) else None
+            existing = by_key.get(key)
+            if existing is None:
+                if len(by_key) >= max_keys:
+                    overflow += 1
+                    continue
+                by_key[key] = [entry, None, 1, None, finite_at_ms]
+            else:
+                existing[1] = existing[0][6]
+                existing[0] = entry
+                existing[2] += 1
+                if finite_at_ms is not None:
+                    if existing[4] is not None:
+                        existing[3] = finite_at_ms - existing[4]
+                    existing[4] = finite_at_ms
+
+        entries_out: list[dict[str, Any]] = []
+        for entry, prev_data_hex, count, last_interval_ms, last_at_ms in by_key.values():
+            entries_out.append({
+                "latest": self._entry_to_query_item(entry),
+                "prev_data": None if prev_data_hex is None else str(prev_data_hex).upper(),
+                "count": count,
+                "last_interval_ms": last_interval_ms,
+                "last_at_ms": last_at_ms,
+            })
+        return {
+            "retention": retention,
+            "entries": entries_out,
+            "overflow": overflow,
         }
 
 

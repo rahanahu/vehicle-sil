@@ -1179,6 +1179,23 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
             C.CanBucketsResponse.model_validate(bk1)
             assert sum(b["count"] for b in bk1["buckets"]) == 3
 
+            st_cl1, lat1 = await g.client.get(f"api/runs/{rid1}/can/latest")
+            assert st_cl1 == 200, lat1
+            C.CanLatestResponse.model_validate(lat1)
+            assert lat1["overflow"] == 0
+            assert [(e["latest"]["id"], e["latest"]["data"], e["prev_data"], e["count"]) for e in lat1["entries"]] == [
+                (0x101, "CCDD", "AABB", 2),
+                (0x0CF00400, "0102030405060708", None, 1),
+            ]
+
+            st_cl2, lat2 = await g.client.get(f"api/runs/{rid2}/can/latest")
+            assert st_cl2 == 200, lat2
+            C.CanLatestResponse.model_validate(lat2)
+            assert [(e["latest"]["id"], e["latest"]["data"], e["count"]) for e in lat2["entries"]] == [
+                (0x200, "EE", 1),
+                (0x201, "FF", 1),
+            ]
+
             # Query run 2 -> served from inline JSON timeline fallback!
             st_c2, sum2 = await g.client.get(f"api/runs/{rid2}/can/summary")
             assert st_c2 == 200, sum2
@@ -1315,5 +1332,220 @@ def test_challenger_regressions_b3_b4_b5_b7_b9_od1_and_empty_direction(tmp_path:
                 assert (st_ev, body_ev["error"]["code"]) == (404, "not-found"), (sub, st_ev, body_ev)
 
     asyncio.run(scenario())
+
+
+def test_ws_authoritative_ring_log_backed_kept_frames_oldest_seq_and_provisional_summary() -> None:
+    from vehicle_sil_gui import contracts as C
+
+    # 1. CanTraceStore ring_log_backed & exact kept_frames/oldest_seq under per-network, byte eviction, and seq gaps
+    store = CanTraceStore(
+        record_can=True,
+        supported=True,
+        limits=CanLimits(max_frames=10, max_frames_per_network=3, max_bytes=1024 * 1024, ws_batch_frames=2),
+    )
+    assert store.summary()["ring_log_backed"] is False
+    assert store.on_status("recording", ["SLOW", "FAST"], max_bytes=64 * 1024 * 1024) is True
+    assert store.summary()["ring_log_backed"] is True
+    assert store.on_status("recording", ["SLOW", "FAST"], max_bytes=64 * 1024 * 1024) is False
+
+    # Per-network eviction + canonical seq gap: SLOW keeps seq 1, FAST gets seqs 10..14 -> keeps 12,13,14 (buffer=2)
+    store.add_batch(["SLOW"], [[1.0, 0, 0x100, 0, 1, "01"]], seqs=[1])
+    store.add_batch(["FAST"], [[float(i), 0, 0x200, 0, 1, "AA"] for i in range(10, 15)], seqs=[10, 11, 12, 13, 14])
+    res = store.read_after(0)
+    assert res.kept_frames == 4
+    assert res.oldest_seq == 1
+    assert res.latest_seq == 14
+    assert res.dropped["buffer"] == 2
+    assert res.has_more is True
+
+    # Provisional ring_log_backed summary reports format=1 and excludes WS-tail buffer drops, while direct can_summary keeps them
+    direct = store.can_summary()
+    provisional = store.can_summary(provisional_ring_log=True)
+    C.CanRunSummaryResponse.model_validate(direct)
+    C.CanRunSummaryResponse.model_validate(provisional)
+    assert direct["format"] is None
+    assert direct["retention"]["dropped_frames"] == 10  # 8 gap + 2 buffer
+    assert provisional["format"] == 1
+    assert provisional["retention"]["available"] is True
+    assert provisional["retention"]["dropped_frames"] == 8  # excludes 2 WS-tail buffer evictions
+    by_net_prov = {n["name"]: n for n in provisional["networks"]}
+    assert by_net_prov["FAST"]["dropped_frames"] == 0
+
+    # Preserves ring_log_backed=True across ended status (which omits max_bytes)
+    assert store.on_status("ended", ["SLOW", "FAST"]) is True
+    assert store.summary()["ring_log_backed"] is True
+
+    # Byte eviction reduces kept_frames and advances oldest_seq accurately
+    byte_store = CanTraceStore(
+        record_can=True,
+        supported=True,
+        limits=CanLimits(max_frames=100, max_frames_per_network=100, max_bytes=250),
+    )
+    byte_store.on_status("recording", ["CAN0"], max_bytes=0)
+    assert byte_store.summary()["ring_log_backed"] is False
+    byte_store.add_batch(["CAN0"], [[float(i), 0, 0x100, 0, 8, "0011223344556677"] for i in range(5)])
+    r_byte = byte_store.read_after(0)
+    assert r_byte.kept_frames == 2 and r_byte.oldest_seq == 4
+
+    # 2. In-process WS + REST during gRPC startup window (variables.source is None / --no-variables)
+    async def scenario() -> None:
+        tight = CanLimits(max_frames=5, max_frames_per_network=5, ws_batch_frames=2, ws_period_ms_min=50, ws_period_ms_default=50)
+        async with in_process_gui(can_limits=tight) as g:
+            sock = await g.client.ws()
+            await sock.until(is_synced)
+            await sock.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
+            st, started = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st == 200
+            rid = started["run_id"]
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            run.emit("run_start", run=rid, id=1)
+            run.emit("can_status", run=rid, state="recording", networks=["CAN_A"], max_bytes=67_108_864)
+            run.emit(
+                "can_batch",
+                run=rid,
+                networks=["CAN_A"],
+                frames=[[float(i), 0, 0x100, 0, 1, "AA"] for i in range(1, 11)],
+                seqs=list(range(1, 11)),
+            )
+
+            status_msgs = await sock.until(lambda m: m["type"] == "can_status" and m["can"]["state"] == "recording")
+            assert status_msgs[-1]["can"]["ring_log_backed"] is True
+
+            # Wait for all 5 kept frames (seqs 6..10) across multi-batch delivery (batch=2, has_more paced by watch.due)
+            got = await sock.until(lambda m: m["type"] == "can_frames" and m["frames"] and m["frames"][-1][0] == 10)
+            batches = [m for m in got if m["type"] == "can_frames"]
+            assert len(batches) >= 3  # 2 + 2 + 1 frames
+            for batch in batches:
+                assert batch["kept_frames"] == 5
+                assert batch["oldest_seq"] == 6
+                assert batch["latest_seq"] == 10
+                assert batch["dropped"]["buffer"] == 5
+            assert batches[0]["has_more"] is True
+            assert batches[-1]["has_more"] is False
+
+            # GET /api/runs/{id}/can/{summary,buckets,frames,latest} while variables.source is None
+            # must all exclude Python WS-tail buffer evictions from retention.dropped_frames (B2)
+            assert g.server.runs.current is not None and g.server.runs.current.variables.source is None
+            st_sum, body_sum = await g.client.get(f"api/runs/{rid}/can/summary")
+            assert st_sum == 200
+            C.CanRunSummaryResponse.model_validate(body_sum)
+            assert body_sum["format"] == 1
+            assert body_sum["retention"]["available"] is True
+            assert body_sum["retention"]["dropped_frames"] == 0
+
+            st_bkt, body_bkt = await g.client.get(f"api/runs/{rid}/can/buckets?bucket_count=4")
+            assert st_bkt == 200
+            C.CanBucketsResponse.model_validate(body_bkt)
+            assert body_bkt["retention"]["dropped_frames"] == 0
+
+            st_frm, body_frm = await g.client.get(f"api/runs/{rid}/can/frames?direction=backward&limit=5")
+            assert st_frm == 200
+            C.CanFramesQueryResponse.model_validate(body_frm)
+            assert body_frm["retention"]["dropped_frames"] == 0
+            assert body_frm["requested_evicted"] is False
+
+            # Explicit request before Python tail oldest_seq=6 still honestly reports requested_evicted=True
+            st_ev, body_ev = await g.client.get(f"api/runs/{rid}/can/frames?direction=backward&before_seq=6&limit=5")
+            assert st_ev == 200
+            assert body_ev["retention"]["dropped_frames"] == 0
+            assert body_ev["requested_evicted"] is True
+
+            st_lat, body_lat = await g.client.get(f"api/runs/{rid}/can/latest")
+            assert st_lat == 200
+            C.CanLatestResponse.model_validate(body_lat)
+            assert body_lat["retention"]["dropped_frames"] == 0
+            assert body_lat["overflow"] == 0
+            assert len(body_lat["entries"]) == 1
+            assert body_lat["entries"][0]["latest"]["id"] == 0x100
+            assert body_lat["entries"][0]["count"] == 5
+            assert body_lat["entries"][0]["prev_data"] == "AA"
+            assert body_lat["entries"][0]["last_interval_ms"] == 1.0
+
+            run.emit("can_status", run=rid, state="ended", networks=["CAN_A"])
+            run.emit("result", run=rid, result={"result": "passed", "ok": True})
+            await run.finish()
+            await sock.until(is_ended)
+            await sock.close()
+
+            # Unknown run_id -> 404 on /can/latest
+            st_nf, body_nf = await g.client.get("api/runs/no-such-run/can/latest")
+            assert st_nf == 404 and body_nf["error"]["code"] == "not-found"
+
+    asyncio.run(scenario())
+
+
+def test_can_trace_query_early_stops_and_ws_can_frames_avoids_spurious_tick_wakeup(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. CanTraceStore.query() decodes at most `limit` matching entries in both forward and backward directions
+    store = CanTraceStore(record_can=True, supported=True)
+    store.on_status("recording", ["J1939_CAN"], max_bytes=1_048_576)
+    store.add_batch(
+        ["J1939_CAN"],
+        [[float(i), 0, 0x0CF00400, 1, 8, "0102030405060708"] for i in range(1, 501)],
+        seqs=list(range(1, 501)),
+    )
+    decode_calls = 0
+    orig_to_item = store._entry_to_query_item
+
+    def counting_to_item(entry: list) -> dict:
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_to_item(entry)
+
+    monkeypatch.setattr(store, "_entry_to_query_item", counting_to_item)
+
+    q_fwd = store.query(direction="forward", limit=5)
+    assert [it["seq"] for it in q_fwd["items"]] == [1, 2, 3, 4, 5]
+    assert q_fwd["has_more"] is True and q_fwd["cursor_seq"] == 5
+    assert decode_calls == 5
+
+    decode_calls = 0
+    q_bwd = store.query(direction="backward", limit=5)
+    assert [it["seq"] for it in q_bwd["items"]] == [496, 497, 498, 499, 500]
+    assert q_bwd["has_more"] is True and q_bwd["cursor_seq"] == 496
+    assert decode_calls == 5
+
+    decode_calls = 0
+    q_zero = store.query(direction="backward", limit=0)
+    assert q_zero["items"] == [] and q_zero["has_more"] is True and q_zero["cursor_seq"] is None
+    assert decode_calls == 0
+
+    # 2. WsGateway._can_frames_text must NOT set _can_tick_now when has_more=True (watch.due schedules next tick)
+    async def check_no_spurious_wakeup() -> None:
+        tight = CanLimits(ws_batch_frames=2, ws_period_ms_min=50, ws_period_ms_default=100)
+        async with in_process_gui(can_limits=tight) as g:
+            st, started = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st == 200
+            rid = started["run_id"]
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            run.emit("run_start", run=rid, id=1)
+            run.emit("can_status", run=rid, state="recording", networks=["CAN_A"], max_bytes=1_048_576)
+            run.emit(
+                "can_batch",
+                run=rid,
+                networks=["CAN_A"],
+                frames=[[float(i), 0, 0x100, 0, 1, "AA"] for i in range(1, 7)],
+                seqs=[1, 2, 3, 4, 5, 6],
+            )
+            await asyncio.sleep(0.02)
+
+            from vehicle_sil_gui.can_trace import CanWatch
+
+            dummy_client = g.server.ws.hub.client(lambda _: asyncio.sleep(0))
+            dummy_client.session_of = rid
+            watch = CanWatch(run_id=rid, sent_seq=0, period_s=0.1, now=0.0, render=lambda w: None)
+            g.server.ws._can_tick_now.clear()
+            text = g.server.ws._can_frames_text(watch, dummy_client)
+            assert text is not None
+            payload = json.loads(text)
+            assert payload["has_more"] is True
+            assert payload["kept_frames"] == 6 and payload["oldest_seq"] == 1
+            assert not g.server.ws._can_tick_now.is_set()
+
+            run.emit("result", run=rid, result={"result": "passed", "ok": True})
+            await run.finish()
+
+    asyncio.run(check_no_spurious_wakeup())
 
 

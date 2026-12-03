@@ -22,6 +22,7 @@ from .base import (
     OmitNonNegInt,
     OmitOnly,
     OmitPosInt,
+    PosInt,
     RuntimeStatus,
     ServerAllowed,
     WatchVariableRef,
@@ -245,6 +246,8 @@ class WsCanFramesMessage(ContractModel):
     frames: list[CanFrameTuple]
     dropped: CanDropCounts
     client_dropped: NonNegInt
+    kept_frames: NonNegInt
+    oldest_seq: PosInt | None
     latest_seq: NonNegInt
     has_more: StrictBool
 

@@ -469,7 +469,7 @@ class RunManager:
             return disk
         is_current = self._has_current_can_session(run_id)
         if is_current and self.session is not None and self.session.state == "running":
-            return self.session.can_trace.can_summary()
+            return self.session.can_trace.can_summary(provisional_ring_log=True)
         tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
         if tl_entry is not None:
             try:
@@ -503,7 +503,7 @@ class RunManager:
             return disk
         is_current = self._has_current_can_session(run_id)
         if is_current and self.session is not None and self.session.state == "running":
-            return self.session.can_trace.query(**params)
+            return self.session.can_trace.query(**params, provisional_ring_log=True)
         tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
         if tl_entry is not None:
             try:
@@ -538,7 +538,7 @@ class RunManager:
         is_current = self._has_current_can_session(run_id)
         if is_current and self.session is not None and self.session.state == "running":
             try:
-                return self.session.can_trace.buckets(**params)
+                return self.session.can_trace.buckets(**params, provisional_ring_log=True)
             except ValueError as exc:
                 raise Refused(400, "invalid-field", str(exc)) from None
         tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
@@ -556,6 +556,38 @@ class RunManager:
                 return self.session.can_trace.buckets(**params)
             except ValueError as exc:
                 raise Refused(400, "invalid-field", str(exc)) from None
+        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+
+    @staticmethod
+    def _inline_can_latest(path: Path) -> dict[str, Any]:
+        with Timeline.load(path) as tl:
+            return tl.can_latest()
+
+    async def get_can_latest(self, run_id: str) -> dict[str, Any]:
+        """Computes per-`(network, extended, id)` latest CAN frame summary for ``run_id`` (.canlog -> fallback)."""
+        if not run_id:
+            raise Refused(400, "invalid-field", "run_id must be a non-empty string")
+        try:
+            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "latest")
+        except CanLogError as exc:
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
+        if disk is not None:
+            return disk
+        is_current = self._has_current_can_session(run_id)
+        if is_current and self.session is not None and self.session.state == "running":
+            return self.session.can_trace.latest(provisional_ring_log=True)
+        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
+        if tl_entry is not None:
+            try:
+                inline = await asyncio.to_thread(self._inline_can_latest, tl_entry[0])
+            except (FileNotFoundError, TimelineError) as exc:
+                if not self._is_missing_timeline_error(exc):
+                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
+            else:
+                if inline["retention"]["total_frames"] > 0 or not is_current:
+                    return inline
+        if is_current and self.session is not None:
+            return self.session.can_trace.latest()
         raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
 
     # ------------------------------------------------------------ prepare, start, stop, time, write

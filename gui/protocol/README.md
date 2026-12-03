@@ -100,6 +100,7 @@ Every `api/` request has these conditions:
 | `GET api/runs/<run_id>/can/summary` | CAN recording retention summary and per-network drop counts for a live or kept run ("Querying CAN history" below) | — |
 | `GET api/runs/<run_id>/can/frames` | Filtered, `frame_seq`-cursor-paged CAN frames (`network`, `can_id`, `extended`, `rtr`, `fd`, `pgn`, `sa`, `da`, `da_kind`, `from_ns`/`from_ms`, `to_ns`/`to_ms`, `direction`, `after_seq`, `before_seq`, `limit`, `scan_limit_chunks`) | — |
 | `GET api/runs/<run_id>/can/buckets` | Equal-width time-bucketed CAN frame counts (same filter params plus `bucket_count`, `scan_limit_chunks`, `after_seq`) | — |
+| `GET api/runs/<run_id>/can/latest` | Per-`(network, extended, id)` latest CAN frame summary across the retained recording (first-seen order, capped at 4,096 keys) | — |
 | `GET api/can-monitor` | Current or last standalone external CAN monitor summary: `{instance, monitor}` (`monitor` is `CanMonitorSummary \| null`; "Standalone external CAN monitor (`api/can-monitor`)" below) | — |
 | `POST api/can-monitor` `{registry_uri, networks, participant_name}` | `{instance, monitor}`: attach a passive standalone CAN monitor (`vehicle_sil_launch monitor`) to a local loopback SIL Kit registry (`409 already-running` when a run or monitor is active; `400 unsupported` when launcher lacks `can-monitor`) | — |
 | `POST api/can-monitor/stop` (`{}` or empty body) | `{instance, monitor}`: gracefully disconnect the active standalone external CAN monitor (idempotent) | — |
@@ -210,7 +211,7 @@ To stop a run, use `POST api/stop-session` with `{"run_id": <string>, "instance"
 
 ### Time commands (`api/time`)
 
-Machine-readable contracts: `openapi.yaml` (all 23 `/api/*` HTTP endpoints, including `POST /api/time` with required `run_id` and `instance`, `TimeCommandAck`, `POST /api/can-monitor`, `/api/runs/{run_id}/can/{summary,frames,buckets}`, and `ErrorResponse`) and `schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event), alongside `schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, and `schemas/cli-json.schema.json`. All schemas are generated offline from `gui/server/src/vehicle_sil_gui/contracts/` and `server.route_specs()` into `build/gui-protocol/` without starting a server (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
+Machine-readable contracts: `openapi.yaml` (all 24 `/api/*` HTTP endpoints, including `POST /api/time` with required `run_id` and `instance`, `TimeCommandAck`, `POST /api/can-monitor`, `/api/runs/{run_id}/can/{summary,frames,buckets,latest}`, and `ErrorResponse`) and `schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event), alongside `schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, and `schemas/cli-json.schema.json`. All schemas are generated offline from `gui/server/src/vehicle_sil_gui/contracts/` and `server.route_specs()` into `build/gui-protocol/` without starting a server (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
 
 The body is one of the following commands, together with required `instance` and `run_id` and the optional `id` field described below.
 
@@ -696,7 +697,7 @@ When a run is started with `record_can: true` and the launcher supports `can-liv
 
 `session.can` (in `hello`, `session`, and `api/session`), `can_monitor.can` (in `hello` and `api/can-monitor`), and `{"type": "can_status", "stream_seq", "run_id", "can", "monitor"?}` share the same `CanSummary` shape:
 
-`{"state", "reason", "networks", "total_frames", "kept_frames", "oldest_seq", "latest_seq", "dropped"}`
+`{"state", "reason", "networks", "total_frames", "kept_frames", "oldest_seq", "latest_seq", "ring_log_backed", "dropped"}`
 
 | Field | Contents |
 |---|---|
@@ -707,6 +708,7 @@ When a run is started with `record_can: true` and the launcher supports `can-liv
 | `kept_frames` | Number of frames currently retained in the server ring buffer |
 | `oldest_seq` | Lowest `frame_seq` still retained in the server ring buffer (`null` when `kept_frames` is 0) |
 | `latest_seq` | Highest `frame_seq` assigned in this run (`0` before any frame) |
+| `ring_log_backed` | `true` when the launcher reported a positive C++ `CanRingLog` byte budget on `can_status` (so `dropped.buffer` reflects only bounded WS-tail eviction while full history stays in `CanRingLog`/`.canlog`); `false` otherwise |
 | `dropped` | `{total, queue, stream, untimed, buffer, by_network}` (`total` counts timed frames dropped — `queue`, `stream`, `buffer`, or canonical sequence gaps, excluding `untimed` — matching `retention.dropped_frames`; `by_network` maps network name to `{total, queue, stream, untimed, buffer}` for networks with `total > 0` or `untimed > 0`) |
 
 - `dropped.queue`: frames overwritten in the launcher's fixed capture ring.
@@ -723,7 +725,7 @@ A WebSocket connection opts in after authentication:
 - `{"type": "unwatch_can"}`: stops CAN frame streaming on this connection (no-op if not watching).
 - Like variable watches, `watch_can` persists across runs on the same WebSocket connection (resetting its cursor to `0` when the run changes) and is cleared when the connection closes.
 
-For watching connections, the server sends `{"type": "can_frames", "run_id", "networks", "frames", "dropped", "client_dropped", "latest_seq", "has_more"}` (outside `stream_seq`):
+For watching connections, the server sends `{"type": "can_frames", "run_id", "networks", "frames", "dropped", "client_dropped", "kept_frames", "oldest_seq", "latest_seq", "has_more"}` (outside `stream_seq`):
 
 | Field | Contents |
 |---|---|
@@ -732,6 +734,8 @@ For watching connections, the server sends `{"type": "can_frames", "run_id", "ne
 | `frames` | Array of compact 7-element tuples `[frame_seq, at_ms, net_idx, id, flags, dlc, data_hex]` (up to `limits.can.ws_batch_frames` frames) |
 | `dropped` | Server/launcher drop counts (same shape as `session.can.dropped`) |
 | `client_dropped` | Surviving kept frames skipped for this slow WebSocket connection because its backlog exceeded `limits.can.ws_batch_frames * 8` |
+| `kept_frames` | Exact number of frames currently retained in the server live-tail ring buffer |
+| `oldest_seq` | Exact lowest `frame_seq` currently retained in the server live-tail ring buffer (`null` when `kept_frames` is 0) |
 | `latest_seq` | Highest `frame_seq` assigned on the server for this run |
 | `has_more` | `true` when additional kept frames remain beyond this batch |
 
@@ -749,6 +753,7 @@ The three read-only CAN query endpoints share one normalized response model acro
 | `GET api/runs/<run_id>/can/summary` | None | `{format, retention, networks}` (`retention`: `available`, `recording`, `closed`, `clean_close`, `max_bytes`, `retained_bytes`, `chunk_count`, `total_frames`, `retained_frames`, `dropped_frames`, `untimed_dropped`, `oldest_seq`, `latest_seq`, `oldest_at_ns`, `latest_at_ns`, `oldest_ms`, `latest_ms`; `networks`: per-network `total_frames`, `dropped_frames`, `untimed_dropped`, `dropped_from_*`, `dropped_before_*`) |
 | `GET api/runs/<run_id>/can/frames` | Optional `network` (repeatable), `can_id` (repeatable, decimal or `0x` hex), `extended`, `rtr`, `fd`, `pgn` (repeatable), `sa` (repeatable), `da` (repeatable), `da_kind` (`specific`\|`global`\|`none`), `from_ns`/`from_ms`, `to_ns`/`to_ms`, `direction` (`forward`\|`backward`), `after_seq`, `before_seq`, `limit` (`0..2000`, default `500`), `scan_limit_chunks` (`1..256`, default `64`) | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}` (`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`, always ascending `seq`) |
 | `GET api/runs/<run_id>/can/buckets` | Same filter parameters plus `bucket_count` (`1..500`, default `120`), `scan_limit_chunks`, `after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}` (`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`) |
+| `GET api/runs/<run_id>/can/latest` | — | `{retention, entries, overflow}` (`entries[]`: `{latest, prev_data, count, last_interval_ms, last_at_ms}` in first-seen `(network, extended, id)` order, capped at 4,096 keys) |
 
 ### Standalone external CAN monitor (`api/can-monitor`)
 

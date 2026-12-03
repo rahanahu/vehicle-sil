@@ -16,6 +16,7 @@ import {
   CanBucketsResponse,
   CanFramesQueryParams,
   CanFramesQueryResponse,
+  CanLatestResponse,
   CanMonitorResponse,
   CanMonitorStartRequest,
   CanRequestOptions,
@@ -37,10 +38,12 @@ import {
   ScenarioList,
   buildCanBucketsQueryPath,
   buildCanFramesQueryPath,
+  buildCanLatestPath,
   buildCanSummaryPath,
   readAppInfo,
   readCanBuckets,
   readCanFramesQuery,
+  readCanLatest,
   readCanMonitorResponse,
   readCanRunSummary,
   readCheckResponse,
@@ -248,6 +251,8 @@ export interface GuiClient {
     params?: CanBucketsQueryParams,
     options?: CanRequestOptions,
   ): Promise<CanBucketsResponse>;
+  /** `GET api/runs/{run_id}/can/latest`: per-`(network, extended, id)` latest CAN frame summary across the run. */
+  getCanLatest(runId: string, options?: CanRequestOptions): Promise<CanLatestResponse>;
 }
 
 /**
@@ -657,6 +662,16 @@ export function buildClient(options: ClientOptions): ClientParts {
           ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
         },
         readCanBuckets,
+      ),
+    getCanLatest: (runId, reqOptions) =>
+      call(
+        {
+          method: 'GET',
+          path: buildCanLatestPath(runId),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanLatest,
       ),
     check: (body) =>
       call(

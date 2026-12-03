@@ -897,6 +897,9 @@ export declare const TIMELINE_MESSAGES: VehicleSilTimelineMessages;
 /** Reads a timeline JSON string or parsed object, returning `{ timeline }` or `{ error }`. */
 export declare function readTimeline(input: unknown, name?: string | null): ReadTimelineResult;
 
+/** Parses optional `timeline.faults[]` entries into normalized fault models. */
+export declare function readFaults(raw: unknown): VehicleSilTimelineFault[];
+
 /** Builds the structured analysis and rendering model from a validated timeline document. */
 export declare function buildModel(timeline: TimelineDocument): TimelineModel;
 
@@ -913,6 +916,12 @@ export declare function valueAt(
   end: number | null,
   gap?: TimelineSeriesGap | null,
 ): TimelineValueAtResult | null;
+
+/**
+ * Whether an applied fault is active at virtual time `atMs` under half-open `[effectiveStartMs, effectiveEndMs)`
+ * semantics (or exact `atMs === effectiveStartMs` for a zero-width applied fault).
+ */
+export declare function isFaultActiveAt(fault: VehicleSilTimelineFault, atMs: number): boolean;
 
 /** Decodes a 29-bit J1939 CAN identifier into priority, PGN, SA, DA, and PDU1 flag. */
 export declare function decodeJ1939Id(id: number): J1939Decoded;

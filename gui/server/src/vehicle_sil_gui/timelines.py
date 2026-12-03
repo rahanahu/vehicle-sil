@@ -214,10 +214,10 @@ class Timelines:
     def query_can_log(
         self,
         run_id: str,
-        op: Literal["summary", "query", "buckets"],
+        op: Literal["summary", "query", "buckets", "latest"],
         **kwargs: Any,
     ) -> dict[str, Any] | None:
-        """Run ``summary``, ``query``, or ``buckets`` on a kept run's cached ``CanLogReader`` (thread-safe).
+        """Run ``summary``, ``query``, ``buckets``, or ``latest`` on a kept run's cached ``CanLogReader`` (thread-safe).
 
         Returns ``None`` if ``run_id`` has no kept ``.canlog`` file.
         """
@@ -247,6 +247,8 @@ class Timelines:
                 return reader.summary()
             if op == "query":
                 return reader.query(**kwargs)
+            if op == "latest":
+                return reader.latest(**kwargs)
             return reader.buckets(**kwargs)
 
     def remove_all(self) -> None:

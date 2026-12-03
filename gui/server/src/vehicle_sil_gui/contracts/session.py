@@ -132,6 +132,7 @@ class CanSummary(ContractModel):
     kept_frames: NonNegInt
     oldest_seq: PosInt | None
     latest_seq: NonNegInt
+    ring_log_backed: StrictBool = False
     dropped: CanDropCounts
 
 
