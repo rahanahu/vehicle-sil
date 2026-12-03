@@ -1596,6 +1596,7 @@ vehicle_sil_launch monitor --registry silkit://127.0.0.1:8500 --network CAN1 --n
 | `--json[=true\|false]` | 人向けテキスト行の代わりに、Events v4 NDJSON（`hello`、`can_status`、`can_batch`、`can_dropped`、`heartbeat`）を標準出力へストリーム出力する（[スタンドアロン CAN モニター（`monitor --json`）](simulation-events.md#スタンドアロン-can-モニターmonitor---json)）。 |
 | `--stdin-commands[=true\|false]` | 標準入力から JSON `{"command":"stop"}` を受け取り、標準入力 EOF で正常終了する。 |
 | `--timeout-ms <ms>` | 実時間で `<ms>` ミリ秒経過後に自動停止する（`1`〜`86400000`）。 |
+| `--events-stall-ms <ms>` | `--json` の標準出力書き込みが `<ms>` ミリ秒まったく進まないときに中断する（`1000`〜`86400000`、既定 `30000`）。 |
 
 - **非干渉の受動接続（`autonomous-nosync`）**: `monitor` は `TimeSyncService` を持たない `OperationMode::Autonomous`（仮想時刻同期なし、`listen_on_network: false`）で SIL Kit に参加するため、協調仮想時刻シミュレーションの進行を止めたり遅らせたりしません。各 CAN タップは純粋な RX 専用オブザーバーであり、`SetBaudRate()` や `SendFrame()` を一切呼び出しません。
 - **`--network` 名の明示が必須**: SIL Kit は受動参加側へ稼働中 CAN バス一覧を自動通知しないため、監視したいネットワーク名をすべて `--network` で明示する必要があります。

@@ -345,10 +345,6 @@ void docs(const Options& o)
     std::string features = version.standard_output;
     replace_all(features, ",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n", "\n");
     const std::string expectedVersionDoc = block_after(o.docs, "<!-- vehicle_sil_launch version --json -->");
-    if (!contains(expectedVersionDoc, "\"can-monitor\""))
-    {
-        replace_all(features, ",\n    \"can-monitor\"\n", "\n");
-    }
     expect_text(without_versions(features), without_versions(expectedVersionDoc), "version --json");
     for (const std::vector<std::string>& args :
          {std::vector<std::string>{"version"}, {"--version"}})

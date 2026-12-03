@@ -951,6 +951,42 @@ void scenario_clean_shutdown(const SuiteOptions& o)
                     std::to_string(best.count()) + " ms (limit " + std::to_string(stop_limit_ms.count()) +
                     " ms, baseline " + std::to_string(baseline_ms.count()) + " ms)");
     }
+
+    // 6. Closed STDOUT_FILENO fails fast with exit code 4 in BOTH text mode and --json mode.
+    for (const bool json_mode : {false, true})
+    {
+        const std::string prog = o.launch.string();
+        const pid_t child = ::fork();
+        require(child >= 0, "fork for closed-stdout monitor test");
+        if (child == 0)
+        {
+            ::close(STDOUT_FILENO);
+            if (const int devnull = ::open("/dev/null", O_WRONLY); devnull >= 0)
+            {
+                ::dup2(devnull, STDERR_FILENO);
+                if (devnull != STDERR_FILENO)
+                {
+                    ::close(devnull);
+                }
+            }
+            if (json_mode)
+            {
+                ::execl(prog.c_str(), prog.c_str(), "monitor", "--registry", uri.c_str(), "--network", "CAN1",
+                        "--json", static_cast<char*>(nullptr));
+            }
+            else
+            {
+                ::execl(prog.c_str(), prog.c_str(), "monitor", "--registry", uri.c_str(), "--network", "CAN1",
+                        static_cast<char*>(nullptr));
+            }
+            ::_exit(127);
+        }
+        int status = 0;
+        require(::waitpid(child, &status, 0) == child, "waitpid for closed-stdout monitor");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 4,
+                std::string("closed-stdout monitor (") + (json_mode ? "json" : "text") +
+                    ") must exit 4, got status=" + std::to_string(status));
+    }
 #endif
 
     writer.send_stdin("stop\n");

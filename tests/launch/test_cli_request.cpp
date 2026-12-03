@@ -750,6 +750,26 @@ TEST_CASE(cli_request_monitor_options_and_validation)
                                       {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--timeout-ms", "86400001"})));
                    }),
                    "--timeout-ms must be between 1 and 86400000"));
+    {
+        const auto stall_ok = build_monitor_request(parse_args(
+            Subcommand::Monitor,
+            {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1", "--json", "--events-stall-ms", "2500"}));
+        CHECK(stall_ok.json);
+    }
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1",
+                                       "--events-stall-ms", "999"})));
+                   }),
+                   "--events-stall-ms must be from 1000 to 86400000"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_monitor_request(
+                           parse_args(Subcommand::Monitor,
+                                      {"--registry", "silkit://127.0.0.1:8500", "--network", "CAN1",
+                                       "--events-stall-ms", "86400001"})));
+                   }),
+                   "--events-stall-ms must be from 1000 to 86400000"));
     CHECK(contains(expect_usage_error([&] {
                        static_cast<void>(build_monitor_request(
                            parse_args(Subcommand::Monitor,

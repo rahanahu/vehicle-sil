@@ -73,8 +73,8 @@ void CanMonitorSession::start(const CanMonitorSessionOptions& options, const std
 
     try
     {
-        const auto retry_deadline = std::chrono::steady_clock::now() +
-                                    std::max(options.name_in_use_wait, std::chrono::milliseconds::zero());
+        const auto wait_limit = std::max(options.name_in_use_wait, std::chrono::milliseconds::zero());
+        const auto retry_deadline = std::chrono::steady_clock::now() + wait_limit;
         for (;;)
         {
             if (stop_check && stop_check())
@@ -86,10 +86,20 @@ void CanMonitorSession::start(const CanMonitorSessionOptions& options, const std
                 impl_->runtime = std::make_unique<ParticipantRuntime>(ParticipantRuntimeOptions(runtime_opts));
                 break;
             }
-            catch (const NameInUseError&)
+            catch (const NameInUseError& e)
             {
                 if (std::chrono::steady_clock::now() >= retry_deadline)
                 {
+                    if (wait_limit > std::chrono::milliseconds::zero())
+                    {
+                        std::string msg = e.what();
+                        constexpr std::string_view kZeroWait = " for 0 ms:";
+                        if (const auto pos = msg.find(kZeroWait); pos != std::string::npos)
+                        {
+                            msg.replace(pos, kZeroWait.size(), " for " + std::to_string(wait_limit.count()) + " ms:");
+                            throw NameInUseError(msg);
+                        }
+                    }
                     throw;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));

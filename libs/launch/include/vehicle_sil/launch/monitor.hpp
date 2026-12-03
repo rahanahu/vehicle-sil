@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace vehicle_sil::launch {
@@ -134,11 +135,52 @@ struct MonitorHostOptions
     EventStream::Write out{};
     /// Optional hook invoked to unblock a stalled `out` write during shutdown (e.g. `cancel_events_write`).
     std::function<void()> cancel_write{};
+    /// Worker-thread error callback (e.g. EventStream watch thread / MonitorTextWriter worker).
     std::function<void(std::string_view line)> err{};
+    /// Bounded main-thread error callback (never blocks unboundedly on a full stderr pipe; falls
+    /// back to `err` when unset).
+    std::function<void(std::string_view line)> main_err{};
     std::function<bool()> signal_interrupted{};
     /// Optional out-flag set to true when all output threads finished and were joined cleanly.
     bool* output_joined = nullptr;
 };
+
+namespace detail {
+
+class MonitorTextWriter
+{
+public:
+    static constexpr std::size_t kMaxChunks = 64;
+    static constexpr std::size_t kMaxBytes = 512u * 1024u;
+
+    MonitorTextWriter(EventStream::Write out, std::function<void(std::string_view)> err,
+                      std::function<void(std::string_view)> main_err, std::shared_ptr<MonitorStop> stop);
+    ~MonitorTextWriter();
+    MonitorTextWriter(const MonitorTextWriter&) = delete;
+    MonitorTextWriter& operator=(const MonitorTextWriter&) = delete;
+
+    void enqueue(std::string chunk);
+    bool finish(std::chrono::milliseconds flush_budget, const std::function<void()>& cancel_write);
+
+private:
+    struct State;
+    static void write_loop(const std::shared_ptr<State>& s);
+
+    std::shared_ptr<State> state_;
+    std::thread worker_;
+    bool finished_ = false;
+    bool joined_ = true;
+};
+
+[[nodiscard]] std::unique_ptr<EventStream> make_monitor_event_stream(
+    const MonitorHostOptions& host, std::shared_ptr<MonitorStop> stop,
+    std::shared_ptr<std::atomic<bool>> shutting_down);
+
+[[nodiscard]] bool shutdown_monitor_event_stream(EventStream& stream, std::chrono::milliseconds budget,
+                                                 const std::shared_ptr<std::atomic<bool>>& shutting_down,
+                                                 const std::function<void()>& cancel_write);
+
+} // namespace detail
 
 /// Runs standalone passive CAN monitor until stopped via `stop`, `timeout_ms`, or OS signal.
 /// Returns `0` on normal stop/timeout, `3` on registry connect/runtime startup error, `4` on

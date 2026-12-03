@@ -1315,23 +1315,22 @@ int monitor(const cli::Args& args, const std::vector<std::string>& arguments)
     host.arguments = arguments;
     host.event_stream_options.stall_timeout = launch_cli::events_stall_timeout(arguments);
     host.err = note_from_thread;
+    host.main_err = [](std::string_view line) { write_stderr_line_without_waiting(std::string(line)); };
     host.signal_interrupted = [] { return g_end.requested() && g_end.source() > 0; };
     host.output_joined = &output_joined;
 
     if (!take_stdout_for_events())
     {
-        if (request.json)
-        {
-            return usage_error("monitor --json needs a standard output to write the events to, and there is none (it is "
-                               "closed): start vehicle_sil_launch with its standard output as a pipe or a file",
-                               false, Subcommand::Monitor, "", nullptr);
-        }
+        return usage_error(
+            request.json
+                ? "monitor --json needs a standard output to write the events to, and there is none (it is "
+                  "closed): start vehicle_sil_launch with its standard output as a pipe or a file"
+                : "monitor needs a standard output to write its output to, and there is none (it is "
+                  "closed): start vehicle_sil_launch with its standard output as a pipe or a file",
+            false, Subcommand::Monitor, "", nullptr);
     }
-    else
-    {
-        host.out = write_events;
-        host.cancel_write = cancel_events_write;
-    }
+    host.out = write_events;
+    host.cancel_write = cancel_events_write;
 
     watch_interrupts();
     auto stop = std::make_shared<launch::MonitorStop>();

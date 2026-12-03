@@ -273,3 +273,140 @@ TEST_CASE(monitor_stop_stdin_commands_formatting_and_error_json)
         CHECK(joined);
     }
 }
+
+TEST_CASE(monitor_event_stream_stall_unblocks_writer_and_joins_cleanly)
+{
+    auto stop = std::make_shared<MonitorStop>();
+    auto shutting_down = std::make_shared<std::atomic<bool>>(false);
+
+    struct PipeBlocker
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool cancelled = false;
+        int cancel_calls = 0;
+        bool write_started = false;
+    };
+    auto blocker = std::make_shared<PipeBlocker>();
+
+    std::mutex err_mutex;
+    std::vector<std::string> errors;
+
+    MonitorHostOptions host;
+    host.event_stream_options.stall_timeout = 80ms;
+    host.out = [blocker](std::string_view) -> EventWrite {
+        std::unique_lock lock(blocker->mutex);
+        blocker->write_started = true;
+        blocker->cv.notify_all();
+        blocker->cv.wait(lock, [&] { return blocker->cancelled; });
+        return EventWrite{0, true, "cancelled"};
+    };
+    host.cancel_write = [blocker]() {
+        {
+            const std::lock_guard lock(blocker->mutex);
+            blocker->cancelled = true;
+            ++blocker->cancel_calls;
+        }
+        blocker->cv.notify_all();
+    };
+    host.err = [&](std::string_view line) {
+        const std::lock_guard lock(err_mutex);
+        errors.emplace_back(line);
+    };
+
+    auto stream = launch::detail::make_monitor_event_stream(host, stop, shutting_down);
+    stream->hello(1234, "", {"monitor", "--json"}, "inst-stall");
+    stream->can_status("recording", {"CAN1"});
+
+    CHECK(stop->wait_for(vehicle_sil::test::scaled_timeout(5s)));
+    const auto shutdown_start = std::chrono::steady_clock::now();
+    const bool joined = launch::detail::shutdown_monitor_event_stream(*stream, 100ms, shutting_down, host.cancel_write);
+    const auto shutdown_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - shutdown_start);
+    stream.reset();
+
+    CHECK(joined);
+    CHECK(shutdown_elapsed < vehicle_sil::test::scaled_timeout(2000ms));
+    {
+        const std::lock_guard lock(blocker->mutex);
+        CHECK(blocker->write_started);
+        CHECK(blocker->cancel_calls >= 1);
+    }
+    {
+        const std::lock_guard lock(err_mutex);
+        CHECK_EQ(errors.size(), std::size_t{1});
+        CHECK(errors[0].find("cannot write the events") != std::string::npos);
+    }
+}
+
+TEST_CASE(monitor_text_writer_blocking_stderr_on_epipe_and_main_err_isolation)
+{
+    // 1. EPIPE on stdout + blocking worker err_cb: finish() must bound its wait and return false
+    //    (detaching the blocked worker) instead of deadlocking forever in worker_.join().
+    {
+        auto stop = std::make_shared<MonitorStop>();
+        struct ErrLatch
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool entered = false;
+            bool release = false;
+            bool exited = false;
+        };
+        auto latch = std::make_shared<ErrLatch>();
+
+        launch::detail::MonitorTextWriter writer(
+            [](std::string_view) -> EventWrite { return EventWrite{0, true, "broken pipe"}; },
+            [latch](std::string_view) {
+                std::unique_lock lock(latch->mutex);
+                latch->entered = true;
+                latch->cv.notify_all();
+                latch->cv.wait(lock, [&] { return latch->release; });
+                latch->exited = true;
+                latch->cv.notify_all();
+            },
+            {}, stop);
+
+        writer.enqueue("-  CAN1  STD  0x123  [1]  AA\n");
+        CHECK(stop->wait_for(vehicle_sil::test::scaled_timeout(5s)));
+        {
+            std::unique_lock lock(latch->mutex);
+            CHECK(latch->cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return latch->entered; }));
+        }
+
+        const auto finish_start = std::chrono::steady_clock::now();
+        const bool joined = writer.finish(50ms, {});
+        const auto finish_elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - finish_start);
+        CHECK(!joined);
+        CHECK(finish_elapsed < vehicle_sil::test::scaled_timeout(2000ms));
+
+        // Release the detached worker before returning so TSan sees zero lingering threads at exit.
+        {
+            const std::lock_guard lock(latch->mutex);
+            latch->release = true;
+        }
+        latch->cv.notify_all();
+        {
+            std::unique_lock lock(latch->mutex);
+            CHECK(latch->cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return latch->exited; }));
+        }
+    }
+
+    // 2. Main-thread error reporting uses host.main_err (bounded) rather than worker host.err.
+    {
+        MonitorRequest bad;
+        bad.registry_uri = "silkit://127.0.0.1:8500";
+        bad.mutable_can_networks() = {"   "};
+
+        std::vector<std::string> main_errors;
+        bool worker_err_called = false;
+        MonitorHostOptions host;
+        host.err = [&](std::string_view) { worker_err_called = true; };
+        host.main_err = [&](std::string_view line) { main_errors.emplace_back(line); };
+        CHECK_EQ(run_monitor(bad, {}, std::move(host)), 4);
+        CHECK(!worker_err_called);
+        CHECK_EQ(main_errors.size(), std::size_t{1});
+        CHECK(main_errors[0].find("--network must not be empty") != std::string::npos);
+    }
+}

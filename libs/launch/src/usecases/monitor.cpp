@@ -77,198 +77,265 @@ std::string rewrite_registry_flag(std::string err)
     return err;
 }
 
-class MonitorTextWriter
+} // namespace
+
+namespace detail {
+
+struct MonitorTextWriter::State
 {
-public:
-    static constexpr std::size_t kMaxChunks = 64;
-    static constexpr std::size_t kMaxBytes = 512u * 1024u;
-
-    MonitorTextWriter(EventStream::Write out, std::function<void(std::string_view)> err,
-                      std::shared_ptr<MonitorStop> stop) :
-      state_(std::make_shared<State>(std::move(out), std::move(err), std::move(stop))),
-      worker_([state = state_] { write_loop(state); })
+    State(EventStream::Write out_cb, std::function<void(std::string_view)> err_cb,
+          std::function<void(std::string_view)> main_err_cb, std::shared_ptr<MonitorStop> stop_sig) :
+      out(std::move(out_cb)), err(std::move(err_cb)), main_err(std::move(main_err_cb)), stop(std::move(stop_sig))
     {
     }
 
-    ~MonitorTextWriter() { static_cast<void>(finish(std::chrono::milliseconds{5}, {})); }
-
-    void enqueue(std::string chunk)
-    {
-        if (chunk.empty())
-        {
-            return;
-        }
-        const std::lock_guard lock(state_->mutex);
-        if (state_->closed || state_->ending || state_->abort_now || !state_->out)
-        {
-            return;
-        }
-        while (!state_->queue.empty() &&
-               (state_->queue.size() >= kMaxChunks || state_->queued_bytes + chunk.size() > kMaxBytes))
-        {
-            state_->queued_bytes -= state_->queue.front().size();
-            state_->queue.pop_front();
-            ++state_->overflow_dropped;
-        }
-        state_->queued_bytes += chunk.size();
-        state_->queue.push_back(std::move(chunk));
-        state_->work.notify_one();
-    }
-
-    bool finish(std::chrono::milliseconds flush_budget, const std::function<void()>& cancel_write)
-    {
-        if (finished_)
-        {
-            return joined_;
-        }
-        finished_ = true;
-
-        std::uint64_t dropped = 0;
-        bool aborted = false;
-        {
-            std::unique_lock lock(state_->mutex);
-            state_->ending = true;
-            state_->work.notify_all();
-            const auto initial_wait =
-                flush_budget > std::chrono::milliseconds::zero() ? flush_budget : std::chrono::milliseconds{5};
-            static_cast<void>(
-                state_->done.wait_for(lock, initial_wait, [this] { return state_->writer_done || state_->closed; }));
-            if (!state_->writer_done)
-            {
-                state_->abort_now = true;
-                aborted = true;
-                state_->queue.clear();
-                state_->queued_bytes = 0;
-                state_->work.notify_all();
-                lock.unlock();
-                if (cancel_write)
-                {
-                    cancel_write();
-                }
-                lock.lock();
-                const auto cancel_wait =
-                    cancel_write ? std::chrono::milliseconds{2000} : std::chrono::milliseconds{250};
-                static_cast<void>(state_->done.wait_for(lock, cancel_wait, [this] { return state_->writer_done; }));
-            }
-            dropped = state_->overflow_dropped;
-            state_->overflow_dropped = 0;
-            joined_ = state_->writer_done;
-        }
-        if (dropped > 0 && !aborted && state_->err)
-        {
-            state_->err("warning: CAN monitor omitted " + std::to_string(dropped) +
-                        " text output chunk(s) because stdout fell behind");
-        }
-        if (worker_.joinable())
-        {
-            if (joined_)
-            {
-                worker_.join();
-            }
-            else
-            {
-                worker_.detach();
-            }
-        }
-        return joined_;
-    }
-
-private:
-    struct State
-    {
-        State(EventStream::Write out_cb, std::function<void(std::string_view)> err_cb,
-              std::shared_ptr<MonitorStop> stop_sig) :
-          out(std::move(out_cb)), err(std::move(err_cb)), stop(std::move(stop_sig))
-        {
-        }
-
-        EventStream::Write out;
-        std::function<void(std::string_view)> err;
-        std::shared_ptr<MonitorStop> stop;
-        std::mutex mutex;
-        std::condition_variable work;
-        std::condition_variable done;
-        std::deque<std::string> queue;
-        std::size_t queued_bytes = 0;
-        std::uint64_t overflow_dropped = 0;
-        bool ending = false;
-        bool abort_now = false;
-        bool closed = false;
-        bool writer_done = false;
-    };
-
-    static void write_loop(const std::shared_ptr<State>& s)
-    {
-        std::unique_lock lock(s->mutex);
-        while (true)
-        {
-            s->work.wait(lock, [&s] { return !s->queue.empty() || s->ending || s->abort_now || s->closed; });
-            if (s->closed || s->abort_now || (s->ending && s->queue.empty()))
-            {
-                s->writer_done = true;
-                s->done.notify_all();
-                return;
-            }
-            std::string chunk = std::move(s->queue.front());
-            s->queued_bytes -= chunk.size();
-            s->queue.pop_front();
-            auto out_cb = s->out;
-            auto err_cb = s->err;
-            auto stop_sig = s->stop;
-
-            for (std::size_t done = 0; done < chunk.size();)
-            {
-                std::size_t size = std::min(kTextWriteChunk, chunk.size() - done);
-                while (size > 1 && done + size < chunk.size() &&
-                       (static_cast<unsigned char>(chunk[done + size]) & 0xC0u) == 0x80u)
-                {
-                    --size;
-                }
-                lock.unlock();
-                const EventWrite wrote =
-                    out_cb ? out_cb(std::string_view(chunk).substr(done, size)) : EventWrite{size, false, {}};
-                lock.lock();
-                if (s->abort_now || s->closed)
-                {
-                    s->writer_done = true;
-                    s->done.notify_all();
-                    return;
-                }
-                if (wrote.failed)
-                {
-                    s->closed = true;
-                    s->queue.clear();
-                    s->queued_bytes = 0;
-                    s->writer_done = true;
-                    s->done.notify_all();
-                    const std::string write_err =
-                        wrote.error.empty() ? std::string("the standard output cannot be written") : wrote.error;
-                    lock.unlock();
-                    if (stop_sig)
-                    {
-                        stop_sig->request_stop();
-                    }
-                    if (err_cb)
-                    {
-                        err_cb("vehicle_sil_launch: cannot write CAN monitor output (" + write_err + "): monitor ends");
-                    }
-                    return;
-                }
-                if (wrote.bytes > 0)
-                {
-                    done += std::min(wrote.bytes, chunk.size() - done);
-                }
-            }
-        }
-    }
-
-    std::shared_ptr<State> state_;
-    std::thread worker_;
-    bool finished_ = false;
-    bool joined_ = true;
+    EventStream::Write out;
+    std::function<void(std::string_view)> err;
+    std::function<void(std::string_view)> main_err;
+    std::shared_ptr<MonitorStop> stop;
+    std::mutex mutex;
+    std::condition_variable work;
+    std::condition_variable done;
+    std::deque<std::string> queue;
+    std::size_t queued_bytes = 0;
+    std::uint64_t overflow_dropped = 0;
+    bool ending = false;
+    bool abort_now = false;
+    bool closed = false;
+    bool writer_done = false;
 };
 
-} // namespace
+MonitorTextWriter::MonitorTextWriter(EventStream::Write out, std::function<void(std::string_view)> err,
+                                     std::function<void(std::string_view)> main_err,
+                                     std::shared_ptr<MonitorStop> stop) :
+  state_(std::make_shared<State>(std::move(out), std::move(err), std::move(main_err), std::move(stop))),
+  worker_([state = state_] { write_loop(state); })
+{
+}
+
+MonitorTextWriter::~MonitorTextWriter()
+{
+    static_cast<void>(finish(std::chrono::milliseconds{5}, {}));
+}
+
+void MonitorTextWriter::enqueue(std::string chunk)
+{
+    if (chunk.empty())
+    {
+        return;
+    }
+    const std::lock_guard lock(state_->mutex);
+    if (state_->closed || state_->ending || state_->abort_now || !state_->out)
+    {
+        return;
+    }
+    while (!state_->queue.empty() &&
+           (state_->queue.size() >= kMaxChunks || state_->queued_bytes + chunk.size() > kMaxBytes))
+    {
+        state_->queued_bytes -= state_->queue.front().size();
+        state_->queue.pop_front();
+        ++state_->overflow_dropped;
+    }
+    state_->queued_bytes += chunk.size();
+    state_->queue.push_back(std::move(chunk));
+    state_->work.notify_one();
+}
+
+bool MonitorTextWriter::finish(std::chrono::milliseconds flush_budget, const std::function<void()>& cancel_write)
+{
+    if (finished_)
+    {
+        return joined_;
+    }
+    finished_ = true;
+
+    std::uint64_t dropped = 0;
+    bool aborted = false;
+    {
+        std::unique_lock lock(state_->mutex);
+        state_->ending = true;
+        state_->work.notify_all();
+        const auto initial_wait =
+            flush_budget > std::chrono::milliseconds::zero() ? flush_budget : std::chrono::milliseconds{5};
+        static_cast<void>(
+            state_->done.wait_for(lock, initial_wait, [this] { return state_->writer_done || state_->closed; }));
+        if (!state_->writer_done)
+        {
+            state_->abort_now = true;
+            aborted = true;
+            state_->queue.clear();
+            state_->queued_bytes = 0;
+            state_->work.notify_all();
+            lock.unlock();
+            if (cancel_write)
+            {
+                cancel_write();
+            }
+            lock.lock();
+            const auto cancel_wait =
+                cancel_write ? std::chrono::milliseconds{2000} : std::chrono::milliseconds{250};
+            static_cast<void>(state_->done.wait_for(lock, cancel_wait, [this] { return state_->writer_done; }));
+        }
+        dropped = state_->overflow_dropped;
+        state_->overflow_dropped = 0;
+        joined_ = state_->writer_done;
+    }
+    const auto& main_err = state_->main_err ? state_->main_err : state_->err;
+    if (dropped > 0 && !aborted && main_err)
+    {
+        main_err("warning: CAN monitor omitted " + std::to_string(dropped) +
+                 " text output chunk(s) because stdout fell behind");
+    }
+    if (worker_.joinable())
+    {
+        if (joined_)
+        {
+            worker_.join();
+        }
+        else
+        {
+            worker_.detach();
+        }
+    }
+    return joined_;
+}
+
+void MonitorTextWriter::write_loop(const std::shared_ptr<State>& s)
+{
+    // Declared before `lock` so writer_done is only published AFTER `lock` releases and AFTER any
+    // blocking `err_cb` call has returned; if `err_cb` stalls on a full stderr pipe, finish() hits
+    // its bounded wait and detaches instead of blocking forever in worker_.join().
+    struct MarkDone
+    {
+        std::shared_ptr<State> state;
+        ~MarkDone() noexcept
+        {
+            {
+                const std::lock_guard lock(state->mutex);
+                state->writer_done = true;
+            }
+            state->done.notify_all();
+        }
+    } mark_done{s};
+
+    std::unique_lock lock(s->mutex);
+    while (true)
+    {
+        s->work.wait(lock, [&s] { return !s->queue.empty() || s->ending || s->abort_now || s->closed; });
+        if (s->closed || s->abort_now || (s->ending && s->queue.empty()))
+        {
+            return;
+        }
+        std::string chunk = std::move(s->queue.front());
+        s->queued_bytes -= chunk.size();
+        s->queue.pop_front();
+        auto out_cb = s->out;
+        auto err_cb = s->err;
+        auto stop_sig = s->stop;
+
+        for (std::size_t done = 0; done < chunk.size();)
+        {
+            std::size_t size = std::min(kTextWriteChunk, chunk.size() - done);
+            while (size > 1 && done + size < chunk.size() &&
+                   (static_cast<unsigned char>(chunk[done + size]) & 0xC0u) == 0x80u)
+            {
+                --size;
+            }
+            lock.unlock();
+            const EventWrite wrote =
+                out_cb ? out_cb(std::string_view(chunk).substr(done, size)) : EventWrite{size, false, {}};
+            lock.lock();
+            if (s->abort_now || s->closed)
+            {
+                return;
+            }
+            if (wrote.failed)
+            {
+                s->closed = true;
+                s->queue.clear();
+                s->queued_bytes = 0;
+                s->done.notify_all();
+                const std::string write_err =
+                    wrote.error.empty() ? std::string("the standard output cannot be written") : wrote.error;
+                lock.unlock();
+                if (stop_sig)
+                {
+                    stop_sig->request_stop();
+                }
+                if (err_cb)
+                {
+                    err_cb("vehicle_sil_launch: cannot write CAN monitor output (" + write_err + "): monitor ends");
+                }
+                return;
+            }
+            if (wrote.bytes > 0)
+            {
+                done += std::min(wrote.bytes, chunk.size() - done);
+            }
+        }
+    }
+}
+
+std::unique_ptr<EventStream> make_monitor_event_stream(const MonitorHostOptions& host,
+                                                       std::shared_ptr<MonitorStop> stop,
+                                                       std::shared_ptr<std::atomic<bool>> shutting_down)
+{
+    EventStream::Write out_cb =
+        host.out ? host.out : EventStream::Write([](std::string_view b) { return EventWrite{b.size(), false, {}}; });
+    auto err_cb = host.err;
+    auto cancel_write = host.cancel_write;
+    return std::make_unique<EventStream>(
+        std::move(out_cb),
+        [stop = std::move(stop), err_cb = std::move(err_cb), cancel_write = std::move(cancel_write),
+         shutting_down = std::move(shutting_down)](const std::string& reason) {
+            if (shutting_down->load(std::memory_order_acquire))
+            {
+                return;
+            }
+            if (stop)
+            {
+                stop->request_stop();
+            }
+            if (cancel_write)
+            {
+                cancel_write();
+            }
+            if (err_cb)
+            {
+                err_cb("vehicle_sil_launch: cannot write the events (" + reason + "): monitor ends");
+            }
+        },
+        host.event_stream_options);
+}
+
+bool shutdown_monitor_event_stream(EventStream& s, std::chrono::milliseconds budget,
+                                   const std::shared_ptr<std::atomic<bool>>& shutting_down,
+                                   const std::function<void()>& cancel_write)
+{
+    if (s.closed())
+    {
+        static_cast<void>(s.wait_on_closed(std::chrono::seconds{2}));
+        shutting_down->store(true, std::memory_order_release);
+        if (cancel_write)
+        {
+            cancel_write();
+        }
+        return s.shutdown();
+    }
+    static_cast<void>(s.wait_written(budget));
+    if (s.closed())
+    {
+        static_cast<void>(s.wait_on_closed(std::chrono::seconds{2}));
+    }
+    shutting_down->store(true, std::memory_order_release);
+    if (cancel_write)
+    {
+        cancel_write();
+    }
+    return s.shutdown();
+}
+
+} // namespace detail
 
 std::optional<std::string> validate_monitor_request(const MonitorRequest& request)
 {
@@ -442,11 +509,12 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
     {
         stop = std::make_shared<MonitorStop>();
     }
+    const auto& main_err = host.main_err ? host.main_err : host.err;
     if (const auto bad = validate_monitor_request(request))
     {
-        if (host.err)
+        if (main_err)
         {
-            host.err("error: " + *bad);
+            main_err("error: " + *bad);
         }
         return kExitUsage;
     }
@@ -468,43 +536,10 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
 
     const auto shutting_down = std::make_shared<std::atomic<bool>>(false);
     const auto make_event_stream = [&]() {
-        EventStream::Write out_cb = host.out
-                                        ? host.out
-                                        : EventStream::Write([](std::string_view b) { return EventWrite{b.size(), false, {}}; });
-        auto err_cb = host.err;
-        return std::make_unique<EventStream>(
-            std::move(out_cb),
-            [stop, err_cb, shutting_down](const std::string& reason) {
-                if (shutting_down->load(std::memory_order_acquire))
-                {
-                    return;
-                }
-                stop->request_stop();
-                if (err_cb)
-                {
-                    err_cb("vehicle_sil_launch: cannot write the events (" + reason + "): monitor ends");
-                }
-            },
-            host.event_stream_options);
+        return detail::make_monitor_event_stream(host, stop, shutting_down);
     };
     const auto shutdown_event_stream = [&](EventStream& s, std::chrono::milliseconds budget) -> bool {
-        if (s.closed())
-        {
-            static_cast<void>(s.wait_on_closed(std::chrono::seconds{2}));
-            shutting_down->store(true, std::memory_order_release);
-            return s.shutdown();
-        }
-        const bool flushed = s.wait_written(budget);
-        if (s.closed())
-        {
-            static_cast<void>(s.wait_on_closed(std::chrono::seconds{2}));
-        }
-        shutting_down->store(true, std::memory_order_release);
-        if (!flushed && host.cancel_write)
-        {
-            host.cancel_write();
-        }
-        return s.shutdown();
+        return detail::shutdown_monitor_event_stream(s, budget, shutting_down, host.cancel_write);
     };
 
     runner::detail::CanMonitorSession session;
@@ -543,9 +578,9 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
             }
             return kExitOk;
         }
-        if (host.err)
+        if (main_err)
         {
-            host.err("error: cannot connect CAN monitor to the external registry at " + request.registry_uri + ": " +
+            main_err("error: cannot connect CAN monitor to the external registry at " + request.registry_uri + ": " +
                      e.what() + " (check that sil-kit-registry --listen-uri " + request.registry_uri + " is running)");
         }
         return kExitSetupFailed;
@@ -555,7 +590,7 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
         request.timeout_ms ? std::optional(std::chrono::steady_clock::now() + *request.timeout_ms) : std::nullopt;
 
     std::unique_ptr<EventStream> stream;
-    std::unique_ptr<MonitorTextWriter> text_writer;
+    std::unique_ptr<detail::MonitorTextWriter> text_writer;
     if (request.json)
     {
         stream = make_event_stream();
@@ -564,7 +599,7 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
     }
     else if (host.out)
     {
-        text_writer = std::make_unique<MonitorTextWriter>(host.out, host.err, stop);
+        text_writer = std::make_unique<detail::MonitorTextWriter>(host.out, host.err, main_err, stop);
     }
 
     const auto emit_batch = [&](const runner::detail::CanMonitorBatch& batch) {
@@ -607,7 +642,7 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
             return;
         }
 
-        if (batch.has_drops() && host.err)
+        if (batch.has_drops() && main_err)
         {
             std::uint64_t dropped_total = 0;
             for (const std::uint64_t n : batch.queue_dropped)
@@ -620,7 +655,7 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
             }
             if (dropped_total > 0)
             {
-                host.err("warning: CAN monitor dropped " + std::to_string(dropped_total) + " frame(s)");
+                main_err("warning: CAN monitor dropped " + std::to_string(dropped_total) + " frame(s)");
             }
         }
         if (!batch.frames.empty() && text_writer)

@@ -1596,6 +1596,7 @@ vehicle_sil_launch monitor --registry silkit://127.0.0.1:8500 --network CAN1 --n
 | `--json[=true\|false]` | Stream Events v4 NDJSON (`hello`, `can_status`, `can_batch`, `can_dropped`, `heartbeat`) to stdout instead of human-readable text lines (see "[Standalone CAN monitor (`monitor --json`)](simulation-events.md#standalone-can-monitor-monitor---json)"). |
 | `--stdin-commands[=true\|false]` | Read JSON `{"command":"stop"}` on stdin and stop cleanly on stdin EOF. |
 | `--timeout-ms <ms>` | Stop monitoring automatically after `<ms>` wall-clock milliseconds (`1`–`86400000`). |
+| `--events-stall-ms <ms>` | Abort `--json` if writing events to stdout makes no progress for `<ms>` milliseconds (`1000`–`86400000`; default `30000`). |
 
 - **Non-intrusive passive attachment (`autonomous-nosync`)**: `monitor` joins SIL Kit in `OperationMode::Autonomous` with **no** `TimeSyncService` (`virtual_time` disabled, `listen_on_network: false`). It never paces, pauses, or blocks coordinated virtual-time runs. Each CAN tap is strictly RX-only: it never calls `SetBaudRate()` or `SendFrame()`.
 - **Explicit `--network` names required**: SIL Kit does not expose a discoverable list of active CAN buses to a passive participant, so every network to observe must be passed explicitly with `--network`.

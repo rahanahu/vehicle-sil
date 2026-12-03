@@ -268,6 +268,7 @@ constexpr const char* kMonitorHelp =
     "  --json[=true|false]                 Stream Events v4 NDJSON (hello, can_status, can_batch, can_dropped) to stdout\n"
     "  --stdin-commands[=true|false]       Read JSON {\"command\":\"stop\"} on stdin; stop on stdin EOF\n"
     "  --timeout-ms <ms>                   Stop monitoring automatically after <ms> (1..86400000)\n"
+    "  --events-stall-ms <ms>              Abort --json if event stdout stalls for <ms> (1000..86400000; default: 30000)\n"
     "  --help, -h                          Show this help\n"
     "\n"
     "Exit codes: 0 stopped/completed, 3 registry connect/runtime error, 4 usage error, 130 interrupted\n";
@@ -429,7 +430,7 @@ CommandSpec command_spec(Subcommand subcommand)
     static constexpr std::string_view kConnectionsFlags[] = {"json"};
     static constexpr std::string_view kConnectionsRepeatable[] = {"connect"};
 
-    static constexpr std::string_view kMonitorValues[] = {"registry", "name", "timeout-ms"};
+    static constexpr std::string_view kMonitorValues[] = {"registry", "name", "timeout-ms", "events-stall-ms"};
     static constexpr std::string_view kMonitorFlags[] = {"json", "stdin-commands"};
     static constexpr std::string_view kMonitorRepeatable[] = {"network"};
 

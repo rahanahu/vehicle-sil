@@ -734,6 +734,15 @@ launch::MonitorRequest build_monitor_request(const cli::Args& args)
         }
         request.timeout_ms = std::chrono::milliseconds(count);
     }
+    if (args.has("events-stall-ms"))
+    {
+        const auto stall = static_cast<std::int64_t>(args.millis("events-stall-ms", std::chrono::milliseconds(0)).count());
+        if (stall < kMinEventsStallMs || stall > kMaxEventsStallMs)
+        {
+            throw cli::UsageError("--events-stall-ms must be from " + std::to_string(kMinEventsStallMs) + " to " +
+                                  std::to_string(kMaxEventsStallMs));
+        }
+    }
     if (const auto err = launch::validate_monitor_request(request))
     {
         throw cli::UsageError(*err);
