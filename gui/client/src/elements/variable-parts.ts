@@ -1,5 +1,13 @@
 // The parts of one variable: show it, set it with a slider, number input, enum select, switch, or write button.
-import { ActionError, DROPPED_MESSAGE, WATCH_PERIODS_MS, watch } from '../index';
+import {
+  ActionError,
+  DROPPED_MESSAGE,
+  WATCH_PERIODS_MS,
+  hasRange,
+  normalizeNumberText,
+  parseVariableNumber,
+  watch,
+} from '../index';
 import type {
   Front,
   FrontVariable,
@@ -18,14 +26,17 @@ const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
 let noteIds = 0;
 
 function parseFiniteAttr(raw: string | null): number | null {
-  if (raw === null || raw.trim() === '') return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
+  if (raw === null) return null;
+  const trimmed = normalizeNumberText(raw);
+  if (trimmed === '') return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? (n === 0 ? 0 : n) : null;
 }
 
 function parseStepAttr(raw: string | null): string | null {
-  if (raw === null || raw.trim() === '') return null;
-  const trimmed = raw.trim();
+  if (raw === null) return null;
+  const trimmed = normalizeNumberText(raw);
+  if (trimmed === '') return null;
   if (trimmed === 'any') return 'any';
   const n = Number(trimmed);
   return Number.isFinite(n) && n > 0 ? String(n) : null;
@@ -491,7 +502,7 @@ export class VsilSliderElement extends WritingVariablePart {
     const effectiveRange = (v: VariableView) => {
       const min = attrMin ?? v.min;
       const max = attrMax ?? v.max;
-      return { min, max, ranged: min !== null && max !== null && min <= max };
+      return { min, max, ranged: hasRange({ min, max }) };
     };
     const input = h('input', { type: 'range', 'aria-describedby': note.id });
     // Inside a page's <label> the name is the label's text: the range input already says its value, and the note
@@ -775,7 +786,12 @@ export class VsilNumberElement extends WritingVariablePart {
     const attrMax = parseFiniteAttr(this.getAttribute('max'));
     const attrStep = parseStepAttr(this.getAttribute('step'));
     const form = h('form', { novalidate: '' });
-    const input = h('input', { type: 'number', 'aria-describedby': note.id });
+    const input = h('input', {
+      type: 'text',
+      inputmode: 'decimal',
+      autocomplete: 'off',
+      'aria-describedby': note.id,
+    });
     const unit = h('span', { class: 'vsil-unit', 'aria-hidden': 'true' });
     const submit = h('button', { type: 'submit' }, this.text('label', 'Apply'));
     form.append(input, ' ', unit, ' ', submit);
@@ -839,24 +855,34 @@ export class VsilNumberElement extends WritingVariablePart {
       const current = variable.get();
       if (!current.can_write) return;
 
-      const raw = input.value.trim();
-      const parsed = raw === '' ? Number.NaN : Number(raw);
       const effectiveMin = attrMin ?? current.min;
       const effectiveMax = attrMax ?? current.max;
-      let message: string | null = null;
-      if (raw === '' || input.validity.badInput || !Number.isFinite(parsed)) {
-        message = 'enter a finite number';
-      } else if (current.info?.type === 'integer' && !Number.isInteger(parsed)) {
-        message = 'enter a whole number';
-      } else if (effectiveMin !== null && effectiveMax !== null && effectiveMin > effectiveMax) {
-        message = 'invalid range (min is greater than max)';
-      } else if (effectiveMin !== null && parsed < effectiveMin) {
-        message = `value must be at least ${effectiveMin}`;
-      } else if (effectiveMax !== null && parsed > effectiveMax) {
-        message = `value must be at most ${effectiveMax}`;
-      }
+      const normalized = normalizeNumberText(input.value);
+      const result = parseVariableNumber(
+        { type: current.info?.type ?? 'real', min: effectiveMin, max: effectiveMax },
+        input.value,
+      );
 
-      if (message !== null) {
+      if ('problem' in result) {
+        let message: string;
+        switch (result.problem) {
+          case 'not-a-number':
+            message = 'enter a finite number';
+            break;
+          case 'not-integer':
+            message = 'enter a whole number';
+            break;
+          case 'invalid-range':
+            message = 'invalid range (min is greater than max)';
+            break;
+          case 'below':
+            message = `value must be at least ${effectiveMin}`;
+            break;
+          case 'above':
+            message = `value must be at most ${effectiveMax}`;
+            break;
+        }
+        const parsedNum = normalized === '' ? Number.NaN : Number(normalized);
         validationError = message;
         note.textContent = message;
         note.hidden = false;
@@ -867,13 +893,15 @@ export class VsilNumberElement extends WritingVariablePart {
             ok: false,
             peer: fallbackRef.peer,
             name: fallbackRef.name,
-            value: Number.isFinite(parsed) ? parsed : raw,
+            value: Number.isFinite(parsedNum) ? parsedNum : normalized,
             error: new ActionError('invalid-argument', message, 'refused'),
           },
           alive,
         );
         return;
       }
+
+      const parsed = result.value;
 
       editing = false;
       validationError = null;
@@ -922,9 +950,9 @@ export class VsilNumberElement extends WritingVariablePart {
     return (v: VariableView) => {
       const effectiveMin = attrMin ?? v.min;
       const effectiveMax = attrMax ?? v.max;
-      if (effectiveMin !== null) input.min = String(effectiveMin);
+      if (effectiveMin !== null && Number.isFinite(effectiveMin)) input.min = String(effectiveMin);
       else input.removeAttribute('min');
-      if (effectiveMax !== null) input.max = String(effectiveMax);
+      if (effectiveMax !== null && Number.isFinite(effectiveMax)) input.max = String(effectiveMax);
       else input.removeAttribute('max');
       input.step =
         attrStep ?? (v.step !== null ? String(v.step) : v.info?.type === 'integer' ? '1' : 'any');

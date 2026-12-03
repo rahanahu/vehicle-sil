@@ -29,6 +29,8 @@ const variable = (name: string, fields: object = {}) => ({
 
 const SCHEMA = [
   variable('engine.demand', { unit: '%', min: 0, max: 100 }),
+  variable('engine.offset', { type: 'real', unit: 'ms' }),
+  variable('engine.count', { type: 'integer', unit: '' }),
   variable('engine.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
   variable('engine.enabled', { type: 'bool' }),
   variable('engine.mode', {
@@ -398,5 +400,36 @@ describe('createVariableEditor', () => {
 
     stop();
     editor.close();
+  });
+
+  it('rejects unsafe integers locally on integer variables while allowing safe integers and finite reals', async () => {
+    await deliver(hello(1), synced(1));
+    const intEditor = createVariableEditor(front, 'Engine.engine.count', { visible: true });
+    const realEditor = createVariableEditor(front, 'Engine.engine.offset', { visible: true });
+
+    for (const unsafe of [1e20, Number.MAX_SAFE_INTEGER + 1, -(Number.MAX_SAFE_INTEGER + 1)]) {
+      expect(intEditor.write(unsafe)).toBe(false);
+      http.expectNone('api/write');
+      expect(intEditor.state.get().view.write_status).toMatchObject({ kind: 'invalid' });
+    }
+
+    expect(intEditor.write(Number.MAX_SAFE_INTEGER)).toBe(true);
+    const safeReq = http.expectOne('api/write');
+    expect(safeReq.request.body).toMatchObject({
+      writes: { Engine: { 'engine.count': Number.MAX_SAFE_INTEGER } },
+    });
+    safeReq.flush({ run_id: '1', operation: 10 });
+    await deliver(operation(10, 'applied', true));
+
+    expect(realEditor.write(1e20)).toBe(true);
+    const realReq = http.expectOne('api/write');
+    expect(realReq.request.body).toMatchObject({
+      writes: { Engine: { 'engine.offset': 1e20 } },
+    });
+    realReq.flush({ run_id: '1', operation: 11 });
+    await deliver(operation(11, 'applied', true));
+
+    intEditor.close();
+    realEditor.close();
   });
 });

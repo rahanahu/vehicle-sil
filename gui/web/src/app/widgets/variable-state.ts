@@ -1,9 +1,19 @@
-import { VariableInfo, VariableValue } from '@vehicle-sil/gui-client';
+import { WritableSignal, computed, inject, linkedSignal } from '@angular/core';
+import {
+  NumberValidationResult,
+  VariableInfo,
+  VariableValue,
+  parseVariableNumber,
+  sameEditableSchema,
+} from '@vehicle-sil/gui-client';
 import { formatMeasure } from '../core/format/measure-pipe';
-import { numberText } from '../core/format/number-text';
+import { EcuVariables } from '../core/session/ecu-variables';
+import { ServerConnection } from '../core/session/server-connection';
+import type { VariableBinding } from './variable-binding';
 
 // 値を文字にする、入力を数にする（画面の側の決まり）。値の状態（ValueCondition）、書けない理由（WriteBlock）、
-// 書き込みの様子（WriteStatus）とそれを決める関数は、クライアントのライブラリ（`@vehicle-sil/gui-client`）にある。
+// 書き込みの様子（WriteStatus）とそれを決める関数、数値の正規化と検証（parseVariableNumber）は、
+// クライアントのライブラリ（`@vehicle-sil/gui-client`）にある。
 
 /** 実数を出す小数の桁: 刻み（step）があれば、その桁。なければ 2。 */
 export function decimalsOf(info: Pick<VariableInfo, 'step'> | undefined): number {
@@ -31,18 +41,81 @@ export function formatValue(
 }
 
 /**
- * 入力された文字（全角の数字も）を、変数に書ける数にする。読めなければ理由（kind）を返す: not-a-number（数でない）、
- * not-integer（整数の変数に小数）、below（min より小さい）、above（max より大きい）。
+ * 入力された文字（全角の数字も）を、変数に書ける数にする。読めなければ理由（problem）を返す:
+ * not-a-number（数でない）、not-integer（整数の変数に小数・安全でない整数）、
+ * invalid-range（最小・最大の範囲が不正）、below（min より小さい）、above（max より大きい）。
  */
 export function parseNumber(
   info: Pick<VariableInfo, 'type' | 'min' | 'max'>,
   text: string,
-): { value: number } | { problem: 'not-a-number' | 'not-integer' | 'below' | 'above' } {
-  const trimmed = numberText(text);
-  const value = trimmed === '' ? NaN : Number(trimmed);
-  if (!Number.isFinite(value)) return { problem: 'not-a-number' };
-  if (info.type === 'integer' && !Number.isSafeInteger(value)) return { problem: 'not-integer' };
-  if (info.min !== null && value < info.min) return { problem: 'below' };
-  if (info.max !== null && value > info.max) return { problem: 'above' };
-  return { value };
+): NumberValidationResult {
+  return parseVariableNumber(info, text);
+}
+
+interface DraftResetKey {
+  readonly blocked: boolean;
+  readonly key: string;
+  readonly info: VariableInfo | undefined;
+  readonly session: string | null;
+}
+
+/**
+ * 数値入力の未確定の下書き（draft）。書けなくなったとき（実行終了・シナリオ実行中・切断など）、
+ * または対象の変数・定義・実行（instance + session）が替わったときに初期値へ戻す。
+ */
+export function variableDraft(
+  variable: Pick<VariableBinding, 'ref' | 'info' | 'block'>,
+  initial: string,
+): WritableSignal<string>;
+export function variableDraft(
+  variable: Pick<VariableBinding, 'ref' | 'info' | 'block'>,
+  initial: null,
+): WritableSignal<string | null>;
+export function variableDraft(
+  variable: Pick<VariableBinding, 'ref' | 'info' | 'block'>,
+  initial: string | null,
+): WritableSignal<string | null> {
+  const server = inject(ServerConnection);
+  const variables = inject(EcuVariables);
+
+  const source = computed<DraftResetKey>(
+    () => {
+      const ref = variable.ref();
+      const sessionId = variables.session();
+      // ServerConnection.currentTarget() is a plain method; read server.session() (which updates
+      // with a fresh SessionView on every hello) so server restarts reusing the same run_id still
+      // re-evaluate and observe the new instance.
+      server.session();
+      const session =
+        sessionId === null ? null : `${server.currentTarget()?.instance ?? ''}:${sessionId}`;
+      return {
+        blocked: variable.block() !== null,
+        key: `${ref.peer}\u0000${ref.name}`,
+        info: variable.info(),
+        session,
+      };
+    },
+    {
+      equal: (a, b) =>
+        a.blocked === b.blocked &&
+        a.key === b.key &&
+        sameEditableSchema(a.info, b.info) &&
+        a.session === b.session,
+    },
+  );
+
+  return linkedSignal<DraftResetKey, string | null>({
+    source,
+    computation: (next, previous) => {
+      if (next.blocked || !previous) return initial;
+      if (
+        next.key !== previous.source.key ||
+        !sameEditableSchema(next.info, previous.source.info) ||
+        next.session !== previous.source.session
+      ) {
+        return initial;
+      }
+      return previous.value;
+    },
+  });
 }

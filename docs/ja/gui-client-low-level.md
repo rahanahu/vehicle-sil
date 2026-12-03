@@ -132,14 +132,14 @@
 | --- | --- |
 | メソッド | `client.variables.bind(ref, options)` |
 | 型 | `BindOptions`（`periodMs`、`history`、`needsRange`、`needsValue`、`visible`） |
-| 型 | `VariableBinding`（`ref`、`state`、`history()`、`write(value)`、`reject(message)`、`setVisible(visible)`、`close()`） |
+| 型 | `VariableBinding`（`ref`、`state`、`history()`、`write(value)`、`reject(message)`、`clearInvalid()`、`setVisible(visible)`、`close()`） |
 | 型 | `BoundVariable`（`ref`、`info`、`reading`、`availability`、`condition`、`block`、`launcherReason`（`Reason`）、`writeStatus`、`pending`） |
-| 型 | `ValueCondition`、`WriteBlock`、`WriteStatus`、`WriteValue` |
-| 関数 | `isWriteError`、`hasRange` |
+| 型 | `ValueCondition`、`WriteBlock`、`WriteStatus`、`WriteValue`、`NumberValidationProblem`、`NumberValidationResult` |
+| 関数 | `isWriteError`、`hasRange`、`sameEditableSchema`、`normalizeNumberText`、`validateVariableNumber`、`parseVariableNumber` |
 | 関数 | `valueCondition`（`ConditionInput`）、`writeBlock`（`WriteBlockInput`） |
 | 定数 | `DROPPED_MESSAGE` |
 
-`valueCondition`、`writeBlock`、`hasRange` は、`bind` が組み立てに使っている純粋な関数です。
+`valueCondition`、`writeBlock`、`hasRange`、`sameEditableSchema`、`normalizeNumberText`、`validateVariableNumber`、`parseVariableNumber` は、`bind` や数値入力部品が状態の組み立てと送信前検証に使う純粋な関数です。
 
 ### `Readable`（読み取り専用の値）
 
@@ -535,7 +535,7 @@ throttle.close();
 - 覚えた値を送るときは、実行が同じで、まだ書けるかを確認し直し、だめなら送らずに `dropped` にします。
 - 前の書き込みがキュー到達前に拒否されたら、覚えた値も送りません。
 - 結果が来なかった書き込み（`no-answer`）を、自動で送り直すことはしません。
-- `reject(message)` は、送る前にコンポーネントが見つけたエラー（数でない文字、範囲の外）を `invalid` として出します。送っている書き込み、覚えている値、`pending` には触れません。
+- `reject(message)` は、送る前にコンポーネントが見つけたエラー（数でない文字、範囲の外）を `invalid` として出します（書き込みがブロックされている間は無視します）。送っている書き込み、覚えている値、`pending` には触れません。`clearInvalid()` はほかの状態を変えずに `invalid` だけを `idle` へ戻し、また変数が書き込み不可になったとき（部品固有の `no-range`/`no-value` を除く）や編集に関わる定義（`type`、`min`、`max`、`step`、`writable`、`role`）が替わったときも、`bind` が閉じている間を含めて自動で `idle` へ戻ります。
 
 ### 変数ごとに 1 つの状態
 
@@ -561,7 +561,7 @@ throttle.close();
 ### 確認しないこと、`close()` の後
 
 - `write(value)` は、値の型と範囲を確認せずに送ります。合わない値は、サーバーが拒否して `writeStatus` が `refused` になります。先に確認して文を出したいときは、コンポーネントで確認して `reject(message)` を呼びます。
-- `close()` の後の `write`、`reject`、`setVisible` は何もしません。
+- `close()` の後の `write`、`reject`、`clearInvalid`、`setVisible` は何もしません。
 - `close()` しても、すでに送った書き込みと覚えた値は取り消しません。覚えた値は、前の書き込みが `queued` に到達したら送られます（状態は変数ごとに持つので、同じ変数を次に `bind` すると見えます）。
 
 ## ライフサイクル

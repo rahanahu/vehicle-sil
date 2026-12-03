@@ -89,6 +89,8 @@ export interface VariableBinding {
   write(value: WriteValue): void;
   /** 送る前に部品が見つけた誤り（範囲の外など）を、書き込みの様子として出す。 */
   reject(message: string): void;
+  /** 送る前の誤り（`invalid`）だけを消す。送信中やサーバーからの誤りはそのまま残す。 */
+  clearInvalid(): void;
 }
 
 let nextId = 0;
@@ -180,6 +182,7 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     },
     write: (value) => untracked(bound)?.write(value),
     reject: (message) => untracked(bound)?.reject(message),
+    clearInvalid: () => untracked(bound)?.clearInvalid(),
   };
 }
 

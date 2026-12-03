@@ -3110,6 +3110,10 @@
       "source": "整数を入れてください",
       "target": "Enter a whole number"
     },
+    "5954471733174530837": {
+      "source": "範囲の設定が正しくありません",
+      "target": "Variable range is invalid"
+    },
     "4752338984102092001": {
       "source": "{$min} 以上にしてください",
       "target": "Enter {$min} or more"

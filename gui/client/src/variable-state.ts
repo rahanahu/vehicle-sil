@@ -187,3 +187,85 @@ export function hasRange(info: Pick<VariableInfo, 'min' | 'max'>): boolean {
     info.min < info.max
   );
 }
+
+/** Reason a numeric input or value cannot be written to a variable. */
+export type NumberValidationProblem =
+  'not-a-number' | 'not-integer' | 'invalid-range' | 'below' | 'above';
+
+/** Result of parsing or validating a numeric write candidate against a variable's type and bounds. */
+export type NumberValidationResult =
+  { readonly value: number } | { readonly problem: NumberValidationProblem };
+
+/**
+ * Normalizes numeric text before parsing: full-width digits and signs (such as Japanese IME input)
+ * become ASCII via NFKC, and leading/trailing whitespace is removed.
+ */
+export function normalizeNumberText(text: string): string {
+  return text.normalize('NFKC').trim();
+}
+
+/**
+ * Validates a numeric value against a variable's type and min/max bounds.
+ * Integer variables require a JSON-exact safe integer (`Number.isSafeInteger`), matching the GUI server.
+ */
+export function validateVariableNumber(
+  info: Pick<VariableInfo, 'type' | 'min' | 'max'>,
+  value: number,
+): NumberValidationResult {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return { problem: 'not-a-number' };
+  }
+  if (info.type === 'integer' && !Number.isSafeInteger(value)) {
+    return { problem: 'not-integer' };
+  }
+  if (
+    (info.min !== null && !Number.isFinite(info.min)) ||
+    (info.max !== null && !Number.isFinite(info.max))
+  ) {
+    return { problem: 'invalid-range' };
+  }
+  if (info.min !== null && info.max !== null && info.min > info.max) {
+    return { problem: 'invalid-range' };
+  }
+  if (info.min !== null && value < info.min) {
+    return { problem: 'below' };
+  }
+  if (info.max !== null && value > info.max) {
+    return { problem: 'above' };
+  }
+  return { value: value === 0 ? 0 : value };
+}
+
+/**
+ * Parses numeric text (including full-width digits and signs) and validates it against a variable's
+ * type and min/max bounds.
+ */
+export function parseVariableNumber(
+  info: Pick<VariableInfo, 'type' | 'min' | 'max'>,
+  text: string,
+): NumberValidationResult {
+  const trimmed = normalizeNumberText(text);
+  const value = trimmed === '' ? Number.NaN : Number(trimmed);
+  return validateVariableNumber(info, value);
+}
+
+/**
+ * Compares editing-relevant schema fields (`type`, `min`, `max`, `step`, `writable`, `role`)
+ * structurally so unrelated same-run `variables` broadcasts allocating fresh `VariableInfo` objects
+ * are recognized as unchanged.
+ */
+export function sameEditableSchema(
+  a: Pick<VariableInfo, 'type' | 'min' | 'max' | 'step' | 'writable' | 'role'> | undefined,
+  b: Pick<VariableInfo, 'type' | 'min' | 'max' | 'step' | 'writable' | 'role'> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.type === b.type &&
+    Object.is(a.min, b.min) &&
+    Object.is(a.max, b.max) &&
+    Object.is(a.step, b.step) &&
+    a.writable === b.writable &&
+    a.role === b.role
+  );
+}

@@ -1,7 +1,12 @@
 import { Component, DOCUMENT, computed, inject } from '@angular/core';
-import { RunTarget, Speed, isRunActive, isScenarioHandedOver } from '@vehicle-sil/gui-client';
+import {
+  RunTarget,
+  Speed,
+  isRunActive,
+  isScenarioHandedOver,
+  normalizeNumberText,
+} from '@vehicle-sil/gui-client';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
-import { numberText } from './core/format/number-text';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
 import { RunCommands } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
@@ -844,7 +849,7 @@ export class ControlBar {
   protected readonly resumeWhy = computed(() => this.timeWhy('resume'));
 
   protected readonly stepMs = computed(() => {
-    const text = numberText(this.time.stepText());
+    const text = normalizeNumberText(this.time.stepText());
     const ms = Number(text);
     const { min_ms, max_ms } = this.time.controls().step;
     return /^\d+$/.test(text) && ms >= min_ms && ms <= max_ms ? ms : null;

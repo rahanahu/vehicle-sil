@@ -870,6 +870,30 @@ describe('<vsil-slider>', () => {
     await settle();
     expect(part.querySelector('input')!.disabled).toBe(true);
     expect(part.dataset['reason']).toBe('no-range');
+
+    // Degenerate range (min === max) disables slider consistently with hasRange()
+    part.min = 5;
+    part.max = 5;
+    await settle();
+    expect(part.querySelector('input')!.disabled).toBe(true);
+    expect(part.dataset['reason']).toBe('no-range');
+    expect(note(part)).toBe('this variable has no range to set');
+
+    part.min = null;
+    part.max = null;
+    await settle();
+    variable.cell.set(viewOf({ value: 5, text: '5', min: 5, max: 5, step: 1 }));
+    expect(part.querySelector('input')!.disabled).toBe(true);
+    expect(part.dataset['reason']).toBe('no-range');
+
+    // Full-width min/max/step attributes are normalized consistently
+    part.setAttribute('min', '０');
+    part.setAttribute('max', '１００');
+    part.setAttribute('step', '５');
+    await settle();
+    const inputFw = part.querySelector('input')!;
+    expect(inputFw.disabled).toBe(false);
+    expect([inputFw.min, inputFw.max, inputFw.step]).toEqual(['0', '100', '5']);
   });
 });
 
@@ -958,6 +982,86 @@ describe('<vsil-number>', () => {
     expect(variable.enqueue).not.toHaveBeenCalled();
     expect(note(part)).toContain('at most 6');
     expect(results).toHaveLength(4);
+  });
+
+  it('rejects unsafe integers and inverted ranges, and normalizes full-width digits and signs', async () => {
+    const front = fakeFront();
+    const intPart = await mount('vsil-number', front, { variable: 'Engine.e.count' });
+    const intVar = front.variables.get('Engine.e.count')!;
+    intVar.cell.set(
+      viewOf({
+        value: 0,
+        text: '0',
+        min: null,
+        max: null,
+        info: infoOf({ type: 'integer', min: null, max: null }),
+      }),
+    );
+
+    const intResults: WriteOutcome[] = [];
+    intPart.addEventListener('vsil-write-result', (e) => intResults.push(e.detail));
+    const intForm = intPart.querySelector('form')!;
+    const intInput = intPart.querySelector('input')!;
+    expect(intInput.type).toBe('text');
+    expect(intInput.getAttribute('inputmode')).toBe('decimal');
+
+    for (const unsafe of ['1e20', String(Number.MAX_SAFE_INTEGER + 1), '-9007199254740992']) {
+      intInput.value = unsafe;
+      intForm.dispatchEvent(new Event('submit', { cancelable: true }));
+      expect(intVar.enqueue).not.toHaveBeenCalled();
+      expect(note(intPart)).toContain('whole number');
+    }
+    expect(intResults).toHaveLength(3);
+
+    // Full-width signed integer with surrounding full-width spaces is accepted
+    intInput.value = '　－４２　';
+    intInput.dispatchEvent(new Event('input'));
+    intForm.dispatchEvent(new Event('submit', { cancelable: true }));
+    await settle();
+    expect(intVar.enqueue).toHaveBeenLastCalledWith(-42);
+
+    // Full-width decimal on real variable is normalized and enqueued
+    const realPart = await mount('vsil-number', front, { variable: 'Engine.e.demand' });
+    const realVar = front.variables.get('Engine.e.demand')!;
+    realVar.cell.set(
+      viewOf({
+        value: 10,
+        text: '10',
+        min: 0,
+        max: 100,
+        info: infoOf({ type: 'real', min: 0, max: 100 }),
+      }),
+    );
+    const realForm = realPart.querySelector('form')!;
+    const realInput = realPart.querySelector('input')!;
+    realInput.value = '１２．５';
+    realInput.dispatchEvent(new Event('input'));
+    realForm.dispatchEvent(new Event('submit', { cancelable: true }));
+    await settle();
+    expect(realVar.enqueue).toHaveBeenLastCalledWith(12.5);
+
+    // Inverted range reports invalid range directly
+    const badPart = await mount('vsil-number', front, {
+      variable: 'Engine.e.bad',
+      min: '10',
+      max: '5',
+    });
+    const badVar = front.variables.get('Engine.e.bad')!;
+    badVar.cell.set(
+      viewOf({
+        value: 7,
+        text: '7',
+        min: 10,
+        max: 5,
+        info: infoOf({ type: 'real', min: 10, max: 5 }),
+      }),
+    );
+    const badForm = badPart.querySelector('form')!;
+    const badInput = badPart.querySelector('input')!;
+    badInput.value = '7';
+    badForm.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(badVar.enqueue).not.toHaveBeenCalled();
+    expect(note(badPart)).toContain('invalid range');
   });
 
   it('enqueues valid submit, disables controls while sending, emits lifecycle events, and handles failures', async () => {
