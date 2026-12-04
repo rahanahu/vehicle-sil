@@ -372,6 +372,78 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
                     tl_missing.can_frames()
                 self.assertIsNone(cm.exception.__cause__)
 
+    def test_mixed_canlog_and_inline_timeline_diff_over_256_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # 260 chunks * 10 frames = 2600 frames (>256 chunks and >2000 query page limit!)
+            chunks = [
+                [
+                    _RawFrame(
+                        at_ns=(c * 10 + k + 1) * 1_000_000,
+                        net_idx=0,
+                        can_id=0x100 + (k % 2),
+                        dlc=2,
+                        data=bytes([c & 0xFF, k]),
+                    )
+                    for k in range(10)
+                ]
+                for c in range(260)
+            ]
+            tl_cl_path = tmp_dir / "cl.timeline.json"
+            cl_path = tmp_dir / "cl.timeline.canlog"
+            write_test_canlog(cl_path, ["CAN0"], chunks)
+            tl_cl_doc = _minimal_timeline(
+                recorded_to_ms=3000,
+                can_frames=[],
+                can_log={
+                    "format": 1,
+                    "max_bytes": 67108864,
+                    "total_frames": 2600,
+                    "retained_frames": 2600,
+                    "dropped_frames": 0,
+                    "untimed_dropped": 0,
+                    "oldest_seq": 1,
+                    "latest_seq": 2600,
+                    "oldest_ms": 1.0,
+                    "latest_ms": 2600.0,
+                },
+            )
+            tl_cl_path.write_text(json.dumps(tl_cl_doc), encoding="utf-8")
+
+            # Legacy inline timeline with the exact same 2600 frames except last frame modified!
+            inline_frames = [
+                {
+                    "at_ms": float(c * 10 + k + 1),
+                    "network": "CAN0",
+                    "id": 0x100 + (k % 2),
+                    "extended": False,
+                    "dlc": 2,
+                    "data": bytes([c & 0xFF, k]).hex().upper(),
+                }
+                for c in range(260)
+                for k in range(10)
+            ]
+            inline_frames[-1]["data"] = "FFFF"
+            tl_inline = Timeline.from_dict(_minimal_timeline(recorded_to_ms=3000, can_frames=inline_frames))
+
+            with Timeline.load(tl_cl_path) as tl_cl:
+                d = tl_cl.diff(tl_inline)
+                self.assertFalse(d["identical"])
+                self.assertEqual(d["can"]["source_before"], "can_log")
+                self.assertEqual(d["can"]["source_after"], "inline_preview")
+                self.assertEqual(d["can"]["total_before"], 1)
+                self.assertEqual(d["can"]["total_after"], 1)
+                self.assertFalse(d["can"]["requested_evicted_before"])
+                self.assertFalse(d["can"]["requested_evicted_after"])
+
+                # Symmetric direction (inline before, can_log after)
+                d_rev = tl_inline.diff(tl_cl)
+                self.assertFalse(d_rev["identical"])
+                self.assertEqual(d_rev["can"]["source_before"], "inline_preview")
+                self.assertEqual(d_rev["can"]["source_after"], "can_log")
+                self.assertEqual(d_rev["can"]["total_before"], 1)
+                self.assertEqual(d_rev["can"]["total_after"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

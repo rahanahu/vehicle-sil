@@ -332,6 +332,8 @@ struct CanBucketsRequest
     std::uint32_t scan_limit_chunks = kMaxCanScanLimitChunks;
     std::optional<std::uint64_t> after_seq{};
     bool exact = false;
+    bool force_empty = false;
+    bool allow_unbounded = false;
 };
 
 struct CanBucket

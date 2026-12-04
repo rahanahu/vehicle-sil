@@ -1020,6 +1020,11 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
         effective_filter.from_ns ? std::max(*effective_filter.from_ns, range_from) : range_from;
     effective_filter.to_ns = effective_filter.to_ns ? std::min(*effective_filter.to_ns, range_to) : range_to;
 
+    if (req.force_empty)
+    {
+        return res;
+    }
+
     const CompiledFilter cf = CompiledFilter::compile(effective_filter, networks);
     if (cf.impossible)
     {
@@ -1027,7 +1032,10 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
     }
 
     const std::uint32_t scan_limit =
-        req.scan_limit_chunks == 0 ? kMaxCanScanLimitChunks : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
+        req.allow_unbounded
+            ? (req.scan_limit_chunks == 0 ? std::numeric_limits<std::uint32_t>::max() : req.scan_limit_chunks)
+            : (req.scan_limit_chunks == 0 ? kMaxCanScanLimitChunks
+                                          : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks));
 
     // Fast header-only approximate path for interior chunks when unfiltered and exact is not requested;
     // decode only boundary chunks that straddle explicit [range_from, range_to] so sub-window counts
@@ -1088,7 +1096,8 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
                 std::size_t next_off = 0;
                 if (!decode_record_at(payload, off, seq, rec, next_off))
                 {
-                    break;
+                    throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                             std::to_string(hdr.file_offset));
                 }
                 off = next_off;
                 if (rec.at_ns < range_from || rec.at_ns > range_to)
@@ -1145,7 +1154,8 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
             std::size_t next_off = 0;
             if (!decode_record_at(payload, off, seq, rec, next_off))
             {
-                break;
+                throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                         std::to_string(hdr.file_offset));
             }
             off = next_off;
             if (seq < min_seq || !cf.frame_matches(rec))
@@ -2384,11 +2394,17 @@ std::string CanRingLog::write_file(const std::filesystem::path& path, std::optio
 
 namespace {
 
-std::intptr_t open_os_readonly(const std::filesystem::path& path) noexcept
+struct OpenOsResult
+{
+    std::intptr_t handle = -1;
+    bool not_found = false;
+};
+
+OpenOsResult open_os_readonly(const std::filesystem::path& path) noexcept
 {
     if (path.empty())
     {
-        return -1;
+        return {};
     }
 #ifdef _WIN32
     const HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ,
@@ -2396,14 +2412,15 @@ std::intptr_t open_os_readonly(const std::filesystem::path& path) noexcept
                                    FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE || h == nullptr)
     {
-        return -1;
+        const DWORD err = ::GetLastError();
+        return {-1, err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND};
     }
     if (::GetFileType(h) != FILE_TYPE_DISK)
     {
         ::CloseHandle(h);
-        return -1;
+        return {};
     }
-    return reinterpret_cast<std::intptr_t>(h);
+    return {reinterpret_cast<std::intptr_t>(h), false};
 #else
     int fd = -1;
     do
@@ -2412,20 +2429,20 @@ std::intptr_t open_os_readonly(const std::filesystem::path& path) noexcept
     } while (fd < 0 && errno == EINTR);
     if (fd < 0)
     {
-        return -1;
+        return {-1, errno == ENOENT};
     }
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
     {
         ::close(fd);
-        return -1;
+        return {};
     }
     const int flags = ::fcntl(fd, F_GETFL);
     if (flags >= 0 && (flags & O_NONBLOCK) != 0)
     {
         static_cast<void>(::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK));
     }
-    return static_cast<std::intptr_t>(fd);
+    return {static_cast<std::intptr_t>(fd), false};
 #endif
 }
 
@@ -2849,10 +2866,11 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
     const std::filesystem::path target_path = path;
     close();
 
-    ScopedNativeHandle handle(open_os_readonly(target_path));
+    const OpenOsResult opened = open_os_readonly(target_path);
+    ScopedNativeHandle handle(opened.handle);
     if (!handle.valid())
     {
-        return "cannot open CAN log file";
+        return opened.not_found ? "CAN log file not found" : "cannot open CAN log file";
     }
     return open_from_native_handle(handle.release(), target_path);
 }

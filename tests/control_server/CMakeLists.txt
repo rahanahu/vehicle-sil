@@ -42,12 +42,22 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
     _vehicle_sil_scaled_ctest_timeout(_control_launcher_timeout 300)
     # The client and the CLI under the launcher with the ECUs of examples/ecu_main; what the client
     # makes of the server's messages.
+    set(_control_python_client_env
+        "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
+        "VEHICLE_SIL_CONTROL_STUBS=${_stubs}"
+        "VEHICLE_SIL_LAUNCH_EXE=$<TARGET_FILE:vehicle_sil_launch>"
+        "VEHICLE_SIL_EXAMPLE_DIR=${_example_dir}"
+        "VEHICLE_SIL_LAUNCH_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/python_client_scratch"
+        "VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
+    if("${VEHICLE_SIL_SANITIZERS}" STREQUAL "")
+      list(APPEND _control_python_client_env "VEHICLE_SIL_CAN_LOG_LIB=$<TARGET_FILE:vehicle_sil_can_log_c>")
+    endif()
     add_test(NAME control_server.python_client
              COMMAND "${_control_python}" -m unittest -v test_python_client
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(control_server.python_client PROPERTIES
       LABELS "control;control_server;python" TIMEOUT ${_control_python_client_timeout} ${_vehicle_sil_tsan_processors} COST 11
-      ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;VEHICLE_SIL_CONTROL_STUBS=${_stubs};VEHICLE_SIL_LAUNCH_EXE=$<TARGET_FILE:vehicle_sil_launch>;VEHICLE_SIL_EXAMPLE_DIR=${_example_dir};VEHICLE_SIL_LAUNCH_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/python_client_scratch;VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
+      ENVIRONMENT "${_control_python_client_env}")
     # vehicle_sil_launch run --control with the ECUs of examples/ecu_main, driven from Python;
     # split across 2 parallel CTest entries with isolated scratch directories.
     add_test(NAME control_server.launcher
