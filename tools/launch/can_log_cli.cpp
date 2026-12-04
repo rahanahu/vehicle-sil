@@ -401,7 +401,7 @@ CanLogCliOutput run_can_log_cli(const cli::Args& args)
     const auto& pos = args.positionals();
     if (pos.empty())
     {
-        throw cli::UsageError("can-log needs an action: summary, query, buckets, stats, or diff");
+        throw cli::UsageError("can-log needs an action: summary, query, buckets, latest, stats, or diff");
     }
     const std::string& action = pos[0];
     const bool as_json = args.flag("json");
@@ -410,7 +410,7 @@ CanLogCliOutput run_can_log_cli(const cli::Args& args)
     {
         reject_options(args, action,
                        {"da-kind", "from-ns", "to-ns", "direction", "after-seq", "before-seq", "limit",
-                        "scan-limit-chunks", "bucket-count", "max-ids", "max-diffs"},
+                        "scan-limit-chunks", "bucket-count", "max-keys", "max-ids", "max-diffs"},
                        {"extended", "rtr", "fd", "exact"}, {"network", "can-id", "pgn", "sa", "da"});
         if (pos.size() != 2)
         {
@@ -446,7 +446,7 @@ CanLogCliOutput run_can_log_cli(const cli::Args& args)
 
     if (action == "query")
     {
-        reject_options(args, action, {"bucket-count", "max-ids", "max-diffs"}, {"exact"}, {});
+        reject_options(args, action, {"bucket-count", "max-keys", "max-ids", "max-diffs"}, {"exact"}, {});
         if (pos.size() != 2)
         {
             throw cli::UsageError("can-log query takes exactly one <file>");
@@ -572,7 +572,7 @@ CanLogCliOutput run_can_log_cli(const cli::Args& args)
 
     if (action == "buckets")
     {
-        reject_options(args, action, {"direction", "before-seq", "limit", "max-ids", "max-diffs"}, {}, {});
+        reject_options(args, action, {"direction", "before-seq", "limit", "max-keys", "max-ids", "max-diffs"}, {}, {});
         if (pos.size() != 2)
         {
             throw cli::UsageError("can-log buckets takes exactly one <file>");
@@ -660,11 +660,133 @@ CanLogCliOutput run_can_log_cli(const cli::Args& args)
         return {cli::kExitOk, out.str(), {}};
     }
 
+    if (action == "latest")
+    {
+        reject_options(args, action,
+                       {"da-kind", "from-ns", "to-ns", "direction", "after-seq", "before-seq", "limit",
+                        "scan-limit-chunks", "bucket-count", "max-ids", "max-diffs"},
+                       {"extended", "rtr", "fd", "exact"}, {"network", "can-id", "pgn", "sa", "da"});
+        if (pos.size() != 2)
+        {
+            throw cli::UsageError("can-log latest takes exactly one <file>");
+        }
+        const std::uint64_t max_keys_u64 =
+            args.u64("max-keys", kDefaultCanLatestMaxKeys, std::numeric_limits<std::uint32_t>::max());
+        if (max_keys_u64 < 1)
+        {
+            throw cli::UsageError("--max-keys must be >= 1");
+        }
+
+        CanLogFileReader reader;
+        if (auto fail = open_or_fail(reader, pos[1]); fail.exit_code != cli::kExitOk)
+        {
+            return fail;
+        }
+        CanLatestResult res;
+        try
+        {
+            res = reader.latest(static_cast<std::size_t>(max_keys_u64));
+        }
+        catch (const std::runtime_error& e)
+        {
+            return {cli::kExitSetupFailed, {}, "error: " + std::string(e.what()) + "\n"};
+        }
+
+        if (as_json)
+        {
+            json::JsonWriter w(true);
+            w.begin_object();
+            write_retention(w, res.retention);
+            w.begin_array("entries");
+            for (const CanLatestEntry& entry : res.entries)
+            {
+                const CanFrameRecord& rec = entry.latest;
+                const std::string_view net_name =
+                    rec.net_idx < res.can_networks.size() ? std::string_view(res.can_networks[rec.net_idx]) : std::string_view{};
+                w.begin_object();
+                w.begin_object("latest");
+                w.unsigned_integer("seq", rec.seq);
+                w.integer("at_ns", rec.at_ns);
+                w.real("at_ms", static_cast<double>(rec.at_ns) / kNsPerMs);
+                w.string("network", net_name);
+                w.unsigned_integer("id", rec.id);
+                w.string("id_hex", format_can_id_hex(rec.id, rec.extended()));
+                w.boolean("extended", rec.extended());
+                w.unsigned_integer("dlc", rec.dlc);
+                w.string("data", format_data_hex(std::span<const std::uint8_t>(rec.data.data(), rec.data_len)));
+                w.boolean("rtr", rec.rtr());
+                w.boolean("fd", rec.fd());
+                if (rec.extended())
+                {
+                    write_j1939(w, "j1939", rec.id);
+                }
+                else
+                {
+                    w.null("j1939");
+                }
+                w.end_object();
+
+                if (entry.prev_data)
+                {
+                    w.string("prev_data", format_data_hex(*entry.prev_data));
+                }
+                else
+                {
+                    w.null("prev_data");
+                }
+                if (entry.prev_dlc)
+                {
+                    w.unsigned_integer("prev_dlc", *entry.prev_dlc);
+                }
+                else
+                {
+                    w.null("prev_dlc");
+                }
+                w.unsigned_integer("count", entry.count);
+                write_opt_ns(w, "last_interval_ns", entry.last_interval_ns);
+                if (entry.last_interval_ns)
+                {
+                    w.real("last_interval_ms", static_cast<double>(*entry.last_interval_ns) / kNsPerMs);
+                }
+                else
+                {
+                    w.null("last_interval_ms");
+                }
+                write_opt_ns(w, "last_at_ns", entry.last_at_ns);
+                if (entry.last_at_ns)
+                {
+                    w.real("last_at_ms", static_cast<double>(*entry.last_at_ns) / kNsPerMs);
+                }
+                else
+                {
+                    w.null("last_at_ms");
+                }
+                w.end_object();
+            }
+            w.end_array();
+            w.unsigned_integer("overflow", res.overflow);
+            w.end_object();
+            return {cli::kExitOk, w.take() + "\n", {}};
+        }
+
+        std::ostringstream out;
+        for (const CanLatestEntry& entry : res.entries)
+        {
+            const CanFrameRecord& rec = entry.latest;
+            const std::string_view net_name =
+                rec.net_idx < res.can_networks.size() ? std::string_view(res.can_networks[rec.net_idx]) : std::string_view{};
+            out << net_name << "\t" << format_can_id_hex(rec.id, rec.extended()) << "\tcount=" << entry.count
+                << "\tdlc=" << static_cast<unsigned>(rec.dlc) << "\t"
+                << format_data_hex(std::span<const std::uint8_t>(rec.data.data(), rec.data_len)) << "\n";
+        }
+        return {cli::kExitOk, out.str(), {}};
+    }
+
     if (action == "stats")
     {
         reject_options(args, action,
                        {"da-kind", "from-ns", "to-ns", "direction", "after-seq", "before-seq", "limit",
-                        "scan-limit-chunks", "bucket-count", "max-diffs"},
+                        "scan-limit-chunks", "bucket-count", "max-keys", "max-diffs"},
                        {"extended", "rtr", "fd", "exact"}, {"network", "can-id", "pgn", "sa", "da"});
         if (pos.size() != 2)
         {
@@ -780,7 +902,7 @@ CanLogCliOutput run_can_log_cli(const cli::Args& args)
     {
         reject_options(args, action,
                        {"da-kind", "direction", "after-seq", "before-seq", "limit", "scan-limit-chunks", "bucket-count",
-                        "max-ids"},
+                        "max-keys", "max-ids"},
                        {"extended", "rtr", "fd", "exact"}, {"network", "can-id", "pgn", "sa", "da"});
         if (pos.size() != 3)
         {
@@ -861,7 +983,8 @@ CanLogCliOutput run_can_log_cli(const cli::Args& args)
         return {cli::kExitOk, out.str(), {}};
     }
 
-    throw cli::UsageError("unknown can-log action '" + action + "': expected summary, query, buckets, stats, or diff");
+    throw cli::UsageError("unknown can-log action '" + action +
+                          "': expected summary, query, buckets, latest, stats, or diff");
 }
 
 } // namespace vehicle_sil::launch_cli

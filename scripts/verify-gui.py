@@ -156,6 +156,42 @@ def stale_launcher_source(launcher: Path, root: Path | None = None) -> Path | No
     return newest_path
 
 
+def can_log_c_build_commands(cmake: str | None) -> list[list[str]]:
+    """Return standalone CMake configure/build commands when `build/can-log-c` is missing or stale."""
+    if cmake is None or os.environ.get("VEHICLE_SIL_CAN_LOG_LIB", "").strip():
+        return []
+    lib_name = (
+        "vehicle_sil_can_log_c.dll" if os.name == "nt"
+        else ("libvehicle_sil_can_log_c.dylib" if sys.platform == "darwin" else "libvehicle_sil_can_log_c.so")
+    )
+    build_dir = ROOT / "build" / "can-log-c"
+    lib_path = build_dir / lib_name
+    needs_build = not lib_path.is_file()
+    if not needs_build:
+        try:
+            lib_mtime = lib_path.stat().st_mtime
+        except OSError:
+            needs_build = True
+        else:
+            watch_files = [
+                *(p for p in (ROOT / "libs" / "can_log").rglob("*") if p.is_file()),
+                ROOT / "libs" / "core" / "include" / "vehicle_sil" / "core" / "sim_time.hpp",
+            ]
+            for src in watch_files:
+                try:
+                    if src.stat().st_mtime > lib_mtime:
+                        needs_build = True
+                        break
+                except OSError:
+                    continue
+    if not needs_build:
+        return []
+    return [
+        [cmake, "-S", str(ROOT / "libs" / "can_log"), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"],
+        [cmake, "--build", str(build_dir), "--parallel"],
+    ]
+
+
 stop_group = verify_common.stop_group
 
 
@@ -358,10 +394,16 @@ def main() -> int:
         else (server_only_reason if server_only else ("--skip-web" if args.skip_web and not args.with_contract else None))
     )
     server_exports_examples = skipped_server is None and skipped_contract is None
+    can_log_c_cmds = (
+        can_log_c_build_commands(shutil.which("cmake"))
+        if (skipped_server is None or (skipped_contract is None and not server_exports_examples))
+        else []
+    )
     if skipped_server is None:
         steps.append(Step(
             "server",
             pytest,
+            before=can_log_c_cmds,
             env_overrides={"VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES": str(examples_out)} if server_exports_examples else {},
             clean_dirs=[examples_out] if server_exports_examples else [],
         ))
@@ -389,6 +431,9 @@ def main() -> int:
         contract_env = {"VEHICLE_SIL_PROTOCOL_DIR": str(protocol_out)}
         contract_clean: list[Path] = []
         if not server_exports_examples:
+            for idx, c_cmd in enumerate(can_log_c_cmds):
+                contract_before.insert(idx, c_cmd)
+                contract_labels.insert(idx, f"can-log-c-{idx + 1}")
             export_cmd = [uv, "run", uv_run_flag, "pytest"]
             if effective_workers > 1:
                 export_cmd += ["-n", str(effective_workers)]

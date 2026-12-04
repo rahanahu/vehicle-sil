@@ -163,6 +163,10 @@ class PackageWindowsExportTest(unittest.TestCase):
         bridge.parent.mkdir(parents=True)
         bridge.write_bytes(b"MZ-bridge")
 
+        can_log_c = build / "libs" / "can_log" / "vehicle_sil_can_log_c.dll"
+        can_log_c.parent.mkdir(parents=True)
+        can_log_c.write_bytes(b"MZ-can-log-c")
+
         grpc_src = build / "_deps" / "grpc-src"
         for rel in pkg_deps.GRPC_LICENSES:
             target = grpc_src / rel
@@ -224,12 +228,19 @@ class PackageWindowsExportTest(unittest.TestCase):
 
         self.assertEqual(rc, 0, stdout.getvalue())
         self.assertTrue(
-            any(cmd[:2] == ["cmake", "--build"] and "vehicle_sil_can_bus_simulator" in cmd for cmd in recorded_cmds),
+            any(
+                cmd[:2] == ["cmake", "--build"]
+                and "vehicle_sil_can_bus_simulator" in cmd
+                and "vehicle_sil_can_log_c" in cmd
+                for cmd in recorded_cmds
+            ),
             recorded_cmds,
         )
         self.assertTrue((build_only / "bin" / "vehicle_sil_launch.exe").is_file())
         self.assertTrue((build_only / "bin" / "vehicle_sil_can_bus_simulator.exe").is_file())
         self.assertTrue((build_only / "bin" / "vehicle_sil_ethernet_bridge.exe").is_file())
+        self.assertFalse((build_only / "bin" / "vehicle_sil_can_log_c.dll").exists())
+        self.assertTrue((build_only / "native" / "vehicle_sil_can_log_c.dll").is_file())
         self.assertEqual((build_only / "compiler.txt").read_text(encoding="ascii").strip(), "GNU")
         self.assertTrue((build_only / "licenses" / "msys2" / "PACKAGES.txt").is_file())
         self.assertEqual(
@@ -241,6 +252,30 @@ class PackageWindowsExportTest(unittest.TestCase):
         for rel in pkg_deps.GRPC_LICENSES:
             self.assertTrue((build_only / "licenses" / "grpc" / rel).is_file(), f"missing grpc license {rel}")
         self.assertTrue((self.log_dir / "test-win-export-export.log").is_file())
+
+        # Non-system DLL import in vehicle_sil_can_log_c.dll fails export_step with StepFailed.
+        def bad_dll_run(step_self, command, cwd=None, env=None, check=True, capture=False, timeout=None):
+            cmd = [str(c) for c in command]
+            if Path(cmd[0]).name == "objdump" and cmd[-1].endswith("vehicle_sil_can_log_c.dll"):
+                return subprocess.CompletedProcess(cmd, 0, stdout="        DLL Name: libstdc++-6.dll\n", stderr="")
+            return fake_run(step_self, command, cwd=cwd, env=env, check=check, capture=capture, timeout=timeout)
+
+        bad_out = io.StringIO()
+        with (
+            mock.patch.object(pkg_common, "WINDOWS", True),
+            mock.patch.object(pkg_common, "PLATFORM", "windows-x86_64"),
+            mock.patch.object(pkg_common, "EXE", ".exe"),
+            mock.patch.object(pkg_common, "LAUNCHER", "vehicle_sil_launch.exe"),
+            mock.patch.object(pkg_common, "CAN_BUS_SIMULATOR", "vehicle_sil_can_bus_simulator.exe"),
+            mock.patch.object(pkg_common, "ETHERNET_BRIDGE", "vehicle_sil_ethernet_bridge.exe"),
+            mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+            mock.patch.object(pkg_common, "need", fake_need),
+            mock.patch.object(pkg_common.Step, "run", bad_dll_run),
+            contextlib.redirect_stdout(bad_out),
+        ):
+            rc_bad = pkg_tools.tools_command(args)
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("libstdc++-6.dll", bad_out.getvalue())
 
 
 class PackageVersionSyncTest(unittest.TestCase):
@@ -889,6 +924,9 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         (prebuilt / "bin" / f"vehicle_sil_launch{exe}").write_bytes(b"MZ-launch" if windows else b"ELF-launch")
         (prebuilt / "bin" / f"vehicle_sil_can_bus_simulator{exe}").write_bytes(b"MZ-can-sim" if windows else b"ELF-can-sim")
         (prebuilt / "bin" / f"vehicle_sil_ethernet_bridge{exe}").write_bytes(b"MZ-eth" if windows else b"ELF-eth")
+        (prebuilt / "native").mkdir(parents=True)
+        native_name = "vehicle_sil_can_log_c.dll" if windows else "libvehicle_sil_can_log_c.so"
+        (prebuilt / "native" / native_name).write_bytes(b"MZ-can-log-c" if windows else b"ELF-can-log-c")
         if not windows:
             (prebuilt / "bin" / "vehicle_sil_socketcan_bridge").write_bytes(b"ELF-can")
         else:
@@ -1114,10 +1152,23 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                 )
                 if windows:
                     top = f"vehicle-sil-tools-{version}-windows-x86_64"
+                    self.assertTrue(
+                        (stage / "python" / "vehicle_sil_control" / "_native" / "vehicle_sil_can_log_c.dll").is_file()
+                    )
+                    self.assertFalse((stage / "bin" / "vehicle_sil_can_log_c.dll").exists())
                     with zipfile.ZipFile(self.dir / "dist-win" / f"{top}.zip") as zf:
                         self.assertIn(f"{top}/bin/vehicle_sil_can_bus_simulator.exe", zf.namelist())
+                        self.assertIn(
+                            f"{top}/python/vehicle_sil_control/_native/vehicle_sil_can_log_c.dll",
+                            zf.namelist(),
+                        )
+                        self.assertNotIn(f"{top}/bin/vehicle_sil_can_log_c.dll", zf.namelist())
                 else:
                     top = f"vehicle-sil-tools-{version}-linux-x86_64"
+                    self.assertTrue(
+                        (stage / "python" / "vehicle_sil_control" / "_native" / "libvehicle_sil_can_log_c.so").is_file()
+                    )
+                    self.assertFalse((stage / "bin" / "libvehicle_sil_can_log_c.so").exists())
                     self.assertTrue(
                         any(
                             Path(cmd[0]).name == "readelf" and cmd[-1].endswith("vehicle_sil_can_bus_simulator")
@@ -1125,8 +1176,20 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                         ),
                         recorded,
                     )
+                    self.assertTrue(
+                        any(
+                            Path(cmd[0]).name == "readelf" and cmd[-1].endswith("libvehicle_sil_can_log_c.so")
+                            for cmd in recorded
+                        ),
+                        recorded,
+                    )
                     with tarfile.open(self.dir / "dist-linux" / f"{top}.tar.gz", "r:gz") as tf:
                         self.assertIn(f"{top}/bin/vehicle_sil_can_bus_simulator", tf.getnames())
+                        self.assertIn(
+                            f"{top}/python/vehicle_sil_control/_native/libvehicle_sil_can_log_c.so",
+                            tf.getnames(),
+                        )
+                        self.assertNotIn(f"{top}/bin/libvehicle_sil_can_log_c.so", tf.getnames())
 
         # Missing vehicle_sil_can_bus_simulator in --prebuilt raises Usage.
         prebuilt_missing = self.dir / "prebuilt-missing-sim"
@@ -1134,6 +1197,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         (prebuilt_missing / "bin" / "vehicle_sil_launch").write_bytes(b"ELF")
         (prebuilt_missing / "bin" / "vehicle_sil_ethernet_bridge").write_bytes(b"ELF")
         (prebuilt_missing / "bin" / "vehicle_sil_socketcan_bridge").write_bytes(b"ELF")
+        (prebuilt_missing / "native").mkdir(parents=True)
+        (prebuilt_missing / "native" / "libvehicle_sil_can_log_c.so").write_bytes(b"ELF")
         (prebuilt_missing / "compiler.txt").write_text("GNU\n", encoding="ascii")
         for rel in pkg_deps.GRPC_LICENSES:
             p = prebuilt_missing / "licenses" / "grpc" / rel
@@ -1183,6 +1248,22 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             with self.assertRaises(pkg_common.Usage) as ctx:
                 pkg_tools.tools_command(args)
         self.assertIn("vehicle_sil_can_bus_simulator", str(ctx.exception))
+
+        # Missing native/libvehicle_sil_can_log_c.so in --prebuilt also raises Usage.
+        (prebuilt_missing / "bin" / "vehicle_sil_can_bus_simulator").write_bytes(b"ELF")
+        (prebuilt_missing / "native" / "libvehicle_sil_can_log_c.so").unlink()
+        with (
+            mock.patch.object(pkg_common, "WINDOWS", False),
+            mock.patch.object(pkg_common, "PLATFORM", "linux-x86_64"),
+            mock.patch.object(pkg_common, "EXE", ""),
+            mock.patch.object(pkg_common, "LAUNCHER", "vehicle_sil_launch"),
+            mock.patch.object(pkg_common, "CAN_BUS_SIMULATOR", "vehicle_sil_can_bus_simulator"),
+            mock.patch.object(pkg_common, "ETHERNET_BRIDGE", "vehicle_sil_ethernet_bridge"),
+            mock.patch.object(pkg_common, "need", lambda tool, why: f"/usr/bin/{tool}"),
+        ):
+            with self.assertRaises(pkg_common.Usage) as ctx_native:
+                pkg_tools.tools_command(args)
+        self.assertIn("libvehicle_sil_can_log_c.so", str(ctx_native.exception))
 
     def test_verify_command_checks_control_requirements_and_stdlib_import(self) -> None:
         source = read_package_sources()

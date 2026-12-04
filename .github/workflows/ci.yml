@@ -103,7 +103,7 @@ jobs:
           # gui/server unit tests, and the example dashboard and panels read by test_dashboard.py and
           # test_protocol_examples.py.
           gui_web_reads='^tests/launch/timeline/|^schema/(simulation\.schema|run-request\.schema|shared-constants)\.json$'
-          gui_reads="${gui_web_reads}"'|^examples/ecu_main/(simulation\.dashboard\.yaml$|panels/)'
+          gui_reads="${gui_web_reads}"'|^examples/ecu_main/(simulation\.dashboard\.yaml$|panels/)|^libs/can_log/'
           # The manuals that the GUI server's tests and the timeline's test hold against the code.
           gui_doc_reads='^docs/(ja/)?gui\.md$|^gui/protocol/README(\.ja)?\.md$'
           # The READMEs whose ```ts code blocks gui/client/pack.mjs (npm run pack:client) type-checks.
@@ -1116,6 +1116,10 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true' && steps.web-node-modules.outputs.cache-hit != 'true'
         working-directory: gui/web
         run: npm ci
+      - name: Build standalone CAN log C ABI
+        run: |
+          cmake -S libs/can_log -B build/can-log-c -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/can-log-c --parallel
       - name: Server
         env:
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}

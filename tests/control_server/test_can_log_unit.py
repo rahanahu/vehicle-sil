@@ -1473,6 +1473,191 @@ class CanLogUnitTest(unittest.TestCase):
                     t.join(timeout=10.0)
             self.assertEqual(errors, [])
 
+    def test_native_c_abi_latest_prev_dlc_untimed_cursor_paging_and_lazy_isolation(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # 1. Verify latest_backend, RTR DLC-only prev_dlc, untimed preservation, and exact ns interval.
+            p_edge = write_test_canlog(
+                tmp_dir / "edge.canlog",
+                ["CAN_A", "CAN_B"],
+                [
+                    [
+                        # RTR DLC-only change: dlc 3 -> 7 with empty data
+                        _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x210, rtr=True, dlc=3, data=b""),
+                        _RawFrame(at_ns=6_000_000, net_idx=0, can_id=0x210, rtr=True, dlc=7, data=b""),
+                        # Untimed (-1) interleaved between timed frames: last_interval_ms stays (25 - 10) = 15.0 ms!
+                        _RawFrame(at_ns=-1, net_idx=1, can_id=0x310, dlc=1, data=b"\x01"),
+                        _RawFrame(at_ns=10_000_000, net_idx=1, can_id=0x310, dlc=1, data=b"\x02"),
+                        _RawFrame(at_ns=-1, net_idx=1, can_id=0x310, dlc=1, data=b"\x03"),
+                        _RawFrame(at_ns=25_000_000, net_idx=1, can_id=0x310, dlc=1, data=b"\x04"),
+                        _RawFrame(at_ns=-1, net_idx=1, can_id=0x310, dlc=2, data=b"\x05\x06"),
+                        # Large timestamp precision: 10,000,000,000,000 ns -> +123,456 ns = 0.123456 ms exact
+                        _RawFrame(at_ns=10_000_000_000_000, net_idx=0, can_id=0x410, dlc=1, data=b"\xAA"),
+                        _RawFrame(at_ns=10_000_000_123_456, net_idx=0, can_id=0x410, dlc=1, data=b"\xBB"),
+                    ]
+                ],
+                write_footer=False,  # raw negative at_ns via forward recovery
+            )
+            with CanLogReader(p_edge) as r_edge:
+                self.assertEqual(r_edge.latest_backend, "native_c_abi")
+                default_lat = r_edge.latest()
+                for entry in default_lat["entries"]:
+                    self.assertNotIn("prev_dlc", entry)
+                with_dlc = r_edge.latest(include_prev_dlc=True)
+                e_rtr, e_untimed, e_prec = with_dlc["entries"]
+                self.assertEqual(e_rtr["prev_data"], "")
+                self.assertEqual(e_rtr["prev_dlc"], 3)
+                self.assertEqual(e_rtr["latest"]["dlc"], 7)
+                self.assertEqual(e_rtr["count"], 2)
+                self.assertEqual(e_rtr["last_interval_ms"], 5.0)
+
+                self.assertEqual(e_untimed["count"], 5)
+                self.assertEqual(e_untimed["prev_data"], "04")
+                self.assertEqual(e_untimed["prev_dlc"], 1)
+                self.assertEqual(e_untimed["last_at_ms"], 25.0)
+                self.assertEqual(e_untimed["last_interval_ms"], 15.0)
+
+                self.assertEqual(e_prec["last_interval_ms"], 123_456 / 1_000_000)
+
+            # 2. Verify cursor-paged query_native() over the held C ABI handle matches query() across chunks.
+            paged_chunks = [
+                [
+                    _RawFrame(
+                        at_ns=(c * 10 + j + 1) * 1_000_000,
+                        net_idx=(c + j) % 2,
+                        can_id=(0x0CF00400 | (j & 3)) if j % 2 == 0 else (0x100 + j),
+                        extended=(j % 2 == 0),
+                        dlc=4,
+                        data=bytes([c & 0xFF, j & 0xFF, 0xAA, 0x55]),
+                    )
+                    for j in range(10)
+                ]
+                for c in range(12)
+            ]
+            p_paged = write_test_canlog(tmp_dir / "paged.canlog", ["J1939_CAN", "BODY_CAN"], paged_chunks)
+            with CanLogReader(p_paged) as r_paged:
+                expected_all = r_paged.query(limit=500)["items"]
+                self.assertEqual(len(expected_all), 120)
+
+                collected_fwd: list[dict[str, Any]] = []
+                cursor: int | None = None
+                pages = 0
+                while True:
+                    page = r_paged.query_native(
+                        direction="forward", after_seq=cursor, limit=17, scan_limit_chunks=2
+                    )
+                    pages += 1
+                    collected_fwd.extend(page["items"])
+                    if not page["has_more"]:
+                        break
+                    self.assertIsNotNone(page["cursor_seq"])
+                    cursor = page["cursor_seq"]
+                self.assertGreater(pages, 6)
+                self.assertEqual(collected_fwd, expected_all)
+
+                # Filtered backward cursor paging over J1939 PGN 0xF004
+                expected_pgn = r_paged.query(pgn=0xF004, limit=500)["items"]
+                collected_bwd: list[dict[str, Any]] = []
+                bcursor: int | None = None
+                while True:
+                    page = r_paged.query_native(
+                        pgn=0xF004,
+                        direction="backward",
+                        before_seq=bcursor,
+                        limit=11,
+                        scan_limit_chunks=2,
+                    )
+                    collected_bwd = page["items"] + collected_bwd
+                    if not page["has_more"]:
+                        break
+                    self.assertIsNotNone(page["cursor_seq"])
+                    bcursor = page["cursor_seq"]
+                self.assertEqual(collected_bwd, expected_pgn)
+
+            # 3. Subprocess python -S isolation test with VEHICLE_SIL_CAN_LOG_LIB pointing to a missing file:
+            #    import, Timeline.load(), JSON-only Timeline queries, and inline Timeline.can_latest() succeed
+            #    without loading ctypes or the native library; .canlog latest() fails explicitly with CanLogError.
+            tl_inline = tmp_dir / "inline_only.timeline.json"
+            tl_inline.write_text(
+                json.dumps({
+                    "vehicle_sil_timeline": 2,
+                    "vehicle_sil": "0.9.0",
+                    "file": "sim.yaml",
+                    "recorded_to_ms": 50.0,
+                    "variables": [{"name": "Engine.engine.speed", "type": "real"}],
+                    "steps": [],
+                    "series": [
+                        {
+                            "variable": "Engine.engine.speed",
+                            "source": "sampled",
+                            "points": [[0.0, 800.0], [20.0, 1200.0]],
+                            "last_ms": 50.0,
+                        }
+                    ],
+                    "lines": [],
+                    "events": [{"at_ms": 10.0, "participant": "Engine", "level": "info", "message": "started"}],
+                    "findings": [],
+                    "limits": {"dropped": []},
+                    "can_frames": [
+                        {"at_ms": 5.0, "network": "CAN0", "id": 0x0CF00400, "extended": True, "dlc": 8, "data": "0102030405060708"},
+                        {"at_ms": 25.0, "network": "CAN0", "id": 0x0CF00400, "extended": True, "dlc": 8, "data": "1112131415161718"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            tl_with_sidecar = tmp_dir / "with_sidecar.timeline.json"
+            write_test_canlog(
+                tmp_dir / "with_sidecar.timeline.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=5_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+            )
+            tl_with_sidecar.write_text(tl_inline.read_text(encoding="utf-8"), encoding="utf-8")
+
+            repo_python = str(pathlib.Path(__file__).resolve().parents[2] / "python")
+            sub_env = dict(os.environ, PYTHONPATH=repo_python, VEHICLE_SIL_CAN_LOG_LIB=str(tmp_dir / "missing_lib.so"))
+            code = (
+                "import pathlib, sys\n"
+                "import vehicle_sil_control\n"
+                "from vehicle_sil_control import Timeline, TimelineError\n"
+                "from vehicle_sil_control.can_log import CanLogReader, CanLogError\n"
+                "assert 'grpc' not in sys.modules\n"
+                "assert 'ctypes' not in sys.modules\n"
+                "assert 'vehicle_sil_control._native_can_log' not in sys.modules\n"
+                "tl_in = Timeline.load(sys.argv[1])\n"
+                "assert 'ctypes' not in sys.modules\n"
+                "assert tl_in.value_at('Engine.engine.speed', 25.0) == 1200.0\n"
+                "assert len(tl_in.stats()['items']) == 1\n"
+                "assert len(tl_in.events()['items']) == 1\n"
+                "assert len(tl_in.window(from_ms=0.0, to_ms=30.0, include_can=False)['series']) == 1\n"
+                "lat1 = tl_in.can_latest()\n"
+                "lat1['entries'][0]['latest']['j1939']['pgn'] = -999\n"
+                "lat2 = tl_in.can_latest()\n"
+                "assert lat2['entries'][0]['latest']['j1939']['pgn'] == 0xF004\n"
+                "assert 'ctypes' not in sys.modules\n"
+                "tl_sc = Timeline.load(sys.argv[2])\n"
+                "assert tl_sc.value_at('Engine.engine.speed', 25.0) == 1200.0\n"
+                "assert len(tl_sc.window(from_ms=0.0, to_ms=30.0, include_can=False)['series']) == 1\n"
+                "assert 'ctypes' not in sys.modules\n"
+                "try:\n"
+                "    tl_sc.can_latest()\n"
+                "except TimelineError as exc:\n"
+                "    assert 'VEHICLE_SIL_CAN_LOG_LIB' in str(exc)\n"
+                "else:\n"
+                "    raise AssertionError('expected TimelineError when native lib is missing')\n"
+                "tl_sc.close()\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-S", "-c", code, str(tl_inline), str(tl_with_sidecar)],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

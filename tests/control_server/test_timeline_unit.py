@@ -2041,6 +2041,26 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 self.assertEqual(d_self["can"]["total_after"], 0)
                 self.assertFalse(d_self["can"]["scan_limited"])
 
+            # Inline Timeline.can_latest() returns deep-copied nested j1939 dicts so caller mutation cannot corrupt state.
+            tl_inline = Timeline.from_dict(
+                _minimal_timeline(
+                    can_frames=[
+                        {
+                            "at_ms": 10.0,
+                            "network": "J1939_CAN",
+                            "id": 0x0CF00400,
+                            "extended": True,
+                            "dlc": 8,
+                            "data": "0102030405060708",
+                        }
+                    ]
+                )
+            )
+            first_lat = tl_inline.can_latest()
+            first_lat["entries"][0]["latest"]["j1939"]["pgn"] = 0
+            second_lat = tl_inline.can_latest()
+            self.assertEqual(second_lat["entries"][0]["latest"]["j1939"]["pgn"], 0xF004)
+
             # Evicted .canlog sidecar forces Timeline.diff() identical=False!
             tl_ev_path = tmp_dir / "ev.timeline.json"
             write_test_canlog(

@@ -2310,7 +2310,7 @@ class Timeline:
 
         entries_out: list[dict[str, Any]] = []
         for seq, fr, prev_data, count, last_interval_ms, last_at_ms in by_key.values():
-            item = dict(fr)
+            item = _copy_can_frame(fr)
             item["seq"] = seq
             item["at_ns"] = int(round(fr["at_ms"] * 1_000_000)) if _is_finite_number(fr["at_ms"]) else None
             entries_out.append({

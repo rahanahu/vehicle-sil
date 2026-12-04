@@ -1280,6 +1280,157 @@ void append_admitted_runs(const CanChunk& src, const CanCutoff& cutoff, std::siz
     flush_run();
 }
 
+template <typename GetHeaderFn, typename GetPayloadFn>
+CanLatestResult run_latest_engine(const CanRetention& retention, const std::vector<std::string>& networks,
+                                  std::size_t chunk_count, GetHeaderFn&& get_header, GetPayloadFn&& get_payload,
+                                  std::size_t max_keys)
+{
+    if (max_keys < 1)
+    {
+        throw std::invalid_argument("max_keys must be >= 1");
+    }
+
+    CanLatestResult res;
+    res.retention = retention;
+    res.can_networks = networks;
+    if (chunk_count == 0 || retention.retained_frames == 0)
+    {
+        return res;
+    }
+
+    // Canonicalize duplicate network-table strings to their first index so the key is strictly
+    // (network_name, extended, id) while keeping O(1) integer hashing in the hot frame loop.
+    std::vector<std::uint32_t> canon_net(networks.size(), 0);
+    for (std::size_t i = 0; i < networks.size(); ++i)
+    {
+        std::size_t first = i;
+        for (std::size_t j = 0; j < i; ++j)
+        {
+            if (networks[j] == networks[i])
+            {
+                first = j;
+                break;
+            }
+        }
+        canon_net[i] = static_cast<std::uint32_t>(first);
+    }
+    const std::uint32_t unknown_net_canon = static_cast<std::uint32_t>(networks.size());
+
+    struct LatestSlot
+    {
+        CanFrameRecord latest{};
+        bool has_prev = false;
+        std::uint8_t prev_data_len = 0;
+        std::uint8_t prev_dlc = 0;
+        std::array<std::uint8_t, 64> prev_data{};
+        std::uint64_t count = 0;
+        bool has_last_interval = false;
+        std::int64_t last_interval_ns = 0;
+        bool has_last_at = false;
+        std::int64_t last_at_ns = 0;
+    };
+
+    const std::size_t init_cap = std::min<std::size_t>(max_keys, 256);
+    std::vector<LatestSlot> slots;
+    slots.reserve(init_cap);
+    std::unordered_map<std::uint64_t, std::size_t> key_to_slot;
+    key_to_slot.reserve(init_cap);
+
+    std::vector<std::uint8_t> scratch;
+    for (std::size_t ci = 0; ci < chunk_count; ++ci)
+    {
+        const CanChunkHeader& hdr = get_header(ci);
+        const std::span<const std::uint8_t> payload = get_payload(ci, scratch);
+        std::size_t off = 0;
+        for (std::uint32_t r = 0; r < hdr.frame_count; ++r)
+        {
+            const std::uint64_t seq = hdr.first_seq + r;
+            CanFrameRecord rec{};
+            std::size_t next_off = 0;
+            if (!decode_record_at(payload, off, seq, rec, next_off))
+            {
+                throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                         std::to_string(hdr.file_offset));
+            }
+            off = next_off;
+
+            const std::uint32_t eff_net =
+                rec.net_idx < canon_net.size() ? canon_net[rec.net_idx] : unknown_net_canon;
+            const std::uint64_t key = (static_cast<std::uint64_t>(eff_net) << 33) |
+                                      (rec.extended() ? (std::uint64_t{1} << 32) : std::uint64_t{0}) |
+                                      static_cast<std::uint64_t>(rec.id);
+
+            const auto it = key_to_slot.find(key);
+            if (it == key_to_slot.end())
+            {
+                if (slots.size() >= max_keys)
+                {
+                    ++res.overflow;
+                    continue;
+                }
+                const std::size_t idx = slots.size();
+                key_to_slot.emplace(key, idx);
+                LatestSlot slot{};
+                slot.latest = rec;
+                slot.count = 1;
+                if (rec.at_ns >= 0)
+                {
+                    slot.has_last_at = true;
+                    slot.last_at_ns = rec.at_ns;
+                }
+                slots.push_back(slot);
+            }
+            else
+            {
+                LatestSlot& slot = slots[it->second];
+                slot.has_prev = true;
+                slot.prev_dlc = slot.latest.dlc;
+                slot.prev_data_len = slot.latest.data_len;
+                if (slot.prev_data_len > 0)
+                {
+                    std::memcpy(slot.prev_data.data(), slot.latest.data.data(), slot.prev_data_len);
+                }
+                slot.latest = rec;
+                ++slot.count;
+                if (rec.at_ns >= 0)
+                {
+                    if (slot.has_last_at)
+                    {
+                        // Both rec.at_ns >= 0 and slot.last_at_ns >= 0, so signed int64_t subtraction never overflows.
+                        slot.last_interval_ns = rec.at_ns - slot.last_at_ns;
+                        slot.has_last_interval = true;
+                    }
+                    slot.last_at_ns = rec.at_ns;
+                    slot.has_last_at = true;
+                }
+            }
+        }
+    }
+
+    res.entries.reserve(slots.size());
+    for (const LatestSlot& slot : slots)
+    {
+        CanLatestEntry entry{};
+        entry.latest = slot.latest;
+        if (slot.has_prev)
+        {
+            entry.prev_data.emplace(slot.prev_data.data(), slot.prev_data.data() + slot.prev_data_len);
+            entry.prev_dlc = slot.prev_dlc;
+        }
+        entry.count = slot.count;
+        if (slot.has_last_interval)
+        {
+            entry.last_interval_ns = slot.last_interval_ns;
+        }
+        if (slot.has_last_at)
+        {
+            entry.last_at_ns = slot.last_at_ns;
+        }
+        res.entries.push_back(std::move(entry));
+    }
+    return res;
+}
+
 } // namespace
 
 bool decode_can_record_at(std::span<const std::uint8_t> payload, std::size_t offset, std::uint64_t seq,
@@ -1759,6 +1910,26 @@ CanBucketsResult CanRingLog::buckets(const CanBucketsRequest& request) const
         request);
 }
 
+CanLatestResult CanRingLog::latest(std::size_t max_keys) const
+{
+    if (max_keys < 1)
+    {
+        throw std::invalid_argument("max_keys must be >= 1");
+    }
+    Snapshot snap;
+    {
+        const std::lock_guard lock(mutex_);
+        snap = take_snapshot_locked(std::nullopt);
+    }
+    return run_latest_engine(
+        snap.retention, networks_, snap.chunks.size(),
+        [&snap](std::size_t ci) -> const CanChunkHeader& { return snap.chunks[ci]->header; },
+        [&snap](std::size_t ci, std::vector<std::uint8_t>&) -> std::span<const std::uint8_t> {
+            return snap.chunks[ci]->payload;
+        },
+        max_keys);
+}
+
 CanRingSnapshot CanRingLog::snapshot(std::optional<CanCutoff> cutoff) const
 {
     const std::lock_guard lock(mutex_);
@@ -1831,6 +2002,54 @@ std::intptr_t open_os_readonly(const std::filesystem::path& path) noexcept
         static_cast<void>(::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK));
     }
     return static_cast<std::intptr_t>(fd);
+#endif
+}
+
+std::intptr_t dup_os_readonly(std::intptr_t raw) noexcept
+{
+    if (raw == -1)
+    {
+        return -1;
+    }
+#ifdef _WIN32
+    const HANDLE src = reinterpret_cast<HANDLE>(raw);
+    if (src == INVALID_HANDLE_VALUE || src == nullptr)
+    {
+        return -1;
+    }
+    if (::GetFileType(src) != FILE_TYPE_DISK)
+    {
+        return -1;
+    }
+    HANDLE dup = INVALID_HANDLE_VALUE;
+    const HANDLE proc = ::GetCurrentProcess();
+    if (!::DuplicateHandle(proc, src, proc, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+        dup == INVALID_HANDLE_VALUE || dup == nullptr)
+    {
+        return -1;
+    }
+    return reinterpret_cast<std::intptr_t>(dup);
+#else
+    if (raw < 0 || raw > static_cast<std::intptr_t>(std::numeric_limits<int>::max()))
+    {
+        return -1;
+    }
+    int dup_fd = -1;
+    do
+    {
+        dup_fd = ::fcntl(static_cast<int>(raw), F_DUPFD_CLOEXEC, 0);
+    } while (dup_fd < 0 && errno == EINTR);
+    if (dup_fd < 0)
+    {
+        return -1;
+    }
+    struct stat st{};
+    if (::fstat(dup_fd, &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        ::close(dup_fd);
+        return -1;
+    }
+    return static_cast<std::intptr_t>(dup_fd);
 #endif
 }
 
@@ -2128,7 +2347,7 @@ std::optional<CanFileIdentity> CanLogFileReader::live_handle_identity() const no
 
 std::optional<CanFileIdentity> CanLogFileReader::current_path_identity() const noexcept
 {
-    return open_ ? vehicle_sil::can_log::current_path_identity(abs_path_) : std::nullopt;
+    return (open_ && !abs_path_.empty()) ? vehicle_sil::can_log::current_path_identity(abs_path_) : std::nullopt;
 }
 
 bool CanLogFileReader::has_changed_on_disk() const noexcept
@@ -2142,6 +2361,10 @@ bool CanLogFileReader::has_changed_on_disk() const noexcept
     {
         return true;
     }
+    if (abs_path_.empty())
+    {
+        return false;
+    }
     const std::optional<CanFileIdentity> disk_id = vehicle_sil::can_log::current_path_identity(abs_path_);
     return !disk_id || *disk_id != *open_identity_;
 }
@@ -2153,6 +2376,30 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
     close();
 
     ScopedNativeHandle handle(open_os_readonly(target_path));
+    if (!handle.valid())
+    {
+        return "cannot open CAN log file";
+    }
+    return open_from_native_handle(handle.release(), target_path);
+}
+
+std::string CanLogFileReader::open_handle(std::intptr_t os_handle, const std::filesystem::path& path)
+{
+    const std::filesystem::path target_path = path;
+    // Duplicate `os_handle` BEFORE `close()` in case caller passes this reader's own handle.
+    ScopedNativeHandle handle(dup_os_readonly(os_handle));
+    close();
+    if (!handle.valid())
+    {
+        return "cannot duplicate CAN log file handle";
+    }
+    return open_from_native_handle(handle.release(), target_path);
+}
+
+std::string CanLogFileReader::open_from_native_handle(std::intptr_t owned_handle,
+                                                      const std::filesystem::path& target_path)
+{
+    ScopedNativeHandle handle(owned_handle);
     if (!handle.valid())
     {
         return "cannot open CAN log file";
@@ -2471,12 +2718,15 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
     retention.oldest_at_ns = min_t;
     retention.latest_at_ns = max_t;
 
-    std::error_code ec;
-    std::filesystem::path anchored =
-        target_path.is_relative() ? std::filesystem::absolute(target_path, ec) : target_path;
-    if (ec || anchored.empty())
+    std::filesystem::path anchored;
+    if (!target_path.empty())
     {
-        anchored = target_path;
+        std::error_code ec;
+        anchored = target_path.is_relative() ? std::filesystem::absolute(target_path, ec) : target_path;
+        if (ec || anchored.empty())
+        {
+            anchored = target_path;
+        }
     }
 
     native_handle_ = handle.release();
@@ -2689,6 +2939,28 @@ CanBucketsResult CanLogFileReader::buckets(const CanBucketsRequest& request) con
             return read_chunk_payload(handle, chunk_index_[ci], scratch);
         },
         request);
+}
+
+CanLatestResult CanLogFileReader::latest(std::size_t max_keys) const
+{
+    if (max_keys < 1)
+    {
+        throw std::invalid_argument("max_keys must be >= 1");
+    }
+    if (!open_)
+    {
+        CanLatestResult empty;
+        empty.retention.available = false;
+        return empty;
+    }
+    const std::intptr_t handle = native_handle_;
+    return run_latest_engine(
+        retention_, networks_, chunk_index_.size(),
+        [this](std::size_t ci) -> const CanChunkHeader& { return chunk_index_[ci]; },
+        [this, handle](std::size_t ci, std::vector<std::uint8_t>& scratch) -> std::span<const std::uint8_t> {
+            return read_chunk_payload(handle, chunk_index_[ci], scratch);
+        },
+        max_keys);
 }
 
 CanStatsResult CanLogFileReader::stats() const

@@ -66,6 +66,8 @@ def tools_command(args: argparse.Namespace) -> int:
     can_bus_simulator = build / "tools" / "can_bus_simulator" / common.CAN_BUS_SIMULATOR
     bridge = build / "bridges" / "ethernet" / common.ETHERNET_BRIDGE
     socketcan_bridge = build / "bridges" / "socketcan" / common.SOCKETCAN_BRIDGE
+    native_lib_name = common.can_log_c_lib()
+    can_log_c = build / "libs" / "can_log" / native_lib_name
     required_tools = []
     if not prebuilt:
         required_tools.append(("cmake", "configure and build"))
@@ -113,7 +115,8 @@ def tools_command(args: argparse.Namespace) -> int:
                         "there (Angular's extractLicenses); build the screen again")
     if prebuilt is not None:
         for req in [prebuilt / "bin" / common.LAUNCHER, prebuilt / "bin" / common.CAN_BUS_SIMULATOR,
-                    prebuilt / "bin" / common.ETHERNET_BRIDGE, prebuilt / "compiler.txt",
+                    prebuilt / "bin" / common.ETHERNET_BRIDGE, prebuilt / "native" / native_lib_name,
+                    prebuilt / "compiler.txt",
                     *([] if common.WINDOWS else [prebuilt / "bin" / common.SOCKETCAN_BRIDGE]),
                     *([] if not common.WINDOWS else [prebuilt / "licenses" / "msys2" / "PACKAGES.txt"]),
                     *(prebuilt / "licenses" / "grpc" / rel for rel in deps.GRPC_LICENSES)]:
@@ -149,7 +152,8 @@ def tools_command(args: argparse.Namespace) -> int:
 
     def build_step(s: Step) -> None:
         s.run(["cmake", "--build", build, "--target", "vehicle_sil_launch", "vehicle_sil_can_bus_simulator",
-               "vehicle_sil_ethernet_bridge", *([] if common.WINDOWS else [common.SOCKETCAN_BRIDGE]),
+               "vehicle_sil_ethernet_bridge", "vehicle_sil_can_log_c",
+               *([] if common.WINDOWS else [common.SOCKETCAN_BRIDGE]),
                "--parallel", str(args.jobs)])
 
     python_dir = build / "python"
@@ -234,6 +238,13 @@ def tools_command(args: argparse.Namespace) -> int:
             src = timeline if name == "vehicle-sil-timeline.js" else common.ROOT / "gui" / "timeline" / name
             shutil.copy2(src, py / "vehicle_sil_gui" / "timeline" / name)
         common.copy_tree(common.ROOT / "python" / "vehicle_sil_control", py / "vehicle_sil_control")
+        native_src = (prebuilt / "native" / native_lib_name) if prebuilt is not None else can_log_c
+        native_dir = py / "vehicle_sil_control" / "_native"
+        native_dir.mkdir(parents=True, exist_ok=True)
+        native_dst = native_dir / native_lib_name
+        shutil.copyfile(native_src, native_dst, follow_symlinks=True)
+        if not common.WINDOWS:
+            native_dst.chmod(0o755)
         shutil.copytree(python_dir / "_generated", py / "vehicle_sil_control" / "_generated")
         shutil.copy2(python_dir / "requirements.txt", py / "requirements.txt")
         shutil.copy2(python_dir / "requirements-control.txt", py / "requirements-control.txt")
@@ -284,12 +295,24 @@ def tools_command(args: argparse.Namespace) -> int:
         shutil.rmtree(build_only, ignore_errors=True)
         bin_out = build_only / "bin"
         bin_out.mkdir(parents=True)
+        native_out = build_only / "native"
+        native_out.mkdir(parents=True)
         shutil.copy2(launcher, bin_out)
         shutil.copy2(can_bus_simulator, bin_out)
         shutil.copy2(bridge, bin_out)
         if not common.WINDOWS:
             shutil.copy2(socketcan_bridge, bin_out)
+        exported_native = native_out / native_lib_name
+        shutil.copyfile(can_log_c, exported_native, follow_symlinks=True)
+        if not common.WINDOWS:
+            exported_native.chmod(0o755)
         if common.WINDOWS:
+            non_sys = [dll for dll in deps.pe_imports(s, exported_native) if not deps.windows_system_dll(dll)]
+            if non_sys:
+                raise StepFailed(
+                    f"{native_lib_name} imports non-system DLLs ({', '.join(non_sys)}): "
+                    "link libgcc, libstdc++, and winpthread statically (VEHICLE_SIL_STATIC)"
+                )
             bundled = deps.stage_windows_dlls(s, [launcher, can_bus_simulator, bridge], bin_out)
             deps.stage_msys2_licenses(s, build_only / "licenses" / "msys2", bundled, args.allow_missing_licenses)
         else:
@@ -299,6 +322,13 @@ def tools_command(args: argparse.Namespace) -> int:
         s.notes.append(str(build_only))
 
     def portable_step(s: Step) -> None:
+        native_staged = stage / "python" / "vehicle_sil_control" / "_native" / native_lib_name
+        if native_staged.is_symlink() or not native_staged.is_file():
+            raise StepFailed(
+                f"python/vehicle_sil_control/_native/{native_lib_name} is missing or is a symbolic link"
+            )
+        if (stage / "bin" / native_lib_name).exists():
+            raise StepFailed(f"bin/{native_lib_name} must not exist; stage it only under python/vehicle_sil_control/_native/")
         # The staged launcher, with a PATH of the system's directories only: it finds its libraries next to it.
         p = s.run([stage / "bin" / launcher.name, "version", "--json"], env=dict(os.environ, PATH=common.minimal_path()),
                   capture=True)
@@ -330,11 +360,18 @@ def tools_command(args: argparse.Namespace) -> int:
                 # Users put bin/ on PATH: their ECUs would load these instead of their own toolchain's.
                 raise StepFailed(f"bin/ holds DLLs ({', '.join(dlls)}): the launcher is to be one executable "
                                  "(VEHICLE_SIL_STATIC, gRPC built here), since bin/ goes on the users' PATH")
+            bad_native = [dll for dll in deps.pe_imports(s, native_staged) if not deps.windows_system_dll(dll)]
+            if bad_native:
+                raise StepFailed(
+                    f"{native_staged.name} needs non-system DLLs ({', '.join(bad_native)}): "
+                    "link libgcc, libstdc++, and winpthread statically into vehicle_sil_can_log_c"
+                )
             s.notes.append("no DLL in bin/")
             return
         newest = (0, 0)
         for elf in [stage / "bin" / common.LAUNCHER, stage / "bin" / common.CAN_BUS_SIMULATOR,
                     stage / "bin" / common.ETHERNET_BRIDGE, stage / "bin" / common.SOCKETCAN_BRIDGE,
+                    native_staged,
                     *sorted((stage / "bin").glob("*.so*"))]:
             needed = deps.elf_needed(s, elf)
             allowed = deps.LINUX_SYSTEM_LIBRARIES | ({"libstdc++.so.6", "libgcc_s.so.1"} if args.shared_runtime else set())
@@ -381,7 +418,8 @@ def tools_command(args: argparse.Namespace) -> int:
         if not args.no_build:
             steps += [("configure", configure), ("build", build_step)]
         else:
-            for built in (launcher, can_bus_simulator, bridge, *([] if common.WINDOWS else [socketcan_bridge])):
+            for built in (launcher, can_bus_simulator, bridge, can_log_c,
+                          *([] if common.WINDOWS else [socketcan_bridge])):
                 if not built.is_file():
                     raise Usage(f"--no-build, and there is no {built}: build it first (without --no-build)")
         steps += [("compiler", compiler_step), ("python", python_step), ("stage", stage_step),

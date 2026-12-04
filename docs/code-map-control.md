@@ -82,14 +82,14 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 | Lazy gRPC stub discovery, metadata, redaction, error and proto conversion helpers (shared with `gui/server`) | `python/vehicle_sil_control/grpc_helpers.py` |
 | 1-run helper over `vehicle_sil_launch serve --once` (`Launch`, including `allow_scenarios`, `run_scenario()`, `wait_scenario()`, `can_max_bytes`) | `python/vehicle_sil_control/launcher.py` |
 | Helper for the resident or single-run launcher (`Serve`, `RunHandle`, including `allow_scenarios`, `run_scenario()`, `wait_scenario()`, `can_max_bytes`) | `python/vehicle_sil_control/serve.py` |
-| Offline timeline & binary `.canlog` analyzers (`Timeline`, `diff_timelines`, `CanLogReader`, `can_log_path_for()`, stdlib-only) | `python/vehicle_sil_control/timeline.py`, `python/vehicle_sil_control/can_log.py` |
+| Offline timeline & binary `.canlog` analyzers (`Timeline`, `diff_timelines`, `CanLogReader`, `can_log_path_for()`, stdlib-only with lazy `ctypes` binding `_native_can_log.py` to `vehicle_sil_can_log_c`) | `python/vehicle_sil_control/timeline.py`, `python/vehicle_sil_control/can_log.py`, `python/vehicle_sil_control/_native_can_log.py` |
 
 - Tests: `tests/control_server` (only when `VEHICLE_SIL_BUILD_CONTROL_SERVER=ON`)
 - `ctest -R`: `^control_server\.`
 
 | Test file or test | Covers |
 |---|---|
-| `test_sim_time_unit.py`, `test_can_log_unit.py`, `test_timeline_unit.py` | `SimTime`, `ms`/`s`/`ns`, `check_config`, `CheckResult`, `CanLogReader`, and `Timeline` unit tests (stdlib-only, also run by `scripts/verify-python.py`) |
+| `test_sim_time_unit.py`, `test_can_log_unit.py`, `test_timeline_unit.py` | `SimTime`, `ms`/`s`/`ns`, `check_config`, `CheckResult`, `CanLogReader` (including C ABI `latest()` and cursor-paged `query_native()`), and `Timeline` unit tests (`test_sim_time_unit.py` and `test_timeline_unit.py` run in `scripts/verify-python.py`; `test_can_log_unit.py` runs as CTest `can_log.python_unit` against `vehicle_sil_can_log_c`) |
 | `test_launcher.py` | The launcher's Control Server (also authentication, TLS, roles and auditing) |
 | `test_python_client.py` | The Python client and CLI |
 | `test_serve_unit.py` | `Serve` and `RunHandle` unit tests with mocked child streams (also run by `scripts/verify-python.py`) |

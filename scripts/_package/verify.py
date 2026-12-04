@@ -264,6 +264,7 @@ def verify_command(args: argparse.Namespace) -> int:
                      *(f"python/vehicle_sil_gui/timeline/{name}" for name in common.TIMELINE_PAGE),
                      *(f"python/vehicle_sil_gui/client/{name}" for name in common.CLIENT_BUNDLES),
                      "python/vehicle_sil_control/py.typed",
+                     f"python/vehicle_sil_control/_native/{common.can_log_c_lib()}",
                      "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py",
                      *(f"client/{name}" for name in common.CLIENT_BUNDLES), f"client/{common.client_package_path(version).name}",
                      *(f"client/{name}" for name in common.TIMELINE_ELEMENT),
@@ -290,6 +291,11 @@ def verify_command(args: argparse.Namespace) -> int:
                 for item in skill_dir.rglob("*"):
                     if item.is_symlink():
                         raise StepFailed(f"{label} contains a symbolic link: {item}")
+        native_rel = f"python/vehicle_sil_control/_native/{common.can_log_c_lib()}"
+        if (tools / native_rel).is_symlink():
+            raise StepFailed(f"{top}/{native_rel} must be a regular file, not a symbolic link")
+        if (tools / "bin" / common.can_log_c_lib()).exists():
+            raise StepFailed(f"{top}/bin/{common.can_log_c_lib()} must not exist in bin/")
         check_client_package_manifest(tools / "client" / common.client_package_path(version).name, version)
 
     def alone(s: Step) -> None:
@@ -466,6 +472,46 @@ def verify_command(args: argparse.Namespace) -> int:
               cwd=project, env=env, timeout=60)
         s.run([sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "--help"],
               cwd=project, env=env, timeout=60)
+        # Native C ABI CanLogReader.latest() + query_native() smoke test under minimal PATH and python -S -P.
+        native_dir = project / "scenarios_native_canlog"
+        native_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            native_tl = native_dir / "throttle.timeline.json"
+            s.run(
+                [launch, "run", "--speed", "max", "simulation.yaml", "--scenario", "scenarios/throttle_step.yaml",
+                 "--timeline", str(native_tl), "--record-can"],
+                cwd=project, timeout=300,
+            )
+            minimal_env = dict(os.environ, PATH=common.minimal_path(), PYTHONPATH=str(tools / "python"))
+            minimal_env.pop("VEHICLE_SIL_CAN_LOG_LIB", None)
+            expected_native = tools / "python" / "vehicle_sil_control" / "_native" / common.can_log_c_lib()
+            s.run(
+                [sys.executable, "-S", "-P", "-c",
+                 "import pathlib, sys; "
+                 "from vehicle_sil_control import Timeline; "
+                 "from vehicle_sil_control.can_log import CanLogReader, can_log_path_for; "
+                 "tl_path = pathlib.Path(sys.argv[1]); "
+                 "exp_lib = pathlib.Path(sys.argv[2]).resolve(); "
+                 "cl_path = can_log_path_for(tl_path); "
+                 "assert cl_path.is_file(), f'missing {cl_path}'; "
+                 "r = CanLogReader(cl_path); "
+                 "assert r.latest_backend == 'native_c_abi', r.latest_backend; "
+                 "lat = r.latest(); "
+                 "lib_loaded = r._ensure_native_reader().library_path.resolve(); "
+                 "assert lib_loaded == exp_lib, f'loaded {lib_loaded}, expected {exp_lib}'; "
+                 "assert len(lat['entries']) >= 1, lat; "
+                 "qp = r.query_native(limit=5); "
+                 "assert len(qp['items']) >= 1, qp; "
+                 "r.close(); "
+                 "tl = Timeline.load(tl_path); "
+                 "assert len(tl.can_latest()['entries']) == len(lat['entries']); "
+                 "tl.close(); "
+                 "print('native ctypes can_log ok', len(lat['entries']), 'keys')",
+                 native_tl, expected_native],
+                cwd=project, env=minimal_env, timeout=60,
+            )
+        finally:
+            shutil.rmtree(native_dir, ignore_errors=True)
         # Control-only requirements must not pull GUI-only packages.
         control_reqs = (tools / "python" / "requirements-control.txt").read_text(encoding="utf-8")
         for gui_only in ("aiohttp", "pydantic", "pyyaml"):

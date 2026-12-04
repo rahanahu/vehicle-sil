@@ -278,6 +278,7 @@ constexpr const char* kCanLogHelp =
     "Usage: vehicle_sil_launch can-log summary <file> [--json]\n"
     "       vehicle_sil_launch can-log query <file> [options] [--json]\n"
     "       vehicle_sil_launch can-log buckets <file> [options] [--json]\n"
+    "       vehicle_sil_launch can-log latest <file> [--max-keys <n>] [--json]\n"
     "       vehicle_sil_launch can-log stats <file> [--max-ids <n>] [--json]\n"
     "       vehicle_sil_launch can-log diff <file1> <file2> [--from-ns <ns>] [--to-ns <ns>] [--max-diffs <n>] [--json]\n"
     "\n"
@@ -304,6 +305,7 @@ constexpr const char* kCanLogHelp =
     "  --scan-limit-chunks <n>             Max decoded chunks per call (0..256; query default 64, buckets 256)\n"
     "  --bucket-count <n>                  Number of equal-width time buckets (1..500; default: 120)\n"
     "  --exact[=true|false]                Force exact per-frame decoding in buckets\n"
+    "  --max-keys <n>                      Cap distinct (network, extended, id) entries in latest (default: 4096)\n"
     "  --max-ids <n>                       Cap by_id/by_standard_id/by_pgn items in stats output\n"
     "  --max-diffs <n>                     Cap only_before/only_after items in diff output (default: 20)\n"
     "  --json[=true|false]                 Write structured JSON to stdout\n"
@@ -402,7 +404,7 @@ std::string_view usage_hint(Subcommand subcommand)
     case Subcommand::Monitor:
         return "usage: vehicle_sil_launch monitor --registry <uri> --network <name>... [options] (see 'vehicle_sil_launch monitor --help')";
     case Subcommand::CanLog:
-        return "usage: vehicle_sil_launch can-log <summary|query|buckets|stats|diff> [options] [--] <file> [<file2>] (see 'vehicle_sil_launch can-log --help')";
+        return "usage: vehicle_sil_launch can-log <summary|query|buckets|latest|stats|diff> [options] [--] <file> [<file2>] (see 'vehicle_sil_launch can-log --help')";
     case Subcommand::Version:
         return "usage: vehicle_sil_launch version [--json] (see 'vehicle_sil_launch version --help')";
     case Subcommand::None:
@@ -484,7 +486,7 @@ CommandSpec command_spec(Subcommand subcommand)
 
     static constexpr std::string_view kCanLogValues[] = {
         "da-kind", "from-ns", "to-ns", "direction", "after-seq", "before-seq",
-        "limit", "scan-limit-chunks", "bucket-count", "max-ids", "max-diffs"};
+        "limit", "scan-limit-chunks", "bucket-count", "max-keys", "max-ids", "max-diffs"};
     static constexpr std::string_view kCanLogFlags[] = {"json", "extended", "rtr", "fd", "exact"};
     static constexpr std::string_view kCanLogRepeatable[] = {"network", "can-id", "pgn", "sa", "da"};
 
