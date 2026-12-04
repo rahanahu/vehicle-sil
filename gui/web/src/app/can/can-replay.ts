@@ -289,6 +289,10 @@ export function hasTapAsymmetryFault(activeFaults: readonly CanReplayFault[]): b
   );
 }
 
+function normalizeZero(v: number): number {
+  return v === 0 ? 0 : v;
+}
+
 function extractFailureAtMs(steps: readonly unknown[], scenario: unknown): number | null {
   if (
     isPlainObject(scenario) &&
@@ -296,16 +300,16 @@ function extractFailureAtMs(steps: readonly unknown[], scenario: unknown): numbe
     hasOwn(scenario, 'failed_at_ms') &&
     isFiniteNonNegative(scenario['failed_at_ms'])
   ) {
-    return scenario['failed_at_ms'];
+    return normalizeZero(scenario['failed_at_ms']);
   }
   for (const rawStep of steps) {
     if (!isPlainObject(rawStep) || rawStep['status'] !== 'failed') continue;
     const failed = hasOwn(rawStep, 'failed') ? rawStep['failed'] : null;
     if (isPlainObject(failed) && isFiniteNonNegative(failed['at_ms'])) {
-      return failed['at_ms'];
+      return normalizeZero(failed['at_ms']);
     }
     if (isFiniteNonNegative(rawStep['at_ms'])) {
-      return rawStep['at_ms'];
+      return normalizeZero(rawStep['at_ms']);
     }
     return null;
   }

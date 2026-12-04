@@ -27,7 +27,7 @@ import type {
 } from './types.ts';
 
 function nonNegMs(v: unknown): number | null {
-  return isNum(v) && v >= 0 ? v : null;
+  return isNum(v) && v >= 0 ? (v === 0 ? 0 : v) : null;
 }
 
 /** The failure to lead the eye to: the failed step (or scenario-level failure) and what failed, in numbers and names. */
@@ -137,7 +137,7 @@ export function failureOf(
     },
   );
   const known = writes.filter((w): w is FailureWriteModel => w !== null);
-  const at = (f ? nonNegMs(f.at_ms) : null) ?? nonNegMs(step.at_ms) ?? scFailedAt;
+  const at = scFailedAt ?? (f ? nonNegMs(f.at_ms) : null) ?? nonNegMs(step.at_ms);
   return {
     step,
     file: stepFile(step, tl.scenario?.file ?? null),
@@ -336,6 +336,7 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
     for (const s of [v.written, v.sampled])
       if (s && s.t.length) end = Math.max(end, s.t[s.t.length - 1]);
   }
+  if (failure && isNum(failure.at)) end = Math.max(end, failure.at);
   const margin = Math.max(timeStep ?? 0, end * 0.04, end > 0 ? 0 : 10);
   const domain: TimelineView = [0, end + margin];
 

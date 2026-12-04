@@ -229,11 +229,14 @@ export function renderSummary(c: TimelineContext, m: TimelineModel): void {
           : null;
       const where = [step.kind, stepName, failWhere, f.code].filter(Boolean).join(' · ');
       const frames = callStackFrames(step.call_stack, scFile, c.t);
+      const stepHeading = isNum(f.at)
+        ? c.t('failure.heading', { step: step.index, at: fmtMs(f.at) })
+        : c.t('failure.stepHeadingUnknown', { step: step.index });
       parts.push(
         h(
           'div',
           { class: 'banner bad', 'data-testid': 'failure' },
-          h('h3', { text: c.t('failure.heading', { step: step.index, at: fmtMs(f.at) }) }),
+          h('h3', { text: stepHeading }),
           h('p', { class: 'muted small', text: `${where} · ${step.text}` }),
           frames.length
             ? h(

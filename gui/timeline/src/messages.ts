@@ -181,6 +181,7 @@ const en: MessageDictionary = {
 
   // --- the summary above the chart
   'failure.heading': ({ step, at }) => `Step ${step} failed at ${at}`,
+  'failure.stepHeadingUnknown': ({ step }) => `Step ${step} failed`,
   'failure.scenarioHeading': ({ at }) => `Scenario failed at ${at}`,
   'failure.scenarioHeadingUnknown': 'Scenario failed',
   'failure.where': ({ line, file }) =>
@@ -686,6 +687,7 @@ const ja: MessageDictionary = {
 
   // --- 図の上の要約
   'failure.heading': ({ step, at }) => `手順 ${step} が ${at} で失敗しました`,
+  'failure.stepHeadingUnknown': ({ step }) => `手順 ${step} が失敗しました`,
   'failure.scenarioHeading': ({ at }) => `シナリオが ${at} で失敗しました`,
   'failure.scenarioHeadingUnknown': 'シナリオが失敗しました',
   'failure.where': ({ line, file }) =>

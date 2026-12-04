@@ -583,6 +583,41 @@ describe('can-replay', () => {
       );
       expect(passed.ok).toBe(true);
       if (passed.ok) expect(passed.model.failureAtMs).toBeNull();
+
+      // 5. F5: Legacy failed step with only start_ms -> null (never substitutes start_ms).
+      const startOnly = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 200,
+          scenario: { name: 'f5', status: 'failed', over_at_ms: 200, end_ms: 200 },
+          steps: [
+            { index: 2, status: 'failed', start_ms: 30, at_ms: null, failed: { at_ms: null } },
+          ],
+        }),
+      );
+      expect(startOnly.ok).toBe(true);
+      if (startOnly.ok) expect(startOnly.model.failureAtMs).toBeNull();
+
+      // 6. F6: scenario.failed_at_ms takes precedence over step.failed.at_ms.
+      const conflict = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 100,
+          scenario: { name: 'f6', status: 'failed', over_at_ms: 45, end_ms: 100, failed_at_ms: 40 },
+          steps: [{ index: 1, status: 'failed', start_ms: 10, at_ms: 25, failed: { at_ms: 25 } }],
+        }),
+      );
+      expect(conflict.ok).toBe(true);
+      if (conflict.ok) expect(conflict.model.failureAtMs).toBe(40);
+
+      // 7. -0 normalizes to +0.
+      const negZero = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 50,
+          scenario: { name: 'nz', status: 'failed', failed_at_ms: -0 },
+          steps: [{ index: 1, status: 'passed', start_ms: 0, at_ms: 0, failed: null }],
+        }),
+      );
+      expect(negZero.ok).toBe(true);
+      if (negZero.ok) expect(Object.is(negZero.model.failureAtMs, 0)).toBe(true);
     });
   });
 });

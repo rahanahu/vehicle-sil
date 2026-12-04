@@ -81,7 +81,9 @@ def _non_negative_finite_float(value: Any) -> float | None:
         out = float(value)
     except OverflowError:
         return None
-    return out if math.isfinite(out) and out >= 0.0 else None
+    if not (math.isfinite(out) and out >= 0.0):
+        return None
+    return 0.0 if out == 0.0 else out
 
 
 def _to_finite_float(value: Any, name: str) -> float:
@@ -93,7 +95,7 @@ def _to_finite_float(value: Any, name: str) -> float:
         raise TimelineError(f"{name} is out of float range, got {value!r}") from exc
     if not math.isfinite(out):
         raise TimelineError(f"{name} must be a finite number, got {value!r}")
-    return out
+    return 0.0 if out == 0.0 else out
 
 
 def _validate_non_negative_int(value: Any, name: str) -> int:
@@ -708,9 +710,9 @@ class Timeline:
                 if str_field in scenario and scenario[str_field] is not None and not isinstance(scenario[str_field], str):
                     raise TimelineError(f"timeline 'scenario.{str_field}' must be a string or null")
             if "failed_line" in scenario and scenario["failed_line"] is not None:
-                if not _is_strict_int(scenario["failed_line"]) or scenario["failed_line"] < 0:
+                if not _is_strict_int(scenario["failed_line"]) or scenario["failed_line"] < 1:
                     raise TimelineError(
-                        f"timeline 'scenario.failed_line' must be a non-negative integer or null, got {scenario['failed_line']!r}"
+                        f"timeline 'scenario.failed_line' must be a positive integer (>= 1) or null, got {scenario['failed_line']!r}"
                     )
             if "failed_call_stack" in scenario and scenario["failed_call_stack"] is not None:
                 if not isinstance(scenario["failed_call_stack"], list):
@@ -718,6 +720,22 @@ class Timeline:
                 for idx, item in enumerate(scenario["failed_call_stack"]):
                     if not isinstance(item, Mapping):
                         raise TimelineError(f"timeline 'scenario.failed_call_stack[{idx}]' must be an object")
+                    if "file" in item and not isinstance(item["file"], str):
+                        raise TimelineError(
+                            f"timeline 'scenario.failed_call_stack[{idx}].file' must be a string"
+                        )
+                    if "line" in item and not _is_strict_int(item["line"]):
+                        raise TimelineError(
+                            f"timeline 'scenario.failed_call_stack[{idx}].line' must be an integer"
+                        )
+                    if "name" in item and item["name"] is not None and not isinstance(item["name"], str):
+                        raise TimelineError(
+                            f"timeline 'scenario.failed_call_stack[{idx}].name' must be a string or null"
+                        )
+                    if "params" in item and not isinstance(item["params"], Mapping):
+                        raise TimelineError(
+                            f"timeline 'scenario.failed_call_stack[{idx}].params' must be an object"
+                        )
 
         if "recorded_to_ms" not in data:
             raise TimelineError("timeline missing required key 'recorded_to_ms'")
@@ -1285,9 +1303,6 @@ class Timeline:
             s_at = _non_negative_finite_float(step.get("at_ms"))
             if s_at is not None:
                 return s_at
-            s_start = _non_negative_finite_float(step.get("start_ms"))
-            if s_start is not None:
-                return s_start
             return None
         return None
 
@@ -1521,11 +1536,13 @@ class Timeline:
                     "is_cause": cause_idx == widx,
                 })
 
-            at_ms: float | None = _non_negative_finite_float(failed.get("at_ms"))
+            at_ms: float | None = None
+            if not failures and self._scenario is not None and self._scenario.get("status") == "failed":
+                at_ms = _non_negative_finite_float(self._scenario.get("failed_at_ms"))
+            if at_ms is None:
+                at_ms = _non_negative_finite_float(failed.get("at_ms"))
             if at_ms is None:
                 at_ms = _non_negative_finite_float(step.get("at_ms"))
-            if at_ms is None and self._scenario is not None and self._scenario.get("status") == "failed":
-                at_ms = _non_negative_finite_float(self._scenario.get("failed_at_ms"))
             code = failed.get("code") or step.get("code")
             step_file = step.get("file") if isinstance(step.get("file"), str) else scenario_file
 
@@ -1739,7 +1756,7 @@ class Timeline:
         scenario_summary: dict[str, Any] | None = None
         if self._scenario is not None:
             sc_failed_at = (
-                _non_negative_finite_float(self._scenario.get("failed_at_ms"))
+                self.first_failure_ms
                 if self._scenario.get("status") == "failed"
                 else None
             )

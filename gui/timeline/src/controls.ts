@@ -583,14 +583,9 @@ export function jumpToFailureImpl(
 ): boolean {
   const m = c.state.model;
   const f = m?.failure;
-  if (!m || !f) return false;
-  const targetAt = isNum(f.at) ? f.at : f.step && isNum(f.step.start_ms) ? f.step.start_ms : null;
-  if (targetAt === null) return false;
-  const next = isNum(f.at)
-    ? failureJumpView(m, c.state.view, options ?? { preserveZoom: true })
-    : f.step
-      ? stepFocusView(m, f.step, c.state.view, options?.preserveZoom !== false)
-      : (c.state.view ?? m.domain);
+  if (!m || !f || !isNum(f.at)) return false;
+  const targetAt = f.at;
+  const next = failureJumpView(m, c.state.view, options ?? { preserveZoom: true });
   const targetStep = f.step ? f.step.index : null;
   const stepChanged = targetStep !== c.state.step;
   const cursorChanged = targetAt !== c.state.cursor;
