@@ -86,9 +86,10 @@ public:
     /// the outcome: OutcomeScenario::timeline_error), else "".
     std::string write_timeline(const std::string& text);
 
-    /// run --timeline --record-can: flushes the binary `.canlog` sidecar file opened in prepare().
-    /// Returns empty string on success or when no `.canlog` file was opened; else error message.
-    std::string write_can_log();
+    /// run --timeline --record-can: atomically writes the binary `.canlog` sidecar file prepared in
+    /// prepare() and returns `{error, bytes, sha256}`. Returns an empty result (`ok() == true`,
+    /// `sha256.empty()`) when no `.canlog` sidecar was prepared.
+    [[nodiscard]] can_log::CanLogWriteResult write_can_log();
 
 private:
     std::unique_ptr<RunnerImpl> impl_; ///< never null

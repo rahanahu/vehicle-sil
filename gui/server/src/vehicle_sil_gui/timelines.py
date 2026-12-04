@@ -8,6 +8,7 @@ another run's file is ready); the directory is removed when the server ends.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -141,13 +142,39 @@ def _clone_latest_result(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _read_can_log_contract(timeline_path: Path) -> dict[str, Any] | None:
+    """Read the optional top-level ``can_log`` ownership contract from ``timeline_path`` (stdlib-only)."""
+    try:
+        with open(timeline_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("can_log")
+    if isinstance(raw, dict):
+        return dict(raw)
+    return None
+
+
+class _CanLogSpec:
+    """Registered sibling ``.canlog`` path and expected ``can_log`` contract owned by one run."""
+
+    __slots__ = ("path", "contract")
+
+    def __init__(self, path: Path, contract: dict[str, Any]) -> None:
+        self.path = path
+        self.contract = contract
+
+
 class _ReaderEntry:
     """Cached ``CanLogReader`` with its own lock so disk scans never hold ``Timelines._lock``."""
 
-    __slots__ = ("path", "reader", "file_id", "lock", "closed", "_latest_cache")
+    __slots__ = ("path", "contract", "reader", "file_id", "lock", "closed", "_latest_cache")
 
-    def __init__(self, path: Path, reader: CanLogReader) -> None:
+    def __init__(self, path: Path, contract: dict[str, Any], reader: CanLogReader) -> None:
         self.path = path
+        self.contract = contract
         self.reader = reader
         open_id = reader.open_file_identity
         live_id = reader.live_handle_identity()
@@ -213,7 +240,7 @@ class Timelines:
         self.kept = kept
         self.directory: Path | None = None
         self.ready: OrderedDict[str, tuple[Path, str]] = OrderedDict()  # run_id -> (file, name), oldest first
-        self._can_logs: dict[str, Path] = {}  # run_id -> sibling .canlog path
+        self._can_logs: dict[str, _CanLogSpec] = {}  # run_id -> owned sibling .canlog path + contract
         self._can_readers: OrderedDict[str, _ReaderEntry] = OrderedDict()
         self._failed: set[str] = set()
 
@@ -241,43 +268,54 @@ class Timelines:
             return self.directory / f"{secrets.token_hex(8)}.timeline.json"
 
     def finish(self, run_id: str, path: Path, usable: bool, scenario: str, *, failed: bool = False) -> bool:
-        """The run has ended: keeps its file (and sibling ``.canlog`` if written) when the launcher wrote a
-        whole one (usable, and the file is not empty), and removes older files beyond ``kept`` (evicting
-        passing runs before failed ones); otherwise removes them. Returns whether kept."""
+        """The run has ended: keeps its file (and registers sibling ``.canlog`` only when
+        ``timeline.json`` declares ``can_log``) when the launcher wrote a whole one (usable, and the
+        file is not empty), and removes older files beyond ``kept`` (evicting passing runs before
+        failed ones); otherwise removes them. Never deletes an unowned sibling ``.canlog``. Returns
+        whether kept."""
         to_close: list[_ReaderEntry] = []
         to_remove: list[Path] = []
         kept = False
+        can_log_contract: dict[str, Any] | None = None
+        if usable:
+            try:
+                if path.stat().st_size > 0:
+                    can_log_contract = _read_can_log_contract(path)
+            except OSError:
+                pass
         with self._lock:
+            key = str(run_id)
             sidecar = can_log_path_for(path)
             try:
                 kept = usable and path.stat().st_size > 0
             except OSError:
                 kept = False
             if not kept:
-                self._detach_reader_locked(str(run_id), to_close)
-                self._can_logs.pop(str(run_id), None)
-                to_remove.extend((path, sidecar))
+                self._detach_reader_locked(key, to_close)
+                prev_spec = self._can_logs.pop(key, None)
+                to_remove.append(path)
+                if (prev_spec is not None and prev_spec.path == sidecar) or (
+                    self.directory is not None and path.parent == self.directory
+                ):
+                    to_remove.append(sidecar)
             else:
                 stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(scenario.replace("\\", "/")).stem) or "scenario"
-                key = str(run_id)
                 prev = self.ready.get(key)
                 if prev is not None and prev[0] != path:
                     self._detach_reader_locked(key, to_close)
-                    prev_sidecar = self._can_logs.pop(key, None)
+                    prev_spec = self._can_logs.pop(key, None)
                     to_remove.append(prev[0])
-                    to_remove.append(prev_sidecar if prev_sidecar is not None else can_log_path_for(prev[0]))
+                    if prev_spec is not None:
+                        to_remove.append(prev_spec.path)
                 self.ready[key] = (path, f"{stem}.timeline.json")
                 self.ready.move_to_end(key)
                 self._detach_reader_locked(key, to_close)
-                try:
-                    has_sidecar = sidecar.is_file() and sidecar.stat().st_size > 0
-                except OSError:
-                    has_sidecar = False
-                if has_sidecar:
-                    self._can_logs[key] = sidecar
+                if can_log_contract is not None:
+                    self._can_logs[key] = _CanLogSpec(sidecar, can_log_contract)
                 else:
+                    # Do NOT register or delete any sibling `.canlog` when `can_log` is absent:
+                    # another recording may own it.
                     self._can_logs.pop(key, None)
-                    to_remove.append(sidecar)
                 if failed:
                     self._failed.add(key)
                 else:
@@ -289,10 +327,11 @@ class Timelines:
                         victim = next(iter(self.ready))
                     old, _ = self.ready.pop(victim)
                     self._detach_reader_locked(victim, to_close)
-                    old_sidecar = self._can_logs.pop(victim, None)
+                    old_spec = self._can_logs.pop(victim, None)
                     self._failed.discard(victim)
                     to_remove.append(old)
-                    to_remove.append(old_sidecar if old_sidecar is not None else can_log_path_for(old))
+                    if old_spec is not None:
+                        to_remove.append(old_spec.path)
         # Close detached readers outside self._lock (never nesting locks) before unlinking files.
         self._close_entries(to_close)
         for p in to_remove:
@@ -306,10 +345,10 @@ class Timelines:
             return found if found is not None and found[0].is_file() else None
 
     def can_log_path(self, run_id: str) -> Path | None:
-        """Path to the kept sibling ``.canlog`` file for ``run_id``, or None."""
+        """Path to the owned sibling ``.canlog`` file for ``run_id``, or None."""
         with self._lock:
-            found = self._can_logs.get(str(run_id))
-            return found if found is not None and found.is_file() else None
+            spec = self._can_logs.get(str(run_id))
+            return spec.path if spec is not None and spec.path.is_file() else None
 
     def query_can_log(
         self,
@@ -320,29 +359,31 @@ class Timelines:
         """Run ``summary``, ``query``, ``buckets``, or ``latest`` on a kept run's cached ``CanLogReader`` (thread-safe).
 
         Acquires ``self._lock`` only for cache lookup/insertion, releasing it before any ``.canlog``
-        file open or chunk scan so concurrent registry operations and other runs never block.
-        Returns ``None`` if ``run_id`` has no kept ``.canlog`` file.
+        file open, ownership verification, or chunk scan so concurrent registry operations and other
+        runs never block. Returns ``None`` if ``run_id`` has no declared ``can_log`` ownership.
+        Raises ``CanLogError`` if a declared sidecar is missing, incomplete/corrupted, or mismatched.
         """
         key = str(run_id)
         for _ in range(2):
             to_close: list[_ReaderEntry] = []
             entry: _ReaderEntry | None = None
-            open_path: Path | None = None
+            open_spec: _CanLogSpec | None = None
             with self._lock:
                 if self._closed:
                     return None
-                path = self._can_logs.get(key)
-                current_id = _path_identity(path) if path is not None else None
-                if path is None or current_id is None:
+                spec = self._can_logs.get(key)
+                if spec is None:
                     self._detach_reader_locked(key, to_close)
-                    self._can_logs.pop(key, None)
                 else:
+                    current_id = _path_identity(spec.path)
                     cached = self._can_readers.get(key)
                     if (
                         cached is not None
-                        and cached.path == path
+                        and cached.path == spec.path
+                        and cached.contract == spec.contract
                         and cached.reader.is_open
                         and cached.file_id is not None
+                        and current_id is not None
                         and cached.file_id == current_id
                         and not cached.reader.has_changed_on_disk()
                     ):
@@ -351,32 +392,44 @@ class Timelines:
                     else:
                         if cached is not None:
                             self._detach_reader_locked(key, to_close)
-                        open_path = path
+                        open_spec = spec
             self._close_entries(to_close)
             if entry is None:
-                if open_path is None:
+                if open_spec is None:
                     return None
-                from vehicle_sil_control.can_log import CanLogError, CanLogReader
+                from vehicle_sil_control.can_log import CanLogError, CanLogReader, verify_can_log_contract
 
                 try:
-                    new_reader = CanLogReader(open_path)
+                    new_reader = CanLogReader(open_spec.path)
                 except CanLogError as exc:
                     if isinstance(exc.__cause__, FileNotFoundError):
                         with self._lock:
                             if self._closed:
                                 return None
-                            if self._can_logs.get(key) != open_path:
+                            if self._can_logs.get(key) is not open_spec:
                                 continue
+                        raise CanLogError(
+                            f"missing sibling CAN log sidecar {open_spec.path}: "
+                            f"timeline declares can_log metadata but the sidecar file does not exist"
+                        ) from exc.__cause__
+                    raise CanLogError(
+                        f"incomplete or corrupted CAN log sidecar {open_spec.path}: {exc}"
+                    ) from exc
+                try:
+                    verify_can_log_contract(new_reader, open_spec.contract)
+                except BaseException:
+                    new_reader.close()
                     raise
-                new_entry = _ReaderEntry(open_path, new_reader)
+                new_entry = _ReaderEntry(open_spec.path, open_spec.contract, new_reader)
                 evicted: list[_ReaderEntry] = []
                 use_new = False
                 with self._lock:
-                    if not self._closed and self._can_logs.get(key) == open_path:
+                    if not self._closed and self._can_logs.get(key) is open_spec:
                         existing = self._can_readers.get(key)
                         if (
                             existing is not None
-                            and existing.path == open_path
+                            and existing.path == open_spec.path
+                            and existing.contract == open_spec.contract
                             and existing.reader.is_open
                             and existing.file_id is not None
                             and existing.file_id == new_entry.file_id

@@ -583,7 +583,19 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         input.run_aborted = report.run->end.simulation == runner::SimulationEnd::Aborted;
         input.findings = report.check.findings;
         input.findings.insert(input.findings.end(), report.findings.begin(), report.findings.end());
-        std::string write_error = runner.write_can_log();
+        const can_log::CanLogWriteResult can_write = runner.write_can_log();
+        if (can_write.ok() && !can_write.sha256.empty())
+        {
+            input.can_log_bytes = can_write.bytes;
+            input.can_log_sha256 = can_write.sha256;
+        }
+        else
+        {
+            // Never claim ownership of a sibling `.canlog` when recording was disabled or sidecar
+            // write failed.
+            input.can_log = nullptr;
+        }
+        std::string write_error = can_write.error;
         if (const std::string tl_error = runner.write_timeline(format_timeline_json(input));
             !tl_error.empty() && write_error.empty())
         {

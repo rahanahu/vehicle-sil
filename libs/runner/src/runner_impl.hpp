@@ -52,6 +52,7 @@ class RunnerImpl
 {
 public:
     RunnerImpl(RunPlan plan, RunObservers observers, RunEvents* events, RunControls& controls);
+    ~RunnerImpl();
     [[nodiscard]] std::shared_ptr<control::Hub> prepare();
     RunOutcome run(const ControlServerStart& server);
     void publish_findings(bool final) { notes_.publish_findings(outcome_, final); }
@@ -59,7 +60,7 @@ public:
     [[nodiscard]] bool timeline_open() const { return timeline_file_.is_open(); }
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const { return can_log_; }
     std::string write_timeline(const std::string& text);
-    std::string write_can_log();
+    [[nodiscard]] can_log::CanLogWriteResult write_can_log();
 
 private:
     /// run --timeline: opens the timeline file, before anything starts. false (with
@@ -101,8 +102,10 @@ private:
     bool prepared_ = false;     ///< prepare() got through: run() goes on
     int interrupts_at_end_ = 0; ///< ctx_.interrupts() when the simulation had ended
     std::ofstream timeline_file_; ///< run --timeline: open from open_timeline() to write_timeline(); the main thread's
-    std::filesystem::path canlog_path_{}; ///< sibling .canlog path when --timeline and --record-can are set
-    std::ofstream canlog_file_;           ///< pre-opened in open_timeline() for fail-fast unwritable-disk check
+    std::filesystem::path timeline_staging_path_{}; ///< unique sibling staging file when writing a regular timeline file
+    bool timeline_direct_ = false;                  ///< true for non-regular targets (e.g. /dev/null, /dev/full)
+    std::filesystem::path canlog_path_{};           ///< sibling .canlog path when --timeline and --record-can are set
+    bool canlog_prepared_ = false;                  ///< true when parent-dir writability for canlog_path_ was verified
     std::shared_ptr<can_log::CanRingLog> can_log_{}; ///< single source of truth CAN ring buffer when record_can is true
     static constexpr std::chrono::milliseconds kCloseMargin{5000};
     std::chrono::milliseconds close_limit_{0}; ///< close_connection(): how long the SIL Kit objects may take to go

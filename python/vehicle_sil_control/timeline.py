@@ -30,6 +30,7 @@ from .can_log import (
     decode_j1939_id,
     diff_can_logs,
     normalize_can_filter_args,
+    open_and_verify_can_log,
 )
 
 TIMELINE_FORMAT = 2
@@ -591,9 +592,10 @@ class Timeline:
             if present_optional_keys is not None
             else frozenset(k for k in raw if k in _KNOWN_TOP_KEYS)
         )
-        candidate_can_log = can_log_path_for(source_path) if source_path is not None else None
         self._can_log_path: pathlib.Path | None = (
-            candidate_can_log if candidate_can_log is not None and candidate_can_log.is_file() else None
+            can_log_path_for(source_path)
+            if (self._can_log is not None and source_path is not None)
+            else None
         )
         self._can_log_reader: CanLogReader | None = None
 
@@ -635,10 +637,11 @@ class Timeline:
         if self._can_log_path is None:
             return None
         if self._can_log_reader is None:
+            assert self._can_log is not None
             try:
-                self._can_log_reader = CanLogReader(self._can_log_path)
+                self._can_log_reader = open_and_verify_can_log(self._can_log_path, self._can_log)
             except CanLogError as exc:
-                raise TimelineError(str(exc)) from exc
+                raise TimelineError(str(exc)) from exc.__cause__ or exc
         return self._can_log_reader
 
     @classmethod
@@ -723,6 +726,43 @@ class Timeline:
         if raw_can_log is not None and not isinstance(raw_can_log, Mapping):
             raise TimelineError("timeline 'can_log' must be an object or null")
         can_log_meta = _clone_json(raw_can_log) if isinstance(raw_can_log, Mapping) else None
+        if can_log_meta is not None:
+            if "bytes" in can_log_meta:
+                cl_bytes = can_log_meta["bytes"]
+                if not _is_strict_int(cl_bytes) or cl_bytes < 0:
+                    raise TimelineError(
+                        f"timeline 'can_log.bytes' must be a non-negative integer, got {cl_bytes!r}"
+                    )
+            if "sha256" in can_log_meta:
+                cl_sha = can_log_meta["sha256"]
+                if (
+                    not isinstance(cl_sha, str)
+                    or len(cl_sha) != 64
+                    or not all(ch in "0123456789abcdef" for ch in cl_sha)
+                ):
+                    raise TimelineError(
+                        f"timeline 'can_log.sha256' must be a 64-character lowercase hex string, got {cl_sha!r}"
+                    )
+            for int_field in (
+                "format",
+                "max_bytes",
+                "total_frames",
+                "retained_frames",
+                "dropped_frames",
+                "untimed_dropped",
+                "oldest_seq",
+                "latest_seq",
+            ):
+                if int_field in can_log_meta:
+                    val = can_log_meta[int_field]
+                    min_v = 1 if int_field in ("format", "max_bytes") else 0
+                    if not _is_strict_int(val) or val < min_v:
+                        raise TimelineError(
+                            f"timeline 'can_log.{int_field}' must be an integer >= {min_v}, got {val!r}"
+                        )
+            for ms_field in ("oldest_ms", "latest_ms"):
+                if ms_field in can_log_meta and can_log_meta[ms_field] is not None:
+                    _to_finite_float(can_log_meta[ms_field], f"timeline 'can_log.{ms_field}'")
 
         for lim_key in ("dropped", "events_dropped", "can_dropped"):
             if lim_key in limits and limits[lim_key] is not None:

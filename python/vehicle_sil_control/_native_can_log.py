@@ -424,6 +424,19 @@ class _LoadedNativeLib:
             ]
             cdll.vsl_can_log_reader_has_changed_on_disk.restype = ctypes.c_int32
 
+            cdll.vsl_can_log_reader_file_size.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
+            cdll.vsl_can_log_reader_file_size.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_file_sha256.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            cdll.vsl_can_log_reader_file_sha256.restype = ctypes.c_int32
+
             cdll.vsl_can_log_reader_chunk_count.argtypes = [
                 ctypes.c_void_p,
                 ctypes.POINTER(ctypes.c_size_t),
@@ -708,6 +721,22 @@ class NativeCanLogReader:
                 self._active_calls -= 1
                 if self._active_calls == 0:
                     self._lifecycle_cond.notify_all()
+
+    def file_size(self) -> int:
+        with self._borrow_handle() as h:
+            out_bytes = ctypes.c_uint64(0)
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_file_size(h, ctypes.byref(out_bytes))
+            )
+            return int(out_bytes.value)
+
+    def file_sha256(self) -> str:
+        with self._borrow_handle() as h:
+            buf = ctypes.create_string_buffer(65)
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_file_sha256(h, buf, ctypes.c_size_t(len(buf)))
+            )
+            return buf.value.decode("ascii")
 
     def chunk_metas(self) -> list[tuple[int, int, int, int, int]]:
         with self._borrow_handle() as h:

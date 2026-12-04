@@ -416,6 +416,81 @@ int32_t vsl_can_log_reader_has_changed_on_disk(const vsl_can_log_reader* reader,
     }
 }
 
+int32_t vsl_can_log_reader_file_size(const vsl_can_log_reader* reader, uint64_t* out_bytes)
+{
+    clear_error();
+    if (reader == nullptr || out_bytes == nullptr)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "reader or out_bytes is null");
+    }
+    *out_bytes = 0;
+    try
+    {
+        const std::shared_lock lock(reader->mutex);
+        if (!reader->impl.is_open())
+        {
+            return fail_with(VSL_CAN_LOG_ERR_NOT_OPEN, "CAN log reader is closed");
+        }
+        const std::optional<std::uint64_t> sz = reader->impl.file_size();
+        if (!sz.has_value())
+        {
+            return fail_with(VSL_CAN_LOG_ERR_IO, "failed to query pinned CAN log handle size");
+        }
+        *out_bytes = *sz;
+        return VSL_CAN_LOG_OK;
+    }
+    catch (...)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, "unexpected error querying file_size");
+    }
+}
+
+int32_t vsl_can_log_reader_file_sha256(const vsl_can_log_reader* reader, char* out_hex, size_t out_capacity)
+{
+    clear_error();
+    if (reader == nullptr || out_hex == nullptr)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "reader or out_hex is null");
+    }
+    if (out_capacity < 65u)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "out_capacity must be >= 65 bytes");
+    }
+    out_hex[0] = '\0';
+    try
+    {
+        const std::shared_lock lock(reader->mutex);
+        if (!reader->impl.is_open())
+        {
+            return fail_with(VSL_CAN_LOG_ERR_NOT_OPEN, "CAN log reader is closed");
+        }
+        const std::string hex = reader->impl.file_sha256();
+        if (hex.size() != 64u)
+        {
+            return fail_with(VSL_CAN_LOG_ERR_INTERNAL, "unexpected SHA-256 hex digest length");
+        }
+        std::memcpy(out_hex, hex.data(), 64u);
+        out_hex[64] = '\0';
+        return VSL_CAN_LOG_OK;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_OOM, "out of memory computing CAN log SHA-256");
+    }
+    catch (const std::runtime_error& e)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_IO, e.what());
+    }
+    catch (const std::exception& e)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, e.what());
+    }
+    catch (...)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, "unexpected error computing CAN log SHA-256");
+    }
+}
+
 int32_t vsl_can_log_reader_chunk_count(const vsl_can_log_reader* reader, size_t* out_count)
 {
     clear_error();

@@ -1356,6 +1356,9 @@ void timeline_can(const Options& o)
                                                    "    \"total_frames\": " + std::to_string(totalRecorded) + ",\n"
                                                    "    \"retained_frames\": " + std::to_string(retained) + ",\n"),
                             label + ": timeline.json can_log block mismatch:\n" + timelineText);
+                    require(contains(timelineText, "    \"bytes\": " + std::to_string(raw.size()) + ",\n"
+                                                   "    \"sha256\": \""),
+                            label + ": timeline.json can_log missing exact bytes/sha256:\n" + timelineText);
                 };
 
                 require(!fs::exists(exDir / "disc_base.canlog"), "baseline without --record-can must not write .canlog");
@@ -1490,6 +1493,117 @@ void timeline_can(const Options& o)
                     std::ifstream in2(evictDir / "evict2.canlog", std::ios::binary);
                     const std::string raw2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
                     require(raw2 == raw, "C8 determinism: repeated evicted scenario .canlog matches byte-for-byte");
+
+                    // C9 ownership reuse: Run A (CAN) -> Run B (no CAN) -> Run C (CAN) to the SAME
+                    // --timeline path. Run B must NOT delete or modify Run A's .canlog and must omit
+                    // can_log; Run C must atomically replace both with fresh bytes/sha256 and zero
+                    // leftover staging files.
+                    const fs::path reuseTl = evictDir / "reuse.timeline.json";
+                    const fs::path reuseCanlog = evictDir / "reuse.timeline.canlog";
+                    const Captured runA = launch(
+                        o,
+                        {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                         "--record-can", "--timeline", vehicle_sil::process::utf8_from_path(reuseTl)},
+                        exDir);
+                    expect_code(runA, 0, "C9 Run A (--record-can)");
+                    const std::string runAText = read_text(reuseTl);
+                    require(contains(runAText, "  \"can_log\": {"), "Run A must emit can_log");
+                    require(fs::exists(reuseCanlog), "Run A must write sibling .canlog");
+                    std::ifstream inA(reuseCanlog, std::ios::binary);
+                    const std::string rawA((std::istreambuf_iterator<char>(inA)), std::istreambuf_iterator<char>());
+                    inA.close();
+                    require(contains(runAText, "    \"bytes\": " + std::to_string(rawA.size()) + ",\n"),
+                            "Run A can_log.bytes matches .canlog size");
+
+                    const Captured runB = launch(
+                        o,
+                        {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                         "--timeline", vehicle_sil::process::utf8_from_path(reuseTl)},
+                        exDir);
+                    expect_code(runB, 0, "C9 Run B (without --record-can)");
+                    const std::string runBText = read_text(reuseTl);
+                    require(!contains(runBText, "\"can_log\""), "Run B without --record-can must omit can_log");
+                    require(!contains(runBText, "\"can_frames\""), "Run B without --record-can must omit can_frames");
+                    require(fs::exists(reuseCanlog), "Run B must NOT delete pre-existing sibling .canlog");
+                    std::ifstream inBAfter(reuseCanlog, std::ios::binary);
+                    const std::string rawBAfter((std::istreambuf_iterator<char>(inBAfter)),
+                                                std::istreambuf_iterator<char>());
+                    inBAfter.close();
+                    require(rawBAfter == rawA, "Run B must leave pre-existing sibling .canlog untouched");
+
+                    const Captured runC = launch(
+                        o,
+                        {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                         "--record-can", "--can-max-bytes", "65536",
+                         "--timeline", vehicle_sil::process::utf8_from_path(reuseTl)},
+                        exDir);
+                    expect_code(runC, 0, "C9 Run C (--record-can --can-max-bytes 65536)");
+                    const std::string runCText = read_text(reuseTl);
+                    require(contains(runCText, "  \"can_log\": {\n"
+                                               "    \"format\": 1,\n"
+                                               "    \"max_bytes\": 65536,\n"),
+                            "Run C must emit fresh can_log metadata");
+                    std::ifstream inC(reuseCanlog, std::ios::binary);
+                    const std::string rawC((std::istreambuf_iterator<char>(inC)), std::istreambuf_iterator<char>());
+                    inC.close();
+                    require(rawC != rawA, "Run C must atomically replace sibling .canlog");
+                    require(contains(runCText, "    \"bytes\": " + std::to_string(rawC.size()) + ",\n"),
+                            "Run C can_log.bytes matches Run C .canlog size");
+
+                    // C9b: Failed/aborted overwrite (e.g. bad scenario file) must preserve pre-existing
+                    // timeline.json + .canlog intact and leave zero staging temp files behind.
+                    const Captured aborted = launch(
+                        o,
+                        {"run", "simulation.yaml", "--scenario", "does_not_exist.yaml",
+                         "--record-can",
+                         "--timeline", vehicle_sil::process::utf8_from_path(reuseTl)},
+                        exDir);
+                    require(aborted.exit_code != 0, "C9b bad scenario must fail");
+                    require(read_text(reuseTl) == runCText, "C9b failed run must preserve existing timeline.json");
+                    std::ifstream inAfterAbort(reuseCanlog, std::ios::binary);
+                    const std::string rawAfterAbort((std::istreambuf_iterator<char>(inAfterAbort)),
+                                                    std::istreambuf_iterator<char>());
+                    inAfterAbort.close();
+                    require(rawAfterAbort == rawC, "C9b failed run must preserve existing .canlog");
+
+                    // C9c: Determinism across distinct output paths: identical runs to two different paths
+                    // produce byte-for-byte identical timeline.json (including can_log.bytes & sha256) and .canlog.
+                    const fs::path detDir1 = evictDir / "det1";
+                    const fs::path detDir2 = evictDir / "det2";
+                    fs::create_directories(detDir1);
+                    fs::create_directories(detDir2);
+                    const fs::path detTl1 = detDir1 / "alpha.timeline.json";
+                    const fs::path detTl2 = detDir2 / "beta.timeline.json";
+                    const Captured det1 = launch(
+                        o,
+                        {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                         "--record-can", "--timeline", vehicle_sil::process::utf8_from_path(detTl1)},
+                        exDir);
+                    expect_code(det1, 0, "C9c determinism run 1");
+                    const Captured det2 = launch(
+                        o,
+                        {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                         "--record-can", "--timeline", vehicle_sil::process::utf8_from_path(detTl2)},
+                        exDir);
+                    expect_code(det2, 0, "C9c determinism run 2");
+                    require(read_text(detTl1) == read_text(detTl2),
+                            "C9c timeline.json must be byte-for-byte identical across output paths");
+                    std::ifstream inDet1(detDir1 / "alpha.timeline.canlog", std::ios::binary);
+                    std::ifstream inDet2(detDir2 / "beta.timeline.canlog", std::ios::binary);
+                    const std::string rawDet1((std::istreambuf_iterator<char>(inDet1)),
+                                              std::istreambuf_iterator<char>());
+                    const std::string rawDet2((std::istreambuf_iterator<char>(inDet2)),
+                                              std::istreambuf_iterator<char>());
+                    require(rawDet1 == rawDet2 && !rawDet1.empty(),
+                            "C9c .canlog must be byte-for-byte identical across output paths");
+
+                    for (const auto& entry : fs::recursive_directory_iterator(evictDir))
+                    {
+                        const std::string name = entry.path().filename().string();
+                        require(name.find(".writing-") == std::string::npos &&
+                                    name.find(".canlog-probe-") == std::string::npos,
+                                "no leftover staging files in evictDir: " + name);
+                    }
                 }
             }
 

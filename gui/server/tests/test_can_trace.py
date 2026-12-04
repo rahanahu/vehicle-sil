@@ -1127,15 +1127,41 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
                 active.variables.source = None
 
             # --- Tier 2: finish run 1 with sibling .canlog sidecar ---
+            import hashlib
+
             tl1 = run1.spec.timeline
-            tl1.write_text(json.dumps({"vehicle_sil_timeline": 2, "recorded_to_ms": 50}), encoding="utf-8")
+            c1 = can_log_path_for(tl1)
             _write_minimal_canlog(
-                can_log_path_for(tl1),
+                c1,
                 [
                     (10_000_000, 0, 0x101, 2, b"\xAA\xBB"),
                     (20_000_000, 0, 0x0CF00400, (1 << 4) | 8, b"\x01\x02\x03\x04\x05\x06\x07\x08"),
                     (30_000_000, 0, 0x101, 2, b"\xCC\xDD"),
                 ],
+            )
+            c1_raw = c1.read_bytes()
+            tl1.write_text(
+                json.dumps(
+                    {
+                        "vehicle_sil_timeline": 2,
+                        "recorded_to_ms": 50,
+                        "can_log": {
+                            "format": 1,
+                            "max_bytes": 67_108_864,
+                            "total_frames": 3,
+                            "retained_frames": 3,
+                            "dropped_frames": 0,
+                            "untimed_dropped": 0,
+                            "oldest_seq": 1,
+                            "latest_seq": 3,
+                            "oldest_ms": 10.0,
+                            "latest_ms": 30.0,
+                            "bytes": len(c1_raw),
+                            "sha256": hashlib.sha256(c1_raw).hexdigest(),
+                        },
+                    }
+                ),
+                encoding="utf-8",
             )
             run1.emit("can_status", run=rid1, state="ended", networks=["CAN_A"])
             run1.emit("result", run=rid1, result={"result": "passed", "ok": True, "findings": []})
@@ -1329,7 +1355,26 @@ def test_challenger_regressions_b3_b4_b5_b7_b9_od1_and_empty_direction(tmp_path:
             await run2.started.wait()
             tl2 = run2.spec.timeline
             assert tl2 is not None
-            tl2.write_text('{"vehicle_sil_timeline": 2}', encoding="utf-8")
+            tl2.write_text(
+                json.dumps(
+                    {
+                        "vehicle_sil_timeline": 2,
+                        "can_log": {
+                            "format": 1,
+                            "max_bytes": 67_108_864,
+                            "total_frames": 1,
+                            "retained_frames": 1,
+                            "dropped_frames": 0,
+                            "untimed_dropped": 0,
+                            "oldest_seq": 1,
+                            "latest_seq": 1,
+                            "oldest_ms": 0.0,
+                            "latest_ms": 0.0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
             can_log_path_for(tl2).write_bytes(b"CORRUPT_CANLOG_BYTES")
             run2.emit("run_start", run=rid2, id=2)
             run2.emit("result", run=rid2, result={"result": "passed", "ok": True, "findings": []})

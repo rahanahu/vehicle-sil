@@ -14,6 +14,7 @@
 #include "vehicle_sil/scenario/timeline.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,11 @@ struct TimelineInput
     const scenario::TimelineRecord* record = nullptr;
     /// Optional binary CAN ring buffer summary written as additive top-level "can_log" metadata.
     const can_log::CanRingLog* can_log = nullptr;
+    /// Exact byte size of the sibling `.canlog` file written for this run (emitted as `can_log.bytes`).
+    std::optional<std::uint64_t> can_log_bytes{};
+    /// Exact 64-character lowercase hex SHA-256 of the sibling `.canlog` file written for this run
+    /// (emitted as `can_log.sha256`).
+    std::optional<std::string> can_log_sha256{};
     /// Extra variables requested via RunIntent::record (used when `record` is null, e.g. not_run).
     std::vector<scenario::RecordedVariable> recorded_variables{};
     /// Opt-in virtual-timestamped ECU events requested via RunIntent::record_events.

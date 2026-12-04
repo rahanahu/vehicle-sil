@@ -170,6 +170,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -179,8 +180,23 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace vehicle_sil::runner {
 
@@ -223,6 +239,114 @@ std::string new_run_simulation_path()
     return text;
 }
 
+std::string new_staging_nonce()
+{
+    static std::atomic<std::uint64_t> seq{0};
+    std::random_device device;
+    const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto tid = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    std::uint64_t value = (std::uint64_t{device()} << 32) ^ std::uint64_t{device()};
+    value ^= now * 0x9E3779B97F4A7C15ULL;
+    value ^= tid + 0xBF58476D1CE4E5B9ULL;
+    value ^= seq.fetch_add(1, std::memory_order_relaxed) * 0x94D049BB133111EBULL;
+    char text[17];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+    return std::string(text);
+}
+
+std::optional<std::filesystem::path> create_unique_staging_file(const std::filesystem::path& target,
+                                                                std::string_view tag)
+{
+    const std::filesystem::path dir = target.has_parent_path() ? target.parent_path() : std::filesystem::path(".");
+    const std::filesystem::path base = target.filename();
+    for (int attempt = 0; attempt < 16; ++attempt)
+    {
+        std::filesystem::path candidate = dir / base;
+        candidate += ".";
+        candidate += tag;
+        candidate += "-";
+        candidate += new_staging_nonce();
+        candidate += ".tmp";
+#ifdef _WIN32
+        const HANDLE h = ::CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE || h == nullptr)
+        {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS)
+            {
+                continue;
+            }
+            return std::nullopt;
+        }
+        ::CloseHandle(h);
+        return candidate;
+#else
+        int fd = -1;
+        do
+        {
+            fd = ::open(candidate.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0)
+        {
+            if (errno == EEXIST)
+            {
+                continue;
+            }
+            return std::nullopt;
+        }
+        ::close(fd);
+        return candidate;
+#endif
+    }
+    return std::nullopt;
+}
+
+std::string replace_file_atomically(const std::filesystem::path& staging, const std::filesystem::path& target)
+{
+#ifdef _WIN32
+    struct RenameInfoExLayout
+    {
+        DWORD Flags;
+        HANDLE RootDirectory;
+        DWORD FileNameLength;
+        WCHAR FileName[1];
+    };
+    const std::wstring dst = target.native();
+    const HANDLE h = ::CreateFileW(staging.c_str(), DELETE | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE && h != nullptr)
+    {
+        const std::size_t bytes = offsetof(RenameInfoExLayout, FileName) + (dst.size() + 1) * sizeof(WCHAR);
+        std::vector<std::uint8_t> buf(bytes, 0);
+        auto* info = reinterpret_cast<RenameInfoExLayout*>(buf.data());
+        info->Flags = 0x00000001u | 0x00000002u; // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        info->RootDirectory = nullptr;
+        info->FileNameLength = static_cast<DWORD>(dst.size() * sizeof(WCHAR));
+        std::memcpy(info->FileName, dst.c_str(), (dst.size() + 1) * sizeof(WCHAR));
+        const BOOL ok = ::SetFileInformationByHandle(
+            h, static_cast<FILE_INFO_BY_HANDLE_CLASS>(22), buf.data(), static_cast<DWORD>(buf.size()));
+        ::CloseHandle(h);
+        if (ok != 0)
+        {
+            return {};
+        }
+    }
+    if (::MoveFileExW(staging.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+    {
+        return {};
+    }
+    return "Windows error " + std::to_string(::GetLastError());
+#else
+    if (::rename(staging.c_str(), target.c_str()) != 0)
+    {
+        return std::strerror(errno);
+    }
+    return {};
+#endif
+}
+
 std::chrono::milliseconds fault_close_timeout(std::chrono::milliseconds fallback)
 {
 #ifdef VEHICLE_SIL_FAULT_INJECTION
@@ -254,6 +378,20 @@ RunnerImpl::RunnerImpl(RunPlan plan, RunObservers observers, RunEvents* events, 
   participants_(ctx_, out_, outcome_, plan_.base),
   fault_sim_(ctx_, out_)
 {
+}
+
+RunnerImpl::~RunnerImpl()
+{
+    if (timeline_file_.is_open())
+    {
+        timeline_file_.close();
+    }
+    if (!timeline_staging_path_.empty())
+    {
+        std::error_code ignored;
+        std::filesystem::remove(timeline_staging_path_, ignored);
+        timeline_staging_path_.clear();
+    }
 }
 
 std::shared_ptr<control::Hub> RunnerImpl::prepare()
@@ -562,8 +700,30 @@ std::string RunnerImpl::write_timeline(const std::string& text)
     timeline_file_.close();
     if (timeline_file_.fail())
     {
+        if (!timeline_staging_path_.empty())
+        {
+            std::error_code ignored;
+            std::filesystem::remove(timeline_staging_path_, ignored);
+            timeline_staging_path_.clear();
+        }
         outcome_.scenario.timeline_error = "writing " + std::to_string(text.size()) + " bytes to it failed (is the disk full?)";
         return outcome_.scenario.timeline_error;
+    }
+    if (!timeline_direct_ && !timeline_staging_path_.empty())
+    {
+        const std::filesystem::path staged = std::move(timeline_staging_path_);
+        timeline_staging_path_.clear();
+        if (const std::string replace_err = replace_file_atomically(staged, ctx_.plan.timeline); !replace_err.empty())
+        {
+            std::error_code ignored;
+            std::filesystem::remove(staged, ignored);
+            outcome_.scenario.timeline_error = "replacing it failed (" + replace_err + ")";
+            return outcome_.scenario.timeline_error;
+        }
+    }
+    if (!outcome_.scenario.timeline_error.empty())
+    {
+        return {};
     }
     const std::uint64_t dropped = outcome_.scenario.timeline_record ? outcome_.scenario.timeline_record->dropped() : 0;
     const std::uint64_t dropped_events =
@@ -640,53 +800,104 @@ bool RunnerImpl::open_timeline()
     {
         return true;
     }
+    const std::filesystem::path target = ctx_.plan.timeline;
+    const std::filesystem::path filename = target.filename();
     std::error_code ec;
-    if (ctx_.plan.timeline.has_parent_path())
-    {
-        std::filesystem::create_directories(ctx_.plan.timeline.parent_path(), ec);
-    }
-    timeline_file_.open(ctx_.plan.timeline, std::ios::binary | std::ios::trunc);
-    if (!timeline_file_)
-    {
+    const auto timeline_setup_error = [&]() {
         outcome_.setup.error = "cannot write the timeline " + ctx_.plan.timeline_shown +
                                ": check that --timeline names a file in a directory you can write to (the file is opened "
                                "before anything starts, so that a run is not lost for it)";
         return false;
+    };
+    if (filename.empty() || filename == "." || filename == ".." || std::filesystem::is_directory(target, ec))
+    {
+        return timeline_setup_error();
+    }
+    ec.clear();
+    const std::filesystem::file_status st = std::filesystem::status(target, ec);
+    const bool is_non_regular = !ec && std::filesystem::exists(st) && !std::filesystem::is_regular_file(st);
+    if (is_non_regular)
+    {
+        timeline_file_.open(target, std::ios::binary | std::ios::trunc);
+        if (!timeline_file_)
+        {
+            return timeline_setup_error();
+        }
+        timeline_direct_ = true;
+        timeline_staging_path_.clear();
+    }
+    else
+    {
+        if (target.has_parent_path())
+        {
+            ec.clear();
+            std::filesystem::create_directories(target.parent_path(), ec);
+        }
+        const std::optional<std::filesystem::path> staged = create_unique_staging_file(target, "writing");
+        if (!staged)
+        {
+            return timeline_setup_error();
+        }
+        timeline_file_.open(*staged, std::ios::binary | std::ios::trunc);
+        if (!timeline_file_)
+        {
+            std::error_code ignored;
+            std::filesystem::remove(*staged, ignored);
+            return timeline_setup_error();
+        }
+        timeline_direct_ = false;
+        timeline_staging_path_ = *staged;
     }
     if (ctx_.plan.record_can)
     {
-        canlog_path_ = can_log::can_log_path_for(ctx_.plan.timeline);
-        canlog_file_.open(canlog_path_, std::ios::binary | std::ios::trunc);
-        if (!canlog_file_)
+        canlog_path_ = can_log::can_log_path_for(target);
+        ec.clear();
+        const bool is_dir = std::filesystem::is_directory(canlog_path_, ec);
+        const std::optional<std::filesystem::path> probe =
+            is_dir ? std::nullopt : create_unique_staging_file(canlog_path_, "canlog-probe");
+        if (!probe)
         {
             timeline_file_.close();
-            std::filesystem::remove(ctx_.plan.timeline, ec);
+            if (!timeline_staging_path_.empty())
+            {
+                std::error_code ignored;
+                std::filesystem::remove(timeline_staging_path_, ignored);
+                timeline_staging_path_.clear();
+            }
             outcome_.setup.error = "cannot write the CAN log " + canlog_path_.string() +
                                    ": check that the directory of --timeline is writable";
+            canlog_path_.clear();
+            canlog_prepared_ = false;
             return false;
         }
+        std::error_code ignored;
+        std::filesystem::remove(*probe, ignored);
+        canlog_prepared_ = true;
+    }
+    else
+    {
+        canlog_path_.clear();
+        canlog_prepared_ = false;
     }
     outcome_.scenario.timeline = ctx_.plan.timeline_shown;
     return true;
 }
 
-std::string RunnerImpl::write_can_log()
+can_log::CanLogWriteResult RunnerImpl::write_can_log()
 {
-    if (!canlog_file_.is_open())
+    can_log::CanLogWriteResult empty;
+    if (!canlog_prepared_ || !can_log_)
     {
-        return {};
+        return empty;
     }
-    canlog_file_.close();
-    if (!can_log_)
+    canlog_prepared_ = false;
+    can_log::CanLogWriteResult res = can_log_->write_file_atomic(canlog_path_);
+    if (!res.ok())
     {
-        return {};
+        outcome_.scenario.timeline_error = "writing CAN log " + canlog_path_.string() + " failed: " + res.error;
+        res.error = outcome_.scenario.timeline_error;
     }
-    if (const std::string err = can_log_->write_file(canlog_path_); !err.empty())
-    {
-        outcome_.scenario.timeline_error = "writing CAN log " + canlog_path_.string() + " failed: " + err;
-        return outcome_.scenario.timeline_error;
-    }
-    return {};
+    return res;
 }
 
 void RunnerImpl::close_connection(std::shared_ptr<RunConnection> connection)
@@ -768,7 +979,7 @@ std::shared_ptr<can_log::CanRingLog> Runner::can_log() const { return impl_->can
 
 std::string Runner::write_timeline(const std::string& text) { return impl_->write_timeline(text); }
 
-std::string Runner::write_can_log() { return impl_->write_can_log(); }
+can_log::CanLogWriteResult Runner::write_can_log() { return impl_->write_can_log(); }
 
 } // namespace detail
 
