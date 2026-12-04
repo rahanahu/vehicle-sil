@@ -519,4 +519,53 @@ inline void to_proto(const control_grpc::CanBucketsResult& in, v1::GetCanBuckets
     out.set_skipped_chunks(in.skipped_chunks);
 }
 
+inline void to_proto(const control_grpc::CanLatestResult& in, v1::GetCanLatestReply& out)
+{
+    to_proto(in.retention, *out.mutable_retention());
+    for (const std::string& net : in.can_networks)
+    {
+        out.add_networks(net);
+    }
+    for (const auto& e : in.entries)
+    {
+        auto* p = out.add_entries();
+        auto* f = p->mutable_latest();
+        f->set_seq(e.latest.seq);
+        f->set_at_ns(e.latest.at_ns);
+        f->set_net_idx(e.latest.net_idx);
+        f->set_id(e.latest.id);
+        f->set_flags(e.latest.flags);
+        f->set_dlc(e.latest.dlc);
+        if (e.latest.data_len > 0)
+        {
+            f->set_data(reinterpret_cast<const char*>(e.latest.data.data()), e.latest.data_len);
+        }
+        if (e.prev_data.has_value())
+        {
+            if (e.prev_data->empty())
+            {
+                p->set_prev_data("", 0);
+            }
+            else
+            {
+                p->set_prev_data(reinterpret_cast<const char*>(e.prev_data->data()), e.prev_data->size());
+            }
+        }
+        if (e.prev_dlc.has_value())
+        {
+            p->set_prev_dlc(static_cast<std::uint32_t>(*e.prev_dlc));
+        }
+        p->set_count(e.count);
+        if (e.last_interval_ns.has_value())
+        {
+            p->set_last_interval_ns(*e.last_interval_ns);
+        }
+        if (e.last_at_ns.has_value())
+        {
+            p->set_last_at_ns(*e.last_at_ns);
+        }
+    }
+    out.set_overflow(in.overflow);
+}
+
 } // namespace vehicle_sil::control_grpc::detail

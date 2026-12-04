@@ -2297,25 +2297,27 @@ class Timeline:
                 if len(by_key) >= max_keys:
                     overflow += 1
                     continue
-                by_key[key] = [seq, fr, None, 1, None, finite_at_ms]
+                by_key[key] = [seq, fr, None, None, 1, None, finite_at_ms]
             else:
                 existing[2] = existing[1]["data"]
+                existing[3] = int(existing[1]["dlc"])
                 existing[0] = seq
                 existing[1] = fr
-                existing[3] += 1
+                existing[4] += 1
                 if finite_at_ms is not None:
-                    if existing[5] is not None:
-                        existing[4] = finite_at_ms - existing[5]
-                    existing[5] = finite_at_ms
+                    if existing[6] is not None:
+                        existing[5] = finite_at_ms - existing[6]
+                    existing[6] = finite_at_ms
 
         entries_out: list[dict[str, Any]] = []
-        for seq, fr, prev_data, count, last_interval_ms, last_at_ms in by_key.values():
+        for seq, fr, prev_data, prev_dlc, count, last_interval_ms, last_at_ms in by_key.values():
             item = _copy_can_frame(fr)
             item["seq"] = seq
             item["at_ns"] = int(round(fr["at_ms"] * 1_000_000)) if _is_finite_number(fr["at_ms"]) else None
             entries_out.append({
                 "latest": item,
                 "prev_data": None if prev_data is None else str(prev_data).upper(),
+                "prev_dlc": prev_dlc,
                 "count": count,
                 "last_interval_ms": last_interval_ms,
                 "last_at_ms": last_at_ms,

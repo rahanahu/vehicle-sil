@@ -473,6 +473,7 @@ class CanBucketsResponse(ContractModel):
 class CanLatestApiEntry(ContractModel):
     latest: CanQueryFrameItem
     prev_data: StrictStr | None
+    prev_dlc: CanDlc | None = None
     count: PosInt
     last_interval_ms: FiniteNumber | None
     last_at_ms: NonNegFiniteNumber | None

@@ -48,6 +48,7 @@ from vehicle_sil_control.grpc_helpers import (
     build_can_filter_proto as _build_can_filter_proto,
     can_buckets_from_proto as _can_buckets_from_proto,
     can_frames_from_proto as _can_frames_from_proto,
+    can_latest_from_proto as _can_latest_from_proto,
     can_summary_from_proto as _can_summary_from_proto,
     check_loopback_address as check_address,
     credentials_file,
@@ -389,6 +390,21 @@ class GrpcSource:
             req.after_seq = after_seq
         reply = await self._unary(method, req, timeout_s, unimplemented=None)
         return None if reply is None else _can_buckets_from_proto(reply, req_from_ns=from_ns, req_to_ns=to_ns)
+
+    async def can_latest(
+        self,
+        *,
+        max_keys: int = 4096,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Compute live CAN latest-per-ID summary across the retained ring, or None if unsupported."""
+        method = getattr(self._stub, "GetCanLatest", None)
+        req_cls = getattr(self._pb, "GetCanLatestRequest", None)
+        if method is None or req_cls is None:
+            return None
+        req = req_cls(max_keys=max_keys)
+        reply = await self._unary(method, req, timeout_s, unimplemented=None)
+        return None if reply is None else _can_latest_from_proto(reply)
 
     _NO_DEFAULT = object()
 

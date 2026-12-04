@@ -541,6 +541,26 @@ message GetCanBucketsReply {
   uint32 skipped_chunks = 7;
 }
 
+message CanLatestEntry {
+  CanFrameRecord latest = 1;
+  optional bytes prev_data = 2;
+  optional uint32 prev_dlc = 3;
+  uint64 count = 4;
+  optional sint64 last_interval_ns = 5;
+  optional sint64 last_at_ns = 6;
+}
+
+message GetCanLatestRequest {
+  optional uint32 max_keys = 1; // unset: server default (4096); must be in 1..65536 when set
+}
+
+message GetCanLatestReply {
+  CanRetention retention = 1;
+  repeated string networks = 2;
+  repeated CanLatestEntry entries = 3; // in first-seen (network, extended, id) insertion order
+  uint64 overflow = 4;
+}
+
 // Clients (GUI, CLI, Python) talk to the control server through this service.
 //
 // A server may refuse the calls that change the simulation (Write, ForgetPeer, Pause, Resume,
@@ -579,4 +599,5 @@ service ControlService {
   rpc GetCanSummary(GetCanSummaryRequest) returns (GetCanSummaryReply);
   rpc QueryCanFrames(QueryCanFramesRequest) returns (QueryCanFramesReply);
   rpc GetCanBuckets(GetCanBucketsRequest) returns (GetCanBucketsReply);
+  rpc GetCanLatest(GetCanLatestRequest) returns (GetCanLatestReply);
 }

@@ -154,13 +154,18 @@ export function diffCanPayloadHex(
 export function buildCanLatestEntry(params: {
   latestFrame: CanFrame;
   prevDataHex: string | null;
+  prevDlc?: number | null;
   count: number;
   lastIntervalMs: number | null;
   lastAtMs: number | null;
 }): CanLatestEntry {
   const currClean = normalizeCompactHex(params.latestFrame.dataHex);
   const prevClean = params.prevDataHex === null ? null : normalizeCompactHex(params.prevDataHex);
-  const diff = diffCanPayloadHex(currClean, prevClean, false);
+  const dlcChanged =
+    params.prevDlc !== undefined &&
+    params.prevDlc !== null &&
+    params.prevDlc !== params.latestFrame.dlc;
+  const diff = diffCanPayloadHex(currClean, prevClean, dlcChanged);
   return {
     key: latestKey(params.latestFrame),
     latestFrame: params.latestFrame,

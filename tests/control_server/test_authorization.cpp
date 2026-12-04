@@ -108,6 +108,7 @@ const std::map<std::string, Expected>& expected()
         {"/vehicle_sil.control.v1.ControlService/GetCanSummary", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/QueryCanFrames", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/GetCanBuckets", {Role::Viewer, false}},
+        {"/vehicle_sil.control.v1.ControlService/GetCanLatest", {Role::Viewer, false}},
     };
     return table;
 }
@@ -213,6 +214,7 @@ std::map<std::string, Call> calls()
     m[p + "GetCanSummary"] = unary<v1::GetCanSummaryRequest, v1::GetCanSummaryReply>(&S::GetCanSummary);
     m[p + "QueryCanFrames"] = unary<v1::QueryCanFramesRequest, v1::QueryCanFramesReply>(&S::QueryCanFrames);
     m[p + "GetCanBuckets"] = unary<v1::GetCanBucketsRequest, v1::GetCanBucketsReply>(&S::GetCanBuckets);
+    m[p + "GetCanLatest"] = unary<v1::GetCanLatestRequest, v1::GetCanLatestReply>(&S::GetCanLatest);
     m[p + "Watch"] = [](grpc::Channel& channel, Caller c) {
         auto stub = v1::ControlService::NewStub(std::shared_ptr<grpc::Channel>(&channel, [](grpc::Channel*) {}));
         grpc::ClientContext context;
@@ -275,15 +277,25 @@ TEST_CASE(control_server_allows_and_audits_every_rpc_by_role)
     const auto table = calls();
     for (const Caller c : {Caller::None, Caller::Unknown, Caller::Viewer, Caller::Operator, Caller::Admin, Caller::Anyone})
     {
-        // A server per caller: at most 16 refused calls, below the audit's thinning (20 a second).
-        Server server(c != Caller::Anyone);
+        // Rotate the server before 20 refused calls so audit thinning (20/s) never suppresses a line.
+        auto server = std::make_unique<Server>(c != Caller::Anyone);
+        std::size_t refused_on_server = 0;
         for (const auto& [method, call] : table)
         {
+            if (refused_on_server >= 15)
+            {
+                server = std::make_unique<Server>(c != Caller::Anyone);
+                refused_on_server = 0;
+            }
             const auto& rule = expected().at(method);
-            const auto before = server.lines();
-            const auto status = call(*server.channel, c);
+            const auto before = server->lines();
+            const auto status = call(*server->channel, c);
             const bool allowed = !refused(status);
-            const bool audited = server.lines() > before;
+            if (!allowed)
+            {
+                ++refused_on_server;
+            }
+            const bool audited = server->lines() > before;
             const bool want_allowed = may(c, rule.need);
             const bool want_audited = !want_allowed || rule.audited;
             if (allowed != want_allowed || audited != want_audited)

@@ -504,17 +504,22 @@
 
   @if (hasServerRingLog() && serverRetention(); as retention) {
     @if (retention.dropped_frames > 0) {
-      <p class="pad mb2 banner t-ter" role="status" data-testid="can-retention-evicted">
+      <p
+        class="pad mb2 banner t-ter"
+        role="status"
+        data-testid="can-retention-evicted"
+        [attr.data-eviction-kind]="'recording-ring'"
+      >
         @if (retentionOldestMs(); as oldestMs) {
-          <ng-container i18n
-            >リングバッファ容量上限のため、古いフレーム
-            {{ retention.dropped_frames }} 件を押し出しました（保持開始:
+          <ng-container i18n="@@canRetentionEvictedWithOldest"
+            >記録リング容量上限のため、古いフレーム
+            {{ retention.dropped_frames }} 件が記録から押し出されました（保持開始:
             {{ formatTime(oldestMs) }} ms）。</ng-container
           >
         } @else {
-          <ng-container i18n
-            >リングバッファ容量上限のため、古いフレーム
-            {{ retention.dropped_frames }} 件を押し出しました。</ng-container
+          <ng-container i18n="@@canRetentionEvicted"
+            >記録リング容量上限のため、古いフレーム
+            {{ retention.dropped_frames }} 件が記録から押し出されました。</ng-container
           >
         }
       </p>
@@ -559,15 +564,45 @@
       (jump)="jumpToBucketMs($event)"
     />
   }
-  @if (!isReplay() && snapshot().clientEvicted > 0) {
-    <p class="sub mb2" data-testid="can-client-evicted" i18n>
-      表示バッファ上限のため、古いフレーム {{ snapshot().clientEvicted }} 件を押し出しました。
-    </p>
+  @if (!isReplay() && liveWindowOmitted() > 0 && !isScrollback()) {
+    @if (hasServerRingLog() && serverRetention()?.dropped_frames === 0) {
+      <p
+        class="sub mb2"
+        data-testid="can-client-evicted"
+        [attr.data-eviction-kind]="'display-window'"
+        i18n="@@canLiveWindowOmittedRetained"
+      >
+        ライブ表示ウィンドウ（最大 4,000 件）外の古いフレーム
+        {{ liveWindowOmitted() }} 件は記録リングに保持されています（スクロールバックおよび ID
+        別最新値に反映）。
+      </p>
+    } @else if (hasServerRingLog()) {
+      <p
+        class="sub mb2"
+        data-testid="can-client-evicted"
+        [attr.data-eviction-kind]="'display-window'"
+        i18n="@@canLiveWindowOmittedRing"
+      >
+        ライブ表示ウィンドウ（最大 4,000 件）から古いフレーム
+        {{ liveWindowOmitted() }} 件が外れています（保持分はスクロールバックおよび ID
+        別最新値で確認可能）。
+      </p>
+    } @else {
+      <p
+        class="sub mb2"
+        data-testid="can-client-evicted"
+        [attr.data-eviction-kind]="'client-buffer'"
+        i18n="@@canClientBufferEvicted"
+      >
+        表示バッファ上限（4,000 件）のため、古いフレーム
+        {{ liveWindowOmitted() }} 件を押し出しました。
+      </p>
+    }
   }
-  @if (!isReplay() && snapshot().latestOverflow > 0) {
-    <p class="sub mb2" data-testid="can-latest-overflow" i18n>
-      ユニーク CAN ID 上限のため、新規 {{ snapshot().latestOverflow }} 件の ID
-      を追加せず維持しています。
+  @if (effectiveLatestOverflow() > 0) {
+    <p class="sub mb2" data-testid="can-latest-overflow" i18n="@@canLatestOverflowFrames">
+      ユニーク CAN ID 上限に達したため、未登録 ID のフレーム
+      {{ effectiveLatestOverflow() }} 件を集計から除外しました（登録済み ID の更新は継続）。
     </p>
   }
 
@@ -754,6 +789,36 @@
         }
       </span>
 
+      @if (viewKind() === 'latest' && latestScopeKind(); as scope) {
+        <span
+          class="pill"
+          [class.t-sec]="scope === 'ring-full'"
+          [class.t-ter]="scope !== 'ring-full'"
+          data-testid="can-latest-scope"
+          [attr.data-scope]="scope"
+        >
+          @switch (scope) {
+            @case ('ring-full') {
+              <ng-container i18n="@@canLatestScopeRingFull">対象: 保持リング全体</ng-container>
+            }
+            @case ('ring-evicted') {
+              <ng-container i18n="@@canLatestScopeRingEvicted"
+                >対象: 保持リング範囲（押し出し後）</ng-container
+              >
+            }
+            @case ('ws-tail') {
+              <ng-container i18n="@@canLatestScopeWsTail"
+                >対象: ライブ受信末尾（最大 4,000 件）</ng-container
+              >
+            }
+            @case ('inline-timeline') {
+              <ng-container i18n="@@canLatestScopeInlineTimeline"
+                >対象: タイムライン内フレームのみ</ng-container
+              >
+            }
+          }
+        </span>
+      }
       @if (viewKind() === 'trace') {
         @if (hiddenEarlierCount() > 0) {
           <span class="row" data-testid="can-window-controls">

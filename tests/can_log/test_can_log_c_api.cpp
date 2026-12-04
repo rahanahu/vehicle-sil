@@ -779,3 +779,89 @@ TEST_CASE(c_api_concurrent_multithread_reads)
     vsl_can_log_reader_destroy(reader);
     CHECK(!failed.load());
 }
+
+TEST_CASE(latest_1x_0x123_plus_4999x_0x456_fixed_time_and_small_ring_eviction)
+{
+    TempDirGuard tmp{unique_temp_dir("latest_0x123_0x456")};
+    constexpr std::int64_t kFixedAtNs = 25'000'000LL; // 25.0 ms
+
+    // 1. Full retention: 1 frame of 0x123 followed by 4,999 frames of 0x456 at fixed virtual time.
+    CanRingOptions full_opts;
+    full_opts.max_bytes = 16 * 1024 * 1024;
+    full_opts.chunk_target_bytes = 4096;
+    CanRingLog full_ring({"CAN0"}, full_opts);
+
+    const std::array<std::uint8_t, 4> payload_123{0x12, 0x34, 0x56, 0x78};
+    CHECK_EQ(full_ring.append(from_ns(kFixedAtNs), 0, 0x123u, false, false, false, 4, payload_123), 1u);
+    for (std::size_t i = 0; i < 4999; ++i)
+    {
+        const std::uint16_t seq_tail = static_cast<std::uint16_t>(i + 1u);
+        const std::array<std::uint8_t, 4> payload_456{
+            0x45, 0x60, static_cast<std::uint8_t>((seq_tail >> 8) & 0xFFu), static_cast<std::uint8_t>(seq_tail & 0xFFu)};
+        CHECK_EQ(full_ring.append(from_ns(kFixedAtNs), 0, 0x456u, false, false, false, 4, payload_456),
+                 static_cast<std::uint64_t>(i + 2u));
+    }
+
+    const CanLatestResult live_full = full_ring.latest();
+    CHECK_EQ(live_full.retention.total_frames, 5000u);
+    CHECK_EQ(live_full.retention.retained_frames, 5000u);
+    CHECK_EQ(live_full.retention.dropped_frames, 0u);
+    CHECK_EQ(live_full.entries.size(), 2u);
+    if (live_full.entries.size() != 2u)
+    {
+        return;
+    }
+    CHECK_EQ(live_full.entries[0].latest.id, 0x123u);
+    CHECK_EQ(live_full.entries[0].count, 1u);
+    CHECK_EQ(live_full.entries[0].latest.at_ns, kFixedAtNs);
+    CHECK(!live_full.entries[0].prev_data.has_value());
+    CHECK(!live_full.entries[0].prev_dlc.has_value());
+    CHECK_EQ(live_full.entries[1].latest.id, 0x456u);
+    CHECK_EQ(live_full.entries[1].count, 4999u);
+    CHECK_EQ(live_full.entries[1].latest.at_ns, kFixedAtNs);
+    CHECK(live_full.entries[1].last_interval_ns == std::optional<std::int64_t>{0});
+    CHECK(live_full.entries[1].prev_dlc == std::optional<std::uint8_t>{4});
+    CHECK_EQ(live_full.entries[1].latest.data[2], static_cast<std::uint8_t>((4999u >> 8) & 0xFFu));
+    CHECK_EQ(live_full.entries[1].latest.data[3], static_cast<std::uint8_t>(4999u & 0xFFu));
+
+    full_ring.close();
+    const fs::path full_path = tmp.dir / "full5000.canlog";
+    CHECK(full_ring.write_file(full_path).empty());
+    CanLogFileReader file_reader;
+    CHECK(file_reader.open(full_path).empty());
+    const CanLatestResult saved_full = file_reader.latest();
+
+    vsl_can_log_reader* c_reader = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&c_reader), VSL_CAN_LOG_OK);
+    const std::string utf8 = path_to_utf8(full_path);
+    CHECK_EQ(vsl_can_log_reader_open(c_reader, utf8.c_str()), VSL_CAN_LOG_OK);
+    vsl_can_latest_result c_full{};
+    CHECK_EQ(vsl_can_log_reader_latest(c_reader, 4096, &c_full), VSL_CAN_LOG_OK);
+    assert_latest_parity(live_full, saved_full, c_full);
+    vsl_can_log_latest_result_free(&c_full);
+    vsl_can_log_reader_destroy(c_reader);
+
+    // 2. Small-ring eviction: min max_bytes (64 KiB) with 64-byte FD frames forces recording-level eviction,
+    // dropping the early 0x123 frame and reporting dropped_frames > 0.
+    CanRingOptions small_opts;
+    small_opts.max_bytes = kMinCanMaxBytes; // 64 KiB
+    small_opts.chunk_target_bytes = 4096;
+    CanRingLog small_ring({"CAN0"}, small_opts);
+    CHECK_EQ(small_ring.append(from_ns(1'000'000LL), 0, 0x123u, false, false, false, 4, payload_123), 1u);
+    std::array<std::uint8_t, 64> fd_payload{};
+    fd_payload.fill(0xAB);
+    for (std::size_t i = 0; i < 2000; ++i)
+    {
+        small_ring.append(from_ns(static_cast<std::int64_t>((i + 2) * 1'000'000LL)), 0, 0x456u, false, false, true, 15,
+                          fd_payload);
+    }
+    const CanLatestResult evicted = small_ring.latest();
+    CHECK(evicted.retention.dropped_frames > 0u);
+    CHECK(evicted.retention.retained_frames < evicted.retention.total_frames);
+    CHECK_EQ(evicted.entries.size(), 1u);
+    if (evicted.entries.size() == 1u)
+    {
+        CHECK_EQ(evicted.entries[0].latest.id, 0x456u);
+        CHECK_EQ(evicted.entries[0].count, evicted.retention.retained_frames);
+    }
+}

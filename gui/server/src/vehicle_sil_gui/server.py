@@ -232,6 +232,7 @@ API_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/api/runs/{run_id}/can/latest", "get_run_can_latest", "getRunCanLatest",
               "Get per-(network, extended, id) latest CAN frame summary across a run's retained recording",
               tags=("artifacts",), path_params=("run_id",),
+              optional_query_params=("max_keys",),
               response_model=CanLatestResponse,
               error_statuses=(400, 401, 403, 404, 500)),
     RouteSpec("GET", "/api/can-monitor", "get_can_monitor", "getCanMonitor",
@@ -589,7 +590,7 @@ class GuiServer:
         return web.json_response(await self.runs.get_can_buckets(request.match_info["run_id"], request.query))
 
     async def get_run_can_latest(self, request: web.Request) -> web.Response:
-        return web.json_response(await self.runs.get_can_latest(request.match_info["run_id"]))
+        return web.json_response(await self.runs.get_can_latest(request.match_info["run_id"], request.query))
 
     async def get_can_monitor(self, request: web.Request) -> web.Response:
         return web.json_response(self.can_monitor.response_payload())

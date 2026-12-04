@@ -73,11 +73,11 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 
 | Name | Location |
 |---|---|
-| `ControlServer`, `CanQuerySource` (`GetCanSummary`, `QueryCanFrames`, `GetCanBuckets`) | `control_grpc/server.hpp`, `src/control_service.cpp`, `src/auth.cpp` |
+| `ControlServer`, `CanQuerySource` (`GetCanSummary`, `QueryCanFrames`, `GetCanBuckets`, `GetCanLatest`) | `control_grpc/server.hpp`, `src/control_service.cpp`, `src/auth.cpp` |
 | Python SDK package (`dependencies = []`, `python -S` safe) | `python/pyproject.toml` |
 | Type-safe simulation time (`SimTime`, `ms`, `s`, `ns`, stdlib-only) | `python/vehicle_sil_control/sim_time.py` |
 | Config/scenario check wrapper over `vehicle_sil_launch check --json` (`check_config`, `CheckResult`, stdlib-only) | `python/vehicle_sil_control/check.py` |
-| Python client (`Control`, `WriteError`, `StepUntilResult`, high-level stepping/write helpers, CAN queries `can_summary()` / `query_can_frames()` / `can_buckets()`) | `python/vehicle_sil_control/client.py` |
+| Python client (`Control`, `WriteError`, `StepUntilResult`, high-level stepping/write helpers, CAN queries `can_summary()` / `query_can_frames()` / `can_buckets()` / `can_latest()`) | `python/vehicle_sil_control/client.py` |
 | Pure Events v4 protocol constants (`REASON_SCENARIOS_NOT_ALLOWED`, `REASON_SCENARIO_BUSY`, `REASON_SCENARIO_CHECK_FAILED`), request-file serialization, and NDJSON command builders (`serve_run_scenario_payload`, `serve_run_scenario_command`) (shared with `gui/server`) | `python/vehicle_sil_control/protocol.py` |
 | Lazy gRPC stub discovery, metadata, redaction, error and proto conversion helpers (shared with `gui/server`) | `python/vehicle_sil_control/grpc_helpers.py` |
 | 1-run helper over `vehicle_sil_launch serve --once` (`Launch`, including `allow_scenarios`, `run_scenario()`, `wait_scenario()`, `can_max_bytes`) | `python/vehicle_sil_control/launcher.py` |

@@ -631,10 +631,17 @@ class LaunchedTest(unittest.TestCase):
                 self.assertEqual(zero["items"], [])
                 self.assertTrue(zero["has_more"])
 
-                # Live gRPC buckets
+                # Live gRPC buckets & latest
                 live_bk = c.can_buckets(bucket_count=5)
                 self.assertEqual(len(live_bk["buckets"]), 5)
                 self.assertEqual(sum(b["count"] for b in live_bk["buckets"]), ret["retained_frames"])
+                live_lat = c.can_latest()
+                self.assertGreaterEqual(len(live_lat["entries"]), 1)
+                self.assertEqual(
+                    sum(e["count"] for e in live_lat["entries"]),
+                    live_lat["retention"]["retained_frames"],
+                )
+                self.assertIn("prev_dlc", live_lat["entries"][0])
 
                 # Resume to stop_at_ms=250 so C++ flushes & closes the .canlog sidecar
                 c.sim.resume()
@@ -1509,6 +1516,9 @@ class ClientSdkUnitTest(unittest.TestCase):
         self.assertEqual((breq.from_ns, breq.to_ns, breq.bucket_count, breq.exact), (1_000, 9_000, 10, True))
         self.assertEqual(list(breq.filter.pgns), [0xF004])
 
+        lreq = client._build_can_latest_request(pb, max_keys=256)
+        self.assertEqual(lreq.max_keys, 256)
+
         for bad in (
             lambda: client._build_can_query_request(pb, direction="sideways"),
             lambda: client._build_can_query_request(pb, limit=-1),
@@ -1517,6 +1527,9 @@ class ClientSdkUnitTest(unittest.TestCase):
             lambda: client._build_can_query_request(pb, from_ns=10, from_ms=1.0),
             lambda: client._build_can_buckets_request(pb, bucket_count=0),
             lambda: client._build_can_buckets_request(pb, bucket_count=501),
+            lambda: client._build_can_latest_request(pb, max_keys=0),
+            lambda: client._build_can_latest_request(pb, max_keys=65537),
+            lambda: client._build_can_latest_request(pb, max_keys=True),
         ):
             with self.assertRaises(ValueError):
                 bad()

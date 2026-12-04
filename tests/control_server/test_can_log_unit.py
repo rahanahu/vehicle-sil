@@ -1646,9 +1646,11 @@ class CanLogUnitTest(unittest.TestCase):
                 self.assertEqual(r_edge.latest_backend, "native_c_abi")
                 default_lat = r_edge.latest()
                 for entry in default_lat["entries"]:
+                    self.assertIn("prev_dlc", entry)
+                without_dlc = r_edge.latest(include_prev_dlc=False)
+                for entry in without_dlc["entries"]:
                     self.assertNotIn("prev_dlc", entry)
-                with_dlc = r_edge.latest(include_prev_dlc=True)
-                e_rtr, e_untimed, e_prec = with_dlc["entries"]
+                e_rtr, e_untimed, e_prec = default_lat["entries"]
                 self.assertEqual(e_rtr["prev_data"], "")
                 self.assertEqual(e_rtr["prev_dlc"], 3)
                 self.assertEqual(e_rtr["latest"]["dlc"], 7)

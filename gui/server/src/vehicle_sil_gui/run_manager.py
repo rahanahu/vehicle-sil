@@ -25,7 +25,14 @@ from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
-from .can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits, CanTraceStore, parse_can_query_params
+from .can_trace import (
+    CAN_LIMITS,
+    CAN_LIVE_FEATURE,
+    CanLimits,
+    CanTraceStore,
+    parse_can_latest_params,
+    parse_can_query_params,
+)
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
 from .contracts import PrepareRequest, RunRequest, StopSessionRequest
 from .hub import Hub, encode
@@ -473,16 +480,20 @@ class RunManager:
             from_trace=lambda trace, provisional: trace.buckets(**params, provisional_ring_log=provisional),
         )
 
-    async def get_can_latest(self, run_id: str) -> dict[str, Any]:
-        """Computes per-`(network, extended, id)` latest CAN frame summary for ``run_id`` (.canlog -> fallback)."""
+    async def get_can_latest(self, run_id: str, raw_query: Any = None) -> dict[str, Any]:
+        """Computes per-`(network, extended, id)` latest CAN frame summary for ``run_id`` (live RPC -> .canlog -> fallback)."""
         if not run_id:
             raise Refused(400, "invalid-field", "run_id must be a non-empty string")
+        try:
+            params = parse_can_latest_params(raw_query or {})
+        except ValueError as exc:
+            raise Refused(400, "invalid-field", str(exc)) from None
         return await self._query_can_run(
             run_id,
             op="latest",
-            rpc_method=None,
-            params={},
-            from_trace=lambda trace, provisional: trace.latest(provisional_ring_log=provisional),
+            rpc_method="can_latest",
+            params=params,
+            from_trace=lambda trace, provisional: trace.latest(**params, provisional_ring_log=provisional),
         )
 
     # ------------------------------------------------------------ prepare, start, stop, time, write

@@ -1058,6 +1058,9 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
                 "api/runs/{rid}/can/frames?can_id=not_hex",
                 "api/runs/{rid}/can/frames?fd=maybe",
                 "api/runs/{rid}/can/buckets?bucket_count=5000",
+                "api/runs/{rid}/can/latest?max_keys=0",
+                "api/runs/{rid}/can/latest?max_keys=70000",
+                "api/runs/{rid}/can/latest?max_keys=1&max_keys=2",
             ):
                 st_q, body_q = await g.client.get(bad_qs.format(rid=rid1))
                 assert st_q == 400 and body_q["error"]["code"] == "invalid-field", (bad_qs, st_q, body_q)
@@ -1096,6 +1099,14 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
                         "buckets": [], "approximate": False, "complete": True, "cursor_seq": None,
                     }
 
+                async def can_latest(self, **kwargs) -> dict:
+                    assert kwargs.get("max_keys", 4096) == 64 and kwargs["timeout_s"] > 0
+                    return {
+                        "retention": fake_ret,
+                        "entries": [],
+                        "overflow": 3,
+                    }
+
                 async def close(self) -> None:
                     return None
 
@@ -1109,6 +1120,9 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
                 assert st_lf == 200
                 st_lb, body_lb = await g.client.get(f"api/runs/{rid1}/can/buckets?bucket_count=4")
                 assert st_lb == 200 and body_lb["from_ms"] == 100.0
+                st_ll, body_ll = await g.client.get(f"api/runs/{rid1}/can/latest?max_keys=64")
+                assert st_ll == 200 and body_ll["retention"]["total_frames"] == 999 and body_ll["overflow"] == 3
+                C.CanLatestResponse.model_validate(body_ll)
             finally:
                 active.variables.source = None
 
@@ -1774,7 +1788,7 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
                 async def _pause_and_fail(self) -> dict:
                     nonlocal rpc_entered
                     rpc_entered += 1
-                    if rpc_entered == 3:
+                    if rpc_entered == 4:
                         rpc_all_entered.set()
                     await asyncio.wait_for(rpc_release.wait(), timeout=scaled(10.0))
                     raise RuntimeError("Run A control server closed")
@@ -1786,6 +1800,9 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
                     return await self._pause_and_fail()
 
                 async def can_buckets(self, **kwargs) -> dict:
+                    return await self._pause_and_fail()
+
+                async def can_latest(self, **kwargs) -> dict:
                     return await self._pause_and_fail()
 
                 async def close(self) -> None:
@@ -1813,6 +1830,11 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
                     b_rpc_called = True
                     raise AssertionError("Run A request must never invoke Run B live RPC")
 
+                async def can_latest(self, **kwargs) -> dict:
+                    nonlocal b_rpc_called
+                    b_rpc_called = True
+                    raise AssertionError("Run A request must never invoke Run B live RPC")
+
                 async def close(self) -> None:
                     return None
 
@@ -1822,6 +1844,7 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
                 t_sum = asyncio.create_task(g.client.get(f"api/runs/{rid_a}/can/summary"))
                 t_frm = asyncio.create_task(g.client.get(f"api/runs/{rid_a}/can/frames"))
                 t_bkt = asyncio.create_task(g.client.get(f"api/runs/{rid_a}/can/buckets?bucket_count=2"))
+                t_lat = asyncio.create_task(g.client.get(f"api/runs/{rid_a}/can/latest"))
                 await asyncio.wait_for(rpc_all_entered.wait(), timeout=scaled(5.0))
 
                 # Finish Run A and start Run B while Run A's live RPC calls are suspended.
@@ -1855,7 +1878,9 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
             finally:
                 rpc_release.set()
 
-            (st_sum, body_sum), (st_frm, body_frm), (st_bkt, body_bkt) = await asyncio.gather(t_sum, t_frm, t_bkt)
+            (st_sum, body_sum), (st_frm, body_frm), (st_bkt, body_bkt), (st_lat, body_lat) = await asyncio.gather(
+                t_sum, t_frm, t_bkt, t_lat
+            )
             assert b_rpc_called is False
 
             assert st_sum == 200, body_sum
@@ -1871,6 +1896,12 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
             C.CanBucketsResponse.model_validate(body_bkt)
             assert body_bkt["from_ms"] == 5.0 and body_bkt["to_ms"] == 5.0
             assert sum(b["count"] for b in body_bkt["buckets"]) == 1
+
+            assert st_lat == 200, body_lat
+            C.CanLatestResponse.model_validate(body_lat)
+            assert [(it["latest"]["network"], it["latest"]["id"], it["count"], it["prev_dlc"]) for it in body_lat["entries"]] == [
+                ("CAN_A", 0x111, 1, None)
+            ]
 
             if g.server.runs.current is not None:
                 g.server.runs.current.variables.source = None

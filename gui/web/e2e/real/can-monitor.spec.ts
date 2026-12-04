@@ -363,3 +363,156 @@ test('attaches to a standalone external SIL Kit simulation via /can without a Ru
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('real 5,000-frame live Latest view (1x 0x123 + 4,999x 0x456) and small-ring recording eviction vs 4k display window', async ({
+  page,
+}) => {
+  const launcher = process.env['VEHICLE_SIL_GUI_LAUNCHER'];
+  const e2eRoot = process.env['VEHICLE_SIL_GUI_E2E_ROOT'];
+  test.skip(
+    !launcher || !e2eRoot,
+    'requires VEHICLE_SIL_GUI_LAUNCHER and VEHICLE_SIL_GUI_E2E_ROOT',
+  );
+  const buildRoot = resolve(dirname(launcher!), '../..');
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const peerExe = join(buildRoot, 'tests', 'launch', `silkit_can_demo_peer${exe}`);
+  test.skip(!existsSync(peerExe), 'requires built silkit_can_demo_peer');
+
+  const burst5kFile = join(e2eRoot!, 'burst_5000_e2e.yaml');
+  const burstEvictFile = join(e2eRoot!, 'burst_evict_e2e.yaml');
+  const peerPosix = peerExe.replace(/\\/g, '/');
+  writeFileSync(
+    burst5kFile,
+    `vehicle_sil_simulation: 2\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: BurstWriter\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '10', '--burst-at-step-ms', '10', '--burst-seq', '0x123:1,0x456:4999']\n`,
+    'utf-8',
+  );
+  writeFileSync(
+    burstEvictFile,
+    `vehicle_sil_simulation: 2\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: EvictWriter\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '10', '--burst-at-step-ms', '10', '--burst-seq', '0x123:1,0x456:2000', '--burst-fd-64']\n`,
+    'utf-8',
+  );
+
+  const origin = new URL(page.url()).origin;
+  const headers = {
+    Authorization: `Bearer ${guiToken()}`,
+    Origin: origin,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. Start 5,000-frame full-retention run paused, step 20 ms so 1x 0x123 + 4,999x 0x456 sit in live C++ ring
+    const startRes = await page.request.post(`${origin}/api/run`, {
+      headers,
+      data: {
+        file: 'burst_5000_e2e.yaml',
+        start_paused: true,
+        stop_at_ms: 50,
+        speed: 'max',
+        record_can: true,
+        can_max_bytes: 16 * 1024 * 1024,
+      },
+    });
+    expect(startRes.ok()).toBe(true);
+    const { run_id: runId, instance } = (await startRes.json()) as {
+      run_id: string;
+      instance: string;
+    };
+
+    await expect
+      .poll(
+        async () => {
+          const s = await page.request.get(`${origin}/api/session`, { headers });
+          const body = (await s.json()) as {
+            session?: {
+              id?: string;
+              variables?: { state?: string };
+              launcher_state?: { allowed?: { step?: { ok?: boolean } } } | null;
+            };
+          };
+          return (
+            body.session?.id === runId &&
+            body.session?.variables?.state === 'ready' &&
+            body.session?.launcher_state?.allowed?.step?.ok === true
+          );
+        },
+        { timeout: RUN_TIMEOUT },
+      )
+      .toBe(true);
+
+    const stepRes = await page.request.post(`${origin}/api/time`, {
+      headers,
+      data: { command: 'step', ms: 20, id: 1, run_id: runId, instance },
+    });
+    expect(stepRes.ok()).toBe(true);
+
+    await page.goto(`/can#token=${guiToken()}`);
+    await expect(page.getByTestId('can-total-frames')).toContainText('5000', {
+      timeout: RUN_TIMEOUT,
+    });
+    // Full retention: NO recording ring eviction, while 4,000-frame live display window notice is shown
+    await expect(page.getByTestId('can-retention-evicted')).toHaveCount(0);
+    await expect(page.getByTestId('can-client-evicted')).toHaveAttribute(
+      'data-eviction-kind',
+      'display-window',
+    );
+
+    // Switch to Latest view while LIVE -> renders 0x123 (count=1) and 0x456 (count=4999) from live GetCanLatest!
+    await page.getByTestId('view-latest').click();
+    await expect(page.getByTestId('can-latest-scope')).toHaveAttribute('data-scope', 'ring-full');
+    const rows = page.getByTestId('can-latest-row');
+    await expect(rows).toHaveCount(2, { timeout: RUN_TIMEOUT });
+    await expect(rows.nth(0)).toContainText('0x123');
+    await expect(rows.nth(0).getByTestId('latest-count')).toHaveText('1');
+    await expect(rows.nth(0).getByTestId('latest-data').locator('.byte')).toHaveText([
+      '12',
+      '30',
+      '00',
+      '01',
+    ]);
+    await expect(rows.nth(1)).toContainText('0x456');
+    await expect(rows.nth(1).getByTestId('latest-count')).toHaveText('4999');
+    await expect(rows.nth(1).getByTestId('latest-data').locator('.byte')).toHaveText([
+      '45',
+      '60',
+      '13',
+      '87',
+    ]);
+
+    // Finish the 5,000-frame run
+    await page.request.post(`${origin}/api/time`, {
+      headers,
+      data: { command: 'resume', id: 2, run_id: runId, instance },
+    });
+    await expect(page.getByTestId('can-visibility-badge')).toContainText('終了', {
+      timeout: RUN_TIMEOUT,
+    });
+
+    // 2. Small-ring eviction run (can_max_bytes = 65,536) -> shows recording-ring eviction banner + ring-evicted scope
+    const evRes = await page.request.post(`${origin}/api/run`, {
+      headers,
+      data: {
+        file: 'burst_evict_e2e.yaml',
+        stop_at_ms: 40,
+        speed: 'max',
+        record_can: true,
+        can_max_bytes: 65_536,
+      },
+    });
+    expect(evRes.ok()).toBe(true);
+    await expect(page.getByTestId('can-retention-evicted')).toBeVisible({ timeout: RUN_TIMEOUT });
+    await expect(page.getByTestId('can-retention-evicted')).toHaveAttribute(
+      'data-eviction-kind',
+      'recording-ring',
+    );
+    await expect(page.getByTestId('can-latest-scope')).toHaveAttribute(
+      'data-scope',
+      'ring-evicted',
+    );
+    await expect(rows).toHaveCount(1, { timeout: RUN_TIMEOUT });
+    await expect(rows.nth(0)).toContainText('0x456');
+  } finally {
+    await stopIfRunning(page).catch(() => undefined);
+    rmSync(burst5kFile, { force: true });
+    rmSync(burstEvictFile, { force: true });
+  }
+});

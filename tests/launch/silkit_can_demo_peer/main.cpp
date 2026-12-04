@@ -59,6 +59,12 @@ enum class Mode
     CoordinatedSync,
 };
 
+struct BurstSegment
+{
+    std::uint32_t can_id = 0;
+    std::uint64_t count = 0;
+};
+
 struct Options
 {
     Role role = Role::Writer;
@@ -72,6 +78,9 @@ struct Options
     std::string silkit_config_path{};
     std::string summary_path{};
     bool stdin_control = false;
+    std::int64_t burst_at_step_ms = -1;
+    std::vector<BurstSegment> burst_segments{};
+    bool burst_fd_64 = false;
 };
 
 constexpr std::uint64_t kFnvOffsetBasis64 = 14695981039346656037ULL;
@@ -228,6 +237,39 @@ bool parse_args(int argc, char** argv, Options& opt)
         else if (arg == "--stdin-control")
         {
             opt.stdin_control = true;
+        }
+        else if (arg == "--burst-at-step-ms")
+        {
+            opt.burst_at_step_ms = parse_i64(need("--burst-at-step-ms"), "--burst-at-step-ms", 0, 60'000);
+        }
+        else if (arg == "--burst-seq")
+        {
+            const std::string spec = need("--burst-seq");
+            std::stringstream ss(spec);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                const auto colon = item.find(':');
+                if (colon == std::string::npos || colon == 0 || colon + 1 >= item.size())
+                {
+                    throw std::invalid_argument("invalid --burst-seq segment: " + item);
+                }
+                const unsigned long cid = std::stoul(item.substr(0, colon), nullptr, 0);
+                const unsigned long long cnt = std::stoull(item.substr(colon + 1), nullptr, 10);
+                if (cid > 0x7FFu || cnt == 0 || cnt > 100'000ULL)
+                {
+                    throw std::invalid_argument("--burst-seq segment out of range: " + item);
+                }
+                opt.burst_segments.push_back(BurstSegment{static_cast<std::uint32_t>(cid), static_cast<std::uint64_t>(cnt)});
+            }
+            if (opt.burst_segments.empty())
+            {
+                throw std::invalid_argument("--burst-seq must contain at least one <id>:<count> segment");
+            }
+        }
+        else if (arg == "--burst-fd-64")
+        {
+            opt.burst_fd_64 = true;
         }
         else if (arg == "--help" || arg == "-h")
         {
@@ -536,6 +578,61 @@ int main(int argc, char** argv)
                         stop_sent_to_lifecycle = true;
                         print_line("STOPPING " + std::to_string(tx_sent.load(std::memory_order_acquire)));
                         lifecycle->Stop("stdin stop");
+                        ++steps;
+                        return;
+                    }
+
+                    if (!opt.burst_segments.empty())
+                    {
+                        const std::int64_t burst_ns =
+                            (opt.burst_at_step_ms >= 0 ? opt.burst_at_step_ms : 0) * 1'000'000LL;
+                        if (opt.role == Role::Writer && now_ns >= burst_ns &&
+                            tx_sent.load(std::memory_order_acquire) == 0u)
+                        {
+                            for (const auto& seg : opt.burst_segments)
+                            {
+                                for (std::uint64_t idx = 0; idx < seg.count; ++idx)
+                                {
+                                    const std::uint16_t seq_tail = static_cast<std::uint16_t>((idx + 1u) & 0xFFFFu);
+                                    sk_can::CanFrame frame{};
+                                    frame.canId = seg.can_id;
+                                    if (opt.burst_fd_64)
+                                    {
+                                        std::array<std::uint8_t, 64> fd_buf{};
+                                        fd_buf.fill(0xABu);
+                                        fd_buf[0] = static_cast<std::uint8_t>((seg.can_id >> 4u) & 0xFFu);
+                                        fd_buf[1] = static_cast<std::uint8_t>((seg.can_id & 0xFu) << 4u);
+                                        fd_buf[2] = static_cast<std::uint8_t>((seq_tail >> 8u) & 0xFFu);
+                                        fd_buf[3] = static_cast<std::uint8_t>(seq_tail & 0xFFu);
+                                        frame.flags = static_cast<sk_can::CanFrameFlagMask>(sk_can::CanFrameFlag::Fdf) |
+                                                      static_cast<sk_can::CanFrameFlagMask>(sk_can::CanFrameFlag::Brs);
+                                        frame.dlc = 15u;
+                                        frame.dataField =
+                                            SilKit::Util::Span<const std::uint8_t>(fd_buf.data(), fd_buf.size());
+                                        tx_hash = hash_frame(tx_hash, frame.canId, frame.flags, frame.dlc,
+                                                             fd_buf.data(), fd_buf.size());
+                                        can->SendFrame(frame);
+                                    }
+                                    else
+                                    {
+                                        const std::array<std::uint8_t, 4> std_buf{
+                                            static_cast<std::uint8_t>((seg.can_id >> 4u) & 0xFFu),
+                                            static_cast<std::uint8_t>((seg.can_id & 0xFu) << 4u),
+                                            static_cast<std::uint8_t>((seq_tail >> 8u) & 0xFFu),
+                                            static_cast<std::uint8_t>(seq_tail & 0xFFu),
+                                        };
+                                        frame.flags = 0;
+                                        frame.dlc = 4u;
+                                        frame.dataField =
+                                            SilKit::Util::Span<const std::uint8_t>(std_buf.data(), std_buf.size());
+                                        tx_hash = hash_frame(tx_hash, frame.canId, frame.flags, frame.dlc,
+                                                             std_buf.data(), std_buf.size());
+                                        can->SendFrame(frame);
+                                    }
+                                    tx_sent.fetch_add(1u, std::memory_order_acq_rel);
+                                }
+                            }
+                        }
                         ++steps;
                         return;
                     }

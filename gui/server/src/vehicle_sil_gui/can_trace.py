@@ -926,21 +926,23 @@ class CanTraceStore:
                 if len(by_key) >= max_keys:
                     overflow += 1
                     continue
-                by_key[key] = [entry, None, 1, None, finite_at_ms]
+                by_key[key] = [entry, None, None, 1, None, finite_at_ms]
             else:
                 existing[1] = existing[0][6]
+                existing[2] = int(existing[0][5])
                 existing[0] = entry
-                existing[2] += 1
+                existing[3] += 1
                 if finite_at_ms is not None:
-                    if existing[4] is not None:
-                        existing[3] = finite_at_ms - existing[4]
-                    existing[4] = finite_at_ms
+                    if existing[5] is not None:
+                        existing[4] = finite_at_ms - existing[5]
+                    existing[5] = finite_at_ms
 
         entries_out: list[dict[str, Any]] = []
-        for entry, prev_data_hex, count, last_interval_ms, last_at_ms in by_key.values():
+        for entry, prev_data_hex, prev_dlc, count, last_interval_ms, last_at_ms in by_key.values():
             entries_out.append({
                 "latest": self._entry_to_query_item(entry),
                 "prev_data": None if prev_data_hex is None else str(prev_data_hex).upper(),
+                "prev_dlc": prev_dlc,
                 "count": count,
                 "last_interval_ms": last_interval_ms,
                 "last_at_ms": last_at_ms,
@@ -1128,3 +1130,17 @@ def parse_can_query_params(
         params["before_seq"] = before_seq
         params["limit"] = limit
     return params
+
+
+def parse_can_latest_params(query: Any) -> dict[str, Any]:
+    """Parses and validates query parameters for `GET /api/runs/{run_id}/can/latest`."""
+    if hasattr(query, "getall"):
+        vals = list(query.getall("max_keys", []))
+    else:
+        val = query.get("max_keys")
+        vals = [] if val is None else ([val] if isinstance(val, str) else list(val))
+    if not vals:
+        return {}
+    if len(vals) > 1:
+        raise ValueError("max_keys may be given at most once")
+    return {"max_keys": _parse_int_param(vals[0], "max_keys", min_val=1, max_val=65536)}

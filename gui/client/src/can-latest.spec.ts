@@ -1,6 +1,11 @@
 import type { CanFrame } from './can';
 import { decodeJ1939Id, formatCanDataHex, formatCanIdHex } from './can-j1939';
-import { CanLatestAccumulator, aggregateCanLatest, isCanLatestStale } from './can-latest';
+import {
+  CanLatestAccumulator,
+  aggregateCanLatest,
+  buildCanLatestEntry,
+  isCanLatestStale,
+} from './can-latest';
 
 function makeFrame(
   overrides: Partial<CanFrame> & Pick<CanFrame, 'seq' | 'network' | 'id'>,
@@ -345,5 +350,40 @@ describe('can-latest', () => {
       expect(isCanLatestStale(staleCandidate, null, false)).toBe(false);
       expect(isCanLatestStale({ lastAtMs: null, lastIntervalMs: 20 }, 50_000, false)).toBe(false);
     });
+  });
+
+  it('buildCanLatestEntry propagates prevDlc DLC-only changes (such as RTR frames with empty payload) to lengthChanged and hasChanges', () => {
+    const rtrLatest = makeFrame({
+      seq: 2,
+      atMs: 15,
+      network: 'CAN0',
+      id: 0x321,
+      rtr: true,
+      dlc: 7,
+      dataHex: '',
+    });
+
+    const changed = buildCanLatestEntry({
+      latestFrame: rtrLatest,
+      prevDataHex: '',
+      prevDlc: 3,
+      count: 2,
+      lastIntervalMs: 5,
+      lastAtMs: 15,
+    });
+    expect(changed.lengthChanged).toBe(true);
+    expect(changed.hasChanges).toBe(true);
+    expect(changed.changedBytes).toEqual([]);
+
+    const unchanged = buildCanLatestEntry({
+      latestFrame: rtrLatest,
+      prevDataHex: '',
+      prevDlc: 7,
+      count: 2,
+      lastIntervalMs: 5,
+      lastAtMs: 15,
+    });
+    expect(unchanged.lengthChanged).toBe(false);
+    expect(unchanged.hasChanges).toBe(false);
   });
 });

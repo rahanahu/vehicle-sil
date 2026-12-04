@@ -22,6 +22,7 @@ from .grpc_helpers import (
     build_can_filter_proto,
     can_buckets_from_proto as _can_buckets_from_proto,
     can_frames_from_proto as _can_frames_from_proto,
+    can_latest_from_proto as _can_latest_from_proto,
     can_summary_from_proto as _can_summary_from_proto,
     enum_name as _enum_name,
     from_proto_value as _value,
@@ -1192,6 +1193,17 @@ class Control:
         reply = self._call(self._stub.GetCanBuckets, req, timeout=timeout)
         return _can_buckets_from_proto(reply, req_from_ns=eff_from_ns, req_to_ns=eff_to_ns)
 
+    def can_latest(
+        self,
+        *,
+        max_keys: int = 4096,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Return per-`(network, extended, id)` latest CAN frame summary from the live CAN ring buffer."""
+        req = _build_can_latest_request(pb, max_keys=max_keys)
+        reply = self._call(self._stub.GetCanLatest, req, timeout=timeout)
+        return _can_latest_from_proto(reply)
+
 
 def _build_can_filter(
     proto_pb: Any,
@@ -1332,3 +1344,13 @@ def _build_can_buckets_request(
     if after_seq is not None:
         req.after_seq = after_seq
     return req, eff_from_ns, eff_to_ns
+
+
+def _build_can_latest_request(
+    proto_pb: Any,
+    *,
+    max_keys: int = 4096,
+) -> Any:
+    if isinstance(max_keys, bool) or not isinstance(max_keys, int) or max_keys < 1 or max_keys > 65536:
+        raise ValueError(f"max_keys must be an integer in 1..65536, got {max_keys!r}")
+    return proto_pb.GetCanLatestRequest(max_keys=max_keys)

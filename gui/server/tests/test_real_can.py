@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -417,6 +418,267 @@ def test_real_live_grpc_can_queries_and_post_run_canlog_transition(tmp_path: Pat
 
     with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
         run_async(talk, gui)
+
+
+def test_real_5000_frame_latest_parity_and_ring_vs_ws_eviction_distinction(tmp_path: Path) -> None:
+    """5,000-frame (1x 0x123 + 4,999x 0x456 at fixed virtual time) parity across live gRPC, saved REST,
+    Python Timeline/CanLogReader (native_c_abi), and C++ `can-log latest --json`, plus small-ring eviction
+    (`dropped_frames > 0`) vs 4,000-frame live WS tail window (`dropped_frames == 0`) distinction.
+    """
+    from vehicle_sil_control.can_log import CanLogReader
+    from vehicle_sil_control.timeline import Timeline
+    from vehicle_sil_gui import contracts as C
+
+    assert LAUNCHER is not None and EXAMPLES is not None
+    build_root = Path(LAUNCHER).resolve().parents[2]
+    suffix = ".exe" if os.name == "nt" else ""
+    peer_path = build_root / "tests" / "launch" / f"silkit_can_demo_peer{suffix}"
+    if not peer_path.is_file():
+        pytest.skip(f"missing built silkit_can_demo_peer under {build_root}")
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "burst_5000.yaml").write_text(
+        "vehicle_sil_simulation: 2\n"
+        "time_step_ms: 5\n"
+        "networks:\n"
+        "  - name: CAN1\n"
+        "    kind: can\n"
+        "participants:\n"
+        "  - name: BurstWriter\n"
+        "    describe: false\n"
+        f"    command: ['{peer_path.as_posix()}', '--role', 'writer', '--mode', 'coordinated-sync',"
+        " '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1',"
+        " '--step-ms', '10', '--burst-at-step-ms', '10', '--burst-seq', '0x123:1,0x456:4999']\n",
+        encoding="utf-8",
+    )
+    (configs / "burst_evict.yaml").write_text(
+        "vehicle_sil_simulation: 2\n"
+        "time_step_ms: 5\n"
+        "networks:\n"
+        "  - name: CAN1\n"
+        "    kind: can\n"
+        "participants:\n"
+        "  - name: EvictWriter\n"
+        "    describe: false\n"
+        f"    command: ['{peer_path.as_posix()}', '--role', 'writer', '--mode', 'coordinated-sync',"
+        " '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1',"
+        " '--step-ms', '10', '--burst-at-step-ms', '10', '--burst-seq', '0x123:1,0x456:2000', '--burst-fd-64']\n",
+        encoding="utf-8",
+    )
+
+    run_5000_id_holder: list[str] = []
+
+    async def talk(c: Client) -> None:
+        # --- Part A: 5,000-frame full retention (1x 0x123 + 4,999x 0x456 at fixed virtual time 10.0 ms) ---
+        ws = await c.ws()
+        await ws.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
+        st, body = await c.post(
+            "api/run",
+            {
+                "file": "burst_5000.yaml",
+                "start_paused": True,
+                "stop_at_ms": 50,
+                "speed": "max",
+                "record_can": True,
+                "can_max_bytes": 16 * 1024 * 1024,
+            },
+        )
+        assert st == 200, body
+        run_id = body["run_id"]
+        run_5000_id_holder.append(run_id)
+        instance = body["instance"]
+
+        # Wait until BOTH gRPC control (`variables.state == "ready"`) AND the launcher's `start_paused` hold
+        # (`session.state.step.ok is True`) are ready. Because BurstWriter has `describe: false` (0 expected
+        # control peers), `variables.state` reaches `"ready"` as soon as gRPC binds—before BurstWriter finishes
+        # joining SIL Kit on loaded CI runners!
+        hold_deadline = time.monotonic() + RUN_TIMEOUT_S
+        while time.monotonic() < hold_deadline:
+            st_h, sess_h = await c.get("api/session")
+            assert st_h == 200, sess_h
+            s_doc = sess_h["session"]
+            lstate = s_doc.get("launcher_state")
+            lallowed = lstate.get("allowed") if isinstance(lstate, dict) else None
+            if (
+                s_doc.get("id") == run_id
+                and isinstance(s_doc.get("variables"), dict)
+                and s_doc["variables"].get("state") == "ready"
+                and isinstance(lallowed, dict)
+                and isinstance(lallowed.get("step"), dict)
+                and lallowed["step"].get("ok") is True
+            ):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError(f"timed out waiting for paused hold on {run_id}: {sess_h}")
+
+        # Step 20 ms -> BurstWriter emits 1x 0x123 + 4,999x 0x456 at fixed t = 10.0 ms.
+        st_step, step_ack = await c.post(
+            "api/time",
+            {"command": "step", "ms": 20, "id": 1, "run_id": run_id, "instance": instance},
+        )
+        assert st_step == 200, step_ack
+        await ws.until(
+            lambda m: (
+                m.get("type") == "event"
+                and m.get("event", {}).get("event") == "time"
+                and m["event"].get("sim_ms", 0) >= 20
+            ),
+            timeout=RUN_TIMEOUT_S,
+        )
+
+        # Poll live /can/latest until all 5,000 frames are observed in the C++ ring.
+        deadline = time.monotonic() + RUN_TIMEOUT_S
+        live_lat: dict | None = None
+        while time.monotonic() < deadline:
+            st_l, cand = await c.get(f"api/runs/{run_id}/can/latest")
+            assert st_l == 200, cand
+            if cand["retention"]["total_frames"] == 5000:
+                live_lat = cand
+                break
+            await asyncio.sleep(0.05)
+        assert live_lat is not None, "timed out waiting for 5,000 frames in live C++ ring"
+        C.CanLatestResponse.model_validate(live_lat)
+
+        # Wait for WS stream / session CAN summary to reflect total_frames == 5000 while WS tail is bounded to 4,000!
+        ws_can_status: dict | None = None
+        while time.monotonic() < deadline:
+            st_sess, sess_doc = await c.get("api/session")
+            assert st_sess == 200, sess_doc
+            can_doc = sess_doc["session"]["can"]
+            if can_doc["total_frames"] == 5000:
+                ws_can_status = can_doc
+                break
+            await asyncio.sleep(0.05)
+        assert ws_can_status is not None
+        assert ws_can_status["ring_log_backed"] is True
+        assert ws_can_status["kept_frames"] == 4000  # 4,000-frame live WS display window
+        assert live_lat["retention"]["retained_frames"] == 5000  # Full C++ ring retained all 5,000!
+        assert live_lat["retention"]["dropped_frames"] == 0
+
+        assert live_lat["overflow"] == 0
+        assert len(live_lat["entries"]) == 2
+        e123, e456 = live_lat["entries"]
+        assert e123["latest"]["id"] == 0x123
+        assert e123["count"] == 1
+        assert e123["latest"]["at_ms"] == pytest.approx(10.0)
+        assert e123["latest"]["at_ns"] == 10_000_000
+        assert e123["latest"]["data"] == "12300001"
+        assert e123["prev_data"] is None
+        assert e123["prev_dlc"] is None
+        assert e123["last_interval_ms"] is None
+
+        assert e456["latest"]["id"] == 0x456
+        assert e456["count"] == 4999
+        assert e456["latest"]["at_ms"] == pytest.approx(10.0)
+        assert e456["latest"]["at_ns"] == 10_000_000
+        assert e456["latest"]["data"] == "45601387"  # 4999 == 0x1387
+        assert e456["prev_data"] == "45601386"
+        assert e456["prev_dlc"] == 4
+        assert e456["last_interval_ms"] == 0.0
+
+        # Resume to completion so .canlog sidecar is written and closed cleanly.
+        st_res, res_ack = await c.post(
+            "api/time",
+            {"command": "resume", "id": 2, "run_id": run_id, "instance": instance},
+        )
+        assert st_res == 200, res_ack
+        await ws.until(
+            lambda m: is_ended(m) and m["session"].get("id") == run_id and bool(m["session"].get("timeline_url")),
+            timeout=RUN_TIMEOUT_S,
+        )
+
+        # Post-run saved REST /can/latest matches live gRPC GetCanLatest identically!
+        st_post, post_lat = await c.get(f"api/runs/{run_id}/can/latest")
+        assert st_post == 200, post_lat
+        C.CanLatestResponse.model_validate(post_lat)
+        assert post_lat["retention"]["retained_frames"] == 5000
+        assert post_lat["retention"]["dropped_frames"] == 0
+        assert post_lat["entries"] == live_lat["entries"]
+
+        # --- Part B: Small-ring recording eviction (can_max_bytes=65536 with 64B FD frames) ---
+        st2, body2 = await c.post(
+            "api/run",
+            {
+                "file": "burst_evict.yaml",
+                "stop_at_ms": 40,
+                "speed": "max",
+                "record_can": True,
+                "can_max_bytes": 65_536,
+            },
+        )
+        assert st2 == 200, body2
+        evict_run_id = body2["run_id"]
+        await ws.until(
+            lambda m: is_ended(m) and m["session"].get("id") == evict_run_id and bool(m["session"].get("timeline_url")),
+            timeout=RUN_TIMEOUT_S,
+        )
+        await ws.send({"type": "unwatch_can"})
+        await ws.close()
+
+        st_ev, ev_lat = await c.get(f"api/runs/{evict_run_id}/can/latest")
+        assert st_ev == 200, ev_lat
+        C.CanLatestResponse.model_validate(ev_lat)
+        assert ev_lat["retention"]["total_frames"] == 2001
+        assert ev_lat["retention"]["dropped_frames"] > 0
+        assert ev_lat["retention"]["retained_frames"] < 2001
+        # Early 0x123 frame was permanently evicted from the C++ recording ring!
+        assert [e["latest"]["id"] for e in ev_lat["entries"]] == [0x456]
+        assert ev_lat["entries"][0]["count"] == ev_lat["retention"]["retained_frames"]
+
+    import shutil
+    import tempfile
+
+    gui_tmp = Path(tempfile.mkdtemp(prefix="vsl5k-"))
+    try:
+        with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER), env={"TMPDIR": str(gui_tmp)}) as gui:
+            run_async(talk, gui)
+            # Inspect saved .canlog of the 5,000-frame run via Python Timeline/CanLogReader AND C++ CLI!
+            canlogs = sorted(gui_tmp.glob("vehicle-sil-gui-timelines-*/*.canlog"))
+            assert len(canlogs) == 2, f"expected 2 .canlog files under {gui_tmp}, got {canlogs}"
+            def _total_of(path: Path) -> int:
+                with CanLogReader(path) as r:
+                    return int(r.summary()["retention"]["total_frames"])
+
+            canlog_path = next(p for p in canlogs if _total_of(p) == 5000)
+            tl_path = canlog_path.with_name(canlog_path.stem + ".json")
+            assert tl_path.is_file()
+
+            with CanLogReader(canlog_path) as reader:
+                assert reader.latest_backend == "native_c_abi"
+                py_reader_lat = reader.latest()
+            with Timeline.load(tl_path) as tl:
+                assert tl.can_log is not None and tl.can_log["total_frames"] == 5000
+                py_tl_lat = tl.can_latest()
+
+            cli_proc = subprocess.run(
+                [str(LAUNCHER), "can-log", "latest", str(canlog_path), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            cpp_cli_lat = json.loads(cli_proc.stdout)
+
+            for label, lat_doc in (
+                ("CanLogReader.latest", py_reader_lat),
+                ("Timeline.can_latest", py_tl_lat),
+                ("vehicle_sil_launch can-log latest", cpp_cli_lat),
+            ):
+                assert lat_doc["overflow"] == 0, label
+                assert len(lat_doc["entries"]) == 2, label
+                c123, c456 = lat_doc["entries"]
+                assert c123["latest"]["id"] == 0x123 and c123["count"] == 1, label
+                assert c123["latest"]["at_ns"] == 10_000_000, label
+                assert c123["latest"]["data"] == "12300001", label
+                assert c123["prev_data"] is None and c123["prev_dlc"] is None, label
+                assert c456["latest"]["id"] == 0x456 and c456["count"] == 4999, label
+                assert c456["latest"]["at_ns"] == 10_000_000, label
+                assert c456["latest"]["data"] == "45601387", label
+                assert c456["prev_data"] == "45601386" and c456["prev_dlc"] == 4, label
+    finally:
+        shutil.rmtree(gui_tmp, ignore_errors=True)
 
 
 def test_real_standalone_external_can_monitor_autonomous_and_untimed(tmp_path: Path) -> None:
