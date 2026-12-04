@@ -28,7 +28,7 @@ class Descriptions:
     def __init__(self) -> None:
         self.directory: Path | None = None
         self._files: dict[Key, Path] = {}
-        self._stamps: dict[Key, tuple] = {}  # the stamp of the file when its descriptions were last made
+        self._stamps: dict[Key, object] = {}  # version token (ConfigVersion or stamp) when descriptions were last made
 
     def path_of(self, key: Key) -> Path:
         """Where the descriptions of (file, variant) are written and read. Makes the directory on first use; the file
@@ -43,13 +43,13 @@ class Descriptions:
             _remove(self._files.pop(old_key))
         return path
 
-    def made_from(self, key: Key) -> tuple | None:
-        """The stamp of the file when its descriptions were last made (None: never, or they were dropped)."""
+    def made_from(self, key: Key) -> object | None:
+        """The version token of the file when its descriptions were last made (None: never, or they were dropped)."""
         return self._stamps.get(key) if key in self._files else None
 
-    def made(self, key: Key, stamp: tuple, usable: bool) -> None:
-        """The check that writes the descriptions has ended (stamp: of the file before it). usable: it read the
-        file; otherwise the key gets a new path where no file is, so that the text is checked with no description
+    def made(self, key: Key, stamp: object, usable: bool) -> None:
+        """The check that writes the descriptions has ended (stamp: verified version token of the file). usable: it read
+        the file; otherwise the key gets a new path where no file is, so that the text is checked with no description
         even when what an earlier check wrote cannot be removed (Windows: another program has it open; it goes with
         the directory at the end)."""
         self._stamps[key] = stamp
@@ -57,15 +57,29 @@ class Descriptions:
             _remove(self._files[key])
             self._files[key] = self._new_path()
 
-    def forget(self, file: str) -> None:
-        """The file was saved (POST api/config): its descriptions, of every variant, are made again before the next
-        check of a text, also where its stamp would not change (a coarse modification time, the same size)."""
-        for key in [k for k in self._stamps if k[0] == file]:
+    def forget(self, file: str, *, resolved_path: Path | None = None) -> None:
+        """The file was saved (POST api/config): its descriptions, of every variant (including symlink aliases), are
+        made again before the next check of a text."""
+        for key in [
+            k for k, v in self._stamps.items()
+            if k[0] == file or (resolved_path is not None and getattr(v, "resolved_path", None) == resolved_path)
+        ]:
             del self._stamps[key]
 
     def forget_key(self, key: Key) -> None:
-        """Clear any cached stamp for a single (file, variant) key without poisoning future text checks."""
+        """Clear any cached version token for a single (file, variant) key without poisoning future text checks."""
         self._stamps.pop(key, None)
+
+    def forget_key_if(self, key: Key, version: object) -> None:
+        """Clear a single (file, variant) entry only when it still matches `version` (never clobbers a newer one)."""
+        if self._stamps.get(key) == version:
+            del self._stamps[key]
+
+    def empty_path(self) -> Path:
+        """A fresh non-existent path inside the descriptions directory for text checks without usable descriptions."""
+        if self.directory is None:
+            self.directory = Path(tempfile.mkdtemp(prefix="vehicle-sil-gui-descriptions-"))
+        return self._new_path()
 
     def _new_path(self) -> Path:
         assert self.directory is not None

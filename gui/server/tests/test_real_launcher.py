@@ -1217,3 +1217,75 @@ def test_real_gui_manual_external_participant_without_local_executable(tmp_path:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+
+def test_real_same_stamp_rename_invalidates_check_prepare_and_run_caches(tmp_path: Path) -> None:
+    """Real C++ vehicle_sil_launch + GuiServer: editing Engine -> same-length MotorX while restoring
+    mtime_ns invalidates Check, Prepare, and Run caches immediately without an intervening plain Check."""
+    import hashlib
+
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+    sim = configs / "simulation.yaml"
+
+    def rename_preserving_stamp() -> None:
+        st_before = sim.stat()
+        orig = sim.read_text(encoding="utf-8")
+        edited = orig.replace("name: Engine", "name: MotorX")
+        assert edited != orig and len(edited.encode("utf-8")) == len(orig.encode("utf-8"))
+        sim.write_text(edited, encoding="utf-8")
+        os.utime(sim, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        st_after = sim.stat()
+        assert (st_after.st_mtime_ns, st_after.st_size) == (st_before.st_mtime_ns, st_before.st_size)
+        assert hashlib.sha256(orig.encode("utf-8")).hexdigest() != hashlib.sha256(edited.encode("utf-8")).hexdigest()
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+
+        # Warm caches on Engine + Dashboard.
+        st, chk = await c.post("api/check", {"file": "simulation.yaml"})
+        assert st == 200 and chk["check"]["result"] == "passed", chk
+        assert [p["name"] for p in chk["check"]["participants"]] == ["Engine", "Dashboard"]
+
+        # Same-size + restored mtime_ns edit: Engine -> MotorX.
+        rename_preserving_stamp()
+
+        # Without an intervening plain Check: Run with old participant must fail 400 unknown-participant (not 422).
+        for field in ("disable", "manual"):
+            st, err = await c.post("api/run", {"file": "simulation.yaml", field: ["Engine"], "stop_at_ms": 50})
+            assert (st, err["error"]["code"]) == (400, "unknown-participant"), (field, err)
+            assert "MotorX" in err["error"]["message"], err
+
+            st, err = await c.post("api/check", {"file": "simulation.yaml", field: ["Engine"]})
+            assert (st, err["error"]["code"]) == (400, "unknown-participant"), (field, err)
+            assert "MotorX" in err["error"]["message"], err
+
+            st, ok = await c.post("api/check", {"file": "simulation.yaml", field: ["MotorX"]})
+            assert st == 200 and ok["check"]["result"] == "passed", (field, ok)
+
+        # Prepare reflects the current on-disk MotorX config.
+        st, _ = await c.post("api/prepare", {"file": "simulation.yaml", "disable": ["MotorX"]})
+        assert st == 200
+        _, sess = await c.get("api/session")
+        assert sess["runtime"]["mode"] == "hot" and sess["runtime"]["state"] == "ready", sess["runtime"]
+
+        st, _ = await c.post("api/prepare", {"file": "simulation.yaml", "disable": ["Engine"]})
+        assert st == 200
+        _, sess = await c.get("api/session")
+        assert sess["runtime"]["mode"] == "cold" and sess["runtime"]["reason"] == "usage", sess["runtime"]
+
+        # Run with new participant name succeeds cleanly on the real C++ launcher.
+        st, started = await c.post(
+            "api/run",
+            {"file": "simulation.yaml", "disable": ["MotorX"], "speed": "max", "stop_at_ms": 50},
+        )
+        assert st == 200, started
+        await ws.until(is_ended, timeout=30)
+        _, sess = await c.get("api/session")
+        assert sess["session"]["result"]["result"] == "passed", sess["session"]["result"]
+        assert [p["name"] for p in sess["session"]["participants"]] == ["MotorX", "Dashboard"]
+        await ws.close()
+
+    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
+        run_async(talk, gui)
