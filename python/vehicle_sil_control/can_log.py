@@ -854,6 +854,7 @@ class CanLogReader:
         self._launcher = launcher
         self._io_lock = threading.Lock()
         self._native_lock = threading.Lock()
+        self._closed: bool = False
         self._native_reader: Any = None
         self._fp: BinaryIO | None = None
         self._open_file_id: CanFileIdentity | None = None
@@ -1203,14 +1204,15 @@ class CanLogReader:
     def close(self) -> None:
         """Close the underlying binary file handle (and any attached native C ABI reader)."""
         with self._native_lock:
+            self._closed = True
             native = self._native_reader
             self._native_reader = None
+            with self._io_lock:
+                fp = self._fp
+                self._fp = None
+                self._open_file_id = None
         if native is not None:
             native.close()
-        with self._io_lock:
-            fp = self._fp
-            self._fp = None
-            self._open_file_id = None
         if fp is not None:
             fp.close()
 
@@ -1220,21 +1222,25 @@ class CanLogReader:
         return "native_c_abi"
 
     def _ensure_native_reader(self) -> Any:
-        self._require_open()
+        if self._closed or self._fp is None:
+            raise CanLogError(f"CAN log reader for {self._path} is closed")
         native = self._native_reader
         if native is not None:
             return native
         with self._native_lock:
-            fp = self._require_open()
+            if self._closed or self._fp is None:
+                raise CanLogError(f"CAN log reader for {self._path} is closed")
             if self._native_reader is not None:
                 return self._native_reader
             try:
                 from . import _native_can_log
 
-                os_handle = _get_os_handle(fp)
-                reader = _native_can_log.NativeCanLogReader.from_os_handle(
-                    os_handle, str(self._path)
-                )
+                with self._io_lock:
+                    fp = self._require_open()
+                    os_handle = _get_os_handle(fp)
+                    reader = _native_can_log.NativeCanLogReader.from_os_handle(
+                        os_handle, str(self._path)
+                    )
                 expected_chunks = [
                     (c.first_seq, c.file_offset, c.frame_count, c.payload_size, c.payload_crc32)
                     for c in self._chunks
@@ -2138,7 +2144,15 @@ class CanLogReader:
         scan_limit_chunks: int | None = 64,
         _normalized: NormalizedCanFilter | None = None,
     ) -> dict[str, Any]:
-        """Cursor-paged ``CanLogFileReader::query()`` executed in-process over the held C ABI handle."""
+        """Cursor-paged ``CanLogFileReader::query()`` executed in-process over the held C ABI handle.
+
+        Matches C++ ``CanLogFileReader::query()`` paging bounds: positive ``limit`` values are
+        clamped to ``2000`` (``kMaxCanQueryLimit``; ``limit=0`` probes metadata/eviction without
+        returning frames), and ``scan_limit_chunks`` defaults to ``64`` (clamped to ``256`` when
+        positive, or ``None``/``0`` for C++ default ``256``). 64-bit integer bounds on ``from_ns``,
+        ``to_ns`` (signed ``int64``) and ``after_seq``, ``before_seq`` (unsigned ``uint64``) are
+        enforced explicitly rather than wrapping.
+        """
         self._require_open()
         if direction not in ("forward", "backward"):
             raise CanLogError(f"direction must be 'forward' or 'backward', got {direction!r}")

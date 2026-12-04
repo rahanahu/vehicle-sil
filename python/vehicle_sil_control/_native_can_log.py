@@ -10,12 +10,13 @@ without gRPC and without a compiled native library.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import pathlib
 import sys
 import threading
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 if os.name == "nt":
     NATIVE_LIB_FILENAME = "vehicle_sil_can_log_c.dll"
@@ -47,6 +48,12 @@ VSL_CAN_DA_KIND_GLOBAL = 1
 VSL_CAN_DA_KIND_NONE = 2
 
 _NS_PER_MS = 1_000_000
+_SIZE_T_MAX = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
+_UINT64_MAX = (1 << 64) - 1
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_UINT32_MAX = (1 << 32) - 1
+_UINT8_MAX = 0xFF
 
 
 class NativeCanLogUnavailableError(RuntimeError):
@@ -330,6 +337,14 @@ def resolve_native_lib_path() -> pathlib.Path:
 class _LoadedNativeLib:
     """Bound ``ctypes.CDLL`` function signatures for ``vehicle_sil_can_log_c``."""
 
+    def _close_dll_dir(self) -> None:
+        if self._dll_dir_handle is not None:
+            try:
+                self._dll_dir_handle.close()
+            except OSError:
+                pass
+            self._dll_dir_handle = None
+
     def __init__(self, path: pathlib.Path) -> None:
         self.path = path
         self._dll_dir_handle: Any = None
@@ -340,126 +355,126 @@ class _LoadedNativeLib:
                 # packaged SDK `_native/` holds no extra DLLs and links the C++ runtime statically.
                 self._dll_dir_handle = os.add_dll_directory(str(path.parent))
             cdll = ctypes.CDLL(str(path))
-        except OSError as exc:
-            if self._dll_dir_handle is not None:
-                try:
-                    self._dll_dir_handle.close()
-                except OSError:
-                    pass
-                self._dll_dir_handle = None
+            self.cdll = cdll
+
+            cdll.vsl_can_log_c_abi_version.argtypes = []
+            cdll.vsl_can_log_c_abi_version.restype = ctypes.c_uint32
+            abi_ver = int(cdll.vsl_can_log_c_abi_version())
+            if abi_ver != VSL_CAN_LOG_C_ABI_VERSION:
+                raise NativeCanLogUnavailableError(
+                    f"incompatible {path.name} C ABI version {abi_ver} (expected {VSL_CAN_LOG_C_ABI_VERSION})"
+                )
+
+            cdll.vsl_can_log_last_error.argtypes = []
+            cdll.vsl_can_log_last_error.restype = ctypes.c_char_p
+
+            cdll.vsl_can_log_reader_create.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+            cdll.vsl_can_log_reader_create.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_destroy.argtypes = [ctypes.c_void_p]
+            cdll.vsl_can_log_reader_destroy.restype = None
+
+            cdll.vsl_can_log_reader_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            cdll.vsl_can_log_reader_open.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_open_handle.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ssize_t,
+                ctypes.c_char_p,
+            ]
+            cdll.vsl_can_log_reader_open_handle.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_close.argtypes = [ctypes.c_void_p]
+            cdll.vsl_can_log_reader_close.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_is_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+            cdll.vsl_can_log_reader_is_open.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_open_file_identity.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(_VslCanFileIdentity),
+            ]
+            cdll.vsl_can_log_reader_open_file_identity.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_live_handle_identity.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(_VslCanFileIdentity),
+            ]
+            cdll.vsl_can_log_reader_live_handle_identity.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_current_path_identity.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(_VslCanFileIdentity),
+            ]
+            cdll.vsl_can_log_reader_current_path_identity.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_current_path_identity.argtypes = [
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(_VslCanFileIdentity),
+            ]
+            cdll.vsl_can_log_current_path_identity.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_has_changed_on_disk.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint8),
+            ]
+            cdll.vsl_can_log_reader_has_changed_on_disk.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_chunk_count.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            cdll.vsl_can_log_reader_chunk_count.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_copy_chunks.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_VslCanChunkMeta),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            cdll.vsl_can_log_reader_copy_chunks.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_reader_summary.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_VslCanSummaryResult),
+            ]
+            cdll.vsl_can_log_reader_summary.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_summary_result_free.argtypes = [ctypes.POINTER(_VslCanSummaryResult)]
+            cdll.vsl_can_log_summary_result_free.restype = None
+
+            cdll.vsl_can_log_reader_latest.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(_VslCanLatestResult),
+            ]
+            cdll.vsl_can_log_reader_latest.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_latest_result_free.argtypes = [ctypes.POINTER(_VslCanLatestResult)]
+            cdll.vsl_can_log_latest_result_free.restype = None
+
+            cdll.vsl_can_log_reader_query.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_VslCanQueryRequest),
+                ctypes.POINTER(_VslCanQueryResult),
+            ]
+            cdll.vsl_can_log_reader_query.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_query_result_free.argtypes = [ctypes.POINTER(_VslCanQueryResult)]
+            cdll.vsl_can_log_query_result_free.restype = None
+        except NativeCanLogUnavailableError:
+            self._close_dll_dir()
+            raise
+        except (OSError, AttributeError) as exc:
+            self._close_dll_dir()
             raise NativeCanLogUnavailableError(f"failed to load {path}: {exc}") from exc
-
-        self.cdll = cdll
-
-        cdll.vsl_can_log_c_abi_version.argtypes = []
-        cdll.vsl_can_log_c_abi_version.restype = ctypes.c_uint32
-        abi_ver = int(cdll.vsl_can_log_c_abi_version())
-        if abi_ver != VSL_CAN_LOG_C_ABI_VERSION:
-            raise NativeCanLogUnavailableError(
-                f"incompatible {path.name} C ABI version {abi_ver} (expected {VSL_CAN_LOG_C_ABI_VERSION})"
-            )
-
-        cdll.vsl_can_log_last_error.argtypes = []
-        cdll.vsl_can_log_last_error.restype = ctypes.c_char_p
-
-        cdll.vsl_can_log_reader_create.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-        cdll.vsl_can_log_reader_create.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_destroy.argtypes = [ctypes.c_void_p]
-        cdll.vsl_can_log_reader_destroy.restype = None
-
-        cdll.vsl_can_log_reader_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        cdll.vsl_can_log_reader_open.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_open_handle.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ssize_t,
-            ctypes.c_char_p,
-        ]
-        cdll.vsl_can_log_reader_open_handle.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_close.argtypes = [ctypes.c_void_p]
-        cdll.vsl_can_log_reader_close.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_is_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
-        cdll.vsl_can_log_reader_is_open.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_open_file_identity.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.POINTER(_VslCanFileIdentity),
-        ]
-        cdll.vsl_can_log_reader_open_file_identity.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_live_handle_identity.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.POINTER(_VslCanFileIdentity),
-        ]
-        cdll.vsl_can_log_reader_live_handle_identity.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_current_path_identity.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.POINTER(_VslCanFileIdentity),
-        ]
-        cdll.vsl_can_log_reader_current_path_identity.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_current_path_identity.argtypes = [
-            ctypes.c_char_p,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.POINTER(_VslCanFileIdentity),
-        ]
-        cdll.vsl_can_log_current_path_identity.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_has_changed_on_disk.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint8),
-        ]
-        cdll.vsl_can_log_reader_has_changed_on_disk.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_chunk_count.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        cdll.vsl_can_log_reader_chunk_count.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_copy_chunks.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_VslCanChunkMeta),
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        cdll.vsl_can_log_reader_copy_chunks.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_reader_summary.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_VslCanSummaryResult),
-        ]
-        cdll.vsl_can_log_reader_summary.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_summary_result_free.argtypes = [ctypes.POINTER(_VslCanSummaryResult)]
-        cdll.vsl_can_log_summary_result_free.restype = None
-
-        cdll.vsl_can_log_reader_latest.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.POINTER(_VslCanLatestResult),
-        ]
-        cdll.vsl_can_log_reader_latest.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_latest_result_free.argtypes = [ctypes.POINTER(_VslCanLatestResult)]
-        cdll.vsl_can_log_latest_result_free.restype = None
-
-        cdll.vsl_can_log_reader_query.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_VslCanQueryRequest),
-            ctypes.POINTER(_VslCanQueryResult),
-        ]
-        cdll.vsl_can_log_reader_query.restype = ctypes.c_int32
-
-        cdll.vsl_can_log_query_result_free.argtypes = [ctypes.POINTER(_VslCanQueryResult)]
-        cdll.vsl_can_log_query_result_free.restype = None
+        except BaseException:
+            self._close_dll_dir()
+            raise
 
     def check(self, status: int, fallback: str = "C ABI call failed") -> None:
         if status == VSL_CAN_LOG_OK:
@@ -526,6 +541,9 @@ class NativeCanLogReader:
         self._lib = lib
         self._handle: ctypes.c_void_p | None = handle
         self._lifecycle_lock = threading.Lock()
+        self._lifecycle_cond = threading.Condition(self._lifecycle_lock)
+        self._active_calls = 0
+        self._closing = False
 
     @classmethod
     def from_path(cls, path: os.PathLike[str] | str) -> NativeCanLogReader:
@@ -544,13 +562,21 @@ class NativeCanLogReader:
     def from_os_handle(
         cls, os_handle: int, path: os.PathLike[str] | str | None = None
     ) -> NativeCanLogReader:
+        if not isinstance(os_handle, int) or isinstance(os_handle, bool):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"os_handle must be an int, got {os_handle!r}"
+            )
+        ptr_bits = ctypes.sizeof(ctypes.c_ssize_t) * 8
+        if os_handle < -(1 << (ptr_bits - 1)) or os_handle >= (1 << ptr_bits):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"os_handle out of pointer range: {os_handle}"
+            )
         lib = get_native_lib()
         handle = ctypes.c_void_p()
         lib.check(lib.cdll.vsl_can_log_reader_create(ctypes.byref(handle)), "failed to create reader")
         utf8: bytes | None = None
         if path is not None:
             utf8 = os.fsencode(os.fspath(path)) if os.name != "nt" else str(path).encode("utf-8")
-        ptr_bits = ctypes.sizeof(ctypes.c_ssize_t) * 8
         signed_handle = os_handle
         if signed_handle >= (1 << (ptr_bits - 1)):
             signed_handle -= 1 << ptr_bits
@@ -568,22 +594,38 @@ class NativeCanLogReader:
     def library_path(self) -> pathlib.Path:
         return self._lib.path
 
-    def _require_handle(self) -> ctypes.c_void_p:
-        h = self._handle
-        if h is None or not h.value:
-            raise NativeCanLogCallError(VSL_CAN_LOG_ERR_NOT_OPEN, "native CAN log reader is closed")
-        return h
+    @contextlib.contextmanager
+    def _borrow_handle(self) -> Iterator[ctypes.c_void_p]:
+        with self._lifecycle_cond:
+            h = self._handle
+            if self._closing or h is None or not h.value:
+                raise NativeCanLogCallError(VSL_CAN_LOG_ERR_NOT_OPEN, "native CAN log reader is closed")
+            self._active_calls += 1
+        try:
+            yield h
+        finally:
+            with self._lifecycle_cond:
+                self._active_calls -= 1
+                if self._active_calls == 0:
+                    self._lifecycle_cond.notify_all()
 
     def close(self) -> None:
-        with self._lifecycle_lock:
-            h = self._handle
+        h_to_destroy: ctypes.c_void_p | None = None
+        with self._lifecycle_cond:
+            if self._handle is None and not self._closing:
+                return
+            self._closing = True
+            while self._active_calls > 0:
+                self._lifecycle_cond.wait()
+            h_to_destroy = self._handle
             self._handle = None
-            if h is not None and h.value:
-                self._lib.cdll.vsl_can_log_reader_destroy(h)
+        if h_to_destroy is not None and h_to_destroy.value:
+            self._lib.cdll.vsl_can_log_reader_destroy(h_to_destroy)
 
     def __del__(self) -> None:
         try:
-            self.close()
+            if getattr(self, "_handle", None) is not None:
+                self.close()
         except Exception:
             pass
 
@@ -595,112 +637,130 @@ class NativeCanLogReader:
 
     @property
     def is_open(self) -> bool:
-        h = self._handle
-        if h is None or not h.value:
-            return False
-        flag = ctypes.c_uint8(0)
-        status = self._lib.cdll.vsl_can_log_reader_is_open(h, ctypes.byref(flag))
-        return status == VSL_CAN_LOG_OK and bool(flag.value)
+        with self._lifecycle_cond:
+            h = self._handle
+            if self._closing or h is None or not h.value:
+                return False
+            self._active_calls += 1
+        try:
+            flag = ctypes.c_uint8(0)
+            status = self._lib.cdll.vsl_can_log_reader_is_open(h, ctypes.byref(flag))
+            return status == VSL_CAN_LOG_OK and bool(flag.value)
+        finally:
+            with self._lifecycle_cond:
+                self._active_calls -= 1
+                if self._active_calls == 0:
+                    self._lifecycle_cond.notify_all()
 
     def open_file_identity(self) -> tuple[int, int, int, int] | None:
-        h = self._require_handle()
-        present = ctypes.c_uint8(0)
-        ident = _VslCanFileIdentity()
-        self._lib.check(
-            self._lib.cdll.vsl_can_log_reader_open_file_identity(
-                h, ctypes.byref(present), ctypes.byref(ident)
+        with self._borrow_handle() as h:
+            present = ctypes.c_uint8(0)
+            ident = _VslCanFileIdentity()
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_open_file_identity(
+                    h, ctypes.byref(present), ctypes.byref(ident)
+                )
             )
-        )
-        if not present.value:
-            return None
-        return (int(ident.dev), int(ident.ino), int(ident.size), int(ident.mtime_ns))
+            if not present.value:
+                return None
+            return (int(ident.dev), int(ident.ino), int(ident.size), int(ident.mtime_ns))
 
     def live_handle_identity(self) -> tuple[int, int, int, int] | None:
-        h = self._require_handle()
-        present = ctypes.c_uint8(0)
-        ident = _VslCanFileIdentity()
-        self._lib.check(
-            self._lib.cdll.vsl_can_log_reader_live_handle_identity(
-                h, ctypes.byref(present), ctypes.byref(ident)
+        with self._borrow_handle() as h:
+            present = ctypes.c_uint8(0)
+            ident = _VslCanFileIdentity()
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_live_handle_identity(
+                    h, ctypes.byref(present), ctypes.byref(ident)
+                )
             )
-        )
-        if not present.value:
-            return None
-        return (int(ident.dev), int(ident.ino), int(ident.size), int(ident.mtime_ns))
+            if not present.value:
+                return None
+            return (int(ident.dev), int(ident.ino), int(ident.size), int(ident.mtime_ns))
 
     def current_path_identity(self) -> tuple[int, int, int, int] | None:
-        h = self._require_handle()
-        present = ctypes.c_uint8(0)
-        ident = _VslCanFileIdentity()
-        self._lib.check(
-            self._lib.cdll.vsl_can_log_reader_current_path_identity(
-                h, ctypes.byref(present), ctypes.byref(ident)
+        with self._borrow_handle() as h:
+            present = ctypes.c_uint8(0)
+            ident = _VslCanFileIdentity()
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_current_path_identity(
+                    h, ctypes.byref(present), ctypes.byref(ident)
+                )
             )
-        )
-        if not present.value:
-            return None
-        return (int(ident.dev), int(ident.ino), int(ident.size), int(ident.mtime_ns))
+            if not present.value:
+                return None
+            return (int(ident.dev), int(ident.ino), int(ident.size), int(ident.mtime_ns))
 
     def has_changed_on_disk(self) -> bool:
-        h = self._handle
-        if h is None or not h.value:
-            return True
-        changed = ctypes.c_uint8(1)
-        self._lib.check(self._lib.cdll.vsl_can_log_reader_has_changed_on_disk(h, ctypes.byref(changed)))
-        return bool(changed.value)
+        with self._lifecycle_cond:
+            h = self._handle
+            if self._closing or h is None or not h.value:
+                return True
+            self._active_calls += 1
+        try:
+            changed = ctypes.c_uint8(1)
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_has_changed_on_disk(h, ctypes.byref(changed))
+            )
+            return bool(changed.value)
+        finally:
+            with self._lifecycle_cond:
+                self._active_calls -= 1
+                if self._active_calls == 0:
+                    self._lifecycle_cond.notify_all()
 
     def chunk_metas(self) -> list[tuple[int, int, int, int, int]]:
-        h = self._require_handle()
-        cnt = ctypes.c_size_t(0)
-        self._lib.check(self._lib.cdll.vsl_can_log_reader_chunk_count(h, ctypes.byref(cnt)))
-        n = int(cnt.value)
-        if n == 0:
-            return []
-        arr_type = _VslCanChunkMeta * n
-        arr = arr_type()
-        written = ctypes.c_size_t(0)
-        self._lib.check(
-            self._lib.cdll.vsl_can_log_reader_copy_chunks(h, arr, cnt, ctypes.byref(written))
-        )
-        return [
-            (
-                int(arr[i].first_seq),
-                int(arr[i].file_offset),
-                int(arr[i].frame_count),
-                int(arr[i].payload_size),
-                int(arr[i].payload_crc32),
+        with self._borrow_handle() as h:
+            cnt = ctypes.c_size_t(0)
+            self._lib.check(self._lib.cdll.vsl_can_log_reader_chunk_count(h, ctypes.byref(cnt)))
+            n = int(cnt.value)
+            if n == 0:
+                return []
+            arr_type = _VslCanChunkMeta * n
+            arr = arr_type()
+            written = ctypes.c_size_t(0)
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_copy_chunks(h, arr, cnt, ctypes.byref(written))
             )
-            for i in range(int(written.value))
-        ]
+            return [
+                (
+                    int(arr[i].first_seq),
+                    int(arr[i].file_offset),
+                    int(arr[i].frame_count),
+                    int(arr[i].payload_size),
+                    int(arr[i].payload_crc32),
+                )
+                for i in range(int(written.value))
+            ]
 
     def summary(self) -> dict[str, Any]:
-        h = self._require_handle()
-        c_res = _VslCanSummaryResult()
-        self._lib.check(self._lib.cdll.vsl_can_log_reader_summary(h, ctypes.byref(c_res)))
-        try:
-            retention = _unpack_retention(c_res.retention)
-            nets: list[dict[str, Any]] = []
-            for i in range(int(c_res.network_count)):
-                ns = c_res.networks[i]
-                df_ns = int(ns.dropped_from_ns) if ns.has_dropped_from_ns else None
-                db_ns = int(ns.dropped_before_ns) if ns.has_dropped_before_ns else None
-                nets.append({
-                    "name": ns.name.decode("utf-8", errors="replace") if ns.name else "",
-                    "total_frames": int(ns.total_frames),
-                    "dropped_frames": int(ns.dropped_frames),
-                    "untimed_dropped": int(ns.untimed_dropped),
-                    "dropped_from_ns": df_ns,
-                    "dropped_before_ns": db_ns,
-                    "dropped_from_ms": (df_ns / _NS_PER_MS) if df_ns is not None else None,
-                    "dropped_before_ms": (db_ns / _NS_PER_MS) if db_ns is not None else None,
-                })
-            return {
-                "format": 1,
-                "retention": retention,
-                "networks": nets,
-            }
-        finally:
-            self._lib.cdll.vsl_can_log_summary_result_free(ctypes.byref(c_res))
+        with self._borrow_handle() as h:
+            c_res = _VslCanSummaryResult()
+            self._lib.check(self._lib.cdll.vsl_can_log_reader_summary(h, ctypes.byref(c_res)))
+            try:
+                retention = _unpack_retention(c_res.retention)
+                nets: list[dict[str, Any]] = []
+                for i in range(int(c_res.network_count)):
+                    ns = c_res.networks[i]
+                    df_ns = int(ns.dropped_from_ns) if ns.has_dropped_from_ns else None
+                    db_ns = int(ns.dropped_before_ns) if ns.has_dropped_before_ns else None
+                    nets.append({
+                        "name": ns.name.decode("utf-8", errors="replace") if ns.name else "",
+                        "total_frames": int(ns.total_frames),
+                        "dropped_frames": int(ns.dropped_frames),
+                        "untimed_dropped": int(ns.untimed_dropped),
+                        "dropped_from_ns": df_ns,
+                        "dropped_before_ns": db_ns,
+                        "dropped_from_ms": (df_ns / _NS_PER_MS) if df_ns is not None else None,
+                        "dropped_before_ms": (db_ns / _NS_PER_MS) if db_ns is not None else None,
+                    })
+                return {
+                    "format": 1,
+                    "retention": retention,
+                    "networks": nets,
+                }
+            finally:
+                self._lib.cdll.vsl_can_log_summary_result_free(ctypes.byref(c_res))
 
     def latest_raw(
         self, max_keys: int
@@ -725,64 +785,75 @@ class NativeCanLogReader:
         ],
         int,
     ]:
-        h = self._require_handle()
-        c_res = _VslCanLatestResult()
-        self._lib.check(
-            self._lib.cdll.vsl_can_log_reader_latest(h, ctypes.c_size_t(max_keys), ctypes.byref(c_res))
-        )
-        try:
-            retention = _unpack_retention(c_res.retention)
-            networks = tuple(
-                (c_res.networks[i].decode("utf-8", errors="replace") if c_res.networks[i] else "")
-                for i in range(int(c_res.network_count))
+        if not isinstance(max_keys, int) or isinstance(max_keys, bool) or max_keys < 1:
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"max_keys must be >= 1, got {max_keys!r}"
             )
-            raw_entries: list[
-                tuple[
-                    int,
-                    int,
-                    int,
-                    int,
-                    int,
-                    int,
-                    bytes,
-                    bytes | None,
-                    int | None,
-                    int,
-                    int | None,
-                    int | None,
-                ]
-            ] = []
-            for i in range(int(c_res.entry_count)):
-                ent = c_res.entries[i]
-                fr = ent.latest
-                dlen = int(fr.data_len)
-                data_bytes = bytes(ctypes.string_at(ctypes.addressof(fr.data), dlen)) if dlen > 0 else b""
-                prev_bytes: bytes | None = None
-                if ent.has_prev_data:
-                    plen = int(ent.prev_data_len)
-                    prev_bytes = (
-                        bytes(ctypes.string_at(ctypes.addressof(ent.prev_data), plen)) if plen > 0 else b""
+        eff_max_keys = min(max_keys, _SIZE_T_MAX)
+        with self._borrow_handle() as h:
+            c_res = _VslCanLatestResult()
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_latest(
+                    h, ctypes.c_size_t(eff_max_keys), ctypes.byref(c_res)
+                )
+            )
+            try:
+                retention = _unpack_retention(c_res.retention)
+                networks = tuple(
+                    (c_res.networks[i].decode("utf-8", errors="replace") if c_res.networks[i] else "")
+                    for i in range(int(c_res.network_count))
+                )
+                raw_entries: list[
+                    tuple[
+                        int,
+                        int,
+                        int,
+                        int,
+                        int,
+                        int,
+                        bytes,
+                        bytes | None,
+                        int | None,
+                        int,
+                        int | None,
+                        int | None,
+                    ]
+                ] = []
+                for i in range(int(c_res.entry_count)):
+                    ent = c_res.entries[i]
+                    fr = ent.latest
+                    dlen = int(fr.data_len)
+                    data_bytes = (
+                        bytes(ctypes.string_at(ctypes.addressof(fr.data), dlen)) if dlen > 0 else b""
                     )
-                prev_dlc = int(ent.prev_dlc) if ent.has_prev_dlc else None
-                last_interval_ns = int(ent.last_interval_ns) if ent.has_last_interval_ns else None
-                last_at_ns = int(ent.last_at_ns) if ent.has_last_at_ns else None
-                raw_entries.append((
-                    int(fr.seq),
-                    int(fr.at_ns),
-                    int(fr.net_idx),
-                    int(fr.id),
-                    int(fr.flags),
-                    int(fr.dlc),
-                    data_bytes,
-                    prev_bytes,
-                    prev_dlc,
-                    int(ent.count),
-                    last_interval_ns,
-                    last_at_ns,
-                ))
-            return retention, networks, raw_entries, int(c_res.overflow)
-        finally:
-            self._lib.cdll.vsl_can_log_latest_result_free(ctypes.byref(c_res))
+                    prev_bytes: bytes | None = None
+                    if ent.has_prev_data:
+                        plen = int(ent.prev_data_len)
+                        prev_bytes = (
+                            bytes(ctypes.string_at(ctypes.addressof(ent.prev_data), plen))
+                            if plen > 0
+                            else b""
+                        )
+                    prev_dlc = int(ent.prev_dlc) if ent.has_prev_dlc else None
+                    last_interval_ns = int(ent.last_interval_ns) if ent.has_last_interval_ns else None
+                    last_at_ns = int(ent.last_at_ns) if ent.has_last_at_ns else None
+                    raw_entries.append((
+                        int(fr.seq),
+                        int(fr.at_ns),
+                        int(fr.net_idx),
+                        int(fr.id),
+                        int(fr.flags),
+                        int(fr.dlc),
+                        data_bytes,
+                        prev_bytes,
+                        prev_dlc,
+                        int(ent.count),
+                        last_interval_ns,
+                        last_at_ns,
+                    ))
+                return retention, networks, raw_entries, int(c_res.overflow)
+            finally:
+                self._lib.cdll.vsl_can_log_latest_result_free(ctypes.byref(c_res))
 
     def query_raw(
         self,
@@ -815,7 +886,73 @@ class NativeCanLogReader:
         int,
         bool,
     ]:
-        h = self._require_handle()
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"limit must be >= 0, got {limit!r}"
+            )
+        if (
+            not isinstance(scan_limit_chunks, int)
+            or isinstance(scan_limit_chunks, bool)
+            or scan_limit_chunks < 0
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG,
+                f"scan_limit_chunks must be >= 0, got {scan_limit_chunks!r}",
+            )
+        if from_ns is not None and (
+            not isinstance(from_ns, int)
+            or isinstance(from_ns, bool)
+            or not (_INT64_MIN <= from_ns <= _INT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"from_ns out of int64 range: {from_ns!r}"
+            )
+        if to_ns is not None and (
+            not isinstance(to_ns, int)
+            or isinstance(to_ns, bool)
+            or not (_INT64_MIN <= to_ns <= _INT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"to_ns out of int64 range: {to_ns!r}"
+            )
+        if after_seq is not None and (
+            not isinstance(after_seq, int)
+            or isinstance(after_seq, bool)
+            or not (0 <= after_seq <= _UINT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"after_seq out of uint64 range: {after_seq!r}"
+            )
+        if before_seq is not None and (
+            not isinstance(before_seq, int)
+            or isinstance(before_seq, bool)
+            or not (1 <= before_seq <= _UINT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG,
+                f"before_seq out of positive uint64 range: {before_seq!r}",
+            )
+        for cid in can_ids:
+            if not isinstance(cid, int) or isinstance(cid, bool) or not (0 <= cid <= _UINT32_MAX):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"can_id out of uint32 range: {cid!r}"
+                )
+        for pgn in pgns:
+            if not isinstance(pgn, int) or isinstance(pgn, bool) or not (0 <= pgn <= _UINT32_MAX):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"pgn out of uint32 range: {pgn!r}"
+                )
+        for sa in sas:
+            if not isinstance(sa, int) or isinstance(sa, bool) or not (0 <= sa <= _UINT8_MAX):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"sa out of uint8 range: {sa!r}"
+                )
+        for da in das:
+            if not isinstance(da, int) or isinstance(da, bool) or not (0 <= da <= _UINT8_MAX):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"da out of uint8 range: {da!r}"
+                )
+
         req = _VslCanQueryRequest()
 
         # Keep encoded byte buffers and ctypes arrays alive for the duration of the C call.
@@ -852,9 +989,14 @@ class NativeCanLogReader:
         else:
             raise NativeCanLogCallError(VSL_CAN_LOG_ERR_INVALID_ARG, f"invalid da_kind: {da_kind!r}")
 
-        req.direction = (
-            VSL_CAN_DIRECTION_BACKWARD if direction == "backward" else VSL_CAN_DIRECTION_FORWARD
-        )
+        if direction == "forward":
+            req.direction = VSL_CAN_DIRECTION_FORWARD
+        elif direction == "backward":
+            req.direction = VSL_CAN_DIRECTION_BACKWARD
+        else:
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"invalid direction: {direction!r}"
+            )
 
         if from_ns is not None:
             req.has_from_ns = 1
@@ -877,42 +1019,45 @@ class NativeCanLogReader:
             req.zero_limit_probe = 0
         req.scan_limit_chunks = min(scan_limit_chunks, 256) if scan_limit_chunks > 0 else 0
 
-        c_res = _VslCanQueryResult()
-        self._lib.check(
-            self._lib.cdll.vsl_can_log_reader_query(h, ctypes.byref(req), ctypes.byref(c_res))
-        )
-        try:
-            retention = _unpack_retention(c_res.retention)
-            res_nets = [
-                (c_res.networks[i].decode("utf-8", errors="replace") if c_res.networks[i] else "")
-                for i in range(int(c_res.network_count))
-            ]
-            raw_items: list[tuple[int, int, int, int, int, int, bytes]] = []
-            for i in range(int(c_res.item_count)):
-                fr = c_res.items[i]
-                dlen = int(fr.data_len)
-                data_bytes = bytes(ctypes.string_at(ctypes.addressof(fr.data), dlen)) if dlen > 0 else b""
-                raw_items.append((
-                    int(fr.seq),
-                    int(fr.at_ns),
-                    int(fr.net_idx),
-                    int(fr.id),
-                    int(fr.flags),
-                    int(fr.dlc),
-                    data_bytes,
-                ))
-            cursor_seq = int(c_res.cursor_seq) if c_res.has_cursor_seq else None
-            return (
-                retention,
-                res_nets,
-                raw_items,
-                bool(c_res.has_more),
-                bool(c_res.scan_limited),
-                cursor_seq,
-                int(c_res.scanned_chunks),
-                int(c_res.skipped_chunks),
-                int(c_res.total_chunks_in_range),
-                bool(c_res.requested_evicted),
+        with self._borrow_handle() as h:
+            c_res = _VslCanQueryResult()
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_query(h, ctypes.byref(req), ctypes.byref(c_res))
             )
-        finally:
-            self._lib.cdll.vsl_can_log_query_result_free(ctypes.byref(c_res))
+            try:
+                retention = _unpack_retention(c_res.retention)
+                res_nets = [
+                    (c_res.networks[i].decode("utf-8", errors="replace") if c_res.networks[i] else "")
+                    for i in range(int(c_res.network_count))
+                ]
+                raw_items: list[tuple[int, int, int, int, int, int, bytes]] = []
+                for i in range(int(c_res.item_count)):
+                    fr = c_res.items[i]
+                    dlen = int(fr.data_len)
+                    data_bytes = (
+                        bytes(ctypes.string_at(ctypes.addressof(fr.data), dlen)) if dlen > 0 else b""
+                    )
+                    raw_items.append((
+                        int(fr.seq),
+                        int(fr.at_ns),
+                        int(fr.net_idx),
+                        int(fr.id),
+                        int(fr.flags),
+                        int(fr.dlc),
+                        data_bytes,
+                    ))
+                cursor_seq = int(c_res.cursor_seq) if c_res.has_cursor_seq else None
+                return (
+                    retention,
+                    res_nets,
+                    raw_items,
+                    bool(c_res.has_more),
+                    bool(c_res.scan_limited),
+                    cursor_seq,
+                    int(c_res.scanned_chunks),
+                    int(c_res.skipped_chunks),
+                    int(c_res.total_chunks_in_range),
+                    bool(c_res.requested_evicted),
+                )
+            finally:
+                self._lib.cdll.vsl_can_log_query_result_free(ctypes.byref(c_res))

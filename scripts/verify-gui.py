@@ -165,9 +165,14 @@ def can_log_c_build_commands(cmake: str | None) -> list[list[str]]:
         else ("libvehicle_sil_can_log_c.dylib" if sys.platform == "darwin" else "libvehicle_sil_can_log_c.so")
     )
     build_dir = ROOT / "build" / "can-log-c"
-    lib_path = build_dir / lib_name
-    needs_build = not lib_path.is_file()
-    if not needs_build:
+    lib_candidates = (
+        build_dir / lib_name,
+        build_dir / "Release" / lib_name,
+        build_dir / "Debug" / lib_name,
+    )
+    lib_path = next((p for p in lib_candidates if p.is_file()), None)
+    needs_build = lib_path is None
+    if lib_path is not None:
         try:
             lib_mtime = lib_path.stat().st_mtime
         except OSError:
@@ -188,7 +193,7 @@ def can_log_c_build_commands(cmake: str | None) -> list[list[str]]:
         return []
     return [
         [cmake, "-S", str(ROOT / "libs" / "can_log"), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"],
-        [cmake, "--build", str(build_dir), "--parallel"],
+        [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
     ]
 
 
@@ -394,12 +399,8 @@ def main() -> int:
         else (server_only_reason if server_only else ("--skip-web" if args.skip_web and not args.with_contract else None))
     )
     server_exports_examples = skipped_server is None and skipped_contract is None
-    can_log_c_cmds = (
-        can_log_c_build_commands(shutil.which("cmake"))
-        if (skipped_server is None or (skipped_contract is None and not server_exports_examples))
-        else []
-    )
     if skipped_server is None:
+        can_log_c_cmds = can_log_c_build_commands(shutil.which("cmake"))
         steps.append(Step(
             "server",
             pytest,
@@ -431,9 +432,6 @@ def main() -> int:
         contract_env = {"VEHICLE_SIL_PROTOCOL_DIR": str(protocol_out)}
         contract_clean: list[Path] = []
         if not server_exports_examples:
-            for idx, c_cmd in enumerate(can_log_c_cmds):
-                contract_before.insert(idx, c_cmd)
-                contract_labels.insert(idx, f"can-log-c-{idx + 1}")
             export_cmd = [uv, "run", uv_run_flag, "pytest"]
             if effective_workers > 1:
                 export_cmd += ["-n", str(effective_workers)]

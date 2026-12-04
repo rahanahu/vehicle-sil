@@ -245,10 +245,17 @@ int32_t vsl_can_log_reader_open_handle(vsl_can_log_reader* reader, intptr_t os_h
     {
         return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "reader is null");
     }
-    if (os_handle == -1)
+#ifdef _WIN32
+    if (os_handle == -1 || os_handle == 0)
     {
-        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "os_handle is invalid (-1)");
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "os_handle is invalid");
     }
+#else
+    if (os_handle < 0)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "os_handle must be >= 0");
+    }
+#endif
     try
     {
         const std::unique_lock lock(reader->mutex);

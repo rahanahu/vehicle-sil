@@ -13,6 +13,10 @@
 #include <utility>
 
 #ifdef _WIN32
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0601)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -2021,14 +2025,16 @@ std::intptr_t dup_os_readonly(std::intptr_t raw) noexcept
     {
         return -1;
     }
-    HANDLE dup = INVALID_HANDLE_VALUE;
-    const HANDLE proc = ::GetCurrentProcess();
-    if (!::DuplicateHandle(proc, src, proc, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
-        dup == INVALID_HANDLE_VALUE || dup == nullptr)
+    // ReOpenFile creates an independent kernel FILE_OBJECT with its own CurrentByteOffset (even if
+    // the file has already been renamed or unlinked under FILE_SHARE_DELETE), so synchronous
+    // ReadFile(&ov) on this reader handle never mutates the caller's file pointer.
+    const HANDLE reopened =
+        ::ReOpenFile(src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (reopened == INVALID_HANDLE_VALUE || reopened == nullptr)
     {
         return -1;
     }
-    return reinterpret_cast<std::intptr_t>(dup);
+    return reinterpret_cast<std::intptr_t>(reopened);
 #else
     if (raw < 0 || raw > static_cast<std::intptr_t>(std::numeric_limits<int>::max()))
     {

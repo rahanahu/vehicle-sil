@@ -8,7 +8,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   cmake_minimum_required(VERSION 3.21)
   project(
     vehicle_sil_can_log
-    VERSION 0.9.0
     LANGUAGES CXX)
   option(VEHICLE_SIL_WARNINGS_AS_ERRORS "Treat warnings in vehicle_sil_can_log targets as errors" OFF)
   option(VEHICLE_SIL_STATIC "Link the C++ runtime statically into vehicle_sil_can_log_c" OFF)
@@ -57,6 +56,7 @@ target_compile_definitions(vehicle_sil_can_log_c PRIVATE VEHICLE_SIL_CAN_LOG_C_B
 target_include_directories(vehicle_sil_can_log_c PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(vehicle_sil_can_log_c PRIVATE vehicle_sil::can_log)
 vehicle_sil_target_defaults(vehicle_sil_can_log_c)
+set_target_properties(vehicle_sil_can_log_c PROPERTIES DEBUG_POSTFIX "")
 if(WIN32)
   set_target_properties(vehicle_sil_can_log_c PROPERTIES PREFIX "")
 endif()
@@ -65,17 +65,31 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
+  if(NOT APPLE)
+    target_link_options(vehicle_sil_can_log_c PRIVATE
+      -Wl,--exclude-libs,ALL
+      $<$<CONFIG:Release,MinSizeRel>:-Wl,--strip-debug>)
+    if(NOT WIN32)
+      target_link_options(vehicle_sil_can_log_c PRIVATE
+        "-Wl,--version-script,${CMAKE_CURRENT_SOURCE_DIR}/src/c_api.ver")
+      set_property(TARGET vehicle_sil_can_log_c APPEND PROPERTY
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/c_api.ver")
+    endif()
+  endif()
 endif()
 if(VEHICLE_SIL_STATIC)
   if(MINGW)
-    # Never pass bare `-static` when linking a Windows DLL: link libgcc, libstdc++/libc++, and
-    # winpthread statically, then restore `-Bdynamic` so system import libraries link cleanly.
+    # Never pass bare `-static` when linking a Windows DLL: place static C++/winpthread archives in
+    # target_link_libraries AFTER vehicle_sil::can_log so GNU ld's left-to-right scan resolves all
+    # pthread references from libwinpthread.a instead of libwinpthread-1.dll, then restore `-Bdynamic`
+    # so Windows system import libraries link cleanly.
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR "stdc++" IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
-      target_link_options(vehicle_sil_can_log_c PRIVATE
-        -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic)
+      target_link_options(vehicle_sil_can_log_c PRIVATE -static-libgcc -static-libstdc++)
+      target_link_libraries(vehicle_sil_can_log_c PRIVATE
+        -Wl,-Bstatic,--start-group -lstdc++ -lwinpthread -Wl,--end-group,-Bdynamic)
     elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-      target_link_options(vehicle_sil_can_log_c PRIVATE
-        -Wl,-Bstatic -lc++ -lunwind -lwinpthread -Wl,-Bdynamic)
+      target_link_libraries(vehicle_sil_can_log_c PRIVATE
+        -Wl,-Bstatic,--start-group -lc++ -lunwind -lwinpthread -Wl,--end-group,-Bdynamic)
     endif()
   elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
     target_link_options(vehicle_sil_can_log_c PRIVATE -static-libstdc++ -static-libgcc)

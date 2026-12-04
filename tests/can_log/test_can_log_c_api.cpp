@@ -508,6 +508,9 @@ TEST_CASE(c_api_lifecycle_open_handle_errors_and_cursor_paging)
     CHECK_EQ(vsl_can_log_reader_latest(reader, 16, &unopened_lat), VSL_CAN_LOG_ERR_NOT_OPEN);
     CHECK_EQ(vsl_can_log_reader_open(reader, ""), VSL_CAN_LOG_ERR_INVALID_ARG);
     CHECK_EQ(vsl_can_log_reader_open_handle(reader, -1, nullptr), VSL_CAN_LOG_ERR_INVALID_ARG);
+#ifndef _WIN32
+    CHECK_EQ(vsl_can_log_reader_open_handle(reader, -2, nullptr), VSL_CAN_LOG_ERR_INVALID_ARG);
+#endif
 
     // Build a multi-chunk file with 250 frames for cursor-paged query & open_handle verification.
     CanRingOptions opts;
@@ -547,6 +550,25 @@ TEST_CASE(c_api_lifecycle_open_handle_errors_and_cursor_paging)
     uint8_t changed = 1;
     CHECK_EQ(vsl_can_log_reader_has_changed_on_disk(reader, &changed), VSL_CAN_LOG_OK);
     CHECK_EQ(changed, 0u);
+
+    // Zero-limit probe (`limit = 0, zero_limit_probe = 1`) reports `has_more = 1` with 0 items and no cursor.
+    {
+        vsl_can_query_request zreq{};
+        zreq.extended = -1;
+        zreq.rtr = -1;
+        zreq.fd = -1;
+        zreq.da_kind = VSL_CAN_DA_KIND_ANY;
+        zreq.direction = VSL_CAN_DIRECTION_FORWARD;
+        zreq.limit = 0;
+        zreq.zero_limit_probe = 1;
+        zreq.scan_limit_chunks = 2;
+        vsl_can_query_result zres{};
+        CHECK_EQ(vsl_can_log_reader_query(reader, &zreq, &zres), VSL_CAN_LOG_OK);
+        CHECK_EQ(zres.item_count, 0u);
+        CHECK_EQ(zres.has_more, 1u);
+        CHECK_EQ(zres.has_cursor_seq, 0u);
+        vsl_can_log_query_result_free(&zres);
+    }
 
     // Forward cursor paging (`limit = 23`, `scan_limit_chunks = 2`) over all 250 frames.
     std::vector<std::uint64_t> paged_seqs;

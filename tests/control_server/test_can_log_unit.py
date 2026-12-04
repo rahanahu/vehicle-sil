@@ -20,6 +20,147 @@ _PYTHON_DIR = _REPO_ROOT / "python"
 if str(_PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(_PYTHON_DIR))
 
+
+_WIN_TRASH_SEQ = 0
+
+
+def _unlink_file_while_open(target: pathlib.Path, *, ignore_errors: bool = False) -> None:
+    """Unlink ``target`` even when an open ``FILE_SHARE_DELETE`` reader handle exists on Windows."""
+    if os.name != "nt":
+        try:
+            os.unlink(target)
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    CreateFileW = kernel32.CreateFileW
+    CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    CreateFileW.restype = wintypes.HANDLE
+    SetFileInformationByHandle = kernel32.SetFileInformationByHandle
+    SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    SetFileInformationByHandle.restype = wintypes.BOOL
+    CloseHandle = kernel32.CloseHandle
+    CloseHandle.argtypes = [wintypes.HANDLE]
+    CloseHandle.restype = wintypes.BOOL
+    DeleteFileW = kernel32.DeleteFileW
+    DeleteFileW.argtypes = [wintypes.LPCWSTR]
+    DeleteFileW.restype = wintypes.BOOL
+
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    h = CreateFileW(
+        str(target),
+        0x00010000,  # DELETE
+        0x00000001 | 0x00000002 | 0x00000004,
+        None,
+        3,  # OPEN_EXISTING
+        0x00000080,  # FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    if h and h != INVALID_HANDLE_VALUE:
+        try:
+            flags = wintypes.DWORD(0x00000001 | 0x00000002)  # DELETE | POSIX_SEMANTICS
+            if SetFileInformationByHandle(h, 21, ctypes.byref(flags), ctypes.sizeof(flags)):
+                return
+        finally:
+            CloseHandle(h)
+    if not DeleteFileW(str(target)) and not ignore_errors:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _replace_file_while_open(staged: pathlib.Path, target: pathlib.Path) -> None:
+    """Atomically replace ``target`` with ``staged`` while ``target`` has an open ``FILE_SHARE_DELETE`` handle."""
+    if os.name != "nt":
+        os.replace(staged, target)
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    CreateFileW = kernel32.CreateFileW
+    CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    CreateFileW.restype = wintypes.HANDLE
+    SetFileInformationByHandle = kernel32.SetFileInformationByHandle
+    SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    SetFileInformationByHandle.restype = wintypes.BOOL
+    CloseHandle = kernel32.CloseHandle
+    CloseHandle.argtypes = [wintypes.HANDLE]
+    CloseHandle.restype = wintypes.BOOL
+    MoveFileExW = kernel32.MoveFileExW
+    MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    MoveFileExW.restype = wintypes.BOOL
+
+    class _RenameInfoEx(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", wintypes.WCHAR * 1),
+        ]
+
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    dst_utf16 = str(target).encode("utf-16-le")
+    h = CreateFileW(
+        str(staged),
+        0x00010000 | 0x00100000,  # DELETE | SYNCHRONIZE
+        0x00000001 | 0x00000002 | 0x00000004,
+        None,
+        3,  # OPEN_EXISTING
+        0x00000080,  # FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    if h and h != INVALID_HANDLE_VALUE:
+        try:
+            fn_offset = _RenameInfoEx.FileName.offset
+            buf = ctypes.create_string_buffer(fn_offset + len(dst_utf16) + 2)
+            hdr = _RenameInfoEx.from_buffer(buf)
+            hdr.Flags = 0x00000001 | 0x00000002  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
+            hdr.RootDirectory = None
+            hdr.FileNameLength = len(dst_utf16)
+            ctypes.memmove(ctypes.addressof(buf) + fn_offset, dst_utf16, len(dst_utf16))
+            if SetFileInformationByHandle(h, 22, buf, ctypes.sizeof(buf)):
+                return
+        finally:
+            CloseHandle(h)
+
+    global _WIN_TRASH_SEQ
+    _WIN_TRASH_SEQ += 1
+    trash = target.with_name(f"{target.name}.displaced.{os.getpid()}.{_WIN_TRASH_SEQ}")
+    if not MoveFileExW(str(target), str(trash), 0x00000001):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not MoveFileExW(str(staged), str(target), 0x00000001):
+        raise ctypes.WinError(ctypes.get_last_error())
+    _unlink_file_while_open(trash, ignore_errors=True)
+
 from vehicle_sil_control import can_log  # noqa: E402
 from vehicle_sil_control.can_log import (  # noqa: E402
     CAN_LOG_CHUNK_MAGIC,
@@ -1233,8 +1374,8 @@ class CanLogUnitTest(unittest.TestCase):
                                 r_rel.buckets(bucket_count=4, exact=True, use_cpp=False),
                             )
 
-                            # After atomic os.replace(), fstat != stat -> falls back to opened fd (0x111, NOT 0x777)!
-                            os.replace(p_replacement, p_rel_target)
+                            # After atomic replacement, fstat != stat -> falls back to opened fd (0x111, NOT 0x777)!
+                            _replace_file_while_open(p_replacement, p_rel_target)
                             self.assertIsNone(r_rel._cli_path_if_unchanged())
                             st_after_auto = r_rel.stats()
                             self.assertEqual([x["id"] for x in st_after_auto["by_id"]["items"]], [0x111])
@@ -1388,7 +1529,7 @@ class CanLogUnitTest(unittest.TestCase):
                 self.assertEqual(current_path_identity(p_target), id_v1)
                 self.assertFalse(r1.has_changed_on_disk())
 
-                os.replace(p_staged, p_target)
+                _replace_file_while_open(p_staged, p_target)
                 self.assertTrue(r1.has_changed_on_disk())
                 self.assertEqual(r1.live_handle_identity(), id_v1)
                 self.assertNotEqual(r1.current_path_identity(), id_v1)
@@ -1398,7 +1539,7 @@ class CanLogUnitTest(unittest.TestCase):
                 self.assertEqual([e["latest"]["id"] for e in r1.latest()["entries"]], [0x101, 0x102])
                 self.assertEqual(r1.stats(use_cpp=False)["total"], 2)
 
-                os.unlink(p_target)
+                _unlink_file_while_open(p_target)
                 self.assertIsNone(r1.current_path_identity())
                 self.assertTrue(r1.has_changed_on_disk())
                 self.assertEqual([it["id"] for it in r1.query()["items"]], [0x101, 0x102])
@@ -1657,6 +1798,109 @@ class CanLogUnitTest(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
+            # 4. 64-bit ctypes integer bounds (never silently wrap mod 2^64).
+            with CanLogReader(p_paged) as r_bounds:
+                all_entries = r_bounds.latest()["entries"]
+                for huge_max in ((1 << 64), (1 << 64) + 1, (1 << 100)):
+                    res_huge = r_bounds.latest(max_keys=huge_max)
+                    self.assertEqual(res_huge["overflow"], 0)
+                    self.assertEqual(len(res_huge["entries"]), len(all_entries))
+                for bad_kw in (
+                    {"after_seq": 1 << 64},
+                    {"before_seq": (1 << 64) + 5},
+                    {"from_ns": 1 << 63},
+                    {"from_ns": -(1 << 63) - 1},
+                    {"to_ns": 1 << 63},
+                    {"to_ns": -(1 << 63) - 1},
+                ):
+                    with self.assertRaises(CanLogError, msg=f"expected CanLogError for {bad_kw}"):
+                        r_bounds.query_native(**bad_kw)
+
+            # 5. Concurrent latest()/query_native()/query() racing with close() (both pre-attached
+            #    and lazy-attach paths) must never UAF, crash, or leak handles.
+            import threading
+
+            p_race = write_test_canlog(
+                tmp_dir / "close_race.canlog",
+                ["CAN_A", "CAN_B"],
+                [
+                    [
+                        _RawFrame(
+                            at_ns=(c * 16 + j + 1) * 1_000_000,
+                            net_idx=j & 1,
+                            can_id=0x100 + (j % 8),
+                            dlc=8,
+                            data=b"\x11\x22\x33\x44\x55\x66\x77\x88",
+                        )
+                        for j in range(16)
+                    ]
+                    for c in range(40)
+                ],
+            )
+            for round_idx in range(12):
+                r_race = CanLogReader(p_race)
+                if round_idx % 2 == 0:
+                    # Pre-attach native reader on even rounds; test lazy-attach race on odd rounds.
+                    self.assertEqual(len(r_race.latest()["entries"]), 8)
+                barrier = threading.Barrier(7)
+                unexpected: list[BaseException] = []
+
+                def reader_worker(tid: int) -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        for step in range(25):
+                            try:
+                                if (tid + step) % 3 == 0:
+                                    res = r_race.latest()
+                                    if len(res["entries"]) != 8:
+                                        raise AssertionError(f"bad latest count: {len(res['entries'])}")
+                                elif (tid + step) % 3 == 1:
+                                    q = r_race.query_native(limit=20, scan_limit_chunks=4)
+                                    if len(q["items"]) != 20:
+                                        raise AssertionError(f"bad query_native count: {len(q['items'])}")
+                                else:
+                                    qp = r_race.query(limit=20, scan_limit_chunks=4)
+                                    if len(qp["items"]) != 20:
+                                        raise AssertionError(f"bad query count: {len(qp['items'])}")
+                            except CanLogError:
+                                break
+                    except BaseException as exc:  # pragma: no cover
+                        unexpected.append(exc)
+
+                def closer_worker() -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        r_race.close()
+                        r_race.close()
+                    except BaseException as exc:  # pragma: no cover
+                        unexpected.append(exc)
+
+                workers = [threading.Thread(target=reader_worker, args=(i,)) for i in range(6)]
+                workers.append(threading.Thread(target=closer_worker))
+                for w in workers:
+                    w.start()
+                for w in workers:
+                    w.join(timeout=10.0)
+                self.assertEqual(unexpected, [])
+                self.assertFalse(r_race.is_open)
+                with self.assertRaises(CanLogError):
+                    r_race.latest()
+
+            # 6. Missing-symbol shared library or ABI mismatch cleans up _dll_dir_handle and raises
+            #    NativeCanLogUnavailableError (wrapped as CanLogError by CanLogReader).
+            from unittest import mock
+            from vehicle_sil_control import _native_can_log
+
+            fake_dll_dir = mock.MagicMock()
+            with (
+                mock.patch.object(_native_can_log.ctypes, "CDLL", return_value=object()),
+                mock.patch.object(_native_can_log.os, "add_dll_directory", return_value=fake_dll_dir, create=True),
+                mock.patch.object(_native_can_log.os, "name", "nt"),
+            ):
+                with self.assertRaises(_native_can_log.NativeCanLogUnavailableError):
+                    _native_can_log._LoadedNativeLib(tmp_dir / "fake.dll")
+            fake_dll_dir.close.assert_called_once()
 
 
 if __name__ == "__main__":
