@@ -1,0 +1,6 @@
+{
+  global:
+    vsl_can_log_*;
+  local:
+    *;
+};

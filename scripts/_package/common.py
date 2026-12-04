@@ -185,6 +185,11 @@ def names(version: str) -> tuple[str, str]:
     return top, top + (".zip" if WINDOWS else ".tar.gz")
 
 
+def can_log_c_lib() -> str:
+    """File name of the private vehicle_sil_can_log_c shared library for the target platform."""
+    return "vehicle_sil_can_log_c.dll" if WINDOWS else "libvehicle_sil_can_log_c.so"
+
+
 def need(tool: str, why: str) -> str:
     found = shutil.which(tool)
     if not found:
@@ -201,7 +206,7 @@ def sha256_of(path: Path) -> str:
 
 
 def copy_tree(src: Path, dst: Path) -> None:
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_generated"))
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_generated", "_native"))
 
 
 def built_with(build: Path) -> str | None:
@@ -268,6 +273,7 @@ __all__ = [
     "Usage",
     "WINDOWS",
     "built_with",
+    "can_log_c_lib",
     "client_package_path",
     "copy_tree",
     "first_errors",

@@ -178,6 +178,15 @@ def _open_canlog_readonly(path: pathlib.Path) -> BinaryIO:
         raise
 
 
+def _get_os_handle(fp: BinaryIO) -> int:
+    fd = fp.fileno()
+    if os.name == "nt":
+        import msvcrt
+
+        return int(msvcrt.get_osfhandle(fd))
+    return fd
+
+
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -844,6 +853,9 @@ class CanLogReader:
         self._abs_path = pathlib.Path(os.path.abspath(self._path))
         self._launcher = launcher
         self._io_lock = threading.Lock()
+        self._native_lock = threading.Lock()
+        self._closed: bool = False
+        self._native_reader: Any = None
         self._fp: BinaryIO | None = None
         self._open_file_id: CanFileIdentity | None = None
         try:
@@ -1190,13 +1202,62 @@ class CanLogReader:
         return self.current_path_identity() != open_id
 
     def close(self) -> None:
-        """Close the underlying binary file handle."""
-        with self._io_lock:
-            fp = self._fp
-            self._fp = None
-            self._open_file_id = None
+        """Close the underlying binary file handle (and any attached native C ABI reader)."""
+        with self._native_lock:
+            self._closed = True
+            native = self._native_reader
+            self._native_reader = None
+            with self._io_lock:
+                fp = self._fp
+                self._fp = None
+                self._open_file_id = None
+        if native is not None:
+            native.close()
         if fp is not None:
             fp.close()
+
+    @property
+    def latest_backend(self) -> str:
+        """Backend identifier used by :meth:`latest` (always ``'native_c_abi'``)."""
+        return "native_c_abi"
+
+    def _ensure_native_reader(self) -> Any:
+        if self._closed or self._fp is None:
+            raise CanLogError(f"CAN log reader for {self._path} is closed")
+        native = self._native_reader
+        if native is not None:
+            return native
+        with self._native_lock:
+            if self._closed or self._fp is None:
+                raise CanLogError(f"CAN log reader for {self._path} is closed")
+            if self._native_reader is not None:
+                return self._native_reader
+            try:
+                from . import _native_can_log
+
+                with self._io_lock:
+                    fp = self._require_open()
+                    os_handle = _get_os_handle(fp)
+                    reader = _native_can_log.NativeCanLogReader.from_os_handle(
+                        os_handle, str(self._path)
+                    )
+                expected_chunks = [
+                    (c.first_seq, c.file_offset, c.frame_count, c.payload_size, c.payload_crc32)
+                    for c in self._chunks
+                ]
+                actual_chunks = reader.chunk_metas()
+                if actual_chunks != expected_chunks:
+                    reader.close()
+                    raise CanLogError(
+                        f"CAN log file {self._path} was modified in place "
+                        f"(CRC-32 mismatch / chunk index changed since open)"
+                    )
+            except CanLogError:
+                raise
+            except Exception as exc:
+                raise CanLogError(f"native CAN log reader error for {self._path}: {exc}") from exc
+            self._native_reader = reader
+            return reader
 
     def __enter__(self) -> CanLogReader:
         return self
@@ -1992,86 +2053,216 @@ class CanLogReader:
             "cursor_seq": cursor_seq,
         }
 
-    def latest(self, *, max_keys: int = 4096) -> dict[str, Any]:
+    def latest(
+        self,
+        *,
+        max_keys: int = 4096,
+        include_prev_dlc: bool = False,
+    ) -> dict[str, Any]:
         """Compute per-``(network, extended, id)`` latest-value summary across all retained chunks.
 
-        Preserves first-seen insertion order and bounds distinct keys via ``max_keys`` without
-        evicting existing entries (matching ``CanLatestAccumulator`` semantics). Scans raw binary
-        chunk records without allocating per-frame dicts or decoding J1939, constructing at most
-        ``max_keys`` frame dicts at the end.
+        Executes in-process via the held ``vehicle_sil_can_log_c`` C ABI reader handle over the
+        pinned OS file descriptor/HANDLE, preserving first-seen insertion order, exact nanosecond
+        inter-frame intervals, and ``max_keys`` overflow accounting without evicting existing keys.
         """
         self._require_open()
         if not _is_strict_int(max_keys) or max_keys < 1:
             raise CanLogError(f"max_keys must be a positive integer, got {max_keys!r}")
+        if not isinstance(include_prev_dlc, bool):
+            raise CanLogError(f"include_prev_dlc must be a bool, got {include_prev_dlc!r}")
 
-        retention = self._retention_dict()
-        by_key: dict[tuple[int, bool, int], list[Any]] = {}
-        overflow = 0
-
-        for chunk in self._chunks:
-            payload = self._read_chunk_payload(chunk)
-            mv = memoryview(payload)
-            off = 0
-            base_seq = chunk.first_seq
-            for idx in range(chunk.frame_count):
-                if off + FRAME_HEADER_SIZE > len(mv):
-                    raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
-                at_ns, cid, net_idx, flags_dlc, data_len = _FRAME_PREFIX_STRUCT.unpack_from(mv, off)
-                data_start = off + FRAME_HEADER_SIZE
-                off = data_start + data_len
-                if off > len(mv) or data_len > 64:
-                    raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
-                ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
-                key = (net_idx, ext, cid)
-                at_ms = at_ns / _NS_PER_MS
-                existing = by_key.get(key)
-                if existing is None:
-                    if len(by_key) >= max_keys:
-                        overflow += 1
-                        continue
-                    by_key[key] = [
-                        base_seq + idx,
-                        at_ns,
-                        net_idx,
-                        cid,
-                        flags_dlc,
-                        payload[data_start:off],
-                        None,
-                        1,
-                        None,
-                        at_ms,
-                    ]
-                else:
-                    existing[6] = existing[5]
-                    existing[0] = base_seq + idx
-                    existing[1] = at_ns
-                    existing[4] = flags_dlc
-                    existing[5] = payload[data_start:off]
-                    existing[7] += 1
-                    existing[8] = at_ms - existing[9]
-                    existing[9] = at_ms
+        native = self._ensure_native_reader()
+        try:
+            retention, _networks, raw_entries, overflow = native.latest_raw(max_keys)
+        except Exception as exc:
+            raise CanLogError(f"native CAN log latest() failed for {self._path}: {exc}") from exc
 
         entries_out: list[dict[str, Any]] = []
-        for state in by_key.values():
-            seq, at_ns, net_idx, cid, flags_dlc, data_bytes, prev_bytes, count, last_interval_ms, last_at_ms = state
-            ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
-            rtr_flag = bool(flags_dlc & FRAME_FLAG_RTR)
-            fd_flag = bool(flags_dlc & FRAME_FLAG_FD)
-            dlc = flags_dlc & 0x0F
-            entries_out.append({
+        for (
+            seq,
+            at_ns,
+            net_idx,
+            cid,
+            flags,
+            dlc,
+            data_bytes,
+            prev_bytes,
+            prev_dlc,
+            count,
+            last_interval_ns,
+            last_at_ns,
+        ) in raw_entries:
+            ext = bool(flags & 0x01)
+            rtr_flag = bool(flags & 0x02)
+            fd_flag = bool(flags & 0x04)
+            entry_dict: dict[str, Any] = {
                 "latest": self._make_frame_dict(
                     seq, at_ns, net_idx, cid, ext, rtr_flag, fd_flag, dlc, data_bytes
                 ),
                 "prev_data": None if prev_bytes is None else prev_bytes.hex().upper(),
                 "count": count,
-                "last_interval_ms": last_interval_ms,
-                "last_at_ms": last_at_ms,
-            })
+                "last_interval_ms": (
+                    None if last_interval_ns is None else (last_interval_ns / _NS_PER_MS)
+                ),
+                "last_at_ms": None if last_at_ns is None else (last_at_ns / _NS_PER_MS),
+            }
+            if include_prev_dlc:
+                entry_dict["prev_dlc"] = prev_dlc
+            entries_out.append(entry_dict)
 
         return {
             "retention": retention,
             "entries": entries_out,
             "overflow": overflow,
+        }
+
+    def query_native(
+        self,
+        *,
+        network: Union[str, Sequence[str], None] = None,
+        networks: Union[str, Sequence[str], None] = None,
+        can_id: int | None = None,
+        can_ids: Sequence[int] | None = None,
+        extended: bool | None = None,
+        rtr: bool | None = None,
+        fd: bool | None = None,
+        pgn: int | None = None,
+        pgns: Sequence[int] | None = None,
+        sa: int | None = None,
+        sas: Sequence[int] | None = None,
+        da: int | None = None,
+        das: Sequence[int] | None = None,
+        da_kind: Literal["specific", "global", "none"] | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        from_ms: float | None = None,
+        to_ms: float | None = None,
+        direction: Literal["forward", "backward"] = "forward",
+        after_seq: int | None = None,
+        before_seq: int | None = None,
+        limit: int = 500,
+        scan_limit_chunks: int | None = 64,
+        _normalized: NormalizedCanFilter | None = None,
+    ) -> dict[str, Any]:
+        """Cursor-paged ``CanLogFileReader::query()`` executed in-process over the held C ABI handle.
+
+        Matches C++ ``CanLogFileReader::query()`` paging bounds: positive ``limit`` values are
+        clamped to ``2000`` (``kMaxCanQueryLimit``; ``limit=0`` probes metadata/eviction without
+        returning frames), and ``scan_limit_chunks`` defaults to ``64`` (clamped to ``256`` when
+        positive, or ``None``/``0`` for C++ default ``256``). 64-bit integer bounds on ``from_ns``,
+        ``to_ns`` (signed ``int64``) and ``after_seq``, ``before_seq`` (unsigned ``uint64``) are
+        enforced explicitly rather than wrapping.
+        """
+        self._require_open()
+        if direction not in ("forward", "backward"):
+            raise CanLogError(f"direction must be 'forward' or 'backward', got {direction!r}")
+        if not _is_strict_int(limit) or limit < 0:
+            raise CanLogError(f"limit must be a non-negative integer, got {limit!r}")
+        if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0):
+            raise CanLogError(f"after_seq must be a non-negative integer, got {after_seq!r}")
+        if before_seq is not None and (not _is_strict_int(before_seq) or before_seq < 1):
+            raise CanLogError(f"before_seq must be a positive integer, got {before_seq!r}")
+        if scan_limit_chunks is not None and (
+            not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0
+        ):
+            raise CanLogError(
+                f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
+            )
+
+        norm, flt = self._compile_filter(
+            network=network,
+            networks=networks,
+            can_id=can_id,
+            can_ids=can_ids,
+            extended=extended,
+            rtr=rtr,
+            fd=fd,
+            pgn=pgn,
+            pgns=pgns,
+            sa=sa,
+            sas=sas,
+            da=da,
+            das=das,
+            da_kind=da_kind,
+            from_ns=from_ns,
+            to_ns=to_ns,
+            from_ms=from_ms,
+            to_ms=to_ms,
+            _normalized=_normalized,
+        )
+        if flt.impossible:
+            return {
+                "retention": self._retention_dict(),
+                "networks": list(self._networks),
+                "items": [],
+                "has_more": False,
+                "scan_limited": False,
+                "cursor_seq": None,
+                "scanned_chunks": 0,
+                "skipped_chunks": 0,
+                "total_chunks_in_range": 0,
+                "requested_evicted": False,
+            }
+
+        native = self._ensure_native_reader()
+        try:
+            (
+                retention,
+                res_nets,
+                raw_items,
+                has_more,
+                scan_limited,
+                cursor_seq,
+                scanned_chunks,
+                skipped_chunks,
+                total_chunks_in_range,
+                requested_evicted,
+            ) = native.query_raw(
+                networks=tuple(sorted(norm.networks)) if norm.networks is not None else (),
+                can_ids=tuple(sorted(norm.can_ids)) if norm.can_ids is not None else (),
+                pgns=tuple(sorted(norm.pgns)) if norm.pgns is not None else (),
+                sas=tuple(sorted(norm.sas)) if norm.sas is not None else (),
+                das=tuple(sorted(norm.das)) if norm.das is not None else (),
+                extended=norm.extended,
+                rtr=norm.rtr,
+                fd=norm.fd,
+                da_kind=norm.da_kind,
+                from_ns=norm.from_ns,
+                to_ns=norm.to_ns,
+                direction=direction,
+                after_seq=after_seq,
+                before_seq=before_seq,
+                limit=limit,
+                scan_limit_chunks=0 if scan_limit_chunks is None else scan_limit_chunks,
+            )
+        except Exception as exc:
+            raise CanLogError(f"native CAN log query_native() failed for {self._path}: {exc}") from exc
+
+        items = [
+            self._make_frame_dict(
+                seq,
+                at_ns,
+                net_idx,
+                cid,
+                bool(flags & 0x01),
+                bool(flags & 0x02),
+                bool(flags & 0x04),
+                dlc,
+                data_bytes,
+            )
+            for (seq, at_ns, net_idx, cid, flags, dlc, data_bytes) in raw_items
+        ]
+        return {
+            "retention": retention,
+            "networks": res_nets,
+            "items": items,
+            "has_more": has_more,
+            "scan_limited": scan_limited,
+            "cursor_seq": cursor_seq,
+            "scanned_chunks": scanned_chunks,
+            "skipped_chunks": skipped_chunks,
+            "total_chunks_in_range": total_chunks_in_range,
+            "requested_evicted": requested_evicted,
         }
 
     def stats(

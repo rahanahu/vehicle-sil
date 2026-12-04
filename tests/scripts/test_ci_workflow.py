@@ -462,6 +462,14 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
         self.assertIn("runner-cpu:", runner_img["run"])
 
         server_step = next(s for s in JOBS["gui-server"]["steps"] if s.get("name") == "Server")
+        build_c_abi_step = next(
+            s for s in JOBS["gui-server"]["steps"] if s.get("name") == "Build standalone CAN log C ABI"
+        )
+        self.assertIn("cmake -S libs/can_log -B build/can-log-c", build_c_abi_step["run"])
+        self.assertLess(
+            JOBS["gui-server"]["steps"].index(build_c_abi_step),
+            JOBS["gui-server"]["steps"].index(server_step),
+        )
         self.assertEqual(server_step["env"]["DOCS_ONLY"], "${{ needs.changes.outputs.docs_only }}")
         self.assertIn("--skip-web", server_step["run"])
         self.assertIn("--with-contract", server_step["run"])
@@ -952,6 +960,13 @@ class ChangesTruthTable(unittest.TestCase):
                 "examples/ecu_main dashboard and panels run gui-server alongside C++",
                 "pull_request",
                 ["examples/ecu_main/simulation.dashboard.yaml", "examples/ecu_main/panels/rpm-bar.js"],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "libs/can_log C++ changes run gui-server alongside C++, tsan and Windows without Playwright gui",
+                "pull_request",
+                ["libs/can_log/src/can_log.cpp", "libs/can_log/src/c_api.cpp"],
                 {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "true",
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
             ),

@@ -1040,6 +1040,44 @@ class VerifyGuiFilteringTest(unittest.TestCase):
         self.assertEqual(code2, 0, err2 + out2)
         self.assertNotIn("warning: launcher", err2)
 
+    def test_can_log_c_build_commands_only_for_server_step_and_multiconfig_release(self) -> None:
+        fake_root = self.dir / "repo_can_log"
+        can_log_src = fake_root / "libs" / "can_log" / "CMakeLists.txt"
+        sim_time_hdr = fake_root / "libs" / "core" / "include" / "vehicle_sil" / "core" / "sim_time.hpp"
+        can_log_src.parent.mkdir(parents=True)
+        sim_time_hdr.parent.mkdir(parents=True)
+        can_log_src.write_text("# cmake\n", encoding="utf-8")
+        sim_time_hdr.write_text("// header\n", encoding="utf-8")
+        os.utime(can_log_src, (1_700_000_000, 1_700_000_000))
+        os.utime(sim_time_hdr, (1_700_000_000, 1_700_000_000))
+
+        with mock.patch.object(verify_gui_mod, "ROOT", fake_root):
+            # Missing build/can-log-c: contract-only (--skip-server) NEVER adds can-log-c build commands!
+            code_c, out_c, err_c, ran_c, _ = self._run_main(
+                ["--skip-server", "--skip-web", "--with-contract", "--no-sync", "--no-wait", "--workers", "1"],
+                has_node=False,
+            )
+            self.assertEqual(code_c, 0, err_c + out_c)
+            self.assertEqual([name for name, _ in ran_c], ["contract"])
+            self.assertEqual(self.ran_steps[0].command_labels, ["openapi", "examples", "vitest"])
+
+            # Server step builds standalone can-log-c with --config Release when cmake is present.
+            cmds = verify_gui_mod.can_log_c_build_commands("/fake/cmake")
+            self.assertEqual(len(cmds), 2)
+            self.assertIn("--config", cmds[1])
+            self.assertEqual(cmds[1][cmds[1].index("--config") + 1], "Release")
+
+            # Multi-config Release/<lib> output newer than sources skips rebuild.
+            lib_name = (
+                "vehicle_sil_can_log_c.dll" if os.name == "nt"
+                else ("libvehicle_sil_can_log_c.dylib" if sys.platform == "darwin" else "libvehicle_sil_can_log_c.so")
+            )
+            mc_lib = fake_root / "build" / "can-log-c" / "Release" / lib_name
+            mc_lib.parent.mkdir(parents=True)
+            mc_lib.write_bytes(b"lib")
+            os.utime(mc_lib, (1_700_000_100, 1_700_000_100))
+            self.assertEqual(verify_gui_mod.can_log_c_build_commands("/fake/cmake"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

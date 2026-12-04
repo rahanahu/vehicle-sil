@@ -66,6 +66,7 @@ inline constexpr std::uint32_t kDefaultCanScanLimitChunks = 64;
 inline constexpr std::uint32_t kMaxCanScanLimitChunks = 256;
 inline constexpr std::uint32_t kDefaultCanBucketCount = 120;
 inline constexpr std::uint32_t kMaxCanBucketCount = 500;
+inline constexpr std::size_t kDefaultCanLatestMaxKeys = 4096;
 
 /// Derives the deterministic sibling `.canlog` path for a `--timeline` file path: replaces a
 /// trailing `.json` suffix (case-insensitive) with `.canlog`, otherwise appends `.canlog`.
@@ -331,6 +332,24 @@ struct CanBucketsResult
     std::uint32_t skipped_chunks = 0;
 };
 
+struct CanLatestEntry
+{
+    CanFrameRecord latest{};
+    std::optional<std::vector<std::uint8_t>> prev_data{};
+    std::optional<std::uint8_t> prev_dlc{};
+    std::uint64_t count = 0;
+    std::optional<std::int64_t> last_interval_ns{};
+    std::optional<std::int64_t> last_at_ns{};
+};
+
+struct CanLatestResult
+{
+    CanRetention retention{};
+    std::vector<std::string> can_networks{};
+    std::vector<CanLatestEntry> entries{}; ///< In first-seen (network, extended, id) insertion order.
+    std::uint64_t overflow = 0;
+};
+
 struct CanIdStats
 {
     std::string network{};
@@ -437,6 +456,10 @@ public:
     [[nodiscard]] CanSummaryResult summary() const;
     [[nodiscard]] CanQueryResult query(const CanQueryRequest& request) const;
     [[nodiscard]] CanBucketsResult buckets(const CanBucketsRequest& request) const;
+    /// Aggregates the latest frame, previous payload/DLC, frame count, and exact nanosecond
+    /// inter-frame interval per unique `(network, extended, id)` key in first-seen order across
+    /// retained chunks outside `mutex_`. Throws `std::invalid_argument` if `max_keys == 0`.
+    [[nodiscard]] CanLatestResult latest(std::size_t max_keys = kDefaultCanLatestMaxKeys) const;
 
     /// Takes a lock-free immutable chunk snapshot (applying optional `cutoff` outside `mutex_`
     /// when needed after copying chunk handles).
@@ -513,6 +536,12 @@ public:
     /// Returns empty string on success, or an error description on failure.
     [[nodiscard]] std::string open(const std::filesystem::path& path);
 
+    /// Duplicates an already-open OS regular-file handle (`fd` on POSIX, `HANDLE` cast to
+    /// `std::intptr_t` on Windows) and opens the reader on that duplicated handle without reopening
+    /// `path` on disk (`path` is recorded for diagnostics and `current_path_identity()` /
+    /// `has_changed_on_disk()`). Returns empty string on success, or an error description on failure.
+    [[nodiscard]] std::string open_handle(std::intptr_t os_handle, const std::filesystem::path& path = {});
+
     /// Closes the underlying OS file handle and resets reader state. Idempotent.
     void close() noexcept;
 
@@ -534,6 +563,7 @@ public:
     [[nodiscard]] bool has_changed_on_disk() const noexcept;
 
     [[nodiscard]] const std::vector<std::string>& networks() const noexcept { return networks_; }
+    [[nodiscard]] const std::vector<CanChunkHeader>& chunks() const noexcept { return chunk_index_; }
     [[nodiscard]] CanSummaryResult summary() const;
     /// Queries retained frames from the open OS handle. Throws `std::runtime_error` if an on-disk
     /// chunk fails read or CRC-32 verification.
@@ -541,6 +571,11 @@ public:
     /// Computes time-bucket density from the open OS handle. Throws `std::runtime_error` if an
     /// on-disk chunk fails read or CRC-32 verification.
     [[nodiscard]] CanBucketsResult buckets(const CanBucketsRequest& request) const;
+    /// Aggregates per-`(network, extended, id)` latest frame, previous payload/DLC, count, and
+    /// exact nanosecond inter-frame interval in first-seen order across 100% of retained chunks.
+    /// Throws `std::invalid_argument` if `max_keys == 0`, or `std::runtime_error` on chunk read or
+    /// CRC-32 failure.
+    [[nodiscard]] CanLatestResult latest(std::size_t max_keys = kDefaultCanLatestMaxKeys) const;
     /// Aggregates per-network, per-ID, and per-PGN statistics across 100% of retained chunks with
     /// zero per-frame allocations. Throws `std::runtime_error` on chunk read or CRC-32 failure.
     [[nodiscard]] CanStatsResult stats() const;
@@ -553,6 +588,8 @@ public:
                                        const CanDiffOptions& options);
 
 private:
+    [[nodiscard]] std::string open_from_native_handle(std::intptr_t owned_handle,
+                                                      const std::filesystem::path& target_path);
     std::intptr_t native_handle_ = -1;
     bool open_ = false;
     std::filesystem::path path_{};
