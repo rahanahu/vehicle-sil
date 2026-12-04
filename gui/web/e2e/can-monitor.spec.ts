@@ -1506,3 +1506,238 @@ test('idle /can banner matches Run screen Advanced options wording and one-click
   await expect(page.getByTestId('record-can').locator('input[type="checkbox"]')).toBeChecked();
   expect(new URL(page.url()).searchParams.has('recordCan')).toBe(false);
 });
+
+test.describe('live 5k latest in English', () => {
+  test.use({ locale: 'en-US' });
+
+  test('live ring_log_backed 5,000-frame Latest view shows authoritative /can/latest (1x 0x123 + 4,999x 0x456) and distinguishes 4k live window from ring eviction in EN', async ({
+    page,
+  }) => {
+    const retention5k = {
+      available: true,
+      recording: true,
+      closed: false,
+      clean_close: true,
+      max_bytes: 16_777_216,
+      retained_bytes: 120_000,
+      chunk_count: 3,
+      total_frames: 5_000,
+      retained_frames: 5_000,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 5_000,
+      oldest_at_ns: 10_000_000,
+      latest_at_ns: 10_000_000,
+      oldest_ms: 10.0,
+      latest_ms: 10.0,
+    };
+
+    await page.route('**/api/runs/run-5k-e2e/can/summary', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ format: 1, retention: retention5k, networks: [] }),
+      }),
+    );
+    await page.route('**/api/runs/run-5k-e2e/can/buckets*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention: retention5k,
+          from_ns: 10_000_000,
+          to_ns: 10_000_000,
+          from_ms: 10.0,
+          to_ms: 10.0,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        }),
+      }),
+    );
+    await page.route('**/api/runs/run-5k-e2e/can/latest*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention: retention5k,
+          entries: [
+            {
+              latest: {
+                seq: 1,
+                at_ns: 10_000_000,
+                at_ms: 10.0,
+                network: 'CAN1',
+                id: 0x123,
+                id_hex: '0x123',
+                extended: false,
+                dlc: 4,
+                data: '12300001',
+                rtr: false,
+                fd: false,
+                j1939: null,
+              },
+              prev_data: null,
+              prev_dlc: null,
+              count: 1,
+              last_interval_ms: null,
+              last_at_ms: 10.0,
+            },
+            {
+              latest: {
+                seq: 5_000,
+                at_ns: 10_000_000,
+                at_ms: 10.0,
+                network: 'CAN1',
+                id: 0x456,
+                id_hex: '0x456',
+                extended: false,
+                dlc: 4,
+                data: '45601387',
+                rtr: false,
+                fd: false,
+                j1939: null,
+              },
+              prev_data: '45601386',
+              prev_dlc: 4,
+              count: 4_999,
+              last_interval_ms: 0.0,
+              last_at_ms: 10.0,
+            },
+          ],
+          overflow: 5,
+        }),
+      }),
+    );
+
+    await page.routeWebSocket(/\/ws$/, (ws) => {
+      ws.onMessage((raw) => {
+        const msg = JSON.parse(String(raw)) as { type?: string };
+        if (msg.type === 'auth') {
+          const ok = { ok: true, reason: null, message: null, caution: null };
+          ws.send(
+            JSON.stringify({
+              type: 'hello',
+              vehicle_sil_gui: 5,
+              version: '0.1.0',
+              instance: 'e2e-5k',
+              stream_seq: 1,
+              runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+              allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+              replay: null,
+              session: {
+                id: 'run-5k-e2e',
+                run_t0_ms: 0,
+                file: 'simulation.yaml',
+                speed: 'max',
+                state: 'running',
+                phase: 'running',
+                stop: 'none',
+                last_seq: 1,
+                last_t_ms: 10,
+                time: {
+                  sim_ms: 10,
+                  paused: true,
+                  pause_at_ms: null,
+                  speed: 'max',
+                  actual_speed: null,
+                },
+                last_command: null,
+                launcher_state: null,
+                allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+                timeline_url: null,
+                intent: { record_can: true },
+                check: null,
+                participants: [],
+                findings: [],
+                result: null,
+                launcher: {
+                  mode: 'cold',
+                  pid: 1,
+                  running: true,
+                  process_alive: true,
+                  exit_code: null,
+                  signal: null,
+                  silent_s: null,
+                },
+                log: {},
+                problems: [],
+                problems_omitted: 0,
+                scenario: null,
+                can: {
+                  state: 'recording',
+                  reason: null,
+                  networks: ['CAN1'],
+                  total_frames: 5_000,
+                  kept_frames: 4_000,
+                  oldest_seq: 1_001,
+                  latest_seq: 5_000,
+                  ring_log_backed: true,
+                  dropped: {
+                    total: 1_000,
+                    queue: 0,
+                    stream: 0,
+                    untimed: 0,
+                    buffer: 1_000,
+                    by_network: {},
+                  },
+                },
+              },
+            }),
+          );
+          ws.send(
+            JSON.stringify({ type: 'synced', stream_seq: 2, run_id: 'run-5k-e2e', last_seq: 1 }),
+          );
+        } else if (msg.type === 'watch_can') {
+          ws.send(
+            JSON.stringify({
+              type: 'can_frames',
+              run_id: 'run-5k-e2e',
+              networks: ['CAN1'],
+              frames: [[5_000, 10.0, 0, 0x456, 0, 4, '45601387']],
+              dropped: {
+                total: 1_000,
+                queue: 0,
+                stream: 0,
+                untimed: 0,
+                buffer: 1_000,
+                by_network: {},
+              },
+              client_dropped: 0,
+              kept_frames: 4_000,
+              oldest_seq: 1_001,
+              latest_seq: 5_000,
+              has_more: false,
+            }),
+          );
+        }
+      });
+    });
+
+    await page.goto(`/can#token=${guiToken()}`);
+    await expect(page.getByTestId('can-retention-evicted')).toHaveCount(0);
+    const windowNotice = page.getByTestId('can-client-evicted');
+    await expect(windowNotice).toBeVisible();
+    await expect(windowNotice).toHaveAttribute('data-eviction-kind', 'display-window');
+    await expect(windowNotice).toContainText('1000');
+    await expect(windowNotice).toContainText('remain retained in the recording ring', {
+      ignoreCase: true,
+    });
+
+    await page.getByTestId('view-latest').click();
+    await expect(page.getByTestId('can-latest-scope')).toHaveAttribute('data-scope', 'ring-full');
+    await expect(page.getByTestId('can-latest-scope')).toContainText('Full retained ring');
+    await expect(page.getByTestId('can-latest-overflow')).toContainText(
+      'skipped 5 frame(s) from untracked IDs',
+    );
+
+    const rows = page.getByTestId('can-latest-row');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText('0x123');
+    await expect(rows.nth(0).getByTestId('latest-count')).toHaveText('1');
+    await expect(rows.nth(1)).toContainText('0x456');
+    await expect(rows.nth(1).getByTestId('latest-count')).toHaveText('4999');
+  });
+});

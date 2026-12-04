@@ -2057,7 +2057,7 @@ class CanLogReader:
         self,
         *,
         max_keys: int = 4096,
-        include_prev_dlc: bool = False,
+        include_prev_dlc: bool = True,
     ) -> dict[str, Any]:
         """Compute per-``(network, extended, id)`` latest-value summary across all retained chunks.
 

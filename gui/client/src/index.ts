@@ -174,6 +174,7 @@ export {
 } from './can-query';
 export type {
   CanBucketsLoadOptions,
+  CanLatestLoadOptions,
   CanQueryClient,
   CanQueryController,
   CanQueryControllerOptions,
@@ -271,6 +272,7 @@ export type {
   CanFramesQueryParams,
   CanFramesQueryResponse,
   CanLatestApiEntry,
+  CanLatestQueryParams,
   CanLatestResponse,
   CanMonitorResponse,
   CanMonitorStartRequest,

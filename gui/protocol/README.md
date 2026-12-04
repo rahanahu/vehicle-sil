@@ -100,7 +100,7 @@ Every `api/` request has these conditions:
 | `GET api/runs/<run_id>/can/summary` | CAN recording retention summary and per-network drop counts for a live or kept run ("Querying CAN history" below) | — |
 | `GET api/runs/<run_id>/can/frames` | Filtered, `frame_seq`-cursor-paged CAN frames (`network`, `can_id`, `extended`, `rtr`, `fd`, `pgn`, `sa`, `da`, `da_kind`, `from_ns`/`from_ms`, `to_ns`/`to_ms`, `direction`, `after_seq`, `before_seq`, `limit`, `scan_limit_chunks`) | — |
 | `GET api/runs/<run_id>/can/buckets` | Equal-width time-bucketed CAN frame counts (same filter params plus `bucket_count`, `scan_limit_chunks`, `after_seq`) | — |
-| `GET api/runs/<run_id>/can/latest` | Per-`(network, extended, id)` latest CAN frame summary across the retained recording (first-seen order, capped at 4,096 keys) | — |
+| `GET api/runs/<run_id>/can/latest` | Per-`(network, extended, id)` latest CAN frame summary across the retained recording (first-seen order, optional `max_keys` `1..65536`, default `4096`) | — |
 | `GET api/can-monitor` | Current or last standalone external CAN monitor summary: `{instance, monitor}` (`monitor` is `CanMonitorSummary \| null`; "Standalone external CAN monitor (`api/can-monitor`)" below) | — |
 | `POST api/can-monitor` `{registry_uri, networks, participant_name}` | `{instance, monitor}`: attach a passive standalone CAN monitor (`vehicle_sil_launch monitor`) to a local loopback SIL Kit registry (`409 already-running` when a run or monitor is active; `400 unsupported` when launcher lacks `can-monitor`) | — |
 | `POST api/can-monitor/stop` (`{}` or empty body) | `{instance, monitor}`: gracefully disconnect the active standalone external CAN monitor (idempotent) | — |
@@ -746,14 +746,14 @@ Each tuple `[frame_seq, at_ms, net_idx, id, flags, dlc, data_hex]` contains: `fr
 
 ### Querying CAN history (`api/runs/<run_id>/can/*`)
 
-The three read-only CAN query endpoints share one normalized response model across three backing sources, selected automatically per request: (1) live Control Server gRPC (`GetCanSummary`, `QueryCanFrames`, `GetCanBuckets`) against the launcher's C++ `CanRingLog` while the run is active, (2) the persisted sibling `.canlog` v1 binary file once the run finishes (kept alongside the timeline up to `--keep-runs`), or (3) the in-memory `CanTraceStore` live tail / inline `Timeline` JSON fallback when gRPC and `.canlog` are unavailable.
+The four read-only CAN query endpoints share one normalized response model across three backing sources, selected automatically per request: (1) live Control Server gRPC (`GetCanSummary`, `QueryCanFrames`, `GetCanBuckets`, `GetCanLatest`) against the launcher's C++ `CanRingLog` while the run is active, (2) the persisted sibling `.canlog` v1 binary file once the run finishes (kept alongside the timeline up to `--keep-runs`), or (3) the in-memory `CanTraceStore` live tail / inline `Timeline` JSON fallback when gRPC and `.canlog` are unavailable.
 
 | Endpoint | Query parameters | Response shape |
 |---|---|---|
 | `GET api/runs/<run_id>/can/summary` | None | `{format, retention, networks}` (`retention`: `available`, `recording`, `closed`, `clean_close`, `max_bytes`, `retained_bytes`, `chunk_count`, `total_frames`, `retained_frames`, `dropped_frames`, `untimed_dropped`, `oldest_seq`, `latest_seq`, `oldest_at_ns`, `latest_at_ns`, `oldest_ms`, `latest_ms`; `networks`: per-network `total_frames`, `dropped_frames`, `untimed_dropped`, `dropped_from_*`, `dropped_before_*`) |
 | `GET api/runs/<run_id>/can/frames` | Optional `network` (repeatable), `can_id` (repeatable, decimal or `0x` hex), `extended`, `rtr`, `fd`, `pgn` (repeatable), `sa` (repeatable), `da` (repeatable), `da_kind` (`specific`\|`global`\|`none`), `from_ns`/`from_ms`, `to_ns`/`to_ms`, `direction` (`forward`\|`backward`), `after_seq`, `before_seq`, `limit` (`0..2000`, default `500`), `scan_limit_chunks` (`1..256`, default `64`) | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}` (`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`, always ascending `seq`) |
 | `GET api/runs/<run_id>/can/buckets` | Same filter parameters plus `bucket_count` (`1..500`, default `120`), `scan_limit_chunks`, `after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}` (`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`) |
-| `GET api/runs/<run_id>/can/latest` | — | `{retention, entries, overflow}` (`entries[]`: `{latest, prev_data, count, last_interval_ms, last_at_ms}` in first-seen `(network, extended, id)` order, capped at 4,096 keys) |
+| `GET api/runs/<run_id>/can/latest` | Optional `max_keys` (`1..65536`, default `4096`) | `{retention, entries, overflow}` (`entries[]`: `{latest, prev_data, prev_dlc, count, last_interval_ms, last_at_ms}` in first-seen `(network, extended, id)` order; `overflow` counts frames skipped from untracked IDs once `max_keys` is reached while tracked IDs continue updating) |
 
 ### Standalone external CAN monitor (`api/can-monitor`)
 

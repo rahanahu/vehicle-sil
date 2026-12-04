@@ -448,6 +448,39 @@ public:
         return out;
     }
 
+    control_grpc::CanLatestResult latest(std::uint32_t max_keys) const override
+    {
+        if (!ring_)
+        {
+            return {};
+        }
+        const can_log::CanLatestResult in = ring_->latest(static_cast<std::size_t>(max_keys));
+        control_grpc::CanLatestResult out;
+        out.retention = convert_retention(in.retention);
+        out.can_networks = in.can_networks;
+        out.entries.reserve(in.entries.size());
+        for (const auto& e : in.entries)
+        {
+            control_grpc::CanLatestEntry entry;
+            entry.latest.seq = e.latest.seq;
+            entry.latest.at_ns = e.latest.at_ns;
+            entry.latest.net_idx = e.latest.net_idx;
+            entry.latest.id = e.latest.id;
+            entry.latest.flags = e.latest.flags;
+            entry.latest.dlc = e.latest.dlc;
+            entry.latest.data_len = e.latest.data_len;
+            entry.latest.data = e.latest.data;
+            entry.prev_data = e.prev_data;
+            entry.prev_dlc = e.prev_dlc;
+            entry.count = e.count;
+            entry.last_interval_ns = e.last_interval_ns;
+            entry.last_at_ns = e.last_at_ns;
+            out.entries.push_back(std::move(entry));
+        }
+        out.overflow = in.overflow;
+        return out;
+    }
+
 private:
     static control_grpc::CanRetention convert_retention(const can_log::CanRetention& in)
     {

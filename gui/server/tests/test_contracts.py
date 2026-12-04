@@ -664,6 +664,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                         "j1939": None,
                     },
                     "prev_data": "1122",
+                    "prev_dlc": 2,
                     "count": 10,
                     "last_interval_ms": 10.0,
                     "last_at_ms": 100.0,

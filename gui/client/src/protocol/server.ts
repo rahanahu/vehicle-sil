@@ -52,6 +52,7 @@ export type {
   CanFramesQueryParams,
   CanFramesQueryResponse,
   CanLatestApiEntry,
+  CanLatestQueryParams,
   CanLatestResponse,
   CanMonitorResponse,
   CanMonitorStartRequest,

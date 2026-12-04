@@ -318,13 +318,45 @@
       "source": "{$INTERPOLATION} 件の CAN フレームが欠落しました:",
       "target": "{$INTERPOLATION} CAN frames were dropped:"
     },
-    "7128091296798364678": {
-      "source": "リングバッファ容量上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました（保持開始: {$INTERPOLATION_1} ms）。",
-      "target": "Evicted {$INTERPOLATION} older frames due to ring buffer capacity (retained from {$INTERPOLATION_1} ms)."
+    "canRetentionEvictedWithOldest": {
+      "source": "記録リング容量上限のため、古いフレーム {$INTERPOLATION} 件が記録から押し出されました（保持開始: {$INTERPOLATION_1} ms）。",
+      "target": "Recording ring capacity reached; permanently evicted {$INTERPOLATION} older frame(s) from the recording (retained from {$INTERPOLATION_1} ms)."
     },
-    "2154536716846091389": {
-      "source": "リングバッファ容量上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました。",
-      "target": "Evicted {$INTERPOLATION} older frames due to ring buffer capacity."
+    "canRetentionEvicted": {
+      "source": "記録リング容量上限のため、古いフレーム {$INTERPOLATION} 件が記録から押し出されました。",
+      "target": "Recording ring capacity reached; permanently evicted {$INTERPOLATION} older frame(s) from the recording."
+    },
+    "canLiveWindowOmittedRetained": {
+      "source": " ライブ表示ウィンドウ（最大 4,000 件）外の古いフレーム {$INTERPOLATION} 件は記録リングに保持されています（スクロールバックおよび ID 別最新値に反映）。 ",
+      "target": " {$INTERPOLATION} older frame(s) outside the 4,000-frame live display window remain retained in the recording ring (available in scrollback and Latest by ID). "
+    },
+    "canLiveWindowOmittedRing": {
+      "source": " ライブ表示ウィンドウ（最大 4,000 件）から古いフレーム {$INTERPOLATION} 件が外れています（保持分はスクロールバックおよび ID 別最新値で確認可能）。 ",
+      "target": " {$INTERPOLATION} older frame(s) scrolled past the 4,000-frame live display window (retained frames remain available in scrollback and Latest by ID). "
+    },
+    "canClientBufferEvicted": {
+      "source": " 表示バッファ上限（4,000 件）のため、古いフレーム {$INTERPOLATION} 件を押し出しました。 ",
+      "target": " Evicted {$INTERPOLATION} oldest frame(s) from the 4,000-frame display buffer. "
+    },
+    "canLatestOverflowFrames": {
+      "source": " ユニーク CAN ID 上限に達したため、未登録 ID のフレーム {$INTERPOLATION} 件を集計から除外しました（登録済み ID の更新は継続）。 ",
+      "target": " Distinct CAN ID limit reached; skipped {$INTERPOLATION} frame(s) from untracked IDs while continuing to update tracked IDs. "
+    },
+    "canLatestScopeRingFull": {
+      "source": "対象: 保持リング全体",
+      "target": "Scope: Full retained ring"
+    },
+    "canLatestScopeRingEvicted": {
+      "source": "対象: 保持リング範囲（押し出し後）",
+      "target": "Scope: Retained ring window (evicted)"
+    },
+    "canLatestScopeWsTail": {
+      "source": "対象: ライブ受信末尾（最大 4,000 件）",
+      "target": "Scope: Live stream tail (max 4,000 frames)"
+    },
+    "canLatestScopeInlineTimeline": {
+      "source": "対象: タイムライン内フレームのみ",
+      "target": "Scope: Inline timeline frames only"
     },
     "7271040504720783109": {
       "source": " 指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。 ",
@@ -337,14 +369,6 @@
     "999330325748055859": {
       "source": " キャンセル ",
       "target": " Cancel "
-    },
-    "5891640015117818241": {
-      "source": " 表示バッファ上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました。 ",
-      "target": " Evicted {$INTERPOLATION} oldest frames from the display buffer due to the buffer limit. "
-    },
-    "5548581787898375097": {
-      "source": " ユニーク CAN ID 上限のため、新規 {$INTERPOLATION} 件の ID を追加せず維持しています。 ",
-      "target": "Distinct CAN ID limit reached; skipped {$INTERPOLATION} new ID(s) while preserving existing entries."
     },
     "3222623208229060475": {
       "source": " 11-bit 標準フレーム {$INTERPOLATION} 件は J1939 対象外のため除外しています（Raw CAN モードで確認できます）。 ",

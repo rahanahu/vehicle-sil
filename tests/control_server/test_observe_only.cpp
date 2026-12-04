@@ -214,6 +214,7 @@ std::map<std::string, Call> calls()
     m["GetCanSummary"] = unary<v1::GetCanSummaryRequest, v1::GetCanSummaryReply>(&S::GetCanSummary);
     m["QueryCanFrames"] = unary<v1::QueryCanFramesRequest, v1::QueryCanFramesReply>(&S::QueryCanFrames);
     m["GetCanBuckets"] = unary<v1::GetCanBucketsRequest, v1::GetCanBucketsReply>(&S::GetCanBuckets);
+    m["GetCanLatest"] = unary<v1::GetCanLatestRequest, v1::GetCanLatestReply>(&S::GetCanLatest);
     m["Watch"] = [](grpc::Channel& channel, const char* token) {
         auto stub = v1::ControlService::NewStub(std::shared_ptr<grpc::Channel>(&channel, [](grpc::Channel*) {}));
         grpc::ClientContext context;

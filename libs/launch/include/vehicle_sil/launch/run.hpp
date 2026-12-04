@@ -116,7 +116,7 @@ class ControlEndpoint
 {
 public:
     virtual ~ControlEndpoint() = default;
-    /// Optional live CAN ring buffer served by GetCanSummary / QueryCanFrames / GetCanBuckets.
+    /// Optional live CAN ring buffer served by GetCanSummary / QueryCanFrames / GetCanBuckets / GetCanLatest.
     /// Called on the main thread before start(); default no-op for endpoints without CAN queries.
     virtual void set_can_log(std::shared_ptr<can_log::CanRingLog> /*can_log*/) {}
     /// Starts listening on `hub`, the run's (never null), and keeps it for as long as the server

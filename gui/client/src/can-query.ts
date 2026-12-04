@@ -26,6 +26,7 @@ import type {
   CanFramesQueryParams,
   CanFramesQueryResponse,
   CanLatestApiEntry,
+  CanLatestQueryParams,
   CanLatestResponse,
   CanNetworkSummary,
   CanQueryFrameItem,
@@ -116,7 +117,10 @@ export interface CanQueryClient {
     params?: CanBucketsQueryParams,
     options?: CanRequestOptions,
   ): Promise<CanBucketsResponse>;
-  getCanLatest?(runId: string, options?: CanRequestOptions): Promise<CanLatestResponse>;
+  getCanLatest?(
+    runId: string,
+    options?: CanRequestOptions & CanLatestQueryParams,
+  ): Promise<CanLatestResponse>;
 }
 
 /** Options for `createCanQueryController`. */
@@ -149,6 +153,11 @@ export interface CanBucketsLoadOptions {
   scanLimitChunks?: number;
 }
 
+/** Options for `loadLatest`. */
+export interface CanLatestLoadOptions {
+  maxKeys?: number;
+}
+
 /** Public framework-independent CAN scrollback & query controller interface. */
 export interface CanQueryController {
   /** Returns the current immutable query state snapshot. */
@@ -166,7 +175,7 @@ export interface CanQueryController {
   /** Fetches `GET api/runs/{run_id}/can/summary` and updates `retention` & `networkSummaries`. */
   refreshSummary(): Promise<CanRunSummaryResponse | null>;
   /** Fetches `GET api/runs/{run_id}/can/latest` and updates `latestEntries`, `latestOverflow`, and `retention`. */
-  loadLatest(): Promise<CanLatestResponse | null>;
+  loadLatest(options?: CanLatestLoadOptions): Promise<CanLatestResponse | null>;
   /** Fetches `GET api/runs/{run_id}/can/buckets` (with cancellable continuation if `!complete`). */
   loadBuckets(
     filter?: CanFilterParams,
@@ -322,6 +331,7 @@ function canLatestApiEntriesToLatestEntries(
     out[i] = buildCanLatestEntry({
       latestFrame,
       prevDataHex: entry.prev_data,
+      prevDlc: entry.prev_dlc ?? null,
       count: entry.count,
       lastIntervalMs: entry.last_interval_ms,
       lastAtMs: entry.last_at_ms,
@@ -486,6 +496,7 @@ class CanQueryControllerImpl implements CanQueryController {
   private latestGen = 0;
   private latestAbort: AbortController | null = null;
   private latestInFlight: Promise<CanLatestResponse | null> | null = null;
+  private latestInFlightMaxKeys: number | undefined = undefined;
 
   constructor(
     private readonly client: CanQueryClient,
@@ -601,16 +612,21 @@ class CanQueryControllerImpl implements CanQueryController {
     }
   }
 
-  async loadLatest(): Promise<CanLatestResponse | null> {
+  async loadLatest(options: CanLatestLoadOptions = {}): Promise<CanLatestResponse | null> {
     const runId = this.store.get().runId;
     if (runId === null || typeof this.client.getCanLatest !== 'function') return null;
-    if (this.latestInFlight !== null) {
+    const maxKeys =
+      options.maxKeys !== undefined && Number.isFinite(options.maxKeys) && options.maxKeys >= 1
+        ? Math.floor(options.maxKeys)
+        : undefined;
+    if (this.latestInFlight !== null && this.latestInFlightMaxKeys === maxKeys) {
       return this.latestInFlight;
     }
     this.abortLatest();
     const gen = ++this.latestGen;
     const ac = new AbortController();
     this.latestAbort = ac;
+    this.latestInFlightMaxKeys = maxKeys;
     this.patch({ latestLoading: true, latestError: null });
     if (gen !== this.latestGen || this.store.get().runId !== runId) {
       return null;
@@ -620,7 +636,9 @@ class CanQueryControllerImpl implements CanQueryController {
     const promise = (async (): Promise<CanLatestResponse | null> => {
       try {
         if (gen !== this.latestGen || this.store.get().runId !== runId) return null;
-        const resp = await this.client.getCanLatest!(runId, { signal: ac.signal });
+        const reqOpts =
+          maxKeys !== undefined ? { signal: ac.signal, max_keys: maxKeys } : { signal: ac.signal };
+        const resp = await this.client.getCanLatest!(runId, reqOpts);
         if (gen !== this.latestGen || this.store.get().runId !== runId) return null;
         this.patch({
           retention: resp.retention,
@@ -644,7 +662,10 @@ class CanQueryControllerImpl implements CanQueryController {
       } finally {
         settled = true;
         if (this.latestAbort === ac) this.latestAbort = null;
-        if (gen === this.latestGen) this.latestInFlight = null;
+        if (gen === this.latestGen) {
+          this.latestInFlight = null;
+          this.latestInFlightMaxKeys = undefined;
+        }
       }
     })();
 
@@ -1295,6 +1316,7 @@ class CanQueryControllerImpl implements CanQueryController {
   private abortLatest(): void {
     this.latestGen += 1;
     this.latestInFlight = null;
+    this.latestInFlightMaxKeys = undefined;
     if (this.latestAbort) {
       this.latestAbort.abort();
       this.latestAbort = null;

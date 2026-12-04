@@ -100,6 +100,8 @@ export const CAN_TRACE_ROW_PX = 28;
 const CAN_TRACE_HEADER_PX = 34;
 /** ライブ追従中の WS `can_frames` バーストを UI シグナルへ反映する最小間隔（10 Hz）。 */
 export const LIVE_UPDATE_THROTTLE_MS = 100;
+/** ライブ実行中に ID 別最新値（`/can/latest`）を再取得する最小間隔（ms）。 */
+const LIVE_LATEST_REFRESH_MS = 150;
 /** サーバー検索フィルターのデバウンス間隔（ms）。 */
 const SERVER_FILTER_DEBOUNCE_MS = 150;
 /** サーバーリプレイで `?at=<ms>` フォーカス先へジャンプする際に前方へ含める文脈フレーム件数。 */
@@ -284,11 +286,15 @@ export class CanPage {
   private focusScrollRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private focusScrollRetryCount = 0;
   private liveThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+  private liveLatestTimer: ReturnType<typeof setTimeout> | null = null;
   private serverFilterTimer: ReturnType<typeof setTimeout> | null = null;
   private lastLiveFlushAt = Number.NEGATIVE_INFINITY;
+  private lastLiveLatestFlushAt = Number.NEGATIVE_INFINITY;
   private lastObservedRunId: string | null = this.monitor.runId();
   private lastObservedPaused = this.monitor.pausedFollow();
   private lastFetchedOverviewKey: string | null = null;
+  private lastLiveLatestKey: string | null = null;
+  private lastLiveLatestAttemptKey: string | null = null;
   private lastServerFilterKey = '';
   private pendingLiveSlice: LiveDisplaySlice | null = null;
 
@@ -527,6 +533,7 @@ export class CanPage {
     const oldestAvailable = Math.max(1, qs.retention?.oldest_seq ?? 1);
     if (liveFrames.length > 0 && liveFrames[0].seq > oldestAvailable) return true;
     if (this.snapshot().clientEvicted > 0) return true;
+    if (this.hasServerRingLog() && this.snapshot().serverTailEvicted > 0) return true;
     return (qs.retention?.retained_frames ?? 0) > liveFrames.length;
   });
 
@@ -544,6 +551,7 @@ export class CanPage {
     if (!runId || (v !== 'recording' && v !== 'ended')) return false;
     if (this.isScrollback()) return true;
     if (this.snapshot().clientEvicted > 0) return true;
+    if (this.hasServerRingLog() && this.snapshot().serverTailEvicted > 0) return true;
     const retention = this.serverRetention();
     return retention !== null && retention.retained_frames > this.throttledLive().frames.length;
   });
@@ -586,7 +594,7 @@ export class CanPage {
     for (const entry of this.allLatestEntries()) {
       if (entry.latestFrame.network) names.add(entry.latestFrame.network);
     }
-    if (!this.isReplay() && this.snapshot().latestOverflow > 0) {
+    if (this.effectiveLatestOverflow() > 0) {
       for (const frame of this.displayFrames()) {
         if (frame.network) names.add(frame.network);
       }
@@ -689,21 +697,55 @@ export class CanPage {
   /** 有効な障害にタップ位置非対称性（RX 遮断・両方向遮断・ECU ゲート）が含まれるか。 */
   protected readonly tapAsymmetryActive = computed(() => hasTapAsymmetryFault(this.activeFaults()));
 
-  /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（サーバー `.canlog` リプレイ時は `/can/latest` から取得）。 */
+  /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（C++ リング／`.canlog` 裏付け時は `/can/latest` が正）。 */
   protected readonly allLatestEntries = computed<readonly CanLatestEntry[]>(() => {
-    if (this.isServerReplay()) return this.queryState().latestEntries;
+    if (this.hasServerRingLog()) return this.queryState().latestEntries;
     return this.isReplay() ? (this.replayModel()?.latest ?? []) : this.throttledLive().latest;
   });
 
-  /** サーバーリプレイの ID 別最新値（`/can/latest`）を読み込み中か。 */
+  /** サーバーの ID 別最新値（`/can/latest`）を初回読み込み中か（ライブ更新時は既存行を保持したまま無点滅で差し替える）。 */
   protected readonly isLatestLoading = computed(
-    () => this.isServerReplay() && this.queryState().latestLoading,
+    () =>
+      this.hasServerRingLog() && !this.queryState().latestLoaded && this.queryState().latestLoading,
   );
 
-  /** サーバーリプレイの ID 別最新値（`/can/latest`）取得エラー。 */
+  /** サーバーの ID 別最新値（`/can/latest`）取得エラー。 */
   protected readonly latestError = computed<string | null>(() =>
-    this.isServerReplay() ? this.queryState().latestError : null,
+    this.hasServerRingLog() && !this.queryState().latestLoaded
+      ? this.queryState().latestError
+      : null,
   );
+
+  /** ユニーク CAN ID 上限（`max_keys`）超過により集計対象外となった未登録 ID のフレーム総数。 */
+  protected readonly effectiveLatestOverflow = computed(() => {
+    if (this.hasServerRingLog()) return this.queryState().latestOverflow;
+    return this.isReplay() ? 0 : this.snapshot().latestOverflow;
+  });
+
+  /** 4,000 件のライブ表示ウィンドウから外れた古いフレーム数（C++ リング自体の押し出しとは区別する）。 */
+  protected readonly liveWindowOmitted = computed(() => {
+    if (this.isReplay()) return 0;
+    const snap = this.snapshot();
+    return Math.max(snap.clientEvicted, this.hasServerRingLog() ? snap.serverTailEvicted : 0);
+  });
+
+  /** ID 別最新値ビューの集計対象スコープ区分。 */
+  protected readonly latestScopeKind = computed<
+    'ring-full' | 'ring-evicted' | 'ws-tail' | 'inline-timeline' | null
+  >(() => {
+    if (this.hasServerRingLog()) {
+      return (this.serverRetention()?.dropped_frames ?? 0) > 0 ? 'ring-evicted' : 'ring-full';
+    }
+    if (this.isReplay()) {
+      return 'inline-timeline';
+    }
+    const extState = this.externalMonitor()?.state;
+    const v = this.visibility();
+    if (v === 'recording' || v === 'ended' || extState === 'recording' || extState === 'ended') {
+      return 'ws-tail';
+    }
+    return null;
+  });
 
   /** リプレイ時のステータス帯に表示する総フレーム数（サーバー `.canlog` 経由時はリング総数）。 */
   protected readonly replayTotalFrames = computed(() => {
@@ -979,6 +1021,7 @@ export class CanPage {
       stopQuerySub();
       this.clearFocusScrollRetry();
       this.clearLiveThrottleTimer();
+      this.clearLiveLatestTimer();
       this.clearServerFilterTimer();
       this.queryController.dispose();
     });
@@ -1005,7 +1048,10 @@ export class CanPage {
       if (this.isReplay()) return;
       if (this.externalMonitor() !== null) {
         this.clearServerFilterTimer();
+        this.clearLiveLatestTimer();
         this.lastFetchedOverviewKey = null;
+        this.lastLiveLatestKey = null;
+        this.lastLiveLatestAttemptKey = null;
         this.queryController.setRun(null);
         return;
       }
@@ -1013,9 +1059,17 @@ export class CanPage {
       const vis = this.visibility();
       if (!runId || (vis !== 'recording' && vis !== 'ended')) {
         this.clearServerFilterTimer();
+        this.clearLiveLatestTimer();
         this.lastFetchedOverviewKey = null;
+        this.lastLiveLatestKey = null;
+        this.lastLiveLatestAttemptKey = null;
         this.queryController.setRun(null);
         return;
+      }
+      if (this.queryController.state().runId !== runId) {
+        this.clearLiveLatestTimer();
+        this.lastLiveLatestKey = null;
+        this.lastLiveLatestAttemptKey = null;
       }
       this.queryController.setRun(runId);
       const overviewKey = `${runId}:${vis}`;
@@ -1130,6 +1184,95 @@ export class CanPage {
       untracked(() => {
         void this.queryController.loadLatest();
       });
+    });
+
+    // ライブまたは終了済みの C++ リング裏付け実行で ID 別最新値ビューが開かれている間、権威ある `/can/latest` を同期する
+    effect(() => {
+      if (this.isReplay() || !this.hasServerRingLog() || this.viewKind() !== 'latest') {
+        this.clearLiveLatestTimer();
+        return;
+      }
+      const runId = this.monitor.runId();
+      const vis = this.visibility();
+      if (!runId || (vis !== 'recording' && vis !== 'ended')) {
+        this.clearLiveLatestTimer();
+        this.lastLiveLatestKey = null;
+        this.lastLiveLatestAttemptKey = null;
+        return;
+      }
+      const totalFrames = Math.max(
+        this.summary()?.total_frames ?? 0,
+        this.serverRetention()?.total_frames ?? 0,
+        this.throttledLive().frames.length,
+      );
+      if (totalFrames <= 0) {
+        this.clearLiveLatestTimer();
+        return;
+      }
+      const qs = this.queryState();
+      if (this.pausedFollow() && qs.latestLoaded) {
+        this.clearLiveLatestTimer();
+        return;
+      }
+      const targetKey = `${runId}:${vis}:${totalFrames}`;
+      if (qs.latestLoaded && targetKey === this.lastLiveLatestKey) {
+        return;
+      }
+      if (qs.latestLoading) {
+        return;
+      }
+      if (qs.latestError !== null && targetKey === this.lastLiveLatestAttemptKey) {
+        return;
+      }
+      if (!qs.latestLoaded || vis === 'ended') {
+        this.clearLiveLatestTimer();
+        this.lastLiveLatestFlushAt = Date.now();
+        this.lastLiveLatestKey = targetKey;
+        this.lastLiveLatestAttemptKey = targetKey;
+        untracked(() => {
+          void this.queryController.loadLatest();
+        });
+        return;
+      }
+      const elapsed = Date.now() - this.lastLiveLatestFlushAt;
+      if (elapsed >= LIVE_LATEST_REFRESH_MS) {
+        this.clearLiveLatestTimer();
+        this.lastLiveLatestFlushAt = Date.now();
+        this.lastLiveLatestKey = targetKey;
+        this.lastLiveLatestAttemptKey = targetKey;
+        untracked(() => {
+          void this.queryController.loadLatest();
+        });
+        return;
+      }
+      if (this.liveLatestTimer === null) {
+        const delay = Math.max(1, LIVE_LATEST_REFRESH_MS - elapsed);
+        this.liveLatestTimer = setTimeout(() => {
+          this.liveLatestTimer = null;
+          if (
+            this.isReplay() ||
+            !this.hasServerRingLog() ||
+            this.viewKind() !== 'latest' ||
+            (this.pausedFollow() && this.queryState().latestLoaded)
+          ) {
+            return;
+          }
+          const curRunId = this.monitor.runId();
+          const curVis = this.visibility();
+          const curTotal = Math.max(
+            this.summary()?.total_frames ?? 0,
+            this.serverRetention()?.total_frames ?? 0,
+            this.throttledLive().frames.length,
+          );
+          if (!curRunId || curTotal <= 0) return;
+          const curKey = `${curRunId}:${curVis}:${curTotal}`;
+          if (this.queryState().latestLoaded && curKey === this.lastLiveLatestKey) return;
+          this.lastLiveLatestFlushAt = Date.now();
+          this.lastLiveLatestKey = curKey;
+          this.lastLiveLatestAttemptKey = curKey;
+          void this.queryController.loadLatest();
+        }, delay);
+      }
     });
 
     // クエリ引数（?timeline=&at=&view=&mode=）からリプレイ表示・フォーカス・表示モードを復元する
@@ -1758,6 +1901,13 @@ export class CanPage {
     }
   }
 
+  private clearLiveLatestTimer(): void {
+    if (this.liveLatestTimer !== null) {
+      clearTimeout(this.liveLatestTimer);
+      this.liveLatestTimer = null;
+    }
+  }
+
   private clearServerFilterTimer(): void {
     if (this.serverFilterTimer !== null) {
       clearTimeout(this.serverFilterTimer);
@@ -1892,17 +2042,44 @@ export class CanPage {
   }
 
   private ensureServerLatestLoaded(options: { retryOnError?: boolean } = {}): void {
-    if (!this.isServerReplay()) return;
-    if ((this.serverRetention()?.retained_frames ?? 0) <= 0) return;
+    if (!this.hasServerRingLog()) return;
+    if (this.isServerReplay()) {
+      if ((this.serverRetention()?.retained_frames ?? 0) <= 0) return;
+    } else {
+      const total = Math.max(
+        this.summary()?.total_frames ?? 0,
+        this.serverRetention()?.total_frames ?? 0,
+        this.throttledLive().frames.length,
+      );
+      if (total <= 0) return;
+    }
     const qs = this.queryState();
     if (qs.latestLoaded || qs.latestLoading) return;
     if (qs.latestError !== null && !options.retryOnError) return;
+    if (!this.isReplay()) {
+      const runId = this.monitor.runId();
+      const vis = this.visibility();
+      const total = Math.max(
+        this.summary()?.total_frames ?? 0,
+        this.serverRetention()?.total_frames ?? 0,
+        this.throttledLive().frames.length,
+      );
+      if (runId) {
+        const key = `${runId}:${vis}:${total}`;
+        this.lastLiveLatestKey = key;
+        this.lastLiveLatestAttemptKey = key;
+        this.lastLiveLatestFlushAt = Date.now();
+      }
+    }
     void this.queryController.loadLatest();
   }
 
   private resetQueryForReplayTransition(): void {
     this.clearServerFilterTimer();
+    this.clearLiveLatestTimer();
     this.lastFetchedOverviewKey = null;
+    this.lastLiveLatestKey = null;
+    this.lastLiveLatestAttemptKey = null;
     this.serverReplayRunId.set(null);
     this.queryController.setRun(null);
   }

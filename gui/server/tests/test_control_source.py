@@ -611,6 +611,27 @@ def test_grpc_source_can_query_methods_unimplemented_and_normalized(fake) -> Non
                 approximate=False, complete=True,
             )
 
+        def GetCanLatest(self, request, context):
+            seen_reqs.append(request)
+            return pb.GetCanLatestReply(
+                retention=self._retention(),
+                networks=["J1939_CAN"],
+                entries=[
+                    pb.CanLatestEntry(
+                        latest=pb.CanFrameRecord(
+                            seq=2, at_ns=2_000_000, net_idx=0, id=0x0CF00400,
+                            flags=1, dlc=8, data=b"\x11\x22\x33\x44\x55\x66\x77\x88",
+                        ),
+                        prev_data=b"\x01\x02\x03\x04\x05\x06\x07\x08",
+                        prev_dlc=8,
+                        count=2,
+                        last_interval_ns=1_000_000,
+                        last_at_ns=2_000_000,
+                    ),
+                ],
+                overflow=0,
+            )
+
     can_srv = grpc_mod.server(futures.ThreadPoolExecutor(max_workers=2))
     rpc.add_ControlServiceServicer_to_server(CanOnlyServicer(), can_srv)
     port = can_srv.add_insecure_port("127.0.0.1:0")
@@ -622,6 +643,7 @@ def test_grpc_source_can_query_methods_unimplemented_and_normalized(fake) -> Non
             assert await src_old.can_summary(timeout_s=2.0) is None
             assert await src_old.query_can_frames(limit=10, timeout_s=2.0) is None
             assert await src_old.can_buckets(bucket_count=4, timeout_s=2.0) is None
+            assert await src_old.can_latest(max_keys=128, timeout_s=2.0) is None
         finally:
             await src_old.close()
 
@@ -648,6 +670,14 @@ def test_grpc_source_can_query_methods_unimplemented_and_normalized(fake) -> Non
             assert b is not None
             C.CanBucketsResponse.model_validate(b)
             assert b["from_ms"] == 1.0 and b["to_ms"] == 2.0 and b["buckets"][0]["count"] == 2
+
+            lat = await src_new.can_latest(max_keys=128, timeout_s=2.0)
+            assert lat is not None
+            C.CanLatestResponse.model_validate(lat)
+            assert lat["entries"][0]["count"] == 2
+            assert lat["entries"][0]["prev_data"] == "0102030405060708"
+            assert lat["entries"][0]["prev_dlc"] == 8
+            assert lat["entries"][0]["last_interval_ms"] == 1.0
         finally:
             await src_new.close()
 

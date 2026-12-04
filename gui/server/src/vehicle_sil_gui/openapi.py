@@ -158,6 +158,7 @@ QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "limit": "Maximum number of frames to return (`0..2000`, default `500`).",
     "scan_limit_chunks": "Maximum decoded chunks per call before returning a continuation cursor (`1..256`, default `64`).",
     "bucket_count": "Number of equal-width time buckets (`1..500`, default `120`).",
+    "max_keys": "Maximum distinct `(network, extended, id)` keys tracked (`1..65536`, default `4096`).",
 }
 
 PATH_PARAM_DESCRIPTIONS: dict[str, str] = {

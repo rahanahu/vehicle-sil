@@ -583,6 +583,11 @@ export interface CanBucketsQueryParams extends CanFilterParams {
   after_seq?: number;
 }
 
+/** Query parameters for `GET api/runs/{run_id}/can/latest`. */
+export interface CanLatestQueryParams {
+  max_keys?: number;
+}
+
 /** Per-request HTTP options for CAN query endpoints (`AbortSignal` cancellation + timeout). */
 export interface CanRequestOptions {
   signal?: AbortSignal;
@@ -840,6 +845,7 @@ export const readCanBuckets = (value: unknown): CanBucketsResponse => {
 export interface CanLatestApiEntry {
   latest: CanQueryFrameItem;
   prev_data: string | null;
+  prev_dlc?: number | null;
   count: number;
   last_interval_ms: number | null;
   last_at_ms: number | null;
@@ -857,6 +863,7 @@ const readCanLatestApiEntry = (value: unknown, path: string): CanLatestApiEntry 
   return {
     latest: field(f, path, 'latest', readCanQueryFrameItem),
     prev_data: field(f, path, 'prev_data', nullable(string)),
+    prev_dlc: field(f, path, 'prev_dlc', optional(nullable(nonNegativeInteger), null)),
     count: field(f, path, 'count', positiveInteger),
     last_interval_ms: field(f, path, 'last_interval_ms', nullable(number)),
     last_at_ms: field(f, path, 'last_at_ms', nullable(number)),
@@ -921,9 +928,15 @@ export function buildCanSummaryPath(runId: string): string {
   return `api/runs/${encodeURIComponent(runId)}/can/summary`;
 }
 
-/** Builds the relative path for `GET api/runs/{run_id}/can/latest`. */
-export function buildCanLatestPath(runId: string): string {
-  return `api/runs/${encodeURIComponent(runId)}/can/latest`;
+/** Builds the relative path (+ optional query string) for `GET api/runs/{run_id}/can/latest`. */
+export function buildCanLatestPath(runId: string, params: CanLatestQueryParams = {}): string {
+  const base = `api/runs/${encodeURIComponent(runId)}/can/latest`;
+  if (params.max_keys !== undefined) {
+    const query = new URLSearchParams();
+    query.set('max_keys', String(Math.trunc(params.max_keys)));
+    return `${base}?${query.toString()}`;
+  }
+  return base;
 }
 
 /** Builds the relative path + query string for `GET api/runs/{run_id}/can/frames`. */

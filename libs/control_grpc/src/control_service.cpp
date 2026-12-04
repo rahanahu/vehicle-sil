@@ -1025,6 +1025,33 @@ public:
         });
     }
 
+    grpc::Status GetCanLatest(grpc::ServerContext* context, const v1::GetCanLatestRequest* r,
+                              v1::GetCanLatestReply* reply) override
+    {
+        return guarded(context, "GetCanLatest", [&](const Call&) -> grpc::Status {
+            std::uint32_t max_keys = kDefaultCanLatestMaxKeys;
+            if (r->has_max_keys())
+            {
+                max_keys = r->max_keys();
+                if (max_keys < 1 || max_keys > kMaxCanLatestMaxKeys)
+                {
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                        "max_keys must be between 1 and " + std::to_string(kMaxCanLatestMaxKeys)
+                                            + ", not " + std::to_string(max_keys));
+                }
+            }
+            if (!options_.can_query)
+            {
+                CanLatestResult empty;
+                empty.retention.available = false;
+                detail::to_proto(empty, *reply);
+                return grpc::Status::OK;
+            }
+            detail::to_proto(options_.can_query->latest(max_keys), *reply);
+            return grpc::Status::OK;
+        });
+    }
+
     void close_watches()
     {
         std::vector<std::shared_ptr<control::Subscription>> to_close;

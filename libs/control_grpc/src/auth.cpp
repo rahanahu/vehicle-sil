@@ -109,6 +109,7 @@ const std::vector<RpcRule>& rpc_rules()
         {kControlService, "GetCanSummary", Role::Viewer, Effect::Read, false, "read CAN summary"},
         {kControlService, "QueryCanFrames", Role::Viewer, Effect::Read, false, "query CAN frames"},
         {kControlService, "GetCanBuckets", Role::Viewer, Effect::Read, false, "read CAN buckets"},
+        {kControlService, "GetCanLatest", Role::Viewer, Effect::Read, false, "read CAN latest"},
     };
     return rules;
 }

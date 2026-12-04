@@ -2041,7 +2041,7 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 self.assertEqual(d_self["can"]["total_after"], 0)
                 self.assertFalse(d_self["can"]["scan_limited"])
 
-            # Inline Timeline.can_latest() returns deep-copied nested j1939 dicts so caller mutation cannot corrupt state.
+            # Inline Timeline.can_latest() returns deep-copied nested j1939 dicts and tracks prev_dlc.
             tl_inline = Timeline.from_dict(
                 _minimal_timeline(
                     can_frames=[
@@ -2052,11 +2052,33 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                             "extended": True,
                             "dlc": 8,
                             "data": "0102030405060708",
-                        }
+                        },
+                        {
+                            "at_ms": 12.0,
+                            "network": "J1939_CAN",
+                            "id": 0x321,
+                            "extended": False,
+                            "rtr": True,
+                            "dlc": 3,
+                            "data": "",
+                        },
+                        {
+                            "at_ms": 15.0,
+                            "network": "J1939_CAN",
+                            "id": 0x321,
+                            "extended": False,
+                            "rtr": True,
+                            "dlc": 7,
+                            "data": "",
+                        },
                     ]
                 )
             )
             first_lat = tl_inline.can_latest()
+            self.assertIsNone(first_lat["entries"][0]["prev_dlc"])
+            self.assertEqual(first_lat["entries"][1]["prev_data"], "")
+            self.assertEqual(first_lat["entries"][1]["prev_dlc"], 3)
+            self.assertEqual(first_lat["entries"][1]["latest"]["dlc"], 7)
             first_lat["entries"][0]["latest"]["j1939"]["pgn"] = 0
             second_lat = tl_inline.can_latest()
             self.assertEqual(second_lat["entries"][0]["latest"]["j1939"]["pgn"], 0xF004)

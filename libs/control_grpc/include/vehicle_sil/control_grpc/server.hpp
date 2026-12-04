@@ -195,6 +195,27 @@ struct CanBucketsResult
     std::uint32_t skipped_chunks = 0;
 };
 
+inline constexpr std::uint32_t kDefaultCanLatestMaxKeys = 4096;
+inline constexpr std::uint32_t kMaxCanLatestMaxKeys = 65536;
+
+struct CanLatestEntry
+{
+    CanFrameRecord latest{};
+    std::optional<std::vector<std::uint8_t>> prev_data{};
+    std::optional<std::uint8_t> prev_dlc{};
+    std::uint64_t count = 0;
+    std::optional<std::int64_t> last_interval_ns{};
+    std::optional<std::int64_t> last_at_ns{};
+};
+
+struct CanLatestResult
+{
+    CanRetention retention{};
+    std::vector<std::string> can_networks{};
+    std::vector<CanLatestEntry> entries{};
+    std::uint64_t overflow = 0;
+};
+
 /// Read-only, thread-safe, non-blocking live CAN query backend served by ControlService.
 class CanQuerySource
 {
@@ -203,6 +224,7 @@ public:
     [[nodiscard]] virtual CanSummaryResult summary() const = 0;
     [[nodiscard]] virtual CanQueryResult query(const CanQueryRequest& request) const = 0;
     [[nodiscard]] virtual CanBucketsResult buckets(const CanBucketsRequest& request) const = 0;
+    [[nodiscard]] virtual CanLatestResult latest(std::uint32_t max_keys = kDefaultCanLatestMaxKeys) const = 0;
 };
 
 /// What a client may do. Each role includes the ones before it.

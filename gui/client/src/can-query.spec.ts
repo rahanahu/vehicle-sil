@@ -11,9 +11,11 @@ import {
   CanRunSummaryResponse,
   buildCanBucketsQueryPath,
   buildCanFramesQueryPath,
+  buildCanLatestPath,
   buildCanSummaryPath,
   readCanBuckets,
   readCanFramesQuery,
+  readCanLatest,
   readCanRunSummary,
 } from './protocol';
 
@@ -1525,5 +1527,58 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     expect(small.state().hasOlder).toBe(false);
     expect(small.state().hasNewer).toBe(true);
     small.dispose();
+  });
+
+  it('forwards maxKeys to getCanLatest / buildCanLatestPath and maps prev_dlc RTR DLC changes', async () => {
+    expect(buildCanLatestPath('run-1')).toBe('api/runs/run-1/can/latest');
+    expect(buildCanLatestPath('run-1', { max_keys: 256 })).toBe(
+      'api/runs/run-1/can/latest?max_keys=256',
+    );
+
+    const parsed = readCanLatest({
+      retention: makeRetention({ total_frames: 2, retained_frames: 2 }),
+      entries: [
+        {
+          latest: {
+            ...makeQueryItem(2, 15.0),
+            network: 'CAN0',
+            id: 0x321,
+            id_hex: '0x321',
+            extended: false,
+            rtr: true,
+            dlc: 8,
+            data: '',
+            j1939: null,
+          },
+          prev_data: '',
+          prev_dlc: 4,
+          count: 2,
+          last_interval_ms: 5.0,
+          last_at_ms: 15.0,
+        },
+      ],
+      overflow: 0,
+    });
+    expect(parsed.entries[0].prev_dlc).toBe(4);
+
+    const seenPaths: string[] = [];
+    const http: HttpTransport = (req, done) => {
+      seenPaths.push(req.path);
+      done({ ok: true, body: parsed });
+      return () => undefined;
+    };
+    const client = createClient({ baseUrl: 'http://127.0.0.1:8765/', token: 't', http });
+    const ctrl = createCanQueryController(client);
+    ctrl.setRun('run-rtr');
+    await ctrl.loadLatest({ maxKeys: 512 });
+    expect(seenPaths).toEqual(['api/runs/run-rtr/can/latest?max_keys=512']);
+    expect(ctrl.state().latestEntries).toHaveLength(1);
+    expect(ctrl.state().latestEntries[0]).toMatchObject({
+      count: 2,
+      lengthChanged: true,
+      hasChanges: true,
+    });
+    ctrl.dispose();
+    client.close();
   });
 });

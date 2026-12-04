@@ -430,3 +430,53 @@ def can_buckets_from_proto(
         "complete": bool(reply.complete),
         "cursor_seq": int(reply.cursor_seq) if reply.HasField("cursor_seq") else None,
     }
+
+
+def can_latest_from_proto(reply: Any) -> dict[str, Any]:
+    """Convert a ``GetCanLatestReply`` protobuf message to the canonical latest-summary dictionary."""
+    retention = can_retention_from_proto(reply.retention)
+    networks = [str(name) for name in reply.networks]
+    entries: list[dict[str, Any]] = []
+    for entry in reply.entries:
+        rec = entry.latest
+        flags = int(rec.flags)
+        extended = bool(flags & 1)
+        rtr = bool(flags & 2)
+        fd = bool(flags & 4)
+        at_ns = int(rec.at_ns)
+        cid = int(rec.id)
+        net_idx = int(rec.net_idx)
+        net_name = networks[net_idx] if net_idx < len(networks) else ""
+        latest_frame = {
+            "seq": int(rec.seq),
+            "at_ns": at_ns,
+            "at_ms": at_ns / _NS_PER_MS,
+            "network": net_name,
+            "id": cid,
+            "id_hex": _format_can_id_hex(cid, extended),
+            "extended": extended,
+            "dlc": int(rec.dlc),
+            "data": bytes(rec.data).hex().upper(),
+            "rtr": rtr,
+            "fd": fd,
+            "j1939": _decode_j1939_id(cid) if extended else None,
+        }
+        prev_data = bytes(entry.prev_data).hex().upper() if entry.HasField("prev_data") else None
+        prev_dlc = int(entry.prev_dlc) if entry.HasField("prev_dlc") else None
+        last_interval_ms = (
+            int(entry.last_interval_ns) / _NS_PER_MS if entry.HasField("last_interval_ns") else None
+        )
+        last_at_ms = int(entry.last_at_ns) / _NS_PER_MS if entry.HasField("last_at_ns") else None
+        entries.append({
+            "latest": latest_frame,
+            "prev_data": prev_data,
+            "prev_dlc": prev_dlc,
+            "count": int(entry.count),
+            "last_interval_ms": last_interval_ms,
+            "last_at_ms": last_at_ms,
+        })
+    return {
+        "retention": retention,
+        "entries": entries,
+        "overflow": int(reply.overflow),
+    }

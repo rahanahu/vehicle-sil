@@ -4037,4 +4037,154 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       hostEl.style.display = '';
     }
   });
+
+  it('uses authoritative /can/latest for live ring_log_backed runs (5,000 frames: 1x 0x123 + 4,999x 0x456) and distinguishes ring eviction from the 4,000-frame live window', async () => {
+    fake.last().open();
+    sendLiveHello('run-live-5k', true);
+    // WS stream only delivers the newest 4,000-frame tail (seqs 1001..5000, all 0x456; early 0x123 at seq 1 is outside WS tail!)
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-live-5k',
+      networks: ['CAN1'],
+      frames: [[5_000, 10.0, 0, 0x456, 0, 4, '45601387']],
+      dropped: { total: 1_000, queue: 0, stream: 0, untimed: 0, buffer: 1_000, by_network: {} },
+      client_dropped: 0,
+      kept_frames: 4_000,
+      oldest_seq: 1_001,
+      latest_seq: 5_000,
+      has_more: false,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    const fullRetention = {
+      available: true,
+      recording: true,
+      closed: false,
+      clean_close: true,
+      max_bytes: 16_777_216,
+      retained_bytes: 120_000,
+      chunk_count: 3,
+      total_frames: 5_000,
+      retained_frames: 5_000,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 5_000,
+      oldest_at_ns: 10_000_000,
+      latest_at_ns: 10_000_000,
+      oldest_ms: 10.0,
+      latest_ms: 10.0,
+    };
+    httpMock.expectOne('api/runs/run-live-5k/can/summary').flush({
+      format: 1,
+      retention: fullRetention,
+      networks: [
+        {
+          name: 'CAN1',
+          total_frames: 5_000,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-live-5k/can/buckets'))
+      .flush({
+        retention: fullRetention,
+        from_ns: 10_000_000,
+        to_ns: 10_000_000,
+        from_ms: 10.0,
+        to_ms: 10.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    await settle();
+
+    // Trace view: NO recording ring eviction (`can-retention-evicted` null), while `can-client-evicted`
+    // explicitly marks the 1,000 frames as outside the 4,000-frame live display window (`display-window`).
+    expect(byId('can-retention-evicted')).toBeNull();
+    expect(byId('can-client-evicted')).not.toBeNull();
+    expect(byId('can-client-evicted')?.getAttribute('data-eviction-kind')).toBe('display-window');
+    expect(text('can-client-evicted')).toContain('1000');
+    httpMock.expectNone('api/runs/run-live-5k/can/latest');
+
+    // Switch to Latest view -> fetches authoritative /can/latest from C++ ring (not WS tail!)
+    byId('view-latest')!.click();
+    TestBed.tick();
+    expect(byId('can-latest-loading')).not.toBeNull();
+    httpMock.expectOne('api/runs/run-live-5k/can/latest').flush({
+      retention: fullRetention,
+      entries: [
+        {
+          latest: {
+            seq: 1,
+            at_ns: 10_000_000,
+            at_ms: 10.0,
+            network: 'CAN1',
+            id: 0x123,
+            id_hex: '0x123',
+            extended: false,
+            dlc: 4,
+            data: '12300001',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          prev_data: null,
+          prev_dlc: null,
+          count: 1,
+          last_interval_ms: null,
+          last_at_ms: 10.0,
+        },
+        {
+          latest: {
+            seq: 5_000,
+            at_ns: 10_000_000,
+            at_ms: 10.0,
+            network: 'CAN1',
+            id: 0x456,
+            id_hex: '0x456',
+            extended: false,
+            dlc: 4,
+            data: '45601387',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          prev_data: '45601386',
+          prev_dlc: 4,
+          count: 4_999,
+          last_interval_ms: 0.0,
+          last_at_ms: 10.0,
+        },
+      ],
+      overflow: 12,
+    });
+    await settle();
+
+    expect(byId('can-latest-loading')).toBeNull();
+    expect(byId('can-latest-scope')?.getAttribute('data-scope')).toBe('ring-full');
+    expect(byId('can-latest-overflow')).not.toBeNull();
+    expect(text('can-latest-overflow')).toContain('12');
+
+    const latestRows = (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>(
+      '[data-testid="can-latest-row"]',
+    );
+    expect(latestRows.length).toBe(2);
+    expect(latestRows[0].textContent).toContain('0x123');
+    expect(latestRows[0].querySelector('[data-testid="latest-count"]')?.textContent?.trim()).toBe(
+      '1',
+    );
+    expect(latestRows[1].textContent).toContain('0x456');
+    expect(latestRows[1].querySelector('[data-testid="latest-count"]')?.textContent?.trim()).toBe(
+      '4999',
+    );
+  });
 });

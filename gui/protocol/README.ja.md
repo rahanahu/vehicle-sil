@@ -100,7 +100,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/runs/<run_id>/can/summary` | 実行中または保持中の実行の CAN 記録保持要約とネットワーク別破棄数（下の「CAN 履歴の照会」） | — |
 | `GET api/runs/<run_id>/can/frames` | 条件絞り込みと `frame_seq` カーソルページング付きの CAN フレーム照会（`network`、`can_id`、`extended`、`rtr`、`fd`、`pgn`、`sa`、`da`、`da_kind`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_seq`、`before_seq`、`limit`、`scan_limit_chunks`） | — |
 | `GET api/runs/<run_id>/can/buckets` | 等幅の時間バケットごとの CAN フレーム件数集計（同フィルターに加え `bucket_count`、`scan_limit_chunks`、`after_seq`） | — |
-| `GET api/runs/<run_id>/can/latest` | 保持済み記録全体に対する `(network, extended, id)` ごとの最新 CAN フレーム要約（初出順・最大 4,096 キー） | — |
+| `GET api/runs/<run_id>/can/latest` | 保持済み記録全体に対する `(network, extended, id)` ごとの最新 CAN フレーム要約（初出順・省略可能な `max_keys` `1..65536`・既定 `4096`） | — |
 | `GET api/can-monitor` | 現在または直近のスタンドアロン外部 CAN モニターの要約: `{instance, monitor}`（`monitor` は `CanMonitorSummary \| null`。下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」） | — |
 | `POST api/can-monitor` `{registry_uri, networks, participant_name}` | `{instance, monitor}`: ローカルのループバック SIL Kit レジストリへ受動的なスタンドアロン CAN モニター（`vehicle_sil_launch monitor`）を接続する（実行またはモニター稼働中は `409 already-running`、ランチャーが `can-monitor` 未対応なら `400 unsupported`） | — |
 | `POST api/can-monitor/stop`（`{}` または空本文） | `{instance, monitor}`: 稼働中のスタンドアロン外部 CAN モニターを正常切断する（冪等） | — |
@@ -746,14 +746,14 @@ WebSocket 接続は認証後にオプトインできます:
 
 ### CAN 履歴の照会（`api/runs/<run_id>/can/*`）
 
-3 つの読み取り専用 CAN 照会エンドポイントは、リクエストごとに自動選択される 3 層のデータソース上で単一の正規化レスポンスモデルを共有します: (1) 実行中は Control Server gRPC（`GetCanSummary`、`QueryCanFrames`、`GetCanBuckets`）経由でランチャーの C++ `CanRingLog` を直接参照、(2) 実行終了後はタイムラインと並んで `--keep-runs` 分保持される `.canlog` v1 バイナリファイルを直接参照、(3) gRPC も `.canlog` も無い場合はメモリ上の `CanTraceStore` ライブ末尾 / インライン `Timeline` JSON にフォールバックします。
+4 つの読み取り専用 CAN 照会エンドポイントは、リクエストごとに自動選択される 3 層のデータソース上で単一の正規化レスポンスモデルを共有します: (1) 実行中は Control Server gRPC（`GetCanSummary`、`QueryCanFrames`、`GetCanBuckets`、`GetCanLatest`）経由でランチャーの C++ `CanRingLog` を直接参照、(2) 実行終了後はタイムラインと並んで `--keep-runs` 分保持される `.canlog` v1 バイナリファイルを直接参照、(3) gRPC も `.canlog` も無い場合はメモリ上の `CanTraceStore` ライブ末尾 / インライン `Timeline` JSON にフォールバックします。
 
 | エンドポイント | クエリパラメーター | レスポンスの形 |
 |---|---|---|
 | `GET api/runs/<run_id>/can/summary` | なし | `{format, retention, networks}`（`retention`: `available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`、`networks`: ネットワークごとの `total_frames`、`dropped_frames`、`untimed_dropped`、`dropped_from_*`、`dropped_before_*`） |
 | `GET api/runs/<run_id>/can/frames` | 省略可能: `network`（複数可）、`can_id`（複数可、10 進または `0x` 16 進）、`extended`、`rtr`、`fd`、`pgn`（複数可）、`sa`（複数可）、`da`（複数可）、`da_kind`（`specific`\|`global`\|`none`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_seq`、`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}`（`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`、常に `seq` 昇順） |
 | `GET api/runs/<run_id>/can/buckets` | 同フィルターに加え `bucket_count`（`1..500`、既定 `120`）、`scan_limit_chunks`、`after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}`（`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`） |
-| `GET api/runs/<run_id>/can/latest` | — | `{retention, entries, overflow}`（`entries[]`: 初出 `(network, extended, id)` 順・最大 4,096 キーの `{latest, prev_data, count, last_interval_ms, last_at_ms}`） |
+| `GET api/runs/<run_id>/can/latest` | 省略可能: `max_keys`（`1..65536`、既定 `4096`） | `{retention, entries, overflow}`（`entries[]`: 初出 `(network, extended, id)` 順の `{latest, prev_data, prev_dlc, count, last_interval_ms, last_at_ms}`。`overflow` は `max_keys` 到達後に登録済み ID の更新を継続しつつ除外した未登録 ID のフレーム件数） |
 
 ### スタンドアロン外部 CAN モニター（`api/can-monitor`）
 

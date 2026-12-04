@@ -761,14 +761,21 @@ TEST_CASE(control_server_can_query_rpcs)
             CHECK(stub->GetCanBuckets(&ctx, v1::GetCanBucketsRequest{}, &rep).ok());
             CHECK(!rep.retention().available());
         }
+        {
+            grpc::ClientContext ctx;
+            v1::GetCanLatestReply rep;
+            CHECK(stub->GetCanLatest(&ctx, v1::GetCanLatestRequest{}, &rep).ok());
+            CHECK(!rep.retention().available());
+        }
     }
 
-    // 2. With a CanQuerySource attached: full filter/cursor/buckets round-trip + invalid arg validation.
+    // 2. With a CanQuerySource attached: full filter/cursor/buckets/latest round-trip + invalid arg validation.
     struct FakeCanQuery final : control_grpc::CanQuerySource
     {
         mutable std::mutex mu;
         mutable control_grpc::CanQueryRequest last_query{};
         mutable control_grpc::CanBucketsRequest last_buckets{};
+        mutable std::uint32_t last_latest_max_keys = 0;
 
         [[nodiscard]] control_grpc::CanSummaryResult summary() const override
         {
@@ -835,6 +842,51 @@ TEST_CASE(control_server_can_query_rpcs)
             r.complete = true;
             r.scanned_chunks = 2;
             r.skipped_chunks = 0;
+            return r;
+        }
+
+        [[nodiscard]] control_grpc::CanLatestResult latest(std::uint32_t max_keys) const override
+        {
+            {
+                const std::lock_guard lock(mu);
+                last_latest_max_keys = max_keys;
+            }
+            control_grpc::CanLatestResult r;
+            r.retention = summary().retention;
+            r.can_networks = {"J1939_CAN", "BODY_CAN"};
+
+            // Entry 0: first-seen key (prev_data and prev_dlc absent)
+            control_grpc::CanLatestEntry e0;
+            e0.latest.seq = 81;
+            e0.latest.at_ns = 10'000'000;
+            e0.latest.net_idx = 0;
+            e0.latest.id = 0x123u;
+            e0.latest.flags = 0u;
+            e0.latest.dlc = 2;
+            e0.latest.data_len = 2;
+            e0.latest.data[0] = 0xCA;
+            e0.latest.data[1] = 0xFE;
+            e0.count = 1;
+            e0.last_at_ns = 10'000'000;
+            r.entries.push_back(e0);
+
+            // Entry 1: RTR DLC-only change (0-byte prev_data present -> empty bytes, prev_dlc = 4 -> dlc = 8)
+            control_grpc::CanLatestEntry e1;
+            e1.latest.seq = 500;
+            e1.latest.at_ns = 900'000'000;
+            e1.latest.net_idx = 1;
+            e1.latest.id = 0x456u;
+            e1.latest.flags = 2u; // RTR
+            e1.latest.dlc = 8;
+            e1.latest.data_len = 0;
+            e1.prev_data = std::vector<std::uint8_t>{};
+            e1.prev_dlc = 4;
+            e1.count = 4999;
+            e1.last_interval_ns = 0;
+            e1.last_at_ns = 900'000'000;
+            r.entries.push_back(e1);
+
+            r.overflow = 7;
             return r;
         }
     };
@@ -920,7 +972,59 @@ TEST_CASE(control_server_can_query_rpcs)
         CHECK_EQ(rep.buckets(1).count(), std::uint64_t{12});
     }
 
-    // Invalid filter arguments return INVALID_ARGUMENT.
+    {
+        // Unset max_keys uses server default (4096); explicit max_keys passes through.
+        grpc::ClientContext ctx;
+        v1::GetCanLatestReply rep;
+        CHECK(stub->GetCanLatest(&ctx, v1::GetCanLatestRequest{}, &rep).ok());
+        CHECK(rep.retention().available());
+        CHECK_EQ(rep.networks_size(), 2);
+        CHECK_EQ(rep.entries_size(), 2);
+        CHECK_EQ(rep.overflow(), std::uint64_t{7});
+        CHECK_EQ(rep.entries(0).latest().id(), std::uint32_t{0x123u});
+        CHECK_EQ(rep.entries(0).count(), std::uint64_t{1});
+        CHECK(!rep.entries(0).has_prev_data());
+        CHECK(!rep.entries(0).has_prev_dlc());
+        CHECK(!rep.entries(0).has_last_interval_ns());
+        CHECK(rep.entries(0).has_last_at_ns() && rep.entries(0).last_at_ns() == 10'000'000);
+
+        CHECK_EQ(rep.entries(1).latest().id(), std::uint32_t{0x456u});
+        CHECK_EQ(rep.entries(1).count(), std::uint64_t{4999});
+        CHECK(rep.entries(1).has_prev_data() && rep.entries(1).prev_data().empty());
+        CHECK(rep.entries(1).has_prev_dlc() && rep.entries(1).prev_dlc() == 4u);
+        CHECK(rep.entries(1).has_last_interval_ns() && rep.entries(1).last_interval_ns() == 0);
+        CHECK(rep.entries(1).has_last_at_ns() && rep.entries(1).last_at_ns() == 900'000'000);
+        {
+            const std::lock_guard lock(fake->mu);
+            CHECK_EQ(fake->last_latest_max_keys, control_grpc::kDefaultCanLatestMaxKeys);
+        }
+
+        grpc::ClientContext ctx2;
+        v1::GetCanLatestRequest req2;
+        req2.set_max_keys(128);
+        v1::GetCanLatestReply rep2;
+        CHECK(stub->GetCanLatest(&ctx2, req2, &rep2).ok());
+        {
+            const std::lock_guard lock(fake->mu);
+            CHECK_EQ(fake->last_latest_max_keys, std::uint32_t{128});
+        }
+    }
+
+    // Invalid filter / max_keys arguments return INVALID_ARGUMENT.
+    {
+        grpc::ClientContext ctx;
+        v1::GetCanLatestRequest req;
+        req.set_max_keys(0);
+        v1::GetCanLatestReply rep;
+        CHECK(stub->GetCanLatest(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::GetCanLatestRequest req;
+        req.set_max_keys(control_grpc::kMaxCanLatestMaxKeys + 1);
+        v1::GetCanLatestReply rep;
+        CHECK(stub->GetCanLatest(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
     {
         grpc::ClientContext ctx;
         v1::QueryCanFramesRequest req;
