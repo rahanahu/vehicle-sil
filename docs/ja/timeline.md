@@ -68,7 +68,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 | `vehicle_sil` | vehicle-sil のバージョン |
 | `file`、`variant`、`params` | 設定ファイル（引数のとおり）、機種（なければ `null`）、シナリオのパラメーターと効いた値（`check --json` の `scenario.params` と同じ形） |
 | `time_step_ms` | controller のタイムステップ（`run --json` の `timing.time_step_ms` と同じ） |
-| `scenario` | `file`、`name`、省略可能な `case`、`status`、`over_at_ms`、`end_ms`（`run --json` と同じ）。手動実行（`--scenario` なしの `--record`、`--record-events` または `--record-can`）では `null` |
+| `scenario` | `file`、`name`、省略可能な `case`、`status`、`over_at_ms`、`end_ms`（`run --json` と同じ）、省略可能な `failed_at_ms`（`status` が `"failed"` で仮想時刻上の失敗時刻があるときに出力。全手順通過後の dither 書き込み失敗を含む）、および省略可能なシナリオ単位の失敗メタデータ（`code`、`message`、`failed_file`、`failed_line`、`failed_name`、`failed_call_stack`。`status` が `"failed"` かつ `status: "failed"` の手順がないときに出力）。手動実行（`--scenario` なしの `--record`、`--record-events` または `--record-can`）では `null` |
 | `recorded_to_ms` | シナリオ実行・手動実行のいずれでも常に最上位に出力される、記録したタイムラインの右端の仮想時刻（何も記録されなかったときは `null`。下の「記録の終わり」） |
 | `variables[]` | シナリオが使う変数（最初に出た順）と、続けて `--record` / `"record"` で追加指定された変数。`name`、`participant`、`type`、`causality`、`unit`、`min`、`max`、`items`（enum）、`ecu_step_ms`（その ECU のステップ幅）、`written`（シナリオが書く）、`watched`（条件が読む）、省略可能な `recorded`（`--record` / `"record"` で指定されたときだけ `true`、それ以外は省略） |
 | `steps[]` | 手順。`run --json` の `scenario.steps[]` と同じキー（省略可能な `file`、`name`、`call_stack` を含む）に、`lines`、`watch`、`failed` を足したもの |
@@ -83,7 +83,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 
 読む側は、知らないキーを無視します。知らない値（系列の `source` と `encoding`、`watch` の `mode`、条件の `op`、手順の `kind`、線の `kind` と `base_source`、`shape` の `type`）は、その部分を描かずに名前と `text` を出します。形式のバージョンを上げずに、キーと値が増えることがあります。手順の `status` は、これに入りません。[結果を決める値](scenario.md#結果を決める値)を見てください。
 
-この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）、最上位の `can_log` と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、最上位の `faults`（および障害要素の省略可能な `controller`・`requested_end_ms`。Run に障害ルールが 1 件以上あるか、バス別 ECU ゲートが `false` になったときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
+この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）、最上位の `can_log` と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、最上位の `faults`（および障害要素の省略可能な `controller`・`requested_end_ms`。Run に障害ルールが 1 件以上あるか、バス別 ECU ゲートが `false` になったときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case`・`failed_at_ms`・`code`・`message`・`failed_file`・`failed_line`・`failed_name`・`failed_call_stack` で、該当するときだけ書きます。
 
 手順の `lines` は、その手順が置いた線の、いちばん上の `lines[]` の中の位置（0 から）の配列です（書かない手順、時刻が `recorded_to_ms` より後の手順、書き込みを 1 つも送らなかった手順では空）。
 

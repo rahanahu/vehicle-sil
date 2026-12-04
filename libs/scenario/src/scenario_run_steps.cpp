@@ -402,6 +402,7 @@ void ScenarioEngine::fail(std::size_t index, SimTime at, std::string code, std::
     ScenarioStepRun& step = run_.steps[index];
     step.status = StepStatus::Failed;
     step.at = at;
+    run_.failed_at = at;
     step.failed_line = failedLine;
     if (step.kind == StepKind::WaitUntil || scenario_.steps[index].within_ms)
     {

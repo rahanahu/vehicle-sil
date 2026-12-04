@@ -289,7 +289,15 @@ export function hasTapAsymmetryFault(activeFaults: readonly CanReplayFault[]): b
   );
 }
 
-function extractFailureAtMs(steps: readonly unknown[]): number | null {
+function extractFailureAtMs(steps: readonly unknown[], scenario: unknown): number | null {
+  if (
+    isPlainObject(scenario) &&
+    scenario['status'] === 'failed' &&
+    hasOwn(scenario, 'failed_at_ms') &&
+    isFiniteNonNegative(scenario['failed_at_ms'])
+  ) {
+    return scenario['failed_at_ms'];
+  }
   for (const rawStep of steps) {
     if (!isPlainObject(rawStep) || rawStep['status'] !== 'failed') continue;
     const failed = hasOwn(rawStep, 'failed') ? rawStep['failed'] : null;
@@ -548,7 +556,7 @@ export function parseCanReplayTimeline(
 
   const steps =
     hasOwn(doc, 'steps') && Array.isArray(doc['steps']) ? (doc['steps'] as unknown[]) : [];
-  const failureAtMs = extractFailureAtMs(steps);
+  const failureAtMs = extractFailureAtMs(steps, hasOwn(doc, 'scenario') ? doc['scenario'] : null);
   const faults = parseReplayFaults(hasOwn(doc, 'faults') ? doc['faults'] : undefined);
   const sourceUrl = options.sourceUrl ?? null;
   const runId = extractTimelineRunId(sourceUrl);

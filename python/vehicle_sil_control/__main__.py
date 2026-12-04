@@ -194,9 +194,14 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
     if sc is not None:
         sc_name = sc.get("name") or sc.get("file") or "-"
         case_str = f" [case: {sc['case']}]" if sc.get("case") else ""
+        fail_str = (
+            f" at {_fmt_num_ms(sc['failed_at_ms'])}"
+            if sc.get("status") == "failed" and sc.get("failed_at_ms") is not None
+            else ""
+        )
         counts = sc.get("step_counts", {})
         print(
-            f"scenario: {sc_name}{case_str} -> {sc.get('status')} "
+            f"scenario: {sc_name}{case_str} -> {sc.get('status')}{fail_str} "
             f"(steps: {counts.get('total', 0)} total, "
             f"{counts.get('passed', 0)} passed, {counts.get('failed', 0)} failed, "
             f"{counts.get('not_run', 0)} not_run)"
@@ -211,10 +216,11 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
     for fail in data.get("failures", []):
         loc = f"{fail.get('file')}:{fail.get('line')}" if fail.get("file") and fail.get("line") else ""
         loc_str = f" ({loc})" if loc else ""
-        print(
-            f"FAILURE step {fail.get('step_index')} [{fail.get('code')}] "
-            f"at {_fmt_num_ms(fail.get('at_ms'))}{loc_str}: {fail.get('text') or ''}"
-        )
+        step_idx = fail.get("step_index")
+        target = f"step {step_idx}" if step_idx is not None else "scenario"
+        at_part = f" at {_fmt_num_ms(fail['at_ms'])}" if fail.get("at_ms") is not None else ""
+        text_part = f": {fail['text']}" if fail.get("text") else ""
+        print(f"FAILURE {target} [{fail.get('code')}]{at_part}{loc_str}{text_part}")
         if fail.get("message"):
             print(f"  message: {fail['message']}")
         for cond in fail.get("conditions", []):

@@ -36,7 +36,7 @@ export function initialView(model: TimelineModel): TimelineView {
   const [d0, d1] = model.domain;
   const f = model.failure;
   if (!f || !isNum(f.at)) return [d0, d1];
-  const start = isNum(f.step.start_ms) ? Math.min(f.step.start_ms, f.at) : f.at;
+  const start = f.step && isNum(f.step.start_ms) ? Math.min(f.step.start_ms, f.at) : f.at;
   const right = Math.max(f.at, model.recordedTo ?? f.at);
   const span = Math.max(right - start, (d1 - d0) * 0.2, (model.timeStep ?? 1) * 4);
   const t0 = Math.max(d0, Math.min(start - span * 0.3, f.at - span * 0.8));
@@ -159,7 +159,7 @@ export function stepFocusView(
       currentView[1] >= d1 - 1e-9 ? target <= currentView[1] : target <= currentView[1] - margin;
     if (leftOk && rightOk) return [currentView[0], currentView[1]];
   }
-  if (st.status === 'failed' && model.failure && model.failure.step.index === st.index) {
+  if (st.status === 'failed' && model.failure && model.failure.step?.index === st.index) {
     return failureJumpView(model, currentView, preserveZoom);
   }
   if (preserveZoom && currentView && curSpan > 0 && curSpan < domainSpan * 0.98) {

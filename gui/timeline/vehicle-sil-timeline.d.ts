@@ -102,7 +102,7 @@ export interface VehicleSilTimelineLoadFailureWrite {
 
 /** Failure summary emitted in `load` event detail when the scenario failed. */
 export interface VehicleSilTimelineLoadFailure {
-  step: number;
+  step: number | null;
   at: number | null;
   name: string | null;
   text: string;
@@ -579,6 +579,14 @@ export interface TimelineScenario {
   case?: string | null;
   status: string;
   over_at_ms?: number | null;
+  end_ms?: number | null;
+  failed_at_ms?: number | null;
+  code?: string | null;
+  message?: string | null;
+  failed_file?: string | null;
+  failed_line?: number | null;
+  failed_name?: string | null;
+  failed_call_stack?: TimelineCallStackFrame[] | null;
   [key: string]: unknown;
 }
 
@@ -714,8 +722,9 @@ export interface TimelineFailureWrite {
 
 /** Parsed failure details inside `TimelineModel`. */
 export interface TimelineFailure {
-  step: TimelineStep;
+  step: TimelineStep | null;
   file: string | null;
+  line: number | null;
   name: string | null;
   callStack: TimelineCallStackFrame[];
   at: number | null;

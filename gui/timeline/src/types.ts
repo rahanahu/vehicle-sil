@@ -323,6 +323,14 @@ export interface RawScenario {
   case?: string | null;
   status: string;
   over_at_ms?: number | null;
+  end_ms?: number | null;
+  failed_at_ms?: number | null;
+  code?: string | null;
+  message?: string | null;
+  failed_file?: string | null;
+  failed_line?: number | null;
+  failed_name?: string | null;
+  failed_call_stack?: RawCallStackFrame[] | null;
   [key: string]: unknown;
 }
 
@@ -444,8 +452,9 @@ export interface FailureWriteModel {
 }
 
 export interface FailureModel {
-  step: RawStep;
+  step: RawStep | null;
   file: string | null;
+  line: number | null;
   name: string | null;
   callStack: RawCallStackFrame[];
   at: number | null;

@@ -240,7 +240,7 @@ TEST_CASE(timeline_of_a_run_does_not_depend_on_the_controllers_step)
     // what was written and sampled up to 15 ms and nothing after it, though the controller (every
     // 30 ms) saw the scenario over at 30 ms, with the samples of 20 ms there.
     const std::string failed = timeline_of(fails, 30ms, door4, catalog(10ms, 4ms));
-    CHECK(failed.find("    \"over_at_ms\": 30,\n    \"end_ms\": null\n  },\n  \"recorded_to_ms\": 15,\n") != std::string::npos);
+    CHECK(failed.find("    \"over_at_ms\": 30,\n    \"end_ms\": null,\n    \"failed_at_ms\": 15\n  },\n  \"recorded_to_ms\": 15,\n") != std::string::npos);
     CHECK(failed.find("      \"variable\": \"Body.level\",\n      \"source\": \"written\",\n      \"encoding\": \"all\",\n"
                       "      \"columns\": [\"at_ms\", \"value\"],\n      \"samples\": null,\n      \"first_ms\": null,\n      \"last_ms\": null,\n      \"not_applied_from\": null,\n      \"points\": [\n        [0, 10]\n      ]") != std::string::npos);
     CHECK(failed.find("      \"variable\": \"Body.body.speed\",\n      \"source\": \"sampled\",\n      \"encoding\": \"changes\",\n"
@@ -505,7 +505,8 @@ TEST_CASE(timeline_marks_the_write_that_was_refused)
                "    \"name\": null,\n"
                "    \"status\": \"failed\",\n"
                "    \"over_at_ms\": 30,\n"
-               "    \"end_ms\": null\n"
+               "    \"end_ms\": null,\n"
+               "    \"failed_at_ms\": 40\n"
                "  },\n"
                "  \"recorded_to_ms\": 40,\n"
                "        \"writes\": [\n"
@@ -544,7 +545,8 @@ TEST_CASE(timeline_marks_the_write_that_was_refused)
                "    \"name\": null,\n"
                "    \"status\": \"failed\",\n"
                "    \"over_at_ms\": 0,\n"
-               "    \"end_ms\": null\n"
+               "    \"end_ms\": null,\n"
+               "    \"failed_at_ms\": 0\n"
                "  },\n"
                "  \"recorded_to_ms\": 0,\n"
                "        \"writes\": [\n"
@@ -1057,7 +1059,7 @@ TEST_CASE(timeline_keeps_the_writes_of_the_times_before_a_motion_that_finds_no_b
                                      "    ramp: { Body.level: { to: 5, over_ms: 20 } }\n";
     const std::string made = timeline_of(text, 30ms);
     check_text(part(made, "    \"status\": ", "  \"variables\""),
-               "    \"status\": \"failed\",\n    \"over_at_ms\": 0,\n    \"end_ms\": null\n  },\n  \"recorded_to_ms\": 25,\n");
+               "    \"status\": \"failed\",\n    \"over_at_ms\": 0,\n    \"end_ms\": null,\n    \"failed_at_ms\": 25\n  },\n  \"recorded_to_ms\": 25,\n");
     // (Sent, not applied: the simulation ended at 0 ms.) The ramp wrote nothing.
     check_text(part(made, "  \"series\": [", "  \"lines\""),
                "  \"series\": [\n"
@@ -2143,7 +2145,7 @@ TEST_CASE(failing_tail_records_post_failure_samples_without_writes_or_dithers)
         CHECK(tailRun.steps[1].status == StepStatus::Failed && tailRun.steps[1].at == std::optional<SimTime>(at(30ms)) &&
               tailRun.steps[1].code == "scenario-timeout");
         CHECK(tailRun.steps[2].status == StepStatus::NotRun);
-        CHECK(tailTl.find("    \"over_at_ms\": 40,\n    \"end_ms\": null\n  },\n  \"recorded_to_ms\": 130,\n") != std::string::npos);
+        CHECK(tailTl.find("    \"over_at_ms\": 40,\n    \"end_ms\": null,\n    \"failed_at_ms\": 30\n  },\n  \"recorded_to_ms\": 130,\n") != std::string::npos);
 
         // Zero writes or dithers applied after p_fail (40ms):
         for (const std::string& entry : tailLog)
@@ -3762,5 +3764,113 @@ TEST_CASE(timeline_synthesizes_ecu_gate_faults_from_series)
         TimelineInput inUnclosed = in;
         inUnclosed.record = &unclosed;
         CHECK(synthesize_ecu_gate_faults(inUnclosed).empty());
+    }
+}
+
+TEST_CASE(timeline_emits_authoritative_scenario_failed_at_ms)
+{
+    // 1. Step-level failure at 0 ms: emits failed_at_ms: 0 (not omitted as falsy).
+    {
+        const std::string zeroFail = timeline_of(
+            kHead + "  - at_ms: 0\n    expect: { Body.level: 99 }\n",
+            10ms);
+        CHECK(zeroFail.find("    \"status\": \"failed\",\n") != std::string::npos);
+        CHECK(zeroFail.find("    \"failed_at_ms\": 0\n") != std::string::npos);
+        // Step-level failures must not duplicate scenario-level code/message keys.
+        const std::string scBlock = part(zeroFail, "  \"scenario\": {", "  \"recorded_to_ms\":");
+        CHECK(scBlock.find("\"code\":") == std::string::npos);
+        CHECK(scBlock.find("\"message\":") == std::string::npos);
+    }
+
+    // 2. Step-level failure with post-failure tail: failed_at_ms (20) < over_at_ms (30) < recorded_to_ms (70).
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read(kHead + "  - at_ms: 0\n    set: { Body.level: 5 }\n"
+                                        "  - at_ms: 20\n    expect: { Body.level: 99 }\n",
+                                cat);
+        World world;
+        world.tick = 10ms;
+        world.record_after_fail = 50ms;
+        TimelineRecord record(s);
+        world.record = &record;
+        const ScenarioRun run = world.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.failed_at == std::optional<SimTime>(at(20ms)));
+        CHECK(record.recorded_to() == std::optional<SimTime>(at(70ms)));
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.catalog = &cat;
+        in.scenario = &s;
+        in.run = &run;
+        in.record = &record;
+        const std::string json = format_timeline_json(in);
+        const std::string scBlock = part(json, "  \"scenario\": {", "  \"recorded_to_ms\":");
+        CHECK(scBlock.find("\"over_at_ms\": 30,") != std::string::npos);
+        CHECK(scBlock.find("\"failed_at_ms\": 20") != std::string::npos);
+        CHECK(json.find("\"recorded_to_ms\": 70,") != std::string::npos);
+    }
+
+    // 3. Post-steps dither failure after all steps passed: emits failed_at_ms + scenario-level metadata,
+    //    while keeping all steps passed.
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read(
+            "vehicle_sil_scenario: 1\n"
+            "end_ms: 80\n"
+            "inputs:\n"
+            "  Body.level: { dither: { square: { amplitude: 5, period_ms: 80, phase_deg: 180 } } }\n"
+            "steps:\n"
+            "  - at_ms: 0\n    set: { Body.level: 97 }\n"
+            "  - at_ms: 0\n    expect: { Body.level: 92 }\n",
+            cat);
+        World world;
+        world.tick = 10ms;
+        TimelineRecord record(s);
+        world.record = &record;
+        const ScenarioRun run = world.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.failed_at == std::optional<SimTime>(at(40ms)));
+        CHECK(run.over_at == std::optional<SimTime>(at(30ms)));
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(run.steps[1].status == StepStatus::Passed);
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.catalog = &cat;
+        in.scenario = &s;
+        in.run = &run;
+        in.record = &record;
+        const std::string json = format_timeline_json(in);
+        const std::string scBlock = part(json, "  \"scenario\": {", "  \"recorded_to_ms\":");
+        CHECK(scBlock.find("\"status\": \"failed\",") != std::string::npos);
+        CHECK(scBlock.find("\"over_at_ms\": 30,") != std::string::npos);
+        CHECK(scBlock.find("\"end_ms\": 80,") != std::string::npos);
+        CHECK(scBlock.find("\"failed_at_ms\": 40,") != std::string::npos);
+        CHECK(scBlock.find("\"code\": \"scenario-write\",") != std::string::npos);
+        CHECK(scBlock.find("wrote 102 at 40 ms") != std::string::npos);
+        CHECK(scBlock.find("\"failed_line\": 4") != std::string::npos);
+    }
+
+    // 4. Passed, incomplete, not_run, and pre-start failure without failed_at never emit failed_at_ms.
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read(kHead + "  - at_ms: 0\n    set: { Body.level: 5 }\n", cat);
+        const std::string passed = timeline_of(kHead + "  - at_ms: 0\n    set: { Body.level: 5 }\n", 10ms);
+        CHECK(passed.find("failed_at_ms") == std::string::npos);
+
+        ScenarioRun preStart = scenario_not_run(s);
+        preStart.file = "scenario.yaml";
+        preStart.status = ScenarioStatus::Failed;
+        // Pre-start failure (e.g. scenario-not-observed): no virtual failure timestamp.
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.catalog = &cat;
+        in.scenario = &s;
+        in.run = &preStart;
+        const std::string preJson = format_timeline_json(in);
+        CHECK(preJson.find("\"status\": \"failed\",") != std::string::npos);
+        CHECK(preJson.find("failed_at_ms") == std::string::npos);
     }
 }

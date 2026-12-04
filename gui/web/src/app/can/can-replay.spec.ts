@@ -526,5 +526,63 @@ describe('can-replay', () => {
         latestMs: 2500.0,
       });
     });
+
+    it('extracts authoritative scenario.failed_at_ms for post-steps and 0 ms failures without recorded_to_ms fallback', () => {
+      // 1. Post-steps failure: all steps passed, scenario.failed_at_ms (120) != over_at_ms (130) != recorded_to_ms (200).
+      const post = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 200,
+          scenario: {
+            name: 'post-steps dither',
+            status: 'failed',
+            over_at_ms: 130,
+            end_ms: 200,
+            failed_at_ms: 120,
+          },
+          steps: [{ index: 1, status: 'passed', start_ms: 0, at_ms: 0, failed: null }],
+        }),
+      );
+      expect(post.ok).toBe(true);
+      if (post.ok) expect(post.model.failureAtMs).toBe(120);
+
+      // 2. 0 ms failure is preserved (not falsy / not null).
+      const zero = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 50,
+          scenario: {
+            name: 'zero failure',
+            status: 'failed',
+            over_at_ms: 10,
+            end_ms: 50,
+            failed_at_ms: 0,
+          },
+          steps: [{ index: 1, status: 'passed', start_ms: 0, at_ms: 0, failed: null }],
+        }),
+      );
+      expect(zero.ok).toBe(true);
+      if (zero.ok) expect(zero.model.failureAtMs).toBe(0);
+
+      // 3. Legacy failed scenario without scenario.failed_at_ms and without failed steps -> null (never recorded_to_ms).
+      const legacy = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 200,
+          scenario: { name: 'legacy', status: 'failed', over_at_ms: 130, end_ms: 200 },
+          steps: [{ index: 1, status: 'passed', start_ms: 0, at_ms: 0, failed: null }],
+        }),
+      );
+      expect(legacy.ok).toBe(true);
+      if (legacy.ok) expect(legacy.model.failureAtMs).toBeNull();
+
+      // 4. Passed run -> null even if stray failed_at_ms were present.
+      const passed = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 200,
+          scenario: { name: 'ok', status: 'passed', over_at_ms: 200, failed_at_ms: 120 },
+          steps: [{ index: 1, status: 'passed', start_ms: 0, at_ms: 0, failed: null }],
+        }),
+      );
+      expect(passed.ok).toBe(true);
+      if (passed.ok) expect(passed.model.failureAtMs).toBeNull();
+    });
   });
 });

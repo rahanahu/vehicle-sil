@@ -5,7 +5,7 @@ import {
   formatCanIdHex,
   groupEventsByTime,
 } from './events-can.ts';
-import { compareText, fmtValue, stepFile } from './format.ts';
+import { compareText, fmtValue, stepDisplayLine, stepFile } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { sameStartGroups } from './layout.ts';
@@ -26,14 +26,53 @@ import type {
   VehicleSilTimelineLoadDetail,
 } from './types.ts';
 
-/** The failure to lead the eye to: the failed step and what failed, in numbers and names. */
+function nonNegMs(v: unknown): number | null {
+  return isNum(v) && v >= 0 ? v : null;
+}
+
+/** The failure to lead the eye to: the failed step (or scenario-level failure) and what failed, in numbers and names. */
 export function failureOf(
   tl: RawTimeline,
   byName: Map<string, VariableModel>,
   tr: Translator = t,
 ): FailureModel | null {
+  const sc = isObject(tl.scenario) ? tl.scenario : null;
+  const scFailedAt = sc && sc.status === 'failed' ? nonNegMs(sc.failed_at_ms) : null;
   const step = tl.steps.find((s) => s.status === 'failed');
-  if (!step) return null;
+  if (!step) {
+    if (!sc || sc.status !== 'failed') return null;
+    const scFile = nonEmptyString(sc.file);
+    let code = nonEmptyString(sc.code);
+    let message = typeof sc.message === 'string' && sc.message !== '' ? sc.message : null;
+    let file = nonEmptyString(sc.failed_file) ?? scFile;
+    let line =
+      typeof sc.failed_line === 'number' && Number.isInteger(sc.failed_line) && sc.failed_line > 0
+        ? sc.failed_line
+        : null;
+    if (code === null && message === null && Array.isArray(tl.findings)) {
+      const err = tl.findings.find((x) => isObject(x) && x.severity === 'error');
+      if (isObject(err)) {
+        code = nonEmptyString(err.code);
+        message = typeof err.message === 'string' && err.message !== '' ? err.message : null;
+        if (nonEmptyString(err.file)) file = nonEmptyString(err.file);
+        if (typeof err.line === 'number' && Number.isInteger(err.line) && err.line > 0) {
+          line = err.line;
+        }
+      }
+    }
+    return {
+      step: null,
+      file,
+      line,
+      name: nonEmptyString(sc.failed_name),
+      callStack: Array.isArray(sc.failed_call_stack) ? sc.failed_call_stack.filter(isObject) : [],
+      at: scFailedAt,
+      code,
+      message,
+      conditions: [],
+      writes: [],
+    };
+  }
   const f = isObject(step.failed) ? step.failed : null;
   const conditions: FailureConditionModel[] = (f && Array.isArray(f.conditions) ? f.conditions : [])
     .filter(isObject)
@@ -98,10 +137,11 @@ export function failureOf(
     },
   );
   const known = writes.filter((w): w is FailureWriteModel => w !== null);
-  const at = f && isNum(f.at_ms) ? f.at_ms : isNum(step.at_ms) ? step.at_ms : null;
+  const at = (f ? nonNegMs(f.at_ms) : null) ?? nonNegMs(step.at_ms) ?? scFailedAt;
   return {
     step,
     file: stepFile(step, tl.scenario?.file ?? null),
+    line: stepDisplayLine(step),
     name: nonEmptyString(step.name),
     callStack: Array.isArray(step.call_stack) ? step.call_stack.filter(isObject) : [],
     at,
@@ -274,6 +314,11 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
         cause: w.cause,
       });
     }
+    if (!failure.step) {
+      for (const v of vars) {
+        if (v.written && v.written.notAppliedFrom !== null) v.failing = true;
+      }
+    }
   }
 
   for (const v of vars) if (v.written) v.written.beforeApplied = appliedBefore(v, tl);
@@ -442,38 +487,46 @@ export function modelMetadata(
     for (const w of f.writes) {
       if (typeof w.variable === 'string') related.add(w.variable);
     }
-    if (isObject(f.step?.watch) && Array.isArray(f.step.watch.conditions)) {
-      for (const wc of f.step.watch.conditions) {
-        if (!isObject(wc)) continue;
-        if (typeof wc.variable === 'string') related.add(wc.variable);
-        if (Array.isArray(wc.compare)) {
-          for (const cmp of wc.compare) {
-            const target = compareTarget(cmp);
-            if (target) related.add(target);
+    if (f.step) {
+      if (isObject(f.step.watch) && Array.isArray(f.step.watch.conditions)) {
+        for (const wc of f.step.watch.conditions) {
+          if (!isObject(wc)) continue;
+          if (typeof wc.variable === 'string') related.add(wc.variable);
+          if (Array.isArray(wc.compare)) {
+            for (const cmp of wc.compare) {
+              const target = compareTarget(cmp);
+              if (target) related.add(target);
+            }
           }
         }
       }
-    }
-    for (const l of model.lines) {
-      if (l.step === f.step.index && typeof l.variable === 'string') related.add(l.variable);
-    }
-    // Include signals written at the exact same virtual start timestamp as the failed step.
-    if (isNum(f.step.start_ms)) {
-      const simAt = f.step.start_ms;
-      const simStepIndices = new Set(
-        model.steps.filter((st) => st.start_ms === simAt).map((st) => st.index),
-      );
       for (const l of model.lines) {
-        if (
-          l.step !== null &&
-          l.step !== undefined &&
-          simStepIndices.has(l.step) &&
-          typeof l.variable === 'string'
-        )
-          related.add(l.variable);
+        if (l.step === f.step.index && typeof l.variable === 'string') related.add(l.variable);
       }
+      // Include signals written at the exact same virtual start timestamp as the failed step.
+      if (isNum(f.step.start_ms)) {
+        const simAt = f.step.start_ms;
+        const simStepIndices = new Set(
+          model.steps.filter((st) => st.start_ms === simAt).map((st) => st.index),
+        );
+        for (const l of model.lines) {
+          if (
+            l.step !== null &&
+            l.step !== undefined &&
+            simStepIndices.has(l.step) &&
+            typeof l.variable === 'string'
+          )
+            related.add(l.variable);
+        }
+        for (const v of model.vars) {
+          if (v.written && v.written.t.includes(simAt)) related.add(v.name);
+        }
+      }
+    } else if (isNum(f.at)) {
       for (const v of model.vars) {
-        if (v.written && v.written.t.includes(simAt)) related.add(v.name);
+        if (v.written && (v.written.notAppliedFrom !== null || v.written.t.includes(f.at))) {
+          related.add(v.name);
+        }
       }
     }
   }
@@ -491,10 +544,10 @@ export function modelMetadata(
     canFrameCount: model.canFrames.length,
     failure: f
       ? {
-          step: f.step.index,
+          step: f.step ? f.step.index : null,
           at: f.at,
           name: f.name,
-          text: typeof f.step.text === 'string' ? f.step.text : '',
+          text: f.step && typeof f.step.text === 'string' ? f.step.text : (f.code ?? ''),
           message: f.message,
           conditions: f.conditions.map((c) => ({
             variable: c.variable,
