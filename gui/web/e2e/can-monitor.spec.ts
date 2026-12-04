@@ -1794,3 +1794,496 @@ test.describe('live 5k latest in English', () => {
     await expect(page.getByTestId('can-latest-scope')).toHaveCount(0);
   });
 });
+
+test('keeps local and server CAN replay search results identical across multi-page recordings, leading zeros, scan_limited, unscanned ranges, and stale responses', async ({
+  page,
+}) => {
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw)) as { type?: string };
+      if (msg.type === 'auth') {
+        const ok = { ok: true, reason: null, message: null, caution: null };
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            vehicle_sil_gui: 5,
+            version: '0.1.0',
+            instance: 'e2e-search-parity',
+            stream_seq: 1,
+            runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+            allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+            replay: null,
+            session: null,
+          }),
+        );
+      }
+    });
+  });
+
+  const decodePgn = (id: number) => {
+    const u = (id >>> 0) & 0x1fffffff;
+    const edp = (u >>> 25) & 1;
+    const dp = (u >>> 24) & 1;
+    const pf = (u >>> 16) & 0xff;
+    const ps = (u >>> 8) & 0xff;
+    return (edp << 17) | (dp << 16) | (pf << 8) | (pf < 240 ? 0 : ps);
+  };
+
+  interface RecFrame {
+    seq: number;
+    at_ms: number;
+    network: string;
+    id: number;
+    extended: boolean;
+    dlc: number;
+    data: string;
+  }
+
+  // Build a 1,200-frame multi-page recording (3 pages at pageSize=500):
+  // - Page 1 (seq 701..1200): ONLY background frames (0x200 STD, 0x18FEF100 EXT PGN 0xFEF1) -> ZERO matches!
+  // - Page 2 (seq 201..700): target frames: STD 0x123, EXT 0x01234567, EXT 0x00123456, STD 0x456,
+  //   J1939 PGN 0x1F00 (0x0C1F0000), and J1939 PGN 0x1F004 (0x0DF00400).
+  // - Page 3 (seq 1..200): background frames.
+  const multiPageFrames: RecFrame[] = [];
+  for (let seq = 1; seq <= 1_200; seq++) {
+    let id = seq % 2 === 0 ? 0x200 : 0x18fef100;
+    let extended = seq % 2 !== 0;
+    let data = '1122';
+    if (seq === 400) {
+      id = 0x123;
+      extended = false;
+      data = 'AA01';
+    } else if (seq === 401) {
+      id = 0x01234567;
+      extended = true;
+      data = 'BB02';
+    } else if (seq === 402) {
+      id = 0x00123456;
+      extended = true;
+      data = 'CC03';
+    } else if (seq === 403) {
+      id = 0x456;
+      extended = false;
+      data = 'DD04';
+    } else if (seq === 404) {
+      id = 0x0c1f0000; // PGN 0x1F00 (PDU1)
+      extended = true;
+      data = 'EE05';
+    } else if (seq === 405) {
+      id = 0x0df00400; // PGN 0x1F004 (PDU2, DP=1)
+      extended = true;
+      data = 'FF06';
+    }
+    multiPageFrames.push({
+      seq,
+      at_ms: seq,
+      network: 'CAN0',
+      id,
+      extended,
+      dlc: 2,
+      data,
+    });
+  }
+
+  const timelineDoc = {
+    vehicle_sil_timeline: 2,
+    file: 'simulation.yaml',
+    recorded_to_ms: 1200,
+    scenario: { file: 'scenarios/parity.yaml', name: 'Multi-Page Search Parity', status: 'passed' },
+    variables: [],
+    steps: [],
+    series: [],
+    can_frames: multiPageFrames.map((f) => ({
+      at_ms: f.at_ms,
+      network: f.network,
+      id: f.id,
+      extended: f.extended,
+      dlc: f.dlc,
+      data: f.data,
+    })),
+  };
+
+  const makeRetention = (total: number) => ({
+    available: true,
+    recording: false,
+    closed: true,
+    clean_close: true,
+    max_bytes: 67_108_864,
+    retained_bytes: total * 32,
+    chunk_count: Math.ceil(total / 500),
+    total_frames: total,
+    retained_frames: total,
+    dropped_frames: 0,
+    untimed_dropped: 0,
+    oldest_seq: 1,
+    latest_seq: total,
+    oldest_at_ns: 1_000_000,
+    latest_at_ns: total * 1_000_000,
+    oldest_ms: 1.0,
+    latest_ms: total,
+  });
+
+  const toQueryItem = (f: RecFrame) => ({
+    seq: f.seq,
+    at_ns: f.at_ms * 1_000_000,
+    at_ms: f.at_ms,
+    network: f.network,
+    id: f.id,
+    id_hex: `0x${f.id
+      .toString(16)
+      .toUpperCase()
+      .padStart(f.extended ? 8 : 3, '0')}`,
+    extended: f.extended,
+    dlc: f.dlc,
+    data: f.data,
+    rtr: false,
+    fd: false,
+    j1939: null,
+  });
+
+  const retentionMulti = makeRetention(multiPageFrames.length);
+  const serverFrameUrls: string[] = [];
+  let holdDelayedResponse = false;
+  let releaseDelayedResponse: (() => void) | null = null;
+
+  await page.route('**/api/timeline/run-parity-multi', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ...timelineDoc, can_log: { format: 1, ...retentionMulti } }),
+    }),
+  );
+  await page.route('**/api/runs/run-parity-multi/can/summary', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        format: 1,
+        retention: retentionMulti,
+        networks: [
+          {
+            name: 'CAN0',
+            total_frames: multiPageFrames.length,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            dropped_from_ns: null,
+            dropped_before_ns: null,
+            dropped_from_ms: null,
+            dropped_before_ms: null,
+          },
+        ],
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-parity-multi/can/buckets**', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retentionMulti,
+        from_ns: 1_000_000,
+        to_ns: 1_200_000_000,
+        from_ms: 1.0,
+        to_ms: 1200.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-parity-multi/can/frames**', async (route) => {
+    const url = new URL(route.request().url());
+    serverFrameUrls.push(url.search);
+    if (holdDelayedResponse) {
+      holdDelayedResponse = false;
+      await new Promise<void>((resolve) => {
+        releaseDelayedResponse = resolve;
+      });
+    }
+    const canIds = url.searchParams.getAll('can_id').map((v) => Number.parseInt(v, 0));
+    const pgns = url.searchParams.getAll('pgn').map((v) => Number.parseInt(v, 0));
+    const extParam = url.searchParams.get('extended');
+    const extended = extParam === 'true' ? true : extParam === 'false' ? false : null;
+    const beforeSeqRaw = url.searchParams.get('before_seq');
+    const beforeSeq = beforeSeqRaw ? Number(beforeSeqRaw) : undefined;
+    const limit = Number(url.searchParams.get('limit') ?? '500');
+
+    const matching = multiPageFrames.filter((f) => {
+      if (beforeSeq !== undefined && f.seq >= beforeSeq) return false;
+      if (extended !== null && f.extended !== extended) return false;
+      if (canIds.length > 0 && !canIds.includes(f.id)) return false;
+      if (pgns.length > 0) {
+        if (!f.extended) return false;
+        if (!pgns.includes(decodePgn(f.id))) return false;
+      }
+      return true;
+    });
+    const slice = matching.slice(Math.max(0, matching.length - limit));
+    const hasMore = matching.length > slice.length;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retentionMulti,
+        networks: ['CAN0'],
+        items: slice.map(toQueryItem),
+        has_more: hasMore,
+        scan_limited: false,
+        cursor_seq: hasMore && slice.length > 0 ? slice[0].seq : null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 3,
+        requested_evicted: false,
+      }),
+    });
+  });
+
+  const readRowIds = async () => {
+    const rowEls = page.getByTestId('can-row');
+    const count = await rowEls.count();
+    const out: string[] = [];
+    for (let i = 0; i < count; i++) {
+      out.push((await rowEls.nth(i).locator('td.id').innerText()).trim().replace(/\s+/g, ' '));
+    }
+    return out;
+  };
+
+  // --- 1. Local replay (file upload) ---
+  await page.goto(`/can#token=${guiToken()}`);
+  await page.getByTestId('can-file-input').setInputFiles({
+    name: 'parity-multi.timeline.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(timelineDoc), 'utf8'),
+  });
+  await expect(page.getByTestId('can-replay-banner')).toBeVisible();
+  await expect(page.getByTestId('can-row').first()).toBeVisible();
+
+  await page.getByTestId('filter-can-id').fill('123');
+  await expect(page.getByTestId('can-row')).toHaveCount(3);
+  const localRaw123 = await readRowIds();
+
+  await page.getByTestId('filter-can-id').fill('0123');
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+  const localRaw0123 = await readRowIds();
+
+  await page.getByTestId('filter-can-id').fill('00123');
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+  const localRaw00123 = await readRowIds();
+
+  await page.getByTestId('clear-filters').click();
+  await page.getByTestId('mode-j1939').click();
+  await page.getByTestId('filter-j1939-pgn').fill('1F00');
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+  const localJ1939_1F00 = await readRowIds();
+
+  await page.getByTestId('filter-j1939-pgn').fill('01F00');
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  const localJ1939_01F00 = await readRowIds();
+
+  // --- 2. Server replay on the EXACT SAME multi-page recording (page 1 empty, matches on page 2) ---
+  await page.goto(`/can?timeline=api/timeline/run-parity-multi#token=${guiToken()}`);
+  await expect(page.getByTestId('can-replay-banner')).toBeVisible();
+  await expect(page.getByTestId('can-row').first()).toBeVisible();
+
+  serverFrameUrls.length = 0;
+  await page.getByTestId('filter-can-id').fill('123');
+  await expect(page.getByTestId('can-row')).toHaveCount(3);
+  expect(await readRowIds()).toEqual(localRaw123);
+  expect(serverFrameUrls.every((q) => !q.includes('can_id='))).toBe(true);
+
+  serverFrameUrls.length = 0;
+  await page.getByTestId('filter-can-id').fill('0123');
+  await expect.poll(() => serverFrameUrls.length).toBeGreaterThan(0);
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+  expect(await readRowIds()).toEqual(localRaw0123);
+  expect(serverFrameUrls.every((q) => !q.includes('can_id='))).toBe(true);
+
+  serverFrameUrls.length = 0;
+  await page.getByTestId('filter-can-id').fill('00123');
+  await expect.poll(() => serverFrameUrls.length).toBeGreaterThan(0);
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+  expect(await readRowIds()).toEqual(localRaw00123);
+  expect(serverFrameUrls.every((q) => !q.includes('can_id='))).toBe(true);
+
+  // Stale/delayed response test: hold a slow search for "123", switch to "456", then release the stale response.
+  holdDelayedResponse = true;
+  await page.getByTestId('filter-can-id').fill('123');
+  await expect.poll(() => releaseDelayedResponse !== null).toBe(true);
+  await page.getByTestId('filter-can-id').fill('456');
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  expect(await readRowIds()).toEqual(['0x456']);
+  releaseDelayedResponse!();
+  await page.waitForTimeout(250);
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  expect(await readRowIds()).toEqual(['0x456']);
+
+  await page.getByTestId('clear-filters').click();
+  await page.getByTestId('mode-j1939').click();
+  serverFrameUrls.length = 0;
+  await page.getByTestId('filter-j1939-pgn').fill('1F00');
+  await expect
+    .poll(() => serverFrameUrls.some((q) => q.includes('extended=true') && !q.includes('pgn=')))
+    .toBe(true);
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+  expect(await readRowIds()).toEqual(localJ1939_1F00);
+
+  serverFrameUrls.length = 0;
+  await page.getByTestId('filter-j1939-pgn').fill('01F00');
+  await expect.poll(() => serverFrameUrls.some((q) => q.includes('pgn=7936'))).toBe(true);
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  expect(await readRowIds()).toEqual(localJ1939_01F00);
+
+  // --- 3. Deep recording (>8 pages) + scan_limited continuation cursor: bounded scan & honest unscanned empty state ---
+  const retentionDeep = makeRetention(6_000);
+  let deepFrameCalls = 0;
+  let injectedScanLimited = false;
+  await page.route('**/api/timeline/run-parity-deep', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ...timelineDoc,
+        recorded_to_ms: 6000,
+        can_frames: [],
+        can_log: { format: 1, ...retentionDeep },
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-parity-deep/can/summary', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        format: 1,
+        retention: retentionDeep,
+        networks: [
+          {
+            name: 'CAN0',
+            total_frames: 6_000,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            dropped_from_ns: null,
+            dropped_before_ns: null,
+            dropped_from_ms: null,
+            dropped_before_ms: null,
+          },
+        ],
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-parity-deep/can/buckets**', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retentionDeep,
+        from_ns: 1_000_000,
+        to_ns: 6_000_000_000,
+        from_ms: 1.0,
+        to_ms: 6000.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-parity-deep/can/frames**', (route) => {
+    deepFrameCalls += 1;
+    const url = new URL(route.request().url());
+    const beforeSeqRaw = url.searchParams.get('before_seq');
+    const upperExclusive = beforeSeqRaw ? Number(beforeSeqRaw) : 6_001;
+    const lowerSeq = Math.max(1, upperExclusive - 500);
+
+    // Inject a scan_limited hop on the resume scan (before_seq=2001) to prove continuation cursor paging.
+    if (upperExclusive === 2_001 && !injectedScanLimited) {
+      injectedScanLimited = true;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention: retentionDeep,
+          networks: ['CAN0'],
+          items: [],
+          has_more: true,
+          scan_limited: true,
+          cursor_seq: 1_501,
+          scanned_chunks: 1,
+          skipped_chunks: 1,
+          total_chunks_in_range: 12,
+          requested_evicted: false,
+        }),
+      });
+    }
+
+    const items =
+      lowerSeq <= 200 && upperExclusive > 200
+        ? [
+            toQueryItem({
+              seq: 199,
+              at_ms: 199,
+              network: 'CAN0',
+              id: 0x123,
+              extended: false,
+              dlc: 2,
+              data: 'AA01',
+            }),
+            toQueryItem({
+              seq: 200,
+              at_ms: 200,
+              network: 'CAN0',
+              id: 0x01234567,
+              extended: true,
+              dlc: 2,
+              data: 'BB02',
+            }),
+          ]
+        : [
+            toQueryItem({
+              seq: lowerSeq,
+              at_ms: lowerSeq,
+              network: 'CAN0',
+              id: 0x200,
+              extended: false,
+              dlc: 2,
+              data: '0000',
+            }),
+          ];
+    const hasMore = lowerSeq > 1;
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retentionDeep,
+        networks: ['CAN0'],
+        items,
+        has_more: hasMore,
+        scan_limited: false,
+        cursor_seq: hasMore ? lowerSeq : null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 12,
+        requested_evicted: false,
+      }),
+    });
+  });
+
+  await page.goto(`/can?timeline=api/timeline/run-parity-deep#token=${guiToken()}`);
+  await expect(page.getByTestId('can-replay-banner')).toBeVisible();
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+
+  deepFrameCalls = 0;
+  await page.getByTestId('filter-can-id').fill('123');
+  // Initial bounded scan stops after 8 pages (does NOT unconditionally load all 12 pages) and shows unscanned state, NOT can-filtered-empty!
+  await expect(page.getByTestId('can-unscanned-empty')).toBeVisible();
+  await expect(page.getByTestId('can-filtered-empty')).toHaveCount(0);
+  await expect(page.getByTestId('can-match-count')).toContainText('未走査の範囲あり');
+  expect(deepFrameCalls).toBe(8);
+
+  // Clicking "さらに古い範囲を検索" resumes via continuation cursor (crossing scan_limited) and displays both matching frames!
+  await page.getByTestId('can-search-older').click();
+  await expect(page.getByTestId('can-row')).toHaveCount(2);
+  await expect(page.getByTestId('can-unscanned-empty')).toHaveCount(0);
+  expect(await readRowIds()).toEqual(['0x123', '0x01234567']);
+});

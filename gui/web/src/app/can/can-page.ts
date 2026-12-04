@@ -20,6 +20,7 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
   CanFilterParams,
   CanFrame,
+  CanFramePredicate,
   CanLatestEntry,
   CanQueryState,
   CanVisibilityState,
@@ -137,7 +138,15 @@ function splitSpacedBytes(dataSpaced: string): readonly string[] {
   return trimmed ? trimmed.split(/\s+/) : [];
 }
 
-function matchesRawCanId(frame: CanFrame, query: string): boolean {
+/**
+ * Raw CAN ID 検索の判定。
+ *
+ * 16 進文字列（先頭 `0x` 任意）について、次のいずれかに一致するフレームを採用する:
+ * 1. 数値としての完全一致（先頭ゼロを無視、8 桁・`0x1FFFFFFF` 以下）
+ * 2. ゼロ埋め表示（11-bit STD は 3 桁、29-bit EXT は 8 桁）の前方一致
+ * 3. 先頭ゼロなし 16 進表記の前方一致
+ */
+export function matchesRawCanId(frame: CanFrame, query: string): boolean {
   const trimmed = query.trim();
   if (!trimmed) return true;
   const hex = normalizeHexQuery(trimmed);
@@ -150,7 +159,15 @@ function matchesRawCanId(frame: CanFrame, query: string): boolean {
   return padded.startsWith(hex) || unpadded.startsWith(hex);
 }
 
-function matchesJ1939Pgn(pgn: number, pgnHex: string, query: string): boolean {
+/**
+ * J1939 PGN 検索の判定。
+ *
+ * 16 進文字列（先頭 `0x` 任意）について、次のいずれかに一致する PGN（18-bit: `0x0000`〜`0x3FFFF`）を採用する:
+ * 1. 数値としての完全一致（先頭ゼロを無視）
+ * 2. 表示表記（`0x0000`〜`0xFFFF` は 4 桁、`0x10000`〜`0x3FFFF` は 5 桁）の前方一致
+ * 3. 先頭ゼロなし 16 進表記の前方一致
+ */
+export function matchesJ1939Pgn(pgn: number, pgnHex: string, query: string): boolean {
   const trimmed = query.trim();
   if (!trimmed) return true;
   const hex = normalizeHexQuery(trimmed);
@@ -161,6 +178,134 @@ function matchesJ1939Pgn(pgn: number, pgnHex: string, query: string): boolean {
   const padded = pgnHex.slice(2);
   const unpadded = pgn.toString(16).toUpperCase();
   return padded.startsWith(hex) || unpadded.startsWith(hex);
+}
+
+/** CAN 検索バーの全条件スナップショット。 */
+export interface CanSearchCriteria {
+  readonly mode: CanTraceMode;
+  readonly bus: string;
+  readonly format: CanFormatFilter;
+  readonly canId: string;
+  readonly j1939Src: string;
+  readonly j1939DestMode: J1939DestFilterMode;
+  readonly j1939DestAddr: string;
+  readonly j1939Pgn: string;
+  readonly data: string;
+}
+
+/**
+ * UI の検索条件から導出するサーバー REST クエリ計画。
+ *
+ * - `params`: サーバー側で適用しても UI 検索の一致フレームを 1 件も落とさない非排他フィルターのみを含む。
+ * - `hasClientOnlyFilter`: `params` だけでは表現できない条件（前方一致・先頭ゼロ付き 29-bit 前方一致・
+ *   データ/テキスト検索など）が残り、クライアント側 `predicate` での絞り込み・ページ走査が必要なとき `true`。
+ * - `unsatisfiable`: 不正な 16 進入力や範囲外の完全一致など、どのフレームにも一致し得ないとき `true`。
+ */
+export interface CanServerQueryPlan {
+  readonly params: CanFilterParams;
+  readonly hasClientOnlyFilter: boolean;
+  readonly unsatisfiable: boolean;
+}
+
+export function buildCanServerQueryPlan(criteria: CanSearchCriteria): CanServerQueryPlan {
+  const params: CanFilterParams = {};
+  if (criteria.bus) params.networks = [criteria.bus];
+
+  let hasClientOnlyFilter = criteria.data.trim().length > 0;
+  let unsatisfiable = false;
+
+  if (criteria.mode === 'raw') {
+    if (criteria.format === 'std') params.extended = false;
+    else if (criteria.format === 'ext') params.extended = true;
+
+    const idRaw = criteria.canId.trim();
+    if (idRaw) {
+      const idHex = normalizeHexQuery(idRaw);
+      const idParsed = parseCanHexId(idRaw);
+      if (idHex === '' || (idHex !== null && idHex.length > 8)) {
+        unsatisfiable = true;
+      } else if (criteria.format === 'std') {
+        if (idHex !== null && idHex.length >= 3) {
+          if (idParsed !== null && idParsed <= 0x7ff) {
+            params.can_ids = [idParsed];
+          } else {
+            unsatisfiable = true;
+          }
+        } else {
+          hasClientOnlyFilter = true;
+        }
+      } else if (idHex !== null && idHex.length === 8) {
+        if (idParsed !== null) {
+          params.can_ids = [idParsed];
+        } else {
+          unsatisfiable = true;
+        }
+      } else {
+        // Format = all / ext で 8 桁未満の入力（例: "123", "0123", "00123"）は
+        // 数値一致と 29-bit 前方一致の両方に当たり得るため、サーバー can_ids は渡さない。
+        hasClientOnlyFilter = true;
+      }
+    }
+
+    return {
+      params,
+      hasClientOnlyFilter: !unsatisfiable && hasClientOnlyFilter,
+      unsatisfiable,
+    };
+  }
+
+  params.extended = true;
+  const srcRaw = criteria.j1939Src.trim();
+  if (srcRaw) {
+    const srcParsed = parseHexByte(srcRaw, 0xff);
+    if (srcParsed !== null) params.sas = [srcParsed];
+    else unsatisfiable = true;
+  }
+
+  if (criteria.j1939DestMode !== 'all') {
+    params.da_kind = criteria.j1939DestMode;
+  }
+  if (criteria.j1939DestMode === 'specific') {
+    const destRaw = criteria.j1939DestAddr.trim();
+    if (destRaw) {
+      const destParsed = parseHexByte(destRaw, 0xfe);
+      if (destParsed !== null) params.das = [destParsed];
+      else unsatisfiable = true;
+    }
+  }
+
+  const pgnRaw = criteria.j1939Pgn.trim();
+  if (pgnRaw) {
+    const pgnHex = normalizeHexQuery(pgnRaw);
+    const pgnParsed = parseCanHexId(pgnRaw);
+    if (pgnHex === '' || (pgnHex !== null && pgnHex.length > 8)) {
+      unsatisfiable = true;
+    } else if (pgnHex !== null && pgnHex.length >= 5) {
+      if (pgnParsed !== null && pgnParsed <= 0x3ffff) {
+        params.pgns = [pgnParsed];
+      } else {
+        unsatisfiable = true;
+      }
+    } else if (
+      pgnParsed !== null &&
+      pgnHex !== null &&
+      pgnHex.length === 4 &&
+      (pgnParsed < 0x1000 || pgnParsed > 0x3fff)
+    ) {
+      // 先頭が 0 または 4..F の 4 桁 PGN（例: 00EE, F004）は 5 桁 PGN (0x10000..0x3FFFF) の接頭辞にならないため完全一致に限定可能。
+      params.pgns = [pgnParsed];
+    } else {
+      // 3 桁以下、および先頭 1..3 の 4 桁（例: "1F00" は 0x1F00 と 0x1F000..0x1F00F に一致）は
+      // サーバー pgns（完全一致）を渡さずクライアント側で判定する。
+      hasClientOnlyFilter = true;
+    }
+  }
+
+  return {
+    params,
+    hasClientOnlyFilter: !unsatisfiable && hasClientOnlyFilter,
+    unsatisfiable,
+  };
 }
 
 function matchesDataOrText(frame: CanFrame, query: string, mode: CanTraceMode): boolean {
@@ -301,9 +446,12 @@ export class CanPage {
   private lastLiveLatestKey: string | null = null;
   private lastLiveLatestAttemptKey: string | null = null;
   private lastServerFilterKey = '';
+  private lastSearchCriteriaKey = '';
+  private pendingBucketsRefresh = false;
   private pendingLiveSlice: LiveDisplaySlice | null = null;
 
   protected readonly queryState = signal<CanQueryState>(this.queryController.state());
+  protected readonly serverSearchPending = signal(false);
 
   protected readonly traceRowPx = CAN_TRACE_ROW_PX;
   protected readonly traceMinBufferPx = CAN_TRACE_ROW_PX * 5;
@@ -469,50 +617,80 @@ export class CanPage {
     return null;
   });
 
-  /** 現在の UI フィルターからサーバー REST クエリへそのまま渡せる正確なフィルター条件。 */
-  protected readonly serverFilterParams = computed<CanFilterParams>(() => {
-    const params: CanFilterParams = {};
-    const bus = this.busFilter();
-    if (bus) params.networks = [bus];
+  /** 現在の UI 検索条件のスナップショット。 */
+  private readonly searchCriteria = computed<CanSearchCriteria>(() => ({
+    mode: this.mode(),
+    bus: this.busFilter(),
+    format: this.formatFilter(),
+    canId: this.canIdFilter(),
+    j1939Src: this.j1939SrcFilter(),
+    j1939DestMode: this.j1939DestMode(),
+    j1939DestAddr: this.j1939DestAddr(),
+    j1939Pgn: this.j1939PgnFilter(),
+    data: this.dataFilter(),
+  }));
 
-    if (this.mode() === 'raw') {
-      const format = this.formatFilter();
-      if (format === 'std') params.extended = false;
-      else if (format === 'ext') params.extended = true;
+  /** 検索条件の変更を検知するための正規化キー（クライアント限定フィルターの変更も含む）。 */
+  private readonly searchCriteriaKey = computed(() => {
+    const c = this.searchCriteria();
+    return JSON.stringify([
+      c.mode,
+      c.bus,
+      c.mode === 'raw' ? c.format : '',
+      c.mode === 'raw' ? c.canId.trim().toUpperCase() : '',
+      c.mode === 'j1939' ? c.j1939Src.trim().toUpperCase() : '',
+      c.mode === 'j1939' ? c.j1939DestMode : '',
+      c.mode === 'j1939' && c.j1939DestMode === 'specific'
+        ? c.j1939DestAddr.trim().toUpperCase()
+        : '',
+      c.mode === 'j1939' ? c.j1939Pgn.trim().toUpperCase() : '',
+      c.data.trim(),
+    ]);
+  });
 
-      const idRaw = this.canIdFilter().trim();
-      const idHex = normalizeHexQuery(idRaw);
-      const idParsed = idRaw ? parseCanHexId(idRaw) : null;
-      if (
-        idParsed !== null &&
-        idHex !== null &&
-        ((format !== 'ext' && idHex.length === 3 && idParsed <= 0x7ff) || idHex.length === 8)
-      ) {
-        params.can_ids = [idParsed];
-      }
-      return params;
-    }
+  /** 現在の UI フィルターから導出するサーバー REST クエリ計画（非排他条件のみ抽出）。 */
+  private readonly serverQueryPlan = computed<CanServerQueryPlan>(() =>
+    buildCanServerQueryPlan(this.searchCriteria()),
+  );
 
-    params.extended = true;
-    const srcRaw = this.j1939SrcFilter().trim();
-    const srcParsed = srcRaw ? parseHexByte(srcRaw, 0xff) : null;
-    if (srcParsed !== null) params.sas = [srcParsed];
+  /** 現在の UI フィルターからサーバー REST クエリへ安全に渡せる非排他フィルター条件。 */
+  protected readonly serverFilterParams = computed<CanFilterParams>(
+    () => this.serverQueryPlan().params,
+  );
 
-    const destMode = this.j1939DestMode();
-    if (destMode !== 'all') params.da_kind = destMode;
-    if (destMode === 'specific') {
-      const destRaw = this.j1939DestAddr().trim();
-      const destParsed = destRaw ? parseHexByte(destRaw, 0xfe) : null;
-      if (destParsed !== null) params.das = [destParsed];
-    }
+  /** サーバー条件に加えてクライアント側 `predicate` による絞り込み・ページ継続走査が必要か。 */
+  protected readonly hasClientOnlyFilter = computed(
+    () => this.serverQueryPlan().hasClientOnlyFilter,
+  );
 
-    const pgnRaw = this.j1939PgnFilter().trim();
-    const pgnHex = normalizeHexQuery(pgnRaw);
-    const pgnParsed = pgnRaw ? parseCanHexId(pgnRaw) : null;
-    if (pgnParsed !== null && pgnHex !== null && pgnHex.length >= 4 && pgnParsed <= 0x3ffff) {
-      params.pgns = [pgnParsed];
-    }
-    return params;
+  /** 構文不正や範囲外の完全一致などにより、どのフレームにも一致し得ない検索条件か。 */
+  protected readonly isFilterUnsatisfiable = computed(() => this.serverQueryPlan().unsatisfiable);
+
+  /** `CanQueryController` へ渡すクライアント側絞り込み述語（サーバー完全一致で完結する場合は undefined）。 */
+  private readonly clientFramePredicate = computed<CanFramePredicate | undefined>(() =>
+    this.hasClientOnlyFilter() ? this.frameMatcher() : undefined,
+  );
+
+  /** サーバー側のフレーム検索が実行中またはデバウンス待機中か。 */
+  protected readonly isTraceQueryLoading = computed(
+    () => this.isQueryBacked() && (this.queryState().loading || this.serverSearchPending()),
+  );
+
+  /** サーバー側にまだ走査していない範囲が残っているか（残っている間は「該当なし」と断定しない）。 */
+  protected readonly hasUnscannedTraceRange = computed(
+    () =>
+      this.isQueryBacked() &&
+      !this.isFilterUnsatisfiable() &&
+      (this.hasServerOlder() || this.hasServerNewer()),
+  );
+
+  /** 絞り込み結果が 0 件のときに表示する母数（ローカル・サーバーともに記録の総件数を表示）。 */
+  protected readonly traceEmptyTotalCount = computed(() => {
+    const displayed = this.displayFrames().length;
+    if (displayed > 0) return displayed;
+    if (this.isServerReplay()) return this.replayTotalFrames();
+    if (this.isQueryBacked()) return this.liveBufferedFrames();
+    return 0;
   });
 
   /** 表示中のフレーム列（サーバーリプレイ / ローカルリプレイ / サーバー履歴 / ライブ 10 Hz スナップショット）。 */
@@ -1105,35 +1283,66 @@ export class CanPage {
     effect(() => {
       const deep = this.hasDeepServerHistory();
       const filter = this.serverFilterParams();
+      const searchKey = this.searchCriteriaKey();
       const activeFilters = this.hasActiveFilters();
-      const key = JSON.stringify(filter);
+      const unsatisfiable = this.isFilterUnsatisfiable();
+      const filterKey = JSON.stringify(filter);
       if (!deep) {
         this.clearServerFilterTimer();
-        this.lastServerFilterKey = key;
+        this.lastServerFilterKey = filterKey;
+        this.lastSearchCriteriaKey = searchKey;
         return;
       }
-      if (key === this.lastServerFilterKey) return;
-      this.lastServerFilterKey = key;
+      if (searchKey === this.lastSearchCriteriaKey && filterKey === this.lastServerFilterKey) {
+        return;
+      }
+      const serverFilterChanged = filterKey !== this.lastServerFilterKey;
+      this.lastServerFilterKey = filterKey;
+      this.lastSearchCriteriaKey = searchKey;
+      if (serverFilterChanged) {
+        this.pendingBucketsRefresh = true;
+      }
       if (
         !activeFilters &&
         !untracked(() => this.isScrollback()) &&
         !untracked(() => this.isServerReplay())
       ) {
         // ライブ末尾復帰後にフィルターを解除した場合も、密度バーを無フィルターへ戻す
+        const refreshBuckets = this.pendingBucketsRefresh;
         this.clearServerFilterTimer();
-        void this.queryController.loadBuckets(filter);
+        if (refreshBuckets) {
+          void this.queryController.loadBuckets(filter);
+        }
         return;
       }
 
+      // 条件変更直後に古い検索リクエストを即座にキャンセルし、遅延応答で新しい状態を上書きしない
+      const refreshBuckets = this.pendingBucketsRefresh;
       this.clearServerFilterTimer();
+      this.queryController.cancel();
+      if (unsatisfiable) {
+        if (refreshBuckets) {
+          void this.queryController.loadBuckets(filter);
+        }
+        return;
+      }
+      this.pendingBucketsRefresh = refreshBuckets;
+      this.serverSearchPending.set(true);
       this.serverFilterTimer = setTimeout(() => {
+        const shouldRefreshBuckets = this.pendingBucketsRefresh;
         this.serverFilterTimer = null;
+        this.pendingBucketsRefresh = false;
+        this.serverSearchPending.set(false);
         if (this.isLiveRunning() && !this.pausedFollow()) {
           this.monitor.pauseFollow(this.externalMonitor() !== null ? null : this.simTime.simMs());
         }
         this.renderWindow.set(MAX_WINDOW_ROWS);
-        void this.queryController.queryLatest(filter);
-        void this.queryController.loadBuckets(filter);
+        const currentFilter = this.serverFilterParams();
+        const currentPredicate = this.clientFramePredicate();
+        void this.queryController.queryLatest(currentFilter, { predicate: currentPredicate });
+        if (shouldRefreshBuckets) {
+          void this.queryController.loadBuckets(currentFilter);
+        }
       }, SERVER_FILTER_DEBOUNCE_MS);
     });
 
@@ -1401,7 +1610,11 @@ export class CanPage {
               } else {
                 this.clearServerFilterTimer();
                 this.renderWindow.set(MAX_WINDOW_ROWS);
-                void this.queryController.queryLatest(this.serverFilterParams());
+                if (!this.isFilterUnsatisfiable()) {
+                  void this.queryController.queryLatest(this.serverFilterParams(), {
+                    predicate: this.clientFramePredicate(),
+                  });
+                }
               }
             }
             return EMPTY;
@@ -1822,7 +2035,11 @@ export class CanPage {
     }
     this.viewKind.set('trace');
     this.renderWindow.set(MAX_WINDOW_ROWS);
-    void this.queryController.jumpToTime(targetMs, { filter: this.serverFilterParams() });
+    if (this.isFilterUnsatisfiable()) return;
+    void this.queryController.jumpToTime(targetMs, {
+      filter: this.serverFilterParams(),
+      predicate: this.clientFramePredicate(),
+    });
   }
 
   protected cancelScan(): void {
@@ -1910,22 +2127,33 @@ export class CanPage {
   }
 
   private triggerServerLoadOlder(): void {
+    const wasPending = this.serverSearchPending();
+    const shouldRefreshBuckets = this.pendingBucketsRefresh;
     this.clearServerFilterTimer();
     if (this.isLiveRunning() && !this.pausedFollow()) {
       this.monitor.pauseFollow(this.simTime.simMs());
     }
     this.renderWindow.set(MAX_WINDOW_ROWS);
+    if (this.isFilterUnsatisfiable()) return;
+    const filter = this.serverFilterParams();
+    const predicate = this.clientFramePredicate();
     if (this.isScrollback() || this.isServerReplay()) {
+      if (wasPending) {
+        void this.queryController.queryLatest(filter, { predicate });
+        if (shouldRefreshBuckets) {
+          void this.queryController.loadBuckets(filter);
+        }
+        return;
+      }
       void this.queryController.loadOlder();
       return;
     }
-    const filter = this.serverFilterParams();
     const filteredLive = this.filteredFrames();
-    if (Object.keys(filter).length > 0 && filteredLive.length === 0) {
-      void this.queryController.queryLatest(filter);
+    if ((Object.keys(filter).length > 0 || predicate !== undefined) && filteredLive.length === 0) {
+      void this.queryController.queryLatest(filter, { predicate });
       return;
     }
-    void this.queryController.loadOlder(filteredLive, { filter });
+    void this.queryController.loadOlder(filteredLive, { filter, predicate });
   }
 
   protected syncTraceHeaderOffset(): void {
@@ -2017,6 +2245,10 @@ export class CanPage {
       clearTimeout(this.serverFilterTimer);
       this.serverFilterTimer = null;
     }
+    this.pendingBucketsRefresh = false;
+    if (untracked(() => this.serverSearchPending())) {
+      this.serverSearchPending.set(false);
+    }
   }
 
   protected statusLabel(status: CanLatestStatus): string {
@@ -2040,8 +2272,10 @@ export class CanPage {
   private jumpServerReplayTo(atMs: number): void {
     this.clearServerFilterTimer();
     this.renderWindow.set(MAX_WINDOW_ROWS);
+    if (this.isFilterUnsatisfiable()) return;
     void this.queryController.jumpToTime(atMs, {
       filter: this.serverFilterParams(),
+      predicate: this.clientFramePredicate(),
       contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
     });
   }
@@ -2124,22 +2358,27 @@ export class CanPage {
       callbacks?.onServerReady();
       this.serverReplayRunId.set(runId);
       const filter = untracked(() => this.serverFilterParams());
+      const predicate = untracked(() => this.clientFramePredicate());
+      const unsatisfiable = untracked(() => this.isFilterUnsatisfiable());
       this.lastServerFilterKey = JSON.stringify(filter);
+      this.lastSearchCriteriaKey = untracked(() => this.searchCriteriaKey());
       if (resp.retention.retained_frames > 0) {
         this.renderWindow.set(MAX_WINDOW_ROWS);
         void this.queryController.loadBuckets(filter);
         if (untracked(() => this.viewKind()) === 'latest') {
           void this.queryController.loadLatest();
         }
+        if (unsatisfiable) return;
         const atMs = untracked(() => this.focusAtMs());
         if (atMs !== null) {
           this.armFocusScroll();
           void this.queryController.jumpToTime(atMs, {
             filter,
+            predicate,
             contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
           });
         } else {
-          void this.queryController.queryLatest(filter);
+          void this.queryController.queryLatest(filter, { predicate });
         }
       }
     });

@@ -3,7 +3,14 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { DOCUMENT, DestroyRef, ErrorHandler, inject } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
-import { BATCH_MS, CanSummary, createFront } from '@vehicle-sil/gui-client';
+import {
+  BATCH_MS,
+  CAN_FLAG_EXTENDED,
+  CanSummary,
+  createFront,
+  createLazyCanFrame,
+  decodeJ1939Id,
+} from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { authInterceptor } from '../core/auth/auth-interceptor';
@@ -12,10 +19,14 @@ import { GUI_FRONT, SOCKET_FACTORY, httpClientTransport } from '../core/session/
 import {
   CAN_TRACE_ROW_PX,
   CanPage,
+  CanSearchCriteria,
   DEFAULT_RENDER_WINDOW,
   LIVE_UPDATE_THROTTLE_MS,
+  buildCanServerQueryPlan,
   formatDeltaMs,
   formatIntervalMs,
+  matchesJ1939Pgn,
+  matchesRawCanId,
 } from './can-page';
 
 describe('CanPage', () => {
@@ -4401,5 +4412,489 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     await settle();
     expect(byId('can-replay-error')).not.toBeNull();
     expect(byId('can-latest-scope')).toBeNull();
+  });
+
+  it('maintains local/server search parity across multi-page replay, leading zeros, scan_limited, unscanned empty state, and stale responses', async () => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 65_536,
+      chunk_count: 10,
+      total_frames: 5_000,
+      retained_frames: 5_000,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 5_000,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 5_000_000_000,
+      oldest_ms: 1.0,
+      latest_ms: 5000.0,
+    };
+    const mkItem = (seq: number, id: number, extended: boolean, data = '1122') => ({
+      seq,
+      at_ns: seq * 1_000_000,
+      at_ms: seq,
+      network: 'CAN0',
+      id,
+      id_hex: `0x${id
+        .toString(16)
+        .toUpperCase()
+        .padStart(extended ? 8 : 3, '0')}`,
+      extended,
+      dlc: data.length / 2,
+      data,
+      rtr: false,
+      fd: false,
+      j1939: null,
+    });
+
+    // Open server-backed replay
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-search-parity' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-search-parity').flush(
+      JSON.stringify({
+        vehicle_sil_timeline: 2,
+        file: 'simulation.yaml',
+        recorded_to_ms: 5000,
+        scenario: { file: 'scenarios/s.yaml', name: 'Search Parity', status: 'passed' },
+        variables: [],
+        steps: [],
+        series: [],
+        limits: { dropped: [] },
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: 5_000,
+          retained_frames: 5_000,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 5_000,
+          oldest_ms: 1.0,
+          latest_ms: 5000.0,
+        },
+        can_frames: [],
+      }),
+    );
+    await settle();
+
+    httpMock.expectOne('api/runs/run-search-parity/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'CAN0',
+          total_frames: 5_000,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-search-parity/can/buckets'))
+      .flush({
+        retention,
+        from_ns: 1_000_000,
+        to_ns: 5_000_000_000,
+        from_ms: 1.0,
+        to_ms: 5000.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    // Initial page 1 (newest) has NO matching 0x123 / 0x01234567 / 0x1F004 frames.
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-search-parity/can/frames'))
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [mkItem(4_999, 0x200, false), mkItem(5_000, 0x18fef100, true)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 4_501,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 10,
+        requested_evicted: false,
+      });
+    await settle();
+
+    // 1. Raw mode, Format=All, search "123": must NOT pass can_id=291, scans page 1 -> page 2, returns both STD & EXT!
+    const idInput = byId('filter-can-id') as HTMLInputElement;
+    idInput.value = '123';
+    idInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    // During debounce pending window, must NOT falsely display can-filtered-empty.
+    expect(byId('can-filtered-empty')).toBeNull();
+    expect(byId('can-query-loading')).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+
+    const p1 = httpMock.expectOne((r) => r.url.startsWith('api/runs/run-search-parity/can/frames'));
+    expect(p1.request.url).not.toContain('can_id=');
+    p1.flush({
+      retention,
+      networks: ['CAN0'],
+      items: [mkItem(4_999, 0x200, false), mkItem(5_000, 0x18fef100, true)],
+      has_more: true,
+      scan_limited: false,
+      cursor_seq: 4_501,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 2,
+      requested_evicted: false,
+    });
+    await settle();
+
+    const p2 = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-search-parity/can/frames') &&
+        r.url.includes('before_seq=4501'),
+    );
+    expect(p2.request.url).not.toContain('can_id=');
+    p2.flush({
+      retention,
+      networks: ['CAN0'],
+      items: [
+        mkItem(100, 0x123, false),
+        mkItem(101, 0x01234567, true),
+        mkItem(102, 0x00123456, true),
+        mkItem(103, 0x456, false),
+      ],
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 2,
+      requested_evicted: false,
+    });
+    await settle();
+    expect(rows().map((r) => r.querySelector('td.id')?.textContent?.trim())).toEqual([
+      '0x123',
+      '0x01234567',
+      '0x00123456',
+    ]);
+
+    // 2. Leading zeros "0123" (Format=All): matches STD 0x123 & EXT 0x01234567, NOT EXT 0x00123456.
+    idInput.value = '0123';
+    idInput.dispatchEvent(new Event('input'));
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    const lzReq = httpMock.expectOne((r) =>
+      r.url.startsWith('api/runs/run-search-parity/can/frames'),
+    );
+    expect(lzReq.request.url).not.toContain('can_id=');
+    lzReq.flush({
+      retention,
+      networks: ['CAN0'],
+      items: [
+        mkItem(100, 0x123, false),
+        mkItem(101, 0x01234567, true),
+        mkItem(102, 0x00123456, true),
+      ],
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 1,
+      requested_evicted: false,
+    });
+    await settle();
+    expect(rows().map((r) => r.querySelector('td.id')?.textContent?.trim())).toEqual([
+      '0x123',
+      '0x01234567',
+    ]);
+
+    // 3. Stale/delayed response after search criteria changes: request for "00123" stays pending,
+    // user changes to "456", old request is cancelled and new results win.
+    idInput.value = '00123';
+    idInput.dispatchEvent(new Event('input'));
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    const staleReq = httpMock.expectOne((r) =>
+      r.url.startsWith('api/runs/run-search-parity/can/frames'),
+    );
+
+    idInput.value = '456';
+    idInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    expect(staleReq.cancelled).toBe(true);
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+
+    const freshReq = httpMock.expectOne((r) =>
+      r.url.startsWith('api/runs/run-search-parity/can/frames'),
+    );
+    freshReq.flush({
+      retention,
+      networks: ['CAN0'],
+      items: [mkItem(103, 0x456, false)],
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 1,
+      requested_evicted: false,
+    });
+    await settle();
+    expect(rows().map((r) => r.querySelector('td.id')?.textContent?.trim())).toEqual(['0x456']);
+
+    // 4. J1939 mode, PGN "1F00": sends extended=true WITHOUT pgn=, finds 0x1F004 after bounded scan_limited + unscanned empty state!
+    byId('clear-filters')!.click();
+    byId('mode-j1939')!.click();
+    await settle();
+    const pgnInput = byId('filter-j1939-pgn') as HTMLInputElement;
+    pgnInput.value = '1F00';
+    pgnInput.dispatchEvent(new Event('input'));
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-search-parity/can/buckets') &&
+          r.url.includes('extended=true') &&
+          !r.url.includes('pgn='),
+      )
+      .flush({
+        retention,
+        from_ns: 1_000_000,
+        to_ns: 5_000_000_000,
+        from_ms: 1.0,
+        to_ms: 5000.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+
+    // Simulate 8 full non-matching pages (default maxPredicatePages=8) so initial scan stops cleanly with hasOlder=true.
+    let expectedBefore: number | undefined;
+    for (let pageIdx = 0; pageIdx < 8; pageIdx++) {
+      const req = httpMock.expectOne((r) => {
+        if (!r.url.startsWith('api/runs/run-search-parity/can/frames')) return false;
+        return expectedBefore === undefined
+          ? !r.url.includes('before_seq=')
+          : r.url.includes(`before_seq=${expectedBefore}`);
+      });
+      expect(req.request.url).toContain('extended=true');
+      expect(req.request.url).not.toContain('pgn=');
+      const nextCursor = 5_000 - (pageIdx + 1) * 500;
+      req.flush({
+        retention,
+        networks: ['CAN0'],
+        items: [mkItem(nextCursor, 0x18fef100, true)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: nextCursor,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 10,
+        requested_evicted: false,
+      });
+      expectedBefore = nextCursor;
+      await settle();
+    }
+
+    // Must NOT falsely show can-filtered-empty while unscanned range remains!
+    expect(byId('can-filtered-empty')).toBeNull();
+    expect(byId('can-unscanned-empty')).not.toBeNull();
+    expect(byId('can-search-older')).not.toBeNull();
+    expect(text('can-match-count')).toContain('未走査の範囲あり');
+
+    // Clicking "さらに古い範囲を検索" resumes from before_seq=1000 (through scan_limited hop -> match 0x1F004).
+    byId('can-search-older')!.click();
+    await settle();
+    const resumeHop1 = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-search-parity/can/frames') &&
+        r.url.includes('before_seq=1000'),
+    );
+    resumeHop1.flush({
+      retention,
+      networks: ['CAN0'],
+      items: [],
+      has_more: true,
+      scan_limited: true,
+      cursor_seq: 500,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 10,
+      requested_evicted: false,
+    });
+    await settle();
+    const resumeHop2 = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-search-parity/can/frames') &&
+        r.url.includes('before_seq=500'),
+    );
+    resumeHop2.flush({
+      retention,
+      networks: ['CAN0'],
+      items: [mkItem(200, 0x0df00400, true)], // PGN 0x1F004
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 10,
+      requested_evicted: false,
+    });
+    await settle();
+
+    expect(byId('can-unscanned-empty')).toBeNull();
+    expect(byId('can-filtered-empty')).toBeNull();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].querySelector('td.id')?.textContent).toContain('0x1F004');
+  });
+});
+
+describe('buildCanServerQueryPlan & CAN search semantics', () => {
+  const baseCriteria = (overrides: Partial<CanSearchCriteria> = {}): CanSearchCriteria => ({
+    mode: 'raw',
+    bus: '',
+    format: 'all',
+    canId: '',
+    j1939Src: '',
+    j1939DestMode: 'all',
+    j1939DestAddr: '',
+    j1939Pgn: '',
+    data: '',
+    ...overrides,
+  });
+
+  const makeFrame = (id: number, extended: boolean) =>
+    createLazyCanFrame(
+      {
+        seq: 1,
+        atMs: 10,
+        deltaMs: null,
+        netIdx: 0,
+        id,
+        flags: extended ? CAN_FLAG_EXTENDED : 0,
+        dlc: 2,
+        dataHex: '1122',
+      },
+      ['CAN0'],
+    );
+
+  it('never passes excluding server can_ids for mixed STD/EXT or leading-zero Raw queries', () => {
+    // Raw Format=All "123" matches both STD 0x123 and EXT 0x01234567 -> must omit can_ids
+    expect(buildCanServerQueryPlan(baseCriteria({ canId: '123' }))).toEqual({
+      params: {},
+      hasClientOnlyFilter: true,
+      unsatisfiable: false,
+    });
+    expect(matchesRawCanId(makeFrame(0x123, false), '123')).toBe(true);
+    expect(matchesRawCanId(makeFrame(0x01234567, true), '123')).toBe(true);
+
+    // Leading zeros in Format=All / EXT must omit can_ids while matching padded prefixes + exact numeric value
+    for (const q of ['0123', '00123', '0x0123']) {
+      expect(buildCanServerQueryPlan(baseCriteria({ canId: q }))).toEqual({
+        params: {},
+        hasClientOnlyFilter: true,
+        unsatisfiable: false,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ format: 'ext', canId: q }))).toEqual({
+        params: { extended: true },
+        hasClientOnlyFilter: true,
+        unsatisfiable: false,
+      });
+    }
+    expect(matchesRawCanId(makeFrame(0x123, false), '0123')).toBe(true);
+    expect(matchesRawCanId(makeFrame(0x01234567, true), '0123')).toBe(true);
+    expect(matchesRawCanId(makeFrame(0x00123456, true), '0123')).toBe(false);
+    expect(matchesRawCanId(makeFrame(0x00123456, true), '00123')).toBe(true);
+    expect(matchesRawCanId(makeFrame(0x01234567, true), '00123')).toBe(false);
+
+    // Format=STD with >=3 hex digits <= 0x7FF is exact -> safe to pass can_ids
+    for (const q of ['123', '0123', '00123']) {
+      expect(buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: q }))).toEqual({
+        params: { extended: false, can_ids: [0x123] },
+        hasClientOnlyFilter: false,
+        unsatisfiable: false,
+      });
+    }
+    // Format=STD with 2-digit prefix must omit can_ids
+    expect(buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: '12' }))).toEqual({
+      params: { extended: false },
+      hasClientOnlyFilter: true,
+      unsatisfiable: false,
+    });
+
+    // Exact 8-digit 29-bit hex (including leading zeros) is exact in both all and ext modes
+    expect(buildCanServerQueryPlan(baseCriteria({ canId: '01234567' }))).toEqual({
+      params: { can_ids: [0x01234567] },
+      hasClientOnlyFilter: false,
+      unsatisfiable: false,
+    });
+    expect(buildCanServerQueryPlan(baseCriteria({ canId: '00000123' }))).toEqual({
+      params: { can_ids: [0x123] },
+      hasClientOnlyFilter: false,
+      unsatisfiable: false,
+    });
+
+    // Invalid / out-of-range exact queries are marked unsatisfiable
+    expect(buildCanServerQueryPlan(baseCriteria({ canId: 'XYZ' })).unsatisfiable).toBe(true);
+    expect(
+      buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: '800' })).unsatisfiable,
+    ).toBe(true);
+    expect(buildCanServerQueryPlan(baseCriteria({ canId: '20000000' })).unsatisfiable).toBe(true);
+  });
+
+  it('never passes excluding server pgns across all 262,144 valid 18-bit J1939 PGNs', () => {
+    // 4-digit queries starting with 1..3 (e.g. "1F00", "2ABC", "3FFF") can match 5-digit PGNs -> omit pgns
+    for (const q of ['1F00', '2ABC', '3FFF', 'F00']) {
+      const plan = buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: q }));
+      expect(plan.params).toEqual({ extended: true });
+      expect(plan.hasClientOnlyFilter).toBe(true);
+      expect(plan.unsatisfiable).toBe(false);
+    }
+
+    // 4-digit queries starting with 0 or 4..F and 5+ digit valid queries are exact -> safe to pass pgns
+    const exactQueries: [string, number][] = [
+      ['00EE', 0x00ee],
+      ['01F0', 0x01f0],
+      ['F004', 0xf004],
+      ['01F00', 0x1f00],
+      ['1F004', 0x1f004],
+    ];
+    for (const [q, expectedPgn] of exactQueries) {
+      const plan = buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: q }));
+      expect(plan.params).toEqual({ extended: true, pgns: [expectedPgn] });
+      expect(plan.hasClientOnlyFilter).toBe(false);
+      expect(plan.unsatisfiable).toBe(false);
+
+      // Exhaustively prove across every valid 18-bit PGN (0x00000..0x3FFFF) that NO other PGN matches!
+      const mismatches: number[] = [];
+      for (let pgn = 0; pgn <= 0x3ffff; pgn++) {
+        const pgnHex = `0x${pgn.toString(16).toUpperCase().padStart(4, '0')}`;
+        if (matchesJ1939Pgn(pgn, pgnHex, q) !== (pgn === expectedPgn)) {
+          mismatches.push(pgn);
+        }
+      }
+      expect(mismatches).toEqual([]);
+    }
+
+    // Verify decodeJ1939Id + matchesJ1939Pgn on 0x0DF00400 (PGN 0x1F004)
+    const decoded = decodeJ1939Id(0x0df00400);
+    expect(decoded.pgn).toBe(0x1f004);
+    expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '1F00')).toBe(true);
+    expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '01F00')).toBe(false);
+    expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '1F004')).toBe(true);
   });
 });

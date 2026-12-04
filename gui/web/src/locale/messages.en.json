@@ -326,6 +326,18 @@
       "source": "記録リング容量上限のため、古いフレーム {$INTERPOLATION} 件が記録から押し出されました。",
       "target": "Recording ring capacity reached; permanently evicted {$INTERPOLATION} older frame(s) from the recording."
     },
+    "7271040504720783109": {
+      "source": " 指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。 ",
+      "target": " Part of the requested range was already evicted from the ring buffer and could not be loaded. "
+    },
+    "624020286002609580": {
+      "source": "履歴を検索中… {$INTERPOLATION} / {$INTERPOLATION_1} チャンク走査済み （{$INTERPOLATION_2} スキップ）",
+      "target": "Scanning history… {$INTERPOLATION} / {$INTERPOLATION_1} chunks scanned ({$INTERPOLATION_2} skipped)"
+    },
+    "999330325748055859": {
+      "source": " キャンセル ",
+      "target": " Cancel "
+    },
     "canLiveWindowOmittedRetained": {
       "source": " ライブ表示ウィンドウ（最大 4,000 件）外の古いフレーム {$INTERPOLATION} 件は記録リングに保持されています（スクロールバックおよび ID 別最新値に反映）。 ",
       "target": " {$INTERPOLATION} older frame(s) outside the 4,000-frame live display window remain retained in the recording ring (available in scrollback and Latest by ID). "
@@ -341,34 +353,6 @@
     "canLatestOverflowFrames": {
       "source": " ユニーク CAN ID 上限に達したため、未登録 ID のフレーム {$INTERPOLATION} 件を集計から除外しました（登録済み ID の更新は継続）。 ",
       "target": " Distinct CAN ID limit reached; skipped {$INTERPOLATION} frame(s) from untracked IDs while continuing to update tracked IDs. "
-    },
-    "canLatestScopeRingFull": {
-      "source": "対象: 保持リング全体",
-      "target": "Scope: Full retained ring"
-    },
-    "canLatestScopeRingEvicted": {
-      "source": "対象: 保持リング範囲（押し出し後）",
-      "target": "Scope: Retained ring window (evicted)"
-    },
-    "canLatestScopeWsTail": {
-      "source": "対象: ライブ受信末尾（最大 4,000 件）",
-      "target": "Scope: Live stream tail (max 4,000 frames)"
-    },
-    "canLatestScopeInlineTimeline": {
-      "source": "対象: タイムライン内フレームのみ",
-      "target": "Scope: Inline timeline frames only"
-    },
-    "7271040504720783109": {
-      "source": " 指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。 ",
-      "target": " Part of the requested range was already evicted from the ring buffer and could not be loaded. "
-    },
-    "624020286002609580": {
-      "source": "履歴を検索中… {$INTERPOLATION} / {$INTERPOLATION_1} チャンク走査済み （{$INTERPOLATION_2} スキップ）",
-      "target": "Scanning history… {$INTERPOLATION} / {$INTERPOLATION_1} chunks scanned ({$INTERPOLATION_2} skipped)"
-    },
-    "999330325748055859": {
-      "source": " キャンセル ",
-      "target": " Cancel "
     },
     "3222623208229060475": {
       "source": " 11-bit 標準フレーム {$INTERPOLATION} 件は J1939 対象外のため除外しています（Raw CAN モードで確認できます）。 ",
@@ -438,6 +422,10 @@
       "source": " フィルターを解除 ",
       "target": " Clear filters "
     },
+    "4897078602098580640": {
+      "source": "0 件（未走査の範囲あり）",
+      "target": "0 frames (unscanned range remains)"
+    },
     "6456600802234331963": {
       "source": "{$INTERPOLATION} 件中 {$INTERPOLATION_1} 件を表示",
       "target": "Showing {$INTERPOLATION_1} of {$INTERPOLATION} frames"
@@ -461,6 +449,22 @@
     "208626910806043834": {
       "source": "{$INTERPOLATION} 件の ID（{$INTERPOLATION_1} フレームから集計）",
       "target": "{$INTERPOLATION} IDs (from {$INTERPOLATION_1} frames)"
+    },
+    "canLatestScopeRingFull": {
+      "source": "対象: 保持リング全体",
+      "target": "Scope: Full retained ring"
+    },
+    "canLatestScopeRingEvicted": {
+      "source": "対象: 保持リング範囲（押し出し後）",
+      "target": "Scope: Retained ring window (evicted)"
+    },
+    "canLatestScopeWsTail": {
+      "source": "対象: ライブ受信末尾（最大 4,000 件）",
+      "target": "Scope: Live stream tail (max 4,000 frames)"
+    },
+    "canLatestScopeInlineTimeline": {
+      "source": "対象: タイムライン内フレームのみ",
+      "target": "Scope: Inline timeline frames only"
     },
     "3972575990637072908": {
       "source": "最新 {$INTERPOLATION} 件を描画中（古い {$INTERPOLATION_1} 件を省略）",
@@ -494,6 +498,26 @@
       "source": " 再試行 ",
       "target": " Retry "
     },
+    "3931675753781027035": {
+      "source": " 条件に一致するフレームを検索しています… ",
+      "target": " Searching for matching frames… "
+    },
+    "5101806661788736028": {
+      "source": " 現在読み込んでいる範囲に一致するフレームはありません（未走査の範囲が残っています）。 ",
+      "target": " No matching frames in the loaded range (unscanned range remains). "
+    },
+    "2369946908553881022": {
+      "source": " さらに古い範囲を検索 ",
+      "target": " Search older range "
+    },
+    "8246355403216922324": {
+      "source": " 新しい範囲を検索 ",
+      "target": " Search newer range "
+    },
+    "3167354855492950557": {
+      "source": " Raw CAN モードへ切替 ",
+      "target": " Switch to Raw CAN "
+    },
     "2380662066263994604": {
       "source": "{$INTERPOLATION} 件中 0 件を表示しています。",
       "target": "Showing 0 of {$INTERPOLATION} frames."
@@ -501,10 +525,6 @@
     "2987574215417161637": {
       "source": " {$INTERPOLATION} 件の ID 中 0 件を表示しています。 ",
       "target": " Showing 0 of {$INTERPOLATION} IDs. "
-    },
-    "3167354855492950557": {
-      "source": " Raw CAN モードへ切替 ",
-      "target": " Switch to Raw CAN "
     },
     "7763798207305806275": {
       "source": "時刻 (ms)",

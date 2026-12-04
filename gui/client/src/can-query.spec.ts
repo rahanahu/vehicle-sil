@@ -1647,4 +1647,331 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
 
     ctrl.dispose();
   });
+
+  it('scans across multiple pages with a client predicate, stops at maxPredicatePages, and resumes loadOlder from continuation cursor even when frames are empty', async () => {
+    // 10 frames across 5 pages (pageSize=2): matches exist ONLY at seq 1 (STD 0x123) and seq 2 (EXT 0x01234567) on page 5.
+    const allItems: CanQueryFrameItem[] = [];
+    for (let seq = 1; seq <= 10; seq++) {
+      const isStdMatch = seq === 1;
+      const isExtMatch = seq === 2;
+      const id = isStdMatch ? 0x123 : isExtMatch ? 0x01234567 : 0x200 + seq;
+      const extended = isExtMatch;
+      allItems.push({
+        seq,
+        at_ns: seq * 1_000_000,
+        at_ms: seq,
+        network: 'CAN0',
+        id,
+        id_hex: `0x${id
+          .toString(16)
+          .toUpperCase()
+          .padStart(extended ? 8 : 3, '0')}`,
+        extended,
+        dlc: 2,
+        data: '1122',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      });
+    }
+    const retention = makeRetention({
+      total_frames: 10,
+      retained_frames: 10,
+      oldest_seq: 1,
+      latest_seq: 10,
+    });
+    const seenBeforeSeqs: (number | undefined)[] = [];
+
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params = {}) {
+        seenBeforeSeqs.push(params.before_seq);
+        const limit = params.limit ?? 2;
+        const eligible = allItems.filter((it) =>
+          params.before_seq !== undefined ? it.seq < params.before_seq : true,
+        );
+        const slice = eligible.slice(Math.max(0, eligible.length - limit));
+        const hasMore = eligible.length > slice.length;
+        return {
+          retention,
+          networks: ['CAN0'],
+          items: slice,
+          has_more: hasMore,
+          scan_limited: false,
+          cursor_seq: hasMore && slice.length > 0 ? slice[0].seq : null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 5,
+          requested_evicted: false,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { pageSize: 2, maxPredicatePages: 2 });
+    ctrl.setRun('run-pred-pages');
+
+    const matches123 = (frame: CanFrame) =>
+      frame.id === 0x123 || frame.id.toString(16).toUpperCase().startsWith('123');
+
+    // Initial queryLatest scans ONLY 2 pages (seq 9..10, seq 7..8), does NOT load all 5 pages.
+    await ctrl.queryLatest({}, { predicate: matches123 });
+    expect(seenBeforeSeqs).toEqual([undefined, 9]);
+    expect(ctrl.state().frames).toEqual([]);
+    expect(ctrl.state().hasOlder).toBe(true);
+    expect(ctrl.state().loading).toBe(false);
+
+    // Next loadOlder resumes at before_seq=7 (NOT undefined!) and scans pages 3..4 (seq 5..6, seq 3..4).
+    const added1 = await ctrl.loadOlder();
+    expect(added1).toBe(0);
+    expect(seenBeforeSeqs).toEqual([undefined, 9, 7, 5]);
+    expect(ctrl.state().frames).toEqual([]);
+    expect(ctrl.state().hasOlder).toBe(true);
+
+    // Final loadOlder resumes at before_seq=3, scans page 5 (seq 1..2), and returns both STD 0x123 and EXT 0x01234567.
+    const added2 = await ctrl.loadOlder();
+    expect(added2).toBe(2);
+    expect(seenBeforeSeqs).toEqual([undefined, 9, 7, 5, 3]);
+    expect(ctrl.state().frames.map((f) => [f.seq, f.idHex, f.extended])).toEqual([
+      [1, '0x123', false],
+      [2, '0x01234567', true],
+    ]);
+    expect(ctrl.state().frames.map((f) => f.deltaMs)).toEqual([null, 1]);
+    expect(ctrl.state().hasOlder).toBe(false);
+
+    ctrl.dispose();
+  });
+
+  it('handles scan_limited hops with predicate without consuming predicate page budget, preserves cursor on cancel(), and ignores stale delayed responses', async () => {
+    const retention = makeRetention({
+      total_frames: 100,
+      retained_frames: 100,
+      oldest_seq: 1,
+      latest_seq: 100,
+    });
+    const pendingResolvers: {
+      beforeSeq: number | undefined;
+      resolve: (resp: CanFramesQueryResponse) => void;
+    }[] = [];
+
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params = {}) {
+        // Intentionally ignore AbortSignal to verify generation-guarded stale response rejection.
+        return new Promise<CanFramesQueryResponse>((resolve) => {
+          pendingResolvers.push({ beforeSeq: params.before_seq, resolve });
+        });
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { pageSize: 2, maxPredicatePages: 1 });
+    ctrl.setRun('run-pred-stale');
+
+    // Query A: starts with a scan_limited hop returning 0 items at cursor_seq=60, then hop 2 is in flight.
+    const qA = ctrl.queryLatest({}, { predicate: (f) => f.id === 0x123 });
+    expect(pendingResolvers).toHaveLength(1);
+    expect(pendingResolvers[0].beforeSeq).toBeUndefined();
+
+    pendingResolvers[0].resolve({
+      retention,
+      networks: ['CAN0'],
+      items: [],
+      has_more: true,
+      scan_limited: true,
+      cursor_seq: 60,
+      scanned_chunks: 1,
+      skipped_chunks: 1,
+      total_chunks_in_range: 4,
+      requested_evicted: false,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Hop 2 should advance to before_seq=60 without consuming the predicate page budget (maxPredicatePages=1).
+    expect(pendingResolvers).toHaveLength(2);
+    expect(pendingResolvers[1].beforeSeq).toBe(60);
+    expect(ctrl.state().progress?.active).toBe(true);
+
+    // Cancel during hop 2 -> preserves olderCursorSeq=60 and hasOlder=true.
+    ctrl.cancel();
+    expect(ctrl.state().loading).toBe(false);
+    expect(ctrl.state().hasOlder).toBe(true);
+
+    // Resuming loadOlder starts from before_seq=60!
+    const qResume = ctrl.loadOlder();
+    expect(pendingResolvers).toHaveLength(3);
+    expect(pendingResolvers[2].beforeSeq).toBe(60);
+
+    // Before qResume resolves, user changes search criteria -> Query B starts.
+    const qB = ctrl.queryLatest({}, { predicate: (f) => f.id === 0x456 });
+    expect(pendingResolvers).toHaveLength(4);
+    expect(pendingResolvers[3].beforeSeq).toBeUndefined();
+
+    // Resolve Query B first with matching 0x456.
+    pendingResolvers[3].resolve({
+      retention,
+      networks: ['CAN0'],
+      items: [
+        {
+          seq: 90,
+          at_ns: 90_000_000,
+          at_ms: 90,
+          network: 'CAN0',
+          id: 0x456,
+          id_hex: '0x456',
+          extended: false,
+          dlc: 1,
+          data: 'AA',
+          rtr: false,
+          fd: false,
+          j1939: null,
+        },
+      ],
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 1,
+      requested_evicted: false,
+    });
+    await qB;
+    expect(ctrl.state().frames.map((f) => f.id)).toEqual([0x456]);
+
+    // Now stale responses from Query A (hop 2) and qResume arrive late -> MUST be ignored!
+    const staleResp: CanFramesQueryResponse = {
+      retention,
+      networks: ['CAN0'],
+      items: [
+        {
+          seq: 10,
+          at_ns: 10_000_000,
+          at_ms: 10,
+          network: 'CAN0',
+          id: 0x123,
+          id_hex: '0x123',
+          extended: false,
+          dlc: 1,
+          data: 'BB',
+          rtr: false,
+          fd: false,
+          j1939: null,
+        },
+      ],
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 1,
+      requested_evicted: false,
+    };
+    pendingResolvers[1].resolve(staleResp);
+    pendingResolvers[2].resolve(staleResp);
+    await Promise.all([qA, qResume]);
+
+    expect(ctrl.state().frames.map((f) => f.id)).toEqual([0x456]);
+    expect(ctrl.state().hasOlder).toBe(false);
+    expect(ctrl.state().loading).toBe(false);
+
+    ctrl.dispose();
+  });
+
+  it('tracks newerCursorSeq across bounded predicate loadNewer and jumpToTime', async () => {
+    const retention = makeRetention({
+      total_frames: 6,
+      retained_frames: 6,
+      oldest_seq: 1,
+      latest_seq: 6,
+    });
+    const allItems: CanQueryFrameItem[] = [1, 2, 3, 4, 5, 6].map((seq) => ({
+      seq,
+      at_ns: seq * 10_000_000,
+      at_ms: seq * 10,
+      network: 'CAN0',
+      id: seq === 6 ? 0x123 : 0x200 + seq,
+      id_hex: `0x${(seq === 6 ? 0x123 : 0x200 + seq).toString(16).toUpperCase()}`,
+      extended: false,
+      dlc: 1,
+      data: '00',
+      rtr: false,
+      fd: false,
+      j1939: null,
+    }));
+    const seenAfterSeqs: (number | undefined)[] = [];
+
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params = {}) {
+        const limit = params.limit ?? 2;
+        if (params.direction === 'forward') {
+          seenAfterSeqs.push(params.after_seq);
+          const eligible = allItems.filter((it) => {
+            if (params.after_seq !== undefined && it.seq <= params.after_seq) return false;
+            if (params.from_ms !== undefined && it.at_ms! < params.from_ms) return false;
+            return true;
+          });
+          const slice = eligible.slice(0, limit);
+          const hasMore = eligible.length > slice.length;
+          return {
+            retention,
+            networks: ['CAN0'],
+            items: slice,
+            has_more: hasMore,
+            scan_limited: false,
+            cursor_seq: hasMore && slice.length > 0 ? slice[slice.length - 1].seq : null,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 3,
+            requested_evicted: false,
+          };
+        }
+        return {
+          retention,
+          networks: ['CAN0'],
+          items: [],
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { pageSize: 2, maxPredicatePages: 1 });
+    ctrl.setRun('run-pred-newer');
+
+    // Jump to 10 ms with predicate matching only seq 6 -> forward page 1 (seq 1..2) has 0 matches, stops with hasNewer=true and newerCursorSeq=2.
+    await ctrl.jumpToTime(10, { filter: {}, predicate: (f) => f.id === 0x123 });
+    expect(ctrl.state().frames).toEqual([]);
+    expect(ctrl.state().hasNewer).toBe(true);
+
+    // loadNewer #1 resumes at after_seq=2 (seq 3..4) -> 0 matches, newerCursorSeq=4, hasNewer=true.
+    expect(await ctrl.loadNewer()).toBe(0);
+    expect(ctrl.state().hasNewer).toBe(true);
+
+    // loadNewer #2 resumes at after_seq=4 (seq 5..6) -> finds seq 6, hasNewer=false.
+    expect(await ctrl.loadNewer()).toBe(1);
+    expect(seenAfterSeqs).toEqual([undefined, 2, 4]);
+    expect(ctrl.state().frames.map((f) => f.seq)).toEqual([6]);
+    expect(ctrl.state().hasNewer).toBe(false);
+
+    ctrl.dispose();
+  });
 });

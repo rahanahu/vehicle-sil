@@ -758,7 +758,11 @@
     <div class="row between sub tabnum count-bar">
       <span data-testid="can-match-count">
         @if (viewKind() === 'trace') {
-          @if (filteredFrames().length !== displayFrames().length) {
+          @if (
+            filteredFrames().length === 0 && hasUnscannedTraceRange() && !isTraceQueryLoading()
+          ) {
+            <ng-container i18n>0 件（未走査の範囲あり）</ng-container>
+          } @else if (filteredFrames().length !== displayFrames().length) {
             <ng-container i18n
               >{{ displayFrames().length }} 件中
               {{ filteredFrames().length }} 件を表示</ng-container
@@ -912,13 +916,79 @@
           </button>
         </div>
       } @else if (
+        viewKind() === 'trace' && filteredFrames().length === 0 && isTraceQueryLoading()
+      ) {
+        @if (!queryState().progress?.active) {
+          <p class="pad mb2 banner t-sec" role="status" data-testid="can-query-loading" i18n>
+            条件に一致するフレームを検索しています…
+          </p>
+        }
+      } @else if (
+        viewKind() === 'trace' && filteredFrames().length === 0 && hasUnscannedTraceRange()
+      ) {
+        <div class="empty-filtered" data-testid="can-unscanned-empty">
+          <p class="mb2" i18n>
+            現在読み込んでいる範囲に一致するフレームはありません（未走査の範囲が残っています）。
+          </p>
+          <div class="row empty-actions">
+            @if (hasServerOlder()) {
+              <button
+                matButton="tonal"
+                type="button"
+                data-testid="can-search-older"
+                [disabled]="queryState().loading"
+                (click)="loadEarlier()"
+                i18n
+              >
+                さらに古い範囲を検索
+              </button>
+            }
+            @if (hasServerNewer()) {
+              <button
+                matButton="outlined"
+                type="button"
+                data-testid="can-search-newer"
+                [disabled]="queryState().loading"
+                (click)="loadNewer()"
+                i18n
+              >
+                新しい範囲を検索
+              </button>
+            }
+            @if (hasActiveFilters()) {
+              <button
+                matButton="outlined"
+                type="button"
+                data-testid="can-filtered-clear"
+                (click)="clearFilters()"
+                i18n
+              >
+                フィルターを解除
+              </button>
+            }
+            @if (mode() === 'j1939' && (excludedStdCount() > 0 || isServerReplay())) {
+              <button
+                matButton="outlined"
+                type="button"
+                data-testid="can-switch-raw"
+                (click)="setMode('raw')"
+                i18n
+              >
+                Raw CAN モードへ切替
+              </button>
+            }
+          </div>
+        </div>
+      } @else if (
         viewKind() === 'trace'
-          ? displayFrames().length > 0 && filteredFrames().length === 0
+          ? filteredFrames().length === 0 &&
+            traceEmptyTotalCount() > 0 &&
+            (displayFrames().length > 0 || hasActiveFilters() || mode() === 'j1939')
           : allLatestEntries().length > 0 && latestRows().length === 0
       ) {
         <div class="empty-filtered" data-testid="can-filtered-empty">
           @if (viewKind() === 'trace') {
-            <p class="mb2" i18n>{{ displayFrames().length }} 件中 0 件を表示しています。</p>
+            <p class="mb2" i18n>{{ traceEmptyTotalCount() }} 件中 0 件を表示しています。</p>
           } @else {
             <p class="mb2" i18n>
               {{ allLatestEntries().length }} 件の ID 中 0 件を表示しています。
@@ -936,7 +1006,7 @@
                 フィルターを解除
               </button>
             }
-            @if (mode() === 'j1939' && excludedStdCount() > 0) {
+            @if (mode() === 'j1939' && (excludedStdCount() > 0 || isServerReplay())) {
               <button
                 matButton="outlined"
                 type="button"
