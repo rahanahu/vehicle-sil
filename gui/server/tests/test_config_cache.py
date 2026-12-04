@@ -534,3 +534,215 @@ def test_call_counts_across_check_prepare_run_flows(tmp_path: Path) -> None:
         }
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("field", ["disable", "manual"])
+def test_resolve_run_midflight_edit_does_not_fallback_to_stale_names(tmp_path: Path, field: str) -> None:
+    """Regression (Finding 2 / Reviewer): A mid-flight V1 -> V2 rename after resolve_run snapshots before_version
+    must not fall back to stale V1 _names (returning 422 check-failed); it must re-inspect V2 and return
+    400 unknown-participant without spawning a run."""
+    root = tmp_path / "cfg"
+    root.mkdir()
+    cfg = root / "sim.yaml"
+    _write_two_ecu_config(cfg, first="Engine")
+
+    async def main() -> None:
+        async with _stub_gui(root) as (server, c):
+            # 1. Warm V1 caches via POST /api/check.
+            st, body = await c.post("api/check", {"file": "sim.yaml"})
+            assert st == 200 and body["check"]["result"] == "passed", body
+
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            orig_inspect = rt.inspect_config
+            orig_start_run = rt.start_run
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            inspect_calls = 0
+            start_run_calls = 0
+
+            async def gated_inspect(*args, **kwargs):
+                nonlocal inspect_calls
+                inspect_calls += 1
+                if inspect_calls == 1:
+                    entered.set()
+                    await release.wait()
+                return await orig_inspect(*args, **kwargs)
+
+            async def spy_start_run(*args, **kwargs):
+                nonlocal start_run_calls
+                start_run_calls += 1
+                return await orig_start_run(*args, **kwargs)
+
+            rt.inspect_config = gated_inspect  # type: ignore[method-assign]
+            rt.start_run = spy_start_run  # type: ignore[method-assign]
+
+            run_task = asyncio.create_task(
+                c.post("api/run", {"file": "sim.yaml", field: ["Engine"], "stop_at_ms": 100})
+            )
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            # Mid-flight rename V1 (Engine) -> V2 (MotorX) before inspect_config runs.
+            _same_stamp_rename(cfg, "Engine", "MotorX")
+            release.set()
+
+            st_run, err = await asyncio.wait_for(run_task, timeout=5.0)
+            assert (st_run, err["error"]["code"]) == (400, "unknown-participant"), err
+            assert "MotorX" in err["error"]["message"], err
+            assert start_run_calls == 0
+            assert inspect_calls == 2  # override inspect (usage on V2) + fresh V2 base inspect
+
+    asyncio.run(main())
+
+
+def test_resolve_run_midflight_edit_does_not_bypass_connect_toctou_via_stale_networks(tmp_path: Path) -> None:
+    """Regression (Finding 1): A mid-flight same-stamp edit renaming J1939_CAN -> J1939_ALT with a file-only
+    error (inspection.networks is None) must NOT fall back to stale V1 _networks and bypass validate_connect_targets."""
+    from vehicle_sil_gui.refusal import Refused
+
+    root = tmp_path / "cfg"
+    root.mkdir()
+    cfg = root / "sim.yaml"
+    _write_two_ecu_config(cfg, first="Engine")
+
+    async def main() -> None:
+        async def fake_check(
+            argv: list[str], request: Path, descriptions: Path | None = None, text: bytes | None = None,
+        ) -> tuple[int, dict]:
+            res = default_check_result("sim.yaml", participants=("Engine", "Dashboard"))
+            res["networks"] = [{"name": "J1939_CAN"}]
+            res["file_sha256"] = file_sha256(cfg)
+            return 0, res
+
+        launcher = FakeLauncher()
+        configs = ConfigService(root, launcher, check_runner=fake_check)
+        runtime = FakeRuntime()
+        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime, variables=False)
+        ws = WsGateway(runs, auth=False)
+        runs.bind_hub(ws.hub, ws.wake_watches)
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated_inspect(config: str, **kwargs) -> ConfigInspection:
+            entered.set()
+            await release.wait()
+            # Simulates V2 file-only check failing with networks=None and V2's file_sha256.
+            return ConfigInspection(
+                hot=HotDecision(False, "failed", "invalid step_ms"),
+                participants=["Engine", "Dashboard"],
+                networks=None,
+                file_sha256=file_sha256(root / config),
+                result="failed",
+            )
+
+        runtime.inspect_config = gated_inspect  # type: ignore[method-assign]
+
+        try:
+            # 1. Warm V1 _networks = ["J1939_CAN"].
+            await configs.check({"file": "sim.yaml"})
+            assert await configs.cached_networks("sim.yaml", None) == ["J1939_CAN"]
+
+            # 2. Start run with unlisted connect target on J1939_ALT; edit J1939_CAN -> J1939_ALT (same stamp) mid-flight.
+            payload = {
+                "file": "sim.yaml",
+                "disable": ["Dashboard"],
+                "connect": {"J1939_ALT": "evil:unlisted-target"},
+            }
+            req = RunRequest.model_validate(payload)
+            run_task = asyncio.create_task(runs.start_run(req, payload))
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            _same_stamp_rename(cfg, "J1939_CAN", "J1939_ALT")
+            release.set()
+
+            with pytest.raises(Refused) as exc_info:
+                await asyncio.wait_for(run_task, timeout=5.0)
+            assert (exc_info.value.status, exc_info.value.code) == (400, "target-not-listed")
+            assert exc_info.value.detail == {"network": "J1939_ALT", "target": "evil:unlisted-target"}
+            assert runtime.runs == []  # Never spawned launcher!
+        finally:
+            release.set()
+            await runs.shutdown_runtime()
+            await ws.shutdown()
+            await runs.cleanup_timelines()
+            await configs.cleanup()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("describe_outcome", ["timeout", "unreadable", "usage"])
+def test_text_check_midflight_edit_and_failed_describe_never_passes_stale_descriptions_file(
+    tmp_path: Path, describe_outcome: str,
+) -> None:
+    """Regression (Finding 3): After V1 descriptions exist on disk and file edits V1 -> V2, if _describe_locked(V2)
+    fails or returns unreadable/usage across a mid-flight V2 -> V3 edit, _text_check_locked must pass a non-existent
+    descriptions path (never the stale V1 descriptions file on disk)."""
+    from vehicle_sil_gui.refusal import Refused
+
+    root = tmp_path / "cfg"
+    root.mkdir()
+    cfg = root / "sim.yaml"
+    _write_two_ecu_config(cfg, first="Engine")
+
+    async def main() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        phase = {"step": "v1_warm"}
+        observed_desc_exists: list[bool] = []
+        observed_desc_contents: list[str] = []
+
+        async def fake_check(
+            argv: list[str], request: Path, descriptions: Path | None = None, text: bytes | None = None,
+        ) -> tuple[int, dict]:
+            if "--text-from-stdin" in argv:
+                assert descriptions is not None
+                exists = descriptions.is_file()
+                observed_desc_exists.append(exists)
+                if exists:
+                    observed_desc_contents.append(descriptions.read_text(encoding="utf-8"))
+                res = default_check_result("sim.yaml", participants=("MotorX", "Dashboard"))
+                res["file_sha256"] = file_sha256(cfg)
+                return 0, res
+            if phase["step"] == "v1_warm":
+                assert descriptions is not None and "--write-descriptions" in argv
+                descriptions.write_text('{"version": "V1_ENGINE"}', encoding="utf-8")
+                res = default_check_result("sim.yaml", participants=("Engine", "Dashboard"))
+                res["file_sha256"] = file_sha256(cfg)
+                return 0, res
+            # phase == "v2_describe"
+            entered.set()
+            await release.wait()
+            if describe_outcome == "timeout":
+                raise Refused(504, "check-timeout", "describe timed out")
+            res = default_check_result("sim.yaml", participants=())
+            res["result"] = describe_outcome
+            res["file_sha256"] = None if describe_outcome == "unreadable" else file_sha256(cfg)
+            return (3 if describe_outcome == "unreadable" else 4), res
+
+        configs = ConfigService(root, FakeLauncher(), check_runner=fake_check)
+        try:
+            # 1. Warm V1 descriptions file on disk.
+            await configs.check({"file": "sim.yaml"})
+            v1_ver = await configs.read_version("sim.yaml")
+            assert configs.descriptions.made_from(("sim.yaml", None)) == v1_ver
+
+            # 2. Edit V1 -> V2, then trigger POST /api/check with text.
+            _same_stamp_rename(cfg, "Engine", "MotorX")
+            phase["step"] = "v2_describe"
+            text_task = asyncio.create_task(
+                configs.check({"file": "sim.yaml", "text": cfg.read_text(encoding="utf-8") + "# unsaved\n"})
+            )
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            # 3. Mid-flight edit V2 -> V3 while _describe_locked is in flight.
+            _same_stamp_rename(cfg, "MotorX", "DriveZ")
+            release.set()
+
+            reply = await asyncio.wait_for(text_task, timeout=5.0)
+            assert reply["exit_code"] == 0
+            assert observed_desc_exists == [False], f"stale descriptions passed: {observed_desc_contents}"
+            assert observed_desc_contents == []
+        finally:
+            release.set()
+            await configs.cleanup()
+
+    asyncio.run(main())
+

@@ -75,6 +75,12 @@ class Descriptions:
         if self._stamps.get(key) == version:
             del self._stamps[key]
 
+    def empty_path(self) -> Path:
+        """A fresh non-existent path inside the descriptions directory for text checks without usable descriptions."""
+        if self.directory is None:
+            self.directory = Path(tempfile.mkdtemp(prefix="vehicle-sil-gui-descriptions-"))
+        return self._new_path()
+
     def _new_path(self) -> Path:
         assert self.directory is not None
         return self.directory / f"{secrets.token_hex(8)}.json"

@@ -838,8 +838,8 @@ class ConfigService:
 
         if (raw_disable or raw_manual) and known_participants is None:
             cached = (
-                await self.cached_names(config.relative, req.variant, current_version=before_version)
-                if before_version is not None
+                await self.cached_names(config.relative, req.variant, current_version=checked_version)
+                if checked_version is not None
                 else None
             )
             if cached is not None:
@@ -869,14 +869,16 @@ class ConfigService:
                 known_participants = base.participants
                 if known_networks is None:
                     known_networks = base.networks
-                if checked_sha256 is None:
-                    checked_sha256 = base.file_sha256
                 if checked_version is None and base_verified is not None:
                     checked_version = base_verified
+                    checked_stamp = base_verified.stamp
+                    checked_sha256 = base.file_sha256 or base_verified.sha256
+                elif checked_sha256 is None:
+                    checked_sha256 = base.file_sha256
 
-        if known_networks is None and before_version is not None:
+        if known_networks is None and checked_version is not None:
             known_networks = await self.cached_networks(
-                config.relative, req.variant, current_version=before_version,
+                config.relative, req.variant, current_version=checked_version,
             )
 
         intent, disable, manual = await self.build_intent(
@@ -1100,6 +1102,7 @@ class ConfigService:
             if write_cache and not subset_only and not has_connect:
                 plain_intent = not any(k != "variant" for k in intent)
                 desc_path = await asyncio.to_thread(self.descriptions.path_of, key)
+                self.descriptions.forget_key(key)
                 try:
                     code, result, verified = await self._run_check(
                         relative, intent, request, before_version, descriptions=desc_path, write_descriptions=True,
@@ -1146,6 +1149,7 @@ class ConfigService:
         key = (relative, variant)
         _, before_version = await self._snapshot_version_or_404(relative)
         path = await asyncio.to_thread(self.descriptions.path_of, key)
+        self.descriptions.forget_key(key)
         intent = {"variant": variant} if variant else {}
         request = make_request_file(intent)
         try:
@@ -1176,7 +1180,11 @@ class ConfigService:
             except Refused as e:  # the text is checked with no descriptions; api/describe says what went wrong
                 if e.code == "shutting-down":
                     raise
-        path = await asyncio.to_thread(self.descriptions.path_of, key)
+            version = await self.read_version(relative)
+        if version is not None and self.descriptions.made_from(key) == version:
+            path = await asyncio.to_thread(self.descriptions.path_of, key)
+        else:
+            path = await asyncio.to_thread(self.descriptions.empty_path)
         request = make_request_file(intent)
         try:
             return await self._run_launcher_check(
