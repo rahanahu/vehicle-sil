@@ -1261,3 +1261,328 @@ test('download JSON button and download() method save displayed timeline JSON wi
     }
   });
 });
+
+test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritative failed_at_ms without recorded_to_ms fallback', async () => {
+  const baseDoc = (scenario, steps, recordedTo) => ({
+    vehicle_sil_timeline: 2,
+    vehicle_sil: '0.9.0',
+    file: 'sim.yaml',
+    variant: null,
+    params: [],
+    time_step_ms: 10,
+    scenario,
+    recorded_to_ms: recordedTo,
+    variables: [
+      {
+        name: 'Body.level',
+        participant: 'Body',
+        type: 'integer',
+        causality: 'input',
+        unit: '',
+        min: 0,
+        max: 100,
+        items: [],
+        ecu_step_ms: 10,
+        written: true,
+        watched: true,
+      },
+    ],
+    steps,
+    series: [
+      {
+        variable: 'Body.level',
+        source: 'written',
+        encoding: 'all',
+        columns: ['at_ms', 'value', 'base'],
+        samples: null,
+        first_ms: null,
+        last_ms: null,
+        not_applied_from: 1,
+        points: [
+          [0, 92, 97],
+          [120, 102, 97],
+        ],
+      },
+    ],
+    lines: [],
+    findings: [
+      {
+        severity: 'error',
+        code: 'scenario-write',
+        file: 's.yaml',
+        line: 4,
+        participant: null,
+        network: null,
+        message: 'dither wrote 102 at 120 ms',
+        detail: null,
+      },
+    ],
+    limits: { points_per_series: 100000, points_total: 1000000, dropped: [] },
+  });
+
+  const passedSteps = [
+    {
+      index: 1,
+      line: 7,
+      kind: 'set',
+      text: 'set Body.level = 97',
+      status: 'passed',
+      start_ms: 0,
+      at_ms: 0,
+      end_ms: 0,
+      code: null,
+      message: null,
+      lines: [],
+      watch: null,
+      failed: null,
+    },
+  ];
+
+  // 1. Post-steps failure with failed_at_ms (120) != over_at_ms (130) != recorded_to_ms (200), CAN disabled.
+  const postSteps = baseDoc(
+    {
+      file: 's.yaml',
+      name: 'post-steps dither',
+      status: 'failed',
+      over_at_ms: 130,
+      end_ms: 200,
+      failed_at_ms: 120,
+      code: 'scenario-write',
+      message: 'dither wrote 102 at 120 ms',
+      failed_line: 4,
+    },
+    passedSteps,
+    200,
+  );
+  const mPost = model(postSteps);
+  assert.ok(mPost.failure);
+  assert.equal(mPost.failure.step, null);
+  assert.equal(mPost.failure.at, 120);
+  assert.equal(mPost.failure.code, 'scenario-write');
+  const metaPost = modelMetadata(mPost, 'post.timeline.json');
+  assert.equal(metaPost.failure.step, null);
+  assert.equal(metaPost.failure.at, 120);
+  assert.equal(metaPost.variables[0].failing, true);
+  assert.equal(metaPost.variables[0].relatedToFailure, true);
+
+  // 2. 0 ms scenario-level failure is treated as valid (not falsy / not null).
+  const zeroFail = baseDoc(
+    {
+      file: 's.yaml',
+      name: 'zero failure',
+      status: 'failed',
+      over_at_ms: 10,
+      end_ms: 50,
+      failed_at_ms: 0,
+      code: 'scenario-write',
+      message: 'dither wrote 102 at 0 ms',
+    },
+    passedSteps,
+    50,
+  );
+  const mZero = model(zeroFail);
+  assert.ok(mZero.failure);
+  assert.equal(mZero.failure.step, null);
+  assert.equal(mZero.failure.at, 0);
+
+  // 3. Legacy failed scenario without scenario.failed_at_ms and without failed steps:
+  //    must NEVER fall back to recorded_to_ms (200) or over_at_ms (130).
+  const legacyFail = baseDoc(
+    {
+      file: 's.yaml',
+      name: 'legacy failure',
+      status: 'failed',
+      over_at_ms: 130,
+      end_ms: 200,
+    },
+    passedSteps,
+    200,
+  );
+  const mLegacy = model(legacyFail);
+  assert.ok(mLegacy.failure);
+  assert.equal(mLegacy.failure.step, null);
+  assert.equal(mLegacy.failure.at, null);
+
+  // 4. DOM element verification: jumpToFailure() pins to 120 ms and 0 ms, returns false for legacy null.
+  await withMockDom(async ({ Element }) => {
+    const el = new Element();
+    el.setAttribute('lang', 'en');
+    el.data = postSteps;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+
+    assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
+    assert.equal(el.cursor, 120);
+    assert.equal(el.step, null);
+    const postSummary = el._shadow.getElementById('summary');
+    const postBanner = findNodes(
+      postSummary,
+      (n) => n.getAttribute('data-testid') === 'failure',
+    )[0];
+    assert.ok(postBanner, 'renders failure banner instead of not-decided');
+    assert.match(postBanner.textContent, /Scenario failed at 120 ms/);
+    assert.equal(el._shadow.getElementById('show-failure').hidden, false);
+
+    el.data = zeroFail;
+    await new Promise((r) => Promise.resolve().then(r));
+    assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
+    assert.equal(el.cursor, 0);
+    assert.equal(el.step, null);
+    const zeroBanner = findNodes(
+      el._shadow.getElementById('summary'),
+      (n) => n.getAttribute('data-testid') === 'failure',
+    )[0];
+    assert.ok(zeroBanner);
+    assert.match(zeroBanner.textContent, /Scenario failed at 0 ms/);
+
+    el.data = legacyFail;
+    await new Promise((r) => Promise.resolve().then(r));
+    assert.equal(el.jumpToFailure({ preserveZoom: true }), false);
+    assert.equal(el.cursor, null);
+    assert.equal(el._shadow.getElementById('show-failure').hidden, true);
+    const legacyBanner = findNodes(
+      el._shadow.getElementById('summary'),
+      (n) => n.getAttribute('data-testid') === 'failure',
+    )[0];
+    assert.ok(legacyBanner);
+    assert.doesNotMatch(legacyBanner.textContent, /200 ms/);
+    assert.match(legacyBanner.textContent, /Scenario failed/);
+
+    // 5. F5: Legacy failed step with only start_ms (at_ms/failed.at_ms missing):
+    //    must NOT substitute start_ms, jumpToFailure() returns false, and heading has no "at -".
+    const legacyStartOnly = baseDoc(
+      { file: 's.yaml', name: 'f5', status: 'failed', over_at_ms: 200, end_ms: 200 },
+      [
+        ...passedSteps,
+        {
+          index: 2,
+          line: 12,
+          kind: 'wait_until',
+          text: 'wait Body.level >= 99',
+          status: 'failed',
+          start_ms: 30,
+          at_ms: null,
+          end_ms: null,
+          code: 'scenario-timeout',
+          message: 'timed out',
+          lines: [],
+          watch: null,
+          failed: { at_ms: null, code: 'scenario-timeout' },
+        },
+      ],
+      200,
+    );
+    const mF5 = model(legacyStartOnly);
+    assert.ok(mF5.failure);
+    assert.equal(mF5.failure.step.index, 2);
+    assert.equal(mF5.failure.at, null);
+    el.data = legacyStartOnly;
+    await new Promise((r) => Promise.resolve().then(r));
+    assert.equal(el.jumpToFailure({ preserveZoom: true }), false);
+    assert.equal(el.cursor, null);
+    assert.equal(el._shadow.getElementById('show-failure').hidden, true);
+    const f5BannerEn = findNodes(
+      el._shadow.getElementById('summary'),
+      (n) => n.getAttribute('data-testid') === 'failure',
+    )[0];
+    assert.ok(f5BannerEn);
+    assert.match(f5BannerEn.textContent, /Step 2 failed/);
+    assert.doesNotMatch(f5BannerEn.textContent, /Step 2 failed at/);
+
+    el.setAttribute('lang', 'ja');
+    el.attributeChangedCallback('lang', 'en', 'ja');
+    await new Promise((r) => Promise.resolve().then(r));
+    const f5BannerJa = findNodes(
+      el._shadow.getElementById('summary'),
+      (n) => n.getAttribute('data-testid') === 'failure',
+    )[0];
+    assert.ok(f5BannerJa);
+    assert.match(f5BannerJa.textContent, /手順 2 が失敗しました/);
+    assert.doesNotMatch(f5BannerJa.textContent, /手順 2 が .* で失敗しました/);
+    el.setAttribute('lang', 'en');
+    el.attributeChangedCallback('lang', 'ja', 'en');
+
+    // 6. F6: scenario.failed_at_ms takes precedence over step.failed.at_ms.
+    const conflictDoc = baseDoc(
+      {
+        file: 's.yaml',
+        name: 'f6',
+        status: 'failed',
+        over_at_ms: 45,
+        end_ms: 100,
+        failed_at_ms: 40,
+      },
+      [
+        {
+          index: 1,
+          line: 8,
+          kind: 'expect',
+          text: 'expect Body.level == 100',
+          status: 'failed',
+          start_ms: 10,
+          at_ms: 25,
+          end_ms: 25,
+          code: 'scenario-failed',
+          message: 'mismatch',
+          lines: [],
+          watch: null,
+          failed: { at_ms: 25, code: 'scenario-failed' },
+        },
+      ],
+      100,
+    );
+    const mF6 = model(conflictDoc);
+    assert.equal(mF6.failure.at, 40);
+    el.data = conflictDoc;
+    await new Promise((r) => Promise.resolve().then(r));
+    assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
+    assert.equal(el.cursor, 40);
+
+    // 7. F7: failure.at (200) beyond recorded_to_ms (50) extends domain so initialView,
+    //    red fail-line, cursor readout, and jumpToFailure() after resetView() all work.
+    const beyondRecorded = baseDoc(
+      {
+        file: 's.yaml',
+        name: 'f7',
+        status: 'failed',
+        over_at_ms: 50,
+        end_ms: 50,
+        failed_at_ms: 200,
+        code: 'scenario-write',
+      },
+      passedSteps,
+      50,
+    );
+    beyondRecorded.series[0].points = [[0, 92, 97]];
+    const mF7 = model(beyondRecorded);
+    assert.ok(mF7.domain[1] > 200, `domain ${mF7.domain} must include failure.at=200`);
+    const ivF7 = initialView(mF7);
+    assert.ok(ivF7[0] <= 200 && ivF7[1] >= 200, `initialView ${ivF7} must contain failure.at=200`);
+    el.data = beyondRecorded;
+    await new Promise((r) => Promise.resolve().then(r));
+    const failLines = findNodes(el._shadow.getElementById('chart'), (n) =>
+      (n.getAttribute('class') || '').split(' ').includes('fail-line'),
+    );
+    assert.ok(failLines.length > 0, 'red fail-line renders when failure.at > recorded_to_ms');
+    let lastView = null;
+    el.addEventListener('viewchange', (e) => {
+      lastView = e.detail;
+    });
+    el.resetView();
+    assert.equal(el.jumpToFailure({ preserveZoom: false }), true);
+    assert.equal(el.cursor, 200);
+    assert.ok(
+      lastView && lastView.from <= 200 && lastView.to >= 200,
+      `view ${JSON.stringify(lastView)} must contain failure.at=200 after jump`,
+    );
+    assert.match(el._shadow.getElementById('cursor-time').textContent, /200 ms/);
+
+    // 8. -0 normalizes to +0.
+    const negZero = baseDoc(
+      { file: 's.yaml', name: 'nz', status: 'failed', failed_at_ms: -0 },
+      passedSteps,
+      50,
+    );
+    assert.equal(Object.is(model(negZero).failure.at, 0), true);
+  });
+});

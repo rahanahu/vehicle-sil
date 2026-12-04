@@ -146,7 +146,10 @@ struct ScenarioRun
     /// (the simulation stands there until it is stopped).
     std::optional<SimTime> over_at{};
     /// Failed without a failed step (e.g. a dither grid write after all steps passed before end_ms):
-    /// the finding code, message, and write time.
+    /// the finding code, message, and provenance. `failed_at` holds the authoritative virtual
+    /// failure timestamp for any `Failed` run that failed at a virtual time (both step-level
+    /// failures and post-steps scenario-level failures); empty for pre-start/runner failures
+    /// without a virtual failure time (e.g. "scenario-not-observed", "scenario-time-overflow").
     std::string code{};
     std::string message{};
     std::optional<SimTime> failed_at{};

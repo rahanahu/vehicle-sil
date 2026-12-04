@@ -181,16 +181,18 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
                 }
               </div>
               <div class="failure-actions">
-                <button
-                  mat-flat-button
-                  type="button"
-                  class="compact-btn"
-                  data-testid="timeline-jump-failure"
-                  (click)="jumpToFailure()"
-                  i18n
-                >
-                  失敗時刻へ移動
-                </button>
+                @if (f.at !== null) {
+                  <button
+                    mat-flat-button
+                    type="button"
+                    class="compact-btn"
+                    data-testid="timeline-jump-failure"
+                    (click)="jumpToFailure()"
+                    i18n
+                  >
+                    失敗時刻へ移動
+                  </button>
+                }
                 @if (f.at !== null && hasCanFrames()) {
                   <button
                     type="button"
@@ -960,7 +962,10 @@ export class TimelineView {
 
   protected failureHeading(f: VehicleSilTimelineLoadFailure): string {
     const at = f.at !== null ? `${f.at} ms` : '—';
-    return f.name ? `${at} (#${f.step} ${f.name})` : `${at} (#${f.step})`;
+    if (f.step !== null) {
+      return f.name ? `${at} (#${f.step} ${f.name})` : `${at} (#${f.step})`;
+    }
+    return f.name ? `${at} (${f.name})` : at;
   }
 
   protected failureSummary(f: VehicleSilTimelineLoadFailure): string {
@@ -1118,7 +1123,7 @@ export class TimelineView {
       el.focusStep(idx, { preserveZoom: false });
     } else if (this.pendingAutoFailure) {
       this.pendingAutoFailure = false;
-      if (detail.failure) {
+      if (detail.failure && detail.failure.at !== null) {
         el.jumpToFailure({ preserveZoom: false });
       } else {
         const target = this.initialStep();
@@ -1190,7 +1195,11 @@ export class TimelineView {
     if (event.key === '/' && this.allVariables().length > 0) {
       event.preventDefault();
       this.searchInput()?.nativeElement.focus();
-    } else if ((event.key === 'f' || event.key === 'F') && this.failure()) {
+    } else if (
+      (event.key === 'f' || event.key === 'F') &&
+      this.failure()?.at !== null &&
+      this.failure() !== null
+    ) {
       event.preventDefault();
       this.jumpToFailure();
     }

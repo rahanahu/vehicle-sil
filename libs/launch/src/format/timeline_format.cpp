@@ -1133,6 +1133,37 @@ std::string format_timeline_json(const TimelineInput& input)
         {
             w.null("end_ms");
         }
+        if (run.status == scenario::ScenarioStatus::Failed && run.failed_at)
+        {
+            write_ms(w, "failed_at_ms", run.failed_at);
+        }
+        const bool has_failed_step = std::any_of(run.steps.begin(), run.steps.end(), [](const scenario::ScenarioStepRun& step) {
+            return step.status == scenario::StepStatus::Failed;
+        });
+        if (run.status == scenario::ScenarioStatus::Failed && !has_failed_step)
+        {
+            if (!run.code.empty())
+            {
+                w.string("code", run.code);
+            }
+            if (!run.message.empty())
+            {
+                w.string("message", run.message);
+            }
+            if (!run.failed_file.empty())
+            {
+                w.string("failed_file", run.failed_file);
+            }
+            if (run.failed_line > 0)
+            {
+                w.integer("failed_line", static_cast<std::int64_t>(run.failed_line));
+            }
+            if (!run.failed_name.empty())
+            {
+                w.string("failed_name", run.failed_name);
+            }
+            detail::write_call_stack_json(w, "failed_call_stack", run.failed_call_stack);
+        }
         w.end_object();
     }
     else

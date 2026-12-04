@@ -8,6 +8,7 @@ import importlib
 import inspect
 import io
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -863,25 +864,182 @@ class TimelineValidationAndFixturesTest(unittest.TestCase):
         self.assertEqual(d["variables"]["items"][0]["after_at_first"], 5)
 
     def test_around_failure_null_timestamp_and_post_step_dither_failure(self) -> None:
-        # Failed step with all timestamps null and recorded_to_ms null -> specific message.
+        # Failed step with all timestamps null (even with recorded_to_ms set) -> never falls back to recorded_to_ms.
         null_fail = _minimal_timeline(
-            recorded_to_ms=None,
-            scenario={"file": "s.yaml", "name": "nf", "status": "failed", "over_at_ms": None, "end_ms": None},
+            recorded_to_ms=200.0,
+            scenario={"file": "s.yaml", "name": "nf", "status": "failed", "over_at_ms": 210.0, "end_ms": None},
             steps=[{"index": 1, "kind": "set", "status": "failed", "start_ms": None, "at_ms": None, "failed": {"at_ms": None}}],
         )
+        tl_nf = Timeline.from_dict(null_fail)
+        self.assertIsNone(tl_nf.first_failure_ms)
         with self.assertRaisesRegex(TimelineError, "failed step has no timestamp"):
-            Timeline.from_dict(null_fail).window(around_failure=True)
+            tl_nf.window(around_failure=True)
 
-        # Scenario failed after all steps passed (e.g. post-steps dither write failure).
+        # Scenario failed after all steps passed with authoritative scenario.failed_at_ms
+        # distinct from both over_at_ms and recorded_to_ms.
         dither_fail = _minimal_timeline(
             recorded_to_ms=200.0,
-            scenario={"file": "s.yaml", "name": "df", "status": "failed", "over_at_ms": 210.0, "end_ms": None},
+            scenario={
+                "file": "s.yaml",
+                "name": "df",
+                "status": "failed",
+                "over_at_ms": 130.0,
+                "end_ms": 200,
+                "failed_at_ms": 120.0,
+                "code": "scenario-write",
+                "message": "dither write failed at 120 ms",
+                "failed_line": 4,
+            },
             steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0, "at_ms": 0}],
         )
         tl_df = Timeline.from_dict(dither_fail)
-        self.assertEqual(tl_df.first_failure_ms, 200.0)
+        self.assertEqual(tl_df.first_failure_ms, 120.0)
         wf = tl_df.window(around_failure=True, before_ms=50.0, after_ms=10.0)
-        self.assertEqual((wf["failure_ms"], wf["from_ms"], wf["to_ms"]), (200.0, 150.0, 210.0))
+        self.assertEqual((wf["failure_ms"], wf["from_ms"], wf["to_ms"]), (120.0, 70.0, 130.0))
+        sdf = tl_df.summary()
+        self.assertEqual(sdf["scenario"]["failed_at_ms"], 120.0)
+        self.assertEqual(len(sdf["failures"]), 1)
+        self.assertIsNone(sdf["failures"][0]["step_index"])
+        self.assertEqual(sdf["failures"][0]["at_ms"], 120.0)
+        self.assertEqual(sdf["failures"][0]["code"], "scenario-write")
+
+        # 0 ms post-step failure is valid (not falsy / not None).
+        zero_fail = _minimal_timeline(
+            recorded_to_ms=50.0,
+            scenario={
+                "file": "s.yaml",
+                "name": "zf",
+                "status": "failed",
+                "over_at_ms": 10.0,
+                "end_ms": 50,
+                "failed_at_ms": 0,
+                "code": "scenario-write",
+                "message": "failed at 0 ms",
+            },
+            steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0, "at_ms": 0}],
+        )
+        tl_zf = Timeline.from_dict(zero_fail)
+        self.assertEqual(tl_zf.first_failure_ms, 0.0)
+        wf0 = tl_zf.window(around_failure=True, before_ms=20.0, after_ms=15.0)
+        self.assertEqual((wf0["failure_ms"], wf0["from_ms"], wf0["to_ms"]), (0.0, 0.0, 15.0))
+        self.assertEqual(tl_zf.summary()["scenario"]["failed_at_ms"], 0.0)
+
+        # Legacy failed scenario without scenario.failed_at_ms and without failed steps:
+        # must NEVER guess recorded_to_ms as failure time.
+        legacy_fail = _minimal_timeline(
+            recorded_to_ms=200.0,
+            scenario={"file": "s.yaml", "name": "lf", "status": "failed", "over_at_ms": 210.0, "end_ms": None},
+            steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0, "at_ms": 0}],
+        )
+        tl_lf = Timeline.from_dict(legacy_fail)
+        self.assertIsNone(tl_lf.first_failure_ms)
+        self.assertIsNone(tl_lf.summary()["scenario"]["failed_at_ms"])
+        self.assertIsNone(tl_lf.summary()["failures"][0]["at_ms"])
+        with self.assertRaisesRegex(TimelineError, "failed scenario has no timestamp"):
+            tl_lf.window(around_failure=True)
+
+        # Validation rejects boolean / negative / non-finite scenario.failed_at_ms,
+        # failed_line < 1, and malformed failed_call_stack frame members.
+        for bad_val in (True, False, -1.0, "40"):
+            bad = _minimal_timeline(
+                recorded_to_ms=40.0,
+                scenario={"file": "s.yaml", "name": "bad", "status": "failed", "failed_at_ms": bad_val},
+                steps=[],
+            )
+            with self.assertRaises(TimelineError):
+                Timeline.from_dict(bad)
+        for bad_scenario in (
+            {"file": "s.yaml", "name": "bad-line", "status": "failed", "failed_line": 0},
+            {"file": "s.yaml", "name": "bad-line-neg", "status": "failed", "failed_line": -2},
+            {"file": "s.yaml", "name": "bad-stack-file", "status": "failed", "failed_call_stack": [{"file": 123, "line": 1, "name": None, "params": {}}]},
+            {"file": "s.yaml", "name": "bad-stack-line", "status": "failed", "failed_call_stack": [{"file": "a.yaml", "line": "1", "name": None, "params": {}}]},
+            {"file": "s.yaml", "name": "bad-stack-params", "status": "failed", "failed_call_stack": [{"file": "a.yaml", "line": 1, "name": None, "params": []}]},
+        ):
+            with self.assertRaises(TimelineError):
+                Timeline.from_dict(_minimal_timeline(recorded_to_ms=40.0, scenario=bad_scenario, steps=[]))
+
+        # F4b: Legacy failed-step timeline without scenario.failed_at_ms reports 25.0 consistently
+        # across first_failure_ms, summary()["scenario"]["failed_at_ms"], summary()["failures"][0]["at_ms"], and window().
+        legacy_step_25 = _minimal_timeline(
+            recorded_to_ms=100.0,
+            scenario={"file": "s.yaml", "name": "f4b", "status": "failed", "over_at_ms": 30.0, "end_ms": 100.0},
+            steps=[{
+                "index": 1,
+                "kind": "expect",
+                "status": "failed",
+                "start_ms": 10.0,
+                "at_ms": 25.0,
+                "failed": {"at_ms": 25.0, "code": "scenario-failed"},
+            }],
+        )
+        tl_f4b = Timeline.from_dict(legacy_step_25)
+        self.assertEqual(tl_f4b.first_failure_ms, 25.0)
+        s_f4b = tl_f4b.summary()
+        self.assertEqual(s_f4b["scenario"]["failed_at_ms"], 25.0)
+        self.assertEqual(s_f4b["failures"][0]["at_ms"], 25.0)
+        self.assertEqual(tl_f4b.window(around_failure=True)["failure_ms"], 25.0)
+
+        # F5: Legacy failed step with only start_ms (no failed.at_ms / at_ms) must NOT substitute start_ms.
+        legacy_start_only = _minimal_timeline(
+            recorded_to_ms=200.0,
+            scenario={"file": "s.yaml", "name": "f5", "status": "failed", "over_at_ms": 200.0, "end_ms": 200.0},
+            steps=[
+                {"index": 1, "kind": "set", "status": "passed", "start_ms": 0.0, "at_ms": 0.0},
+                {
+                    "index": 2,
+                    "kind": "wait_until",
+                    "status": "failed",
+                    "start_ms": 30.0,
+                    "at_ms": None,
+                    "failed": {"at_ms": None, "code": "scenario-timeout"},
+                },
+            ],
+        )
+        tl_f5 = Timeline.from_dict(legacy_start_only)
+        self.assertIsNone(tl_f5.first_failure_ms)
+        s_f5 = tl_f5.summary()
+        self.assertIsNone(s_f5["scenario"]["failed_at_ms"])
+        self.assertIsNone(s_f5["failures"][0]["at_ms"])
+        with self.assertRaisesRegex(TimelineError, "failed step has no timestamp"):
+            tl_f5.window(around_failure=True)
+
+        # F6: scenario.failed_at_ms takes precedence over step.failed.at_ms across all Python APIs.
+        conflict_sc_vs_step = _minimal_timeline(
+            recorded_to_ms=100.0,
+            scenario={
+                "file": "s.yaml",
+                "name": "f6",
+                "status": "failed",
+                "over_at_ms": 45.0,
+                "end_ms": 100.0,
+                "failed_at_ms": 40.0,
+            },
+            steps=[{
+                "index": 1,
+                "kind": "expect",
+                "status": "failed",
+                "start_ms": 10.0,
+                "at_ms": 25.0,
+                "failed": {"at_ms": 25.0, "code": "scenario-failed"},
+            }],
+        )
+        tl_f6 = Timeline.from_dict(conflict_sc_vs_step)
+        self.assertEqual(tl_f6.first_failure_ms, 40.0)
+        s_f6 = tl_f6.summary()
+        self.assertEqual(s_f6["scenario"]["failed_at_ms"], 40.0)
+        self.assertEqual(s_f6["failures"][0]["at_ms"], 40.0)
+        self.assertEqual(tl_f6.window(around_failure=True)["failure_ms"], 40.0)
+
+        # -0.0 normalizes to +0.0 (no "-0 ms" sign bit).
+        neg_zero = _minimal_timeline(
+            recorded_to_ms=50.0,
+            scenario={"file": "s.yaml", "name": "nz", "status": "failed", "failed_at_ms": -0.0},
+            steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0, "at_ms": 0}],
+        )
+        tl_nz = Timeline.from_dict(neg_zero)
+        self.assertEqual(tl_nz.first_failure_ms, 0.0)
+        self.assertFalse(math.copysign(1.0, tl_nz.first_failure_ms) < 0)
+        self.assertFalse(math.copysign(1.0, tl_nz.summary()["scenario"]["failed_at_ms"]) < 0)
 
     def test_summary_can_text_shows_standard_ids_and_truncation(self) -> None:
         frames = [
@@ -1002,6 +1160,75 @@ class TimelineCliSubprocessTest(unittest.TestCase):
         self.assertEqual(bad_pgn.returncode, 2)
         self.assertIn("error:", bad_pgn.stderr)
         self.assertNotIn("Traceback", bad_pgn.stderr)
+
+        # Post-steps scenario-level failure, 0 ms failure, and legacy unknown failure time via CLI.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            post_p = tdir / "post.timeline.json"
+            post_p.write_text(
+                json.dumps(
+                    _minimal_timeline(
+                        recorded_to_ms=200.0,
+                        scenario={
+                            "file": "s.yaml",
+                            "name": "post-steps",
+                            "status": "failed",
+                            "over_at_ms": 130.0,
+                            "end_ms": 200,
+                            "failed_at_ms": 120.0,
+                            "code": "scenario-write",
+                            "message": "dither failed at 120 ms",
+                        },
+                        steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0, "at_ms": 0}],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            r_post_sum = self._run_cli_s("--json", "timeline", "summary", str(post_p))
+            self.assertEqual(r_post_sum.returncode, 0, r_post_sum.stderr)
+            p_sum = json.loads(r_post_sum.stdout)
+            self.assertEqual(p_sum["scenario"]["failed_at_ms"], 120.0)
+            self.assertEqual(p_sum["failures"][0]["at_ms"], 120.0)
+            self.assertIsNone(p_sum["failures"][0]["step_index"])
+
+            r_post_win = self._run_cli_s("--json", "timeline", "window", str(post_p), "--around-failure", "--before-ms", "20", "--after-ms", "10")
+            self.assertEqual(r_post_win.returncode, 0, r_post_win.stderr)
+            p_win = json.loads(r_post_win.stdout)
+            self.assertEqual((p_win["failure_ms"], p_win["from_ms"], p_win["to_ms"]), (120.0, 100.0, 130.0))
+
+            zero_p = tdir / "zero.timeline.json"
+            zero_p.write_text(
+                json.dumps(
+                    _minimal_timeline(
+                        recorded_to_ms=50.0,
+                        scenario={"file": "s.yaml", "name": "zero", "status": "failed", "over_at_ms": 10.0, "end_ms": 50, "failed_at_ms": 0},
+                        steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0, "at_ms": 0}],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            r_zero_win = self._run_cli_s("--json", "timeline", "window", str(zero_p), "--around-failure", "--before-ms", "20", "--after-ms", "10")
+            self.assertEqual(r_zero_win.returncode, 0, r_zero_win.stderr)
+            z_win = json.loads(r_zero_win.stdout)
+            self.assertEqual((z_win["failure_ms"], z_win["from_ms"], z_win["to_ms"]), (0.0, 0.0, 10.0))
+
+            legacy_p = tdir / "legacy.timeline.json"
+            legacy_p.write_text(
+                json.dumps(
+                    _minimal_timeline(
+                        recorded_to_ms=200.0,
+                        scenario={"file": "s.yaml", "name": "legacy", "status": "failed", "over_at_ms": 130.0, "end_ms": 200},
+                        steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0, "at_ms": 0}],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            r_leg_txt = self._run_cli_s("timeline", "summary", str(legacy_p))
+            self.assertEqual(r_leg_txt.returncode, 0, r_leg_txt.stderr)
+            self.assertNotIn("at 200 ms", r_leg_txt.stdout)
+            r_leg_win = self._run_cli_s("--json", "timeline", "window", str(legacy_p), "--around-failure")
+            self.assertEqual(r_leg_win.returncode, 1)
+            self.assertIn("failed scenario has no timestamp", r_leg_win.stderr)
 
     def test_acceptance3_j1939_can_cli_without_dbc(self) -> None:
         raw = _minimal_timeline(

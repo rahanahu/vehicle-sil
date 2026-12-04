@@ -218,36 +218,71 @@ export function renderSummary(c: TimelineContext, m: TimelineModel): void {
   const f = m.failure;
   if (f) {
     const step = f.step;
-    const stepName = nonEmptyString(step.name);
     const scFile = m.tl.scenario?.file ?? null;
-    const failFile = stepFile(step, scFile) || '';
-    const failLine = stepDisplayLine(step);
-    const failWhere =
-      failFile || failLine !== null
-        ? c.t('failure.where', { line: failLine, file: failFile })
-        : null;
-    const where = [step.kind, stepName, failWhere, f.code].filter(Boolean).join(' · ');
-    const frames = callStackFrames(step.call_stack, scFile, c.t);
-    parts.push(
-      h(
-        'div',
-        { class: 'banner bad', 'data-testid': 'failure' },
-        h('h3', { text: c.t('failure.heading', { step: step.index, at: fmtMs(f.at) }) }),
-        h('p', { class: 'muted small', text: `${where} · ${step.text}` }),
-        frames.length
-          ? h(
-              'p',
-              { class: 'muted small', 'data-testid': 'failure-call-stack' },
-              `${c.t('failure.calledFrom')} ${frames.join(' → ')}`,
-            )
-          : null,
-        f.message
-          ? h('p', { class: 'message', 'data-testid': 'failure-message', text: f.message })
-          : null,
-        f.conditions.length ? renderConditions(c, f, m) : null,
-        f.writes.length ? renderWrites(c, f) : null,
-      ),
-    );
+    if (step) {
+      const stepName = nonEmptyString(step.name);
+      const failFile = stepFile(step, scFile) || '';
+      const failLine = stepDisplayLine(step);
+      const failWhere =
+        failFile || failLine !== null
+          ? c.t('failure.where', { line: failLine, file: failFile })
+          : null;
+      const where = [step.kind, stepName, failWhere, f.code].filter(Boolean).join(' · ');
+      const frames = callStackFrames(step.call_stack, scFile, c.t);
+      const stepHeading = isNum(f.at)
+        ? c.t('failure.heading', { step: step.index, at: fmtMs(f.at) })
+        : c.t('failure.stepHeadingUnknown', { step: step.index });
+      parts.push(
+        h(
+          'div',
+          { class: 'banner bad', 'data-testid': 'failure' },
+          h('h3', { text: stepHeading }),
+          h('p', { class: 'muted small', text: `${where} · ${step.text}` }),
+          frames.length
+            ? h(
+                'p',
+                { class: 'muted small', 'data-testid': 'failure-call-stack' },
+                `${c.t('failure.calledFrom')} ${frames.join(' → ')}`,
+              )
+            : null,
+          f.message
+            ? h('p', { class: 'message', 'data-testid': 'failure-message', text: f.message })
+            : null,
+          f.conditions.length ? renderConditions(c, f, m) : null,
+          f.writes.length ? renderWrites(c, f) : null,
+        ),
+      );
+    } else {
+      const failFile = f.file && f.file !== scFile ? f.file : '';
+      const failLine = f.line;
+      const failWhere =
+        failFile || failLine !== null
+          ? c.t('failure.where', { line: failLine, file: failFile })
+          : null;
+      const where = [f.name, failWhere, f.code].filter(Boolean).join(' · ');
+      const frames = callStackFrames(f.callStack, scFile, c.t);
+      const headingText = isNum(f.at)
+        ? c.t('failure.scenarioHeading', { at: fmtMs(f.at) })
+        : c.t('failure.scenarioHeadingUnknown');
+      parts.push(
+        h(
+          'div',
+          { class: 'banner bad', 'data-testid': 'failure' },
+          h('h3', { text: headingText }),
+          where ? h('p', { class: 'muted small', text: where }) : null,
+          frames.length
+            ? h(
+                'p',
+                { class: 'muted small', 'data-testid': 'failure-call-stack' },
+                `${c.t('failure.calledFrom')} ${frames.join(' → ')}`,
+              )
+            : null,
+          f.message
+            ? h('p', { class: 'message', 'data-testid': 'failure-message', text: f.message })
+            : null,
+        ),
+      );
+    }
   } else if (m.isManual) {
     let heading: string;
     if (m.recordedTo === null) {

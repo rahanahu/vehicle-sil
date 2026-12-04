@@ -1,6 +1,6 @@
 {
   "vehicle_sil_timeline": 2,
-  "vehicle_sil": "0.4.0",
+  "vehicle_sil": "0.9.0-rc.1",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],
@@ -10,7 +10,8 @@
     "name": "the expect beside a ramp fails at a sample",
     "status": "failed",
     "over_at_ms": 150,
-    "end_ms": null
+    "end_ms": null,
+    "failed_at_ms": 140
   },
   "recorded_to_ms": 140,
   "variables": [

@@ -123,6 +123,91 @@
             "null"
           ],
           "description": "The scenario's top-level end_ms (virtual time in milliseconds); null when the scenario omits end_ms."
+        },
+        "failed_at_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Authoritative virtual time in milliseconds at which the scenario failed (emitted only when status is \"failed\" and the failure has a virtual timestamp, for both step-level failures and post-steps scenario-level failures such as a dither grid write after all steps passed; omitted otherwise, including for pre-start failures such as scenario-not-observed)."
+        },
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Finding code for a scenario-level failure when status is \"failed\" and no step has status \"failed\" (omitted otherwise)."
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Human-readable failure message for a scenario-level failure when status is \"failed\" and no step has status \"failed\" (omitted otherwise)."
+        },
+        "failed_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Source file of a scenario-level failure when distinct from the root scenario file (omitted otherwise)."
+        },
+        "failed_line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "description": "1-based source line of a scenario-level failure when known (omitted otherwise)."
+        },
+        "failed_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional human-assigned name of the failing template/dither step for a scenario-level failure (omitted otherwise)."
+        },
+        "failed_call_stack": {
+          "type": "array",
+          "description": "Template call chain for a scenario-level failure when originating from a template (omitted otherwise).",
+          "items": {
+            "type": "object",
+            "required": [
+              "file",
+              "line",
+              "name",
+              "params"
+            ],
+            "properties": {
+              "file": {
+                "type": "string",
+                "description": "Calling scenario or template file."
+              },
+              "line": {
+                "type": "integer",
+                "description": "Line of the template call in that file."
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Optional name on the template call step; null when omitted."
+              },
+              "params": {
+                "type": "object",
+                "description": "Resolved parameter values passed at this call site.",
+                "additionalProperties": {
+                  "type": [
+                    "boolean",
+                    "number",
+                    "string"
+                  ]
+                }
+              }
+            }
+          }
         }
       }
     },

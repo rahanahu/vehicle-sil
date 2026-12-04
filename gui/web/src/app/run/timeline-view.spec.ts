@@ -690,4 +690,123 @@ describe('TimelineView', () => {
       queryParams: { timeline: 'api/timeline/1', at: 125 },
     });
   });
+
+  it('handles scenario-level failure (step === null) at 40 ms, 0 ms, and legacy unknown null without fabricating a step number or jumping on null', async () => {
+    const fixture = TestBed.createComponent(TimelineView);
+    fixture.componentRef.setInput('timelineUrl', 'api/timeline/post-steps');
+    fixture.componentRef.setInput('autoExpand', true);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement.querySelector(
+      'vehicle-sil-timeline',
+    ) as VehicleSilTimelineElement;
+    const jumpSpy = vi.spyOn(el, 'jumpToFailure').mockReturnValue(true);
+
+    // 1. Post-steps failure at 40 ms (step === null)
+    el.dispatchEvent(
+      new CustomEvent('load', {
+        detail: {
+          file: 'post.timeline.json',
+          manual: false,
+          scenario: 'post-steps dither',
+          status: 'failed',
+          start: 0,
+          end: 80,
+          recordedTo: 40,
+          stepCount: 2,
+          eventCount: 0,
+          canFrameCount: 0,
+          failure: {
+            step: null,
+            at: 40,
+            name: null,
+            text: 'scenario-write',
+            message: 'dither wrote 102 at 40 ms',
+            conditions: [],
+            writes: [],
+          },
+          variables: [],
+        },
+      }),
+    );
+    fixture.detectChanges();
+
+    expect(jumpSpy).toHaveBeenCalledWith({ preserveZoom: false });
+    const head = fixture.nativeElement.querySelector('.failure-head') as HTMLElement;
+    expect(head.textContent?.trim()).toBe('40 ms');
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="timeline-jump-failure"]'),
+    ).not.toBeNull();
+
+    // 2. 0 ms scenario-level failure still displays 0 ms and jump button
+    el.dispatchEvent(
+      new CustomEvent('load', {
+        detail: {
+          file: 'zero.timeline.json',
+          manual: false,
+          scenario: 'zero failure',
+          status: 'failed',
+          start: 0,
+          end: 50,
+          recordedTo: 50,
+          stepCount: 1,
+          eventCount: 0,
+          canFrameCount: 0,
+          failure: {
+            step: null,
+            at: 0,
+            name: 'dither inject',
+            text: 'scenario-write',
+            message: 'failed at 0 ms',
+            conditions: [],
+            writes: [],
+          },
+          variables: [],
+        },
+      }),
+    );
+    fixture.detectChanges();
+    expect(
+      (fixture.nativeElement.querySelector('.failure-head') as HTMLElement).textContent?.trim(),
+    ).toBe('0 ms (dither inject)');
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="timeline-jump-failure"]'),
+    ).not.toBeNull();
+
+    // 3. Legacy unknown failure time (step === null, at === null) hides jump button
+    jumpSpy.mockClear();
+    el.dispatchEvent(
+      new CustomEvent('load', {
+        detail: {
+          file: 'legacy.timeline.json',
+          manual: false,
+          scenario: 'legacy failure',
+          status: 'failed',
+          start: 0,
+          end: 200,
+          recordedTo: 200,
+          stepCount: 1,
+          eventCount: 0,
+          canFrameCount: 0,
+          failure: {
+            step: null,
+            at: null,
+            name: null,
+            text: '',
+            message: 'legacy failure',
+            conditions: [],
+            writes: [],
+          },
+          variables: [],
+        },
+      }),
+    );
+    fixture.detectChanges();
+    expect(
+      (fixture.nativeElement.querySelector('.failure-head') as HTMLElement).textContent?.trim(),
+    ).toBe('—');
+    expect(fixture.nativeElement.querySelector('[data-testid="timeline-jump-failure"]')).toBeNull();
+  });
 });

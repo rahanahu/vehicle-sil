@@ -982,10 +982,12 @@ void scenario_failures(const Options& o)
                     contains(run.standard_output, "wrote 102 at 40 ms"),
                 "run --json emits scenario-write finding:\n" + run.standard_output);
         const std::string tl = lf(read_text(dir / "tl.json"));
-        require(contains(tl, "\"status\": \"failed\"") && contains(tl, "\"recorded_to_ms\": 40,") &&
-                    contains(tl, "\"not_applied_from\": 4,") && contains(tl, "\"code\": \"scenario-write\"") &&
+        require(contains(tl, "\"status\": \"failed\"") && contains(tl, "\"failed_at_ms\": 40,") &&
+                    contains(tl, "\"recorded_to_ms\": 40,") && contains(tl, "\"not_applied_from\": 4,") &&
+                    contains(tl, "\"code\": \"scenario-write\"") && contains(tl, "\"failed_line\": 4") &&
                     !contains(tl, "\"status\": \"failed\",\n      \"start_ms\""),
-                "timeline.json keeps steps passed and records refused write at 40 ms:\n" + tl);
+                "timeline.json keeps steps passed and records authoritative scenario.failed_at_ms and refused write at 40 ms:\n" +
+                    tl);
         log("CHECK dither grid failure after all steps passed -> ok");
     }
     {

@@ -504,7 +504,7 @@ export function renderChart(c: TimelineContext): void {
     });
   }
   const showFailureBtn = c.$('show-failure');
-  if (showFailureBtn) showFailureBtn.hidden = !m.failure;
+  if (showFailureBtn) showFailureBtn.hidden = !(m.failure && isNum(m.failure.at));
   const atLeft = scale.t0 <= m.domain[0] + 1e-6;
   const atRight = scale.t1 >= m.domain[1] - 1e-6;
   const panLeftBtn = c.$<HTMLButtonElement>('pan-left');
@@ -576,27 +576,26 @@ export function showStep(
   if (scroll) c.$('chart')?.scrollIntoView({ block: 'nearest' });
 }
 
-/** Jumps to the failure timestamp, pinning cursor and selecting the failed step. */
+/** Jumps to the failure timestamp, pinning cursor and selecting the failed step (if any). */
 export function jumpToFailureImpl(
   c: TimelineContext,
   options?: VehicleSilTimelineFocusOptions,
 ): boolean {
   const m = c.state.model;
   const f = m?.failure;
-  if (!m || !f) return false;
+  if (!m || !f || !isNum(f.at)) return false;
+  const targetAt = f.at;
   const next = failureJumpView(m, c.state.view, options ?? { preserveZoom: true });
-  const stepChanged = f.step.index !== c.state.step;
-  const targetAt = isNum(f.at) ? f.at : isNum(f.step.start_ms) ? f.step.start_ms : null;
-  const cursorChanged = targetAt !== null && targetAt !== c.state.cursor;
-  c.state.step = f.step.index;
+  const targetStep = f.step ? f.step.index : null;
+  const stepChanged = targetStep !== c.state.step;
+  const cursorChanged = targetAt !== c.state.cursor;
+  c.state.step = targetStep;
   c.state.selectedEventIndex = null;
   c.state.selectedCanIndex = null;
   c.state.selectedFaultIndex = null;
-  if (targetAt !== null) {
-    c.state.cursor = targetAt;
-    c.state.pinned = true;
-    c.state.pinnedCursor = targetAt;
-  }
+  c.state.cursor = targetAt;
+  c.state.pinned = true;
+  c.state.pinnedCursor = targetAt;
   syncStepSelection(c);
   setView(c, next);
   if (cursorChanged) c.emit('cursorchange', { cursor: c.state.cursor });
