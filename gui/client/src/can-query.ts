@@ -45,6 +45,11 @@ export const DEFAULT_CAN_SCAN_LIMIT_CHUNKS = 64;
 export const DEFAULT_CAN_BUCKET_COUNT = 120;
 /** Defensive upper bound on continuation hops per scan or bucket load. */
 export const DEFAULT_CAN_MAX_SCAN_HOPS = 256;
+/** Default maximum number of full server pages scanned per invocation when a client-side `predicate` is active. */
+export const DEFAULT_CAN_MAX_PREDICATE_PAGES = 8;
+
+/** Pure client-side frame refinement predicate applied after server-side filtering. */
+export type CanFramePredicate = (frame: CanFrame) => boolean;
 
 /** Active display mode of `CanQueryController`. */
 export type CanQueryMode = 'live' | 'scrollback';
@@ -135,6 +140,8 @@ export interface CanQueryControllerOptions {
   bucketCount?: number;
   /** Defensive maximum continuation hops per scan or bucket load (default 256). */
   maxScanHops?: number;
+  /** Default maximum full server pages scanned per invocation with a client-side `predicate` (default 8). */
+  maxPredicatePages?: number;
   /** Receives errors thrown by `subscribe()` listeners. */
   onError?: ErrorSink;
 }
@@ -143,6 +150,10 @@ export interface CanQueryControllerOptions {
 export interface CanQueryFetchOptions {
   pageSize?: number;
   scanLimitChunks?: number;
+  /** Optional client-side frame matcher for criteria that cannot be safely narrowed on the server. */
+  predicate?: CanFramePredicate;
+  /** Maximum full server pages scanned in this invocation while `predicate` is active. */
+  maxPredicatePages?: number;
 }
 
 /** Options for `loadBuckets`. */
@@ -475,8 +486,13 @@ function stripTimeBounds(activeFilter: Readonly<CanFilterParams>): CanFilterPara
 interface ScanAccumulation {
   readonly items: readonly CanQueryFrameItem[];
   readonly lastResponse: CanFramesQueryResponse | null;
+  readonly nextCursor: number | null;
   readonly anyRequestedEvicted: boolean;
   readonly cancelled: boolean;
+}
+
+function normalizePositiveInt(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
 }
 
 class CanQueryControllerImpl implements CanQueryController {
@@ -485,10 +501,14 @@ class CanQueryControllerImpl implements CanQueryController {
   private readonly defaultScanLimitChunks: number;
   private readonly defaultBucketCount: number;
   private readonly maxScanHops: number;
+  private readonly defaultMaxPredicatePages: number;
   private readonly store: Writable<CanQueryState>;
 
   private queryGen = 0;
   private queryAbort: AbortController | null = null;
+  private activePredicate: CanFramePredicate | undefined = undefined;
+  private olderCursorSeq: number | null = null;
+  private newerCursorSeq: number | null = null;
   private summaryGen = 0;
   private summaryAbort: AbortController | null = null;
   private bucketsGen = 0;
@@ -530,6 +550,10 @@ class CanQueryControllerImpl implements CanQueryController {
       options.maxScanHops > 0
         ? Math.floor(options.maxScanHops)
         : DEFAULT_CAN_MAX_SCAN_HOPS;
+    this.defaultMaxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      DEFAULT_CAN_MAX_PREDICATE_PAGES,
+    );
     this.store = new Writable<CanQueryState>(
       this.initialState(null),
       Object.is,
@@ -549,11 +573,17 @@ class CanQueryControllerImpl implements CanQueryController {
     const normalized = runId && runId.length > 0 ? runId : null;
     if (normalized === this.store.get().runId) return;
     this.abortAll();
+    this.activePredicate = undefined;
+    this.olderCursorSeq = null;
+    this.newerCursorSeq = null;
     this.store.set(this.initialState(normalized));
   }
 
   returnToLive(): void {
     this.abortQuery();
+    this.activePredicate = undefined;
+    this.olderCursorSeq = null;
+    this.newerCursorSeq = null;
     const prev = this.store.get();
     if (
       prev.mode === 'live' &&
@@ -756,6 +786,10 @@ class CanQueryControllerImpl implements CanQueryController {
     const runId = this.store.get().runId;
     if (runId === null) return;
     const cleanFilter = cloneFilter(filter);
+    const activePredicate = options.predicate;
+    this.activePredicate = activePredicate;
+    this.olderCursorSeq = null;
+    this.newerCursorSeq = null;
     const { gen, ac } = this.startQuery({
       mode: 'scrollback',
       filter: cleanFilter,
@@ -767,29 +801,57 @@ class CanQueryControllerImpl implements CanQueryController {
     });
     const pageSize = options.pageSize ?? this.defaultPageSize;
     const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
 
     try {
       const scan = await this.runScanLoop(runId, gen, ac.signal, {
         filter: cleanFilter,
+        predicate: activePredicate,
         direction: 'backward',
         pageSize,
         scanLimitChunks,
-        onHop: (partial) => ({
-          frames: this.trimNewest(queryItemsToLazyFrames(partial.items)),
-          hasOlder: true,
-          hasNewer: false,
-        }),
+        maxPredicatePages,
+        onHop: (partial) => {
+          const partialFrames = this.trimNewest(queryItemsToLazyFrames(partial.items));
+          this.olderCursorSeq = partial.nextCursor;
+          return {
+            frames: partialFrames,
+            hasOlder: partial.nextCursor !== null,
+            hasNewer: false,
+          };
+        },
       });
       if (gen !== this.queryGen || this.store.get().runId !== runId) return;
-      const frames = this.trimNewest(queryItemsToLazyFrames(scan.items));
+      const rawFrames = queryItemsToLazyFrames(scan.items);
+      const trimmed = rawFrames.length > this.maxWindowRows;
+      const frames = this.trimNewest(rawFrames);
       const last = scan.lastResponse;
+      const retention = last ? last.retention : this.store.get().retention;
+      const nextOlderCursor = trimmed
+        ? frames[0].seq
+        : (scan.nextCursor ?? (frames.length > 0 ? frames[0].seq : null));
+      const hasOlder =
+        trimmed ||
+        Boolean(
+          last &&
+          (last.has_more || (last.scan_limited && last.cursor_seq !== 0)) &&
+          nextOlderCursor !== null &&
+          (retention === null ||
+            retention.oldest_seq === 0 ||
+            nextOlderCursor > retention.oldest_seq),
+        );
+      this.olderCursorSeq = hasOlder ? nextOlderCursor : null;
+      this.newerCursorSeq = null;
       this.patch({
         frames,
-        hasOlder: Boolean(last && (last.has_more || (last.scan_limited && last.cursor_seq !== 0))),
+        hasOlder,
         hasNewer: false,
         loading: false,
         progress: null,
-        retention: last ? last.retention : this.store.get().retention,
+        retention,
         requestedEvicted: scan.anyRequestedEvicted,
         error: null,
       });
@@ -810,18 +872,29 @@ class CanQueryControllerImpl implements CanQueryController {
 
     let baseFrames = prev.frames;
     let activeFilter = prev.filter;
+    let activePredicate = this.activePredicate;
+    let oldestSeq: number | undefined;
     if (prev.mode === 'live') {
       baseFrames = seedFrames && seedFrames.length > 0 ? this.trimNewest(seedFrames) : EMPTY_FRAMES;
       activeFilter = options.filter !== undefined ? cloneFilter(options.filter) : EMPTY_FILTER;
+      activePredicate = options.predicate;
+      oldestSeq = baseFrames.length > 0 ? baseFrames[0].seq : undefined;
+      this.newerCursorSeq = null;
+    } else {
+      if ('predicate' in options) {
+        activePredicate = options.predicate;
+      }
+      oldestSeq = this.olderCursorSeq ?? (baseFrames.length > 0 ? baseFrames[0].seq : undefined);
     }
-    const oldestSeq = baseFrames.length > 0 ? baseFrames[0].seq : undefined;
     if (oldestSeq !== undefined && oldestSeq <= 1) {
+      this.olderCursorSeq = null;
       if (prev.mode === 'scrollback' && prev.hasOlder) {
         this.patch({ hasOlder: false });
       }
       return 0;
     }
 
+    this.activePredicate = activePredicate;
     const { gen, ac } = this.startQuery({
       mode: 'scrollback',
       filter: activeFilter,
@@ -830,6 +903,10 @@ class CanQueryControllerImpl implements CanQueryController {
     });
     const pageSize = options.pageSize ?? this.defaultPageSize;
     const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
 
     const mergeOlder = (items: readonly CanQueryFrameItem[]) => {
       const fetched = queryItemsToLazyFrames(items);
@@ -846,15 +923,21 @@ class CanQueryControllerImpl implements CanQueryController {
     try {
       const scan = await this.runScanLoop(runId, gen, ac.signal, {
         filter: activeFilter,
+        predicate: activePredicate,
         direction: 'backward',
         beforeSeq: oldestSeq,
         pageSize,
         scanLimitChunks,
+        maxPredicatePages,
         onHop: (partial) => {
           const { nextFrames, trimmedNewer } = mergeOlder(partial.items);
+          this.olderCursorSeq = partial.nextCursor;
+          if (trimmedNewer && nextFrames.length > 0) {
+            this.newerCursorSeq = nextFrames[nextFrames.length - 1].seq;
+          }
           return {
             frames: nextFrames,
-            hasOlder: true,
+            hasOlder: partial.nextCursor !== null,
             hasNewer: prev.hasNewer || trimmedNewer,
           };
         },
@@ -864,12 +947,19 @@ class CanQueryControllerImpl implements CanQueryController {
       const { fetched, nextFrames, trimmedNewer } = mergeOlder(scan.items);
       const last = scan.lastResponse;
       const retention = last ? last.retention : this.store.get().retention;
-      const oldestNow = nextFrames.length > 0 ? nextFrames[0].seq : 0;
+      const nextOlderCursor = scan.nextCursor ?? (nextFrames.length > 0 ? nextFrames[0].seq : null);
       const hasOlder = Boolean(
         last &&
         (last.has_more || (last.scan_limited && last.cursor_seq !== 0)) &&
-        (retention === null || retention.oldest_seq === 0 || oldestNow > retention.oldest_seq),
+        nextOlderCursor !== null &&
+        (retention === null ||
+          retention.oldest_seq === 0 ||
+          nextOlderCursor > retention.oldest_seq),
       );
+      this.olderCursorSeq = hasOlder ? nextOlderCursor : null;
+      if (trimmedNewer && nextFrames.length > 0) {
+        this.newerCursorSeq = nextFrames[nextFrames.length - 1].seq;
+      }
       this.patch({
         frames: nextFrames,
         hasOlder,
@@ -894,7 +984,10 @@ class CanQueryControllerImpl implements CanQueryController {
     const runId = prev.runId;
     if (runId === null) return 0;
     const baseFrames = prev.frames;
-    const newestSeq = baseFrames.length > 0 ? baseFrames[baseFrames.length - 1].seq : 0;
+    const activePredicate = 'predicate' in options ? options.predicate : this.activePredicate;
+    this.activePredicate = activePredicate;
+    const newestSeq =
+      this.newerCursorSeq ?? (baseFrames.length > 0 ? baseFrames[baseFrames.length - 1].seq : 0);
 
     const { gen, ac } = this.startQuery({
       mode: 'scrollback',
@@ -902,6 +995,10 @@ class CanQueryControllerImpl implements CanQueryController {
     });
     const pageSize = options.pageSize ?? this.defaultPageSize;
     const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
 
     const mergeNewer = (items: readonly CanQueryFrameItem[]) => {
       const fetched = queryItemsToLazyFrames(items);
@@ -918,16 +1015,22 @@ class CanQueryControllerImpl implements CanQueryController {
     try {
       const scan = await this.runScanLoop(runId, gen, ac.signal, {
         filter: prev.filter,
+        predicate: activePredicate,
         direction: 'forward',
         afterSeq: newestSeq,
         pageSize,
         scanLimitChunks,
+        maxPredicatePages,
         onHop: (partial) => {
           const { nextFrames, trimmedOlder } = mergeNewer(partial.items);
+          this.newerCursorSeq = partial.nextCursor;
+          if (trimmedOlder && nextFrames.length > 0) {
+            this.olderCursorSeq = nextFrames[0].seq;
+          }
           return {
             frames: nextFrames,
             hasOlder: prev.hasOlder || trimmedOlder,
-            hasNewer: true,
+            hasNewer: partial.nextCursor !== null,
           };
         },
       });
@@ -935,10 +1038,21 @@ class CanQueryControllerImpl implements CanQueryController {
 
       const { fetched, nextFrames, trimmedOlder } = mergeNewer(scan.items);
       const last = scan.lastResponse;
+      const nextNewerCursor =
+        scan.nextCursor ?? (nextFrames.length > 0 ? nextFrames[nextFrames.length - 1].seq : null);
+      const hasNewer = Boolean(
+        last &&
+        (last.has_more || (last.scan_limited && last.cursor_seq !== 0)) &&
+        nextNewerCursor !== null,
+      );
+      if (trimmedOlder && nextFrames.length > 0) {
+        this.olderCursorSeq = nextFrames[0].seq;
+      }
+      this.newerCursorSeq = hasNewer ? nextNewerCursor : null;
       this.patch({
         frames: nextFrames,
         hasOlder: prev.hasOlder || trimmedOlder,
-        hasNewer: Boolean(last && (last.has_more || last.scan_limited)),
+        hasNewer,
         loading: false,
         progress: null,
         retention: last ? last.retention : prev.retention,
@@ -962,6 +1076,15 @@ class CanQueryControllerImpl implements CanQueryController {
     if (runId === null || !Number.isFinite(targetMs)) return;
     const activeFilter =
       options.filter !== undefined ? cloneFilter(options.filter) : this.store.get().filter;
+    const activePredicate =
+      'predicate' in options
+        ? options.predicate
+        : options.filter !== undefined
+          ? undefined
+          : this.activePredicate;
+    this.activePredicate = activePredicate;
+    this.olderCursorSeq = null;
+    this.newerCursorSeq = null;
     const cleanTargetMs = Math.max(0, targetMs);
     const { gen, ac } = this.startQuery({
       mode: 'scrollback',
@@ -974,6 +1097,10 @@ class CanQueryControllerImpl implements CanQueryController {
     });
     const pageSize = options.pageSize ?? this.defaultPageSize;
     const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
     const rawContextBefore =
       options.contextBefore !== undefined &&
       Number.isFinite(options.contextBefore) &&
@@ -990,27 +1117,44 @@ class CanQueryControllerImpl implements CanQueryController {
       const forwardFilter = buildJumpForwardFilter(activeFilter, cleanTargetMs);
       const forwardScan = await this.runScanLoop(runId, gen, ac.signal, {
         filter: forwardFilter,
+        predicate: activePredicate,
         direction: 'forward',
         pageSize: forwardPageSize,
         scanLimitChunks,
-        onHop: (partial) => ({
-          frames: this.trimOldest(queryItemsToLazyFrames(partial.items)),
-          hasNewer: true,
-        }),
+        maxPredicatePages,
+        onHop: (partial) => {
+          this.newerCursorSeq = partial.nextCursor;
+          return {
+            frames: this.trimOldest(queryItemsToLazyFrames(partial.items)),
+            hasNewer: partial.nextCursor !== null,
+          };
+        },
       });
       if (gen !== this.queryGen || this.store.get().runId !== runId) return;
+
+      const forwardLast = forwardScan.lastResponse;
+      const forwardHasNewer = Boolean(
+        forwardLast &&
+        (forwardLast.has_more || (forwardLast.scan_limited && forwardLast.cursor_seq !== 0)) &&
+        (forwardScan.nextCursor !== null || forwardScan.items.length > 0),
+      );
 
       if (forwardScan.items.length === 0 && !forwardScan.cancelled) {
         const backwardFilter = buildJumpBackwardFilter(activeFilter, cleanTargetMs);
         const backwardScan = await this.runScanLoop(runId, gen, ac.signal, {
           filter: backwardFilter,
+          predicate: activePredicate,
           direction: 'backward',
           pageSize,
           scanLimitChunks,
-          onHop: (partial) => ({
-            frames: this.trimNewest(queryItemsToLazyFrames(partial.items)),
-            hasOlder: true,
-          }),
+          maxPredicatePages,
+          onHop: (partial) => {
+            this.olderCursorSeq = partial.nextCursor;
+            return {
+              frames: this.trimNewest(queryItemsToLazyFrames(partial.items)),
+              hasOlder: partial.nextCursor !== null,
+            };
+          },
         });
         if (gen !== this.queryGen || this.store.get().runId !== runId) return;
 
@@ -1021,13 +1165,33 @@ class CanQueryControllerImpl implements CanQueryController {
         const retention = last ? last.retention : this.store.get().retention;
         const newestLoaded = frames.length > 0 ? frames[frames.length - 1].seq : 0;
         const latestAvailable = retention?.latest_seq ?? 0;
+        const nextOlderCursor = trimmed
+          ? frames[0].seq
+          : (backwardScan.nextCursor ?? (frames.length > 0 ? frames[0].seq : null));
+        const hasOlder =
+          trimmed ||
+          Boolean(
+            last &&
+            (last.has_more || (last.scan_limited && last.cursor_seq !== 0)) &&
+            nextOlderCursor !== null &&
+            (retention === null ||
+              retention.oldest_seq === 0 ||
+              nextOlderCursor > retention.oldest_seq),
+          );
+        const hasNewer = forwardHasNewer || (newestLoaded > 0 && newestLoaded < latestAvailable);
+        this.olderCursorSeq = hasOlder ? nextOlderCursor : null;
+        this.newerCursorSeq = hasNewer
+          ? forwardHasNewer && forwardScan.nextCursor !== null
+            ? forwardScan.nextCursor
+            : newestLoaded > 0
+              ? newestLoaded
+              : null
+          : null;
 
         this.patch({
           frames,
-          hasOlder:
-            trimmed ||
-            Boolean(last && (last.has_more || (last.scan_limited && last.cursor_seq !== 0))),
-          hasNewer: newestLoaded > 0 && newestLoaded < latestAvailable,
+          hasOlder,
+          hasNewer,
           loading: false,
           progress: null,
           retention,
@@ -1038,14 +1202,10 @@ class CanQueryControllerImpl implements CanQueryController {
       }
 
       const forwardFrames = queryItemsToLazyFrames(forwardScan.items);
-      const forwardLast = forwardScan.lastResponse;
       const forwardRetention = forwardLast ? forwardLast.retention : this.store.get().retention;
       const firstForwardSeq = forwardFrames.length > 0 ? forwardFrames[0].seq : 0;
       const oldestAvailableBefore =
         forwardRetention && forwardRetention.oldest_seq > 0 ? forwardRetention.oldest_seq : 1;
-      const forwardHasNewer = Boolean(
-        forwardLast && (forwardLast.has_more || forwardLast.scan_limited),
-      );
 
       if (
         beforeBudget > 0 &&
@@ -1068,11 +1228,14 @@ class CanQueryControllerImpl implements CanQueryController {
 
         const beforeScan = await this.runScanLoop(runId, gen, ac.signal, {
           filter: beforeFilter,
+          predicate: activePredicate,
           direction: 'backward',
           beforeSeq: firstForwardSeq,
           pageSize: beforeBudget,
           scanLimitChunks,
+          maxPredicatePages,
           onHop: (partial) => {
+            this.olderCursorSeq = partial.nextCursor;
             if (partial.items.length === 0) return undefined;
             const { frames: boundedBefore } = boundBeforeFrames(partial.items);
             const mergedPartial = mergeFramesAscending(boundedBefore, forwardFrames);
@@ -1092,19 +1255,30 @@ class CanQueryControllerImpl implements CanQueryController {
         const frames = this.trimOldest(merged);
         const beforeLast = beforeScan.lastResponse;
         const retention = beforeLast ? beforeLast.retention : forwardRetention;
-        const oldestLoaded = frames.length > 0 ? frames[0].seq : 0;
         const oldestAvailable = retention && retention.oldest_seq > 0 ? retention.oldest_seq : 1;
+        const nextOlderCursor = trimmedOlder
+          ? frames[0].seq
+          : (beforeScan.nextCursor ?? (frames.length > 0 ? frames[0].seq : null));
+        const hasOlder =
+          trimmedOlder ||
+          (Boolean(
+            beforeLast &&
+            (beforeLast.has_more || (beforeLast.scan_limited && beforeLast.cursor_seq !== 0)),
+          ) &&
+            nextOlderCursor !== null &&
+            nextOlderCursor > oldestAvailable);
+        const hasNewer = trimmedNewer || forwardHasNewer;
+        this.olderCursorSeq = hasOlder ? nextOlderCursor : null;
+        this.newerCursorSeq = hasNewer
+          ? trimmedNewer
+            ? frames[frames.length - 1].seq
+            : (forwardScan.nextCursor ?? (frames.length > 0 ? frames[frames.length - 1].seq : null))
+          : null;
 
         this.patch({
           frames,
-          hasOlder:
-            trimmedOlder ||
-            (Boolean(
-              beforeLast &&
-              (beforeLast.has_more || (beforeLast.scan_limited && beforeLast.cursor_seq !== 0)),
-            ) &&
-              oldestLoaded > oldestAvailable),
-          hasNewer: trimmedNewer || forwardHasNewer,
+          hasOlder,
+          hasNewer,
           loading: false,
           progress: null,
           retention,
@@ -1117,11 +1291,19 @@ class CanQueryControllerImpl implements CanQueryController {
       const trimmed = forwardFrames.length > this.maxWindowRows;
       const frames = this.trimOldest(forwardFrames);
       const oldestLoaded = frames.length > 0 ? frames[0].seq : 0;
+      const hasOlder = oldestLoaded > oldestAvailableBefore;
+      const hasNewer = trimmed || forwardHasNewer;
+      this.olderCursorSeq = hasOlder ? oldestLoaded : null;
+      this.newerCursorSeq = hasNewer
+        ? trimmed
+          ? frames[frames.length - 1].seq
+          : (forwardScan.nextCursor ?? (frames.length > 0 ? frames[frames.length - 1].seq : null))
+        : null;
 
       this.patch({
         frames,
-        hasOlder: oldestLoaded > oldestAvailableBefore,
-        hasNewer: trimmed || forwardHasNewer,
+        hasOlder,
+        hasNewer,
         loading: false,
         progress: null,
         retention: forwardRetention,
@@ -1143,11 +1325,13 @@ class CanQueryControllerImpl implements CanQueryController {
     signal: AbortSignal,
     spec: {
       filter: CanFilterParams;
+      predicate?: CanFramePredicate;
       direction: CanScanDirection;
       afterSeq?: number;
       beforeSeq?: number;
       pageSize: number;
       scanLimitChunks: number;
+      maxPredicatePages: number;
       onHop?: (partial: ScanAccumulation) => Partial<CanQueryState> | void;
     },
   ): Promise<ScanAccumulation> {
@@ -1155,15 +1339,20 @@ class CanQueryControllerImpl implements CanQueryController {
     let afterSeq = spec.afterSeq;
     let beforeSeq = spec.beforeSeq;
     let lastResponse: CanFramesQueryResponse | null = null;
+    let nextCursor: number | null = null;
     let anyRequestedEvicted = false;
     let scannedChunks = 0;
     let skippedChunks = 0;
     let totalChunksInRange = 0;
     let hops = 0;
+    let predicatePages = 0;
 
     while (!signal.aborted && gen === this.queryGen && hops < this.maxScanHops) {
       hops += 1;
-      const remaining = Math.max(1, spec.pageSize - collected.length);
+      const remaining =
+        spec.predicate !== undefined
+          ? spec.pageSize
+          : Math.max(1, spec.pageSize - collected.length);
       const params: CanFramesQueryParams = {
         ...spec.filter,
         direction: spec.direction,
@@ -1175,7 +1364,7 @@ class CanQueryControllerImpl implements CanQueryController {
 
       const resp = await this.client.queryCanFrames(runId, params, { signal });
       if (gen !== this.queryGen || signal.aborted) {
-        return { items: collected, lastResponse, anyRequestedEvicted, cancelled: true };
+        return { items: collected, lastResponse, nextCursor, anyRequestedEvicted, cancelled: true };
       }
 
       lastResponse = resp;
@@ -1189,29 +1378,55 @@ class CanQueryControllerImpl implements CanQueryController {
       }
 
       if (resp.items.length > 0) {
-        if (spec.direction === 'backward') {
-          // Each backward hop returns older items (already ascending); prepend before newer hops.
-          collected.unshift(...resp.items);
-        } else {
-          collected.push(...resp.items);
+        let accepted: readonly CanQueryFrameItem[] = resp.items;
+        if (spec.predicate !== undefined) {
+          const lazyFrames = queryItemsToLazyFrames(resp.items);
+          const filtered: CanQueryFrameItem[] = [];
+          for (let i = 0; i < resp.items.length; i++) {
+            if (spec.predicate(lazyFrames[i])) {
+              filtered.push(resp.items[i]);
+            }
+          }
+          accepted = filtered;
+        }
+        if (accepted.length > 0) {
+          if (spec.direction === 'backward') {
+            // Each backward hop returns older items (already ascending); prepend before newer hops.
+            collected.unshift(...accepted);
+          } else {
+            collected.push(...accepted);
+          }
         }
       }
 
-      const nextCursor = resp.cursor_seq;
+      if (!resp.scan_limited) {
+        predicatePages += 1;
+      }
+
+      const rawCursor =
+        resp.cursor_seq !== null
+          ? resp.cursor_seq
+          : resp.items.length > 0
+            ? spec.direction === 'backward'
+              ? resp.items[0].seq
+              : resp.items[resp.items.length - 1].seq
+            : null;
+      const hasMoreAfterHop = resp.has_more || (resp.scan_limited && resp.cursor_seq !== 0);
+      nextCursor = hasMoreAfterHop && rawCursor !== null && rawCursor >= 1 ? rawCursor : null;
+
       const cursorAdvances =
         spec.direction === 'backward'
-          ? nextCursor !== null &&
-            nextCursor >= 1 &&
-            (beforeSeq === undefined || nextCursor < beforeSeq)
-          : nextCursor !== null &&
-            nextCursor >= 1 &&
-            (afterSeq === undefined || nextCursor > afterSeq);
+          ? nextCursor !== null && (beforeSeq === undefined || nextCursor < beforeSeq)
+          : nextCursor !== null && (afterSeq === undefined || nextCursor > afterSeq);
 
       const shouldContinue =
-        resp.scan_limited &&
+        (resp.scan_limited || (spec.predicate !== undefined && resp.has_more)) &&
         cursorAdvances &&
         collected.length < spec.pageSize &&
-        hops < this.maxScanHops;
+        hops < this.maxScanHops &&
+        (spec.predicate === undefined ||
+          resp.scan_limited ||
+          predicatePages < spec.maxPredicatePages);
 
       if (!shouldContinue) {
         break;
@@ -1226,6 +1441,7 @@ class CanQueryControllerImpl implements CanQueryController {
       const partialUpdate = spec.onHop?.({
         items: collected,
         lastResponse,
+        nextCursor,
         anyRequestedEvicted,
         cancelled: false,
       });
@@ -1248,6 +1464,7 @@ class CanQueryControllerImpl implements CanQueryController {
     return {
       items: collected,
       lastResponse,
+      nextCursor,
       anyRequestedEvicted,
       cancelled: signal.aborted,
     };
