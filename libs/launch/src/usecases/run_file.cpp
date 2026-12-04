@@ -554,8 +554,13 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         }
     }
     report.run = runner.run(server);
+    if (!report.run->setup.error.empty())
+    {
+        runner.discard_timeline();
+        report.run->scenario.timeline.clear();
+    }
     report.findings = runner::assess_run(*report.run);
-    if (runner.timeline_open())
+    if (report.run->setup.error.empty() && runner.timeline_open())
     {
         // run --timeline: the file is made here, of the plan and of what the run left (the
         // scenario's result and the record its engine filled); the Runner only writes the text

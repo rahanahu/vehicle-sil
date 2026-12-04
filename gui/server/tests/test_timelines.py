@@ -1064,6 +1064,52 @@ def test_timelines_sidecar_ownership_unrecorded_and_failure_modes() -> None:
         _write_minimal_canlog(c2, [(9_000_000, 0, 0x999, 2, b"\x99\x88")])
         with pytest.raises(CanLogError, match="mismatched CAN log sidecar"):
             timelines.query_can_log("run-2", "summary")
+
+        # 3. BF-2: Empty "can_log": {}, malformed oldest_ms, and non-object "can_log" MUST raise
+        #    CanLogError (never attach foreign .canlog and never escape RunManager as ValueError/TypeError).
+        from vehicle_sil_gui.refusal import Refused
+        from vehicle_sil_gui.run_manager import RunManager
+
+        class _FakeRM:
+            def __init__(self, tl_store: Timelines) -> None:
+                self.timelines = tl_store
+
+            def _find_run_by_id(self, run_id: str):
+                return None
+
+            _query_inline_timeline = staticmethod(RunManager._query_inline_timeline)
+            _is_missing_timeline_error = staticmethod(RunManager._is_missing_timeline_error)
+
+        rm = _FakeRM(timelines)
+        base_contract = _can_log_contract_for(c2, [(9_000_000, 0, 0x999, 2, b"\x99\x88")])
+        for label, bad_cl in (
+            ("empty", {}),
+            ("bad_oldest_ms", dict(base_contract, oldest_ms="corrupt-not-float")),
+            ("bool_total", dict(base_contract, total_frames=True)),
+            ("non_dict", "bad-can-log"),
+        ):
+            p_bad = timelines.new_file()
+            c_foreign = can_log_path_for(p_bad)
+            _write_minimal_canlog(c_foreign, [(1_000_000, 0, 0x777, 2, b"\xCA\xFE")])
+            p_bad.write_text(json.dumps({"vehicle_sil_timeline": 2, "can_log": bad_cl}) + "\n", encoding="utf-8")
+            rid = f"run-bad-{label}"
+            assert timelines.finish(rid, p_bad, True, "bad.yaml") is True
+            with pytest.raises(CanLogError):
+                timelines.query_can_log(rid, "summary")
+            with pytest.raises(Refused) as exc_info:
+                asyncio.run(
+                    RunManager._query_can_run(
+                        rm, rid, op="summary", rpc_method=None, params={}, from_trace=lambda *_: {}
+                    )
+                )
+            assert exc_info.value.status == 500 and exc_info.value.code == "internal"
+
+        # 4. finish(..., usable=False) must not delete a sibling .canlog owned by another run_id.
+        p_shared = timelines.new_file()
+        c_shared = _write_timeline_with_canlog(p_shared, [(3_000_000, 0, 0x333, 2, b"\xAA\xBB")])
+        assert timelines.finish("run-owner", p_shared, True, "owner.yaml") is True
+        assert timelines.finish("run-other-failed", p_shared, False, "other.yaml") is False
+        assert c_shared.exists(), "unusable finish for another run_id must not delete an owned sidecar"
     finally:
         timelines.remove_all()
 

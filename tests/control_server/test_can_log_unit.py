@@ -2023,14 +2023,26 @@ class CanLogUnitTest(unittest.TestCase):
                 [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
                 write_footer=False,
             )
+            minimal_valid_contract = {
+                "format": 1,
+                "max_bytes": 67_108_864,
+                "total_frames": 1,
+                "retained_frames": 1,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 1,
+                "oldest_ms": 1.0,
+                "latest_ms": 1.0,
+            }
             with self.assertRaisesRegex(CanLogError, "incomplete or corrupted CAN log sidecar"):
-                open_and_verify_can_log(p_unclean, {"format": 1, "total_frames": 1})
+                open_and_verify_can_log(p_unclean, minimal_valid_contract)
 
             # Missing sidecar rejected with distinct message
             with self.assertRaisesRegex(CanLogError, "missing sibling CAN log sidecar"):
-                open_and_verify_can_log(tmp_dir / "missing.canlog", {"format": 1})
+                open_and_verify_can_log(tmp_dir / "missing.canlog", minimal_valid_contract)
 
-            # Mismatched bytes / sha256 / retention fields rejected with distinct message
+            # Mismatched bytes / sha256 / retention fields & malformed contracts rejected with CanLogError
             with CanLogReader(p_a) as r_b:
                 ret_b = r_b.summary()["retention"]
                 good_contract = {
@@ -2042,10 +2054,28 @@ class CanLogUnitTest(unittest.TestCase):
                     "untimed_dropped": ret_b["untimed_dropped"],
                     "oldest_seq": ret_b["oldest_seq"],
                     "latest_seq": ret_b["latest_seq"],
+                    "oldest_ms": ret_b["oldest_ms"],
+                    "latest_ms": ret_b["latest_ms"],
                     "bytes": len(raw_b),
                     "sha256": sha_b,
                 }
                 verify_can_log_contract(r_b, good_contract)
+                # Empty / partial / wrong-typed contracts must raise CanLogError (never ValueError/TypeError or pass!)
+                for bad_contract in (
+                    {},
+                    "not-a-dict",
+                    {k: v for k, v in good_contract.items() if k != "format"},
+                    {k: v for k, v in good_contract.items() if k != "oldest_ms"},
+                    dict(good_contract, oldest_ms="corrupt-not-float"),
+                    dict(good_contract, latest_ms=float("nan")),
+                    dict(good_contract, oldest_ms=True),
+                    dict(good_contract, format=True),
+                    dict(good_contract, total_frames=False),
+                    dict(good_contract, bytes=None),
+                    dict(good_contract, sha256=None),
+                ):
+                    with self.assertRaises(CanLogError, msg=f"expected CanLogError for {bad_contract!r}"):
+                        verify_can_log_contract(r_b, bad_contract)
                 for bad_field, bad_val in (
                     ("bytes", len(raw_b) + 1),
                     ("sha256", "0" * 64),

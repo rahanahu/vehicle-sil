@@ -96,15 +96,22 @@ inline constexpr std::size_t kDefaultCanLatestMaxKeys = 4096;
 /// Lowercase 64-character hexadecimal FIPS 180-4 SHA-256 over the exact bytes of `data`.
 [[nodiscard]] std::string can_log_sha256_hex(std::span<const std::uint8_t> data);
 
-/// Result of atomically writing a `.canlog` file via a unique sibling staging file.
+/// Result of staging or atomically writing a `.canlog` file via a unique sibling staging file.
 struct CanLogWriteResult
 {
     std::string error{};
     std::uint64_t bytes = 0;
-    std::string sha256{}; ///< 64 lowercase hex chars on success; empty on error
+    std::string sha256{};                ///< 64 lowercase hex chars on success; empty on error
+    std::filesystem::path staging_path{}; ///< non-empty only for `stage_file()` until committed/removed
 
     [[nodiscard]] bool ok() const noexcept { return error.empty(); }
 };
+
+/// Atomically replaces `target_path` with `staging_path` without truncating any existing target in
+/// place (preserving open readers under POSIX unlink/rename and Windows `FileRenameInfoEx` /
+/// `FILE_SHARE_DELETE`). Returns an empty string on success, or an error description on failure.
+[[nodiscard]] std::string atomic_replace_file(const std::filesystem::path& staging_path,
+                                              const std::filesystem::path& target_path);
 
 // ---- file identity -----------------------------------------------------------------------------
 
@@ -477,6 +484,14 @@ public:
     /// Takes a lock-free immutable chunk snapshot (applying optional `cutoff` outside `mutex_`
     /// when needed after copying chunk handles).
     [[nodiscard]] CanRingSnapshot snapshot(std::optional<CanCutoff> cutoff = std::nullopt) const;
+
+    /// Writes the retained chunks (with optional cutoff) to a unique sibling staging file in
+    /// `path.parent_path()`, computes exact byte size and SHA-256 while writing, flushes and closes
+    /// it, and returns `{error, bytes, sha256, staging_path}` WITHOUT replacing `path` yet. The
+    /// caller is responsible for committing via `atomic_replace_file(res.staging_path, path)` or
+    /// removing `res.staging_path` on abort.
+    [[nodiscard]] CanLogWriteResult stage_file(const std::filesystem::path& path,
+                                               std::optional<CanCutoff> cutoff = std::nullopt) const;
 
     /// Atomically writes the retained chunks (with optional cutoff) to a unique sibling staging
     /// file in `path.parent_path()`, computes exact byte size and SHA-256 while writing, flushes

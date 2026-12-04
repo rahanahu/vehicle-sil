@@ -86,10 +86,15 @@ public:
     /// the outcome: OutcomeScenario::timeline_error), else "".
     std::string write_timeline(const std::string& text);
 
-    /// run --timeline --record-can: atomically writes the binary `.canlog` sidecar file prepared in
-    /// prepare() and returns `{error, bytes, sha256}`. Returns an empty result (`ok() == true`,
-    /// `sha256.empty()`) when no `.canlog` sidecar was prepared.
+    /// run --timeline --record-can: stages the binary `.canlog` sidecar file prepared in prepare()
+    /// and returns `{error, bytes, sha256}` (committed atomically inside `write_timeline()` before
+    /// replacing the timeline JSON). Returns an empty result (`ok() == true`, `sha256.empty()`)
+    /// when no `.canlog` sidecar was prepared or `outcome.scenario.can_log` is null.
     [[nodiscard]] can_log::CanLogWriteResult write_can_log();
+
+    /// Discards any open timeline handle and staging files without modifying target paths,
+    /// clearing `outcome_.scenario.timeline`. Used on setup failures (exit code 3).
+    void discard_timeline();
 
 private:
     std::unique_ptr<RunnerImpl> impl_; ///< never null

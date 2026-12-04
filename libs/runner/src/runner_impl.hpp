@@ -61,6 +61,7 @@ public:
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const { return can_log_; }
     std::string write_timeline(const std::string& text);
     [[nodiscard]] can_log::CanLogWriteResult write_can_log();
+    void discard_timeline();
 
 private:
     /// run --timeline: opens the timeline file, before anything starts. false (with
@@ -105,6 +106,7 @@ private:
     std::filesystem::path timeline_staging_path_{}; ///< unique sibling staging file when writing a regular timeline file
     bool timeline_direct_ = false;                  ///< true for non-regular targets (e.g. /dev/null, /dev/full)
     std::filesystem::path canlog_path_{};           ///< sibling .canlog path when --timeline and --record-can are set
+    std::filesystem::path canlog_staging_path_{};   ///< staged .canlog temp file awaiting commit in write_timeline()
     bool canlog_prepared_ = false;                  ///< true when parent-dir writability for canlog_path_ was verified
     std::shared_ptr<can_log::CanRingLog> can_log_{}; ///< single source of truth CAN ring buffer when record_can is true
     static constexpr std::chrono::milliseconds kCloseMargin{5000};

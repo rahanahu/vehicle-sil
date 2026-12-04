@@ -53,7 +53,7 @@ public:
         }
     }
 
-    [[nodiscard]] std::string finalize_hex() noexcept
+    [[nodiscard]] std::string finalize_hex()
     {
         std::array<std::uint8_t, 64> tail{};
         if (buf_len_ > 0)

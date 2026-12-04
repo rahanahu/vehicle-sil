@@ -1550,8 +1550,10 @@ void timeline_can(const Options& o)
                     require(contains(runCText, "    \"bytes\": " + std::to_string(rawC.size()) + ",\n"),
                             "Run C can_log.bytes matches Run C .canlog size");
 
-                    // C9b: Failed/aborted overwrite (e.g. bad scenario file) must preserve pre-existing
-                    // timeline.json + .canlog intact and leave zero staging temp files behind.
+                    // C9b: Failed/aborted overwrite (both check failure and post-open_timeline [setup]
+                    // failure with exit code 3) must preserve pre-existing timeline.json + .canlog intact,
+                    // report "timeline": null in JSON, emit no orphan .canlog on a fresh path, and leave
+                    // zero staging temp files behind.
                     const Captured aborted = launch(
                         o,
                         {"run", "simulation.yaml", "--scenario", "does_not_exist.yaml",
@@ -1560,11 +1562,78 @@ void timeline_can(const Options& o)
                         exDir);
                     require(aborted.exit_code != 0, "C9b bad scenario must fail");
                     require(read_text(reuseTl) == runCText, "C9b failed run must preserve existing timeline.json");
-                    std::ifstream inAfterAbort(reuseCanlog, std::ios::binary);
-                    const std::string rawAfterAbort((std::istreambuf_iterator<char>(inAfterAbort)),
-                                                    std::istreambuf_iterator<char>());
-                    inAfterAbort.close();
-                    require(rawAfterAbort == rawC, "C9b failed run must preserve existing .canlog");
+                    {
+                        std::ifstream inAfterAbort(reuseCanlog, std::ios::binary);
+                        const std::string rawAfterAbort((std::istreambuf_iterator<char>(inAfterAbort)),
+                                                        std::istreambuf_iterator<char>());
+                        require(rawAfterAbort == rawC, "C9b failed run must preserve existing .canlog");
+                    }
+
+                    const Captured setupFail = launch(
+                        o,
+                        {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                         "--external-registry", "silkit://127.0.0.1:1",
+                         "--record-can", "--json",
+                         "--timeline", vehicle_sil::process::utf8_from_path(reuseTl)},
+                        exDir);
+                    expect_code(setupFail, 3, "C9b post-open_timeline [setup] failure");
+                    require(contains(setupFail.standard_output, "\"timeline\": null"),
+                            "C9b [setup] failure JSON must report timeline: null");
+                    require(read_text(reuseTl) == runCText,
+                            "C9b [setup] failure must preserve pre-existing timeline.json");
+                    {
+                        std::ifstream inAfterSetup(reuseCanlog, std::ios::binary);
+                        const std::string rawAfterSetup((std::istreambuf_iterator<char>(inAfterSetup)),
+                                                        std::istreambuf_iterator<char>());
+                        require(rawAfterSetup == rawC,
+                                "C9b [setup] failure must preserve pre-existing .canlog");
+                    }
+
+                    const fs::path freshSetupTl = evictDir / "setup_fail_fresh.timeline.json";
+                    const fs::path freshSetupCanlog = evictDir / "setup_fail_fresh.timeline.canlog";
+                    const Captured setupFailFresh = launch(
+                        o,
+                        {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                         "--external-registry", "silkit://127.0.0.1:1",
+                         "--record-can", "--json",
+                         "--timeline", vehicle_sil::process::utf8_from_path(freshSetupTl)},
+                        exDir);
+                    expect_code(setupFailFresh, 3, "C9b fresh-path [setup] failure");
+                    require(contains(setupFailFresh.standard_output, "\"timeline\": null"),
+                            "C9b fresh-path [setup] failure JSON must report timeline: null");
+                    require(!fs::exists(freshSetupTl),
+                            "C9b fresh-path [setup] failure must not create timeline.json");
+                    require(!fs::exists(freshSetupCanlog),
+                            "C9b fresh-path [setup] failure must not create orphan .canlog");
+
+#ifndef _WIN32
+                    // Symlink timeline.json -> /dev/full: write_timeline() fails before committing staged
+                    // .canlog, so any pre-existing sibling .canlog is preserved untouched.
+                    if (fs::exists("/dev/full"))
+                    {
+                        const fs::path fullLink = evictDir / "full_sym.timeline.json";
+                        const fs::path fullCanlog = evictDir / "full_sym.timeline.canlog";
+                        fs::create_symlink("/dev/full", fullLink);
+                        {
+                            std::ofstream seed(fullCanlog, std::ios::binary | std::ios::trunc);
+                            seed.write(rawC.data(), static_cast<std::streamsize>(rawC.size()));
+                        }
+                        const Captured fullRun = launch(
+                            o,
+                            {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                             "--record-can",
+                             "--timeline", vehicle_sil::process::utf8_from_path(fullLink)},
+                            exDir);
+                        require(contains(fullRun.standard_output, "[timeline-write]"),
+                                "C9b /dev/full symlink run must report timeline-write");
+                        std::ifstream inFull(fullCanlog, std::ios::binary);
+                        const std::string rawAfterFull((std::istreambuf_iterator<char>(inFull)),
+                                                       std::istreambuf_iterator<char>());
+                        require(rawAfterFull == rawC,
+                                "C9b /dev/full write_timeline failure must not clobber pre-existing .canlog");
+                        fs::remove(fullLink);
+                    }
+#endif
 
                     // C9c: Determinism across distinct output paths: identical runs to two different paths
                     // produce byte-for-byte identical timeline.json (including can_log.bytes & sha256) and .canlog.

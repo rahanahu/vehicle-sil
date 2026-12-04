@@ -142,19 +142,26 @@ def _clone_latest_result(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _read_can_log_contract(timeline_path: Path) -> dict[str, Any] | None:
-    """Read the optional top-level ``can_log`` ownership contract from ``timeline_path`` (stdlib-only)."""
+def _read_can_log_contract(timeline_path: Path) -> Any:
+    """Read the optional top-level ``can_log`` ownership contract from ``timeline_path`` (stdlib-only).
+
+    Returns ``None`` when ``can_log`` is absent or ``null`` (or unreadable), ``dict(raw)`` for an
+    object, or the raw non-null value so ``verify_can_log_contract`` rejects malformed types with
+    ``CanLogError`` instead of silently ignoring them.
+    """
     try:
         with open(timeline_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or "can_log" not in data:
         return None
-    raw = data.get("can_log")
+    raw = data["can_log"]
+    if raw is None:
+        return None
     if isinstance(raw, dict):
         return dict(raw)
-    return None
+    return raw
 
 
 class _CanLogSpec:
@@ -294,8 +301,9 @@ class Timelines:
                 self._detach_reader_locked(key, to_close)
                 prev_spec = self._can_logs.pop(key, None)
                 to_remove.append(path)
-                if (prev_spec is not None and prev_spec.path == sidecar) or (
-                    self.directory is not None and path.parent == self.directory
+                if not any(s.path == sidecar for s in self._can_logs.values()) and (
+                    (prev_spec is not None and prev_spec.path == sidecar)
+                    or (self.directory is not None and path.parent == self.directory)
                 ):
                     to_remove.append(sidecar)
             else:

@@ -2011,7 +2011,11 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             tl_doc = _minimal_timeline(
                 recorded_to_ms=300,
                 can_frames=[{"at_ms": 270.0, "network": "AUX_CAN", "id": 0x123, "extended": False, "dlc": 4, "data": "0D010203"}],
-                can_log={"format": 1, "max_bytes": 67108864, "total_frames": 270, "retained_frames": 270, "dropped_frames": 0, "untimed_dropped": 0, "chunk_count": 270},
+                can_log={
+                    "format": 1, "max_bytes": 67108864, "total_frames": 270, "retained_frames": 270,
+                    "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 270,
+                    "oldest_ms": 1.0, "latest_ms": 270.0, "chunk_count": 270,
+                },
             )
             tl_a_path.write_text(json.dumps(tl_doc), encoding="utf-8")
 
@@ -2099,7 +2103,11 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                     _minimal_timeline(
                         recorded_to_ms=100,
                         can_frames=[],
-                        can_log={"format": 1, "max_bytes": 1024, "total_frames": 21, "retained_frames": 1, "dropped_frames": 20, "untimed_dropped": 0, "chunk_count": 1},
+                        can_log={
+                            "format": 1, "max_bytes": 1024, "total_frames": 21, "retained_frames": 1,
+                            "dropped_frames": 20, "untimed_dropped": 0, "oldest_seq": 21, "latest_seq": 21,
+                            "oldest_ms": 50.0, "latest_ms": 50.0, "chunk_count": 1,
+                        },
                     )
                 ),
                 encoding="utf-8",
@@ -2137,7 +2145,11 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                     _minimal_timeline(
                         recorded_to_ms=100,
                         can_frames=[],
-                        can_log={"format": 1, "max_bytes": 600, "total_frames": 80, "retained_frames": 1, "dropped_frames": 77, "untimed_dropped": 0, "chunk_count": 1},
+                        can_log={
+                            "format": 1, "max_bytes": 600, "total_frames": 80, "retained_frames": 1,
+                            "dropped_frames": 77, "untimed_dropped": 0, "oldest_seq": 78, "latest_seq": 78,
+                            "oldest_ms": 0.0, "latest_ms": 0.0, "chunk_count": 1,
+                        },
                     )
                 ),
                 encoding="utf-8",
@@ -2155,7 +2167,11 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 {"at_ms": 40.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "02"},
             ],
             limits={"points_per_series": 100000, "points_total": 1000000, "dropped": [], "can_dropped": []},
-            can_log={"format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50, "dropped_frames": 0, "untimed_dropped": 0},
+            can_log={
+                "format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50,
+                "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 50,
+                "oldest_ms": 10.0, "latest_ms": 40.0,
+            },
         )
         ho_tl = Timeline.from_dict(ho_doc)
         self.assertTrue(ho_tl.summary()["can"]["complete"])
@@ -2168,7 +2184,11 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             recorded_to_ms=50,
             can_frames=[{"at_ms": 10.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "01"}],
             limits={"points_per_series": 100000, "points_total": 1000000, "dropped": []},
-            can_log={"format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50, "dropped_frames": 0, "untimed_dropped": 0},
+            can_log={
+                "format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50,
+                "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 50,
+                "oldest_ms": 10.0, "latest_ms": 40.0,
+            },
         )
         synth_tl = Timeline.from_dict(synth_doc)
         self.assertFalse(synth_tl.summary()["can"]["complete"])
@@ -2267,17 +2287,23 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             self.assertIsNone(in_mem.can_log_path)
             self.assertEqual(in_mem.can_log["sha256"], raw_sha)  # type: ignore[index]
 
-            for bad_field, bad_val in (
-                ("bytes", -1),
-                ("bytes", True),
-                ("bytes", "100"),
-                ("sha256", "not-hex"),
-                ("sha256", raw_sha.upper()),
-                ("sha256", "a" * 63),
+            for bad_cl in (
+                {},
+                {k: v for k, v in good_contract.items() if k != "format"},
+                {k: v for k, v in good_contract.items() if k != "oldest_ms"},
+                dict(good_contract, bytes=-1),
+                dict(good_contract, bytes=True),
+                dict(good_contract, bytes="100"),
+                dict(good_contract, bytes=None),
+                dict(good_contract, sha256="not-hex"),
+                dict(good_contract, sha256=raw_sha.upper()),
+                dict(good_contract, sha256="a" * 63),
+                dict(good_contract, sha256=None),
+                dict(good_contract, oldest_ms="corrupt-not-float"),
+                dict(good_contract, latest_ms=True),
+                dict(good_contract, total_frames=False),
             ):
-                bad_cl = dict(good_contract)
-                bad_cl[bad_field] = bad_val
-                with self.assertRaises(TimelineError, msg=f"expected TimelineError for {bad_field}={bad_val!r}"):
+                with self.assertRaises(TimelineError, msg=f"expected TimelineError for {bad_cl!r}"):
                     Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, can_log=bad_cl))
 
             # 5. Valid sidecar attachment succeeds, while mismatched / incomplete / missing sidecars raise distinct errors.
@@ -2316,11 +2342,12 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
                     tl_corrupt.can_frames()
 
-            # Missing sidecar
+            # Missing sidecar (must not expose raw FileNotFoundError as __cause__)
             canlog_path.unlink()
             with Timeline.load(tl_path) as tl_missing:
-                with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar"):
+                with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar") as cm:
                     tl_missing.can_frames()
+                self.assertIsNone(cm.exception.__cause__)
 
 
 class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):

@@ -1245,7 +1245,7 @@ public:
 
     [[nodiscard]] const std::filesystem::path& staging_path() const noexcept { return staging_path_; }
     [[nodiscard]] std::uint64_t bytes_written() const noexcept { return bytes_written_; }
-    [[nodiscard]] std::string finalize_sha256_hex() noexcept { return hasher_.finalize_hex(); }
+    [[nodiscard]] std::string finalize_sha256_hex() { return hasher_.finalize_hex(); }
 
     void disarm() noexcept { staging_path_.clear(); }
 
@@ -1326,11 +1326,13 @@ private:
     std::string error_{};
 };
 
-std::string atomic_replace_file(const std::filesystem::path& staging, const std::filesystem::path& target)
+std::string atomic_replace_file_impl(const std::filesystem::path& staging, const std::filesystem::path& target)
 {
 #ifdef _WIN32
     // Prefer Win10+ FileRenameInfoEx with POSIX_SEMANTICS so atomic replacement succeeds even when
     // another reader holds `target` open with FILE_SHARE_DELETE, without touching the old file's data.
+    // Normalize `target` to a preferred backslash absolute path because FileRenameInfoEx rejects
+    // forward slashes (ERROR_INVALID_PARAMETER) and non-qualified relative paths with RootDirectory=null.
     struct RenameInfoExLayout
     {
         DWORD Flags;
@@ -1338,7 +1340,14 @@ std::string atomic_replace_file(const std::filesystem::path& staging, const std:
         DWORD FileNameLength;
         WCHAR FileName[1];
     };
-    const std::wstring dst = target.native();
+    std::error_code abs_ec;
+    std::filesystem::path normalized = std::filesystem::absolute(target, abs_ec);
+    if (abs_ec || normalized.empty())
+    {
+        normalized = target;
+    }
+    normalized.make_preferred();
+    const std::wstring dst = normalized.native();
     const HANDLE h = ::CreateFileW(staging.c_str(), DELETE | SYNCHRONIZE,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                    FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1359,7 +1368,7 @@ std::string atomic_replace_file(const std::filesystem::path& staging, const std:
             return {};
         }
     }
-    if (::MoveFileExW(staging.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+    if (::MoveFileExW(staging.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
     {
         return {};
     }
@@ -1367,25 +1376,25 @@ std::string atomic_replace_file(const std::filesystem::path& staging, const std:
     if (err == ERROR_ACCESS_DENIED)
     {
         // Fallback for open FILE_SHARE_DELETE handles on volumes lacking FileRenameInfoEx.
-        std::filesystem::path displaced = target;
+        std::filesystem::path displaced = normalized;
         displaced += ".displaced-" + make_staging_nonce() + ".tmp";
-        if (::MoveFileExW(target.c_str(), displaced.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+        if (::MoveFileExW(dst.c_str(), displaced.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
         {
-            if (::MoveFileExW(staging.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+            if (::MoveFileExW(staging.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
             {
                 static_cast<void>(::DeleteFileW(displaced.c_str()));
                 return {};
             }
             const DWORD err2 = ::GetLastError();
-            static_cast<void>(::MoveFileExW(displaced.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING));
-            return "replacing CAN log file failed (Windows error " + std::to_string(err2) + ")";
+            static_cast<void>(::MoveFileExW(displaced.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING));
+            return "replacing file failed (Windows error " + std::to_string(err2) + ")";
         }
     }
-    return "replacing CAN log file failed (Windows error " + std::to_string(err) + ")";
+    return "replacing file failed (Windows error " + std::to_string(err) + ")";
 #else
     if (::rename(staging.c_str(), target.c_str()) != 0)
     {
-        return std::string("replacing CAN log file failed (") + std::strerror(errno) + ")";
+        return std::string("replacing file failed (") + std::strerror(errno) + ")";
     }
     return {};
 #endif
@@ -2233,8 +2242,12 @@ CanRingSnapshot CanRingLog::snapshot(std::optional<CanCutoff> cutoff) const
     return take_snapshot_locked(cutoff);
 }
 
-CanLogWriteResult CanRingLog::write_file_atomic(const std::filesystem::path& path,
-                                                std::optional<CanCutoff> cutoff) const
+std::string atomic_replace_file(const std::filesystem::path& staging_path, const std::filesystem::path& target_path)
+{
+    return atomic_replace_file_impl(staging_path, target_path);
+}
+
+CanLogWriteResult CanRingLog::stage_file(const std::filesystem::path& path, std::optional<CanCutoff> cutoff) const
 {
     CanLogWriteResult result;
     if (path.empty())
@@ -2286,15 +2299,32 @@ CanLogWriteResult CanRingLog::write_file_atomic(const std::filesystem::path& pat
         result.error = write_err;
         return result;
     }
-    if (const std::string replace_err = atomic_replace_file(writer.staging_path(), path); !replace_err.empty())
-    {
-        writer.abort_cleanup();
-        result.error = replace_err;
-        return result;
-    }
+    result.staging_path = writer.staging_path();
     writer.disarm();
     result.bytes = writer.bytes_written();
     result.sha256 = writer.finalize_sha256_hex();
+    return result;
+}
+
+CanLogWriteResult CanRingLog::write_file_atomic(const std::filesystem::path& path,
+                                                std::optional<CanCutoff> cutoff) const
+{
+    CanLogWriteResult result = stage_file(path, cutoff);
+    if (!result.ok())
+    {
+        return result;
+    }
+    if (const std::string replace_err = atomic_replace_file(result.staging_path, path); !replace_err.empty())
+    {
+        std::error_code ignored;
+        std::filesystem::remove(result.staging_path, ignored);
+        result.staging_path.clear();
+        result.bytes = 0;
+        result.sha256.clear();
+        result.error = replace_err;
+        return result;
+    }
+    result.staging_path.clear();
     return result;
 }
 
