@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "run_recorder.hpp"
 
+#include "vehicle_sil/scenario/can_log.hpp"
+
 #include <silkit/services/orchestration/string_utils.hpp>
 
 #include <algorithm>
@@ -181,10 +183,10 @@ void RunRecorder::finish(SimulationController& controller, const WatchResult& wa
     }
     consume(std::move(remaining));
     consume_events(std::move(remaining_events));
-    const std::shared_ptr<scenario::CanRingLog> ring = can_recorder_.ring_log();
+    const std::shared_ptr<can_log::CanRingLog> ring = can_recorder_.ring_log();
     if (ring && record_->can_enabled())
     {
-        const scenario::CanSummaryResult sum = ring->summary();
+        const can_log::CanSummaryResult sum = ring->summary();
         if (sum.retention.latest_at_ns)
         {
             const SimTime latest = SimTime{SimDuration{*sum.retention.latest_at_ns}};
@@ -199,12 +201,12 @@ void RunRecorder::finish(SimulationController& controller, const WatchResult& wa
     }
     if (ring && record_->can_enabled())
     {
-        std::optional<scenario::CanCutoff> cutoff;
+        std::optional<can_log::CanCutoff> cutoff;
         if (to)
         {
-            cutoff = scenario::CanCutoff{.max_at_ns = to_ns(*to)};
+            cutoff = can_log::CanCutoff{.max_at_ns = to_ns(*to)};
         }
-        ring->populate_timeline_preview(*record_, cutoff);
+        scenario::populate_timeline_preview(*ring, *record_, cutoff);
     }
     record_->close(to);
     outcome.scenario.timeline_record = record_;

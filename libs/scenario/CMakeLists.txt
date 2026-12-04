@@ -32,6 +32,8 @@ add_library(vehicle_sil_scenario STATIC
 )
 add_library(vehicle_sil::scenario ALIAS vehicle_sil_scenario)
 target_include_directories(vehicle_sil_scenario PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+# Standalone binary CAN ring buffer and .canlog v1 codec (timeline preview reflection).
+target_link_libraries(vehicle_sil_scenario PUBLIC vehicle_sil::can_log)
 # The configuration (the scenario is read against it) and the check that scenario_check.hpp extends.
 target_link_libraries(vehicle_sil_scenario PUBLIC vehicle_sil::config)
 # The public headers include control's (hub.hpp, agent.hpp, variable_map.hpp); no SIL Kit.

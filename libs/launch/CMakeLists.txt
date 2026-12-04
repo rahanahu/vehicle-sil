@@ -42,7 +42,7 @@ target_include_directories(vehicle_sil_launch_lib PRIVATE ${CMAKE_CURRENT_SOURCE
 # The run (vehicle_sil/runner/...: the plan, the controls, the events, the outcome), the configuration
 # and its check (vehicle_sil/config/...) and the scenario (vehicle_sil/scenario/...), which the public
 # headers include. The runner brings control and the simulation time with it.
-target_link_libraries(vehicle_sil_launch_lib PUBLIC vehicle_sil::runner vehicle_sil::scenario vehicle_sil::config)
+target_link_libraries(vehicle_sil_launch_lib PUBLIC vehicle_sil::can_log vehicle_sil::runner vehicle_sil::scenario vehicle_sil::config)
 # The process headers: events.hpp, a public header, includes process.hpp (child_process.hpp and paths.hpp
 # are used by the probe, the test and the output).
 target_link_libraries(vehicle_sil_launch_lib PUBLIC vehicle_sil::process)

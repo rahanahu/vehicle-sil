@@ -1219,10 +1219,10 @@ std::string format_timeline_json(const TimelineInput& input)
     write_limits(w, input, include_events, include_can);
     if (include_can && input.can_log != nullptr)
     {
-        const scenario::CanSummaryResult summary = input.can_log->summary();
-        const scenario::CanRetention& r = summary.retention;
+        const can_log::CanSummaryResult summary = input.can_log->summary();
+        const can_log::CanRetention& r = summary.retention;
         w.begin_object("can_log");
-        w.integer("format", static_cast<std::int64_t>(scenario::kCanLogFormatVersion));
+        w.integer("format", static_cast<std::int64_t>(can_log::kCanLogFormatVersion));
         w.unsigned_integer("max_bytes", r.max_bytes);
         w.unsigned_integer("total_frames", r.total_frames);
         w.unsigned_integer("retained_frames", r.retained_frames);

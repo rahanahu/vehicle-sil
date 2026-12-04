@@ -51,6 +51,7 @@ vehicle-sil/
 ├── libs/lin/         vehicle_sil::lin    LIN master and slave (schedule tables, frame transmission and reception, diagnostic frames, sleep/wakeup), LIN port abstraction, in-process virtual LIN bus (independent of SIL Kit and J1939)
 ├── libs/lin_silkit/  vehicle_sil::lin_silkit  SIL Kit implementation of the vehicle_sil::lin port (virtual time)
 ├── libs/can/         vehicle_sil::can    Backend-independent CAN foundation (frames, ports, host on top of vehicle_sil::step, virtual bus; independent of SIL Kit)
+├── libs/can_log/     vehicle_sil::can_log  Byte-budgeted CAN ring buffer (CanRingLog), .canlog v1 binary codec, OS-handle-pinned offline reader (CanLogFileReader), and query/bucket/stats/diff engines (pure: depends only on vehicle_sil::sim_base and standard library; internal)
 ├── libs/can_silkit/  vehicle_sil::can_silkit  SIL Kit implementation of the vehicle_sil::can port (virtual time and real time)
 ├── libs/can_netsim/  vehicle_sil::can_netsim  Simple CAN Network Simulator (SIL Kit Network Simulator API)
 ├── libs/eth/         vehicle_sil::eth    Foundation for raw Ethernet frames (frames, ports, channel on top of vehicle_sil::step, virtual network; independent of SIL Kit)

@@ -57,7 +57,7 @@ public:
     void publish_findings(bool final) { notes_.publish_findings(outcome_, final); }
     [[nodiscard]] const RunPlan& plan() const { return plan_; }
     [[nodiscard]] bool timeline_open() const { return timeline_file_.is_open(); }
-    [[nodiscard]] std::shared_ptr<scenario::CanRingLog> can_log() const { return can_log_; }
+    [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const { return can_log_; }
     std::string write_timeline(const std::string& text);
     std::string write_can_log();
 
@@ -103,7 +103,7 @@ private:
     std::ofstream timeline_file_; ///< run --timeline: open from open_timeline() to write_timeline(); the main thread's
     std::filesystem::path canlog_path_{}; ///< sibling .canlog path when --timeline and --record-can are set
     std::ofstream canlog_file_;           ///< pre-opened in open_timeline() for fail-fast unwritable-disk check
-    std::shared_ptr<scenario::CanRingLog> can_log_{}; ///< single source of truth CAN ring buffer when record_can is true
+    std::shared_ptr<can_log::CanRingLog> can_log_{}; ///< single source of truth CAN ring buffer when record_can is true
     static constexpr std::chrono::milliseconds kCloseMargin{5000};
     std::chrono::milliseconds close_limit_{0}; ///< close_connection(): how long the SIL Kit objects may take to go
     // Last, so that they go first: a Process ends its reader thread, which uses the output (out_),

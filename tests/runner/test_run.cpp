@@ -618,7 +618,7 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         ctrlOpts.stop_at = 100ms;
         SimulationController controller(ctrlOpts);
 
-        auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN_SYNC"});
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_SYNC"});
         RunCanRecorder recorder;
         recorder.tap(controller.runtime(), {"CAN_SYNC"},
                      RunCanRecorder::TapOptions{.live = true, .ring_log = ring});
@@ -750,7 +750,7 @@ TEST_CASE(after_scenario_pause_handover_freezes_timeline_preview_and_releases_ca
     SimulationController controller(options);
     control_silkit::HubTransport transport(control.hub(), controller.runtime());
 
-    auto ring = std::make_shared<scenario::CanRingLog>(plan.can_networks);
+    auto ring = std::make_shared<can_log::CanRingLog>(plan.can_networks);
     can_recorder.tap(controller.runtime(), plan.can_networks, RunCanRecorder::TapOptions{.ring_log = ring});
     CHECK(can_recorder.tapped());
     scenario.prepare(10ms);
@@ -2852,7 +2852,7 @@ TEST_CASE(run_can_recorder_bounded_rings_drop_oldest_and_separate_consumers)
     using namespace vehicle_sil::runner::detail;
     namespace sk = SilKit::Services::Can;
 
-    auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN_A", "CAN_B"});
+    auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_A", "CAN_B"});
     RunCanRecorder rec;
     rec.initialize_for_test({"CAN_A", "CAN_B"}, RunCanRecorder::TapOptions{.live = true, .ring_log = ring});
     CHECK(rec.tapped());
@@ -2986,10 +2986,10 @@ TEST_CASE(run_can_recorder_ring_gating_prevents_boundary_eviction_and_handover_f
 
     // 1. Non-handover scenario end: staged frames at t >= 80 ms must NEVER enter CanRingLog or evict < 80 ms chunks.
     {
-        scenario::CanRingOptions opts;
+        can_log::CanRingOptions opts;
         opts.max_bytes = 2048;
         opts.chunk_target_bytes = 512;
-        auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"}, opts);
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN0"}, opts);
 
         RunCanRecorder rec;
         rec.initialize_for_test({"CAN0"}, CanTapOptions{.live = true, .ring_log = ring});
@@ -3043,7 +3043,7 @@ TEST_CASE(run_can_recorder_ring_gating_prevents_boundary_eviction_and_handover_f
     // 1b. C10: Valid seq >= 1 frames buffered in live BEFORE ring_ends() are still drained by take_live_and_end(),
     //     while frames arriving AFTER ring_ends() are ignored (zero seq == 0 frames).
     {
-        auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"});
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN0"});
         RunCanRecorder rec;
         rec.initialize_for_test({"CAN0"}, CanTapOptions{.live = true, .ring_log = ring});
         rec.ring_begins(/*gated=*/true);
@@ -3065,7 +3065,7 @@ TEST_CASE(run_can_recorder_ring_gating_prevents_boundary_eviction_and_handover_f
 
     // 2. Handover path: release_ring_gating(true) flushes staged t >= 80 ms frames and resumes direct appends.
     {
-        auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"});
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN0"});
         RunCanRecorder rec;
         rec.initialize_for_test({"CAN0"}, CanTapOptions{.live = true, .ring_log = ring});
         rec.ring_begins(/*gated=*/true);
@@ -3284,7 +3284,7 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         SimulationController controller(ctrlOpts);
         control_silkit::HubTransport transport(control.hub(), controller.runtime());
 
-        auto ring = std::make_shared<scenario::CanRingLog>(plan.can_networks);
+        auto ring = std::make_shared<can_log::CanRingLog>(plan.can_networks);
         can_recorder.tap(controller.runtime(), plan.can_networks,
                          RunCanRecorder::TapOptions{.live = true, .ring_log = ring});
         scenario.prepare(10ms);

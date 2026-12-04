@@ -16,11 +16,11 @@
 // the server ever reaches a controller that has gone.
 #include "run_control_server.hpp"
 
+#include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/control_grpc/server.hpp"
-#include "vehicle_sil/runner/stop_requests.hpp"
-#include "vehicle_sil/scenario/can_log.hpp"
 #include "vehicle_sil/process/child_process.hpp"
+#include "vehicle_sil/runner/stop_requests.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -349,12 +349,12 @@ std::string actual_address(const std::string& listen, int port)
     return listen.substr(0, listen.rfind(':') + 1) + std::to_string(port);
 }
 
-/// Bridges control_grpc::CanQuerySource to the run's shared scenario::CanRingLog.
+/// Bridges control_grpc::CanQuerySource to the run's shared can_log::CanRingLog.
 /// Holds its own shared_ptr so queries stay safe across concurrent eviction and run teardown.
 class LaunchCanQuerySource final : public control_grpc::CanQuerySource
 {
 public:
-    explicit LaunchCanQuerySource(std::shared_ptr<scenario::CanRingLog> ring) : ring_(std::move(ring)) {}
+    explicit LaunchCanQuerySource(std::shared_ptr<can_log::CanRingLog> ring) : ring_(std::move(ring)) {}
 
     control_grpc::CanSummaryResult summary() const override
     {
@@ -362,7 +362,7 @@ public:
         {
             return {};
         }
-        const scenario::CanSummaryResult in = ring_->summary();
+        const can_log::CanSummaryResult in = ring_->summary();
         control_grpc::CanSummaryResult out;
         out.retention = convert_retention(in.retention);
         out.can_networks.reserve(in.can_networks.size());
@@ -381,16 +381,16 @@ public:
         {
             return {};
         }
-        scenario::CanQueryRequest sreq;
+        can_log::CanQueryRequest sreq;
         sreq.filter = convert_filter(req.filter);
         sreq.direction = req.direction == control_grpc::CanScanDirection::Backward
-                             ? scenario::CanScanDirection::Backward
-                             : scenario::CanScanDirection::Forward;
+                             ? can_log::CanScanDirection::Backward
+                             : can_log::CanScanDirection::Forward;
         sreq.after_seq = req.after_seq;
         sreq.before_seq = req.before_seq;
         sreq.limit = req.limit;
         sreq.scan_limit_chunks = req.scan_limit_chunks;
-        const scenario::CanQueryResult in = ring_->query(sreq);
+        const can_log::CanQueryResult in = ring_->query(sreq);
         control_grpc::CanQueryResult out;
         out.retention = convert_retention(in.retention);
         out.can_networks = in.can_networks;
@@ -424,7 +424,7 @@ public:
         {
             return {};
         }
-        scenario::CanBucketsRequest sreq;
+        can_log::CanBucketsRequest sreq;
         sreq.filter = convert_filter(req.filter);
         sreq.from_ns = req.from_ns;
         sreq.to_ns = req.to_ns;
@@ -432,7 +432,7 @@ public:
         sreq.scan_limit_chunks = req.scan_limit_chunks;
         sreq.after_seq = req.after_seq;
         sreq.exact = req.exact;
-        const scenario::CanBucketsResult in = ring_->buckets(sreq);
+        const can_log::CanBucketsResult in = ring_->buckets(sreq);
         control_grpc::CanBucketsResult out;
         out.retention = convert_retention(in.retention);
         out.buckets.reserve(in.buckets.size());
@@ -449,7 +449,7 @@ public:
     }
 
 private:
-    static control_grpc::CanRetention convert_retention(const scenario::CanRetention& in)
+    static control_grpc::CanRetention convert_retention(const can_log::CanRetention& in)
     {
         control_grpc::CanRetention out;
         out.available = in.available;
@@ -471,9 +471,9 @@ private:
         return out;
     }
 
-    static scenario::CanFilter convert_filter(const control_grpc::CanFilter& in)
+    static can_log::CanFilter convert_filter(const control_grpc::CanFilter& in)
     {
-        scenario::CanFilter out;
+        can_log::CanFilter out;
         out.can_networks = in.can_networks;
         out.can_ids = in.can_ids;
         out.extended = in.extended;
@@ -486,9 +486,9 @@ private:
         {
             switch (*in.da_kind)
             {
-            case control_grpc::CanDaKind::Specific: out.da_kind = scenario::CanDaKind::Specific; break;
-            case control_grpc::CanDaKind::Global: out.da_kind = scenario::CanDaKind::Global; break;
-            case control_grpc::CanDaKind::None: out.da_kind = scenario::CanDaKind::None; break;
+            case control_grpc::CanDaKind::Specific: out.da_kind = can_log::CanDaKind::Specific; break;
+            case control_grpc::CanDaKind::Global: out.da_kind = can_log::CanDaKind::Global; break;
+            case control_grpc::CanDaKind::None: out.da_kind = can_log::CanDaKind::None; break;
             }
         }
         out.from_ns = in.from_ns;
@@ -496,7 +496,7 @@ private:
         return out;
     }
 
-    std::shared_ptr<scenario::CanRingLog> ring_;
+    std::shared_ptr<can_log::CanRingLog> ring_;
 };
 
 class Server final : public ControlEndpoint
@@ -508,7 +508,7 @@ public:
     }
     ~Server() override { end(); }
 
-    void set_can_log(std::shared_ptr<scenario::CanRingLog> can_log) override
+    void set_can_log(std::shared_ptr<can_log::CanRingLog> can_log) override
     {
         can_log_ = std::move(can_log);
     }
@@ -550,7 +550,7 @@ private:
     std::mutex end_mutex_;
     control_grpc::ServerOptions options_;
     std::unique_ptr<LaunchTimeControl> time_; ///< outlives the server
-    std::shared_ptr<scenario::CanRingLog> can_log_;
+    std::shared_ptr<can_log::CanRingLog> can_log_;
     std::shared_ptr<control::Hub> hub_; ///< the run's, from start(); before server_, which serves it: it goes after it
     std::unique_ptr<control_grpc::ControlServer> server_;
 };

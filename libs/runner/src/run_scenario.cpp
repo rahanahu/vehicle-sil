@@ -222,11 +222,11 @@ void RunScenario::populate_can_preview(std::optional<scenario::CanCutoff> cutoff
     {
         return;
     }
-    if (const std::shared_ptr<scenario::CanRingLog> ring = can_recorder_.ring_log())
+    if (const std::shared_ptr<can_log::CanRingLog> ring = can_recorder_.ring_log())
     {
         can_preview_populated_ = true;
         record_->populate_can_after_close([&ring, &cutoff](scenario::TimelineRecord& rec) {
-            ring->populate_timeline_preview(rec, cutoff);
+            scenario::populate_timeline_preview(*ring, rec, cutoff);
         });
     }
 }

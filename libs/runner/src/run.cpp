@@ -270,9 +270,9 @@ std::shared_ptr<control::Hub> RunnerImpl::prepare()
     }
     if (plan_.record_can && (!plan_.timeline.empty() || plan_.live_can || plan_.control_server))
     {
-        scenario::CanRingOptions can_opts;
-        can_opts.max_bytes = plan_.can_max_bytes > 0 ? plan_.can_max_bytes : scenario::kDefaultCanMaxBytes;
-        can_log_ = std::make_shared<scenario::CanRingLog>(plan_.can_networks, can_opts);
+        can_log::CanRingOptions can_opts;
+        can_opts.max_bytes = plan_.can_max_bytes > 0 ? plan_.can_max_bytes : can_log::kDefaultCanMaxBytes;
+        can_log_ = std::make_shared<can_log::CanRingLog>(plan_.can_networks, can_opts);
     }
     prepared_ = true;
     return control_.shared_hub();
@@ -534,7 +534,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     can_recorder_.untap();
     if (can_log_)
     {
-        std::optional<scenario::CanCutoff> can_cutoff;
+        std::optional<can_log::CanCutoff> can_cutoff;
         if (ctx_.scenario != nullptr && !scenario_.can_handover() && scenario_.can_cutoff())
         {
             can_cutoff = scenario_.can_cutoff();
@@ -542,7 +542,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         else if (ctx_.scenario == nullptr && outcome_.end.simulation == SimulationEnd::ReachedStopAt &&
                  ctx_.plan.stop_at_ms)
         {
-            can_cutoff = scenario::CanCutoff{.max_at_ns = *ctx_.plan.stop_at_ms * 1'000'000LL};
+            can_cutoff = can_log::CanCutoff{.max_at_ns = *ctx_.plan.stop_at_ms * 1'000'000LL};
         }
         can_log_->close(can_cutoff);
         outcome_.scenario.can_log = can_log_;
@@ -655,7 +655,7 @@ bool RunnerImpl::open_timeline()
     }
     if (ctx_.plan.record_can)
     {
-        canlog_path_ = scenario::can_log_path_for(ctx_.plan.timeline);
+        canlog_path_ = can_log::can_log_path_for(ctx_.plan.timeline);
         canlog_file_.open(canlog_path_, std::ios::binary | std::ios::trunc);
         if (!canlog_file_)
         {
@@ -764,7 +764,7 @@ const RunPlan& Runner::plan() const { return impl_->plan(); }
 
 bool Runner::timeline_open() const { return impl_->timeline_open(); }
 
-std::shared_ptr<scenario::CanRingLog> Runner::can_log() const { return impl_->can_log(); }
+std::shared_ptr<can_log::CanRingLog> Runner::can_log() const { return impl_->can_log(); }
 
 std::string Runner::write_timeline(const std::string& text) { return impl_->write_timeline(text); }
 

@@ -37,7 +37,7 @@ add_library(vehicle_sil::runner ALIAS vehicle_sil_runner)
 target_include_directories(vehicle_sil_runner PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 # The public headers include the scenario's, the configuration's and the check's (RunPlan holds a
 # CheckReport and a ScenarioCheck).
-target_link_libraries(vehicle_sil_runner PUBLIC vehicle_sil::scenario vehicle_sil::config)
+target_link_libraries(vehicle_sil_runner PUBLIC vehicle_sil::can_log vehicle_sil::scenario vehicle_sil::config)
 # The public headers include control's (hub.hpp), the process headers (process.hpp) and the
 # simulation time (sim_time.hpp); no SIL Kit.
 target_link_libraries(vehicle_sil_runner PUBLIC vehicle_sil::control vehicle_sil::process vehicle_sil::sim_base)

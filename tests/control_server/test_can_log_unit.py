@@ -1342,6 +1342,137 @@ class CanLogUnitTest(unittest.TestCase):
         self.assertEqual(q_dict["items"][0]["j1939"]["pgn"], 0xF004)
         self.assertEqual(q_dict["cursor_seq"], 1)
 
+    def test_public_file_identity_open_handle_lifetime_and_small_inplace_mutation(self) -> None:
+        import threading
+        from typing import Literal
+
+        from vehicle_sil_control.can_log import CanFileIdentity, current_path_identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # Directory is not a regular file: current_path_identity -> None, CanLogReader -> CanLogError.
+            self.assertIsNone(current_path_identity(tmp_dir))
+            with self.assertRaises(CanLogError):
+                CanLogReader(tmp_dir)
+
+            if hasattr(os, "mkfifo"):
+                fifo_path = tmp_dir / "unwritten.fifo"
+                os.mkfifo(fifo_path)
+                self.assertIsNone(current_path_identity(fifo_path))
+                with self.assertRaises(CanLogError):
+                    CanLogReader(fifo_path)
+
+            # 1. Atomic same-name replacement and unlink while open keep serving consistent V1 frames
+            #    from the opened OS handle while reporting has_changed_on_disk() == True.
+            p_target = write_test_canlog(
+                tmp_dir / "target.canlog",
+                ["CAN_A"],
+                [
+                    [_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x101, data=b"\x11\x22")],
+                    [_RawFrame(at_ns=2_000_000, net_idx=0, can_id=0x102, data=b"\x33\x44")],
+                ],
+            )
+            p_staged = write_test_canlog(
+                tmp_dir / "staged.canlog",
+                ["CAN_B"],
+                [[_RawFrame(at_ns=9_000_000, net_idx=0, can_id=0x7FF, data=b"\xFF")]],
+            )
+            with CanLogReader(p_target) as r1:
+                self.assertTrue(r1.is_open)
+                id_v1 = r1.open_file_identity
+                self.assertIsInstance(id_v1, CanFileIdentity)
+                assert id_v1 is not None
+                self.assertEqual(len(id_v1), 4)
+                self.assertEqual(r1.live_handle_identity(), id_v1)
+                self.assertEqual(r1.current_path_identity(), id_v1)
+                self.assertEqual(current_path_identity(p_target), id_v1)
+                self.assertFalse(r1.has_changed_on_disk())
+
+                os.replace(p_staged, p_target)
+                self.assertTrue(r1.has_changed_on_disk())
+                self.assertEqual(r1.live_handle_identity(), id_v1)
+                self.assertNotEqual(r1.current_path_identity(), id_v1)
+
+                # Queries on r1 still see V1's exact chunks and frames from the open handle.
+                self.assertEqual([it["id"] for it in r1.query()["items"]], [0x101, 0x102])
+                self.assertEqual([e["latest"]["id"] for e in r1.latest()["entries"]], [0x101, 0x102])
+                self.assertEqual(r1.stats(use_cpp=False)["total"], 2)
+
+                os.unlink(p_target)
+                self.assertIsNone(r1.current_path_identity())
+                self.assertTrue(r1.has_changed_on_disk())
+                self.assertEqual([it["id"] for it in r1.query()["items"]], [0x101, 0x102])
+
+            self.assertFalse(r1.is_open)
+            self.assertIsNone(r1.open_file_identity)
+            self.assertIsNone(r1.live_handle_identity())
+            self.assertIsNone(r1.current_path_identity())
+            self.assertTrue(r1.has_changed_on_disk())
+            r1.close()  # idempotent
+
+            # 2. Small (<1 KiB, well inside old 8 KiB BufferedReader) in-place overwrite & truncation
+            #    are seen immediately by positional OS reads without serving stale userspace buffers.
+            p_small_mut = write_test_canlog(
+                tmp_dir / "small_mut.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x201, data=b"\xAA\xBB")]],
+            )
+            self.assertLess(p_small_mut.stat().st_size, 1024)
+            with CanLogReader(p_small_mut) as r_mut:
+                self.assertEqual([it["data"] for it in r_mut.query()["items"]], ["AABB"])
+                # Same-size in-place overwrite on the same inode: unbuffered positional read sees
+                # the new payload bytes immediately and raises CRC-32 mismatch regardless of mtime tick.
+                write_test_canlog(
+                    p_small_mut,
+                    ["CAN0"],
+                    [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x201, data=b"\xCC\xDD")]],
+                )
+                with self.assertRaisesRegex(CanLogError, "CRC-32 mismatch"):
+                    r_mut.query()
+
+                # Deterministic mtime advance (immune to coarse 4 ms / 15.6 ms OS timestamp ticks)
+                # makes has_changed_on_disk() report True even when file size is unchanged.
+                st_mut = p_small_mut.stat()
+                os.utime(p_small_mut, ns=(st_mut.st_atime_ns, st_mut.st_mtime_ns + 20_000_000))
+                self.assertTrue(r_mut.has_changed_on_disk())
+
+                # Truncate in place to 16 bytes -> size change + immediate truncated chunk payload error
+                os.truncate(p_small_mut, 16)
+                self.assertTrue(r_mut.has_changed_on_disk())
+                with self.assertRaisesRegex(CanLogError, "truncated chunk payload"):
+                    r_mut.query()
+
+            # 3. Concurrent multi-threaded positional reads on a single CanLogReader have no cursor race.
+            p_conc = write_test_canlog(
+                tmp_dir / "conc.canlog",
+                ["CAN0"],
+                [
+                    [_RawFrame(at_ns=(i + 1) * 1_000_000, net_idx=0, can_id=0x300 + (i % 4), data=bytes([i & 0xFF]))]
+                    for i in range(16)
+                ],
+            )
+            errors: list[BaseException] = []
+            with CanLogReader(p_conc) as r_conc:
+                def worker(tid: int) -> None:
+                    try:
+                        for step in range(20):
+                            direction: Literal["forward", "backward"] = "forward" if (step + tid) % 2 == 0 else "backward"
+                            q = r_conc.query(direction=direction, limit=50)
+                            if len(q["items"]) != 16:
+                                raise AssertionError(f"unexpected item count {len(q['items'])}")
+                            lat = r_conc.latest()
+                            if len(lat["entries"]) != 4:
+                                raise AssertionError(f"unexpected latest count {len(lat['entries'])}")
+                    except BaseException as exc:  # pragma: no cover
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10.0)
+            self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

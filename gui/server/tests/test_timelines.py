@@ -901,4 +901,83 @@ def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_cha
         timelines.remove_all()
 
 
+def test_timelines_uses_only_public_can_log_reader_boundary_across_replace_overwrite_and_truncate(
+    monkeypatch,
+) -> None:
+    """Timelines must never touch private CanLogReader._fp or CanLogReader._file_id attributes."""
+    import ast
+    import inspect
+    import os
+
+    import vehicle_sil_control.can_log as can_log_mod
+    from vehicle_sil_control.can_log import CanLogError, CanLogReader
+    from vehicle_sil_gui import timelines as timelines_mod
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    tree = ast.parse(inspect.getsource(timelines_mod))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in ("_fp", "_file_id")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert node.value not in ("_fp", "_file_id")
+
+    class PublicOnlyReaderProxy:
+        """Wraps CanLogReader and fails immediately if any private attribute is ever accessed."""
+
+        def __init__(self, path: Path) -> None:
+            object.__setattr__(self, "_inner", CanLogReader(path))
+
+        def __getattr__(self, name: str):
+            if name.startswith("_"):
+                raise AssertionError(f"Timelines accessed private CanLogReader attribute {name!r}")
+            return getattr(object.__getattribute__(self, "_inner"), name)
+
+    monkeypatch.setattr(can_log_mod, "CanLogReader", PublicOnlyReaderProxy)
+
+    timelines = Timelines(kept=2)
+    try:
+        p1 = timelines.new_file()
+        c1 = can_log_path_for(p1)
+        p1.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
+        # Small (<1 KiB) initial .canlog file
+        _write_minimal_canlog(c1, [(1_000_000, 0, 0x111, 2, b"\x01\x02")])
+        assert timelines.finish("run-1", p1, True, "a.yaml") is True
+
+        q1 = timelines.query_can_log("run-1", "query")
+        assert q1 is not None and [it["id"] for it in q1["items"]] == [0x111]
+        l1 = timelines.query_can_log("run-1", "latest")
+        assert l1 is not None and [e["latest"]["data"] for e in l1["entries"]] == ["0102"]
+
+        # 1. Atomic same-name replacement (os.replace) reloads cleanly via public identity API.
+        c1_tmp = c1.with_name(c1.name + ".tmp")
+        _write_minimal_canlog(c1_tmp, [(2_000_000, 0, 0x222, 2, b"\xAA\xBB")])
+        os.replace(c1_tmp, c1)
+        q2 = timelines.query_can_log("run-1", "query")
+        assert q2 is not None and [it["id"] for it in q2["items"]] == [0x222]
+        l2 = timelines.query_can_log("run-1", "latest")
+        assert l2 is not None and [e["latest"]["data"] for e in l2["entries"]] == ["AABB"]
+
+        # 2. Small-file (<1 KiB) in-place overwrite on the same inode reloads cleanly.
+        ino_before = os.stat(c1).st_ino
+        _write_minimal_canlog(
+            c1,
+            [
+                (2_000_000, 0, 0x222, 2, b"\xCC\xDD"),
+                (3_000_000, 0, 0x333, 1, b"\xEE"),
+            ],
+        )
+        assert os.stat(c1).st_ino == ino_before
+        q3 = timelines.query_can_log("run-1", "query")
+        assert q3 is not None and [it["id"] for it in q3["items"]] == [0x222, 0x333]
+        l3 = timelines.query_can_log("run-1", "latest")
+        assert l3 is not None and [e["latest"]["data"] for e in l3["entries"]] == ["CCDD", "EE"]
+
+        # 3. In-place truncation raises CanLogError instead of serving stale data.
+        os.truncate(c1, 12)
+        with pytest.raises(CanLogError):
+            timelines.query_can_log("run-1", "query")
+    finally:
+        timelines.remove_all()
+
+
 

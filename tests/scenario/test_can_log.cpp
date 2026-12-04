@@ -528,7 +528,7 @@ TEST_CASE(can_log_file_roundtrip_cutoff_recovery_and_timeline_preview)
         lim.can_frames_total = 15;
         TimelineRecord tl(std::span<const RecordedVariable>{}, lim);
         tl.enable_can();
-        ring.populate_timeline_preview(tl);
+        populate_timeline_preview(ring, tl);
         tl.close(from_ns(250'000'000LL));
         CHECK(tl.can_frames().size() == 15);
         CHECK(tl.untimed_can_dropped() == 3);
@@ -903,7 +903,7 @@ TEST_CASE(can_log_cutoff_out_of_order_preserves_seq_and_file_hardening)
             TimelineRecord tl(std::span<const RecordedVariable>{}, lim);
             tl.enable_can();
             tl.close(from_ns(250'000'000LL));
-            tl.populate_can_after_close([&](TimelineRecord& r) { ring.populate_timeline_preview(r); });
+            tl.populate_can_after_close([&](TimelineRecord& r) { populate_timeline_preview(ring, r); });
             CHECK_EQ(tl.can_frames().size(), static_cast<std::size_t>(orig.retention.retained_frames));
             CHECK_EQ(tl.dropped_can(), orig.retention.dropped_frames);
             CHECK_EQ(tl.can_frames().size() + tl.dropped_can(), orig.retention.total_frames);

@@ -114,7 +114,7 @@ _DEFAULT_LATEST_MAX_KEYS = 4096
 _MAX_LATEST_CACHE_KEYS = 4
 
 
-def _path_file_id(path: Path) -> tuple[int, int, int, int] | None:
+def _path_identity(path: Path) -> tuple[int, int, int, int] | None:
     """Return ``(st_dev, st_ino, st_size, st_mtime_ns)`` for a regular file at ``path``, or None."""
     try:
         st = os.stat(path)
@@ -149,29 +149,17 @@ class _ReaderEntry:
     def __init__(self, path: Path, reader: CanLogReader) -> None:
         self.path = path
         self.reader = reader
-        fd_id = self._fd_file_id()
-        reader_file_id = getattr(reader, "_file_id", None)
-        if isinstance(reader_file_id, tuple) and len(reader_file_id) == 4:
-            self.file_id: tuple[int, int, int, int] | None = reader_file_id if fd_id == reader_file_id else None
-        else:
-            self.file_id = fd_id
+        open_id = reader.open_file_identity
+        live_id = reader.live_handle_identity()
+        self.file_id: tuple[int, int, int, int] | None = (
+            open_id if (open_id is not None and live_id == open_id) else None
+        )
         self.lock = threading.Lock()
         self.closed = False
         self._latest_cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
 
-    def _fd_file_id(self) -> tuple[int, int, int, int] | None:
-        """Return ``(st_dev, st_ino, st_size, st_mtime_ns)`` for the open ``.canlog`` fd, or None."""
-        fp = getattr(self.reader, "_fp", None)
-        if fp is None:
-            return None
-        try:
-            st = os.fstat(fp.fileno())
-        except (OSError, ValueError, AttributeError):
-            return None
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-
     def latest(self, **kwargs: Any) -> dict[str, Any]:
-        """Return cached ``reader.latest()`` for completed logs when the open fd stat matches open time.
+        """Return cached ``reader.latest()`` for completed logs when the open handle stat matches open time.
 
         Must be called with ``self.lock`` held and ``self.closed`` False.
         """
@@ -186,7 +174,7 @@ class _ReaderEntry:
         if cache_key is None:
             return self.reader.latest(**kwargs)
 
-        before_id = self._fd_file_id()
+        before_id = self.reader.live_handle_identity() if self.reader.is_open else None
         if self.file_id is not None and before_id == self.file_id:
             cached = self._latest_cache.get(cache_key)
             if cached is not None:
@@ -196,7 +184,7 @@ class _ReaderEntry:
             self._latest_cache.clear()
 
         result = self.reader.latest(**kwargs)
-        after_id = self._fd_file_id()
+        after_id = self.reader.live_handle_identity() if self.reader.is_open else None
         if self.file_id is not None and before_id == self.file_id and after_id == self.file_id:
             self._latest_cache[cache_key] = _clone_latest_result(result)
             self._latest_cache.move_to_end(cache_key)
@@ -344,7 +332,7 @@ class Timelines:
                 if self._closed:
                     return None
                 path = self._can_logs.get(key)
-                current_id = _path_file_id(path) if path is not None else None
+                current_id = _path_identity(path) if path is not None else None
                 if path is None or current_id is None:
                     self._detach_reader_locked(key, to_close)
                     self._can_logs.pop(key, None)
@@ -353,8 +341,10 @@ class Timelines:
                     if (
                         cached is not None
                         and cached.path == path
+                        and cached.reader.is_open
                         and cached.file_id is not None
                         and cached.file_id == current_id
+                        and not cached.reader.has_changed_on_disk()
                     ):
                         entry = cached
                         self._can_readers.move_to_end(key)
@@ -387,8 +377,10 @@ class Timelines:
                         if (
                             existing is not None
                             and existing.path == open_path
+                            and existing.reader.is_open
                             and existing.file_id is not None
                             and existing.file_id == new_entry.file_id
+                            and not existing.reader.has_changed_on_disk()
                         ):
                             entry = existing
                             self._can_readers.move_to_end(key)
