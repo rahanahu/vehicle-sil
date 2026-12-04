@@ -1604,10 +1604,10 @@ class CanLogUnitTest(unittest.TestCase):
                 os.utime(p_small_mut, ns=(st_mut.st_atime_ns, st_mut.st_mtime_ns + 20_000_000))
                 self.assertTrue(r_mut.has_changed_on_disk())
 
-                # Truncate in place to 16 bytes -> size change + immediate truncated chunk payload error
+                # Truncate in place to 16 bytes -> size change + immediate read error from pinned handle
                 os.truncate(p_small_mut, 16)
                 self.assertTrue(r_mut.has_changed_on_disk())
-                with self.assertRaisesRegex(CanLogError, "truncated chunk payload"):
+                with self.assertRaisesRegex(CanLogError, "failed to read CAN log chunk payload"):
                     r_mut.query()
 
             # 3. Concurrent multi-threaded positional reads on a single CanLogReader have no cursor race.
@@ -1855,6 +1855,12 @@ class CanLogUnitTest(unittest.TestCase):
                 "    assert 'VEHICLE_SIL_CAN_LOG_LIB' in str(exc)\n"
                 "else:\n"
                 "    raise AssertionError('expected TimelineError when native lib is missing')\n"
+                "try:\n"
+                "    tl_sc.can_frames()\n"
+                "except TimelineError as exc:\n"
+                "    assert 'VEHICLE_SIL_CAN_LOG_LIB' in str(exc)\n"
+                "else:\n"
+                "    raise AssertionError('expected TimelineError from can_frames() when native lib is missing')\n"
                 "tl_sc.close()\n"
             )
             proc = subprocess.run(
@@ -2087,6 +2093,279 @@ class CanLogUnitTest(unittest.TestCase):
                     bad[bad_field] = bad_val
                     with self.assertRaisesRegex(CanLogError, "mismatched CAN log sidecar"):
                         verify_can_log_contract(r_b, bad)
+
+    def test_query_cpp_migration_parity_unbounded_zero_probe_and_j1939_bam(self) -> None:
+        """PR 1 acceptance tests: C++ query() parity, >256 chunks, limit>2000, limit=0, empty hops, and J1939 BAM."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+
+            # 1. 300 chunks (10 frames/chunk = 3000 frames) with:
+            #    - same-timestamp burst frames in chunk 0
+            #    - 1 match for DA=0x99 in chunk 0 (seq 1)
+            #    - 2 matches for DA=0x77 ONLY in chunk 280 (seqs 2801..2802, past 256 chunks)
+            #    - 1 match for DA=0x88 ONLY in chunk 299 (seq 3000)
+            chunks_300: list[list[_RawFrame]] = []
+            for c in range(300):
+                ch: list[_RawFrame] = []
+                for k in range(10):
+                    seq_idx = c * 10 + k
+                    # Same-timestamp burst on first 4 frames of chunk 0
+                    at_ns = 500_000 if (c == 0 and k < 4) else (seq_idx + 1) * 1_000_000
+                    cid = 0x18EF2110  # PDU1 PGN=0xEF00, DA=0x21, SA=0x10
+                    if c == 0 and k == 0:
+                        cid = 0x18EF9910  # DA=0x99
+                    elif c == 280 and k in (0, 1):
+                        cid = 0x18EF7710  # DA=0x77
+                    elif c == 299 and k == 9:
+                        cid = 0x18EF8810  # DA=0x88
+                    ch.append(
+                        _RawFrame(
+                            at_ns=at_ns,
+                            net_idx=0,
+                            can_id=cid,
+                            extended=True,
+                            dlc=8,
+                            data=bytes([c & 0xFF, k & 0xFF, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]),
+                        )
+                    )
+                chunks_300.append(ch)
+            p_300 = write_test_canlog(tmp_dir / "chunks300.canlog", ["CAN0"], chunks_300)
+
+            with CanLogReader(p_300) as r:
+                # 1a. limit >= 2001 honored by query(), capped to 2000 by query_native().
+                q_2500 = r.query(limit=2500)
+                self.assertEqual(len(q_2500["items"]), 2500)
+                self.assertTrue(q_2500["has_more"])
+                self.assertFalse(q_2500["scan_limited"])
+                self.assertEqual(q_2500["cursor_seq"], 2500)
+                self.assertEqual(q_2500["scanned_chunks"], 251)
+                self.assertEqual(q_2500["total_chunks_in_range"], 300)
+
+                q_2500_bwd = r.query(direction="backward", limit=2500)
+                self.assertEqual(len(q_2500_bwd["items"]), 2500)
+                self.assertEqual(q_2500_bwd["items"][0]["seq"], 501)
+                self.assertEqual(q_2500_bwd["items"][-1]["seq"], 3000)
+                self.assertTrue(q_2500_bwd["has_more"])
+                self.assertEqual(q_2500_bwd["cursor_seq"], 501)
+
+                qn_2500 = r.query_native(limit=2500, scan_limit_chunks=256)
+                self.assertEqual(len(qn_2500["items"]), 2000)
+                self.assertTrue(qn_2500["has_more"])
+                self.assertEqual(qn_2500["cursor_seq"], 2000)
+
+                # 1b. Matches past 256 chunks: scan_limit_chunks=None / 0 / 300 all find DA=0x77.
+                for sl in (None, 0, 300):
+                    q_far = r.query(da=0x77, scan_limit_chunks=sl)
+                    self.assertEqual([f["seq"] for f in q_far["items"]], [2801, 2802], sl)
+                    self.assertFalse(q_far["has_more"])
+                    self.assertFalse(q_far["scan_limited"])
+                    self.assertIsNone(q_far["cursor_seq"])
+                    self.assertEqual(q_far["scanned_chunks"], 300)
+                    self.assertEqual(q_far["skipped_chunks"], 0)
+                    self.assertEqual(q_far["total_chunks_in_range"], 300)
+                    self.assertFalse(q_far["requested_evicted"])
+
+                # query_native() bounded contract: None and 0 both resolve to C++ default 64; 300 clamps to 256.
+                for sl_n, exp_chunks in ((None, 64), (0, 64), (300, 256)):
+                    qn_far = r.query_native(da=0x77, scan_limit_chunks=sl_n)
+                    self.assertEqual(qn_far["items"], [], sl_n)
+                    self.assertTrue(qn_far["has_more"])
+                    self.assertTrue(qn_far["scan_limited"])
+                    self.assertEqual(qn_far["scanned_chunks"], exp_chunks)
+                    self.assertEqual(qn_far["cursor_seq"], exp_chunks * 10)
+
+                # 1c. True zero-limit probe (limit=0) stops immediately on chunk 1 fwd & bwd!
+                for fn in (r.query, r.query_native):
+                    zf = fn(da=0x99, limit=0, scan_limit_chunks=64)
+                    self.assertEqual(zf["items"], [])
+                    self.assertTrue(zf["has_more"])
+                    self.assertFalse(zf["scan_limited"])
+                    self.assertIsNone(zf["cursor_seq"])
+                    self.assertEqual(zf["scanned_chunks"], 1)
+
+                    zb = fn(da=0x88, direction="backward", limit=0, scan_limit_chunks=64)
+                    self.assertEqual(zb["items"], [])
+                    self.assertTrue(zb["has_more"])
+                    self.assertFalse(zb["scan_limited"])
+                    self.assertIsNone(zb["cursor_seq"])
+                    self.assertEqual(zb["scanned_chunks"], 1)
+
+                    # Budget exhausted before any match -> scan_limited=True, has_more=True, cursor_seq=None.
+                    zlim = fn(da=0x77, limit=0, scan_limit_chunks=5)
+                    self.assertEqual(zlim["items"], [])
+                    self.assertTrue(zlim["has_more"])
+                    self.assertTrue(zlim["scan_limited"])
+                    self.assertIsNone(zlim["cursor_seq"])
+                    self.assertEqual(zlim["scanned_chunks"], 5)
+
+                # 1d. Empty intermediate page resumption (forward & backward) across 300 chunks with hop=64:
+                #     exact parity between query() and query_native(), zero duplicates, zero missing frames.
+                for direction in ("forward", "backward"):
+                    for fn in (r.query, r.query_native):
+                        collected: list[int] = []
+                        empty_hops = 0
+                        cursor: int | None = None
+                        while True:
+                            kw: dict[str, Any] = {
+                                "da": 0x77,
+                                "direction": direction,
+                                "limit": 500,
+                                "scan_limit_chunks": 64,
+                            }
+                            if cursor is not None:
+                                if direction == "forward":
+                                    kw["after_seq"] = cursor
+                                else:
+                                    kw["before_seq"] = cursor
+                            page = fn(**kw)
+                            page_seqs = [f["seq"] for f in page["items"]]
+                            self.assertEqual(page_seqs, sorted(page_seqs))
+                            if direction == "forward":
+                                collected.extend(page_seqs)
+                            else:
+                                collected = page_seqs + collected
+                            if not page["has_more"]:
+                                self.assertFalse(page["scan_limited"])
+                                self.assertIsNone(page["cursor_seq"])
+                                break
+                            if not page_seqs:
+                                empty_hops += 1
+                                self.assertTrue(page["scan_limited"])
+                            self.assertIsNotNone(page["cursor_seq"])
+                            cursor = page["cursor_seq"]
+                        self.assertEqual(collected, [2801, 2802])
+                        if direction == "forward":
+                            self.assertEqual(empty_hops, 4)
+
+                # 1e. Same-timestamp multi-frame paging (seqs 1..4 all at 500_000 ns) preserves exact seq order.
+                same_ts_fwd: list[int] = []
+                c_seq: int | None = None
+                while True:
+                    p = r.query(from_ns=500_000, to_ns=500_000, after_seq=c_seq, limit=1)
+                    same_ts_fwd.extend(f["seq"] for f in p["items"])
+                    if not p["has_more"]:
+                        break
+                    c_seq = p["cursor_seq"]
+                self.assertEqual(same_ts_fwd, [1, 2, 3, 4])
+
+                same_ts_bwd: list[int] = []
+                b_seq: int | None = None
+                while True:
+                    p = r.query(
+                        from_ns=500_000, to_ns=500_000, direction="backward", before_seq=b_seq, limit=2
+                    )
+                    same_ts_bwd = [f["seq"] for f in p["items"]] + same_ts_bwd
+                    if not p["has_more"]:
+                        break
+                    b_seq = p["cursor_seq"]
+                self.assertEqual(same_ts_bwd, [1, 2, 3, 4])
+
+                # 1f. 64-bit integer bounds enforced on query() as well as query_native().
+                for bad_kw in (
+                    {"after_seq": 1 << 64},
+                    {"before_seq": (1 << 64) + 1},
+                    {"from_ns": 1 << 63},
+                    {"from_ns": -(1 << 63) - 1},
+                    {"to_ns": 1 << 63},
+                    {"to_ns": -(1 << 63) - 1},
+                ):
+                    with self.assertRaises(CanLogError, msg=f"expected CanLogError for {bad_kw}"):
+                        r.query(**bad_kw)
+
+                # 1g. Exact 10-field parity between query() and query_native() in bounded range.
+                for kw_p in (
+                    {"limit": 100, "scan_limit_chunks": 64, "direction": "forward"},
+                    {"limit": 100, "scan_limit_chunks": 64, "direction": "backward"},
+                    {"da": 0x77, "limit": 10, "scan_limit_chunks": 64, "direction": "forward"},
+                    {"extended": False, "can_ids": [0x18EF9910], "limit": 10, "scan_limit_chunks": 64},
+                ):
+                    self.assertEqual(r.query(**kw_p), r.query_native(**kw_p), kw_p)
+
+            # 2. J1939 20-byte BAM acceptance test:
+            #    CAN1 records 1 TP.CM BAM (0x1CECFF21, 20 B = 7+7+6, 3 pkts, target PGN 0xFECA)
+            #    + 3 TP.DT frames (0x1CEBFF21) with same-SA (0x21) CAN2 frames (including decoy BAM/DT)
+            #    interleaved between them. Small-page queries (limit=1, limit=2, fwd & bwd) on CAN1
+            #    must return the exact same 4 raw frames (seq, order, payload) as a single bulk scan.
+            bam_payload = bytes(range(0x10, 0x10 + 20))
+            bam_frames = [
+                # seq 1 (CAN1): TP.CM BAM (ctrl=0x20, len=20=0x0014, pkts=3, rsv=0xFF, PGN=0x00FECA LE)
+                _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x1CECFF21, extended=True, dlc=8,
+                          data=bytes([0x20, 0x14, 0x00, 0x03, 0xFF, 0xCA, 0xFE, 0x00])),
+                # seq 2 (CAN2): same SA=0x21 normal J1939 frame
+                _RawFrame(at_ns=2_000_000, net_idx=1, can_id=0x0CF00421, extended=True, dlc=8,
+                          data=b"\xAA" * 8),
+                # seq 3 (CAN2): same SA=0x21 decoy TP.DT frame!
+                _RawFrame(at_ns=3_000_000, net_idx=1, can_id=0x1CEBFF21, extended=True, dlc=8,
+                          data=bytes([0x01, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00])),
+                # seq 4 (CAN1): TP.DT seq=1 (bytes 0..6)
+                _RawFrame(at_ns=4_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                          data=bytes([0x01]) + bam_payload[0:7]),
+                # seq 5 (CAN2): same SA=0x21 frame
+                _RawFrame(at_ns=5_000_000, net_idx=1, can_id=0x18FEF121, extended=True, dlc=8,
+                          data=b"\xBB" * 8),
+                # seq 6 (CAN1): TP.DT seq=2 (bytes 7..13)
+                _RawFrame(at_ns=6_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                          data=bytes([0x02]) + bam_payload[7:14]),
+                # seq 7 (CAN2): same SA=0x21 decoy TP.CM BAM frame!
+                _RawFrame(at_ns=7_000_000, net_idx=1, can_id=0x1CECFF21, extended=True, dlc=8,
+                          data=bytes([0x20, 0x09, 0x00, 0x02, 0xFF, 0xEB, 0xFE, 0x00])),
+                # seq 8 (CAN1): TP.DT seq=3 (bytes 14..19 + 0xFF pad)
+                _RawFrame(at_ns=8_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                          data=bytes([0x03]) + bam_payload[14:20] + b"\xFF"),
+                # seq 9 (CAN2): trailing same SA=0x21 frame
+                _RawFrame(at_ns=9_000_000, net_idx=1, can_id=0x18FEFF21, extended=True, dlc=8,
+                          data=b"\xCC" * 8),
+            ]
+            p_bam = write_test_canlog(tmp_dir / "j1939_bam_20b.canlog", ["CAN1", "CAN2"], [bam_frames])
+            with CanLogReader(p_bam) as r_bam:
+                for extra_flt in (
+                    {},
+                    {"sa": 0x21},
+                    {"pgns": [0xEC00, 0xEB00], "sa": 0x21},
+                ):
+                    bulk = r_bam.query(network="CAN1", limit=500, **extra_flt)["items"]
+                    self.assertEqual([f["seq"] for f in bulk], [1, 4, 6, 8])
+                    # Verify exact 20-byte BAM reassembly from the 4 returned raw frames.
+                    cm_raw = bytes.fromhex(bulk[0]["data"])
+                    total_bytes = cm_raw[1] | (cm_raw[2] << 8)
+                    self.assertEqual(total_bytes, 20)
+                    reassembled = b"".join(bytes.fromhex(f["data"])[1:] for f in bulk[1:])[:total_bytes]
+                    self.assertEqual(reassembled, bam_payload)
+
+                    for page_limit in (1, 2):
+                        # Forward sequential paging
+                        fwd_items: list[dict[str, Any]] = []
+                        cur: int | None = None
+                        while True:
+                            pg = r_bam.query(
+                                network="CAN1",
+                                direction="forward",
+                                after_seq=cur,
+                                limit=page_limit,
+                                **extra_flt,
+                            )
+                            fwd_items.extend(pg["items"])
+                            if not pg["has_more"]:
+                                break
+                            cur = pg["cursor_seq"]
+                        self.assertEqual(fwd_items, bulk)
+
+                        # Backward sequential paging
+                        bwd_items: list[dict[str, Any]] = []
+                        bcur: int | None = None
+                        while True:
+                            pg = r_bam.query(
+                                network="CAN1",
+                                direction="backward",
+                                before_seq=bcur,
+                                limit=page_limit,
+                                **extra_flt,
+                            )
+                            bwd_items = pg["items"] + bwd_items
+                            if not pg["has_more"]:
+                                break
+                            bcur = pg["cursor_seq"]
+                        self.assertEqual(bwd_items, bulk)
 
 
 if __name__ == "__main__":

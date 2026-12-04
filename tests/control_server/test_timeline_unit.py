@@ -1358,12 +1358,7 @@ class TimelineCliSubprocessTest(unittest.TestCase):
                     self.assertIn("error:", bad.stderr)
                     self.assertNotIn("Traceback", bad.stderr)
 
-    def test_timeline_canlog_sidecar_and_can_fd_and_cli(self) -> None:
-        this_dir = str(pathlib.Path(__file__).resolve().parent)
-        if this_dir not in sys.path:
-            sys.path.insert(0, this_dir)
-        from test_can_log_unit import _RawFrame, write_test_canlog
-
+    def test_timeline_inline_can_fd_and_fallback(self) -> None:
         # 1. CAN FD 64-byte payload accepted when fd=True, rejected when fd=False.
         fd_hex = "AB" * 64
         tl_fd = Timeline.from_dict(
@@ -1401,101 +1396,6 @@ class TimelineCliSubprocessTest(unittest.TestCase):
         )
         b_inline = inline_tl.can_buckets(from_ms=0.0, to_ms=40.0, bucket_count=4)
         self.assertEqual(sum(x["count"] for x in b_inline["buckets"]), 3)
-
-        # 3. Sibling .canlog auto-attached by Timeline.load() + CLI direct .canlog & .timeline.json.
-        chunks = [
-            [
-                _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x100, data=b"\x01\x02"),
-                _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x101, data=b"\x03\x04"),
-            ],
-            [
-                _RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x0CF00400, extended=True, data=b"\x11" * 8),
-                _RawFrame(at_ns=90_000_000, net_idx=0, can_id=0x102, data=b"\x05\x06"),
-            ],
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            tl_path = pathlib.Path(tmp) / "run.timeline.json"
-            canlog_path = pathlib.Path(tmp) / "run.timeline.canlog"
-            write_test_canlog(canlog_path, ["CAN0"], chunks)
-            tl_doc = _minimal_timeline(
-                recorded_to_ms=100,
-                # Inline preview intentionally has only 1 frame while .canlog has all 4 frames.
-                can_frames=[
-                    {"at_ms": 90.0, "network": "CAN0", "id": 0x102, "extended": False, "dlc": 2, "data": "0506"}
-                ],
-                can_log={
-                    "format": 1,
-                    "max_bytes": 67108864,
-                    "total_frames": 4,
-                    "retained_frames": 4,
-                    "dropped_frames": 0,
-                    "untimed_dropped": 0,
-                    "oldest_seq": 1,
-                    "latest_seq": 4,
-                    "oldest_ms": 10.0,
-                    "latest_ms": 90.0,
-                },
-            )
-            tl_path.write_text(json.dumps(tl_doc), encoding="utf-8")
-
-            with Timeline.load(tl_path) as tl:
-                self.assertEqual(tl.source_path, tl_path)
-                self.assertEqual(tl.can_log_path, canlog_path)
-                self.assertEqual(tl.can_log["total_frames"], 4)  # type: ignore[index]
-                self.assertEqual(tl.summary()["can"]["can_log"]["total_frames"], 4)
-                # Queries transparently read all 4 frames from .canlog (not just the 1 inline preview).
-                all_res = tl.can_frames(limit=10)
-                self.assertEqual([fr["seq"] for fr in all_res["items"]], [1, 2, 3, 4])
-                self.assertEqual(tl.can_summary()["retention"]["retained_frames"], 4)
-                bk = tl.can_buckets(from_ms=0.0, to_ms=100.0, bucket_count=5)
-                self.assertEqual(sum(x["count"] for x in bk["buckets"]), 4)
-
-            # CLI on both .timeline.json and .canlog directly under python -S.
-            for target in (str(tl_path), str(canlog_path)):
-                r_sum = self._run_cli_s("timeline", "can", target, "--summary", "--json")
-                self.assertEqual(r_sum.returncode, 0, r_sum.stderr)
-                self.assertEqual(json.loads(r_sum.stdout)["retention"]["retained_frames"], 4)
-
-                r_sum_txt = self._run_cli_s("timeline", "can", target, "--summary")
-                self.assertEqual(r_sum_txt.returncode, 0, r_sum_txt.stderr)
-                self.assertIn("retained=4/4", r_sum_txt.stdout)
-
-                r_bk = self._run_cli_s("timeline", "can", target, "--buckets", "5", "--json")
-                self.assertEqual(r_bk.returncode, 0, r_bk.stderr)
-                bk_json = json.loads(r_bk.stdout)
-                self.assertTrue(bk_json["approximate"])
-                self.assertEqual(sum(x["count"] for x in bk_json["buckets"]), 4)
-
-                r_bk_exact = self._run_cli_s("timeline", "can", target, "--buckets", "5", "--exact", "--json")
-                self.assertEqual(r_bk_exact.returncode, 0, r_bk_exact.stderr)
-                bk_exact_json = json.loads(r_bk_exact.stdout)
-                self.assertFalse(bk_exact_json["approximate"])
-                self.assertEqual(sum(x["count"] for x in bk_exact_json["buckets"]), 4)
-
-                r_bad_exact = self._run_cli_s("timeline", "can", target, "--exact", "--json")
-                self.assertEqual(r_bad_exact.returncode, 2)
-
-                r_bk_txt = self._run_cli_s("timeline", "can", target, "--buckets", "5")
-                self.assertEqual(r_bk_txt.returncode, 0, r_bk_txt.stderr)
-                self.assertIn("can_buckets (5,", r_bk_txt.stdout)
-
-                r_bwd = self._run_cli_s(
-                    "timeline", "can", target, "--direction", "backward", "--before-seq", "4", "--limit", "2", "--json"
-                )
-                self.assertEqual(r_bwd.returncode, 0, r_bwd.stderr)
-                bwd_data = json.loads(r_bwd.stdout)
-                self.assertEqual([fr["seq"] for fr in bwd_data["items"]], [2, 3])
-                self.assertEqual(bwd_data["cursor_seq"], 2)
-                self.assertTrue(bwd_data["has_more"])
-
-                r_scan = self._run_cli_s(
-                    "timeline", "can", target, "--after-seq", "0", "--scan-limit-chunks", "1", "--limit", "10", "--json"
-                )
-                self.assertEqual(r_scan.returncode, 0, r_scan.stderr)
-                scan_data = json.loads(r_scan.stdout)
-                self.assertTrue(scan_data["scan_limited"])
-                self.assertEqual([fr["seq"] for fr in scan_data["items"]], [1, 2])
-                self.assertEqual(scan_data["cursor_seq"], 2)
 
 
 @dataclasses.dataclass
@@ -2211,179 +2111,48 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             self.assertEqual(res_diff.returncode, 0, res_diff.stderr)
             self.assertIn("fault", res_diff.stdout.lower())
 
-    def test_canlog_backed_summary_window_diff_and_plural_filters(self) -> None:
-        this_dir = str(pathlib.Path(__file__).resolve().parent)
-        if this_dir not in sys.path:
-            sys.path.insert(0, this_dir)
-        from test_can_log_unit import _RawFrame, write_test_canlog
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = pathlib.Path(tmp)
-            # 270 chunks (>256) in .canlog sidecar while inline preview has only 1 frame.
-            chunks = [
-                [
-                    _RawFrame(
-                        at_ns=(c + 1) * 1_000_000,
-                        net_idx=c & 1,
-                        can_id=0x0CF00400 if (c & 1) == 0 else 0x123,
-                        extended=(c & 1) == 0,
-                        dlc=4,
-                        data=bytes([c & 0xFF, 1, 2, 3]),
-                    )
+    def test_inline_can_latest_and_handover_completeness(self) -> None:
+        # Inline Timeline.can_latest() returns deep-copied nested j1939 dicts and tracks prev_dlc.
+        tl_inline = Timeline.from_dict(
+            _minimal_timeline(
+                can_frames=[
+                    {
+                        "at_ms": 10.0,
+                        "network": "J1939_CAN",
+                        "id": 0x0CF00400,
+                        "extended": True,
+                        "dlc": 8,
+                        "data": "0102030405060708",
+                    },
+                    {
+                        "at_ms": 12.0,
+                        "network": "J1939_CAN",
+                        "id": 0x321,
+                        "extended": False,
+                        "rtr": True,
+                        "dlc": 3,
+                        "data": "",
+                    },
+                    {
+                        "at_ms": 15.0,
+                        "network": "J1939_CAN",
+                        "id": 0x321,
+                        "extended": False,
+                        "rtr": True,
+                        "dlc": 7,
+                        "data": "",
+                    },
                 ]
-                for c in range(270)
-            ]
-            tl_a_path = tmp_dir / "a.timeline.json"
-            write_test_canlog(tmp_dir / "a.timeline.canlog", ["J1939_CAN", "AUX_CAN"], chunks)
-            tl_doc = _minimal_timeline(
-                recorded_to_ms=300,
-                can_frames=[{"at_ms": 270.0, "network": "AUX_CAN", "id": 0x123, "extended": False, "dlc": 4, "data": "0D010203"}],
-                can_log={
-                    "format": 1, "max_bytes": 67108864, "total_frames": 270, "retained_frames": 270,
-                    "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 270,
-                    "oldest_ms": 1.0, "latest_ms": 270.0, "chunk_count": 270,
-                },
             )
-            tl_a_path.write_text(json.dumps(tl_doc), encoding="utf-8")
-
-            with Timeline.load(tl_a_path) as tl_a:
-                # summary() scans 100% of .canlog chunks (270 frames, not inline preview's 1 frame).
-                s = tl_a.summary()
-                self.assertEqual(s["can"]["total"], 270)
-                self.assertEqual(s["can"]["by_network"], {"J1939_CAN": 135, "AUX_CAN": 135})
-
-                # window(include_can=True, limit=5) returns truncated items + exact int total for window!
-                w = tl_a.window(from_ms=10.0, to_ms=50.0, include_can=True, limit=5)
-                self.assertEqual(len(w["can_frames"]["items"]), 5)
-                self.assertTrue(w["can_frames"]["truncated"])
-                self.assertIsInstance(w["can_frames"]["total"], int)
-                self.assertEqual(w["can_frames"]["total"], 41)  # 10..50 ms inclusive = 41 frames
-
-                # Plural and nanosecond kwargs on can_frames() and can_buckets().
-                q_ns = tl_a.can_frames(networks=["AUX_CAN"], can_ids=[0x123], from_ns=10_000_000, to_ns=20_000_000)
-                self.assertTrue(all(f["network"] == "AUX_CAN" and 10_000_000 <= f["at_ns"] <= 20_000_000 for f in q_ns["items"]))
-                b_ns = tl_a.can_buckets(networks=["J1939_CAN"], from_ns=1_000_000, to_ns=100_000_000, bucket_count=5)
-                self.assertEqual(sum(x["count"] for x in b_ns["buckets"]), 50)
-
-                # 270-chunk Timeline self-diff MUST return identical=True!
-                d_self = tl_a.diff(tl_a)
-                self.assertTrue(d_self["identical"])
-                self.assertEqual(d_self["can"]["total_before"], 0)
-                self.assertEqual(d_self["can"]["total_after"], 0)
-                self.assertFalse(d_self["can"]["scan_limited"])
-
-            # Inline Timeline.can_latest() returns deep-copied nested j1939 dicts and tracks prev_dlc.
-            tl_inline = Timeline.from_dict(
-                _minimal_timeline(
-                    can_frames=[
-                        {
-                            "at_ms": 10.0,
-                            "network": "J1939_CAN",
-                            "id": 0x0CF00400,
-                            "extended": True,
-                            "dlc": 8,
-                            "data": "0102030405060708",
-                        },
-                        {
-                            "at_ms": 12.0,
-                            "network": "J1939_CAN",
-                            "id": 0x321,
-                            "extended": False,
-                            "rtr": True,
-                            "dlc": 3,
-                            "data": "",
-                        },
-                        {
-                            "at_ms": 15.0,
-                            "network": "J1939_CAN",
-                            "id": 0x321,
-                            "extended": False,
-                            "rtr": True,
-                            "dlc": 7,
-                            "data": "",
-                        },
-                    ]
-                )
-            )
-            first_lat = tl_inline.can_latest()
-            self.assertIsNone(first_lat["entries"][0]["prev_dlc"])
-            self.assertEqual(first_lat["entries"][1]["prev_data"], "")
-            self.assertEqual(first_lat["entries"][1]["prev_dlc"], 3)
-            self.assertEqual(first_lat["entries"][1]["latest"]["dlc"], 7)
-            first_lat["entries"][0]["latest"]["j1939"]["pgn"] = 0
-            second_lat = tl_inline.can_latest()
-            self.assertEqual(second_lat["entries"][0]["latest"]["j1939"]["pgn"], 0xF004)
-
-            # Evicted .canlog sidecar forces Timeline.diff() identical=False!
-            tl_ev_path = tmp_dir / "ev.timeline.json"
-            write_test_canlog(
-                tmp_dir / "ev.timeline.canlog",
-                ["CAN0"],
-                [[_RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
-                first_seq=21,
-                total_frames=21,
-                net_drops=[(21, 20, 0, 1_000_000, 50_000_000)],
-                max_bytes=1024,
-            )
-            tl_ev_path.write_text(
-                json.dumps(
-                    _minimal_timeline(
-                        recorded_to_ms=100,
-                        can_frames=[],
-                        can_log={
-                            "format": 1, "max_bytes": 1024, "total_frames": 21, "retained_frames": 1,
-                            "dropped_frames": 20, "untimed_dropped": 0, "oldest_seq": 21, "latest_seq": 21,
-                            "oldest_ms": 50.0, "latest_ms": 50.0, "chunk_count": 1,
-                        },
-                    )
-                ),
-                encoding="utf-8",
-            )
-            with Timeline.load(tl_ev_path) as tl_ev:
-                d_ev = tl_ev.diff(tl_ev)
-                self.assertFalse(d_ev["identical"])
-                self.assertTrue(d_ev["can"]["requested_evicted_before"])
-                self.assertTrue(d_ev["can"]["requested_evicted_after"])
-
-            # B1: Unclean-close evicted .canlog sidecar with oldest_at_ns == 0:
-            # - Direct CanLogReader + diff_can_logs() detects eviction and forces identical=False.
-            # - Via Timeline.load(), the ownership contract rejects an unclean-close sidecar with TimelineError.
-            tl_ev_u_path = tmp_dir / "ev_unclean.timeline.json"
-            ev_u_canlog = tmp_dir / "ev_unclean.timeline.canlog"
-            write_test_canlog(
-                ev_u_canlog,
-                ["CAN0"],
-                [[_RawFrame(at_ns=0, net_idx=0, can_id=0x100, data=b"\x01")]],
-                first_seq=78,
-                total_frames=80,
-                max_bytes=600,
-                write_footer=False,
-            )
-            from vehicle_sil_control.can_log import CanLogReader, diff_can_logs
-
-            with CanLogReader(ev_u_canlog) as r_ev_u:
-                d_direct = diff_can_logs(r_ev_u, r_ev_u)
-                self.assertFalse(d_direct["identical"])
-                self.assertTrue(d_direct["requested_evicted_before"])
-                self.assertTrue(d_direct["requested_evicted_after"])
-
-            tl_ev_u_path.write_text(
-                json.dumps(
-                    _minimal_timeline(
-                        recorded_to_ms=100,
-                        can_frames=[],
-                        can_log={
-                            "format": 1, "max_bytes": 600, "total_frames": 80, "retained_frames": 1,
-                            "dropped_frames": 77, "untimed_dropped": 0, "oldest_seq": 78, "latest_seq": 78,
-                            "oldest_ms": 0.0, "latest_ms": 0.0, "chunk_count": 1,
-                        },
-                    )
-                ),
-                encoding="utf-8",
-            )
-            with Timeline.load(tl_ev_u_path) as tl_ev_u:
-                with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
-                    tl_ev_u.diff(tl_ev_u)
+        )
+        first_lat = tl_inline.can_latest()
+        self.assertIsNone(first_lat["entries"][0]["prev_dlc"])
+        self.assertEqual(first_lat["entries"][1]["prev_data"], "")
+        self.assertEqual(first_lat["entries"][1]["prev_dlc"], 3)
+        self.assertEqual(first_lat["entries"][1]["latest"]["dlc"], 7)
+        first_lat["entries"][0]["latest"]["j1939"]["pgn"] = 0
+        second_lat = tl_inline.can_latest()
+        self.assertEqual(second_lat["entries"][0]["latest"]["j1939"]["pgn"], 0xF004)
 
         # B3: Handover inline timeline (limits.can_dropped == [], can_log.retained_frames > len(can_frames))
         # must report summary()["can"]["complete"] is True and self-diff identical is True.
@@ -2421,14 +2190,7 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         self.assertFalse(synth_tl.summary()["can"]["complete"])
         self.assertFalse(synth_tl.diff(Timeline.from_dict(synth_doc))["identical"])
 
-    def test_can_log_ownership_contract_and_failure_modes(self) -> None:
-        import hashlib
-        this_dir = str(pathlib.Path(__file__).resolve().parent)
-        if this_dir not in sys.path:
-            sys.path.insert(0, this_dir)
-        from test_can_log_unit import _RawFrame, write_test_canlog
-        from vehicle_sil_control.can_log import CanLogReader
-
+    def test_can_log_ownership_contract_inline_and_validation(self) -> None:
         cli_env = dict(os.environ, PYTHONPATH=str(_PYTHON_DIR))
 
         def run_cli_s(*args: str) -> subprocess.CompletedProcess[str]:
@@ -2444,16 +2206,8 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             tmp_dir = pathlib.Path(tmp)
             tl_path = tmp_dir / "run.timeline.json"
             canlog_path = tmp_dir / "run.timeline.canlog"
-            write_test_canlog(
-                canlog_path,
-                ["J1939_CAN"],
-                [[
-                    _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x18EEFF00, extended=True, data=b"\x01" * 8),
-                    _RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x18FF1000, extended=True, data=b"\x02" * 8),
-                ]],
-            )
-            raw_bytes = canlog_path.read_bytes()
-            raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+            # Pre-existing sibling file that unrecorded/inline timelines must never open or attach.
+            canlog_path.write_bytes(b"PREEXISTING_UNOWNED_CANLOG")
 
             # 1. Unrecorded timeline (no "can_log", no "can_frames") beside a pre-existing .canlog:
             #    must NOT attach the sidecar and must return 0 CAN frames via SDK and python -S CLI.
@@ -2488,14 +2242,8 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 self.assertIsNone(tl_in.can_log_path)
                 self.assertEqual([f["id"] for f in tl_in.can_frames()["items"]], [0x101])
 
-            # 3. Explicit .canlog open still works directly via CanLogReader and CLI.
-            with CanLogReader(canlog_path) as direct_r:
-                self.assertEqual(direct_r.summary()["retention"]["retained_frames"], 2)
-            proc_direct = run_cli_s("timeline", "can", str(canlog_path), "--json")
-            self.assertEqual(proc_direct.returncode, 0, proc_direct.stderr)
-            self.assertEqual(len(json.loads(proc_direct.stdout)["items"]), 2)
-
-            # 4. Timeline.from_dict() with can_log stays in-memory (can_log_path is None), and validates bytes/sha256.
+            # 3. Timeline.from_dict() with can_log stays in-memory (can_log_path is None), and validates bytes/sha256.
+            raw_sha = "a" * 64
             good_contract = {
                 "format": 1,
                 "max_bytes": 67108864,
@@ -2507,7 +2255,7 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 "latest_seq": 2,
                 "oldest_ms": 10.0,
                 "latest_ms": 20.0,
-                "bytes": len(raw_bytes),
+                "bytes": 512,
                 "sha256": raw_sha,
             }
             in_mem = Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, can_log=good_contract))
@@ -2533,43 +2281,15 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 with self.assertRaises(TimelineError, msg=f"expected TimelineError for {bad_cl!r}"):
                     Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, can_log=bad_cl))
 
-            # 5. Valid sidecar attachment succeeds, while mismatched / incomplete / missing sidecars raise distinct errors.
+            # 4. Missing / corrupted sibling sidecar raises distinct TimelineError without needing native library.
             tl_path.write_text(
                 json.dumps(_minimal_timeline(recorded_to_ms=100, can_log=good_contract)),
                 encoding="utf-8",
             )
-            with Timeline.load(tl_path) as tl_ok:
-                self.assertEqual(tl_ok.can_log_path, canlog_path)
-                self.assertEqual([f["id"] for f in tl_ok.can_frames()["items"]], [0x18EEFF00, 0x18FF1000])
-
-            # Wrong-run (mismatched) sidecar: different content at same path
-            write_test_canlog(
-                canlog_path,
-                ["J1939_CAN"],
-                [[_RawFrame(at_ns=15_000_000, net_idx=0, can_id=0x18FF9999, extended=True, data=b"\x99" * 8)]],
-            )
-            with Timeline.load(tl_path) as tl_mismatch:
-                with self.assertRaisesRegex(TimelineError, "mismatched CAN log sidecar"):
-                    tl_mismatch.can_frames()
-
-            # Incomplete (unclean-close) sidecar
-            write_test_canlog(
-                canlog_path,
-                ["J1939_CAN"],
-                [[_RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x18EEFF00, extended=True, data=b"\x01" * 8)]],
-                write_footer=False,
-            )
-            with Timeline.load(tl_path) as tl_unclean:
-                with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
-                    tl_unclean.can_frames()
-
-            # Corrupted bytes sidecar
-            canlog_path.write_bytes(b"NOT_A_VALID_CANLOG")
             with Timeline.load(tl_path) as tl_corrupt:
                 with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
                     tl_corrupt.can_frames()
 
-            # Missing sidecar (must not expose raw FileNotFoundError as __cause__)
             canlog_path.unlink()
             with Timeline.load(tl_path) as tl_missing:
                 with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar") as cm:

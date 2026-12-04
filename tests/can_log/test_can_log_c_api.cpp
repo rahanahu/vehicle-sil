@@ -957,3 +957,332 @@ TEST_CASE(c_api_file_size_and_file_sha256_pinned_handle_and_errors)
     vsl_can_log_reader_destroy(reader_b);
     vsl_can_log_reader_destroy(reader);
 }
+
+TEST_CASE(query_allow_unbounded_zero_limit_probe_ring_cap_and_corrupt_record)
+{
+    TempDirGuard tmp{unique_temp_dir("query_unbounded")};
+
+    // 1. Build a >=300-chunk file (> 256 chunks, 3300 frames) with:
+    //    - 1 match for DA=0x99 in chunk 0 (seq 1, 0x18EF9910)
+    //    - 2 matches for DA=0x77 past chunk 256 (chunk_idx 310, 0x18EF7710)
+    //    - 1 match for DA=0x88 in the final chunk (seq 3300, 0x18EF8810)
+    //    - all other frames have DA=0x21 (0x18EF2110) so Bloom filter matches every chunk for DA queries!
+    CanRingOptions opts;
+    opts.max_bytes = 32 * 1024 * 1024;
+    opts.chunk_target_bytes = 256; // 11 frames of 24 bytes each per chunk -> 300 chunks for 3300 frames
+    CanRingLog ring({"CAN0"}, opts);
+    const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+
+    std::uint64_t total_seq = 0;
+    std::uint64_t first_da77_seq = 0;
+    std::uint64_t last_da88_seq = 0;
+    for (int chunk_idx = 0; chunk_idx < 330; ++chunk_idx)
+    {
+        for (int k = 0; k < 10; ++k)
+        {
+            ++total_seq;
+            std::uint32_t cid = 0x18EF2110u; // PDU1, PGN=0xEF00, DA=0x21, SA=0x10
+            if (chunk_idx == 0 && k == 0)
+            {
+                cid = 0x18EF9910u; // DA=0x99
+            }
+            else if (chunk_idx == 310 && (k == 0 || k == 1))
+            {
+                cid = 0x18EF7710u; // DA=0x77
+                if (first_da77_seq == 0)
+                {
+                    first_da77_seq = total_seq;
+                }
+            }
+            else if (chunk_idx == 329 && k == 9)
+            {
+                cid = 0x18EF8810u; // DA=0x88
+                last_da88_seq = total_seq;
+            }
+            ring.append(from_ns(static_cast<std::int64_t>(total_seq) * 1'000'000LL), 0, cid, true, false, false, 8,
+                        payload);
+        }
+    }
+    ring.close();
+    const CanSummaryResult ring_sum = ring.summary();
+    CHECK_EQ(ring_sum.retention.retained_frames, 3300u);
+    CHECK(ring_sum.retention.chunk_count >= 290u);
+
+    // 1a. CanRingLog::query() MUST unconditionally enforce 2000 / 256 caps even when allow_unbounded = true!
+    {
+        CanQueryRequest ring_req;
+        ring_req.allow_unbounded = true;
+        ring_req.limit = 2500;
+        ring_req.scan_limit_chunks = kMaxCanScanLimitChunks; // 256 chunks (2816 frames) -> limit still clamps to 2000!
+        const CanQueryResult ring_res = ring.query(ring_req);
+        CHECK_EQ(ring_res.items.size(), kMaxCanQueryLimit);
+        CHECK(ring_res.has_more);
+        CHECK(!ring_res.scan_limited);
+        CHECK(ring_res.cursor_seq == std::optional<std::uint64_t>{kMaxCanQueryLimit});
+    }
+    {
+        CanQueryRequest ring_sparse;
+        ring_sparse.allow_unbounded = true;
+        ring_sparse.filter.das = {0x77u};
+        ring_sparse.limit = 10;
+        ring_sparse.scan_limit_chunks = 0; // bounded ring treats 0 -> default 64!
+        const CanQueryResult res64 = ring.query(ring_sparse);
+        CHECK(res64.items.empty());
+        CHECK(res64.has_more);
+        CHECK(res64.scan_limited);
+        CHECK_EQ(res64.scanned_chunks, kDefaultCanScanLimitChunks);
+
+        ring_sparse.scan_limit_chunks = 400; // bounded ring clamps to 256!
+        const CanQueryResult res256 = ring.query(ring_sparse);
+        CHECK(res256.items.empty());
+        CHECK(res256.has_more);
+        CHECK(res256.scan_limited);
+        CHECK_EQ(res256.scanned_chunks, kMaxCanScanLimitChunks);
+    }
+
+    const fs::path log_path = tmp.dir / "unbounded300.canlog";
+    CHECK(ring.write_file(log_path).empty());
+
+    vsl_can_log_reader* c_reader = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&c_reader), VSL_CAN_LOG_OK);
+    const std::string utf8 = path_to_utf8(log_path);
+    CHECK_EQ(vsl_can_log_reader_open(c_reader, utf8.c_str()), VSL_CAN_LOG_OK);
+
+    // 2. C ABI with allow_unbounded = 1: limit = 2500 returns 2500 items, scan_limit_chunks = 0 finds DA=0x77 past 256 chunks.
+    {
+        vsl_can_query_request req{};
+        req.extended = -1;
+        req.rtr = -1;
+        req.fd = -1;
+        req.da_kind = VSL_CAN_DA_KIND_ANY;
+        req.direction = VSL_CAN_DIRECTION_FORWARD;
+        req.limit = 2500;
+        req.scan_limit_chunks = 0;
+        req.allow_unbounded = 1;
+        vsl_can_query_result qres{};
+        CHECK_EQ(vsl_can_log_reader_query(c_reader, &req, &qres), VSL_CAN_LOG_OK);
+        CHECK_EQ(qres.item_count, 2500u);
+        CHECK_EQ(qres.has_more, 1u);
+        CHECK_EQ(qres.scan_limited, 0u);
+        CHECK_EQ(qres.has_cursor_seq, 1u);
+        CHECK_EQ(qres.cursor_seq, 2500u);
+        vsl_can_log_query_result_free(&qres);
+    }
+    {
+        const std::uint8_t da77 = 0x77u;
+        vsl_can_query_request req{};
+        req.das = &da77;
+        req.da_count = 1;
+        req.extended = -1;
+        req.rtr = -1;
+        req.fd = -1;
+        req.da_kind = VSL_CAN_DA_KIND_ANY;
+        req.direction = VSL_CAN_DIRECTION_FORWARD;
+        req.limit = 10;
+        req.scan_limit_chunks = 0; // unbounded!
+        req.allow_unbounded = 1;
+        vsl_can_query_result qres{};
+        CHECK_EQ(vsl_can_log_reader_query(c_reader, &req, &qres), VSL_CAN_LOG_OK);
+        CHECK_EQ(qres.item_count, 2u);
+        CHECK_EQ(qres.items[0].seq, first_da77_seq);
+        CHECK_EQ(qres.items[1].seq, first_da77_seq + 1u);
+        CHECK_EQ(qres.has_more, 0u);
+        CHECK_EQ(qres.scan_limited, 0u);
+        CHECK_EQ(qres.scanned_chunks, ring_sum.retention.chunk_count);
+        vsl_can_log_query_result_free(&qres);
+    }
+
+    // 3. True zero_limit_probe = 1: stops immediately on 1st match (chunk 1) fwd & bwd,
+    //    and reports scan_limited = 1 with has_cursor_seq = 0 if budget expires before any match.
+    {
+        const std::uint8_t da99 = 0x99u;
+        vsl_can_query_request zfwd{};
+        zfwd.das = &da99;
+        zfwd.da_count = 1;
+        zfwd.extended = -1;
+        zfwd.rtr = -1;
+        zfwd.fd = -1;
+        zfwd.da_kind = VSL_CAN_DA_KIND_ANY;
+        zfwd.direction = VSL_CAN_DIRECTION_FORWARD;
+        zfwd.limit = 0;
+        zfwd.zero_limit_probe = 1;
+        zfwd.scan_limit_chunks = 64;
+        vsl_can_query_result zres{};
+        CHECK_EQ(vsl_can_log_reader_query(c_reader, &zfwd, &zres), VSL_CAN_LOG_OK);
+        CHECK_EQ(zres.item_count, 0u);
+        CHECK_EQ(zres.has_more, 1u);
+        CHECK_EQ(zres.scan_limited, 0u);
+        CHECK_EQ(zres.has_cursor_seq, 0u);
+        CHECK_EQ(zres.scanned_chunks, 1u);
+        vsl_can_log_query_result_free(&zres);
+    }
+    {
+        const std::uint8_t da88 = 0x88u;
+        vsl_can_query_request zbwd{};
+        zbwd.das = &da88;
+        zbwd.da_count = 1;
+        zbwd.extended = -1;
+        zbwd.rtr = -1;
+        zbwd.fd = -1;
+        zbwd.da_kind = VSL_CAN_DA_KIND_ANY;
+        zbwd.direction = VSL_CAN_DIRECTION_BACKWARD;
+        zbwd.limit = 0;
+        zbwd.zero_limit_probe = 1;
+        zbwd.scan_limit_chunks = 64;
+        vsl_can_query_result zres{};
+        CHECK_EQ(vsl_can_log_reader_query(c_reader, &zbwd, &zres), VSL_CAN_LOG_OK);
+        CHECK_EQ(zres.item_count, 0u);
+        CHECK_EQ(zres.has_more, 1u);
+        CHECK_EQ(zres.scan_limited, 0u);
+        CHECK_EQ(zres.has_cursor_seq, 0u);
+        CHECK_EQ(zres.scanned_chunks, 1u);
+        vsl_can_log_query_result_free(&zres);
+    }
+    {
+        // Zero-limit probe where scan budget exhausts before reaching DA=0x77 in chunk 280.
+        const std::uint8_t da77 = 0x77u;
+        vsl_can_query_request zlim{};
+        zlim.das = &da77;
+        zlim.da_count = 1;
+        zlim.extended = -1;
+        zlim.rtr = -1;
+        zlim.fd = -1;
+        zlim.da_kind = VSL_CAN_DA_KIND_ANY;
+        zlim.direction = VSL_CAN_DIRECTION_FORWARD;
+        zlim.limit = 0;
+        zlim.zero_limit_probe = 1;
+        zlim.scan_limit_chunks = 5;
+        vsl_can_query_result zres{};
+        CHECK_EQ(vsl_can_log_reader_query(c_reader, &zlim, &zres), VSL_CAN_LOG_OK);
+        CHECK_EQ(zres.item_count, 0u);
+        CHECK_EQ(zres.has_more, 1u);
+        CHECK_EQ(zres.scan_limited, 1u);
+        CHECK_EQ(zres.has_cursor_seq, 0u);
+        CHECK_EQ(zres.scanned_chunks, 5u);
+        vsl_can_log_query_result_free(&zres);
+    }
+
+    // 4. CompiledFilter impossible parity: extended = false with all can_ids > 0x7FF -> 0/0/0, requested_evicted = 0.
+    {
+        const std::uint32_t ext_id = 0x18EF9910u;
+        vsl_can_query_request imp{};
+        imp.can_ids = &ext_id;
+        imp.can_id_count = 1;
+        imp.extended = 0;
+        imp.rtr = -1;
+        imp.fd = -1;
+        imp.da_kind = VSL_CAN_DA_KIND_ANY;
+        imp.direction = VSL_CAN_DIRECTION_FORWARD;
+        imp.limit = 10;
+        imp.scan_limit_chunks = 64;
+        vsl_can_query_result imp_res{};
+        CHECK_EQ(vsl_can_log_reader_query(c_reader, &imp, &imp_res), VSL_CAN_LOG_OK);
+        CHECK_EQ(imp_res.item_count, 0u);
+        CHECK_EQ(imp_res.scanned_chunks, 0u);
+        CHECK_EQ(imp_res.skipped_chunks, 0u);
+        CHECK_EQ(imp_res.total_chunks_in_range, 0u);
+        CHECK_EQ(imp_res.requested_evicted, 0u);
+        vsl_can_log_query_result_free(&imp_res);
+    }
+
+    vsl_can_log_reader_destroy(c_reader);
+
+    // 5. Corrupt mid-chunk record framing with valid CRC-32 + clean footer must throw in C++ and return ERR_CORRUPT in C ABI.
+    const fs::path bad_rec_path = tmp.dir / "bad_record.canlog";
+    {
+        std::vector<std::uint8_t> bad_payload(32, 0); // 32 bytes >= 2 * 16 passes index check, but record 0 claims len=20
+        put_i64_le(bad_payload.data() + 0, 1'000'000LL);
+        put_u32_le(bad_payload.data() + 8, 0x100u);
+        put_u16_le(bad_payload.data() + 12, 0);
+        bad_payload[14] = 8;
+        bad_payload[15] = 20; // 16 + 20 = 36 > 32 -> corrupt mid-chunk framing!
+        const std::uint32_t crc = can_log_crc32(bad_payload);
+
+        const std::size_t chunk_off = 72;
+        const std::size_t index_off = chunk_off + kCanLogChunkHeaderBytes + bad_payload.size(); // 296 (8-byte aligned)
+        const std::size_t drop_off = index_off + kCanLogChunkHeaderBytes;                       // 488
+        const std::size_t footer_off = drop_off + kCanLogDropEntryBytes;                        // 528
+        std::vector<std::uint8_t> file_bytes(footer_off + kCanLogFileFooterBytes, 0);
+        std::memcpy(file_bytes.data() + 0, kCanLogFileMagic.data(), 8);
+        put_u16_le(file_bytes.data() + 8, kCanLogFormatVersion);
+        put_u16_le(file_bytes.data() + 10, static_cast<std::uint16_t>(kCanLogFileHeaderBytes));
+        put_u32_le(file_bytes.data() + 12, kCanLogFileFlagLittleEndian);
+        put_u64_le(file_bytes.data() + 16, kDefaultCanMaxBytes);
+        put_u32_le(file_bytes.data() + 24, kDefaultCanChunkTargetBytes);
+        put_u32_le(file_bytes.data() + 28, 1);
+        put_u64_le(file_bytes.data() + 32, 64);
+        put_u64_le(file_bytes.data() + 40, chunk_off);
+        put_u16_le(file_bytes.data() + 64, 4);
+        std::memcpy(file_bytes.data() + 66, "CAN0", 4);
+
+        std::uint8_t* ch = file_bytes.data() + chunk_off;
+        std::memcpy(ch + 0, kCanLogChunkMagic.data(), 4);
+        ch[4] = kCanLogCodecNone;
+        ch[5] = kCanChunkFlagHasStd;
+        put_u64_le(ch + 8, 1);
+        put_u32_le(ch + 16, 2); // claims 2 frames
+        put_u32_le(ch + 20, static_cast<std::uint32_t>(bad_payload.size()));
+        put_u32_le(ch + 24, static_cast<std::uint32_t>(bad_payload.size()));
+        put_u32_le(ch + 28, crc);
+        put_i64_le(ch + 32, 1'000'000LL);
+        put_i64_le(ch + 40, 1'000'000LL);
+        put_u64_le(ch + 48, 1ULL);
+        put_u64_le(ch + 56, chunk_off);
+        std::memcpy(ch + kCanLogChunkHeaderBytes, bad_payload.data(), bad_payload.size());
+
+        // Chunk index (copy of chunk header)
+        std::memcpy(file_bytes.data() + index_off, ch, kCanLogChunkHeaderBytes);
+        // Drop table (1 network, 0 dropped)
+        std::uint8_t* dt = file_bytes.data() + drop_off;
+        put_u64_le(dt + 0, 2);
+        put_i64_le(dt + 24, -1);
+        put_i64_le(dt + 32, -1);
+        // Clean footer
+        std::uint8_t* ft = file_bytes.data() + footer_off;
+        put_u64_le(ft + 0, index_off);
+        put_u64_le(ft + 8, drop_off);
+        put_u32_le(ft + 16, 1); // chunk_count
+        put_u32_le(ft + 20, kCanLogFooterFlagCleanClose);
+        put_u64_le(ft + 24, 2); // total_frames
+        put_u64_le(ft + 32, 2); // retained_frames
+        put_u64_le(ft + 40, 1); // oldest_seq
+        put_u64_le(ft + 48, 2); // latest_seq
+        std::memcpy(ft + 56, kCanLogFooterMagic.data(), 8);
+
+        std::ofstream out(bad_rec_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(file_bytes.data()), static_cast<std::streamsize>(file_bytes.size()));
+        out.close();
+    }
+    CanLogFileReader bad_cpp;
+    CHECK(bad_cpp.open(bad_rec_path).empty());
+    CHECK_EQ(bad_cpp.chunks().size(), 1u);
+    CHECK(unit::throws<std::runtime_error>([&] {
+        CanQueryRequest q;
+        q.direction = CanScanDirection::Forward;
+        static_cast<void>(bad_cpp.query(q));
+    }));
+    CHECK(unit::throws<std::runtime_error>([&] {
+        CanQueryRequest q;
+        q.direction = CanScanDirection::Backward;
+        static_cast<void>(bad_cpp.query(q));
+    }));
+
+    vsl_can_log_reader* bad_c = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&bad_c), VSL_CAN_LOG_OK);
+    const std::string utf8_bad = path_to_utf8(bad_rec_path);
+    CHECK_EQ(vsl_can_log_reader_open(bad_c, utf8_bad.c_str()), VSL_CAN_LOG_OK);
+    for (int dir : {VSL_CAN_DIRECTION_FORWARD, VSL_CAN_DIRECTION_BACKWARD})
+    {
+        vsl_can_query_request req{};
+        req.extended = -1;
+        req.rtr = -1;
+        req.fd = -1;
+        req.da_kind = VSL_CAN_DA_KIND_ANY;
+        req.direction = dir;
+        req.limit = 10;
+        vsl_can_query_result qres{};
+        CHECK_EQ(vsl_can_log_reader_query(bad_c, &req, &qres), VSL_CAN_LOG_ERR_CORRUPT);
+    }
+    vsl_can_log_reader_destroy(bad_c);
+    CHECK(last_da88_seq == 3300u);
+}

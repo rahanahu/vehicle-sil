@@ -396,6 +396,12 @@ struct CompiledFilter
             cf.impossible = true;
             return cf;
         }
+        if (cf.extended.has_value() && !*cf.extended && !f.can_ids.empty() &&
+            std::all_of(f.can_ids.begin(), f.can_ids.end(), [](std::uint32_t cid) { return cid > 0x7FFu; }))
+        {
+            cf.impossible = true;
+            return cf;
+        }
         if (!f.das.empty() && cf.da_kind.has_value())
         {
             if (*cf.da_kind == CanDaKind::None)
@@ -654,9 +660,33 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
     res.retention = retention;
     res.can_networks = networks;
 
-    const std::uint32_t limit = req.limit == 0 ? kDefaultCanQueryLimit : std::min(req.limit, kMaxCanQueryLimit);
-    const std::uint32_t scan_limit =
-        req.scan_limit_chunks == 0 ? kDefaultCanScanLimitChunks : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
+    const bool zero_probe = req.zero_limit_probe;
+    std::uint32_t limit = 0;
+    if (!zero_probe)
+    {
+        if (req.allow_unbounded)
+        {
+            limit = req.limit == 0 ? kDefaultCanQueryLimit : req.limit;
+        }
+        else
+        {
+            limit = req.limit == 0 ? kDefaultCanQueryLimit : std::min(req.limit, kMaxCanQueryLimit);
+        }
+    }
+
+    std::optional<std::uint32_t> scan_limit;
+    if (req.allow_unbounded)
+    {
+        if (req.scan_limit_chunks > 0)
+        {
+            scan_limit = req.scan_limit_chunks;
+        }
+    }
+    else
+    {
+        scan_limit = req.scan_limit_chunks == 0 ? kDefaultCanScanLimitChunks
+                                                : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
+    }
 
     if (req.after_seq && *req.after_seq == std::numeric_limits<std::uint64_t>::max())
     {
@@ -767,11 +797,13 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 ++res.skipped_chunks;
                 continue;
             }
-            if (res.scanned_chunks >= scan_limit)
+            if (scan_limit && res.scanned_chunks >= *scan_limit)
             {
                 res.scan_limited = true;
                 res.has_more = true;
-                res.cursor_seq = hdr.first_seq > 0 ? std::optional<std::uint64_t>(hdr.first_seq - 1) : std::nullopt;
+                res.cursor_seq =
+                    zero_probe ? std::nullopt
+                               : (hdr.first_seq > 0 ? std::optional<std::uint64_t>(hdr.first_seq - 1) : std::nullopt);
                 break;
             }
             ++res.scanned_chunks;
@@ -784,7 +816,8 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 std::size_t next_off = 0;
                 if (!decode_record_at(payload, off, seq, rec, next_off))
                 {
-                    break;
+                    throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                             std::to_string(hdr.file_offset));
                 }
                 off = next_off;
                 if (seq < min_seq)
@@ -806,7 +839,9 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 else
                 {
                     res.has_more = true;
-                    res.cursor_seq = res.items.back().seq;
+                    res.cursor_seq = (limit > 0 && !res.items.empty())
+                                         ? std::optional<std::uint64_t>(res.items.back().seq)
+                                         : std::nullopt;
                     return res;
                 }
             }
@@ -824,19 +859,20 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 ++res.skipped_chunks;
                 continue;
             }
-            if (res.scanned_chunks >= scan_limit)
+            if (scan_limit && res.scanned_chunks >= *scan_limit)
             {
                 res.scan_limited = true;
                 res.has_more = true;
-                res.cursor_seq = hdr.last_seq() + 1;
+                res.cursor_seq = zero_probe ? std::nullopt : std::optional<std::uint64_t>(hdr.last_seq() + 1);
                 break;
             }
             ++res.scanned_chunks;
             const std::span<const std::uint8_t> payload = get_payload(ci, scratch);
             if (res.items.size() == limit)
             {
-                // Already filled `limit` items; confirm this candidate chunk contains at least one
-                // actual matching frame before reporting `has_more` (avoids Bloom / DA false positives).
+                // Already filled `limit` items (or zero_limit_probe with limit == 0); confirm this candidate chunk
+                // contains at least one actual matching frame before reporting `has_more` (avoids Bloom / DA false
+                // positives).
                 std::size_t off = 0;
                 for (std::uint32_t r = 0; r < hdr.frame_count; ++r)
                 {
@@ -845,7 +881,8 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                     std::size_t next_off = 0;
                     if (!decode_record_at(payload, off, seq, rec, next_off))
                     {
-                        break;
+                        throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                                 std::to_string(hdr.file_offset));
                     }
                     off = next_off;
                     if (seq < min_seq)
@@ -859,7 +896,9 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                     if (cf.frame_matches(rec))
                     {
                         res.has_more = true;
-                        res.cursor_seq = res.items.back().seq;
+                        res.cursor_seq = (limit > 0 && !res.items.empty())
+                                             ? std::optional<std::uint64_t>(res.items.back().seq)
+                                             : std::nullopt;
                         std::reverse(res.items.begin(), res.items.end());
                         return res;
                     }
@@ -873,12 +912,14 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
             {
                 if (off + kRecordHeaderBytes > payload.size())
                 {
-                    break;
+                    throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                             std::to_string(hdr.file_offset));
                 }
                 const std::uint8_t len = payload[off + 15];
                 if (len > 64u || off + kRecordHeaderBytes + len > payload.size())
                 {
-                    break;
+                    throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                             std::to_string(hdr.file_offset));
                 }
                 offsets.push_back(off);
                 off += kRecordHeaderBytes + len;
@@ -899,7 +940,8 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 std::size_t next_off = 0;
                 if (!decode_record_at(payload, offsets[r], seq, rec, next_off))
                 {
-                    continue;
+                    throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                             std::to_string(hdr.file_offset));
                 }
                 if (!cf.frame_matches(rec))
                 {
@@ -912,7 +954,9 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 else
                 {
                     res.has_more = true;
-                    res.cursor_seq = res.items.back().seq;
+                    res.cursor_seq = (limit > 0 && !res.items.empty())
+                                         ? std::optional<std::uint64_t>(res.items.back().seq)
+                                         : std::nullopt;
                     std::reverse(res.items.begin(), res.items.end());
                     return res;
                 }
@@ -2190,6 +2234,9 @@ CanQueryResult CanRingLog::query(const CanQueryRequest& request) const
         const std::lock_guard lock(mutex_);
         snap = take_snapshot_locked(std::nullopt);
     }
+    // Live ring queries (gRPC / ControlServer) always enforce single-request caps.
+    CanQueryRequest bounded = request;
+    bounded.allow_unbounded = false;
     // All Bloom checks, decoding, and filtering run completely outside mutex_.
     return run_query_engine(
         snap.retention, networks_, snap.chunks.size(),
@@ -2197,7 +2244,7 @@ CanQueryResult CanRingLog::query(const CanQueryRequest& request) const
         [&snap](std::size_t ci, std::vector<std::uint8_t>&) -> std::span<const std::uint8_t> {
             return snap.chunks[ci]->payload;
         },
-        request);
+        bounded);
 }
 
 CanBucketsResult CanRingLog::buckets(const CanBucketsRequest& request) const

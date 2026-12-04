@@ -89,7 +89,7 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 
 | Test file or test | Covers |
 |---|---|
-| `test_sim_time_unit.py`, `test_can_log_unit.py`, `test_timeline_unit.py` | `SimTime`, `ms`/`s`/`ns`, `check_config`, `CheckResult`, `CanLogReader` (including C ABI `latest()` and cursor-paged `query_native()`), and `Timeline` unit tests (`test_sim_time_unit.py` and `test_timeline_unit.py` run in `scripts/verify-python.py`; `test_can_log_unit.py` runs as CTest `can_log.python_unit` against `vehicle_sil_can_log_c`) |
+| `test_sim_time_unit.py`, `test_can_log_unit.py`, `test_timeline_unit.py`, `tests/can_log/test_timeline_canlog_unit.py` | `SimTime`, `ms`/`s`/`ns`, `check_config`, `CheckResult`, `CanLogReader` (including C ABI `query()`, `latest()`, and `query_native()`), and `Timeline` unit tests (`test_sim_time_unit.py` and `test_timeline_unit.py` run in `scripts/verify-python.py`; `test_can_log_unit.py` and `test_timeline_canlog_unit.py` run as CTests `can_log.python_unit` and `can_log.timeline_python_unit` against `vehicle_sil_can_log_c`) |
 | `test_launcher.py` | The launcher's Control Server (also authentication, TLS, roles and auditing) |
 | `test_python_client.py` | The Python client and CLI |
 | `test_serve_unit.py` | `Serve` and `RunHandle` unit tests with mocked child streams (also run by `scripts/verify-python.py`) |

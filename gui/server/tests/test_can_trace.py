@@ -1996,4 +1996,201 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
     asyncio.run(scenario())
 
 
+def test_gui_rest_canlog_replay_scan_limited_empty_hops_and_budgets(tmp_path: Path) -> None:
+    """GUI REST /api/runs/{id}/can/frames preserves #623 empty-hop scan_limited continuation and 1-request caps."""
+    import hashlib
+    import struct
+    import zlib
+    from vehicle_sil_control.can_log import (
+        CAN_LOG_CHUNK_MAGIC,
+        CAN_LOG_FOOTER_MAGIC,
+        CAN_LOG_FORMAT_VERSION,
+        CAN_LOG_MAGIC,
+        CHUNK_FLAG_HAS_EXT,
+        CODEC_NONE,
+        FILE_FLAG_LITTLE_ENDIAN,
+        FILE_HEADER_SIZE,
+        FOOTER_FLAG_CLEAN_CLOSE,
+        FRAME_FLAG_EXTENDED,
+        id_bloom_bits,
+        pgn_bloom_bits,
+    )
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    def _write_multichunk_canlog(path: Path, n_chunks: int, match_chunk: int) -> dict[str, Any]:
+        net_raw = b"CAN_A"
+        net_table = bytearray(struct.pack("<H", len(net_raw)) + net_raw)
+        if len(net_table) & 7:
+            net_table.extend(b"\x00" * (8 - (len(net_table) & 7)))
+        chunks_offset = FILE_HEADER_SIZE + len(net_table)
+        out = bytearray(struct.pack(
+            "<8sHHIQIIQQ16s",
+            CAN_LOG_MAGIC, CAN_LOG_FORMAT_VERSION, FILE_HEADER_SIZE, FILE_FLAG_LITTLE_ENDIAN,
+            64 * 1024 * 1024, 65536, 1, FILE_HEADER_SIZE, chunks_offset, b"\x00" * 16,
+        ))
+        out.extend(net_table)
+
+        headers: list[bytes] = []
+        seq = 1
+        total = n_chunks * 4
+        for ci in range(n_chunks):
+            first_seq = seq
+            payload = bytearray()
+            id_bloom = [0] * 8
+            pgn_bloom = [0] * 4
+            sa_bitmap = [0] * 4
+            min_ns = (ci * 4 + 1) * 1_000_000
+            max_ns = (ci * 4 + 4) * 1_000_000
+            for k in range(4):
+                at_ns = (ci * 4 + k + 1) * 1_000_000
+                # All frames share PGN 0xEF00 and SA 0x10; only match_chunk has DA=0x77 (others DA=0x21)
+                cid = 0x18EF7710 if (ci == match_chunk and k in (1, 2)) else 0x18EF2110
+                data = bytes([ci & 0xFF, k, 0xAA, 0xBB])
+                for b in id_bloom_bits(cid, True):
+                    id_bloom[b >> 6] |= 1 << (b & 63)
+                for b in pgn_bloom_bits(0xEF00):
+                    pgn_bloom[b >> 6] |= 1 << (b & 63)
+                sa_bitmap[0x10 >> 6] |= 1 << (0x10 & 63)
+                payload.extend(struct.pack("<qIHBB", at_ns, cid, 0, FRAME_FLAG_EXTENDED | 4, len(data)))
+                payload.extend(data)
+                seq += 1
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            file_offset = len(out)
+            hdr = struct.pack(
+                "<4sBBHQIIIIqqQQ8Q4Q4Q",
+                CAN_LOG_CHUNK_MAGIC, CODEC_NONE, CHUNK_FLAG_HAS_EXT, 0,
+                first_seq, 4, len(payload), len(payload), crc,
+                min_ns, max_ns, 1, file_offset,
+                *id_bloom, *pgn_bloom, *sa_bitmap,
+            )
+            headers.append(hdr)
+            out.extend(hdr)
+            out.extend(payload)
+            if len(out) & 7:
+                out.extend(b"\x00" * (8 - (len(out) & 7)))
+
+        index_offset = len(out)
+        for hdr in headers:
+            out.extend(hdr)
+        drop_table_offset = len(out)
+        out.extend(struct.pack("<QQQqq", total, 0, 0, -1, -1))
+        out.extend(struct.pack(
+            "<QQIIQQQQ8s",
+            index_offset, drop_table_offset, n_chunks, FOOTER_FLAG_CLEAN_CLOSE,
+            total, total, 1, total, CAN_LOG_FOOTER_MAGIC,
+        ))
+        raw = bytes(out)
+        path.write_bytes(raw)
+        return {
+            "format": 1,
+            "max_bytes": 64 * 1024 * 1024,
+            "total_frames": total,
+            "retained_frames": total,
+            "dropped_frames": 0,
+            "untimed_dropped": 0,
+            "oldest_seq": 1,
+            "latest_seq": total,
+            "oldest_ms": 1.0,
+            "latest_ms": float(total),
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            st1, r1 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st1 == 200
+            rid = r1["run_id"]
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            assert run.spec.timeline is not None
+
+            # 12 chunks (48 frames); DA=0x77 appears ONLY in chunk 8 (seqs 34, 35).
+            contract = _write_multichunk_canlog(can_log_path_for(run.spec.timeline), n_chunks=12, match_chunk=8)
+            run.spec.timeline.write_text(
+                json.dumps({
+                    "vehicle_sil_timeline": 2,
+                    "vehicle_sil": "0.1.0",
+                    "file": "simulation.yaml",
+                    "variant": None,
+                    "params": [],
+                    "time_step_ms": 5,
+                    "scenario": None,
+                    "recorded_to_ms": 50,
+                    "variables": [],
+                    "steps": [],
+                    "series": [],
+                    "lines": [],
+                    "findings": [],
+                    "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+                    "can_log": contract,
+                }),
+                encoding="utf-8",
+            )
+            run.emit("run_start", run=rid, id=1)
+            run.emit("can_status", run=rid, state="ended", networks=["CAN_A"])
+            run.emit("result", run=rid, result={"result": "passed", "ok": True, "findings": []})
+            await run.finish()
+            await asyncio.sleep(0.05)
+
+            # 1. Strict REST 1-request budget validation remains enforced (limit 0..2000, scan_limit_chunks 1..256).
+            for bad_qs in ("limit=2001", "scan_limit_chunks=0", "scan_limit_chunks=257"):
+                st_bad, _ = await g.client.get(f"api/runs/{rid}/can/frames?{bad_qs}")
+                assert st_bad == 400, bad_qs
+
+            # 2. Forward empty-hop scan_limited continuation via CanLogReader.query() (#623 contract).
+            collected_fwd: list[int] = []
+            empty_hops = 0
+            after_seq: int | None = None
+            while True:
+                qs = "da=0x77&scan_limit_chunks=3&limit=50"
+                if after_seq is not None:
+                    qs += f"&after_seq={after_seq}"
+                st, body = await g.client.get(f"api/runs/{rid}/can/frames?{qs}")
+                assert st == 200, body
+                C.CanFramesQueryResponse.model_validate(body)
+                seqs = [it["seq"] for it in body["items"]]
+                collected_fwd.extend(seqs)
+                if not body["has_more"]:
+                    assert body["scan_limited"] is False
+                    assert body["cursor_seq"] is None
+                    break
+                if not seqs:
+                    empty_hops += 1
+                    assert body["scan_limited"] is True
+                assert body["cursor_seq"] is not None
+                after_seq = body["cursor_seq"]
+            assert collected_fwd == [34, 35]
+            assert empty_hops == 2
+
+            # 3. Backward empty-hop scan_limited continuation via CanLogReader.query().
+            collected_bwd: list[int] = []
+            bwd_empty_hops = 0
+            before_seq: int | None = None
+            while True:
+                qs = "da=0x77&direction=backward&scan_limit_chunks=3&limit=50"
+                if before_seq is not None:
+                    qs += f"&before_seq={before_seq}"
+                st, body = await g.client.get(f"api/runs/{rid}/can/frames?{qs}")
+                assert st == 200, body
+                C.CanFramesQueryResponse.model_validate(body)
+                seqs = [it["seq"] for it in body["items"]]
+                collected_bwd = seqs + collected_bwd
+                if not body["has_more"]:
+                    assert body["scan_limited"] is False
+                    assert body["cursor_seq"] is None
+                    break
+                if not seqs:
+                    bwd_empty_hops += 1
+                    assert body["scan_limited"] is True
+                assert body["cursor_seq"] is not None
+                before_seq = body["cursor_seq"]
+            assert collected_bwd == [34, 35]
+            assert bwd_empty_hops == 2
+
+    asyncio.run(scenario())
+
+
+
 

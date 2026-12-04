@@ -55,6 +55,9 @@ FRAME_FLAG_RTR: int = 1 << 5
 FRAME_FLAG_FD: int = 1 << 6
 
 _MASK64: int = 0xFFFFFFFFFFFFFFFF
+_INT64_MIN: int = -(1 << 63)
+_INT64_MAX: int = (1 << 63) - 1
+_UINT64_MAX: int = (1 << 64) - 1
 _NS_PER_MS: int = 1_000_000
 MAX_SCAN_LIMIT_CHUNKS: int = 256
 
@@ -1731,6 +1734,184 @@ class CanLogReader:
             "networks": [st.to_dict() for st in self._net_stats],
         }
 
+    def _query_via_native(
+        self,
+        *,
+        op_name: str,
+        allow_unbounded: bool,
+        network: Union[str, Sequence[str], None],
+        networks: Union[str, Sequence[str], None],
+        can_id: int | None,
+        can_ids: Sequence[int] | None,
+        extended: bool | None,
+        rtr: bool | None,
+        fd: bool | None,
+        pgn: int | None,
+        pgns: Sequence[int] | None,
+        sa: int | None,
+        sas: Sequence[int] | None,
+        da: int | None,
+        das: Sequence[int] | None,
+        da_kind: Literal["specific", "global", "none"] | None,
+        from_ns: int | None,
+        to_ns: int | None,
+        from_ms: float | None,
+        to_ms: float | None,
+        direction: Literal["forward", "backward"],
+        after_seq: int | None,
+        before_seq: int | None,
+        limit: int,
+        scan_limit_chunks: int | None,
+        _normalized: NormalizedCanFilter | None,
+    ) -> dict[str, Any]:
+        self._require_open()
+        if direction not in ("forward", "backward"):
+            raise CanLogError(f"direction must be 'forward' or 'backward', got {direction!r}")
+        if not _is_strict_int(limit) or limit < 0:
+            raise CanLogError(f"limit must be a non-negative integer, got {limit!r}")
+        if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0):
+            raise CanLogError(f"after_seq must be a non-negative integer, got {after_seq!r}")
+        if after_seq is not None and after_seq > _UINT64_MAX:
+            raise CanLogError(f"after_seq out of uint64 range: {after_seq!r}")
+        if before_seq is not None and (not _is_strict_int(before_seq) or before_seq < 1):
+            raise CanLogError(f"before_seq must be a positive integer, got {before_seq!r}")
+        if before_seq is not None and before_seq > _UINT64_MAX:
+            raise CanLogError(f"before_seq out of positive uint64 range: {before_seq!r}")
+        if scan_limit_chunks is not None and (
+            not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0
+        ):
+            raise CanLogError(
+                f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
+            )
+
+        norm, flt = self._compile_filter(
+            network=network,
+            networks=networks,
+            can_id=can_id,
+            can_ids=can_ids,
+            extended=extended,
+            rtr=rtr,
+            fd=fd,
+            pgn=pgn,
+            pgns=pgns,
+            sa=sa,
+            sas=sas,
+            da=da,
+            das=das,
+            da_kind=da_kind,
+            from_ns=from_ns,
+            to_ns=to_ns,
+            from_ms=from_ms,
+            to_ms=to_ms,
+            _normalized=_normalized,
+        )
+        if norm.from_ns is not None and not (_INT64_MIN <= norm.from_ns <= _INT64_MAX):
+            raise CanLogError(f"from_ns out of int64 range: {norm.from_ns!r}")
+        if norm.to_ns is not None and not (_INT64_MIN <= norm.to_ns <= _INT64_MAX):
+            raise CanLogError(f"to_ns out of int64 range: {norm.to_ns!r}")
+
+        if flt.impossible:
+            return {
+                "retention": self._retention_dict(),
+                "networks": list(self._networks),
+                "items": [],
+                "has_more": False,
+                "scan_limited": False,
+                "cursor_seq": None,
+                "scanned_chunks": 0,
+                "skipped_chunks": 0,
+                "total_chunks_in_range": 0,
+                "requested_evicted": False,
+            }
+
+        native = self._ensure_native_reader()
+        try:
+            (
+                retention,
+                res_nets,
+                raw_items,
+                has_more,
+                scan_limited,
+                cursor_seq,
+                scanned_chunks,
+                skipped_chunks,
+                total_chunks_in_range,
+                requested_evicted,
+            ) = native.query_raw(
+                networks=tuple(sorted(norm.networks)) if norm.networks is not None else (),
+                can_ids=tuple(sorted(norm.can_ids)) if norm.can_ids is not None else (),
+                pgns=tuple(sorted(norm.pgns)) if norm.pgns is not None else (),
+                sas=tuple(sorted(norm.sas)) if norm.sas is not None else (),
+                das=tuple(sorted(norm.das)) if norm.das is not None else (),
+                extended=norm.extended,
+                rtr=norm.rtr,
+                fd=norm.fd,
+                da_kind=norm.da_kind,
+                from_ns=norm.from_ns,
+                to_ns=norm.to_ns,
+                direction=direction,
+                after_seq=after_seq,
+                before_seq=before_seq,
+                limit=limit,
+                scan_limit_chunks=0 if scan_limit_chunks is None else scan_limit_chunks,
+                allow_unbounded=allow_unbounded,
+            )
+        except Exception as exc:
+            raise CanLogError(f"native CAN log {op_name}() failed for {self._path}: {exc}") from exc
+
+        if raw_items:
+            nets = self._networks
+            n_nets = len(nets)
+            ns_per_ms = _NS_PER_MS
+            id_hex_cache: dict[int, str] = {}
+            j1939_cache: dict[int, dict[str, Any]] = {}
+            items: list[dict[str, Any]] = []
+            append_item = items.append
+            for seq, at_ns, net_idx, cid, flags, dlc, data_bytes in raw_items:
+                ext = bool(flags & 0x01)
+                id_key = (cid << 1) | (1 if ext else 0)
+                id_hex = id_hex_cache.get(id_key)
+                if id_hex is None:
+                    id_hex = f"0x{cid:08X}" if ext else f"0x{cid:03X}"
+                    id_hex_cache[id_key] = id_hex
+                if ext:
+                    j1939_tpl = j1939_cache.get(cid)
+                    if j1939_tpl is None:
+                        j1939_tpl = _decode_j1939_id(cid)
+                        j1939_cache[cid] = j1939_tpl
+                    j1939_val: dict[str, Any] | None = j1939_tpl.copy()
+                else:
+                    j1939_val = None
+                append_item({
+                    "seq": seq,
+                    "at_ns": at_ns,
+                    "at_ms": at_ns / ns_per_ms,
+                    "network": nets[net_idx] if net_idx < n_nets else "",
+                    "id": cid,
+                    "id_hex": id_hex,
+                    "extended": ext,
+                    "dlc": dlc,
+                    "data": data_bytes.hex().upper() if data_bytes else "",
+                    "rtr": bool(flags & 0x02),
+                    "fd": bool(flags & 0x04),
+                    "j1939": j1939_val,
+                })
+        else:
+            items = []
+
+        return {
+            "retention": retention,
+            "networks": res_nets,
+            "items": items,
+            "has_more": has_more,
+            "scan_limited": scan_limited,
+            "cursor_seq": cursor_seq,
+            "scanned_chunks": scanned_chunks,
+            "skipped_chunks": skipped_chunks,
+            "total_chunks_in_range": total_chunks_in_range,
+            "requested_evicted": requested_evicted,
+        }
+
     def query(
         self,
         *,
@@ -1759,27 +1940,19 @@ class CanLogReader:
         scan_limit_chunks: int | None = None,
         _normalized: NormalizedCanFilter | None = None,
     ) -> dict[str, Any]:
-        """Query CAN frames with metadata chunk skipping and monotonic ``frame_seq`` cursor paging.
+        """Query CAN frames in-process via ``vehicle_sil_can_log_c`` with monotonic ``frame_seq`` cursor paging.
 
         Returned ``items`` are always ordered by ascending ``seq`` regardless of ``direction``.
+        ``scan_limit_chunks=None`` or ``0`` scans all matching chunks in range (unbounded); a positive
+        value sets the exact chunk decode budget. ``limit=0`` performs a zero-limit probe (stopping on
+        the first matching frame with ``items=[]`` and ``cursor_seq=None``), and positive ``limit``
+        values (including ``> 2000``) are honored without capping. 64-bit integer bounds on ``from_ns``,
+        ``to_ns`` (signed ``int64``) and ``after_seq``, ``before_seq`` (unsigned ``uint64``) are
+        enforced explicitly.
         """
-        self._require_open()
-        if direction not in ("forward", "backward"):
-            raise CanLogError(f"direction must be 'forward' or 'backward', got {direction!r}")
-        if not _is_strict_int(limit) or limit < 0:
-            raise CanLogError(f"limit must be a non-negative integer, got {limit!r}")
-        if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0):
-            raise CanLogError(f"after_seq must be a non-negative integer, got {after_seq!r}")
-        if before_seq is not None and (not _is_strict_int(before_seq) or before_seq < 1):
-            raise CanLogError(f"before_seq must be a positive integer, got {before_seq!r}")
-        if scan_limit_chunks is not None and (
-            not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0
-        ):
-            raise CanLogError(
-                f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
-            )
-
-        _norm, flt = self._compile_filter(
+        return self._query_via_native(
+            op_name="query",
+            allow_unbounded=True,
             network=network,
             networks=networks,
             can_id=can_id,
@@ -1798,210 +1971,13 @@ class CanLogReader:
             to_ns=to_ns,
             from_ms=from_ms,
             to_ms=to_ms,
+            direction=direction,
+            after_seq=after_seq,
+            before_seq=before_seq,
+            limit=limit,
+            scan_limit_chunks=scan_limit_chunks,
             _normalized=_normalized,
         )
-
-        retention = self._retention_dict()
-        req_min_seq = (after_seq + 1) if after_seq is not None else 1
-        req_max_seq = (before_seq - 1) if before_seq is not None else None
-        if flt.impossible or (req_max_seq is not None and req_min_seq > req_max_seq):
-            return {
-                "retention": retention,
-                "networks": list(self._networks),
-                "items": [],
-                "has_more": False,
-                "scan_limited": False,
-                "cursor_seq": None,
-                "scanned_chunks": 0,
-                "skipped_chunks": 0,
-                "total_chunks_in_range": 0,
-                "requested_evicted": False,
-            }
-
-        requested_evicted = False
-        if self._dropped_frames > 0:
-            if self._retained_frames == 0:
-                if (
-                    (after_seq is not None and after_seq < self._total_frames)
-                    or before_seq is not None
-                    or flt.from_ns is not None
-                ):
-                    requested_evicted = True
-            elif self._oldest_seq > 1:
-                if after_seq is not None and after_seq < self._oldest_seq - 1:
-                    requested_evicted = True
-                if before_seq is not None and before_seq <= self._oldest_seq:
-                    requested_evicted = True
-                oldest_ns = self.oldest_at_ns
-                if flt.from_ns is not None and oldest_ns is not None and flt.from_ns < oldest_ns:
-                    requested_evicted = True
-
-        if not self._chunks:
-            return {
-                "retention": retention,
-                "networks": list(self._networks),
-                "items": [],
-                "has_more": False,
-                "scan_limited": False,
-                "cursor_seq": None,
-                "scanned_chunks": 0,
-                "skipped_chunks": 0,
-                "total_chunks_in_range": 0,
-                "requested_evicted": requested_evicted,
-            }
-
-        min_seq = max(self._oldest_seq, req_min_seq)
-        max_seq = min(self._latest_seq, req_max_seq) if req_max_seq is not None else self._latest_seq
-        if min_seq > max_seq:
-            return {
-                "retention": retention,
-                "networks": list(self._networks),
-                "items": [],
-                "has_more": False,
-                "scan_limited": False,
-                "cursor_seq": None,
-                "scanned_chunks": 0,
-                "skipped_chunks": 0,
-                "total_chunks_in_range": 0,
-                "requested_evicted": requested_evicted,
-            }
-
-        ci_lo, ci_hi = self._chunk_range_for_seq(min_seq, max_seq)
-        total_chunks_in_range = ci_hi - ci_lo
-        eff_scan_limit = scan_limit_chunks if (scan_limit_chunks is not None and scan_limit_chunks > 0) else None
-
-        items: list[dict[str, Any]] = []
-        has_more = False
-        scan_limited = False
-        cursor_seq: int | None = None
-        scanned_chunks = 0
-        skipped_chunks = 0
-
-        if direction == "forward":
-            for ci in range(ci_lo, ci_hi):
-                chunk = self._chunks[ci]
-                if not flt.chunk_may_match(chunk):
-                    skipped_chunks += 1
-                    continue
-                if eff_scan_limit is not None and scanned_chunks >= eff_scan_limit:
-                    scan_limited = True
-                    has_more = True
-                    cursor_seq = chunk.first_seq - 1
-                    break
-                payload = self._read_chunk_payload(chunk)
-                scanned_chunks += 1
-                mv = memoryview(payload)
-                off = 0
-                base_seq = chunk.first_seq
-                stop_scan = False
-                for idx in range(chunk.frame_count):
-                    if off + FRAME_HEADER_SIZE > len(mv):
-                        raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
-                    at_ns, cid, net_idx, flags_dlc, data_len = _FRAME_PREFIX_STRUCT.unpack_from(mv, off)
-                    data_start = off + FRAME_HEADER_SIZE
-                    off = data_start + data_len
-                    if off > len(mv) or data_len > 64:
-                        raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
-                    seq = base_seq + idx
-                    if seq < min_seq:
-                        continue
-                    if seq > max_seq:
-                        stop_scan = True
-                        break
-                    ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
-                    rtr_flag = bool(flags_dlc & FRAME_FLAG_RTR)
-                    fd_flag = bool(flags_dlc & FRAME_FLAG_FD)
-                    if not flt.matches_record(at_ns, cid, net_idx, ext, rtr_flag, fd_flag):
-                        continue
-                    if len(items) < limit:
-                        dlc = flags_dlc & 0x0F
-                        items.append(
-                            self._make_frame_dict(
-                                seq, at_ns, net_idx, cid, ext, rtr_flag, fd_flag, dlc, payload[data_start:off]
-                            )
-                        )
-                    else:
-                        has_more = True
-                        cursor_seq = items[-1]["seq"] if (limit > 0 and items) else None
-                        stop_scan = True
-                        break
-                if stop_scan:
-                    break
-            if not has_more or limit == 0:
-                cursor_seq = None
-        else:
-            rev_items: list[dict[str, Any]] = []
-            for ci in range(ci_hi - 1, ci_lo - 1, -1):
-                chunk = self._chunks[ci]
-                if not flt.chunk_may_match(chunk):
-                    skipped_chunks += 1
-                    continue
-                if eff_scan_limit is not None and scanned_chunks >= eff_scan_limit:
-                    scan_limited = True
-                    has_more = True
-                    cursor_seq = chunk.last_seq + 1
-                    break
-                payload = self._read_chunk_payload(chunk)
-                scanned_chunks += 1
-                mv = memoryview(payload)
-                off = 0
-                base_seq = chunk.first_seq
-                # Variable-length records require forward offset indexing within this single 64 KiB chunk.
-                chunk_matches: list[tuple[int, int, int, int, bool, bool, bool, int, int, int]] = []
-                for idx in range(chunk.frame_count):
-                    if off + FRAME_HEADER_SIZE > len(mv):
-                        raise CanLogError(f"corrupt frame record {idx} in chunk at offset {chunk.file_offset}")
-                    at_ns, cid, net_idx, flags_dlc, data_len = _FRAME_PREFIX_STRUCT.unpack_from(mv, off)
-                    data_start = off + FRAME_HEADER_SIZE
-                    off = data_start + data_len
-                    if off > len(mv) or data_len > 64:
-                        raise CanLogError(f"corrupt frame payload {idx} in chunk at offset {chunk.file_offset}")
-                    seq = base_seq + idx
-                    if seq < min_seq:
-                        continue
-                    if seq > max_seq:
-                        break
-                    ext = bool(flags_dlc & FRAME_FLAG_EXTENDED)
-                    rtr_flag = bool(flags_dlc & FRAME_FLAG_RTR)
-                    fd_flag = bool(flags_dlc & FRAME_FLAG_FD)
-                    if flt.matches_record(at_ns, cid, net_idx, ext, rtr_flag, fd_flag):
-                        chunk_matches.append(
-                            (seq, at_ns, net_idx, cid, ext, rtr_flag, fd_flag, flags_dlc & 0x0F, data_start, off)
-                        )
-                stop_scan = False
-                for rec in reversed(chunk_matches):
-                    if len(rev_items) < limit:
-                        seq, at_ns, net_idx, cid, ext, rtr_flag, fd_flag, dlc, dstart, dend = rec
-                        rev_items.append(
-                            self._make_frame_dict(
-                                seq, at_ns, net_idx, cid, ext, rtr_flag, fd_flag, dlc, payload[dstart:dend]
-                            )
-                        )
-                    else:
-                        has_more = True
-                        stop_scan = True
-                        break
-                if stop_scan:
-                    break
-            rev_items.reverse()
-            items = rev_items
-            if not has_more or limit == 0:
-                cursor_seq = None
-            elif not scan_limited:
-                cursor_seq = items[0]["seq"] if items else None
-
-        return {
-            "retention": retention,
-            "networks": list(self._networks),
-            "items": items,
-            "has_more": has_more,
-            "scan_limited": scan_limited,
-            "cursor_seq": cursor_seq,
-            "scanned_chunks": scanned_chunks,
-            "skipped_chunks": skipped_chunks,
-            "total_chunks_in_range": total_chunks_in_range,
-            "requested_evicted": requested_evicted,
-        }
 
     def buckets(
         self,
@@ -2358,32 +2334,18 @@ class CanLogReader:
         scan_limit_chunks: int | None = 64,
         _normalized: NormalizedCanFilter | None = None,
     ) -> dict[str, Any]:
-        """Cursor-paged ``CanLogFileReader::query()`` executed in-process over the held C ABI handle.
+        """Bounded cursor-paged ``CanLogFileReader::query()`` executed in-process over the held C ABI handle.
 
-        Matches C++ ``CanLogFileReader::query()`` paging bounds: positive ``limit`` values are
-        clamped to ``2000`` (``kMaxCanQueryLimit``; ``limit=0`` probes metadata/eviction without
-        returning frames), and ``scan_limit_chunks`` defaults to ``64`` (clamped to ``256`` when
-        positive, or ``None``/``0`` for C++ default ``256``). 64-bit integer bounds on ``from_ns``,
-        ``to_ns`` (signed ``int64``) and ``after_seq``, ``before_seq`` (unsigned ``uint64``) are
-        enforced explicitly rather than wrapping.
+        Matches bounded C++ ``CanLogFileReader::query()`` paging defaults: positive ``limit`` values are
+        clamped to ``2000`` (``kMaxCanQueryLimit``; ``limit=0`` probes metadata/eviction stopping on the
+        first matching frame with ``items=[]`` and ``cursor_seq=None``), and ``scan_limit_chunks``
+        defaults to ``64`` (clamped to ``256`` when positive; ``None`` or ``0`` uses the C++ default
+        ``64``). 64-bit integer bounds on ``from_ns``, ``to_ns`` (signed ``int64``) and ``after_seq``,
+        ``before_seq`` (unsigned ``uint64``) are enforced explicitly rather than wrapping.
         """
-        self._require_open()
-        if direction not in ("forward", "backward"):
-            raise CanLogError(f"direction must be 'forward' or 'backward', got {direction!r}")
-        if not _is_strict_int(limit) or limit < 0:
-            raise CanLogError(f"limit must be a non-negative integer, got {limit!r}")
-        if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0):
-            raise CanLogError(f"after_seq must be a non-negative integer, got {after_seq!r}")
-        if before_seq is not None and (not _is_strict_int(before_seq) or before_seq < 1):
-            raise CanLogError(f"before_seq must be a positive integer, got {before_seq!r}")
-        if scan_limit_chunks is not None and (
-            not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0
-        ):
-            raise CanLogError(
-                f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
-            )
-
-        norm, flt = self._compile_filter(
+        return self._query_via_native(
+            op_name="query_native",
+            allow_unbounded=False,
             network=network,
             networks=networks,
             can_id=can_id,
@@ -2402,82 +2364,13 @@ class CanLogReader:
             to_ns=to_ns,
             from_ms=from_ms,
             to_ms=to_ms,
+            direction=direction,
+            after_seq=after_seq,
+            before_seq=before_seq,
+            limit=limit,
+            scan_limit_chunks=scan_limit_chunks,
             _normalized=_normalized,
         )
-        if flt.impossible:
-            return {
-                "retention": self._retention_dict(),
-                "networks": list(self._networks),
-                "items": [],
-                "has_more": False,
-                "scan_limited": False,
-                "cursor_seq": None,
-                "scanned_chunks": 0,
-                "skipped_chunks": 0,
-                "total_chunks_in_range": 0,
-                "requested_evicted": False,
-            }
-
-        native = self._ensure_native_reader()
-        try:
-            (
-                retention,
-                res_nets,
-                raw_items,
-                has_more,
-                scan_limited,
-                cursor_seq,
-                scanned_chunks,
-                skipped_chunks,
-                total_chunks_in_range,
-                requested_evicted,
-            ) = native.query_raw(
-                networks=tuple(sorted(norm.networks)) if norm.networks is not None else (),
-                can_ids=tuple(sorted(norm.can_ids)) if norm.can_ids is not None else (),
-                pgns=tuple(sorted(norm.pgns)) if norm.pgns is not None else (),
-                sas=tuple(sorted(norm.sas)) if norm.sas is not None else (),
-                das=tuple(sorted(norm.das)) if norm.das is not None else (),
-                extended=norm.extended,
-                rtr=norm.rtr,
-                fd=norm.fd,
-                da_kind=norm.da_kind,
-                from_ns=norm.from_ns,
-                to_ns=norm.to_ns,
-                direction=direction,
-                after_seq=after_seq,
-                before_seq=before_seq,
-                limit=limit,
-                scan_limit_chunks=0 if scan_limit_chunks is None else scan_limit_chunks,
-            )
-        except Exception as exc:
-            raise CanLogError(f"native CAN log query_native() failed for {self._path}: {exc}") from exc
-
-        items = [
-            self._make_frame_dict(
-                seq,
-                at_ns,
-                net_idx,
-                cid,
-                bool(flags & 0x01),
-                bool(flags & 0x02),
-                bool(flags & 0x04),
-                dlc,
-                data_bytes,
-            )
-            for (seq, at_ns, net_idx, cid, flags, dlc, data_bytes) in raw_items
-        ]
-        return {
-            "retention": retention,
-            "networks": res_nets,
-            "items": items,
-            "has_more": has_more,
-            "scan_limited": scan_limited,
-            "cursor_seq": cursor_seq,
-            "scanned_chunks": scanned_chunks,
-            "skipped_chunks": skipped_chunks,
-            "total_chunks_in_range": total_chunks_in_range,
-            "requested_evicted": requested_evicted,
-        }
 
     def stats(
         self,
