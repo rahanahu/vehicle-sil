@@ -36,7 +36,7 @@ from .launcher import (DESCRIPTIONS_NAME, NO_CONNECTION, InvalidRequest, Launche
 from .paths import ConfigFile, ConfigRoot, PathRejected
 from .project import load_project
 from .refusal import Refused
-from .runtime_protocol import ConfigInspection, parse_file_only_check, pre_launch_hot_guard
+from .runtime_protocol import ConfigInspection, HotDecision, parse_file_only_check, pre_launch_hot_guard
 from .scenarios import list_scenarios_detailed, relative_to_config, resolve_scenario
 
 MAX_BODY = 64 * 1024
@@ -57,14 +57,50 @@ _InspectionKey = tuple[str, str | None, tuple[str, ...], tuple[str, ...], tuple[
 
 
 @dataclass(frozen=True)
-class _CachedInspection:
-    stamp: tuple[int, int]
+class ConfigVersion:
+    """Verified snapshot of an on-disk configuration file's identity and content digest."""
+
+    relative: str
     resolved_path: Path
     file_stat: tuple[int, int, int, int]
+    sha256: str
+
+    @property
+    def stamp(self) -> tuple[int, int]:
+        return (self.file_stat[0], self.file_stat[1])
+
+
+@dataclass(frozen=True)
+class _CachedInspection:
+    version: ConfigVersion
     trace_env: str | None
     launcher_path: Path
     launcher_stamp: tuple | None
     inspection: ConfigInspection
+
+
+@dataclass(frozen=True)
+class _CachedList:
+    version: ConfigVersion
+    launcher_path: Path
+    launcher_stamp: tuple | None
+    items: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ResolvedRunIntent:
+    """Validated run configuration, intent, hot-eligibility, and verified file version resolved by ConfigService."""
+
+    config: ConfigFile
+    scenario: str | None
+    intent: dict
+    disable: list[str]
+    manual: list[str]
+    hot_decision: HotDecision
+    known_networks: list[str] | None
+    checked_stamp: tuple[int, int]
+    checked_sha256: str | None
+    checked_version: ConfigVersion | None
 
 
 def _inspection_key(
@@ -249,8 +285,8 @@ class ConfigService:
         self.launcher.track = self._checks
         self._check_lock = asyncio.Lock()
         self._check_waiting = 0
-        self._names: dict[tuple[str, str | None], tuple[tuple, list[str]]] = {}
-        self._networks: dict[tuple[str, str | None], tuple[tuple, list[str]]] = {}
+        self._names: dict[tuple[str, str | None], _CachedList] = {}
+        self._networks: dict[tuple[str, str | None], _CachedList] = {}
         self._inspections: dict[_InspectionKey, _CachedInspection] = {}
         # Of each (file, network), the targets that its last list (POST api/connections) gave as usable, with the
         # file's stamp and SHA-256 then: the only targets that a check or a run passes on (see validate_connect_targets).
@@ -429,13 +465,18 @@ class ConfigService:
                           f"{config.relative} could not be replaced ({e.strerror or e}): another program may have it "
                           "open, or this user may not write it or its directory; close that program or fix the "
                           "permissions, then save again") from None
-        self.descriptions.forget(config.relative)
+        self.descriptions.forget(config.relative, resolved_path=config.absolute)
         self._forget_inspections_for_file(config.relative, config.absolute)
         if self._on_config_saved is not None:
             await self._on_config_saved(config.relative)
-        for kept in (self._names, self._networks, self._targets):
-            for key in [k for k in kept if k[0] == config.relative]:
+        for kept in (self._names, self._networks):
+            for key in [
+                k for k, entry in kept.items()
+                if k[0] == config.relative or entry.version.resolved_path == config.absolute
+            ]:
                 del kept[key]
+        for key in [k for k in self._targets if k[0] == config.relative]:
+            del self._targets[key]
 
     async def check(self, body: dict) -> dict:
         if "text" in body:
@@ -511,19 +552,117 @@ class ConfigService:
                                                  "api/configs lists") from None
         return (st.st_mtime_ns, st.st_size)
 
-    def cached_names(self, relative: str, variant: str | None, current_stamp: tuple) -> list[str] | None:
-        cached = self._names.get((relative, variant))
-        return cached[1] if cached and cached[0] == current_stamp else None
+    def _read_version_sync(self, relative: str) -> ConfigVersion | None:
+        before = self._file_identity(relative)
+        if before is None:
+            return None
+        resolved_path, file_stat = before
+        digest = file_sha256(resolved_path)
+        if digest is None:
+            return None
+        after = self._file_identity(relative)
+        if after != before:
+            return None
+        return ConfigVersion(
+            relative=relative,
+            resolved_path=resolved_path,
+            file_stat=file_stat,
+            sha256=digest,
+        )
 
-    def cached_networks(self, relative: str, variant: str | None, current_stamp: tuple) -> list[str] | None:
-        cached = self._networks.get((relative, variant))
-        return cached[1] if cached and cached[0] == current_stamp else None
+    async def read_version(self, relative: str) -> ConfigVersion | None:
+        """Snapshots verified (resolved_path, file_stat, sha256) off the event loop, or None if unreadable/mutating."""
+        return await asyncio.to_thread(self._read_version_sync, relative)
+
+    def _matches_version_sync(self, version: ConfigVersion) -> bool:
+        current = self._file_identity(version.relative)
+        if current is None or current[0] != version.resolved_path or current[1] != version.file_stat:
+            return False
+        if file_sha256(current[0]) != version.sha256:
+            return False
+        return self._file_identity(version.relative) == current
+
+    async def _verify_version(self, version: ConfigVersion) -> bool:
+        return await asyncio.to_thread(self._matches_version_sync, version)
+
+    async def _snapshot_version_or_404(self, relative: str) -> tuple[tuple[int, int], ConfigVersion | None]:
+        """Snapshots (stamp, ConfigVersion | None) off the event loop; raises 404 file-not-found if missing."""
+        def _read() -> tuple[tuple[int, int], ConfigVersion | None]:
+            try:
+                resolved = self.root.resolve(relative).absolute
+                st = resolved.stat()
+            except (PathRejected, OSError):
+                raise Refused(404, "file-not-found", f"{relative!r} is not there any more: choose one that GET "
+                                                     "api/configs lists") from None
+            file_stat = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
+            stamp = (st.st_mtime_ns, st.st_size)
+            digest = file_sha256(resolved)
+            if digest is None:
+                return stamp, None
+            if self._file_identity(relative) != (resolved, file_stat):
+                return stamp, None
+            return stamp, ConfigVersion(
+                relative=relative, resolved_path=resolved, file_stat=file_stat, sha256=digest,
+            )
+
+        return await asyncio.to_thread(_read)
+
+    async def _lookup_verified_list(
+        self,
+        cache: dict[tuple[str, str | None], _CachedList],
+        relative: str,
+        variant: str | None = None,
+        *,
+        current_version: ConfigVersion | None = None,
+    ) -> list[str] | None:
+        key = (relative, variant)
+        entry = cache.get(key)
+        if (
+            entry is None
+            or entry.launcher_path != self.launcher.path
+            or entry.launcher_stamp != self.launcher.stamp
+        ):
+            return None
+        if current_version is not None:
+            if entry.version != current_version:
+                return None
+        else:
+            if not await self._verify_version(entry.version):
+                return None
+            if (
+                cache.get(key) is not entry
+                or entry.launcher_path != self.launcher.path
+                or entry.launcher_stamp != self.launcher.stamp
+            ):
+                return None
+        return list(entry.items)
+
+    async def cached_names(
+        self,
+        relative: str,
+        variant: str | None = None,
+        *,
+        current_version: ConfigVersion | None = None,
+    ) -> list[str] | None:
+        """Returns version-verified declared participant names for `(relative, variant)`."""
+        return await self._lookup_verified_list(self._names, relative, variant, current_version=current_version)
+
+    async def cached_networks(
+        self,
+        relative: str,
+        variant: str | None = None,
+        *,
+        current_version: ConfigVersion | None = None,
+    ) -> list[str] | None:
+        """Returns version-verified declared network names for `(relative, variant)`."""
+        return await self._lookup_verified_list(self._networks, relative, variant, current_version=current_version)
 
     async def cached_inspection(
         self,
         relative: str,
         current_stamp: tuple | None = None,
         *,
+        current_version: ConfigVersion | None = None,
         variant: str | None = None,
         disable: Sequence[str] = (),
         enable: Sequence[str] = (),
@@ -534,31 +673,28 @@ class ConfigService:
         entry = self._inspections.get(key)
         if (
             entry is None
-            or (current_stamp is not None and entry.stamp != current_stamp)
+            or (current_stamp is not None and entry.version.stamp != current_stamp)
             or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
             or entry.launcher_path != self.launcher.path
             or entry.launcher_stamp != self.launcher.stamp
             or entry.inspection.file_sha256 is None
+            or entry.inspection.file_sha256 != entry.version.sha256
         ):
             return None
 
-        def _verify_on_disk() -> bool:
-            current = self._file_identity(relative)
-            if current is None or current[0] != entry.resolved_path or current[1] != entry.file_stat:
-                return False
-            if file_sha256(current[0]) != entry.inspection.file_sha256:
-                return False
-            return self._file_identity(relative) == current
-
-        if not await asyncio.to_thread(_verify_on_disk):
-            return None
-        if (
-            self._inspections.get(key) is not entry
-            or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
-            or entry.launcher_path != self.launcher.path
-            or entry.launcher_stamp != self.launcher.stamp
-        ):
-            return None
+        if current_version is not None:
+            if entry.version != current_version:
+                return None
+        else:
+            if not await self._verify_version(entry.version):
+                return None
+            if (
+                self._inspections.get(key) is not entry
+                or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
+                or entry.launcher_path != self.launcher.path
+                or entry.launcher_stamp != self.launcher.stamp
+            ):
+                return None
         guard = pre_launch_hot_guard(manual=tuple(manual))
         inspection = entry.inspection
         return ConfigInspection(
@@ -569,18 +705,210 @@ class ConfigService:
             result=inspection.result,
         )
 
-    def remember_names(self, relative: str, variant: str | None, current_stamp: tuple, names: list[str]) -> None:
-        remember(self._names, (relative, variant), (current_stamp, names))
+    async def cached_hot_decision(
+        self,
+        relative: str,
+        *,
+        variant: str | None = None,
+        disable: Sequence[str] = (),
+        enable: Sequence[str] = (),
+        manual: Sequence[str] = (),
+    ) -> HotDecision | None:
+        """Returns a verified cached HotDecision for `POST /api/prepare` reuse."""
+        inspection = await self.cached_inspection(
+            relative, variant=variant, disable=disable, enable=enable, manual=manual,
+        )
+        return inspection.hot if inspection is not None else None
+
+    async def record_staged_check(
+        self,
+        relative: str,
+        variant: str | None,
+        checked_version: ConfigVersion | None,
+        passed_check: dict,
+    ) -> None:
+        """Race-safely records verified metadata from a staged `run` `check` event without clobbering newer versions."""
+        if not isinstance(checked_version, ConfigVersion) or not isinstance(passed_check, dict):
+            return
+        launcher_path = self.launcher.path
+        launcher_stamp = self.launcher.stamp
+        after_version = await self.read_version(relative)
+        if (
+            after_version != checked_version
+            or self.launcher.path != launcher_path
+            or self.launcher.stamp != launcher_stamp
+        ):
+            return
+        result_sha = self._result_sha256(passed_check)
+        if result_sha is not None and result_sha != checked_version.sha256:
+            return
+        participants = passed_check.get("participants")
+        res_status = passed_check.get("result")
+        if isinstance(participants, list):
+            names = [
+                p["name"] for p in participants
+                if isinstance(p, dict) and isinstance(p.get("name"), str)
+            ]
+            if names or res_status not in ("usage", "unreadable"):
+                remember(
+                    self._names,
+                    (relative, variant),
+                    _CachedList(
+                        version=checked_version,
+                        launcher_path=launcher_path,
+                        launcher_stamp=launcher_stamp,
+                        items=tuple(names),
+                    ),
+                )
+        if res_status == "passed" and isinstance(passed_check.get("networks"), list):
+            remember(
+                self._networks,
+                (relative, variant),
+                _CachedList(
+                    version=checked_version,
+                    launcher_path=launcher_path,
+                    launcher_stamp=launcher_stamp,
+                    items=tuple(network_names(passed_check)),
+                ),
+            )
+
+    async def resolve_run(
+        self,
+        config: ConfigFile,
+        req: RunRequest,
+        scenario: str | None,
+        *,
+        need_metadata: bool,
+        want_control: bool,
+        force_live_inspect: bool,
+        inspect_fn: Callable[..., Awaitable[ConfigInspection]],
+    ) -> ResolvedRunIntent:
+        """Resolves verified inspection metadata, participant/network sets, and validated run intent for RunManager."""
+        raw_disable = tuple(req.disable or ())
+        raw_manual = tuple(req.manual or ())
+        raw_enable = tuple(req.enable or ())
+        checked_stamp, before_version = await self._snapshot_version_or_404(config.relative)
+        trace_env = os.environ.get("VEHICLE_SIL_TRACE")
+        launcher_path = self.launcher.path
+        launcher_stamp = self.launcher.stamp
+
+        inspection: ConfigInspection | None = None
+        if not force_live_inspect and before_version is not None:
+            inspection = await self.cached_inspection(
+                config.relative,
+                current_version=before_version,
+                variant=req.variant,
+                disable=raw_disable,
+                enable=raw_enable,
+                manual=raw_manual,
+            )
+
+        checked_version: ConfigVersion | None = before_version
+        if inspection is None:
+            inspection = await inspect_fn(
+                config.relative,
+                variant=req.variant,
+                disable=raw_disable,
+                enable=raw_enable,
+                manual=raw_manual,
+                want_control=want_control,
+                need_metadata=need_metadata,
+            )
+            verified_after = await self._store_verified_inspection(
+                _inspection_key(
+                    config.relative,
+                    variant=req.variant,
+                    disable=raw_disable,
+                    enable=raw_enable,
+                    manual=raw_manual,
+                ),
+                config.relative,
+                req.variant,
+                inspection,
+                before_version=before_version,
+                trace_env=trace_env,
+                launcher_path=launcher_path,
+                launcher_stamp=launcher_stamp,
+            )
+            checked_version = verified_after
+
+        known_participants = inspection.participants
+        known_networks = inspection.networks
+        checked_sha256 = inspection.file_sha256
+
+        if (raw_disable or raw_manual) and known_participants is None:
+            cached = (
+                await self.cached_names(config.relative, req.variant, current_version=before_version)
+                if before_version is not None
+                else None
+            )
+            if cached is not None:
+                known_participants = cached
+            else:
+                base_version = await self.read_version(config.relative)
+                base_trace = os.environ.get("VEHICLE_SIL_TRACE")
+                base_lp = self.launcher.path
+                base_ls = self.launcher.stamp
+                base = await inspect_fn(
+                    config.relative,
+                    variant=req.variant,
+                    want_control=want_control,
+                    need_metadata=True,
+                    allow_prepare_on_resident=False,
+                )
+                base_verified = await self._store_verified_inspection(
+                    _inspection_key(config.relative, variant=req.variant),
+                    config.relative,
+                    req.variant,
+                    base,
+                    before_version=base_version,
+                    trace_env=base_trace,
+                    launcher_path=base_lp,
+                    launcher_stamp=base_ls,
+                )
+                known_participants = base.participants
+                if known_networks is None:
+                    known_networks = base.networks
+                if checked_sha256 is None:
+                    checked_sha256 = base.file_sha256
+                if checked_version is None and base_verified is not None:
+                    checked_version = base_verified
+
+        if known_networks is None and before_version is not None:
+            known_networks = await self.cached_networks(
+                config.relative, req.variant, current_version=before_version,
+            )
+
+        intent, disable, manual = await self.build_intent(
+            config, req, scenario, known_participants=known_participants, fetch_names=False,
+        )
+        return ResolvedRunIntent(
+            config=config,
+            scenario=scenario,
+            intent=intent,
+            disable=disable,
+            manual=manual,
+            hot_decision=inspection.hot,
+            known_networks=known_networks,
+            checked_stamp=checked_stamp,
+            checked_sha256=checked_sha256,
+            checked_version=checked_version,
+        )
 
     async def participant_names(self, relative: str, variant: str | None = None) -> list[str]:
-        """The participant names of the file (of its variant), from the last check of it, or from a new check."""
-        cached = self.cached_names(relative, variant, self.stamp(relative))
-        if cached is not None:
-            return cached
-        await self._in_check_queue(
+        """The participant names of the file (of its variant), from a verified cache entry or from a new check."""
+        _, version = await self._snapshot_version_or_404(relative)
+        if version is not None:
+            cached = await self.cached_names(relative, variant, current_version=version)
+            if cached is not None:
+                return cached
+        _, result = await self._in_check_queue(
             lambda: self._check_locked(relative, {"variant": variant} if variant else {}, write_cache=False)
         )
-        return self._names.get((relative, variant), ((), []))[1]
+        return [
+            p["name"] for p in result.get("participants", [])
+            if isinstance(p, dict) and isinstance(p.get("name"), str)
+        ]
 
     async def build_intent(
         self,
@@ -720,11 +1048,11 @@ class ConfigService:
             raise refusal_of(err) if isinstance(err, PathRejected) else err from None
 
     async def _check_and_guard(self, relative: str, intent: dict) -> tuple[int, dict]:
-        code, result = await self._check_locked(relative, intent)
+        code, result, verified_version = await self._check_locked_versioned(relative, intent)
         try:
             self.validate_connect_targets(relative, intent.get("connect", {}), network_names(result))
         except BaseException:
-            self._inspections.pop(_intent_inspection_key(relative, intent), None)
+            self._invalidate_inspection_if_version(_intent_inspection_key(relative, intent), verified_version)
             raise
         return code, result
 
@@ -750,65 +1078,99 @@ class ConfigService:
             self._check_lock.release()
 
     async def _check_locked(self, relative: str, intent: dict, *, write_cache: bool = True) -> tuple[int, dict]:
-        stamp = self.stamp(relative)
+        code, result, _ = await self._check_locked_versioned(relative, intent, write_cache=write_cache)
+        return code, result
+
+    async def _check_locked_versioned(
+        self, relative: str, intent: dict, *, write_cache: bool = True,
+    ) -> tuple[int, dict, ConfigVersion | None]:
+        _, before_version = await self._snapshot_version_or_404(relative)
         key = (relative, intent.get("variant"))
         has_connect = bool(intent.get("connect"))
         subset_only = bool(intent.get("disable") or intent.get("enable") or intent.get("manual"))
         request = make_request_file(intent)
         try:
-            if not has_connect and self.descriptions.made_from(key) == stamp:
+            if not has_connect and before_version is not None and self.descriptions.made_from(key) == before_version:
                 desc_path = await asyncio.to_thread(self.descriptions.path_of, key)
-                code, result = await self._run_check(
-                    relative, intent, request, stamp, descriptions=desc_path, write_descriptions=False,
+                code, result, verified = await self._run_check(
+                    relative, intent, request, before_version, descriptions=desc_path, write_descriptions=False,
                 )
                 if not _needs_live_describe(result):
-                    return code, result
+                    return code, result, verified
             if write_cache and not subset_only and not has_connect:
                 plain_intent = not any(k != "variant" for k in intent)
                 desc_path = await asyncio.to_thread(self.descriptions.path_of, key)
                 try:
-                    code, result = await self._run_check(
-                        relative, intent, request, stamp, descriptions=desc_path, write_descriptions=True,
+                    code, result, verified = await self._run_check(
+                        relative, intent, request, before_version, descriptions=desc_path, write_descriptions=True,
                     )
                 except Refused as e:
-                    if e.code != "shutting-down":
-                        if plain_intent:
-                            self.descriptions.made(key, stamp, False)
+                    if e.code != "shutting-down" and before_version is not None:
+                        after_version = await self.read_version(relative)
+                        if plain_intent and after_version == before_version:
+                            self.descriptions.made(key, before_version, False)
                         else:
-                            self.descriptions.forget_key(key)
+                            self.descriptions.forget_key_if(key, before_version)
                     raise
-                usable = result.get("result") not in ("usage", "unreadable")
-                if usable or plain_intent:
-                    self.descriptions.made(key, stamp, usable)
-                else:
-                    self.descriptions.forget_key(key)
-                return code, result
-            return await self._run_check(relative, intent, request, stamp)
+                self._record_descriptions(
+                    key, result, before_version=before_version, verified_version=verified, plain_intent=plain_intent,
+                )
+                return code, result, verified
+            return await self._run_check(relative, intent, request, before_version)
         finally:
             control.remove(request)
 
+    def _record_descriptions(
+        self,
+        key: tuple[str, str | None],
+        result: dict,
+        *,
+        before_version: ConfigVersion | None,
+        verified_version: ConfigVersion | None,
+        plain_intent: bool,
+    ) -> None:
+        if verified_version is None:
+            if before_version is not None:
+                self.descriptions.forget_key_if(key, before_version)
+            return
+        usable = result.get("result") not in ("usage", "unreadable")
+        result_sha = self._result_sha256(result)
+        if usable and result_sha is not None and result_sha != verified_version.sha256:
+            self.descriptions.forget_key_if(key, verified_version)
+        elif usable or plain_intent:
+            self.descriptions.made(key, verified_version, usable)
+        else:
+            self.descriptions.forget_key_if(key, verified_version)
+
     async def _describe_locked(self, relative: str, variant: str | None) -> tuple[int, dict]:
         key = (relative, variant)
-        stamp = self.stamp(relative)
+        _, before_version = await self._snapshot_version_or_404(relative)
         path = await asyncio.to_thread(self.descriptions.path_of, key)
         intent = {"variant": variant} if variant else {}
         request = make_request_file(intent)
         try:
-            code, result = await self._run_check(
-                relative, intent, request, stamp, descriptions=path, write_descriptions=True,
+            code, result, verified = await self._run_check(
+                relative, intent, request, before_version, descriptions=path, write_descriptions=True,
             )
         except Refused as e:
-            if e.code != "shutting-down":
-                self.descriptions.made(key, stamp, False)
+            if e.code != "shutting-down" and before_version is not None:
+                after_version = await self.read_version(relative)
+                if after_version == before_version:
+                    self.descriptions.made(key, before_version, False)
+                else:
+                    self.descriptions.forget_key_if(key, before_version)
             raise
         finally:
             control.remove(request)
-        self.descriptions.made(key, stamp, result.get("result") not in ("usage", "unreadable"))
+        self._record_descriptions(
+            key, result, before_version=before_version, verified_version=verified, plain_intent=True,
+        )
         return code, result
 
     async def _text_check_locked(self, relative: str, intent: dict, text: bytes) -> tuple[int, dict]:
         key = (relative, intent.get("variant"))
-        if self.descriptions.made_from(key) != self.stamp(relative):
+        _, version = await self._snapshot_version_or_404(relative)
+        if version is None or self.descriptions.made_from(key) != version:
             try:
                 await self._describe_locked(*key)
             except Refused as e:  # the text is checked with no descriptions; api/describe says what went wrong
@@ -831,90 +1193,221 @@ class ConfigService:
             return None
         return (resolved, (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev))
 
+    @staticmethod
+    def _result_sha256(doc: dict) -> str | None:
+        raw = doc.get("file_sha256")
+        return raw if isinstance(raw, str) and len(raw) == 64 else None
+
     def _forget_inspections_for_file(self, relative: str, resolved_path: Path | None = None) -> None:
         for key in [
             k for k, entry in self._inspections.items()
-            if k[0] == relative or (resolved_path is not None and entry.resolved_path == resolved_path)
+            if k[0] == relative or (resolved_path is not None and entry.version.resolved_path == resolved_path)
         ]:
             del self._inspections[key]
 
-    async def _update_inspection_cache(
+    def _invalidate_inspection_if_version(self, insp_key: _InspectionKey, version: ConfigVersion | None) -> None:
+        if version is None:
+            return
+        existing = self._inspections.get(insp_key)
+        if existing is not None and existing.version == version:
+            del self._inspections[insp_key]
+
+    def _forget_file_caches_for_version(
+        self,
+        relative: str,
+        version: ConfigVersion | None,
+        *,
+        current_version: ConfigVersion | None = None,
+    ) -> None:
+        """Forgets cached entries matching `version`, never clobbering a cache entry that holds a newer version."""
+        if version is not None:
+            for k in [
+                k for k, e in self._inspections.items()
+                if e.version == version and (k[0] == relative or e.version.resolved_path == version.resolved_path)
+            ]:
+                del self._inspections[k]
+            for cache in (self._names, self._networks):
+                for k in [
+                    k for k, e in cache.items()
+                    if e.version == version and (k[0] == relative or e.version.resolved_path == version.resolved_path)
+                ]:
+                    del cache[k]
+            return
+        for k in [
+            k for k, e in self._inspections.items()
+            if k[0] == relative and (current_version is None or e.version != current_version)
+        ]:
+            del self._inspections[k]
+        for cache in (self._names, self._networks):
+            for k in [
+                k for k, e in cache.items()
+                if k[0] == relative and (current_version is None or e.version != current_version)
+            ]:
+                del cache[k]
+
+    async def _store_verified_inspection(
         self,
         insp_key: _InspectionKey,
         relative: str,
-        stamp: tuple,
-        code: int,
-        result: dict,
+        variant: str | None,
+        inspection: ConfigInspection,
         *,
-        before: tuple[Path, tuple[int, int, int, int]] | None,
+        before_version: ConfigVersion | None,
         trace_env: str | None,
         launcher_path: Path,
         launcher_stamp: tuple | None,
-    ) -> None:
-        if result.get("result") == "unreadable":
-            self._forget_inspections_for_file(relative, before[0] if before is not None else None)
-            return
-        if code != 0 or result.get("result") != "passed" or _needs_live_describe(result):
-            self._inspections.pop(insp_key, None)
-            return
-        after = self._file_identity(relative)
+    ) -> ConfigVersion | None:
+        """Race-safely stores verified metadata/inspection from `inspect_config` without clobbering newer versions."""
+        after_version = await self.read_version(relative)
+        if inspection.result == "unreadable":
+            self._forget_file_caches_for_version(relative, before_version, current_version=after_version)
+            return before_version if before_version is not None and after_version == before_version else None
+        if before_version is None or after_version != before_version:
+            self._invalidate_inspection_if_version(insp_key, before_version)
+            return None
+        if inspection.file_sha256 is None:
+            return before_version
+        if inspection.file_sha256 != before_version.sha256:
+            self._invalidate_inspection_if_version(insp_key, before_version)
+            return None
+        launcher_ok = self.launcher.path == launcher_path and self.launcher.stamp == launcher_stamp
+        if launcher_ok:
+            if inspection.participants is not None:
+                remember(
+                    self._names,
+                    (relative, variant),
+                    _CachedList(
+                        version=before_version,
+                        launcher_path=launcher_path,
+                        launcher_stamp=launcher_stamp,
+                        items=tuple(inspection.participants),
+                    ),
+                )
+            if inspection.result == "passed" and inspection.networks is not None:
+                remember(
+                    self._networks,
+                    (relative, variant),
+                    _CachedList(
+                        version=before_version,
+                        launcher_path=launcher_path,
+                        launcher_stamp=launcher_stamp,
+                        items=tuple(inspection.networks),
+                    ),
+                )
+        env_ok = launcher_ok and os.environ.get("VEHICLE_SIL_TRACE") == trace_env
+        if env_ok and inspection.result == "passed":
+            remember(
+                self._inspections,
+                insp_key,
+                _CachedInspection(
+                    version=before_version,
+                    trace_env=trace_env,
+                    launcher_path=launcher_path,
+                    launcher_stamp=launcher_stamp,
+                    inspection=inspection,
+                ),
+            )
+        elif inspection.result != "passed":
+            self._invalidate_inspection_if_version(insp_key, before_version)
+        return before_version
+
+    async def _store_verified_check(
+        self,
+        insp_key: _InspectionKey,
+        relative: str,
+        variant: str | None,
+        code: int,
+        result: dict,
+        *,
+        before_version: ConfigVersion | None,
+        trace_env: str | None,
+        launcher_path: Path,
+        launcher_stamp: tuple | None,
+    ) -> ConfigVersion | None:
+        """Verifies on-disk version stability and writes back _names/_networks/_inspections without clobbering newer versions."""
+        after_version = await self.read_version(relative)
+        res_status = result.get("result")
+        if res_status == "unreadable":
+            self._forget_file_caches_for_version(relative, before_version, current_version=after_version)
+            return before_version if before_version is not None and after_version == before_version else None
+
+        launcher_ok = self.launcher.path == launcher_path and self.launcher.stamp == launcher_stamp
+        env_ok = launcher_ok and os.environ.get("VEHICLE_SIL_TRACE") == trace_env
+        version_stable = before_version is not None and after_version == before_version
+        result_sha = self._result_sha256(result)
+        sha_matches = version_stable and (result_sha is None or result_sha == before_version.sha256)
+
+        if version_stable and launcher_ok and sha_matches:
+            names = [
+                p["name"] for p in result.get("participants", [])
+                if isinstance(p, dict) and isinstance(p.get("name"), str)
+            ]
+            if names or res_status not in ("usage", "unreadable"):
+                remember(
+                    self._names,
+                    (relative, variant),
+                    _CachedList(
+                        version=before_version,
+                        launcher_path=launcher_path,
+                        launcher_stamp=launcher_stamp,
+                        items=tuple(names),
+                    ),
+                )
+            if res_status == "passed":
+                remember(
+                    self._networks,
+                    (relative, variant),
+                    _CachedList(
+                        version=before_version,
+                        launcher_path=launcher_path,
+                        launcher_stamp=launcher_stamp,
+                        items=tuple(network_names(result)),
+                    ),
+                )
+
         if (
-            before is None
-            or after != before
-            or after[1][:2] != stamp
-            or os.environ.get("VEHICLE_SIL_TRACE") != trace_env
-            or self.launcher.path != launcher_path
-            or self.launcher.stamp != launcher_stamp
+            not version_stable
+            or not env_ok
+            or code != 0
+            or res_status != "passed"
+            or _needs_live_describe(result)
         ):
-            self._inspections.pop(insp_key, None)
-            return
+            self._invalidate_inspection_if_version(insp_key, before_version)
+            return before_version if version_stable else None
+
         try:
             inspection = parse_file_only_check(result)
         except Refused:
-            self._inspections.pop(insp_key, None)
-            return
-        if inspection.file_sha256 is None:
-            self._inspections.pop(insp_key, None)
-            return
-        try:
-            digest = await asyncio.to_thread(file_sha256, after[0])
-        except BaseException:
-            self._inspections.pop(insp_key, None)
-            raise
-        after_hash = self._file_identity(relative)
-        if (
-            digest != inspection.file_sha256
-            or after_hash != after
-            or os.environ.get("VEHICLE_SIL_TRACE") != trace_env
-            or self.launcher.path != launcher_path
-            or self.launcher.stamp != launcher_stamp
-        ):
-            self._inspections.pop(insp_key, None)
-            return
+            self._invalidate_inspection_if_version(insp_key, before_version)
+            return before_version
+
+        if inspection.file_sha256 is None or inspection.file_sha256 != before_version.sha256:
+            self._invalidate_inspection_if_version(insp_key, before_version)
+            return before_version
+
         remember(
             self._inspections,
             insp_key,
             _CachedInspection(
-                stamp=after[1][:2],
-                resolved_path=after[0],
-                file_stat=after[1],
+                version=before_version,
                 trace_env=trace_env,
                 launcher_path=launcher_path,
                 launcher_stamp=launcher_stamp,
                 inspection=inspection,
             ),
         )
+        return before_version
 
     async def _run_check(
         self,
         relative: str,
         intent: dict,
         request: Path,
-        stamp: tuple,
+        before_version: ConfigVersion | None,
         descriptions: Path | None = None,
         *,
         write_descriptions: bool = True,
-    ) -> tuple[int, dict]:
+    ) -> tuple[int, dict, ConfigVersion | None]:
         if descriptions is None:
             argv = check_command(self.launcher, relative, request)
         elif write_descriptions:
@@ -922,32 +1415,26 @@ class ConfigService:
         else:
             argv = cached_check_command(self.launcher, relative, request, descriptions)
         insp_key = _intent_inspection_key(relative, intent)
-        before = self._file_identity(relative)
         trace_env = os.environ.get("VEHICLE_SIL_TRACE")
         launcher_path = self.launcher.path
         launcher_stamp = self.launcher.stamp
         try:
             code, result = await self._run_launcher_check(argv, request, descriptions)
         except BaseException:
-            self._inspections.pop(insp_key, None)
+            self._invalidate_inspection_if_version(insp_key, before_version)
             raise
-        names = [p["name"] for p in result["participants"] if isinstance(p, dict) and isinstance(p.get("name"), str)]
-        if names or result.get("result") not in ("usage",):
-            remember(self._names, (relative, intent.get("variant")), (stamp, names))
-        if result.get("result") == "passed":
-            remember(self._networks, (relative, intent.get("variant")), (stamp, network_names(result)))
-        await self._update_inspection_cache(
+        verified_version = await self._store_verified_check(
             insp_key,
             relative,
-            stamp,
+            intent.get("variant"),
             code,
             result,
-            before=before,
+            before_version=before_version,
             trace_env=trace_env,
             launcher_path=launcher_path,
             launcher_stamp=launcher_stamp,
         )
-        return code, result
+        return code, result, verified_version
 
     async def _run_launcher_check(
         self,

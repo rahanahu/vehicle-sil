@@ -41,6 +41,7 @@ class _ResolvedRun:
     known_networks: list[str] | None
     checked_stamp: tuple
     checked_sha256: str | None
+    checked_version: object | None = None
 
 
 def variables_ending(session: Session) -> bool:

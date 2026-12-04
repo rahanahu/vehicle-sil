@@ -112,6 +112,8 @@ def test_package_import_dag_is_strictly_acyclic_and_respects_service_boundaries(
 
 
 def test_config_service_operates_independently_and_invokes_save_hook(tmp_path: Path) -> None:
+    from vehicle_sil_gui.config_service import file_sha256
+
     root = _simple_root(tmp_path)
     saved_events: list[tuple[str, bool]] = []
 
@@ -119,6 +121,7 @@ def test_config_service_operates_independently_and_invokes_save_hook(tmp_path: P
                          text: bytes | None = None) -> tuple[int, dict]:
         res = default_check_result("simple.yaml")
         res["networks"] = [{"name": "CAN1"}]
+        res["file_sha256"] = file_sha256(root / "simple.yaml")
         if "--compare-commands" in argv:
             res["commands"] = "same"
         return 0, res
@@ -137,9 +140,8 @@ def test_config_service_operates_independently_and_invokes_save_hook(tmp_path: P
 
         checked = await svc.check({"file": "simple.yaml"})
         assert checked["exit_code"] == 0 and checked["check"]["result"] == "passed"
-        st = svc.stamp("simple.yaml")
-        assert svc.cached_names("simple.yaml", None, st) == ["Engine"]
-        assert svc.cached_networks("simple.yaml", None, st) == ["CAN1"]
+        assert await svc.cached_names("simple.yaml", None) == ["Engine"]
+        assert await svc.cached_networks("simple.yaml", None) == ["CAN1"]
 
         # Connect target not listed -> 400 target-not-listed.
         with pytest.raises(Refused) as exc:
@@ -159,7 +161,8 @@ def test_config_service_operates_independently_and_invokes_save_hook(tmp_path: P
         saved = await svc.save_config({"file": "simple.yaml", "text": new_text, "stamp": got["stamp"]})
         assert saved["file"] == "simple.yaml" and saved["stamp"] != got["stamp"]
         assert saved_events == [("simple.yaml", True)]
-        assert svc.cached_names("simple.yaml", None, svc.stamp("simple.yaml")) is None
+        assert await svc.cached_names("simple.yaml", None) is None
+        assert await svc.cached_networks("simple.yaml", None) is None
 
         # Describe uses injected check_runner cleanly.
         described = await svc.describe(DescribeRequest(file="simple.yaml"), "simple.yaml")
@@ -1313,12 +1316,13 @@ def test_resolve_scenario_and_inspection_hashing_offload_off_event_loop(
             assert len(resolve_tids) == 1 and resolve_tids[0] != loop_tid
 
             await configs.check({"file": "simple.yaml"})
-            assert len(sha_tids) == 1 and sha_tids[0] != loop_tid
+            assert len(sha_tids) >= 1 and all(tid != loop_tid for tid in sha_tids)
+            after_check_hashes = len(sha_tids)
 
             configs._file_identity = tracked_ident  # type: ignore[method-assign]
             cached = await configs.cached_inspection("simple.yaml")
             assert cached is not None and cached.hot.hot is True
-            assert len(sha_tids) == 2 and sha_tids[1] != loop_tid
+            assert len(sha_tids) == after_check_hashes + 1 and sha_tids[-1] != loop_tid
             assert ident_tids and all(tid != loop_tid for tid in ident_tids)
 
             # Concurrent invalidation while file_sha256 runs off-loop must fail closed (return None).

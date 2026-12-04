@@ -49,7 +49,6 @@ from .run_state import (
     can_request_stop,
     check_failed_message,
     expected_peers as _expected_peers,
-    extract_passed_check_names,
     extract_preflight_timing,
     first_finding_summary as _first_finding_summary,
     has_run_active_event,
@@ -545,14 +544,13 @@ class RunManager:
         manual = tuple(req.manual or ())
 
         async def cached_hot_decision() -> HotDecision | None:
-            inspection = await self._configs.cached_inspection(
+            return await self._configs.cached_hot_decision(
                 config.relative,
                 variant=req.variant,
                 disable=disable,
                 enable=enable,
                 manual=manual,
             )
-            return inspection.hot if inspection is not None else None
 
         await self.runtime.prepare(
             config.relative,
@@ -602,75 +600,50 @@ class RunManager:
     async def _start(self, req: RunRequest, body: dict, finish_starting: Callable[[], None]) -> dict:
         resolved = await self._resolve_run_intent(req, body)
         run, sink = await self._launch_run(resolved)
+        passed_check: dict | None = None
         if run.session.staged:
-            await self._await_staged_check(run, sink, resolved)
-        return await self._commit_run(run, sink, finish_starting)
+            passed_check = await self._await_staged_check(run, sink, resolved)
+        reply = await self._commit_run(run, sink, finish_starting)
+        if passed_check is not None and not self._closing:
+            await self._configs.record_staged_check(
+                resolved.config.relative,
+                resolved.intent.get("variant"),
+                resolved.checked_version,
+                passed_check,
+            )
+        return reply
 
     async def _resolve_run_intent(self, req: RunRequest, body: dict) -> _ResolvedRun:
         config = self._configs.resolve(body.get("file"))
         await self.ensure_usable()
         scenario = await self._configs.resolve_scenario(config, body.get("scenario"))
-        raw_disable = list(req.disable or ())
-        raw_manual = list(req.manual or ())
-        raw_enable = list(req.enable or ())
-        need_metadata = needs_run_metadata(raw_disable, raw_manual, req.connect or {})
+        need_metadata = needs_run_metadata(list(req.disable or ()), list(req.manual or ()), req.connect or {})
         want_control_hint = (
             self._variables_enabled
             and control.FEATURE in self.launcher.features
             and (self._source is not None or self._no_library is None)
         )
-        checked_stamp = self._configs.stamp(config.relative)
-        inspection = (
-            None
-            if self.runtime.has_reusable_resident(config.relative, want_control=want_control_hint)
-            else await self._configs.cached_inspection(
-                config.relative,
-                checked_stamp,
-                variant=req.variant,
-                disable=tuple(raw_disable),
-                enable=tuple(raw_enable),
-                manual=tuple(raw_manual),
-            )
+        resolved = await self._configs.resolve_run(
+            config,
+            req,
+            scenario,
+            need_metadata=need_metadata,
+            want_control=want_control_hint,
+            force_live_inspect=self.runtime.has_reusable_resident(config.relative, want_control=want_control_hint),
+            inspect_fn=self.runtime.inspect_config,
         )
-        if inspection is None:
-            inspection = await self.runtime.inspect_config(
-                config.relative,
-                variant=req.variant,
-                disable=tuple(raw_disable),
-                enable=tuple(raw_enable),
-                manual=tuple(raw_manual),
-                want_control=want_control_hint,
-                need_metadata=need_metadata,
-            )
-        known_participants = inspection.participants
-        known_networks = inspection.networks
-        checked_sha256 = inspection.file_sha256
-        if (raw_disable or raw_manual) and known_participants is None:
-            cached = self._configs.cached_names(config.relative, req.variant, checked_stamp)
-            if cached is not None:
-                known_participants = cached
-            else:
-                base = await self.runtime.inspect_config(
-                    config.relative,
-                    variant=req.variant,
-                    want_control=want_control_hint,
-                    need_metadata=True,
-                    allow_prepare_on_resident=False,
-                )
-                known_participants = base.participants
-                if known_networks is None:
-                    known_networks = base.networks
-                if checked_sha256 is None:
-                    checked_sha256 = base.file_sha256
-        if known_networks is None:
-            known_networks = self._configs.cached_networks(config.relative, req.variant, checked_stamp)
-        intent, disable, manual = await self._configs.build_intent(
-            config, req, scenario, known_participants=known_participants, fetch_names=False,
-        )
-        intent.setdefault("speed", SPEED_DEFAULT)
+        resolved.intent.setdefault("speed", SPEED_DEFAULT)
         return _ResolvedRun(
-            config, scenario, intent, disable, manual, inspection.hot,
-            known_networks, checked_stamp, checked_sha256,
+            resolved.config,
+            resolved.scenario,
+            resolved.intent,
+            resolved.disable,
+            resolved.manual,
+            resolved.hot_decision,
+            resolved.known_networks,
+            resolved.checked_stamp,
+            resolved.checked_sha256,
+            resolved.checked_version,
         )
 
     async def _launch_run(self, r: _ResolvedRun) -> tuple[Run, _RunSink]:
@@ -775,7 +748,7 @@ class RunManager:
         finally:
             await asyncio.shield(self._discard_failed_start(run))
 
-    async def _await_staged_check(self, run: Run, sink: _RunSink, resolved: _ResolvedRun) -> None:
+    async def _await_staged_check(self, run: Run, sink: _RunSink, resolved: _ResolvedRun) -> dict | None:
         session = run.session
         st = session._staging
         assert st is not None
@@ -804,11 +777,8 @@ class RunManager:
             raise Refused(503, "shutting-down", "the GUI server is stopping: the run that was starting is stopped")
         if isinstance(st.passed_check, dict):
             run.variables.set_expected_peers(_expected_peers(st.passed_check))
-            names = extract_passed_check_names(st.passed_check)
-            if names is not None:
-                self._configs.remember_names(
-                    resolved.config.relative, resolved.intent.get("variant"), resolved.checked_stamp, names,
-                )
+            return st.passed_check
+        return None
 
     async def _commit_run(self, run: Run, sink: _RunSink, finish_starting: Callable[[], None]) -> dict:
         session = run.session
