@@ -1270,7 +1270,7 @@
     },
     "can_log": {
       "type": "object",
-      "description": "Optional summary metadata for the sibling binary .canlog v1 file written alongside this timeline when --record-can is enabled (omitted otherwise). Contains no filename so identical runs with different output paths remain byte-for-byte deterministic; the sidecar path is derived by replacing trailing .json with .canlog (or appending .canlog).",
+      "description": "Optional summary and ownership-binding metadata for the sibling binary .canlog v1 file written alongside this timeline when --record-can is enabled and the sidecar write succeeded (omitted otherwise). Contains no filename, wall-clock time, or random UUID so identical runs with different output paths remain byte-for-byte deterministic; readers attach the sibling .canlog (derived by replacing trailing .json with .canlog, or appending .canlog) only when this key is present and verify clean_close, bytes, sha256, and retention fields against the pinned file handle.",
       "required": [
         "format",
         "max_bytes",
@@ -1331,6 +1331,16 @@
         "latest_ms": {
           "type": ["number", "null"],
           "description": "Virtual timestamp in ms of the newest retained frame (null if empty)."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Exact byte size of the sibling .canlog file written for this run; verified from the pinned file handle to bind sidecar ownership."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase 64-character hexadecimal FIPS 180-4 SHA-256 digest of the sibling .canlog file written for this run; verified from the pinned file handle to bind sidecar ownership deterministically."
         }
       }
     }

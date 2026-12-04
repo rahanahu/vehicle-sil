@@ -2011,7 +2011,11 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             tl_doc = _minimal_timeline(
                 recorded_to_ms=300,
                 can_frames=[{"at_ms": 270.0, "network": "AUX_CAN", "id": 0x123, "extended": False, "dlc": 4, "data": "0D010203"}],
-                can_log={"format": 1, "max_bytes": 67108864, "total_frames": 270, "retained_frames": 270, "dropped_frames": 0, "untimed_dropped": 0, "chunk_count": 270},
+                can_log={
+                    "format": 1, "max_bytes": 67108864, "total_frames": 270, "retained_frames": 270,
+                    "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 270,
+                    "oldest_ms": 1.0, "latest_ms": 270.0, "chunk_count": 270,
+                },
             )
             tl_a_path.write_text(json.dumps(tl_doc), encoding="utf-8")
 
@@ -2092,13 +2096,18 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 first_seq=21,
                 total_frames=21,
                 net_drops=[(21, 20, 0, 1_000_000, 50_000_000)],
+                max_bytes=1024,
             )
             tl_ev_path.write_text(
                 json.dumps(
                     _minimal_timeline(
                         recorded_to_ms=100,
                         can_frames=[],
-                        can_log={"format": 1, "max_bytes": 1024, "total_frames": 21, "retained_frames": 1, "dropped_frames": 20, "untimed_dropped": 0, "chunk_count": 1},
+                        can_log={
+                            "format": 1, "max_bytes": 1024, "total_frames": 21, "retained_frames": 1,
+                            "dropped_frames": 20, "untimed_dropped": 0, "oldest_seq": 21, "latest_seq": 21,
+                            "oldest_ms": 50.0, "latest_ms": 50.0, "chunk_count": 1,
+                        },
                     )
                 ),
                 encoding="utf-8",
@@ -2109,31 +2118,45 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 self.assertTrue(d_ev["can"]["requested_evicted_before"])
                 self.assertTrue(d_ev["can"]["requested_evicted_after"])
 
-            # B1: Unclean-close evicted .canlog sidecar with oldest_at_ns == 0 MUST force Timeline.diff identical=False!
+            # B1: Unclean-close evicted .canlog sidecar with oldest_at_ns == 0:
+            # - Direct CanLogReader + diff_can_logs() detects eviction and forces identical=False.
+            # - Via Timeline.load(), the ownership contract rejects an unclean-close sidecar with TimelineError.
             tl_ev_u_path = tmp_dir / "ev_unclean.timeline.json"
+            ev_u_canlog = tmp_dir / "ev_unclean.timeline.canlog"
             write_test_canlog(
-                tmp_dir / "ev_unclean.timeline.canlog",
+                ev_u_canlog,
                 ["CAN0"],
                 [[_RawFrame(at_ns=0, net_idx=0, can_id=0x100, data=b"\x01")]],
                 first_seq=78,
                 total_frames=80,
+                max_bytes=600,
                 write_footer=False,
             )
+            from vehicle_sil_control.can_log import CanLogReader, diff_can_logs
+
+            with CanLogReader(ev_u_canlog) as r_ev_u:
+                d_direct = diff_can_logs(r_ev_u, r_ev_u)
+                self.assertFalse(d_direct["identical"])
+                self.assertTrue(d_direct["requested_evicted_before"])
+                self.assertTrue(d_direct["requested_evicted_after"])
+
             tl_ev_u_path.write_text(
                 json.dumps(
                     _minimal_timeline(
                         recorded_to_ms=100,
                         can_frames=[],
-                        can_log={"format": 1, "max_bytes": 600, "total_frames": 80, "retained_frames": 1, "dropped_frames": 77, "untimed_dropped": 0, "chunk_count": 1},
+                        can_log={
+                            "format": 1, "max_bytes": 600, "total_frames": 80, "retained_frames": 1,
+                            "dropped_frames": 77, "untimed_dropped": 0, "oldest_seq": 78, "latest_seq": 78,
+                            "oldest_ms": 0.0, "latest_ms": 0.0, "chunk_count": 1,
+                        },
                     )
                 ),
                 encoding="utf-8",
             )
             with Timeline.load(tl_ev_u_path) as tl_ev_u:
-                d_ev_u = tl_ev_u.diff(tl_ev_u)
-                self.assertFalse(d_ev_u["identical"])
-                self.assertTrue(d_ev_u["can"]["requested_evicted_before"])
-                self.assertTrue(d_ev_u["can"]["requested_evicted_after"])
+                with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
+                    tl_ev_u.diff(tl_ev_u)
 
         # B3: Handover inline timeline (limits.can_dropped == [], can_log.retained_frames > len(can_frames))
         # must report summary()["can"]["complete"] is True and self-diff identical is True.
@@ -2144,7 +2167,11 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 {"at_ms": 40.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "02"},
             ],
             limits={"points_per_series": 100000, "points_total": 1000000, "dropped": [], "can_dropped": []},
-            can_log={"format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50, "dropped_frames": 0, "untimed_dropped": 0},
+            can_log={
+                "format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50,
+                "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 50,
+                "oldest_ms": 10.0, "latest_ms": 40.0,
+            },
         )
         ho_tl = Timeline.from_dict(ho_doc)
         self.assertTrue(ho_tl.summary()["can"]["complete"])
@@ -2157,11 +2184,170 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             recorded_to_ms=50,
             can_frames=[{"at_ms": 10.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "01"}],
             limits={"points_per_series": 100000, "points_total": 1000000, "dropped": []},
-            can_log={"format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50, "dropped_frames": 0, "untimed_dropped": 0},
+            can_log={
+                "format": 1, "max_bytes": 67108864, "total_frames": 50, "retained_frames": 50,
+                "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 50,
+                "oldest_ms": 10.0, "latest_ms": 40.0,
+            },
         )
         synth_tl = Timeline.from_dict(synth_doc)
         self.assertFalse(synth_tl.summary()["can"]["complete"])
         self.assertFalse(synth_tl.diff(Timeline.from_dict(synth_doc))["identical"])
+
+    def test_can_log_ownership_contract_and_failure_modes(self) -> None:
+        import hashlib
+        this_dir = str(pathlib.Path(__file__).resolve().parent)
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        from test_can_log_unit import _RawFrame, write_test_canlog
+        from vehicle_sil_control.can_log import CanLogReader
+
+        cli_env = dict(os.environ, PYTHONPATH=str(_PYTHON_DIR))
+
+        def run_cli_s(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", *args],
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            tl_path = tmp_dir / "run.timeline.json"
+            canlog_path = tmp_dir / "run.timeline.canlog"
+            write_test_canlog(
+                canlog_path,
+                ["J1939_CAN"],
+                [[
+                    _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x18EEFF00, extended=True, data=b"\x01" * 8),
+                    _RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x18FF1000, extended=True, data=b"\x02" * 8),
+                ]],
+            )
+            raw_bytes = canlog_path.read_bytes()
+            raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+            # 1. Unrecorded timeline (no "can_log", no "can_frames") beside a pre-existing .canlog:
+            #    must NOT attach the sidecar and must return 0 CAN frames via SDK and python -S CLI.
+            unrec_doc = _minimal_timeline(recorded_to_ms=100)
+            unrec_doc.pop("can_frames", None)
+            tl_path.write_text(json.dumps(unrec_doc), encoding="utf-8")
+            with Timeline.load(tl_path) as tl_un:
+                self.assertIsNone(tl_un.can_log)
+                self.assertIsNone(tl_un.can_log_path)
+                self.assertEqual(tl_un.can_frames()["items"], [])
+                self.assertEqual(tl_un.can_latest()["entries"], [])
+                self.assertEqual(tl_un.can_summary()["retention"]["total_frames"], 0)
+                self.assertEqual(tl_un.window(from_ms=0.0, to_ms=100.0, include_can=True)["can_frames"]["items"], [])
+                self.assertEqual(tl_un.summary()["can"]["total"], 0)
+            for cli_args, check_fn in (
+                (("timeline", "summary", str(tl_path), "--json"), lambda d: d["can"]["total"] == 0),
+                (("timeline", "window", str(tl_path), "--from-ms", "0", "--to-ms", "100", "--can", "--json"), lambda d: d["can_frames"]["items"] == []),
+                (("timeline", "can", str(tl_path), "--json"), lambda d: d["items"] == [] and d["total"] == 0),
+                (("timeline", "can", str(tl_path), "--summary", "--json"), lambda d: d["retention"]["total_frames"] == 0),
+            ):
+                proc = run_cli_s(*cli_args)
+                self.assertEqual(proc.returncode, 0, f"{cli_args}: {proc.stderr}")
+                self.assertTrue(check_fn(json.loads(proc.stdout)), f"{cli_args}: {proc.stdout}")
+
+            # 2. Legacy inline can_frames (no "can_log") beside a pre-existing .canlog: reads inline only.
+            inline_doc = _minimal_timeline(
+                recorded_to_ms=100,
+                can_frames=[{"at_ms": 5.0, "network": "CAN0", "id": 0x101, "extended": False, "dlc": 1, "data": "AA"}],
+            )
+            tl_path.write_text(json.dumps(inline_doc), encoding="utf-8")
+            with Timeline.load(tl_path) as tl_in:
+                self.assertIsNone(tl_in.can_log_path)
+                self.assertEqual([f["id"] for f in tl_in.can_frames()["items"]], [0x101])
+
+            # 3. Explicit .canlog open still works directly via CanLogReader and CLI.
+            with CanLogReader(canlog_path) as direct_r:
+                self.assertEqual(direct_r.summary()["retention"]["retained_frames"], 2)
+            proc_direct = run_cli_s("timeline", "can", str(canlog_path), "--json")
+            self.assertEqual(proc_direct.returncode, 0, proc_direct.stderr)
+            self.assertEqual(len(json.loads(proc_direct.stdout)["items"]), 2)
+
+            # 4. Timeline.from_dict() with can_log stays in-memory (can_log_path is None), and validates bytes/sha256.
+            good_contract = {
+                "format": 1,
+                "max_bytes": 67108864,
+                "total_frames": 2,
+                "retained_frames": 2,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 2,
+                "oldest_ms": 10.0,
+                "latest_ms": 20.0,
+                "bytes": len(raw_bytes),
+                "sha256": raw_sha,
+            }
+            in_mem = Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, can_log=good_contract))
+            self.assertIsNone(in_mem.can_log_path)
+            self.assertEqual(in_mem.can_log["sha256"], raw_sha)  # type: ignore[index]
+
+            for bad_cl in (
+                {},
+                {k: v for k, v in good_contract.items() if k != "format"},
+                {k: v for k, v in good_contract.items() if k != "oldest_ms"},
+                dict(good_contract, bytes=-1),
+                dict(good_contract, bytes=True),
+                dict(good_contract, bytes="100"),
+                dict(good_contract, bytes=None),
+                dict(good_contract, sha256="not-hex"),
+                dict(good_contract, sha256=raw_sha.upper()),
+                dict(good_contract, sha256="a" * 63),
+                dict(good_contract, sha256=None),
+                dict(good_contract, oldest_ms="corrupt-not-float"),
+                dict(good_contract, latest_ms=True),
+                dict(good_contract, total_frames=False),
+            ):
+                with self.assertRaises(TimelineError, msg=f"expected TimelineError for {bad_cl!r}"):
+                    Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, can_log=bad_cl))
+
+            # 5. Valid sidecar attachment succeeds, while mismatched / incomplete / missing sidecars raise distinct errors.
+            tl_path.write_text(
+                json.dumps(_minimal_timeline(recorded_to_ms=100, can_log=good_contract)),
+                encoding="utf-8",
+            )
+            with Timeline.load(tl_path) as tl_ok:
+                self.assertEqual(tl_ok.can_log_path, canlog_path)
+                self.assertEqual([f["id"] for f in tl_ok.can_frames()["items"]], [0x18EEFF00, 0x18FF1000])
+
+            # Wrong-run (mismatched) sidecar: different content at same path
+            write_test_canlog(
+                canlog_path,
+                ["J1939_CAN"],
+                [[_RawFrame(at_ns=15_000_000, net_idx=0, can_id=0x18FF9999, extended=True, data=b"\x99" * 8)]],
+            )
+            with Timeline.load(tl_path) as tl_mismatch:
+                with self.assertRaisesRegex(TimelineError, "mismatched CAN log sidecar"):
+                    tl_mismatch.can_frames()
+
+            # Incomplete (unclean-close) sidecar
+            write_test_canlog(
+                canlog_path,
+                ["J1939_CAN"],
+                [[_RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x18EEFF00, extended=True, data=b"\x01" * 8)]],
+                write_footer=False,
+            )
+            with Timeline.load(tl_path) as tl_unclean:
+                with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
+                    tl_unclean.can_frames()
+
+            # Corrupted bytes sidecar
+            canlog_path.write_bytes(b"NOT_A_VALID_CANLOG")
+            with Timeline.load(tl_path) as tl_corrupt:
+                with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
+                    tl_corrupt.can_frames()
+
+            # Missing sidecar (must not expose raw FileNotFoundError as __cause__)
+            canlog_path.unlink()
+            with Timeline.load(tl_path) as tl_missing:
+                with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar") as cm:
+                    tl_missing.can_frames()
+                self.assertIsNone(cm.exception.__cause__)
 
 
 class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):

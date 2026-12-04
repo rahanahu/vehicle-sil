@@ -103,7 +103,7 @@ vehicle_sil_launch run --timeline fail.timeline.json --record-events --record-ca
   simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --json
 ```
 
-`--timeline fail.timeline.json --record-can` を指定すると、`fail.timeline.json`（JSON 内の `can_frames[]` はネットワークあたり最大 10,000 フレーム・合計 20,000 フレームの上限付きプレビュー）と、同じ場所に兄弟バイナリファイル `fail.timeline.canlog`（既定 64 MiB、`--can-max-bytes` で調整可能）がセットで出力されます。コピーや比較では必ず両方をセットで扱ってください（`.canlog` が欠けると、オフラインツールは黙って上限付きプレビューのみを読みます）。
+`--timeline fail.timeline.json --record-can` を指定すると、`fail.timeline.json`（`bytes` と `sha256` を含む `can_log` サイドカー契約と、ネットワークあたり最大 10,000 フレーム・合計 20,000 フレームの上限付きインラインプレビュー `can_frames[]` を記録）と、同じ場所に兄弟バイナリファイル `fail.timeline.canlog`（既定 64 MiB、`--can-max-bytes` で調整可能）がセットで出力されます。コピーや比較では必ず両方をセットで扱ってください（`timeline.json` が `can_log` を宣言している場合、オフラインツールは兄弟 `.canlog` をその契約と照合し、欠損・不完全/破損・不一致ならエラーにします。`--record-can` を付けなかった実行は `can_log` を出力せず、既存の兄弟 `.canlog` を無視します）。
 
 ### 3. オフラインでの段階解析と差分比較
 

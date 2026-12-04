@@ -554,8 +554,13 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         }
     }
     report.run = runner.run(server);
+    if (!report.run->setup.error.empty())
+    {
+        runner.discard_timeline();
+        report.run->scenario.timeline.clear();
+    }
     report.findings = runner::assess_run(*report.run);
-    if (runner.timeline_open())
+    if (report.run->setup.error.empty() && runner.timeline_open())
     {
         // run --timeline: the file is made here, of the plan and of what the run left (the
         // scenario's result and the record its engine filled); the Runner only writes the text
@@ -583,7 +588,19 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         input.run_aborted = report.run->end.simulation == runner::SimulationEnd::Aborted;
         input.findings = report.check.findings;
         input.findings.insert(input.findings.end(), report.findings.begin(), report.findings.end());
-        std::string write_error = runner.write_can_log();
+        const can_log::CanLogWriteResult can_write = runner.write_can_log();
+        if (can_write.ok() && !can_write.sha256.empty())
+        {
+            input.can_log_bytes = can_write.bytes;
+            input.can_log_sha256 = can_write.sha256;
+        }
+        else
+        {
+            // Never claim ownership of a sibling `.canlog` when recording was disabled or sidecar
+            // write failed.
+            input.can_log = nullptr;
+        }
+        std::string write_error = can_write.error;
         if (const std::string tl_error = runner.write_timeline(format_timeline_json(input));
             !tl_error.empty() && write_error.empty())
         {

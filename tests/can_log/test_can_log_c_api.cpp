@@ -865,3 +865,95 @@ TEST_CASE(latest_1x_0x123_plus_4999x_0x456_fixed_time_and_small_ring_eviction)
         CHECK_EQ(evicted.entries[0].count, evicted.retention.retained_frames);
     }
 }
+
+TEST_CASE(c_api_file_size_and_file_sha256_pinned_handle_and_errors)
+{
+    TempDirGuard tmp{unique_temp_dir("c_api_sha256")};
+    CanRingLog ring_a({"CAN0"});
+    const std::array<std::uint8_t, 3> p_a{0x10, 0x20, 0x30};
+    ring_a.append(from_ns(1'000'000LL), 0, 0x123u, false, false, false, 3, p_a);
+    ring_a.close();
+    const fs::path path = tmp.dir / "pinned.canlog";
+    const CanLogWriteResult wr_a = ring_a.write_file_atomic(path);
+    CHECK(wr_a.ok());
+    CHECK_EQ(wr_a.sha256.size(), 64u);
+
+    vsl_can_log_reader* reader = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&reader), VSL_CAN_LOG_OK);
+
+    // Invalid arguments & NOT_OPEN checks
+    std::uint64_t sz = 0;
+    char hex_buf[65]{};
+    CHECK_EQ(vsl_can_log_reader_file_size(nullptr, &sz), VSL_CAN_LOG_ERR_INVALID_ARG);
+    CHECK_EQ(vsl_can_log_reader_file_size(reader, nullptr), VSL_CAN_LOG_ERR_INVALID_ARG);
+    CHECK_EQ(vsl_can_log_reader_file_size(reader, &sz), VSL_CAN_LOG_ERR_NOT_OPEN);
+    CHECK_EQ(vsl_can_log_reader_file_sha256(nullptr, hex_buf, sizeof(hex_buf)), VSL_CAN_LOG_ERR_INVALID_ARG);
+    CHECK_EQ(vsl_can_log_reader_file_sha256(reader, nullptr, sizeof(hex_buf)), VSL_CAN_LOG_ERR_INVALID_ARG);
+    CHECK_EQ(vsl_can_log_reader_file_sha256(reader, hex_buf, 64), VSL_CAN_LOG_ERR_INVALID_ARG);
+    CHECK_EQ(vsl_can_log_reader_file_sha256(reader, hex_buf, sizeof(hex_buf)), VSL_CAN_LOG_ERR_NOT_OPEN);
+
+    const std::string utf8 = path_to_utf8(path);
+    CHECK_EQ(vsl_can_log_reader_open(reader, utf8.c_str()), VSL_CAN_LOG_OK);
+    CHECK_EQ(vsl_can_log_reader_file_size(reader, &sz), VSL_CAN_LOG_OK);
+    CHECK_EQ(sz, wr_a.bytes);
+    CHECK_EQ(vsl_can_log_reader_file_sha256(reader, hex_buf, sizeof(hex_buf)), VSL_CAN_LOG_OK);
+    CHECK(std::string(hex_buf) == wr_a.sha256);
+
+    // Atomic replacement on disk leaves the already-open reader pinned to A's size & digest
+    // while reporting has_changed_on_disk == 1.
+    CanRingLog ring_b({"CAN0"});
+    const std::array<std::uint8_t, 5> p_b{0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
+    ring_b.append(from_ns(2'000'000LL), 0, 0x456u, false, false, false, 5, p_b);
+    ring_b.append(from_ns(3'000'000LL), 0, 0x457u, false, false, false, 5, p_b);
+    ring_b.close();
+    const CanLogWriteResult wr_b = ring_b.write_file_atomic(path);
+    CHECK(wr_b.ok());
+    CHECK(wr_b.sha256 != wr_a.sha256);
+
+    std::uint8_t changed = 0;
+    CHECK_EQ(vsl_can_log_reader_has_changed_on_disk(reader, &changed), VSL_CAN_LOG_OK);
+    CHECK_EQ(changed, 1u);
+
+    // Multi-threaded concurrent file_size + file_sha256 calls on the pinned reader all return A's metadata.
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+    for (int t = 0; t < 4; ++t)
+    {
+        workers.emplace_back([reader, &wr_a, &failed] {
+            for (int i = 0; i < 16; ++i)
+            {
+                std::uint64_t got_sz = 0;
+                char got_hex[65]{};
+                if (vsl_can_log_reader_file_size(reader, &got_sz) != VSL_CAN_LOG_OK || got_sz != wr_a.bytes)
+                {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+                if (vsl_can_log_reader_file_sha256(reader, got_hex, sizeof(got_hex)) != VSL_CAN_LOG_OK ||
+                    std::string_view(got_hex) != wr_a.sha256)
+                {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (std::thread& th : workers)
+    {
+        th.join();
+    }
+    CHECK(!failed.load());
+
+    // A fresh reader opened on the same path sees B's size & SHA-256.
+    vsl_can_log_reader* reader_b = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&reader_b), VSL_CAN_LOG_OK);
+    CHECK_EQ(vsl_can_log_reader_open(reader_b, utf8.c_str()), VSL_CAN_LOG_OK);
+    std::uint64_t sz_b = 0;
+    char hex_b[65]{};
+    CHECK_EQ(vsl_can_log_reader_file_size(reader_b, &sz_b), VSL_CAN_LOG_OK);
+    CHECK_EQ(sz_b, wr_b.bytes);
+    CHECK_EQ(vsl_can_log_reader_file_sha256(reader_b, hex_b, sizeof(hex_b)), VSL_CAN_LOG_OK);
+    CHECK(std::string(hex_b) == wr_b.sha256);
+
+    vsl_can_log_reader_destroy(reader_b);
+    vsl_can_log_reader_destroy(reader);
+}

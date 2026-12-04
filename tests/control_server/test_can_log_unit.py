@@ -1030,8 +1030,9 @@ class CanLogUnitTest(unittest.TestCase):
                 with self.assertRaises(CanLogError):
                     r.latest(max_keys=0)
 
-            # Timeline.can_latest() uses sibling .canlog when present, and falls back to inline when absent
-            tl_doc = {
+            # Timeline.can_latest() uses sibling .canlog ONLY when "can_log" is declared in timeline.json;
+            # without "can_log" it ignores any pre-existing sibling .canlog and uses inline can_frames.
+            tl_doc_inline = {
                 "vehicle_sil_timeline": 2,
                 "vehicle_sil": "0.1.0",
                 "file": "sim.yaml",
@@ -1047,18 +1048,44 @@ class CanLogUnitTest(unittest.TestCase):
                     {"at_ms": 5.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 1, "data": "02"},
                 ],
             }
-            tl_path.write_text(json.dumps(tl_doc), encoding="utf-8")
-            with Timeline.load(tl_path) as tl:
-                from_sidecar = tl.can_latest()
-                self.assertEqual(len(from_sidecar["entries"]), 4)
-            p.unlink()
-            with Timeline.load(tl_path) as tl_inline:
-                from_inline = tl_inline.can_latest()
+            tl_path.write_text(json.dumps(tl_doc_inline), encoding="utf-8")
+            with Timeline.load(tl_path) as tl_inline_with_stale:
+                self.assertIsNone(tl_inline_with_stale.can_log_path)
+                from_inline = tl_inline_with_stale.can_latest()
                 self.assertEqual(len(from_inline["entries"]), 1)
                 self.assertEqual(from_inline["entries"][0]["latest"]["data"], "02")
                 self.assertEqual(from_inline["entries"][0]["prev_data"], "01")
                 self.assertEqual(from_inline["entries"][0]["count"], 2)
                 self.assertAlmostEqual(from_inline["entries"][0]["last_interval_ms"], 4.0)
+
+            with CanLogReader(p) as r_meta:
+                ret = r_meta.summary()["retention"]
+                can_log_contract = {
+                    "format": 1,
+                    "max_bytes": ret["max_bytes"],
+                    "total_frames": ret["total_frames"],
+                    "retained_frames": ret["retained_frames"],
+                    "dropped_frames": ret["dropped_frames"],
+                    "untimed_dropped": ret["untimed_dropped"],
+                    "oldest_seq": ret["oldest_seq"],
+                    "latest_seq": ret["latest_seq"],
+                    "oldest_ms": ret["oldest_ms"],
+                    "latest_ms": ret["latest_ms"],
+                    "bytes": r_meta.file_size,
+                    "sha256": r_meta.file_sha256(),
+                }
+            tl_doc_sidecar = dict(tl_doc_inline, can_log=can_log_contract)
+            tl_path.write_text(json.dumps(tl_doc_sidecar), encoding="utf-8")
+            with Timeline.load(tl_path) as tl:
+                self.assertEqual(tl.can_log_path, p)
+                from_sidecar = tl.can_latest()
+                self.assertEqual(len(from_sidecar["entries"]), 4)
+            p.unlink()
+            from vehicle_sil_control import TimelineError
+
+            with Timeline.load(tl_path) as tl_missing:
+                with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar"):
+                    tl_missing.can_latest()
 
     def test_decode_j1939_id_and_canonical_filter_normalizer(self) -> None:
         # PDU2 (PF >= 240, including PS == 0xFF) has da=None and da_kind="none".
@@ -1752,12 +1779,41 @@ class CanLogUnitTest(unittest.TestCase):
                 encoding="utf-8",
             )
             tl_with_sidecar = tmp_dir / "with_sidecar.timeline.json"
+            sc_canlog = tmp_dir / "with_sidecar.timeline.canlog"
             write_test_canlog(
-                tmp_dir / "with_sidecar.timeline.canlog",
+                sc_canlog,
                 ["CAN0"],
                 [[_RawFrame(at_ns=5_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
             )
-            tl_with_sidecar.write_text(tl_inline.read_text(encoding="utf-8"), encoding="utf-8")
+            with CanLogReader(sc_canlog) as r_sc:
+                r_sc_ret = r_sc.summary()["retention"]
+                sc_contract = {
+                    "format": 1,
+                    "max_bytes": r_sc_ret["max_bytes"],
+                    "total_frames": r_sc_ret["total_frames"],
+                    "retained_frames": r_sc_ret["retained_frames"],
+                    "dropped_frames": r_sc_ret["dropped_frames"],
+                    "untimed_dropped": r_sc_ret["untimed_dropped"],
+                    "oldest_seq": r_sc_ret["oldest_seq"],
+                    "latest_seq": r_sc_ret["latest_seq"],
+                    "oldest_ms": r_sc_ret["oldest_ms"],
+                    "latest_ms": r_sc_ret["latest_ms"],
+                    "bytes": r_sc.file_size,
+                    "sha256": r_sc.file_sha256(),
+                }
+            sc_doc = json.loads(tl_inline.read_text(encoding="utf-8"))
+            sc_doc["can_log"] = sc_contract
+            tl_with_sidecar.write_text(json.dumps(sc_doc), encoding="utf-8")
+
+            tl_unrecorded = tmp_dir / "unrecorded.timeline.json"
+            write_test_canlog(
+                tmp_dir / "unrecorded.timeline.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=5_000_000, net_idx=0, can_id=0x777, data=b"\xDE\xAD")]],
+            )
+            unrec_doc = json.loads(tl_inline.read_text(encoding="utf-8"))
+            unrec_doc.pop("can_frames", None)
+            tl_unrecorded.write_text(json.dumps(unrec_doc), encoding="utf-8")
 
             repo_python = str(pathlib.Path(__file__).resolve().parents[2] / "python")
             sub_env = dict(os.environ, PYTHONPATH=repo_python, VEHICLE_SIL_CAN_LOG_LIB=str(tmp_dir / "missing_lib.so"))
@@ -1780,6 +1836,15 @@ class CanLogUnitTest(unittest.TestCase):
                 "lat2 = tl_in.can_latest()\n"
                 "assert lat2['entries'][0]['latest']['j1939']['pgn'] == 0xF004\n"
                 "assert 'ctypes' not in sys.modules\n"
+                "tl_un = Timeline.load(sys.argv[3])\n"
+                "assert tl_un.can_log_path is None\n"
+                "assert tl_un.can_frames()['items'] == []\n"
+                "assert tl_un.can_latest()['entries'] == []\n"
+                "assert tl_un.can_summary()['retention']['total_frames'] == 0\n"
+                "assert tl_un.window(from_ms=0.0, to_ms=30.0, include_can=True)['can_frames']['items'] == []\n"
+                "assert tl_un.summary()['can']['total'] == 0\n"
+                "assert 'ctypes' not in sys.modules\n"
+                "assert 'vehicle_sil_control._native_can_log' not in sys.modules\n"
                 "tl_sc = Timeline.load(sys.argv[2])\n"
                 "assert tl_sc.value_at('Engine.engine.speed', 25.0) == 1200.0\n"
                 "assert len(tl_sc.window(from_ms=0.0, to_ms=30.0, include_can=False)['series']) == 1\n"
@@ -1793,7 +1858,7 @@ class CanLogUnitTest(unittest.TestCase):
                 "tl_sc.close()\n"
             )
             proc = subprocess.run(
-                [sys.executable, "-S", "-c", code, str(tl_inline), str(tl_with_sidecar)],
+                [sys.executable, "-S", "-c", code, str(tl_inline), str(tl_with_sidecar), str(tl_unrecorded)],
                 env=sub_env,
                 capture_output=True,
                 text=True,
@@ -1903,6 +1968,125 @@ class CanLogUnitTest(unittest.TestCase):
                 with self.assertRaises(_native_can_log.NativeCanLogUnavailableError):
                     _native_can_log._LoadedNativeLib(tmp_dir / "fake.dll")
             fake_dll_dir.close.assert_called_once()
+
+    def test_pinned_file_size_sha256_and_verify_can_log_contract(self) -> None:
+        import hashlib
+        from vehicle_sil_control.can_log import open_and_verify_can_log, verify_can_log_contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            p_a = tmp_dir / "pinned.canlog"
+            write_test_canlog(
+                p_a,
+                ["CAN0"],
+                [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x123, data=b"\x11\x22")]],
+            )
+            raw_a = p_a.read_bytes()
+            sha_a = hashlib.sha256(raw_a).hexdigest()
+
+            p_b_tmp = tmp_dir / "pinned.canlog.tmp"
+            write_test_canlog(
+                p_b_tmp,
+                ["CAN0"],
+                [[
+                    _RawFrame(at_ns=2_000_000, net_idx=0, can_id=0x456, data=b"\xAA\xBB\xCC"),
+                    _RawFrame(at_ns=3_000_000, net_idx=0, can_id=0x457, data=b"\xDD\xEE"),
+                ]],
+            )
+            raw_b = p_b_tmp.read_bytes()
+            sha_b = hashlib.sha256(raw_b).hexdigest()
+            self.assertNotEqual(sha_a, sha_b)
+
+            # Open reader on A, then atomically replace on disk with B: pinned reader STILL reports A's bytes/sha256.
+            with CanLogReader(p_a) as r_a:
+                self.assertEqual(r_a.file_size, len(raw_a))
+                self.assertEqual(r_a.file_sha256(), sha_a)
+                _replace_file_while_open(p_b_tmp, p_a)
+                self.assertTrue(r_a.has_changed_on_disk())
+                self.assertEqual(r_a.file_size, len(raw_a))
+                self.assertEqual(r_a.file_sha256(), sha_a)
+
+                # Native C ABI file_size/file_sha256 parity on the current disk file (B).
+                native_lib = os.environ.get("VEHICLE_SIL_CAN_LOG_LIB")
+                if native_lib and pathlib.Path(native_lib).is_file():
+                    from vehicle_sil_control._native_can_log import NativeCanLogReader
+
+                    with NativeCanLogReader.from_path(p_a) as nr:
+                        self.assertEqual(nr.file_size(), len(raw_b))
+                        self.assertEqual(nr.file_sha256(), sha_b)
+
+            # Unclean-close sidecar rejected by verify_can_log_contract
+            p_unclean = tmp_dir / "unclean.canlog"
+            write_test_canlog(
+                p_unclean,
+                ["CAN0"],
+                [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+                write_footer=False,
+            )
+            minimal_valid_contract = {
+                "format": 1,
+                "max_bytes": 67_108_864,
+                "total_frames": 1,
+                "retained_frames": 1,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 1,
+                "oldest_ms": 1.0,
+                "latest_ms": 1.0,
+            }
+            with self.assertRaisesRegex(CanLogError, "incomplete or corrupted CAN log sidecar"):
+                open_and_verify_can_log(p_unclean, minimal_valid_contract)
+
+            # Missing sidecar rejected with distinct message
+            with self.assertRaisesRegex(CanLogError, "missing sibling CAN log sidecar"):
+                open_and_verify_can_log(tmp_dir / "missing.canlog", minimal_valid_contract)
+
+            # Mismatched bytes / sha256 / retention fields & malformed contracts rejected with CanLogError
+            with CanLogReader(p_a) as r_b:
+                ret_b = r_b.summary()["retention"]
+                good_contract = {
+                    "format": 1,
+                    "max_bytes": ret_b["max_bytes"],
+                    "total_frames": ret_b["total_frames"],
+                    "retained_frames": ret_b["retained_frames"],
+                    "dropped_frames": ret_b["dropped_frames"],
+                    "untimed_dropped": ret_b["untimed_dropped"],
+                    "oldest_seq": ret_b["oldest_seq"],
+                    "latest_seq": ret_b["latest_seq"],
+                    "oldest_ms": ret_b["oldest_ms"],
+                    "latest_ms": ret_b["latest_ms"],
+                    "bytes": len(raw_b),
+                    "sha256": sha_b,
+                }
+                verify_can_log_contract(r_b, good_contract)
+                # Empty / partial / wrong-typed contracts must raise CanLogError (never ValueError/TypeError or pass!)
+                for bad_contract in (
+                    {},
+                    "not-a-dict",
+                    {k: v for k, v in good_contract.items() if k != "format"},
+                    {k: v for k, v in good_contract.items() if k != "oldest_ms"},
+                    dict(good_contract, oldest_ms="corrupt-not-float"),
+                    dict(good_contract, latest_ms=float("nan")),
+                    dict(good_contract, oldest_ms=True),
+                    dict(good_contract, format=True),
+                    dict(good_contract, total_frames=False),
+                    dict(good_contract, bytes=None),
+                    dict(good_contract, sha256=None),
+                ):
+                    with self.assertRaises(CanLogError, msg=f"expected CanLogError for {bad_contract!r}"):
+                        verify_can_log_contract(r_b, bad_contract)
+                for bad_field, bad_val in (
+                    ("bytes", len(raw_b) + 1),
+                    ("sha256", "0" * 64),
+                    ("total_frames", 999),
+                    ("retained_frames", 1),
+                    ("max_bytes", 12345),
+                ):
+                    bad = dict(good_contract)
+                    bad[bad_field] = bad_val
+                    with self.assertRaisesRegex(CanLogError, "mismatched CAN log sidecar"):
+                        verify_can_log_contract(r_b, bad)
 
 
 if __name__ == "__main__":

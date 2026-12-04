@@ -93,6 +93,26 @@ inline constexpr std::size_t kDefaultCanLatestMaxKeys = 4096;
 /// IEEE 802.3 CRC-32 (matches Python `zlib.crc32(data) & 0xFFFFFFFF`).
 [[nodiscard]] std::uint32_t can_log_crc32(std::span<const std::uint8_t> data) noexcept;
 
+/// Lowercase 64-character hexadecimal FIPS 180-4 SHA-256 over the exact bytes of `data`.
+[[nodiscard]] std::string can_log_sha256_hex(std::span<const std::uint8_t> data);
+
+/// Result of staging or atomically writing a `.canlog` file via a unique sibling staging file.
+struct CanLogWriteResult
+{
+    std::string error{};
+    std::uint64_t bytes = 0;
+    std::string sha256{};                ///< 64 lowercase hex chars on success; empty on error
+    std::filesystem::path staging_path{}; ///< non-empty only for `stage_file()` until committed/removed
+
+    [[nodiscard]] bool ok() const noexcept { return error.empty(); }
+};
+
+/// Atomically replaces `target_path` with `staging_path` without truncating any existing target in
+/// place (preserving open readers under POSIX unlink/rename and Windows `FileRenameInfoEx` /
+/// `FILE_SHARE_DELETE`). Returns an empty string on success, or an error description on failure.
+[[nodiscard]] std::string atomic_replace_file(const std::filesystem::path& staging_path,
+                                              const std::filesystem::path& target_path);
+
 // ---- file identity -----------------------------------------------------------------------------
 
 /// OS-level regular-file identity `(dev, ino, size, mtime_ns)` used to detect atomic same-name
@@ -465,8 +485,22 @@ public:
     /// when needed after copying chunk handles).
     [[nodiscard]] CanRingSnapshot snapshot(std::optional<CanCutoff> cutoff = std::nullopt) const;
 
-    /// Writes the retained chunks (with optional cutoff) to a versioned `.canlog` file.
-    /// Returns an empty string on success, or an error description on failure.
+    /// Writes the retained chunks (with optional cutoff) to a unique sibling staging file in
+    /// `path.parent_path()`, computes exact byte size and SHA-256 while writing, flushes and closes
+    /// it, and returns `{error, bytes, sha256, staging_path}` WITHOUT replacing `path` yet. The
+    /// caller is responsible for committing via `atomic_replace_file(res.staging_path, path)` or
+    /// removing `res.staging_path` on abort.
+    [[nodiscard]] CanLogWriteResult stage_file(const std::filesystem::path& path,
+                                               std::optional<CanCutoff> cutoff = std::nullopt) const;
+
+    /// Atomically writes the retained chunks (with optional cutoff) to a unique sibling staging
+    /// file in `path.parent_path()`, computes exact byte size and SHA-256 while writing, flushes
+    /// and closes, then atomically replaces `path` without mutating any existing file in place.
+    [[nodiscard]] CanLogWriteResult write_file_atomic(const std::filesystem::path& path,
+                                                      std::optional<CanCutoff> cutoff = std::nullopt) const;
+
+    /// Convenience wrapper over `write_file_atomic()` returning an empty string on success, or an
+    /// error description on failure.
     [[nodiscard]] std::string write_file(const std::filesystem::path& path,
                                          std::optional<CanCutoff> cutoff = std::nullopt) const;
 
@@ -561,6 +595,15 @@ public:
     /// True when closed, when the opened path on disk no longer matches `open_file_identity()`,
     /// or when the open handle's own size/mtime changed in place since `open()`.
     [[nodiscard]] bool has_changed_on_disk() const noexcept;
+
+    /// Byte size of the currently pinned open OS file handle (`std::nullopt` when closed or if
+    /// the handle can no longer be queried). Never reopens by path.
+    [[nodiscard]] std::optional<std::uint64_t> file_size() const noexcept;
+
+    /// Computes lowercase 64-hex-character FIPS 180-4 SHA-256 over the currently pinned open OS
+    /// file handle without reopening by path. Throws `std::runtime_error` when closed or if reads
+    /// fail or the handle changes concurrently.
+    [[nodiscard]] std::string file_sha256() const;
 
     [[nodiscard]] const std::vector<std::string>& networks() const noexcept { return networks_; }
     [[nodiscard]] const std::vector<CanChunkHeader>& chunks() const noexcept { return chunk_index_; }

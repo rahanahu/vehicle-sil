@@ -1762,6 +1762,8 @@ class TimelineSchema(unittest.TestCase):
             ("limits.", "can_frames_per_network"),
             ("limits.", "can_frames_total"),
             ("limits.", "can_dropped"),
+            ("can_log.", "bytes"),
+            ("can_log.", "sha256"),
         }
 
         def walk(node, where):
@@ -1877,6 +1879,21 @@ class TimelineSchema(unittest.TestCase):
                 "end_reason": "scheduled_end", "drop_counts": {"tx_canceled": -1, "rx_suppressed": 0},
                 "matched_controllers": 1,
             }]),
+            "can_log with negative bytes": lambda d: d.update(can_log={
+                "format": 1, "max_bytes": 65536, "total_frames": 1, "retained_frames": 1,
+                "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 1,
+                "oldest_ms": 10, "latest_ms": 10, "bytes": -1,
+            }),
+            "can_log with uppercase sha256": lambda d: d.update(can_log={
+                "format": 1, "max_bytes": 65536, "total_frames": 1, "retained_frames": 1,
+                "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 1,
+                "oldest_ms": 10, "latest_ms": 10, "sha256": "A" * 64,
+            }),
+            "can_log with short sha256": lambda d: d.update(can_log={
+                "format": 1, "max_bytes": 65536, "total_frames": 1, "retained_frames": 1,
+                "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 1,
+                "oldest_ms": 10, "latest_ms": 10, "sha256": "a" * 63,
+            }),
         }
         for what, change in mistakes.items():
             self.assertNotEqual(changed(change), [], f"the schema passes a timeline with {what}")
@@ -2011,6 +2028,11 @@ class TimelineSchema(unittest.TestCase):
                     "drop_counts": {"tx_canceled": 0, "rx_suppressed": 3}, "matched_controllers": 1,
                 },
             ]),
+            "can_log with bytes and sha256": lambda d: d.update(can_log={
+                "format": 1, "max_bytes": 65536, "total_frames": 2, "retained_frames": 2,
+                "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 2,
+                "oldest_ms": 10.0, "latest_ms": 20.0, "bytes": 512, "sha256": "0123456789abcdef" * 4,
+            }),
         }
         for what, change in additions.items():
             self.assertEqual(changed(change), [], f"the schema refuses a timeline with {what}")
@@ -2038,6 +2060,26 @@ class TimelineOfARun(unittest.TestCase):
                          {("Engine.engine.throttle", "written"), ("Engine.engine.speed", "sampled"),
                           ("Dashboard.dashboard.engine_speed", "sampled")})
         self.assertTrue(all(s["points"] for s in data["series"]))
+
+    def test_the_timeline_with_record_can_is_valid(self):
+        import hashlib
+
+        example = Path(EXAMPLE_DIR)
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-can-") as directory:
+            out = Path(directory) / "throttle_step.timeline.json"
+            canlog = Path(directory) / "throttle_step.timeline.canlog"
+            proc = subprocess.run([LAUNCH, "run", "simulation.yaml", "--scenario", "scenarios/throttle_step.yaml",
+                                   "--record-can", "--timeline", str(out)], cwd=example, capture_output=True, text=True,
+                                  encoding="utf-8", stdin=subprocess.DEVNULL, timeout=120)
+            self.assertEqual(proc.returncode, 0, f"the example's scenario did not pass:\n{proc.stdout[-2000:]}\n"
+                                                 f"{proc.stderr[-2000:]}")
+            data = json.loads(out.read_text(encoding="utf-8"))
+            raw_canlog = canlog.read_bytes()
+        self.assertEqual(problems(TIMELINE, data), [],
+                         "the timeline file of a --record-can run is not valid for schema/timeline.schema.json")
+        self.assertIn("can_log", data)
+        self.assertEqual(data["can_log"]["bytes"], len(raw_canlog))
+        self.assertEqual(data["can_log"]["sha256"], hashlib.sha256(raw_canlog).hexdigest())
 
     def test_the_timeline_of_the_example_with_a_dither_is_valid(self):
         example = Path(EXAMPLE_DIR)

@@ -1234,6 +1234,14 @@ std::string format_timeline_json(const TimelineInput& input)
                                            : std::nullopt);
         w.real("latest_ms", r.latest_at_ns ? std::optional<double>(static_cast<double>(*r.latest_at_ns) / kNanosPerMilli)
                                            : std::nullopt);
+        if (input.can_log_bytes)
+        {
+            w.unsigned_integer("bytes", *input.can_log_bytes);
+        }
+        if (input.can_log_sha256 && !input.can_log_sha256->empty())
+        {
+            w.string("sha256", *input.can_log_sha256);
+        }
         w.end_object();
     }
     w.end_object();

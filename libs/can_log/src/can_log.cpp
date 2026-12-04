@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/can_log/can_log.hpp"
 
+#include "sha256.hpp"
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -1115,9 +1124,285 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
     return res;
 }
 
-std::string write_canlog_stream(std::ostream& out, const std::vector<std::string>& networks,
-                                const CanRetention& retention, const std::vector<CanNetworkSummary>& net_summaries,
-                                const std::vector<std::shared_ptr<const CanChunk>>& chunks)
+std::string make_staging_nonce()
+{
+    static std::atomic<std::uint64_t> seq{0};
+    std::random_device rd;
+    const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto tid = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    std::uint64_t v = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+    v ^= now * 0x9E3779B97F4A7C15ULL;
+    v ^= tid + 0xBF58476D1CE4E5B9ULL;
+    v ^= seq.fetch_add(1, std::memory_order_relaxed) * 0x94D049BB133111EBULL;
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(buf);
+}
+
+class StagingCanLogWriter
+{
+public:
+    StagingCanLogWriter() = default;
+    ~StagingCanLogWriter() { abort_cleanup(); }
+
+    StagingCanLogWriter(const StagingCanLogWriter&) = delete;
+    StagingCanLogWriter& operator=(const StagingCanLogWriter&) = delete;
+
+    [[nodiscard]] std::string open_beside(const std::filesystem::path& target)
+    {
+        const std::filesystem::path dir = target.has_parent_path() ? target.parent_path() : std::filesystem::path(".");
+        const std::filesystem::path base = target.filename();
+        for (int attempt = 0; attempt < 16; ++attempt)
+        {
+            std::filesystem::path candidate = dir / base;
+            candidate += ".writing-" + make_staging_nonce() + ".tmp";
+#ifdef _WIN32
+            const HANDLE h = ::CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE || h == nullptr)
+            {
+                const DWORD err = ::GetLastError();
+                if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS)
+                {
+                    continue;
+                }
+                return "cannot create staging CAN log file (Windows error " + std::to_string(err) + ")";
+            }
+            handle_ = reinterpret_cast<std::intptr_t>(h);
+            staging_path_ = std::move(candidate);
+            buf_.reserve(kBufferBytes);
+            return {};
+#else
+            int fd = -1;
+            do
+            {
+                fd = ::open(candidate.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+            } while (fd < 0 && errno == EINTR);
+            if (fd < 0)
+            {
+                if (errno == EEXIST)
+                {
+                    continue;
+                }
+                return std::string("cannot create staging CAN log file (") + std::strerror(errno) + ")";
+            }
+            handle_ = static_cast<std::intptr_t>(fd);
+            staging_path_ = std::move(candidate);
+            buf_.reserve(kBufferBytes);
+            return {};
+#endif
+        }
+        return "cannot create unique staging CAN log file";
+    }
+
+    [[nodiscard]] bool write(const std::uint8_t* data, std::size_t size)
+    {
+        if (!error_.empty() || size == 0)
+        {
+            return error_.empty();
+        }
+        hasher_.update(std::span<const std::uint8_t>(data, size));
+        bytes_written_ += static_cast<std::uint64_t>(size);
+        if (buf_.size() + size > kBufferBytes)
+        {
+            if (!flush_buffer())
+            {
+                return false;
+            }
+            if (size >= kBufferBytes)
+            {
+                return write_raw(data, size);
+            }
+        }
+        buf_.insert(buf_.end(), data, data + size);
+        return true;
+    }
+
+    [[nodiscard]] std::string finish_and_close()
+    {
+        if (error_.empty())
+        {
+            static_cast<void>(flush_buffer());
+        }
+        if (handle_ != -1)
+        {
+#ifdef _WIN32
+            const HANDLE h = reinterpret_cast<HANDLE>(std::exchange(handle_, -1));
+            if (::CloseHandle(h) == 0 && error_.empty())
+            {
+                error_ = "closing staging CAN log file failed (Windows error " + std::to_string(::GetLastError()) + ")";
+            }
+#else
+            const int fd = static_cast<int>(std::exchange(handle_, -1));
+            if (::close(fd) != 0 && error_.empty())
+            {
+                error_ = std::string("closing staging CAN log file failed (") + std::strerror(errno) + ")";
+            }
+#endif
+        }
+        return error_;
+    }
+
+    [[nodiscard]] const std::filesystem::path& staging_path() const noexcept { return staging_path_; }
+    [[nodiscard]] std::uint64_t bytes_written() const noexcept { return bytes_written_; }
+    [[nodiscard]] std::string finalize_sha256_hex() { return hasher_.finalize_hex(); }
+
+    void disarm() noexcept { staging_path_.clear(); }
+
+    void abort_cleanup() noexcept
+    {
+        if (handle_ != -1)
+        {
+#ifdef _WIN32
+            ::CloseHandle(reinterpret_cast<HANDLE>(std::exchange(handle_, -1)));
+#else
+            ::close(static_cast<int>(std::exchange(handle_, -1)));
+#endif
+        }
+        if (!staging_path_.empty())
+        {
+            std::error_code ignored;
+            std::filesystem::remove(staging_path_, ignored);
+            staging_path_.clear();
+        }
+    }
+
+private:
+    static constexpr std::size_t kBufferBytes = 65536;
+
+    [[nodiscard]] bool flush_buffer()
+    {
+        if (buf_.empty())
+        {
+            return true;
+        }
+        const bool ok = write_raw(buf_.data(), buf_.size());
+        buf_.clear();
+        return ok;
+    }
+
+    [[nodiscard]] bool write_raw(const std::uint8_t* data, std::size_t size)
+    {
+        std::size_t off = 0;
+        while (off < size)
+        {
+#ifdef _WIN32
+            const DWORD want = static_cast<DWORD>(std::min<std::size_t>(size - off, std::size_t{1u} << 30));
+            DWORD wrote = 0;
+            if (!::WriteFile(reinterpret_cast<HANDLE>(handle_), data + off, want, &wrote, nullptr) || wrote == 0)
+            {
+                error_ = "writing CAN log binary file failed (Windows error " + std::to_string(::GetLastError()) + ")";
+                return false;
+            }
+            off += wrote;
+#else
+            const std::size_t want = std::min<std::size_t>(size - off, std::size_t{1u} << 30);
+            const ssize_t wrote = ::write(static_cast<int>(handle_), data + off, want);
+            if (wrote < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                error_ = std::string("writing CAN log binary file failed (") + std::strerror(errno) + ")";
+                return false;
+            }
+            if (wrote == 0)
+            {
+                error_ = "writing CAN log binary file failed (short write)";
+                return false;
+            }
+            off += static_cast<std::size_t>(wrote);
+#endif
+        }
+        return true;
+    }
+
+    std::intptr_t handle_ = -1;
+    std::filesystem::path staging_path_{};
+    std::vector<std::uint8_t> buf_{};
+    detail::Sha256 hasher_{};
+    std::uint64_t bytes_written_ = 0;
+    std::string error_{};
+};
+
+std::string atomic_replace_file_impl(const std::filesystem::path& staging, const std::filesystem::path& target)
+{
+#ifdef _WIN32
+    // Prefer Win10+ FileRenameInfoEx with POSIX_SEMANTICS so atomic replacement succeeds even when
+    // another reader holds `target` open with FILE_SHARE_DELETE, without touching the old file's data.
+    // Normalize `target` to a preferred backslash absolute path because FileRenameInfoEx rejects
+    // forward slashes (ERROR_INVALID_PARAMETER) and non-qualified relative paths with RootDirectory=null.
+    struct RenameInfoExLayout
+    {
+        DWORD Flags;
+        HANDLE RootDirectory;
+        DWORD FileNameLength;
+        WCHAR FileName[1];
+    };
+    std::error_code abs_ec;
+    std::filesystem::path normalized = std::filesystem::absolute(target, abs_ec);
+    if (abs_ec || normalized.empty())
+    {
+        normalized = target;
+    }
+    normalized.make_preferred();
+    const std::wstring dst = normalized.native();
+    const HANDLE h = ::CreateFileW(staging.c_str(), DELETE | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE && h != nullptr)
+    {
+        const std::size_t total_bytes = offsetof(RenameInfoExLayout, FileName) + (dst.size() + 1) * sizeof(WCHAR);
+        std::vector<std::uint8_t> info_buf(total_bytes, 0);
+        auto* info = reinterpret_cast<RenameInfoExLayout*>(info_buf.data());
+        info->Flags = 0x00000001u | 0x00000002u; // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        info->RootDirectory = nullptr;
+        info->FileNameLength = static_cast<DWORD>(dst.size() * sizeof(WCHAR));
+        std::memcpy(info->FileName, dst.c_str(), (dst.size() + 1) * sizeof(WCHAR));
+        const BOOL ok = ::SetFileInformationByHandle(
+            h, static_cast<FILE_INFO_BY_HANDLE_CLASS>(22), info_buf.data(), static_cast<DWORD>(info_buf.size()));
+        ::CloseHandle(h);
+        if (ok != 0)
+        {
+            return {};
+        }
+    }
+    if (::MoveFileExW(staging.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+    {
+        return {};
+    }
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_ACCESS_DENIED)
+    {
+        // Fallback for open FILE_SHARE_DELETE handles on volumes lacking FileRenameInfoEx.
+        std::filesystem::path displaced = normalized;
+        displaced += ".displaced-" + make_staging_nonce() + ".tmp";
+        if (::MoveFileExW(dst.c_str(), displaced.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+        {
+            if (::MoveFileExW(staging.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+            {
+                static_cast<void>(::DeleteFileW(displaced.c_str()));
+                return {};
+            }
+            const DWORD err2 = ::GetLastError();
+            static_cast<void>(::MoveFileExW(displaced.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING));
+            return "replacing file failed (Windows error " + std::to_string(err2) + ")";
+        }
+    }
+    return "replacing file failed (Windows error " + std::to_string(err) + ")";
+#else
+    if (::rename(staging.c_str(), target.c_str()) != 0)
+    {
+        return std::string("replacing file failed (") + std::strerror(errno) + ")";
+    }
+    return {};
+#endif
+}
+
+std::string write_canlog_sink(StagingCanLogWriter& out, const std::vector<std::string>& networks,
+                              const CanRetention& retention, const std::vector<CanNetworkSummary>& net_summaries,
+                              const std::vector<std::shared_ptr<const CanChunk>>& chunks)
 {
     // 1. Build network table bytes and compute aligned chunks_offset.
     std::vector<std::uint8_t> net_table;
@@ -1147,19 +1432,22 @@ std::string write_canlog_stream(std::ostream& out, const std::vector<std::string
     put_u32_le(file_hdr.data() + 28, static_cast<std::uint32_t>(networks.size()));
     put_u64_le(file_hdr.data() + 32, net_table_offset);
     put_u64_le(file_hdr.data() + 40, chunks_offset);
-    out.write(reinterpret_cast<const char*>(file_hdr.data()), static_cast<std::streamsize>(file_hdr.size()));
+    if (!out.write(file_hdr.data(), file_hdr.size()))
+    {
+        return out.finish_and_close();
+    }
 
     // 3. Write Network Table.
-    if (!net_table.empty())
+    if (!net_table.empty() && !out.write(net_table.data(), net_table.size()))
     {
-        out.write(reinterpret_cast<const char*>(net_table.data()), static_cast<std::streamsize>(net_table.size()));
+        return out.finish_and_close();
     }
 
     // 4. Write Chunks (each 192 B Header + payload + zero pad to 8 B).
     std::vector<CanChunkHeader> disk_headers;
     disk_headers.reserve(chunks.size());
     std::uint64_t cursor = chunks_offset;
-    static constexpr std::array<char, 8> kZeros{};
+    static constexpr std::array<std::uint8_t, 8> kZeros{};
     std::array<std::uint8_t, kCanLogChunkHeaderBytes> ch_buf{};
     for (const auto& chunk : chunks)
     {
@@ -1169,17 +1457,20 @@ std::string write_canlog_stream(std::ostream& out, const std::vector<std::string
         hdr.payload_crc32 = can_log_crc32(chunk->payload);
         hdr.file_offset = cursor;
         encode_chunk_header(ch_buf.data(), hdr);
-        out.write(reinterpret_cast<const char*>(ch_buf.data()), static_cast<std::streamsize>(ch_buf.size()));
-        if (!chunk->payload.empty())
+        if (!out.write(ch_buf.data(), ch_buf.size()))
         {
-            out.write(reinterpret_cast<const char*>(chunk->payload.data()),
-                      static_cast<std::streamsize>(chunk->payload.size()));
+            return out.finish_and_close();
+        }
+        if (!chunk->payload.empty() && !out.write(chunk->payload.data(), chunk->payload.size()))
+        {
+            return out.finish_and_close();
         }
         const std::uint64_t unaligned_end = cursor + kCanLogChunkHeaderBytes + chunk->payload.size();
         const std::uint64_t aligned_end = align8(unaligned_end);
-        if (aligned_end > unaligned_end)
+        if (aligned_end > unaligned_end &&
+            !out.write(kZeros.data(), static_cast<std::size_t>(aligned_end - unaligned_end)))
         {
-            out.write(kZeros.data(), static_cast<std::streamsize>(aligned_end - unaligned_end));
+            return out.finish_and_close();
         }
         cursor = aligned_end;
         disk_headers.push_back(hdr);
@@ -1190,7 +1481,10 @@ std::string write_canlog_stream(std::ostream& out, const std::vector<std::string
     for (const CanChunkHeader& hdr : disk_headers)
     {
         encode_chunk_header(ch_buf.data(), hdr);
-        out.write(reinterpret_cast<const char*>(ch_buf.data()), static_cast<std::streamsize>(ch_buf.size()));
+        if (!out.write(ch_buf.data(), ch_buf.size()))
+        {
+            return out.finish_and_close();
+        }
         cursor += kCanLogChunkHeaderBytes;
     }
 
@@ -1205,7 +1499,10 @@ std::string write_canlog_stream(std::ostream& out, const std::vector<std::string
         put_u64_le(drop_buf.data() + 16, ns.untimed_dropped);
         put_i64_le(drop_buf.data() + 24, ns.dropped_from_ns.value_or(-1));
         put_i64_le(drop_buf.data() + 32, ns.dropped_before_ns.value_or(-1));
-        out.write(reinterpret_cast<const char*>(drop_buf.data()), static_cast<std::streamsize>(drop_buf.size()));
+        if (!out.write(drop_buf.data(), drop_buf.size()))
+        {
+            return out.finish_and_close();
+        }
         cursor += kCanLogDropEntryBytes;
     }
 
@@ -1220,13 +1517,11 @@ std::string write_canlog_stream(std::ostream& out, const std::vector<std::string
     put_u64_le(footer.data() + 40, retention.oldest_seq);
     put_u64_le(footer.data() + 48, retention.latest_seq);
     std::memcpy(footer.data() + 56, kCanLogFooterMagic.data(), 8);
-    out.write(reinterpret_cast<const char*>(footer.data()), static_cast<std::streamsize>(footer.size()));
-    out.flush();
-    if (!out)
+    if (!out.write(footer.data(), footer.size()))
     {
-        return "writing CAN log binary file failed";
+        return out.finish_and_close();
     }
-    return {};
+    return out.finish_and_close();
 }
 
 // Splits a boundary chunk around rejected interior records so surviving frames keep their
@@ -1538,6 +1833,13 @@ std::uint32_t can_log_crc32(std::span<const std::uint8_t> data) noexcept
         --n;
     }
     return crc ^ 0xFFFFFFFFu;
+}
+
+std::string can_log_sha256_hex(std::span<const std::uint8_t> data)
+{
+    detail::Sha256 hasher;
+    hasher.update(data);
+    return hasher.finalize_hex();
 }
 
 // ---- CanRingLog --------------------------------------------------------------------------------
@@ -1940,24 +2242,95 @@ CanRingSnapshot CanRingLog::snapshot(std::optional<CanCutoff> cutoff) const
     return take_snapshot_locked(cutoff);
 }
 
-std::string CanRingLog::write_file(const std::filesystem::path& path, std::optional<CanCutoff> cutoff) const
+std::string atomic_replace_file(const std::filesystem::path& staging_path, const std::filesystem::path& target_path)
 {
+    return atomic_replace_file_impl(staging_path, target_path);
+}
+
+CanLogWriteResult CanRingLog::stage_file(const std::filesystem::path& path, std::optional<CanCutoff> cutoff) const
+{
+    CanLogWriteResult result;
+    if (path.empty())
+    {
+        result.error = "CAN log path is empty";
+        return result;
+    }
+    const std::filesystem::path fname = path.filename();
+    if (fname.empty() || fname == "." || fname == "..")
+    {
+        result.error = "CAN log path names a directory, not a file";
+        return result;
+    }
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec))
+    {
+        result.error = "CAN log path is an existing directory, not a file";
+        return result;
+    }
+
     Snapshot snap;
     {
         const std::lock_guard lock(mutex_);
         snap = take_snapshot_locked(cutoff);
     }
-    std::error_code ec;
+
     if (path.has_parent_path())
     {
+        ec.clear();
         std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec)
+        {
+            result.error = "cannot create CAN log parent directory (" + ec.message() + ")";
+            return result;
+        }
     }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out)
+
+    StagingCanLogWriter writer;
+    if (const std::string open_err = writer.open_beside(path); !open_err.empty())
     {
-        return "cannot open CAN log file for writing";
+        result.error = open_err;
+        return result;
     }
-    return write_canlog_stream(out, networks_, snap.retention, snap.network_summaries, snap.chunks);
+    if (const std::string write_err =
+            write_canlog_sink(writer, networks_, snap.retention, snap.network_summaries, snap.chunks);
+        !write_err.empty())
+    {
+        writer.abort_cleanup();
+        result.error = write_err;
+        return result;
+    }
+    result.staging_path = writer.staging_path();
+    writer.disarm();
+    result.bytes = writer.bytes_written();
+    result.sha256 = writer.finalize_sha256_hex();
+    return result;
+}
+
+CanLogWriteResult CanRingLog::write_file_atomic(const std::filesystem::path& path,
+                                                std::optional<CanCutoff> cutoff) const
+{
+    CanLogWriteResult result = stage_file(path, cutoff);
+    if (!result.ok())
+    {
+        return result;
+    }
+    if (const std::string replace_err = atomic_replace_file(result.staging_path, path); !replace_err.empty())
+    {
+        std::error_code ignored;
+        std::filesystem::remove(result.staging_path, ignored);
+        result.staging_path.clear();
+        result.bytes = 0;
+        result.sha256.clear();
+        result.error = replace_err;
+        return result;
+    }
+    result.staging_path.clear();
+    return result;
+}
+
+std::string CanRingLog::write_file(const std::filesystem::path& path, std::optional<CanCutoff> cutoff) const
+{
+    return write_file_atomic(path, cutoff).error;
 }
 
 // ---- OS file-handle & identity helpers ---------------------------------------------------------
@@ -2373,6 +2746,54 @@ bool CanLogFileReader::has_changed_on_disk() const noexcept
     }
     const std::optional<CanFileIdentity> disk_id = vehicle_sil::can_log::current_path_identity(abs_path_);
     return !disk_id || *disk_id != *open_identity_;
+}
+
+std::optional<std::uint64_t> CanLogFileReader::file_size() const noexcept
+{
+    if (!open_)
+    {
+        return std::nullopt;
+    }
+    const std::optional<CanFileIdentity> live_id = handle_file_identity(native_handle_);
+    if (!live_id)
+    {
+        return std::nullopt;
+    }
+    return live_id->size;
+}
+
+std::string CanLogFileReader::file_sha256() const
+{
+    if (!open_)
+    {
+        throw std::runtime_error("CAN log reader is closed");
+    }
+    const std::optional<CanFileIdentity> id_before = handle_file_identity(native_handle_);
+    if (!id_before)
+    {
+        throw std::runtime_error("failed to query pinned CAN log handle identity");
+    }
+    detail::Sha256 hasher;
+    std::array<std::uint8_t, 65536> buf{};
+    std::uint64_t offset = 0;
+    const std::uint64_t total_size = id_before->size;
+    while (offset < total_size)
+    {
+        const std::size_t want =
+            static_cast<std::size_t>(std::min<std::uint64_t>(total_size - offset, buf.size()));
+        if (!pread_exact(native_handle_, offset, buf.data(), want))
+        {
+            throw std::runtime_error("failed reading pinned CAN log handle while computing SHA-256");
+        }
+        hasher.update(std::span<const std::uint8_t>(buf.data(), want));
+        offset += want;
+    }
+    const std::optional<CanFileIdentity> id_after = handle_file_identity(native_handle_);
+    if (!id_after || *id_after != *id_before)
+    {
+        throw std::runtime_error("pinned CAN log handle changed concurrently while computing SHA-256");
+    }
+    return hasher.finalize_hex();
 }
 
 std::string CanLogFileReader::open(const std::filesystem::path& path)

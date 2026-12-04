@@ -520,6 +520,38 @@ def _write_minimal_canlog(path: Path, frames: list[tuple[int, int, int, int, byt
     path.write_bytes(bytes(out))
 
 
+def _can_log_contract_for(path: Path, frames: list[tuple[int, int, int, int, bytes]]) -> dict:
+    import hashlib
+
+    raw = path.read_bytes()
+    min_ns = min(f[0] for f in frames)
+    max_ns = max(f[0] for f in frames)
+    return {
+        "format": 1,
+        "max_bytes": 67_108_864,
+        "total_frames": len(frames),
+        "retained_frames": len(frames),
+        "dropped_frames": 0,
+        "untimed_dropped": 0,
+        "oldest_seq": 1,
+        "latest_seq": len(frames),
+        "oldest_ms": min_ns / 1_000_000.0,
+        "latest_ms": max_ns / 1_000_000.0,
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def _write_timeline_with_canlog(tl_path: Path, frames: list[tuple[int, int, int, int, bytes]]) -> Path:
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    c_path = can_log_path_for(tl_path)
+    _write_minimal_canlog(c_path, frames)
+    doc = {"vehicle_sil_timeline": 2, "can_log": _can_log_contract_for(c_path, frames)}
+    tl_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+    return c_path
+
+
 def test_can_log_sidecar_lifecycle_caching_and_eviction() -> None:
     from vehicle_sil_control.can_log import can_log_path_for as canonical_can_log_path_for
     from vehicle_sil_gui.timelines import can_log_path_for, remove_timeline_with_sidecar
@@ -535,10 +567,8 @@ def test_can_log_sidecar_lifecycle_caching_and_eviction() -> None:
     timelines = Timelines(kept=2)
     try:
         p1 = timelines.new_file()
-        c1 = can_log_path_for(p1)
+        c1 = _write_timeline_with_canlog(p1, [(1_000_000, 0, 0x123, 2, b"\xAA\xBB")])
         assert c1 == p1.with_suffix(".canlog")
-        p1.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
-        _write_minimal_canlog(c1, [(1_000_000, 0, 0x123, 2, b"\xAA\xBB")])
         assert timelines.finish("run-1", p1, True, "a.yaml") is True
         assert timelines.can_log_path("run-1") == c1
 
@@ -566,9 +596,7 @@ def test_can_log_sidecar_lifecycle_caching_and_eviction() -> None:
         # Evicting run-1 closes its cached reader and removes both files
         for rid in ("run-2", "run-3"):
             p = timelines.new_file()
-            c = can_log_path_for(p)
-            p.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
-            _write_minimal_canlog(c, [(2_000_000, 0, 0x200, 1, b"\xCC")])
+            _write_timeline_with_canlog(p, [(2_000_000, 0, 0x200, 1, b"\xCC")])
             assert timelines.finish(rid, p, True, f"{rid}.yaml") is True
 
         assert timelines.can_log_path("run-1") is None
@@ -585,15 +613,12 @@ def test_timelines_query_can_log_releases_global_lock_during_disk_io(monkeypatch
     import threading
 
     from vehicle_sil_control.can_log import CanLogReader
-    from vehicle_sil_gui.timelines import can_log_path_for
 
     timelines = Timelines(kept=4)
     try:
         for rid, can_id in (("run-1", 0x101), ("run-2", 0x202)):
             p = timelines.new_file()
-            c = can_log_path_for(p)
-            p.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
-            _write_minimal_canlog(c, [(1_000_000, 0, can_id, 2, b"\xAA\xBB")])
+            _write_timeline_with_canlog(p, [(1_000_000, 0, can_id, 2, b"\xAA\xBB")])
             assert timelines.finish(rid, p, True, f"{rid}.yaml") is True
 
         # Prime run-1 reader, then pause inside run-1's buckets() to simulate a long disk scan.
@@ -669,14 +694,11 @@ def test_timelines_query_can_log_releases_global_lock_during_disk_io(monkeypatch
 def test_timelines_query_can_log_handles_concurrent_eviction_before_open(monkeypatch) -> None:
     """Evicting and unlinking a run between _lock release and CanLogReader(path) must return None, not 500."""
     from vehicle_sil_control.can_log import CanLogReader
-    from vehicle_sil_gui.timelines import can_log_path_for
 
     timelines = Timelines(kept=1)
     try:
         p1 = timelines.new_file()
-        c1 = can_log_path_for(p1)
-        p1.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
-        _write_minimal_canlog(c1, [(1_000_000, 0, 0x101, 2, b"\xAA\xBB")])
+        c1 = _write_timeline_with_canlog(p1, [(1_000_000, 0, 0x101, 2, b"\xAA\xBB")])
         assert timelines.finish("run-1", p1, True, "run-1.yaml") is True
 
         orig_init = CanLogReader.__init__
@@ -688,9 +710,7 @@ def test_timelines_query_can_log_handles_concurrent_eviction_before_open(monkeyp
                 fired = True
                 # Simulate another run finishing & evicting run-1 (unlinking c1) right before open().
                 p2 = timelines.new_file()
-                c2 = can_log_path_for(p2)
-                p2.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
-                _write_minimal_canlog(c2, [(2_000_000, 0, 0x202, 2, b"\xCC\xDD")])
+                _write_timeline_with_canlog(p2, [(2_000_000, 0, 0x202, 2, b"\xCC\xDD")])
                 assert timelines.finish("run-2", p2, True, "run-2.yaml") is True
                 assert not c1.exists()
             return orig_init(self, path, *args, **kwargs)
@@ -749,24 +769,20 @@ def test_query_inline_timeline_delegates_to_timeline_can_methods(tmp_path: Path)
 def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_change(monkeypatch) -> None:
     import os
 
-    from vehicle_sil_control.can_log import FRAME_FLAG_EXTENDED, CanLogReader
+    from vehicle_sil_control.can_log import FRAME_FLAG_EXTENDED, CanLogError, CanLogReader
     from vehicle_sil_gui.can_trace import CanTraceStore
-    from vehicle_sil_gui.timelines import _MAX_LATEST_CACHE_KEYS, can_log_path_for
+    from vehicle_sil_gui.timelines import _MAX_LATEST_CACHE_KEYS
 
     timelines = Timelines(kept=2)
     try:
         p1 = timelines.new_file()
-        c1 = can_log_path_for(p1)
-        p1.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
-        _write_minimal_canlog(
-            c1,
-            [
-                (1_000_000, 0, 0x100, 2, b"\x01\x02"),
-                (2_000_000, 0, 0x100, 2, b"\x01\x03"),
-                (3_000_000, 0, 0x18FF1000, FRAME_FLAG_EXTENDED | 2, b"\xAA\xBB"),
-                (4_000_000, 0, 0x200, 1, b"\x05"),
-            ],
-        )
+        v1_frames = [
+            (1_000_000, 0, 0x100, 2, b"\x01\x02"),
+            (2_000_000, 0, 0x100, 2, b"\x01\x03"),
+            (3_000_000, 0, 0x18FF1000, FRAME_FLAG_EXTENDED | 2, b"\xAA\xBB"),
+            (4_000_000, 0, 0x200, 1, b"\x05"),
+        ]
+        c1 = _write_timeline_with_canlog(p1, v1_frames)
         assert timelines.finish("run-1", p1, True, "a.yaml") is True
 
         calls: list[int] = []
@@ -811,8 +827,8 @@ def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_cha
         entry = timelines._can_readers["run-1"]
         assert len(entry._latest_cache) == _MAX_LATEST_CACHE_KEYS
 
-        # 3. Open fd / path stat change invalidates and reopens cleanly:
-        #    (a) mtime bump via os.utime forces reopen & rescan
+        # 3. Open fd / path stat change invalidates and re-verifies cleanly:
+        #    (a) mtime bump via os.utime forces reopen & rescan (content still matches contract)
         prev_calls = len(calls)
         st = os.stat(c1)
         os.utime(c1, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
@@ -822,25 +838,31 @@ def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_cha
         assert entry.closed is True, "stale reader entry must be closed when reopened"
         entry = timelines._can_readers["run-1"]
 
-        #    (b) atomic os.replace() at the same path (new inode) returns fresh entries
+        #    (b) atomic os.replace() with DIFFERENT content without updating timeline.json fails ownership check;
+        #        re-finishing with matching timeline.json reloads fresh entries cleanly.
+        v2_frames = [
+            (10_000_000, 0, 0x777, 2, b"\xCA\xFE"),
+            (20_000_000, 0, 0x778, 1, b"\x42"),
+        ]
         c1_tmp = c1.with_name(c1.name + ".tmp")
-        _write_minimal_canlog(
-            c1_tmp,
-            [
-                (10_000_000, 0, 0x777, 2, b"\xCA\xFE"),
-                (20_000_000, 0, 0x778, 1, b"\x42"),
-            ],
-        )
+        _write_minimal_canlog(c1_tmp, v2_frames)
         os.replace(c1_tmp, c1)
+        with pytest.raises(CanLogError, match="mismatched CAN log sidecar"):
+            timelines.query_can_log("run-1", "latest")
+        assert entry.closed is True
+        p1.write_text(
+            json.dumps({"vehicle_sil_timeline": 2, "can_log": _can_log_contract_for(c1, v2_frames)}) + "\n",
+            encoding="utf-8",
+        )
+        assert timelines.finish("run-1", p1, True, "a.yaml") is True
         res_after_replace = timelines.query_can_log("run-1", "latest")
         assert res_after_replace is not None
         assert [e["latest"]["id"] for e in res_after_replace["entries"]] == [0x777, 0x778]
-        assert entry.closed is True
-        entry = timelines._can_readers["run-1"]
 
         #    (c) in-place overwrite & truncation of >16 KiB .canlog (same inode, beyond BufferedReader)
         large_v1 = [(i * 1_000_000, 0, 0x100, 8, bytes([1, i & 0xFF, 0, 0, 0, 0, 0, 0])) for i in range(1, 1001)]
-        _write_minimal_canlog(c1, large_v1)
+        _write_timeline_with_canlog(p1, large_v1)
+        assert timelines.finish("run-1", p1, True, "a.yaml") is True
         ino_before = os.stat(c1).st_ino
         res_large_v1 = timelines.query_can_log("run-1", "latest")
         assert res_large_v1 is not None
@@ -853,6 +875,15 @@ def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_cha
         )
         _write_minimal_canlog(c1, large_v2)
         assert os.stat(c1).st_ino == ino_before, "Path.write_bytes overwrites in-place on the same inode"
+        # Mismatched in-place overwrite is rejected immediately rather than serving stale buffered data.
+        with pytest.raises(CanLogError, match="mismatched CAN log sidecar"):
+            timelines.query_can_log("run-1", "latest")
+        # Updating timeline.json contract + finish reloads the new large file cleanly.
+        p1.write_text(
+            json.dumps({"vehicle_sil_timeline": 2, "can_log": _can_log_contract_for(c1, large_v2)}) + "\n",
+            encoding="utf-8",
+        )
+        assert timelines.finish("run-1", p1, True, "a.yaml") is True
         res_large_v2 = timelines.query_can_log("run-1", "latest")
         assert res_large_v2 is not None
         assert res_large_v2["retention"]["total_frames"] == 1200
@@ -860,14 +891,13 @@ def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_cha
         assert res_large_v2["entries"][0]["latest"]["data"].startswith("02")
 
         # In-place truncation must raise CanLogError rather than serving stale buffered/cached frames.
-        from vehicle_sil_control.can_log import CanLogError
-
         c1.write_bytes(b"short")
-        with pytest.raises(CanLogError):
+        with pytest.raises(CanLogError, match="incomplete or corrupted CAN log sidecar"):
             timelines.query_can_log("run-1", "latest")
 
         # Restore a valid log for invalid max_keys passthrough & eviction checks.
-        _write_minimal_canlog(c1, [(1_000_000, 0, 0x100, 2, b"\x01\x02")])
+        _write_timeline_with_canlog(p1, [(1_000_000, 0, 0x100, 2, b"\x01\x02")])
+        assert timelines.finish("run-1", p1, True, "a.yaml") is True
         assert timelines.query_can_log("run-1", "latest") is not None
         entry = timelines._can_readers["run-1"]
 
@@ -879,9 +909,7 @@ def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_cha
         # 4. Eviction / close clears the reader entry's latest cache.
         for rid in ("run-2", "run-3"):
             p = timelines.new_file()
-            c = can_log_path_for(p)
-            p.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
-            _write_minimal_canlog(c, [(1_000_000, 0, 0x300, 1, b"\x01")])
+            _write_timeline_with_canlog(p, [(1_000_000, 0, 0x300, 1, b"\x01")])
             assert timelines.finish(rid, p, True, f"{rid}.yaml") is True
         assert entry.closed is True
         assert entry._latest_cache == {}
@@ -912,7 +940,6 @@ def test_timelines_uses_only_public_can_log_reader_boundary_across_replace_overw
     import vehicle_sil_control.can_log as can_log_mod
     from vehicle_sil_control.can_log import CanLogError, CanLogReader
     from vehicle_sil_gui import timelines as timelines_mod
-    from vehicle_sil_gui.timelines import can_log_path_for
 
     tree = ast.parse(inspect.getsource(timelines_mod))
     for node in ast.walk(tree):
@@ -937,10 +964,8 @@ def test_timelines_uses_only_public_can_log_reader_boundary_across_replace_overw
     timelines = Timelines(kept=2)
     try:
         p1 = timelines.new_file()
-        c1 = can_log_path_for(p1)
-        p1.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
         # Small (<1 KiB) initial .canlog file
-        _write_minimal_canlog(c1, [(1_000_000, 0, 0x111, 2, b"\x01\x02")])
+        c1 = _write_timeline_with_canlog(p1, [(1_000_000, 0, 0x111, 2, b"\x01\x02")])
         assert timelines.finish("run-1", p1, True, "a.yaml") is True
 
         q1 = timelines.query_can_log("run-1", "query")
@@ -948,25 +973,44 @@ def test_timelines_uses_only_public_can_log_reader_boundary_across_replace_overw
         l1 = timelines.query_can_log("run-1", "latest")
         assert l1 is not None and [e["latest"]["data"] for e in l1["entries"]] == ["0102"]
 
-        # 1. Atomic same-name replacement (os.replace) reloads cleanly via public identity API.
+        # 1. Atomic same-name replacement (os.replace) with matching content reloads cleanly via public API;
+        #    replacement with mismatched content is detected & rejected via public API.
         c1_tmp = c1.with_name(c1.name + ".tmp")
-        _write_minimal_canlog(c1_tmp, [(2_000_000, 0, 0x222, 2, b"\xAA\xBB")])
+        _write_minimal_canlog(c1_tmp, [(1_000_000, 0, 0x111, 2, b"\x01\x02")])
         os.replace(c1_tmp, c1)
+        q1_re = timelines.query_can_log("run-1", "query")
+        assert q1_re is not None and [it["id"] for it in q1_re["items"]] == [0x111]
+
+        v2_frames = [(2_000_000, 0, 0x222, 2, b"\xAA\xBB")]
+        _write_minimal_canlog(c1_tmp, v2_frames)
+        os.replace(c1_tmp, c1)
+        with pytest.raises(CanLogError, match="mismatched CAN log sidecar"):
+            timelines.query_can_log("run-1", "query")
+        p1.write_text(
+            json.dumps({"vehicle_sil_timeline": 2, "can_log": _can_log_contract_for(c1, v2_frames)}) + "\n",
+            encoding="utf-8",
+        )
+        assert timelines.finish("run-1", p1, True, "a.yaml") is True
         q2 = timelines.query_can_log("run-1", "query")
         assert q2 is not None and [it["id"] for it in q2["items"]] == [0x222]
         l2 = timelines.query_can_log("run-1", "latest")
         assert l2 is not None and [e["latest"]["data"] for e in l2["entries"]] == ["AABB"]
 
-        # 2. Small-file (<1 KiB) in-place overwrite on the same inode reloads cleanly.
+        # 2. Small-file (<1 KiB) in-place overwrite on the same inode is detected via public identity API.
         ino_before = os.stat(c1).st_ino
-        _write_minimal_canlog(
-            c1,
-            [
-                (2_000_000, 0, 0x222, 2, b"\xCC\xDD"),
-                (3_000_000, 0, 0x333, 1, b"\xEE"),
-            ],
-        )
+        v3_frames = [
+            (2_000_000, 0, 0x222, 2, b"\xCC\xDD"),
+            (3_000_000, 0, 0x333, 1, b"\xEE"),
+        ]
+        _write_minimal_canlog(c1, v3_frames)
         assert os.stat(c1).st_ino == ino_before
+        with pytest.raises(CanLogError, match="mismatched CAN log sidecar"):
+            timelines.query_can_log("run-1", "query")
+        p1.write_text(
+            json.dumps({"vehicle_sil_timeline": 2, "can_log": _can_log_contract_for(c1, v3_frames)}) + "\n",
+            encoding="utf-8",
+        )
+        assert timelines.finish("run-1", p1, True, "a.yaml") is True
         q3 = timelines.query_can_log("run-1", "query")
         assert q3 is not None and [it["id"] for it in q3["items"]] == [0x222, 0x333]
         l3 = timelines.query_can_log("run-1", "latest")
@@ -974,8 +1018,98 @@ def test_timelines_uses_only_public_can_log_reader_boundary_across_replace_overw
 
         # 3. In-place truncation raises CanLogError instead of serving stale data.
         os.truncate(c1, 12)
-        with pytest.raises(CanLogError):
+        with pytest.raises(CanLogError, match="incomplete or corrupted CAN log sidecar"):
             timelines.query_can_log("run-1", "query")
+    finally:
+        timelines.remove_all()
+
+
+def test_timelines_sidecar_ownership_unrecorded_and_failure_modes() -> None:
+    """Timelines must never adopt or delete unowned sibling .canlog files, and must verify declared sidecars."""
+    from vehicle_sil_control.can_log import CanLogError
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    timelines = Timelines(kept=1)
+    try:
+        # 1. Unrecorded timeline (no "can_log") beside a pre-existing .canlog:
+        #    must NOT register _can_logs, must NOT delete the sibling .canlog on finish OR eviction.
+        p_unrec = timelines.new_file()
+        c_unowned = can_log_path_for(p_unrec)
+        _write_minimal_canlog(c_unowned, [(1_000_000, 0, 0x555, 2, b"\xDE\xAD")])
+        original_bytes = c_unowned.read_bytes()
+        p_unrec.write_text('{"vehicle_sil_timeline": 2, "recorded_to_ms": 100}\n', encoding="utf-8")
+
+        assert timelines.finish("run-unrec", p_unrec, True, "unrec.yaml") is True
+        assert timelines.can_log_path("run-unrec") is None
+        assert timelines.query_can_log("run-unrec", "summary") is None
+        assert c_unowned.exists() and c_unowned.read_bytes() == original_bytes
+
+        # Evict run-unrec by finishing run-2 -> p_unrec is deleted, unowned c_unowned is preserved!
+        p2 = timelines.new_file()
+        c2 = _write_timeline_with_canlog(p2, [(2_000_000, 0, 0x222, 2, b"\x11\x22")])
+        assert timelines.finish("run-2", p2, True, "run-2.yaml") is True
+        assert not p_unrec.exists()
+        assert c_unowned.exists() and c_unowned.read_bytes() == original_bytes
+        assert timelines.can_log_path("run-2") == c2
+
+        # 2. Declared can_log with missing / incomplete / mismatched sidecar raises distinct CanLogError.
+        c2.unlink()
+        with pytest.raises(CanLogError, match="missing sibling CAN log sidecar"):
+            timelines.query_can_log("run-2", "summary")
+
+        c2.write_bytes(b"CORRUPT")
+        with pytest.raises(CanLogError, match="incomplete or corrupted CAN log sidecar"):
+            timelines.query_can_log("run-2", "summary")
+
+        _write_minimal_canlog(c2, [(9_000_000, 0, 0x999, 2, b"\x99\x88")])
+        with pytest.raises(CanLogError, match="mismatched CAN log sidecar"):
+            timelines.query_can_log("run-2", "summary")
+
+        # 3. BF-2: Empty "can_log": {}, malformed oldest_ms, and non-object "can_log" MUST raise
+        #    CanLogError (never attach foreign .canlog and never escape RunManager as ValueError/TypeError).
+        from vehicle_sil_gui.refusal import Refused
+        from vehicle_sil_gui.run_manager import RunManager
+
+        class _FakeRM:
+            def __init__(self, tl_store: Timelines) -> None:
+                self.timelines = tl_store
+
+            def _find_run_by_id(self, run_id: str):
+                return None
+
+            _query_inline_timeline = staticmethod(RunManager._query_inline_timeline)
+            _is_missing_timeline_error = staticmethod(RunManager._is_missing_timeline_error)
+
+        rm = _FakeRM(timelines)
+        base_contract = _can_log_contract_for(c2, [(9_000_000, 0, 0x999, 2, b"\x99\x88")])
+        for label, bad_cl in (
+            ("empty", {}),
+            ("bad_oldest_ms", dict(base_contract, oldest_ms="corrupt-not-float")),
+            ("bool_total", dict(base_contract, total_frames=True)),
+            ("non_dict", "bad-can-log"),
+        ):
+            p_bad = timelines.new_file()
+            c_foreign = can_log_path_for(p_bad)
+            _write_minimal_canlog(c_foreign, [(1_000_000, 0, 0x777, 2, b"\xCA\xFE")])
+            p_bad.write_text(json.dumps({"vehicle_sil_timeline": 2, "can_log": bad_cl}) + "\n", encoding="utf-8")
+            rid = f"run-bad-{label}"
+            assert timelines.finish(rid, p_bad, True, "bad.yaml") is True
+            with pytest.raises(CanLogError):
+                timelines.query_can_log(rid, "summary")
+            with pytest.raises(Refused) as exc_info:
+                asyncio.run(
+                    RunManager._query_can_run(
+                        rm, rid, op="summary", rpc_method=None, params={}, from_trace=lambda *_: {}
+                    )
+                )
+            assert exc_info.value.status == 500 and exc_info.value.code == "internal"
+
+        # 4. finish(..., usable=False) must not delete a sibling .canlog owned by another run_id.
+        p_shared = timelines.new_file()
+        c_shared = _write_timeline_with_canlog(p_shared, [(3_000_000, 0, 0x333, 2, b"\xAA\xBB")])
+        assert timelines.finish("run-owner", p_shared, True, "owner.yaml") is True
+        assert timelines.finish("run-other-failed", p_shared, False, "other.yaml") is False
+        assert c_shared.exists(), "unusable finish for another run_id must not delete an owned sidecar"
     finally:
         timelines.remove_all()
 

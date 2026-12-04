@@ -30,6 +30,8 @@ from .can_log import (
     decode_j1939_id,
     diff_can_logs,
     normalize_can_filter_args,
+    open_and_verify_can_log,
+    validate_can_log_metadata,
 )
 
 TIMELINE_FORMAT = 2
@@ -591,9 +593,10 @@ class Timeline:
             if present_optional_keys is not None
             else frozenset(k for k in raw if k in _KNOWN_TOP_KEYS)
         )
-        candidate_can_log = can_log_path_for(source_path) if source_path is not None else None
         self._can_log_path: pathlib.Path | None = (
-            candidate_can_log if candidate_can_log is not None and candidate_can_log.is_file() else None
+            can_log_path_for(source_path)
+            if (self._can_log is not None and source_path is not None)
+            else None
         )
         self._can_log_reader: CanLogReader | None = None
 
@@ -635,10 +638,11 @@ class Timeline:
         if self._can_log_path is None:
             return None
         if self._can_log_reader is None:
+            assert self._can_log is not None
             try:
-                self._can_log_reader = CanLogReader(self._can_log_path)
+                self._can_log_reader = open_and_verify_can_log(self._can_log_path, self._can_log)
             except CanLogError as exc:
-                raise TimelineError(str(exc)) from exc
+                raise TimelineError(str(exc)) from None
         return self._can_log_reader
 
     @classmethod
@@ -723,6 +727,8 @@ class Timeline:
         if raw_can_log is not None and not isinstance(raw_can_log, Mapping):
             raise TimelineError("timeline 'can_log' must be an object or null")
         can_log_meta = _clone_json(raw_can_log) if isinstance(raw_can_log, Mapping) else None
+        if can_log_meta is not None:
+            validate_can_log_metadata(can_log_meta, error_cls=TimelineError)
 
         for lim_key in ("dropped", "events_dropped", "can_dropped"):
             if lim_key in limits and limits[lim_key] is not None:
@@ -1182,7 +1188,7 @@ class Timeline:
 
     @property
     def can_log_path(self) -> pathlib.Path | None:
-        """Resolved path to the sibling ``.canlog`` binary file if present, or None."""
+        """Resolved path to the sibling ``.canlog`` binary file when ``can_log`` metadata is declared, or None."""
         return self._can_log_path
 
     @property

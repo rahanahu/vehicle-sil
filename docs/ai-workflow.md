@@ -103,7 +103,7 @@ vehicle_sil_launch run --timeline fail.timeline.json --record-events --record-ca
   simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --json
 ```
 
-When `--record-can` is passed with `--timeline fail.timeline.json`, the launcher writes **both** `fail.timeline.json` (whose inline `can_frames[]` is a capped preview of up to `10,000` frames/network, `20,000` total) and a sibling binary ring log `fail.timeline.canlog` (default `64 MiB`, adjustable with `--can-max-bytes`). Keep both files together when copying or comparing—without `.canlog`, offline tools silently fall back to the capped inline preview.
+When `--record-can` is passed with `--timeline fail.timeline.json`, the launcher writes **both** `fail.timeline.json` (which records the `can_log` sidecar contract — including `bytes` and `sha256` — alongside a capped inline `can_frames[]` preview of up to `10,000` frames/network, `20,000` total) and a sibling binary ring log `fail.timeline.canlog` (default `64 MiB`, adjustable with `--can-max-bytes`). Keep both files together when copying or comparing—when `timeline.json` declares `can_log`, offline tools verify the sibling `.canlog` against that contract and raise an error if it is missing, incomplete/corrupted, or mismatched (runs without `--record-can` omit `can_log` and ignore any pre-existing sibling `.canlog`).
 
 ### 3. Progressive offline analysis and diff
 

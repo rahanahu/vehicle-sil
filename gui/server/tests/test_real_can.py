@@ -247,7 +247,7 @@ def test_real_failing_scenario_timeline_can_and_cli_extraction(tmp_path: Path) -
         assert st == 200, body
         run_id = body["run_id"]
 
-        await ws.until(
+        ended_events = await ws.until(
             lambda m: is_ended(m) and m["session"].get("id") == run_id and bool(m["session"].get("timeline_url")),
             timeout=RUN_TIMEOUT_S,
         )
@@ -256,6 +256,14 @@ def test_real_failing_scenario_timeline_can_and_cli_extraction(tmp_path: Path) -
         st_tl, timeline_doc = await c.get(f"api/timeline/{run_id}")
         assert st_tl == 200, timeline_doc
         saved_timeline.write_text(json.dumps(timeline_doc), encoding="utf-8")
+
+        from vehicle_sil_gui.timelines import can_log_path_for
+
+        ended_session = next(m["session"] for m in reversed(ended_events) if is_ended(m))
+        server_tl_path = Path(ended_session["result"]["timeline"])
+        server_canlog = can_log_path_for(server_tl_path)
+        assert server_canlog.is_file(), f"expected server .canlog sidecar at {server_canlog}"
+        can_log_path_for(saved_timeline).write_bytes(server_canlog.read_bytes())
 
         failed_steps = [s for s in timeline_doc["steps"] if s.get("status") == "failed"]
         assert len(failed_steps) == 1
@@ -306,6 +314,20 @@ def test_real_failing_scenario_timeline_can_and_cli_extraction(tmp_path: Path) -
         assert fr["network"] == "J1939_CAN"
         assert 0.0 <= fr["at_ms"] <= 100.0
         assert fr["j1939"]["pgn"] == 0xFF10
+
+    # Removing the declared sibling .canlog sidecar must fail loudly with missing-sidecar error.
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    can_log_path_for(saved_timeline).unlink()
+    proc_missing = subprocess.run(
+        [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "can", str(saved_timeline), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc_missing.returncode != 0
+    assert "missing sibling CAN log sidecar" in (proc_missing.stderr + proc_missing.stdout)
 
 
 def test_real_live_grpc_can_queries_and_post_run_canlog_transition(tmp_path: Path) -> None:
@@ -832,4 +854,157 @@ def test_real_standalone_external_can_monitor_autonomous_and_untimed(tmp_path: P
         except subprocess.TimeoutExpired:
             reg_proc.kill()
             reg_proc.wait(timeout=5)
+
+
+def test_real_can_log_ownership_run_a_b_c_across_sdk_cli_and_gui_server(tmp_path: Path) -> None:
+    """Real launcher Run A (--record-can) -> Run B (no CAN) -> Run C (--record-can) to the exact same --timeline path."""
+    import hashlib
+    from vehicle_sil_control import Timeline
+    from vehicle_sil_control.can_log import CanLogReader
+    from vehicle_sil_gui.run_manager import RunManager
+    from vehicle_sil_gui.timelines import Timelines, can_log_path_for
+
+    assert LAUNCHER is not None and EXAMPLES is not None
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+    shared_tl = tmp_path / "shared.timeline.json"
+    shared_canlog = can_log_path_for(shared_tl)
+
+    py_dir = str(REPOSITORY / "python")
+    cli_env = dict(os.environ)
+    cli_env["PYTHONPATH"] = f"{py_dir}{os.pathsep}{cli_env['PYTHONPATH']}" if cli_env.get("PYTHONPATH") else py_dir
+
+    def run_launcher(*extra: str) -> None:
+        proc = subprocess.run(
+            [str(LAUNCHER), "run", "simulation.yaml", "--stop-at-ms", "300",
+             "--record", "Engine.engine.speed",
+             "--timeline", str(shared_tl), *extra],
+            cwd=configs,
+            capture_output=True,
+            text=True,
+            timeout=RUN_TIMEOUT_S,
+            check=False,
+        )
+        assert proc.returncode == 0, f"launcher failed:\nstdout={proc.stdout[-1500:]}\nstderr={proc.stderr[-1500:]}"
+
+    def run_cli(*args: str) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-S", "-m", "vehicle_sil_control", "--json", *args],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"CLI {args} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        return json.loads(proc.stdout)
+
+    # Run A: CAN recording enabled
+    run_launcher("--record-can")
+    assert shared_tl.is_file() and shared_canlog.is_file()
+    raw_a = shared_canlog.read_bytes()
+    sha_a = hashlib.sha256(raw_a).hexdigest()
+    doc_a = json.loads(shared_tl.read_text(encoding="utf-8"))
+    assert doc_a["can_log"]["bytes"] == len(raw_a)
+    assert doc_a["can_log"]["sha256"] == sha_a
+    assert doc_a["can_log"]["total_frames"] > 0
+
+    with CanLogReader(shared_canlog) as pinned_a:
+        assert pinned_a.file_size == len(raw_a)
+        assert pinned_a.file_sha256() == sha_a
+
+        # Run B: CAN recording disabled to the EXACT SAME path
+        run_launcher()
+        doc_b = json.loads(shared_tl.read_text(encoding="utf-8"))
+        assert "can_log" not in doc_b and "can_frames" not in doc_b
+        # Run B must NOT delete or alter Run A's pre-existing .canlog
+        assert shared_canlog.is_file() and shared_canlog.read_bytes() == raw_a
+        assert not pinned_a.has_changed_on_disk()
+
+        # (a) Python SDK on Run B
+        with Timeline.load(shared_tl) as tl_b:
+            assert tl_b.can_log is None and tl_b.can_log_path is None
+            assert tl_b.can_frames()["items"] == []
+            assert tl_b.can_latest()["entries"] == []
+            assert tl_b.can_summary()["retention"]["total_frames"] == 0
+            assert tl_b.window(from_ms=0.0, to_ms=1000.0, include_can=True)["can_frames"]["items"] == []
+            assert tl_b.summary()["can"]["total"] == 0
+
+        # (b) Offline CLI (-S) on Run B
+        assert run_cli("timeline", "summary", str(shared_tl))["can"]["total"] == 0
+        assert run_cli("timeline", "window", str(shared_tl), "--from-ms", "0", "--to-ms", "1000", "--can")["can_frames"]["items"] == []
+        assert run_cli("timeline", "can", str(shared_tl))["items"] == []
+        assert run_cli("timeline", "can", str(shared_tl), "--summary")["retention"]["total_frames"] == 0
+
+        # (c) GUI Server Timelines + RunManager._query_can_run on Run B
+        timelines = Timelines(kept=4)
+        try:
+            b_copy = timelines.new_file()
+            b_copy.write_bytes(shared_tl.read_bytes())
+            can_log_path_for(b_copy).write_bytes(raw_a)
+            assert timelines.finish("run-b", b_copy, True, "throttle.yaml") is True
+            assert timelines.can_log_path("run-b") is None
+            assert timelines.query_can_log("run-b", "summary") is None
+            assert can_log_path_for(b_copy).is_file()
+
+            class _FakeRunManager:
+                def __init__(self, tl_store: Timelines) -> None:
+                    self.timelines = tl_store
+
+                def _find_run_by_id(self, run_id: str):
+                    return None
+
+                _query_inline_timeline = staticmethod(RunManager._query_inline_timeline)
+                _is_missing_timeline_error = staticmethod(RunManager._is_missing_timeline_error)
+
+            rm_fake = _FakeRunManager(timelines)
+
+            def query_rm(rid: str, op: str) -> dict:
+                return asyncio.run(
+                    RunManager._query_can_run(
+                        rm_fake,
+                        rid,
+                        op=op,
+                        rpc_method=None,
+                        params={},
+                        from_trace=lambda _t, _p: {},
+                    )
+                )
+
+            assert query_rm("run-b", "summary")["retention"]["total_frames"] == 0
+            assert query_rm("run-b", "query")["items"] == []
+            assert query_rm("run-b", "latest")["entries"] == []
+
+            # Run C: CAN recording enabled again with distinct max_bytes to the EXACT SAME path
+            run_launcher("--record-can", "--can-max-bytes", "65536")
+            raw_c = shared_canlog.read_bytes()
+            sha_c = hashlib.sha256(raw_c).hexdigest()
+            doc_c = json.loads(shared_tl.read_text(encoding="utf-8"))
+            assert doc_c["can_log"]["max_bytes"] == 65536
+            assert doc_c["can_log"]["bytes"] == len(raw_c)
+            assert doc_c["can_log"]["sha256"] == sha_c
+            assert sha_c != sha_a
+
+            # Open reader from Run A stays pinned to Run A while reporting disk change
+            assert pinned_a.has_changed_on_disk()
+            assert pinned_a.file_size == len(raw_a)
+            assert pinned_a.file_sha256() == sha_a
+
+            # SDK, CLI, and GUI Server all see Run C cleanly
+            with Timeline.load(shared_tl) as tl_c:
+                assert tl_c.can_log_path == shared_canlog
+                assert tl_c.can_summary()["retention"]["max_bytes"] == 65536
+                assert len(tl_c.can_frames()["items"]) > 0
+            assert run_cli("timeline", "can", str(shared_tl), "--summary")["retention"]["max_bytes"] == 65536
+
+            c_copy = timelines.new_file()
+            c_copy.write_bytes(shared_tl.read_bytes())
+            can_log_path_for(c_copy).write_bytes(raw_c)
+            assert timelines.finish("run-c", c_copy, True, "throttle.yaml") is True
+            assert timelines.can_log_path("run-c") == can_log_path_for(c_copy)
+            assert query_rm("run-c", "summary")["retention"]["max_bytes"] == 65536
+            assert len(query_rm("run-c", "query")["items"]) > 0
+        finally:
+            timelines.remove_all()
+
 

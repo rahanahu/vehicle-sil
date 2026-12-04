@@ -240,6 +240,14 @@ VSL_CAN_LOG_API int32_t vsl_can_log_current_path_identity(const char* utf8_path,
 
 VSL_CAN_LOG_API int32_t vsl_can_log_reader_has_changed_on_disk(const vsl_can_log_reader* reader, uint8_t* out_changed);
 
+/// Sets `*out_bytes` to the byte size of the pinned open `.canlog` OS handle (never reopens by path).
+VSL_CAN_LOG_API int32_t vsl_can_log_reader_file_size(const vsl_can_log_reader* reader, uint64_t* out_bytes);
+
+/// Computes the 64-character lowercase hex SHA-256 digest of the pinned open `.canlog` OS handle
+/// into `out_hex` (NUL-terminated; `out_capacity` must be >= 65). Never reopens by path.
+VSL_CAN_LOG_API int32_t vsl_can_log_reader_file_sha256(const vsl_can_log_reader* reader, char* out_hex,
+                                                       size_t out_capacity);
+
 VSL_CAN_LOG_API int32_t vsl_can_log_reader_chunk_count(const vsl_can_log_reader* reader, size_t* out_count);
 
 VSL_CAN_LOG_API int32_t vsl_can_log_reader_copy_chunks(const vsl_can_log_reader* reader, vsl_can_chunk_meta* out_chunks,

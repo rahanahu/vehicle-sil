@@ -13,6 +13,7 @@ from __future__ import annotations
 import bisect
 from collections import Counter
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -23,7 +24,7 @@ import struct
 import subprocess
 import threading
 import zlib
-from typing import Any, BinaryIO, Literal, NamedTuple, Sequence, Union
+from typing import Any, BinaryIO, Literal, Mapping, NamedTuple, Sequence, Union
 
 CAN_LOG_MAGIC: bytes = b"VSLCAN01"
 CAN_LOG_FOOTER_MAGIC: bytes = b"VSLEND01"
@@ -285,6 +286,183 @@ def can_log_path_for(timeline_path: _PathLike) -> pathlib.Path:
     if name.lower().endswith(".json"):
         return path.with_name(name[:-5] + ".canlog")
     return path.with_name(name + ".canlog")
+
+
+_CAN_LOG_INT_CONTRACT_FIELDS: tuple[str, ...] = (
+    "max_bytes",
+    "total_frames",
+    "retained_frames",
+    "dropped_frames",
+    "untimed_dropped",
+    "oldest_seq",
+    "latest_seq",
+)
+
+_CAN_LOG_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def validate_can_log_metadata(
+    expected: Any,
+    *,
+    error_cls: type[Exception] = CanLogError,
+) -> None:
+    """Validate ``timeline.json``'s ``can_log`` object against the schema-required ownership contract.
+
+    Requires all 10 schema-required fields (``format``, ``max_bytes``, ``total_frames``,
+    ``retained_frames``, ``dropped_frames``, ``untimed_dropped``, ``oldest_seq``, ``latest_seq``,
+    ``oldest_ms``, ``latest_ms``) with strict types (rejecting ``bool`` for integer/float fields),
+    plus strict validation of optional ``bytes`` and ``sha256`` when present.
+    """
+    if not isinstance(expected, Mapping):
+        raise error_cls(f"timeline 'can_log' must be an object, got {type(expected).__name__}")
+
+    for int_field, min_v in (
+        ("format", 1),
+        ("max_bytes", 1),
+        ("total_frames", 0),
+        ("retained_frames", 0),
+        ("dropped_frames", 0),
+        ("untimed_dropped", 0),
+        ("oldest_seq", 0),
+        ("latest_seq", 0),
+    ):
+        if int_field not in expected:
+            raise error_cls(f"timeline 'can_log' missing required field {int_field!r}")
+        val = expected[int_field]
+        if not _is_strict_int(val) or val < min_v:
+            raise error_cls(
+                f"timeline 'can_log.{int_field}' must be an integer >= {min_v}, got {val!r}"
+            )
+
+    for ms_field in ("oldest_ms", "latest_ms"):
+        if ms_field not in expected:
+            raise error_cls(f"timeline 'can_log' missing required field {ms_field!r}")
+        val = expected[ms_field]
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise error_cls(
+                    f"timeline 'can_log.{ms_field}' must be a finite number or null, got {val!r}"
+                )
+
+    if "bytes" in expected:
+        cl_bytes = expected["bytes"]
+        if not _is_strict_int(cl_bytes) or cl_bytes < 0:
+            raise error_cls(
+                f"timeline 'can_log.bytes' must be a non-negative integer, got {cl_bytes!r}"
+            )
+
+    if "sha256" in expected:
+        cl_sha = expected["sha256"]
+        if (
+            not isinstance(cl_sha, str)
+            or len(cl_sha) != 64
+            or not all(ch in _CAN_LOG_HEX_CHARS for ch in cl_sha)
+        ):
+            raise error_cls(
+                f"timeline 'can_log.sha256' must be a 64-character lowercase hex string, got {cl_sha!r}"
+            )
+
+
+def verify_can_log_contract(reader: Any, expected: Any) -> None:
+    """Verify an already-open ``CanLogReader`` against ``timeline.json``'s ``can_log`` contract.
+
+    Reads exclusively through public methods/properties backed by ``reader``'s pinned OS handle
+    (never reopens by path). Raises ``CanLogError`` with distinct messages for invalid contract,
+    incomplete/corrupted, or mismatched (wrong-run) sidecars.
+    """
+    validate_can_log_metadata(expected, error_cls=CanLogError)
+
+    if not reader.clean_close:
+        raise CanLogError(
+            f"incomplete or corrupted CAN log sidecar {reader.path}: "
+            f"file was not cleanly closed (missing clean-close footer)"
+        )
+
+    exp_fmt = expected["format"]
+    if exp_fmt != CAN_LOG_FORMAT_VERSION:
+        raise CanLogError(
+            f"mismatched CAN log sidecar {reader.path}: expected format {exp_fmt}, "
+            f"found {CAN_LOG_FORMAT_VERSION}"
+        )
+
+    if "bytes" in expected:
+        actual_bytes = reader.file_size
+        if actual_bytes != expected["bytes"]:
+            raise CanLogError(
+                f"mismatched CAN log sidecar {reader.path}: expected {expected['bytes']} bytes "
+                f"from timeline can_log metadata, found {actual_bytes} bytes "
+                f"(sidecar belongs to a different run or was modified)"
+            )
+
+    if "sha256" in expected:
+        actual_sha = reader.file_sha256()
+        if actual_sha != expected["sha256"]:
+            raise CanLogError(
+                f"mismatched CAN log sidecar {reader.path}: sha256 mismatch "
+                f"(expected {expected['sha256']}, found {actual_sha}; "
+                f"sidecar belongs to a different run or was modified)"
+            )
+
+    ret = reader.summary()["retention"]
+    for field in _CAN_LOG_INT_CONTRACT_FIELDS:
+        actual_val = ret.get(field)
+        if actual_val != expected[field]:
+            raise CanLogError(
+                f"mismatched CAN log sidecar {reader.path}: retention {field} mismatch "
+                f"(expected {expected[field]}, found {actual_val}; "
+                f"sidecar belongs to a different run or was modified)"
+            )
+
+    for ms_field in ("oldest_ms", "latest_ms"):
+        exp_val = expected[ms_field]
+        act_val = ret.get(ms_field)
+        if exp_val is None:
+            if act_val is not None:
+                raise CanLogError(
+                    f"mismatched CAN log sidecar {reader.path}: retention {ms_field} mismatch "
+                    f"(expected None, found {act_val}; "
+                    f"sidecar belongs to a different run or was modified)"
+                )
+        else:
+            if act_val is None or not math.isclose(
+                float(act_val), float(exp_val), rel_tol=1e-9, abs_tol=1e-6
+            ):
+                raise CanLogError(
+                    f"mismatched CAN log sidecar {reader.path}: retention {ms_field} mismatch "
+                    f"(expected {exp_val}, found {act_val}; "
+                    f"sidecar belongs to a different run or was modified)"
+                )
+
+    open_id = reader.open_file_identity
+    live_id = reader.live_handle_identity()
+    if open_id is None or live_id is None or live_id != open_id:
+        raise CanLogError(
+            f"incomplete or corrupted CAN log sidecar {reader.path}: "
+            f"file changed in place during verification"
+        )
+
+
+def open_and_verify_can_log(path: _PathLike, expected: Mapping[str, Any]) -> CanLogReader:
+    """Open ``path`` as a pinned ``CanLogReader`` and verify it against ``expected`` ``can_log`` metadata.
+
+    Raises ``CanLogError`` with distinct messages for missing, incomplete/corrupted, or mismatched
+    (wrong-run) sidecars, closing the handle on any failure.
+    """
+    try:
+        reader = CanLogReader(path)
+    except CanLogError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            raise CanLogError(
+                f"missing sibling CAN log sidecar {path}: "
+                f"timeline declares can_log metadata but the sidecar file does not exist"
+            ) from exc.__cause__
+        raise CanLogError(f"incomplete or corrupted CAN log sidecar {path}: {exc}") from exc
+    try:
+        verify_can_log_contract(reader, expected)
+    except BaseException:
+        reader.close()
+        raise
+    return reader
 
 
 def _ms_to_ns(value: Any, name: str, *, error_cls: type[Exception] = CanLogError) -> int:
@@ -1200,6 +1378,42 @@ class CanLogReader:
         if self.live_handle_identity() != open_id:
             return True
         return self.current_path_identity() != open_id
+
+    @property
+    def file_size(self) -> int:
+        """Byte size of the pinned open OS file handle (never reopens by path)."""
+        fp = self._require_open()
+        live = _fstat_identity(fp)
+        if live is None:
+            raise CanLogError(f"cannot stat open CAN log handle for {self._path}")
+        return live.size
+
+    def file_sha256(self) -> str:
+        """Compute lowercase 64-hex-character SHA-256 over the pinned open OS file handle."""
+        fp = self._require_open()
+        id_before = _fstat_identity(fp)
+        if id_before is None:
+            raise CanLogError(f"cannot stat open CAN log handle for {self._path}")
+        hasher = hashlib.sha256()
+        total_size = id_before.size
+        offset = 0
+        chunk_size = 65536
+        while offset < total_size:
+            want = min(chunk_size, total_size - offset)
+            block = self._pread_bytes(offset, want)
+            if len(block) != want:
+                raise CanLogError(
+                    f"incomplete read while hashing CAN log file {self._path} "
+                    f"(expected {want} bytes at offset {offset}, got {len(block)})"
+                )
+            hasher.update(block)
+            offset += want
+        id_after = _fstat_identity(fp)
+        if id_after is None or id_after != id_before:
+            raise CanLogError(
+                f"CAN log file {self._path} changed concurrently while computing SHA-256"
+            )
+        return hasher.hexdigest()
 
     def close(self) -> None:
         """Close the underlying binary file handle (and any attached native C ABI reader)."""

@@ -610,7 +610,8 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(res_reuse["result"], "passed", res_reuse)
                 self.assertIsInstance(run_reuse.timeline(), Timeline)
 
-        # 2. Launch.id, Launch.control(), and Launch.timeline() (even after wait_paused when 0-byte file exists).
+        # 2. Launch.id, Launch.control(), and Launch.timeline() (staged open_timeline() does not create
+        #    a premature 0-byte target file while running).
         with Launch(
             LAUNCH,
             cfg,
@@ -623,9 +624,9 @@ class ServeClientTest(unittest.TestCase):
             with launch.control(timeout=scaled(10.0)) as c:
                 self.assertEqual(c.run, launch.id)
                 c.sim.wait_paused(timeout=scaled(30.0))
-                self.assertTrue(tl_launch.is_file())  # launcher has created the 0-byte file at run startup
+                self.assertFalse(tl_launch.exists())  # staged open_timeline() does not create a premature 0-byte file
                 with self.assertRaises(LaunchError):
-                    launch.timeline()  # must raise LaunchError, not TimelineError on 0-byte file
+                    launch.timeline()  # must raise LaunchError while run is still active
                 c.write_and_apply({"Engine": {"engine.throttle": 45.0}}, step=ms(40))
                 c.sim.resume()
             res_l = launch.wait(timeout=scaled(120.0))

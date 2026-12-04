@@ -165,6 +165,113 @@ void unlink_file_while_open(const fs::path& target)
 
 } // namespace
 
+TEST_CASE(sha256_vectors_atomic_write_and_pinned_handle_digest)
+{
+    // Standard FIPS 180-4 test vectors (empty, "abc", and 112-byte multi-block message).
+    CHECK(can_log_sha256_hex({}) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    {
+        const std::string abc = "abc";
+        const std::span<const std::uint8_t> sp(reinterpret_cast<const std::uint8_t*>(abc.data()), abc.size());
+        CHECK(can_log_sha256_hex(sp) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+    {
+        const std::string multi =
+            "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        const std::span<const std::uint8_t> sp(reinterpret_cast<const std::uint8_t*>(multi.data()), multi.size());
+        CHECK(can_log_sha256_hex(sp) == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
+    }
+
+    const TempDirGuard guard{unique_temp_dir("atomic_sha256")};
+    const fs::path target = guard.dir / "capture.canlog";
+
+    // Write V1 atomically via write_file_atomic() and verify bytes + sha256 + no stray temp files.
+    CanRingOptions opts;
+    opts.max_bytes = 4 * 1024 * 1024;
+    opts.chunk_target_bytes = 512;
+    CanRingLog ring1({"CAN_A"}, opts);
+    std::array<std::uint8_t, 8> data1{1, 2, 3, 4, 5, 6, 7, 8};
+    for (std::size_t i = 0; i < 60; ++i)
+    {
+        data1[0] = static_cast<std::uint8_t>(i);
+        ring1.append(from_ns(static_cast<std::int64_t>((i + 1) * 1'000'000LL)), 0, 0x101u, false, false, false, 8, data1);
+    }
+    ring1.close();
+    const CanLogWriteResult wr1 = ring1.write_file_atomic(target);
+    CHECK(wr1.ok());
+    CHECK(wr1.bytes >= kCanLogFileHeaderBytes + kCanLogFileFooterBytes);
+    CHECK_EQ(wr1.sha256.size(), std::size_t{64});
+    CHECK_EQ(fs::file_size(target), wr1.bytes);
+    {
+        std::ifstream in(target, std::ios::binary);
+        const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::span<const std::uint8_t> sp(reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size());
+        CHECK(can_log_sha256_hex(sp) == wr1.sha256);
+    }
+
+    // Open reader on V1, then overwrite `target` using ring2.write_file_atomic(target).
+    // Atomic replacement MUST keep reader1 pinned to V1's intact inode while triggering has_changed_on_disk().
+    CanLogFileReader reader1;
+    CHECK(reader1.open(target).empty());
+    const auto id1 = reader1.open_file_identity();
+    CHECK(id1.has_value());
+    CHECK_EQ(*reader1.file_size(), wr1.bytes);
+    CHECK(reader1.file_sha256() == wr1.sha256);
+
+    CanRingLog ring2({"CAN_B"}, opts);
+    std::array<std::uint8_t, 8> data2{9, 8, 7, 6, 5, 4, 3, 2};
+    for (std::size_t i = 0; i < 25; ++i)
+    {
+        data2[0] = static_cast<std::uint8_t>(i);
+        ring2.append(from_ns(static_cast<std::int64_t>((i + 1) * 2'000'000LL)), 0, 0x202u, false, false, false, 8, data2);
+    }
+    ring2.close();
+    const CanLogWriteResult wr2 = ring2.write_file_atomic(target);
+    CHECK(wr2.ok());
+    CHECK(wr2.sha256 != wr1.sha256);
+    CHECK_EQ(fs::file_size(target), wr2.bytes);
+
+    // reader1 still reads V1 from its pinned OS handle (never mutated in place!).
+    CHECK(reader1.has_changed_on_disk());
+    CHECK(reader1.live_handle_identity() == id1);
+    CHECK_EQ(*reader1.file_size(), wr1.bytes);
+    CHECK(reader1.file_sha256() == wr1.sha256);
+    const CanQueryResult q1 = reader1.query(CanQueryRequest{});
+    CHECK_EQ(q1.items.size(), std::size_t{60});
+    CHECK_EQ(q1.items.front().id, 0x101u);
+
+    // Fresh reader on `target` reads V2 with exact V2 bytes & SHA-256.
+    CanLogFileReader reader2;
+    CHECK(reader2.open(target).empty());
+    CHECK(!reader2.has_changed_on_disk());
+    CHECK_EQ(*reader2.file_size(), wr2.bytes);
+    CHECK(reader2.file_sha256() == wr2.sha256);
+    const CanQueryResult q2 = reader2.query(CanQueryRequest{});
+    CHECK_EQ(q2.items.size(), std::size_t{25});
+    CHECK_EQ(q2.items.front().id, 0x202u);
+
+    // Determinism across different output paths: identical ring produces byte-for-byte identical bytes & sha256.
+    const fs::path other_target = guard.dir / "sub" / "different_name.canlog";
+    const CanLogWriteResult wr2_copy = ring2.write_file_atomic(other_target);
+    CHECK(wr2_copy.ok());
+    CHECK_EQ(wr2_copy.bytes, wr2.bytes);
+    CHECK(wr2_copy.sha256 == wr2.sha256);
+
+    // Error path: target is an existing directory -> returns non-empty error and leaves no stray files.
+    const fs::path dir_target = guard.dir / "a_directory";
+    fs::create_directories(dir_target);
+    const CanLogWriteResult wr_err = ring2.write_file_atomic(dir_target);
+    CHECK(!wr_err.ok());
+    CHECK(wr_err.sha256.empty());
+    CHECK_EQ(wr_err.bytes, std::uint64_t{0});
+
+    // No leftover .writing-*.tmp files in guard.dir.
+    for (const auto& entry : fs::directory_iterator(guard.dir))
+    {
+        const std::string name = entry.path().filename().string();
+        CHECK(name.find(".writing-") == std::string::npos);
+    }
+}
+
 TEST_CASE(open_handle_survives_atomic_same_name_replacement_and_unlink)
 {
     const TempDirGuard guard{unique_temp_dir("atomic_replace")};
@@ -298,8 +405,18 @@ TEST_CASE(in_place_overwrite_and_truncation_detected_and_fail_cleanly)
         CHECK(id_before.has_value());
         CHECK(!reader.has_changed_on_disk());
 
-        // Overwrite in place (`std::ios::trunc` keeps the existing inode on POSIX & Windows) with larger V2.
-        write_multi_chunk_canlog(path, {"CAN0"}, 0x18FEF200u, 110, 0x22u);
+        // Simulate an external in-place overwrite (`std::ios::trunc` keeps the existing inode on POSIX & Windows)
+        // with larger V2 (note: `CanRingLog::write_file` itself stages & replaces atomically).
+        const fs::path v2_staged = guard.dir / "inplace_overwrite_v2.tmp";
+        write_multi_chunk_canlog(v2_staged, {"CAN0"}, 0x18FEF200u, 110, 0x22u);
+        {
+            std::ifstream in(v2_staged, std::ios::binary);
+            const std::string v2_bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(v2_bytes.data(), static_cast<std::streamsize>(v2_bytes.size()));
+            out.close();
+            CHECK(static_cast<bool>(out));
+        }
 
         CHECK(reader.has_changed_on_disk());
         const auto live_after = reader.live_handle_identity();
