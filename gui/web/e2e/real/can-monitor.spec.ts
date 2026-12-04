@@ -422,12 +422,22 @@ test('real 5,000-frame live Latest view (1x 0x123 + 4,999x 0x456) and small-ring
       .poll(
         async () => {
           const s = await page.request.get(`${origin}/api/session`, { headers });
-          const body = (await s.json()) as { session?: { variables?: { state?: string } } };
-          return body.session?.variables?.state;
+          const body = (await s.json()) as {
+            session?: {
+              id?: string;
+              variables?: { state?: string };
+              launcher_state?: { allowed?: { step?: { ok?: boolean } } } | null;
+            };
+          };
+          return (
+            body.session?.id === runId &&
+            body.session?.variables?.state === 'ready' &&
+            body.session?.launcher_state?.allowed?.step?.ok === true
+          );
         },
         { timeout: RUN_TIMEOUT },
       )
-      .toBe('ready');
+      .toBe(true);
 
     const stepRes = await page.request.post(`${origin}/api/time`, {
       headers,

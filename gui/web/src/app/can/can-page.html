@@ -565,7 +565,7 @@
     />
   }
   @if (!isReplay() && liveWindowOmitted() > 0 && !isScrollback()) {
-    @if (hasServerRingLog() && (serverRetention()?.dropped_frames ?? 0) === 0) {
+    @if (hasServerRingLog() && serverRetention()?.dropped_frames === 0) {
       <p
         class="sub mb2"
         data-testid="can-client-evicted"

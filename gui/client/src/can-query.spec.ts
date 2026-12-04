@@ -1581,4 +1581,70 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     ctrl.dispose();
     client.close();
   });
+
+  it('coalesces concurrent loadLatest for matching maxKeys and aborts in-flight call when maxKeys changes', async () => {
+    const calls: {
+      maxKeys: number | undefined;
+      aborted: () => boolean;
+      resolve: (n: number) => void;
+    }[] = [];
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      getCanLatest(_runId, options = {}) {
+        return new Promise((resolve) => {
+          calls.push({
+            maxKeys: options.max_keys,
+            aborted: () => Boolean(options.signal?.aborted),
+            resolve: (overflow) =>
+              resolve({
+                retention: makeRetention({ total_frames: 10, retained_frames: 10 }),
+                entries: [],
+                overflow,
+              }),
+          });
+        });
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient);
+    ctrl.setRun('run-maxkeys');
+
+    // Same maxKeys (100) coalesces onto one in-flight request
+    const pSame1 = ctrl.loadLatest({ maxKeys: 100 });
+    const pSame2 = ctrl.loadLatest({ maxKeys: 100 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].maxKeys).toBe(100);
+    calls[0].resolve(1);
+    const [rSame1, rSame2] = await Promise.all([pSame1, pSame2]);
+    expect(rSame1?.overflow).toBe(1);
+    expect(rSame2?.overflow).toBe(1);
+
+    // Differing maxKeys (100 -> 10) aborts the first request and resolves to the new maxKeys=10 response
+    calls.length = 0;
+    const pFirst = ctrl.loadLatest({ maxKeys: 100 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].aborted()).toBe(false);
+
+    const pSecond = ctrl.loadLatest({ maxKeys: 10 });
+    expect(calls).toHaveLength(2);
+    expect(calls[0].aborted()).toBe(true);
+    expect(calls[1].maxKeys).toBe(10);
+
+    calls[0].resolve(99);
+    calls[1].resolve(7);
+    const [rFirst, rSecond] = await Promise.all([pFirst, pSecond]);
+    expect(rFirst).toBeNull();
+    expect(rSecond?.overflow).toBe(7);
+    expect(ctrl.state().latestOverflow).toBe(7);
+
+    ctrl.dispose();
+  });
 });

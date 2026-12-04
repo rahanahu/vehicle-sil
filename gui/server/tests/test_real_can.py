@@ -489,10 +489,29 @@ def test_real_5000_frame_latest_parity_and_ring_vs_ws_eviction_distinction(tmp_p
         run_5000_id_holder.append(run_id)
         instance = body["instance"]
 
-        await ws.until(
-            lambda m: m.get("type") == "variables" and m.get("variables", {}).get("state") == "ready",
-            timeout=RUN_TIMEOUT_S,
-        )
+        # Wait until BOTH gRPC control (`variables.state == "ready"`) AND the launcher's `start_paused` hold
+        # (`session.state.step.ok is True`) are ready. Because BurstWriter has `describe: false` (0 expected
+        # control peers), `variables.state` reaches `"ready"` as soon as gRPC binds—before BurstWriter finishes
+        # joining SIL Kit on loaded CI runners!
+        hold_deadline = time.monotonic() + RUN_TIMEOUT_S
+        while time.monotonic() < hold_deadline:
+            st_h, sess_h = await c.get("api/session")
+            assert st_h == 200, sess_h
+            s_doc = sess_h["session"]
+            lstate = s_doc.get("launcher_state")
+            lallowed = lstate.get("allowed") if isinstance(lstate, dict) else None
+            if (
+                s_doc.get("id") == run_id
+                and isinstance(s_doc.get("variables"), dict)
+                and s_doc["variables"].get("state") == "ready"
+                and isinstance(lallowed, dict)
+                and isinstance(lallowed.get("step"), dict)
+                and lallowed["step"].get("ok") is True
+            ):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError(f"timed out waiting for paused hold on {run_id}: {sess_h}")
 
         # Step 20 ms -> BurstWriter emits 1x 0x123 + 4,999x 0x456 at fixed t = 10.0 ms.
         st_step, step_ack = await c.post(

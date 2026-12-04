@@ -286,13 +286,18 @@ export class CanPage {
   private focusScrollRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private focusScrollRetryCount = 0;
   private liveThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+  private liveSummaryTimer: ReturnType<typeof setTimeout> | null = null;
   private liveLatestTimer: ReturnType<typeof setTimeout> | null = null;
   private serverFilterTimer: ReturnType<typeof setTimeout> | null = null;
   private lastLiveFlushAt = Number.NEGATIVE_INFINITY;
+  private lastLiveSummaryFlushAt = Number.NEGATIVE_INFINITY;
   private lastLiveLatestFlushAt = Number.NEGATIVE_INFINITY;
   private lastObservedRunId: string | null = this.monitor.runId();
   private lastObservedPaused = this.monitor.pausedFollow();
   private lastFetchedOverviewKey: string | null = null;
+  private lastLiveSummaryKey: string | null = null;
+  private liveSummaryInFlight = false;
+  private readonly liveSummaryTick = signal(0);
   private lastLiveLatestKey: string | null = null;
   private lastLiveLatestAttemptKey: string | null = null;
   private lastServerFilterKey = '';
@@ -737,7 +742,9 @@ export class CanPage {
       return (this.serverRetention()?.dropped_frames ?? 0) > 0 ? 'ring-evicted' : 'ring-full';
     }
     if (this.isReplay()) {
-      return 'inline-timeline';
+      return this.replayModel() !== null && !this.replayError() && !this.replayLoading()
+        ? 'inline-timeline'
+        : null;
     }
     const extState = this.externalMonitor()?.state;
     const v = this.visibility();
@@ -1021,6 +1028,7 @@ export class CanPage {
       stopQuerySub();
       this.clearFocusScrollRetry();
       this.clearLiveThrottleTimer();
+      this.clearLiveSummaryTimer();
       this.clearLiveLatestTimer();
       this.clearServerFilterTimer();
       this.queryController.dispose();
@@ -1048,8 +1056,11 @@ export class CanPage {
       if (this.isReplay()) return;
       if (this.externalMonitor() !== null) {
         this.clearServerFilterTimer();
+        this.clearLiveSummaryTimer();
         this.clearLiveLatestTimer();
         this.lastFetchedOverviewKey = null;
+        this.lastLiveSummaryKey = null;
+        this.liveSummaryInFlight = false;
         this.lastLiveLatestKey = null;
         this.lastLiveLatestAttemptKey = null;
         this.queryController.setRun(null);
@@ -1059,15 +1070,21 @@ export class CanPage {
       const vis = this.visibility();
       if (!runId || (vis !== 'recording' && vis !== 'ended')) {
         this.clearServerFilterTimer();
+        this.clearLiveSummaryTimer();
         this.clearLiveLatestTimer();
         this.lastFetchedOverviewKey = null;
+        this.lastLiveSummaryKey = null;
+        this.liveSummaryInFlight = false;
         this.lastLiveLatestKey = null;
         this.lastLiveLatestAttemptKey = null;
         this.queryController.setRun(null);
         return;
       }
       if (this.queryController.state().runId !== runId) {
+        this.clearLiveSummaryTimer();
         this.clearLiveLatestTimer();
+        this.lastLiveSummaryKey = null;
+        this.liveSummaryInFlight = false;
         this.lastLiveLatestKey = null;
         this.lastLiveLatestAttemptKey = null;
       }
@@ -1076,7 +1093,10 @@ export class CanPage {
       if (overviewKey !== this.lastFetchedOverviewKey) {
         this.lastFetchedOverviewKey = overviewKey;
         const filter = untracked(() => this.serverFilterParams());
-        void this.queryController.refreshSummary();
+        const initialTotal = untracked(() =>
+          Math.max(this.summary()?.total_frames ?? 0, this.throttledLive().frames.length),
+        );
+        this.triggerLiveSummaryRefresh(initialTotal > 0 ? `${runId}:${vis}:${initialTotal}` : null);
         void this.queryController.loadBuckets(filter);
       }
     });
@@ -1184,6 +1204,70 @@ export class CanPage {
       untracked(() => {
         void this.queryController.loadLatest();
       });
+    });
+
+    // ライブまたは終了済みの C++ リング裏付け実行で Trace ビュー表示中も保持・押し出し統計（`serverRetention`）を追従更新する
+    effect(() => {
+      this.liveSummaryTick();
+      if (this.isReplay() || !this.hasServerRingLog() || this.viewKind() !== 'trace') {
+        this.clearLiveSummaryTimer();
+        return;
+      }
+      const runId = this.monitor.runId();
+      const vis = this.visibility();
+      if (!runId || (vis !== 'recording' && vis !== 'ended')) {
+        this.clearLiveSummaryTimer();
+        this.lastLiveSummaryKey = null;
+        return;
+      }
+      const liveTotal = Math.max(
+        this.summary()?.total_frames ?? 0,
+        this.throttledLive().frames.length,
+      );
+      const retention = this.serverRetention();
+      if (liveTotal <= 0 || (retention !== null && retention.total_frames >= liveTotal)) {
+        this.clearLiveSummaryTimer();
+        return;
+      }
+      const targetKey = `${runId}:${vis}:${liveTotal}`;
+      if (targetKey === this.lastLiveSummaryKey || this.liveSummaryInFlight) {
+        return;
+      }
+      if (retention === null || vis === 'ended') {
+        untracked(() => this.triggerLiveSummaryRefresh(targetKey));
+        return;
+      }
+      const elapsed = Date.now() - this.lastLiveSummaryFlushAt;
+      if (elapsed >= LIVE_LATEST_REFRESH_MS) {
+        untracked(() => this.triggerLiveSummaryRefresh(targetKey));
+        return;
+      }
+      if (this.liveSummaryTimer === null) {
+        const delay = Math.max(1, LIVE_LATEST_REFRESH_MS - elapsed);
+        this.liveSummaryTimer = setTimeout(() => {
+          this.liveSummaryTimer = null;
+          if (this.isReplay() || !this.hasServerRingLog() || this.viewKind() !== 'trace') {
+            return;
+          }
+          const curRunId = this.monitor.runId();
+          const curVis = this.visibility();
+          const curTotal = Math.max(
+            this.summary()?.total_frames ?? 0,
+            this.throttledLive().frames.length,
+          );
+          const curRetention = this.serverRetention();
+          if (
+            !curRunId ||
+            curTotal <= 0 ||
+            (curRetention !== null && curRetention.total_frames >= curTotal)
+          ) {
+            return;
+          }
+          const curKey = `${curRunId}:${curVis}:${curTotal}`;
+          if (curKey === this.lastLiveSummaryKey || this.liveSummaryInFlight) return;
+          this.triggerLiveSummaryRefresh(curKey);
+        }, delay);
+      }
     });
 
     // ライブまたは終了済みの C++ リング裏付け実行で ID 別最新値ビューが開かれている間、権威ある `/can/latest` を同期する
@@ -1898,6 +1982,26 @@ export class CanPage {
     if (this.liveThrottleTimer !== null) {
       clearTimeout(this.liveThrottleTimer);
       this.liveThrottleTimer = null;
+    }
+  }
+
+  private triggerLiveSummaryRefresh(key: string | null): void {
+    this.clearLiveSummaryTimer();
+    this.lastLiveSummaryFlushAt = Date.now();
+    if (key !== null) {
+      this.lastLiveSummaryKey = key;
+    }
+    this.liveSummaryInFlight = true;
+    void this.queryController.refreshSummary().finally(() => {
+      this.liveSummaryInFlight = false;
+      this.liveSummaryTick.update((n) => n + 1);
+    });
+  }
+
+  private clearLiveSummaryTimer(): void {
+    if (this.liveSummaryTimer !== null) {
+      clearTimeout(this.liveSummaryTimer);
+      this.liveSummaryTimer = null;
     }
   }
 

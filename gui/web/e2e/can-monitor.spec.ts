@@ -1532,12 +1532,13 @@ test.describe('live 5k latest in English', () => {
       oldest_ms: 10.0,
       latest_ms: 10.0,
     };
+    let currentRetention = retention5k;
 
     await page.route('**/api/runs/run-5k-e2e/can/summary', (route) =>
       route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ format: 1, retention: retention5k, networks: [] }),
+        body: JSON.stringify({ format: 1, retention: currentRetention, networks: [] }),
       }),
     );
     await page.route('**/api/runs/run-5k-e2e/can/buckets*', (route) =>
@@ -1594,8 +1595,8 @@ test.describe('live 5k latest in English', () => {
                 id: 0x456,
                 id_hex: '0x456',
                 extended: false,
-                dlc: 4,
-                data: '45601387',
+                dlc: 8,
+                data: '4560138700000000',
                 rtr: false,
                 fd: false,
                 j1939: null,
@@ -1612,7 +1613,9 @@ test.describe('live 5k latest in English', () => {
       }),
     );
 
+    let serverWs: { send(payload: string): void } | null = null;
     await page.routeWebSocket(/\/ws$/, (ws) => {
+      serverWs = ws;
       ws.onMessage((raw) => {
         const msg = JSON.parse(String(raw)) as { type?: string };
         if (msg.type === 'auth') {
@@ -1739,5 +1742,55 @@ test.describe('live 5k latest in English', () => {
     await expect(rows.nth(0).getByTestId('latest-count')).toHaveText('1');
     await expect(rows.nth(1)).toContainText('0x456');
     await expect(rows.nth(1).getByTestId('latest-count')).toHaveText('4999');
+    await expect(rows.nth(1).locator('td').nth(3).locator('.byte')).toHaveClass(/byte-changed/);
+    await rows.nth(1).click();
+    await expect(page.getByTestId('inspector-changed-bytes')).toContainText('DLC changed');
+
+    // Switch back to Trace view and push a small-ring eviction update -> Trace view refreshes summary & shows recording-ring eviction!
+    await page.getByTestId('view-trace').click();
+    currentRetention = {
+      ...retention5k,
+      max_bytes: 65_536,
+      total_frames: 6_500,
+      retained_frames: 1_500,
+      dropped_frames: 5_000,
+      oldest_seq: 5_001,
+      latest_seq: 6_500,
+      oldest_at_ns: 15_000_000,
+      latest_at_ns: 20_000_000,
+      oldest_ms: 15.0,
+      latest_ms: 20.0,
+    };
+    serverWs!.send(
+      JSON.stringify({
+        type: 'can_frames',
+        run_id: 'run-5k-e2e',
+        networks: ['CAN1'],
+        frames: [[6_500, 20.0, 0, 0x456, 0, 8, '4560196400000000']],
+        dropped: { total: 2_500, queue: 0, stream: 0, untimed: 0, buffer: 2_500, by_network: {} },
+        client_dropped: 0,
+        kept_frames: 4_000,
+        oldest_seq: 2_501,
+        latest_seq: 6_500,
+        has_more: false,
+      }),
+    );
+    const evictedBanner = page.getByTestId('can-retention-evicted');
+    await expect(evictedBanner).toBeVisible();
+    await expect(evictedBanner).toHaveAttribute('data-eviction-kind', 'recording-ring');
+    await expect(evictedBanner).toContainText('permanently evicted 5000 older frame(s)');
+    await expect(windowNotice).toContainText('scrolled past the 4,000-frame live display window');
+
+    // 404 timeline replay does not display a stale inline-timeline scope badge
+    await page.route('**/api/timeline/run-missing-404', (route) =>
+      route.fulfill({
+        status: 404,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'not-found', message: 'not found' } }),
+      }),
+    );
+    await page.goto(`/can?timeline=api/timeline/run-missing-404&view=latest#token=${guiToken()}`);
+    await expect(page.getByTestId('can-replay-error')).toBeVisible();
+    await expect(page.getByTestId('can-latest-scope')).toHaveCount(0);
   });
 });
