@@ -2001,7 +2001,7 @@ class CanLogUnitTest(unittest.TestCase):
             with CanLogReader(p_a) as r_a:
                 self.assertEqual(r_a.file_size, len(raw_a))
                 self.assertEqual(r_a.file_sha256(), sha_a)
-                os.replace(p_b_tmp, p_a)
+                _replace_file_while_open(p_b_tmp, p_a)
                 self.assertTrue(r_a.has_changed_on_disk())
                 self.assertEqual(r_a.file_size, len(raw_a))
                 self.assertEqual(r_a.file_sha256(), sha_a)
