@@ -570,6 +570,21 @@ class _Simulation:
         return _time(self._c._call(self._c._stub.Stop, pb.StopRequest(reason=reason)))
 
 
+def _is_eligible_step_until_snapshot(
+    snap: Snapshot,
+    *,
+    start_time: SimTime,
+    deadline_sim: SimTime,
+) -> bool:
+    """Whether `snap` is a verified paused, settled, in-budget observation for `step_until()`."""
+    return (
+        snap.time.available
+        and snap.consistent
+        and snap.settled
+        and start_time <= snap.time.now <= deadline_sim
+    )
+
+
 class Control:
     """A connection to a control server.
 
@@ -924,12 +939,22 @@ class Control:
     ) -> StepUntilResult:
         """Step a paused simulation until `predicate(snapshot)` becomes truthy or `max_duration` elapses.
 
-        Evaluates `predicate(snap)` on an initial settled `snapshot(peers=peers, builtin=builtin, settle=True)`
-        (`steps == 0`), then repeats `sim.step_and_wait(delta)` (clamping the final step so elapsed simulation
-        time does not exceed `max_duration`) followed by `snapshot(..., settle=True)` until `predicate(snap)`
-        is truthy or `elapsed >= max_duration`.
+        Evaluates `predicate(snap)` only on verified snapshots (`snap.time.available`, `snap.consistent`,
+        `snap.settled`, and `start_time <= snap.time.now <= start_time + max_duration`), starting with
+        an initial `snapshot(peers=peers, builtin=builtin, settle=True)` (`steps == 0`), then repeating
+        `sim.step_and_wait(delta)` followed by `snapshot(..., settle=True)`. When `collect=True`,
+        `samples` records those same verified snapshots in order; inconsistent, unsettled, or
+        out-of-budget snapshots are never passed to `predicate`, never appended to `samples`, and never
+        produce `matched=True`.
 
-        Every step strictly before `snap.time.now` is guaranteed present (`snap.consistent` is `True`).
+        Each step `delta` is aligned to the server's controller grid (`TimeState.time_step`) so the
+        server's upward grid rounding never advances the simulation past `start_time + max_duration`:
+        if the remaining budget is smaller than one `time_step` (or an existing `pause_target > now`
+        leaves less than one `time_step` before the deadline), `step_until` stops without issuing
+        another `Step` RPC and returns `matched=False`. If advancing is needed and `TimeState.time_step`
+        is unavailable, `step_until` fails closed with `ControlError` (`FAILED_PRECONDITION`) before
+        sending `Step` (reason `"not-available"`, `"not-running"`, `"not-paused"`, or `"no-time-step"`).
+
         With `settle=True`, the server deterministically waits (event-driven, no client-side polling)
         for every connected virtual-time peer that schedules a sample at `snap.time.now` (according to
         its step size and `sample_period`), while returning immediately for off-grid steps, unsampled
@@ -959,9 +984,13 @@ class Control:
             timeout=_remaining_timeout(deadline, default=30.0, label="step_until"),
         )
         start_time = snap.time.now
-        samples: List[Snapshot] = [snap] if collect else []
-        if predicate(snap):
-            return StepUntilResult(matched=True, time=snap.time.now, steps=0, snapshot=snap, samples=samples)
+        deadline_sim = start_time + max_t
+        samples: List[Snapshot] = []
+        if _is_eligible_step_until_snapshot(snap, start_time=start_time, deadline_sim=deadline_sim):
+            if collect:
+                samples.append(snap)
+            if predicate(snap):
+                return StepUntilResult(matched=True, time=snap.time.now, steps=0, snapshot=snap, samples=samples)
 
         steps = 0
         stepped_budget = SimTime(0)
@@ -971,8 +1000,45 @@ class Control:
                 elapsed = stepped_budget
             if elapsed >= max_t:
                 break
+            if not snap.time.available:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "step_until() requires time control, which this server does not provide",
+                    reason="not-available",
+                )
+            grid = snap.time.time_step
+            if grid is None or grid <= SimTime(0):
+                if snap.time.ended:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "step_until() cannot advance because the simulation has ended",
+                        reason="not-running",
+                    )
+                if not snap.time.paused:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "step_until() requires a paused simulation",
+                        reason="not-paused",
+                    )
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "step_until() requires TimeState.time_step from the server to advance "
+                    "within max_duration without overshooting the controller grid",
+                    reason="no-time-step",
+                )
             remaining = max_t - elapsed
-            delta = step_t if step_t <= remaining else remaining
+            if snap.time.pause_target is not None and snap.time.pause_target > snap.time.now:
+                remaining_from_target = deadline_sim - snap.time.pause_target
+                if remaining_from_target < remaining:
+                    remaining = remaining_from_target
+            if remaining <= SimTime(0):
+                break
+            unit_ns = grid.ns
+            max_in_budget_ns = (remaining.ns // unit_ns) * unit_ns
+            if max_in_budget_ns <= 0:
+                break
+            rounded_step_ns = ((step_t.ns + unit_ns - 1) // unit_ns) * unit_ns
+            delta = SimTime(min(rounded_step_ns, max_in_budget_ns))
             wait_t = _remaining_timeout(deadline, default=30.0, label="step_until")
             self.sim.step_and_wait(delta, timeout=wait_t)
             steps += 1
@@ -983,10 +1049,11 @@ class Control:
                 settle=True,
                 timeout=_remaining_timeout(deadline, default=30.0, label="step_until"),
             )
-            if collect:
-                samples.append(snap)
-            if predicate(snap):
-                return StepUntilResult(matched=True, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
+            if _is_eligible_step_until_snapshot(snap, start_time=start_time, deadline_sim=deadline_sim):
+                if collect:
+                    samples.append(snap)
+                if predicate(snap):
+                    return StepUntilResult(matched=True, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
 
         return StepUntilResult(matched=False, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
 

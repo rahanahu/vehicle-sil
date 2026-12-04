@@ -898,7 +898,8 @@ if res.matched:
 
 | ルール | 内容 |
 |---|---|
-| 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回の確定済みスナップショット（`steps == 0`）と各 `step_and_wait()` 後に `predicate` を評価し、真になるか `elapsed >= max_duration` まで進めます（最後のステップは `max_duration` を超えないよう切り詰めます）。 |
+| 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回のスナップショット（`steps == 0`）と各 `step_and_wait()` 後のうち、検証済みのスナップショット（`time.available`、`consistent`、`settled` がすべて真で、時刻が `[start_time, start_time + max_duration]` の範囲内）でのみ `predicate` を評価し、真になるか `max_duration` 内に収まるコントローラーグリッドのステップが残らなくなるまで進めます。`collect=True` の `samples` にはその検証済みスナップショットだけを記録します。非一貫・未確定・予算超過のスナップショットは `predicate` に渡さず、`samples` にも含めず、`matched=True` も返しません（原因確認のため最終スナップショット自体は `res.snapshot` に残ります）。 |
+| グリッド整列と `max_duration` | サーバーの `TimeState.time_step` を使って各ステップをコントローラーグリッドに整列します（`step` を `time_step` の整数倍に切り上げ、残り予算に収まる最大の整数倍へ切り詰めます。未到達の `pause_target > now` がある場合もその位置を基準に計算します）。残り予算が 1 `time_step` 未満になったときは追加の `Step` を送らず停止するため、サーバー側の切り上げによってシミュレーション時刻が `max_duration` を超えることはありません。前進が必要な状態で `TimeState.time_step` が得られない場合は、`Step` を送る前に `ControlError`（`FAILED_PRECONDITION`、reason は `"no-time-step"`、`"not-available"`、`"not-paused"`、`"not-running"` のいずれか）で安全側に失敗します。 |
 | サンプルの鮮度 | `snapshot(..., settle=True)` を呼ぶため、`now` より前に始まったステップの値は必ず含まれ（`consistent == True`）、`step` と `sample_period` から `now` でサンプルを発行する接続済みの仮想時間 Peer はクライアント側のポーリングなしでサーバー側で決定的に待機・確定されます。非整列なステップ、サンプルを打たないステップ（`sample_period > step`）、切断済み Peer、Agent のない Peer、実時間の Peer では待機せず即座に返ります。 |
 | 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。`max_duration` が達しうる時刻より後の `stop_at_ms` を実行に渡してください。 |
 

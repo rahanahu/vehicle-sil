@@ -573,6 +573,159 @@ class LaunchedTest(unittest.TestCase):
         run2 = _run_probe_once()
         self.assertEqual(run1, run2)
 
+    def test_g_step_until_live_grid_budget_and_concurrent_resume(self):
+        """Real C++ vehicle_sil_launch: step_until never overshoots controller grid or matches inconsistent/unsettled snapshots."""
+        import grpc
+
+        example = pathlib.Path(os.environ["VEHICLE_SIL_EXAMPLE_DIR"])
+        scratch = pathlib.Path(os.environ["VEHICLE_SIL_LAUNCH_SCRATCH"])
+        engine = (example / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
+        cfg = scratch / "step_until_10ms_grid.yaml"
+        cfg.write_text(
+            "vehicle_sil_simulation: 2\n"
+            "networks:\n  - name: J1939_CAN\n    kind: can\n"
+            "participants:\n"
+            f"  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
+        )
+
+        # Case A (live server): controller grid 10 ms, step=10 ms, max_duration=15 ms.
+        # Must step once to 10 ms, NOT issue a 5 ms step that C++ rounds to 20 ms, and leave live sim.time() == 10 ms.
+        with Launch(
+            os.environ["VEHICLE_SIL_LAUNCH_EXE"],
+            cfg,
+            start_paused=True,
+            stop_at_ms=2000,
+            speed="max",
+        ) as run:
+            with run.control() as c:
+                t0 = c.sim.wait_paused(scaled(30.0))
+                self.assertEqual(t0.now, ms(0))
+                self.assertEqual(t0.time_step, ms(10))
+
+                step_requests = []
+                orig_step = c._stub.Step
+
+                def _record_step(req, **kw):
+                    step_requests.append(req.duration_ns)
+                    return orig_step(req, **kw)
+
+                c._stub.Step = _record_step
+                try:
+                    res = c.step_until(
+                        lambda snap: snap.time.now >= ms(20),
+                        step=ms(10),
+                        max_duration=ms(15),
+                        peers=["Engine"],
+                        collect=True,
+                        timeout=scaled(30.0),
+                    )
+                finally:
+                    c._stub.Step = orig_step
+
+                self.assertFalse(res.matched)
+                self.assertEqual(res.steps, 1)
+                self.assertEqual(res.time, ms(10))
+                self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(0), ms(10)])
+                self.assertEqual(step_requests, [ms(10).ns])
+                live_time = c.sim.time()
+                self.assertEqual(live_time.now, ms(10))
+                self.assertTrue(live_time.paused)
+
+                # Exact-deadline match from 10 ms -> 20 ms still succeeds.
+                exact = c.step_until(
+                    lambda snap: snap.time.now >= ms(20),
+                    step=ms(10),
+                    max_duration=ms(10),
+                    peers=["Engine"],
+                    collect=True,
+                    timeout=scaled(30.0),
+                )
+                self.assertTrue(exact.matched)
+                self.assertEqual(exact.steps, 1)
+                self.assertEqual(exact.time, ms(20))
+                self.assertEqual(c.sim.time().now, ms(20))
+
+        # Case B (live server): concurrent resume() before observation yields consistent=False, settled=False.
+        with Launch(
+            os.environ["VEHICLE_SIL_LAUNCH_EXE"],
+            cfg,
+            start_paused=True,
+            stop_at_ms=5000,
+            speed=1.0,
+        ) as run:
+            with run.control() as c, run.control() as c2:
+                c.sim.wait_paused(scaled(30.0))
+
+                orig_get_snapshot = c._stub.GetSnapshot
+                snap_calls = [0]
+
+                def _resume_before_second_snapshot(req, **kw):
+                    snap_calls[0] += 1
+                    if snap_calls[0] == 2:
+                        c2.sim.resume()
+                    return orig_get_snapshot(req, **kw)
+
+                c._stub.GetSnapshot = _resume_before_second_snapshot
+                seen = []
+
+                def _pred(snap):
+                    has_engine = "Engine" in snap.values
+                    seen.append((snap.time.now, snap.consistent, snap.settled, has_engine))
+                    return has_engine
+
+                try:
+                    res_b = c.step_until(
+                        _pred,
+                        step=ms(10),
+                        max_duration=ms(10),
+                        peers=["Engine"],
+                        collect=True,
+                        timeout=scaled(30.0),
+                    )
+                finally:
+                    c._stub.GetSnapshot = orig_get_snapshot
+
+                self.assertFalse(res_b.matched)
+                self.assertEqual(res_b.steps, 1)
+                self.assertFalse(res_b.snapshot.consistent)
+                self.assertFalse(res_b.snapshot.settled)
+                self.assertFalse(res_b.snapshot.time.paused)
+                # Predicate and collect must only see the initial verified 0 ms snapshot, never the running snapshot.
+                self.assertEqual(seen, [(ms(0), True, True, False)])
+                self.assertEqual(len(res_b.samples), 1)
+                self.assertEqual(res_b.samples[0].time.now, ms(0))
+
+                # Initial snapshot already running (inconsistent/unsettled): never matches at steps == 0.
+                seen_init = []
+                res_init = c.step_until(
+                    lambda snap: (seen_init.append(snap), True)[1],
+                    step=ms(10),
+                    max_duration=ms(0),
+                    peers=["Engine"],
+                    collect=True,
+                    timeout=scaled(30.0),
+                )
+                self.assertFalse(res_init.matched)
+                self.assertEqual(res_init.steps, 0)
+                self.assertFalse(res_init.snapshot.consistent)
+                self.assertFalse(res_init.snapshot.settled)
+                self.assertEqual(seen_init, [])
+                self.assertEqual(res_init.samples, [])
+
+                # Trying to step further while running fails with server's not-paused precondition.
+                seen_run_step = []
+                with self.assertRaises(ControlError) as ctx:
+                    c.step_until(
+                        lambda snap: (seen_run_step.append(snap), True)[1],
+                        step=ms(10),
+                        max_duration=ms(10),
+                        peers=["Engine"],
+                        timeout=scaled(30.0),
+                    )
+                self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(ctx.exception.reason, "not-paused")
+                self.assertEqual(seen_run_step, [])
+
     def test_live_can_query_and_canlog_cross_language_interop(self):
         """Real C++ vehicle_sil_launch live CAN gRPC RPCs + C++ .canlog -> Python CanLogReader/Timeline interop."""
         from vehicle_sil_control.can_log import CanLogReader, can_log_path_for
@@ -1204,9 +1357,24 @@ def mock_values_server(
 
         def GetSnapshot(self, request, context):
             return pb.GetSnapshotReply(
-                time=pb.TimeState(available=True, now_ns=ms(100).ns, paused=True, running=True),
-                values=[pb.PeerValues(peer="Engine", incarnation="inc-1", snapshot=snap_pb)],
+                time=pb.TimeState(
+                    available=True,
+                    now_ns=ms(100).ns,
+                    paused=True,
+                    running=True,
+                    time_step_ns=ms(10).ns,
+                ),
+                values=[
+                    pb.PeerValues(
+                        peer="Engine",
+                        incarnation="inc-1",
+                        connected=True,
+                        virtual_time=True,
+                        snapshot=snap_pb,
+                    )
+                ],
                 consistent=True,
+                settled=True,
             )
 
         def Watch(self, request, context):
@@ -1938,6 +2106,308 @@ class ClientSdkUnitTest(unittest.TestCase):
             self.assertTrue(all(t_ms > 0 for _, t_ms in world.snapshot_requests))
             # Only 1 schema fetch (for initial unseen incarnations) — zero polling ListPeers!
             self.assertLessEqual(world.list_peers_calls - before_list_peers, 1)
+
+    def test_step_until_grid_budget_and_finality_unit(self):
+        from concurrent import futures
+        import grpc
+        import vehicle_sil_control
+        from vehicle_sil_control._stubs import pb, rpc
+
+        schema = [
+            pb.VariableInfo(name="val", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT, builtin=False),
+        ]
+
+        def _start_server(world):
+            class Service(rpc.ControlServiceServicer):
+                def Ping(self, request, context):
+                    return pb.PingReply(
+                        text=request.text,
+                        server_version="vehicle-sil control v1",
+                        vehicle_sil=vehicle_sil_control.__version__,
+                        run="r-grid",
+                    )
+
+                def ListPeers(self, request, context):
+                    return pb.ListPeersReply(
+                        peers=[
+                            pb.PeerInfo(
+                                participant="Engine",
+                                incarnation="e1",
+                                connected=True,
+                                schema=schema,
+                                has_agent=True,
+                                simulation_state="Running",
+                                virtual_time=True,
+                                step_ns=world.get("time_step_ns", ms(10).ns),
+                                sample_period_ns=world.get("time_step_ns", ms(10).ns),
+                            )
+                        ]
+                    )
+
+                def GetTime(self, request, context):
+                    return self._time_pb()
+
+                def _time_pb(self):
+                    t = pb.TimeState(
+                        available=world["available"],
+                        now_ns=world["now_ns"],
+                        paused=world["paused"],
+                        running=world["running"],
+                        ended=world["ended"],
+                        time_step_ns=world["time_step_ns"],
+                    )
+                    if world.get("pause_target_ns") is not None:
+                        t.pause_target_ns = world["pause_target_ns"]
+                    return t
+
+                def Step(self, request, context):
+                    world["step_requests"].append(request.duration_ns)
+                    if world.get("jump_to_ns") is not None:
+                        world["now_ns"] = world["jump_to_ns"]
+                    else:
+                        grid_ns = world["actual_grid_ns"]
+                        step_ms = (request.duration_ns + 1_000_000 - 1) // 1_000_000
+                        grid_ms = max(1, grid_ns // 1_000_000)
+                        rounded_ms = ((step_ms + grid_ms - 1) // grid_ms) * grid_ms
+                        base_ns = (
+                            world["pause_target_ns"]
+                            if world.get("pause_target_ns") is not None and world["pause_target_ns"] > world["now_ns"]
+                            else world["now_ns"]
+                        )
+                        world["now_ns"] = base_ns + rounded_ms * 1_000_000
+                        world["pause_target_ns"] = None
+                    world["step_index"] += 1
+                    return self._time_pb()
+
+                def WaitPaused(self, request, context):
+                    return self._time_pb()
+
+                def GetSnapshot(self, request, context):
+                    idx = world["snap_index"]
+                    world["snap_index"] += 1
+                    override = world.get("snap_overrides", {}).get(idx, {})
+                    consistent = override.get("consistent", world["consistent"])
+                    settled = override.get("settled", world["settled"])
+                    paused = override.get("paused", world["paused"])
+                    val = override.get("val", world["now_ns"] // 1_000_000)
+                    now_ns = override.get("now_ns", world["now_ns"])
+                    t = pb.TimeState(
+                        available=override.get("available", world["available"]),
+                        now_ns=now_ns,
+                        paused=paused,
+                        running=world["running"],
+                        ended=override.get("ended", world["ended"]),
+                        time_step_ns=override.get("time_step_ns", world["time_step_ns"]),
+                    )
+                    if world.get("pause_target_ns") is not None:
+                        t.pause_target_ns = world["pause_target_ns"]
+                    return pb.GetSnapshotReply(
+                        time=t,
+                        values=[
+                            pb.PeerValues(
+                                peer="Engine",
+                                incarnation="e1",
+                                connected=True,
+                                virtual_time=True,
+                                snapshot=pb.Snapshot(time_ns=now_ns, sequence=idx + 1, values=[pb.Value(i=val)]),
+                            )
+                        ],
+                        consistent=consistent,
+                        settled=settled,
+                    )
+
+            srv = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+            rpc.add_ControlServiceServicer_to_server(Service(), srv)
+            port = srv.add_insecure_port("127.0.0.1:0")
+            srv.start()
+            self.addCleanup(srv.stop, None)
+            return f"127.0.0.1:{port}"
+
+        def _base_world(**overrides):
+            w = {
+                "available": True,
+                "now_ns": 0,
+                "paused": True,
+                "running": True,
+                "ended": False,
+                "time_step_ns": ms(10).ns,
+                "actual_grid_ns": ms(10).ns,
+                "consistent": True,
+                "settled": True,
+                "pause_target_ns": None,
+                "step_requests": [],
+                "step_index": 0,
+                "snap_index": 0,
+                "snap_overrides": {},
+            }
+            w.update(overrides)
+            return w
+
+        # 1. Case A: 10 ms grid, step=10 ms, max_duration=15 ms -> only 1 Step(10 ms), ends at 10 ms, matched=False.
+        w_a = _base_world()
+        with Control(_start_server(w_a)) as c:
+            res = c.step_until(lambda s_obj: s_obj.time.now >= ms(20), step=ms(10), max_duration=ms(15), collect=True)
+            self.assertFalse(res.matched)
+            self.assertEqual(res.steps, 1)
+            self.assertEqual(res.time, ms(10))
+            self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(0), ms(10)])
+            self.assertEqual(w_a["step_requests"], [ms(10).ns])
+            self.assertEqual(c.sim.time().now, ms(10))
+
+        # 2. Non-grid step clamped to largest whole grid multiple in budget: grid=10 ms, step=15 ms, max_duration=35 ms -> 20 ms + 10 ms = 30 ms.
+        w_clamp = _base_world()
+        with Control(_start_server(w_clamp)) as c:
+            res = c.step_until(lambda s_obj: False, step=ms(15), max_duration=ms(35), collect=True)
+            self.assertFalse(res.matched)
+            self.assertEqual(res.steps, 2)
+            self.assertEqual(res.time, ms(30))
+            self.assertEqual(w_clamp["step_requests"], [ms(20).ns, ms(10).ns])
+            self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(0), ms(20), ms(30)])
+
+        # 3. Sub-grid step and max_duration < grid:
+        w_sub = _base_world()
+        with Control(_start_server(w_sub)) as c:
+            res = c.step_until(lambda s_obj: False, step=ms(5), max_duration=ms(15), collect=True)
+            self.assertFalse(res.matched)
+            self.assertEqual(res.steps, 1)
+            self.assertEqual(res.time, ms(10))
+            self.assertEqual(w_sub["step_requests"], [ms(10).ns])
+
+        w_tiny = _base_world()
+        with Control(_start_server(w_tiny)) as c:
+            res = c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(5), collect=True)
+            self.assertFalse(res.matched)
+            self.assertEqual(res.steps, 0)
+            self.assertEqual(res.time, ms(0))
+            self.assertEqual(w_tiny["step_requests"], [])
+
+        # 4. Exact-deadline match (elapsed == max_duration) and initial 0 ms match (steps == 0).
+        w_exact = _base_world()
+        with Control(_start_server(w_exact)) as c:
+            res = c.step_until(lambda s_obj: s_obj.time.now >= ms(20), step=ms(10), max_duration=ms(20), collect=True)
+            self.assertTrue(res.matched)
+            self.assertEqual(res.steps, 2)
+            self.assertEqual(res.time, ms(20))
+            self.assertEqual(w_exact["step_requests"], [ms(10).ns, ms(10).ns])
+
+        w_zero = _base_world()
+        with Control(_start_server(w_zero)) as c:
+            res = c.step_until(lambda s_obj: s_obj.time.now == ms(0), step=ms(10), max_duration=ms(15), collect=True)
+            self.assertTrue(res.matched)
+            self.assertEqual(res.steps, 0)
+            self.assertEqual(res.time, ms(0))
+            self.assertEqual(w_zero["step_requests"], [])
+
+        # 5. Pending pause_target > now respected: now=0, pause_target=10 ms, max_duration=15 ms, grid=10 ms -> 0 steps.
+        w_pt = _base_world(pause_target_ns=ms(10).ns)
+        with Control(_start_server(w_pt)) as c:
+            res = c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(15), collect=True)
+            self.assertFalse(res.matched)
+            self.assertEqual(res.steps, 0)
+            self.assertEqual(w_pt["step_requests"], [])
+
+        # 6. Defensive post-step budget check: even if concurrent actor jumps server past max_duration, never matches or collects.
+        w_jump = _base_world(jump_to_ns=ms(20).ns)
+        with Control(_start_server(w_jump)) as c:
+            seen_times = []
+            res = c.step_until(
+                lambda s_obj: (seen_times.append(s_obj.time.now), s_obj.time.now >= ms(20))[1],
+                step=ms(10),
+                max_duration=ms(15),
+                collect=True,
+            )
+            self.assertFalse(res.matched)
+            self.assertEqual(res.steps, 1)
+            self.assertEqual(res.time, ms(20))
+            self.assertEqual(seen_times, [ms(0)])
+            self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(0)])
+
+        # 7. Grid unavailable (time_step is None): 0-step match & max_duration=0 work; stepping fails closed with 0 Step RPCs.
+        w_nogrid_match = _base_world(time_step_ns=0)
+        with Control(_start_server(w_nogrid_match)) as c:
+            res = c.step_until(lambda s_obj: True, step=ms(10), max_duration=ms(15), collect=True)
+            self.assertTrue(res.matched)
+            self.assertEqual(res.steps, 0)
+            self.assertEqual(w_nogrid_match["step_requests"], [])
+
+        w_nogrid_zero = _base_world(time_step_ns=0)
+        with Control(_start_server(w_nogrid_zero)) as c:
+            res = c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(0), collect=True)
+            self.assertFalse(res.matched)
+            self.assertEqual(res.steps, 0)
+            self.assertEqual(w_nogrid_zero["step_requests"], [])
+
+        for label, extra, expected_reason in (
+            ("no-time-step", {"time_step_ns": 0}, "no-time-step"),
+            ("not-available", {"available": False, "consistent": False, "settled": False, "time_step_ns": 0}, "not-available"),
+            ("not-paused", {"paused": False, "consistent": False, "settled": False, "time_step_ns": 0}, "not-paused"),
+            ("not-running", {"paused": False, "ended": True, "consistent": False, "settled": False, "time_step_ns": 0}, "not-running"),
+        ):
+            w_fc = _base_world(**extra)
+            with Control(_start_server(w_fc)) as c:
+                with self.assertRaises(ControlError, msg=label) as ctx:
+                    c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(15))
+                self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION, msg=label)
+                self.assertEqual(ctx.exception.reason, expected_reason, msg=label)
+                self.assertEqual(w_fc["step_requests"], [], msg=label)
+
+        # 8. Case B1 & B2: step 1 observation is inconsistent or unsettled with matching value -> never passed to predicate, never collected, matched=False.
+        for label, step1_override in (
+            ("B1 inconsistent+unsettled", {"consistent": False, "settled": False, "paused": False, "val": 99}),
+            ("B2 consistent+unsettled", {"consistent": True, "settled": False, "paused": True, "val": 99}),
+        ):
+            w_b = _base_world(snap_overrides={0: {"val": 0}, 1: step1_override})
+            with Control(_start_server(w_b)) as c:
+                seen = []
+                res = c.step_until(
+                    lambda s_obj: (seen.append((s_obj.time.now, s_obj.consistent, s_obj.settled, s_obj.values["Engine"].values["val"])),
+                                   s_obj.values["Engine"].values["val"] >= 1)[1],
+                    step=ms(10),
+                    max_duration=ms(10),
+                    collect=True,
+                )
+                self.assertFalse(res.matched, msg=label)
+                self.assertEqual(res.steps, 1, msg=label)
+                self.assertEqual(seen, [(ms(0), True, True, 0)], msg=label)
+                self.assertEqual(len(res.samples), 1, msg=label)
+                self.assertEqual(res.samples[0].time.now, ms(0), msg=label)
+                self.assertEqual(res.snapshot.consistent, step1_override["consistent"], msg=label)
+                self.assertEqual(res.snapshot.settled, step1_override["settled"], msg=label)
+
+        # 9. Case B3a & B3b: initial snapshot (steps == 0) is inconsistent or unsettled -> never passed to predicate, never collected, matched=False.
+        for label, init_override in (
+            ("B3a init inconsistent+unsettled", {"consistent": False, "settled": False, "paused": False, "val": 99}),
+            ("B3b init consistent+unsettled", {"consistent": True, "settled": False, "paused": True, "val": 99}),
+        ):
+            w_init = _base_world(snap_overrides={0: init_override})
+            with Control(_start_server(w_init)) as c:
+                seen = []
+                res = c.step_until(
+                    lambda s_obj: (seen.append(s_obj), True)[1],
+                    step=ms(10),
+                    max_duration=ms(0),
+                    collect=True,
+                )
+                self.assertFalse(res.matched, msg=label)
+                self.assertEqual(res.steps, 0, msg=label)
+                self.assertEqual(seen, [], msg=label)
+                self.assertEqual(res.samples, [], msg=label)
+
+        # 10. Initial snapshot unsettled, step 1 settled & consistent -> skips snap0, evaluates & matches snap1.
+        w_recover = _base_world(snap_overrides={0: {"consistent": True, "settled": False, "val": 99}, 1: {"consistent": True, "settled": True, "val": 42}})
+        with Control(_start_server(w_recover)) as c:
+            seen = []
+            res = c.step_until(
+                lambda s_obj: (seen.append((s_obj.time.now, s_obj.values["Engine"].values["val"])), s_obj.values["Engine"].values["val"] == 42)[1],
+                step=ms(10),
+                max_duration=ms(10),
+                collect=True,
+            )
+            self.assertTrue(res.matched)
+            self.assertEqual(res.steps, 1)
+            self.assertEqual(res.time, ms(10))
+            self.assertEqual(seen, [(ms(10), 42)])
+            self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(10)])
 
 
 if __name__ == "__main__":
