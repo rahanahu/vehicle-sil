@@ -29,6 +29,7 @@ static_assert(sizeof(vsl_can_chunk_meta) == 32, "unexpected vsl_can_chunk_meta l
 static_assert(sizeof(vsl_can_retention) == 96, "unexpected vsl_can_retention layout");
 static_assert(sizeof(vsl_can_frame_record) == 96, "unexpected vsl_can_frame_record layout");
 static_assert(sizeof(vsl_can_latest_entry) == 192, "unexpected vsl_can_latest_entry layout");
+static_assert(sizeof(vsl_can_query_request) == 10 * sizeof(void*) + 64, "unexpected vsl_can_query_request layout");
 
 thread_local std::string g_last_error;
 
@@ -828,9 +829,10 @@ int32_t vsl_can_log_reader_query(const vsl_can_log_reader* reader, const vsl_can
             cpp_req.before_seq = request->before_seq;
         }
 
-        const bool probe_zero = (request->limit == 0 && request->zero_limit_probe != 0);
-        cpp_req.limit = probe_zero ? 1u : request->limit;
+        cpp_req.limit = request->limit;
         cpp_req.scan_limit_chunks = request->scan_limit_chunks;
+        cpp_req.allow_unbounded = (request->allow_unbounded != 0);
+        cpp_req.zero_limit_probe = (request->zero_limit_probe != 0);
 
         std::shared_lock lock(reader->mutex);
         if (!reader->impl.is_open())
@@ -839,12 +841,6 @@ int32_t vsl_can_log_reader_query(const vsl_can_log_reader* reader, const vsl_can
         }
         CanQueryResult res = reader->impl.query(cpp_req);
         lock.unlock();
-        if (probe_zero)
-        {
-            res.has_more = res.has_more || !res.items.empty();
-            res.items.clear();
-            res.cursor_seq.reset();
-        }
 
         auto owner = std::make_unique<QueryOwner>();
         owner->network_names = std::move(res.can_networks);

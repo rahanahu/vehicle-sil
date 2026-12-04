@@ -27,7 +27,7 @@
 extern "C" {
 #endif
 
-#define VSL_CAN_LOG_C_ABI_VERSION 1u
+#define VSL_CAN_LOG_C_ABI_VERSION 2u
 
 typedef enum vsl_can_log_status {
     VSL_CAN_LOG_OK = 0,
@@ -180,6 +180,8 @@ typedef struct vsl_can_query_request {
     uint8_t has_after_seq;
     uint8_t has_before_seq;
     uint8_t zero_limit_probe;
+    uint8_t allow_unbounded;
+    uint8_t reserved[7];
 } vsl_can_query_request;
 
 typedef struct vsl_can_query_result {

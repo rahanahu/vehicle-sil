@@ -2,7 +2,7 @@
 """Lazy ``ctypes`` binding for the private ``vehicle_sil_can_log_c`` shared library.
 
 Imported ONLY on demand when ``CanLogReader`` executes native ``.canlog`` operations
-(``latest()`` / ``query_native()``) — never at ``import vehicle_sil_control``,
+(``query()`` / ``latest()`` / ``query_native()``) — never at ``import vehicle_sil_control``,
 ``import vehicle_sil_control.can_log``, ``import vehicle_sil_control.timeline``, or
 ``Timeline.load()``, so JSON-only ``Timeline`` workflows run under ``python -S``
 without gRPC and without a compiled native library.
@@ -14,6 +14,7 @@ import contextlib
 import ctypes
 import os
 import pathlib
+import struct
 import sys
 import threading
 from typing import Any, Iterator, Sequence
@@ -25,7 +26,7 @@ elif sys.platform == "darwin":
 else:
     NATIVE_LIB_FILENAME = "libvehicle_sil_can_log_c.so"
 
-VSL_CAN_LOG_C_ABI_VERSION = 1
+VSL_CAN_LOG_C_ABI_VERSION = 2
 
 VSL_CAN_LOG_OK = 0
 VSL_CAN_LOG_ERR_INVALID_ARG = 1
@@ -206,6 +207,8 @@ class _VslCanQueryRequest(ctypes.Structure):
         ("has_after_seq", ctypes.c_uint8),
         ("has_before_seq", ctypes.c_uint8),
         ("zero_limit_probe", ctypes.c_uint8),
+        ("allow_unbounded", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 7),
     ]
 
 
@@ -228,16 +231,34 @@ class _VslCanQueryResult(ctypes.Structure):
     ]
 
 
+_FRAME_RECORD_STRUCT = struct.Struct("=QqIHBBB64s7x")
+_FRAME_RECORD_SIZE = _FRAME_RECORD_STRUCT.size
+
 if ctypes.sizeof(_VslCanFileIdentity) != 32:  # pragma: no cover
     raise AssertionError(f"_VslCanFileIdentity size mismatch: {ctypes.sizeof(_VslCanFileIdentity)}")
 if ctypes.sizeof(_VslCanChunkMeta) != 32:  # pragma: no cover
     raise AssertionError(f"_VslCanChunkMeta size mismatch: {ctypes.sizeof(_VslCanChunkMeta)}")
 if ctypes.sizeof(_VslCanRetention) != 96:  # pragma: no cover
     raise AssertionError(f"_VslCanRetention size mismatch: {ctypes.sizeof(_VslCanRetention)}")
-if ctypes.sizeof(_VslCanFrameRecord) != 96:  # pragma: no cover
-    raise AssertionError(f"_VslCanFrameRecord size mismatch: {ctypes.sizeof(_VslCanFrameRecord)}")
+if ctypes.sizeof(_VslCanFrameRecord) != 96 or _FRAME_RECORD_SIZE != 96:  # pragma: no cover
+    raise AssertionError(
+        f"_VslCanFrameRecord size mismatch: ctypes={ctypes.sizeof(_VslCanFrameRecord)}, struct={_FRAME_RECORD_SIZE}"
+    )
+if (
+    _VslCanFrameRecord.seq.offset != 0
+    or _VslCanFrameRecord.at_ns.offset != 8
+    or _VslCanFrameRecord.id.offset != 16
+    or _VslCanFrameRecord.net_idx.offset != 20
+    or _VslCanFrameRecord.flags.offset != 22
+    or _VslCanFrameRecord.dlc.offset != 23
+    or _VslCanFrameRecord.data_len.offset != 24
+    or _VslCanFrameRecord.data.offset != 25
+):  # pragma: no cover
+    raise AssertionError("_VslCanFrameRecord field offset mismatch")
 if ctypes.sizeof(_VslCanLatestEntry) != 192:  # pragma: no cover
     raise AssertionError(f"_VslCanLatestEntry size mismatch: {ctypes.sizeof(_VslCanLatestEntry)}")
+if ctypes.sizeof(_VslCanQueryRequest) != 10 * ctypes.sizeof(ctypes.c_void_p) + 64:  # pragma: no cover
+    raise AssertionError(f"_VslCanQueryRequest size mismatch: {ctypes.sizeof(_VslCanQueryRequest)}")
 
 
 def _is_sanitizer_build_dir(build_dir: pathlib.Path) -> bool:
@@ -902,7 +923,8 @@ class NativeCanLogReader:
         after_seq: int | None = None,
         before_seq: int | None = None,
         limit: int = 500,
-        scan_limit_chunks: int = 64,
+        scan_limit_chunks: int | None = 64,
+        allow_unbounded: bool = False,
     ) -> tuple[
         dict[str, Any],
         list[str],
@@ -919,14 +941,14 @@ class NativeCanLogReader:
             raise NativeCanLogCallError(
                 VSL_CAN_LOG_ERR_INVALID_ARG, f"limit must be >= 0, got {limit!r}"
             )
-        if (
+        if scan_limit_chunks is not None and (
             not isinstance(scan_limit_chunks, int)
             or isinstance(scan_limit_chunks, bool)
             or scan_limit_chunks < 0
         ):
             raise NativeCanLogCallError(
                 VSL_CAN_LOG_ERR_INVALID_ARG,
-                f"scan_limit_chunks must be >= 0, got {scan_limit_chunks!r}",
+                f"scan_limit_chunks must be >= 0 or None, got {scan_limit_chunks!r}",
             )
         if from_ns is not None and (
             not isinstance(from_ns, int)
@@ -1040,13 +1062,18 @@ class NativeCanLogReader:
             req.has_before_seq = 1
             req.before_seq = before_seq
 
+        req.allow_unbounded = 1 if allow_unbounded else 0
         if limit == 0:
             req.limit = 0
             req.zero_limit_probe = 1
         else:
-            req.limit = min(limit, 2000)
+            req.limit = min(limit, _UINT32_MAX) if allow_unbounded else min(limit, 2000)
             req.zero_limit_probe = 0
-        req.scan_limit_chunks = min(scan_limit_chunks, 256) if scan_limit_chunks > 0 else 0
+        eff_scan = 0 if scan_limit_chunks is None else scan_limit_chunks
+        if allow_unbounded:
+            req.scan_limit_chunks = min(eff_scan, _UINT32_MAX) if eff_scan > 0 else 0
+        else:
+            req.scan_limit_chunks = min(eff_scan, 256) if eff_scan > 0 else 0
 
         with self._borrow_handle() as h:
             c_res = _VslCanQueryResult()
@@ -1059,22 +1086,17 @@ class NativeCanLogReader:
                     (c_res.networks[i].decode("utf-8", errors="replace") if c_res.networks[i] else "")
                     for i in range(int(c_res.network_count))
                 ]
-                raw_items: list[tuple[int, int, int, int, int, int, bytes]] = []
-                for i in range(int(c_res.item_count)):
-                    fr = c_res.items[i]
-                    dlen = int(fr.data_len)
-                    data_bytes = (
-                        bytes(ctypes.string_at(ctypes.addressof(fr.data), dlen)) if dlen > 0 else b""
-                    )
-                    raw_items.append((
-                        int(fr.seq),
-                        int(fr.at_ns),
-                        int(fr.net_idx),
-                        int(fr.id),
-                        int(fr.flags),
-                        int(fr.dlc),
-                        data_bytes,
-                    ))
+                n_items = int(c_res.item_count)
+                if n_items > 0:
+                    raw_buf = ctypes.string_at(c_res.items, n_items * _FRAME_RECORD_SIZE)
+                    raw_items: list[tuple[int, int, int, int, int, int, bytes]] = [
+                        (seq, at_ns, net_idx, cid, flags, dlc, data[:dlen] if dlen else b"")
+                        for seq, at_ns, cid, net_idx, flags, dlc, dlen, data in _FRAME_RECORD_STRUCT.iter_unpack(
+                            raw_buf
+                        )
+                    ]
+                else:
+                    raw_items = []
                 cursor_seq = int(c_res.cursor_seq) if c_res.has_cursor_seq else None
                 return (
                     retention,

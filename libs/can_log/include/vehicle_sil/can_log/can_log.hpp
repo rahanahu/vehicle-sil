@@ -305,6 +305,8 @@ struct CanQueryRequest
     std::optional<std::uint64_t> before_seq{};
     std::uint32_t limit = kDefaultCanQueryLimit;
     std::uint32_t scan_limit_chunks = kDefaultCanScanLimitChunks;
+    bool allow_unbounded = false;
+    bool zero_limit_probe = false;
 };
 
 struct CanQueryResult
