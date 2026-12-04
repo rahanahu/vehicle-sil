@@ -4761,6 +4761,242 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     expect(rows()).toHaveLength(1);
     expect(rows()[0].querySelector('td.id')?.textContent).toContain('0x1F004');
   });
+
+  it('hides stale paging controls, avoids unfiltered bucket reloads, disables paging during debounce, and shows full recording total on unsatisfiable server replay queries', async () => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 65_536,
+      chunk_count: 10,
+      total_frames: 1_200,
+      retained_frames: 1_200,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 1_200,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 1_200_000_000,
+      oldest_ms: 1.0,
+      latest_ms: 1200.0,
+    };
+    const mkItem = (seq: number, id: number, extended: boolean) => ({
+      seq,
+      at_ns: seq * 1_000_000,
+      at_ms: seq,
+      network: 'CAN0',
+      id,
+      id_hex: `0x${id
+        .toString(16)
+        .toUpperCase()
+        .padStart(extended ? 8 : 3, '0')}`,
+      extended,
+      dlc: 2,
+      data: '1122',
+      rtr: false,
+      fd: false,
+      j1939: null,
+    });
+
+    // Open server replay at ?at=600 so both hasOlder and hasNewer are true.
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-unsat', at: '600' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-unsat').flush(
+      JSON.stringify({
+        vehicle_sil_timeline: 2,
+        file: 'simulation.yaml',
+        recorded_to_ms: 1200,
+        scenario: { file: 'scenarios/s.yaml', name: 'Unsat Test', status: 'passed' },
+        variables: [],
+        steps: [],
+        series: [],
+        limits: { dropped: [] },
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: 1_200,
+          retained_frames: 1_200,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 1_200,
+          oldest_ms: 1.0,
+          latest_ms: 1200.0,
+        },
+        can_frames: [],
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/runs/run-unsat/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'CAN0',
+          total_frames: 1_200,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-unsat/can/buckets'))
+      .flush({
+        retention,
+        from_ns: 1_000_000,
+        to_ns: 1_200_000_000,
+        from_ms: 1.0,
+        to_ms: 1200.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-unsat/can/frames') && r.url.includes('direction=forward'),
+      )
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [mkItem(600, 0x01234567, true), mkItem(601, 0x200, false)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 601,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 3,
+        requested_evicted: false,
+      });
+    await settle();
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-unsat/can/frames') && r.url.includes('direction=backward'),
+      )
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [mkItem(599, 0x123, false)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 599,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 3,
+        requested_evicted: false,
+      });
+    await settle();
+    expect(byId('can-load-earlier')).not.toBeNull();
+    expect(byId('can-load-newer')).not.toBeNull();
+
+    // 1. Exact 8-digit filter "01234567" -> fetches filtered frames + filtered buckets (can_id=19088743).
+    const idInput = byId('filter-can-id') as HTMLInputElement;
+    idInput.value = '01234567';
+    idInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    // During debounce in server replay, BOTH paging buttons must be disabled!
+    expect((byId('can-load-earlier') as HTMLButtonElement).disabled).toBe(true);
+    expect((byId('can-load-newer') as HTMLButtonElement).disabled).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-unsat/can/frames') && r.url.includes('can_id=19088743'),
+      )
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [mkItem(600, 0x01234567, true)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 600,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 3,
+        requested_evicted: false,
+      });
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-unsat/can/buckets') && r.url.includes('can_id=19088743'),
+      )
+      .flush({
+        retention,
+        from_ns: 1_000_000,
+        to_ns: 1_200_000_000,
+        from_ms: 1.0,
+        to_ms: 1200.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    await settle();
+
+    // 2. Extend to 9-digit unsatisfiable "012345678":
+    //    - Must NOT fire unfiltered /can/buckets or /can/frames
+    //    - Must hide can-load-earlier & can-load-newer
+    //    - Must display full recording total (1200 件中 0 件), NOT stale subset count (1 件中 0 件)!
+    idInput.value = '012345678';
+    idInput.dispatchEvent(new Event('input'));
+    await vi.advanceTimersByTimeAsync(300);
+    await settle();
+    httpMock.expectNone((r) => r.url.startsWith('api/runs/run-unsat/can/buckets'));
+    httpMock.expectNone((r) => r.url.startsWith('api/runs/run-unsat/can/frames'));
+    expect(byId('can-load-earlier')).toBeNull();
+    expect(byId('can-load-newer')).toBeNull();
+    expect(byId('can-unscanned-empty')).toBeNull();
+    expect(text('can-filtered-empty')).toContain('1200 件中 0 件');
+    expect(text('can-match-count')).toContain('1200 件中 0 件');
+
+    // 3. Clearing filter back to "" must refresh unfiltered /can/buckets and /can/frames!
+    byId('clear-filters')!.click();
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    httpMock
+      .expectOne(
+        (r) => r.url.startsWith('api/runs/run-unsat/can/frames') && !r.url.includes('can_id='),
+      )
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [mkItem(1_200, 0x200, false)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 1_200,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 3,
+        requested_evicted: false,
+      });
+    httpMock
+      .expectOne(
+        (r) => r.url.startsWith('api/runs/run-unsat/can/buckets') && !r.url.includes('can_id='),
+      )
+      .flush({
+        retention,
+        from_ns: 1_000_000,
+        to_ns: 1_200_000_000,
+        from_ms: 1.0,
+        to_ms: 1200.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    await settle();
+  });
 });
 
 describe('buildCanServerQueryPlan & CAN search semantics', () => {

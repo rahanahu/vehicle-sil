@@ -686,12 +686,17 @@ export class CanPage {
 
   /** 絞り込み結果が 0 件のときに表示する母数（ローカル・サーバーともに記録の総件数を表示）。 */
   protected readonly traceEmptyTotalCount = computed(() => {
-    const displayed = this.displayFrames().length;
-    if (displayed > 0) return displayed;
     if (this.isServerReplay()) return this.replayTotalFrames();
     if (this.isQueryBacked()) return this.liveBufferedFrames();
-    return 0;
+    return this.displayFrames().length;
   });
+
+  /** カウントバーの母数（確定 0 件時は記録全体の件数、それ以外は表示中ウィンドウ件数）。 */
+  protected readonly traceCountDenominator = computed(() =>
+    this.filteredFrames().length === 0 && !this.isTraceQueryLoading()
+      ? this.traceEmptyTotalCount()
+      : this.displayFrames().length,
+  );
 
   /** 表示中のフレーム列（サーバーリプレイ / ローカルリプレイ / サーバー履歴 / ライブ 10 Hz スナップショット）。 */
   protected readonly displayFrames = computed<readonly CanFrame[]>(() => {
@@ -705,6 +710,7 @@ export class CanPage {
 
   /** サーバー側に現在の表示ウィンドウより古いフレームが存在し得るか。 */
   protected readonly hasServerOlder = computed(() => {
+    if (this.isFilterUnsatisfiable()) return false;
     if (this.isServerReplay()) return this.queryState().hasOlder;
     if (this.isReplay() || this.externalMonitor() !== null) return false;
     const runId = this.monitor.runId();
@@ -722,7 +728,10 @@ export class CanPage {
 
   /** サーバー履歴表示中に新しい側のページがさらに残っているか。 */
   protected readonly hasServerNewer = computed(
-    () => (this.isScrollback() || this.isServerReplay()) && this.queryState().hasNewer,
+    () =>
+      !this.isFilterUnsatisfiable() &&
+      (this.isScrollback() || this.isServerReplay()) &&
+      this.queryState().hasNewer,
   );
 
   /** クライアント 4,000 件ウィンドウを超える履歴がサーバーに存在し、フィルター時にサーバー検索すべきか。 */
@@ -1321,9 +1330,8 @@ export class CanPage {
       this.clearServerFilterTimer();
       this.queryController.cancel();
       if (unsatisfiable) {
-        if (refreshBuckets) {
-          void this.queryController.loadBuckets(filter);
-        }
+        // 不正入力中に無フィルターの /can/buckets を送らない（有効条件に戻ったときに再取得できるよう保持）
+        this.pendingBucketsRefresh = refreshBuckets;
         return;
       }
       this.pendingBucketsRefresh = refreshBuckets;
@@ -2019,6 +2027,20 @@ export class CanPage {
   }
 
   protected loadNewer(): void {
+    const wasPending = this.serverSearchPending();
+    const shouldRefreshBuckets = this.pendingBucketsRefresh;
+    this.clearServerFilterTimer();
+    if (this.isFilterUnsatisfiable()) return;
+    if (wasPending && (this.isScrollback() || this.isServerReplay())) {
+      const filter = this.serverFilterParams();
+      const predicate = this.clientFramePredicate();
+      this.renderWindow.set(MAX_WINDOW_ROWS);
+      void this.queryController.queryLatest(filter, { predicate });
+      if (shouldRefreshBuckets) {
+        void this.queryController.loadBuckets(filter);
+      }
+      return;
+    }
     if (this.hasServerNewer() && !this.queryState().loading) {
       void this.queryController.loadNewer();
     }
@@ -2119,7 +2141,7 @@ export class CanPage {
       scrolledUp &&
       this.hiddenEarlierCount() === 0 &&
       this.hasServerOlder() &&
-      !this.queryState().loading
+      !this.isTraceQueryLoading()
     ) {
       this.triggerServerLoadOlder();
     }

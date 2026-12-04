@@ -1041,7 +1041,9 @@ class CanQueryControllerImpl implements CanQueryController {
       const nextNewerCursor =
         scan.nextCursor ?? (nextFrames.length > 0 ? nextFrames[nextFrames.length - 1].seq : null);
       const hasNewer = Boolean(
-        last && (last.has_more || last.scan_limited) && nextNewerCursor !== null,
+        last &&
+        (last.has_more || (last.scan_limited && last.cursor_seq !== 0)) &&
+        nextNewerCursor !== null,
       );
       if (trimmedOlder && nextFrames.length > 0) {
         this.olderCursorSeq = nextFrames[0].seq;
@@ -1133,7 +1135,7 @@ class CanQueryControllerImpl implements CanQueryController {
       const forwardLast = forwardScan.lastResponse;
       const forwardHasNewer = Boolean(
         forwardLast &&
-        (forwardLast.has_more || forwardLast.scan_limited) &&
+        (forwardLast.has_more || (forwardLast.scan_limited && forwardLast.cursor_seq !== 0)) &&
         (forwardScan.nextCursor !== null || forwardScan.items.length > 0),
       );
 

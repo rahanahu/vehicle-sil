@@ -762,9 +762,9 @@
             filteredFrames().length === 0 && hasUnscannedTraceRange() && !isTraceQueryLoading()
           ) {
             <ng-container i18n>0 件（未走査の範囲あり）</ng-container>
-          } @else if (filteredFrames().length !== displayFrames().length) {
+          } @else if (filteredFrames().length !== traceCountDenominator()) {
             <ng-container i18n
-              >{{ displayFrames().length }} 件中
+              >{{ traceCountDenominator() }} 件中
               {{ filteredFrames().length }} 件を表示</ng-container
             >
           } @else {
@@ -847,7 +847,10 @@
                 matButton
                 type="button"
                 data-testid="can-load-earlier"
-                [disabled]="queryState().loading"
+                [disabled]="
+                  queryState().loading ||
+                  ((isScrollback() || isServerReplay()) && serverSearchPending())
+                "
                 (click)="loadEarlier()"
                 i18n
               >
@@ -859,7 +862,7 @@
                 matButton
                 type="button"
                 data-testid="can-load-newer"
-                [disabled]="queryState().loading"
+                [disabled]="isTraceQueryLoading()"
                 (click)="loadNewer()"
                 i18n
               >
@@ -966,7 +969,9 @@
                 フィルターを解除
               </button>
             }
-            @if (mode() === 'j1939' && (excludedStdCount() > 0 || isServerReplay())) {
+            @if (
+              mode() === 'j1939' && (excludedStdCount() > 0 || isServerReplay() || isScrollback())
+            ) {
               <button
                 matButton="outlined"
                 type="button"
@@ -1006,7 +1011,9 @@
                 フィルターを解除
               </button>
             }
-            @if (mode() === 'j1939' && (excludedStdCount() > 0 || isServerReplay())) {
+            @if (
+              mode() === 'j1939' && (excludedStdCount() > 0 || isServerReplay() || isScrollback())
+            ) {
               <button
                 matButton="outlined"
                 type="button"

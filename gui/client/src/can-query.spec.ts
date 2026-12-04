@@ -1972,6 +1972,37 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     expect(ctrl.state().frames.map((f) => f.seq)).toEqual([6]);
     expect(ctrl.state().hasNewer).toBe(false);
 
+    // Forward scan_limited with cursor_seq=0 and has_more=false must set hasNewer=false (symmetry with backward).
+    const zeroCursorCtrl = createCanQueryController(
+      {
+        async getCanSummary() {
+          throw new Error('unused');
+        },
+        async getCanBuckets() {
+          throw new Error('unused');
+        },
+        async queryCanFrames() {
+          return {
+            retention,
+            networks: ['CAN0'],
+            items: [],
+            has_more: false,
+            scan_limited: true,
+            cursor_seq: 0,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 1,
+            requested_evicted: false,
+          };
+        },
+      },
+      { pageSize: 2 },
+    );
+    zeroCursorCtrl.setRun('run-zero-cursor');
+    await zeroCursorCtrl.loadNewer();
+    expect(zeroCursorCtrl.state().hasNewer).toBe(false);
+
+    zeroCursorCtrl.dispose();
     ctrl.dispose();
   });
 });
