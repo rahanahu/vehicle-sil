@@ -75,9 +75,7 @@ TEMPLATE_SCHEMAS: dict[str, Path] = {
     "dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
     "project.schema.json": ROOT / "schema" / "project.schema.json",
 }
-# Official user-facing agent skills (canonical source: .agents/skills/<name>/).
-# Copied as real files (no symlinks) into tools archives under skills/ and template archives under .agents/skills/.
-# Repository developer skills (such as agent-prompt-design and run-challenge) are intentionally excluded.
+# Copy only these user skills from skills/. Keep repository task context and archive layout independent.
 USER_SKILLS: tuple[str, ...] = (
     "vehicle-sil-scenarios",
     "vehicle-sil-debug",

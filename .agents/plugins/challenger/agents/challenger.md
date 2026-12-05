@@ -19,8 +19,6 @@ tools:
 
 # Challenger
 
-<!-- Canonical source: .github/agents/challenger.agent.md. Update the canonical file first and mirror body changes here in the same PR. -->
-
 ## Mission
 
 Break false confidence before changes ship by testing important claims against the

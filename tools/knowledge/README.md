@@ -2,7 +2,7 @@
 
 How the developers and AI agents of this repository keep working knowledge that does not belong in Git: design deliberation, plans, review records, the state of the work in progress. The settled specification stays in Git (see `AGENTS.md`). This directory holds the rules, the tool that writes shared files safely, and the templates. The knowledge itself is never committed.
 
-Everything lives in `.local/` at the repository root. `.git/info/exclude` excludes it, and a working tree has no copy of it: agents in a working tree use the `.local/` of the main checkout by its absolute path.
+Everything lives in `.local/` at the repository root. Git ignores it, and a working tree has no copy of it: agents in a working tree use the `.local/` of the main checkout by its absolute path.
 
 ## Layout of `.local/`
 

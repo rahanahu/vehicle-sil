@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
+import sys
 from pathlib import Path
 
 import jsonschema
@@ -21,6 +23,53 @@ from vehicle_sil_gui.source import ListSample, OperationInfo, PeerInfo, TargetIn
 from vehicle_sil_gui.variables import Limits as VariableLimits, Rejected, Variables, Watch, check_watch
 
 REPOSITORY = Path(__file__).resolve().parents[3]
+
+
+def _transport_imports(source: str) -> list[tuple[int, str]]:
+    """Find static imports that would couple the offline contracts to runtime or transport."""
+    denied = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 1:  # sibling of this module within the contracts package
+                continue
+            names = ["." * node.level + (node.module or "")]
+        else:
+            continue
+        for name in names:
+            if (
+                name.partition(".")[0] not in sys.stdlib_module_names | {"pydantic", "pydantic_core"}
+                and name not in {"vehicle_sil_control.protocol", "vehicle_sil_gui.contracts"}
+                and not name.startswith("vehicle_sil_gui.contracts.")
+            ):
+                denied.append((node.lineno, name))
+    return denied
+
+
+def test_contracts_have_no_runtime_or_transport_imports() -> None:
+    root = REPOSITORY / "gui/server/src/vehicle_sil_gui/contracts"
+    files = sorted(root.rglob("*.py"))
+    assert files
+    denied = [
+        f"{path.relative_to(root)}:{line}: {name}"
+        for path in files
+        for line, name in _transport_imports(path.read_text(encoding="utf-8"))
+    ]
+    assert not denied, "\n".join(denied)
+
+
+@pytest.mark.parametrize(("source", "denied"), [
+    ("from .base import ContractModel", []),
+    ("import re, pydantic.types", []),
+    ("from vehicle_sil_control.protocol import EVENTS_FORMAT", []),
+    ("from ..server import route_specs", [(1, "..server")]),
+    ("from vehicle_sil_gui import server", [(1, "vehicle_sil_gui")]),
+    ("import json, aiohttp.web", [(1, "aiohttp.web")]),
+    ("from vehicle_sil_control import Control", [(1, "vehicle_sil_control")]),
+])
+def test_contract_import_boundary_probe(source: str, denied: list[tuple[int, str]]) -> None:
+    assert _transport_imports(source) == denied
 
 
 # ------------------------------------------------------------ Strict coercion & numeric bounds

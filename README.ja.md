@@ -269,7 +269,7 @@ int main(int argc, char** argv)
 
 ## 開発に参加する
 
-vehicle-sil 自体を開発するときは、先に [AGENTS.md](AGENTS.md) を読みます。ドキュメントの管理、コミットメッセージ、検証用スクリプトのルールがあります。ソースコードの構成は [docs/code-map.md](docs/code-map.md) にあります。
+[AGENTS.md](AGENTS.md) に開発時の判断基準とレビューの境界があります。コードと検証の入口は [docs/code-map.md](docs/code-map.md) を参照してください。
 
 ## ライセンス
 

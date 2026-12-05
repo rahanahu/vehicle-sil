@@ -23,3 +23,7 @@ __pycache__/
 /gui/web/.vitest/
 /gui/client/fixtures/**/node_modules/
 .venv/
+
+# Developer working knowledge, not part of a checkout's specification.
+/.local/
+/CLAUDE.local.md

@@ -1797,7 +1797,8 @@ def test_can_queries_isolated_across_run_switch_during_disk_await(
     asyncio.run(scenario())
 
 
-def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
+@pytest.mark.parametrize("check_passes", [True, False], ids=["committed", "discarded"])
+def test_can_live_rpc_isolated_across_run_switch_and_staged_run(check_passes: bool) -> None:
     """Mid-flight live CAN RPC fallback must bind strictly to Run A and never read Run B or staged runs."""
     from vehicle_sil_gui import contracts as C
 
@@ -1956,7 +1957,7 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
                 await run_b.finish()
                 await sock.until(is_ended)
 
-            # Uncommitted staged runs must never be exposed by _find_run_by_id / _can_session_for / REST endpoints.
+            # Uncommitted staged runs must not be visible through any CAN REST endpoint.
             staged_started = asyncio.Event()
             orig_start_run = g.runtime.start_run
 
@@ -1979,19 +1980,64 @@ def test_can_live_rpc_isolated_across_run_switch_and_staged_run() -> None:
             staged_runs = [r for r in g.server.runs._runs if r.session.staged]
             assert len(staged_runs) == 1
             staged_id = staged_runs[0].session.id
-            assert g.server.runs._find_run_by_id(staged_id) is None
-            assert g.server.runs._can_session_for(staged_id) is None
-            for sub in ("summary", "frames", "buckets", "latest"):
-                st_st, body_st = await g.client.get(f"api/runs/{staged_id}/can/{sub}")
-                assert (st_st, body_st["error"]["code"]) == (404, "not-found"), (sub, st_st, body_st)
+            async def assert_unqueryable() -> None:
+                for sub in ("summary", "frames", "buckets", "latest"):
+                    status, body = await g.client.get(f"api/runs/{staged_id}/can/{sub}")
+                    assert (status, body["error"]["code"]) == (404, "not-found"), (sub, status, body)
 
-            run_c.emit("check", check={"result": "passed", "ok": True, "findings": []})
-            st_c, started_c = await staged_task
-            assert st_c == 200 and started_c["run_id"] == staged_id
-            run_c.emit("result", run=staged_id, result={"result": "passed", "ok": True, "findings": []})
-            await run_c.finish()
-            await sock.until(is_ended)
+            await assert_unqueryable()
+            if check_passes:
+                run_c.emit("check", check={"result": "passed", "ok": True, "findings": []})
+                st_c, started_c = await staged_task
+                assert st_c == 200 and started_c["run_id"] == staged_id
+                run_c.emit("result", run=staged_id, result={"result": "passed", "ok": True, "findings": []})
+                await run_c.finish()
+                await sock.until(is_ended)
+            else:
+                run_c.emit("check", check={"result": "failed", "errors": 1, "findings": []})
+                await run_c.finish()
+                status, body = await asyncio.wait_for(staged_task, timeout=scaled(5))
+                assert (status, body["error"]["code"]) == (422, "check-failed")
+                await assert_unqueryable()
             await sock.close()
+
+    asyncio.run(scenario())
+
+
+def test_can_replay_looks_up_retained_run_by_opaque_id() -> None:
+    """For disk playback the retention store, not the live ID format, owns admission."""
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            run_id = "retained-can-recording"
+            timelines = g.server.runs.timelines
+            timeline = timelines.new_file()
+            timeline.write_text(json.dumps({
+                "vehicle_sil_timeline": 2,
+                "vehicle_sil": "0.1.0",
+                "file": "simulation.yaml",
+                "variant": None,
+                "params": [],
+                "time_step_ms": 5,
+                "scenario": None,
+                "recorded_to_ms": 5,
+                "variables": [],
+                "steps": [],
+                "series": [],
+                "lines": [],
+                "findings": [],
+                "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+                "can_frames": [
+                    {"at_ms": 5.0, "network": "CAN_A", "id": 0x111, "extended": False, "rtr": False,
+                     "dlc": 1, "data": "AA"},
+                ],
+            }), encoding="utf-8")
+            assert timelines.finish(run_id, timeline, usable=True, scenario="manual")
+            for op in ("summary", "frames", "buckets", "latest"):
+                status, body = await g.client.get(f"api/runs/{run_id}/can/{op}")
+                assert status == 200 and body["retention"]["total_frames"] == 1, (op, status, body)
+            status, body = await g.client.get(f"api/runs/{run_id}-missing/can/summary")
+            assert (status, body["error"]["code"]) == (404, "not-found")
 
     asyncio.run(scenario())
 

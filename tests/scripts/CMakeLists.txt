@@ -20,6 +20,9 @@ if(VEHICLE_SIL_J1939_CODEGEN_PYTHON)
   add_test(NAME scripts.check_docs
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_check_docs.py)
   set_tests_properties(scripts.check_docs PROPERTIES LABELS unit TIMEOUT 120)
+  add_test(NAME scripts.check_agent_files
+           COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_check_agent_files.py)
+  set_tests_properties(scripts.check_agent_files PROPERTIES LABELS unit TIMEOUT 60)
   add_test(NAME scripts.check_commits
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_check_commits.py)
   set_tests_properties(scripts.check_commits PROPERTIES LABELS unit TIMEOUT 120)

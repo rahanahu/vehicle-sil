@@ -121,7 +121,7 @@ ThreadSanitizer のプリセットのテストは、誤検出とわかってい�
 
 `-DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON` を付けると、vehicle-sil 自身のターゲットの警告をエラーにします。
 
-コミット前の確認には `scripts/verify.py --linux` が使えます（[AGENTS.md](../../AGENTS.md#verification-and-scripts)）。
+コミット前の確認には `scripts/verify.py --linux` が使えます。
 
 ### Windows（MSYS2 UCRT64）
 
@@ -340,7 +340,7 @@ Windows で `VEHICLE_SIL_STATIC=ON` のときは、コピーするランタイ�
 ## 関連するドキュメント
 
 - 最初に試すコマンド → README の「[クイックスタート](../../README.ja.md#クイックスタート)」
-- 検証のスクリプト → [AGENTS.md](../../AGENTS.md)
+- 検証のスクリプト → [code-map-testing.md](../code-map-testing.md)
 - テストのラベルと実行方法 → [code-map.md](../code-map.md)
 - ECU の書き方 → [j1939-guide.md](j1939-guide.md)
 - SIL Kit の固定、パッチ、gRPC、Python の探し方 → [dependencies.md](dependencies.md)

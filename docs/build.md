@@ -121,7 +121,7 @@ The tests of the ThreadSanitizer presets suppress only reports known to be false
 
 `-DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON` turns warnings in vehicle-sil's own targets into errors.
 
-Before you commit, you can check with `scripts/verify.py --linux` (see "Verification and scripts" in [AGENTS.md](../AGENTS.md#verification-and-scripts)).
+Before you commit, you can check with `scripts/verify.py --linux`.
 
 ### Windows (MSYS2 UCRT64)
 
@@ -340,7 +340,7 @@ The prebuilt tools archive contains the same files. You can ship them as they ar
 ## See also
 
 - Commands to try first: "[Quick start](../README.md#quick-start)" in the README
-- Verification scripts: [AGENTS.md](../AGENTS.md)
+- Verification scripts: [code-map-testing.md](code-map-testing.md)
 - Test labels and how to run tests: [code-map.md](code-map.md)
 - Writing ECUs: [j1939-guide.md](j1939-guide.md)
 - SIL Kit pinning, patches, gRPC, how Python is found: [dependencies.md](dependencies.md)

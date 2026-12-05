@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check commits against the rules in AGENTS.md: the message format and the files that must not be committed.
+"""Check Conventional Commit titles and reject local-only or build files.
 
   scripts/check-commits.py                 the staged files (before a commit)
   scripts/check-commits.py --message FILE  one commit message (usable as a commit-msg hook)
@@ -135,8 +135,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         prog="scripts/check-commits.py",
         description="Check the commit message format (Conventional Commits, a blank second line) and that "
-        "no local-only or build files are committed (.local/, CLAUDE.local.md, build/), as AGENTS.md "
-        "describes. Without options, checks the staged files.",
+        "no local-only or build files are committed (.local/, CLAUDE.local.md, build/). "
+        "Without options, checks the staged files.",
         epilog="examples:\n"
         "  scripts/check-commits.py                      # before git commit\n"
         "  scripts/check-commits.py --message .git/COMMIT_EDITMSG\n"
