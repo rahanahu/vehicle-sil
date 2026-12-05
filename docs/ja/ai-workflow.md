@@ -25,7 +25,7 @@
 ```sh
 mkdir -p .claude/skills
 for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
-  ln -s "../../skills/$s" ".claude/skills/$s"
+  ln -s "../../.agents/skills/$s" ".claude/skills/$s"
 done
 ```
 
@@ -46,7 +46,7 @@ for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
 done
 ```
 
-`../../skills/<name>` を指す `.claude/skills/<name>` のシンボリックリンクは更新後もそのまま有効です（リンクが無ければ上の `ln -s` ループを実行してください）。また、`.agents/skills/` 内の別名の独自スキルはそのまま残ります。
+`../../.agents/skills/<name>` を指す `.claude/skills/<name>` のシンボリックリンクは更新後もそのまま有効です（リンクが無ければ上の `ln -s` ループを実行してください）。また、`.agents/skills/` 内の別名の独自スキルはそのまま残ります。
 
 ## 実行手段の使い分け
 

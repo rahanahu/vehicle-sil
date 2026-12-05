@@ -25,7 +25,7 @@ What each distribution includes:
 ```sh
 mkdir -p .claude/skills
 for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
-  ln -s "../../skills/$s" ".claude/skills/$s"
+  ln -s "../../.agents/skills/$s" ".claude/skills/$s"
 done
 ```
 
@@ -46,7 +46,7 @@ for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
 done
 ```
 
-Any `.claude/skills/<name>` symlinks pointing to `../../skills/<name>` follow the updated files automatically (re-run the `ln -s` loop above if links are missing), and custom skills with other names in `.agents/skills/` remain untouched.
+Any `.claude/skills/<name>` symlinks pointing to `../../.agents/skills/<name>` follow the updated files automatically (re-run the `ln -s` loop above if links are missing), and custom skills with other names in `.agents/skills/` remain untouched.
 
 ## Choosing an execution surface
 
