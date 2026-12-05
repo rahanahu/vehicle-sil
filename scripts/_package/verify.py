@@ -281,9 +281,6 @@ def verify_command(args: argparse.Namespace) -> int:
             entries = sorted(p.name for p in skills_dir.iterdir())
             if entries != sorted(common.USER_SKILLS):
                 raise StepFailed(f"{label} contains {entries}, expected exactly {sorted(common.USER_SKILLS)}")
-            for forbidden in ("agent-prompt-design", "run-challenge"):
-                if (skills_dir / forbidden).exists():
-                    raise StepFailed(f"{label} must not include developer skill {forbidden!r}")
             for skill in common.USER_SKILLS:
                 skill_dir = skills_dir / skill
                 if skill_dir.is_symlink() or not (skill_dir / "SKILL.md").is_file() or (skill_dir / "SKILL.md").is_symlink():

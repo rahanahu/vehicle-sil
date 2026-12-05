@@ -43,6 +43,6 @@ When adding an entry to an area page, keep its change guidance and relevant refe
 
 | Document | Details |
 |---|---|
-| [AGENTS.md](../AGENTS.md) | Documentation rules, commits, verification scripts (read it first) |
+| [AGENTS.md](../AGENTS.md) | Developer judgment and review boundaries |
 | [architecture.md](architecture.md) | The overall structure, and what each directory and each target contains |
 | The documents in [internals/](architecture.md#internals) | The internals of the places you change |

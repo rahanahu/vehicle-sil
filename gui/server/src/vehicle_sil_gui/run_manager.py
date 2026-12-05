@@ -340,10 +340,6 @@ class RunManager:
                 return run
         return None
 
-    def _can_session_for(self, run_id: str) -> Session | None:
-        run = self._find_run_by_id(run_id)
-        return run.session if run is not None else None
-
     async def _try_live_can_rpc(
         self,
         run: Run | None,

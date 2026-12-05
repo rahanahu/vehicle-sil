@@ -269,7 +269,7 @@ You can also run several ECUs in one process. This runs without SIL Kit, which m
 
 ## Contributing
 
-To work on vehicle-sil itself, read [AGENTS.md](AGENTS.md) first. It sets the rules for documentation, commit messages and the verification scripts. [docs/code-map.md](docs/code-map.md) describes how the source code is organized.
+[AGENTS.md](AGENTS.md) covers developer judgment and review boundaries. [docs/code-map.md](docs/code-map.md) maps source and verification entry points.
 
 ## License
 

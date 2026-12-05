@@ -1277,7 +1277,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn("SimTime, ms, ns, s, check_config, CheckResult", source)
         self.assertIn('for gui_only in ("aiohttp", "pydantic", "pyyaml"):', source)
 
-    def test_user_skills_frontmatter_and_staging_exclude_developer_skills(self) -> None:
+    def test_user_skills_frontmatter_and_archive_layout(self) -> None:
         import re
         import tarfile
         import zipfile
@@ -1287,7 +1287,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"),
         )
         for skill in pkg_common.USER_SKILLS:
-            src_dir = ROOT / ".agents" / "skills" / skill
+            src_dir = ROOT / "skills" / skill
             src_md = src_dir / "SKILL.md"
             self.assertTrue(src_dir.is_dir())
             self.assertFalse(src_dir.is_symlink())
@@ -1308,8 +1308,6 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                 skills_dir = stage / "skills"
                 self.assertTrue(skills_dir.is_dir())
                 self.assertEqual(sorted(p.name for p in skills_dir.iterdir()), sorted(pkg_common.USER_SKILLS))
-                for forbidden in ("agent-prompt-design", "run-challenge"):
-                    self.assertFalse((skills_dir / forbidden).exists())
                 for skill in pkg_common.USER_SKILLS:
                     dst_dir = skills_dir / skill
                     dst_md = dst_dir / "SKILL.md"
@@ -1319,7 +1317,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                     self.assertEqual([p for p in dst_dir.rglob("*") if p.is_symlink()], [])
                     self.assertEqual(
                         dst_md.read_bytes(),
-                        (ROOT / ".agents" / "skills" / skill / "SKILL.md").read_bytes(),
+                        (ROOT / "skills" / skill / "SKILL.md").read_bytes(),
                     )
                 if windows:
                     top = f"vehicle-sil-tools-{version}-windows-x86_64"
@@ -1338,18 +1336,13 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                         self.assertEqual([m.name for m in members if m.issym() or m.islnk()], [])
                 for skill in pkg_common.USER_SKILLS:
                     self.assertIn(f"{top}/skills/{skill}/SKILL.md", names)
-                for forbidden in ("agent-prompt-design", "run-challenge"):
-                    self.assertFalse(any(f"/skills/{forbidden}" in n for n in names))
+                archive_skills = {n.split("/")[2] for n in names if n.startswith(f"{top}/skills/") and len(n.split("/")) > 3}
+                self.assertEqual(archive_skills, set(pkg_common.USER_SKILLS))
                 readme = (stage / "README.md").read_text(encoding="utf-8")
                 self.assertIn("| `skills/` |", readme)
                 self.assertIn(".agents/skills/", readme)
                 self.assertIn(".claude/skills/", readme)
                 self.assertIn("docs/ai-workflow.md", readme)
-
-        source = read_package_sources()
-        self.assertIn("common.USER_SKILLS", source)
-        self.assertIn("agent-prompt-design", source)
-        self.assertIn("run-challenge", source)
 
     def test_gui_wrappers_enable_utf8_mode_and_clear_cmd_errorlevel(self) -> None:
         self.assertTrue(pkg_templates.SH_WRAPPER.isascii())

@@ -7,7 +7,7 @@
 
 This is an optional aid for a person or an AI agent. It does not judge the design, fails nothing and asks for no
 extra step: a file with "attention" is a hint to look at where the change goes and who else is changing the file
-(AGENTS.md, "Before you change code"), not a request to split it.
+rather than a request to split it.
 
 Signals per source file (.cpp, .hpp, .py, .ts; the recordings and examples of the GUI are left out):
   size      1,500 lines or more at HEAD (--size-lines)

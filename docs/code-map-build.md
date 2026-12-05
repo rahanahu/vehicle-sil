@@ -44,7 +44,7 @@ Disabled by default.
 
 ### `scripts/`
 
-Scripts for development and CI. For the list, see "Verification and scripts" in [AGENTS.md](../AGENTS.md#verification-and-scripts).
+Development and CI scripts document their options with `--help`. Choose what to run using the [test map](code-map-testing.md).
 
 | Test | Covers |
 |---|---|

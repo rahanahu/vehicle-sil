@@ -258,9 +258,6 @@ def test_template_archive(tmp: Path) -> None:
         tpl_skills = sorted(p.name for p in tpl_skills_dir.iterdir())
         check(tpl_skills == sorted(pkg_common.USER_SKILLS),
               f"the template archive bundles exactly USER_SKILLS ({tpl_skills} != {sorted(pkg_common.USER_SKILLS)})")
-        for forbidden in ("agent-prompt-design", "run-challenge"):
-            check(not (tpl_skills_dir / forbidden).exists(),
-                  f"the template archive must not include developer skill {forbidden}")
         for skill in pkg_common.USER_SKILLS:
             skill_md = tpl_skills_dir / skill / "SKILL.md"
             check(skill_md.is_file() and not skill_md.is_symlink(),
@@ -563,7 +560,7 @@ def test_user_skills(tmp: Path) -> None:
     check(pkg_common.USER_SKILLS == ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"),
           f"USER_SKILLS defines the three official user skills ({pkg_common.USER_SKILLS})")
     for skill in pkg_common.USER_SKILLS:
-        src_dir = ROOT / ".agents" / "skills" / skill
+        src_dir = ROOT / "skills" / skill
         src_md = src_dir / "SKILL.md"
         check(src_dir.is_dir() and not src_dir.is_symlink(), f"canonical skill dir exists and is not symlink: {src_dir}")
         check(src_md.is_file() and not src_md.is_symlink(), f"canonical SKILL.md exists and is not symlink: {src_md}")
@@ -589,13 +586,10 @@ def test_user_skills(tmp: Path) -> None:
         got = sorted(p.name for p in skills_dir.iterdir())
         check(got == sorted(pkg_common.USER_SKILLS),
               f"copy_template() stages exactly USER_SKILLS ({got} != {sorted(pkg_common.USER_SKILLS)})")
-        for forbidden in ("agent-prompt-design", "run-challenge"):
-            check(not (skills_dir / forbidden).exists(),
-                  f"copy_template() excludes developer skill {forbidden}")
         for skill in pkg_common.USER_SKILLS:
             dst_dir = skills_dir / skill
             dst_md = dst_dir / "SKILL.md"
-            src_md = ROOT / ".agents" / "skills" / skill / "SKILL.md"
+            src_md = ROOT / "skills" / skill / "SKILL.md"
             check(not dst_dir.is_symlink() and dst_md.is_file() and not dst_md.is_symlink(),
                   f"copy_template() {skill}/SKILL.md is a real file")
             check(dst_md.read_bytes() == src_md.read_bytes(),

@@ -1,4 +1,4 @@
-# Local instructions (not committed; `.git/info/exclude` excludes this file)
+# Local instructions (ignored by Git)
 
 ## Constraints
 
