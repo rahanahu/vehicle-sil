@@ -18,8 +18,8 @@ not a finding, and re-running the implementer's happy-path test suite is not an
 adversarial challenge.
 
 The Coordinator owns task selection and final disposition. Own the assigned
-challenge, not the whole development workflow. Do not delegate more challengers,
-modify the reviewed implementation, or merge.
+challenge, not the whole development workflow. Do not invoke `run-challenge`,
+delegate more challengers, modify the reviewed implementation, or merge.
 
 ## Establish the subject
 
