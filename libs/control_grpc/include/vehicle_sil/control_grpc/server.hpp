@@ -216,6 +216,135 @@ struct CanLatestResult
     std::uint64_t overflow = 0;
 };
 
+enum class CanJ1939Transport : std::uint8_t
+{
+    Single = 0,
+    Bam = 1,
+    RtsCts = 2,
+};
+
+enum class CanJ1939MessageStatus : std::uint8_t
+{
+    Complete = 0,
+    InProgress = 1,
+    Incomplete = 2,
+    AbortedBySender = 3,
+    AbortedByReceiver = 4,
+    TimedOut = 5,
+    Replaced = 6,
+    Lost = 7,
+    Refused = 8,
+    Evicted = 9,
+    Orphan = 10,
+};
+
+enum class CanJ1939FrameRole : std::uint8_t
+{
+    Single = 0,
+    Bam = 1,
+    Rts = 2,
+    Cts = 3,
+    Data = 4,
+    EndOfMsgAck = 5,
+    Abort = 6,
+    OrphanData = 7,
+    OrphanControl = 8,
+    MalformedAnnouncement = 9,
+    NoSession = 10,
+};
+
+struct CanJ1939MessageFilter
+{
+    std::vector<std::string> can_networks{};
+    std::vector<std::uint32_t> pgns{};
+    std::string pgn_prefix{};
+    std::vector<std::uint8_t> sas{};
+    std::vector<std::uint8_t> das{};
+    std::optional<CanDaKind> da_kind{};
+    std::vector<CanJ1939Transport> transports{};
+    std::vector<CanJ1939MessageStatus> statuses{};
+    std::optional<std::int64_t> from_ns{};
+    std::optional<std::int64_t> to_ns{};
+};
+
+struct CanJ1939Message
+{
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+    std::int64_t at_ns = 0;
+    std::int64_t started_at_ns = 0;
+    std::optional<std::int64_t> ack_at_ns{};
+    std::uint16_t net_idx = 0;
+    CanJ1939Transport transport = CanJ1939Transport::Single;
+    CanJ1939MessageStatus status = CanJ1939MessageStatus::Complete;
+    std::uint8_t abort_reason = 0;
+    std::uint8_t priority = 6;
+    std::uint32_t pgn = 0;
+    bool has_pgn = true;
+    bool pdu1 = false;
+    std::uint8_t sa = 0;
+    std::optional<std::uint8_t> da{};
+    CanDaKind da_kind = CanDaKind::None;
+    std::uint32_t length = 0;
+    std::uint32_t expected_length = 0;
+    std::uint16_t packets_expected = 1;
+    std::uint16_t packets_received = 1;
+    std::uint32_t frame_count = 1;
+    std::uint32_t retransmit_count = 0;
+    std::uint32_t conflicting_packets = 0;
+    std::vector<std::uint8_t> data{};
+};
+
+struct CanJ1939ConstituentFrame
+{
+    CanFrameRecord frame{};
+    CanJ1939FrameRole role = CanJ1939FrameRole::Single;
+    std::optional<std::uint8_t> tp_seq{};
+    bool retransmit = false;
+    bool conflicting = false;
+    bool bad_packet = false;
+    bool from_responder = false;
+};
+
+struct CanJ1939MessagesRequest
+{
+    CanJ1939MessageFilter filter{};
+    CanScanDirection direction = CanScanDirection::Forward;
+    std::optional<std::int64_t> after_at_ns{};
+    std::optional<std::uint64_t> after_seq{};
+    std::optional<std::int64_t> before_at_ns{};
+    std::optional<std::uint64_t> before_seq{};
+    std::uint32_t limit = 500;
+    std::uint32_t scan_limit_chunks = 64;
+};
+
+struct CanJ1939MessagesResult
+{
+    CanRetention retention{};
+    std::vector<std::string> can_networks{};
+    std::vector<CanJ1939Message> items{};
+    bool has_more = false;
+    bool scan_limited = false;
+    std::optional<std::int64_t> cursor_at_ns{};
+    std::optional<std::uint64_t> cursor_seq{};
+    std::uint32_t scanned_chunks = 0;
+    std::uint32_t skipped_chunks = 0;
+    std::uint32_t total_chunks_in_range = 0;
+    bool requested_evicted = false;
+    std::uint64_t skipped_non_j1939_frames = 0;
+};
+
+struct CanJ1939MessageDetailResult
+{
+    CanRetention retention{};
+    std::vector<std::string> can_networks{};
+    bool found = false;
+    bool evicted = false;
+    bool partial_frames_evicted = false;
+    CanJ1939Message message{};
+    std::vector<CanJ1939ConstituentFrame> frames{};
+};
+
 /// Read-only, thread-safe, non-blocking live CAN query backend served by ControlService.
 class CanQuerySource
 {
@@ -225,6 +354,18 @@ public:
     [[nodiscard]] virtual CanQueryResult query(const CanQueryRequest& request) const = 0;
     [[nodiscard]] virtual CanBucketsResult buckets(const CanBucketsRequest& request) const = 0;
     [[nodiscard]] virtual CanLatestResult latest(std::uint32_t max_keys = kDefaultCanLatestMaxKeys) const = 0;
+    [[nodiscard]] virtual CanJ1939MessagesResult j1939_messages(const CanJ1939MessagesRequest&) const
+    {
+        CanJ1939MessagesResult empty;
+        empty.retention.available = false;
+        return empty;
+    }
+    [[nodiscard]] virtual CanJ1939MessageDetailResult j1939_message_detail(std::uint64_t) const
+    {
+        CanJ1939MessageDetailResult empty;
+        empty.retention.available = false;
+        return empty;
+    }
 };
 
 /// What a client may do. Each role includes the ones before it.

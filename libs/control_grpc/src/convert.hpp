@@ -568,4 +568,284 @@ inline void to_proto(const control_grpc::CanLatestResult& in, v1::GetCanLatestRe
     out.set_overflow(in.overflow);
 }
 
+inline v1::CanJ1939Transport to_proto_j1939_transport(control_grpc::CanJ1939Transport t) noexcept
+{
+    switch (t)
+    {
+    case control_grpc::CanJ1939Transport::Single: return v1::CAN_J1939_TRANSPORT_SINGLE;
+    case control_grpc::CanJ1939Transport::Bam: return v1::CAN_J1939_TRANSPORT_BAM;
+    case control_grpc::CanJ1939Transport::RtsCts: return v1::CAN_J1939_TRANSPORT_RTS_CTS;
+    }
+    return v1::CAN_J1939_TRANSPORT_UNSPECIFIED;
+}
+
+inline v1::CanJ1939MessageStatus to_proto_j1939_status(control_grpc::CanJ1939MessageStatus st) noexcept
+{
+    switch (st)
+    {
+    case control_grpc::CanJ1939MessageStatus::Complete: return v1::CAN_J1939_MESSAGE_STATUS_COMPLETE;
+    case control_grpc::CanJ1939MessageStatus::InProgress: return v1::CAN_J1939_MESSAGE_STATUS_IN_PROGRESS;
+    case control_grpc::CanJ1939MessageStatus::Incomplete: return v1::CAN_J1939_MESSAGE_STATUS_INCOMPLETE;
+    case control_grpc::CanJ1939MessageStatus::AbortedBySender: return v1::CAN_J1939_MESSAGE_STATUS_ABORTED_BY_SENDER;
+    case control_grpc::CanJ1939MessageStatus::AbortedByReceiver: return v1::CAN_J1939_MESSAGE_STATUS_ABORTED_BY_RECEIVER;
+    case control_grpc::CanJ1939MessageStatus::TimedOut: return v1::CAN_J1939_MESSAGE_STATUS_TIMED_OUT;
+    case control_grpc::CanJ1939MessageStatus::Replaced: return v1::CAN_J1939_MESSAGE_STATUS_REPLACED;
+    case control_grpc::CanJ1939MessageStatus::Lost: return v1::CAN_J1939_MESSAGE_STATUS_LOST;
+    case control_grpc::CanJ1939MessageStatus::Refused: return v1::CAN_J1939_MESSAGE_STATUS_REFUSED;
+    case control_grpc::CanJ1939MessageStatus::Evicted: return v1::CAN_J1939_MESSAGE_STATUS_EVICTED;
+    case control_grpc::CanJ1939MessageStatus::Orphan: return v1::CAN_J1939_MESSAGE_STATUS_ORPHAN;
+    }
+    return v1::CAN_J1939_MESSAGE_STATUS_UNSPECIFIED;
+}
+
+inline v1::CanJ1939FrameRole to_proto_j1939_role(control_grpc::CanJ1939FrameRole r) noexcept
+{
+    switch (r)
+    {
+    case control_grpc::CanJ1939FrameRole::Single: return v1::CAN_J1939_FRAME_ROLE_SINGLE;
+    case control_grpc::CanJ1939FrameRole::Bam: return v1::CAN_J1939_FRAME_ROLE_BAM;
+    case control_grpc::CanJ1939FrameRole::Rts: return v1::CAN_J1939_FRAME_ROLE_RTS;
+    case control_grpc::CanJ1939FrameRole::Cts: return v1::CAN_J1939_FRAME_ROLE_CTS;
+    case control_grpc::CanJ1939FrameRole::Data: return v1::CAN_J1939_FRAME_ROLE_DATA;
+    case control_grpc::CanJ1939FrameRole::EndOfMsgAck: return v1::CAN_J1939_FRAME_ROLE_END_OF_MSG_ACK;
+    case control_grpc::CanJ1939FrameRole::Abort: return v1::CAN_J1939_FRAME_ROLE_ABORT;
+    case control_grpc::CanJ1939FrameRole::OrphanData: return v1::CAN_J1939_FRAME_ROLE_ORPHAN_DATA;
+    case control_grpc::CanJ1939FrameRole::OrphanControl: return v1::CAN_J1939_FRAME_ROLE_ORPHAN_CONTROL;
+    case control_grpc::CanJ1939FrameRole::MalformedAnnouncement: return v1::CAN_J1939_FRAME_ROLE_MALFORMED_ANNOUNCEMENT;
+    case control_grpc::CanJ1939FrameRole::NoSession: return v1::CAN_J1939_FRAME_ROLE_NO_SESSION;
+    }
+    return v1::CAN_J1939_FRAME_ROLE_UNSPECIFIED;
+}
+
+inline const char* da_kind_to_str(control_grpc::CanDaKind k) noexcept
+{
+    switch (k)
+    {
+    case control_grpc::CanDaKind::Specific: return "specific";
+    case control_grpc::CanDaKind::Global: return "global";
+    case control_grpc::CanDaKind::None: return "none";
+    }
+    return "none";
+}
+
+inline bool from_proto(const v1::CanJ1939MessageFilter& in, control_grpc::CanJ1939MessageFilter& out,
+                       std::string& error)
+{
+    out.can_networks.assign(in.networks().begin(), in.networks().end());
+    for (const std::uint32_t pgn : in.pgns())
+    {
+        if (pgn > 0x3FFFFu)
+        {
+            error = "J1939 filter PGN out of 18-bit range: " + std::to_string(pgn);
+            return false;
+        }
+        out.pgns.push_back(pgn);
+    }
+    out.pgn_prefix = in.pgn_prefix();
+    for (const std::uint32_t sa : in.sas())
+    {
+        if (sa > 0xFFu)
+        {
+            error = "J1939 filter SA out of 8-bit range: " + std::to_string(sa);
+            return false;
+        }
+        out.sas.push_back(static_cast<std::uint8_t>(sa));
+    }
+    for (const std::uint32_t da : in.das())
+    {
+        if (da > 0xFFu)
+        {
+            error = "J1939 filter DA out of 8-bit range: " + std::to_string(da);
+            return false;
+        }
+        out.das.push_back(static_cast<std::uint8_t>(da));
+    }
+    if (!in.da_kind().empty())
+    {
+        if (in.da_kind() == "specific")
+        {
+            out.da_kind = control_grpc::CanDaKind::Specific;
+        }
+        else if (in.da_kind() == "global")
+        {
+            out.da_kind = control_grpc::CanDaKind::Global;
+        }
+        else if (in.da_kind() == "none")
+        {
+            out.da_kind = control_grpc::CanDaKind::None;
+        }
+        else
+        {
+            error = "J1939 filter da_kind must be 'specific', 'global', or 'none', not '" + in.da_kind() + "'";
+            return false;
+        }
+    }
+    for (const int t : in.transports())
+    {
+        switch (static_cast<v1::CanJ1939Transport>(t))
+        {
+        case v1::CAN_J1939_TRANSPORT_SINGLE: out.transports.push_back(control_grpc::CanJ1939Transport::Single); break;
+        case v1::CAN_J1939_TRANSPORT_BAM: out.transports.push_back(control_grpc::CanJ1939Transport::Bam); break;
+        case v1::CAN_J1939_TRANSPORT_RTS_CTS: out.transports.push_back(control_grpc::CanJ1939Transport::RtsCts); break;
+        default: error = "J1939 filter contains invalid transport enum value"; return false;
+        }
+    }
+    for (const int st : in.statuses())
+    {
+        switch (static_cast<v1::CanJ1939MessageStatus>(st))
+        {
+        case v1::CAN_J1939_MESSAGE_STATUS_COMPLETE:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::Complete);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_IN_PROGRESS:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::InProgress);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_INCOMPLETE:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::Incomplete);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_ABORTED_BY_SENDER:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::AbortedBySender);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_ABORTED_BY_RECEIVER:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::AbortedByReceiver);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_TIMED_OUT:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::TimedOut);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_REPLACED:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::Replaced);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_LOST:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::Lost);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_REFUSED:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::Refused);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_EVICTED:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::Evicted);
+            break;
+        case v1::CAN_J1939_MESSAGE_STATUS_ORPHAN:
+            out.statuses.push_back(control_grpc::CanJ1939MessageStatus::Orphan);
+            break;
+        default: error = "J1939 filter contains invalid status enum value"; return false;
+        }
+    }
+    if (in.has_from_ns())
+    {
+        out.from_ns = in.from_ns();
+    }
+    if (in.has_to_ns())
+    {
+        out.to_ns = in.to_ns();
+    }
+    return true;
+}
+
+inline void to_proto(const control_grpc::CanJ1939Message& in, v1::CanJ1939Message& out)
+{
+    out.set_first_seq(in.first_seq);
+    out.set_last_seq(in.last_seq);
+    out.set_at_ns(in.at_ns);
+    out.set_started_at_ns(in.started_at_ns);
+    if (in.ack_at_ns)
+    {
+        out.set_ack_at_ns(*in.ack_at_ns);
+    }
+    out.set_net_idx(in.net_idx);
+    out.set_transport(to_proto_j1939_transport(in.transport));
+    out.set_status(to_proto_j1939_status(in.status));
+    out.set_abort_reason(in.abort_reason);
+    out.set_priority(in.priority);
+    if (in.has_pgn)
+    {
+        out.set_pgn(in.pgn);
+    }
+    out.set_pdu1(in.pdu1);
+    out.set_sa(in.sa);
+    if (in.da)
+    {
+        out.set_da(*in.da);
+    }
+    out.set_da_kind(da_kind_to_str(in.da_kind));
+    out.set_length(in.length);
+    out.set_expected_length(in.expected_length);
+    out.set_packets_expected(in.packets_expected);
+    out.set_packets_received(in.packets_received);
+    out.set_frame_count(in.frame_count);
+    out.set_retransmit_count(in.retransmit_count);
+    out.set_conflicting_packets(in.conflicting_packets);
+    if (!in.data.empty())
+    {
+        out.set_data(reinterpret_cast<const char*>(in.data.data()), in.data.size());
+    }
+}
+
+inline void to_proto(const control_grpc::CanJ1939MessagesResult& in, v1::QueryCanJ1939MessagesReply& out)
+{
+    to_proto(in.retention, *out.mutable_retention());
+    for (const std::string& net : in.can_networks)
+    {
+        out.add_networks(net);
+    }
+    for (const auto& m : in.items)
+    {
+        to_proto(m, *out.add_items());
+    }
+    out.set_has_more(in.has_more);
+    out.set_scan_limited(in.scan_limited);
+    if (in.cursor_at_ns)
+    {
+        out.set_cursor_at_ns(*in.cursor_at_ns);
+    }
+    if (in.cursor_seq)
+    {
+        out.set_cursor_seq(*in.cursor_seq);
+    }
+    out.set_scanned_chunks(in.scanned_chunks);
+    out.set_skipped_chunks(in.skipped_chunks);
+    out.set_total_chunks_in_range(in.total_chunks_in_range);
+    out.set_requested_evicted(in.requested_evicted);
+    out.set_skipped_non_j1939_frames(in.skipped_non_j1939_frames);
+}
+
+inline void to_proto(const control_grpc::CanJ1939MessageDetailResult& in, v1::GetCanJ1939MessageDetailReply& out)
+{
+    to_proto(in.retention, *out.mutable_retention());
+    for (const std::string& net : in.can_networks)
+    {
+        out.add_networks(net);
+    }
+    out.set_found(in.found);
+    out.set_evicted(in.evicted);
+    out.set_partial_frames_evicted(in.partial_frames_evicted);
+    if (in.found)
+    {
+        to_proto(in.message, *out.mutable_message());
+    }
+    for (const auto& cf : in.frames)
+    {
+        auto* p = out.add_frames();
+        auto* f = p->mutable_frame();
+        f->set_seq(cf.frame.seq);
+        f->set_at_ns(cf.frame.at_ns);
+        f->set_net_idx(cf.frame.net_idx);
+        f->set_id(cf.frame.id);
+        f->set_flags(cf.frame.flags);
+        f->set_dlc(cf.frame.dlc);
+        if (cf.frame.data_len > 0)
+        {
+            f->set_data(reinterpret_cast<const char*>(cf.frame.data.data()), cf.frame.data_len);
+        }
+        p->set_role(to_proto_j1939_role(cf.role));
+        if (cf.tp_seq)
+        {
+            p->set_tp_seq(*cf.tp_seq);
+        }
+        p->set_retransmit(cf.retransmit);
+        p->set_conflicting(cf.conflicting);
+        p->set_bad_packet(cf.bad_packet);
+        p->set_from_responder(cf.from_responder);
+    }
+}
+
 } // namespace vehicle_sil::control_grpc::detail

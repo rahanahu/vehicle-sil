@@ -1293,7 +1293,7 @@ TEST_CASE(query_allow_unbounded_zero_limit_probe_ring_cap_and_corrupt_record)
 TEST_CASE(c_api_v3_not_found_buckets_stats_and_diff_parity)
 {
     TempDirGuard tmp{unique_temp_dir("v3_agg_diff")};
-    CHECK_EQ(vsl_can_log_c_abi_version(), 3u);
+    CHECK_EQ(vsl_can_log_c_abi_version(), 4u);
 
     // 1. VSL_CAN_LOG_ERR_NOT_FOUND vs VSL_CAN_LOG_ERR_IO (missing file vs directory)
     {

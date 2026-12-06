@@ -18,6 +18,7 @@
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/j1939/types.hpp"
 
+#include <bitset>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +39,36 @@ struct SniffFrame
     Address source = kNullAddress;
     Address destination = kGlobalAddress;
     std::span<const std::uint8_t> data{}; ///< Read during the call only.
+    std::uint64_t tag = 0; ///< Optional caller-assigned opaque frame tag (e.g. raw log sequence number).
+};
+
+/// Role of a TP.CM / TP.DT frame observed by TransferSniffer during feed().
+enum class SniffFrameRole : std::uint8_t
+{
+    Rts,
+    Bam,
+    Cts,
+    Data,
+    EndOfMsgAck,
+    Abort,
+    OrphanData,
+    OrphanControl,
+    MalformedAnnouncement,
+    NoSession,
+    IgnoredAnnouncement,
+};
+
+/// Synchronous frame-association event emitted by TransferSniffer::feed() (zero heap allocations).
+struct SniffFrameEvent
+{
+    std::uint64_t session_id = 0; ///< 0 when not bound to a followed session (Orphan*, MalformedAnnouncement, NoSession).
+    std::uint64_t tag = 0;        ///< Caller tag of the associated frame (original RTS tag when promoted from waiting).
+    SniffFrameRole role = SniffFrameRole::Data;
+    std::uint8_t tp_seq = 0;      ///< Packet sequence number for Data/OrphanData; 0 otherwise.
+    bool retransmit = false;      ///< Repeated Data packet, or CTS requesting already-seen packets.
+    bool conflicting = false;     ///< Repeated Data packet whose bytes differed from the first seen.
+    bool bad_packet = false;      ///< Malformed or out-of-range Data/TP.CM packet.
+    bool from_responder = false;  ///< True for receiver -> sender control frames (CTS, EndOfMsgAck, AbortedByReceiver).
 };
 
 /// How a followed transfer ended.
@@ -92,6 +123,17 @@ struct SniffedTransfer
     std::uint32_t conflicting_packets = 0;
     /// Completed: the message (`length` bytes), valid during the handler call only. Else empty.
     std::span<const std::uint8_t> data{};
+    /// Monotonic 1-based identifier of the followed transfer session within this sniffer.
+    std::uint64_t session_id = 0;
+    /// True for a broadcast (BAM) transfer, false for a connection (RTS/CTS).
+    bool broadcast = false;
+    /// Announced number of data packets (TP.CM byte 3).
+    std::uint16_t packets = 0;
+    /// Number of distinct valid data packets observed for this transfer.
+    std::uint16_t packets_seen = 0;
+    /// Timestamp of the receiver's End of Message Acknowledgement when observed, distinct from `time`
+    /// (the last needed data packet's time) and `noticed`. Empty for broadcasts and unacknowledged transfers.
+    std::optional<SimTime> acknowledged_at{};
 
     /// The transfer as a Message. For a Completed transfer whose conflicting_packets is 0 it has
     /// the fields of the message the receiving node of this repository's engine gets for the
@@ -100,6 +142,25 @@ struct SniffedTransfer
     /// Code that reads a Message from a node's handler can read this one. `data` stays valid
     /// during the handler call only.
     [[nodiscard]] Message message() const noexcept { return Message{pgn, priority, source, destination, time, data}; }
+};
+
+/// Read-only view of an in-progress transfer currently followed by TransferSniffer.
+struct ActiveTransfer
+{
+    std::uint64_t session_id = 0;
+    bool broadcast = false;
+    Pgn pgn{};
+    Priority priority = kDefaultPriority;
+    Address source = kNullAddress;
+    Address destination = kGlobalAddress;
+    std::uint16_t length = 0;
+    std::uint16_t packets = 0;
+    std::uint16_t packets_seen = 0;
+    std::uint32_t conflicting_packets = 0;
+    SimTime started{};
+    SimTime last{};
+    SimTime last_data{};
+    std::optional<SimTime> acknowledged_at{};
 };
 
 /// When a connection (RTS/CTS) counts as complete.
@@ -238,6 +299,60 @@ class TransferSniffer
 {
 public:
     using Handler = std::function<void(const SniffedTransfer&)>;
+    using FrameEventHandler = std::function<void(const SniffFrameEvent&)>;
+
+    /// Compact, copyable state snapshot of TransferSniffer for chunk-boundary checkpointing.
+    struct Checkpoint
+    {
+        struct AnnouncementSnapshot
+        {
+            Address source = kNullAddress;
+            Address destination = kGlobalAddress;
+            Priority priority = kDefaultPriority;
+            std::uint32_t raw_pgn = 0;
+            std::uint16_t length = 0;
+            std::uint16_t packets = 0;
+            SimTime time{};
+            std::uint64_t tag = 0;
+        };
+
+        struct SessionSnapshot
+        {
+            std::uint64_t id = 0;
+            bool broadcast = false;
+            bool ignored = false;
+            bool acknowledged = false;
+            bool has_ack_time = false;
+            bool settled = false;
+            std::uint16_t unanswered = 0;
+            AnnouncementSnapshot waiting{};
+            Address source = kNullAddress;
+            Address destination = kGlobalAddress;
+            Priority priority = kDefaultPriority;
+            std::uint32_t raw_pgn = 0;
+            std::uint32_t ignored_pgn = 0;
+            std::uint16_t length = 0;
+            std::uint16_t packets = 0;
+            std::uint16_t seen = 0;
+            std::uint16_t next = 1;
+            std::uint16_t highest = 0;
+            std::uint16_t requested_end = 0;
+            std::uint32_t conflicts = 0;
+            SimTime started{};
+            SimTime last{};
+            SimTime last_data{};
+            SimTime completed_at{};
+            SimTime acknowledged_at{};
+            std::bitset<256> have{};
+            std::bitset<256> latest{};
+            std::vector<std::uint8_t> buffer{};
+        };
+
+        SimTime now{};
+        bool started = false;
+        std::uint64_t next_session_id = 1;
+        std::vector<SessionSnapshot> sessions{};
+    };
 
     /// Throws std::invalid_argument if sessions is 0, timeout or broadcast_timeout is not
     /// positive, or grace is negative. An empty timeout or broadcast_timeout is first taken
@@ -254,6 +369,12 @@ public:
     /// passes the exception on; if several calls threw, the first one. Nothing is left for the
     /// next call, so do not feed the frame again.
     void on_transfer_end(Handler handler);
+
+    /// Sets an optional synchronous observer called during feed() for each TP.CM / TP.DT frame
+    /// to report session association, role, retransmission, conflict, and orphan classification.
+    /// Zero heap allocations during feed()/advance(). The same re-entrancy rules as
+    /// on_transfer_end() apply.
+    void on_frame_event(FrameEventHandler handler);
 
     /// One frame of the bus. Frames other than TP.CM and TP.DT only move the time on.
     void feed(const SniffFrame& frame);
@@ -279,6 +400,18 @@ public:
     /// the handler throws leaves this function when it is done).
     std::size_t end_transfers_of(Address address, SimTime time);
 
+    /// Visits every currently active (in-progress) transfer in ascending session_id order without
+    /// mutating state or advancing time. Zero heap allocations.
+    void for_each_active(const std::function<void(const ActiveTransfer&)>& fn) const;
+
+    /// Captures a compact snapshot of active sessions and sniffer clock for later restore().
+    [[nodiscard]] Checkpoint checkpoint() const;
+
+    /// Restores sniffer clock and active sessions from a previously captured Checkpoint (does not
+    /// touch registered handlers or options). Throws std::invalid_argument if the checkpoint has
+    /// more active sessions than options().sessions.
+    void restore(const Checkpoint& state);
+
     /// The transfers followed right now.
     [[nodiscard]] std::size_t active() const noexcept { return active_; }
     [[nodiscard]] const SnifferStatistics& statistics() const noexcept { return statistics_; }
@@ -290,6 +423,7 @@ private:
 
     [[nodiscard]] Session* find(Address source, Address destination) noexcept;
     void check_not_in_handler(const char* what) const;
+    void emit_frame_event(const SniffFrameEvent& event);
     void move_time(SimTime time);
     [[nodiscard]] bool expired(const Session& session, SimTime time) const noexcept;
     void time_out(Session& session);
@@ -310,8 +444,10 @@ private:
     SnifferOptions options_;
     std::vector<Session> sessions_;
     Handler handler_;
+    FrameEventHandler frame_event_handler_;
     SnifferStatistics statistics_;
     std::size_t active_ = 0;
+    std::uint64_t next_session_id_ = 1;
     SimTime now_{};
     bool started_ = false; ///< a time was seen
     bool in_handler_ = false;

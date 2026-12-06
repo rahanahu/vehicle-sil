@@ -7,7 +7,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_can_log_tests
   SOURCES
     test_can_log_lifetime.cpp
     test_can_log_c_api.cpp
-  LINK vehicle_sil::can_log vehicle_sil::can_log_c)
+    test_j1939_messages.cpp
+  LINK vehicle_sil::can_log vehicle_sil::can_log_j1939 vehicle_sil::can_log_c)
 
 # Python ctypes CanLogReader + C ABI integration unit tests (skipped in sanitizer presets because
 # plain Python does not preload ASan/TSan runtimes; C++ test_can_log_c_api covers ASan/UBSan/TSan).
@@ -39,11 +40,19 @@ endif()
 add_test(NAME can_log.no_silkit_boundary
          COMMAND ${CMAKE_COMMAND} -DDIR=${PROJECT_SOURCE_DIR}/libs/can_log
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckNoSilKit.cmake)
-# ... and depends on no upper or sibling protocol/runtime layer (scenario, config, control, gRPC,
-# launch, runner, process, ecu, can, j1939).
+# ... core can_log.{hpp,cpp} depends on no upper or sibling protocol/runtime layer (scenario,
+# config, control, gRPC, launch, runner, process, ecu, can, j1939).
 add_test(NAME can_log.includes_no_upper_layers
-         COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DDIR=libs/can_log
+         COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
+                 -DFILES=libs/can_log/include/vehicle_sil/can_log/can_log.hpp,libs/can_log/src/can_log.cpp,libs/can_log/include/vehicle_sil/can_log/c_api.h
                  -DFORBIDDEN_PREFIXES=vehicle_sil/scenario/,vehicle_sil/config/,vehicle_sil/control/,vehicle_sil/control_grpc/,vehicle_sil/launch/,vehicle_sil/runner/,vehicle_sil/process/,vehicle_sil/ecu/,vehicle_sil/can/,vehicle_sil/j1939/
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
-set_tests_properties(can_log.no_silkit_boundary can_log.includes_no_upper_layers
+# ... and j1939_messages.{hpp,cpp} + c_api.cpp may use ONLY TransferSniffer + value types
+# (no j1939/network, listener, node, can/port, step, scenario, config, control, launch, runner, process, ecu).
+add_test(NAME can_log.j1939_no_network_boundary
+         COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
+                 -DFILES=libs/can_log/include/vehicle_sil/can_log/j1939_messages.hpp,libs/can_log/src/j1939_messages.cpp,libs/can_log/src/c_api.cpp
+                 -DFORBIDDEN_PREFIXES=vehicle_sil/scenario/,vehicle_sil/config/,vehicle_sil/control/,vehicle_sil/control_grpc/,vehicle_sil/launch/,vehicle_sil/runner/,vehicle_sil/process/,vehicle_sil/ecu/,vehicle_sil/step/,vehicle_sil/j1939/network.hpp,vehicle_sil/j1939/listener.hpp,vehicle_sil/j1939/observer.hpp,vehicle_sil/j1939/toolbox.hpp,vehicle_sil/can/port.hpp,vehicle_sil/can/host.hpp,vehicle_sil/can/raw_channel.hpp
+                 -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
+set_tests_properties(can_log.no_silkit_boundary can_log.includes_no_upper_layers can_log.j1939_no_network_boundary
                      PROPERTIES LABELS "unit;can_log" TIMEOUT 60)

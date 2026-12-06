@@ -61,7 +61,7 @@ target_link_libraries(vehicle_sil_launch_lib PRIVATE rapidyaml)
 # that is asked for a control server has none to make (control_server_none.cpp).
 if(TARGET vehicle_sil::control_grpc)
   target_sources(vehicle_sil_launch_lib PRIVATE src/endpoints/control_server.cpp)
-  target_link_libraries(vehicle_sil_launch_lib PRIVATE vehicle_sil::control_grpc)
+  target_link_libraries(vehicle_sil_launch_lib PRIVATE vehicle_sil::control_grpc vehicle_sil::can_log_j1939)
 else()
   target_sources(vehicle_sil_launch_lib PRIVATE src/endpoints/control_server_none.cpp)
 endif()

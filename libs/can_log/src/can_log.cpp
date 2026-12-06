@@ -3257,10 +3257,40 @@ CanSummaryResult CanLogFileReader::summary() const
     return out;
 }
 
+std::span<const std::uint8_t> CanLogFileReader::read_chunk_payload(std::size_t chunk_index,
+                                                                   std::vector<std::uint8_t>& scratch) const
+{
+    if (!open_)
+    {
+        throw std::runtime_error("CAN log reader is not open");
+    }
+    if (chunk_index >= chunk_index_.size())
+    {
+        throw std::out_of_range("CAN log chunk index out of range");
+    }
+    const CanChunkHeader& hdr = chunk_index_[chunk_index];
+    scratch.resize(hdr.payload_size);
+    if (hdr.payload_size == 0)
+    {
+        return {};
+    }
+    if (hdr.file_offset > std::numeric_limits<std::uint64_t>::max() - kCanLogChunkHeaderBytes ||
+        !pread_exact(native_handle_, hdr.file_offset + kCanLogChunkHeaderBytes, scratch.data(), hdr.payload_size))
+    {
+        throw std::runtime_error("failed to read CAN log chunk payload at offset " + std::to_string(hdr.file_offset));
+    }
+    if (can_log_crc32(scratch) != hdr.payload_crc32)
+    {
+        throw std::runtime_error("corrupt CAN log chunk payload (CRC-32 mismatch) at offset " +
+                                 std::to_string(hdr.file_offset));
+    }
+    return scratch;
+}
+
 namespace {
 
-std::span<const std::uint8_t> read_chunk_payload(std::intptr_t handle, const CanChunkHeader& hdr,
-                                                 std::vector<std::uint8_t>& scratch)
+std::span<const std::uint8_t> read_chunk_payload_raw(std::intptr_t handle, const CanChunkHeader& hdr,
+                                                     std::vector<std::uint8_t>& scratch)
 {
     scratch.resize(hdr.payload_size);
     if (hdr.payload_size == 0)
@@ -3421,7 +3451,7 @@ CanQueryResult CanLogFileReader::query(const CanQueryRequest& request) const
         retention_, networks_, chunk_index_.size(),
         [this](std::size_t ci) -> const CanChunkHeader& { return chunk_index_[ci]; },
         [this, handle](std::size_t ci, std::vector<std::uint8_t>& scratch) -> std::span<const std::uint8_t> {
-            return read_chunk_payload(handle, chunk_index_[ci], scratch);
+            return read_chunk_payload_raw(handle, chunk_index_[ci], scratch);
         },
         request);
 }
@@ -3439,7 +3469,7 @@ CanBucketsResult CanLogFileReader::buckets(const CanBucketsRequest& request) con
         retention_, networks_, chunk_index_.size(),
         [this](std::size_t ci) -> const CanChunkHeader& { return chunk_index_[ci]; },
         [this, handle](std::size_t ci, std::vector<std::uint8_t>& scratch) -> std::span<const std::uint8_t> {
-            return read_chunk_payload(handle, chunk_index_[ci], scratch);
+            return read_chunk_payload_raw(handle, chunk_index_[ci], scratch);
         },
         request);
 }
@@ -3461,7 +3491,7 @@ CanLatestResult CanLogFileReader::latest(std::size_t max_keys) const
         retention_, networks_, chunk_index_.size(),
         [this](std::size_t ci) -> const CanChunkHeader& { return chunk_index_[ci]; },
         [this, handle](std::size_t ci, std::vector<std::uint8_t>& scratch) -> std::span<const std::uint8_t> {
-            return read_chunk_payload(handle, chunk_index_[ci], scratch);
+            return read_chunk_payload_raw(handle, chunk_index_[ci], scratch);
         },
         max_keys);
 }
@@ -3501,7 +3531,7 @@ CanStatsResult CanLogFileReader::stats() const
     for (std::size_t ci = 0; ci < chunk_index_.size(); ++ci)
     {
         const CanChunkHeader& hdr = chunk_index_[ci];
-        const std::span<const std::uint8_t> payload = read_chunk_payload(handle, hdr, scratch);
+        const std::span<const std::uint8_t> payload = read_chunk_payload_raw(handle, hdr, scratch);
         ++out.scanned_chunks;
 
         std::size_t off = 0;
@@ -3894,8 +3924,8 @@ CanDiffResult diff_can_logs(const CanLogFileReader& before, const CanLogFileRead
                 ha.payload_size == hb.payload_size && ha.payload_crc32 == hb.payload_crc32 &&
                 ha.min_at_ns == hb.min_at_ns && ha.max_at_ns == hb.max_at_ns)
             {
-                const std::span<const std::uint8_t> pa = read_chunk_payload(handle_a, ha, scratch_a);
-                const std::span<const std::uint8_t> pb = read_chunk_payload(handle_b, hb, scratch_b);
+                const std::span<const std::uint8_t> pa = read_chunk_payload_raw(handle_a, ha, scratch_a);
+                const std::span<const std::uint8_t> pb = read_chunk_payload_raw(handle_b, hb, scratch_b);
                 if (pa.size() == pb.size() && (pa.empty() || std::memcmp(pa.data(), pb.data(), pa.size()) == 0))
                 {
                     ++res.fast_skipped_chunks;
@@ -3933,7 +3963,7 @@ CanDiffResult diff_can_logs(const CanLogFileReader& before, const CanLogFileRead
         if (take_a)
         {
             const CanChunkHeader& ha = before.chunk_index_[chunks_a[ia]];
-            const std::span<const std::uint8_t> pa = read_chunk_payload(handle_a, ha, scratch_a);
+            const std::span<const std::uint8_t> pa = read_chunk_payload_raw(handle_a, ha, scratch_a);
             ++res.scanned_chunks_before;
             ingest_payload(ha, pa, map_a, +1);
             ++ia;
@@ -3941,7 +3971,7 @@ CanDiffResult diff_can_logs(const CanLogFileReader& before, const CanLogFileRead
         else
         {
             const CanChunkHeader& hb = after.chunk_index_[chunks_b[ib]];
-            const std::span<const std::uint8_t> pb = read_chunk_payload(handle_b, hb, scratch_b);
+            const std::span<const std::uint8_t> pb = read_chunk_payload_raw(handle_b, hb, scratch_b);
             ++res.scanned_chunks_after;
             ingest_payload(hb, pb, map_b, -1);
             ++ib;

@@ -109,6 +109,8 @@ const std::map<std::string, Expected>& expected()
         {"/vehicle_sil.control.v1.ControlService/QueryCanFrames", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/GetCanBuckets", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/GetCanLatest", {Role::Viewer, false}},
+        {"/vehicle_sil.control.v1.ControlService/QueryCanJ1939Messages", {Role::Viewer, false}},
+        {"/vehicle_sil.control.v1.ControlService/GetCanJ1939MessageDetail", {Role::Viewer, false}},
     };
     return table;
 }
@@ -215,6 +217,17 @@ std::map<std::string, Call> calls()
     m[p + "QueryCanFrames"] = unary<v1::QueryCanFramesRequest, v1::QueryCanFramesReply>(&S::QueryCanFrames);
     m[p + "GetCanBuckets"] = unary<v1::GetCanBucketsRequest, v1::GetCanBucketsReply>(&S::GetCanBuckets);
     m[p + "GetCanLatest"] = unary<v1::GetCanLatestRequest, v1::GetCanLatestReply>(&S::GetCanLatest);
+    m[p + "QueryCanJ1939Messages"] =
+        unary<v1::QueryCanJ1939MessagesRequest, v1::QueryCanJ1939MessagesReply>(&S::QueryCanJ1939Messages);
+    m[p + "GetCanJ1939MessageDetail"] = [](grpc::Channel& channel, Caller c) {
+        auto stub = v1::ControlService::NewStub(std::shared_ptr<grpc::Channel>(&channel, [](grpc::Channel*) {}));
+        grpc::ClientContext context;
+        prepare(context, c);
+        v1::GetCanJ1939MessageDetailRequest request;
+        request.set_first_seq(1);
+        v1::GetCanJ1939MessageDetailReply reply;
+        return stub->GetCanJ1939MessageDetail(&context, request, &reply);
+    };
     m[p + "Watch"] = [](grpc::Channel& channel, Caller c) {
         auto stub = v1::ControlService::NewStub(std::shared_ptr<grpc::Channel>(&channel, [](grpc::Channel*) {}));
         grpc::ClientContext context;

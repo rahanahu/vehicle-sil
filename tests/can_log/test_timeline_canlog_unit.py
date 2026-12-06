@@ -486,6 +486,67 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
                 self.assertEqual(d_rev["can"]["total_before"], 1)
                 self.assertEqual(d_rev["can"]["total_after"], 1)
 
+    def test_timeline_can_j1939_messages_and_detail_with_sidecar_and_inline_error(self) -> None:
+        bam_payload = bytes(range(0x10, 0x10 + 20))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            tl_path = tmp_dir / "bam.timeline.json"
+            cl_path = tmp_dir / "bam.timeline.canlog"
+            write_test_canlog(
+                cl_path,
+                ["CAN1", "CAN2"],
+                [
+                    [
+                        _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x1CECFF21, extended=True, dlc=8,
+                                  data=bytes([0x20, 0x14, 0x00, 0x03, 0xFF, 0xCA, 0xFE, 0x00])),
+                        _RawFrame(at_ns=4_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                                  data=bytes([0x01]) + bam_payload[0:7]),
+                    ],
+                    [
+                        _RawFrame(at_ns=6_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                                  data=bytes([0x02]) + bam_payload[7:14]),
+                        _RawFrame(at_ns=8_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                                  data=bytes([0x03]) + bam_payload[14:20] + b"\xFF"),
+                    ],
+                ],
+            )
+            tl_doc = _minimal_timeline(
+                recorded_to_ms=20,
+                can_frames=[],
+                can_log={
+                    "format": 1,
+                    "max_bytes": 67108864,
+                    "total_frames": 4,
+                    "retained_frames": 4,
+                    "dropped_frames": 0,
+                    "untimed_dropped": 0,
+                    "oldest_seq": 1,
+                    "latest_seq": 4,
+                    "oldest_ms": 1.0,
+                    "latest_ms": 8.0,
+                },
+            )
+            tl_path.write_text(json.dumps(tl_doc), encoding="utf-8")
+
+            with Timeline.load(tl_path) as tl:
+                res = tl.can_j1939_messages(pgn=0xFECA)
+                self.assertEqual(len(res["items"]), 1)
+                self.assertEqual(res["items"][0]["data"], bam_payload.hex().upper())
+                self.assertEqual(res["items"][0]["length"], 20)
+                self.assertEqual(res["items"][0]["transport"], "bam")
+                self.assertEqual(res["items"][0]["status"], "complete")
+
+                det = tl.can_j1939_message_detail(1)
+                self.assertTrue(det["found"])
+                self.assertEqual([cf["frame"]["seq"] for cf in det["frames"]], [1, 2, 3, 4])
+
+            # Inline-only timeline must fail cleanly (never duplicate TP state machine in Python).
+            tl_inline = Timeline.from_dict(_minimal_timeline(recorded_to_ms=20, can_frames=[]))
+            with self.assertRaises(TimelineError):
+                tl_inline.can_j1939_messages()
+            with self.assertRaises(TimelineError):
+                tl_inline.can_j1939_message_detail(1)
+
 
 if __name__ == "__main__":
     unittest.main()

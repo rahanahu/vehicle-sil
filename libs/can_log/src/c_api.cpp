@@ -2,6 +2,7 @@
 #include "vehicle_sil/can_log/c_api.h"
 
 #include "vehicle_sil/can_log/can_log.hpp"
+#include "vehicle_sil/can_log/j1939_messages.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -20,6 +21,7 @@ struct vsl_can_log_reader
 {
     mutable std::shared_mutex mutex;
     vehicle_sil::can_log::CanLogFileReader impl;
+    mutable vehicle_sil::can_log::J1939IndexCache j1939_cache;
 };
 
 namespace {
@@ -45,6 +47,13 @@ static_assert(sizeof(vsl_can_pgn_stats) == 2 * sizeof(void*) + 32, "unexpected v
 static_assert(sizeof(vsl_can_diff_request) == 32, "unexpected vsl_can_diff_request layout");
 static_assert(sizeof(vsl_can_diff_frame) == aligned_struct_size(sizeof(void*) + 80, alignof(vsl_can_diff_frame)),
               "unexpected vsl_can_diff_frame layout");
+static_assert(sizeof(vsl_can_j1939_messages_request) ==
+                  aligned_struct_size(13 * sizeof(void*), alignof(int64_t)) + 72,
+              "unexpected vsl_can_j1939_messages_request layout");
+static_assert(sizeof(vsl_can_j1939_message) == aligned_struct_size(sizeof(void*) + 88, alignof(vsl_can_j1939_message)),
+              "unexpected vsl_can_j1939_message layout");
+static_assert(sizeof(vsl_can_j1939_constituent_frame) == 104,
+              "unexpected vsl_can_j1939_constituent_frame layout");
 
 thread_local std::string g_last_error;
 
@@ -327,6 +336,195 @@ int32_t populate_filter_from_c(const char* const* networks, size_t network_count
     return VSL_CAN_LOG_OK;
 }
 
+struct J1939MessagesOwner
+{
+    std::vector<std::string> network_names;
+    std::vector<const char*> network_ptrs;
+    std::vector<std::vector<uint8_t>> payloads;
+    std::vector<vsl_can_j1939_message> items;
+};
+
+struct J1939DetailOwner
+{
+    std::vector<std::string> network_names;
+    std::vector<const char*> network_ptrs;
+    std::vector<uint8_t> payload;
+    std::vector<vsl_can_j1939_constituent_frame> frames;
+};
+
+void fill_j1939_message(const CanJ1939Message& src, const uint8_t* data_ptr, vsl_can_j1939_message& dst) noexcept
+{
+    std::memset(&dst, 0, sizeof(dst));
+    dst.first_seq = src.first_seq;
+    dst.last_seq = src.last_seq;
+    dst.at_ns = src.at_ns;
+    dst.started_at_ns = src.started_at_ns;
+    if (src.ack_at_ns.has_value())
+    {
+        dst.ack_at_ns = *src.ack_at_ns;
+        dst.has_ack_at_ns = 1u;
+    }
+    dst.data = data_ptr;
+    dst.pgn = src.pgn;
+    dst.length = src.length;
+    dst.expected_length = src.expected_length;
+    dst.frame_count = src.frame_count;
+    dst.retransmit_count = src.retransmit_count;
+    dst.conflicting_packets = src.conflicting_packets;
+    dst.net_idx = src.net_idx;
+    dst.packets_expected = src.packets_expected;
+    dst.packets_received = src.packets_received;
+    dst.transport = static_cast<uint8_t>(src.transport);
+    dst.status = static_cast<uint8_t>(src.status);
+    dst.abort_reason = src.abort_reason;
+    dst.priority = src.priority;
+    dst.has_pgn = src.has_pgn ? 1u : 0u;
+    dst.pdu1 = src.pdu1 ? 1u : 0u;
+    dst.sa = src.sa;
+    if (src.da.has_value())
+    {
+        dst.has_da = 1u;
+        dst.da = *src.da;
+    }
+    dst.da_kind = static_cast<uint8_t>(src.da_kind);
+}
+
+bool parse_j1939_messages_request(const vsl_can_j1939_messages_request& req, CanJ1939MessagesRequest& out,
+                                  std::string& error)
+{
+    if (req.network_count > 0 && req.networks == nullptr)
+    {
+        error = "networks pointer is null with non-zero network_count";
+        return false;
+    }
+    if (req.pgn_count > 0 && req.pgns == nullptr)
+    {
+        error = "pgns pointer is null with non-zero pgn_count";
+        return false;
+    }
+    if (req.sa_count > 0 && req.sas == nullptr)
+    {
+        error = "sas pointer is null with non-zero sa_count";
+        return false;
+    }
+    if (req.da_count > 0 && req.das == nullptr)
+    {
+        error = "das pointer is null with non-zero da_count";
+        return false;
+    }
+    if (req.transport_count > 0 && req.transports == nullptr)
+    {
+        error = "transports pointer is null with non-zero transport_count";
+        return false;
+    }
+    if (req.status_count > 0 && req.statuses == nullptr)
+    {
+        error = "statuses pointer is null with non-zero status_count";
+        return false;
+    }
+
+    out.filter.can_networks.reserve(req.network_count);
+    for (size_t i = 0; i < req.network_count; ++i)
+    {
+        if (req.networks[i] == nullptr)
+        {
+            error = "networks array contains a null string";
+            return false;
+        }
+        out.filter.can_networks.emplace_back(req.networks[i]);
+    }
+    out.filter.pgns.reserve(req.pgn_count);
+    for (size_t i = 0; i < req.pgn_count; ++i)
+    {
+        if (req.pgns[i] > 0x3FFFFu)
+        {
+            error = "pgn filter out of 18-bit range";
+            return false;
+        }
+        out.filter.pgns.push_back(req.pgns[i]);
+    }
+    if (req.pgn_prefix != nullptr)
+    {
+        out.filter.pgn_prefix.assign(req.pgn_prefix);
+    }
+    if (req.sa_count > 0)
+    {
+        out.filter.sas.assign(req.sas, req.sas + req.sa_count);
+    }
+    if (req.da_count > 0)
+    {
+        out.filter.das.assign(req.das, req.das + req.da_count);
+    }
+    out.filter.transports.reserve(req.transport_count);
+    for (size_t i = 0; i < req.transport_count; ++i)
+    {
+        if (req.transports[i] > VSL_CAN_J1939_TRANSPORT_RTS_CTS)
+        {
+            error = "transport filter value out of range";
+            return false;
+        }
+        out.filter.transports.push_back(static_cast<CanJ1939Transport>(req.transports[i]));
+    }
+    out.filter.statuses.reserve(req.status_count);
+    for (size_t i = 0; i < req.status_count; ++i)
+    {
+        if (req.statuses[i] > VSL_CAN_J1939_STATUS_ORPHAN)
+        {
+            error = "status filter value out of range";
+            return false;
+        }
+        out.filter.statuses.push_back(static_cast<CanJ1939MessageStatus>(req.statuses[i]));
+    }
+    switch (req.da_kind)
+    {
+    case VSL_CAN_DA_KIND_ANY: break;
+    case VSL_CAN_DA_KIND_SPECIFIC: out.filter.da_kind = CanDaKind::Specific; break;
+    case VSL_CAN_DA_KIND_GLOBAL: out.filter.da_kind = CanDaKind::Global; break;
+    case VSL_CAN_DA_KIND_NONE: out.filter.da_kind = CanDaKind::None; break;
+    default: error = "invalid da_kind enum value"; return false;
+    }
+    switch (req.direction)
+    {
+    case VSL_CAN_DIRECTION_FORWARD: out.direction = CanScanDirection::Forward; break;
+    case VSL_CAN_DIRECTION_BACKWARD: out.direction = CanScanDirection::Backward; break;
+    default: error = "invalid direction enum value"; return false;
+    }
+    if (req.has_from_ns != 0 && req.has_to_ns != 0 && req.from_ns > req.to_ns)
+    {
+        error = "from_ns must be <= to_ns";
+        return false;
+    }
+    if (req.has_from_ns != 0)
+    {
+        out.filter.from_ns = req.from_ns;
+    }
+    if (req.has_to_ns != 0)
+    {
+        out.filter.to_ns = req.to_ns;
+    }
+    if (req.has_after_at_ns != 0)
+    {
+        out.after_at_ns = req.after_at_ns;
+    }
+    if (req.has_after_seq != 0)
+    {
+        out.after_seq = req.after_seq;
+    }
+    if (req.has_before_at_ns != 0)
+    {
+        out.before_at_ns = req.before_at_ns;
+    }
+    if (req.has_before_seq != 0)
+    {
+        out.before_seq = req.before_seq;
+    }
+    out.limit = req.limit;
+    out.scan_limit_chunks = req.scan_limit_chunks;
+    out.zero_limit_probe = (req.zero_limit_probe != 0);
+    out.allow_unbounded = (req.allow_unbounded != 0);
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -387,6 +585,7 @@ int32_t vsl_can_log_reader_open(vsl_can_log_reader* reader, const char* utf8_pat
     try
     {
         const std::unique_lock lock(reader->mutex);
+        reader->j1939_cache.clear();
         const std::string err = reader->impl.open(utf8_to_path(utf8_path));
         if (!err.empty())
         {
@@ -429,6 +628,7 @@ int32_t vsl_can_log_reader_open_handle(vsl_can_log_reader* reader, intptr_t os_h
     try
     {
         const std::unique_lock lock(reader->mutex);
+        reader->j1939_cache.clear();
         const std::string err = reader->impl.open_handle(os_handle, utf8_to_path(utf8_path_or_null));
         if (!err.empty())
         {
@@ -460,6 +660,7 @@ int32_t vsl_can_log_reader_close(vsl_can_log_reader* reader)
     try
     {
         const std::unique_lock lock(reader->mutex);
+        reader->j1939_cache.clear();
         reader->impl.close();
         return VSL_CAN_LOG_OK;
     }
@@ -1319,6 +1520,198 @@ void vsl_can_log_diff_result_free(vsl_can_diff_result* result)
         return;
     }
     delete static_cast<DiffOwner*>(result->_owner);
+    std::memset(result, 0, sizeof(*result));
+}
+
+int32_t vsl_can_log_reader_j1939_messages(const vsl_can_log_reader* reader,
+                                          const vsl_can_j1939_messages_request* request,
+                                          vsl_can_j1939_messages_result* out_result)
+{
+    clear_error();
+    if (reader == nullptr || request == nullptr || out_result == nullptr)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "reader, request, or out_result is null");
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    try
+    {
+        CanJ1939MessagesRequest cpp_req{};
+        std::string parse_err;
+        if (!parse_j1939_messages_request(*request, cpp_req, parse_err))
+        {
+            return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, parse_err);
+        }
+
+        CanJ1939MessagesResult res;
+        {
+            const std::shared_lock lock(reader->mutex);
+            if (!reader->impl.is_open())
+            {
+                return fail_with(VSL_CAN_LOG_ERR_NOT_OPEN, "CAN log reader is closed");
+            }
+            res = query_j1939_messages(reader->impl, cpp_req, &reader->j1939_cache);
+        }
+
+        auto owner = std::make_unique<J1939MessagesOwner>();
+        owner->network_names = std::move(res.can_networks);
+        owner->network_ptrs.reserve(owner->network_names.size());
+        for (const auto& name : owner->network_names)
+        {
+            owner->network_ptrs.push_back(name.c_str());
+        }
+        owner->payloads.reserve(res.items.size());
+        owner->items.resize(res.items.size());
+        for (size_t i = 0; i < res.items.size(); ++i)
+        {
+            owner->payloads.push_back(std::move(res.items[i].data));
+            const uint8_t* ptr = owner->payloads.back().empty() ? nullptr : owner->payloads.back().data();
+            fill_j1939_message(res.items[i], ptr, owner->items[i]);
+        }
+
+        fill_retention(res.retention, out_result->retention);
+        out_result->networks = owner->network_ptrs.empty() ? nullptr : owner->network_ptrs.data();
+        out_result->network_count = owner->network_ptrs.size();
+        out_result->items = owner->items.empty() ? nullptr : owner->items.data();
+        out_result->item_count = owner->items.size();
+        if (res.cursor_at_ns.has_value())
+        {
+            out_result->cursor_at_ns = *res.cursor_at_ns;
+            out_result->has_cursor_at_ns = 1u;
+        }
+        if (res.cursor_seq.has_value())
+        {
+            out_result->cursor_seq = *res.cursor_seq;
+            out_result->has_cursor_seq = 1u;
+        }
+        out_result->skipped_non_j1939_frames = res.skipped_non_j1939_frames;
+        out_result->scanned_chunks = res.scanned_chunks;
+        out_result->skipped_chunks = res.skipped_chunks;
+        out_result->total_chunks_in_range = res.total_chunks_in_range;
+        out_result->has_more = res.has_more ? 1u : 0u;
+        out_result->scan_limited = res.scan_limited ? 1u : 0u;
+        out_result->requested_evicted = res.requested_evicted ? 1u : 0u;
+        out_result->_owner = owner.release();
+        return VSL_CAN_LOG_OK;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_OOM, "out of memory in vsl_can_log_reader_j1939_messages");
+    }
+    catch (const std::runtime_error& e)
+    {
+        return fail_with(classify_open_or_read_error(e.what()), e.what());
+    }
+    catch (const std::exception& e)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, e.what());
+    }
+    catch (...)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, "unexpected error in vsl_can_log_reader_j1939_messages");
+    }
+}
+
+void vsl_can_log_j1939_messages_result_free(vsl_can_j1939_messages_result* result)
+{
+    if (result == nullptr)
+    {
+        return;
+    }
+    delete static_cast<J1939MessagesOwner*>(result->_owner);
+    std::memset(result, 0, sizeof(*result));
+}
+
+int32_t vsl_can_log_reader_j1939_message_detail(const vsl_can_log_reader* reader, uint64_t first_seq,
+                                                vsl_can_j1939_message_detail_result* out_result)
+{
+    clear_error();
+    if (reader == nullptr || out_result == nullptr)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "reader or out_result is null");
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    try
+    {
+        CanJ1939MessageDetailResult res;
+        {
+            const std::shared_lock lock(reader->mutex);
+            if (!reader->impl.is_open())
+            {
+                return fail_with(VSL_CAN_LOG_ERR_NOT_OPEN, "CAN log reader is closed");
+            }
+            res = get_j1939_message_detail(reader->impl, first_seq, &reader->j1939_cache);
+        }
+
+        auto owner = std::make_unique<J1939DetailOwner>();
+        owner->network_names = std::move(res.can_networks);
+        owner->network_ptrs.reserve(owner->network_names.size());
+        for (const auto& name : owner->network_names)
+        {
+            owner->network_ptrs.push_back(name.c_str());
+        }
+        owner->payload = std::move(res.message.data);
+        const uint8_t* data_ptr = owner->payload.empty() ? nullptr : owner->payload.data();
+        if (res.found)
+        {
+            fill_j1939_message(res.message, data_ptr, out_result->message);
+        }
+        owner->frames.resize(res.frames.size());
+        for (size_t i = 0; i < res.frames.size(); ++i)
+        {
+            const CanJ1939ConstituentFrame& src = res.frames[i];
+            vsl_can_j1939_constituent_frame& dst = owner->frames[i];
+            std::memset(&dst, 0, sizeof(dst));
+            fill_frame_record(src.frame, dst.frame);
+            dst.role = static_cast<uint8_t>(src.role);
+            if (src.tp_seq.has_value())
+            {
+                dst.has_tp_seq = 1u;
+                dst.tp_seq = *src.tp_seq;
+            }
+            dst.retransmit = src.retransmit ? 1u : 0u;
+            dst.conflicting = src.conflicting ? 1u : 0u;
+            dst.bad_packet = src.bad_packet ? 1u : 0u;
+            dst.from_responder = src.from_responder ? 1u : 0u;
+        }
+
+        fill_retention(res.retention, out_result->retention);
+        out_result->networks = owner->network_ptrs.empty() ? nullptr : owner->network_ptrs.data();
+        out_result->network_count = owner->network_ptrs.size();
+        out_result->frames = owner->frames.empty() ? nullptr : owner->frames.data();
+        out_result->frame_count = owner->frames.size();
+        out_result->found = res.found ? 1u : 0u;
+        out_result->evicted = res.evicted ? 1u : 0u;
+        out_result->partial_frames_evicted = res.partial_frames_evicted ? 1u : 0u;
+        out_result->_owner = owner.release();
+        return VSL_CAN_LOG_OK;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_OOM, "out of memory in vsl_can_log_reader_j1939_message_detail");
+    }
+    catch (const std::runtime_error& e)
+    {
+        return fail_with(classify_open_or_read_error(e.what()), e.what());
+    }
+    catch (const std::exception& e)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, e.what());
+    }
+    catch (...)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, "unexpected error in vsl_can_log_reader_j1939_message_detail");
+    }
+}
+
+void vsl_can_log_j1939_message_detail_result_free(vsl_can_j1939_message_detail_result* result)
+{
+    if (result == nullptr)
+    {
+        return;
+    }
+    delete static_cast<J1939DetailOwner*>(result->_owner);
     std::memset(result, 0, sizeof(*result));
 }
 

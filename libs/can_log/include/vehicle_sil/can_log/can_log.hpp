@@ -611,6 +611,13 @@ public:
 
     [[nodiscard]] const std::vector<std::string>& networks() const noexcept { return networks_; }
     [[nodiscard]] const std::vector<CanChunkHeader>& chunks() const noexcept { return chunk_index_; }
+    [[nodiscard]] const CanRetention& retention() const noexcept { return retention_; }
+    [[nodiscard]] const std::vector<CanNetworkSummary>& network_summaries() const noexcept { return network_summaries_; }
+    /// Reads and CRC-32-verifies the payload of chunk `chunk_index` from the pinned OS handle into
+    /// `scratch`. Throws `std::out_of_range` if `chunk_index >= chunks().size()` or `std::runtime_error`
+    /// if closed or on I/O / CRC-32 failure.
+    [[nodiscard]] std::span<const std::uint8_t> read_chunk_payload(std::size_t chunk_index,
+                                                                   std::vector<std::uint8_t>& scratch) const;
     [[nodiscard]] CanSummaryResult summary() const;
     /// Queries retained frames from the open OS handle. Throws `std::runtime_error` if an on-disk
     /// chunk fails read or CRC-32 verification.

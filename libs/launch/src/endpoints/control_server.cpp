@@ -17,6 +17,7 @@
 #include "run_control_server.hpp"
 
 #include "vehicle_sil/can_log/can_log.hpp"
+#include "vehicle_sil/can_log/j1939_messages.hpp"
 #include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/control_grpc/server.hpp"
 #include "vehicle_sil/process/child_process.hpp"
@@ -481,7 +482,152 @@ public:
         return out;
     }
 
+    control_grpc::CanJ1939MessagesResult j1939_messages(const control_grpc::CanJ1939MessagesRequest& req) const override
+    {
+        if (!ring_)
+        {
+            return {};
+        }
+        can_log::CanJ1939MessagesRequest sreq;
+        sreq.filter = convert_j1939_filter(req.filter);
+        sreq.direction = req.direction == control_grpc::CanScanDirection::Backward
+                             ? can_log::CanScanDirection::Backward
+                             : can_log::CanScanDirection::Forward;
+        sreq.after_at_ns = req.after_at_ns;
+        sreq.after_seq = req.after_seq;
+        sreq.before_at_ns = req.before_at_ns;
+        sreq.before_seq = req.before_seq;
+        sreq.limit = req.limit;
+        sreq.scan_limit_chunks = req.scan_limit_chunks;
+        const can_log::CanJ1939MessagesResult in = can_log::query_j1939_messages(*ring_, sreq, &j1939_cache_);
+        control_grpc::CanJ1939MessagesResult out;
+        out.retention = convert_retention(in.retention);
+        out.can_networks = in.can_networks;
+        out.items.reserve(in.items.size());
+        for (const auto& m : in.items)
+        {
+            out.items.push_back(convert_j1939_message(m));
+        }
+        out.has_more = in.has_more;
+        out.scan_limited = in.scan_limited;
+        out.cursor_at_ns = in.cursor_at_ns;
+        out.cursor_seq = in.cursor_seq;
+        out.scanned_chunks = in.scanned_chunks;
+        out.skipped_chunks = in.skipped_chunks;
+        out.total_chunks_in_range = in.total_chunks_in_range;
+        out.requested_evicted = in.requested_evicted;
+        out.skipped_non_j1939_frames = in.skipped_non_j1939_frames;
+        return out;
+    }
+
+    control_grpc::CanJ1939MessageDetailResult j1939_message_detail(std::uint64_t first_seq) const override
+    {
+        if (!ring_)
+        {
+            return {};
+        }
+        const can_log::CanJ1939MessageDetailResult in =
+            can_log::get_j1939_message_detail(*ring_, first_seq, &j1939_cache_);
+        control_grpc::CanJ1939MessageDetailResult out;
+        out.retention = convert_retention(in.retention);
+        out.can_networks = in.can_networks;
+        out.found = in.found;
+        out.evicted = in.evicted;
+        out.partial_frames_evicted = in.partial_frames_evicted;
+        if (in.found)
+        {
+            out.message = convert_j1939_message(in.message);
+        }
+        out.frames.reserve(in.frames.size());
+        for (const auto& cf : in.frames)
+        {
+            control_grpc::CanJ1939ConstituentFrame dst;
+            dst.frame.seq = cf.frame.seq;
+            dst.frame.at_ns = cf.frame.at_ns;
+            dst.frame.net_idx = cf.frame.net_idx;
+            dst.frame.id = cf.frame.id;
+            dst.frame.flags = cf.frame.flags;
+            dst.frame.dlc = cf.frame.dlc;
+            dst.frame.data_len = cf.frame.data_len;
+            dst.frame.data = cf.frame.data;
+            dst.role = static_cast<control_grpc::CanJ1939FrameRole>(cf.role);
+            dst.tp_seq = cf.tp_seq;
+            dst.retransmit = cf.retransmit;
+            dst.conflicting = cf.conflicting;
+            dst.bad_packet = cf.bad_packet;
+            dst.from_responder = cf.from_responder;
+            out.frames.push_back(std::move(dst));
+        }
+        return out;
+    }
+
 private:
+    static can_log::CanJ1939MessageFilter convert_j1939_filter(const control_grpc::CanJ1939MessageFilter& in)
+    {
+        can_log::CanJ1939MessageFilter out;
+        out.can_networks = in.can_networks;
+        out.pgns = in.pgns;
+        out.pgn_prefix = in.pgn_prefix;
+        out.sas = in.sas;
+        out.das = in.das;
+        if (in.da_kind)
+        {
+            switch (*in.da_kind)
+            {
+            case control_grpc::CanDaKind::Specific: out.da_kind = can_log::CanDaKind::Specific; break;
+            case control_grpc::CanDaKind::Global: out.da_kind = can_log::CanDaKind::Global; break;
+            case control_grpc::CanDaKind::None: out.da_kind = can_log::CanDaKind::None; break;
+            }
+        }
+        out.transports.reserve(in.transports.size());
+        for (const auto t : in.transports)
+        {
+            out.transports.push_back(static_cast<can_log::CanJ1939Transport>(t));
+        }
+        out.statuses.reserve(in.statuses.size());
+        for (const auto st : in.statuses)
+        {
+            out.statuses.push_back(static_cast<can_log::CanJ1939MessageStatus>(st));
+        }
+        out.from_ns = in.from_ns;
+        out.to_ns = in.to_ns;
+        return out;
+    }
+
+    static control_grpc::CanJ1939Message convert_j1939_message(const can_log::CanJ1939Message& in)
+    {
+        control_grpc::CanJ1939Message out;
+        out.first_seq = in.first_seq;
+        out.last_seq = in.last_seq;
+        out.at_ns = in.at_ns;
+        out.started_at_ns = in.started_at_ns;
+        out.ack_at_ns = in.ack_at_ns;
+        out.net_idx = in.net_idx;
+        out.transport = static_cast<control_grpc::CanJ1939Transport>(in.transport);
+        out.status = static_cast<control_grpc::CanJ1939MessageStatus>(in.status);
+        out.abort_reason = in.abort_reason;
+        out.priority = in.priority;
+        out.pgn = in.pgn;
+        out.has_pgn = in.has_pgn;
+        out.pdu1 = in.pdu1;
+        out.sa = in.sa;
+        out.da = in.da;
+        switch (in.da_kind)
+        {
+        case can_log::CanDaKind::Specific: out.da_kind = control_grpc::CanDaKind::Specific; break;
+        case can_log::CanDaKind::Global: out.da_kind = control_grpc::CanDaKind::Global; break;
+        case can_log::CanDaKind::None: out.da_kind = control_grpc::CanDaKind::None; break;
+        }
+        out.length = in.length;
+        out.expected_length = in.expected_length;
+        out.packets_expected = in.packets_expected;
+        out.packets_received = in.packets_received;
+        out.frame_count = in.frame_count;
+        out.retransmit_count = in.retransmit_count;
+        out.conflicting_packets = in.conflicting_packets;
+        out.data = in.data;
+        return out;
+    }
     static control_grpc::CanRetention convert_retention(const can_log::CanRetention& in)
     {
         control_grpc::CanRetention out;
@@ -530,6 +676,7 @@ private:
     }
 
     std::shared_ptr<can_log::CanRingLog> ring_;
+    mutable can_log::J1939IndexCache j1939_cache_{};
 };
 
 class Server final : public ControlEndpoint
