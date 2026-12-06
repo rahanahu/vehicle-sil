@@ -580,4 +580,59 @@ describe('DesignPage', () => {
     const req = http.expectOne((r) => r.url.startsWith('api/config?'));
     expect(req.request.url).toContain('file=simulation.yaml');
   });
+
+  it('keeps launcher execution findings separate from saving a readable draft, and quotes tricky network names', async () => {
+    const failCheck = (check: Record<string, unknown>) => {
+      check['result'] = 'failed';
+      check['errors'] = 1;
+      check['findings'] = [
+        {
+          severity: 'error',
+          code: 'unknown-network',
+          file: 'bad-lines.yaml',
+          line: 9,
+          participant: null,
+          network: '0b1010',
+          message: 'network 0b1010 has no connected executable',
+          detail: null,
+        },
+      ];
+    };
+    const fixture = await openWith(failCheck);
+
+    // Add a network whose name is a forbidden bare numeric token under the YAML contract
+    const nameInput = element(fixture).querySelector(
+      '[data-testid="network-name"]',
+    ) as HTMLInputElement;
+    nameInput.value = '0b1010';
+    nameInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    (element(fixture).querySelector('[data-testid="network-add"]') as HTMLButtonElement).click();
+    TestBed.tick();
+    await settle();
+
+    const area = element(fixture).querySelector(
+      '[data-testid="design-text"]',
+    ) as HTMLTextAreaElement;
+    expect(area.value).toContain('name: "0b1010"');
+
+    // Saving the readable draft succeeds even while check reports execution errors
+    (element(fixture).querySelector('[data-testid="save"]') as HTMLButtonElement).click();
+    TestBed.tick();
+    const saved = http.expectOne((r) => r.method === 'POST' && r.url === 'api/config');
+    expect((saved.request.body as { text: string }).text).toContain('name: "0b1010"');
+    saved.flush({ file: 'bad-lines.yaml', stamp: 'e'.repeat(64) });
+    await advance(DESIGN_CHECK_DELAY_MS);
+    const recheck = response('check-text') as { check: Record<string, unknown> };
+    failCheck(recheck.check);
+    http.expectOne('api/check').flush(recheck);
+    await settle();
+
+    expect(text(fixture, 'saved')).not.toBe('');
+    expect(text(fixture, 'save-problem')).toBe('');
+    expect(
+      element(fixture).querySelector('[data-testid="design-outcome"]')?.getAttribute('data-result'),
+    ).toBe('failed');
+    expect(element(fixture).querySelectorAll('[data-testid="finding"]').length).toBe(1);
+  });
 });
