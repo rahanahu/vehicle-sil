@@ -42,3 +42,4 @@ Run `--help` on any script in `scripts/` for usage:
 - `scripts/check-docs.py`, `scripts/check-commits.py`, `scripts/check-repo-rules.py`
 - **Risk-based verification and PR reporting**: choose checks by risk per [Choose the verification by risk](docs/code-map-testing.md#choose-the-verification-by-risk) (use `scripts/hotspots.py` on large/busy files when helpful). Keep PR descriptions concise for human reviewers reading Git alone (no `.local/` terms) and end task reports and PR descriptions with `Verified:` / `Not run:` lines.
 - **PR CI watching**: Use `python3 scripts/watch-prs.py <PR>` as a background command (do not use `gh pr checks --watch`, which spams output and exhausts GitHub API quota).
+- **Large local output**: Run verbose local non-interactive commands (builds, tests, simulations, E2E repros) via `scripts/run-logged.sh` and read only the needed parts of the saved log.
