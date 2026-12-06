@@ -1965,6 +1965,7 @@ def assess_can_log_scope_loss(
     else:
         selected_set = frozenset(networks)
 
+    seq_empty_prefix = before_seq is not None and before_seq <= 1
     seq_anchored_in_retained = (
         clean_close
         and retained_frames > 0
@@ -1972,24 +1973,32 @@ def assess_can_log_scope_loss(
         and after_seq is not None
         and after_seq + 1 >= oldest_seq
     )
-    seq_hits_evicted = oldest_seq > 1 and (
-        (after_seq is not None and after_seq + 1 < oldest_seq)
-        or (before_seq is not None and before_seq <= oldest_seq)
+    seq_hits_evicted = (
+        not seq_empty_prefix
+        and oldest_seq > 1
+        and (
+            (after_seq is not None and after_seq + 1 < oldest_seq)
+            or (before_seq is not None and before_seq > 1 and before_seq <= oldest_seq)
+        )
     )
 
     evicted_any = False
-    if rec_dropped > 0:
-        if not clean_close or retained_frames == 0:
+    if not seq_empty_prefix:
+        if rec_dropped > 0:
+            if not clean_close:
+                evicted_any = True
+            elif selected_set is None:
+                if retained_frames == 0:
+                    evicted_any = True
+                elif not seq_anchored_in_retained:
+                    if from_ns is None:
+                        evicted_any = True
+                    elif oldest_at_ns is not None and from_ns < oldest_at_ns:
+                        evicted_any = True
+                    elif seq_hits_evicted or query_requested_evicted:
+                        evicted_any = True
+        elif query_requested_evicted and selected_set is None:
             evicted_any = True
-        elif selected_set is None and not seq_anchored_in_retained:
-            if from_ns is None:
-                evicted_any = True
-            elif oldest_at_ns is not None and from_ns < oldest_at_ns:
-                evicted_any = True
-            elif seq_hits_evicted or query_requested_evicted:
-                evicted_any = True
-    elif query_requested_evicted and selected_set is None:
-        evicted_any = True
 
     matching_untimed = 0
     affected: list[NetworkGapInfo] = []
@@ -2004,7 +2013,7 @@ def assess_can_log_scope_loss(
         matching_untimed += nuntimed
 
         net_evicted = False
-        if ndrop > 0:
+        if ndrop > 0 and not seq_empty_prefix:
             if not clean_close or retained_frames == 0:
                 net_evicted = True
             elif seq_anchored_in_retained:

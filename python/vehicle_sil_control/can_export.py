@@ -41,6 +41,8 @@ from .timeline import Timeline, TimelineError
 
 _NS_PER_US: int = 1_000
 _US_PER_S: int = 1_000_000
+_INT64_MIN: int = -(1 << 63)
+_INT64_MAX: int = (1 << 63) - 1
 _UINT64_MAX: int = (1 << 64) - 1
 
 _PathLike = Union[str, os.PathLike[str]]
@@ -188,12 +190,47 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _validate_seq_bound(value: int | None, name: str) -> int | None:
+def _validate_seq_bound(value: int | None, name: str, *, min_val: int = 0) -> int | None:
     if value is None:
         return None
-    if not _is_strict_int(value) or value < 0 or value > _UINT64_MAX:
-        raise CanExportError(f"{name} must be an integer in 0..{_UINT64_MAX}, got {value!r}")
+    if not _is_strict_int(value) or value < min_val:
+        if min_val == 1:
+            raise CanExportError(f"{name} must be a positive integer, got {value!r}")
+        raise CanExportError(f"{name} must be a non-negative integer, got {value!r}")
+    if value > _UINT64_MAX:
+        raise CanExportError(f"{name} out of uint64 range: {value!r}")
     return value
+
+
+def _validate_time_bounds(norm: NormalizedCanFilter) -> None:
+    if norm.from_ns is not None and not (_INT64_MIN <= norm.from_ns <= _INT64_MAX):
+        raise CanExportError(f"from_ns out of int64 range: {norm.from_ns!r}")
+    if norm.to_ns is not None and not (_INT64_MIN <= norm.to_ns <= _INT64_MAX):
+        raise CanExportError(f"to_ns out of int64 range: {norm.to_ns!r}")
+
+
+def _validate_str_tuple(raw: Any, name: str) -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        raise CanExportError(
+            f"{name} must be a sequence of strings, got {type(raw).__name__}"
+        )
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise CanExportError(f"{name} entries must be strings, got {item!r}")
+        out.append(item)
+    return tuple(out)
+
+
+def _sanitize_asc_comment(text: str) -> str:
+    """Escape line-breaking characters so arbitrary network names cannot break ASC comments."""
+    return (
+        text.replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\u0085", "\\x85")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _validate_count_map(raw: Mapping[str, int], name: str) -> dict[str, int]:
@@ -215,9 +252,10 @@ def _normalize_path_for_compare(path_str: str, *, case_insensitive: bool) -> str
     text = path_str
     if case_insensitive:
         text = text.replace("\\", "/")
-        if text.startswith("//?/UNC/"):
+        head8 = text[:8].casefold()
+        if head8 in ("//?/unc/", "//./unc/"):
             text = "//" + text[8:]
-        elif text.startswith("//?/"):
+        elif text.startswith("//?/") or text.startswith("//./"):
             text = text[4:]
         is_win_abs = (
             (len(text) >= 2 and text[1] == ":" and text[0].isalpha())
@@ -363,8 +401,8 @@ def iter_can_frames(
         raise CanExportError(
             f"scan_limit_chunks must be a non-negative integer or None, got {scan_limit_chunks!r}"
         )
-    after_seq = _validate_seq_bound(after_seq, "after_seq")
-    before_seq = _validate_seq_bound(before_seq, "before_seq")
+    after_seq = _validate_seq_bound(after_seq, "after_seq", min_val=0)
+    before_seq = _validate_seq_bound(before_seq, "before_seq", min_val=1)
 
     norm = (
         _normalized
@@ -391,76 +429,82 @@ def iter_can_frames(
             error_cls=CanExportError,
         )
     )
+    _validate_time_bounds(norm)
 
     state = _state if _state is not None else _ScanState()
     nets = reader.networks
-    net_to_idx = {name: i for i, name in enumerate(nets)}
+    net_to_idx: dict[str, int] = {}
+    for i, name in enumerate(nets):
+        net_to_idx.setdefault(name, i)
     net_to_idx_get = net_to_idx.get
     fromhex = bytes.fromhex
     frame_cls = CanFrame
 
-    if norm.impossible or (
-        norm.networks is not None and not any(n in net_to_idx for n in norm.networks)
-    ):
-        state.complete = True
-        return
-
-    cur_after = after_seq
-    prev_seq: int | None = after_seq
-
-    while True:
-        page = reader.query(
-            _normalized=norm,
-            direction="forward",
-            after_seq=cur_after,
-            before_seq=before_seq,
-            limit=page_size,
-            scan_limit_chunks=scan_limit_chunks,
-        )
-        if page["requested_evicted"]:
-            state.query_evicted = True
-
-        items = page["items"]
-        has_more = bool(page["has_more"])
-
-        for fr in items:
-            seq = fr["seq"]
-            if prev_seq is not None and seq <= prev_seq:
-                raise CanExportError(
-                    f"non-monotonic frame seq from reader: {seq} after {prev_seq}"
-                )
-            prev_seq = seq
-            at_ns = fr["at_ns"]
-            if state.first_seq is None:
-                state.first_seq = seq
-                state.first_at_ns = at_ns
-            state.last_seq = seq
-            state.last_at_ns = at_ns
-            state.matched_frames += 1
-            net_name = fr["network"]
-            data_hex = fr["data"]
-            yield frame_cls(
-                seq=seq,
-                at_ns=at_ns,
-                network=net_name,
-                net_index=net_to_idx_get(net_name, 0),
-                can_id=fr["id"],
-                extended=fr["extended"],
-                rtr=fr["rtr"],
-                fd=fr["fd"],
-                dlc=fr["dlc"],
-                data=fromhex(data_hex) if data_hex else b"",
-            )
-
-        if not has_more:
+    def _generate() -> Iterator[CanFrame]:
+        if norm.impossible or (
+            norm.networks is not None and not any(n in net_to_idx for n in norm.networks)
+        ):
             state.complete = True
             return
-        cursor_seq = page["cursor_seq"]
-        if cursor_seq is None or (cur_after is not None and cursor_seq <= cur_after):
-            raise CanExportError(
-                f"pagination cursor stalled (after_seq={cur_after}, cursor_seq={cursor_seq})"
+
+        cur_after = after_seq
+        prev_seq: int | None = after_seq
+
+        while True:
+            page = reader.query(
+                _normalized=norm,
+                direction="forward",
+                after_seq=cur_after,
+                before_seq=before_seq,
+                limit=page_size,
+                scan_limit_chunks=scan_limit_chunks,
             )
-        cur_after = int(cursor_seq)
+            if page["requested_evicted"]:
+                state.query_evicted = True
+
+            items = page["items"]
+            has_more = bool(page["has_more"])
+
+            for fr in items:
+                seq = fr["seq"]
+                if prev_seq is not None and seq <= prev_seq:
+                    raise CanExportError(
+                        f"non-monotonic frame seq from reader: {seq} after {prev_seq}"
+                    )
+                prev_seq = seq
+                at_ns = fr["at_ns"]
+                if state.first_seq is None:
+                    state.first_seq = seq
+                    state.first_at_ns = at_ns
+                state.last_seq = seq
+                state.last_at_ns = at_ns
+                state.matched_frames += 1
+                net_name = fr["network"]
+                data_hex = fr["data"]
+                yield frame_cls(
+                    seq=seq,
+                    at_ns=at_ns,
+                    network=net_name,
+                    net_index=net_to_idx_get(net_name, 0),
+                    can_id=fr["id"],
+                    extended=fr["extended"],
+                    rtr=fr["rtr"],
+                    fd=fr["fd"],
+                    dlc=fr["dlc"],
+                    data=fromhex(data_hex) if data_hex else b"",
+                )
+
+            if not has_more:
+                state.complete = True
+                return
+            cursor_seq = page["cursor_seq"]
+            if cursor_seq is None or (cur_after is not None and cursor_seq <= cur_after):
+                raise CanExportError(
+                    f"pagination cursor stalled (after_seq={cur_after}, cursor_seq={cursor_seq})"
+                )
+            cur_after = int(cursor_seq)
+
+    return _generate()
 
 
 def export_can_log(
@@ -509,8 +553,8 @@ def export_can_log(
         raise CanExportError(
             f"scan_limit_chunks must be a non-negative integer or None, got {scan_limit_chunks!r}"
         )
-    after_seq = _validate_seq_bound(after_seq, "after_seq")
-    before_seq = _validate_seq_bound(before_seq, "before_seq")
+    after_seq = _validate_seq_bound(after_seq, "after_seq", min_val=0)
+    before_seq = _validate_seq_bound(before_seq, "before_seq", min_val=1)
 
     norm = normalize_can_filter_args(
         network=network,
@@ -533,6 +577,7 @@ def export_can_log(
         to_ms=to_ms,
         error_cls=CanExportError,
     )
+    _validate_time_bounds(norm)
 
     is_path = isinstance(output, (str, os.PathLike))
     out_path = pathlib.Path(output) if is_path else None
@@ -621,7 +666,7 @@ def export_can_log(
                 encoding=None if is_binary else "utf-8",
                 newline=None if is_binary else "\n",
                 dir=out_path.parent,
-                prefix=f".{out_path.name}.vsl-export.",
+                prefix=".vsl-export.",
                 suffix=".tmp",
                 delete=False,
             )
@@ -663,6 +708,12 @@ def export_can_log(
 
             value_losses = _validate_count_map(wsum.value_losses, "value_losses")
             skipped_reasons = _validate_count_map(wsum.skipped_reasons, "skipped_reasons")
+            omitted_source_fields = _validate_str_tuple(
+                wsum.omitted_source_fields, "omitted_source_fields"
+            )
+            assumed_target_defaults = _validate_str_tuple(
+                wsum.assumed_target_defaults, "assumed_target_defaults"
+            )
             if wsum.skipped_frames == 0 and skipped_reasons:
                 raise CanExportError(
                     f"writer reported skipped_reasons {skipped_reasons} with skipped_frames=0"
@@ -717,8 +768,8 @@ def export_can_log(
             value_losses=value_losses,
             skipped_frames=wsum.skipped_frames,
             skipped_reasons=skipped_reasons,
-            omitted_source_fields=tuple(wsum.omitted_source_fields),
-            assumed_target_defaults=tuple(wsum.assumed_target_defaults),
+            omitted_source_fields=omitted_source_fields,
+            assumed_target_defaults=assumed_target_defaults,
             format_metadata=dict(wsum.format_metadata),
         )
         return ExportReport(
@@ -782,7 +833,9 @@ class AscWriter:
             "// source: vehicle-sil .canlog v1 (virtual time, passive RX observer)\n",
         ]
         if self._channel_map:
-            mapping = ", ".join(f"{ch}={name}" for ch, name in self._channel_map.items())
+            mapping = ", ".join(
+                f"{ch}={_sanitize_asc_comment(name)}" for ch, name in self._channel_map.items()
+            )
             lines.append(f"// channel-map: {mapping}\n")
         if not ctx.source_gaps.clean_close:
             lines.append(
@@ -790,7 +843,7 @@ class AscWriter:
             )
         if ctx.source_gaps.requested_evicted:
             parts = [
-                f"{n.network}(dropped={n.dropped_frames})"
+                f"{_sanitize_asc_comment(n.network)}(dropped={n.dropped_frames})"
                 for n in ctx.source_gaps.affected_networks
                 if n.evicted_in_scope
             ]

@@ -48,7 +48,10 @@ class CustomTsvWriter:
         self._value_losses.clear()
         self._skipped_reasons.clear()
         stream.write("# custom-can-tsv v1\n")
-        stream.write(f"# networks: {','.join(ctx.selected_networks)}\n")
+        safe_nets = ",".join(
+            n.replace("\r", "\\r").replace("\n", "\\n") for n in ctx.selected_networks
+        )
+        stream.write(f"# networks: {safe_nets}\n")
         stream.write("time_us\tbus\tseq\tcan_id\textended\trtr\tdlc\tpayload_hex\n")
 
     def write_frame(self, frame: CanFrame) -> None:

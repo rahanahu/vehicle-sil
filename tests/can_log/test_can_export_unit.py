@@ -323,7 +323,7 @@ class CanExportContractAndStreamingTest(unittest.TestCase):
             with self.assertRaises(CanExportFormatError):
                 export_can_log(p, AscWriter(on_unsupported="error"), out)
             self.assertEqual(out.read_text(encoding="utf-8"), "KEEP_SENTINEL\n")
-            self.assertEqual(list(pathlib.Path(tmp).glob(".out.asc.vsl-export.*")), [])
+            self.assertEqual(list(pathlib.Path(tmp).glob(".vsl-export.*")), [])
 
             rep = export_can_log(p, AscWriter(on_unsupported="skip"), out)
             self.assertTrue(rep.execution.complete)
@@ -355,7 +355,87 @@ class CanExportContractAndStreamingTest(unittest.TestCase):
             with self.assertRaisesRegex(CanExportError, "accounting mismatch"):
                 export_can_log(p, BadWriter(), out)  # type: ignore[arg-type]
             self.assertEqual(out.read_text(encoding="utf-8"), "ORIGINAL\n")
-            self.assertEqual(list(pathlib.Path(tmp).glob(".target.txt.vsl-export.*")), [])
+            self.assertEqual(list(pathlib.Path(tmp).glob(".vsl-export.*")), [])
+
+    def test_writer_bare_str_fields_rejected_and_duplicate_networks_use_first_index(self) -> None:
+        class BareStrWriter:
+            mode = "text"
+
+            def __init__(self, *, bad_field: str) -> None:
+                self._bad = bad_field
+
+            def begin(self, ctx: ExportContext, stream: Any) -> None:
+                pass
+
+            def write_frame(self, frame: CanFrame) -> None:
+                pass
+
+            def finish(self) -> WriterSummary:
+                if self._bad == "omitted":
+                    return WriterSummary(
+                        format_name="bad",
+                        written_frames=1,
+                        omitted_source_fields="seq",  # type: ignore[arg-type]
+                    )
+                return WriterSummary(
+                    format_name="bad",
+                    written_frames=1,
+                    assumed_target_defaults="direction_rx",  # type: ignore[arg-type]
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "dup_nets.canlog"
+            write_test_canlog(
+                p,
+                ["CAN0", "CAN0"],
+                [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+            )
+            out = pathlib.Path(tmp) / "target.asc"
+            out.write_text("KEEP\n", encoding="utf-8")
+            for bad_field in ("omitted", "defaults"):
+                with self.assertRaisesRegex(CanExportError, "must be a sequence of strings"):
+                    export_can_log(p, BareStrWriter(bad_field=bad_field), out)  # type: ignore[arg-type]
+                self.assertEqual(out.read_text(encoding="utf-8"), "KEEP\n")
+
+            # Duplicate network table entries map to canonical first index 0 -> ASC channel 1
+            with CanLogReader(p) as r:
+                frames = list(iter_can_frames(r))
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(frames[0].net_index, 0)
+            export_can_log(p, AscWriter(), out)
+            frame_lines = [ln for ln in out.read_text(encoding="utf-8").splitlines() if ln.startswith("   0.")]
+            self.assertEqual(len(frame_lines), 1)
+            self.assertIn(" 1  100 ", frame_lines[0])
+
+    def test_asc_sanitizes_newlines_in_network_names(self) -> None:
+        injected_name = "BUS\n0.000001 1 777 Rx d 1 FF\r\n//"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "evil_net.canlog"
+            out = pathlib.Path(tmp) / "evil_net.asc"
+            write_test_canlog(
+                p,
+                [injected_name],
+                [[_RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+                first_seq=5,
+                total_frames=5,
+                net_drops=[(5, 4, 0, 0, 10_000_000)],
+                max_bytes=1024,
+            )
+            rep = export_can_log(p, AscWriter(), out)
+            self.assertEqual(rep.execution.written_frames, 1)
+            self.assertEqual(rep.conversion.format_metadata["channel_map"]["1"], injected_name)
+            lines = out.read_text(encoding="utf-8").splitlines()
+            # Every line before Begin Triggerblock must be a valid header or // comment (zero injected frames!)
+            trig_idx = next(i for i, ln in enumerate(lines) if ln.startswith("Begin Triggerblock"))
+            for hdr_ln in lines[:trig_idx]:
+                self.assertNotIn("777 Rx d 1 FF", hdr_ln.removeprefix("// ")) if not hdr_ln.startswith("// ") else None
+                self.assertTrue(
+                    hdr_ln.startswith(("date ", "base ", "internal ", "// ")),
+                    f"unexpected non-comment header line: {hdr_ln!r}",
+                )
+            body_lines = lines[trig_idx + 1 : -1]
+            self.assertEqual(len(body_lines), 1)
+            self.assertIn(" 1  100 ", body_lines[0])
 
 
 class ScopeLossAndCompatibilityTest(unittest.TestCase):
@@ -529,6 +609,67 @@ class ScopeLossAndCompatibilityTest(unittest.TestCase):
             self.assertTrue(rep2.source_gaps.requested_evicted)
             self.assertTrue(rep2.source_gaps.may_have_gaps)
 
+    def test_scope_loss_before_seq_one_and_fully_evicted_selective_network(self) -> None:
+        # 1. before_seq=1 (seq < 1, empty 1-based range) on an evicted log -> requested_evicted=False
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "ev.canlog"
+            write_test_canlog(
+                p,
+                ["CAN0"],
+                [[_RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+                first_seq=21,
+                total_frames=21,
+                net_drops=[(21, 20, 0, 1_000_000, 50_000_000)],
+                max_bytes=1024,
+            )
+            with CanLogReader(p) as r:
+                summary = r.summary()
+                self.assertFalse(r.query(before_seq=1)["requested_evicted"])
+                self.assertFalse(assess_can_log_scope_loss(summary, before_seq=1).requested_evicted)
+                self.assertFalse(
+                    assess_can_log_scope_loss(summary, networks="CAN0", before_seq=1).requested_evicted
+                )
+                self.assertTrue(assess_can_log_scope_loss(summary, before_seq=2).requested_evicted)
+                self.assertTrue(
+                    assess_can_log_scope_loss(summary, networks="CAN0", before_seq=2).requested_evicted
+                )
+
+        # 2. Clean-closed 100%-evicted log (retained_frames=0, rec_dropped>0):
+        #    selective filter on a network with dropped_frames=0 reports requested_evicted=False,
+        #    while networks=None (Diff) and dropped network report requested_evicted=True.
+        fully_evicted_summary: dict[str, Any] = {
+            "retention": {
+                "clean_close": True,
+                "dropped_frames": 10,
+                "untimed_dropped": 0,
+                "retained_frames": 0,
+                "oldest_seq": 0,
+                "oldest_at_ns": None,
+            },
+            "networks": [
+                {
+                    "name": "CAN0",
+                    "dropped_frames": 10,
+                    "dropped_from_ns": 1_000_000,
+                    "dropped_before_ns": None,
+                    "untimed_dropped": 0,
+                },
+                {
+                    "name": "CAN1",
+                    "dropped_frames": 0,
+                    "dropped_from_ns": None,
+                    "dropped_before_ns": None,
+                    "untimed_dropped": 0,
+                },
+            ],
+        }
+        self.assertTrue(assess_can_log_scope_loss(fully_evicted_summary).requested_evicted)
+        self.assertTrue(assess_can_log_scope_loss(fully_evicted_summary, networks="CAN0").requested_evicted)
+        g_can1 = assess_can_log_scope_loss(fully_evicted_summary, networks="CAN1")
+        self.assertFalse(g_can1.requested_evicted)
+        self.assertFalse(g_can1.may_have_gaps)
+        self.assertEqual(g_can1.affected_networks, ())
+
 
 class SafetyAtomicityAndSidecarTest(unittest.TestCase):
     """Tests for CRC-32 corruption atomicity, permissions, sidecar ownership, and alias rejection."""
@@ -562,7 +703,19 @@ class SafetyAtomicityAndSidecarTest(unittest.TestCase):
                 export_can_log(corrupt, AscWriter(), target, page_size=4)
             self.assertRegex(str(cm.exception).lower(), r"crc|corrupt")
             self.assertEqual(target.read_text(encoding="utf-8"), "PREVIOUS_VALID_ASC\n")
-            self.assertEqual(list(pathlib.Path(tmp).glob(".existing.asc.vsl-export.*")), [])
+            self.assertEqual(list(pathlib.Path(tmp).glob(".vsl-export.*")), [])
+
+    def test_long_output_filename_near_name_max_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            p = tmp_dir / "in.canlog"
+            write_test_canlog(p, ["CAN0"], [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x100, data=b"\x01")]])
+            long_name = ("a" * 246) + ".asc"  # 250 bytes, near 255-byte NAME_MAX
+            out = tmp_dir / long_name
+            rep = export_can_log(p, AscWriter(), out)
+            self.assertEqual(rep.execution.written_frames, 1)
+            self.assertTrue(out.is_file())
+            self.assertEqual(list(tmp_dir.glob(".vsl-export.*")), [])
 
     @unittest.skipIf(os.name == "nt", "POSIX umask permissions check")
     def test_posix_output_permissions_follow_umask(self) -> None:
@@ -717,6 +870,32 @@ class SafetyAtomicityAndSidecarTest(unittest.TestCase):
             _normalize_path_for_compare(r"\\?\UNC\server\share\Sub\..\Run.canlog", case_insensitive=True),
             _normalize_path_for_compare(r"\\SERVER\SHARE\run.canlog", case_insensitive=True),
         )
+        self.assertEqual(
+            _normalize_path_for_compare(r"\\?\unc\server\share\run.canlog", case_insensitive=True),
+            _normalize_path_for_compare(r"\\SERVER\SHARE\run.canlog", case_insensitive=True),
+        )
+        self.assertEqual(
+            _normalize_path_for_compare(r"\\.\UNC\server\share\Sub\..\run.canlog", case_insensitive=True),
+            _normalize_path_for_compare(r"\\SERVER\SHARE\run.canlog", case_insensitive=True),
+        )
+        self.assertEqual(
+            _normalize_path_for_compare(r"\\.\C:\Logs\run.canlog", case_insensitive=True),
+            _normalize_path_for_compare(r"C:\Logs\run.canlog", case_insensitive=True),
+        )
+        self.assertTrue(
+            _paths_refer_to_same_file(
+                r"\\?\unc\server\share\run.canlog",
+                r"\\SERVER\SHARE\run.canlog",
+                case_insensitive=True,
+            )
+        )
+        self.assertTrue(
+            _paths_refer_to_same_file(
+                r"\\.\C:\Logs\Sub\..\RUN.CANLOG",
+                r"\\?\c:/logs/run.canlog",
+                case_insensitive=True,
+            )
+        )
         self.assertTrue(
             _paths_refer_to_same_file(
                 r"C:\Data\Sub\..\RUN.CANLOG",
@@ -760,6 +939,51 @@ class CliStdlibAndExampleTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
                 self.assertEqual(proc.stdout, "", f"stdout must be empty on pre-flight error: {proc.stdout!r}")
                 self.assertIn("cannot combine '-o -'", proc.stderr)
+
+    def test_preflight_before_seq_zero_and_int64_time_bounds_reject_before_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            p = tmp_dir / "base.canlog"
+            write_test_canlog(p, ["CAN0"], [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x100, data=b"\x01")]])
+
+            # Direct Python API: eager validation in iter_can_frames & export_can_log (even with impossible filter)
+            with CanLogReader(p) as r:
+                with self.assertRaisesRegex(CanExportError, "before_seq must be a positive integer"):
+                    iter_can_frames(r, network="NOPE", before_seq=0)
+                with self.assertRaisesRegex(CanExportError, "from_ns out of int64 range"):
+                    iter_can_frames(r, network="NOPE", from_ms=1e20)
+                with self.assertRaisesRegex(CanExportError, "to_ns out of int64 range"):
+                    iter_can_frames(r, network="NOPE", to_ms=-1e20)
+
+            for bad_kwargs in (
+                {"before_seq": 0},
+                {"from_ms": 1e20},
+                {"to_ms": 1e20},
+                {"from_ms": -1e20},
+                {"network": "NOPE", "before_seq": 0},
+                {"network": "NOPE", "from_ms": 1e20},
+            ):
+                buf = io.StringIO()
+                with self.assertRaises(CanExportError):
+                    export_can_log(p, AscWriter(), buf, **bad_kwargs)
+                self.assertEqual(buf.getvalue(), "", f"stream must stay empty for {bad_kwargs}")
+
+            # CLI: -o - emits 0 stdout bytes; impossible filter + invalid bound fails with rc=1 and no file created
+            for extra in (["--before-seq", "0"], ["--from-ms", "1e20"], ["--to-ms", "-1e20"]):
+                proc_std = _run_python_s(
+                    "-m", "vehicle_sil_control", "timeline", "export", str(p),
+                    "--format", "asc", "-o", "-", *extra,
+                )
+                self.assertEqual(proc_std.returncode, 1, (extra, proc_std.stderr))
+                self.assertEqual(proc_std.stdout, "", f"stdout must be empty for {extra}: {proc_std.stdout!r}")
+
+                out_file = tmp_dir / f"no_file_{extra[0].lstrip('-')}.asc"
+                proc_imp = _run_python_s(
+                    "-m", "vehicle_sil_control", "timeline", "export", str(p),
+                    "--format", "asc", "-o", str(out_file), "--network", "NOPE", *extra,
+                )
+                self.assertEqual(proc_imp.returncode, 1, (extra, proc_imp.stdout, proc_imp.stderr))
+                self.assertFalse(out_file.exists(), f"file must not be created for {extra}")
 
     def test_cli_timeline_export_filters_json_stdout_and_alias_rejection(self) -> None:
         chunks = [[
