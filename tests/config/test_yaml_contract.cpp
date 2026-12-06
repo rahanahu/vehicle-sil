@@ -108,7 +108,7 @@ TEST_CASE(yaml_contract_json_mode_preserves_json_semantics_and_isolates_yaml_rul
     CHECK(r.root->find("flag")->as_bool() == true);
     CHECK(r.root->find("empty")->is_null());
 
-    // JSON mode still rejects lone surrogates and duplicate keys.
+    // JSON mode rejects lone surrogates, duplicate keys, and non-RFC 8259 numbers (.5, 1.)
     const auto lone = parse_yaml_contract_json(R"({"bad": "\uD83D"})");
     CHECK(!lone.ok());
     CHECK(has_error_code(lone, "yaml-syntax"));
@@ -116,6 +116,13 @@ TEST_CASE(yaml_contract_json_mode_preserves_json_semantics_and_isolates_yaml_rul
     const auto dup = parse_yaml_contract_json(R"({"a": 1, "a": 2})");
     CHECK(!dup.ok());
     CHECK(has_error_code(dup, "yaml-duplicate-key"));
+
+    CHECK(!parse_yaml_contract_json(R"({"a": .5})").ok());
+    CHECK(!parse_yaml_contract_json(R"({"a": 1.})").ok());
+    const auto json_ovf = parse_yaml_contract_json(R"({"a": 1e500})");
+    CHECK(!json_ovf.ok());
+    CHECK(has_error_code(json_ovf, "yaml-number-range"));
+    CHECK(find_error_code(json_ovf, "yaml-number-range")->message.find("overflow") != std::string::npos);
 }
 
 // ============================================================================
@@ -176,9 +183,20 @@ TEST_CASE(yaml_contract_rejects_nul_lone_cr_raw_tabs_and_raw_unicode_linebreaks)
     CHECK(esc_uni.root->find("l2")->as_string() == "\xE2\x80\xA8");
     CHECK(esc_uni.root->find("p2")->as_string() == "\xE2\x80\xA9");
 
-    // Invalid UTF-8 rejected
+    // Unescaped C0/DEL/C1 control characters rejected in YAML mode (YAML 1.2 c-printable)
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: \"x\x01y\"\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: x\x01y\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: x\x7Fy\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: \"x\xC2\x80y\"\n"), "yaml-syntax"));
+    // Escaped C0 controls in double quotes remain valid
+    const auto esc_c0 = parse_yaml_contract_yaml("a: \"\\x01\\x7F\"\n");
+    CHECK(esc_c0.ok());
+    CHECK(esc_c0.root->find("a")->as_string() == "\x01\x7F");
+
+    // Invalid UTF-8 rejected, and utf8_scalar_location still tracks subsequent line numbers
     CHECK(has_error_code(parse_yaml_contract_yaml("a: \xFF\n"), "yaml-syntax"));
     CHECK(has_error_code(parse_yaml_contract_yaml("a: \xED\xA0\x80\n"), "yaml-syntax"));
+    CHECK(utf8_scalar_location("a\xFF\nb\nc", 5) == (YamlLocation{3, 1}));
 }
 
 // ============================================================================
@@ -211,7 +229,11 @@ TEST_CASE(yaml_contract_directives_and_document_markers)
     CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.2\na: 1\n"), "yaml-version"));
     CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.2\n"), "yaml-version"));
     CHECK(has_error_code(parse_yaml_contract_yaml("%TAG !e! tag:example.com,2000:app/\n---\na: 1\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("%FOO bar\n---\na: 1\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("%FOO bar\n---\na: 1\n"), "yaml-version"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("---\n%YAML 1.1\n"), "yaml-version"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: 1\n...\n...\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("---\na: 1\n...\n...\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: 1\n...\n\n...\n"), "yaml-syntax"));
 
     // Valid single documents (including empty)
     CHECK(parse_yaml_contract_yaml("").ok());
@@ -238,6 +260,17 @@ TEST_CASE(yaml_contract_directives_and_document_markers)
     CHECK(!parse_yaml_contract_yaml("---\n%YAML 1.2\n---\na: 1\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: 1\n--- # trailing doc\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: 1\n---").ok());
+    // Trailing --- error reports the line of '---', not line 1
+    {
+        const auto r = parse_yaml_contract_yaml("a: 1\n---   \n");
+        CHECK(!r.ok());
+        CHECK(r.errors[0].location == (YamlLocation{2, 1}));
+    }
+    {
+        const auto r = parse_yaml_contract_yaml("a: |\n  hi\n---\n");
+        CHECK(!r.ok());
+        CHECK(r.errors[0].location == (YamlLocation{3, 1}));
+    }
     CHECK(!parse_yaml_contract_yaml("a: 1\n...\n%YAML 1.1\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: 1\n...\n%YAML 1.2\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: 1\n...\n%FOO bar\n").ok());
@@ -262,8 +295,16 @@ TEST_CASE(yaml_contract_directives_and_document_markers)
 
 TEST_CASE(yaml_contract_rejects_anchors_aliases_merge_and_explicit_tags)
 {
-    // Anchors and aliases
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: &anc 1\n"), "yaml-syntax"));
+    // Anchors and aliases (error location points at '&' / '*')
+    {
+        const auto anc = parse_yaml_contract_yaml("a: &anc 1\n");
+        CHECK(has_error_code(anc, "yaml-syntax"));
+        CHECK(anc.errors[0].location == (YamlLocation{1, 4}));
+
+        const auto ref = parse_yaml_contract_yaml("a: *anc\n");
+        CHECK(has_error_code(ref, "yaml-syntax"));
+        CHECK(ref.errors[0].location == (YamlLocation{1, 4}));
+    }
     CHECK(has_error_code(parse_yaml_contract_yaml("a: &anc {x: 1}\n"), "yaml-syntax"));
     CHECK(has_error_code(parse_yaml_contract_yaml("a: &anc [1, 2]\n"), "yaml-syntax"));
     CHECK(has_error_code(parse_yaml_contract_yaml("a: &anc 1\nb: *anc\n"), "yaml-syntax"));
@@ -380,6 +421,9 @@ TEST_CASE(yaml_contract_double_quoted_escapes_and_surrogates)
     const auto ml = parse_yaml_contract_yaml(
         "a: \"hello\n  world\"\n"
         "b: \"hello\\\n  world\"\n"
+        "b1: \"hello\\\n\n  world\"\n"
+        "b2: \"hello\\\n\n\n  world\"\n"
+        "b3: \"hello\\\n   \n  world\"\n"
         "c: \"hello\n\n  world\"\n"
         "d: \"hello\\ \n  world\"\n"
         "e: \"hello  \n  world\"\n"
@@ -390,6 +434,9 @@ TEST_CASE(yaml_contract_double_quoted_escapes_and_surrogates)
     CHECK(ml.ok());
     CHECK(ml.root->find("a")->as_string() == "hello world");
     CHECK(ml.root->find("b")->as_string() == "helloworld");
+    CHECK(ml.root->find("b1")->as_string() == "hello\nworld");
+    CHECK(ml.root->find("b2")->as_string() == "hello\n\nworld");
+    CHECK(ml.root->find("b3")->as_string() == "hello\nworld");
     CHECK(ml.root->find("c")->as_string() == "hello\nworld");
     CHECK(ml.root->find("d")->as_string() == "hello  world");
     CHECK(ml.root->find("e")->as_string() == "hello world");
@@ -397,6 +444,38 @@ TEST_CASE(yaml_contract_double_quoted_escapes_and_surrogates)
     CHECK(ml.root->find("nul_esc")->as_string() == std::string_view("\0", 1));
     CHECK(ml.root->find("x00_esc")->as_string() == std::string_view("\0", 1));
     CHECK(ml.root->find("mp")->as_string() == "hello world");
+
+    // Empty block scalars at EOF must decode cleanly to "" without crashing
+    for (std::string_view eof_block : {"a: |\n", "a: |-\n", "a: |+\n", "a: >-\n", "a: |", "a: >"})
+    {
+        const auto eb = parse_yaml_contract_yaml(eof_block);
+        CHECK(eb.ok());
+        CHECK(eb.root->find("a")->as_string() == "");
+        CHECK(eb.root->find("a")->location == (YamlLocation{1, 4}));
+    }
+    for (std::string_view root_block : {"|\n", ">\n", "- |\n"})
+    {
+        const auto rb = parse_yaml_contract_yaml(root_block);
+        CHECK(rb.ok());
+    }
+
+    // Block scalar indicator locations and empty null value column
+    {
+        const auto lit = parse_yaml_contract_yaml("v: |\n  010\n");
+        CHECK(lit.ok());
+        CHECK(lit.root->find("v")->as_string() == "010\n");
+        CHECK(lit.root->find("v")->location == (YamlLocation{1, 4}));
+
+        const auto fld = parse_yaml_contract_yaml("v: >-\n  true\n");
+        CHECK(fld.ok());
+        CHECK(fld.root->find("v")->as_string() == "true");
+        CHECK(fld.root->find("v")->location == (YamlLocation{1, 4}));
+
+        const auto empty_null = parse_yaml_contract_yaml("v:\n");
+        CHECK(empty_null.ok());
+        CHECK(empty_null.root->find("v")->is_null());
+        CHECK(empty_null.root->find("v")->location == (YamlLocation{1, 3}));
+    }
 
     // Quoted and block scalars are ALWAYS String
     const auto blocks = parse_yaml_contract_yaml(
@@ -425,19 +504,41 @@ TEST_CASE(yaml_contract_double_quoted_escapes_and_surrogates)
 
 TEST_CASE(yaml_contract_flow_special_prefixes_and_explicit_keys)
 {
-    // Unquoted leading ?, :, or standalone - inside flow containers must be rejected
+    // Unquoted leading ?, :, or '-' indicator inside flow containers must be rejected
     CHECK(!parse_yaml_contract_yaml("a: [ ?foo ]\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: [ :bar ]\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: [ - ]\n").ok());
+    CHECK(!parse_yaml_contract_yaml("a: [ - 1 ]\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: { ?foo: 1 }\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: { :bar: 1 }\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: { x: ?foo }\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: { x: :bar }\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: { x: - }\n").ok());
+    CHECK(!parse_yaml_contract_yaml("a: { x: - 1 }\n").ok());
 
-    // Explicit '?' key syntax rejected
+    // Block sequence entry on the same line as mapping key rejected; next-line block sequence accepted
+    CHECK(!parse_yaml_contract_yaml("a: -\n").ok());
+    CHECK(!parse_yaml_contract_yaml("a: - 1\n").ok());
+    {
+        const auto next_line_seq = parse_yaml_contract_yaml("a:\n- 1\n");
+        CHECK(next_line_seq.ok());
+        CHECK(next_line_seq.root->find("a")->sequence_items[0]->as_int64() == 1);
+    }
+
+    // Explicit '?' key syntax (single-line and multi-line) rejected, while value ending with '?' on previous line is valid
     CHECK(!parse_yaml_contract_yaml("? foo\n: bar\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: [ ? foo ]\n").ok());
+    CHECK(!parse_yaml_contract_yaml("?\n  foo\n: bar\n").ok());
+    CHECK(!parse_yaml_contract_yaml("?\nfoo\n: bar\n").ok());
+    CHECK(!parse_yaml_contract_yaml("?\n  \"foo\"\n: bar\n").ok());
+    CHECK(!parse_yaml_contract_yaml("a:\n  ?\n    k\n  : v\n").ok());
+    CHECK(!parse_yaml_contract_yaml("prev: ?\nnext: 1\n").ok());
+    {
+        const auto prev_q = parse_yaml_contract_yaml("prev: a?\nnext: 1\n");
+        CHECK(prev_q.ok());
+        CHECK(prev_q.root->find("prev")->as_string() == "a?");
+        CHECK(prev_q.root->find("next")->as_int64() == 1);
+    }
 
     // Quoted versions and non-standalone -foo / -1 inside flow are valid
     const auto quoted = parse_yaml_contract_yaml(
@@ -501,9 +602,9 @@ TEST_CASE(yaml_contract_core_scalar_resolution)
         CHECK(!n.as_bool().has_value());
     }
 
-    // Non-numeric strings must NOT be caught by forbidden number spelling
-    for (std::string_view tok :
-         {"Engine_1", "010_port", "1_foo", "2026-12-07", "1:10", "1/8", "1.2.3", "0x10_port", "0b10_port", "0o10_port"})
+    // Non-numeric strings (including trailing/leading '_') must NOT be caught by forbidden number spelling
+    for (std::string_view tok : {"Engine_1", "010_port", "1_foo", "2026-12-07", "1:10", "1/8", "1.2.3",
+                                 "0x10_port", "0b10_port", "0o10_port", "1_", "_1", "0x1_", "0b1_", "0o1_", "0x_1"})
     {
         const YamlNode& n = parse_single_value(tok, r);
         CHECK(n.is_string());
@@ -624,11 +725,26 @@ TEST_CASE(yaml_contract_reals_and_field_type_separation)
     CHECK(parse_single_value("0x0A", r).as_real() == 10.0);
     CHECK(parse_single_value("+5", r).as_real() == 5.0);
 
-    // Overflow and non-zero underflow to zero rejected
-    CHECK(has_error_code(parse_yaml_contract_yaml("v: 1e500\n"), "yaml-number-range"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("v: -1e500\n"), "yaml-number-range"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("v: 1e-500\n"), "yaml-number-range"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("v: -1e-500\n"), "yaml-number-range"));
+    // Overflow and non-zero underflow to zero rejected with accurate overflow vs underflow diagnostics
+    for (std::string_view ovf : {"1e500", "-1e500", "1e9999", "-1e9999", "1e309", "1.8e308", "0.0001e315"})
+    {
+        const auto res = parse_yaml_contract_yaml("v: " + std::string(ovf) + "\n");
+        CHECK(!res.ok());
+        const auto* err = find_error_code(res, "yaml-number-range");
+        CHECK(err != nullptr);
+        CHECK(err->message.find("overflow") != std::string::npos);
+    }
+    for (std::string_view udf : {"1e-500", "-1e-500", "1e-9999", "-1e-9999", "1000e-330"})
+    {
+        const auto res = parse_yaml_contract_yaml("v: " + std::string(udf) + "\n");
+        CHECK(!res.ok());
+        const auto* err = find_error_code(res, "yaml-number-range");
+        CHECK(err != nullptr);
+        CHECK(err->message.find("underflow") != std::string::npos);
+    }
+    // Boundary finite doubles (DBL_MAX and denorm_min) remain valid
+    CHECK(parse_single_value("1.7976931348623157e308", r).is_real());
+    CHECK(parse_single_value("5e-324", r).is_real());
 }
 
 // ============================================================================
@@ -680,7 +796,10 @@ TEST_CASE(yaml_contract_optional_resource_budgets)
 
     opts = {};
     opts.max_nodes = 2;
-    CHECK(has_error_code(parse_yaml_contract("a: 1\nb: 2\nc: 3\n", opts), "yaml-limit"));
+    const auto node_lim = parse_yaml_contract("a: 1\nb: 2\nc: 3\nd: 4\ne: 5\n", opts);
+    CHECK(has_error_code(node_lim, "yaml-limit"));
+    // Budget breach stops immediately with a single yaml-limit diagnostic
+    CHECK_EQ(node_lim.errors.size(), std::size_t{1});
 
     opts = {};
     opts.max_scalar_length = 4;

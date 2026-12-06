@@ -17,23 +17,6 @@ namespace vehicle_sil::config::detail {
 
 namespace {
 
-int hex_digit_value(char c) noexcept
-{
-    if (c >= '0' && c <= '9')
-    {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f')
-    {
-        return 10 + (c - 'a');
-    }
-    if (c >= 'A' && c <= 'F')
-    {
-        return 10 + (c - 'A');
-    }
-    return -1;
-}
-
 void append_utf8(std::string& out, std::uint32_t cp)
 {
     if (cp <= 0x7FU)
@@ -150,6 +133,16 @@ bool YamlSourceIndex::build_and_validate(std::string_view text, bool yaml_mode,
         }
         if (b0 < 0x80U)
         {
+            if (yaml_mode && (b0 < 0x20U || b0 == 0x7FU))
+            {
+                const std::string code_str = format_codepoint(b0);
+                errors.push_back(YamlContractError{
+                    "yaml-syntax",
+                    "unescaped control character " + code_str + " is not allowed in YAML input",
+                    {},
+                    code_str,
+                    YamlLocation{line, col}});
+            }
             ++i;
             ++col;
             continue;
@@ -211,22 +204,59 @@ bool YamlSourceIndex::build_and_validate(std::string_view text, bool yaml_mode,
             return false;
         }
 
-        if (yaml_mode && (cp == 0x0085U || cp == 0x2028U || cp == 0x2029U))
+        if (yaml_mode)
         {
-            const std::string code_str = format_codepoint(cp);
-            errors.push_back(YamlContractError{
-                "yaml-syntax",
-                "raw Unicode line-break character " + code_str +
-                    " is not allowed; use \\uXXXX inside double quotes instead",
-                {},
-                code_str,
-                YamlLocation{line, col}});
+            if (cp == 0x0085U || cp == 0x2028U || cp == 0x2029U)
+            {
+                const std::string code_str = format_codepoint(cp);
+                errors.push_back(YamlContractError{
+                    "yaml-syntax",
+                    "raw Unicode line-break character " + code_str +
+                        " is not allowed; use \\uXXXX inside double quotes instead",
+                    {},
+                    code_str,
+                    YamlLocation{line, col}});
+            }
+            else if ((cp >= 0x0080U && cp <= 0x009FU) || cp == 0xFFFEU || cp == 0xFFFFU)
+            {
+                const std::string code_str = format_codepoint(cp);
+                errors.push_back(YamlContractError{
+                    "yaml-syntax",
+                    "non-printable Unicode character " + code_str + " is not allowed in YAML input",
+                    {},
+                    code_str,
+                    YamlLocation{line, col}});
+            }
         }
 
         i += seq_len;
         ++col;
     }
     return true;
+}
+
+void YamlSourceIndex::build_lines_lossy(std::string_view text)
+{
+    text_ = text;
+    line_starts_.clear();
+    line_starts_.push_back(0);
+    for (std::size_t i = 0; i < text.size();)
+    {
+        if (text[i] == '\r')
+        {
+            i += (i + 1 < text.size() && text[i + 1] == '\n') ? 2 : 1;
+            line_starts_.push_back(i);
+        }
+        else if (text[i] == '\n')
+        {
+            ++i;
+            line_starts_.push_back(i);
+        }
+        else
+        {
+            ++i;
+        }
+    }
 }
 
 YamlLocation YamlSourceIndex::location_at(std::size_t byte_offset) const noexcept
@@ -266,6 +296,15 @@ YamlLocation YamlSourceIndex::location_from_line_col_offset(std::size_t offset, 
         return location_at(std::min(start + byte_col, line_end));
     }
     return YamlLocation{line_1based, col_1based};
+}
+
+std::size_t YamlSourceIndex::line_start_offset(std::size_t line_1based) const noexcept
+{
+    if (line_1based == 0 || line_1based > line_starts_.size())
+    {
+        return text_.size();
+    }
+    return line_starts_[line_1based - 1];
 }
 
 std::string_view YamlSourceIndex::line_content(std::size_t line_1based) const noexcept
@@ -439,12 +478,32 @@ bool decode_double_quoted_scalar(std::string_view raw_inner, std::size_t inner_s
             continue;
         }
 
+        // YAML 1.2 [115] s-double-escaped: escaped break produces nothing, then each empty line
+        // produces '\n', then leading indentation on the next line is skipped.
         if (next == '\n' || (next == '\r' && i + 2 < raw_inner.size() && raw_inner[i + 2] == '\n'))
         {
             i += (next == '\r') ? 3 : 2;
-            while (i < raw_inner.size() && raw_inner[i] == ' ')
+            while (i < raw_inner.size())
             {
-                ++i;
+                while (i < raw_inner.size() && raw_inner[i] == ' ')
+                {
+                    ++i;
+                }
+                if (i < raw_inner.size() && raw_inner[i] == '\r' && i + 1 < raw_inner.size() &&
+                    raw_inner[i + 1] == '\n')
+                {
+                    out.push_back('\n');
+                    i += 2;
+                }
+                else if (i < raw_inner.size() && raw_inner[i] == '\n')
+                {
+                    out.push_back('\n');
+                    ++i;
+                }
+                else
+                {
+                    break;
+                }
             }
             protected_len = out.size();
             continue;
@@ -526,9 +585,288 @@ bool decode_double_quoted_scalar(std::string_view raw_inner, std::size_t inner_s
 YamlLocation utf8_scalar_location(std::string_view utf8_text, std::size_t byte_offset)
 {
     YamlSourceIndex idx;
-    std::vector<YamlContractError> ignored;
-    idx.build_and_validate(utf8_text, /*yaml_mode=*/false, ignored);
+    idx.build_lines_lossy(utf8_text);
     return idx.location_at(byte_offset);
+}
+
+namespace {
+
+bool is_marker_line(std::string_view line, std::string_view marker) noexcept
+{
+    return line.size() >= marker.size() && line.substr(0, marker.size()) == marker &&
+           (line.size() == marker.size() || line[marker.size()] == ' ');
+}
+
+std::string_view strip_inline_comment(std::string_view line) noexcept
+{
+    for (std::size_t i = 0; i < line.size(); ++i)
+    {
+        if (line[i] == '#' && (i == 0 || line[i - 1] == ' '))
+        {
+            line = line.substr(0, i);
+            break;
+        }
+    }
+    while (!line.empty() && line.back() == ' ')
+    {
+        line.remove_suffix(1);
+    }
+    return line;
+}
+
+bool is_structural_question_pos(std::string_view text, std::size_t q_pos) noexcept
+{
+    std::size_t before = q_pos;
+    while (before > 0 && text[before - 1] == ' ')
+    {
+        --before;
+    }
+    if (before == 0)
+    {
+        return true;
+    }
+    const char prev = text[before - 1];
+    if (prev == '\n' || prev == '\r' || prev == '{' || prev == ',' || prev == '[')
+    {
+        return true;
+    }
+    if (prev == '-')
+    {
+        std::size_t b = before - 1;
+        while (b > 0 && text[b - 1] == ' ')
+        {
+            --b;
+        }
+        return b == 0 || text[b - 1] == '\n' || text[b - 1] == '\r';
+    }
+    return false;
+}
+
+} // namespace
+
+bool is_blank_or_comment_line(std::string_view line) noexcept
+{
+    std::size_t i = 0;
+    while (i < line.size() && line[i] == ' ')
+    {
+        ++i;
+    }
+    return i == line.size() || line[i] == '#';
+}
+
+void scan_yaml_prolog(const YamlSourceIndex& idx, bool& has_yaml_directive, std::size_t& doc_start_line,
+                      std::vector<YamlContractError>& errors)
+{
+    bool saw_any_directive = false;
+    YamlLocation last_directive_loc{};
+    doc_start_line = 0;
+
+    const std::size_t total_lines = idx.line_count();
+    for (std::size_t line_no = 1; line_no <= total_lines; ++line_no)
+    {
+        const std::string_view line = idx.line_content(line_no);
+        if (is_blank_or_comment_line(line))
+        {
+            continue;
+        }
+        if (!line.empty() && line[0] == '%')
+        {
+            saw_any_directive = true;
+            last_directive_loc = YamlLocation{line_no, 1};
+            const std::string_view body = strip_inline_comment(line);
+            const std::string_view after_pct = body.substr(1);
+            const std::size_t sp = after_pct.find(' ');
+            const std::string_view name = sp == std::string_view::npos ? after_pct : after_pct.substr(0, sp);
+
+            if (name == "YAML")
+            {
+                if (has_yaml_directive)
+                {
+                    errors.push_back(YamlContractError{"yaml-version",
+                                                       "duplicate %YAML directive is not allowed",
+                                                       {},
+                                                       std::string(body),
+                                                       YamlLocation{line_no, 1}});
+                    continue;
+                }
+                std::string_view arg = sp == std::string_view::npos ? std::string_view{} : after_pct.substr(sp);
+                while (!arg.empty() && arg.front() == ' ')
+                {
+                    arg.remove_prefix(1);
+                }
+                if (arg != "1.2")
+                {
+                    errors.push_back(YamlContractError{
+                        "yaml-version",
+                        "unsupported YAML directive '" + std::string(body) + "'; only %YAML 1.2 is supported",
+                        {},
+                        std::string(body),
+                        YamlLocation{line_no, 1}});
+                }
+                has_yaml_directive = true;
+            }
+            else if (name == "TAG")
+            {
+                errors.push_back(YamlContractError{"yaml-syntax",
+                                                   "%TAG directives are not allowed",
+                                                   {},
+                                                   std::string(body),
+                                                   YamlLocation{line_no, 1}});
+            }
+            else
+            {
+                errors.push_back(YamlContractError{"yaml-version",
+                                                   "unknown YAML directive '" + std::string(body) + "' is not allowed",
+                                                   {},
+                                                   std::string(body),
+                                                   YamlLocation{line_no, 1}});
+            }
+            continue;
+        }
+
+        if (is_marker_line(line, "---"))
+        {
+            doc_start_line = line_no;
+            return;
+        }
+        if (saw_any_directive)
+        {
+            errors.push_back(YamlContractError{"yaml-version",
+                                               "missing '---' document start marker after YAML directive",
+                                               {},
+                                               std::string(line),
+                                               YamlLocation{line_no, 1}});
+            return;
+        }
+        if (is_marker_line(line, "..."))
+        {
+            errors.push_back(YamlContractError{"yaml-syntax",
+                                               "unexpected document end marker '...' before document content",
+                                               {},
+                                               std::string(line),
+                                               YamlLocation{line_no, 1}});
+        }
+        return;
+    }
+
+    if (saw_any_directive)
+    {
+        errors.push_back(YamlContractError{"yaml-version",
+                                           "missing '---' document start marker after YAML directive",
+                                           {},
+                                           {},
+                                           last_directive_loc});
+    }
+}
+
+bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key_token_offset) noexcept
+{
+    const std::string_view text = idx.text();
+    if (key_token_offset == 0 || key_token_offset > text.size())
+    {
+        return false;
+    }
+    std::size_t p = key_token_offset;
+    while (p > 0 && text[p - 1] == ' ')
+    {
+        --p;
+    }
+    if (p > 0 && p < key_token_offset && text[p - 1] == '?')
+    {
+        return is_structural_question_pos(text, p - 1);
+    }
+    if (p > 0 && text[p - 1] != '\n' && text[p - 1] != '\r')
+    {
+        return false;
+    }
+    const std::size_t key_line = idx.location_at(key_token_offset).line;
+    for (std::size_t line_no = key_line > 1 ? key_line - 1 : 0; line_no >= 1; --line_no)
+    {
+        const std::string_view line = idx.line_content(line_no);
+        if (is_blank_or_comment_line(line))
+        {
+            continue;
+        }
+        const std::string_view trimmed = strip_inline_comment(line);
+        if (!trimmed.empty() && trimmed.back() == '?')
+        {
+            const std::size_t q_offset = idx.line_start_offset(line_no) + (trimmed.size() - 1);
+            return is_structural_question_pos(text, q_offset);
+        }
+        return false;
+    }
+    return false;
+}
+
+void validate_post_document_lines(const YamlSourceIndex& idx, std::size_t after_line_1based,
+                                  std::vector<YamlContractError>& errors)
+{
+    bool saw_doc_end = false;
+    const std::size_t total = idx.line_count();
+    for (std::size_t line_no = after_line_1based + 1; line_no <= total; ++line_no)
+    {
+        const std::string_view line = idx.line_content(line_no);
+        if (is_blank_or_comment_line(line))
+        {
+            continue;
+        }
+        if (is_marker_line(line, "..."))
+        {
+            const std::string_view rest = strip_inline_comment(line.substr(3));
+            if (!rest.empty())
+            {
+                errors.push_back(YamlContractError{
+                    "yaml-syntax", "unexpected trailing content after document end marker '...'", {},
+                    std::string(line), YamlLocation{line_no, 1}});
+                return;
+            }
+            if (saw_doc_end)
+            {
+                errors.push_back(YamlContractError{
+                    "yaml-syntax", "duplicate document end marker '...' is not allowed", {}, "...",
+                    YamlLocation{line_no, 1}});
+                return;
+            }
+            saw_doc_end = true;
+            continue;
+        }
+        if (is_marker_line(line, "---"))
+        {
+            errors.push_back(YamlContractError{
+                "yaml-syntax", "multiple YAML documents are not allowed; keep exactly one document", {}, "---",
+                YamlLocation{line_no, 1}});
+            return;
+        }
+        if (!line.empty() && line[0] == '%')
+        {
+            const std::string_view body = strip_inline_comment(line);
+            const std::string code = body.rfind("%TAG", 0) == 0 ? "yaml-syntax" : "yaml-version";
+            errors.push_back(YamlContractError{
+                code, "YAML directive '" + std::string(body) + "' is not allowed after document start", {},
+                std::string(body), YamlLocation{line_no, 1}});
+            return;
+        }
+        if (saw_doc_end)
+        {
+            errors.push_back(YamlContractError{
+                "yaml-syntax", "unexpected content after document end marker '...'", {}, std::string(line),
+                YamlLocation{line_no, 1}});
+            return;
+        }
+    }
+}
+
+YamlLocation find_second_document_location(const YamlSourceIndex& idx, std::size_t first_doc_end_line,
+                                           std::size_t fallback_offset) noexcept
+{
+    for (std::size_t line_no = first_doc_end_line + 1; line_no <= idx.line_count(); ++line_no)
+    {
+        if (is_marker_line(idx.line_content(line_no), "---"))
+        {
+            return YamlLocation{line_no, 1};
+        }
+    }
+    return idx.location_at(fallback_offset);
 }
 
 } // namespace vehicle_sil::config::detail

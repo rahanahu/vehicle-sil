@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT
 //
-// Document-level YAML 1.2 Core contract parsing, directive/document boundary validation, and
-// rapidyaml tree walking.
+// Rapidyaml session wrapper, iterative pre-scan/budget enforcement, and contract tree builder.
 #include "yaml_contract_internal.hpp"
 
 #include "vehicle_sil/config/detail/yaml_tree.hpp"
 
 #include <rapidyaml.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,164 +31,21 @@ struct RymlParseError : public std::runtime_error
     RymlParseError(std::string msg, ryml::Location loc) : std::runtime_error(std::move(msg)), location(loc) {}
 };
 
-bool is_blank_or_comment_line(std::string_view line) noexcept
+/// Computes the byte offset of `ptr` within the source prefix of `arena` without ever invoking
+/// rapidyaml's `val_location()` (which asserts on EOF pointers such as empty block scalars).
+std::optional<std::size_t> arena_offset(ryml::csubstr arena, std::size_t source_size, const char* ptr) noexcept
 {
-    std::size_t i = 0;
-    while (i < line.size() && line[i] == ' ')
+    if (ptr == nullptr || arena.str == nullptr)
     {
-        ++i;
+        return std::nullopt;
     }
-    return i == line.size() || line[i] == '#';
-}
-
-bool is_marker_line(std::string_view line, std::string_view marker) noexcept
-{
-    return line.size() >= marker.size() && line.substr(0, marker.size()) == marker &&
-           (line.size() == marker.size() || line[marker.size()] == ' ');
-}
-
-void scan_yaml_prolog(const YamlSourceIndex& idx, bool& has_yaml_directive, std::vector<YamlContractError>& errors)
-{
-    bool saw_any_directive = false;
-    YamlLocation last_directive_loc{};
-
-    const std::size_t total_lines = idx.line_count();
-    for (std::size_t line_no = 1; line_no <= total_lines; ++line_no)
+    const char* const begin = arena.str;
+    const char* const end = begin + std::min(arena.len, source_size);
+    if (ptr < begin || ptr > end)
     {
-        const std::string_view line = idx.line_content(line_no);
-        if (is_blank_or_comment_line(line))
-        {
-            continue;
-        }
-        if (!line.empty() && line[0] == '%')
-        {
-            saw_any_directive = true;
-            last_directive_loc = YamlLocation{line_no, 1};
-
-            std::string_view body = line;
-            for (std::size_t i = 1; i < body.size(); ++i)
-            {
-                if (body[i] == '#' && body[i - 1] == ' ')
-                {
-                    body = body.substr(0, i);
-                    break;
-                }
-            }
-            while (!body.empty() && body.back() == ' ')
-            {
-                body.remove_suffix(1);
-            }
-
-            const std::string_view after_pct = body.substr(1);
-            const std::size_t sp = after_pct.find(' ');
-            const std::string_view name = sp == std::string_view::npos ? after_pct : after_pct.substr(0, sp);
-
-            if (name == "YAML")
-            {
-                if (has_yaml_directive)
-                {
-                    errors.push_back(YamlContractError{"yaml-version",
-                                                       "duplicate %YAML directive is not allowed",
-                                                       {},
-                                                       std::string(body),
-                                                       YamlLocation{line_no, 1}});
-                    continue;
-                }
-                std::string_view arg = sp == std::string_view::npos ? std::string_view{} : after_pct.substr(sp);
-                while (!arg.empty() && arg.front() == ' ')
-                {
-                    arg.remove_prefix(1);
-                }
-                if (arg != "1.2")
-                {
-                    errors.push_back(YamlContractError{
-                        "yaml-version",
-                        "unsupported YAML directive '" + std::string(body) + "'; only %YAML 1.2 is supported",
-                        {},
-                        std::string(body),
-                        YamlLocation{line_no, 1}});
-                }
-                has_yaml_directive = true;
-            }
-            else if (name == "TAG")
-            {
-                errors.push_back(YamlContractError{"yaml-syntax",
-                                                   "%TAG directives are not allowed",
-                                                   {},
-                                                   std::string(body),
-                                                   YamlLocation{line_no, 1}});
-            }
-            else
-            {
-                errors.push_back(YamlContractError{"yaml-syntax",
-                                                   "unknown YAML directive '" + std::string(body) + "' is not allowed",
-                                                   {},
-                                                   std::string(body),
-                                                   YamlLocation{line_no, 1}});
-            }
-            continue;
-        }
-
-        if (is_marker_line(line, "---"))
-        {
-            return;
-        }
-        if (saw_any_directive)
-        {
-            errors.push_back(YamlContractError{"yaml-version",
-                                               "missing '---' document start marker after YAML directive",
-                                               {},
-                                               std::string(line),
-                                               YamlLocation{line_no, 1}});
-            return;
-        }
-        if (is_marker_line(line, "..."))
-        {
-            errors.push_back(YamlContractError{"yaml-syntax",
-                                               "unexpected document end marker '...' before document content",
-                                               {},
-                                               std::string(line),
-                                               YamlLocation{line_no, 1}});
-        }
-        return;
+        return std::nullopt;
     }
-
-    if (saw_any_directive)
-    {
-        errors.push_back(YamlContractError{"yaml-version",
-                                           "missing '---' document start marker after YAML directive",
-                                           {},
-                                           {},
-                                           last_directive_loc});
-    }
-}
-
-bool has_explicit_question_indicator(std::string_view text, std::size_t key_token_offset) noexcept
-{
-    if (key_token_offset == 0 || key_token_offset > text.size())
-    {
-        return false;
-    }
-    std::size_t p = key_token_offset;
-    while (p > 0 && text[p - 1] == ' ')
-    {
-        --p;
-    }
-    if (p == 0 || text[p - 1] != '?' || p == key_token_offset)
-    {
-        return false;
-    }
-    std::size_t before = p - 1;
-    while (before > 0 && text[before - 1] == ' ')
-    {
-        --before;
-    }
-    if (before == 0)
-    {
-        return true;
-    }
-    const char prev = text[before - 1];
-    return prev == '\n' || prev == '\r' || prev == '{' || prev == ',' || prev == '[' || prev == '-';
+    return static_cast<std::size_t>(ptr - begin);
 }
 
 struct RymlSession
@@ -285,6 +143,96 @@ YamlScalarStyle val_style_of(const ryml::Tree& tree, ryml::id_type id) noexcept
     return YamlScalarStyle::Plain;
 }
 
+struct PrescanResult
+{
+    bool budget_ok = true;
+    bool needs_filtered = false;
+    std::size_t max_end_offset = 0;
+};
+
+PrescanResult prescan_tree(const ryml::Tree& raw_tree, ryml::id_type root_id, const YamlSourceIndex& idx,
+                           const YamlContractOptions& options, std::vector<YamlContractError>& errors)
+{
+    PrescanResult out;
+    const ryml::csubstr arena = raw_tree.arena();
+    const std::size_t src_size = idx.text().size();
+    std::size_t node_count = 0;
+
+    std::vector<std::pair<ryml::id_type, std::size_t>> stack;
+    stack.emplace_back(root_id, 0);
+
+    const auto record_span = [&](ryml::csubstr s, bool delim_quoted) {
+        if (const auto off = arena_offset(arena, src_size, s.str); off.has_value())
+        {
+            const std::size_t end = std::min(src_size, *off + s.len + (delim_quoted ? 1U : 0U));
+            out.max_end_offset = std::max(out.max_end_offset, end);
+        }
+    };
+
+    while (!stack.empty())
+    {
+        const auto [id, depth] = stack.back();
+        stack.pop_back();
+        ++node_count;
+
+        const auto fail_offset = [&]() -> std::size_t {
+            if (raw_tree.has_key(id))
+            {
+                if (const auto off = arena_offset(arena, src_size, raw_tree.key(id).str)) return *off;
+            }
+            if (raw_tree.has_val(id) && !raw_tree.is_container(id))
+            {
+                if (const auto off = arena_offset(arena, src_size, raw_tree.val(id).str)) return *off;
+            }
+            return out.max_end_offset;
+        };
+
+        if (options.max_depth > 0 && depth > options.max_depth)
+        {
+            errors.push_back(YamlContractError{
+                "yaml-limit", "YAML nesting depth exceeds limit (" + std::to_string(options.max_depth) + ")", {}, {},
+                idx.location_at(fail_offset())});
+            out.budget_ok = false;
+            return out;
+        }
+        if (options.max_nodes > 0 && node_count > options.max_nodes)
+        {
+            errors.push_back(YamlContractError{
+                "yaml-limit", "YAML node count exceeds limit (" + std::to_string(options.max_nodes) + ")", {}, {},
+                idx.location_at(fail_offset())});
+            out.budget_ok = false;
+            return out;
+        }
+
+        if (raw_tree.has_key(id))
+        {
+            record_span(raw_tree.key(id), raw_tree.is_key_squo(id) || raw_tree.is_key_dquo(id));
+            if (raw_tree.is_key_unfiltered(id) && !raw_tree.is_key_dquo(id))
+            {
+                out.needs_filtered = true;
+            }
+        }
+        if (raw_tree.has_val(id) && !raw_tree.is_container(id))
+        {
+            record_span(raw_tree.val(id), raw_tree.is_val_squo(id) || raw_tree.is_val_dquo(id));
+            if (raw_tree.is_val_unfiltered(id) && !raw_tree.is_val_dquo(id))
+            {
+                out.needs_filtered = true;
+            }
+        }
+        if (raw_tree.has_key_tag(id)) record_span(raw_tree.key_tag(id), false);
+        if (raw_tree.has_val_tag(id)) record_span(raw_tree.val_tag(id), false);
+        if (raw_tree.has_key_anchor(id)) record_span(raw_tree.key_anchor(id), false);
+        if (raw_tree.has_val_anchor(id)) record_span(raw_tree.val_anchor(id), false);
+
+        for (ryml::id_type c = raw_tree.last_child(id); c != ryml::NONE; c = raw_tree.prev_sibling(c))
+        {
+            stack.emplace_back(c, depth + 1);
+        }
+    }
+    return out;
+}
+
 class ContractTreeBuilder
 {
 public:
@@ -293,61 +241,33 @@ public:
       idx_(idx),
       raw_tree_(raw_session.tree),
       raw_parser_(*raw_session.parser),
+      arena_(raw_session.tree.arena()),
+      src_size_(idx.text().size()),
       options_(options),
       json_mode_(options.mode == YamlContractMode::Json),
       errors_(errors)
     {
     }
 
-    [[nodiscard]] bool needs_filtered_tree(ryml::id_type id) const
-    {
-        if (id == ryml::NONE)
-        {
-            return false;
-        }
-        if (raw_tree_.has_key(id) && raw_tree_.is_key_unfiltered(id) && !raw_tree_.is_key_dquo(id))
-        {
-            return true;
-        }
-        if (raw_tree_.has_val(id) && !raw_tree_.is_container(id) && raw_tree_.is_val_unfiltered(id) &&
-            !raw_tree_.is_val_dquo(id))
-        {
-            return true;
-        }
-        for (ryml::id_type c = raw_tree_.first_child(id); c != ryml::NONE; c = raw_tree_.next_sibling(c))
-        {
-            if (needs_filtered_tree(c))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
     void set_filtered_tree(const ryml::Tree* filtered) noexcept { filtered_tree_ = filtered; }
 
-    std::unique_ptr<YamlNode> build(ryml::id_type id, const std::string& path, bool in_flow, std::size_t depth)
+    std::unique_ptr<YamlNode> build(ryml::id_type id, const std::string& path, bool in_flow)
     {
         auto node = std::make_unique<YamlNode>();
         node->path = path;
 
-        if (!check_budget(id, path, depth))
-        {
-            return node;
-        }
         if (!json_mode_)
         {
             check_node_annotations(id, path);
         }
-
         if (raw_tree_.is_map(id))
         {
-            build_mapping(id, path, in_flow, depth, *node);
+            build_mapping(id, path, in_flow, *node);
             return node;
         }
         if (raw_tree_.is_seq(id))
         {
-            build_sequence(id, path, in_flow, depth, *node);
+            build_sequence(id, path, in_flow, *node);
             return node;
         }
         build_scalar(id, path, in_flow, *node);
@@ -355,7 +275,13 @@ public:
     }
 
 private:
-    void build_mapping(ryml::id_type id, const std::string& path, bool in_flow, std::size_t depth, YamlNode& node)
+    static bool is_forbidden_flow_plain(std::string_view raw) noexcept
+    {
+        return !raw.empty() && (raw[0] == '?' || raw[0] == ':' || raw == "-" ||
+                                (raw.size() >= 2 && raw[0] == '-' && raw[1] == ' '));
+    }
+
+    void build_mapping(ryml::id_type id, const std::string& path, bool in_flow, YamlNode& node)
     {
         node.kind = YamlNodeKind::Mapping;
         node.style = YamlScalarStyle::None;
@@ -374,18 +300,17 @@ private:
 
             if (!json_mode_)
             {
-                if (has_explicit_question_indicator(idx_.text(), k_token_offset))
+                if (has_explicit_question_indicator(idx_, k_token_offset))
                 {
                     errors_.push_back(YamlContractError{
                         "yaml-syntax", "explicit '?' mapping key syntax is not supported", path, raw_key, kloc});
                 }
-                if (child_in_flow && kstyle == YamlScalarStyle::Plain && !raw_key.empty() &&
-                    (raw_key[0] == '?' || raw_key[0] == ':' || raw_key == "-"))
+                if (child_in_flow && kstyle == YamlScalarStyle::Plain && is_forbidden_flow_plain(raw_key))
                 {
                     errors_.push_back(YamlContractError{
                         "yaml-syntax",
                         "unquoted plain scalar '" + raw_key +
-                            "' starting with '?', ':' or standalone '-' is not allowed in flow context; quote it",
+                            "' starting with '?', ':' or '-' indicator is not allowed in flow context; quote it",
                         path, raw_key, kloc});
                 }
             }
@@ -452,24 +377,45 @@ private:
                 }
             }
 
-            auto val_node = build(child, child_path, child_in_flow, depth + 1);
+            auto val_node = build(child, child_path, child_in_flow);
             node.mapping_entries.push_back(YamlMapEntry{
                 std::move(decoded_key), raw_key, kstyle, kloc, std::move(val_node)});
         }
     }
 
-    void build_sequence(ryml::id_type id, const std::string& path, bool in_flow, std::size_t depth, YamlNode& node)
+    void build_sequence(ryml::id_type id, const std::string& path, bool in_flow, YamlNode& node)
     {
         node.kind = YamlNodeKind::Sequence;
         node.style = YamlScalarStyle::None;
         node.location = container_location(id);
         const bool child_in_flow = in_flow || raw_tree_.type(id).is_flow();
 
+        if (!json_mode_ && !raw_tree_.type(id).is_flow() && raw_tree_.has_key(id))
+        {
+            if (const auto after_colon = offset_after_key_colon(id); after_colon.has_value())
+            {
+                const std::string_view src = idx_.text();
+                std::size_t p = *after_colon;
+                while (p < src.size() && src[p] == ' ')
+                {
+                    ++p;
+                }
+                if (p < src.size() && src[p] == '-' &&
+                    (p + 1 == src.size() || src[p + 1] == ' ' || src[p + 1] == '\n' || src[p + 1] == '\r'))
+                {
+                    errors_.push_back(YamlContractError{
+                        "yaml-syntax",
+                        "block sequence entry '-' is not allowed on the same line as mapping key; place '-' on the next line",
+                        path, "-", idx_.location_at(p)});
+                }
+            }
+        }
+
         std::size_t index = 0;
         for (ryml::id_type child = raw_tree_.first_child(id); child != ryml::NONE;
              child = raw_tree_.next_sibling(child), ++index)
         {
-            node.sequence_items.push_back(build(child, join_index_path(path, index), child_in_flow, depth + 1));
+            node.sequence_items.push_back(build(child, join_index_path(path, index), child_in_flow));
         }
     }
 
@@ -479,24 +425,33 @@ private:
         {
             node.kind = YamlNodeKind::Null;
             node.style = YamlScalarStyle::Plain;
-            node.location = idx_.location_at(raw_parser_.location(raw_tree_, id).offset);
+            node.location = idx_.location_at(safe_node_offset(id));
             return;
         }
 
         const YamlScalarStyle vstyle = val_style_of(raw_tree_, id);
         node.style = vstyle;
-        const std::size_t v_inner_offset = val_inner_offset(id);
-        node.location = idx_.location_at(token_offset_for_style(v_inner_offset, vstyle));
+        const std::size_t v_inner_offset = val_inner_offset(id, vstyle);
+        node.location = scalar_value_location(id, vstyle, v_inner_offset);
         node.raw = to_string(raw_tree_.val(id));
 
-        if (!json_mode_ && in_flow && vstyle == YamlScalarStyle::Plain && !node.raw.empty() &&
-            (node.raw[0] == '?' || node.raw[0] == ':' || node.raw == "-"))
+        if (!json_mode_ && vstyle == YamlScalarStyle::Plain)
         {
-            errors_.push_back(YamlContractError{
-                "yaml-syntax",
-                "unquoted plain scalar '" + node.raw +
-                    "' starting with '?', ':' or standalone '-' is not allowed in flow context; quote it",
-                path, node.raw, node.location});
+            if (in_flow && is_forbidden_flow_plain(node.raw))
+            {
+                errors_.push_back(YamlContractError{
+                    "yaml-syntax",
+                    "unquoted plain scalar '" + node.raw +
+                        "' starting with '?', ':' or '-' indicator is not allowed in flow context; quote it",
+                    path, node.raw, node.location});
+            }
+            else if (!in_flow && (node.raw == "-" || (node.raw.size() >= 2 && node.raw[0] == '-' && node.raw[1] == ' ')))
+            {
+                errors_.push_back(YamlContractError{
+                    "yaml-syntax",
+                    "unquoted '-' indicator '" + node.raw + "' is not a valid plain scalar; quote it", path, node.raw,
+                    node.location});
+            }
         }
 
         std::string decoded;
@@ -540,104 +495,127 @@ private:
         }
     }
 
-    bool check_budget(ryml::id_type id, const std::string& path, std::size_t depth)
-    {
-        ++node_count_;
-        if (options_.max_depth > 0 && depth > options_.max_depth)
-        {
-            errors_.push_back(YamlContractError{
-                "yaml-limit", "YAML nesting depth exceeds limit (" + std::to_string(options_.max_depth) + ")", path,
-                {}, idx_.location_at(raw_parser_.location(raw_tree_, id).offset)});
-            return false;
-        }
-        if (options_.max_nodes > 0 && node_count_ > options_.max_nodes)
-        {
-            errors_.push_back(YamlContractError{
-                "yaml-limit", "YAML node count exceeds limit (" + std::to_string(options_.max_nodes) + ")", path, {},
-                idx_.location_at(raw_parser_.location(raw_tree_, id).offset)});
-            return false;
-        }
-        return true;
-    }
-
     void check_node_annotations(ryml::id_type id, const std::string& path)
     {
-        const auto ptr_loc = [&](ryml::csubstr s) -> YamlLocation {
-            if (s.str != nullptr)
+        const auto emit = [&](ryml::csubstr tok, char prefix_char, std::string msg, std::string raw) {
+            std::size_t off = arena_offset(arena_, src_size_, tok.str).value_or(safe_node_offset(id));
+            if (prefix_char != '\0' && off > 0 && off <= src_size_ && idx_.text()[off - 1] == prefix_char)
             {
-                return idx_.location_at(raw_parser_.val_location(s.str).offset);
+                --off;
             }
-            return idx_.location_at(raw_parser_.location(raw_tree_, id).offset);
+            errors_.push_back(YamlContractError{"yaml-syntax", std::move(msg), path, std::move(raw), idx_.location_at(off)});
         };
 
         if (raw_tree_.has_key_tag(id))
         {
             const std::string tag = to_string(raw_tree_.key_tag(id));
-            errors_.push_back(YamlContractError{"yaml-syntax",
-                                                "explicit tag '" + tag + "' on mapping key is not allowed", path, tag,
-                                                ptr_loc(raw_tree_.key_tag(id))});
+            emit(raw_tree_.key_tag(id), '\0', "explicit tag '" + tag + "' on mapping key is not allowed", tag);
         }
         if (raw_tree_.has_val_tag(id))
         {
             const std::string tag = to_string(raw_tree_.val_tag(id));
-            errors_.push_back(YamlContractError{"yaml-syntax", "explicit tag '" + tag + "' is not allowed", path, tag,
-                                                ptr_loc(raw_tree_.val_tag(id))});
+            emit(raw_tree_.val_tag(id), '\0', "explicit tag '" + tag + "' is not allowed", tag);
         }
         if (raw_tree_.has_key_anchor(id))
         {
             const std::string anc = to_string(raw_tree_.key_anchor(id));
-            errors_.push_back(YamlContractError{"yaml-syntax", "YAML anchor '&" + anc + "' is not allowed", path,
-                                                "&" + anc, ptr_loc(raw_tree_.key_anchor(id))});
+            emit(raw_tree_.key_anchor(id), '&', "YAML anchor '&" + anc + "' is not allowed", "&" + anc);
         }
         if (raw_tree_.has_val_anchor(id))
         {
             const std::string anc = to_string(raw_tree_.val_anchor(id));
-            errors_.push_back(YamlContractError{"yaml-syntax", "YAML anchor '&" + anc + "' is not allowed", path,
-                                                "&" + anc, ptr_loc(raw_tree_.val_anchor(id))});
+            emit(raw_tree_.val_anchor(id), '&', "YAML anchor '&" + anc + "' is not allowed", "&" + anc);
         }
         if (raw_tree_.is_key_ref(id))
         {
             const std::string ref = to_string(raw_tree_.key_ref(id));
-            errors_.push_back(YamlContractError{"yaml-syntax", "YAML alias '*" + ref + "' is not allowed", path,
-                                                "*" + ref, ptr_loc(raw_tree_.key_ref(id))});
+            emit(raw_tree_.key_ref(id), '*', "YAML alias '*" + ref + "' is not allowed", "*" + ref);
         }
         if (raw_tree_.is_val_ref(id))
         {
             const std::string ref = to_string(raw_tree_.val_ref(id));
-            errors_.push_back(YamlContractError{"yaml-syntax", "YAML alias '*" + ref + "' is not allowed", path,
-                                                "*" + ref, ptr_loc(raw_tree_.val_ref(id))});
+            emit(raw_tree_.val_ref(id), '*', "YAML alias '*" + ref + "' is not allowed", "*" + ref);
         }
     }
 
-    [[nodiscard]] std::size_t key_inner_offset(ryml::id_type id) const noexcept
+    [[nodiscard]] std::size_t safe_node_offset(ryml::id_type id) const
     {
         if (raw_tree_.has_key(id))
         {
-            const ryml::csubstr k = raw_tree_.key(id);
-            if (k.str != nullptr)
-            {
-                return raw_parser_.val_location(k.str).offset;
-            }
+            if (const auto off = arena_offset(arena_, src_size_, raw_tree_.key(id).str)) return *off;
         }
-        return raw_parser_.location(raw_tree_, id).offset;
+        if (raw_tree_.has_val(id) && !raw_tree_.is_container(id))
+        {
+            if (const auto off = arena_offset(arena_, src_size_, raw_tree_.val(id).str)) return *off;
+        }
+        try
+        {
+            return std::min(src_size_, raw_parser_.location(raw_tree_, id).offset);
+        }
+        catch (const RymlParseError&)
+        {
+            return 0;
+        }
     }
 
-    [[nodiscard]] std::size_t val_inner_offset(ryml::id_type id) const noexcept
+    [[nodiscard]] std::size_t key_inner_offset(ryml::id_type id) const
+    {
+        if (raw_tree_.has_key(id))
+        {
+            if (const auto off = arena_offset(arena_, src_size_, raw_tree_.key(id).str)) return *off;
+        }
+        return safe_node_offset(id);
+    }
+
+    [[nodiscard]] std::optional<std::size_t> offset_after_key_colon(ryml::id_type id) const noexcept
+    {
+        if (!raw_tree_.has_key(id))
+        {
+            return std::nullopt;
+        }
+        const ryml::csubstr k = raw_tree_.key(id);
+        const auto koff = arena_offset(arena_, src_size_, k.str);
+        if (!koff.has_value())
+        {
+            return std::nullopt;
+        }
+        const std::string_view src = idx_.text();
+        std::size_t p = std::min(src.size(), *koff + k.len);
+        const YamlScalarStyle kstyle = key_style_of(raw_tree_, id);
+        if ((kstyle == YamlScalarStyle::DoubleQuoted || kstyle == YamlScalarStyle::SingleQuoted) && p < src.size())
+        {
+            ++p;
+        }
+        while (p < src.size() && src[p] == ' ')
+        {
+            ++p;
+        }
+        if (p < src.size() && src[p] == ':')
+        {
+            return p + 1;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::size_t val_inner_offset(ryml::id_type id, YamlScalarStyle vstyle) const
     {
         if (raw_tree_.has_val(id))
         {
-            const ryml::csubstr v = raw_tree_.val(id);
-            if (v.str != nullptr)
+            if (const auto off = arena_offset(arena_, src_size_, raw_tree_.val(id).str)) return *off;
+        }
+        if (vstyle == YamlScalarStyle::Plain && raw_tree_.has_key(id))
+        {
+            if (const auto after_colon = offset_after_key_colon(id))
             {
-                return raw_parser_.val_location(v.str).offset;
+                return *after_colon;
             }
         }
-        return raw_parser_.location(raw_tree_, id).offset;
+        return safe_node_offset(id);
     }
 
     [[nodiscard]] std::size_t token_offset_for_style(std::size_t inner_offset, YamlScalarStyle style) const noexcept
     {
-        if (inner_offset == 0 || inner_offset > idx_.text().size())
+        if (inner_offset == 0 || inner_offset > src_size_)
         {
             return inner_offset;
         }
@@ -652,54 +630,69 @@ private:
         return inner_offset;
     }
 
-    [[nodiscard]] YamlLocation container_location(ryml::id_type id) const noexcept
+    [[nodiscard]] YamlLocation scalar_value_location(ryml::id_type id, YamlScalarStyle vstyle,
+                                                     std::size_t inner_offset) const noexcept
     {
-        if (raw_tree_.has_key(id))
+        const std::string_view src = idx_.text();
+        if (vstyle == YamlScalarStyle::Literal || vstyle == YamlScalarStyle::Folded)
         {
-            const ryml::csubstr k = raw_tree_.key(id);
-            if (k.str != nullptr)
+            const char indicator = (vstyle == YamlScalarStyle::Literal) ? '|' : '>';
+            if (const auto after_colon = offset_after_key_colon(id))
             {
-                std::size_t after_key = raw_parser_.val_location(k.str).offset + k.len;
-                const std::string_view src = idx_.text();
-                const YamlScalarStyle kstyle = key_style_of(raw_tree_, id);
-                if ((kstyle == YamlScalarStyle::DoubleQuoted || kstyle == YamlScalarStyle::SingleQuoted) &&
-                    after_key < src.size())
+                std::size_t p = *after_colon;
+                while (p < src.size() && src[p] == ' ')
                 {
-                    ++after_key;
+                    ++p;
                 }
-                while (after_key < src.size() && src[after_key] == ' ')
+                if (p < src.size() && src[p] == indicator)
                 {
-                    ++after_key;
+                    return idx_.location_at(p);
                 }
-                if (after_key < src.size() && src[after_key] == ':')
+            }
+            std::size_t pos = std::min(inner_offset, src.size());
+            while (pos > 0)
+            {
+                --pos;
+                if (src[pos] == indicator)
                 {
-                    ++after_key;
-                    while (after_key < src.size() && src[after_key] == ' ')
-                    {
-                        ++after_key;
-                    }
-                    if (after_key < src.size() && (src[after_key] == '{' || src[after_key] == '['))
-                    {
-                        return idx_.location_at(after_key);
-                    }
+                    return idx_.location_at(pos);
                 }
+            }
+        }
+        return idx_.location_at(token_offset_for_style(inner_offset, vstyle));
+    }
+
+    [[nodiscard]] YamlLocation container_location(ryml::id_type id) const
+    {
+        if (const auto after_colon = offset_after_key_colon(id))
+        {
+            const std::string_view src = idx_.text();
+            std::size_t p = *after_colon;
+            while (p < src.size() && src[p] == ' ')
+            {
+                ++p;
+            }
+            if (p < src.size() && (src[p] == '{' || src[p] == '['))
+            {
+                return idx_.location_at(p);
             }
             if (raw_tree_.has_children(id))
             {
-                return idx_.location_at(raw_parser_.location(raw_tree_, raw_tree_.first_child(id)).offset);
+                return idx_.location_at(safe_node_offset(raw_tree_.first_child(id)));
             }
         }
-        return idx_.location_at(raw_parser_.location(raw_tree_, id).offset);
+        return idx_.location_at(safe_node_offset(id));
     }
 
     const YamlSourceIndex& idx_;
     const ryml::Tree& raw_tree_;
     const ryml::Parser& raw_parser_;
+    ryml::csubstr arena_{};
+    std::size_t src_size_ = 0;
     const ryml::Tree* filtered_tree_ = nullptr;
     const YamlContractOptions& options_;
     bool json_mode_ = false;
     std::vector<YamlContractError>& errors_;
-    std::size_t node_count_ = 0;
 };
 
 } // namespace
@@ -728,9 +721,10 @@ YamlContractResult parse_yaml_contract(std::string_view text, YamlContractOption
         return result;
     }
 
+    std::size_t doc_start_line = 0;
     if (!json_mode)
     {
-        scan_yaml_prolog(idx, result.has_yaml_directive, result.errors);
+        scan_yaml_prolog(idx, result.has_yaml_directive, doc_start_line, result.errors);
         if (!result.errors.empty())
         {
             return result;
@@ -791,34 +785,88 @@ YamlContractResult parse_yaml_contract(std::string_view text, YamlContractOption
                 result.root->location = YamlLocation{1, 1};
                 return result;
             }
+            const ryml::id_type first = raw_session.tree.first_child(root_id);
             if (doc_count > 1)
             {
-                const ryml::id_type second = raw_session.tree.next_sibling(raw_session.tree.first_child(root_id));
+                const PrescanResult first_scan = prescan_tree(raw_session.tree, first, idx, {}, result.errors);
+                const std::size_t first_end_line = first_scan.max_end_offset > 0
+                                                       ? idx.location_at(first_scan.max_end_offset - 1).line
+                                                       : doc_start_line;
+                const ryml::id_type second = raw_session.tree.next_sibling(first);
+                std::size_t fallback = 0;
+                try
+                {
+                    fallback = std::min(text.size(), raw_session.parser->location(raw_session.tree, second).offset);
+                }
+                catch (const RymlParseError&)
+                {
+                    fallback = first_scan.max_end_offset;
+                }
                 result.errors.push_back(YamlContractError{
-                    "yaml-syntax", "multiple YAML documents are not allowed; keep exactly one document", {}, {},
-                    idx.location_at(raw_session.parser->location(raw_session.tree, second).offset)});
+                    "yaml-syntax", "multiple YAML documents are not allowed; keep exactly one document", {}, "---",
+                    find_second_document_location(idx, first_end_line, fallback)});
                 return result;
             }
-            root_id = raw_session.tree.first_child(root_id);
+            root_id = first;
+        }
+    }
+
+    const PrescanResult pre = prescan_tree(raw_session.tree, root_id, idx, options, result.errors);
+    if (!pre.budget_ok)
+    {
+        return result;
+    }
+
+    if (!json_mode)
+    {
+        const std::size_t after_line =
+            pre.max_end_offset > 0 ? idx.location_at(pre.max_end_offset - 1).line : doc_start_line;
+        validate_post_document_lines(idx, after_line, result.errors);
+        if (!result.errors.empty())
+        {
+            return result;
         }
     }
 
     ContractTreeBuilder builder(idx, raw_session, options, result.errors);
 
     RymlSession filtered_session;
-    if (builder.needs_filtered_tree(root_id))
+    std::vector<YamlContractError> pass2_errors;
+    bool pass2_failed = false;
+    if (pre.needs_filtered)
     {
-        if (filtered_session.parse(text, json_mode, /*scalar_filtering=*/true, idx, result.errors))
+        if (filtered_session.parse(text, json_mode, /*scalar_filtering=*/true, idx, pass2_errors) &&
+            filtered_session.tree.size() == raw_session.tree.size())
         {
             builder.set_filtered_tree(&filtered_session.tree);
         }
         else
         {
-            result.errors.clear();
+            pass2_failed = true;
+            if (pass2_errors.empty())
+            {
+                pass2_errors.push_back(YamlContractError{
+                    "yaml-syntax", "filtered YAML parse tree structure mismatch", {}, {}, YamlLocation{1, 1}});
+            }
         }
     }
 
-    result.root = builder.build(root_id, {}, /*in_flow=*/false, /*depth=*/0);
+    try
+    {
+        result.root = builder.build(root_id, {}, /*in_flow=*/false);
+    }
+    catch (const RymlParseError& e)
+    {
+        result.errors.push_back(YamlContractError{
+            "yaml-syntax", e.what(), {}, {},
+            idx.location_from_line_col_offset(e.location.offset, e.location.line, e.location.col)});
+        return result;
+    }
+
+    if (pass2_failed && result.errors.empty())
+    {
+        result.errors = std::move(pass2_errors);
+    }
     return result;
 }
 

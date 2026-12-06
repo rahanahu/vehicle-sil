@@ -29,23 +29,6 @@ bool is_hex_digit(char c) noexcept
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
-int hex_digit_value(char c) noexcept
-{
-    if (c >= '0' && c <= '9')
-    {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f')
-    {
-        return 10 + (c - 'a');
-    }
-    if (c >= 'A' && c <= 'F')
-    {
-        return 10 + (c - 'A');
-    }
-    return -1;
-}
-
 std::string hex_to_canonical_decimal(std::string_view hex_digits)
 {
     std::size_t first = 0;
@@ -84,29 +67,27 @@ std::string hex_to_canonical_decimal(std::string_view hex_digits)
     return out;
 }
 
+/// Radix digits must start and end with a valid digit (underscores allowed only between digits),
+/// keeping `0x1_` / `0b1_` / `0o1_` symmetric with decimal `1_` as strings.
 template <typename Pred>
 bool is_radix_digit_token(std::string_view digits, Pred is_digit) noexcept
 {
-    if (digits.empty())
+    if (digits.empty() || !is_digit(digits.front()) || !is_digit(digits.back()))
     {
         return false;
     }
-    bool has_digit = false;
     for (char c : digits)
     {
-        if (is_digit(c))
-        {
-            has_digit = true;
-        }
-        else if (c != '_')
+        if (!is_digit(c) && c != '_')
         {
             return false;
         }
     }
-    return has_digit;
+    return true;
 }
 
-bool match_decimal_group(std::string_view s, std::size_t& pos, bool& has_underscore, bool& has_leading_zero) noexcept
+bool match_decimal_group(std::string_view s, std::size_t& pos, bool& has_underscore, bool& has_leading_zero,
+                         bool& has_nonzero) noexcept
 {
     if (pos >= s.size() || !is_ascii_digit(s[pos]))
     {
@@ -118,6 +99,10 @@ bool match_decimal_group(std::string_view s, std::size_t& pos, bool& has_undersc
         if (s[pos] == '_')
         {
             has_underscore = true;
+        }
+        else if (s[pos] != '0')
+        {
+            has_nonzero = true;
         }
         ++pos;
     }
@@ -151,37 +136,22 @@ DecimalShape classify_decimal_body(std::string_view body) noexcept
     std::size_t pos = 0;
     bool any_underscore = false;
     bool dummy_lz = false;
+    bool dummy_nz = false;
 
     if (body[0] == '.')
     {
         out.is_float = true;
         ++pos;
-        const std::size_t frac_start = pos;
-        if (!match_decimal_group(body, pos, any_underscore, dummy_lz))
+        if (!match_decimal_group(body, pos, any_underscore, dummy_lz, out.mantissa_has_nonzero))
         {
             return {};
-        }
-        for (std::size_t k = frac_start; k < pos; ++k)
-        {
-            if (body[k] >= '1' && body[k] <= '9')
-            {
-                out.mantissa_has_nonzero = true;
-            }
         }
     }
     else if (is_ascii_digit(body[0]))
     {
-        const std::size_t int_start = pos;
-        if (!match_decimal_group(body, pos, any_underscore, out.int_part_has_leading_zero))
+        if (!match_decimal_group(body, pos, any_underscore, out.int_part_has_leading_zero, out.mantissa_has_nonzero))
         {
             return {};
-        }
-        for (std::size_t k = int_start; k < pos; ++k)
-        {
-            if (body[k] >= '1' && body[k] <= '9')
-            {
-                out.mantissa_has_nonzero = true;
-            }
         }
         if (pos < body.size() && body[pos] == '.')
         {
@@ -189,17 +159,9 @@ DecimalShape classify_decimal_body(std::string_view body) noexcept
             ++pos;
             if (pos < body.size() && is_ascii_digit(body[pos]))
             {
-                const std::size_t frac_start = pos;
-                if (!match_decimal_group(body, pos, any_underscore, dummy_lz))
+                if (!match_decimal_group(body, pos, any_underscore, dummy_lz, out.mantissa_has_nonzero))
                 {
                     return {};
-                }
-                for (std::size_t k = frac_start; k < pos; ++k)
-                {
-                    if (body[k] >= '1' && body[k] <= '9')
-                    {
-                        out.mantissa_has_nonzero = true;
-                    }
                 }
             }
         }
@@ -221,7 +183,7 @@ DecimalShape classify_decimal_body(std::string_view body) noexcept
         {
             ++pos;
         }
-        if (!match_decimal_group(body, pos, any_underscore, dummy_lz))
+        if (!match_decimal_group(body, pos, any_underscore, dummy_lz, dummy_nz))
         {
             return {};
         }
@@ -234,6 +196,49 @@ DecimalShape classify_decimal_body(std::string_view body) noexcept
     out.is_decimal = true;
     out.has_underscore = any_underscore;
     return out;
+}
+
+/// Computes the saturating effective base-10 exponent of a non-zero decimal float body
+/// (such that |val| = d.xxx * 10^eff_exp with 1 <= d <= 9) to distinguish overflow from underflow.
+std::int64_t effective_decimal_exponent(std::string_view body) noexcept
+{
+    constexpr std::int64_t kSat = 1'000'000;
+    const std::size_t exp_pos = body.find_first_of("eE");
+    const std::string_view mantissa = exp_pos == std::string_view::npos ? body : body.substr(0, exp_pos);
+    const std::size_t dot_pos = mantissa.find('.');
+    const std::size_t eff_dot = dot_pos == std::string_view::npos ? mantissa.size() : dot_pos;
+
+    std::size_t first_nz = mantissa.size();
+    for (std::size_t i = 0; i < mantissa.size(); ++i)
+    {
+        if (mantissa[i] >= '1' && mantissa[i] <= '9')
+        {
+            first_nz = i;
+            break;
+        }
+    }
+    const std::int64_t mantissa_shift =
+        first_nz < eff_dot ? static_cast<std::int64_t>(eff_dot - 1 - first_nz)
+                           : -static_cast<std::int64_t>(first_nz - eff_dot);
+
+    std::int64_t explicit_exp = 0;
+    if (exp_pos != std::string_view::npos)
+    {
+        std::size_t p = exp_pos + 1;
+        bool exp_neg = false;
+        if (p < body.size() && (body[p] == '+' || body[p] == '-'))
+        {
+            exp_neg = (body[p] == '-');
+            ++p;
+        }
+        std::int64_t mag = 0;
+        for (; p < body.size() && is_ascii_digit(body[p]); ++p)
+        {
+            mag = std::min(kSat, mag * 10 + static_cast<std::int64_t>(body[p] - '0'));
+        }
+        explicit_exp = exp_neg ? -mag : mag;
+    }
+    return mantissa_shift + explicit_exp;
 }
 
 bool try_parse_yaml_int(std::string_view text, bool allow_hex, YamlIntValue& out)
@@ -330,7 +335,7 @@ enum class RealParseStatus
     UnderflowToZero,
 };
 
-RealParseStatus try_parse_yaml_real(std::string_view text, double& out_value)
+RealParseStatus try_parse_yaml_real(std::string_view text, bool strict_rfc8259, double& out_value)
 {
     if (text.empty())
     {
@@ -338,6 +343,19 @@ RealParseStatus try_parse_yaml_real(std::string_view text, double& out_value)
     }
     const bool neg = text[0] == '-';
     const std::string_view body = (text[0] == '+' || text[0] == '-') ? text.substr(1) : text;
+    if (strict_rfc8259)
+    {
+        // RFC 8259 requires digits on both sides of '.'.
+        if (body.empty() || body[0] == '.')
+        {
+            return RealParseStatus::NotReal;
+        }
+        if (const std::size_t dot = body.find('.');
+            dot != std::string_view::npos && (dot + 1 >= body.size() || !is_ascii_digit(body[dot + 1])))
+        {
+            return RealParseStatus::NotReal;
+        }
+    }
     const DecimalShape shape = classify_decimal_body(body);
     if (!shape.is_decimal || !shape.is_float || shape.has_underscore || shape.int_part_has_leading_zero)
     {
@@ -357,6 +375,12 @@ RealParseStatus try_parse_yaml_real(std::string_view text, double& out_value)
     {
         return RealParseStatus::NotReal;
     }
+    if (ec == std::errc::result_out_of_range)
+    {
+        // Per C++17 [charconv.from.chars], `value` is unmodified on result_out_of_range; determine
+        // overflow vs underflow from the decimal exponent.
+        return effective_decimal_exponent(body) > 0 ? RealParseStatus::Overflow : RealParseStatus::UnderflowToZero;
+    }
     if (!std::isfinite(value))
     {
         return RealParseStatus::Overflow;
@@ -364,10 +388,6 @@ RealParseStatus try_parse_yaml_real(std::string_view text, double& out_value)
     if (value == 0.0)
     {
         return RealParseStatus::UnderflowToZero;
-    }
-    if (ec == std::errc::result_out_of_range && std::abs(value) > std::numeric_limits<double>::max())
-    {
-        return RealParseStatus::Overflow;
     }
     out_value = value;
     return RealParseStatus::Ok;
@@ -416,7 +436,7 @@ PlainResolutionStatus resolve_yaml_plain_scalar(std::string_view text, const Yam
     }
 
     double rv = 0.0;
-    const RealParseStatus rstatus = try_parse_yaml_real(text, rv);
+    const RealParseStatus rstatus = try_parse_yaml_real(text, /*strict_rfc8259=*/false, rv);
     if (rstatus == RealParseStatus::Ok)
     {
         node.kind = YamlNodeKind::Real;
@@ -474,7 +494,7 @@ PlainResolutionStatus resolve_json_plain_scalar(std::string_view text, const Yam
             return PlainResolutionStatus::Ok;
         }
         double rv = 0.0;
-        const RealParseStatus rstatus = try_parse_yaml_real(text, rv);
+        const RealParseStatus rstatus = try_parse_yaml_real(text, /*strict_rfc8259=*/true, rv);
         if (rstatus == RealParseStatus::Ok)
         {
             node.kind = YamlNodeKind::Real;
