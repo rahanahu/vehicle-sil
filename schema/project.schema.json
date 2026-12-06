@@ -1,15 +1,15 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "vehicle-sil project configuration (vehicle-sil.yaml), format 1",
-  "description": "Optional project-level defaults for vehicle-sil-gui placed at --root (vehicle-sil.yaml). Sets the default simulation configuration and root-relative paths for scenarios, dashboard, and recordings. The GUI server validates the same keys and path rules when reading the file, plus filesystem checks (existing files, symbolic links, and encoding). The manual is docs/gui.md of vehicle-sil.",
+  "title": "vehicle-sil project configuration (vehicle-sil.yaml), format 2",
+  "description": "Optional project-level defaults for vehicle-sil-gui placed at --root (vehicle-sil.yaml). Sets the default simulation configuration and root-relative paths for scenarios, dashboard, and recordings. The GUI server validates the same keys and path rules under the vehicle-sil YAML 1.2 Core input contract (single document, no anchors/aliases/merge/explicit tags/tabs/duplicate keys, decimal or 0x integers only, quote strings that look like numbers, booleans, or null), plus filesystem checks (existing files, symbolic links, and encoding). The manual is docs/gui.md of vehicle-sil.",
   "type": "object",
   "additionalProperties": false,
   "required": ["vehicle_sil_project"],
   "properties": {
     "vehicle_sil_project": {
       "type": "integer",
-      "const": 1,
-      "description": "The format version. Always 1."
+      "const": 2,
+      "description": "The format version. Always integer 2 (2.0, strings, and booleans are rejected by the GUI server)."
     },
     "simulation": {
       "$ref": "#/definitions/root_relative_yaml_file",

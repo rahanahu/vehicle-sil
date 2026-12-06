@@ -1,14 +1,14 @@
 """The dashboard file next to a configuration (<name>.dashboard.yaml): read it safely, check its shape, and give
 the screen plain JSON; and the panel modules it names (panels/*.js, *.mjs), which the server serves.
 
-Reading: at most MAX_FILE_BYTES; YAML with the safe loader; aliases are refused (a few lines of them can expand to
-an enormous document), nesting is limited (MAX_DEPTH), so is the number of nodes (MAX_NODES); keys must not repeat.
-Whether a variable exists and whether a widget fits it is checked by the screen against the run's variables
-(it knows them; this server does not when no run is going).
+Reading: at most MAX_FILE_BYTES; shared vehicle-sil YAML 1.2 Core contract parser (no anchors/aliases, no
+explicit tags, single document); nesting is limited (MAX_DEPTH), so is the number of nodes (MAX_NODES); keys
+must not repeat. Whether a variable exists and whether a widget fits it is checked by the screen against the
+run's variables (it knows them; this server does not when no run is going).
 
-Format version 1 (gui/protocol/dashboard.schema.json, "Dashboard files" in docs/gui.md):
+Format version 2 (gui/protocol/dashboard.schema.json, "Dashboard files" in docs/gui.md):
 
-    vehicle_sil_dashboard: 1
+    vehicle_sil_dashboard: 2
     title: Engine bench                      # optional
     panels: [panels/rpm-bar.js]              # optional: modules that define the panels' custom elements
     sections:
@@ -33,12 +33,19 @@ from urllib.parse import quote
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import yaml
+from vehicle_sil_control.yaml_contract import (
+    JS_MAX_SAFE_INT,
+    YamlContractError,
+    YamlNode,
+    is_safe_js_int,
+    parse_yaml,
+)
 
 from .paths import ConfigFile, ConfigRoot, PathRejected
 from .project import load_project
 
-FORMAT = 1
+FORMAT = 2
+LEGACY_FORMATS = (1,)
 SUFFIX = ".dashboard.yaml"
 MAX_FILE_BYTES = 256 * 1024
 MAX_DEPTH = 16  # nested mappings and sequences
@@ -56,8 +63,6 @@ PANELS_DIR = "panels"
 ELEMENT_NAME = re.compile(r"^[a-z][a-z0-9._]*-[a-z0-9._-]*$")
 # The shape of a widget kind's name (which kinds there are, the screen knows: it says so in place).
 WIDGET_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
-
-Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 class DashboardError(Exception):
@@ -167,9 +172,16 @@ def read_dashboard(root: ConfigRoot, config: ConfigFile, panel_base: str) -> Res
                                                       "UTF-8"))
         return result
     try:
-        node = _compose(text)
-    except DashboardError as e:
-        result.errors.append(e)
+        node = parse_yaml(
+            text,
+            source=relative,
+            max_bytes=MAX_FILE_BYTES,
+            max_depth=MAX_DEPTH,
+            max_nodes=MAX_NODES,
+            max_scalar_length=MAX_TEXT,
+        )
+    except YamlContractError as e:
+        result.errors.append(DashboardError(e.line, e.column, e.path, f"[{e.code}] {e.message}"))
         return result
     checker = _Checker(root, relative.rpartition("/")[0], panel_base)
     dashboard = checker.top(node)
@@ -177,67 +189,6 @@ def read_dashboard(root: ConfigRoot, config: ConfigFile, panel_base: str) -> Res
     if not checker.errors:
         result.dashboard = dashboard
     return result
-
-
-# ------------------------------------------------------------ YAML
-
-
-def _mark(error: yaml.MarkedYAMLError) -> tuple[int, int]:
-    mark = error.problem_mark or error.context_mark
-    return (mark.line + 1, mark.column + 1) if mark else (1, 1)
-
-
-def _compose(text: str) -> yaml.Node | None:
-    """The document as a node tree, after looking at its events: no aliases, not too deep, not too many nodes,
-    one document."""
-    depth = nodes = documents = 0
-    try:
-        for event in yaml.parse(text, Loader=Loader):
-            if isinstance(event, yaml.AliasEvent):
-                m = event.start_mark
-                raise DashboardError(m.line + 1, m.column + 1, "",
-                                     f"*{event.anchor}: aliases are not used in a dashboard file: write the value "
-                                     "out where it is needed")
-            if isinstance(event, yaml.DocumentStartEvent):
-                documents += 1
-                if documents > 1:
-                    m = event.start_mark
-                    raise DashboardError(m.line + 1, m.column + 1, "", "a second document (---): a dashboard "
-                                                                       "file has one")
-            if isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
-                depth += 1
-                if depth > MAX_DEPTH:
-                    m = event.start_mark
-                    raise DashboardError(m.line + 1, m.column + 1, "", f"nested more than {MAX_DEPTH} levels "
-                                                                       "deep: a dashboard is not")
-            elif isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
-                depth -= 1
-            if isinstance(event, yaml.ScalarEvent) and len(event.value) > MAX_TEXT:
-                m = event.start_mark
-                raise DashboardError(m.line + 1, m.column + 1, "", f"a value longer than {MAX_TEXT} characters: "
-                                                                   "shorten it")
-            if isinstance(event, (yaml.ScalarEvent, yaml.MappingStartEvent, yaml.SequenceStartEvent)):
-                nodes += 1
-                if nodes > MAX_NODES:
-                    m = event.start_mark
-                    raise DashboardError(m.line + 1, m.column + 1, "", f"more than {MAX_NODES} values: a "
-                                                                       "dashboard file must be smaller")
-        return yaml.compose(text, Loader=Loader)
-    except yaml.MarkedYAMLError as e:
-        line, column = _mark(e)
-        raise DashboardError(line, column, "", f"not YAML: {e.problem or e}") from None
-    except yaml.YAMLError as e:
-        raise DashboardError(1, 1, "", f"not YAML: {e}") from None
-
-
-def _scalar(node: yaml.ScalarNode, constructor: yaml.SafeLoader) -> object:
-    """The value of a scalar node (str, int, float, bool, None; a timestamp is a datetime)."""
-    try:
-        return constructor.construct_object(node)
-    except (yaml.YAMLError, ValueError) as e:
-        line, column = node.start_mark.line + 1, node.start_mark.column + 1
-        raise DashboardError(line, column, "", f"{node.tag}: {getattr(e, 'problem', None) or e}: write a plain "
-                                               "value") from None
 
 
 # ------------------------------------------------------------ the shape
@@ -254,36 +205,30 @@ class _Checker:
         self.panel_base = panel_base
         self.errors: list[DashboardError] = []
         self.items = 0
-        self.constructor = yaml.SafeLoader("")  # one per file: it keeps what it has made
 
-    def scalar(self, node: yaml.Node) -> object:
-        """The value of a scalar node; None for a mapping or a sequence."""
-        return _scalar(node, self.constructor) if isinstance(node, yaml.ScalarNode) else None
-
-    def error(self, node: yaml.Node, at: str, message: str) -> None:
-        m = node.start_mark
-        self.errors.append(DashboardError(m.line + 1, m.column + 1, at, message))
+    def error(self, node: YamlNode, at: str, message: str) -> None:
+        self.errors.append(DashboardError(node.line, node.column, at, message))
         if len(self.errors) >= MAX_ERRORS:
             raise _Stop
 
     # -- pieces
 
-    def mapping(self, node: yaml.Node, at: str, keys: dict[str, bool], what: str) -> dict[str, yaml.Node] | None:
-        """The keys of a mapping (keys: name -> required). Reports unknown, repeated and missing keys."""
-        if not isinstance(node, yaml.MappingNode):
-            self.error(node, at, f"{what} must be a mapping (key: value lines); its keys: {', '.join(keys)}")
+    def mapping(self, node: YamlNode, at: str, keys: dict[str, bool], what: str) -> dict[str, YamlNode] | None:
+        """The keys of a mapping (keys: name -> required). Reports unknown and missing keys."""
+        if node.kind != "mapping":
+            self.error(
+                node,
+                at,
+                f"[yaml-type] {what} must be a mapping (key: value lines), found {node.kind}; "
+                f"its keys: {', '.join(keys)}",
+            )
             return None
-        found: dict[str, yaml.Node] = {}
-        for key_node, value_node in node.value:
-            key = self.scalar(key_node)
-            if not isinstance(key, str):
-                self.error(key_node, at, f"{what}: a key must be a name; the keys here: {', '.join(keys)}")
-                continue
+        key_nodes: dict[str, YamlNode] = node.keys or {}
+        found: dict[str, YamlNode] = {}
+        for key, value_node in node.value.items():
             here = f"{at}.{key}" if at else key
-            if key in found:
-                self.error(key_node, here, f"{key} is given twice: keep one")
-                continue
             if key not in keys:
+                key_node = key_nodes.get(key, node)
                 self.error(key_node, here, f"unknown key {key!r} in {what}: the keys here are {', '.join(keys)}")
                 continue
             found[key] = value_node
@@ -292,26 +237,31 @@ class _Checker:
                 self.error(node, at, f"{what} has no {key}: add it")
         return found
 
-    def text(self, node: yaml.Node, at: str, what: str) -> str | None:
-        value = self.scalar(node)
-        if not isinstance(value, str) or not value.strip():
-            self.error(node, at, f"{what} must be a non-empty text (put it in quotes if it looks like a number)")
+    def text(self, node: YamlNode, at: str, what: str) -> str | None:
+        if node.kind != "string" or not node.value.strip():
+            self.error(
+                node,
+                at,
+                f"[yaml-type] {what} must be a non-empty text, found {node.kind} {node.raw!r} "
+                "(put it in quotes if it looks like a number, boolean, or null)",
+            )
             return None
+        value: str = node.value
         if len(value) > MAX_TEXT or "\x00" in value:
             self.error(node, at, f"{what} is longer than {MAX_TEXT} characters or has a NUL: shorten it")
             return None
         return value
 
-    def sequence(self, node: yaml.Node, at: str, what: str, limit: int) -> list[yaml.Node]:
-        if not isinstance(node, yaml.SequenceNode):
-            self.error(node, at, f"{what} must be a list (lines that start with '- ')")
+    def sequence(self, node: YamlNode, at: str, what: str, limit: int) -> list[YamlNode]:
+        if node.kind != "sequence":
+            self.error(node, at, f"[yaml-type] {what} must be a list (lines that start with '- '), found {node.kind}")
             return []
         if len(node.value) > limit:
             self.error(node, at, f"{what} has {len(node.value)} entries; at most {limit}")
             return []
         return node.value
 
-    def variable(self, node: yaml.Node, at: str) -> dict | None:
+    def variable(self, node: YamlNode, at: str) -> dict | None:
         value = self.text(node, at, "a variable")
         if value is None:
             return None
@@ -322,51 +272,57 @@ class _Checker:
             return None
         return {"peer": peer, "name": name}
 
-    def plain(self, node: yaml.Node, at: str) -> object:
-        """Options: JSON values (finite numbers, text, true/false, null, lists, mappings with text keys)."""
-        if isinstance(node, yaml.ScalarNode):
-            value = self.scalar(node)
-            if isinstance(value, float) and not math.isfinite(value):
-                self.error(node, at, "not a finite number: write a number")
+    def plain(self, node: YamlNode, at: str) -> object:
+        """Options: JSON values (safe JS integers, finite reals, text, true/false, null, lists, mappings)."""
+        if node.kind == "null":
+            return None
+        if node.kind in ("bool", "string"):
+            return node.value
+        if node.kind == "int":
+            if not is_safe_js_int(node.value):
+                self.error(
+                    node,
+                    at,
+                    f"[yaml-number-range] integer {node.raw} exceeds JavaScript safe integer range "
+                    f"(±{JS_MAX_SAFE_INT}): quote it as \"{node.raw}\" to pass an exact string",
+                )
                 return None
-            if value is not None and not isinstance(value, (str, int, float, bool)):
-                self.error(node, at, f"{type(value).__name__} is not a JSON value: put it in quotes")
+            return node.value
+        if node.kind == "real":
+            if not math.isfinite(node.value):
+                self.error(node, at, "[yaml-number-range] not a finite number: write a finite number")
                 return None
-            return value
-        if isinstance(node, yaml.SequenceNode):
+            return node.value
+        if node.kind == "sequence":
             return [self.plain(v, f"{at}[{i}]") for i, v in enumerate(node.value)]
-        out: dict[str, object] = {}
-        for key_node, value_node in node.value:
-            key = self.scalar(key_node)
-            if not isinstance(key, str):
-                self.error(key_node, at, "a key of options must be a name")
-                continue
-            if key in out:
-                self.error(key_node, f"{at}.{key}", f"{key} is given twice: keep one")
-                continue
-            out[key] = self.plain(value_node, f"{at}.{key}")
-        return out
+        if node.kind == "mapping":
+            out: dict[str, object] = {}
+            for key, value_node in node.value.items():
+                out[key] = self.plain(value_node, f"{at}.{key}")
+            return out
+        self.error(node, at, f"[yaml-type] {node.kind} is not a JSON value: put it in quotes")
+        return None
 
-    def options(self, node: yaml.Node, at: str) -> dict:
-        if not isinstance(node, yaml.MappingNode):
-            self.error(node, at, "options must be a mapping (name: value)")
+    def options(self, node: YamlNode, at: str) -> dict:
+        if node.kind != "mapping":
+            self.error(node, at, f"[yaml-type] options must be a mapping (name: value), found {node.kind}")
             return {}
         value = self.plain(node, at)
         return value if isinstance(value, dict) else {}
 
     # -- the file
 
-    def top(self, node: yaml.Node | None) -> dict | None:
+    def top(self, node: YamlNode) -> dict | None:
         try:
             return self._top(node)
         except _Stop:
             return None
-        except DashboardError as e:  # a scalar that cannot be read
+        except DashboardError as e:
             self.errors.append(e)
             return None
 
-    def _top(self, node: yaml.Node | None) -> dict | None:
-        if node is None:
+    def _top(self, node: YamlNode) -> dict | None:
+        if node.kind == "null" and node.raw == "":
             self.errors.append(DashboardError(1, 1, "", f"the file is empty: start it with vehicle_sil_dashboard: "
                                                         f"{FORMAT} and sections:"))
             return None
@@ -376,11 +332,29 @@ class _Checker:
             return None
         if "vehicle_sil_dashboard" in keys:
             version_node = keys["vehicle_sil_dashboard"]
-            version = self.scalar(version_node)
-            if version != FORMAT or isinstance(version, bool):
-                self.error(version_node, "vehicle_sil_dashboard",
-                           f"vehicle_sil_dashboard is {version!r}: this GUI server reads format {FORMAT} (write "
-                           f"vehicle_sil_dashboard: {FORMAT})")
+            if version_node.kind != "int":
+                self.error(
+                    version_node,
+                    "vehicle_sil_dashboard",
+                    f"[yaml-format-version] vehicle_sil_dashboard must be integer {FORMAT}, found "
+                    f"{version_node.kind} {version_node.raw!r}: this GUI server reads format {FORMAT} "
+                    f"(write vehicle_sil_dashboard: {FORMAT})",
+                )
+            elif version_node.value in LEGACY_FORMATS:
+                self.error(
+                    version_node,
+                    "vehicle_sil_dashboard",
+                    f"[yaml-format-version] legacy format vehicle_sil_dashboard: {version_node.value} is not "
+                    f"supported (this GUI server reads format {FORMAT}); run tools/yaml_migrate_check.py to "
+                    f"check for value or type changes before upgrading",
+                )
+            elif version_node.value != FORMAT:
+                self.error(
+                    version_node,
+                    "vehicle_sil_dashboard",
+                    f"[yaml-format-version] vehicle_sil_dashboard is {version_node.value!r}: this GUI server "
+                    f"reads format {FORMAT} (write vehicle_sil_dashboard: {FORMAT})",
+                )
         title = self.text(keys["title"], "title", "title") if "title" in keys else None
         panels = self.panels(keys["panels"]) if "panels" in keys else []
         sections = []
@@ -391,7 +365,7 @@ class _Checker:
                     sections.append(section)
         return {"title": title, "panels": panels, "sections": sections}
 
-    def panels(self, node: yaml.Node) -> list[dict]:
+    def panels(self, node: YamlNode) -> list[dict]:
         panels = []
         for i, entry in enumerate(self.sequence(node, "panels", "panels", MAX_PANELS)):
             at = f"panels[{i}]"
@@ -416,18 +390,23 @@ class _Checker:
                            "url": self.panel_base + "/".join(quote(p, safe="") for p in relative.split("/"))})
         return panels
 
-    def section(self, node: yaml.Node, at: str, has_panels: bool) -> dict | None:
+    def section(self, node: YamlNode, at: str, has_panels: bool) -> dict | None:
         keys = self.mapping(node, at, {"title": True, "collapsed": False, "items": True}, "a section")
         if keys is None:
             return None
         title = self.text(keys["title"], f"{at}.title", "title") if "title" in keys else None
         collapsed = False
         if "collapsed" in keys:
-            value = self.scalar(keys["collapsed"])
-            if isinstance(value, bool):
-                collapsed = value
+            cnode = keys["collapsed"]
+            if cnode.kind == "bool":
+                collapsed = cnode.value
             else:
-                self.error(keys["collapsed"], f"{at}.collapsed", "collapsed must be true or false")
+                self.error(
+                    cnode,
+                    f"{at}.collapsed",
+                    f"[yaml-type] expected boolean, found {cnode.kind} {cnode.raw!r}: collapsed must be "
+                    "true or false (or omit collapsed to default to false)",
+                )
         items = []
         if "items" in keys:
             for i, item_node in enumerate(self.sequence(keys["items"], f"{at}.items", "items", MAX_ITEMS)):
@@ -441,12 +420,12 @@ class _Checker:
                     items.append(item)
         return {"title": title, "collapsed": collapsed, "items": items}
 
-    def item(self, node: yaml.Node, at: str, has_panels: bool) -> dict | None:
+    def item(self, node: YamlNode, at: str, has_panels: bool) -> dict | None:
         kinds = ("variable", "panel", "auto")
-        if not isinstance(node, yaml.MappingNode):
-            self.error(node, at, "an item must be a mapping with one of variable:, panel: or auto:")
+        if node.kind != "mapping":
+            self.error(node, at, f"[yaml-type] an item must be a mapping with one of variable:, panel: or auto:, found {node.kind}")
             return None
-        given = [k for k in (self.scalar(key) for key, _ in node.value) if isinstance(k, str) and k in kinds]
+        given = [k for k in node.value if k in kinds]
         if len(given) != 1:
             self.error(node, at, "an item has exactly one of variable: (a widget), panel: (a panel of your own) "
                                  f"or auto: (the rest of a participant's variables); this one has "

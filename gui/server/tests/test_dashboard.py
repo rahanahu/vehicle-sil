@@ -63,7 +63,7 @@ def test_the_url_of_a_module_is_encoded(root: Path) -> None:
     (root / "a#b?c%d").mkdir()
     shutil.copy(root / "simulation.yaml", root / "a#b?c%d" / "sim.yaml")
     shutil.copytree(root / "panels", root / "a#b?c%d" / "panels")
-    result = read(root, "vehicle_sil_dashboard: 1\npanels: [panels/rpm-bar.js]\nsections: []\n", "a#b?c%d/sim.yaml")
+    result = read(root, "vehicle_sil_dashboard: 2\npanels: [panels/rpm-bar.js]\nsections: []\n", "a#b?c%d/sim.yaml")
     assert result.dashboard["panels"][0]["url"] == "panels/KEY/a%23b%3Fc%25d/panels/rpm-bar.js"
 
 
@@ -71,47 +71,64 @@ def test_a_configuration_in_a_directory(root: Path) -> None:
     (root / "sub").mkdir()
     shutil.copy(root / "simulation.yaml", root / "sub" / "bench.yml")
     shutil.copytree(root / "panels", root / "sub" / "panels")
-    result = read(root, "vehicle_sil_dashboard: 1\npanels: [panels/rpm-bar.js]\nsections: []\n", "sub/bench.yml")
+    result = read(root, "vehicle_sil_dashboard: 2\npanels: [panels/rpm-bar.js]\nsections: []\n", "sub/bench.yml")
     assert result.path == "sub/bench.dashboard.yaml" and not result.errors
     assert result.dashboard["panels"][0]["url"] == "panels/KEY/sub/panels/rpm-bar.js"
 
 
 @pytest.mark.parametrize("text, line, words", [
     ("sections: []\n", 1, "has no vehicle_sil_dashboard"),
-    ("vehicle_sil_dashboard: 2\nsections: []\n", 1, "reads format 1"),
-    ("vehicle_sil_dashboard: 1\nsections: []\ncolour: red\n", 3, "unknown key 'colour'"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - variable: speed\n", 5,
+    ("vehicle_sil_dashboard: 1\nsections: []\n", 1, "yaml_migrate_check.py"),
+    ("vehicle_sil_dashboard: 3\nsections: []\n", 1, "reads format 2"),
+    ("vehicle_sil_dashboard: 2.0\nsections: []\n", 1, "must be integer 2"),
+    ("vehicle_sil_dashboard: 1.0\nsections: []\n", 1, "must be integer 2"),
+    ("vehicle_sil_dashboard: true\nsections: []\n", 1, "must be integer 2"),
+    ("vehicle_sil_dashboard: '2'\nsections: []\n", 1, "must be integer 2"),
+    ("vehicle_sil_dashboard: 2\nsections: []\ncolour: red\n", 3, "unknown key 'colour'"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: speed\n", 5,
      "is not <participant>.<variable>"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        auto: E\n", 5,
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        auto: E\n", 5,
      "exactly one of variable"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        widjet: graph\n",
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        widjet: graph\n",
      6, "unknown key 'widjet'"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    collapsed: yes please\n    items: []\n", 4,
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    collapsed: yes please\n    items: []\n", 4,
      "true or false"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    title: B\n    items: []\n", 4, "given twice"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: 12\n    items: []\n", 3, "put it in quotes"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - panel: gauge\n", 5,
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    collapsed: on\n    items: []\n", 4,
+     "expected boolean, found string"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    collapsed: null\n    items: []\n", 4,
+     "expected boolean, found null"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    collapsed:\n    items: []\n", 4,
+     "expected boolean, found null"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    title: B\n    items: []\n", 4, "duplicate key 'title'"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: 12\n    items: []\n", 3, "put it in quotes"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - panel: gauge\n", 5,
      "not a custom element name"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - panel: my-gauge\n", 5,
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - panel: my-gauge\n", 5,
      "list the module that defines it under panels:"),
-    ("vehicle_sil_dashboard: 1\npanels: [panels/missing.js]\nsections: []\n", 2, "does not exist"),
-    ("vehicle_sil_dashboard: 1\npanels: [../panels/rpm-bar.js]\nsections: []\n", 2, "is not a path in panels/"),
-    ("vehicle_sil_dashboard: 1\npanels: [panels/../simulation.yaml]\nsections: []\n", 2, "is not a path in panels/"),
-    ("vehicle_sil_dashboard: 1\npanels: ['panels/c:x.js']\nsections: []\n", 2, "is not a path in panels/"),
-    ("vehicle_sil_dashboard: 1\npanels: [panels/readme.txt]\nsections: []\n", 2, "not a .js or .mjs file"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        options:\n"
-     "          step: .inf\n", 7, "not a finite number"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        options:\n"
-     "          when: 2026-01-01\n", 7, "put it in quotes"),
-    ("vehicle_sil_dashboard: 1\nsections: [\n", 3, "not YAML"),
-    ("vehicle_sil_dashboard: 1\nsections: []\n---\nmore: 1\n", 3, "a second document"),
-    ("vehicle_sil_dashboard: 1\ntitle: !!python/object:os.system x\nsections: []\n", 2, "write a plain value"),
+    ("vehicle_sil_dashboard: 2\npanels: [panels/missing.js]\nsections: []\n", 2, "does not exist"),
+    ("vehicle_sil_dashboard: 2\npanels: [../panels/rpm-bar.js]\nsections: []\n", 2, "is not a path in panels/"),
+    ("vehicle_sil_dashboard: 2\npanels: [panels/../simulation.yaml]\nsections: []\n", 2, "is not a path in panels/"),
+    ("vehicle_sil_dashboard: 2\npanels: ['panels/c:x.js']\nsections: []\n", 2, "is not a path in panels/"),
+    ("vehicle_sil_dashboard: 2\npanels: [panels/readme.txt]\nsections: []\n", 2, "not a .js or .mjs file"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        options:\n"
+     "          step: .inf\n", 7, "non-finite float"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        options:\n"
+     "          v: 010\n", 7, "yaml-number-spelling"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        options:\n"
+     "          id: 9007199254740992\n", 7, "safe integer range"),
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        options:\n"
+     "          nested: [1, { deep: -9007199254740992 }]\n", 7, "safe integer range"),
+    ("vehicle_sil_dashboard: 2\nsections: [\n", 3, "yaml-syntax"),
+    ("vehicle_sil_dashboard: 2\nsections: []\n---\nmore: 1\n", 3, "second document"),
+    ("%YAML 1.1\n---\nvehicle_sil_dashboard: 2\nsections: []\n", 1, "yaml-version"),
+    ("vehicle_sil_dashboard: 2\ntitle: !!python/object:os.system x\nsections: []\n", 2, "explicit YAML tag"),
+    ("vehicle_sil_dashboard: 2\ntitle: !!str hello\nsections: []\n", 2, "explicit YAML tag"),
     ("", 1, "the file is empty"),
-    ("vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        widget: Graph!\n",
+    ("vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        widget: Graph!\n",
      6, "is not the name of a widget"),
     # an integer of thousands of digits (Python refuses to convert it) and any long value: an error, not a 500
-    ("vehicle_sil_dashboard: " + "9" * 5000 + "\nsections: []\n", 1, "longer than 1024 characters"),
-    ("vehicle_sil_dashboard: 1\ntitle: " + "x" * 1100 + "\nsections: []\n", 2, "longer than 1024 characters"),
+    ("vehicle_sil_dashboard: " + "9" * 5000 + "\nsections: []\n", 1, "maximum length of 1024"),
+    ("vehicle_sil_dashboard: 2\ntitle: " + "x" * 1100 + "\nsections: []\n", 2, "maximum length of 1024"),
     ("- a\n- b\n", 1, "must be a mapping"),
 ])
 def test_mistakes_say_the_line_and_what_to_do(root: Path, text: str, line: int, words: str) -> None:
@@ -122,34 +139,119 @@ def test_mistakes_say_the_line_and_what_to_do(root: Path, text: str, line: int, 
 
 
 def test_every_mistake_is_listed(root: Path) -> None:
-    result = read(root, "vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n      - variable: x\n"
+    result = read(root, "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: x\n"
                         "      - variable: E.y\n        colour: red\n  - items: []\n")
     assert [line for line, _ in errors(result)] == [5, 7, 8]
     assert result.errors[0].at == "sections[0].items[0].variable"
 
 
 def test_the_reading_is_bounded(root: Path) -> None:
-    # Aliases (a few lines can expand to billions of values) are refused, not expanded.
+    # Aliases and anchors (a few lines can expand to billions of values) are refused, not expanded.
     bomb = "a: &a [x, x, x, x, x, x, x, x, x]\n" + "".join(
         f"{chr(98 + i)}: &{chr(98 + i)} [*{chr(97 + i)}, *{chr(97 + i)}, *{chr(97 + i)}, *{chr(97 + i)}]\n"
         for i in range(10))
-    assert "aliases are not used" in read(root, "vehicle_sil_dashboard: 1\n" + bomb).errors[0].message
-    deep = "vehicle_sil_dashboard: 1\nsections: " + "[" * 5000 + "]" * 5000 + "\n"
-    assert "nested more than" in read(root, deep).errors[0].message
-    many = "vehicle_sil_dashboard: 1\nsections: [" + "1," * 60_000 + "1]\n"
-    assert "more than 50000 values" in read(root, many).errors[0].message
-    large = "vehicle_sil_dashboard: 1\n" + "# " + "x" * dashboard.MAX_FILE_BYTES + "\nsections: []\n"
+    assert "anchor" in read(root, "vehicle_sil_dashboard: 2\n" + bomb).errors[0].message
+    deep = "vehicle_sil_dashboard: 2\nsections: " + "[" * 5000 + "]" * 5000 + "\n"
+    assert "maximum depth" in read(root, deep).errors[0].message
+    many = "vehicle_sil_dashboard: 2\nsections: [" + "1," * 60_000 + "1]\n"
+    assert "maximum of 50000 nodes" in read(root, many).errors[0].message
+    large = "vehicle_sil_dashboard: 2\n" + "# " + "x" * dashboard.MAX_FILE_BYTES + "\nsections: []\n"
     assert "larger than 256 KiB" in read(root, large).errors[0].message
-    assert "not UTF-8" in read(root, b"vehicle_sil_dashboard: 1\ntitle: \xff\nsections: []\n").errors[0].message
+    assert "not UTF-8" in read(root, b"vehicle_sil_dashboard: 2\ntitle: \xff\nsections: []\n").errors[0].message
     items = "".join(f"      - variable: E.v{i}\n" for i in range(dashboard.MAX_ITEMS + 1))
-    result = read(root, f"vehicle_sil_dashboard: 1\nsections:\n  - title: A\n    items:\n{items}")
+    result = read(root, f"vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n{items}")
     assert "at most 2000" in result.errors[0].message
+
+
+def test_yaml_12_core_contract_options_and_unicode_columns(root: Path) -> None:
+    doc = (
+        "%YAML 1.2\n"
+        "---\n"
+        "vehicle_sil_dashboard: 2\n"
+        "title: on\n"
+        "sections:\n"
+        "  - title: off\n"
+        "    collapsed: True\n"
+        "    items:\n"
+        "      - variable: Engine.engine.speed\n"
+        "        options:\n"
+        "          w_on: on\n"
+        "          w_off: off\n"
+        "          w_yes: yes\n"
+        "          w_no: no\n"
+        "          b_true: true\n"
+        "          b_cap: True\n"
+        "          i_hex: 0x0A\n"
+        "          i_plus: +5\n"
+        "          r_dot: .5\n"
+        "          r_exp: 1e3\n"
+        "          n_null: null\n"
+        "          n_tilde: ~\n"
+        "          n_empty:\n"
+        "          s_date: 2026-01-01\n"
+        "          s_sexag: 1:10\n"
+        "          s_010: \"010\"\n"
+        "          s_true: \"true\"\n"
+        "          safe_pos: 9007199254740991\n"
+        "          safe_neg: -9007199254740991\n"
+        "          big_str: \"9007199254740993\"\n"
+    )
+    res = read(root, doc)
+    assert res.found and not res.errors and res.dashboard is not None, errors(res)
+    assert res.dashboard["title"] == "on"
+    sec = res.dashboard["sections"][0]
+    assert sec["title"] == "off" and sec["collapsed"] is True
+    opts = sec["items"][0]["options"]
+    assert opts == {
+        "w_on": "on",
+        "w_off": "off",
+        "w_yes": "yes",
+        "w_no": "no",
+        "b_true": True,
+        "b_cap": True,
+        "i_hex": 10,
+        "i_plus": 5,
+        "r_dot": 0.5,
+        "r_exp": 1000.0,
+        "n_null": None,
+        "n_tilde": None,
+        "n_empty": None,
+        "s_date": "2026-01-01",
+        "s_sexag": "1:10",
+        "s_010": "010",
+        "s_true": "true",
+        "safe_pos": 9007199254740991,
+        "safe_neg": -9007199254740991,
+        "big_str": "9007199254740993",
+    }
+    assert type(opts["r_exp"]) is float
+    assert type(opts["i_hex"]) is int
+    assert type(opts["b_true"]) is bool
+
+    # Without %YAML 1.2 directive produces identical dashboard output
+    res_plain = read(root, doc.removeprefix("%YAML 1.2\n---\n"))
+    assert res_plain.dashboard == res.dashboard
+
+    # 1-based Unicode scalar column on a line containing CJK + emoji
+    bad_col = (
+        "vehicle_sil_dashboard: 2\n"
+        "sections:\n"
+        "  - title: A\n"
+        "    items:\n"
+        "      - variable: E.x\n"
+        "        options: { 漢字🚀: 010 }\n"
+    )
+    res_col = read(root, bad_col)
+    assert not res_col.dashboard and len(res_col.errors) == 1
+    # "        options: { 漢字🚀: " is 24 Unicode scalars -> 010 starts at column 25
+    assert (res_col.errors[0].line, res_col.errors[0].column) == (6, 25)
+    assert "yaml-number-spelling" in res_col.errors[0].message
 
 
 @pytest.mark.skipif(not SYMLINKS, reason="symbolic links")
 def test_links_out_of_the_root_are_not_read(tmp_path: Path, root: Path) -> None:
     secret = tmp_path / "secret.yaml"
-    secret.write_text("vehicle_sil_dashboard: 1\nsections: []\ntitle: secret\n")
+    secret.write_text("vehicle_sil_dashboard: 2\nsections: []\ntitle: secret\n")
     os.symlink(secret, root / "simulation.dashboard.yaml")
     r = ConfigRoot(root)
     result = dashboard.read_dashboard(r, r.resolve("simulation.yaml"), "panels/KEY/")

@@ -291,7 +291,7 @@ vehicle-sil-gui [options] [<configuration file>]
 
 ```yaml
 # yaml-language-server: $schema=schema/project.schema.json
-vehicle_sil_project: 1
+vehicle_sil_project: 2
 simulation: configs/bench/simulation.yaml
 paths:
   scenarios:
@@ -303,7 +303,7 @@ paths:
 
 | キー | 必須 | 内容 |
 |---|---|---|
-| `vehicle_sil_project` | 必須 | 形式のバージョン。常に整数 `1`。 |
+| `vehicle_sil_project` | 必須 | 形式のバージョン。常に整数 `2`。 |
 | `simulation` | 任意 | `--root` 下の既定のシミュレーション構成ファイル（ルート相対の `.yaml` または `.yml` パス。`vehicle_sil_simulation` を含む構成ファイルである必要があり、`vehicle-sil.yaml` 自身は指定できません）。コマンドラインで `<configuration file>` 引数を省略して `vehicle-sil-gui` を起動したときに使われます。コマンドラインで明示した `<configuration file>` が優先されます。 |
 | `paths` | 任意 | ルート相対のプロジェクトパス（`scenarios`、`dashboard`、`recordings`）をまとめるマッピング。空（`{}`）も可。 |
 | `paths.scenarios` | 任意 | `--root` 下のルート相対シナリオディレクトリ文字列、または最大 32 件までの非空リスト。各設定ファイルの隣の `scenarios/` の代わりに指定順に探索されます（重複は除去されます）。まだ存在しないディレクトリも指定できます。 |
@@ -571,7 +571,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 | 項目 | 内容 |
 |---|---|
-| 置き場所 | 既定では、設定ファイルの隣の `scenarios`（`simulation.yaml` なら同じディレクトリの `scenarios/`）直下の `.yaml` と `.yml` が一覧に出ます。`--root` の `vehicle-sil.yaml`（`vehicle_sil_project: 1`）に `paths.scenarios`（ルート相対のディレクトリ文字列またはリスト。例: `paths.scenarios: [scenarios, my_tests]`）を指定している場合は、代わりにそのディレクトリ群を順に探索します。`scenarios/templates/` などのサブディレクトリは除外されるため、再利用用のテンプレートファイルが選択欄に混ざりません。選択肢には、ファイル名に続けて、シナリオ自身の `name:`（あれば）も出るので、選ぶ前にシナリオを見分けられます。 |
+| 置き場所 | 既定では、設定ファイルの隣の `scenarios`（`simulation.yaml` なら同じディレクトリの `scenarios/`）直下の `.yaml` と `.yml` が一覧に出ます。`--root` の `vehicle-sil.yaml`（`vehicle_sil_project: 2`）に `paths.scenarios`（ルート相対のディレクトリ文字列またはリスト。例: `paths.scenarios: [scenarios, my_tests]`）を指定している場合は、代わりにそのディレクトリ群を順に探索します。`scenarios/templates/` などのサブディレクトリは除外されるため、再利用用のテンプレートファイルが選択欄に混ざりません。選択肢には、ファイル名に続けて、シナリオ自身の `name:`（あれば）も出るので、選ぶ前にシナリオを見分けられます。 |
 | バリアントとケース | 設定ファイルに `variants:` があると「バリアント」欄が、シナリオに `cases:` があると「ケース」欄が表示されます。選択中バリアントが `only:` の対象外となるケースは理由付きで選択不可になります。必須のバリアントやケースが未選択のときは、赤い誤り件数ではなく「バリアントを選んでください。」「シナリオのケースを選んでください。」と案内します。GUI の 1 回の実行は選んだ 1 ケースを実行します（`1 POST /api/run = 1 Session = 1 Timeline`）。全ケース一括実行は CLI の `vehicle_sil_launch test` を使います。 |
 | パラメータ | シナリオにパラメータやテンプレートの型定義（`params`・`param_meta`・`missing_params`）がある場合、「パラメータ」表に実効値・由来バッジ（`シナリオ`・`構成`・`バリアント`・`ケース`・`上書き`・`未指定（必須）`）・型に応じた入力欄（`values` は選択欄、`boolean` は選択、`integer`/`number` は数値、`string` は `"0123"` などを文字列のまま保持）と個別「戻す」・「すべてリセット」が表示されます。未指定の必須パラメータは強調表示されます。 |
 | 照合 | シナリオを選ぶと、選んだ `variant`・`case`・型付き `params` を含めてシナリオつきで照合（`check --scenario`）し、シナリオのエラーは元のファイルと行（テンプレート内の `file:line` や呼び出し履歴を含む）の付いた指摘として表示されます。 |
@@ -1117,7 +1117,7 @@ const spec: DashboardSpec = {
 設定ファイルの隣に `<configuration file name without extension>.dashboard.yaml`（`simulation.yaml` なら `simulation.dashboard.yaml`）を置くか、`vehicle-sil.yaml` の `paths.dashboard` で `--root` 下の共通ダッシュボード YAML を指定する（「[プロジェクト設定ファイル（`vehicle-sil.yaml`）](#プロジェクト設定ファイルvehicle-silyaml)」）と、「変数」の画面がそのとおりに並べます。手で書いても、AI に書かせてもかまいません。例は [examples/ecu_main/simulation.dashboard.yaml](../../examples/ecu_main/simulation.dashboard.yaml) です。
 
 ```yaml
-vehicle_sil_dashboard: 1
+vehicle_sil_dashboard: 2
 title: Engine and dashboard            # 任意: 画面の上に表示する題
 panels: [panels/rpm-bar.js]            # 任意: カスタムパネルのモジュール
 sections:
@@ -1139,7 +1139,7 @@ sections:
 
 | キー | 内容 |
 |---|---|
-| `vehicle_sil_dashboard` | 形式のバージョン。いまは `1` |
+| `vehicle_sil_dashboard` | 形式のバージョン。常に整数 `2` |
 | `title` | 画面の上に表示する題（任意） |
 | `panels` | カスタムパネルを定義するモジュール。ファイルの隣の `panels/` の中の `.js` / `.mjs`（任意。16 個まで） |
 | `sections` | セクションの並び。セクションは `title`、`items`、`collapsed`（任意） |

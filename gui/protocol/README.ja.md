@@ -821,7 +821,7 @@ GUI サーバーは、サーバー単位・ネットワーク（バス）単位�
 
 ### シナリオの一覧（`api/scenarios`）
 
-`GET api/scenarios?file=<configuration file>` は、既定では設定ファイルの隣のディレクトリ `scenarios` 直下の `.yaml` と `.yml` を返し、`--root` の `vehicle-sil.yaml`（`vehicle_sil_project: 1`）に `paths.scenarios` がある場合はそのルート相対ディレクトリ群直下の `.yaml` と `.yml` を返します（ディレクトリごとに名前の順。合計 200 個まで）。`file` は `api/check` と同じ検査を通ります。
+`GET api/scenarios?file=<configuration file>` は、既定では設定ファイルの隣のディレクトリ `scenarios` 直下の `.yaml` と `.yml` を返し、`--root` の `vehicle-sil.yaml`（`vehicle_sil_project: 2`）に `paths.scenarios` がある場合はそのルート相対ディレクトリ群直下の `.yaml` と `.yml` を返します（ディレクトリごとに名前の順。合計 200 個まで）。`file` は `api/check` と同じ検査を通ります。
 
 | フィールド | 内容 |
 |---|---|

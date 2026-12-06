@@ -283,7 +283,7 @@ An optional `vehicle-sil.yaml` file at `--root` configures project-wide defaults
 
 ```yaml
 # yaml-language-server: $schema=schema/project.schema.json
-vehicle_sil_project: 1
+vehicle_sil_project: 2
 simulation: configs/bench/simulation.yaml
 paths:
   scenarios:
@@ -295,7 +295,7 @@ paths:
 
 | Key | Required | Details |
 |---|---|---|
-| `vehicle_sil_project` | Yes | Format version. Always integer `1`. |
+| `vehicle_sil_project` | Yes | Format version. Always integer `2`. |
 | `simulation` | No | Default simulation configuration file under `--root` (root-relative `.yaml` or `.yml` path; must contain `vehicle_sil_simulation` and cannot name `vehicle-sil.yaml` itself). Used when `vehicle-sil-gui` starts without a `<configuration file>` positional argument; an explicit CLI `<configuration file>` takes precedence. |
 | `paths` | No | Mapping of optional root-relative project paths (`scenarios`, `dashboard`, `recordings`). May be empty (`{}`). |
 | `paths.scenarios` | No | Root-relative scenario directory string or non-empty list of up to 32 directories under `--root`, scanned in order (duplicates are deduplicated) instead of the default sibling `scenarios/` directory next to each configuration file. Directories that do not exist yet are allowed. |
@@ -563,7 +563,7 @@ Select and run a scenario ([scenario.md](scenario.md); a file that sets ECU vari
 
 | Item | Details |
 |---|---|
-| Location | By default, the list shows the `.yaml` and `.yml` files directly inside `scenarios` next to the configuration file (for `simulation.yaml`, `scenarios/` in the same directory). If `vehicle-sil.yaml` (`vehicle_sil_project: 1`) at `--root` sets `paths.scenarios` (a root-relative directory string or list of directories, e.g. `paths.scenarios: [scenarios, my_tests]`), the list scans those directories in order instead. Subdirectories such as `scenarios/templates/` are excluded so reusable template files do not clutter the scenario dropdown. Each choice shows the file name and, after it, the scenario's own `name:` (when the file has one), so you can tell scenarios apart before you select one. |
+| Location | By default, the list shows the `.yaml` and `.yml` files directly inside `scenarios` next to the configuration file (for `simulation.yaml`, `scenarios/` in the same directory). If `vehicle-sil.yaml` (`vehicle_sil_project: 2`) at `--root` sets `paths.scenarios` (a root-relative directory string or list of directories, e.g. `paths.scenarios: [scenarios, my_tests]`), the list scans those directories in order instead. Subdirectories such as `scenarios/templates/` are excluded so reusable template files do not clutter the scenario dropdown. Each choice shows the file name and, after it, the scenario's own `name:` (when the file has one), so you can tell scenarios apart before you select one. |
 | Variants and cases | When a configuration defines `variants:`, a **Variant** selector appears; when a scenario defines `cases:`, a **Case** selector appears and disables cases whose `only:` excludes the selected variant (showing the reason). Before you choose a required variant or case, the screen shows calm selection guidance ("Choose a variant." / "Choose a scenario case.") instead of a red error count. Each GUI run executes one selected case (`1 POST /api/run = 1 Session = 1 Timeline`); use `vehicle_sil_launch test` from the CLI for batch matrix execution across cases. |
 | Parameters | When a scenario defines parameters or template parameter metadata (`params`, `param_meta`, `missing_params`), the **Parameters** table shows each parameter's effective value, provenance badge (`scenario`, `configuration`, `variant`, `case`, `override`, `required`), and a type-appropriate input (`values` dropdown, `boolean` selector, `integer`/`number` numeric input, or `string` input that preserves strings such as `"0123"` without numeric coercion), along with individual **Reset** and **Reset all** buttons. Missing required parameters are highlighted until filled. |
 | Check | When you select a scenario, the check also covers it (`check --scenario`, together with the selected `variant`, `case`, and typed `params`). Scenario errors appear as findings with the source file and line (including template `file:line` and call stack details). |
@@ -1105,7 +1105,7 @@ A feature of the sample screens (your own screen does not get it automatically; 
 Put `<configuration file name without extension>.dashboard.yaml` (for `simulation.yaml`, `simulation.dashboard.yaml`) next to the configuration file—or point `paths.dashboard` in `vehicle-sil.yaml` at a shared dashboard YAML under `--root` (see "[Project configuration (`vehicle-sil.yaml`)](#project-configuration-vehicle-silyaml)")—and the Variables screen lays out the variables as it says. Write it by hand or have an AI write it. For an example, see [examples/ecu_main/simulation.dashboard.yaml](../examples/ecu_main/simulation.dashboard.yaml).
 
 ```yaml
-vehicle_sil_dashboard: 1
+vehicle_sil_dashboard: 2
 title: Engine and dashboard            # optional: the title at the top of the screen
 panels: [panels/rpm-bar.js]            # optional: custom panel modules
 sections:
@@ -1127,7 +1127,7 @@ sections:
 
 | Key | Details |
 |---|---|
-| `vehicle_sil_dashboard` | The format version. Currently `1` |
+| `vehicle_sil_dashboard` | The format version. Always integer `2` |
 | `title` | The title shown at the top of the screen (optional) |
 | `panels` | Modules that define custom panels: `.js` / `.mjs` in `panels/` next to the file (optional; up to 16) |
 | `sections` | The list of sections. A section has `title`, `items` and `collapsed` (optional) |

@@ -821,7 +821,7 @@ The API for using the launcher's `run --scenario` and `check --scenario` ([docs/
 
 ### Scenario list (`api/scenarios`)
 
-`GET api/scenarios?file=<configuration file>` returns the `.yaml` and `.yml` files directly inside `scenarios` next to the configuration file by default, or inside the root-relative directories listed under `paths.scenarios` in `vehicle-sil.yaml` (`vehicle_sil_project: 1`) at `--root` when present (sorted by name per directory; up to 200 in total). `file` goes through the same checks as for `api/check`.
+`GET api/scenarios?file=<configuration file>` returns the `.yaml` and `.yml` files directly inside `scenarios` next to the configuration file by default, or inside the root-relative directories listed under `paths.scenarios` in `vehicle-sil.yaml` (`vehicle_sil_project: 2`) at `--root` when present (sorted by name per directory; up to 200 in total). `file` goes through the same checks as for `api/check`.
 
 | Field | Contents |
 |---|---|

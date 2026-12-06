@@ -3,7 +3,7 @@
 # which widget, in which order. The GUI reads this file from next to simulation.yaml; without it, the
 # GUI lays out every variable by itself. The format: "Dashboard files" in docs/gui.md.
 # CMake also copies this file as simulation.live.dashboard.yaml, the dashboard of simulation.live.yaml.
-vehicle_sil_dashboard: 1
+vehicle_sil_dashboard: 2
 title: Engine and dashboard
 panels: [panels/rpm-bar.js]
 sections:

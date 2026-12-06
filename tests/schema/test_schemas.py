@@ -55,9 +55,14 @@ import unittest
 from pathlib import Path
 
 import jsonschema
-import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+_PYTHON_SRC = str(ROOT / "python")
+if _PYTHON_SRC not in sys.path:
+    sys.path.insert(0, _PYTHON_SRC)
+
+from vehicle_sil_control.yaml_contract import YamlContractError, parse_yaml
+
 SCHEMA_DIR = ROOT / "schema"
 SIMULATION = json.loads((SCHEMA_DIR / "simulation.schema.json").read_text(encoding="utf-8"))
 SCENARIO = json.loads((SCHEMA_DIR / "scenario.schema.json").read_text(encoding="utf-8"))
@@ -67,6 +72,7 @@ RUN_REQUEST = json.loads((SCHEMA_DIR / "run-request.schema.json").read_text(enco
 CONTROL_METRICS = json.loads((SCHEMA_DIR / "control-metrics.schema.json").read_text(encoding="utf-8"))
 BENCHMARK_REPORT = json.loads((SCHEMA_DIR / "benchmark-report.schema.json").read_text(encoding="utf-8"))
 PROJECT = json.loads((SCHEMA_DIR / "project.schema.json").read_text(encoding="utf-8"))
+DASHBOARD = json.loads((ROOT / "gui" / "protocol" / "dashboard.schema.json").read_text(encoding="utf-8"))
 CODEC = json.loads((SCHEMA_DIR / "codec.schema.json").read_text(encoding="utf-8"))
 TIMELINE_REFERENCES = ROOT / "tests" / "launch" / "timeline"
 TIMELINE_PAGE_FIXTURES = ROOT / "gui" / "timeline" / "tests" / "fixtures"
@@ -152,51 +158,21 @@ KINDS = {
 }
 
 
-# --- reading YAML as an editor does ---------------------------------------------------------------------------
-
-
-class CoreLoader(yaml.SafeLoader):
-    """YAML 1.2 (core schema), as the YAML language server and the launcher read a file: PyYAML alone reads YAML 1.1,
-    where 1e3 is a text and yes is true. A mapping's keys stay the texts that were written."""
-
-    def construct_mapping(self, node, deep=False):
-        out = {}
-        for key_node, value_node in node.value:
-            key = key_node.value if isinstance(key_node, yaml.ScalarNode) else self.construct_object(key_node, deep=True)
-            out[key] = self.construct_object(value_node, deep=True)
-        return out
-
-
-CoreLoader.yaml_implicit_resolvers = {}
-for _tag, _pattern, _first in [
-    ("tag:yaml.org,2002:null", r"^(?:~|null|Null|NULL|)$", ["~", "n", "N", ""]),
-    ("tag:yaml.org,2002:bool", r"^(?:true|True|TRUE|false|False|FALSE)$", "tTfF"),
-    ("tag:yaml.org,2002:int", r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$", "-+0123456789"),
-    ("tag:yaml.org,2002:float",
-     r"^(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$",
-     "-+0123456789."),
-]:
-    CoreLoader.add_implicit_resolver(_tag, re.compile(_pattern), list(_first))
-CoreLoader.add_constructor("tag:yaml.org,2002:map", CoreLoader.construct_mapping)
-CoreLoader.add_constructor("tag:yaml.org,2002:int", lambda loader, node: _integer(loader.construct_scalar(node)))
-CoreLoader.add_constructor("tag:yaml.org,2002:float", lambda loader, node: _real(loader.construct_scalar(node)))
-
-
-def _integer(text: str) -> int:
-    return int(text, 0) if text.lstrip("+-")[:2] in ("0x", "0o") else int(text)
-
-
-def _real(text: str) -> float:
-    return float(text.lower().replace(".inf", "inf").replace(".nan", "nan"))
+# --- reading YAML with the shared vehicle-sil YAML 1.2 Core contract ------------------------------------------
 
 
 def load(text: str):
-    return yaml.load(text, Loader=CoreLoader)
+    return parse_yaml(text).to_python()
 
 
 def problems(schema: dict, data) -> list[str]:
     """What the schema says against `data`, one line a problem ('' at the top)."""
-    validator = jsonschema.Draft7Validator(schema)
+    validator_cls = (
+        jsonschema.Draft202012Validator
+        if schema.get("$schema") == "https://json-schema.org/draft/2020-12/schema"
+        else jsonschema.Draft7Validator
+    )
+    validator = validator_cls(schema)
     return sorted(f"{'/'.join(str(p) for p in e.absolute_path)}: {e.message}" for e in validator.iter_errors(data))
 
 
@@ -391,7 +367,7 @@ CONFIG_SAMPLES = [
      "      a.d: { from: raw_d, map: { P: 0, R: 1 } }\n      a.e: { absent: true }\n      a.f: { from: 5, unit: }\n"
      "      a.g: 5\n", "valid"),
     ("variants",
-     CONFIG_HEAD + P + "variants:\n  small:\n  medium: {}\n  7:\n    participants:\n      Tool:\n"
+     CONFIG_HEAD + P + "variants:\n  small:\n  medium: {}\n  \"7\":\n    participants:\n      Tool:\n"
      "        command: ['@EXE@', -v]\n        variables: { a.b: { absent: true } }\n        enabled: true\n"
      "    params: { idle_rpm: 650, name: \"a text\", on: true }\n", "valid"),
     ("an empty params", CONFIG_HEAD + P + "params: {}\n", "valid"),
@@ -541,8 +517,8 @@ CONFIG_SAMPLES = [
     ("an address in quotes", CONFIG_HEAD + P + "    j1939_nodes: [{ network: Body, address: \"0x01\" }]\n", "invalid"),
     ("an address in hexadecimal with a capital X, which YAML reads as a text",
      CONFIG_HEAD + P + "    j1939_nodes: [{ network: Body, address: 0X01 }]\n", "invalid"),
-    ("j1939 nodes with the other integers of YAML 1.2: a leading zero (ten), a sign, octal",
-     CONFIG_HEAD + P + "    j1939_nodes: [{ network: Body, from: 010, address: +1, identity_number: 0o10 }]\n", "valid"),
+    ("j1939 nodes with decimal, signed decimal, and lowercase hexadecimal integers",
+     CONFIG_HEAD + P + "    j1939_nodes: [{ network: Body, from: 10, address: +1, identity_number: 0x08 }]\n", "valid"),
     ("an address in binary, which YAML reads as a text",
      CONFIG_HEAD + P + "    j1939_nodes: [{ network: Body, address: 0b11 }]\n", "invalid"),
     ("an address with an underscore, which YAML reads as a text",
@@ -737,9 +713,9 @@ SCENARIO_SAMPLES = [
      "  - expect: { Engine.engine.speed: { ge: 0 } }\n    hold_for_ms: ${ms}\n"
      "  - wait_until: { Engine.ecu.connected: \"${on}\" }\n    timeout_ms: ${ms}\n", "valid"),
     ("hexadecimal values of an integer",
-     S + "  - expect: { Engine.engine.speed: { ge: 0x0, le: 0X1F40, ne: 0x7fffffffffffffff } }\n"
+     S + "  - expect: { Engine.engine.speed: { ge: 0x0, le: 0x1F40, ne: 0x7fffffffffffffff } }\n"
      "  - wait_until: { Engine.engine.speed: { near: \"${rpm}\", tolerance: 16 } }\n    timeout_ms: 5\n"
-     "params: { rpm: 0X384 }\n", "valid"),
+     "params: { rpm: 0x384 }\n", "valid"),
     ("only, and a parameter of the configuration",
      S + "  - after_ms: ${from_configuration}\n" + SET.replace("  - ", "    ") + "only: [small, 7]\nparams: {}\n", "valid"),
     ("a step with a variable that is absent", S + SET + "  - expect: { Engine.engine.turbo: { le: 0.1 } }\n", "valid"),
@@ -1085,7 +1061,11 @@ class Launcher:
 
     def configuration(self, text: str) -> list[dict]:
         # A file with variants is checked as one of them (without --variant, check says only that).
-        variants = load(text).get("variants")
+        try:
+            data = load(text)
+        except YamlContractError:
+            data = None
+        variants = data.get("variants") if isinstance(data, dict) else None
         names = [name for name in variants if not name.startswith("-")] if isinstance(variants, dict) else []
         return errors_of(check(str(self.write(text)), *(["--variant", names[0]] if names else [])))
 
@@ -1124,7 +1104,7 @@ class Launcher:
         scenario_configuration, scenario_descriptions = self._ensure_scenario_configuration()
         try:
             data = load(text)
-        except yaml.YAMLError:
+        except YamlContractError:
             data = None
         case_names = []
         if isinstance(data, dict) and isinstance(data.get("cases"), dict):
@@ -1149,7 +1129,7 @@ class Launcher:
         args: dict[str, object] = {}
         try:
             data = load(text)
-        except yaml.YAMLError:
+        except YamlContractError:
             data = None
         if isinstance(data, dict) and isinstance(data.get("parameters"), dict):
             for pname, pdef in data["parameters"].items():
@@ -1194,16 +1174,22 @@ class SchemaFiles(unittest.TestCase):
         for schema in (SIMULATION, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST, CONTROL_METRICS, BENCHMARK_REPORT, PROJECT, CODEC):
             jsonschema.Draft7Validator.check_schema(schema)
             self.assertEqual(schema["$schema"], "http://json-schema.org/draft-07/schema#")
+        jsonschema.Draft202012Validator.check_schema(DASHBOARD)
+        self.assertEqual(DASHBOARD["$schema"], "https://json-schema.org/draft/2020-12/schema")
 
-            def walk(node):
+        for schema in (
+            SIMULATION, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST,
+            CONTROL_METRICS, BENCHMARK_REPORT, PROJECT, CODEC, DASHBOARD,
+        ):
+            def walk(node, _schema=schema):
                 if isinstance(node, dict):
                     if "$ref" in node:
-                        resolve(schema, node)  # KeyError if it leads nowhere
+                        resolve(_schema, node)  # KeyError if it leads nowhere
                     for value in node.values():
-                        walk(value)
+                        walk(value, _schema)
                 elif isinstance(node, list):
                     for value in node:
-                        walk(value)
+                        walk(value, _schema)
             walk(schema)
 
     def test_every_mapping_refuses_unknown_keys_and_describes_its_keys(self):
@@ -1274,35 +1260,37 @@ class SchemaFiles(unittest.TestCase):
             "scenario.schema.json": SCENARIO,
             "scenario-template.schema.json": SCENARIO_TEMPLATE,
             "project.schema.json": PROJECT,
+            "dashboard.schema.json": DASHBOARD,
             "codec.schema.json": CODEC,
         }
         seen = {schema: 0 for schema in KINDS.values()}
         for path in yaml_files():
             data = load(path.read_text(encoding="utf-8"))
             kind = kind_of(data)
-            if kind is None or kind == "dashboard.schema.json":  # the dashboard's schema is the screen's to test
+            if kind is None:
                 continue
             seen[kind] += 1
             schema = schemas[kind]
             self.assertEqual(problems(schema, data), [],
-                             f"{path.relative_to(ROOT)} is not valid for schema/{kind}: if the launcher reads the "
+                             f"{path.relative_to(ROOT)} is not valid for {kind}: if the reader accepts the "
                              "file, the schema is too strict; correct the schema")
         self.assertGreater(seen["simulation.schema.json"], 3)
         self.assertGreater(seen["scenario.schema.json"], 3)
         self.assertGreater(seen["scenario-template.schema.json"], 0)
         self.assertGreater(seen["project.schema.json"], 0)
+        self.assertGreaterEqual(seen["dashboard.schema.json"], 3)
         self.assertGreaterEqual(seen["codec.schema.json"], 5)
 
     def test_the_yaml_of_the_documents_is_valid(self):
-        seen = {"simulation": 0, "scenario": 0, "scenario-template": 0, "project": 0}
+        seen = {"simulation": 0, "scenario": 0, "scenario-template": 0, "project": 0, "dashboard": 0}
         found = set()
         for path in documents():
             name = path.relative_to(ROOT).as_posix()
             for line, before, text in yaml_blocks(path):
                 try:
                     data = load(text)
-                except yaml.YAMLError:
-                    continue  # a sketch with "..." in it
+                except YamlContractError:
+                    continue  # a sketch with "..." or intentionally invalid YAML syntax
                 if not isinstance(data, dict):
                     continue
                 whole = kind_of(data)
@@ -1318,6 +1306,8 @@ class SchemaFiles(unittest.TestCase):
                     kind, schema = "scenario", SCENARIO
                 elif whole == "project.schema.json":
                     kind, schema = "project", PROJECT
+                elif whole == "dashboard.schema.json":
+                    kind, schema = "dashboard", DASHBOARD
                 else:
                     continue
                 seen[kind] += 1
@@ -1336,6 +1326,7 @@ class SchemaFiles(unittest.TestCase):
         self.assertGreater(seen["scenario"], 3)
         self.assertGreater(seen["scenario-template"], 0)
         self.assertGreaterEqual(seen["project"], 2)
+        self.assertGreaterEqual(seen["dashboard"], 2)
         self.assertEqual(found, set(MISTAKES_IN_DOCUMENTS), "a block of MISTAKES_IN_DOCUMENTS is not in the documents "
                                                              "any more: correct the list")
 
@@ -1343,7 +1334,12 @@ class SchemaFiles(unittest.TestCase):
         for schema, samples in ((SIMULATION, CONFIG_SAMPLES), (SCENARIO, SCENARIO_SAMPLES),
                                 (SCENARIO_TEMPLATE, TEMPLATE_SAMPLES)):
             for what, text, verdict in samples:
-                said = problems(schema, load(text))
+                try:
+                    data = load(text)
+                except YamlContractError as err:
+                    self.assertNotEqual(verdict, "valid", f"{what}: valid sample failed YAML contract: {err}\n{text}")
+                    continue
+                said = problems(schema, data)
                 if verdict == "invalid":
                     self.assertNotEqual(said, [], f"{what}: the schema should refuse\n{text}")
                 else:
@@ -3341,11 +3337,12 @@ class BenchmarkReportSchema(unittest.TestCase):
 
 
 PROJECT_SAMPLES = [
-    ("minimal", "vehicle_sil_project: 1\n", "valid"),
-    ("empty paths mapping", "vehicle_sil_project: 1\npaths: {}\n", "valid"),
+    ("minimal", "vehicle_sil_project: 2\n", "valid"),
+    ("with YAML 1.2 directive", "%YAML 1.2\n---\nvehicle_sil_project: 2\n", "valid"),
+    ("empty paths mapping", "vehicle_sil_project: 2\npaths: {}\n", "valid"),
     (
         "all fields with list scenarios",
-        "vehicle_sil_project: 1\n"
+        "vehicle_sil_project: 2\n"
         "simulation: configs/bench/simulation.yaml\n"
         "paths:\n"
         "  scenarios:\n"
@@ -3357,7 +3354,7 @@ PROJECT_SAMPLES = [
     ),
     (
         "string form of paths.scenarios and yml/YAML suffixes",
-        "vehicle_sil_project: 1\n"
+        "vehicle_sil_project: 2\n"
         "simulation: sim.YML\n"
         "paths:\n"
         "  scenarios: shared/sc\n"
@@ -3366,59 +3363,70 @@ PROJECT_SAMPLES = [
         "valid",
     ),
     (
+        "YAML 1.2 plain words on/off/yes/no as directory names",
+        "vehicle_sil_project: 2\npaths:\n  scenarios: [on, off, yes, no]\n  recordings: on\n",
+        "valid",
+    ),
+    (
         "duplicate entries in paths.scenarios are accepted and deduplicated",
-        "vehicle_sil_project: 1\npaths:\n  scenarios: [scenarios/common, scenarios/common]\n",
+        "vehicle_sil_project: 2\npaths:\n  scenarios: [scenarios/common, scenarios/common]\n",
         "valid",
     ),
     (
         "max 32 scenario directories",
-        "vehicle_sil_project: 1\npaths:\n  scenarios: [" + ", ".join(f"d{i}" for i in range(32)) + "]\n",
+        "vehicle_sil_project: 2\npaths:\n  scenarios: [" + ", ".join(f"d{i}" for i in range(32)) + "]\n",
         "valid",
     ),
     (
         "nested file named vehicle-sil.yaml is allowed",
-        "vehicle_sil_project: 1\nsimulation: sub/vehicle-sil.yaml\n",
+        "vehicle_sil_project: 2\nsimulation: sub/vehicle-sil.yaml\n",
         "valid",
     ),
     ("missing version", "simulation: simulation.yaml\n", "invalid"),
-    ("wrong version 2", "vehicle_sil_project: 2\n", "invalid"),
+    ("legacy version 1", "vehicle_sil_project: 1\n", "invalid"),
+    ("wrong version 3", "vehicle_sil_project: 3\n", "invalid"),
     ("wrong version 0", "vehicle_sil_project: 0\n", "invalid"),
-    ("string version", "vehicle_sil_project: '1'\n", "invalid"),
+    ("float version 2.0", "vehicle_sil_project: 2.0\n", "contract"),
+    ("string version", "vehicle_sil_project: '2'\n", "invalid"),
     ("boolean version", "vehicle_sil_project: true\n", "invalid"),
-    ("unknown top-level key", "vehicle_sil_project: 1\nextra: true\n", "invalid"),
-    ("$schema key is rejected", "vehicle_sil_project: 1\n$schema: schema/project.schema.json\n", "invalid"),
-    ("paths as list", "vehicle_sil_project: 1\npaths: []\n", "invalid"),
-    ("unknown key under paths", "vehicle_sil_project: 1\npaths:\n  unknown: x\n", "invalid"),
-    ("empty scenarios list", "vehicle_sil_project: 1\npaths:\n  scenarios: []\n", "invalid"),
+    ("unknown top-level key", "vehicle_sil_project: 2\nextra: true\n", "invalid"),
+    ("$schema key is rejected", "vehicle_sil_project: 2\n$schema: schema/project.schema.json\n", "invalid"),
+    ("paths as list", "vehicle_sil_project: 2\npaths: []\n", "invalid"),
+    ("unknown key under paths", "vehicle_sil_project: 2\npaths:\n  unknown: x\n", "invalid"),
+    ("empty scenarios list", "vehicle_sil_project: 2\npaths:\n  scenarios: []\n", "invalid"),
     (
         "more than 32 scenario directories",
-        "vehicle_sil_project: 1\npaths:\n  scenarios: [" + ", ".join(f"d{i}" for i in range(33)) + "]\n",
+        "vehicle_sil_project: 2\npaths:\n  scenarios: [" + ", ".join(f"d{i}" for i in range(33)) + "]\n",
         "invalid",
     ),
-    ("empty scenarios string", "vehicle_sil_project: 1\npaths:\n  scenarios: ''\n", "invalid"),
-    ("whitespace-only scenarios string", "vehicle_sil_project: 1\npaths:\n  scenarios: '   '\n", "invalid"),
-    ("numeric scenario entry", "vehicle_sil_project: 1\npaths:\n  scenarios: [123]\n", "invalid"),
-    ("mapping scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: {a: b}\n", "invalid"),
-    ("non-string dashboard", "vehicle_sil_project: 1\npaths:\n  dashboard: 42\n", "invalid"),
-    ("non-string recordings", "vehicle_sil_project: 1\npaths:\n  recordings: true\n", "invalid"),
-    ("non-string simulation", "vehicle_sil_project: 1\nsimulation: []\n", "invalid"),
-    ("non-YAML simulation", "vehicle_sil_project: 1\nsimulation: notes.txt\n", "invalid"),
-    ("non-YAML dashboard", "vehicle_sil_project: 1\npaths:\n  dashboard: notes.txt\n", "invalid"),
-    ("simulation cannot name vehicle-sil.yaml", "vehicle_sil_project: 1\nsimulation: vehicle-sil.yaml\n", "invalid"),
-    ("simulation cannot name VEHICLE-SIL.YAML", "vehicle_sil_project: 1\nsimulation: VEHICLE-SIL.YAML\n", "invalid"),
-    ("dashboard cannot name vehicle-sil.yaml", "vehicle_sil_project: 1\npaths:\n  dashboard: vehicle-sil.yaml\n", "invalid"),
-    ("parent traversal in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: ../outside\n", "invalid"),
-    ("nested parent traversal in simulation", "vehicle_sil_project: 1\nsimulation: a/../sim.yaml\n", "invalid"),
-    ("dot segment in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: ./scenarios\n", "invalid"),
-    ("trailing slash in recordings", "vehicle_sil_project: 1\npaths:\n  recordings: recordings/\n", "invalid"),
-    ("empty segment in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: scenarios//a\n", "invalid"),
-    ("absolute path in simulation", "vehicle_sil_project: 1\nsimulation: /etc/sim.yaml\n", "invalid"),
-    ("drive letter in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: 'C:/scenarios'\n", "invalid"),
-    ("colon in recordings", "vehicle_sil_project: 1\npaths:\n  recordings: 'rec:stream'\n", "invalid"),
-    ("backslash in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: 'scenarios\\\\common'\n", "invalid"),
-    ("hidden directory in scenarios", "vehicle_sil_project: 1\npaths:\n  scenarios: .hidden/scenarios\n", "invalid"),
-    ("hidden file in dashboard", "vehicle_sil_project: 1\npaths:\n  dashboard: dashboards/.secret.yaml\n", "invalid"),
-    ("oversized path > 1024 chars", "vehicle_sil_project: 1\nsimulation: " + "a" * 1025 + ".yaml\n", "invalid"),
+    ("empty scenarios string", "vehicle_sil_project: 2\npaths:\n  scenarios: ''\n", "invalid"),
+    ("whitespace-only scenarios string", "vehicle_sil_project: 2\npaths:\n  scenarios: '   '\n", "invalid"),
+    ("numeric scenario entry", "vehicle_sil_project: 2\npaths:\n  scenarios: [123]\n", "invalid"),
+    ("mapping scenarios", "vehicle_sil_project: 2\npaths:\n  scenarios: {a: b}\n", "invalid"),
+    ("non-string dashboard", "vehicle_sil_project: 2\npaths:\n  dashboard: 42\n", "invalid"),
+    ("non-string recordings", "vehicle_sil_project: 2\npaths:\n  recordings: true\n", "invalid"),
+    ("null recordings", "vehicle_sil_project: 2\npaths:\n  recordings: null\n", "invalid"),
+    ("non-string simulation", "vehicle_sil_project: 2\nsimulation: []\n", "invalid"),
+    ("non-YAML simulation", "vehicle_sil_project: 2\nsimulation: notes.txt\n", "invalid"),
+    ("non-YAML dashboard", "vehicle_sil_project: 2\npaths:\n  dashboard: notes.txt\n", "invalid"),
+    ("simulation cannot name vehicle-sil.yaml", "vehicle_sil_project: 2\nsimulation: vehicle-sil.yaml\n", "invalid"),
+    ("simulation cannot name VEHICLE-SIL.YAML", "vehicle_sil_project: 2\nsimulation: VEHICLE-SIL.YAML\n", "invalid"),
+    ("dashboard cannot name vehicle-sil.yaml", "vehicle_sil_project: 2\npaths:\n  dashboard: vehicle-sil.yaml\n", "invalid"),
+    ("parent traversal in scenarios", "vehicle_sil_project: 2\npaths:\n  scenarios: ../outside\n", "invalid"),
+    ("nested parent traversal in simulation", "vehicle_sil_project: 2\nsimulation: a/../sim.yaml\n", "invalid"),
+    ("dot segment in scenarios", "vehicle_sil_project: 2\npaths:\n  scenarios: ./scenarios\n", "invalid"),
+    ("trailing slash in recordings", "vehicle_sil_project: 2\npaths:\n  recordings: recordings/\n", "invalid"),
+    ("empty segment in scenarios", "vehicle_sil_project: 2\npaths:\n  scenarios: scenarios//a\n", "invalid"),
+    ("absolute path in simulation", "vehicle_sil_project: 2\nsimulation: /etc/sim.yaml\n", "invalid"),
+    ("drive letter in scenarios", "vehicle_sil_project: 2\npaths:\n  scenarios: 'C:/scenarios'\n", "invalid"),
+    ("colon in recordings", "vehicle_sil_project: 2\npaths:\n  recordings: 'rec:stream'\n", "invalid"),
+    ("backslash in scenarios", "vehicle_sil_project: 2\npaths:\n  scenarios: 'scenarios\\\\common'\n", "invalid"),
+    ("hidden directory in scenarios", "vehicle_sil_project: 2\npaths:\n  scenarios: .hidden/scenarios\n", "invalid"),
+    ("hidden file in dashboard", "vehicle_sil_project: 2\npaths:\n  dashboard: dashboards/.secret.yaml\n", "invalid"),
+    ("oversized path > 1024 chars", "vehicle_sil_project: 2\nsimulation: " + "a" * 1025 + ".yaml\n", "invalid"),
+    ("duplicate key", "vehicle_sil_project: 2\npaths: {}\npaths: {}\n", "contract"),
+    ("forbidden leading-zero integer", "vehicle_sil_project: 2\npaths:\n  recordings: 010\n", "contract"),
+    ("YAML 1.1 directive", "%YAML 1.1\n---\nvehicle_sil_project: 2\n", "contract"),
 ]
 
 
@@ -3446,13 +3454,20 @@ class ProjectSchema(unittest.TestCase):
             cfg_root = gui_paths.ConfigRoot(root)
             for what, text, verdict in PROJECT_SAMPLES:
                 with self.subTest(sample=what, verdict=verdict):
-                    said = problems(PROJECT, load(text))
                     (root / "vehicle-sil.yaml").write_text(text, encoding="utf-8", newline="\n")
                     if verdict == "valid":
+                        said = problems(PROJECT, load(text))
                         self.assertEqual(said, [], f"{what}: schema should accept\n{text}")
                         loaded = gui_project.load_project(cfg_root)
                         self.assertIsNotNone(loaded, f"{what}: load_project() returned None")
+                    elif verdict == "contract":
+                        with self.assertRaises(
+                            gui_project.ProjectConfigError,
+                            msg=f"{what}: load_project() must reject contract violation\n{text}",
+                        ):
+                            gui_project.load_project(cfg_root)
                     else:
+                        said = problems(PROJECT, load(text))
                         self.assertNotEqual(said, [], f"{what}: schema should refuse\n{text}")
                         with self.assertRaises(
                             gui_project.ProjectConfigError,
@@ -3487,6 +3502,89 @@ class ProjectSchema(unittest.TestCase):
                 self.assertIn(key, spans, f"{doc} has no `{key}`")
             for key in keys_of(PROJECT["properties"]["paths"]):
                 self.assertIn(f"paths.{key}", spans, f"{doc} has no `paths.{key}`")
+
+
+DASHBOARD_SAMPLES = [
+    ("minimal", "vehicle_sil_dashboard: 2\nsections: []\n", "valid"),
+    ("with YAML 1.2 directive", "%YAML 1.2\n---\nvehicle_sil_dashboard: 2\nsections: []\n", "valid"),
+    (
+        "options with null, safe int, string on, real 1e3",
+        "vehicle_sil_dashboard: 2\n"
+        "title: on\n"
+        "sections:\n"
+        "  - title: Engine\n"
+        "    collapsed: True\n"
+        "    items:\n"
+        "      - variable: Engine.engine.speed\n"
+        "        options:\n"
+        "          null_opt: null\n"
+        "          word: on\n"
+        "          date_like: 2026-01-01\n"
+        "          max_safe: 9007199254740991\n"
+        "          scale: 1e3\n",
+        "valid",
+    ),
+    ("missing version", "sections: []\n", "invalid"),
+    ("legacy version 1", "vehicle_sil_dashboard: 1\nsections: []\n", "invalid"),
+    ("float version 2.0", "vehicle_sil_dashboard: 2.0\nsections: []\n", "contract"),
+    ("string version", "vehicle_sil_dashboard: '2'\nsections: []\n", "invalid"),
+    ("collapsed null", "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    collapsed: null\n    items: []\n", "invalid"),
+    ("collapsed on", "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    collapsed: on\n    items: []\n", "invalid"),
+    ("unknown top key", "vehicle_sil_dashboard: 2\nsections: []\nextra: 1\n", "invalid"),
+    (
+        "unsafe JS integer in options",
+        "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        options: { id: 9007199254740992 }\n",
+        "contract",
+    ),
+    (
+        "duplicate key",
+        "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    title: B\n    items: []\n",
+        "contract",
+    ),
+    (
+        "forbidden leading-zero integer",
+        "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        options: { v: 010 }\n",
+        "contract",
+    ),
+]
+
+
+class DashboardSchema(unittest.TestCase):
+    maxDiff = None
+
+    @staticmethod
+    def _import_dashboard_modules():
+        gui_src = str(ROOT / "gui" / "server" / "src")
+        added = gui_src not in sys.path
+        if added:
+            sys.path.insert(0, gui_src)
+        try:
+            from vehicle_sil_gui import dashboard as gui_dashboard
+            from vehicle_sil_gui import paths as gui_paths
+            return gui_paths, gui_dashboard
+        finally:
+            if added and gui_src in sys.path:
+                sys.path.remove(gui_src)
+
+    def test_samples_match_schema_and_dashboard_loader(self):
+        gui_paths, gui_dashboard = self._import_dashboard_modules()
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-dashboard-schema-") as tmp:
+            root = Path(tmp)
+            (root / "simulation.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+            cfg_root = gui_paths.ConfigRoot(root)
+            cfg_file = cfg_root.resolve("simulation.yaml")
+            for what, text, verdict in DASHBOARD_SAMPLES:
+                with self.subTest(sample=what, verdict=verdict):
+                    (root / "simulation.dashboard.yaml").write_text(text, encoding="utf-8", newline="\n")
+                    res = gui_dashboard.read_dashboard(cfg_root, cfg_file, "panels/KEY/")
+                    if verdict == "valid":
+                        self.assertEqual(problems(DASHBOARD, load(text)), [], f"{what}: schema should accept\n{text}")
+                        self.assertEqual(res.errors, [], f"{what}: read_dashboard() failed: {res.errors}")
+                    elif verdict == "contract":
+                        self.assertNotEqual(res.errors, [], f"{what}: read_dashboard() must refuse\n{text}")
+                    else:
+                        self.assertNotEqual(problems(DASHBOARD, load(text)), [], f"{what}: schema should refuse\n{text}")
+                        self.assertNotEqual(res.errors, [], f"{what}: read_dashboard() must refuse\n{text}")
 
 
 if __name__ == "__main__":
