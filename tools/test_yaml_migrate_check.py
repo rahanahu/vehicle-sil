@@ -340,6 +340,21 @@ class TestYamlMigrateCheck(unittest.TestCase):
         self.assertEqual(kind, "codec")
         self.assertTrue(any(f.raw == "0b100" and f.category == "new_error" for f in findings), findings)
 
+    def test_codec_huge_exponent_string_scale_does_not_crash(self) -> None:
+        for bad_scale in ('"1e50000"', '"1e99999999"', '"1e500"', '"1e-500"'):
+            with self.subTest(scale=bad_scale):
+                text = (
+                    "namespace: bench\n"
+                    "messages:\n"
+                    "  - name: M\n"
+                    "    signals:\n"
+                    f"      - {{name: s, scale: {bad_scale}}}\n"
+                )
+                kind, findings, _ = ymc.inspect_yaml_text(text, file_display="codec.yaml")
+                self.assertEqual(kind, "codec")
+                # Legacy fits_double also rejected non-finite / underflowing scales; no crash or false diff.
+                self.assertFalse(any(f.path == "messages[0].signals[0].scale" for f in findings), findings)
+
 
 if __name__ == "__main__":
     unittest.main()

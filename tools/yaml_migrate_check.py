@@ -290,9 +290,16 @@ def _inspect_codec_rational(add: Any, path: str, node: yc.YamlNode) -> None:
                 f"Write {legacy_flt} if the legacy rounded boundary was intended, or quote \"{node.raw}\" to use the exact decimal value consistently.",
             )
     elif node.kind == "string" and len(node.value) <= 256:
+        stripped = node.value.strip()
+        exp_m = re.search(r"[eE]([+-]?[0-9]+)", stripped)
+        if exp_m is not None and abs(int(exp_m.group(1))) > 1000:
+            return
         try:
-            legacy_frac = Fraction(node.value.strip())
-        except (ValueError, ZeroDivisionError):
+            legacy_frac = Fraction(stripped)
+            as_double = float(legacy_frac)
+        except (ValueError, ZeroDivisionError, OverflowError):
+            return
+        if not math.isfinite(as_double) or (legacy_frac != 0 and as_double == 0.0):
             return
         try:
             yc.parse_exact_rational(node)
