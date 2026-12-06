@@ -10,9 +10,9 @@ This guide explains how to use AI coding agents with `vehicle-sil` to author con
 
 | Skill | File | Purpose |
 |---|---|---|
-| `vehicle-sil-scenarios` | [SKILL.md](../.agents/skills/vehicle-sil-scenarios/SKILL.md) | Discover ECU and built-in variables with `check --json` / `check_config()`, author `simulation.yaml` and YAML scenarios (including `faults:` and `ecu.bus.<net>.*`), and run `run --json` / `test --json`. |
-| `vehicle-sil-debug` | [SKILL.md](../.agents/skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline`. |
-| `vehicle-sil-probe` | [SKILL.md](../.agents/skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`) or the `--json` Control CLI. |
+| `vehicle-sil-scenarios` | [SKILL.md](../skills/vehicle-sil-scenarios/SKILL.md) | Discover ECU and built-in variables with `check --json` / `check_config()`, author `simulation.yaml` and YAML scenarios (including `faults:` and `ecu.bus.<net>.*`), and run `run --json` / `test --json`. |
+| `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline`. |
+| `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`) or the `--json` Control CLI. |
 
 ### Installing skills in a project
 

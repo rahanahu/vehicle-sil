@@ -57,6 +57,20 @@ _KNOWN_TOP_KEYS = frozenset({
     "can_log",
 })
 
+# Built-in per-participant wall-clock metrics excluded during determinism comparisons.
+# All other built-in variables (such as ecu.connected, peer.steps, j1939.*) are deterministic.
+WALL_CLOCK_VARIABLES: frozenset[str] = frozenset({"peer.speed", "peer.app_time_max_us"})
+
+
+def is_wall_clock_variable(full_name: str) -> bool:
+    """Return True if ``full_name`` is a participant-prefixed wall-clock metric (e.g. ``Engine.peer.speed``)."""
+    if not isinstance(full_name, str):
+        raise TypeError(f"full_name must be a str, got {type(full_name).__name__}")
+    participant, sep, var_name = full_name.partition(".")
+    if not sep or not participant or any(ch.isspace() or ch == "\x00" for ch in participant):
+        return False
+    return var_name in WALL_CLOCK_VARIABLES
+
 _PathLike = Union[str, os.PathLike[str]]
 
 

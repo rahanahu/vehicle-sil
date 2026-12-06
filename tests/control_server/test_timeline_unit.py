@@ -2310,10 +2310,32 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
     def test_public_symbols_have_docstrings_and_annotations(self) -> None:
         from vehicle_sil_control import __main__ as cli_mod, timeline
 
-        for fn in (timeline.decode_j1939_id, timeline.diff_timelines, cli_mod.main):
+        for fn in (timeline.decode_j1939_id, timeline.diff_timelines, timeline.is_wall_clock_variable, cli_mod.main):
             self.assertTrue(fn.__doc__, f"{fn.__name__} missing docstring")
             sig = inspect.signature(fn)
             self.assertIsNot(sig.return_annotation, inspect.Signature.empty, f"{fn.__name__} missing return annotation")
+
+    def test_is_wall_clock_variable_requires_participant_prefix(self) -> None:
+        from vehicle_sil_control import timeline
+
+        self.assertTrue(timeline.is_wall_clock_variable("Engine.peer.speed"))
+        self.assertTrue(timeline.is_wall_clock_variable("Dashboard.peer.app_time_max_us"))
+        # Bare names without participant prefix and lookalike names must not match.
+        for non_wall in (
+            "peer.speed",
+            "peer.app_time_max_us",
+            ".peer.speed",
+            " .peer.speed",
+            "Engine\x00.peer.speed",
+            "Engine.my_peer.speed",
+            "Engine.peer.speed_extra",
+            "Engine.peer.steps",
+            "Engine.ecu.connected",
+            "Engine.engine.speed",
+        ):
+            self.assertFalse(timeline.is_wall_clock_variable(non_wall), non_wall)
+        with self.assertRaises(TypeError):
+            timeline.is_wall_clock_variable(123)  # type: ignore[arg-type]
 
         for cls in (Timeline, TimelineError):
             self.assertTrue(cls.__doc__, f"{cls.__name__} missing class docstring")

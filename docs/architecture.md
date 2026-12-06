@@ -104,6 +104,7 @@ vehicle-sil/
 ├── gui/client/       Client library for the GUI server (TypeScript)
 ├── gui/web/          Sample screens (Angular)
 ├── template/         ECU project template (includes get_tools.py, which downloads the prebuilt tools)
+├── skills/           Official user-facing agent skills bundled into tools/template archives (docs/ai-workflow.md)
 ├── scripts/          Development and CI scripts (verify.py, package.py and others; "Verification and scripts" in AGENTS.md)
 ├── cmake/            Dependency inclusion, test registration, boundary checks
 └── docs/

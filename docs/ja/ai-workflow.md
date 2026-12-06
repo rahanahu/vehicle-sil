@@ -10,9 +10,9 @@
 
 | スキル | ファイル | 用途 |
 |---|---|---|
-| `vehicle-sil-scenarios` | [SKILL.md](../../.agents/skills/vehicle-sil-scenarios/SKILL.md) | `check --json` / `check_config()` による ECU・組み込み変数スキーマの発見、`simulation.yaml` と YAML シナリオ（`faults:` や `ecu.bus.<net>.*` を含む）の作成、`run --json` / `test --json` の実行。 |
-| `vehicle-sil-debug` | [SKILL.md](../../.agents/skills/vehicle-sil-debug/SKILL.md) | `failure`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline` での段階調査。 |
-| `vehicle-sil-probe` | [SKILL.md](../../.agents/skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`write_and_apply`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`）または `--json` Control CLI による対話プローブ。 |
+| `vehicle-sil-scenarios` | [SKILL.md](../../skills/vehicle-sil-scenarios/SKILL.md) | `check --json` / `check_config()` による ECU・組み込み変数スキーマの発見、`simulation.yaml` と YAML シナリオ（`faults:` や `ecu.bus.<net>.*` を含む）の作成、`run --json` / `test --json` の実行。 |
+| `vehicle-sil-debug` | [SKILL.md](../../skills/vehicle-sil-debug/SKILL.md) | `failure`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline` での段階調査。 |
+| `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`write_and_apply`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`）または `--json` Control CLI による対話プローブ。 |
 
 ### プロジェクトへの導入
 
