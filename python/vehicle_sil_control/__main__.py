@@ -2,7 +2,7 @@
 """Command line of the vehicle-sil Control API and timeline analyzer.
 
     python -m vehicle_sil_control [--server HOST:PORT] [--json] <command> ...
-    python -m vehicle_sil_control timeline <summary|window|stats|events|can|diff> ...
+    python -m vehicle_sil_control timeline <summary|window|stats|events|can|export|diff> ...
 
 Times are milliseconds of simulation time. The ``timeline`` subcommands and ``--help``
 use only the Python standard library (safe under ``python -S``); gRPC is imported lazily
@@ -501,6 +501,38 @@ def _print_timeline_can_buckets(data: dict[str, Any]) -> None:
             )
 
 
+def _print_timeline_export(report: Any, *, stream: Any) -> None:
+    ex = report.execution
+    sg = report.source_gaps
+    cv = report.conversion
+    dest = report.output_path if report.output_path is not None else "stdout"
+    print(
+        f"exported {ex.written_frames} frames to {dest} "
+        f"(format={report.format}, matched={ex.matched_frames}, skipped={ex.skipped_frames}, "
+        f"complete={'true' if ex.complete else 'false'})",
+        file=stream,
+    )
+    if not sg.clean_close:
+        print("  WARNING: source .canlog was not cleanly closed (tail may be truncated)", file=stream)
+    if sg.requested_evicted:
+        print("  WARNING: requested scope overlaps ring-buffer eviction", file=stream)
+    if sg.matching_networks_have_untimed_drops:
+        print(
+            f"  WARNING: matching network(s) recorded {sg.matching_networks_untimed_dropped} "
+            "untimed dropped frames (timestamp unknown)",
+            file=stream,
+        )
+    if cv.has_value_or_frame_loss:
+        parts: list[str] = []
+        if cv.value_losses:
+            losses_s = ", ".join(f"{k}={v}" for k, v in sorted(cv.value_losses.items()))
+            parts.append(f"value_losses=({losses_s})")
+        if cv.skipped_reasons:
+            skip_s = ", ".join(f"{k}={v}" for k, v in sorted(cv.skipped_reasons.items()))
+            parts.append(f"skipped_reasons=({skip_s})")
+        print(f"  NOTE: conversion loss: {'; '.join(parts)}", file=stream)
+
+
 def _print_timeline_diff(data: dict[str, Any]) -> None:
     state = "identical" if data["identical"] else "different"
     print(
@@ -755,6 +787,46 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_json_flag(tp)
 
+    tp = tl_sub.add_parser("export", help="export recorded CAN frames from .canlog or .timeline.json")
+    tp.add_argument("file", help="path to a *.timeline.json or *.canlog file")
+    tp.add_argument(
+        "--format",
+        choices=("asc",),
+        required=True,
+        help="target export format",
+    )
+    tp.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="output file path, or '-' for stdout (cannot be combined with --json)",
+    )
+    tp.add_argument("--network", action="append", default=None)
+    tp.add_argument("--id", dest="can_id", default=None, help="CAN ID (decimal or 0x hex)")
+    exp_ext_grp = tp.add_mutually_exclusive_group()
+    exp_ext_grp.add_argument("--extended", action="store_true", default=False, help="29-bit extended frames only")
+    exp_ext_grp.add_argument("--standard", action="store_true", default=False, help="11-bit standard frames only")
+    tp.add_argument("--pgn", default=None, help="J1939 PGN (decimal or 0x hex)")
+    tp.add_argument("--sa", default=None, help="J1939 source address (decimal or 0x hex)")
+    tp.add_argument("--da", default=None, help="J1939 destination address (decimal or 0x hex)")
+    tp.add_argument(
+        "--da-kind",
+        choices=("specific", "global", "none"),
+        default=None,
+        help="J1939 destination kind: specific (PDU1 DA != 0xFF), global (PDU1 DA == 0xFF), or none (PDU2)",
+    )
+    tp.add_argument("--from-ms", type=float, default=None)
+    tp.add_argument("--to-ms", type=float, default=None)
+    tp.add_argument("--after-seq", type=int, default=None, help="export frames strictly after this 1-based seq")
+    tp.add_argument("--before-seq", type=int, default=None, help="export frames strictly before this 1-based seq")
+    tp.add_argument(
+        "--on-unsupported",
+        choices=("error", "skip"),
+        default="error",
+        help="action when a frame cannot be represented in the target format (default: error)",
+    )
+    _add_json_flag(tp)
+
     tp = tl_sub.add_parser("diff", help="compare two timeline files over their common time range")
     tp.add_argument("before", help="path to baseline *.timeline.json")
     tp.add_argument("after", help="path to comparison *.timeline.json")
@@ -952,6 +1024,56 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
                 _print_timeline_can_buckets(result)
             else:
                 _print_timeline_can(result)
+        elif cmd == "export":
+            if args.output == "-" and use_json:
+                raise ValueError("cannot combine '-o -' (stdout) with '--json'")
+            can_id = _parse_int_auto(args.can_id, "--id") if args.can_id is not None else None
+            pgn = _parse_int_auto(args.pgn, "--pgn") if args.pgn is not None else None
+            sa = _parse_int_auto(args.sa, "--sa") if args.sa is not None else None
+            da = _parse_int_auto(args.da, "--da") if args.da is not None else None
+            da_kind = args.da_kind
+            if da is not None and da_kind is not None:
+                if da_kind == "none":
+                    raise ValueError(
+                        "--da cannot be combined with --da-kind none (PDU2 frames have no destination address)"
+                    )
+                if da_kind == "specific" and da == 0xFF:
+                    raise ValueError("--da 0xFF matches PDU1 global frames and conflicts with --da-kind specific")
+                if da_kind == "global" and da != 0xFF:
+                    raise ValueError(
+                        f"--da-kind global only matches destination address 0xFF (conflicts with --da {args.da})"
+                    )
+            extended = True if args.extended else (False if args.standard else None)
+            from .can_export import AscWriter, export_can_log
+
+            if args.format == "asc":
+                writer = AscWriter(on_unsupported=args.on_unsupported)
+            else:
+                raise ValueError(f"unsupported export format: {args.format!r}")
+            out_target: Any = sys.stdout if args.output == "-" else args.output
+            report = export_can_log(
+                args.file,
+                writer,
+                out_target,
+                network=args.network,
+                can_id=can_id,
+                extended=extended,
+                pgn=pgn,
+                sa=sa,
+                da=da,
+                da_kind=da_kind,
+                from_ms=args.from_ms,
+                to_ms=args.to_ms,
+                after_seq=args.after_seq,
+                before_seq=args.before_seq,
+            )
+            if use_json:
+                _dump_json(report.to_dict())
+            else:
+                _print_timeline_export(
+                    report,
+                    stream=sys.stderr if args.output == "-" else sys.stdout,
+                )
         elif cmd == "diff":
             result = diff_timelines(
                 args.before,
@@ -971,7 +1093,7 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
         else:
             print(f"error: unknown timeline command {cmd!r}", file=sys.stderr)
             return 2
-    except (TimelineError, CanLogError) as exc:
+    except (TimelineError, CanLogError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except ValueError as exc:

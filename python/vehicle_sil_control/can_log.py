@@ -1759,24 +1759,11 @@ def _reader_evicted_in_range(
     to_ns: int | None,
 ) -> bool:
     summary = reader.summary()
-    ret = summary["retention"]
-    if ret["dropped_frames"] == 0:
-        return False
-    if not ret["clean_close"] or ret["retained_frames"] == 0 or from_ns is None:
-        return True
-    oldest_at_ns = ret["oldest_at_ns"]
-    if oldest_at_ns is not None and from_ns < oldest_at_ns:
-        return True
-    for st in summary["networks"]:
-        if st["dropped_frames"] == 0:
-            continue
-        dropped_from_ns = st["dropped_from_ns"]
-        dropped_before_ns = st["dropped_before_ns"]
-        starts_before_to = to_ns is None or dropped_from_ns is None or dropped_from_ns <= to_ns
-        ends_after_from = dropped_before_ns is None or dropped_before_ns >= from_ns
-        if starts_before_to and ends_after_from:
-            return True
-    return False
+    return assess_can_log_scope_loss(
+        summary,
+        from_ns=from_ns,
+        to_ns=to_ns,
+    ).requested_evicted
 
 
 def diff_can_logs(
@@ -1887,3 +1874,187 @@ def diff_can_logs(
         "scanned_chunks_before": scanned_a,
         "scanned_chunks_after": scanned_b,
     }
+
+
+@dataclasses.dataclass(frozen=True)
+class NetworkGapInfo:
+    """Per-network eviction and untimed-drop status from ``CanLogReader.summary()``."""
+
+    network: str
+    dropped_frames: int
+    dropped_from_ns: int | None
+    dropped_before_ns: int | None
+    untimed_dropped: int
+    evicted_in_scope: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "network": self.network,
+            "dropped_frames": self.dropped_frames,
+            "dropped_from_ns": self.dropped_from_ns,
+            "dropped_before_ns": self.dropped_before_ns,
+            "untimed_dropped": self.untimed_dropped,
+            "evicted_in_scope": self.evicted_in_scope,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class SourceGapSummary:
+    """Authoritative scope-loss assessment derived from ``CanLogReader.summary()``.
+
+    Distinguishes ring-buffer eviction overlapping the requested scope (``requested_evicted``),
+    unclean file closure (``clean_close == False``), recording-wide drop totals, and untimed
+    drops on the matching network(s) (which carry no capture timestamp and therefore cannot be
+    attributed to a specific time window).
+    """
+
+    may_have_gaps: bool
+    clean_close: bool
+    requested_evicted: bool
+    matching_networks_have_untimed_drops: bool
+    matching_networks_untimed_dropped: int
+    recording_dropped_frames: int
+    recording_untimed_dropped: int
+    affected_networks: tuple[NetworkGapInfo, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "may_have_gaps": self.may_have_gaps,
+            "clean_close": self.clean_close,
+            "requested_evicted": self.requested_evicted,
+            "matching_networks_have_untimed_drops": self.matching_networks_have_untimed_drops,
+            "matching_networks_untimed_dropped": self.matching_networks_untimed_dropped,
+            "recording_dropped_frames": self.recording_dropped_frames,
+            "recording_untimed_dropped": self.recording_untimed_dropped,
+            "affected_networks": [n.to_dict() for n in self.affected_networks],
+        }
+
+
+def assess_can_log_scope_loss(
+    summary: Mapping[str, Any],
+    *,
+    networks: Union[str, Sequence[str], frozenset[str], set[str], None] = None,
+    from_ns: int | None = None,
+    to_ns: int | None = None,
+    after_seq: int | None = None,
+    before_seq: int | None = None,
+    query_requested_evicted: bool = False,
+) -> SourceGapSummary:
+    """Assess whether the requested CAN log scope may have missing frames.
+
+    Uses ``CanLogReader.summary()`` (``retention`` + per-network ``networks[]``) as the single
+    source of truth. Preserves conservative overlap semantics (``from_ns <= dropped_before_ns``)
+    shared with ``diff_can_logs()`` and mixed binary/inline timeline diff, while handling
+    per-network eviction boundaries, omitted ``from_ns`` leading eviction, sequence cursor
+    anchoring, and timestamp-less ``untimed_dropped`` counters honestly.
+    """
+    ret = summary["retention"]
+    clean_close = bool(ret.get("clean_close", False))
+    rec_dropped = int(ret.get("dropped_frames", 0))
+    rec_untimed = int(ret.get("untimed_dropped", 0))
+    retained_frames = int(ret.get("retained_frames", 0))
+    oldest_seq = int(ret.get("oldest_seq", 0))
+    oldest_at_ns = ret.get("oldest_at_ns")
+    net_entries = list(summary.get("networks", []))
+
+    selected_set: frozenset[str] | None
+    if networks is None:
+        selected_set = None
+    elif isinstance(networks, str):
+        selected_set = frozenset((networks,))
+    else:
+        selected_set = frozenset(networks)
+
+    seq_empty_prefix = before_seq is not None and before_seq <= 1
+    seq_anchored_in_retained = (
+        clean_close
+        and retained_frames > 0
+        and oldest_seq > 1
+        and after_seq is not None
+        and after_seq + 1 >= oldest_seq
+    )
+    seq_hits_evicted = (
+        not seq_empty_prefix
+        and oldest_seq > 1
+        and (
+            (after_seq is not None and after_seq + 1 < oldest_seq)
+            or (before_seq is not None and before_seq > 1 and before_seq <= oldest_seq)
+        )
+    )
+
+    evicted_any = False
+    if not seq_empty_prefix:
+        if rec_dropped > 0:
+            if not clean_close:
+                evicted_any = True
+            elif selected_set is None:
+                if retained_frames == 0:
+                    evicted_any = True
+                elif not seq_anchored_in_retained:
+                    if from_ns is None:
+                        evicted_any = True
+                    elif oldest_at_ns is not None and from_ns < oldest_at_ns:
+                        evicted_any = True
+                    elif seq_hits_evicted or query_requested_evicted:
+                        evicted_any = True
+        elif query_requested_evicted and selected_set is None:
+            evicted_any = True
+
+    matching_untimed = 0
+    affected: list[NetworkGapInfo] = []
+    for entry in net_entries:
+        name = str(entry["name"])
+        if selected_set is not None and name not in selected_set:
+            continue
+        ndrop = int(entry.get("dropped_frames", 0))
+        nuntimed = int(entry.get("untimed_dropped", 0))
+        df_ns = entry.get("dropped_from_ns")
+        db_ns = entry.get("dropped_before_ns")
+        matching_untimed += nuntimed
+
+        net_evicted = False
+        if ndrop > 0 and not seq_empty_prefix:
+            if not clean_close or retained_frames == 0:
+                net_evicted = True
+            elif seq_anchored_in_retained:
+                net_evicted = False
+            elif seq_hits_evicted:
+                net_evicted = True
+            elif from_ns is None:
+                starts_before_to = to_ns is None or df_ns is None or df_ns <= to_ns
+                net_evicted = starts_before_to
+            else:
+                starts_before_to = to_ns is None or df_ns is None or df_ns <= to_ns
+                ends_at_or_after_from = db_ns is None or from_ns <= db_ns
+                net_evicted = starts_before_to and ends_at_or_after_from
+
+        if net_evicted:
+            evicted_any = True
+        if net_evicted or nuntimed > 0:
+            affected.append(
+                NetworkGapInfo(
+                    network=name,
+                    dropped_frames=ndrop,
+                    dropped_from_ns=df_ns,
+                    dropped_before_ns=db_ns,
+                    untimed_dropped=nuntimed,
+                    evicted_in_scope=net_evicted,
+                )
+            )
+
+    if selected_set is None:
+        matching_untimed = max(matching_untimed, rec_untimed)
+
+    matching_has_untimed = matching_untimed > 0
+    may_have_gaps = evicted_any or (not clean_close) or matching_has_untimed
+
+    return SourceGapSummary(
+        may_have_gaps=may_have_gaps,
+        clean_close=clean_close,
+        requested_evicted=evicted_any,
+        matching_networks_have_untimed_drops=matching_has_untimed,
+        matching_networks_untimed_dropped=matching_untimed,
+        recording_dropped_frames=rec_dropped,
+        recording_untimed_dropped=rec_untimed,
+        affected_networks=tuple(affected),
+    )

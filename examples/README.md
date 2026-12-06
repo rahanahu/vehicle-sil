@@ -27,6 +27,7 @@ The further down the list, the lower the layer an example uses.
 | Write a value from Python, advance time and read a value (the shortest example) | [launch_control](launch_control) | `write_and_read.py` |
 | Pause a running simulation and write at a specified time | [launch_control](launch_control) | `pause_and_step.py` |
 | Run sequential simulations in one resident launcher (`Serve`, `RunHandle`) | [launch_control](launch_control) | `serve_runs.py` |
+| Export a selected bus and time range from `.canlog` / `.timeline.json` to a custom TSV format (`CanFrameWriter`, `python -S`) | [can_export](can_export) | `export_tsv.py` |
 | Call the browser GUI server without the screens | [gui_client](gui_client) | `run.mjs`, `time-and-stop.mjs`, `run-with-library.mjs`, `variables.mjs` (plain JavaScript) |
 | Build your own screen for the browser GUI | [gui_starter](gui_starter) | HTML of parts and a short script (no build) |
 | Assemble the layers yourself (bus, host, driver, network) | [low_level](low_level) | `vehicle_sil_low_level` |
@@ -131,6 +132,10 @@ Python scripts that control simulations via `vehicle_sil_launch` (`serve --once`
 All of them need a build with `VEHICLE_SIL_BUILD_CONTROL_SERVER=ON` and a Python with gRPC (see "Python" in [docs/control-api.md](../docs/control-api.md#python)).
 
 To start an ECU yourself (to run it from a debugger, for example), make that participant `manual` and connect it to the same launcher (see "Starting a participant yourself (`manual`, `--manual`)" in [docs/simulation-config.md](../docs/simulation-config.md#starting-a-participant-yourself-manual---manual)).
+
+### can_export
+
+Read this to write a custom offline CAN log exporter on top of `vehicle_sil_control.can_export` (`CanFrameWriter` and `export_can_log()`). `export_tsv.py` uses only the Python standard library (`python -S` safe, zero gRPC dependencies; loads `vehicle_sil_can_log_c` lazily when reading `.canlog` files) and exports a specified bus (`--network`) and time window (`--from-ms`, `--to-ms`) into a custom TSV format while reporting the 3-axis `ExportReport` (`--json`). See [Export CAN logs (`can_export`)](../docs/control-api.md#export-can-logs-can_export).
 
 ### gui_client
 
