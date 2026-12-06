@@ -34,3 +34,4 @@ Ask the owner first (or stop) before any step that would:
 Run `--help` on any script in `scripts/` for usage:
 - `scripts/verify.py`, `scripts/verify-python.py`, `scripts/verify-gui.py`, `scripts/verify-web.py`
 - `scripts/check-docs.py`, `scripts/check-commits.py`, `scripts/check-repo-rules.py`
+- **PR CI watching**: Use `python3 scripts/watch-prs.py <PR>` as a background command (do not use `gh pr checks --watch`, which spams output and exhausts GitHub API quota).

@@ -51,5 +51,8 @@ if(VEHICLE_SIL_J1939_CODEGEN_PYTHON)
     add_test(NAME scripts.hotspots
              COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_hotspots.py)
     set_tests_properties(scripts.hotspots PROPERTIES LABELS unit TIMEOUT 120)
+    add_test(NAME scripts.watch_prs
+             COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_watch_prs.py)
+    set_tests_properties(scripts.watch_prs PROPERTIES LABELS unit TIMEOUT 120)
   endif()
 endif()
