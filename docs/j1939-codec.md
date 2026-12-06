@@ -589,23 +589,26 @@ with CanCodecRegistry() as codecs:
 
 Convenience helpers `decode_frame(item)` and `decode_j1939_message(item)` accept row dicts directly from `CanLogReader`, `Control`, or `Timeline`.
 
-### Offline CLI (`timeline can` and `timeline j1939`)
+### CLI (live `can` / `j1939` and offline `timeline can` / `timeline j1939`)
 
-Both `timeline can` (raw CAN wire frames) and `timeline j1939` (reconstructed J1939 messages from `.canlog` or verified `.timeline.json` sidecars) support signal decoding via `CanCodecRegistry` with zero gRPC dependencies (`python -S` safe for `.dbc` and `.json`; `.yaml`/`.yml` lazily imports PyYAML):
-
-```sh
-# Raw wire frames (`--pgn` matches raw 29-bit frame headers such as TP.CM 0xEC00 / TP.DT 0xEB00):
-python3 -S -m vehicle_sil_control timeline can run.timeline.json --network CAN1 --id 0x100 --codec raw.dbc --json
-
-# Reconstructed J1939 messages (`--pgn` matches original payload PGNs across single-frame, BAM, and RTS/CTS):
-python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
-
-# Full reconstructed payload (1..1785 B), chronological constituent raw frames, and decoded signals for one message:
-python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json
-```
+Both live Control API commands (`can` and `j1939`, querying a running simulation started with `--record-can --control` via lazy gRPC) and offline commands (`timeline can` and `timeline j1939`, reading `.canlog` or verified `.timeline.json` sidecars with zero gRPC, `python -S` safe for `.dbc`/`.json`, lazy PyYAML for `.yaml`/`.yml`) share the exact same filter, compaction, and signal-decode contract via `CanCodecRegistry`:
 
 - **Codec binding (`--codec` and `--dbc-mode`):** Repeat `--codec <NETWORK>=<FILE>` to register `.dbc`, `.yaml`, `.yml`, or `.json` definitions per bus (bare `--codec <FILE>` is allowed only when exactly one `--network` is passed). Use `--dbc-mode {auto,raw,j1939}` (default `auto`) to control `.dbc` Raw vs J1939 classification. Overlapping definitions on the same bus fail atomically with exit code 1 naming both files and definition names.
-- **Compact list vs `--detail <FIRST_SEQ>`:** In `timeline j1939` list mode, constituent `frames[]` are omitted and payloads longer than 16 bytes are compacted to `data_preview` (first 16 bytes) with `data_truncated: true` (omitting full `data` unless `--full-data` is passed); when `--codec` is supplied, decoding runs against the full payload in memory before compacting. `--detail <FIRST_SEQ>` (mutually exclusive with list filter/paging flags) returns the full reconstructed payload, all chronological constituent raw `frames[]`, and `decoded` matching GUI parity (>8-byte signals, exact 64-bit decimal string `raw`/`raw_min`/`raw_max` + `raw_hex`, negative scale, and `status: "transfer_incomplete"` with `signals: []` for incomplete/aborted transfers).
+- **Raw `can --pgn` vs reconstructed `j1939 --pgn`:** `can --pgn` and `timeline can --pgn` filter raw 29-bit wire frame headers (so BAM/RTS-CTS frames match TP.CM `0xEC00` / TP.DT `0xEB00`), while `j1939 --pgn` and `timeline j1939 --pgn` filter reconstructed original payload PGNs across single-frame, BAM, and RTS/CTS transfers.
+- **Compact list vs `--detail <FIRST_SEQ>`:** In `j1939` / `timeline j1939` list mode, constituent `frames[]` are omitted and payloads longer than 16 bytes are compacted to `data_preview` (first 16 bytes) with `data_truncated: true` (omitting full `data` unless `--full-data` is passed); when `--codec` is supplied, decoding runs against the full payload in memory before compacting. `--detail <FIRST_SEQ>` (mutually exclusive with list filter/paging flags) returns the full reconstructed payload, all chronological constituent raw `frames[]`, `evicted` / `partial_frames_evicted` ring status, and `decoded` matching GUI parity (>8-byte signals, exact 64-bit decimal string `raw`/`raw_min`/`raw_max` + `raw_hex`, negative scale, and `status: "transfer_incomplete"` with `signals: []` for incomplete/aborted transfers).
+
+#### Side-by-side GUI and CLI workflow (20-byte BAM, aborted TP, saved recording, ASC export)
+
+The table below walks through the same inspection workflow—searching a 20-byte BAM (`Wide`, PGN `0x1FF20`), inspecting an aborted RTS/CTS transfer (`0xEF00`), re-checking the saved recording offline, and exporting to Vector ASC—in the browser `/can` UI (see [gui.md](gui.md)) and in copy-pasteable CLI commands (see [CAN / J1939 and signal-decode capability matrix (4 data sources)](control-api.md#can--j1939-and-signal-decode-capability-matrix-4-data-sources) for data-source limits):
+
+| Step | Browser GUI (`/can`, see [gui.md](gui.md)) | Copy-pasteable CLI (`python -m vehicle_sil_control`) |
+|---|---|---|
+| **1. Register codec & inspect live 20-byte BAM (`0x1FF20`)** | Open `/can` on the live run, register `wide20.dbc` (or `codec_test_messages.yaml`) for `CAN1` in the Codec panel, switch to **J1939** mode, filter bus `CAN1` + PGN `0x1FF20`. | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json` |
+| **2. Open 1 message detail (full 20 B payload, constituent frames, >8 B & 64-bit signals)** | Click the `0x1FF20` row to open the J1939 Inspector (`data-inspector-kind="j1939-message"`): view the 20-byte payload, all 4 chronological raw frames (`bam`, `dt#1..3`), and decoded >8 B / 64-bit signals. | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --detail 3 --codec CAN1=wide20.dbc --json` |
+| **3. Inspect aborted RTS/CTS transfer (`0xEF00`, suppressed physical values)** | Filter J1939 status `aborted_by_sender` (or PGN `0xEF00`) and select the row: Inspector shows `status: aborted_by_sender`, `abort_reason`, constituent `rts`/`cts`/`dt`/`abort` frames, and `transfer_incomplete` with zero physical signal values. | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --transport rts_cts --status aborted_by_sender --codec wide20.dbc --json` and `... j1939 --detail 9 --codec CAN1=wide20.dbc --json` |
+| **4. Inspect raw wire frames / latest per ID (live)** | Switch `/can` to **Raw** mode (Trace or Latest table) and filter `PGN 0xEC00` (TP.CM headers) or classic ID `0x100` with `raw.dbc`. | `python -m vehicle_sil_control --server 127.0.0.1:8510 can --network CAN1 --pgn 0xEC00 --json` and `... can --latest --network CAN1 --codec raw.dbc --json` |
+| **5. Replay saved recording offline (`python -S`, zero gRPC)** | Open the saved `.timeline.json` (with sibling `.canlog`) in `/can` replay and run the same J1939 search, detail, and decode steps. | `python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json` and `python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json` |
+| **6. Export bus/time-filtered raw CAN to Vector ASC + count & loss report** | Export from the saved `.canlog` recording (available once the run ends and `.canlog` is finalized). | `python3 -S -m vehicle_sil_control timeline export run.timeline.json --format asc -o can1.asc --network CAN1 --from-ms 0 --to-ms 100 --json` |
 
 ### GUI Server REST API (`/api/can-codecs*`)
 

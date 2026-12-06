@@ -159,18 +159,31 @@ def add_raw_can_query_flags(
     *,
     include_exact: bool = True,
     include_latest: bool = False,
+    j1939_cmd: str = "timeline j1939",
 ) -> None:
-    """Register raw CAN frame query, summary, bucket, and codec flags."""
+    """Register raw CAN frame query, summary, bucket, latest, and codec flags."""
     parser.add_argument("--network", action="append", default=None, help="filter by CAN network (repeatable)")
     parser.add_argument("--id", dest="can_id", default=None, help="CAN ID (decimal or 0x hex)")
     ext_grp = parser.add_mutually_exclusive_group()
     ext_grp.add_argument("--extended", action="store_true", default=False, help="29-bit extended frames only")
     ext_grp.add_argument("--standard", action="store_true", default=False, help="11-bit standard frames only")
     parser.add_argument(
+        "--rtr",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="filter by RTR frames (--rtr) or non-RTR frames (--no-rtr)",
+    )
+    parser.add_argument(
+        "--fd",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="filter by CAN FD frames (--fd) or classic CAN frames (--no-fd)",
+    )
+    parser.add_argument(
         "--pgn",
         default=None,
         help="raw 29-bit frame PGN (decimal or 0x hex); matches TP.CM (0xEC00)/TP.DT (0xEB00) frame headers, "
-        "not reconstructed J1939 payload PGNs (use 'timeline j1939 --pgn' for reconstructed messages)",
+        f"not reconstructed J1939 payload PGNs (use '{j1939_cmd} --pgn' for reconstructed messages)",
     )
     parser.add_argument("--sa", default=None, help="raw 29-bit J1939 source address (decimal or 0x hex)")
     parser.add_argument("--da", default=None, help="raw 29-bit J1939 destination address (decimal or 0x hex)")
@@ -187,8 +200,8 @@ def add_raw_can_query_flags(
     parser.add_argument(
         "--direction",
         choices=("forward", "backward"),
-        default="forward",
-        help="scan direction (items are always returned in ascending seq order)",
+        default=None,
+        help="scan direction (default: forward; items are always returned in ascending seq order)",
     )
     parser.add_argument(
         "--scan-limit-chunks",
@@ -196,7 +209,7 @@ def add_raw_can_query_flags(
         default=None,
         help="max decoded chunks per call before returning a continuation cursor",
     )
-    parser.add_argument("--limit", type=int, default=100, help="maximum frames to return (default: 100)")
+    parser.add_argument("--limit", type=int, default=None, help="maximum frames to return (default: 100)")
     mode_grp = parser.add_mutually_exclusive_group()
     mode_grp.add_argument("--summary", action="store_true", default=False, help="show CAN retention summary")
     mode_grp.add_argument(
@@ -213,6 +226,13 @@ def add_raw_can_query_flags(
             default=False,
             help="show latest frame per (network, extended, id)",
         )
+        parser.add_argument(
+            "--max-keys",
+            type=int,
+            default=None,
+            metavar="N",
+            help="with --latest, cap distinct (network, extended, id) entries (1..65536; default: 4096)",
+        )
     if include_exact:
         parser.add_argument(
             "--exact",
@@ -223,7 +243,11 @@ def add_raw_can_query_flags(
     add_codec_flags(parser)
 
 
-def add_j1939_query_flags(parser: argparse.ArgumentParser) -> None:
+def add_j1939_query_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    can_cmd: str = "timeline can",
+) -> None:
     """Register reconstructed J1939 list, detail, and codec flags."""
     parser.add_argument(
         "--detail",
@@ -239,7 +263,7 @@ def add_j1939_query_flags(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         help="reconstructed J1939 original PGN (decimal or 0x hex, repeatable); matches single-frame and "
-        "reassembled BAM/RTS-CTS payload PGNs (unlike 'timeline can --pgn', which matches raw frame headers)",
+        f"reassembled BAM/RTS-CTS payload PGNs (unlike '{can_cmd} --pgn', which matches raw frame headers)",
     )
     parser.add_argument(
         "--pgn-prefix",
@@ -394,8 +418,71 @@ def register_timeline_j1939_parser(
     return tp
 
 
-def parse_raw_can_args(args: argparse.Namespace) -> dict[str, Any]:
-    """Validate and normalize CLI arguments for ``timeline can`` (and live ``can``)."""
+def register_live_can_parser(
+    sub: Any,
+    add_json_flag: Callable[[argparse.ArgumentParser], None],
+) -> argparse.ArgumentParser:
+    """Register live Control API ``can`` subparser with raw-frame PGN contrast, latest, and codec flags."""
+    epilog = (
+        "Examples:\n"
+        "  # Check live CAN ring-buffer retention and per-network drops:\n"
+        "  python -m vehicle_sil_control --server 127.0.0.1:8510 can --summary --json\n"
+        "  # Filter raw 29-bit wire frames (matches TP.CM 0xEC00 / TP.DT 0xEB00 headers, not payload PGNs):\n"
+        "  python -m vehicle_sil_control --server 127.0.0.1:8510 can --pgn 0xEC00 --json\n"
+        "  # Latest frame per (network, extended, id) with DBC signal decoding:\n"
+        "  python -m vehicle_sil_control --server 127.0.0.1:8510 can --latest --network CAN1 --codec vehicle.dbc --json\n"
+        "  # For reconstructed live J1939 messages (BAM/RTS-CTS original PGN), use 'j1939':\n"
+        "  python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --pgn 0x1FF20 --json\n"
+    )
+    p = sub.add_parser(
+        "can",
+        help="query live CAN ring buffer (raw frames, summary, buckets, latest, --codec)",
+        description=(
+            "Query raw CAN wire frames, retention summary, time buckets, or per-ID latest frames from a live "
+            "Control Server run started with --record-can. --pgn filters the raw 29-bit CAN frame header PGN "
+            "(including TP.CM 0xEC00 and TP.DT 0xEB00); use 'j1939 --pgn' to filter by reconstructed J1939 "
+            "original payload PGN."
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add_raw_can_query_flags(p, include_exact=True, include_latest=True, j1939_cmd="j1939")
+    add_json_flag(p)
+    return p
+
+
+def register_live_j1939_parser(
+    sub: Any,
+    add_json_flag: Callable[[argparse.ArgumentParser], None],
+) -> argparse.ArgumentParser:
+    """Register live Control API ``j1939`` subparser for reconstructed J1939 list/detail & signal decode."""
+    epilog = (
+        "Examples:\n"
+        "  # Search live reconstructed J1939 messages by original payload PGN (single-frame + BAM/RTS-CTS):\n"
+        "  python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --pgn 0x1FF20 --json\n"
+        "  # Inspect full payload and chronological constituent raw frames for one message handle (first_seq):\n"
+        "  python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --detail 3 --codec CAN1=wide.dbc --json\n"
+        "  # For raw wire frames (including TP.CM 0xEC00 / TP.DT 0xEB00 headers), use 'can':\n"
+        "  python -m vehicle_sil_control --server 127.0.0.1:8510 can --pgn 0xEC00 --json\n"
+    )
+    p = sub.add_parser(
+        "j1939",
+        help="query live reconstructed J1939 messages, inspect detail, and decode signals",
+        description=(
+            "Query reconstructed J1939 messages (1 message = 1 row across single-frame, BAM, and RTS/CTS) "
+            "from a live Control Server run started with --record-can. --pgn filters the reconstructed original "
+            "payload PGN (unlike 'can --pgn', which filters raw 29-bit wire frame headers)."
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add_j1939_query_flags(p, can_cmd="can")
+    add_json_flag(p)
+    return p
+
+
+def parse_raw_can_args(args: argparse.Namespace, *, is_live: bool = False) -> dict[str, Any]:
+    """Validate and normalize CLI arguments for ``timeline can`` and live ``can``."""
     can_id = parse_int_auto(args.can_id, "--id") if args.can_id is not None else None
     pgn = parse_int_auto(args.pgn, "--pgn") if args.pgn is not None else None
     sa = parse_int_auto(args.sa, "--sa") if args.sa is not None else None
@@ -404,10 +491,63 @@ def parse_raw_can_args(args: argparse.Namespace) -> dict[str, Any]:
     validate_da_and_da_kind([da] if da is not None else None, da_kind, [args.da] if args.da is not None else None)
     validate_time_bounds(args.from_ms, args.to_ms)
 
-    if getattr(args, "exact", False) and args.buckets is None:
+    summary = bool(args.summary)
+    buckets = args.buckets
+    exact = bool(getattr(args, "exact", False))
+    latest = bool(getattr(args, "latest", False))
+    max_keys = getattr(args, "max_keys", None)
+    rtr: bool | None = getattr(args, "rtr", None)
+    fd: bool | None = getattr(args, "fd", None)
+
+    if exact and buckets is None:
         raise ValueError("--exact can only be used with --buckets")
-    if args.codec and (args.summary or args.buckets is not None):
+    if max_keys is not None:
+        if not latest:
+            raise ValueError("--max-keys can only be used with --latest")
+        if max_keys < 1 or max_keys > 65536:
+            raise ValueError(f"--max-keys must be an integer in 1..65536, got {max_keys!r}")
+    if buckets is not None and (buckets < 1 or buckets > 500):
+        raise ValueError(f"--buckets must be an integer in 1..500, got {buckets!r}")
+    if args.codec and (summary or buckets is not None):
         raise ValueError("--codec cannot be combined with --summary or --buckets")
+
+    if latest:
+        conflicting: list[str] = []
+        latest_disallowed = (
+            ("--id", args.can_id is not None),
+            ("--extended", bool(args.extended)),
+            ("--standard", bool(args.standard)),
+            ("--rtr/--no-rtr", rtr is not None),
+            ("--fd/--no-fd", fd is not None),
+            ("--pgn", args.pgn is not None),
+            ("--sa", args.sa is not None),
+            ("--da", args.da is not None),
+            ("--da-kind", da_kind is not None),
+            ("--from-ms", args.from_ms is not None),
+            ("--to-ms", args.to_ms is not None),
+            ("--after-seq", args.after_seq is not None),
+            ("--before-seq", args.before_seq is not None),
+            ("--direction", args.direction is not None),
+            ("--scan-limit-chunks", args.scan_limit_chunks is not None),
+            ("--limit", args.limit is not None),
+        )
+        for flag, present in latest_disallowed:
+            if present:
+                conflicting.append(flag)
+        if conflicting:
+            raise ValueError(f"--latest cannot be combined with query-only flag(s): {', '.join(conflicting)}")
+
+    limit = 100 if args.limit is None else args.limit
+    if limit < 0 or (is_live and limit > 2000):
+        hi_msg = "0..2000" if is_live else "a non-negative integer"
+        raise ValueError(f"--limit must be {hi_msg}, got {limit!r}")
+    if args.scan_limit_chunks is not None and (args.scan_limit_chunks < 0 or (is_live and args.scan_limit_chunks > 256)):
+        hi_msg = "0..256" if is_live else "a non-negative integer"
+        raise ValueError(f"--scan-limit-chunks must be {hi_msg}, got {args.scan_limit_chunks!r}")
+    if args.after_seq is not None and (args.after_seq < 0 or args.after_seq > _UINT64_MAX):
+        raise ValueError(f"--after-seq must be a non-negative uint64 integer, got {args.after_seq!r}")
+    if args.before_seq is not None and (args.before_seq < 1 or args.before_seq > _UINT64_MAX):
+        raise ValueError(f"--before-seq must be a positive uint64 integer, got {args.before_seq!r}")
 
     codec_specs = parse_codec_specs(args.codec, args.network)
     extended: bool | None = True if args.extended else (False if args.standard else None)
@@ -415,6 +555,8 @@ def parse_raw_can_args(args: argparse.Namespace) -> dict[str, Any]:
         "network": args.network,
         "can_id": can_id,
         "extended": extended,
+        "rtr": rtr,
+        "fd": fd,
         "pgn": pgn,
         "sa": sa,
         "da": da,
@@ -423,20 +565,21 @@ def parse_raw_can_args(args: argparse.Namespace) -> dict[str, Any]:
         "to_ms": args.to_ms,
         "after_seq": args.after_seq,
         "before_seq": args.before_seq,
-        "direction": args.direction,
+        "direction": args.direction or "forward",
         "scan_limit_chunks": args.scan_limit_chunks,
-        "limit": args.limit,
-        "summary": bool(args.summary),
-        "buckets": args.buckets,
-        "exact": bool(getattr(args, "exact", False)),
-        "latest": bool(getattr(args, "latest", False)),
+        "limit": limit,
+        "summary": summary,
+        "buckets": buckets,
+        "exact": exact,
+        "latest": latest,
+        "max_keys": max_keys,
         "codec_specs": codec_specs,
         "dbc_mode": args.dbc_mode,
     }
 
 
-def parse_j1939_args(args: argparse.Namespace) -> dict[str, Any]:
-    """Validate and normalize CLI arguments for ``timeline j1939`` (and live ``j1939``)."""
+def parse_j1939_args(args: argparse.Namespace, *, is_live: bool = False) -> dict[str, Any]:
+    """Validate and normalize CLI arguments for ``timeline j1939`` and live ``j1939``."""
     if args.detail is not None:
         if args.detail < 1 or args.detail > _UINT64_MAX:
             raise ValueError(f"--detail must be a positive integer >= 1, got {args.detail!r}")
@@ -483,10 +626,12 @@ def parse_j1939_args(args: argparse.Namespace) -> dict[str, Any]:
     validate_time_bounds(args.from_ms, args.to_ms)
 
     limit = 100 if args.limit is None else args.limit
-    if limit < 0:
-        raise ValueError(f"--limit must be a non-negative integer, got {limit!r}")
-    if args.scan_limit_chunks is not None and args.scan_limit_chunks < 0:
-        raise ValueError(f"--scan-limit-chunks must be a non-negative integer, got {args.scan_limit_chunks!r}")
+    if limit < 0 or (is_live and limit > 2000):
+        hi_msg = "0..2000" if is_live else "a non-negative integer"
+        raise ValueError(f"--limit must be {hi_msg}, got {limit!r}")
+    if args.scan_limit_chunks is not None and (args.scan_limit_chunks < 0 or (is_live and args.scan_limit_chunks > 256)):
+        hi_msg = "0..256" if is_live else "a non-negative integer"
+        raise ValueError(f"--scan-limit-chunks must be {hi_msg}, got {args.scan_limit_chunks!r}")
     for nm, val in (("--after-at-ns", args.after_at_ns), ("--before-at-ns", args.before_at_ns)):
         if val is not None and not (_INT64_MIN <= val <= _INT64_MAX):
             raise ValueError(f"{nm} out of int64 range, got {val!r}")
@@ -564,6 +709,12 @@ def decode_raw_can_items(items: list[dict[str, Any]], registry: Any) -> None:
     """Attach ``decoded`` from :meth:`CanCodecRegistry.decode_frame` to each raw CAN item."""
     for fr in items:
         fr["decoded"] = registry.decode_frame(fr)
+
+
+def decode_can_latest_entries(entries: list[dict[str, Any]], registry: Any) -> None:
+    """Attach ``decoded`` from :meth:`CanCodecRegistry.decode_frame` to each latest entry."""
+    for entry in entries:
+        entry["decoded"] = registry.decode_frame(entry["latest"])
 
 
 def finalize_j1939_list_result(
@@ -661,6 +812,22 @@ def _print_decoded_summary(decoded: Mapping[str, Any], *, indent: str = "    ", 
         print(f"{indent}decoded: {status}{def_part}{reason_part}")
 
 
+def _print_ring_retention_note(ret: Any) -> None:
+    if not isinstance(ret, Mapping):
+        return
+    if ret.get("available") is False:
+        print("  NOTE: live CAN recording is disabled (start run with --record-can)")
+        return
+    dropped = int(ret.get("dropped_frames", 0) or 0)
+    untimed = int(ret.get("untimed_dropped", 0) or 0)
+    if dropped > 0 or untimed > 0:
+        print(
+            f"  ring_retention: retained={ret.get('retained_frames', 0)}/{ret.get('total_frames', 0)} "
+            f"dropped={dropped} untimed_dropped={untimed} "
+            f"seq={ret.get('oldest_seq', 0)}..{ret.get('latest_seq', 0)}"
+        )
+
+
 def print_can_frames(data: Mapping[str, Any]) -> None:
     """Print raw CAN frame list (including optional per-frame ``decoded`` summaries)."""
     items = data.get("items", [])
@@ -679,6 +846,7 @@ def print_can_frames(data: Mapping[str, Any]) -> None:
         print(f"can_frames ({', '.join(meta_parts)}):")
     if data.get("requested_evicted"):
         print("  WARNING: requested range overlaps evicted frames")
+    _print_ring_retention_note(data.get("retention"))
     for fr in items:
         j_info = fmt_j1939_id(fr.get("j1939"))
         j_s = f"\t{j_info}" if j_info else ""
@@ -699,7 +867,9 @@ def print_can_summary(data: Mapping[str, Any]) -> None:
         f"seq={ret.get('oldest_seq', 0)}..{ret.get('latest_seq', 0)} time={span} "
         f"bytes={ret.get('retained_bytes', 0)}/{ret.get('max_bytes', 0)} chunks={ret.get('chunk_count', 0)}"
     )
-    if not ret.get("clean_close", True):
+    if ret.get("available") is False:
+        print("  NOTE: live CAN recording is disabled (start run with --record-can)")
+    elif not ret.get("clean_close", True) and ret.get("closed", True):
         print("  WARNING: unclean close (recovered forward from intact chunks)")
     for net in data.get("networks", []):
         print(
@@ -718,12 +888,39 @@ def print_can_buckets(data: Mapping[str, Any]) -> None:
     print(
         f"can_buckets ({len(buckets)}, {_fmt_num_ms(data.get('from_ms'))}..{_fmt_num_ms(data.get('to_ms'))}, {status}):"
     )
+    _print_ring_retention_note(data.get("retention"))
     for b in buckets:
         if b["count"] > 0:
             print(
                 f"  {_fmt_num_ms(b['from_ms'])}..{_fmt_num_ms(b['to_ms'])}\t"
                 f"count={b['count']}\tseq={b['first_seq']}..{b['last_seq']}"
             )
+
+
+def print_can_latest(data: Mapping[str, Any]) -> None:
+    """Print per-(network, extended, id) latest CAN frame summary."""
+    entries = data.get("entries", [])
+    overflow = int(data.get("overflow", 0) or 0)
+    ov_s = f", overflow={overflow}" if overflow > 0 else ""
+    print(f"can_latest ({len(entries)} keys{ov_s}):")
+    _print_ring_retention_note(data.get("retention"))
+    for entry in entries:
+        fr = entry["latest"]
+        j_info = fmt_j1939_id(fr.get("j1939"))
+        j_s = f"\t{j_info}" if j_info else ""
+        flags = (" FD" if fr.get("fd") else "") + (" RTR" if fr.get("rtr") else "")
+        int_s = (
+            f"\tinterval={_fmt_num_ms(entry.get('last_interval_ms'))}"
+            if entry.get("last_interval_ms") is not None
+            else ""
+        )
+        print(
+            f"  {_fmt_num_ms(fr.get('at_ms'))}\t{fr['network']}\t{fr['id_hex']}{flags}\t"
+            f"count={entry.get('count', 0)}\tdlc={fr['dlc']}\t{fr['data']}{int_s}{j_s}"
+        )
+        decoded = entry.get("decoded")
+        if isinstance(decoded, Mapping):
+            _print_decoded_summary(decoded, indent="    ", multiline=False)
 
 
 def print_j1939_list(data: Mapping[str, Any]) -> None:
@@ -741,6 +938,7 @@ def print_j1939_list(data: Mapping[str, Any]) -> None:
     print(f"j1939_messages ({', '.join(meta_parts)}):")
     if data.get("requested_evicted"):
         print("  WARNING: requested range overlaps evicted frames")
+    _print_ring_retention_note(data.get("retention"))
     for item in items:
         pgn_s = item.get("pgn_hex") or "-"
         sa_s = item.get("sa_hex") or "-"
@@ -844,6 +1042,8 @@ def run_timeline_can(
         "network": parsed["network"],
         "can_id": parsed["can_id"],
         "extended": parsed["extended"],
+        "rtr": parsed["rtr"],
+        "fd": parsed["fd"],
         "pgn": parsed["pgn"],
         "sa": parsed["sa"],
         "da": parsed["da"],
@@ -969,6 +1169,152 @@ def run_timeline_j1939(
         with Timeline.load(args.file) as tl:
             result = tl.can_j1939_messages(**query_kwargs)
 
+    if parsed["codec_specs"]:
+        with open_codec_registry(parsed["codec_specs"], dbc_mode=parsed["dbc_mode"]) as registry:
+            finalize_j1939_list_result(
+                result,
+                limit=parsed["limit"],
+                full_data=parsed["full_data"],
+                registry=registry,
+            )
+    else:
+        finalize_j1939_list_result(
+            result,
+            limit=parsed["limit"],
+            full_data=parsed["full_data"],
+            registry=None,
+        )
+
+    if use_json:
+        dump_json(result)
+    else:
+        print_j1939_list(result)
+    return 0
+
+
+def run_live_can(
+    control: Any,
+    parsed: Mapping[str, Any],
+    *,
+    use_json: bool,
+    dump_json: Callable[[Any], None],
+) -> int:
+    """Execute live Control API ``can`` against an open :class:`Control` client."""
+    filter_kwargs: dict[str, Any] = {
+        "network": parsed["network"],
+        "can_id": parsed["can_id"],
+        "extended": parsed["extended"],
+        "rtr": parsed["rtr"],
+        "fd": parsed["fd"],
+        "pgn": parsed["pgn"],
+        "sa": parsed["sa"],
+        "da": parsed["da"],
+        "da_kind": parsed["da_kind"],
+        "from_ms": parsed["from_ms"],
+        "to_ms": parsed["to_ms"],
+    }
+    if parsed["summary"]:
+        result = control.can_summary()
+    elif parsed["buckets"] is not None:
+        result = control.can_buckets(
+            **filter_kwargs,
+            bucket_count=parsed["buckets"],
+            scan_limit_chunks=parsed["scan_limit_chunks"],
+            after_seq=parsed["after_seq"],
+            exact=parsed["exact"],
+        )
+    elif parsed["latest"]:
+        max_keys = 4096 if parsed["max_keys"] is None else parsed["max_keys"]
+        result = control.can_latest(max_keys=max_keys)
+        if parsed["network"]:
+            allowed = set(parsed["network"])
+            result["entries"] = [
+                entry for entry in result.get("entries", []) if entry["latest"].get("network") in allowed
+            ]
+        if parsed["codec_specs"]:
+            with open_codec_registry(parsed["codec_specs"], dbc_mode=parsed["dbc_mode"]) as registry:
+                decode_can_latest_entries(result.get("entries", []), registry)
+    else:
+        result = control.query_can_frames(
+            **filter_kwargs,
+            direction=parsed["direction"],
+            after_seq=parsed["after_seq"],
+            before_seq=parsed["before_seq"],
+            limit=parsed["limit"],
+            scan_limit_chunks=parsed["scan_limit_chunks"],
+        )
+        result["limit"] = parsed["limit"]
+        result["truncated"] = bool(result["has_more"])
+        result["total"] = (
+            len(result["items"])
+            if not result["has_more"]
+            and parsed["after_seq"] is None
+            and parsed["before_seq"] is None
+            else None
+        )
+        if parsed["codec_specs"]:
+            with open_codec_registry(parsed["codec_specs"], dbc_mode=parsed["dbc_mode"]) as registry:
+                decode_raw_can_items(result["items"], registry)
+
+    if use_json:
+        dump_json(result)
+    elif parsed["summary"]:
+        print_can_summary(result)
+    elif parsed["buckets"] is not None:
+        print_can_buckets(result)
+    elif parsed["latest"]:
+        print_can_latest(result)
+    else:
+        print_can_frames(result)
+    return 0
+
+
+def run_live_j1939(
+    control: Any,
+    parsed: Mapping[str, Any],
+    *,
+    use_json: bool,
+    dump_json: Callable[[Any], None],
+) -> int:
+    """Execute live Control API ``j1939`` against an open :class:`Control` client."""
+    if parsed["mode"] == "detail":
+        first_seq = parsed["first_seq"]
+        result = control.get_can_j1939_message_detail(first_seq)
+        if parsed["codec_specs"]:
+            with open_codec_registry(parsed["codec_specs"], dbc_mode=parsed["dbc_mode"]) as registry:
+                finalize_j1939_detail_result(result, registry=registry)
+        else:
+            finalize_j1939_detail_result(result, registry=None)
+        if not result.get("found") and not result.get("evicted"):
+            if use_json:
+                dump_json(result)
+            print(f"error: J1939 message with first_seq={first_seq} not found", file=sys.stderr)
+            return 1
+        if use_json:
+            dump_json(result)
+        else:
+            print_j1939_detail(result, first_seq)
+        return 0
+
+    result = control.query_can_j1939_messages(
+        networks=parsed["networks"],
+        pgns=parsed["pgns"],
+        pgn_prefix=parsed["pgn_prefix"],
+        sas=parsed["sas"],
+        das=parsed["das"],
+        da_kind=parsed["da_kind"],
+        transports=parsed["transports"],
+        statuses=parsed["statuses"],
+        from_ms=parsed["from_ms"],
+        to_ms=parsed["to_ms"],
+        direction=parsed["direction"],
+        after_at_ns=parsed["after_at_ns"],
+        after_seq=parsed["after_seq"],
+        before_at_ns=parsed["before_at_ns"],
+        before_seq=parsed["before_seq"],
+        limit=parsed["limit"],
+        scan_limit_chunks=parsed["scan_limit_chunks"],
+    )
     if parsed["codec_specs"]:
         with open_codec_registry(parsed["codec_specs"], dbc_mode=parsed["dbc_mode"]) as registry:
             finalize_j1939_list_result(

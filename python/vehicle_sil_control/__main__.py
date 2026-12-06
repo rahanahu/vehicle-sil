@@ -21,10 +21,17 @@ from ._cli_can import (
     fmt_j1939_id as _fmt_j1939,
     format_codec_error as _format_codec_error,
     parse_int_auto as _parse_int_auto,
+    parse_j1939_args as _parse_j1939_args,
+    parse_raw_can_args as _parse_raw_can_args,
+    register_live_can_parser as _register_live_can_parser,
+    register_live_j1939_parser as _register_live_j1939_parser,
     register_timeline_can_parser as _register_timeline_can_parser,
     register_timeline_j1939_parser as _register_timeline_j1939_parser,
+    run_live_can as _run_live_can,
+    run_live_j1939 as _run_live_j1939,
     run_timeline_can as _run_timeline_can,
     run_timeline_j1939 as _run_timeline_j1939,
+    validate_da_and_da_kind as _validate_da_and_da_kind,
 )
 from .sim_time import SimTime
 
@@ -626,6 +633,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--count", type=int, default=0)
     _add_json_flag(p)
 
+    _register_live_can_parser(sub, _add_json_flag)
+    _register_live_j1939_parser(sub, _add_json_flag)
+
     # Offline stdlib-only timeline analyzer subcommands.
     tl = sub.add_parser("timeline", help="analyze *.timeline.json files offline (stdlib only)")
     _add_json_flag(tl)
@@ -826,17 +836,11 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
             sa = _parse_int_auto(args.sa, "--sa") if args.sa is not None else None
             da = _parse_int_auto(args.da, "--da") if args.da is not None else None
             da_kind = args.da_kind
-            if da is not None and da_kind is not None:
-                if da_kind == "none":
-                    raise ValueError(
-                        "--da cannot be combined with --da-kind none (PDU2 frames have no destination address)"
-                    )
-                if da_kind == "specific" and da == 0xFF:
-                    raise ValueError("--da 0xFF matches PDU1 global frames and conflicts with --da-kind specific")
-                if da_kind == "global" and da != 0xFF:
-                    raise ValueError(
-                        f"--da-kind global only matches destination address 0xFF (conflicts with --da {args.da})"
-                    )
+            _validate_da_and_da_kind(
+                [da] if da is not None else None,
+                da_kind,
+                [args.da] if args.da is not None else None,
+            )
             extended = True if args.extended else (False if args.standard else None)
             from .can_export import AscWriter, export_can_log
 
@@ -906,6 +910,8 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
     parsed_step: SimTime | None = None
     parsed_run_until: SimTime | None = None
     parsed_speed: float | None = None
+    parsed_can: dict[str, Any] | None = None
+    parsed_j1939: dict[str, Any] | None = None
 
     try:
         if args.command == "set":
@@ -945,10 +951,15 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
         elif args.command == "watch":
             if args.count < 0:
                 raise ValueError(f"--count must be non-negative, got {args.count}")
+        elif args.command == "can":
+            parsed_can = _parse_raw_can_args(args, is_live=True)
+        elif args.command == "j1939":
+            parsed_j1939 = _parse_j1939_args(args, is_live=True)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    from .can_codec import CanCodecError
     from .client import Control, ControlError, EventInfo, Operation, Peer, Values
 
     try:
@@ -1245,6 +1256,15 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                     n += 1
                     if args.count and n >= args.count:
                         break
+            elif args.command == "can":
+                assert parsed_can is not None
+                return _run_live_can(c, parsed_can, use_json=use_json, dump_json=_dump_json)
+            elif args.command == "j1939":
+                assert parsed_j1939 is not None
+                return _run_live_j1939(c, parsed_j1939, use_json=use_json, dump_json=_dump_json)
+    except CanCodecError as exc:
+        print(f"error: {_format_codec_error(exc)}", file=sys.stderr)
+        return 1
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

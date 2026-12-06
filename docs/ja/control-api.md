@@ -525,10 +525,12 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 | `WaitPaused` | 止まるのを待ちます。 | `sim.wait_paused()` | `pause --wait`、`step`、`run-until` | `viewer` |
 | `GetOperation` | 書き込みの結果を読みます。 | `operation()` | `operation` | `viewer` |
 | `WaitOperation` | 書き込みの結果を待ちます。 | `wait()` | `set`（`--wait`） | `viewer` |
-| `GetCanSummary` | ライブ CAN リングバッファの保持状況とネットワーク別の破棄統計を読みます（`--record-can` がオフのときは `retention.available=false`）。 | `can_summary()` | なし（オフラインは `timeline can --summary`） | `viewer` |
-| `QueryCanFrames` | ライブ CAN リングバッファから条件付き・`frame_seq` カーソルページングで CAN フレームを照会します（返却 `items` は常に `seq` 昇順。`limit` 最大 2000、`scan_limit_chunks` 最大 256）。 | `query_can_frames()` | なし（オフラインは `timeline can`） | `viewer` |
-| `GetCanBuckets` | 条件に一致するライブ CAN フレーム件数を等幅の時間バケットに集計します（`bucket_count` 最大 500、`scan_limit_chunks` 最大 256）。 | `can_buckets()` | なし（オフラインは `timeline can --buckets`） | `viewer` |
-| `GetCanLatest` | ライブ CAN リングバッファ全体で `(network, extended, id)` ごとの最新 CAN フレームを初出順に集計します（`max_keys` `1..65536`、既定 `4096`）。 | `can_latest()` | なし（オフラインは `vehicle_sil_launch can-log latest`） | `viewer` |
+| `GetCanSummary` | ライブ CAN リングバッファの保持状況とネットワーク別の破棄統計を読みます（`--record-can` がオフのときは `retention.available=false`）。 | `can_summary()` | `can --summary`（オフラインは `timeline can --summary`） | `viewer` |
+| `QueryCanFrames` | ライブ CAN リングバッファから条件付き・`frame_seq` カーソルページングで生 CAN ワイヤーフレームを照会します（返却 `items` は常に `seq` 昇順。`limit` 最大 2000、`scan_limit_chunks` 最大 256）。 | `query_can_frames()` | `can`（オフラインは `timeline can`） | `viewer` |
+| `GetCanBuckets` | 条件に一致するライブ CAN フレーム件数を等幅の時間バケットに集計します（`bucket_count` 最大 500、`scan_limit_chunks` 最大 256）。 | `can_buckets()` | `can --buckets`（オフラインは `timeline can --buckets`） | `viewer` |
+| `GetCanLatest` | ライブ CAN リングバッファ全体で `(network, extended, id)` ごとの最新 CAN フレームを初出順に集計します（`max_keys` `1..65536`、既定 `4096`）。 | `can_latest()` | `can --latest`（オフラインは `vehicle_sil_launch can-log latest`） | `viewer` |
+| `QueryCanJ1939Messages` | ライブ CAN リングバッファから再構成済み J1939 メッセージ（シングルフレーム・BAM・RTS/CTS を 1 メッセージ = 1 行）をオリジナルペイロード PGN と複合 `(at_ns, first_seq)` カーソルで照会します（`limit` 最大 2000、`scan_limit_chunks` 最大 256）。 | `query_can_j1939_messages()` | `j1939`（オフラインは `timeline j1939`） | `viewer` |
+| `GetCanJ1939MessageDetail` | 正準の 1 始まり `first_seq` に対する完全な再構成ペイロード（`complete` 時 1〜1785 バイト）と時系列の構成生フレームを取得します（`evicted` / `partial_frames_evicted` 報告付き）。 | `get_can_j1939_message_detail()` | `j1939 --detail`（オフラインは `timeline j1939 --detail`） | `viewer` |
 | `Write` | 変数に書き込みます。 | `write()` | `set` | `operator` |
 | `ForgetPeer` | 切断された Peer を消します。 | `forget_peer()` | `forget` | `operator` |
 | `Pause` | 一時停止します（`at` で時刻指定の停止を予定。開始後の一時停止中は再開しません）。 | `sim.pause()` | `pause` | `operator` |
@@ -684,11 +686,13 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
 
 仮想シミュレーション時刻と時間は不変な型 `SimTime`（`int` のサブクラスではない、内部整数ナノ秒 `.ns` と `.ms` / `.s` プロパティ）で表します。`ms()`、`s()`、`ns()` または `SimTime.from_ms()` / `from_s()` / `from_ns()` で作ります。`Control` / `Control.sim` の全仮想時刻引数（`step`、`step_and_wait`、`run_until`、`run_until_and_wait`、`pause`、`write`、`write_and_apply`、`step_until`）は `SimTime` のみを受け付け、裸の `int`/`float` を渡すと `TypeError` になります（`SimTime` と裸の数値の加減算・比較も `TypeError`）。対照的に、`Launch`、`Serve`、`Serve.start` のすべての `*_ms` 引数（`stop_at_ms`、`late_tolerance_ms`、`record_after_fail_ms`、`timeout_ms`、`describe_timeout_ms`、`participant_start_timeout_ms`、`participant_stop_timeout_ms`、`events_stall_ms`）は JSON ワイヤ形式と同じ整数ミリ秒（`int`）を取り、`SimTime`（および `bool`/`float`）を渡すと `TypeError` になります。返却される時刻フィールド（`TimeState.now`、`TimeState.pause_target`、`Values.time`、`Target.applied_at`、`EventInfo.time`）も `SimTime`（未設定時は `None`）です。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.write(..., at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
 
-`record_can=True`（`--record-can`）で開始した実行では、`Control` はライブの C++ `CanRingLog` に対してオフラインの `CanLogReader` / `Timeline` と同じ dict 形式を返す 4 つの Viewer ロール読み取り専用メソッドを提供します。
+`record_can=True`（`--record-can`）で開始した実行では、`Control` はライブの C++ `CanRingLog` に対してオフラインの `CanLogReader` / `Timeline` と同じ dict 形式を返す 6 つの Viewer ロール読み取り専用メソッドを提供します。
 - `c.can_summary(*, timeout=None)`: `retention`（`available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`）とネットワーク別の `networks` 破棄統計を返します（`record_can` がオフのときは `retention.available` が `False`）。
-- `c.query_can_frames(*, network=None, networks=None, can_id=None, can_ids=None, extended=None, rtr=None, fd=None, pgn=None, pgns=None, sa=None, sas=None, da=None, das=None, da_kind=None, from_ns=None, to_ns=None, from_ms=None, to_ms=None, direction="forward", after_seq=None, before_seq=None, limit=500, scan_limit_chunks=None, timeout=None)`: 条件に一致するフレームを `seq` 昇順で返し、あわせて `retention`、`networks`、`has_more`、`scan_limited`、`cursor_seq`、`scanned_chunks`、`skipped_chunks`、`total_chunks_in_range`、`requested_evicted` を返します。サーバー上限は `limit` `<= 2000`、`scan_limit_chunks` `<= 256` です。
+- `c.query_can_frames(*, network=None, networks=None, can_id=None, can_ids=None, extended=None, rtr=None, fd=None, pgn=None, pgns=None, sa=None, sas=None, da=None, das=None, da_kind=None, from_ns=None, to_ns=None, from_ms=None, to_ms=None, direction="forward", after_seq=None, before_seq=None, limit=500, scan_limit_chunks=None, timeout=None)`: 条件に一致する生ワイヤーフレームを `seq` 昇順で返し、あわせて `retention`、`networks`、`has_more`、`scan_limited`、`cursor_seq`、`scanned_chunks`、`skipped_chunks`、`total_chunks_in_range`、`requested_evicted` を返します。サーバー上限は `limit` `<= 2000`、`scan_limit_chunks` `<= 256` です。
 - `c.can_buckets(*, ..., bucket_count=120, scan_limit_chunks=None, after_seq=None, exact=False, timeout=None)`: 一致する CAN フレーム件数を等幅の時間バケットに集計します（`bucket_count` `1..500`、`scan_limit_chunks` `<= 256`）。
 - `c.can_latest(*, max_keys=4096, timeout=None)`: 保持中のリング全体で `(network, extended, id)` ごとの最新 CAN フレームを初出順に集計し（`max_keys` `1..65536`）、`retention`、`entries`（`{latest, prev_data, prev_dlc, count, last_interval_ms, last_at_ms}`）、`overflow`（`max_keys` 到達後に登録済み ID の更新を継続しつつ除外した未登録 ID のフレーム件数）を返します。
+- `c.query_can_j1939_messages(*, network=None, networks=None, pgn=None, pgns=None, pgn_prefix=None, sa=None, sas=None, da=None, das=None, da_kind=None, transport=None, transports=None, status=None, statuses=None, from_ns=None, to_ns=None, from_ms=None, to_ms=None, direction="forward", after_at_ns=None, after_seq=None, before_at_ns=None, before_seq=None, limit=500, scan_limit_chunks=None, timeout=None)`: 再構成済み J1939 メッセージ（シングルフレーム・BAM・RTS/CTS を 1 メッセージ = 1 行）をオリジナルペイロード PGN で絞り込み、`(at_ns, first_seq)` 昇順で返します。サーバー上限は `limit` `<= 2000`、`scan_limit_chunks` `<= 256` です。
+- `c.get_can_j1939_message_detail(first_seq, *, timeout=None)`: 正準の 1 始まり `first_seq` に対する完全な再構成ペイロード（`status == "complete"` 時のみ 1〜1785 バイト、それ以外は `""`）、転送状態／`abort_reason`、時系列の構成生フレーム `frames[]`、リング追い出しフラグ（`found`、`evicted`、`partial_frames_evicted`）を返します。
 
 高レベルなステップ・書き込みヘルパーを使うと、2 往復の定型記述を省き、失敗した書き込みを即時に検出できます。
 
@@ -998,7 +1002,9 @@ print(report.execution.written_frames, report.source_gaps.may_have_gaps, report.
 - `snapshot [peers...]` はシミュレーション時刻と複数 Peer の値をまとめて読み（`--no-builtin` で組み込み変数を除外、繰り返し指定可能な `--var <name>` または `--var <peer>.<name>` で表示する変数を絞り込み、未知の変数名は終了コード 2）、`operation <seq>` は書き込み操作の現在の状態を返します。
 - `set` は `--apply-late` と `--wait none|queued|done` を取ります。`--wait` が `queued` または `done` で、いずれかの宛先が失敗ステータス（`invalid`、`late`、`rejected`、`cancelled`、`busy`、`unknown`、`disconnected`）で終わった場合、結果を通常どおり表示したうえで終了コード 1 で終わります。
 - `pause` は `--at-ms` と `--wait`、`watch` は `--no-values` と `--count`、`stop` は `--reason` を取ります。
-- `timeline <summary|window|stats|events|can|export|diff>` は **gRPC パッケージ不要**（`python -S` 対応）で `*.timeline.json`（`timeline can` / `timeline export` では `*.canlog` も）をオフライン解析します。JSON のみ／旧インラインのタイムラインは Python 標準ライブラリだけで読め、バイナリ `.canlog`（および `can_log` を宣言したタイムライン）では `vehicle_sil_can_log_c`（`tools` に同梱。ソースからは `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` で単体ビルド）を遅延読込します。移動・共有時は `*.timeline.json` と `*.canlog` を必ずペアで扱ってください。`timeline can <file>` は `*.timeline.json`（JSON が `can_log` を宣言している場合のみ兄弟 `.canlog` を検証して接続し、欠損・破損・不一致ならエラー終了）と `*.canlog` の両方を直接受け付け、繰り返し指定可能な `--network` と単一値・数値完全一致の `--id`、`--pgn`、`--sa`、`--da`、さらに `--extended`/`--standard`、`--da-kind specific|global|none`、`--from-ms`、`--to-ms`、`--after-seq`、`--before-seq`、`--direction forward|backward`、`--scan-limit-chunks`、`--limit` で絞り込むほか、`--summary` で保持サマリ、`--buckets <N>`（`1..500`、ヘッダ近似ではなく全チャンクを復号する `--exact` を併用可）で時間バケット密度を出力します（複数 PGN の指定には Python SDK の `pgns=[...]` または生の `.canlog` に対する `vehicle_sil_launch can-log query` を使用。`--da 0xFF` は PDU1 Global フレームのみに一致して PDU2 を除外し、矛盾する `--da` と `--da-kind` の組み合わせは終了コード 2 でエラーになります）。`timeline window --limit` は**信号ごとの上限**（`limit_per_series`）であり、`timeline can` で空ページが返っても `scan_limited: true` と `cursor_seq` があれば未走査のため `--after-seq <cursor_seq>`（逆順は `--before-seq`）で継続走査してください。
+- `can` は `--record-can` 付きで起動した実行のライブ CAN リングバッファを照会します（Viewer ロール。gRPC は遅延インポートされ、`--help` と純粋な引数検証は `python -S`・gRPC なしで動作します）。既定モードは生ワイヤーフレームを絞り込み（`--network`、`--id`、`--extended`/`--standard`、`--rtr`/`--no-rtr`、`--fd`/`--no-fd`、`--pgn`、`--sa`、`--da`、`--da-kind`、`--from-ms`、`--to-ms`、`--after-seq`、`--before-seq`、`--direction forward|backward`、`--scan-limit-chunks`、`--limit` 最大 `2000`）、排他モードとして `--summary`（リング保持・ネットワーク別破棄統計）、`--buckets <N>`（`1..500`、`--exact` 併用可）、`--latest`（`(network, extended, id)` ごとの最新フレーム、`--max-keys <N>` `1..65536` とクライアント側 `--network` 絞り込み可）を備えます。生クエリと `--latest` では繰り返し可能な `--codec <NETWORK>=<FILE>`（`.dbc`/`.yaml`/`.yml`/`.json`。`--network` が 1 つだけのときはファイル名単独も可）と `--dbc-mode {auto,raw,j1939}` が使えます。なお `can --pgn` は **生 29 ビットフレームのヘッダー PGN**（TP.CM `0xEC00` / TP.DT `0xEB00` など）に一致し、再構成後ペイロード PGN の絞り込みには `j1939 --pgn` を使います。
+- `j1939` はライブ CAN リングバッファから再構成済み J1939 メッセージ（シングルフレーム・BAM・RTS/CTS を 1 メッセージ = 1 行）を照会します（Viewer ロール、gRPC 遅延インポート、オフライン `timeline j1939` と JSON・デコード仕様が完全一致）。一覧モードでは繰り返し可能な `--network`、再構成後オリジナル PGN の `--pgn`、`--pgn-prefix`、`--sa`、`--da`、`--da-kind`、`--transport {single,bam,rts_cts}`、`--status <11 種>`、`--from-ms`/`--to-ms`、複合 `(at_ns, first_seq)` カーソル（`--after-at-ns`/`--after-seq`、`--before-at-ns`/`--before-seq`、`--direction`、`--scan-limit-chunks`、`--limit` 最大 `2000`）で絞り込め、16 バイト超ペイロードは `data_preview` + `data_truncated: true` でコンパクト化します（`--full-data` なしでは `frames[]` と 16 バイト超 `data` を省略、`--codec` はコンパクト化前の完全ペイロードに対してデコード）。`--detail <FIRST_SEQ>`（一覧用の絞り込み・ページング引数とは排他）は完全な再構成ペイロード、時系列の構成生フレーム `frames[]`、`--codec` デコード（未完了／中断転送では `status: "transfer_incomplete"`・`signals: []`）、および `evicted` / `partial_frames_evicted` を返します（未検出かつ未追い出しは終了コード `1`、追い出し済みは追い出し詳細を出して終了コード `0`）。
+- `timeline <summary|window|stats|events|can|j1939|export|diff>` は **gRPC パッケージ不要**（`python -S` 対応）で `*.timeline.json`（`timeline can` / `timeline j1939` / `timeline export` では `*.canlog` も）をオフライン解析します。JSON のみ／旧インラインのタイムラインは Python 標準ライブラリだけで読め、バイナリ `.canlog`（および `can_log` を宣言したタイムライン）では `vehicle_sil_can_log_c`（`tools` に同梱。ソースからは `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` で単体ビルド）を遅延読込します。移動・共有時は `*.timeline.json` と `*.canlog` を必ずペアで扱ってください。`timeline can <file>` は `*.timeline.json`（JSON が `can_log` を宣言している場合のみ兄弟 `.canlog` を検証して接続し、欠損・破損・不一致ならエラー終了）と `*.canlog` の両方を直接受け付け、ライブ `can` と同じ生フレームフィルター（`--rtr`/`--no-rtr`、`--fd`/`--no-fd`、`--codec`、`--dbc-mode` を含む）、`--summary`、`--buckets <N>`（`--exact` 併用可）を提供します（複数の生 PGN 指定には Python SDK の `pgns=[...]` または生 `.canlog` に対する `vehicle_sil_launch can-log query` を使用。`--da 0xFF` は PDU1 Global フレームのみに一致して PDU2 を除外し、矛盾する `--da` と `--da-kind` の組み合わせは終了コード 2）。`timeline j1939 <file>` は `.canlog` または検証済み `.timeline.json` サイドカーに対しライブ `j1939` と同一の一覧／詳細・`--codec` 契約を提供します（`can_log` なしのインライン専用 `.timeline.json` は終了コード 1 で拒否）。`timeline window --limit` は**信号ごとの上限**（`limit_per_series`）であり、`timeline can` やライブ `can` で空ページが返っても `scan_limited: true` と `cursor_seq` があれば未走査のため `--after-seq <cursor_seq>`（逆順は `--before-seq`）で継続走査してください。
 - `timeline export <file> --format asc -o <out|->` は `*.canlog` またはサイドカー検証済み `*.timeline.json` から、絞り込んだフレームを Vector ASC（`.asc`）へ書き出します。`timeline can` と同じフィルター（`--network`、`--id`、`--extended`/`--standard`、`--pgn`、`--sa`、`--da`、`--da-kind`、`--from-ms`、`--to-ms`、`--after-seq`、`--before-seq`）に加え、`--on-unsupported error|skip` と `--json`（ファイル出力時に 3 軸 `ExportReport` JSON を標準出力へ出力）を受け付けます。`-o -`（標準出力）と `--json` の併用は開始前に終了コード 2・標準出力 0 バイトで拒否され、入力ファイルや併設 `.canlog` サイドカーを指す出力先も書き出し前に拒否されます。
 
 ```sh
@@ -1014,6 +1020,11 @@ python -m vehicle_sil_control run-until 500
 python -m vehicle_sil_control step 10
 python -m vehicle_sil_control speed 1        # 実時間。max でできるだけ速く
 python -m vehicle_sil_control watch --peer Body --count 10 --json
+python -m vehicle_sil_control can --summary --json
+python -m vehicle_sil_control can --network CAN1 --pgn 0xEC00 --json
+python -m vehicle_sil_control can --latest --network CAN1 --codec raw.dbc --json
+python -m vehicle_sil_control j1939 --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
+python -m vehicle_sil_control j1939 --detail 3 --codec CAN1=wide20.dbc --json
 python -m vehicle_sil_control stop
 
 # Offline timeline analysis (zero gRPC, python -S safe; binary .canlog loads vehicle_sil_can_log_c):
@@ -1022,12 +1033,31 @@ python -S -m vehicle_sil_control timeline window run.timeline.json --var Engine.
 python -S -m vehicle_sil_control timeline stats run.timeline.json --participant Engine
 python -S -m vehicle_sil_control timeline events run.timeline.json --level error
 python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xF004 --da-kind none --json
-python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xEF00 --da 0xFF --json
+python -S -m vehicle_sil_control timeline can run.timeline.json --network CAN1 --id 0x100 --codec raw.dbc --json
 python -S -m vehicle_sil_control timeline can run.timeline.canlog --summary --json
 python -S -m vehicle_sil_control timeline can run.timeline.canlog --after-seq 500 --scan-limit-chunks 16 --json
+python -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
+python -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json
 python -S -m vehicle_sil_control timeline export run.timeline.json --format asc -o run.asc --network J1939_CAN --from-ms 100 --to-ms 500 --json
 python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeline.json --json
 ```
+
+### CAN / J1939・信号デコードの 4 データソース対応表
+
+4 つの CAN 観測・記録ソースは、C++ `CanRingLog` / `.canlog` に裏付けられている箇所では同一のワイヤーフレーム・J1939 コーデック仕様を共有し、バイナリリングログが存在しない経路では機能境界を明示します（ブラウザ `/can` の操作手順は [gui.md](gui.md)、GUI と CLI の並列ウォークスルーは [CLI（ライブ `can` / `j1939`・オフライン `timeline can` / `timeline j1939`）](j1939-codec.md#cliライブ-can--j1939オフライン-timeline-can--timeline-j1939) を参照してください）。
+
+| 機能 | 管理下のライブ Run（`--record-can --control`） | サーバー保持の保存済み録画（`.canlog` / 検証済み `.timeline.json`） | 外部モニター（`vehicle_sil_launch monitor`） | ローカルのインラインタイムライン（`can_log` なし `.timeline.json`） |
+|---|---|---|---|---|
+| **生 CAN 照会・絞り込み・`--latest`** | **対応**: CLI `can`（query / `--summary` / `--buckets` / `--latest`）、Python `Control`、GUI `/can` | **対応**: CLI `timeline can`（`python -S`）、`vehicle_sil_launch can-log`、Python `CanLogReader` / `Timeline`、GUI `/can` | **生テールのみ**: GUI `/can` の 4,000 フレームメモリバッファ（`.canlog` / gRPC リングなし） | **プレビューのみ**: インライン `can_frames[]`（最大 10k/バス・合計 20k）を `timeline can`（`python -S`）/ GUI `/can` で参照 |
+| **再構成済み J1939 検索（single + BAM + RTS/CTS）** | **対応**: CLI `j1939`、Python `Control.query_can_j1939_messages()`、GUI `/can` J1939 モード | **対応**: CLI `timeline j1939`（`python -S`）、Python `CanLogReader.j1939_messages()` / `Timeline.can_j1939_messages()`、GUI `/can` J1939 モード | **非対応**（単一フレームの 29 ビット ID デコードのみ。TP 再構成なし） | **非対応**（`timeline j1939` は終了コード 1。単一フレーム 29 ビット ID デコードのみ） |
+| **単一 J1939 メッセージ詳細（1〜1785 B 全ペイロード＋構成生フレーム）** | **対応**: CLI `j1939 --detail <FIRST_SEQ>`、Python `Control.get_can_j1939_message_detail()`、GUI `/can` インスペクタ（リング周回時は `evicted` / `partial_frames_evicted` を報告） | **対応**: CLI `timeline j1939 --detail <FIRST_SEQ>`、Python `CanLogReader.j1939_message_detail()` / `Timeline.can_j1939_message_detail()`、GUI `/can` インスペクタ | **非対応** | **非対応** |
+| **信号デコード（`--codec` DBC/YAML/JSON、8 B 超 TP、64 ビット文字列 raw、中断抑制）** | **対応**（Raw・J1939 とも `CanCodecRegistry` / `/api/can-codecs/*`） | **対応**（Raw・J1939 とも `CanCodecRegistry` / `/api/can-codecs/*`） | **Raw CAN のみ**（`can_id` 定義のみ。TP 再構成行なし） | **Raw CAN のみ**（`timeline can --codec` / `CanCodecRegistry.decode_raw`。TP 再構成行なし） |
+| **ASC 書き出し＋件数・欠落レポート** | **実行中は非対応**（未確定リング。Run 終了後に保存済み `.canlog` から書き出し） | **対応**: CLI `timeline export --format asc`（`python -S`）、Python `export_can_log()` + `AscWriter` | **非対応**（`.canlog` なし） | **非対応**（`export_can_log` はバイナリ `can_log` が必須） |
+
+既知の制約:
+- **生 `can --pgn` と再構成 `j1939 --pgn` の違い:** `can --pgn` と `timeline can --pgn` は生 29 ビットワイヤーフレームのヘッダー PGN に一致するため BAM / RTS-CTS フレームは TP.CM `0xEC00`・TP.DT `0xEB00` として現れます。再構成後のオリジナルペイロード PGN（`0x1FF20` や `0xEF00` など）で絞り込むには `j1939 --pgn` / `timeline j1939 --pgn` を使います。
+- **ライブリング保持とオフラインファイルの違い:** ライブ `can` / `j1939` は実行中の `CanRingLog` を参照します（`--record-can` が必要。サーバー上限は `limit <= 2000`・`scan_limit_chunks <= 256`）。リングが周回すると `requested_evicted`・`retention.dropped_frames` が欠落を報告し、`j1939 --detail` は `evicted: true` または `partial_frames_evicted: true` を返します。
+- **オフラインの gRPC ゼロ境界:** `python -S -m vehicle_sil_control --help`、`can --help`、`j1939 --help`、および全 `timeline` サブコマンドは `grpc` を一切インポートしません。ライブ `can` / `j1939` も CLI 引数検証が通った後にのみ gRPC を遅延インポートします。
 
 ## エラー
 
