@@ -13,7 +13,9 @@ vehicle_sil_add_harness_tests(vehicle_sil_config_tests
     test_config.cpp
     test_connect.cpp
     test_j1939_nodes_match.cpp
+    test_yaml_contract.cpp
   LINK vehicle_sil::config
+       rapidyaml # yaml_tree.hpp mode tests in test_yaml_contract.cpp
        vehicle_sil::process # the paths of the files and the executables (test_check.cpp, test_connect.cpp)
        vehicle_sil::j1939 # the network that applies j1939_nodes too (test_j1939_nodes_match.cpp)
        vehicle_sil::can) # the bus that the network is on (test_j1939_nodes_match.cpp)
