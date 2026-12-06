@@ -27,6 +27,8 @@ import {
   CanCodecInvalidDetail,
   CanCodecRegisterRequest,
   CanCodecUnregisterRequest,
+  CanExportCreateRequest,
+  CanExportCreateResponse,
   CanFilterParams,
   CanFrame,
   CanFramePredicate,
@@ -58,6 +60,7 @@ import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
 import { CanCodecPanel } from './can-codec-panel';
 import { CanDensityBar } from './can-density-bar';
+import { CanExportPanel } from './can-export-panel';
 import { CanFaultBanner } from './can-fault-banner';
 import {
   CAN_TRACE_ROW_PX,
@@ -231,6 +234,7 @@ export interface DropBreakdownItem {
   imports: [
     CanCodecPanel,
     CanDensityBar,
+    CanExportPanel,
     CanFaultBanner,
     CanInspector,
     CanLatestTable,
@@ -297,6 +301,9 @@ export class CanPage {
   private codecActionGen = 0;
   private decodeAbort: AbortController | null = null;
   private decodeGen = 0;
+  private exportAbort: AbortController | null = null;
+  private exportGen = 0;
+  private lastExportRunId: string | null = null;
   private codecInitRequested = false;
   private codecWasOpen = false;
   private codecHadDisconnect = false;
@@ -338,12 +345,26 @@ export class CanPage {
   protected readonly isServerReplay = computed(
     () => this.isReplay() && this.serverReplayRunId() !== null,
   );
-  /** 現在の表示が C++ `CanRingLog` または `.canlog` で裏付けられているか（ライブは WS `ring_log_backed` が正）。 */
-  protected readonly hasServerRingLog = computed(() =>
-    this.isReplay()
-      ? this.isServerReplay()
-      : this.externalMonitor() === null && this.snapshot().ringLogBacked,
-  );
+  /** 現在の表示が C++ `CanRingLog` または `.canlog` で裏付けられているか（WS `ring_log_backed` または `/can/summary` が正）。 */
+  protected readonly hasServerRingLog = computed(() => {
+    if (this.isReplay()) {
+      return this.isServerReplay();
+    }
+    if (this.externalMonitor() !== null) {
+      return false;
+    }
+    if (this.snapshot().ringLogBacked) {
+      return true;
+    }
+    const runId = this.monitor.runId();
+    const qs = this.queryState();
+    return (
+      runId !== null &&
+      qs.runId === runId &&
+      qs.summaryFormat !== null &&
+      qs.retention?.available === true
+    );
+  });
   /** `CanQueryController`（保持統計・密度バケット・スクロールバック）を画面に反映する対象か。 */
   protected readonly isQueryBacked = computed(
     () => this.isServerReplay() || (!this.isReplay() && this.externalMonitor() === null),
@@ -434,6 +455,80 @@ export class CanPage {
   protected readonly decodeResult = signal<CanCodecDecodeResponse | null>(null);
   protected readonly decodeLoading = signal(false);
   protected readonly decodeError = signal<string | null>(null);
+
+  /** 保存済み `.canlog` からの Vector ASC エクスポートパネルの状態。 */
+  protected readonly exportPanelOpen = signal(false);
+  protected readonly exportBusy = signal(false);
+  protected readonly exportResult = signal<CanExportCreateResponse | null>(null);
+  protected readonly exportError = signal<string | null>(null);
+
+  /**
+   * ASC エクスポート可能なサーバー側保存済み `.canlog` の実行 ID（不可時は null）。
+   * サーバー `.canlog` リプレイ、または終了済みで保存済みタイムライン＋`/can/summary` で確認された `.canlog` を持つ実行のみ許可する。
+   */
+  protected readonly exportableRunId = computed<string | null>(() => {
+    if (this.isReplay()) {
+      return this.serverReplayRunId();
+    }
+    if (this.externalMonitor() !== null) {
+      return null;
+    }
+    if (this.visibility() !== 'ended') {
+      return null;
+    }
+    const runId = this.monitor.runId();
+    const tlUrl = normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null);
+    if (!runId || tlUrl !== `api/timeline/${runId}`) {
+      return null;
+    }
+    const qs = this.queryState();
+    if (
+      qs.runId === runId &&
+      qs.summaryFormat !== null &&
+      qs.retention?.available === true &&
+      qs.retention.recording === false
+    ) {
+      return runId;
+    }
+    return null;
+  });
+
+  /** ASC エクスポートボタンが無効な理由（有効時は null）。 */
+  protected readonly exportDisabledReason = computed<string | null>(() => {
+    if (this.exportableRunId() !== null) return null;
+    if (this.externalMonitor() !== null) {
+      return $localize`:@@canExportDisabledExternal:外部 CAN モニター接続には .canlog 記録がないためエクスポートできません。`;
+    }
+    if (this.isReplay()) {
+      return $localize`:@@canExportDisabledInline:インラインまたはローカルのタイムラインには .canlog サイドカーがないためエクスポートできません。`;
+    }
+    if (this.isLiveRunning()) {
+      return $localize`:@@canExportDisabledLive:実行を停止すると保存済み .canlog から ASC エクスポートできます。`;
+    }
+    return $localize`:@@canExportDisabledNoCanLog:保存済み .canlog 記録がある終了済み実行またはサーバーリプレイでのみエクスポートできます。`;
+  });
+
+  /** エクスポートパネルに表示する記録タイトル。 */
+  protected readonly exportRecordingTitle = computed<string | null>(() =>
+    this.isReplay() ? (this.replayModel()?.title ?? null) : (this.server.session()?.file ?? null),
+  );
+
+  /** J1939 モードで TP.CM / TP.DT を保護するため引き継がないフィルターが有効か。 */
+  protected readonly hasActiveJ1939Filters = computed(
+    () =>
+      this.j1939PgnFilter().trim().length > 0 ||
+      this.j1939SrcFilter().trim().length > 0 ||
+      this.j1939DestMode() !== 'all' ||
+      this.dataFilter().trim().length > 0,
+  );
+
+  /** Raw CAN モードでエクスポートに引き継がないフィルターが有効か。 */
+  protected readonly hasActiveRawNonBusFilters = computed(
+    () =>
+      this.formatFilter() !== 'all' ||
+      this.canIdFilter().trim().length > 0 ||
+      this.dataFilter().trim().length > 0,
+  );
 
   private readonly codecCountsByNetwork = computed(() => {
     const counts = new Map<string, number>();
@@ -1213,6 +1308,7 @@ export class CanPage {
       this.abortCodecList();
       this.abortCodecAction();
       this.abortDecode();
+      this.abortCanExport();
       this.clearScrollIntent();
       this.clearLiveThrottleTimer();
       this.clearLiveSummaryTimer();
@@ -1221,6 +1317,21 @@ export class CanPage {
       this.clearServerFilterTimer();
       this.clearJ1939FilterTimer();
       this.queryController.dispose();
+    });
+
+    // ASC エクスポート対象 Run が切り替わった・無効になった際に進行中リクエストと結果・パネル開閉をリセットする
+    effect(() => {
+      const targetRunId = this.exportableRunId();
+      if (targetRunId !== this.lastExportRunId) {
+        this.lastExportRunId = targetRunId;
+        this.abortCanExport();
+        this.exportResult.set(null);
+        this.exportError.set(null);
+        this.exportBusy.set(false);
+        if (targetRunId === null) {
+          this.exportPanelOpen.set(false);
+        }
+      }
     });
 
     // 初回表示時および WebSocket 再接続時に登録済み CAN/J1939 シグナル定義一覧を同期する
@@ -1407,7 +1518,12 @@ export class CanPage {
         this.j1939Scrollback.set(false);
       }
       this.queryController.setRun(runId);
-      const overviewKey = `${runId}:${vis}`;
+      const tlReady =
+        normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null) ===
+        `api/timeline/${runId}`
+          ? 'tl'
+          : 'no-tl';
+      const overviewKey = `${runId}:${vis}:${tlReady}`;
       if (overviewKey !== this.lastFetchedOverviewKey) {
         this.lastFetchedOverviewKey = overviewKey;
         const filter = untracked(() => this.bucketFilterParams());
@@ -2257,6 +2373,53 @@ export class CanPage {
     this.codecPanelOpen.set(nextOpen);
     if (nextOpen && !this.codecsLoaded && !this.codecsLoading()) {
       void this.refreshCodecs();
+    }
+  }
+
+  protected toggleExportPanel(): void {
+    if (this.exportableRunId() === null) {
+      this.exportPanelOpen.set(false);
+      return;
+    }
+    this.exportPanelOpen.update((open) => !open);
+  }
+
+  protected closeExportPanel(): void {
+    this.exportPanelOpen.set(false);
+  }
+
+  protected async runCanExport(request: CanExportCreateRequest): Promise<void> {
+    const runId = this.exportableRunId();
+    if (!runId || this.exportBusy()) return;
+    this.abortCanExport();
+    const gen = ++this.exportGen;
+    const ac = new AbortController();
+    this.exportAbort = ac;
+    this.exportBusy.set(true);
+    this.exportError.set(null);
+    this.exportResult.set(null);
+    try {
+      const resp = await this.guiClient.createCanExport(runId, request, { signal: ac.signal });
+      if (gen !== this.exportGen || ac.signal.aborted || this.exportableRunId() !== runId) return;
+      this.exportResult.set(resp);
+    } catch (err: unknown) {
+      if (gen !== this.exportGen || ac.signal.aborted || isAbortError(err)) return;
+      this.exportError.set(errorMessage(err));
+    } finally {
+      if (this.exportAbort === ac) {
+        this.exportAbort = null;
+      }
+      if (gen === this.exportGen) {
+        this.exportBusy.set(false);
+      }
+    }
+  }
+
+  private abortCanExport(): void {
+    this.exportGen += 1;
+    if (this.exportAbort) {
+      this.exportAbort.abort();
+      this.exportAbort = null;
     }
   }
 

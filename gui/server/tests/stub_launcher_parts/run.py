@@ -116,7 +116,8 @@ class _RunContext:
             emit(self.next_ev("can_status", run=self.run_id, state="no_can_networks", networks=[]))
             return
         self.can_recording = True
-        emit(self.next_ev("can_status", run=self.run_id, state="recording", networks=nets))
+        extra: dict[str, Any] = {"max_bytes": 67_108_864} if os.environ.get("REPLAY_WRITE_CANLOG") == "1" else {}
+        emit(self.next_ev("can_status", run=self.run_id, state="recording", networks=nets, **extra))
 
     def emit_can_sample(self) -> None:
         if not self.can_recording or not self.can_networks:
@@ -145,7 +146,12 @@ class _RunContext:
     def emit_can_end(self) -> None:
         if self.can_recording:
             self.can_recording = False
-            emit(self.next_ev("can_status", run=self.run_id, state="ended", networks=self.can_networks or []))
+            extra: dict[str, Any] = {"max_bytes": 67_108_864} if os.environ.get("REPLAY_WRITE_CANLOG") == "1" else {}
+            emit(
+                self.next_ev(
+                    "can_status", run=self.run_id, state="ended", networks=self.can_networks or [], **extra
+                )
+            )
 
     def emit_accepted_command(self, command: str, cmd_id: object, **extra) -> None:
         emit(self.next_ev(

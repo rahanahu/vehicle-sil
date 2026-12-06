@@ -98,6 +98,8 @@ export interface CanQueryState {
   readonly loading: boolean;
   /** Non-null while a multi-hop `scan_limited` scan is advancing across chunks. */
   readonly progress: CanQueryProgress | null;
+  /** Latest CAN log format version from `getCanSummary` (non-null when backed by a `.canlog`). */
+  readonly summaryFormat: number | null;
   /** Latest retention & eviction summary from the server. */
   readonly retention: CanRetention | null;
   /** Per-network retention summaries from `getCanSummary`. */
@@ -776,6 +778,7 @@ class CanQueryControllerImpl implements CanQueryController {
       const resp = await this.client.getCanSummary(runId, { signal: ac.signal });
       if (!this.summarySlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
       this.patch({
+        summaryFormat: resp.format,
         retention: resp.retention,
         networkSummaries: resp.networks,
       });
@@ -1478,6 +1481,7 @@ class CanQueryControllerImpl implements CanQueryController {
       hasNewer: false,
       loading: false,
       progress: null,
+      summaryFormat: null,
       retention: null,
       networkSummaries: EMPTY_NETWORKS,
       requestedEvicted: false,

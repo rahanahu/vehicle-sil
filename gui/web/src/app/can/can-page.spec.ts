@@ -6904,17 +6904,26 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
   let fake: FakeWebSockets;
   let httpMock: HttpTestingController;
   let fixture: ComponentFixture<CanPage>;
+  let queryParams$: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
 
   beforeEach(async () => {
     vi.useFakeTimers();
     sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
     fake = new FakeWebSockets();
+    queryParams$ = new BehaviorSubject(convertToParamMap({}));
+    const activatedRoute = {
+      queryParamMap: queryParams$.asObservable(),
+      get snapshot() {
+        return { queryParamMap: queryParams$.value };
+      },
+    };
     await TestBed.configureTestingModule({
       imports: [CanPage],
       providers: [
         provideRouter([]),
         provideHttpClient(withInterceptors([authInterceptor])),
         provideHttpClientTesting(),
+        { provide: ActivatedRoute, useValue: activatedRoute },
         { provide: SOCKET_FACTORY, useValue: fake.factory },
       ],
     }).compileComponents();
@@ -7705,5 +7714,470 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     httpMock.expectNone('api/can-codecs/decode');
     expect(byId('inspector-signals-error')).toBeNull();
     expect(byId('inspector-signals-empty')?.textContent).toContain('CAN2');
+  });
+
+  it('gates ASC export across live, ended .canlog, external monitor, inline timeline, and server replay, and enforces J1939 filter carryover guard', async () => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 2048,
+      chunk_count: 1,
+      total_frames: 4,
+      retained_frames: 4,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 4,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 10_000_000,
+      oldest_ms: 1,
+      latest_ms: 10,
+    };
+
+    httpMock.expectOne('api/can-codecs').flush(codecListPayload([]));
+    fake.last().open();
+
+    // 1. Live running run -> ASC export toggle MUST be disabled with clear reason
+    sendHello('run-live', true);
+    await settle();
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-live/can/'))) {
+      r.flush({
+        format: 1,
+        retention: { ...retention, recording: true, closed: false },
+        networks: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 10_000_000,
+        from_ms: 1,
+        to_ms: 10,
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    await settle();
+    const toggleBtn = byId<HTMLButtonElement>('can-export-toggle')!;
+    expect(toggleBtn.disabled).toBe(true);
+    expect(toggleBtn.title.length).toBeGreaterThan(0);
+
+    // 2. Run ends with saved .canlog (timeline_url matches run_id) -> enabled!
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    fake.last().send({
+      type: 'session',
+      stream_seq: 3,
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      session: {
+        ...makeSession('run-live', true),
+        state: 'ended',
+        phase: 'ended',
+        timeline_url: 'api/timeline/run-live',
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        can: { ...makeSession('run-live', true).can, state: 'ended' },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-live/can/'))) {
+      r.flush({
+        format: 1,
+        retention,
+        networks: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 10_000_000,
+        from_ms: 1,
+        to_ms: 10,
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    await settle();
+    expect(toggleBtn.disabled).toBe(false);
+
+    // 3. External monitor -> disabled!
+    fake.last().send({
+      type: 'can_status',
+      stream_seq: 4,
+      run_id: 'can-monitor-1',
+      can: {
+        state: 'recording',
+        reason: null,
+        networks: ['CAN1'],
+        total_frames: 1,
+        kept_frames: 1,
+        oldest_seq: 1,
+        latest_seq: 1,
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+      },
+      monitor: {
+        id: 'can-monitor-1',
+        registry_uri: 'silkit://127.0.0.1:8500',
+        networks: ['CAN1'],
+        participant_name: null,
+        state: 'recording',
+        error: null,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    expect(toggleBtn.disabled).toBe(true);
+
+    // 4. Inline timeline (no can_log) -> disabled!
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-inline' }));
+    await settle();
+    httpMock.expectOne('api/timeline/run-inline').flush({
+      vehicle_sil_timeline: 2,
+      run_id: 'run-inline',
+      recorded_to_ms: 10,
+      can_networks: ['CAN1'],
+      can_frames: [{ at_ms: 1, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: 'AABB' }],
+    });
+    await settle();
+    // Server probe returns format: null (inline only)
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-inline/can/'))) {
+      r.flush({ format: null, retention: { ...retention, chunk_count: 0 }, networks: [] });
+    }
+    await settle();
+    expect(toggleBtn.disabled).toBe(true);
+
+    // 5. Server .canlog replay in J1939 mode with active PGN/Src/Dest/Data filters -> enabled,
+    //    carries over ONLY Bus filter, displays can-export-j1939-note, and posts clean request!
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-exp', mode: 'j1939' }));
+    await settle();
+    httpMock.expectOne('api/timeline/run-exp').flush({
+      vehicle_sil_timeline: 2,
+      run_id: 'run-exp',
+      recorded_to_ms: 10,
+      can_networks: ['CAN1', 'CAN2'],
+      can_frames: [],
+      can_log: { format: 1, ...retention },
+    });
+    await settle();
+    httpMock.expectOne('api/runs/run-exp/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'CAN1',
+          total_frames: 2,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+        {
+          name: 'CAN2',
+          total_frames: 2,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-exp/can/'))) {
+      r.flush({
+        retention,
+        networks: ['CAN1', 'CAN2'],
+        items: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 10_000_000,
+        from_ms: 1,
+        to_ms: 10,
+        approximate: false,
+        complete: true,
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+
+    expect(toggleBtn.disabled).toBe(false);
+
+    // Apply Bus + J1939 PGN/Src/Dest/Data filters
+    const busSel = byId<HTMLSelectElement>('filter-bus')!;
+    busSel.value = 'CAN1';
+    busSel.dispatchEvent(new Event('change'));
+    const pgnInput = byId<HTMLInputElement>('filter-j1939-pgn')!;
+    pgnInput.value = '0xF004';
+    pgnInput.dispatchEvent(new Event('input'));
+    const srcInput = byId<HTMLInputElement>('filter-j1939-src')!;
+    srcInput.value = '0x10';
+    srcInput.dispatchEvent(new Event('input'));
+    const destSel = byId<HTMLSelectElement>('filter-j1939-dest-mode')!;
+    destSel.value = 'specific';
+    destSel.dispatchEvent(new Event('change'));
+    await settle();
+    const destAddr = byId<HTMLInputElement>('filter-j1939-dest-addr')!;
+    destAddr.value = '0x21';
+    destAddr.dispatchEvent(new Event('input'));
+    const dataInput = byId<HTMLInputElement>('filter-data')!;
+    dataInput.value = 'AABB';
+    dataInput.dispatchEvent(new Event('input'));
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-exp/can/'))) {
+      r.flush({
+        retention,
+        networks: ['CAN1', 'CAN2'],
+        items: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 10_000_000,
+        from_ms: 1,
+        to_ms: 10,
+        approximate: false,
+        complete: true,
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+
+    // Open ASC export panel -> J1939 notice visible, bus carried over, submit excludes J1939 filters
+    toggleBtn.click();
+    await settle();
+    expect(byId('can-export-panel')).not.toBeNull();
+    expect(byId('can-export-j1939-note')).not.toBeNull();
+    expect(byId('can-export-j1939-note')?.getAttribute('data-j1939-filters-active')).toBe('true');
+
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => undefined);
+    try {
+      byId<HTMLButtonElement>('can-export-submit')!.click();
+      await settle();
+
+      const expReq = httpMock.expectOne('api/runs/run-exp/can/exports');
+      expect(expReq.request.method).toBe('POST');
+      expect(expReq.request.body).toEqual({
+        format: 'asc',
+        on_unsupported: 'error',
+        networks: ['CAN1'],
+      });
+      expReq.flush({
+        instance: 'inst-1',
+        run_id: 'run-exp',
+        export_id: 'exp-1',
+        filename: 'run-exp.asc',
+        size_bytes: 128,
+        api_download_path: 'api/runs/run-exp/can/exports/exp-1',
+        download_url: 'can-exports/tkt-1/run-exp.asc',
+        scope: {
+          format: 'asc',
+          networks: ['CAN1'],
+          can_ids: null,
+          extended: null,
+          rtr: null,
+          fd: null,
+          pgns: null,
+          sas: null,
+          das: null,
+          da_kind: null,
+          from_ns: null,
+          to_ns: null,
+          on_unsupported: 'error',
+        },
+        report: {
+          format: 'asc',
+          execution: {
+            complete: true,
+            matched_frames: 2,
+            written_frames: 2,
+            skipped_frames: 0,
+            first_seq: 1,
+            last_seq: 2,
+            first_at_ns: 1_000_000,
+            last_at_ns: 2_000_000,
+          },
+          source_gaps: {
+            may_have_gaps: false,
+            clean_close: true,
+            requested_evicted: false,
+            matching_networks_have_untimed_drops: false,
+            matching_networks_untimed_dropped: 0,
+            recording_dropped_frames: 0,
+            recording_untimed_dropped: 0,
+            affected_networks: [],
+          },
+          conversion: {
+            has_value_or_frame_loss: false,
+            value_losses: {},
+            skipped_frames: 0,
+            skipped_reasons: {},
+            omitted_source_fields: ['seq'],
+            assumed_target_defaults: ['header_epoch_date'],
+            format_metadata: { channel_map: { '1': 'CAN1' } },
+          },
+        },
+      });
+      await settle();
+
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(byId('can-export-written')?.textContent?.trim()).toBe('2');
+      expect(byId('can-export-source-gaps-ok')).not.toBeNull();
+      expect(byId('can-export-conversion-ok')).not.toBeNull();
+    } finally {
+      clickSpy.mockRestore();
+    }
+  });
+
+  it('uses authoritative /can/summary for ended-run ASC export gating even when can_status omits max_bytes', async () => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 2048,
+      chunk_count: 1,
+      total_frames: 4,
+      retained_frames: 4,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 4,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 10_000_000,
+      oldest_ms: 1,
+      latest_ms: 10,
+    };
+
+    httpMock.expectOne('api/can-codecs').flush(codecListPayload([]));
+    fake.last().open();
+
+    // 1. Ended run where WS can_status omits max_bytes (ringLogBacked=false),
+    //    but authoritative GET /can/summary confirms format=1 and retention.available=true -> ENABLED!
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: 'sim.yaml', reason: null, message: null },
+      session: {
+        ...makeSession('run-ended-no-max', false),
+        state: 'ended',
+        phase: 'ended',
+        timeline_url: 'api/timeline/run-ended-no-max',
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        can: {
+          ...makeSession('run-ended-no-max', false).can,
+          state: 'ended',
+          max_bytes: null,
+        },
+      },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      replay: null,
+      can_monitor: null,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    // Before /can/summary resolves, toggle must remain disabled
+    const toggleBtn = byId<HTMLButtonElement>('can-export-toggle')!;
+    expect(toggleBtn.disabled).toBe(true);
+
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-ended-no-max/can/'))) {
+      r.flush({
+        format: 1,
+        retention,
+        networks: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 10_000_000,
+        from_ms: 1,
+        to_ms: 10,
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    await settle();
+    expect(toggleBtn.disabled).toBe(false);
+
+    // 2. Ended run whose WS can_status had max_bytes, but authoritative /can/summary returns format: null
+    //    (inline-only timeline, no .canlog) -> stays DISABLED!
+    fake.last().send({
+      type: 'session',
+      stream_seq: 2,
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      session: {
+        ...makeSession('run-ended-inline', true),
+        state: 'ended',
+        phase: 'ended',
+        timeline_url: 'api/timeline/run-ended-inline',
+        launcher: {
+          mode: 'cold',
+          pid: 2,
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        can: { ...makeSession('run-ended-inline', true).can, state: 'ended' },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-ended-inline/can/'))) {
+      r.flush({
+        format: null,
+        retention: { ...retention, available: false, chunk_count: 0 },
+        networks: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 10_000_000,
+        from_ms: 1,
+        to_ms: 10,
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    await settle();
+    expect(toggleBtn.disabled).toBe(true);
   });
 });

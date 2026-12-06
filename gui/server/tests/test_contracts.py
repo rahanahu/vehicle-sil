@@ -118,11 +118,15 @@ def test_omit_only_fields_reject_null_at_runtime_and_emit_no_null_in_json_schema
         (C.WatchPayload, {"id": 1, "variables": "all", "period_ms": None}),
         (C.CliReadyMessage, {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "dev_url": None}),
         (C.CliReadyMessage, {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None}),
+        (C.CanExportCreateRequest, {"format": None}),
+        (C.CanExportCreateRequest, {"networks": None}),
+        (C.CanExportCreateRequest, {"from_ms": None}),
+        (C.CanExportCreateRequest, {"on_unsupported": None}),
     ):
         with pytest.raises(ValidationError):
             model.model_validate(bad)
 
-    for model in (C.RunRequest, C.StopSessionRequest, C.PrepareRequest, C.DescribeRequest, C.CliReadyMessage):
+    for model in (C.RunRequest, C.StopSessionRequest, C.PrepareRequest, C.DescribeRequest, C.CliReadyMessage, C.CanExportCreateRequest):
         schema = model.model_json_schema(schema_generator=C.ContractJsonSchemaGenerator)
         jsonschema.Draft202012Validator.check_schema(schema)
         assert _collect_null_schemas(schema) == [], (model.__name__, schema)
@@ -414,7 +418,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 30
+    assert len(specs) == 32
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -942,6 +946,62 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 },
             ],
         },
+        ("POST", "/api/runs/{run_id}/can/exports"): {
+            "instance": "0123456789abcdef",
+            "run_id": "1",
+            "export_id": "exp-1",
+            "filename": "run-1.asc",
+            "size_bytes": 128,
+            "api_download_path": "api/runs/1/can/exports/exp-1",
+            "download_url": "can-exports/ticket123/run-1.asc",
+            "scope": {
+                "format": "asc",
+                "networks": ["CAN1"],
+                "can_ids": None,
+                "extended": None,
+                "rtr": None,
+                "fd": None,
+                "pgns": None,
+                "sas": None,
+                "das": None,
+                "da_kind": None,
+                "from_ns": 1_000_000,
+                "to_ns": 5_000_000,
+                "on_unsupported": "error",
+            },
+            "report": {
+                "format": "asc",
+                "execution": {
+                    "complete": True,
+                    "matched_frames": 2,
+                    "written_frames": 2,
+                    "skipped_frames": 0,
+                    "first_seq": 1,
+                    "last_seq": 2,
+                    "first_at_ns": 1_000_000,
+                    "last_at_ns": 2_000_000,
+                },
+                "source_gaps": {
+                    "may_have_gaps": False,
+                    "clean_close": True,
+                    "requested_evicted": False,
+                    "matching_networks_have_untimed_drops": False,
+                    "matching_networks_untimed_dropped": 0,
+                    "recording_dropped_frames": 0,
+                    "recording_untimed_dropped": 0,
+                    "affected_networks": [],
+                },
+                "conversion": {
+                    "has_value_or_frame_loss": False,
+                    "value_losses": {},
+                    "skipped_frames": 0,
+                    "skipped_reasons": {},
+                    "omitted_source_fields": ["seq"],
+                    "assumed_target_defaults": ["header_epoch_date"],
+                    "format_metadata": {"channel_map": {"1": "CAN1"}},
+                },
+            },
+        },
     }
     assert set(http_responses) == set(http_resp_models)
     for route, payload in http_responses.items():
@@ -993,6 +1053,10 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/can-codecs/decode"): [
             {"kind": "raw", "network": "CAN1", "can_id": 0x100, "extended": False, "rtr": False, "data": "4006000000000000"},
             {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 0x00, "da": None, "transport": "single", "status": "complete", "expected_length": 8, "data": "0000004006000000"},
+        ],
+        ("POST", "/api/runs/{run_id}/can/exports"): [
+            {},
+            {"format": "asc", "networks": ["CAN1"], "from_ms": 1.0, "to_ms": 5.0, "on_unsupported": "skip"},
         ],
     }
     assert set(http_requests) == set(http_req_models)

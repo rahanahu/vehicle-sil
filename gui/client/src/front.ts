@@ -3,6 +3,7 @@
 // to the low client and changes nothing in it. The rules of what it shows are in front-compose.ts, the operations in
 // front-actions.ts and the variable in front-variable.ts.
 import { ClientOptions, buildClient } from './client';
+import { HttpError } from './http';
 import { ANSWER_TIMEOUT_MS } from './time';
 import { takeToken } from './token';
 import {
@@ -345,6 +346,24 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       low.stopCanMonitor().catch((error: unknown) => {
         throw actionError(error);
       }),
+    exportCan: (runId, request, reqOptions) => {
+      if (reqOptions?.signal?.aborted) {
+        return Promise.reject(
+          new ActionError('aborted', 'the CAN export request was aborted', 'unknown'),
+        );
+      }
+      return low.createCanExport(runId, request, reqOptions).catch((error: unknown) => {
+        if (
+          error instanceof HttpError &&
+          error.status === 0 &&
+          !error.timedOut &&
+          reqOptions?.signal?.aborted
+        ) {
+          throw new ActionError('aborted', 'the CAN export request was aborted', 'unknown');
+        }
+        throw actionError(error);
+      });
+    },
     synced: (waitOptions) =>
       waitUntil(
         status,

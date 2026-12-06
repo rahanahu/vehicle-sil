@@ -2,10 +2,112 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import struct
+import zlib
 from pathlib import Path
 
 from .common import version
+
+
+def _write_sidecar_canlog(timeline_path: Path) -> dict:
+    """Write a minimal valid v1 sibling ``.canlog`` (BAM TP.CM/TP.DT on J1939_CAN + classic on AUX_CAN)."""
+    nets = ["J1939_CAN", "AUX_CAN"]
+    frames = [
+        (1_000_000, 0, 0x18ECFF00, (1 << 4) | 8, bytes.fromhex("20090002FFCEFE00")),
+        (2_000_000, 0, 0x18EBFF00, (1 << 4) | 8, bytes.fromhex("0111223344556677")),
+        (3_000_000, 0, 0x18EBFF00, (1 << 4) | 8, bytes.fromhex("028899FFFFFFFFFF")),
+        (8_000_000, 1, 0x123, 4, bytes.fromhex("DEADBEEF")),
+    ]
+
+    def _splitmix64(x: int) -> int:
+        x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    net_table = bytearray()
+    for name in nets:
+        raw = name.encode("utf-8")
+        net_table.extend(struct.pack("<H", len(raw)) + raw)
+    if len(net_table) & 7:
+        net_table.extend(b"\x00" * (8 - (len(net_table) & 7)))
+    chunks_offset = 64 + len(net_table)
+
+    out = bytearray(struct.pack(
+        "<8sHHIQIIQQ16s",
+        b"VSLCAN01", 1, 64, 1,
+        64 * 1024 * 1024, 65536, len(nets), 64, chunks_offset, b"\x00" * 16,
+    ))
+    out.extend(net_table)
+
+    payload = bytearray()
+    chunk_flags = 0
+    id_bloom = [0] * 8
+    pgn_bloom = [0] * 4
+    sa_bitmap = [0] * 4
+    for at_ns, net_idx, can_id, flags_dlc, data in frames:
+        extended = bool(flags_dlc & (1 << 4))
+        chunk_flags |= (1 << 1) if extended else (1 << 0)
+        h_id = _splitmix64(((1 << 32) if extended else 0) | (can_id & 0x1FFFFFFF))
+        for b in (h_id & 511, (h_id >> 9) & 511, (h_id >> 18) & 511):
+            id_bloom[b >> 6] |= 1 << (b & 63)
+        if extended:
+            pf = (can_id >> 16) & 0xFF
+            ps = (can_id >> 8) & 0xFF
+            pgn = (((can_id >> 24) & 0x3) << 16) | (pf << 8) | (0 if pf < 240 else ps)
+            h_pgn = _splitmix64(pgn & 0x3FFFF)
+            for b in (h_pgn & 255, (h_pgn >> 8) & 255, (h_pgn >> 16) & 255):
+                pgn_bloom[b >> 6] |= 1 << (b & 63)
+            sa = can_id & 0xFF
+            sa_bitmap[sa >> 6] |= 1 << (sa & 63)
+        payload.extend(struct.pack("<qIHBB", at_ns, can_id, net_idx, flags_dlc, len(data)))
+        payload.extend(data)
+
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    file_offset = len(out)
+    hdr = struct.pack(
+        "<4sBBHQIIIIqqQQ8Q4Q4Q",
+        b"CHNK", 0, chunk_flags, 0,
+        1, len(frames), len(payload), len(payload), crc,
+        frames[0][0], frames[-1][0], 1, file_offset,
+        *id_bloom, *pgn_bloom, *sa_bitmap,
+    )
+    out.extend(hdr)
+    out.extend(payload)
+    if len(out) & 7:
+        out.extend(b"\x00" * (8 - (len(out) & 7)))
+    index_offset = len(out)
+    out.extend(hdr)
+    drop_table_offset = len(out)
+    out.extend(struct.pack("<QQQqq", 3, 0, 0, -1, -1))
+    out.extend(struct.pack("<QQQqq", 1, 0, 0, -1, -1))
+    out.extend(struct.pack(
+        "<QQIIQQQQ8s",
+        index_offset, drop_table_offset, 1, 1,
+        len(frames), len(frames), 1, len(frames), b"VSLEND01",
+    ))
+
+    name = timeline_path.name
+    c_path = timeline_path.with_name(name[:-5] + ".canlog") if name.lower().endswith(".json") else timeline_path.with_name(name + ".canlog")
+    raw_bytes = bytes(out)
+    c_path.write_bytes(raw_bytes)
+    return {
+        "format": 1,
+        "max_bytes": 67_108_864,
+        "total_frames": len(frames),
+        "retained_frames": len(frames),
+        "dropped_frames": 0,
+        "untimed_dropped": 0,
+        "oldest_seq": 1,
+        "latest_seq": len(frames),
+        "oldest_ms": 1.0,
+        "latest_ms": 8.0,
+        "bytes": len(raw_bytes),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+    }
 
 
 def _variable_entry(entry: str, pname: str, vname: str, parts_by_name: dict[str, dict]) -> tuple[dict, str]:
@@ -137,6 +239,9 @@ def write_manual_timeline(
         tl_doc["limits"]["can_frames_per_network"] = 10000
         tl_doc["limits"]["can_frames_total"] = 20000
         tl_doc["limits"]["can_dropped"] = []
+        if os.environ.get("REPLAY_WRITE_CANLOG") == "1":
+            tl_doc["can_log"] = _write_sidecar_canlog(Path(timeline_file))
+            tl_doc["can_networks"] = ["J1939_CAN", "AUX_CAN"]
     Path(timeline_file).write_text(json.dumps(tl_doc) + "\n", encoding="utf-8")
     return True
 
@@ -343,4 +448,7 @@ def write_scenario_timeline(
         tl_doc["limits"]["can_frames_per_network"] = 10000
         tl_doc["limits"]["can_frames_total"] = 20000
         tl_doc["limits"]["can_dropped"] = []
+        if os.environ.get("REPLAY_WRITE_CANLOG") == "1":
+            tl_doc["can_log"] = _write_sidecar_canlog(Path(timeline_file))
+            tl_doc["can_networks"] = ["J1939_CAN", "AUX_CAN"]
     Path(timeline_file).write_text(json.dumps(tl_doc) + "\n", encoding="utf-8")

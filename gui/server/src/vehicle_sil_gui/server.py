@@ -27,6 +27,7 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeJ1939Requ
                         CanCodecDecodeRequest, CanCodecDecodeResponse, CanCodecRegisterFileRequest,
                         CanCodecRegisterRequest, CanCodecRegisterResponse, CanCodecRegisterTextRequest,
                         CanCodecUnregisterRequest, CanCodecUnregisterResponse, CanCodecsListResponse,
+                        CanExportCreateRequest, CanExportCreateResponse,
                         CanFramesQueryResponse, CanJ1939MessageDetailResponse, CanJ1939MessagesResponse,
                         CanLatestResponse, CanMonitorResponse, CanMonitorStartRequest, CanMonitorStopRequest,
                         CanRunSummaryResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
@@ -257,6 +258,29 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               tags=("artifacts",), path_params=("run_id", "seq"),
               response_model=CanJ1939MessageDetailResponse,
               error_statuses=(400, 401, 403, 404, 500, 503)),
+    RouteSpec("POST", "/api/runs/{run_id}/can/exports", "post_run_can_exports", "createRunCanExport",
+              "Export a completed run's saved .canlog recording to a staged Vector ASC file with report",
+              tags=("artifacts",), path_params=("run_id",),
+              request_model=CanExportCreateRequest, request_body_required=False,
+              response_model=CanExportCreateResponse,
+              error_statuses=(400, 401, 403, 404, 409, 413, 415, 422, 500, 503),
+              description=(
+                  "Exports raw CAN wire frames from a completed run's ownership-verified `.canlog` sidecar into a "
+                  "bounded temporary Vector ASC (`.asc`) file and returns an authoritative count, source-gap, and "
+                  "conversion-loss report (strictly omitting host filesystem paths) plus download paths. "
+                  "Rejects active runs with `409 run-active`, inline/non-`.canlog` runs with `400 unsupported`, "
+                  "and unrepresentable frames under `on_unsupported: \"error\"` with `422 export-format-error` "
+                  "without leaving any partial file."
+              )),
+    RouteSpec("GET", "/api/runs/{run_id}/can/exports/{export_id}", "get_run_can_export", "downloadRunCanExport",
+              "Download a staged Vector ASC export file with bearer authentication",
+              tags=("artifacts",), path_params=("run_id", "export_id"),
+              response_model=None, response_media_type="text/plain",
+              error_statuses=(401, 403, 404),
+              description=(
+                  "Streams a previously created Vector ASC export file with exact `Content-Length`, "
+                  "`Content-Disposition: attachment`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`."
+              )),
     RouteSpec("GET", "/api/can-monitor", "get_can_monitor", "getCanMonitor",
               "Get the current or last standalone external CAN monitor status and CAN summary",
               tags=("can",), response_model=CanMonitorResponse, error_statuses=(401, 403)),
@@ -478,6 +502,7 @@ class GuiServer:
         app.router.add_get("/ws", self.websocket)
         app.router.add_route("*", "/api/{rest:.*}", self.api_not_found)
         app.router.add_get("/panels/{key}/{path:.*}", self.get_panel)
+        app.router.add_get("/can-exports/{ticket}/{filename}", self.get_can_export_download)
         app.router.add_get("/timeline", self.get_timeline_page)
         app.router.add_get("/timeline/{name:.*}", self.get_timeline_page)
         app.router.add_get("/" + client_files.PATH.rstrip("/"), self.get_client_file)
@@ -666,6 +691,38 @@ class GuiServer:
             await self.runs.get_can_j1939_message_detail(request.match_info["run_id"], request.match_info["seq"])
         )
 
+    async def post_run_can_exports(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        body: dict[str, Any] = {}
+        if request.body_exists:
+            raw = await request.clone(client_max_size=_ROUTE_MAX_BODY["post_run_can_exports"]).read()
+            if raw.strip():
+                try:
+                    body = parse_json_object(raw, allow_non_finite=True)
+                except ValueError as e:
+                    raise Refused(400, "invalid-json", str(e)) from None
+        req = self._validate(
+            CanExportCreateRequest,
+            body,
+            endpoint="api/runs/{run_id}/can/exports",
+        )
+        return web.json_response(await self.runs.create_can_export(request.match_info["run_id"], req))
+
+    async def get_run_can_export(self, request: web.Request) -> web.StreamResponse:
+        staged = await self.runs.get_can_export_by_id(
+            request.match_info["run_id"],
+            request.match_info["export_id"],
+        )
+        return web.FileResponse(
+            staged.path,
+            headers={
+                "Content-Type": "text/plain; charset=utf-8",
+                "Content-Disposition": f'attachment; filename="{staged.filename}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     async def get_can_monitor(self, request: web.Request) -> web.Response:
         return web.json_response(self.can_monitor.response_payload())
 
@@ -751,6 +808,30 @@ class GuiServer:
             return not_found
         return web.Response(body=body, headers={"Content-Type": "text/javascript; charset=utf-8",
                                                 "Cache-Control": "no-store"})
+
+    async def get_can_export_download(self, request: web.Request) -> web.StreamResponse:
+        """Stream a staged ASC export artifact via a single-purpose capability ticket + exact safe filename."""
+        not_found = web.Response(
+            status=404,
+            text="not found\n",
+            content_type="text/plain",
+            headers={"Cache-Control": "no-store"},
+        )
+        staged = await self.runs.get_can_export_by_ticket(
+            request.match_info["ticket"],
+            request.match_info["filename"],
+        )
+        if staged is None:
+            return not_found
+        return web.FileResponse(
+            staged.path,
+            headers={
+                "Content-Type": "text/plain; charset=utf-8",
+                "Content-Disposition": f'attachment; filename="{staged.filename}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def get_timeline_page(self, request: web.Request) -> web.StreamResponse:
         """The timeline viewer page (build/gui-timeline or packaged) under timeline/ (no token, as other screen assets)."""

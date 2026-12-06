@@ -141,6 +141,25 @@ export type {
   CanCodecsListResponse,
 } from './server-can-codec';
 
+export {
+  buildCanExportDownloadPath,
+  buildCanExportsPath,
+  readCanExportCreateResponse,
+} from './server-can-export';
+export type {
+  CanExportConversionSummary,
+  CanExportCreateRequest,
+  CanExportCreateResponse,
+  CanExportDaKind,
+  CanExportExecutionSummary,
+  CanExportFormat,
+  CanExportNetworkGapInfo,
+  CanExportOnUnsupported,
+  CanExportReport,
+  CanExportScope,
+  CanExportSourceGapSummary,
+} from './server-can-export';
+
 export { readDashboardResponse } from './server-dashboard';
 export type {
   DashboardFile,
