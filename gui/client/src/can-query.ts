@@ -322,6 +322,7 @@ export interface CanQueryController {
 }
 
 const EMPTY_FRAMES: readonly CanFrame[] = Object.freeze([]);
+const EMPTY_NETWORK_NAMES: readonly string[] = Object.freeze([]);
 const EMPTY_BUCKETS: readonly CanBucketItem[] = Object.freeze([]);
 const EMPTY_NETWORKS: readonly CanNetworkSummary[] = Object.freeze([]);
 const EMPTY_LATEST_ENTRIES: readonly CanLatestEntry[] = Object.freeze([]);
@@ -457,6 +458,69 @@ function cloneFilter(filter?: CanFilterParams): Readonly<CanFilterParams> {
   return Object.keys(out).length === 0 ? EMPTY_FILTER : Object.freeze(out);
 }
 
+function packCanFrameFlags(item: {
+  readonly extended: boolean;
+  readonly rtr: boolean;
+  readonly fd: boolean;
+}): number {
+  return (
+    (item.extended ? CAN_FLAG_EXTENDED : 0) |
+    (item.rtr ? CAN_FLAG_RTR : 0) |
+    (item.fd ? CAN_FLAG_FD : 0)
+  );
+}
+
+function internNetwork(network: string, table: string[], index: Map<string, number>): number {
+  if (!network) return -1;
+  const existing = index.get(network);
+  if (existing !== undefined) return existing;
+  const netIdx = table.length;
+  table.push(network);
+  index.set(network, netIdx);
+  return netIdx;
+}
+
+/**
+ * Converts a REST `CanQueryFrameItem` into a lazy, bit-packed `CanFrame`.
+ *
+ * Callers converting a batch may supply a shared `networkTable` + `netIdx` and precomputed
+ * `deltaMs` via `options` to avoid allocating a single-element network array per frame.
+ */
+export function queryItemToCanFrame(
+  item: CanQueryFrameItem,
+  options?: {
+    readonly deltaMs?: number | null;
+    readonly networkTable?: readonly string[];
+    readonly netIdx?: number;
+  },
+): CanFrame {
+  let networkTable: readonly string[];
+  let netIdx: number;
+  if (options?.networkTable !== undefined && options.netIdx !== undefined) {
+    networkTable = options.networkTable;
+    netIdx = options.netIdx;
+  } else if (item.network) {
+    networkTable = [item.network];
+    netIdx = 0;
+  } else {
+    networkTable = EMPTY_NETWORK_NAMES;
+    netIdx = -1;
+  }
+  return createLazyCanFrame(
+    {
+      seq: item.seq,
+      atMs: item.at_ms,
+      deltaMs: options?.deltaMs ?? null,
+      netIdx,
+      id: item.id,
+      flags: packCanFrameFlags(item),
+      dlc: item.dlc,
+      dataHex: item.data,
+    },
+    networkTable,
+  );
+}
+
 function queryItemsToLazyFrames(items: readonly CanQueryFrameItem[]): CanFrame[] {
   if (items.length === 0) return [];
   const networkTable: string[] = [];
@@ -465,40 +529,14 @@ function queryItemsToLazyFrames(items: readonly CanQueryFrameItem[]): CanFrame[]
   let lastTimedAtMs: number | null = null;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    let netIdx = -1;
-    if (item.network) {
-      const existing = networkIndex.get(item.network);
-      if (existing !== undefined) {
-        netIdx = existing;
-      } else {
-        netIdx = networkTable.length;
-        networkTable.push(item.network);
-        networkIndex.set(item.network, netIdx);
-      }
-    }
+    const netIdx = internNetwork(item.network, networkTable, networkIndex);
     const finiteAtMs = item.at_ms !== null && Number.isFinite(item.at_ms) ? item.at_ms : null;
     const deltaMs =
       finiteAtMs !== null && lastTimedAtMs !== null ? finiteAtMs - lastTimedAtMs : null;
     if (finiteAtMs !== null) {
       lastTimedAtMs = finiteAtMs;
     }
-    const flags =
-      (item.extended ? CAN_FLAG_EXTENDED : 0) |
-      (item.rtr ? CAN_FLAG_RTR : 0) |
-      (item.fd ? CAN_FLAG_FD : 0);
-    out[i] = createLazyCanFrame(
-      {
-        seq: item.seq,
-        atMs: item.at_ms,
-        deltaMs,
-        netIdx,
-        id: item.id,
-        flags,
-        dlc: item.dlc,
-        dataHex: item.data,
-      },
-      networkTable,
-    );
+    out[i] = queryItemToCanFrame(item, { deltaMs, networkTable, netIdx });
   }
   return out;
 }
@@ -513,34 +551,8 @@ function canLatestApiEntriesToLatestEntries(
   for (let i = 0; i < items.length; i++) {
     const entry = items[i];
     const item = entry.latest;
-    let netIdx = -1;
-    if (item.network) {
-      const existing = networkIndex.get(item.network);
-      if (existing !== undefined) {
-        netIdx = existing;
-      } else {
-        netIdx = networkTable.length;
-        networkTable.push(item.network);
-        networkIndex.set(item.network, netIdx);
-      }
-    }
-    const flags =
-      (item.extended ? CAN_FLAG_EXTENDED : 0) |
-      (item.rtr ? CAN_FLAG_RTR : 0) |
-      (item.fd ? CAN_FLAG_FD : 0);
-    const latestFrame = createLazyCanFrame(
-      {
-        seq: item.seq,
-        atMs: item.at_ms,
-        deltaMs: null,
-        netIdx,
-        id: item.id,
-        flags,
-        dlc: item.dlc,
-        dataHex: item.data,
-      },
-      networkTable,
-    );
+    const netIdx = internNetwork(item.network, networkTable, networkIndex);
+    const latestFrame = queryItemToCanFrame(item, { deltaMs: null, networkTable, netIdx });
     out[i] = buildCanLatestEntry({
       latestFrame,
       prevDataHex: entry.prev_data,
@@ -580,19 +592,7 @@ function mergeFramesAscending(
       out[i] = f;
       continue;
     }
-    let netIdx = -1;
-    if (f.network) {
-      const existing = networkIndex.get(f.network);
-      if (existing !== undefined) {
-        netIdx = existing;
-      } else {
-        netIdx = networkTable.length;
-        networkTable.push(f.network);
-        networkIndex.set(f.network, netIdx);
-      }
-    }
-    const flags =
-      (f.extended ? CAN_FLAG_EXTENDED : 0) | (f.rtr ? CAN_FLAG_RTR : 0) | (f.fd ? CAN_FLAG_FD : 0);
+    const netIdx = internNetwork(f.network, networkTable, networkIndex);
     out[i] = createLazyCanFrame(
       {
         seq: f.seq,
@@ -600,7 +600,7 @@ function mergeFramesAscending(
         deltaMs: expectedDelta,
         netIdx,
         id: f.id,
-        flags,
+        flags: packCanFrameFlags(f),
         dlc: f.dlc,
         dataHex: f.dataHex,
       },

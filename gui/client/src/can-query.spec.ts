@@ -1,5 +1,6 @@
 import { CAN_FLAG_EXTENDED, CanFrame, createLazyCanFrame } from './can';
 import { CanQueryClient, CanQueryProgress, createCanQueryController } from './can-query';
+import { queryItemToCanFrame } from './index';
 import { createClient } from './client';
 import { HttpError, HttpRequest, HttpTransport } from './http';
 import {
@@ -91,6 +92,56 @@ function makeSeedFrame(seq: number, atMs = seq * 1.0): CanFrame {
     ['J1939_CAN'],
   );
 }
+
+describe('queryItemToCanFrame', () => {
+  it('converts a CanQueryFrameItem into a lazy bit-packed CanFrame across standard, extended, RTR, FD, and empty-network cases', () => {
+    const ext = queryItemToCanFrame(makeQueryItem(42, 12.5));
+    expect(ext.seq).toBe(42);
+    expect(ext.atMs).toBe(12.5);
+    expect(ext.deltaMs).toBeNull();
+    expect(ext.network).toBe('J1939_CAN');
+    expect(ext.id).toBe(0x0cf00400);
+    expect(ext.idHex).toBe('0x0CF00400');
+    expect(ext.extended).toBe(true);
+    expect(ext.rtr).toBe(false);
+    expect(ext.fd).toBe(false);
+    expect(ext.dlc).toBe(8);
+    expect(ext.dataHex).toBe('0102030405060708');
+    expect(ext.dataSpaced).toBe('01 02 03 04 05 06 07 08');
+    expect(ext.j1939?.pgn).toBe(0xf004);
+
+    const stdRtrFd = queryItemToCanFrame(
+      {
+        ...makeQueryItem(7, 3.0),
+        network: '',
+        id: 0x123,
+        id_hex: '0x123',
+        extended: false,
+        rtr: true,
+        fd: true,
+        dlc: 4,
+        data: 'AABB',
+        j1939: null,
+      },
+      { deltaMs: 1.5 },
+    );
+    expect(stdRtrFd.network).toBe('');
+    expect(stdRtrFd.deltaMs).toBe(1.5);
+    expect(stdRtrFd.idHex).toBe('0x123');
+    expect(stdRtrFd.extended).toBe(false);
+    expect(stdRtrFd.rtr).toBe(true);
+    expect(stdRtrFd.fd).toBe(true);
+    expect(stdRtrFd.j1939).toBeNull();
+
+    const sharedTable = ['CAN0', 'CAN1'];
+    const interned = queryItemToCanFrame(
+      { ...makeQueryItem(9, 4.0), network: 'CAN1' },
+      { deltaMs: 0.5, networkTable: sharedTable, netIdx: 1 },
+    );
+    expect(interned.network).toBe('CAN1');
+    expect(interned.deltaMs).toBe(0.5);
+  });
+});
 
 describe('CAN REST protocol builders, readers, and GuiClient methods', () => {
   it('builds exact query paths matching GUI server parse_can_query_params', () => {

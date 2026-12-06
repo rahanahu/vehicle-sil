@@ -172,6 +172,7 @@ export {
   DEFAULT_CAN_QUERY_PAGE_SIZE,
   DEFAULT_CAN_SCAN_LIMIT_CHUNKS,
   createCanQueryController,
+  queryItemToCanFrame,
 } from './can-query';
 export type {
   CanBucketsLoadOptions,
