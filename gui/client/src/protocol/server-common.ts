@@ -78,6 +78,8 @@ export interface ServerProblem {
   state?: string;
   /** Structured sub-reason on errors such as `unsupported` (`detail.reason`, e.g. `'inline-timeline'`). */
   reason?: string;
+  /** Structured error detail payload from the server (`error.detail`), preserved when non-null. */
+  detail?: unknown;
 }
 
 /** Reads a server notice (`{code, message, detail}`). The `error` in an HTTP error has the same shape. */
@@ -87,8 +89,12 @@ export const readServerProblem: Reader<ServerProblem> = (value, path) => {
     code: field(f, path, 'code', string),
     message: field(f, path, 'message', string),
   };
-  // The contents of detail differ by code. Take only what is used, and only when its shape fits
+  // The contents of detail differ by code. Preserve non-null detail verbatim for typed extractors,
+  // and lift common fields when their shape fits.
   const detail = f['detail'];
+  if (detail !== undefined && detail !== null) {
+    problem.detail = detail;
+  }
   if (typeof detail === 'object' && detail !== null && 'skipped' in detail) {
     const skipped = detail.skipped;
     if (typeof skipped === 'number' && Number.isSafeInteger(skipped) && skipped >= 0) {

@@ -3,6 +3,10 @@ import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
 import {
   readAppInfo,
   readCanBuckets,
+  readCanCodecDecodeResponse,
+  readCanCodecRegisterResponse,
+  readCanCodecUnregisterResponse,
+  readCanCodecsListResponse,
   readCanFramesQuery,
   readCanJ1939MessageDetail,
   readCanJ1939Messages,
@@ -316,7 +320,7 @@ function validateAgainstSchema(
 }
 
 describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client builders and readers', () => {
-  it('covers all 26 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
+  it('covers all 30 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
     const { openapi } = await protocolSchemas(protocolDir());
     expect(openapi['openapi']).toBe('3.1.0');
     const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
@@ -348,6 +352,10 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ['get', '/api/can-monitor'],
       ['post', '/api/can-monitor'],
       ['post', '/api/can-monitor/stop'],
+      ['get', '/api/can-codecs'],
+      ['post', '/api/can-codecs/register'],
+      ['post', '/api/can-codecs/unregister'],
+      ['post', '/api/can-codecs/decode'],
     ];
     for (const [method, route] of expectedRoutes) {
       expect(paths[route]?.[method], `${method.toUpperCase()} ${route}`).toBeDefined();
@@ -1216,6 +1224,151 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         `${c.route} OpenAPI response`,
       ).toEqual([]);
       expect(c.read(c.payload)).toEqual(c.payload);
+    }
+
+    const codecInfo = {
+      id: 'codec-1',
+      network: 'CAN1',
+      filename: 'codecs/engine.yaml',
+      format: 'yaml',
+      source_kind: 'file',
+      file: 'codecs/engine.yaml',
+      message_count: 2,
+      raw_count: 1,
+      j1939_count: 1,
+    };
+    const codecCases: {
+      method: 'get' | 'post';
+      route: string;
+      request?: unknown;
+      response: unknown;
+      read: (v: unknown) => unknown;
+    }[] = [
+      {
+        method: 'get',
+        route: '/api/can-codecs',
+        response: {
+          instance: 'inst-1',
+          available: true,
+          reason: null,
+          networks: { CAN1: [codecInfo] },
+          items: [codecInfo],
+        },
+        read: readCanCodecsListResponse,
+      },
+      {
+        method: 'post',
+        route: '/api/can-codecs/register',
+        request: {
+          network: 'CAN1',
+          file: 'codecs/engine.yaml',
+          format: 'yaml',
+        },
+        response: {
+          instance: 'inst-1',
+          codec: codecInfo,
+          warnings: [],
+        },
+        read: readCanCodecRegisterResponse,
+      },
+      {
+        method: 'post',
+        route: '/api/can-codecs/unregister',
+        request: { id: 'codec-1' },
+        response: {
+          instance: 'inst-1',
+          removed_ids: ['codec-1'],
+        },
+        read: readCanCodecUnregisterResponse,
+      },
+      {
+        method: 'post',
+        route: '/api/can-codecs/decode',
+        request: {
+          kind: 'raw',
+          network: 'CAN1',
+          can_id: 0x100,
+          extended: false,
+          rtr: false,
+          data: 'FFFFFFFFFFFFFFFF',
+        },
+        response: {
+          kind: 'raw',
+          network: 'CAN1',
+          matched: true,
+          status: 'decoded',
+          transfer_status: null,
+          source_id: 'codec-1',
+          filename: 'codecs/engine.yaml',
+          definition: {
+            name: 'Wide64',
+            comment: '',
+            match_kind: 'raw',
+            pgn: null,
+            pgn_hex: null,
+            can_id: 0x100,
+            can_id_hex: '0x100',
+            extended: false,
+            sa: null,
+            da: null,
+            length: 8,
+          },
+          payload_length: 8,
+          expected_length: 8,
+          reason: null,
+          signals: [
+            {
+              name: 'counter64',
+              state: 'valid',
+              raw: '18446744073709551615',
+              raw_hex: '0xFFFFFFFFFFFFFFFF',
+              physical: 1.8446744073709552e19,
+              unit: '',
+              enum_name: null,
+              special_name: null,
+              spn: null,
+              start_bit: 0,
+              length: 64,
+              byte_order: 'little',
+              signed: false,
+              scale: 1,
+              offset: 0,
+              raw_min: '0',
+              raw_max: '18446744073709551615',
+              comment: '',
+            },
+          ],
+        },
+        read: readCanCodecDecodeResponse,
+      },
+    ];
+
+    for (const c of codecCases) {
+      const op = paths[c.route]?.[c.method];
+      expect(op, `missing OpenAPI op ${c.method.toUpperCase()} ${c.route}`).toBeDefined();
+      if (c.request !== undefined) {
+        const reqBody = op['requestBody'] as {
+          content: { 'application/json': { schema: JsonSchema } };
+        };
+        expect(
+          validateAgainstSchema(
+            openapi,
+            reqBody.content['application/json'].schema,
+            c.request,
+            `${c.route}.request`,
+          ),
+          `${c.route} OpenAPI request`,
+        ).toEqual([]);
+      }
+      const responses = op['responses'] as Record<string, JsonSchema>;
+      const respSchema = (
+        responses['200']['content'] as { 'application/json': { schema: JsonSchema } }
+      )['application/json'].schema;
+      expect(
+        validateAgainstSchema(openapi, respSchema, c.response, `${c.route}.response`),
+        `${c.route} OpenAPI response`,
+      ).toEqual([]);
+      expect(c.read(c.response)).toEqual(c.response);
     }
   });
 });

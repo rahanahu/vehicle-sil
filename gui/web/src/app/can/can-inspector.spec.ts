@@ -3,6 +3,8 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import {
   CAN_FLAG_EXTENDED,
   CAN_FLAG_FD,
+  CanCodecDecodeResponse,
+  CanCodecDecodedSignal,
   CanFrame,
   CanJ1939ConstituentFrame,
   CanJ1939MessageDetailResponse,
@@ -23,6 +25,10 @@ import { CanTraceMode } from './can-search';
       [j1939Detail]="j1939Detail()"
       [j1939DetailLoading]="j1939DetailLoading()"
       [j1939DetailError]="j1939DetailError()"
+      [decodeResult]="decodeResult()"
+      [decodeLoading]="decodeLoading()"
+      [decodeError]="decodeError()"
+      [codecCountForBus]="codecCountForBus()"
       [timelineUrl]="timelineUrl()"
       [canOpenInRunTimeline]="canOpenInRunTimeline()"
       [standaloneTimelineHref]="standaloneTimelineHref()"
@@ -40,6 +46,10 @@ class CanInspectorHost {
   readonly j1939Detail = signal<CanJ1939MessageDetailResponse | null>(null);
   readonly j1939DetailLoading = signal(false);
   readonly j1939DetailError = signal<string | null>(null);
+  readonly decodeResult = signal<CanCodecDecodeResponse | null>(null);
+  readonly decodeLoading = signal(false);
+  readonly decodeError = signal<string | null>(null);
+  readonly codecCountForBus = signal(0);
   readonly timelineUrl = signal<string | null>(null);
   readonly canOpenInRunTimeline = signal(false);
   readonly standaloneTimelineHref = signal<string | null>(null);
@@ -214,5 +224,331 @@ describe('CanInspector', () => {
     expect(rowBtn.getAttribute('data-role')).toBe('cts');
     rowBtn.click();
     expect(host.jumpedFrame()).toEqual(constituent);
+  });
+
+  function sampleSignal(overrides: Partial<CanCodecDecodedSignal> = {}): CanCodecDecodedSignal {
+    return {
+      name: 'EngineSpeed',
+      state: 'valid',
+      raw: '12000',
+      raw_hex: '0x2EE0',
+      physical: 1500,
+      unit: 'rpm',
+      enum_name: null,
+      special_name: null,
+      spn: 190,
+      start_bit: 24,
+      length: 16,
+      byte_order: 'little',
+      signed: false,
+      scale: 0.125,
+      offset: 0,
+      raw_min: '0',
+      raw_max: '65535',
+      comment: '',
+      ...overrides,
+    };
+  }
+
+  function sampleFrame(network = 'CAN1'): CanFrame {
+    return createLazyCanFrame(
+      {
+        seq: 100,
+        atMs: 50,
+        deltaMs: 10,
+        netIdx: 0,
+        id: 0x0cf00400,
+        flags: CAN_FLAG_EXTENDED,
+        dlc: 8,
+        dataHex: '000000E02E000000',
+      },
+      [network],
+    );
+  }
+
+  it('renders decoded signals preserving 64-bit raw strings verbatim along with enums and signal states', () => {
+    host.frame.set(sampleFrame('CAN1'));
+    host.codecCountForBus.set(1);
+    host.decodeResult.set({
+      kind: 'raw',
+      network: 'CAN1',
+      matched: true,
+      status: 'decoded',
+      transfer_status: null,
+      source_id: 'codec-1',
+      filename: 'powertrain.dbc',
+      definition: {
+        name: 'EEC1',
+        comment: '',
+        match_kind: 'raw',
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        can_id: 0x0cf00400,
+        can_id_hex: '0x0CF00400',
+        extended: true,
+        sa: 0,
+        da: null,
+        length: 8,
+      },
+      payload_length: 8,
+      expected_length: 8,
+      reason: null,
+      signals: [
+        sampleSignal(),
+        sampleSignal({
+          name: 'MaxU64Counter',
+          raw: '18446744073709551615',
+          raw_hex: '0xFFFFFFFFFFFFFFFF',
+          physical: null,
+          unit: '',
+          spn: null,
+          start_bit: 0,
+          length: 64,
+        }),
+        sampleSignal({
+          name: 'MinI64Counter',
+          raw: '-9223372036854775808',
+          raw_hex: '0x8000000000000000',
+          physical: null,
+          unit: '',
+          signed: true,
+          spn: null,
+          start_bit: 0,
+          length: 64,
+        }),
+        sampleSignal({
+          name: 'GearState',
+          raw: '2',
+          raw_hex: '0x02',
+          physical: 2,
+          unit: '',
+          enum_name: 'Drive',
+          spn: null,
+          start_bit: 8,
+          length: 4,
+        }),
+        sampleSignal({
+          name: 'SensorNA',
+          state: 'not_available',
+          raw: '255',
+          raw_hex: '0xFF',
+          physical: null,
+          unit: '',
+          spn: 512,
+          start_bit: 16,
+          length: 8,
+        }),
+        sampleSignal({
+          name: 'SensorErr',
+          state: 'error',
+          raw: '254',
+          raw_hex: '0xFE',
+          physical: null,
+          unit: '',
+          spn: 513,
+          start_bit: 16,
+          length: 8,
+        }),
+        sampleSignal({
+          name: 'SensorSpecial',
+          state: 'special',
+          special_name: 'OverrideActive',
+          raw: '251',
+          raw_hex: '0xFB',
+          physical: null,
+          unit: '',
+          spn: null,
+          start_bit: 16,
+          length: 8,
+        }),
+        sampleSignal({
+          name: 'SensorOor',
+          state: 'out_of_range',
+          raw: '250',
+          raw_hex: '0xFA',
+          physical: 250,
+          unit: '%',
+          spn: null,
+          start_bit: 16,
+          length: 8,
+        }),
+      ],
+    });
+    fixture.detectChanges();
+
+    expect(byId('inspector-signals')).not.toBeNull();
+    expect(byId('inspector-signals-definition')?.textContent).toContain('EEC1');
+    expect(byId('inspector-signals-definition')?.textContent).toContain('powertrain.dbc');
+
+    const rows = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>(
+        '[data-testid="inspector-signal-row"]',
+      ),
+    ];
+    expect(rows.length).toBe(8);
+
+    // Physical + unit + SPN
+    expect(rows[0].textContent).toContain('EngineSpeed');
+    expect(rows[0].textContent).toContain('SPN 190');
+    expect(
+      rows[0].querySelector('[data-testid="inspector-signal-physical"]')?.textContent,
+    ).toContain('1500 rpm');
+    expect(rows[0].querySelector('[data-testid="inspector-signal-raw"]')?.textContent).toContain(
+      '12000',
+    );
+    expect(rows[0].querySelector('[data-testid="inspector-signal-raw"]')?.textContent).toContain(
+      '0x2EE0',
+    );
+
+    // 64-bit unsigned & signed exact decimal strings (never coerced through Number())
+    expect(rows[1].querySelector('[data-testid="inspector-signal-raw"]')?.textContent).toContain(
+      '18446744073709551615',
+    );
+    expect(rows[1].querySelector('[data-testid="inspector-signal-raw"]')?.textContent).toContain(
+      '0xFFFFFFFFFFFFFFFF',
+    );
+    expect(rows[2].querySelector('[data-testid="inspector-signal-raw"]')?.textContent).toContain(
+      '-9223372036854775808',
+    );
+    expect(rows[2].querySelector('[data-testid="inspector-signal-raw"]')?.textContent).toContain(
+      '0x8000000000000000',
+    );
+
+    // Enum name
+    expect(
+      rows[3].querySelector('[data-testid="inspector-signal-physical"]')?.textContent,
+    ).toContain('Drive');
+
+    // Signal states
+    expect(
+      rows[4].querySelector('[data-testid="inspector-signal-state"]')?.textContent?.trim(),
+    ).toBe('NotAvailable');
+    expect(
+      rows[5].querySelector('[data-testid="inspector-signal-state"]')?.textContent?.trim(),
+    ).toBe('Error');
+    expect(
+      rows[6].querySelector('[data-testid="inspector-signal-state"]')?.textContent?.trim(),
+    ).toBe('OverrideActive');
+    expect(
+      rows[7].querySelector('[data-testid="inspector-signal-state"]')?.getAttribute('data-state'),
+    ).toBe('out_of_range');
+  });
+
+  it('guards Q3 J1939 incomplete/in_progress/aborted TP transfers and never renders physical signals', () => {
+    const baseMsg: CanJ1939MessageItem = {
+      seq: 5,
+      first_seq: 10,
+      last_seq: 11,
+      at_ns: 11_000_000,
+      at_ms: 11,
+      started_at_ns: 10_000_000,
+      started_at_ms: 10,
+      ack_at_ns: null,
+      ack_at_ms: null,
+      network: 'CAN1',
+      transport: 'bam',
+      status: 'in_progress',
+      abort_reason: 0,
+      priority: 6,
+      pgn: 0xfeca,
+      pgn_hex: '0xFECA',
+      pdu1: false,
+      sa: 0x00,
+      sa_hex: '0x00',
+      da: 0xff,
+      da_hex: '0xFF',
+      da_kind: 'global',
+      length: 0,
+      expected_length: 14,
+      packets_expected: 2,
+      packets_received: 1,
+      frame_count: 2,
+      retransmit_count: 0,
+      conflicting_packets: 0,
+      data: '',
+    };
+
+    // Even if a stale/decoded response were passed, incomplete J1939 status MUST suppress signal table
+    host.j1939Message.set(baseMsg);
+    host.codecCountForBus.set(1);
+    host.decodeResult.set({
+      kind: 'j1939',
+      network: 'CAN1',
+      matched: true,
+      status: 'decoded',
+      transfer_status: 'in_progress',
+      source_id: 'codec-1',
+      filename: 'dm1.yaml',
+      definition: null,
+      payload_length: 7,
+      expected_length: 14,
+      reason: null,
+      signals: [sampleSignal({ name: 'ShouldNeverShow', physical: 999 })],
+    });
+    fixture.detectChanges();
+
+    expect(byId('inspector-signals-transfer-incomplete')).not.toBeNull();
+    expect(byId('inspector-signals-table')).toBeNull();
+    expect(byId('inspector-signal-row')).toBeNull();
+    expect((fixture.nativeElement as HTMLElement).textContent).not.toContain('ShouldNeverShow');
+
+    // Also verify aborted_by_sender status
+    host.j1939Message.set({ ...baseMsg, status: 'aborted_by_sender', abort_reason: 3 });
+    host.decodeResult.set({
+      kind: 'j1939',
+      network: 'CAN1',
+      matched: false,
+      status: 'transfer_incomplete',
+      transfer_status: 'aborted_by_sender',
+      source_id: null,
+      filename: null,
+      definition: null,
+      payload_length: 0,
+      expected_length: 14,
+      reason: 'transfer aborted',
+      signals: [],
+    });
+    fixture.detectChanges();
+
+    expect(byId('inspector-signals-transfer-incomplete')).not.toBeNull();
+    expect(byId('inspector-signals-table')).toBeNull();
+  });
+
+  it('renders loading, error, unmatched, payload_too_short, rtr_frame, and no-codec states cleanly', () => {
+    host.frame.set(sampleFrame('CAN2'));
+    host.codecCountForBus.set(0);
+    fixture.detectChanges();
+    expect(byId('inspector-signals-empty')?.textContent).toContain('CAN2');
+
+    host.codecCountForBus.set(1);
+    host.decodeLoading.set(true);
+    fixture.detectChanges();
+    expect(byId('inspector-signals-loading')).not.toBeNull();
+
+    host.decodeLoading.set(false);
+    host.decodeError.set('HTTP 503 codec-unavailable');
+    fixture.detectChanges();
+    expect(byId('inspector-signals-error')?.textContent).toContain('HTTP 503 codec-unavailable');
+
+    host.decodeError.set(null);
+    for (const status of ['unmatched', 'payload_too_short', 'rtr_frame'] as const) {
+      host.decodeResult.set({
+        kind: 'raw',
+        network: 'CAN2',
+        matched: status === 'payload_too_short',
+        status,
+        transfer_status: null,
+        source_id: null,
+        filename: null,
+        definition: null,
+        payload_length: 2,
+        expected_length: status === 'payload_too_short' ? 8 : null,
+        reason: null,
+        signals: [],
+      });
+      fixture.detectChanges();
+      expect(byId('inspector-signals-empty')).not.toBeNull();
+      expect(byId('inspector-signals-table')).toBeNull();
+    }
   });
 });
