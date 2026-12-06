@@ -7,7 +7,7 @@
 #   scripts/run-logged.sh [--] <command> [<arg>...]
 #   scripts/run-logged.sh -h | --help
 
-set -u
+set -u +e
 
 print_usage() {
     cat <<'EOF'
@@ -41,11 +41,21 @@ case "$1" in
         ;;
 esac
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P) || {
+src=${BASH_SOURCE[0]}
+while [ -L "$src" ]; do
+    link_dir=$(CDPATH='' cd -- "$(dirname -- "$src")" 2>/dev/null && pwd -P) || break
+    target=$(readlink -- "$src" 2>/dev/null) || break
+    case "$target" in
+        /*) src=$target ;;
+        *) src="$link_dir/$target" ;;
+    esac
+done
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$src")" 2>/dev/null && pwd -P) || {
     printf 'run-logged: error: cannot resolve script directory for %s\n' "${BASH_SOURCE[0]}" >&2
     exit 1
 }
-repo_root=$(cd -- "$script_dir/.." 2>/dev/null && pwd -P) || {
+repo_root=$(CDPATH='' cd -- "$script_dir/.." 2>/dev/null && pwd -P) || {
     printf 'run-logged: error: cannot resolve worktree root from %s\n' "$script_dir" >&2
     exit 1
 }
@@ -73,7 +83,7 @@ if ! log_file=$(mktemp -- "$log_dir/${stamp}-${slug}-XXXXXX.log" 2>&1); then
     exit 1
 fi
 
-if ! command exec 3> "$log_file"; then
+if ! command exec 3>| "$log_file"; then
     printf 'run-logged: error: cannot open log file %s for writing\n' "$log_file" >&2
     exit 1
 fi
@@ -120,7 +130,7 @@ else
 fi
 
 start_ms=$(now_ms)
-"$@" >&3 2>&3 3>&-
+( "$@" ) >&3 2>&3 3>&-
 rc=$?
 exec 3>&-
 end_ms=$(now_ms)
