@@ -881,6 +881,356 @@ export const readCanLatest = (value: unknown): CanLatestResponse => {
   };
 };
 
+/** Transport kind of a reconstructed J1939 message. */
+export type CanJ1939Transport = 'single' | 'bam' | 'rts_cts';
+
+/** Lossless reconstruction status of a J1939 message or TP transfer. */
+export type CanJ1939MessageStatus =
+  | 'complete'
+  | 'in_progress'
+  | 'incomplete'
+  | 'aborted_by_sender'
+  | 'aborted_by_receiver'
+  | 'timed_out'
+  | 'replaced'
+  | 'lost'
+  | 'refused'
+  | 'evicted'
+  | 'orphan';
+
+/** Role of a constituent raw CAN frame in a reconstructed J1939 message. */
+export type CanJ1939FrameRole =
+  | 'single'
+  | 'bam'
+  | 'rts'
+  | 'cts'
+  | 'dt'
+  | 'eom_ack'
+  | 'abort'
+  | 'orphan_data'
+  | 'orphan_control'
+  | 'malformed_announcement'
+  | 'no_session';
+
+/** Direction of a constituent raw CAN frame relative to the transfer initiator. */
+export type CanJ1939FrameDirection = 'initiator' | 'responder';
+
+/** Filter parameters accepted by `GET api/runs/{run_id}/can/j1939/messages`. */
+export interface CanJ1939MessageFilterParams {
+  networks?: readonly string[];
+  pgns?: readonly number[];
+  pgn_prefix?: string;
+  sas?: readonly number[];
+  das?: readonly number[];
+  da_kind?: 'specific' | 'global' | 'none';
+  transports?: readonly CanJ1939Transport[];
+  statuses?: readonly CanJ1939MessageStatus[];
+  from_ns?: number;
+  to_ns?: number;
+  from_ms?: number;
+  to_ms?: number;
+}
+
+/** Query parameters for `GET api/runs/{run_id}/can/j1939/messages`. */
+export interface CanJ1939MessagesQueryParams extends CanJ1939MessageFilterParams {
+  direction?: CanScanDirection;
+  after_at_ns?: number;
+  after_seq?: number;
+  before_at_ns?: number;
+  before_seq?: number;
+  limit?: number;
+  scan_limit_chunks?: number;
+}
+
+/** One reconstructed 1-message=1-row J1939 entry returned by `GET api/runs/{run_id}/can/j1939/messages`. */
+export interface CanJ1939MessageItem {
+  seq: number;
+  first_seq: number;
+  last_seq: number;
+  at_ns: number;
+  at_ms: number;
+  started_at_ns: number;
+  started_at_ms: number;
+  ack_at_ns: number | null;
+  ack_at_ms: number | null;
+  network: string;
+  transport: CanJ1939Transport;
+  status: CanJ1939MessageStatus;
+  abort_reason: number;
+  priority: number;
+  pgn: number | null;
+  pgn_hex: string | null;
+  pdu1: boolean;
+  sa: number;
+  sa_hex: string;
+  da: number | null;
+  da_hex: string | null;
+  da_kind: 'specific' | 'global' | 'none';
+  length: number;
+  expected_length: number;
+  packets_expected: number;
+  packets_received: number;
+  frame_count: number;
+  retransmit_count: number;
+  conflicting_packets: number;
+  data: string;
+}
+
+/** Answer of `GET api/runs/{run_id}/can/j1939/messages`. */
+export interface CanJ1939MessagesResponse {
+  retention: CanRetention;
+  networks: string[];
+  items: CanJ1939MessageItem[];
+  has_more: boolean;
+  scan_limited: boolean;
+  cursor_at_ns: number | null;
+  cursor_seq: number | null;
+  scanned_chunks: number;
+  skipped_chunks: number;
+  total_chunks_in_range: number;
+  requested_evicted: boolean;
+  skipped_non_j1939_frames: number;
+}
+
+/** One chronological constituent raw CAN frame of a reconstructed J1939 message. */
+export interface CanJ1939ConstituentFrame {
+  frame: CanQueryFrameItem;
+  role: CanJ1939FrameRole;
+  tp_seq: number | null;
+  retransmit: boolean;
+  conflicting: boolean;
+  bad_packet: boolean;
+  from_responder: boolean;
+  direction: CanJ1939FrameDirection;
+}
+
+/** Answer of `GET api/runs/{run_id}/can/j1939/messages/{seq}`. */
+export interface CanJ1939MessageDetailResponse {
+  retention: CanRetention;
+  networks: string[];
+  found: boolean;
+  evicted: boolean;
+  partial_frames_evicted: boolean;
+  message: CanJ1939MessageItem | null;
+  frames: CanJ1939ConstituentFrame[];
+}
+
+const VALID_J1939_TRANSPORTS = new Set<string>(['single', 'bam', 'rts_cts']);
+const VALID_J1939_STATUSES = new Set<string>([
+  'complete',
+  'in_progress',
+  'incomplete',
+  'aborted_by_sender',
+  'aborted_by_receiver',
+  'timed_out',
+  'replaced',
+  'lost',
+  'refused',
+  'evicted',
+  'orphan',
+]);
+const VALID_J1939_ROLES = new Set<string>([
+  'single',
+  'bam',
+  'rts',
+  'cts',
+  'dt',
+  'eom_ack',
+  'abort',
+  'orphan_data',
+  'orphan_control',
+  'malformed_announcement',
+  'no_session',
+]);
+
+const readJ1939Transport: Reader<CanJ1939Transport> = (value, path) => {
+  if (typeof value === 'string' && VALID_J1939_TRANSPORTS.has(value)) {
+    return value as CanJ1939Transport;
+  }
+  throw new ProtocolError(path, '"single", "bam", or "rts_cts"');
+};
+
+const readJ1939Status: Reader<CanJ1939MessageStatus> = (value, path) => {
+  if (typeof value === 'string' && VALID_J1939_STATUSES.has(value)) {
+    return value as CanJ1939MessageStatus;
+  }
+  throw new ProtocolError(path, 'a valid J1939 reconstruction status');
+};
+
+const readJ1939Role: Reader<CanJ1939FrameRole> = (value, path) => {
+  if (typeof value === 'string' && VALID_J1939_ROLES.has(value)) {
+    return value as CanJ1939FrameRole;
+  }
+  throw new ProtocolError(path, 'a valid J1939 constituent frame role');
+};
+
+const readJ1939Direction: Reader<CanJ1939FrameDirection> = (value, path) => {
+  if (value === 'initiator' || value === 'responder') return value;
+  throw new ProtocolError(path, '"initiator" or "responder"');
+};
+
+const readCanJ1939MessageItem: Reader<CanJ1939MessageItem> = (value, path) => {
+  const f = object(value, path);
+  return {
+    seq: field(f, path, 'seq', positiveInteger),
+    first_seq: field(f, path, 'first_seq', positiveInteger),
+    last_seq: field(f, path, 'last_seq', positiveInteger),
+    at_ns: field(f, path, 'at_ns', safeInteger),
+    at_ms: field(f, path, 'at_ms', number),
+    started_at_ns: field(f, path, 'started_at_ns', safeInteger),
+    started_at_ms: field(f, path, 'started_at_ms', number),
+    ack_at_ns: field(f, path, 'ack_at_ns', nullable(safeInteger)),
+    ack_at_ms: field(f, path, 'ack_at_ms', nullable(number)),
+    network: field(f, path, 'network', string),
+    transport: field(f, path, 'transport', readJ1939Transport),
+    status: field(f, path, 'status', readJ1939Status),
+    abort_reason: field(f, path, 'abort_reason', nonNegativeInteger),
+    priority: field(f, path, 'priority', nonNegativeInteger),
+    pgn: field(f, path, 'pgn', nullable(nonNegativeInteger)),
+    pgn_hex: field(f, path, 'pgn_hex', nullable(nonEmptyString)),
+    pdu1: field(f, path, 'pdu1', boolean),
+    sa: field(f, path, 'sa', nonNegativeInteger),
+    sa_hex: field(f, path, 'sa_hex', nonEmptyString),
+    da: field(f, path, 'da', nullable(nonNegativeInteger)),
+    da_hex: field(f, path, 'da_hex', nullable(nonEmptyString)),
+    da_kind: field(f, path, 'da_kind', readDaKind),
+    length: field(f, path, 'length', nonNegativeInteger),
+    expected_length: field(f, path, 'expected_length', nonNegativeInteger),
+    packets_expected: field(f, path, 'packets_expected', nonNegativeInteger),
+    packets_received: field(f, path, 'packets_received', nonNegativeInteger),
+    frame_count: field(f, path, 'frame_count', nonNegativeInteger),
+    retransmit_count: field(f, path, 'retransmit_count', nonNegativeInteger),
+    conflicting_packets: field(f, path, 'conflicting_packets', nonNegativeInteger),
+    data: field(f, path, 'data', string),
+  };
+};
+
+/** Reads the answer of `GET api/runs/{run_id}/can/j1939/messages`. */
+export const readCanJ1939Messages = (value: unknown): CanJ1939MessagesResponse => {
+  const path = 'can_j1939_messages';
+  const f = object(value, path);
+  return {
+    retention: field(f, path, 'retention', readCanRetention),
+    networks: field(f, path, 'networks', array(string)),
+    items: field(f, path, 'items', array(readCanJ1939MessageItem)),
+    has_more: field(f, path, 'has_more', boolean),
+    scan_limited: field(f, path, 'scan_limited', boolean),
+    cursor_at_ns: field(f, path, 'cursor_at_ns', nullable(safeInteger)),
+    cursor_seq: field(f, path, 'cursor_seq', nullable(nonNegativeInteger)),
+    scanned_chunks: field(f, path, 'scanned_chunks', nonNegativeInteger),
+    skipped_chunks: field(f, path, 'skipped_chunks', nonNegativeInteger),
+    total_chunks_in_range: field(f, path, 'total_chunks_in_range', nonNegativeInteger),
+    requested_evicted: field(f, path, 'requested_evicted', boolean),
+    skipped_non_j1939_frames: field(f, path, 'skipped_non_j1939_frames', nonNegativeInteger),
+  };
+};
+
+const readCanJ1939ConstituentFrame: Reader<CanJ1939ConstituentFrame> = (value, path) => {
+  const f = object(value, path);
+  return {
+    frame: field(f, path, 'frame', readCanQueryFrameItem),
+    role: field(f, path, 'role', readJ1939Role),
+    tp_seq: field(f, path, 'tp_seq', nullable(nonNegativeInteger)),
+    retransmit: field(f, path, 'retransmit', boolean),
+    conflicting: field(f, path, 'conflicting', boolean),
+    bad_packet: field(f, path, 'bad_packet', boolean),
+    from_responder: field(f, path, 'from_responder', boolean),
+    direction: field(f, path, 'direction', readJ1939Direction),
+  };
+};
+
+/** Reads the answer of `GET api/runs/{run_id}/can/j1939/messages/{seq}`. */
+export const readCanJ1939MessageDetail = (value: unknown): CanJ1939MessageDetailResponse => {
+  const path = 'can_j1939_message_detail';
+  const f = object(value, path);
+  return {
+    retention: field(f, path, 'retention', readCanRetention),
+    networks: field(f, path, 'networks', array(string)),
+    found: field(f, path, 'found', boolean),
+    evicted: field(f, path, 'evicted', boolean),
+    partial_frames_evicted: field(f, path, 'partial_frames_evicted', boolean),
+    message: field(f, path, 'message', nullable(readCanJ1939MessageItem)),
+    frames: field(f, path, 'frames', array(readCanJ1939ConstituentFrame)),
+  };
+};
+
+/** Builds the relative path + query string for `GET api/runs/{run_id}/can/j1939/messages`. */
+export function buildCanJ1939MessagesPath(
+  runId: string,
+  params: CanJ1939MessagesQueryParams = {},
+): string {
+  const query = new URLSearchParams();
+  if (params.networks) {
+    for (const net of params.networks) {
+      if (net) query.append('network', net);
+    }
+  }
+  if (params.pgns) {
+    for (const pgn of params.pgns) {
+      query.append('pgn', String(pgn));
+    }
+  }
+  if (params.pgn_prefix !== undefined && params.pgn_prefix.trim().length > 0) {
+    query.set('pgn_prefix', params.pgn_prefix.trim());
+  }
+  if (params.sas) {
+    for (const sa of params.sas) {
+      query.append('sa', String(sa));
+    }
+  }
+  if (params.das) {
+    for (const da of params.das) {
+      query.append('da', String(da));
+    }
+  }
+  if (params.da_kind !== undefined) query.set('da_kind', params.da_kind);
+  if (params.transports) {
+    for (const tr of params.transports) {
+      query.append('transport', tr);
+    }
+  }
+  if (params.statuses) {
+    for (const st of params.statuses) {
+      query.append('status', st);
+    }
+  }
+  if (params.from_ns !== undefined) {
+    query.set('from_ns', String(Math.trunc(params.from_ns)));
+  } else if (params.from_ms !== undefined) {
+    query.set('from_ms', String(params.from_ms));
+  }
+  if (params.to_ns !== undefined) {
+    query.set('to_ns', String(Math.trunc(params.to_ns)));
+  } else if (params.to_ms !== undefined) {
+    query.set('to_ms', String(params.to_ms));
+  }
+  if (params.direction !== undefined) query.set('direction', params.direction);
+  if (params.after_at_ns !== undefined) {
+    query.set('after_at_ns', String(Math.trunc(params.after_at_ns)));
+  }
+  if (params.after_seq !== undefined) {
+    query.set('after_seq', String(Math.trunc(params.after_seq)));
+  }
+  if (params.before_at_ns !== undefined) {
+    query.set('before_at_ns', String(Math.trunc(params.before_at_ns)));
+  }
+  if (params.before_seq !== undefined) {
+    query.set('before_seq', String(Math.trunc(params.before_seq)));
+  }
+  if (params.limit !== undefined) query.set('limit', String(Math.trunc(params.limit)));
+  if (params.scan_limit_chunks !== undefined) {
+    query.set('scan_limit_chunks', String(Math.trunc(params.scan_limit_chunks)));
+  }
+  const qs = query.toString();
+  const base = `api/runs/${encodeURIComponent(runId)}/can/j1939/messages`;
+  return qs ? `${base}?${qs}` : base;
+}
+
+/** Builds the relative path for `GET api/runs/{run_id}/can/j1939/messages/{seq}`. */
+export function buildCanJ1939MessageDetailPath(runId: string, seq: number): string {
+  return `api/runs/${encodeURIComponent(runId)}/can/j1939/messages/${Math.trunc(seq)}`;
+}
+
 function appendCanFilterParams(query: URLSearchParams, params: CanFilterParams): void {
   if (params.networks) {
     for (const net of params.networks) {

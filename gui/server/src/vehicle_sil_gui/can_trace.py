@@ -1144,3 +1144,192 @@ def parse_can_latest_params(query: Any) -> dict[str, Any]:
     if len(vals) > 1:
         raise ValueError("max_keys may be given at most once")
     return {"max_keys": _parse_int_param(vals[0], "max_keys", min_val=1, max_val=65536)}
+
+
+_J1939_TRANSPORTS = frozenset(("single", "bam", "rts_cts"))
+_J1939_STATUSES = frozenset((
+    "complete",
+    "in_progress",
+    "incomplete",
+    "aborted_by_sender",
+    "aborted_by_receiver",
+    "timed_out",
+    "replaced",
+    "lost",
+    "refused",
+    "evicted",
+    "orphan",
+))
+
+
+def parse_can_j1939_messages_params(query: Any) -> dict[str, Any]:
+    """Parses and validates query parameters for `GET /api/runs/{run_id}/can/j1939/messages`."""
+    def getall(key: str) -> list[str]:
+        if hasattr(query, "getall"):
+            return list(query.getall(key, []))
+        val = query.get(key)
+        if val is None:
+            return []
+        return [val] if isinstance(val, str) else list(val)
+
+    def getone(key: str) -> str | None:
+        vals = getall(key)
+        if not vals:
+            return None
+        if len(vals) > 1:
+            raise ValueError(f"{key} may be given at most once")
+        return vals[0]
+
+    networks_raw = getall("network")
+    networks: list[str] | None = None
+    if networks_raw:
+        if any(not n for n in networks_raw):
+            raise ValueError("network must be a non-empty string")
+        networks = networks_raw
+
+    pgns_raw = getall("pgn")
+    pgns = (
+        [_parse_int_param(v, "pgn", min_val=0, max_val=0x3FFFF, allow_hex=True) for v in pgns_raw]
+        if pgns_raw
+        else None
+    )
+
+    pgn_prefix_raw = getone("pgn_prefix")
+    pgn_prefix: str | None = None
+    if pgn_prefix_raw is not None:
+        if len(pgn_prefix_raw) > 64 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in pgn_prefix_raw):
+            raise ValueError("pgn_prefix must be a printable string of at most 64 characters")
+        stripped = pgn_prefix_raw.strip()
+        pgn_prefix = stripped if stripped else None
+
+    sas_raw = getall("sa")
+    sas = (
+        [_parse_int_param(v, "sa", min_val=0, max_val=0xFF, allow_hex=True) for v in sas_raw]
+        if sas_raw
+        else None
+    )
+    das_raw = getall("da")
+    das = (
+        [_parse_int_param(v, "da", min_val=0, max_val=0xFF, allow_hex=True) for v in das_raw]
+        if das_raw
+        else None
+    )
+
+    da_kind = getone("da_kind")
+    if da_kind is not None and da_kind not in ("specific", "global", "none"):
+        raise ValueError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
+
+    transports_raw = getall("transport")
+    transports: list[str] | None = None
+    if transports_raw:
+        transports = []
+        for raw_t in transports_raw:
+            norm_t = raw_t.strip().lower()
+            if norm_t not in _J1939_TRANSPORTS:
+                raise ValueError(f"transport must be one of {sorted(_J1939_TRANSPORTS)}, got {raw_t!r}")
+            transports.append(norm_t)
+
+    statuses_raw = getall("status")
+    statuses: list[str] | None = None
+    if statuses_raw:
+        statuses = []
+        for raw_s in statuses_raw:
+            norm_s = raw_s.strip().lower()
+            if norm_s not in _J1939_STATUSES:
+                raise ValueError(f"status must be one of {sorted(_J1939_STATUSES)}, got {raw_s!r}")
+            statuses.append(norm_s)
+
+    from_ns_s = getone("from_ns")
+    from_ms_s = getone("from_ms")
+    if from_ns_s is not None and from_ms_s is not None:
+        raise ValueError("cannot specify both from_ns and from_ms")
+    from_ns = (
+        _parse_int_param(from_ns_s, "from_ns", min_val=-(1 << 62), max_val=(1 << 62))
+        if from_ns_s is not None
+        else (_parse_ms_to_ns(from_ms_s, "from_ms") if from_ms_s is not None else None)
+    )
+
+    to_ns_s = getone("to_ns")
+    to_ms_s = getone("to_ms")
+    if to_ns_s is not None and to_ms_s is not None:
+        raise ValueError("cannot specify both to_ns and to_ms")
+    to_ns = (
+        _parse_int_param(to_ns_s, "to_ns", min_val=-(1 << 62), max_val=(1 << 62))
+        if to_ns_s is not None
+        else (_parse_ms_to_ns(to_ms_s, "to_ms") if to_ms_s is not None else None)
+    )
+    if from_ns is not None and to_ns is not None and from_ns > to_ns:
+        raise ValueError(f"from_ns ({from_ns}) must be <= to_ns ({to_ns})")
+
+    direction_raw = getone("direction")
+    direction = "forward" if direction_raw is None else direction_raw
+    if direction not in ("forward", "backward"):
+        raise ValueError(f"direction must be 'forward' or 'backward', got {direction!r}")
+
+    after_at_ns_s = getone("after_at_ns")
+    after_at_ns = (
+        _parse_int_param(after_at_ns_s, "after_at_ns", min_val=-(1 << 62), max_val=(1 << 62))
+        if after_at_ns_s is not None
+        else None
+    )
+    after_seq_s = getone("after_seq")
+    after_seq = (
+        _parse_int_param(after_seq_s, "after_seq", min_val=0, max_val=(1 << 63) - 1)
+        if after_seq_s is not None
+        else None
+    )
+    before_at_ns_s = getone("before_at_ns")
+    before_at_ns = (
+        _parse_int_param(before_at_ns_s, "before_at_ns", min_val=-(1 << 62), max_val=(1 << 62))
+        if before_at_ns_s is not None
+        else None
+    )
+    before_seq_s = getone("before_seq")
+    before_seq = (
+        _parse_int_param(before_seq_s, "before_seq", min_val=1, max_val=(1 << 63) - 1)
+        if before_seq_s is not None
+        else None
+    )
+
+    limit_s = getone("limit")
+    limit = (
+        _parse_int_param(limit_s, "limit", min_val=0, max_val=2000)
+        if limit_s is not None
+        else 500
+    )
+    scan_s = getone("scan_limit_chunks")
+    scan_limit_chunks = (
+        _parse_int_param(scan_s, "scan_limit_chunks", min_val=1, max_val=256)
+        if scan_s is not None
+        else 64
+    )
+
+    return {
+        "networks": networks,
+        "pgns": pgns,
+        "pgn_prefix": pgn_prefix,
+        "sas": sas,
+        "das": das,
+        "da_kind": da_kind,
+        "transports": transports,
+        "statuses": statuses,
+        "from_ns": from_ns,
+        "to_ns": to_ns,
+        "direction": direction,
+        "after_at_ns": after_at_ns,
+        "after_seq": after_seq,
+        "before_at_ns": before_at_ns,
+        "before_seq": before_seq,
+        "limit": limit,
+        "scan_limit_chunks": scan_limit_chunks,
+    }
+
+
+def parse_can_j1939_seq_param(raw: str) -> int:
+    """Parses and validates the path parameter `{seq}` for `GET /api/runs/{run_id}/can/j1939/messages/{seq}`."""
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"seq must be a positive integer, got {raw!r}")
+    val = int(raw, 10)
+    if val < 1 or val > (1 << 63) - 1:
+        raise ValueError(f"seq must be between 1 and {(1 << 63) - 1}, got {val}")
+    return val

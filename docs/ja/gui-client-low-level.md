@@ -42,7 +42,7 @@
 | --- | --- |
 | 関数 | `createClient(options)` |
 | 型 | `ClientOptions`（`baseUrl`、`token`、`origin`、`http`、`socket`、`answerTimeoutMs`、`batchMs`、`watchPeriodMs`、`onError`） |
-| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`、`getCanLatest()`） |
+| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`、`getCanLatest()`、`queryCanJ1939Messages()`、`getCanJ1939MessageDetail()`） |
 | 定数 | `DEFAULT_LIMITS` |
 
 ### 正面の口
@@ -124,7 +124,7 @@
 | 関数 | `createCanQueryController`、`createLazyCanFrame`、`decodeCanRawFrameJ1939`、`formatCanRawFrameData`、`formatCanRawFrameId`、`isCanFrameExtended`、`isCanFrameFd`、`isCanFrameRtr`、`decodeJ1939Id`、`decodeJ1939Cached`、`formatCanDataHex`、`formatCanIdHex`、`formatCanIdHexCached`、`parseCanHexId`（`J1939Decoded`、`J1939DaKind`） |
 | 定数 | `CAN_WATCH_PERIOD_MS`（`100`）、`MAX_WINDOW_ROWS`（`4_000`）、`MAX_CLIENT_CAN_FRAMES`（`4_000`）、`J1939_DECODE_CACHE_CAPACITY`（`2_048`）、`CAN_FLAG_EXTENDED`、`CAN_FLAG_RTR`、`CAN_FLAG_FD`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT`、`DEFAULT_CAN_MAX_PREDICATE_PAGES` |
 
-`client.can`（`createCanQueryController` とともに `/can` ライブ CAN モニター画面の基盤となっています）は、`watch()` が有効な間だけ `watch_can` / `unwatch_can` で遅延購読し、実行ごとに遅延整形のコンパクトなレコードを 4,000 行のスライディングウィンドウに保持し、WebSocket 更新の `ring_log_backed`・`kept_frames`・`oldest_seq` を `CanSnapshot`（`ringLogBacked`、`serverTailEvicted`、`droppedTotal`）へそのまま投影して、再接続や実行切り替え後も自動で再購読します。`createCanQueryController` はこのライブ末尾とキャンセル可能な REST ページング（`GET /api/runs/{run_id}/can/{summary,frames,buckets,latest}` に対する `getCanSummary`、`queryCanFrames`、`getCanBuckets`、`getCanLatest`）、疎スキャン継続（`scan_limited`）、空ページをまたぐ継続カーソル管理付きの上限付きクライアント側述語走査（`predicate`、`maxPredicatePages`）、時間バケット密度表示、時刻ジャンプ（`jumpToTime`。任意の `contextBefore` によるフォーカス前コンテキスト取得を含む）、および保持済み記録全体の ID 別最新値要約を実行中・完了後をまたいで組み合わせます。
+`client.can`（`createCanQueryController` とともに `/can` ライブ CAN モニター画面の基盤となっています）は、`watch()` が有効な間だけ `watch_can` / `unwatch_can` で遅延購読し、実行ごとに遅延整形のコンパクトなレコードを 4,000 行のスライディングウィンドウに保持し、WebSocket 更新の `ring_log_backed`・`kept_frames`・`oldest_seq` を `CanSnapshot`（`ringLogBacked`、`serverTailEvicted`、`droppedTotal`）へそのまま投影して、再接続や実行切り替え後も自動で再購読します。`createCanQueryController` はこのライブ末尾とキャンセル可能な REST ページング（`GET /api/runs/{run_id}/can/{summary,frames,buckets,latest,j1939/messages,j1939/messages/{seq}}` に対する `getCanSummary`、`queryCanFrames`、`getCanBuckets`、`getCanLatest`、`queryCanJ1939Messages`、`getCanJ1939MessageDetail`）、疎スキャン継続（`scan_limited`）、複合 `(at_ns, seq)` カーソルによる J1939 再構成メッセージページングとオンデマンド構成フレーム詳細取得、空ページをまたぐ継続カーソル管理付きの上限付きクライアント側述語走査（`predicate`、`maxPredicatePages`）、時間バケット密度表示、時刻ジャンプ（`jumpToTime` / `jumpJ1939ToTime`。任意の `contextBefore` によるフォーカス前コンテキスト取得を含む）、および保持済み記録全体の ID 別最新値要約を実行中・完了後をまたいで組み合わせます。
 
 ### 変数とコンポーネントの接続（`bind`）
 

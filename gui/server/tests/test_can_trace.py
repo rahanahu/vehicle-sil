@@ -2203,5 +2203,580 @@ def test_gui_rest_canlog_replay_scan_limited_empty_hops_and_budgets(tmp_path: Pa
     asyncio.run(scenario())
 
 
+def test_can_j1939_rest_wave5_bam_rts_cross_bus_and_detail(tmp_path: Path) -> None:
+    """GUI REST /can/j1939/messages & /{seq} reconstruct Wave-5 20B BAM across chunks, cross-bus same-SA, RTS/CTS + ACK, and non-complete transfers."""
+    import hashlib
+    import struct
+    import zlib
+    from vehicle_sil_control.can_log import CAN_LOG_FORMAT_VERSION
+    from vehicle_sil_control.timeline import decode_j1939_id
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    CAN_LOG_MAGIC = b"VSLCAN01"
+    CAN_LOG_FOOTER_MAGIC = b"VSLEND01"
+    CAN_LOG_CHUNK_MAGIC = b"CHNK"
+    FILE_HEADER_SIZE = 64
+    FILE_FLAG_LITTLE_ENDIAN = 1 << 0
+    FOOTER_FLAG_CLEAN_CLOSE = 1 << 0
+    CODEC_NONE = 0
+    CHUNK_FLAG_HAS_EXT = 1 << 1
+    FRAME_FLAG_EXTENDED = 1 << 4
+
+    def _splitmix64(x: int) -> int:
+        x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    def id_bloom_bits(can_id: int, extended: bool) -> tuple[int, int, int]:
+        h = _splitmix64(((1 << 32) if extended else 0) | (can_id & 0x1FFFFFFF))
+        return (h & 511, (h >> 9) & 511, (h >> 18) & 511)
+
+    def pgn_bloom_bits(pgn: int) -> tuple[int, int, int]:
+        h = _splitmix64(pgn & 0x3FFFF)
+        return (h & 255, (h >> 8) & 255, (h >> 16) & 255)
+
+    def _write_canlog_chunks(
+        path: Path,
+        networks: list[str],
+        chunks: list[list[tuple[int, int, int, bytes]]],
+    ) -> dict[str, Any]:
+        net_table = bytearray()
+        for name in networks:
+            raw_n = name.encode("utf-8")
+            net_table.extend(struct.pack("<H", len(raw_n)) + raw_n)
+        if len(net_table) & 7:
+            net_table.extend(b"\x00" * (8 - (len(net_table) & 7)))
+        chunks_offset = FILE_HEADER_SIZE + len(net_table)
+        out = bytearray(struct.pack(
+            "<8sHHIQIIQQ16s",
+            CAN_LOG_MAGIC, CAN_LOG_FORMAT_VERSION, FILE_HEADER_SIZE, FILE_FLAG_LITTLE_ENDIAN,
+            64 * 1024 * 1024, 65536, len(networks), FILE_HEADER_SIZE, chunks_offset, b"\x00" * 16,
+        ))
+        out.extend(net_table)
+        headers: list[bytes] = []
+        seq = 1
+        per_net_counts = [0] * len(networks)
+        oldest_ns: int | None = None
+        latest_ns: int | None = None
+        for ch_frames in chunks:
+            first_seq = seq
+            payload = bytearray()
+            id_bloom = [0] * 8
+            pgn_bloom = [0] * 4
+            sa_bitmap = [0] * 4
+            net_mask = 0
+            min_ns = ch_frames[0][0]
+            max_ns = ch_frames[0][0]
+            for at_ns, net_idx, cid, data in ch_frames:
+                min_ns = min(min_ns, at_ns)
+                max_ns = max(max_ns, at_ns)
+                oldest_ns = at_ns if oldest_ns is None else min(oldest_ns, at_ns)
+                latest_ns = at_ns if latest_ns is None else max(latest_ns, at_ns)
+                net_mask |= 1 << net_idx
+                per_net_counts[net_idx] += 1
+                j = decode_j1939_id(cid)
+                for b in id_bloom_bits(cid, True):
+                    id_bloom[b >> 6] |= 1 << (b & 63)
+                for b in pgn_bloom_bits(j["pgn"]):
+                    pgn_bloom[b >> 6] |= 1 << (b & 63)
+                sa_bitmap[j["sa"] >> 6] |= 1 << (j["sa"] & 63)
+                payload.extend(struct.pack("<qIHBB", at_ns, cid, net_idx, FRAME_FLAG_EXTENDED | len(data), len(data)))
+                payload.extend(data)
+                seq += 1
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            file_offset = len(out)
+            hdr = struct.pack(
+                "<4sBBHQIIIIqqQQ8Q4Q4Q",
+                CAN_LOG_CHUNK_MAGIC, CODEC_NONE, CHUNK_FLAG_HAS_EXT, 0,
+                first_seq, len(ch_frames), len(payload), len(payload), crc,
+                min_ns, max_ns, net_mask, file_offset,
+                *id_bloom, *pgn_bloom, *sa_bitmap,
+            )
+            headers.append(hdr)
+            out.extend(hdr)
+            out.extend(payload)
+            if len(out) & 7:
+                out.extend(b"\x00" * (8 - (len(out) & 7)))
+        total = seq - 1
+        index_offset = len(out)
+        for hdr in headers:
+            out.extend(hdr)
+        drop_table_offset = len(out)
+        for cnt in per_net_counts:
+            out.extend(struct.pack("<QQQqq", cnt, 0, 0, -1, -1))
+        out.extend(struct.pack(
+            "<QQIIQQQQ8s",
+            index_offset, drop_table_offset, len(chunks), FOOTER_FLAG_CLEAN_CLOSE,
+            total, total, 1, total, CAN_LOG_FOOTER_MAGIC,
+        ))
+        raw = bytes(out)
+        path.write_bytes(raw)
+        return {
+            "format": 1,
+            "max_bytes": 64 * 1024 * 1024,
+            "total_frames": total,
+            "retained_frames": total,
+            "dropped_frames": 0,
+            "untimed_dropped": 0,
+            "oldest_seq": 1,
+            "latest_seq": total,
+            "oldest_ms": (oldest_ns or 0) / 1e6,
+            "latest_ms": (latest_ns or 0) / 1e6,
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    # Wave-5 20-byte BAM payload (bytes 0x10..0x23) straddling chunk 0 -> chunk 1,
+    # interleaved with CAN2 same-SA (0x21) single frames, orphan DT, decoy BAM, plus
+    # RTS/CTS 20B with reverse CTS, duplicate DT retransmit, distinct EOMA time, and aborted RTS.
+    bam_payload = bytes(range(0x10, 0x24))
+    rts_payload = bytes(range(0xA0, 0xB4))
+    MS = 1_000_000
+    chunk0 = [
+        # seq 1: CAN1 BAM 20B PGN 0xFECA SA=0x21
+        (1 * MS, 0, 0x1CECFF21, bytes([32, 20, 0, 3, 0xFF, 0xCA, 0xFE, 0x00])),
+        # seq 2: CAN2 single PDU2 0xF004 SA=0x21
+        (2 * MS, 1, 0x0CF00421, bytes([1, 2, 3, 4, 5, 6, 7, 8])),
+        # seq 3: CAN2 orphan TP.DT #1 SA=0x21
+        (3 * MS, 1, 0x1CEBFF21, bytes([1, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00])),
+        # seq 4: CAN1 BAM DT #1
+        (4 * MS, 0, 0x1CEBFF21, bytes([1]) + bam_payload[0:7]),
+        # seq 5: CAN2 single PDU2 0xFEF1 SA=0x21
+        (5 * MS, 1, 0x18FEF121, bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])),
+    ]
+    chunk1 = [
+        # seq 6: CAN1 BAM DT #2
+        (6 * MS, 0, 0x1CEBFF21, bytes([2]) + bam_payload[7:14]),
+        # seq 7: CAN2 decoy BAM 9B PGN 0xFEEB SA=0x21 (no DTs -> in_progress)
+        (7 * MS, 1, 0x1CECFF21, bytes([32, 9, 0, 2, 0xFF, 0xEB, 0xFE, 0x00])),
+        # seq 8: CAN1 BAM DT #3 (completes 20B BAM at 8 ms!)
+        (8 * MS, 0, 0x1CEBFF21, bytes([3]) + bam_payload[14:20] + bytes([0xFF])),
+        # seq 9: CAN2 single PDU1 specific DA=0x33 PGN 0xEF00 SA=0x21
+        (9 * MS, 1, 0x18EF3321, bytes([0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0])),
+    ]
+    chunk2 = [
+        # seq 10: CAN1 RTS 20B PGN 0xFECE SA=0x10 -> DA=0x21
+        (10 * MS, 0, 0x1CEC2110, bytes([16, 20, 0, 3, 3, 0xCE, 0xFE, 0x00])),
+        # seq 11: CAN1 CTS from responder SA=0x21 -> DA=0x10
+        (12 * MS, 0, 0x1CEC1021, bytes([17, 3, 1, 0xFF, 0xFF, 0xCE, 0xFE, 0x00])),
+        # seq 12: CAN1 DT #1
+        (14 * MS, 0, 0x1CEB2110, bytes([1]) + rts_payload[0:7]),
+        # seq 13: CAN1 DT #1 retransmit (identical payload)
+        (15 * MS, 0, 0x1CEB2110, bytes([1]) + rts_payload[0:7]),
+        # seq 14: CAN1 DT #2
+        (18 * MS, 0, 0x1CEB2110, bytes([2]) + rts_payload[7:14]),
+        # seq 15: CAN1 DT #3 (SniffedTransfer::time = 22 ms!)
+        (22 * MS, 0, 0x1CEB2110, bytes([3]) + rts_payload[14:20] + bytes([0xFF])),
+        # seq 16: CAN1 EOM_ACK from responder at 30 ms (ack_at_ms = 30 ms != at_ms = 22 ms!)
+        (30 * MS, 0, 0x1CEC1021, bytes([19, 20, 0, 3, 0xFF, 0xCE, 0xFE, 0x00])),
+        # seq 17: CAN1 RTS PGN 0xFED0 SA=0x11 -> DA=0x22, aborted by receiver at seq 18
+        (40 * MS, 0, 0x1CEC2211, bytes([16, 14, 0, 2, 2, 0xD0, 0xFE, 0x00])),
+        (42 * MS, 0, 0x1CEC1122, bytes([255, 1, 0xFF, 0xFF, 0xFF, 0xD0, 0xFE, 0x00])),
+    ]
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            st1, r1 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st1 == 200
+            rid = r1["run_id"]
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            assert run.spec.timeline is not None
+
+            contract = _write_canlog_chunks(
+                can_log_path_for(run.spec.timeline),
+                ["CAN1", "CAN2"],
+                [chunk0, chunk1, chunk2],
+            )
+            run.spec.timeline.write_text(
+                json.dumps({
+                    "vehicle_sil_timeline": 2,
+                    "vehicle_sil": "0.1.0",
+                    "file": "simulation.yaml",
+                    "variant": None,
+                    "params": [],
+                    "time_step_ms": 5,
+                    "scenario": None,
+                    "recorded_to_ms": 50,
+                    "variables": [],
+                    "steps": [],
+                    "series": [],
+                    "lines": [],
+                    "findings": [],
+                    "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+                    "can_log": contract,
+                }),
+                encoding="utf-8",
+            )
+            run.emit("run_start", run=rid, id=1)
+            run.emit("can_status", run=rid, state="ended", networks=["CAN1", "CAN2"])
+            run.emit("result", run=rid, result={"result": "passed", "ok": True, "findings": []})
+            await run.finish()
+            await asyncio.sleep(0.05)
+
+            # 1. Exact original PGN query for Wave-5 20B BAM across chunk boundary + cross-bus same-SA
+            st, bam_res = await g.client.get(f"api/runs/{rid}/can/j1939/messages?pgn=0xFECA")
+            assert st == 200, bam_res
+            C.CanJ1939MessagesResponse.model_validate(bam_res)
+            assert len(bam_res["items"]) == 1
+            bam = bam_res["items"][0]
+            assert bam["network"] == "CAN1"
+            assert bam["transport"] == "bam"
+            assert bam["status"] == "complete"
+            assert bam["pgn"] == 0xFECA and bam["pgn_hex"] == "0xFECA"
+            assert bam["sa"] == 0x21 and bam["da"] == 0xFF and bam["da_kind"] == "global"
+            assert bam["length"] == 20 and bam["expected_length"] == 20
+            assert bam["data"] == bam_payload.hex().upper()
+            assert bam["first_seq"] == 1 and bam["last_seq"] == 8 and bam["frame_count"] == 4
+            assert bam["at_ms"] == 8.0 and bam["started_at_ms"] == 1.0 and bam["ack_at_ms"] is None
+
+            # 2. Detail expansion for BAM shows all 4 constituent frames in chronological order
+            st_d, bam_det = await g.client.get(f"api/runs/{rid}/can/j1939/messages/{bam['seq']}")
+            assert st_d == 200, bam_det
+            C.CanJ1939MessageDetailResponse.model_validate(bam_det)
+            assert bam_det["found"] is True and bam_det["evicted"] is False
+            assert [f["frame"]["seq"] for f in bam_det["frames"]] == [1, 4, 6, 8]
+            assert [f["role"] for f in bam_det["frames"]] == ["bam", "dt", "dt", "dt"]
+            assert [f["tp_seq"] for f in bam_det["frames"]] == [None, 1, 2, 3]
+
+            # 3. BAM vs PDU2 DA filter distinction
+            st_none, none_res = await g.client.get(f"api/runs/{rid}/can/j1939/messages?da_kind=none")
+            assert st_none == 200
+            assert {it["pgn"] for it in none_res["items"]} == {0xF004, 0xFEF1}
+            assert all(it["transport"] == "single" and it["da"] is None for it in none_res["items"])
+
+            st_glob, glob_res = await g.client.get(f"api/runs/{rid}/can/j1939/messages?da_kind=global")
+            assert st_glob == 200
+            assert any(it["pgn"] == 0xFECA and it["transport"] == "bam" for it in glob_res["items"])
+            assert all(it["pgn"] not in (0xF004, 0xFEF1) for it in glob_res["items"])
+
+            # 4. Post-reconstruction pgn_prefix search ("FE") finds BAM + RTS/CTS + PDU2 + incomplete + aborted
+            st_pre, pre_res = await g.client.get(f"api/runs/{rid}/can/j1939/messages?pgn_prefix=FE")
+            assert st_pre == 200
+            assert {it["pgn"] for it in pre_res["items"]} == {0xFECA, 0xFEF1, 0xFEEB, 0xFECE, 0xFED0}
+
+            # 5. RTS/CTS detail: distinct at_ms (22.0) vs ack_at_ms (30.0), reverse CTS/EOMA, retransmit DT
+            st_rts, rts_res = await g.client.get(f"api/runs/{rid}/can/j1939/messages?pgn=0xFECE")
+            assert st_rts == 200 and len(rts_res["items"]) == 1
+            rts = rts_res["items"][0]
+            assert rts["transport"] == "rts_cts" and rts["status"] == "complete"
+            assert rts["at_ms"] == 22.0 and rts["ack_at_ms"] == 30.0 and rts["started_at_ms"] == 10.0
+            assert rts["retransmit_count"] == 1
+            assert rts["data"] == rts_payload.hex().upper()
+            st_rd, rts_det = await g.client.get(f"api/runs/{rid}/can/j1939/messages/{rts['seq']}")
+            assert st_rd == 200
+            C.CanJ1939MessageDetailResponse.model_validate(rts_det)
+            assert [f["role"] for f in rts_det["frames"]] == ["rts", "cts", "dt", "dt", "dt", "dt", "eom_ack"]
+            assert [f["direction"] for f in rts_det["frames"]] == [
+                "initiator", "responder", "initiator", "initiator", "initiator", "initiator", "responder"
+            ]
+            assert rts_det["frames"][3]["retransmit"] is True
+
+            # 6. Non-complete transfers (in_progress decoy BAM, aborted RTS, orphan DT) have empty data
+            st_all, all_res = await g.client.get(f"api/runs/{rid}/can/j1939/messages")
+            assert st_all == 200
+            by_status = {it["status"]: it for it in all_res["items"]}
+            assert "in_progress" in by_status and by_status["in_progress"]["data"] == ""
+            assert "aborted_by_receiver" in by_status and by_status["aborted_by_receiver"]["data"] == ""
+            assert by_status["aborted_by_receiver"]["abort_reason"] == 1
+            assert "orphan" in by_status and by_status["orphan"]["data"] == ""
+
+            # 7. Composite cursor paging forward & backward match full list identically
+            expected_keys = [(it["at_ns"], it["seq"]) for it in all_res["items"]]
+            fwd_keys: list[tuple[int, int]] = []
+            after_at_ns: int | None = None
+            after_seq: int | None = None
+            while True:
+                qs = "limit=2"
+                if after_at_ns is not None and after_seq is not None:
+                    qs += f"&after_at_ns={after_at_ns}&after_seq={after_seq}"
+                st_p, p = await g.client.get(f"api/runs/{rid}/can/j1939/messages?{qs}")
+                assert st_p == 200
+                fwd_keys.extend((it["at_ns"], it["seq"]) for it in p["items"])
+                if not p["has_more"]:
+                    break
+                after_at_ns, after_seq = p["cursor_at_ns"], p["cursor_seq"]
+            assert fwd_keys == expected_keys
+
+            bwd_keys: list[tuple[int, int]] = []
+            before_at_ns: int | None = None
+            before_seq: int | None = None
+            while True:
+                qs = "direction=backward&limit=2"
+                if before_at_ns is not None and before_seq is not None:
+                    qs += f"&before_at_ns={before_at_ns}&before_seq={before_seq}"
+                st_p, p = await g.client.get(f"api/runs/{rid}/can/j1939/messages?{qs}")
+                assert st_p == 200
+                bwd_keys = [(it["at_ns"], it["seq"]) for it in p["items"]] + bwd_keys
+                if not p["has_more"]:
+                    break
+                before_at_ns, before_seq = p["cursor_at_ns"], p["cursor_seq"]
+            assert bwd_keys == expected_keys
+
+            # 8. Validation and 404 on unknown seq
+            st_404, body_404 = await g.client.get(f"api/runs/{rid}/can/j1939/messages/999999")
+            assert st_404 == 404 and body_404["error"]["code"] == "not-found"
+            for bad_path in (
+                f"api/runs/{rid}/can/j1939/messages/abc",
+                f"api/runs/{rid}/can/j1939/messages/0",
+                f"api/runs/{rid}/can/j1939/messages?limit=2001",
+                f"api/runs/{rid}/can/j1939/messages?transport=invalid",
+                f"api/runs/{rid}/can/j1939/messages?status=bogus",
+                f"api/runs/{rid}/can/j1939/messages?from_ms=20&to_ms=10",
+            ):
+                st_bad, _ = await g.client.get(bad_path)
+                assert st_bad == 400, bad_path
+
+    asyncio.run(scenario())
+
+
+def test_can_j1939_rest_routing_live_unsupported_inline_and_run_pinning(tmp_path: Path) -> None:
+    """Live gRPC hook routing, run-switch pinning across await, 400 unsupported on inline/no-gRPC, and 404 on unknown/monitor."""
+    from vehicle_sil_gui import contracts as C
+
+    class _J1939HookSource:
+        def __init__(self, run_tag: str, gate: asyncio.Event | None = None) -> None:
+            self.run_tag = run_tag
+            self.gate = gate
+            self.entered = asyncio.Event()
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def start(self, sink: Any) -> None:
+            _ = sink
+
+        async def close(self) -> None:
+            return None
+
+        async def query_can_j1939_messages(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("messages", kwargs))
+            self.entered.set()
+            if self.gate is not None:
+                await self.gate.wait()
+            return {
+                "retention": {
+                    "available": True, "recording": True, "closed": False, "clean_close": True,
+                    "max_bytes": 65536, "retained_bytes": 64, "chunk_count": 1,
+                    "total_frames": 1, "retained_frames": 1, "dropped_frames": 0, "untimed_dropped": 0,
+                    "oldest_seq": 1, "latest_seq": 1, "oldest_at_ns": 1_000_000, "latest_at_ns": 1_000_000,
+                    "oldest_ms": 1.0, "latest_ms": 1.0,
+                },
+                "networks": [self.run_tag],
+                "items": [],
+                "has_more": False,
+                "scan_limited": False,
+                "cursor_at_ns": None,
+                "cursor_seq": None,
+                "scanned_chunks": 1,
+                "skipped_chunks": 0,
+                "total_chunks_in_range": 1,
+                "requested_evicted": False,
+                "skipped_non_j1939_frames": 0,
+            }
+
+        async def get_can_j1939_message_detail(self, *, first_seq: int, timeout_s: float = 5.0) -> dict[str, Any]:
+            self.calls.append(("detail", {"first_seq": first_seq, "timeout_s": timeout_s}))
+            return {
+                "retention": {
+                    "available": True, "recording": True, "closed": False, "clean_close": True,
+                    "max_bytes": 65536, "retained_bytes": 64, "chunk_count": 1,
+                    "total_frames": 1, "retained_frames": 1, "dropped_frames": 0, "untimed_dropped": 0,
+                    "oldest_seq": 1, "latest_seq": 1, "oldest_at_ns": 1_000_000, "latest_at_ns": 1_000_000,
+                    "oldest_ms": 1.0, "latest_ms": 1.0,
+                },
+                "networks": [self.run_tag],
+                "found": False,
+                "evicted": True,
+                "partial_frames_evicted": True,
+                "message": None,
+                "frames": [],
+            }
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            # 1. Unknown run / external monitor id -> 404 not-found
+            st_nf, body_nf = await g.client.get("api/runs/can-monitor-1/can/j1939/messages")
+            assert st_nf == 404 and body_nf["error"]["code"] == "not-found"
+
+            # 2. Live run with no gRPC J1939 RPC -> 400 unsupported (never Python TP fallback)
+            st1, r1 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st1 == 200
+            rid_a = r1["run_id"]
+            run_a = g.runtime.runs[-1]
+            await run_a.started.wait()
+            run_a.emit("run_start", run=rid_a, id=1)
+            run_a.emit("can_status", run=rid_a, state="recording", networks=["CAN_A"], max_bytes=65536)
+            await asyncio.sleep(0.02)
+
+            st_unsup, body_unsup = await g.client.get(f"api/runs/{rid_a}/can/j1939/messages")
+            assert st_unsup == 400 and body_unsup["error"]["code"] == "unsupported"
+
+            # 3. Attach live gRPC hook to Run A; start in-flight request, switch to Run B mid-await -> Run A stays pinned!
+            gate = asyncio.Event()
+            src_a = _J1939HookSource("NET_RUN_A", gate=gate)
+            assert g.server.runs.current is not None
+            g.server.runs.current.variables.source = src_a  # type: ignore[assignment]
+
+            # Evicted detail returns 200 with evicted=True
+            st_ev, body_ev = await g.client.get(f"api/runs/{rid_a}/can/j1939/messages/1")
+            assert st_ev == 200 and body_ev["evicted"] is True and body_ev["found"] is False
+            C.CanJ1939MessageDetailResponse.model_validate(body_ev)
+
+            inflight = asyncio.create_task(g.client.get(f"api/runs/{rid_a}/can/j1939/messages?pgn_prefix=F0"))
+            await src_a.entered.wait()
+
+            # Finish Run A with inline-only timeline (no can_log) and start Run B while Run A's live RPC is awaiting
+            assert run_a.spec.timeline is not None
+            run_a.spec.timeline.write_text(
+                json.dumps({
+                    "vehicle_sil_timeline": 2,
+                    "vehicle_sil": "0.1.0",
+                    "file": "simulation.yaml",
+                    "variant": None,
+                    "params": [],
+                    "time_step_ms": 5,
+                    "scenario": None,
+                    "recorded_to_ms": 10,
+                    "variables": [],
+                    "steps": [],
+                    "series": [],
+                    "lines": [],
+                    "findings": [],
+                    "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+                    "can_frames": [],
+                }),
+                encoding="utf-8",
+            )
+            run_a.emit("result", run=rid_a, result={"result": "passed", "ok": True, "findings": []})
+            await run_a.finish()
+            await asyncio.sleep(0.02)
+
+            st2, r2 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st2 == 200
+            rid_b = r2["run_id"]
+            assert rid_b != rid_a
+            run_b = g.runtime.runs[-1]
+            await run_b.started.wait()
+            src_b = _J1939HookSource("NET_RUN_B")
+            assert g.server.runs.current is not None
+            g.server.runs.current.variables.source = src_b  # type: ignore[assignment]
+
+            gate.set()
+            st_a_res, body_a_res = await inflight
+            assert st_a_res == 200 and body_a_res["networks"] == ["NET_RUN_A"]
+            assert src_a.calls[-1][1]["pgn_prefix"] == "F0"
+
+            # 4. Run A now has only an inline timeline (no .canlog) -> 400 unsupported (inline-timeline)
+            st_inl, body_inl = await g.client.get(f"api/runs/{rid_a}/can/j1939/messages")
+            assert st_inl == 400 and body_inl["error"]["code"] == "unsupported"
+            assert body_inl["error"]["detail"]["reason"] == "inline-timeline"
+
+            run_b.emit("result", run=rid_b, result={"result": "passed", "ok": True, "findings": []})
+            await run_b.finish()
+
+    asyncio.run(scenario())
+
+
+def test_can_j1939_rest_transient_grpc_and_teardown_return_503_not_unsupported() -> None:
+    """BF-1 regression: transient gRPC errors and end-of-run teardown must return 503 unavailable, never 400 unsupported-backend."""
+    from vehicle_sil_gui.source import SourceError
+
+    class _FlakyJ1939Source:
+        def __init__(self) -> None:
+            self.mode: str = "timeout"
+
+        def start(self, sink: Any) -> None:
+            _ = sink
+
+        async def close(self) -> None:
+            return None
+
+        async def query_can_j1939_messages(self, **kwargs: Any) -> dict[str, Any] | None:
+            _ = kwargs
+            if self.mode == "timeout":
+                raise SourceError("timeout", "DEADLINE_EXCEEDED: busy")
+            if self.mode == "unavailable":
+                raise SourceError("unavailable", "UNAVAILABLE: control server closing")
+            if self.mode == "unimplemented":
+                return None
+            return {
+                "retention": {
+                    "available": True, "recording": True, "closed": False, "clean_close": True,
+                    "max_bytes": 65536, "retained_bytes": 64, "chunk_count": 1,
+                    "total_frames": 1, "retained_frames": 1, "dropped_frames": 0, "untimed_dropped": 0,
+                    "oldest_seq": 1, "latest_seq": 1, "oldest_at_ns": 1_000_000, "latest_at_ns": 1_000_000,
+                    "oldest_ms": 1.0, "latest_ms": 1.0,
+                },
+                "networks": ["CAN0"],
+                "items": [],
+                "has_more": False,
+                "scan_limited": False,
+                "cursor_at_ns": None,
+                "cursor_seq": None,
+                "scanned_chunks": 1,
+                "skipped_chunks": 0,
+                "total_chunks_in_range": 1,
+                "requested_evicted": False,
+                "skipped_non_j1939_frames": 0,
+            }
+
+        async def get_can_j1939_message_detail(self, *, first_seq: int, timeout_s: float = 5.0) -> dict[str, Any] | None:
+            _ = (first_seq, timeout_s)
+            if self.mode == "timeout":
+                raise SourceError("timeout", "DEADLINE_EXCEEDED: detail busy")
+            return None
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            st, r = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st == 200
+            rid = r["run_id"]
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            run.emit("run_start", run=rid, id=1)
+            run.emit("can_status", run=rid, state="recording", networks=["CAN0"], max_bytes=65536)
+            await asyncio.sleep(0.02)
+
+            src = _FlakyJ1939Source()
+            assert g.server.runs.current is not None
+            g.server.runs.current.variables.source = src  # type: ignore[assignment]
+
+            # 1. Transient gRPC timeout -> 503 unavailable (reason=grpc-unavailable)
+            st_to, body_to = await g.client.get(f"api/runs/{rid}/can/j1939/messages")
+            assert st_to == 503 and body_to["error"]["code"] == "unavailable"
+            assert body_to["error"]["detail"]["reason"] == "grpc-unavailable"
+
+            st_dto, body_dto = await g.client.get(f"api/runs/{rid}/can/j1939/messages/1")
+            assert st_dto == 503 and body_dto["error"]["code"] == "unavailable"
+            assert body_dto["error"]["detail"]["reason"] == "grpc-unavailable"
+
+            # 2. Transient gRPC unavailable -> 503 unavailable
+            src.mode = "unavailable"
+            st_un, body_un = await g.client.get(f"api/runs/{rid}/can/j1939/messages")
+            assert st_un == 503 and body_un["error"]["code"] == "unavailable"
+            assert body_un["error"]["detail"]["reason"] == "grpc-unavailable"
+
+            # 3. True gRPC UNIMPLEMENTED (returns None) while healthy -> 400 unsupported (reason=unsupported-backend)
+            src.mode = "unimplemented"
+            st_ui, body_ui = await g.client.get(f"api/runs/{rid}/can/j1939/messages")
+            assert st_ui == 400 and body_ui["error"]["code"] == "unsupported"
+            assert body_ui["error"]["detail"]["reason"] == "unsupported-backend"
+
+            # 4. Run-teardown gap (variables closed before timeline/.canlog registered) -> 503 unavailable (reason=closing)
+            src.mode = "ok"
+            await g.server.runs.current.variables.close()
+            st_cl, body_cl = await g.client.get(f"api/runs/{rid}/can/j1939/messages")
+            assert st_cl == 503 and body_cl["error"]["code"] == "unavailable"
+            assert body_cl["error"]["detail"]["reason"] == "closing"
+
+            run.emit("result", run=rid, result={"result": "passed", "ok": True, "findings": []})
+            await run.finish()
+
+    asyncio.run(scenario())
+
+
+
+
 
 

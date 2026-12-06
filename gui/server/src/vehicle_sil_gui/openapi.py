@@ -3,7 +3,7 @@
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
 
-  - `build/gui-protocol/openapi.yaml`                        (all 24 `/api/*` HTTP endpoints)
+  - `build/gui-protocol/openapi.yaml`                        (all 26 `/api/*` HTTP endpoints)
   - `build/gui-protocol/schemas/ws-server.schema.json`       (all 15 server -> client WebSocket frames)
   - `build/gui-protocol/schemas/ws-client.schema.json`       (all 5 client -> server WebSocket frames)
   - `build/gui-protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
@@ -56,7 +56,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all 24 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
+    "OpenAPI 3.1.0 schema covering all 26 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -145,16 +145,21 @@ QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "rtr": "Filter by RTR flag (`true` or `false`).",
     "fd": "Filter by CAN FD flag (`true` or `false`).",
     "pgn": "J1939 PGN filter in decimal or `0x` hex (repeatable).",
+    "pgn_prefix": "J1939 original PGN hex prefix filter matching numeric exact, 4/5-digit padded prefix, or unpadded hex prefix.",
     "sa": "J1939 source address filter in decimal or `0x` hex (repeatable).",
     "da": "J1939 destination address filter in decimal or `0x` hex (repeatable).",
     "da_kind": "J1939 destination kind: `specific`, `global`, or `none`.",
+    "transport": "J1939 transport kind filter: `single`, `bam`, or `rts_cts` (repeatable).",
+    "status": "J1939 reconstruction status filter: `complete`, `in_progress`, `incomplete`, `aborted_by_sender`, `aborted_by_receiver`, `timed_out`, `replaced`, `lost`, `refused`, `evicted`, or `orphan` (repeatable).",
     "from_ns": "Inclusive start virtual timestamp in nanoseconds.",
     "from_ms": "Inclusive start virtual timestamp in milliseconds.",
     "to_ns": "Inclusive end virtual timestamp in nanoseconds.",
     "to_ms": "Inclusive end virtual timestamp in milliseconds.",
-    "direction": "Scan direction (`forward` or `backward`; items are always returned in ascending `seq` order).",
-    "after_seq": "Return frames strictly after this 1-based monotonic `frame_seq`.",
-    "before_seq": "Return frames strictly before this 1-based monotonic `frame_seq`.",
+    "direction": "Scan direction (`forward` or `backward`; items are always returned in ascending order).",
+    "after_at_ns": "Composite cursor start virtual timestamp in nanoseconds (paired with `after_seq`).",
+    "after_seq": "Return items strictly after this 1-based monotonic sequence cursor.",
+    "before_at_ns": "Composite cursor end virtual timestamp in nanoseconds (paired with `before_seq`).",
+    "before_seq": "Return items strictly before this 1-based monotonic sequence cursor.",
     "limit": "Maximum number of frames to return (`0..2000`, default `500`).",
     "scan_limit_chunks": "Maximum decoded chunks per call before returning a continuation cursor (`1..256`, default `64`).",
     "bucket_count": "Number of equal-width time buckets (`1..500`, default `120`).",
@@ -163,6 +168,7 @@ QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
 
 PATH_PARAM_DESCRIPTIONS: dict[str, str] = {
     "run_id": "Opaque run identifier (`\"<instance>-<n>\"`) of a live or completed run.",
+    "seq": "1-based canonical `first_seq` identifying a reconstructed J1939 message within the run.",
 }
 
 
@@ -274,7 +280,7 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
 
 
 def build_openapi_document() -> dict[str, Any]:
-    """Builds the complete OpenAPI 3.1.0 document for all 24 `/api/*` endpoints."""
+    """Builds the complete OpenAPI 3.1.0 document for all 26 `/api/*` endpoints."""
     routes = route_specs()
     refs, schemas = _collect_openapi_schemas(routes)
 

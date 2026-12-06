@@ -16,6 +16,9 @@ import {
   CanBucketsResponse,
   CanFramesQueryParams,
   CanFramesQueryResponse,
+  CanJ1939MessageDetailResponse,
+  CanJ1939MessagesQueryParams,
+  CanJ1939MessagesResponse,
   CanLatestQueryParams,
   CanLatestResponse,
   CanMonitorResponse,
@@ -39,11 +42,15 @@ import {
   ScenarioList,
   buildCanBucketsQueryPath,
   buildCanFramesQueryPath,
+  buildCanJ1939MessageDetailPath,
+  buildCanJ1939MessagesPath,
   buildCanLatestPath,
   buildCanSummaryPath,
   readAppInfo,
   readCanBuckets,
   readCanFramesQuery,
+  readCanJ1939MessageDetail,
+  readCanJ1939Messages,
   readCanLatest,
   readCanMonitorResponse,
   readCanRunSummary,
@@ -259,6 +266,18 @@ export interface GuiClient {
     paramsOrOptions?: CanLatestQueryParams & CanRequestOptions,
     options?: CanRequestOptions,
   ): Promise<CanLatestResponse>;
+  /** `GET api/runs/{run_id}/can/j1939/messages`: cursor-paged reconstructed 1-message=1-row J1939 messages. */
+  queryCanJ1939Messages(
+    runId: string,
+    params?: CanJ1939MessagesQueryParams,
+    options?: CanRequestOptions,
+  ): Promise<CanJ1939MessagesResponse>;
+  /** `GET api/runs/{run_id}/can/j1939/messages/{seq}`: full reconstructed J1939 message + constituent raw frames. */
+  getCanJ1939MessageDetail(
+    runId: string,
+    seq: number,
+    options?: CanRequestOptions,
+  ): Promise<CanJ1939MessageDetailResponse>;
 }
 
 /**
@@ -743,6 +762,26 @@ export function buildClient(options: ClientOptions): ClientParts {
         readCanLatest,
       );
     },
+    queryCanJ1939Messages: (runId, params, reqOptions) =>
+      call(
+        {
+          method: 'GET',
+          path: buildCanJ1939MessagesPath(runId, params),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanJ1939Messages,
+      ),
+    getCanJ1939MessageDetail: (runId, seq, reqOptions) =>
+      call(
+        {
+          method: 'GET',
+          path: buildCanJ1939MessageDetailPath(runId, seq),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanJ1939MessageDetail,
+      ),
     check: (body) =>
       call(
         {

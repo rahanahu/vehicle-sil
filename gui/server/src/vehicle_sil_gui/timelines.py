@@ -361,7 +361,7 @@ class Timelines:
     def query_can_log(
         self,
         run_id: str,
-        op: Literal["summary", "query", "buckets", "latest"],
+        op: Literal["summary", "query", "buckets", "latest", "j1939_messages", "j1939_message_detail"],
         **kwargs: Any,
     ) -> dict[str, Any] | None:
         """Run ``summary``, ``query``, ``buckets``, or ``latest`` on a kept run's cached ``CanLogReader`` (thread-safe).
@@ -474,6 +474,10 @@ class Timelines:
                     return entry.reader.query(**kwargs)
                 if op == "latest":
                     return entry.latest(**kwargs)
+                if op == "j1939_messages":
+                    return entry.reader.j1939_messages(**kwargs, allow_unbounded=False)
+                if op == "j1939_message_detail":
+                    return entry.reader.j1939_message_detail(kwargs["first_seq"])
                 return entry.reader.buckets(**kwargs)
         return None
 

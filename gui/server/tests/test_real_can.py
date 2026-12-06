@@ -1008,3 +1008,125 @@ def test_real_can_log_ownership_run_a_b_c_across_sdk_cli_and_gui_server(tmp_path
             timelines.remove_all()
 
 
+def test_real_j1939_tp_live_to_saved_replay_parity(tmp_path: Path) -> None:
+    """Real launcher live gRPC -> saved .canlog replay parity for J1939 BAM, RTS/CTS, single, and aborted messages."""
+    assert LAUNCHER is not None
+    build_root = Path(LAUNCHER).resolve().parents[2]
+    peer_exe = (
+        build_root
+        / "tests"
+        / "launch"
+        / ("silkit_can_demo_peer" + (".exe" if os.name == "nt" else ""))
+    )
+    if not peer_exe.is_file():
+        pytest.skip(f"no silkit_can_demo_peer executable at {peer_exe}")
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "j1939_tp_demo.yaml").write_text(
+        "vehicle_sil_simulation: 2\n"
+        "time_step_ms: 5\n"
+        "networks:\n"
+        "  - name: CAN1\n"
+        "    kind: can\n"
+        "participants:\n"
+        "  - name: J1939TpDemo\n"
+        "    describe: false\n"
+        f"    command: ['{peer_exe.as_posix()}', '--role', 'writer', '--mode', 'coordinated-sync',"
+        " '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1',"
+        " '--step-ms', '5', '--j1939-tp-demo']\n",
+        encoding="utf-8",
+    )
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        st, started = await c.post(
+            "api/run",
+            {
+                "file": "j1939_tp_demo.yaml",
+                "start_paused": True,
+                "stop_at_ms": 75,
+                "speed": "max",
+                "record_can": True,
+            },
+        )
+        assert st == 200, started
+        run_id = started["run_id"]
+        instance = started["instance"]
+
+        # Wait until launcher Control Server is ready & paused
+        deadline = time.monotonic() + RUN_TIMEOUT_S
+        while True:
+            _, sess = await c.get("api/session")
+            s = sess.get("session") or {}
+            if (
+                s.get("id") == run_id
+                and (s.get("variables") or {}).get("state") == "ready"
+                and (((s.get("launcher_state") or {}).get("allowed") or {}).get("step") or {}).get("ok") is True
+            ):
+                break
+            assert time.monotonic() < deadline, f"timed out waiting for paused ready session: {sess}"
+            await asyncio.sleep(0.1)
+
+        # Step to 70 ms so all 14 J1939 frames (single + 20B BAM + 20B RTS/CTS + aborted) sit in live CanRingLog
+        st_step, step_body = await c.post(
+            "api/time",
+            {"command": "step", "ms": 70, "id": 1, "run_id": run_id, "instance": instance},
+        )
+        assert st_step == 200, step_body
+
+        # Poll live /can/j1939/messages until all 5 reconstructed messages are present
+        live_msgs: dict = {}
+        while True:
+            st_live, live_msgs = await c.get(f"api/runs/{run_id}/can/j1939/messages?direction=forward&limit=50")
+            assert st_live == 200, live_msgs
+            if len(live_msgs["items"]) >= 5:
+                break
+            assert time.monotonic() < deadline, f"timed out waiting for 5 live J1939 messages: {live_msgs}"
+            await asyncio.sleep(0.1)
+
+        by_pgn_live = {m["pgn_hex"]: m for m in live_msgs["items"]}
+        assert set(by_pgn_live.keys()) == {"0xF004", "0xEF00", "0xFECA", "0xFECE", "0xFEEB"}
+        assert by_pgn_live["0xFECA"]["transport"] == "bam"
+        assert by_pgn_live["0xFECA"]["da_kind"] == "global"
+        assert by_pgn_live["0xFECA"]["length"] == 20
+        assert by_pgn_live["0xFECA"]["data"] == "101112131415161718191A1B1C1D1E1F20212223"
+        assert by_pgn_live["0xFECE"]["transport"] == "rts_cts"
+        assert by_pgn_live["0xFECE"]["length"] == 20
+        assert by_pgn_live["0xFECE"]["at_ms"] == 45.0
+        assert by_pgn_live["0xFECE"]["ack_at_ms"] == 55.0
+        assert by_pgn_live["0xFEEB"]["status"] == "aborted_by_receiver"
+        assert by_pgn_live["0xFEEB"]["data"] == ""
+
+        st_dl, live_bam_detail = await c.get(
+            f"api/runs/{run_id}/can/j1939/messages/{by_pgn_live['0xFECA']['seq']}"
+        )
+        assert st_dl == 200, live_bam_detail
+        assert [f["role"] for f in live_bam_detail["frames"]] == ["bam", "dt", "dt", "dt"]
+
+        # Resume to end run so .canlog is finalized on disk
+        st_res, res_body = await c.post(
+            "api/time",
+            {"command": "resume", "id": 2, "run_id": run_id, "instance": instance},
+        )
+        assert st_res == 200, res_body
+        await ws.until(is_ended, timeout=RUN_TIMEOUT_S)
+        await ws.close()
+
+        # Query saved .canlog replay -> exact parity with live gRPC!
+        st_rep, replay_msgs = await c.get(f"api/runs/{run_id}/can/j1939/messages?direction=forward&limit=50")
+        assert st_rep == 200, replay_msgs
+        assert replay_msgs["items"] == live_msgs["items"]
+
+        st_dr, replay_bam_detail = await c.get(
+            f"api/runs/{run_id}/can/j1939/messages/{by_pgn_live['0xFECA']['seq']}"
+        )
+        assert st_dr == 200, replay_bam_detail
+        assert replay_bam_detail["message"] == live_bam_detail["message"]
+        assert replay_bam_detail["frames"] == live_bam_detail["frames"]
+
+    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
+        run_async(talk, gui)
+
+
+

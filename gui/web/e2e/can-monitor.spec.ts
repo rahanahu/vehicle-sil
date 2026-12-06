@@ -1,4 +1,6 @@
 // ライブ CAN トレース画面（/can）の E2E 試験。
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { Page, WebSocketRoute, expect, test } from './support/gui-test';
 import { CONFIGS, REPLAY_LAUNCHER, guiToken, launchGuiServer } from './support/gui-server';
 import { VIEWPORTS, findLayoutProblems } from './support/layout';
@@ -2039,6 +2041,89 @@ test('keeps local and server CAN replay search results identical across multi-pa
     });
   });
 
+  const serverJ1939Urls: string[] = [];
+  await page.route('**/api/runs/run-parity-multi/can/j1939/messages**', async (route) => {
+    const url = new URL(route.request().url());
+    serverJ1939Urls.push(url.search);
+    const pgnPrefix = (url.searchParams.get('pgn_prefix') ?? '')
+      .trim()
+      .replace(/^0[xX]/, '')
+      .toUpperCase();
+    const matching = multiPageFrames
+      .filter((f) => f.extended)
+      .map((f) => {
+        const pgn = decodePgn(f.id);
+        const pgnHex = `0x${pgn.toString(16).toUpperCase().padStart(4, '0')}`;
+        return { f, pgn, pgnHex };
+      })
+      .filter(({ pgn, pgnHex }) => {
+        if (!pgnPrefix) return true;
+        const parsed = Number.parseInt(pgnPrefix, 16);
+        if (!Number.isNaN(parsed) && pgn === parsed) return true;
+        return (
+          pgnHex.slice(2).startsWith(pgnPrefix) ||
+          pgn.toString(16).toUpperCase().startsWith(pgnPrefix)
+        );
+      });
+    const items = matching.map(({ f, pgn, pgnHex }) => {
+      const pf = (f.id >>> 16) & 0xff;
+      const ps = (f.id >>> 8) & 0xff;
+      const sa = f.id & 0xff;
+      const pdu1 = pf < 240;
+      const da = pdu1 ? ps : null;
+      return {
+        seq: f.seq,
+        first_seq: f.seq,
+        last_seq: f.seq,
+        at_ns: Math.round(f.at_ms * 1_000_000),
+        at_ms: f.at_ms,
+        started_at_ns: Math.round(f.at_ms * 1_000_000),
+        started_at_ms: f.at_ms,
+        ack_at_ns: null,
+        ack_at_ms: null,
+        network: f.network,
+        transport: 'single',
+        status: 'complete',
+        abort_reason: 0,
+        priority: (f.id >>> 26) & 0x7,
+        pgn,
+        pgn_hex: pgnHex,
+        pdu1,
+        sa,
+        sa_hex: `0x${sa.toString(16).toUpperCase().padStart(2, '0')}`,
+        da,
+        da_hex: da !== null ? `0x${da.toString(16).toUpperCase().padStart(2, '0')}` : null,
+        da_kind: !pdu1 ? 'none' : da === 0xff ? 'global' : 'specific',
+        length: f.dlc,
+        expected_length: f.dlc,
+        packets_expected: 1,
+        packets_received: 1,
+        frame_count: 1,
+        retransmit_count: 0,
+        conflicting_packets: 0,
+        data: f.data,
+      };
+    });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention: retentionMulti,
+        networks: ['CAN0'],
+        items,
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 3,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      }),
+    });
+  });
+
   const readRowIds = async () => {
     const rowEls = page.getByTestId('can-row');
     const count = await rowEls.count();
@@ -2120,19 +2205,21 @@ test('keeps local and server CAN replay search results identical across multi-pa
 
   await page.getByTestId('clear-filters').click();
   await page.getByTestId('mode-j1939').click();
-  serverFrameUrls.length = 0;
+  serverJ1939Urls.length = 0;
   await page.getByTestId('filter-j1939-pgn').fill('1F00');
-  await expect
-    .poll(() => serverFrameUrls.some((q) => q.includes('extended=true') && !q.includes('pgn=')))
-    .toBe(true);
+  await expect.poll(() => serverJ1939Urls.some((q) => q.includes('pgn_prefix=1F00'))).toBe(true);
   await expect(page.getByTestId('can-row')).toHaveCount(2);
-  expect(await readRowIds()).toEqual(localJ1939_1F00);
+  expect((await readRowIds()).map((s) => s.split(' ')[0])).toEqual(
+    localJ1939_1F00.map((s) => s.split(' ')[0]),
+  );
 
-  serverFrameUrls.length = 0;
+  serverJ1939Urls.length = 0;
   await page.getByTestId('filter-j1939-pgn').fill('01F00');
-  await expect.poll(() => serverFrameUrls.some((q) => q.includes('pgn=7936'))).toBe(true);
+  await expect.poll(() => serverJ1939Urls.some((q) => q.includes('pgn_prefix=01F00'))).toBe(true);
   await expect(page.getByTestId('can-row')).toHaveCount(1);
-  expect(await readRowIds()).toEqual(localJ1939_01F00);
+  expect((await readRowIds()).map((s) => s.split(' ')[0])).toEqual(
+    localJ1939_01F00.map((s) => s.split(' ')[0]),
+  );
 
   // --- 3. Deep recording (>8 pages) + scan_limited continuation cursor: bounded scan & honest unscanned empty state ---
   const retentionDeep = makeRetention(6_000);
@@ -2286,4 +2373,911 @@ test('keeps local and server CAN replay search results identical across multi-pa
   await expect(page.getByTestId('can-row')).toHaveCount(2);
   await expect(page.getByTestId('can-unscanned-empty')).toHaveCount(0);
   expect(await readRowIds()).toEqual(['0x123', '0x01234567']);
+});
+
+test('J1939 reconstructed trace: Wave-5 20B BAM cross-bus same-SA, PGN prefix search, BAM vs PDU2 DA filter, constituent frames & jump-to-Raw', async ({
+  page,
+}) => {
+  const retention = {
+    available: true,
+    recording: false,
+    closed: true,
+    clean_close: true,
+    max_bytes: 67_108_864,
+    retained_bytes: 8_192,
+    chunk_count: 2,
+    total_frames: 8,
+    retained_frames: 8,
+    dropped_frames: 0,
+    untimed_dropped: 0,
+    oldest_seq: 1,
+    latest_seq: 8,
+    oldest_at_ns: 1_000_000,
+    latest_at_ns: 8_000_000,
+    oldest_ms: 1.0,
+    latest_ms: 8.0,
+  };
+
+  const rawFrames = [
+    {
+      seq: 1,
+      at_ns: 1_000_000,
+      at_ms: 1.0,
+      network: 'CAN1',
+      id: 0x1cecff21,
+      id_hex: '0x1CECFF21',
+      extended: true,
+      dlc: 8,
+      data: '20140003FFCAFE00',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 7,
+        pgn: 0xec00,
+        pgn_hex: '0xEC00',
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: 0xff,
+        da_hex: '0xFF',
+        da_kind: 'global',
+        pdu1: true,
+      },
+    },
+    {
+      seq: 2,
+      at_ns: 2_000_000,
+      at_ms: 2.0,
+      network: 'CAN2',
+      id: 0x0cf00421,
+      id_hex: '0x0CF00421',
+      extended: true,
+      dlc: 8,
+      data: 'AA01020304050607',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 3,
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: null,
+        da_hex: null,
+        da_kind: 'none',
+        pdu1: false,
+      },
+    },
+    {
+      seq: 3,
+      at_ns: 3_000_000,
+      at_ms: 3.0,
+      network: 'CAN1',
+      id: 0x18ef3321,
+      id_hex: '0x18EF3321',
+      extended: true,
+      dlc: 8,
+      data: '0102030405060708',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 6,
+        pgn: 0xef00,
+        pgn_hex: '0xEF00',
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: 0x33,
+        da_hex: '0x33',
+        da_kind: 'specific',
+        pdu1: true,
+      },
+    },
+    {
+      seq: 4,
+      at_ns: 4_000_000,
+      at_ms: 4.0,
+      network: 'CAN1',
+      id: 0x1cebff21,
+      id_hex: '0x1CEBFF21',
+      extended: true,
+      dlc: 8,
+      data: '0110111213141516',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 7,
+        pgn: 0xeb00,
+        pgn_hex: '0xEB00',
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: 0xff,
+        da_hex: '0xFF',
+        da_kind: 'global',
+        pdu1: true,
+      },
+    },
+    {
+      seq: 6,
+      at_ns: 6_000_000,
+      at_ms: 6.0,
+      network: 'CAN1',
+      id: 0x1cebff21,
+      id_hex: '0x1CEBFF21',
+      extended: true,
+      dlc: 8,
+      data: '021718191A1B1C1D',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 7,
+        pgn: 0xeb00,
+        pgn_hex: '0xEB00',
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: 0xff,
+        da_hex: '0xFF',
+        da_kind: 'global',
+        pdu1: true,
+      },
+    },
+    {
+      seq: 8,
+      at_ns: 8_000_000,
+      at_ms: 8.0,
+      network: 'CAN1',
+      id: 0x1cebff21,
+      id_hex: '0x1CEBFF21',
+      extended: true,
+      dlc: 8,
+      data: '031E1F20212223FF',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 7,
+        pgn: 0xeb00,
+        pgn_hex: '0xEB00',
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: 0xff,
+        da_hex: '0xFF',
+        da_kind: 'global',
+        pdu1: true,
+      },
+    },
+  ];
+
+  const bamMessage = {
+    seq: 1,
+    first_seq: 1,
+    last_seq: 8,
+    at_ns: 8_000_000,
+    at_ms: 8.0,
+    started_at_ns: 1_000_000,
+    started_at_ms: 1.0,
+    ack_at_ns: null,
+    ack_at_ms: null,
+    network: 'CAN1',
+    transport: 'bam',
+    status: 'complete',
+    abort_reason: 0,
+    priority: 7,
+    pgn: 0xfeca,
+    pgn_hex: '0xFECA',
+    pdu1: false,
+    sa: 0x21,
+    sa_hex: '0x21',
+    da: 0xff,
+    da_hex: '0xFF',
+    da_kind: 'global',
+    length: 20,
+    expected_length: 20,
+    packets_expected: 3,
+    packets_received: 3,
+    frame_count: 4,
+    retransmit_count: 0,
+    conflicting_packets: 0,
+    data: '101112131415161718191A1B1C1D1E1F20212223',
+  };
+
+  const pdu2Message = {
+    seq: 2,
+    first_seq: 2,
+    last_seq: 2,
+    at_ns: 2_000_000,
+    at_ms: 2.0,
+    started_at_ns: 2_000_000,
+    started_at_ms: 2.0,
+    ack_at_ns: null,
+    ack_at_ms: null,
+    network: 'CAN2',
+    transport: 'single',
+    status: 'complete',
+    abort_reason: 0,
+    priority: 3,
+    pgn: 0xf004,
+    pgn_hex: '0xF004',
+    pdu1: false,
+    sa: 0x21,
+    sa_hex: '0x21',
+    da: null,
+    da_hex: null,
+    da_kind: 'none',
+    length: 8,
+    expected_length: 8,
+    packets_expected: 1,
+    packets_received: 1,
+    frame_count: 1,
+    retransmit_count: 0,
+    conflicting_packets: 0,
+    data: 'AA01020304050607',
+  };
+
+  const pdu1Message = {
+    seq: 3,
+    first_seq: 3,
+    last_seq: 3,
+    at_ns: 3_000_000,
+    at_ms: 3.0,
+    started_at_ns: 3_000_000,
+    started_at_ms: 3.0,
+    ack_at_ns: null,
+    ack_at_ms: null,
+    network: 'CAN1',
+    transport: 'single',
+    status: 'complete',
+    abort_reason: 0,
+    priority: 6,
+    pgn: 0xef00,
+    pgn_hex: '0xEF00',
+    pdu1: true,
+    sa: 0x21,
+    sa_hex: '0x21',
+    da: 0x33,
+    da_hex: '0x33',
+    da_kind: 'specific',
+    length: 8,
+    expected_length: 8,
+    packets_expected: 1,
+    packets_received: 1,
+    frame_count: 1,
+    retransmit_count: 0,
+    conflicting_packets: 0,
+    data: '0102030405060708',
+  };
+
+  const allMessages = [pdu2Message, pdu1Message, bamMessage];
+  const requestedJ1939Queries: string[] = [];
+
+  await page.route('**/api/timeline/run-wave5-bam', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        vehicle_sil_timeline: 2,
+        run_id: 'run-wave5-bam',
+        scenario: { name: 'Wave-5 BAM', status: 'passed' },
+        recorded_to_ms: 8.0,
+        can_networks: ['CAN1', 'CAN2'],
+        can_frames: [],
+        can_log: { format: 1, ...retention },
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-wave5-bam/can/summary', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        format: 1,
+        retention,
+        networks: [
+          {
+            name: 'CAN1',
+            total_frames: 7,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            dropped_from_ns: null,
+            dropped_before_ns: null,
+            dropped_from_ms: null,
+            dropped_before_ms: null,
+          },
+          {
+            name: 'CAN2',
+            total_frames: 1,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            dropped_from_ns: null,
+            dropped_before_ns: null,
+            dropped_from_ms: null,
+            dropped_before_ms: null,
+          },
+        ],
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-wave5-bam/can/buckets**', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention,
+        from_ns: 1_000_000,
+        to_ns: 8_000_000,
+        from_ms: 1.0,
+        to_ms: 8.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-wave5-bam/can/frames**', (route) => {
+    const url = new URL(route.request().url());
+    const fromMs = url.searchParams.get('from_ms');
+    const toMs = url.searchParams.get('to_ms');
+    const items = rawFrames.filter((f) => {
+      if (fromMs !== null && f.at_ms < Number(fromMs)) return false;
+      if (toMs !== null && f.at_ms > Number(toMs)) return false;
+      return true;
+    });
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention,
+        networks: ['CAN1', 'CAN2'],
+        items,
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 2,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+      }),
+    });
+  });
+  await page.route('**/api/runs/run-wave5-bam/can/j1939/messages/1', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention,
+        networks: ['CAN1', 'CAN2'],
+        found: true,
+        evicted: false,
+        partial_frames_evicted: false,
+        message: bamMessage,
+        frames: [
+          {
+            frame: rawFrames[0],
+            role: 'bam',
+            tp_seq: null,
+            retransmit: false,
+            conflicting: false,
+            bad_packet: false,
+            from_responder: false,
+            direction: 'initiator',
+          },
+          {
+            frame: rawFrames[3],
+            role: 'dt',
+            tp_seq: 1,
+            retransmit: false,
+            conflicting: false,
+            bad_packet: false,
+            from_responder: false,
+            direction: 'initiator',
+          },
+          {
+            frame: rawFrames[4],
+            role: 'dt',
+            tp_seq: 2,
+            retransmit: false,
+            conflicting: false,
+            bad_packet: false,
+            from_responder: false,
+            direction: 'initiator',
+          },
+          {
+            frame: rawFrames[5],
+            role: 'dt',
+            tp_seq: 3,
+            retransmit: false,
+            conflicting: false,
+            bad_packet: false,
+            from_responder: false,
+            direction: 'initiator',
+          },
+        ],
+      }),
+    }),
+  );
+  await page.route('**/api/runs/run-wave5-bam/can/j1939/messages?*', (route) => {
+    const url = new URL(route.request().url());
+    requestedJ1939Queries.push(url.search);
+    const pgnPrefix = (url.searchParams.get('pgn_prefix') ?? '')
+      .trim()
+      .replace(/^0[xX]/, '')
+      .toUpperCase();
+    const daKind = url.searchParams.get('da_kind');
+    const net = url.searchParams.get('network');
+    const items = allMessages.filter((m) => {
+      if (net && m.network !== net) return false;
+      if (daKind && m.da_kind !== daKind) return false;
+      if (pgnPrefix && !m.pgn_hex.slice(2).startsWith(pgnPrefix)) return false;
+      return true;
+    });
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        retention,
+        networks: ['CAN1', 'CAN2'],
+        items,
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 2,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      }),
+    });
+  });
+
+  await page.goto(`/can?timeline=api/timeline/run-wave5-bam#token=${guiToken()}`);
+  await expect(page.getByTestId('can-replay-banner')).toBeVisible();
+
+  // Raw CAN view stays completely unchanged: individual TP.CM & TP.DT frames remain visible
+  await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'raw');
+  await expect(page.getByTestId('can-row')).toHaveCount(6);
+  await expect(page.getByTestId('can-row').nth(0)).toContainText('0x1CECFF21');
+  await expect(page.getByTestId('can-row').nth(3)).toContainText('0x1CEBFF21');
+
+  // Switch to J1939 reconstructed mode -> 1 message = 1 row (3 messages, no raw TP.CM/TP.DT rows)
+  await page.getByTestId('mode-j1939').click();
+  await expect(page.getByTestId('can-trace-table')).toHaveAttribute(
+    'data-j1939-reconstructed',
+    'true',
+  );
+  await expect(page.getByTestId('can-j1939-degraded')).toHaveCount(0);
+  await expect(page.getByTestId('can-row')).toHaveCount(3);
+  await expect(page.locator('[data-testid="can-row"][data-seq="2"]')).toContainText('— (PDU2)');
+  await expect(page.locator('[data-testid="can-row"][data-seq="3"]')).toContainText('0x33');
+  await expect(page.locator('[data-testid="can-row"][data-seq="1"]')).toContainText('0xFF (BAM)');
+  await expect(page.locator('[data-testid="can-row"][data-seq="1"]')).toContainText('20 B');
+
+  // Filter Dest = global (BAM broadcast) vs none (PDU2 no-DA)
+  await page.getByTestId('filter-j1939-dest-mode').selectOption('global');
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  await expect(page.getByTestId('can-row').first()).toHaveAttribute('data-seq', '1');
+  await page.getByTestId('filter-j1939-dest-mode').selectOption('none');
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  await expect(page.getByTestId('can-row').first()).toHaveAttribute('data-seq', '2');
+  await page.getByTestId('clear-filters').click();
+  await expect(page.getByTestId('can-row')).toHaveCount(3);
+
+  // Original PGN prefix search ("FEC") -> returns ONLY 1 exact 20-byte BAM row (cross-bus same-SA isolated)
+  await page.getByTestId('filter-j1939-pgn').fill('FEC');
+  await expect
+    .poll(() => requestedJ1939Queries.some((q) => q.includes('pgn_prefix=FEC')))
+    .toBe(true);
+  await expect(page.getByTestId('can-row')).toHaveCount(1);
+  await expect(page.getByTestId('can-row').first()).toHaveAttribute('data-pgn', '0xFECA');
+  await expect(page.getByTestId('can-row').first()).toHaveAttribute('data-length', '20');
+
+  // Click BAM row -> Inspector opens with all 20 bytes + 4 chronological constituent frames
+  await page.getByTestId('can-row').first().click();
+  await expect(page.getByTestId('can-inspector')).toBeVisible();
+  await expect(page.getByTestId('inspector-j1939-payload')).toHaveText(
+    '10 11 12 13 14 15 16 17 18 19 1A 1B 1C 1D 1E 1F 20 21 22 23',
+  );
+  const constituentRows = page.getByTestId('inspector-j1939-frame-row');
+  await expect(constituentRows).toHaveCount(4);
+  await expect(constituentRows.nth(0)).toHaveAttribute('data-role', 'bam');
+  await expect(constituentRows.nth(2)).toHaveAttribute('data-seq', '6');
+
+  const shotsDir = process.env['VEHICLE_SIL_GUI_SHOTS'];
+  if (shotsDir) {
+    mkdirSync(shotsDir, { recursive: true });
+    await page.screenshot({ path: join(shotsDir, 'j1939-wave5-bam-detail.png'), fullPage: true });
+  }
+
+  // Click DT #2 (#6) -> switches to Raw CAN and selects exact raw seq #6!
+  await constituentRows.nth(2).click();
+  await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'raw');
+  await expect(page.locator('[data-testid="can-row"][data-seq="6"]')).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await expect(page.getByTestId('inspector-raw-id')).toContainText('0x1CEBFF21');
+});
+
+test.describe('J1939 reconstructed trace in English', () => {
+  test.use({ locale: 'en-US' });
+
+  test('J1939 reconstructed trace: RTS/CTS distinct ACK time, non-complete badges, mid-transfer seek, run switch, degraded modes & EN i18n', async ({
+    page,
+  }) => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 8_192,
+      chunk_count: 1,
+      total_frames: 12,
+      retained_frames: 12,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 12,
+      oldest_at_ns: 10_000_000,
+      latest_at_ns: 40_000_000,
+      oldest_ms: 10.0,
+      latest_ms: 40.0,
+    };
+
+    const rtsComplete = {
+      seq: 20,
+      first_seq: 20,
+      last_seq: 25,
+      at_ns: 22_000_000,
+      at_ms: 22.0,
+      started_at_ns: 20_000_000,
+      started_at_ms: 20.0,
+      ack_at_ns: 30_000_000,
+      ack_at_ms: 30.0,
+      network: 'CAN1',
+      transport: 'rts_cts',
+      status: 'complete',
+      abort_reason: 0,
+      priority: 7,
+      pgn: 0xfece,
+      pgn_hex: '0xFECE',
+      pdu1: false,
+      sa: 0x10,
+      sa_hex: '0x10',
+      da: 0x21,
+      da_hex: '0x21',
+      da_kind: 'specific',
+      length: 14,
+      expected_length: 14,
+      packets_expected: 2,
+      packets_received: 2,
+      frame_count: 6,
+      retransmit_count: 1,
+      conflicting_packets: 0,
+      data: '0102030405060708090A0B0C0D0E',
+    };
+    const inProgress = {
+      ...rtsComplete,
+      seq: 30,
+      first_seq: 30,
+      last_seq: 31,
+      at_ns: 32_000_000,
+      at_ms: 32.0,
+      started_at_ns: 31_000_000,
+      started_at_ms: 31.0,
+      ack_at_ns: null,
+      ack_at_ms: null,
+      status: 'in_progress',
+      length: 0,
+      expected_length: 20,
+      packets_expected: 3,
+      packets_received: 1,
+      frame_count: 2,
+      retransmit_count: 0,
+      data: '',
+    };
+    const aborted = {
+      ...inProgress,
+      seq: 40,
+      first_seq: 40,
+      last_seq: 41,
+      at_ns: 35_000_000,
+      at_ms: 35.0,
+      status: 'aborted_by_receiver',
+      abort_reason: 2,
+    };
+    const evicted = {
+      ...inProgress,
+      seq: 50,
+      first_seq: 50,
+      last_seq: 51,
+      at_ns: 38_000_000,
+      at_ms: 38.0,
+      status: 'evicted',
+      abort_reason: 0,
+      pgn: null,
+      pgn_hex: null,
+      expected_length: 0,
+      packets_expected: 0,
+    };
+
+    for (const runName of ['run-rts-en', 'run-rts-other']) {
+      await page.route(`**/api/timeline/${runName}`, (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            vehicle_sil_timeline: 2,
+            run_id: runName,
+            scenario: { name: runName, status: 'passed' },
+            recorded_to_ms: 40.0,
+            can_networks: ['CAN1'],
+            can_frames: [],
+            can_log: { format: 1, ...retention },
+          }),
+        }),
+      );
+      await page.route(`**/api/runs/${runName}/can/summary`, (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ format: 1, retention, networks: [] }),
+        }),
+      );
+      await page.route(`**/api/runs/${runName}/can/buckets**`, (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            retention,
+            from_ns: 10_000_000,
+            to_ns: 40_000_000,
+            from_ms: 10.0,
+            to_ms: 40.0,
+            buckets: [],
+            approximate: false,
+            complete: true,
+            cursor_seq: null,
+          }),
+        }),
+      );
+      await page.route(`**/api/runs/${runName}/can/j1939/messages?*`, (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            retention,
+            networks: ['CAN1'],
+            items:
+              runName === 'run-rts-en'
+                ? [rtsComplete, inProgress, aborted, evicted]
+                : [rtsComplete],
+            has_more: false,
+            scan_limited: false,
+            cursor_at_ns: null,
+            cursor_seq: null,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 1,
+            requested_evicted: false,
+            skipped_non_j1939_frames: 0,
+          }),
+        }),
+      );
+    }
+    await page.route('**/api/runs/run-rts-en/can/j1939/messages/20', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention,
+          networks: ['CAN1'],
+          found: true,
+          evicted: false,
+          partial_frames_evicted: false,
+          message: rtsComplete,
+          frames: [
+            {
+              frame: {
+                seq: 20,
+                at_ns: 20_000_000,
+                at_ms: 20.0,
+                network: 'CAN1',
+                id: 0x1cec2110,
+                id_hex: '0x1CEC2110',
+                extended: true,
+                dlc: 8,
+                data: '100E0002FFCEFE00',
+                rtr: false,
+                fd: false,
+                j1939: null,
+              },
+              role: 'rts',
+              tp_seq: null,
+              retransmit: false,
+              conflicting: false,
+              bad_packet: false,
+              from_responder: false,
+              direction: 'initiator',
+            },
+            {
+              frame: {
+                seq: 21,
+                at_ns: 21_000_000,
+                at_ms: 21.0,
+                network: 'CAN1',
+                id: 0x1cec1021,
+                id_hex: '0x1CEC1021',
+                extended: true,
+                dlc: 8,
+                data: '110201FFFFCEFE00',
+                rtr: false,
+                fd: false,
+                j1939: null,
+              },
+              role: 'cts',
+              tp_seq: null,
+              retransmit: false,
+              conflicting: false,
+              bad_packet: false,
+              from_responder: true,
+              direction: 'responder',
+            },
+            {
+              frame: {
+                seq: 23,
+                at_ns: 22_000_000,
+                at_ms: 22.0,
+                network: 'CAN1',
+                id: 0x1ceb2110,
+                id_hex: '0x1CEB2110',
+                extended: true,
+                dlc: 8,
+                data: '0101020304050607',
+                rtr: false,
+                fd: false,
+                j1939: null,
+              },
+              role: 'dt',
+              tp_seq: 1,
+              retransmit: true,
+              conflicting: false,
+              bad_packet: false,
+              from_responder: false,
+              direction: 'initiator',
+            },
+            {
+              frame: {
+                seq: 25,
+                at_ns: 30_000_000,
+                at_ms: 30.0,
+                network: 'CAN1',
+                id: 0x1cec1021,
+                id_hex: '0x1CEC1021',
+                extended: true,
+                dlc: 8,
+                data: '130E0002FFCEFE00',
+                rtr: false,
+                fd: false,
+                j1939: null,
+              },
+              role: 'eom_ack',
+              tp_seq: null,
+              retransmit: false,
+              conflicting: false,
+              bad_packet: false,
+              from_responder: true,
+              direction: 'responder',
+            },
+          ],
+        }),
+      }),
+    );
+    await page.route('**/api/runs/run-rts-en/can/j1939/messages/40', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention,
+          networks: ['CAN1'],
+          found: true,
+          evicted: false,
+          partial_frames_evicted: false,
+          message: aborted,
+          frames: [],
+        }),
+      }),
+    );
+    await page.route('**/api/runs/run-rts-en/can/j1939/messages/50', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention,
+          networks: ['CAN1'],
+          found: false,
+          evicted: true,
+          partial_frames_evicted: true,
+          message: null,
+          frames: [],
+        }),
+      }),
+    );
+
+    // Open English locale directly with mid-transfer ?at=21&mode=j1939 seek
+    await page.goto(`/can?timeline=api/timeline/run-rts-en&at=21&mode=j1939#token=${guiToken()}`);
+    await expect(page.getByTestId('can-replay-banner')).toBeVisible();
+    await expect(page.getByTestId('can-row')).toHaveCount(4);
+
+    // Mid-transfer seek highlights/selects RTS/CTS #20 and shows distinct Message time vs ACK time in English (0 Japanese!)
+    await expect(page.getByTestId('can-inspector')).toBeVisible();
+    await expect(page.getByTestId('inspector-da')).toHaveText('0x21 (Specific / RTS/CTS)');
+    await expect(page.getByTestId('inspector-j1939-time')).toHaveText('22.000');
+    await expect(page.getByTestId('inspector-j1939-ack-time')).toHaveText('30.000');
+    await expect(page.getByTestId('inspector-j1939-frame-row').nth(1)).toHaveAttribute(
+      'data-direction',
+      'responder',
+    );
+    await expect(page.getByTestId('inspector-j1939-frame-row').nth(2)).toHaveAttribute(
+      'data-retransmit',
+      'true',
+    );
+    const enPageText = await page.locator('app-can-page').innerText();
+    expect(enPageText).not.toMatch(/[\u3040-\u30FF\u4E00-\u9FFF]/);
+
+    const shotsDir = process.env['VEHICLE_SIL_GUI_SHOTS'];
+    if (shotsDir) {
+      mkdirSync(shotsDir, { recursive: true });
+      await page.screenshot({ path: join(shotsDir, 'j1939-rts-ack-en.png'), fullPage: true });
+    }
+
+    // Inspect aborted row -> shows incomplete note + abort reason, never fake payload
+    await page.locator('[data-testid="can-row"][data-seq="40"]').click();
+    await expect(page.getByTestId('inspector-j1939-incomplete-note')).toBeVisible();
+    await expect(page.getByTestId('inspector-j1939-abort-reason')).toContainText(
+      'Lack of resources',
+    );
+    await expect(page.getByTestId('inspector-j1939-payload')).toHaveCount(0);
+
+    // Inspect evicted row -> shows evicted notice
+    await page.locator('[data-testid="can-row"][data-seq="50"]').click();
+    await expect(page.getByTestId('inspector-j1939-evicted')).toBeVisible();
+
+    // Switching run resets inspector selection cleanly
+    await page.goto(`/can?timeline=api/timeline/run-rts-other&mode=j1939#token=${guiToken()}`);
+    await expect(page.getByTestId('can-row')).toHaveCount(1);
+    await expect(page.getByTestId('can-inspector')).toHaveCount(0);
+
+    // Degraded mode: local inline .timeline.json file upload shows clear banner in English + 1-click Raw switch
+    await page.getByTestId('can-file-input').setInputFiles({
+      name: 'inline-legacy.timeline.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          vehicle_sil_timeline: 2,
+          recorded_to_ms: 10,
+          can_networks: ['CAN1'],
+          can_frames: [
+            {
+              seq: 1,
+              at_ms: 10,
+              network: 'CAN1',
+              id: 0x0cf00421,
+              extended: true,
+              dlc: 8,
+              data: '0102030405060708',
+            },
+          ],
+        }),
+        'utf8',
+      ),
+    });
+    await expect(page.getByTestId('can-j1939-degraded')).toHaveAttribute(
+      'data-degraded-reason',
+      'inline-timeline',
+    );
+    const degradedText = await page.getByTestId('can-j1939-degraded').innerText();
+    expect(degradedText).not.toMatch(/[\u3040-\u30FF\u4E00-\u9FFF]/);
+    await page.getByTestId('can-j1939-degraded-raw-btn').click();
+    await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'raw');
+    await expect(page.getByTestId('can-j1939-degraded')).toHaveCount(0);
+  });
 });

@@ -48,6 +48,8 @@ from vehicle_sil_control.grpc_helpers import (
     build_can_filter_proto as _build_can_filter_proto,
     can_buckets_from_proto as _can_buckets_from_proto,
     can_frames_from_proto as _can_frames_from_proto,
+    can_j1939_message_detail_from_proto as _can_j1939_message_detail_from_proto,
+    can_j1939_messages_from_proto as _can_j1939_messages_from_proto,
     can_latest_from_proto as _can_latest_from_proto,
     can_summary_from_proto as _can_summary_from_proto,
     check_loopback_address as check_address,
@@ -405,6 +407,111 @@ class GrpcSource:
         req = req_cls(max_keys=max_keys)
         reply = await self._unary(method, req, timeout_s, unimplemented=None)
         return None if reply is None else _can_latest_from_proto(reply)
+
+    async def query_can_j1939_messages(
+        self,
+        *,
+        networks: list[str] | None = None,
+        pgns: list[int] | None = None,
+        pgn_prefix: str | None = None,
+        sas: list[int] | None = None,
+        das: list[int] | None = None,
+        da_kind: str | None = None,
+        transports: list[str] | None = None,
+        statuses: list[str] | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        direction: str = "forward",
+        after_at_ns: int | None = None,
+        after_seq: int | None = None,
+        before_at_ns: int | None = None,
+        before_seq: int | None = None,
+        limit: int = 500,
+        scan_limit_chunks: int | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Query reconstructed 1-message=1-row J1939 messages from the live CAN ring, or None if unsupported."""
+        method = getattr(self._stub, "QueryCanJ1939Messages", None)
+        req_cls = getattr(self._pb, "QueryCanJ1939MessagesRequest", None)
+        flt_cls = getattr(self._pb, "CanJ1939MessageFilter", None)
+        if method is None or req_cls is None or flt_cls is None:
+            return None
+        pb = self._pb
+        flt = flt_cls()
+        if networks:
+            flt.networks.extend(networks)
+        if pgns:
+            flt.pgns.extend(pgns)
+        if pgn_prefix:
+            flt.pgn_prefix = pgn_prefix
+        if sas:
+            flt.sas.extend(sas)
+        if das:
+            flt.das.extend(das)
+        if da_kind is not None:
+            flt.da_kind = da_kind
+        if transports:
+            tr_map = {
+                "single": pb.CAN_J1939_TRANSPORT_SINGLE,
+                "bam": pb.CAN_J1939_TRANSPORT_BAM,
+                "rts_cts": pb.CAN_J1939_TRANSPORT_RTS_CTS,
+            }
+            flt.transports.extend(tr_map[t] for t in transports if t in tr_map)
+        if statuses:
+            st_map = {
+                "complete": pb.CAN_J1939_MESSAGE_STATUS_COMPLETE,
+                "in_progress": pb.CAN_J1939_MESSAGE_STATUS_IN_PROGRESS,
+                "incomplete": pb.CAN_J1939_MESSAGE_STATUS_INCOMPLETE,
+                "aborted_by_sender": pb.CAN_J1939_MESSAGE_STATUS_ABORTED_BY_SENDER,
+                "aborted_by_receiver": pb.CAN_J1939_MESSAGE_STATUS_ABORTED_BY_RECEIVER,
+                "timed_out": pb.CAN_J1939_MESSAGE_STATUS_TIMED_OUT,
+                "replaced": pb.CAN_J1939_MESSAGE_STATUS_REPLACED,
+                "lost": pb.CAN_J1939_MESSAGE_STATUS_LOST,
+                "refused": pb.CAN_J1939_MESSAGE_STATUS_REFUSED,
+                "evicted": pb.CAN_J1939_MESSAGE_STATUS_EVICTED,
+                "orphan": pb.CAN_J1939_MESSAGE_STATUS_ORPHAN,
+            }
+            flt.statuses.extend(st_map[s] for s in statuses if s in st_map)
+        if from_ns is not None:
+            flt.from_ns = from_ns
+        if to_ns is not None:
+            flt.to_ns = to_ns
+        pb_dir = (
+            pb.CAN_SCAN_DIRECTION_BACKWARD
+            if direction == "backward"
+            else pb.CAN_SCAN_DIRECTION_FORWARD
+        )
+        wire_limit = 1 if limit == 0 else limit
+        req = req_cls(
+            filter=flt,
+            direction=pb_dir,
+            limit=wire_limit,
+            scan_limit_chunks=0 if scan_limit_chunks is None else scan_limit_chunks,
+        )
+        if after_at_ns is not None:
+            req.after_at_ns = after_at_ns
+        if after_seq is not None:
+            req.after_seq = after_seq
+        if before_at_ns is not None:
+            req.before_at_ns = before_at_ns
+        if before_seq is not None:
+            req.before_seq = before_seq
+        reply = await self._unary(method, req, timeout_s, unimplemented=None)
+        return None if reply is None else _can_j1939_messages_from_proto(reply, requested_limit=limit)
+
+    async def get_can_j1939_message_detail(
+        self,
+        *,
+        first_seq: int,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Return reconstructed J1939 message + constituent frames from the live CAN ring, or None if unsupported."""
+        method = getattr(self._stub, "GetCanJ1939MessageDetail", None)
+        req_cls = getattr(self._pb, "GetCanJ1939MessageDetailRequest", None)
+        if method is None or req_cls is None:
+            return None
+        reply = await self._unary(method, req_cls(first_seq=first_seq), timeout_s, unimplemented=None)
+        return None if reply is None else _can_j1939_message_detail_from_proto(reply)
 
     _NO_DEFAULT = object()
 

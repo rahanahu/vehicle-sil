@@ -30,6 +30,8 @@ from .can_trace import (
     CAN_LIVE_FEATURE,
     CanLimits,
     CanTraceStore,
+    parse_can_j1939_messages_params,
+    parse_can_j1939_seq_param,
     parse_can_latest_params,
     parse_can_query_params,
 )
@@ -65,7 +67,7 @@ from .run_state import (
 )
 from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
-from .source import Source
+from .source import Source, SourceError
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, Rejected, Variables
 
@@ -494,6 +496,161 @@ class RunManager:
             params=params,
             from_trace=lambda trace, provisional: trace.latest(**params, provisional_ring_log=provisional),
         )
+
+    async def _try_live_can_j1939_rpc(
+        self,
+        run: Run | None,
+        run_id: str,
+        method_name: str,
+        kwargs: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Call live Control Server J1939 RPC, separating UNIMPLEMENTED from transient/teardown failures."""
+        if (
+            run is None
+            or run.session.id != run_id
+            or run.session.staged
+            or run.session.discarded
+            or run.session.state != "running"
+        ):
+            return None, None
+        if run.variables.closed:
+            return None, "closing"
+        closing = _variables_ending(run.session)
+        source = run.variables.source
+        if source is None:
+            return (None, "closing") if closing else (None, None)
+        fn = getattr(source, method_name, None)
+        if not callable(fn):
+            return None, None
+        try:
+            result = await fn(**kwargs, timeout_s=5.0)
+        except SourceError as exc:
+            if run.variables.closed or _variables_ending(run.session) or run.session.state != "running":
+                return None, "closing"
+            if exc.kind in ("timeout", "unavailable"):
+                return None, "grpc-unavailable"
+            return None, "grpc-unavailable"
+        except Exception:
+            if run.variables.closed or _variables_ending(run.session) or run.session.state != "running":
+                return None, "closing"
+            return None, "grpc-unavailable"
+        return (result, None) if isinstance(result, dict) else (None, None)
+
+    async def _query_can_j1939_run(
+        self,
+        run_id: str,
+        *,
+        op: str,
+        rpc_method: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Routes J1939 1-message=1-row queries strictly to C++ live gRPC or cached `.canlog` (zero Python TP fallback).
+
+        Pins ``run`` and ``session`` before any ``await`` so concurrent run switches never cross-contaminate.
+        Distinguishes permanent backend non-support (`400 unsupported`) from transient gRPC / teardown windows
+        (`503 unavailable`) so clients never latch degraded mode during timeouts or run-end handoff to `.canlog`.
+        """
+        run = self._find_run_by_id(run_id)
+        session = run.session if run is not None else None
+        live, transient_reason = await self._try_live_can_j1939_rpc(run, run_id, rpc_method, params)
+        if live is not None:
+            return live
+        try:
+            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, op, **params)
+        except CanLogError as exc:
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
+        if disk is not None:
+            return disk
+        if session is not None and session.state != "running" and session.timeline_url is not None:
+            try:
+                disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, op, **params)
+            except CanLogError as exc:
+                raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
+            if disk is not None:
+                return disk
+        if session is not None:
+            if session.state == "running":
+                closing = run is not None and (run.variables.closed or _variables_ending(session))
+                if transient_reason is not None or closing:
+                    reason = "closing" if closing else (transient_reason or "grpc-unavailable")
+                    raise Refused(
+                        503,
+                        "unavailable",
+                        f"J1939 message reconstruction is temporarily unavailable for run {run_id!r}",
+                        {"run_id": run_id, "reason": reason},
+                    )
+                reason = (
+                    "grpc-connecting"
+                    if (
+                        session.can_trace.ring_log_backed
+                        and run is not None
+                        and run.variables.source is None
+                        and self._variables_enabled
+                        and run.variables.state == "connecting"
+                    )
+                    else "unsupported-backend"
+                )
+                raise Refused(
+                    400,
+                    "unsupported",
+                    f"J1939 message reconstruction is unavailable for live run {run_id!r}: "
+                    "requires a launcher Control Server supporting QueryCanJ1939Messages",
+                    {"run_id": run_id, "reason": reason},
+                )
+            raise Refused(
+                400,
+                "unsupported",
+                f"J1939 message reconstruction is unavailable for run {run_id!r}: no .canlog sidecar is available",
+                {"run_id": run_id, "reason": "no-can-log"},
+            )
+        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
+        if tl_entry is not None:
+            raise Refused(
+                400,
+                "unsupported",
+                f"J1939 message reconstruction is unavailable for run {run_id!r}: "
+                "inline timeline recordings have no .canlog sidecar",
+                {"run_id": run_id, "reason": "inline-timeline"},
+            )
+        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+
+    async def query_can_j1939_messages(self, run_id: str, raw_query: Any) -> dict[str, Any]:
+        """Queries reconstructed 1-message=1-row J1939 messages for ``run_id`` (live gRPC -> .canlog; no Python TP)."""
+        if not run_id:
+            raise Refused(400, "invalid-field", "run_id must be a non-empty string")
+        try:
+            params = parse_can_j1939_messages_params(raw_query)
+        except ValueError as exc:
+            raise Refused(400, "invalid-field", str(exc)) from None
+        return await self._query_can_j1939_run(
+            run_id,
+            op="j1939_messages",
+            rpc_method="query_can_j1939_messages",
+            params=params,
+        )
+
+    async def get_can_j1939_message_detail(self, run_id: str, raw_seq: str) -> dict[str, Any]:
+        """Returns reconstructed J1939 message + chronological constituent frames for ``(run_id, seq)``."""
+        if not run_id:
+            raise Refused(400, "invalid-field", "run_id must be a non-empty string")
+        try:
+            first_seq = parse_can_j1939_seq_param(raw_seq)
+        except ValueError as exc:
+            raise Refused(400, "invalid-field", str(exc)) from None
+        result = await self._query_can_j1939_run(
+            run_id,
+            op="j1939_message_detail",
+            rpc_method="get_can_j1939_message_detail",
+            params={"first_seq": first_seq},
+        )
+        if not result.get("found") and not result.get("evicted"):
+            raise Refused(
+                404,
+                "not-found",
+                f"no reconstructed J1939 message found at seq {first_seq} for run {run_id!r}",
+                {"run_id": run_id, "seq": first_seq},
+            )
+        return result
 
     # ------------------------------------------------------------ prepare, start, stop, time, write
 
