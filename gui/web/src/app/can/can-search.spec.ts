@@ -1,0 +1,399 @@
+import {
+  CAN_FLAG_EXTENDED,
+  CanJ1939MessageItem,
+  createLazyCanFrame,
+  decodeJ1939Id,
+} from '@vehicle-sil/gui-client';
+import {
+  CanSearchCriteria,
+  buildCanFrameMatcher,
+  buildCanJ1939QueryPlan,
+  buildCanServerQueryPlan,
+  buildSearchCriteriaKey,
+  filterReconstructedJ1939Messages,
+  findNearestJ1939MessageMatch,
+  hasActiveCanFilters,
+  matchesDataOrText,
+  matchesJ1939MessageDataOrText,
+  matchesJ1939Pgn,
+  matchesRawCanId,
+} from './can-search';
+
+function baseCriteria(overrides: Partial<CanSearchCriteria> = {}): CanSearchCriteria {
+  return {
+    mode: 'raw',
+    bus: '',
+    format: 'all',
+    canId: '',
+    j1939Src: '',
+    j1939DestMode: 'all',
+    j1939DestAddr: '',
+    j1939Pgn: '',
+    data: '',
+    ...overrides,
+  };
+}
+
+function makeFrame(
+  id: number,
+  extended: boolean,
+  options: { network?: string; dataHex?: string; seq?: number } = {},
+) {
+  return createLazyCanFrame(
+    {
+      seq: options.seq ?? 1,
+      atMs: 10,
+      deltaMs: null,
+      netIdx: 0,
+      id,
+      flags: extended ? CAN_FLAG_EXTENDED : 0,
+      dlc: Math.floor((options.dataHex ?? '1122').length / 2),
+      dataHex: options.dataHex ?? '1122',
+    },
+    [options.network ?? 'CAN0'],
+  );
+}
+
+function makeJ1939Message(overrides: Partial<CanJ1939MessageItem> = {}): CanJ1939MessageItem {
+  return {
+    seq: 1,
+    at_ns: 10_000_000,
+    at_ms: 10,
+    started_at_ns: 10_000_000,
+    started_at_ms: 10,
+    ack_at_ns: null,
+    ack_at_ms: null,
+    network: 'CAN1',
+    pgn: 0xf004,
+    pgn_hex: '0xF004',
+    sa: 0x00,
+    sa_hex: '0x00',
+    da: null,
+    da_hex: null,
+    da_kind: 'none',
+    priority: 3,
+    pdu1: false,
+    transport: 'single',
+    status: 'complete',
+    abort_reason: 0,
+    length: 8,
+    expected_length: 8,
+    data: '1122334455667788',
+    first_seq: 1,
+    last_seq: 1,
+    frame_count: 1,
+    packets_expected: 0,
+    packets_received: 0,
+    retransmit_count: 0,
+    conflicting_packets: 0,
+    ...overrides,
+  };
+}
+
+describe('can-search', () => {
+  describe('matchesRawCanId', () => {
+    it('matches empty/whitespace queries and rejects non-hex queries', () => {
+      const frame = makeFrame(0x123, false);
+      expect(matchesRawCanId(frame, '')).toBe(true);
+      expect(matchesRawCanId(frame, '   ')).toBe(true);
+      expect(matchesRawCanId(frame, 'XYZ')).toBe(false);
+    });
+
+    it('supports exact numeric, padded prefix, and unpadded prefix matching', () => {
+      const std = makeFrame(0x123, false);
+      const extWithZero = makeFrame(0x01234567, true);
+      const extWithDoubleZero = makeFrame(0x00123456, true);
+
+      expect(matchesRawCanId(std, '0x123')).toBe(true);
+      expect(matchesRawCanId(std, '0123')).toBe(true);
+      expect(matchesRawCanId(std, '12')).toBe(true);
+      expect(matchesRawCanId(extWithZero, '123')).toBe(true);
+      expect(matchesRawCanId(extWithZero, '0123')).toBe(true);
+      expect(matchesRawCanId(extWithZero, '00123')).toBe(false);
+      expect(matchesRawCanId(extWithDoubleZero, '00123')).toBe(true);
+      expect(matchesRawCanId(extWithDoubleZero, '0123')).toBe(false);
+    });
+  });
+
+  describe('matchesJ1939Pgn', () => {
+    it('matches exact numeric, padded 4/5-digit prefix, and unpadded prefix', () => {
+      const decoded = decodeJ1939Id(0x0df00400); // PGN 0x1F004
+      expect(decoded.pgn).toBe(0x1f004);
+      expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '')).toBe(true);
+      expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '1F00')).toBe(true);
+      expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '0x1f004')).toBe(true);
+      expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '01F00')).toBe(false);
+      expect(matchesJ1939Pgn(0x00ee, '0x00EE', '00EE')).toBe(true);
+      expect(matchesJ1939Pgn(0x00ee, '0x00EE', 'EE')).toBe(true);
+      expect(matchesJ1939Pgn(0x00ee, '0x00EE', 'ZZ')).toBe(false);
+    });
+  });
+
+  describe('matchesDataOrText & matchesJ1939MessageDataOrText', () => {
+    it('matches raw frame hex, spaced hex, bus, idHex, and J1939 fields when in j1939 mode', () => {
+      const frame = makeFrame(0x18ea2110, true, { network: 'CAN1', dataHex: 'AABBCCDD' });
+      expect(matchesDataOrText(frame, '', 'raw')).toBe(true);
+      expect(matchesDataOrText(frame, 'aabb', 'raw')).toBe(true);
+      expect(matchesDataOrText(frame, 'AA BB', 'raw')).toBe(true);
+      expect(matchesDataOrText(frame, 'can1', 'raw')).toBe(true);
+      expect(matchesDataOrText(frame, '0x18ea', 'raw')).toBe(true);
+      expect(matchesDataOrText(frame, '0xEA00', 'raw')).toBe(false);
+      expect(matchesDataOrText(frame, '0xEA00', 'j1939')).toBe(true);
+      expect(matchesDataOrText(frame, '0x21', 'j1939')).toBe(true);
+      expect(matchesDataOrText(frame, '0x10', 'j1939')).toBe(true);
+      expect(matchesDataOrText(frame, 'nomatch', 'j1939')).toBe(false);
+    });
+
+    it('matches reconstructed J1939 message payload, metadata, transport, and status', () => {
+      const msg = makeJ1939Message({
+        network: 'CAN2',
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        sa: 0x10,
+        sa_hex: '0x10',
+        da: 0x21,
+        da_hex: '0x21',
+        da_kind: 'specific',
+        transport: 'rts_cts',
+        status: 'timed_out',
+        data: 'DEADBEEF',
+      });
+      expect(matchesJ1939MessageDataOrText(msg, '')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, 'dead')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, 'DE AD')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, 'can2')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, '0xfeca')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, '0x10')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, '0x21')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, 'rts_cts')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, 'timed_out')).toBe(true);
+      expect(matchesJ1939MessageDataOrText(msg, 'bam')).toBe(false);
+    });
+  });
+
+  describe('buildCanServerQueryPlan', () => {
+    it('emits non-excluding server params in Raw mode and flags client-only / unsatisfiable queries', () => {
+      expect(
+        buildCanServerQueryPlan(baseCriteria({ bus: 'CAN1', format: 'std', canId: '123' })),
+      ).toEqual({
+        params: { networks: ['CAN1'], extended: false, can_ids: [0x123] },
+        hasClientOnlyFilter: false,
+        unsatisfiable: false,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: '12' }))).toEqual({
+        params: { extended: false },
+        hasClientOnlyFilter: true,
+        unsatisfiable: false,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ canId: '0123' }))).toEqual({
+        params: {},
+        hasClientOnlyFilter: true,
+        unsatisfiable: false,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ canId: '01234567' }))).toEqual({
+        params: { can_ids: [0x01234567] },
+        hasClientOnlyFilter: false,
+        unsatisfiable: false,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ canId: '01234567', data: 'AA' }))).toEqual({
+        params: { can_ids: [0x01234567] },
+        hasClientOnlyFilter: true,
+        unsatisfiable: false,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: '800' }))).toEqual({
+        params: { extended: false },
+        hasClientOnlyFilter: false,
+        unsatisfiable: true,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ canId: '20000000' })).unsatisfiable).toBe(true);
+      expect(buildCanServerQueryPlan(baseCriteria({ canId: '123456789' })).unsatisfiable).toBe(
+        true,
+      );
+    });
+
+    it('emits non-excluding server params in J1939 mode for SA, DA, and PGN', () => {
+      expect(
+        buildCanServerQueryPlan(
+          baseCriteria({
+            mode: 'j1939',
+            j1939Src: '0x10',
+            j1939DestMode: 'specific',
+            j1939DestAddr: '0x21',
+            j1939Pgn: 'F004',
+          }),
+        ),
+      ).toEqual({
+        params: { extended: true, sas: [0x10], da_kind: 'specific', das: [0x21], pgns: [0xf004] },
+        hasClientOnlyFilter: false,
+        unsatisfiable: false,
+      });
+
+      // Ambiguous 4-digit PGN starting with 1..3 stays client-side
+      expect(buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: '1F00' }))).toEqual({
+        params: { extended: true },
+        hasClientOnlyFilter: true,
+        unsatisfiable: false,
+      });
+
+      // Invalid SA / DA / out-of-range PGN mark unsatisfiable
+      expect(
+        buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Src: '100' })).unsatisfiable,
+      ).toBe(true);
+      expect(
+        buildCanServerQueryPlan(
+          baseCriteria({ mode: 'j1939', j1939DestMode: 'specific', j1939DestAddr: 'FF' }),
+        ).unsatisfiable,
+      ).toBe(true);
+      expect(
+        buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: '40000' })).unsatisfiable,
+      ).toBe(true);
+    });
+  });
+
+  describe('buildCanJ1939QueryPlan', () => {
+    it('forwards pgn_prefix directly and flags data as client-only', () => {
+      expect(
+        buildCanJ1939QueryPlan(
+          baseCriteria({
+            mode: 'j1939',
+            bus: 'CAN1',
+            j1939Src: '0x21',
+            j1939DestMode: 'specific',
+            j1939DestAddr: '0x10',
+            j1939Pgn: '1F00',
+            data: 'AABB',
+          }),
+        ),
+      ).toEqual({
+        params: {
+          networks: ['CAN1'],
+          sas: [0x21],
+          da_kind: 'specific',
+          das: [0x10],
+          pgn_prefix: '1F00',
+        },
+        hasClientOnlyFilter: true,
+        unsatisfiable: false,
+      });
+
+      expect(
+        buildCanJ1939QueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: '0x1F004' })).params
+          .pgn_prefix,
+      ).toBe('0x1F004');
+      expect(
+        buildCanJ1939QueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: '40000' })).unsatisfiable,
+      ).toBe(true);
+      expect(
+        buildCanJ1939QueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: 'GGGG' })).unsatisfiable,
+      ).toBe(true);
+    });
+  });
+
+  describe('buildCanFrameMatcher, hasActiveCanFilters, buildSearchCriteriaKey', () => {
+    it('filters Raw and J1939 frames accurately', () => {
+      const stdFrame = makeFrame(0x123, false, { network: 'CAN0', dataHex: '1122' });
+      const j1939Specific = makeFrame(0x18ea2110, true, { network: 'CAN1', dataHex: 'AABB' });
+      const j1939Global = makeFrame(0x18eaff10, true, { network: 'CAN1', dataHex: 'CCDD' });
+      const j1939Pdu2 = makeFrame(0x0cf00400, true, { network: 'CAN0', dataHex: 'EEFF' });
+
+      const rawMatcher = buildCanFrameMatcher(
+        baseCriteria({ mode: 'raw', bus: 'CAN0', format: 'std', canId: '123', data: '11 22' }),
+      );
+      expect(rawMatcher(stdFrame)).toBe(true);
+      expect(rawMatcher(j1939Pdu2)).toBe(false);
+
+      const j1939SpecificMatcher = buildCanFrameMatcher(
+        baseCriteria({
+          mode: 'j1939',
+          bus: 'CAN1',
+          j1939Src: '0x10',
+          j1939DestMode: 'specific',
+          j1939DestAddr: '0x21',
+          j1939Pgn: 'EA',
+        }),
+      );
+      expect(j1939SpecificMatcher(j1939Specific)).toBe(true);
+      expect(j1939SpecificMatcher(j1939Global)).toBe(false);
+      expect(j1939SpecificMatcher(stdFrame)).toBe(false);
+
+      const j1939GlobalMatcher = buildCanFrameMatcher(
+        baseCriteria({ mode: 'j1939', j1939DestMode: 'global' }),
+      );
+      expect(j1939GlobalMatcher(j1939Global)).toBe(true);
+      expect(j1939GlobalMatcher(j1939Specific)).toBe(false);
+
+      const j1939NoneMatcher = buildCanFrameMatcher(
+        baseCriteria({ mode: 'j1939', j1939DestMode: 'none', j1939Pgn: 'F004' }),
+      );
+      expect(j1939NoneMatcher(j1939Pdu2)).toBe(true);
+      expect(j1939NoneMatcher(j1939Global)).toBe(false);
+    });
+
+    it('detects active filters and normalizes criteria keys per mode', () => {
+      expect(hasActiveCanFilters(baseCriteria())).toBe(false);
+      expect(hasActiveCanFilters(baseCriteria({ format: 'ext' }))).toBe(true);
+      expect(hasActiveCanFilters(baseCriteria({ mode: 'j1939', format: 'ext' }))).toBe(false);
+      expect(hasActiveCanFilters(baseCriteria({ mode: 'j1939', j1939Pgn: 'F004' }))).toBe(true);
+
+      expect(buildSearchCriteriaKey(baseCriteria({ mode: 'raw', canId: ' 0x1a ' }))).toBe(
+        buildSearchCriteriaKey(baseCriteria({ mode: 'raw', canId: '0X1A', j1939Pgn: 'F004' })),
+      );
+      expect(
+        buildSearchCriteriaKey(
+          baseCriteria({ mode: 'j1939', j1939DestMode: 'global', j1939DestAddr: '0x21' }),
+        ),
+      ).toBe(
+        buildSearchCriteriaKey(
+          baseCriteria({ mode: 'j1939', j1939DestMode: 'global', j1939DestAddr: '0x99' }),
+        ),
+      );
+    });
+  });
+
+  describe('filterReconstructedJ1939Messages & findNearestJ1939MessageMatch', () => {
+    it('filters reconstructed messages by params and optional predicate', () => {
+      const m1 = makeJ1939Message({
+        seq: 1,
+        network: 'CAN1',
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x00,
+      });
+      const m2 = makeJ1939Message({
+        seq: 2,
+        network: 'CAN1',
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        sa: 0x10,
+        sa_hex: '0x10',
+        da: 0x21,
+        da_hex: '0x21',
+        da_kind: 'specific',
+        data: 'CAFE',
+      });
+      const list = [m1, m2];
+      expect(filterReconstructedJ1939Messages(list, {})).toBe(list);
+      expect(
+        filterReconstructedJ1939Messages(
+          list,
+          { networks: ['CAN1'], sas: [0x10], da_kind: 'specific', das: [0x21], pgn_prefix: 'FEC' },
+          (msg) => matchesJ1939MessageDataOrText(msg, 'CAFE'),
+        ),
+      ).toEqual([m2]);
+    });
+
+    it('finds nearest reconstructed message and includes ties at identical timestamps', () => {
+      const messages = [
+        makeJ1939Message({ seq: 10, at_ms: 5 }),
+        makeJ1939Message({ seq: 11, at_ms: 12 }),
+        makeJ1939Message({ seq: 12, at_ms: 12 }),
+        makeJ1939Message({ seq: 13, at_ms: 25 }),
+      ];
+      expect(findNearestJ1939MessageMatch([], 10)).toBeNull();
+      expect(findNearestJ1939MessageMatch(messages, null)).toBeNull();
+      const match = findNearestJ1939MessageMatch(messages, 11.5);
+      expect(match?.primaryIndex).toBe(1);
+      expect([...(match?.nearestSeqs ?? [])]).toEqual([11, 12]);
+    });
+  });
+});

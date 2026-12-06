@@ -6361,4 +6361,532 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     expect(allById('inspector-j1939-frame-row')).toHaveLength(1);
     expect(byId('inspector-j1939-frame-row')?.getAttribute('data-role')).toBe('eom_ack');
   });
+
+  it('clears raw-seq scroll intent when jumpToSeq completes with 0 rows so later ?at= Raw focus recovery works', async () => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 8192,
+      chunk_count: 1,
+      total_frames: 500,
+      retained_frames: 500,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 500,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 50_000_000,
+      oldest_ms: 1,
+      latest_ms: 50,
+    };
+    const rtsMsg = {
+      seq: 10,
+      first_seq: 490,
+      last_seq: 492,
+      at_ns: 10_000_000,
+      at_ms: 10,
+      started_at_ns: 9_000_000,
+      started_at_ms: 9,
+      ack_at_ns: 11_000_000,
+      ack_at_ms: 11,
+      network: 'CAN1',
+      transport: 'rts_cts',
+      status: 'complete',
+      abort_reason: 0,
+      priority: 6,
+      pgn: 0xfece,
+      pgn_hex: '0xFECE',
+      pdu1: false,
+      sa: 0x10,
+      sa_hex: '0x10',
+      da: 0x21,
+      da_hex: '0x21',
+      da_kind: 'specific',
+      length: 4,
+      expected_length: 4,
+      packets_expected: 1,
+      packets_received: 1,
+      frame_count: 1,
+      retransmit_count: 0,
+      conflicting_packets: 0,
+      data: '01020304',
+    };
+
+    queryParams$.next(
+      convertToParamMap({ timeline: 'api/timeline/run-empty-jump', mode: 'j1939', at: '10' }),
+    );
+    await settle();
+
+    httpMock.expectOne('api/timeline/run-empty-jump').flush(
+      JSON.stringify({
+        vehicle_sil_timeline: 2,
+        run_id: 'run-empty-jump',
+        scenario: { name: 'Empty Jump', status: 'passed' },
+        recorded_to_ms: 50,
+        can_networks: ['CAN1'],
+        can_frames: [],
+        can_log: { format: 1, ...retention },
+      }),
+    );
+    await settle();
+
+    httpMock.expectOne('api/runs/run-empty-jump/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [],
+    });
+    await settle();
+
+    for (const r of httpMock.match((req) =>
+      req.url.startsWith('api/runs/run-empty-jump/can/buckets'),
+    )) {
+      r.flush({
+        retention,
+        from_ns: 1_000_000,
+        to_ns: 50_000_000,
+        from_ms: 1,
+        to_ms: 50,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    const j1939Init = httpMock.match((req) =>
+      req.url.startsWith('api/runs/run-empty-jump/can/j1939/messages?'),
+    );
+    expect(j1939Init.length).toBeGreaterThan(0);
+    for (const r of j1939Init) {
+      r.flush({
+        retention,
+        networks: ['CAN1'],
+        items: r.request.url.includes('direction=forward') ? [rtsMsg] : [],
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+    for (const r of httpMock.match((req) =>
+      req.url.startsWith('api/runs/run-empty-jump/can/j1939/messages?'),
+    )) {
+      r.flush({
+        retention,
+        networks: ['CAN1'],
+        items: [],
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+
+    httpMock.expectOne('api/runs/run-empty-jump/can/j1939/messages/10').flush({
+      retention,
+      networks: ['CAN1'],
+      found: true,
+      evicted: false,
+      partial_frames_evicted: false,
+      message: rtsMsg,
+      frames: [
+        {
+          frame: {
+            seq: 491,
+            at_ns: 10_000_000,
+            at_ms: 10,
+            network: 'CAN1',
+            id: 0x1cec1021,
+            id_hex: '0x1CEC1021',
+            extended: true,
+            dlc: 8,
+            data: '110201FFFFCEFE00',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          role: 'cts',
+          tp_seq: null,
+          retransmit: false,
+          conflicting: false,
+          bad_packet: false,
+          from_responder: true,
+          direction: 'responder',
+        },
+      ],
+    });
+    await settle();
+
+    // Constituent-frame jump resolves with 0 rows (e.g., evicted frame) -> raw-seq intent must clear.
+    byId('inspector-j1939-frame-row')!.click();
+    await settle();
+    const jumpReqs = httpMock.match((r) => r.url.startsWith('api/runs/run-empty-jump/can/frames'));
+    expect(jumpReqs.length).toBeGreaterThan(0);
+    for (const req of jumpReqs) {
+      req.flush({
+        retention,
+        networks: ['CAN1'],
+        items: [],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: true,
+      });
+    }
+    await settle();
+    // Flush any fallback backward query from jumpToSeq when forward returned 0 rows.
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-empty-jump/can/frames'),
+    )) {
+      req.flush({
+        retention,
+        networks: ['CAN1'],
+        items: [],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: true,
+      });
+    }
+    await settle();
+
+    // Switching back to J1939 and then Raw CAN must recover ?at=10 via from_ms=10 (not stay blocked).
+    byId('mode-j1939')!.click();
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-empty-jump/can/'))) {
+      req.flush({
+        retention,
+        networks: ['CAN1'],
+        items: [rtsMsg],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 50_000_000,
+        from_ms: 1,
+        to_ms: 50,
+        approximate: false,
+        complete: true,
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+
+    byId('mode-raw')!.click();
+    await settle();
+    const recoveryReqs = httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-empty-jump/can/frames'),
+    );
+    expect(recoveryReqs.length).toBeGreaterThan(0);
+    expect(recoveryReqs.some((r) => r.request.url.includes('from_ms=10'))).toBe(true);
+  });
+
+  it('clears an interrupted raw-seq intent when switching back to J1939 and starting a new live run', async () => {
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    const makeSession = (runId: string, running: boolean, totalFrames: number) => ({
+      id: runId,
+      run_t0_ms: 0,
+      file: 'simulation.yaml',
+      speed: 'max',
+      state: running ? 'running' : 'ended',
+      phase: running ? 'running' : 'ended',
+      stop: 'none',
+      last_seq: 1,
+      last_t_ms: 50,
+      time: null,
+      last_command: null,
+      launcher_state: null,
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      timeline_url: null as string | null,
+      intent: { record_can: true, can_max_bytes: 67_108_864 },
+      check: null,
+      participants: [],
+      findings: [],
+      result: null,
+      launcher: {
+        mode: 'cold',
+        pid: 42,
+        running,
+        process_alive: running,
+        exit_code: running ? null : 0,
+        signal: null,
+        silent_s: null,
+      },
+      log: {},
+      problems: [],
+      problems_omitted: 0,
+      scenario: null,
+      can: {
+        state: running ? 'recording' : 'ended',
+        reason: null,
+        networks: ['CAN1'],
+        total_frames: totalFrames,
+        kept_frames: totalFrames,
+        oldest_seq: 1,
+        latest_seq: totalFrames,
+        ring_log_backed: true,
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+      },
+    });
+    const retention1 = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 4096,
+      chunk_count: 1,
+      total_frames: 50,
+      retained_frames: 50,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 50,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 50_000_000,
+      oldest_ms: 1,
+      latest_ms: 50,
+    };
+    const msg1 = {
+      seq: 1,
+      first_seq: 42,
+      last_seq: 42,
+      at_ns: 42_000_000,
+      at_ms: 42,
+      started_at_ns: 42_000_000,
+      started_at_ms: 42,
+      ack_at_ns: null,
+      ack_at_ms: null,
+      network: 'CAN1',
+      transport: 'single',
+      status: 'complete',
+      abort_reason: 0,
+      priority: 6,
+      pgn: 0xf004,
+      pgn_hex: '0xF004',
+      pdu1: false,
+      sa: 0x00,
+      sa_hex: '0x00',
+      da: null,
+      da_hex: null,
+      da_kind: 'none',
+      length: 8,
+      expected_length: 8,
+      packets_expected: 0,
+      packets_received: 0,
+      frame_count: 1,
+      retransmit_count: 0,
+      conflicting_packets: 0,
+      data: '1122334455667788',
+    };
+
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-int',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      session: makeSession('run-int-1', false, 50),
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: 'run-int-1', last_seq: 1 });
+    await settle();
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-int-1/can/'))) {
+      r.flush({
+        format: 1,
+        retention: retention1,
+        networks: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 50_000_000,
+        from_ms: 1,
+        to_ms: 50,
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    await settle();
+
+    byId('mode-j1939')!.click();
+    await settle();
+
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-int-1/can/buckets'))) {
+      r.flush({
+        retention: retention1,
+        from_ns: 1_000_000,
+        to_ns: 50_000_000,
+        from_ms: 1,
+        to_ms: 50,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-int-1/can/j1939/messages?'))
+      .flush({
+        retention: retention1,
+        networks: ['CAN1'],
+        items: [msg1],
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    await settle();
+
+    byId('can-row')!.click();
+    await settle();
+    httpMock.expectOne('api/runs/run-int-1/can/j1939/messages/1').flush({
+      retention: retention1,
+      networks: ['CAN1'],
+      found: true,
+      evicted: false,
+      partial_frames_evicted: false,
+      message: msg1,
+      frames: [
+        {
+          frame: {
+            seq: 42,
+            at_ns: 42_000_000,
+            at_ms: 42,
+            network: 'CAN1',
+            id: 0x0cf00400,
+            id_hex: '0x0CF00400',
+            extended: true,
+            dlc: 8,
+            data: '1122334455667788',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          role: 'single',
+          tp_seq: null,
+          retransmit: false,
+          conflicting: false,
+          bad_packet: false,
+          from_responder: false,
+          direction: 'initiator',
+        },
+      ],
+    });
+    await settle();
+
+    // Start constituent-frame jump (seq #42), leave jumpToSeq in flight, and immediately switch back to J1939.
+    byId('inspector-j1939-frame-row')!.click();
+    await settle();
+    const inFlightJump = httpMock.match((r) => r.url.startsWith('api/runs/run-int-1/can/frames'));
+    expect(inFlightJump.length).toBeGreaterThan(0);
+
+    byId('mode-j1939')!.click();
+    await settle();
+
+    // Start a brand-new live run-2 with seq #42 present in live frames.
+    const retention2 = {
+      ...retention1,
+      recording: true,
+      closed: false,
+      total_frames: 45,
+      retained_frames: 45,
+      latest_seq: 45,
+    };
+    fake.last().send({
+      type: 'session',
+      stream_seq: 3,
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      session: makeSession('run-int-2', true, 45),
+    });
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-int-2',
+      networks: ['CAN1'],
+      frames: [
+        [42, 10, 0, 0x123, 0, 2, 'AA00'],
+        [45, 20, 0, 0x456, 0, 2, 'BB11'],
+      ],
+      latest_seq: 45,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+    });
+    await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
+    await settle();
+
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-int-2/can/summary'))) {
+      r.flush({ format: 1, retention: retention2, networks: [] });
+    }
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-int-2/can/buckets'))) {
+      r.flush({
+        retention: retention2,
+        from_ns: 1_000_000,
+        to_ns: 20_000_000,
+        from_ms: 1,
+        to_ms: 20,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    for (const r of httpMock.match((req) =>
+      req.url.startsWith('api/runs/run-int-2/can/j1939/messages?'),
+    )) {
+      r.flush({
+        retention: retention2,
+        networks: ['CAN1'],
+        items: [msg1],
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+
+    // Switching to Raw CAN on run-2 must NOT let the abandoned run-1 raw-seq #42 jump hijack selection!
+    byId('mode-raw')!.click();
+    await settle();
+    expect(byId('can-inspector')).toBeNull();
+  });
 });
