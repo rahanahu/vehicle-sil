@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: MIT
+#ifdef _WIN32
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0602)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#endif
+
 #include "vehicle_sil/can_log/can_log.hpp"
 
 #include "sha256.hpp"
@@ -22,10 +29,6 @@
 #include <utility>
 
 #ifdef _WIN32
-#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0601)
-#undef _WIN32_WINNT
-#define _WIN32_WINNT 0x0601
-#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -2572,8 +2575,16 @@ std::optional<CanFileIdentity> handle_file_identity(std::intptr_t raw) noexcept
     }
     const std::uint64_t ticks = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
                                 static_cast<std::uint64_t>(info.ftLastWriteTime.dwLowDateTime);
+    // Match Python os.stat()'s 64-bit VolumeSerialNumber (FileIdInfo) on Windows 8+, falling back
+    // to 32-bit dwVolumeSerialNumber on filesystems where FileIdInfo is unavailable.
+    std::uint64_t dev = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
+    FILE_ID_INFO id_info{};
+    if (::GetFileInformationByHandleEx(h, FileIdInfo, &id_info, static_cast<DWORD>(sizeof(id_info))) != 0)
+    {
+        dev = static_cast<std::uint64_t>(id_info.VolumeSerialNumber);
+    }
     CanFileIdentity out{};
-    out.dev = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
+    out.dev = dev;
     out.ino = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) |
               static_cast<std::uint64_t>(info.nFileIndexLow);
     out.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |

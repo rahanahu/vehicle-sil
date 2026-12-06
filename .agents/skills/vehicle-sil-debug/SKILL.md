@@ -65,7 +65,7 @@ Choose recording flags deliberately:
 
 ## 3. Progressive offline timeline drill-down (`python -S`)
 
-Set `PYTHONPATH=<tools>/python` (for prebuilt tools) or `PYTHONPATH=python` (inside a repository checkout). All `timeline` subcommands use only the Python standard library.
+Set `PYTHONPATH=<tools>/python` (for prebuilt tools) or `PYTHONPATH=python` (inside a repository checkout). All `timeline` subcommands use only the Python standard library (binary `.canlog` queries lazily load `vehicle_sil_can_log_c` bundled in `<tools>/python/vehicle_sil_control/_native/`; in a repository checkout without a build yet, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`).
 
 ```sh
 # 1. Compact overview: scenario status, failures, per-variable min/max/final, faults, event & CAN counts, limits
