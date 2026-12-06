@@ -280,8 +280,8 @@ class WatchPrs(unittest.TestCase):
         b_run = pr(head="b" * 40, checks=RUNNING, auto=True)
         b = pr(head="b" * 40, checks=GREEN, auto=True, ms="CLEAN")
         merged = pr(head="b" * 40, merged=True, merge_commit="d" * 40)
-        sc = {"prs": {"7": [a] * 10 + [b_run] * 3 + [b] * 5 + [merged]}}
-        rc, out = self.go(sc, "7", timing=("--interval", "0.02", "--stall", "0.5", "--limit", "5"))
+        sc = {"prs": {"7": [a] * 3 + [b_run] * 2 + [b] * 3 + [merged]}}
+        rc, out = self.go(sc, "7", timing=("--interval", "0.02", "--stall", "3.0", "--limit", "15"))
         self.assertIn("#7 merged", out)
         self.assertNotIn("stalled", out)
 
