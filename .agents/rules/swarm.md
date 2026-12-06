@@ -7,13 +7,13 @@ description: "Apply when starting or coordinating a Swarm (/swarm) for default w
 
 Unless the user specifies otherwise, set `model` explicitly in `swarm{action:"add"}`:
 
-- **Simple / Docs / Short Lookup**: `gemini-4-hydrogen-high` (short-horizon tasks only)
-- **Default (Design / Implementation / Review / Deep Trace)**: `gemini-4-neon-high`
+- **Simple / Docs / Short Lookup / Bounded Implementation**: `gemini-4-hydrogen-high` — for short-horizon tasks, including routine, low-risk implementation that follows an existing pattern, has a clear scope, and has concrete acceptance checks. The worker implements and verifies the change.
+- **Default (Design / Other Implementation / Review / Deep Trace)**: `gemini-4-neon-high` — default for work outside the Hydrogen criteria, including deeper investigation, design decisions, and cross-component coordination.
 - **High-risk / Complex**: `gemini-4-carbon-high` — only when truly needed (e.g., C++ concurrency, object lifetime, protocol boundaries, cross-repo consistency, or when `neon-high` gets stuck)
 
 ## Rules
 - Keep `gemini-4-carbon-high` to at most **1 concurrent worker** unless the user asks for more.
-- Escalate `hydrogen-high` to `neon-high` if a task drags on or gets stuck; escalate `neon-high` to `neon-xhigh` (localized hard bug) or `carbon-high` (broad/high-risk) via `swarm{action:"model"}`.
+- Escalate `hydrogen-high` to `neon-high` if the task drags on, gets stuck, or reveals an unresolved design decision or a need to expand the agreed scope. Escalate `neon-high` to `neon-xhigh` (localized hard bug) or `carbon-high` (broad/high-risk) via `swarm{action:"model"}`.
 - Never assign two workers to edit the same file concurrently.
 - Keep progress in `swarm_pane` (`plan.json`). Do not start a `monitor` or `narrator` worker.
 - Use `@name` only when the named worker should wake up for an action. In summaries, quotations, or code spans, write the name without `@` unless you intend to wake that worker.
