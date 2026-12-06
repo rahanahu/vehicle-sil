@@ -4,8 +4,6 @@ Instructions for developers and AI agents working on `vehicle-sil`.
 
 ## What to protect
 
-Ordinary changes to tracked files (design, edits, refactors, verification, PR) need no separate approval—proceed end-to-end unless a step hits an item below or a genuine product ambiguity.
-
 Ask the owner first (or stop) before any step that would:
 - discard or overwrite someone else's work (uncommitted changes, another worktree, an unmerged branch);
 - delete or overwrite untracked local data (`.local/`, backups, VM images);
@@ -18,10 +16,16 @@ Ask the owner first (or stop) before any step that would:
 
 ## Architecture and PR boundaries
 
-- **Design and execute vertically end-to-end, not by language/layer**: trace the full contract from upstream C++ through Python/protocol to UI as one vertical slice before editing, and slice PRs (or worker ownership) by responsibility and contract rather than C++ vs Python vs TypeScript silos.
+- **Build small and keep PRs reviewable**: choose the smallest design that meets the request and `docs/` constraints; reuse what exists before adding abstractions, and stop once the request and constraints are met. For multi-layer features, prefer **small, ordered dependent PRs** (e.g., core/data layer → C ABI/SDK → RPC/UI) instead of one multi-thousand-line PR, and split responsibilities rather than growing monolithic 1,000+ line source files.
+- **Slice PRs by responsibility and contract, not by disjoint files**: each PR should ship one coherent vertical contract or ordered dependency step, never arbitrary file-only splits that distort system boundaries.
 - **Establish truth upstream instead of guessing downstream**: have the owning layer publish authoritative state rather than adding downstream heuristics, polling, or shadow state machines.
 - **Reuse existing C++ implementations for heavy data work**: keep heavy CAN-log analytics, scanning, and diffs in C++, leaving Python/GUI server to API translation, orchestration, and transport while keeping bare-Python startup paths free of eager heavy dependencies.
 - **Fix view bugs on existing state boundaries**: extend `gui/client` and Angular UI directly on existing models (`Front`, `WriteBlock`, `@vehicle-sil/gui-client`) rather than inventing shadow view-controller abstractions.
+
+## Independent challenge (Coordinator)
+
+- If the host already runs its own built-in adversarial Challenger workflow (e.g., Antigravity `/teamwork`), use it unmodified and do not overlay `run-challenge`.
+- Otherwise, for high-risk or cross-layer changes (concurrency, lifetime, parsers, ABI/wire/API contracts, quality gates), launch a fresh independent `challenger` (`.github/agents/challenger.agent.md`) per `run-challenge` (two parallel Challengers with disjoint attack surfaces when spanning distinct layers such as C++ and Python/GUI). Keep this under Coordinator ownership; skip routine/low-risk changes.
 
 ## Non-obvious domain pitfalls
 
@@ -36,4 +40,5 @@ Ask the owner first (or stop) before any step that would:
 Run `--help` on any script in `scripts/` for usage:
 - `scripts/verify.py`, `scripts/verify-python.py`, `scripts/verify-gui.py`, `scripts/verify-web.py`
 - `scripts/check-docs.py`, `scripts/check-commits.py`, `scripts/check-repo-rules.py`
+- **Risk-based verification and PR reporting**: choose checks by risk per [Choose the verification by risk](docs/code-map-testing.md#choose-the-verification-by-risk) (use `scripts/hotspots.py` on large/busy files when helpful). Keep PR descriptions concise for human reviewers reading Git alone (no `.local/` terms) and end task reports and PR descriptions with `Verified:` / `Not run:` lines.
 - **PR CI watching**: Use `python3 scripts/watch-prs.py <PR>` as a background command (do not use `gh pr checks --watch`, which spams output and exhausts GitHub API quota).
