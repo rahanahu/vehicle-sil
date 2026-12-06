@@ -277,11 +277,14 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
         return all([
             s.run([python, "-S", "-c",
                    "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, "
-                   "vehicle_sil_control.can_export, vehicle_sil_control._native_can_log; "
+                   "vehicle_sil_control.can_export, vehicle_sil_control._native_can_log, "
+                   "vehicle_sil_control.can_codec, vehicle_sil_control.dbc_convert, vehicle_sil_control.codec_yaml; "
                    "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
                    "Timeline, TimelineError, decode_j1939_id, diff_timelines, "
+                   "CanCodecRegistry, CanCodecError, CanCodecConflictError, CanCodecDbcError, dbc_to_codec_json, "
                    "SimTime, ms, ns, s, check_config, CheckResult; "
-                   "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules; "
+                   "assert 'grpc' not in sys.modules and 'yaml' not in sys.modules "
+                   "and 'vehicle_sil_control.client' not in sys.modules; "
                    "print('stdlib-only ok')"]),
             s.run([python, "-c", "import vehicle_sil_control as c; c.Control; print('imported', c.__name__)"]),
             s.run([python, "-c",
@@ -291,6 +294,8 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             s.run([python, "-m", "unittest", "-v", "test_sim_time_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_serve_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_timeline_unit"], cwd=ROOT / "tests" / "control_server"),
+            s.run([python, "-S", "-m", "unittest", "-v", "test_dbc_convert_unit"], cwd=ROOT / "tests" / "can_log"),
+            s.run([python, "-m", "unittest", "-v", "test_codec_yaml_unit"], cwd=ROOT / "tests" / "can_log"),
             s.run([python, "-S", "-m", "vehicle_sil_control", "--help"]),
             s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "--help"]),
             s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "export", "--help"]),

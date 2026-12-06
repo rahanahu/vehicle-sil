@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: MIT
+"""Stdlib-only (`python -S` safe) end-to-end unit tests for `vehicle_sil_control.can_codec`."""
+from __future__ import annotations
+
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import vehicle_sil_control
+from vehicle_sil_control import (
+    CanCodecConflictError,
+    CanCodecDbcError,
+    CanCodecError,
+    CanCodecNotFoundError,
+    CanCodecRegistry,
+)
+
+
+class TestCanCodecRegistryStdlib(unittest.TestCase):
+    def test_lazy_imports_stay_stdlib_only(self) -> None:
+        self.assertIn("CanCodecRegistry", vehicle_sil_control.__all__)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(pathlib.Path(__file__).resolve().parents[2] / "python")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                "import sys, vehicle_sil_control as c; "
+                "from vehicle_sil_control import CanCodecRegistry, CanCodecError, CanCodecConflictError, "
+                "CanCodecDbcError, dbc_to_codec_json; "
+                "assert 'grpc' not in sys.modules and 'yaml' not in sys.modules "
+                "and 'vehicle_sil_control.client' not in sys.modules "
+                "and 'vehicle_sil_control._native_can_log' not in sys.modules",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_register_dbc_decode_raw_and_j1939_and_conflict(self) -> None:
+        raw_dbc = """
+BO_ 256 EngineRaw: 8 Engine
+ SG_ Speed : 0|16@1+ (0.125,0) [0|8000] "rpm" Cab
+ SG_ InvTemp : 16|8@1+ (-0.5,100) [-25|100] "C" Cab
+ SG_ Gear : 24|4@1+ (1,0) [0|0] "" Cab
+VAL_ 256 Gear 0 "Park" 1 "Reverse" 2 "Neutral" 3 "Drive" ;
+"""
+        propa_id = 0x80000000 | 0x18EF2180
+        j1939_dbc = f"""
+BO_ {propa_id} PropA: 12 Controller
+ SG_ Head : 0|8@1+ (1,0) [0|250] "" Vector__XXX
+ SG_ Tail : 80|16@1+ (0.125,0) [0|8000] "rpm" Vector__XXX
+BA_ "ProtocolType" "J1939";
+BA_ "VFrameFormat" BO_ {propa_id} 3;
+"""
+        with CanCodecRegistry() as reg:
+            self.assertTrue(reg.is_open)
+            self.assertTrue(reg.library_path.is_file())
+
+            s1 = reg.register_dbc("CAN1", text=raw_dbc, filename="raw.dbc", source_id="c-raw")
+            self.assertEqual(s1["id"], "c-raw")
+            self.assertEqual(s1["network"], "CAN1")
+            self.assertEqual(s1["filename"], "raw.dbc")
+            self.assertEqual(s1["raw_count"], 1)
+            self.assertEqual(s1["j1939_count"], 0)
+
+            s2 = reg.register_dbc("CAN1", text=j1939_dbc, filename="j1939.dbc")
+            self.assertEqual(s2["j1939_count"], 1)
+
+            listed = reg.list("CAN1")
+            self.assertEqual(len(listed), 2)
+            self.assertEqual(reg.list("CAN2"), [])
+
+            # Decode raw via decode_raw() and decode_frame() convenience wrapper.
+            # Speed=1600 (0x0640 -> 200.0 rpm), InvTemp=200 (0xC8 -> 0.0 C), Gear=3 ("Drive")
+            frame_hex = "4006C80300000000"
+            dec = reg.decode_raw(network="CAN1", can_id=256, extended=False, data=frame_hex)
+            self.assertTrue(dec["matched"])
+            self.assertEqual(dec["status"], "decoded")
+            self.assertEqual(dec["filename"], "raw.dbc")
+            by_name = {s["name"]: s for s in dec["signals"]}
+            self.assertEqual(by_name["Speed"]["raw"], "1600")
+            self.assertEqual(by_name["Speed"]["physical"], 200.0)
+            self.assertEqual(by_name["InvTemp"]["physical"], 0.0)
+            self.assertEqual(by_name["Gear"]["state"], "valid")
+            self.assertEqual(by_name["Gear"]["enum_name"], "Drive")
+            self.assertIsNone(by_name["Gear"]["physical"])
+
+            dec2 = reg.decode_frame({
+                "network": "CAN1",
+                "id": 256,
+                "extended": False,
+                "rtr": False,
+                "data": frame_hex,
+            })
+            self.assertEqual(dec2["status"], "decoded")
+
+            # Decode 12-byte complete J1939 TP message (PGN 0xEF00, SA=0x80, DA=0x21).
+            tp_payload = bytes([0x2A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xE8, 0x03])
+            jdec = reg.decode_j1939_message({
+                "network": "CAN1",
+                "pgn": 0xEF00,
+                "sa": 0x80,
+                "da": 0x21,
+                "transport": "rts_cts",
+                "status": "complete",
+                "expected_length": 12,
+                "data": tp_payload.hex().upper(),
+            })
+            self.assertTrue(jdec["matched"])
+            self.assertEqual(jdec["status"], "decoded")
+            j_sigs = {s["name"]: s for s in jdec["signals"]}
+            self.assertEqual(j_sigs["Head"]["raw"], "42")
+            self.assertEqual(j_sigs["Tail"]["physical"], 125.0)
+
+            # Non-complete J1939 TP -> transfer_incomplete, zero signals (Q3).
+            jinc = reg.decode_j1939(
+                network="CAN1",
+                pgn=0xEF00,
+                sa=0x80,
+                da=0x21,
+                transport="rts_cts",
+                status="aborted_by_sender",
+                expected_length=12,
+                data=b"",
+            )
+            self.assertEqual(jinc["status"], "transfer_incomplete")
+            self.assertEqual(jinc["transfer_status"], "aborted_by_sender")
+            self.assertEqual(jinc["signals"], [])
+
+            # Q8 conflict detection on same bus reports both filenames & definition names.
+            conflict_json = {
+                "schema_version": 1,
+                "messages": [
+                    {
+                        "name": "OverlapPropA",
+                        "kind": "j1939",
+                        "pgn": 0xEF00,
+                        "length": 12,
+                        "signals": [],
+                    }
+                ],
+            }
+            with self.assertRaises(CanCodecConflictError) as ctx:
+                reg.register_json("CAN1", conflict_json, filename="conflict.json")
+            self.assertEqual(len(ctx.exception.conflicts), 1)
+            c0 = ctx.exception.conflicts[0]
+            self.assertEqual(c0["existing_file"], "j1939.dbc")
+            self.assertEqual(c0["existing_definition"], "PropA")
+            self.assertEqual(c0["incoming_file"], "conflict.json")
+            self.assertEqual(c0["incoming_definition"], "OverlapPropA")
+
+            # Same definition succeeds on another bus CAN2 (Q7).
+            s3 = reg.register_json("CAN2", conflict_json, filename="conflict.json")
+            self.assertEqual(s3["network"], "CAN2")
+
+            # Unregister + not found + clear.
+            reg.unregister("c-raw")
+            with self.assertRaises(CanCodecNotFoundError):
+                reg.unregister("c-raw")
+
+            removed_can1 = reg.clear("CAN1")
+            self.assertEqual(removed_can1, [s2["id"]])
+            removed_rest = reg.clear()
+            self.assertEqual(removed_rest, [s3["id"]])
+            self.assertEqual(reg.list(), [])
+
+        self.assertFalse(reg.is_open)
+
+    def test_register_file_dispatch_and_yaml_if_available(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p_json = pathlib.Path(tmp) / "m.json"
+            p_json.write_text(
+                '{"schema_version":1,"messages":[{"name":"M","kind":"raw","can_id":1,"extended":false,"length":8,"signals":[]}]}',
+                encoding="utf-8",
+            )
+            p_dbc = pathlib.Path(tmp) / "m.dbc"
+            p_dbc.write_text('BO_ 2 M2: 8 ECU\n SG_ A : 0|8@1+ (1,0) [0|0] "" ECU\n', encoding="utf-8")
+            p_mux = pathlib.Path(tmp) / "mux.dbc"
+            p_mux.write_text('BO_ 3 MuxM: 8 ECU\n SG_ S M : 0|8@1+ (1,0) [0|0] "" ECU\n', encoding="utf-8")
+            p_bad = pathlib.Path(tmp) / "m.txt"
+            p_bad.write_text("hi", encoding="utf-8")
+
+            with CanCodecRegistry() as reg:
+                self.assertEqual(reg.register_file("CAN1", p_json)["filename"], "m.json")
+                self.assertEqual(reg.register_file("CAN1", p_dbc)["filename"], "m.dbc")
+                with self.assertRaises(CanCodecDbcError):
+                    reg.register_file("CAN1", p_mux)
+                with self.assertRaises(CanCodecError):
+                    reg.register_file("CAN1", p_bad)
+
+    def test_register_yaml_lazy_behavior(self) -> None:
+        from vehicle_sil_control import CanCodecYamlError
+
+        yaml_text = """
+messages:
+  - name: BrakeRaw
+    can_id: 0x300
+    signals:
+      - {name: pressure, start_bit: 0, length: 8, scale: -1, offset: 255, unit: kPa}
+"""
+        try:
+            import yaml  # noqa: F401
+            has_yaml = True
+        except ImportError:
+            has_yaml = False
+
+        with CanCodecRegistry() as reg:
+            if has_yaml:
+                summary = reg.register_yaml("CAN1", text=yaml_text, filename="brake.yaml")
+                self.assertEqual(summary["filename"], "brake.yaml")
+                dec = reg.decode_raw(network="CAN1", can_id=0x300, extended=False, data=bytes([55, 0, 0, 0, 0, 0, 0, 0]))
+                self.assertEqual(dec["status"], "decoded")
+                self.assertEqual(dec["signals"][0]["physical"], 200.0)
+            else:
+                with self.assertRaises(CanCodecYamlError):
+                    reg.register_yaml("CAN1", text=yaml_text, filename="brake.yaml")
+
+    def test_embedded_nul_bytes_in_payloads_and_rejected_in_ids(self) -> None:
+        raw_def = {
+            "schema_version": 1,
+            "messages": [
+                {
+                    "name": "NulRaw",
+                    "kind": "raw",
+                    "can_id": 0x123,
+                    "extended": False,
+                    "length": 8,
+                    "signals": [
+                        {
+                            "name": "head",
+                            "start_bit": 0,
+                            "length": 8,
+                            "byte_order": "little",
+                            "signed": False,
+                            "kind": "numeric",
+                            "scale": 1.0,
+                            "offset": 0.0,
+                            "raw_min": "0",
+                            "raw_max": "255",
+                        },
+                        {
+                            "name": "after_nul",
+                            "start_bit": 48,
+                            "length": 16,
+                            "byte_order": "little",
+                            "signed": False,
+                            "kind": "numeric",
+                            "scale": 1.0,
+                            "offset": 0.0,
+                            "raw_min": "0",
+                            "raw_max": "65535",
+                        },
+                    ],
+                },
+                {
+                    "name": "NulTp",
+                    "kind": "j1939",
+                    "pgn": 0xFF20,
+                    "length": 12,
+                    "signals": [
+                        {
+                            "name": "tail",
+                            "start_bit": 80,
+                            "length": 16,
+                            "byte_order": "little",
+                            "signed": False,
+                            "kind": "numeric",
+                            "scale": 1.0,
+                            "offset": 0.0,
+                            "raw_min": "0",
+                            "raw_max": "65535",
+                        },
+                    ],
+                },
+            ],
+        }
+        with CanCodecRegistry() as reg:
+            reg.register_json("CAN1", raw_def, filename="nul.json", source_id="s1")
+
+            # Raw payload starting with embedded NUL bytes must not truncate through ctypes.
+            raw_payload = b"\x00\x00\x00\x00\x00\x00\x34\x12"
+            dec_raw = reg.decode_raw(network="CAN1", can_id=0x123, extended=False, data=raw_payload)
+            self.assertEqual(dec_raw["status"], "decoded")
+            raw_sigs = {s["name"]: s for s in dec_raw["signals"]}
+            self.assertEqual(raw_sigs["head"]["raw"], "0")
+            self.assertEqual(raw_sigs["after_nul"]["raw"], str(0x1234))
+
+            # J1939 TP payload with leading NUL bytes must not truncate through ctypes.
+            tp_payload = b"\x00" * 10 + b"\x78\x56"
+            dec_tp = reg.decode_j1939(
+                network="CAN1",
+                pgn=0xFF20,
+                sa=0x10,
+                transport="bam",
+                status="complete",
+                expected_length=12,
+                data=tp_payload,
+            )
+            self.assertEqual(dec_tp["status"], "decoded")
+            self.assertEqual(dec_tp["signals"][0]["raw"], str(0x5678))
+
+            # Reject embedded NUL in network, filename, and source_id.
+            with self.assertRaises(CanCodecError):
+                reg.register_json("CAN\x001", raw_def, filename="ok.json")
+            with self.assertRaises(CanCodecError):
+                reg.register_json("CAN2", raw_def, filename="bad\x00.json")
+            with self.assertRaises(CanCodecError):
+                reg.register_json("CAN2", raw_def, filename="ok.json", source_id="id\x001")
+            with self.assertRaises(CanCodecError):
+                reg.register_dbc("CAN\x001", text='BO_ 1 M: 8 E\n')
+            with self.assertRaises(CanCodecError):
+                reg.register_dbc("CAN2", text='BO_ 1 M: 8 E\n', filename="bad\x00.dbc")
+            with self.assertRaises(CanCodecError):
+                reg.register_dbc("CAN2", text='BO_ 1 M: 8 E\n', source_id="bad\x00id")
+            with self.assertRaises(CanCodecError):
+                reg.unregister("s\x001")
+            with self.assertRaises(CanCodecError):
+                reg.clear("CAN\x001")
+            with self.assertRaises(CanCodecError):
+                reg.list("CAN\x001")
+            with self.assertRaises(CanCodecError):
+                reg.decode_raw(network="CAN\x001", can_id=0x123, extended=False, data=b"\x00" * 8)
+            with self.assertRaises(CanCodecError):
+                reg.decode_j1939(network="CAN\x001", pgn=0xFF20, sa=0x10, data=b"\x00" * 12)
+
+    def test_hex_whitespace_normalization_consistency(self) -> None:
+        from vehicle_sil_control.can_codec import _normalize_payload
+
+        self.assertEqual(_normalize_payload("", max_len=64), b"")
+        self.assertEqual(_normalize_payload("   \t\n ", max_len=64), b"")
+        self.assertEqual(_normalize_payload("01 02", max_len=64), b"\x01\x02")
+        self.assertEqual(_normalize_payload("01 02 03", max_len=64), b"\x01\x02\x03")
+        self.assertEqual(_normalize_payload(" 0a\t0b\r\n0c ", max_len=64), b"\x0a\x0b\x0c")
+        with self.assertRaises(CanCodecError):
+            _normalize_payload("01 2", max_len=64)
+        with self.assertRaises(CanCodecError):
+            _normalize_payload("01\u00a002", max_len=64)
+        with self.assertRaises(CanCodecError):
+            _normalize_payload("01 GG", max_len=64)
+
+
+if __name__ == "__main__":
+    unittest.main()

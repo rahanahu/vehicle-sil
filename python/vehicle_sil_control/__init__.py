@@ -15,6 +15,18 @@ _CHECK = ["CheckResult", "check_config"]
 _LAUNCHER = ["Launch", "LaunchError", "control_address"]
 _SERVE = ["RunHandle", "Serve", "ServeError"]
 _TIMELINE = ["Timeline", "TimelineError", "decode_j1939_id", "diff_timelines"]
+_CAN_CODEC = [
+    "CanCodecConflictError",
+    "CanCodecDbcError",
+    "CanCodecError",
+    "CanCodecNotFoundError",
+    "CanCodecRegistry",
+    "CanCodecYamlError",
+    "dbc_file_to_codec_json",
+    "dbc_to_codec_json",
+    "yaml_file_to_codec_json",
+    "yaml_to_codec_json",
+]
 _CLIENT = [
     "Control",
     "ControlError",
@@ -32,7 +44,7 @@ _CLIENT = [
     "Variable",
     "WriteError",
 ]
-__all__ = _CLIENT + _SIM_TIME + _CHECK + _LAUNCHER + _SERVE + _TIMELINE
+__all__ = _CLIENT + _SIM_TIME + _CHECK + _LAUNCHER + _SERVE + _TIMELINE + _CAN_CODEC
 
 
 def __getattr__(name: str):
@@ -56,6 +68,10 @@ def __getattr__(name: str):
         from . import timeline
 
         return getattr(timeline, name)
+    if name in _CAN_CODEC:
+        from . import can_codec
+
+        return getattr(can_codec, name)
     if name in _CLIENT:
         from . import client
 

@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define VSL_CAN_LOG_C_ABI_VERSION 4u
+#define VSL_CAN_LOG_C_ABI_VERSION 5u
 
 typedef enum vsl_can_log_status {
     VSL_CAN_LOG_OK = 0,
@@ -571,5 +571,7 @@ VSL_CAN_LOG_API void vsl_can_log_j1939_message_detail_result_free(vsl_can_j1939_
 #ifdef __cplusplus
 } // extern "C"
 #endif
+
+#include "vehicle_sil/can_log/codec_c_api.h"
 
 #endif // VEHICLE_SIL_CAN_LOG_C_API_H

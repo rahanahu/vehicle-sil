@@ -26,7 +26,8 @@ elif sys.platform == "darwin":
 else:
     NATIVE_LIB_FILENAME = "libvehicle_sil_can_log_c.so"
 
-VSL_CAN_LOG_C_ABI_VERSION = 4
+VSL_CAN_LOG_C_ABI_VERSION = 5
+VSL_CAN_LOG_C_ABI_MIN_VERSION = 4
 
 VSL_CAN_LOG_OK = 0
 VSL_CAN_LOG_ERR_INVALID_ARG = 1
@@ -36,6 +37,14 @@ VSL_CAN_LOG_ERR_CORRUPT = 4
 VSL_CAN_LOG_ERR_OOM = 5
 VSL_CAN_LOG_ERR_INTERNAL = 6
 VSL_CAN_LOG_ERR_NOT_FOUND = 7
+
+VSL_CAN_CODEC_OK = 0
+VSL_CAN_CODEC_ERR_INVALID_ARG = 1
+VSL_CAN_CODEC_ERR_INVALID_SCHEMA = 2
+VSL_CAN_CODEC_ERR_CONFLICT = 3
+VSL_CAN_CODEC_ERR_NOT_FOUND = 4
+VSL_CAN_CODEC_ERR_OOM = 5
+VSL_CAN_CODEC_ERR_INTERNAL = 6
 
 VSL_CAN_FRAME_FLAG_EXTENDED = 1 << 0
 VSL_CAN_FRAME_FLAG_RTR = 1 << 1
@@ -96,6 +105,15 @@ class NativeCanLogCallError(RuntimeError):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+class NativeCanCodecCallError(RuntimeError):
+    """Raised when a ``vsl_can_codec_*`` C ABI function returns a non-OK status."""
+
+    def __init__(self, status: int, message: str, detail_json: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.detail_json = detail_json
 
 
 class _VslCanFileIdentity(ctypes.Structure):
@@ -735,10 +753,13 @@ class _LoadedNativeLib:
             cdll.vsl_can_log_c_abi_version.argtypes = []
             cdll.vsl_can_log_c_abi_version.restype = ctypes.c_uint32
             abi_ver = int(cdll.vsl_can_log_c_abi_version())
-            if abi_ver != VSL_CAN_LOG_C_ABI_VERSION:
+            if not (VSL_CAN_LOG_C_ABI_MIN_VERSION <= abi_ver <= VSL_CAN_LOG_C_ABI_VERSION):
                 raise NativeCanLogUnavailableError(
-                    f"incompatible {path.name} C ABI version {abi_ver} (expected {VSL_CAN_LOG_C_ABI_VERSION})"
+                    f"incompatible {path.name} C ABI version {abi_ver} "
+                    f"(expected {VSL_CAN_LOG_C_ABI_MIN_VERSION}..{VSL_CAN_LOG_C_ABI_VERSION})"
                 )
+            self.abi_version = abi_ver
+            self.has_codec = abi_ver >= 5
 
             cdll.vsl_can_log_last_error.argtypes = []
             cdll.vsl_can_log_last_error.restype = ctypes.c_char_p
@@ -908,6 +929,83 @@ class _LoadedNativeLib:
                 ctypes.POINTER(_VslCanJ1939MessageDetailResult)
             ]
             cdll.vsl_can_log_j1939_message_detail_result_free.restype = None
+
+            if self.has_codec:
+                cdll.vsl_can_codec_last_error.argtypes = []
+                cdll.vsl_can_codec_last_error.restype = ctypes.c_char_p
+
+                cdll.vsl_can_codec_last_error_json.argtypes = []
+                cdll.vsl_can_codec_last_error_json.restype = ctypes.c_char_p
+
+                cdll.vsl_can_codec_registry_create.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+                cdll.vsl_can_codec_registry_create.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_destroy.argtypes = [ctypes.c_void_p]
+                cdll.vsl_can_codec_registry_destroy.restype = None
+
+                cdll.vsl_can_codec_registry_register_json.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                cdll.vsl_can_codec_registry_register_json.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_unregister.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                ]
+                cdll.vsl_can_codec_registry_unregister.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_clear.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                cdll.vsl_can_codec_registry_clear.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_list_json.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                cdll.vsl_can_codec_registry_list_json.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_decode_raw_json.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint8,
+                    ctypes.c_uint8,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                cdll.vsl_can_codec_registry_decode_raw_json.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_decode_j1939_json.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_uint8,
+                    ctypes.c_uint32,
+                    ctypes.c_uint8,
+                    ctypes.c_uint8,
+                    ctypes.c_uint8,
+                    ctypes.c_uint8,
+                    ctypes.c_uint8,
+                    ctypes.c_uint8,
+                    ctypes.c_uint32,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                cdll.vsl_can_codec_registry_decode_j1939_json.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_string_free.argtypes = [ctypes.c_void_p]
+                cdll.vsl_can_codec_string_free.restype = None
         except NativeCanLogUnavailableError:
             self._close_dll_dir()
             raise
@@ -924,6 +1022,15 @@ class _LoadedNativeLib:
         raw_err = self.cdll.vsl_can_log_last_error()
         msg = raw_err.decode("utf-8", errors="replace") if raw_err else fallback
         raise NativeCanLogCallError(int(status), msg or fallback)
+
+    def check_codec(self, status: int, fallback: str = "codec C ABI call failed") -> None:
+        if status == VSL_CAN_CODEC_OK:
+            return
+        raw_err = self.cdll.vsl_can_codec_last_error()
+        raw_json = self.cdll.vsl_can_codec_last_error_json()
+        msg = raw_err.decode("utf-8", errors="replace") if raw_err else fallback
+        detail = raw_json.decode("utf-8", errors="replace") if raw_json else ""
+        raise NativeCanCodecCallError(int(status), msg or fallback, detail)
 
 
 _LOAD_LOCK = threading.Lock()
@@ -2138,3 +2245,199 @@ class NativeCanLogReader:
                 )
             finally:
                 self._lib.cdll.vsl_can_log_j1939_message_detail_result_free(ctypes.byref(c_res))
+
+
+class NativeCanCodecRegistry:
+    """Thread-safe wrapper over an opaque ``vsl_can_codec_registry*`` handle (ABI v5+)."""
+
+    def __init__(self) -> None:
+        self._lib = get_native_lib()
+        if not self._lib.has_codec:
+            raise NativeCanLogUnavailableError(
+                f"{self._lib.path.name} has C ABI version {self._lib.abi_version}, "
+                f"but CAN signal codec decoding requires C ABI version 5+; "
+                f"rebuild vehicle_sil_can_log_c (`cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`)"
+            )
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._active_calls = 0
+        self._closing = False
+        handle = ctypes.c_void_p()
+        self._lib.check_codec(
+            self._lib.cdll.vsl_can_codec_registry_create(ctypes.byref(handle)),
+            "failed to create codec registry",
+        )
+        self._handle: ctypes.c_void_p | None = handle
+
+    @property
+    def library_path(self) -> pathlib.Path:
+        return self._lib.path
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return self._handle is not None and not self._closing
+
+    def close(self) -> None:
+        with self._lock:
+            if self._handle is None:
+                return
+            self._closing = True
+            while self._active_calls > 0:
+                self._cond.wait()
+            handle = self._handle
+            self._handle = None
+        self._lib.cdll.vsl_can_codec_registry_destroy(handle)
+
+    def __del__(self) -> None:  # pragma: no cover - defensive GC cleanup
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @contextlib.contextmanager
+    def _borrow_handle(self) -> Iterator[ctypes.c_void_p]:
+        with self._lock:
+            if self._handle is None or self._closing:
+                raise NativeCanCodecCallError(VSL_CAN_CODEC_ERR_INVALID_ARG, "codec registry is closed")
+            handle = self._handle
+            self._active_calls += 1
+        try:
+            yield handle
+        finally:
+            with self._lock:
+                self._active_calls -= 1
+                if self._active_calls == 0:
+                    self._cond.notify_all()
+
+    def _take_utf8(self, out_ptr: ctypes.c_void_p) -> str:
+        try:
+            if not out_ptr.value:
+                return ""
+            return ctypes.string_at(out_ptr.value).decode("utf-8")
+        finally:
+            if out_ptr.value:
+                self._lib.cdll.vsl_can_codec_string_free(out_ptr)
+
+    def register_json(
+        self,
+        network: str,
+        filename: str,
+        definition_json: str,
+        *,
+        source_id: str | None = None,
+    ) -> str:
+        net_b = network.encode("utf-8")
+        file_b = filename.encode("utf-8")
+        id_b = source_id.encode("utf-8") if source_id is not None else None
+        json_b = definition_json.encode("utf-8")
+        with self._borrow_handle() as h:
+            out_ptr = ctypes.c_void_p()
+            status = self._lib.cdll.vsl_can_codec_registry_register_json(
+                h,
+                net_b,
+                id_b,
+                file_b,
+                json_b,
+                ctypes.c_size_t(len(json_b)),
+                ctypes.byref(out_ptr),
+            )
+            if status != VSL_CAN_CODEC_OK:
+                if out_ptr.value:
+                    self._lib.cdll.vsl_can_codec_string_free(out_ptr)
+                self._lib.check_codec(status, "register_json failed")
+            return self._take_utf8(out_ptr)
+
+    def unregister(self, source_id: str) -> None:
+        id_b = source_id.encode("utf-8")
+        with self._borrow_handle() as h:
+            status = self._lib.cdll.vsl_can_codec_registry_unregister(h, id_b)
+            self._lib.check_codec(status, "unregister failed")
+
+    def clear_json(self, network: str | None = None) -> str:
+        net_b = network.encode("utf-8") if network is not None else None
+        with self._borrow_handle() as h:
+            out_ptr = ctypes.c_void_p()
+            status = self._lib.cdll.vsl_can_codec_registry_clear(h, net_b, ctypes.byref(out_ptr))
+            if status != VSL_CAN_CODEC_OK:
+                if out_ptr.value:
+                    self._lib.cdll.vsl_can_codec_string_free(out_ptr)
+                self._lib.check_codec(status, "clear failed")
+            return self._take_utf8(out_ptr)
+
+    def list_json(self, network: str | None = None) -> str:
+        net_b = network.encode("utf-8") if network is not None else None
+        with self._borrow_handle() as h:
+            out_ptr = ctypes.c_void_p()
+            status = self._lib.cdll.vsl_can_codec_registry_list_json(h, net_b, ctypes.byref(out_ptr))
+            if status != VSL_CAN_CODEC_OK:
+                if out_ptr.value:
+                    self._lib.cdll.vsl_can_codec_string_free(out_ptr)
+                self._lib.check_codec(status, "list_json failed")
+            return self._take_utf8(out_ptr)
+
+    def decode_raw_json(
+        self,
+        network: str,
+        can_id: int,
+        extended: bool,
+        rtr: bool,
+        data: bytes,
+    ) -> str:
+        net_b = network.encode("utf-8")
+        with self._borrow_handle() as h:
+            out_ptr = ctypes.c_void_p()
+            status = self._lib.cdll.vsl_can_codec_registry_decode_raw_json(
+                h,
+                net_b,
+                ctypes.c_uint32(can_id),
+                ctypes.c_uint8(1 if extended else 0),
+                ctypes.c_uint8(1 if rtr else 0),
+                data if data else None,
+                ctypes.c_size_t(len(data)),
+                ctypes.byref(out_ptr),
+            )
+            if status != VSL_CAN_CODEC_OK:
+                if out_ptr.value:
+                    self._lib.cdll.vsl_can_codec_string_free(out_ptr)
+                self._lib.check_codec(status, "decode_raw_json failed")
+            return self._take_utf8(out_ptr)
+
+    def decode_j1939_json(
+        self,
+        network: str,
+        has_pgn: bool,
+        pgn: int,
+        sa: int,
+        has_da: bool,
+        da: int,
+        transport: int,
+        status_code: int,
+        has_expected_length: bool,
+        expected_length: int,
+        data: bytes,
+    ) -> str:
+        net_b = network.encode("utf-8")
+        with self._borrow_handle() as h:
+            out_ptr = ctypes.c_void_p()
+            status = self._lib.cdll.vsl_can_codec_registry_decode_j1939_json(
+                h,
+                net_b,
+                ctypes.c_uint8(1 if has_pgn else 0),
+                ctypes.c_uint32(pgn),
+                ctypes.c_uint8(sa),
+                ctypes.c_uint8(1 if has_da else 0),
+                ctypes.c_uint8(da),
+                ctypes.c_uint8(transport),
+                ctypes.c_uint8(status_code),
+                ctypes.c_uint8(1 if has_expected_length else 0),
+                ctypes.c_uint32(expected_length),
+                data if data else None,
+                ctypes.c_size_t(len(data)),
+                ctypes.byref(out_ptr),
+            )
+            if status != VSL_CAN_CODEC_OK:
+                if out_ptr.value:
+                    self._lib.cdll.vsl_can_codec_string_free(out_ptr)
+                self._lib.check_codec(status, "decode_j1939_json failed")
+            return self._take_utf8(out_ptr)
