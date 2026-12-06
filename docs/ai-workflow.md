@@ -46,6 +46,17 @@ for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
 done
 ```
 
+On Windows PowerShell:
+
+```powershell
+$T = "tools\vehicle-sil-tools-<version>-windows-x86_64"
+New-Item -ItemType Directory -Force ".agents\skills" | Out-Null
+foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe") {
+  if (Test-Path ".agents\skills\$s") { Remove-Item -Recurse -Force ".agents\skills\$s" }
+  Copy-Item -Recurse -Force "$T\skills\$s" ".agents\skills\$s"
+}
+```
+
 Any `.claude/skills/<name>` symlinks pointing to `../../.agents/skills/<name>` follow the updated files automatically (re-run the `ln -s` loop above if links are missing), and custom skills with other names in `.agents/skills/` remain untouched.
 
 ## Choosing an execution surface

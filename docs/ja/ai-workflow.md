@@ -46,6 +46,17 @@ for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
 done
 ```
 
+Windows PowerShell の場合:
+
+```powershell
+$T = "tools\vehicle-sil-tools-<version>-windows-x86_64"
+New-Item -ItemType Directory -Force ".agents\skills" | Out-Null
+foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe") {
+  if (Test-Path ".agents\skills\$s") { Remove-Item -Recurse -Force ".agents\skills\$s" }
+  Copy-Item -Recurse -Force "$T\skills\$s" ".agents\skills\$s"
+}
+```
+
 `../../.agents/skills/<name>` を指す `.claude/skills/<name>` のシンボリックリンクは更新後もそのまま有効です（リンクが無ければ上の `ln -s` ループを実行してください）。また、`.agents/skills/` 内の別名の独自スキルはそのまま残ります。
 
 ## 実行手段の使い分け
