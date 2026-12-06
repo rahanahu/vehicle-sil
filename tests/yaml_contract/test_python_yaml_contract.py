@@ -251,6 +251,75 @@ class TestYamlContractModuleIsolationAndHelpers(unittest.TestCase):
         self.assertIn("time_step_ms:", formatted)
         self.assertIn("010", formatted)
 
+    def test_c0_control_characters_and_double_bom_and_early_max_bytes(self) -> None:
+        for text in ('a: "x\x01y"\n', "a: x\x07y\n"):
+            with self.assertRaises(YamlContractError) as ctx:
+                parse_yaml(text)
+            self.assertEqual(ctx.exception.code, "yaml-syntax")
+
+        with self.assertRaises(YamlContractError) as ctx:
+            parse_yaml("\ufeff\ufeffa: 1\n")
+        self.assertEqual(ctx.exception.code, "yaml-syntax")
+
+        # str max_bytes is enforced before raw character scanning (consistent with bytes).
+        with self.assertRaises(YamlContractError) as ctx:
+            parse_yaml("\t" + "x" * 100, max_bytes=10)
+        self.assertEqual(ctx.exception.code, "yaml-limit")
+        with self.assertRaises(YamlContractError) as ctx:
+            parse_yaml(b"\t" + b"x" * 100, max_bytes=10)
+        self.assertEqual(ctx.exception.code, "yaml-limit")
+
+    def test_huge_numeric_literals_and_rational_limits(self) -> None:
+        # Huge forbidden spellings stay yaml-number-spelling with accurate location & path.
+        for text in (
+            "v: 0" + "1" * 5000 + "\n",
+            "v: 0o" + "7" * 5000 + "\n",
+            "v: 0b" + "1" * 15000 + "\n",
+            "v: -0x" + "f" * 4000 + "\n",
+        ):
+            with self.assertRaises(YamlContractError) as ctx:
+                parse_yaml(text)
+            self.assertEqual(ctx.exception.code, "yaml-number-spelling")
+            self.assertEqual((ctx.exception.line, ctx.exception.column, ctx.exception.path), (1, 4, "v"))
+
+        # Huge valid decimal and hex literals fail cleanly with yaml-limit.
+        for text in ("v: " + "1" * 5000 + "\n", "v: 0x" + "f" * 4000 + "\n"):
+            with self.assertRaises(YamlContractError) as ctx:
+                parse_yaml(text)
+            self.assertEqual(ctx.exception.code, "yaml-limit")
+
+        # parse_exact_rational enforces length and exponent limits.
+        huge_frac = parse_yaml('v: "' + "1" + "0" * 5000 + '/2"\n').value["v"]
+        with self.assertRaises(YamlContractError) as ctx:
+            parse_exact_rational(huge_frac)
+        self.assertEqual(ctx.exception.code, "yaml-limit")
+
+        for exp_s in ('"1e100000"', '"1e-100000"'):
+            node = parse_yaml(f"v: {exp_s}\n").value["v"]
+            with self.assertRaises(YamlContractError) as ctx:
+                parse_exact_rational(node)
+            self.assertEqual(ctx.exception.code, "yaml-number-range")
+
+    def test_underscore_boundaries_and_flow_dash_key(self) -> None:
+        # Underscores not sandwiched between digits remain plain strings.
+        for tok in ("1._", "1.5_", "1e5_", "._5", ".5_", "1_.5", "1_e2", "1_", "_1", "1e_5", "0x10_"):
+            node = parse_yaml(f"v: {tok}\n").value["v"]
+            self.assertEqual(node.kind, "string", tok)
+            self.assertEqual(node.value, tok, tok)
+
+        # Sandwiched underscores in numeric tokens are rejected as yaml-number-spelling.
+        for tok in ("1_000", "1_000.5", "1.2_3", ".5_0", "1_000e3", "1e1_0", "0x1_0", "0_1"):
+            with self.assertRaises(YamlContractError, msg=tok) as ctx:
+                parse_yaml(f"v: {tok}\n")
+            self.assertEqual(ctx.exception.code, "yaml-number-spelling")
+            if tok == "0_1":
+                self.assertNotIn("or 1 for octal", ctx.exception.message)
+
+        # Flow standalone '-' key is rejected in single-pass loader.
+        with self.assertRaises(YamlContractError) as ctx:
+            parse_yaml("{ -: 1 }\n")
+        self.assertEqual(ctx.exception.code, "yaml-syntax")
+
 
 if __name__ == "__main__":
     unittest.main()

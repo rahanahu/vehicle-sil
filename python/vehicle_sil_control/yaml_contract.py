@@ -23,23 +23,28 @@ from typing import Any, Literal
 YamlKind = Literal["null", "bool", "int", "real", "string", "mapping", "sequence"]
 
 JS_MAX_SAFE_INT = (1 << 53) - 1  # 9_007_199_254_740_991
+_MAX_INT_DECIMAL_DIGITS = 1000
+_MAX_HEX_DIGITS = 800
+_MAX_RATIONAL_CHARS = 256
+_MAX_RATIONAL_EXPONENT = 1000
+_MAX_SUGGESTION_DIGITS = 128
 
 _FORBIDDEN_RAW_RE = re.compile(r"[\x00\t\u0085\u2028\u2029\ud800-\udfff]|\r(?!\n)")
 _YAML_12_DIRECTIVE_RE = re.compile(r"^%YAML[ ]+1\.2$")
 
+_DIGITS = r"[0-9](?:_+[0-9]|[0-9])*"
 _NON_FINITE_RE = re.compile(r"^(?:[+-]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$")
-_OCTAL_RE = re.compile(r"^[+-]?0[oO][0-7_]*[0-7]$")
-_BINARY_RE = re.compile(r"^[+-]?0[bB][01_]*[01]$")
-_BROAD_HEX_RE = re.compile(r"^[+-]?0[xX][0-9a-fA-F_]*[0-9a-fA-F]$")
+_OCTAL_RE = re.compile(r"^[+-]?0[oO][0-7](?:_+[0-7]|[0-7])*$")
+_BINARY_RE = re.compile(r"^[+-]?0[bB][01](?:_+[01]|[01])*$")
+_BROAD_HEX_RE = re.compile(r"^[+-]?0[xX][0-9a-fA-F](?:_+[0-9a-fA-F]|[0-9a-fA-F])*$")
 _VALID_HEX_RE = re.compile(r"^0x[0-9a-fA-F]+$")
 _LEADING_ZERO_DEC_RE = re.compile(
-    r"^[+-]?0[0-9_]*[0-9](?:\.(?:[0-9](?:[0-9_]*[0-9])?)?)?(?:[eE][+-]?[0-9](?:[0-9_]*[0-9])?)?$"
+    rf"^[+-]?0(?:_+[0-9]|[0-9])(?:_+[0-9]|[0-9])*(?:\.(?:{_DIGITS})?)?(?:[eE][+-]?{_DIGITS})?$"
 )
-_UNDERSCORE_INT_RE = re.compile(r"^[+-]?[0-9][0-9_]*_[0-9_]*[0-9]$")
+_UNDERSCORE_INT_RE = re.compile(rf"^[+-]?{_DIGITS}$")
 _UNDERSCORE_FLOAT_RE = re.compile(
-    r"^[+-]?(?:[0-9][0-9_]*\.[0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?"
-    r"|\.[0-9_]*[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?"
-    r"|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*)$"
+    rf"^[+-]?(?:{_DIGITS}\.(?:{_DIGITS})?(?:[eE][+-]?{_DIGITS})?"
+    rf"|\.{_DIGITS}(?:[eE][+-]?{_DIGITS})?|{_DIGITS}[eE][+-]?{_DIGITS})$"
 )
 
 _NULL_TOKENS = frozenset({"", "null", "Null", "NULL", "~"})
@@ -50,8 +55,7 @@ _VALID_REAL_RE = re.compile(
     r"^[+-]?(?:(?:0|[1-9][0-9]*)\.[0-9]*(?:[eE][+-]?[0-9]+)?"
     r"|\.[0-9]+(?:[eE][+-]?[0-9]+)?|(?:0|[1-9][0-9]*)[eE][+-]?[0-9]+)$"
 )
-
-_EXACT_DEC_STR_RE = re.compile(r"^[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+_EXACT_DEC_STR_RE = re.compile(r"^[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$")
 _EXACT_FRAC_STR_RE = re.compile(r"^([+-]?(?:0|[1-9][0-9]*))/([1-9][0-9]*)$")
 _SIMPLE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 
@@ -72,15 +76,9 @@ class YamlContractError(ValueError):
         first_column: int | None = None,
         source: str | None = None,
     ) -> None:
-        self.code = code
-        self.message = message
-        self.line = line
-        self.column = column
-        self.path = path
-        self.raw = raw
-        self.first_line = first_line
-        self.first_column = first_column
-        self.source = source
+        self.code, self.message = code, message
+        self.line, self.column, self.path, self.raw = line, column, path, raw
+        self.first_line, self.first_column, self.source = first_line, first_column, source
         super().__init__(self.format())
 
     def format(self, source: str | None = None) -> str:
@@ -127,71 +125,57 @@ def is_safe_js_int(value: int) -> bool:
     return -JS_MAX_SAFE_INT <= value <= JS_MAX_SAFE_INT
 
 
+def is_valid_yaml_12_directive(raw: str) -> bool:
+    """Return True when `raw` is an exact `%YAML 1.2` directive without leading zeros."""
+    return _YAML_12_DIRECTIVE_RE.fullmatch(raw) is not None
+
+
+def is_ambiguous_leading_zero(value: str) -> bool:
+    """Return True when `value` matches a forbidden leading-zero decimal token."""
+    return _LEADING_ZERO_DEC_RE.fullmatch(value) is not None
+
+
 def parse_exact_rational(node: YamlNode, *, source: str | None = None) -> Fraction:
     """Parse an exact finite `Fraction` from an `int`, `real`, or dedicated numeric/fraction string node."""
     if node.kind == "int":
         return Fraction(node.value)
-    if node.kind == "real":
-        return Fraction(node.raw)
-    if node.kind == "string":
-        frac_match = _EXACT_FRAC_STR_RE.fullmatch(node.value)
-        if frac_match is not None:
-            return Fraction(int(frac_match.group(1)), int(frac_match.group(2)))
-        if _EXACT_DEC_STR_RE.fullmatch(node.value) is not None:
-            return Fraction(node.value)
-    raise YamlContractError(
-        "yaml-type",
-        f"expected a finite number or exact decimal/fraction string, found {node.kind} {node.raw!r}",
-        line=node.line, column=node.column, path=node.path, raw=node.raw, source=source,
-    )
+    if node.kind in ("real", "string"):
+        text = node.raw if node.kind == "real" else node.value
+        if len(text) > _MAX_RATIONAL_CHARS:
+            raise YamlContractError("yaml-limit", f"numeric literal exceeds maximum length of {_MAX_RATIONAL_CHARS} characters", line=node.line, column=node.column, path=node.path, raw=node.raw[:64], source=source)
+        if node.kind == "string":
+            frac_match = _EXACT_FRAC_STR_RE.fullmatch(text)
+            if frac_match is not None:
+                return Fraction(int(frac_match.group(1)), int(frac_match.group(2)))
+        dec_match = _EXACT_DEC_STR_RE.fullmatch(text)
+        if dec_match is not None:
+            exp_text = dec_match.group(1)
+            if exp_text is not None and abs(int(exp_text)) > _MAX_RATIONAL_EXPONENT:
+                raise YamlContractError("yaml-number-range", f"exponent in '{node.raw}' exceeds supported finite range (±{_MAX_RATIONAL_EXPONENT})", line=node.line, column=node.column, path=node.path, raw=node.raw, source=source)
+            return Fraction(text)
+    raise YamlContractError("yaml-type", f"expected a finite number or exact decimal/fraction string, found {node.kind} {node.raw!r}", line=node.line, column=node.column, path=node.path, raw=node.raw, source=source)
 
 
 def check_format_version(
-    root: YamlNode,
-    key: str,
-    expected: int,
-    *,
-    legacy_versions: tuple[int, ...] = (),
-    source: str | None = None,
+    root: YamlNode, key: str, expected: int, *, legacy_versions: tuple[int, ...] = (), source: str | None = None
 ) -> int:
     """Validate a required integer format version field on a root mapping node."""
     if root.kind != "mapping":
-        raise YamlContractError(
-            "yaml-type", f"expected a YAML mapping at document root, found {root.kind}",
-            line=root.line, column=root.column, path=root.path, raw=root.raw, source=source,
-        )
+        raise YamlContractError("yaml-type", f"expected a YAML mapping at document root, found {root.kind}", line=root.line, column=root.column, path=root.path, raw=root.raw, source=source)
     if key not in root.value:
-        raise YamlContractError(
-            "yaml-format-version",
-            f"missing required '{key}: {expected}' header; run tools/yaml_migrate_check.py to inspect legacy files before upgrading",
-            line=root.line, column=root.column, path=key, source=source,
-        )
+        raise YamlContractError("yaml-format-version", f"missing required '{key}: {expected}' header; run tools/yaml_migrate_check.py to inspect legacy files before upgrading", line=root.line, column=root.column, path=key, source=source)
     ver_node: YamlNode = root.value[key]
     if ver_node.kind != "int":
-        raise YamlContractError(
-            "yaml-format-version",
-            f"expected integer {expected} for '{key}', found {ver_node.kind} {ver_node.raw!r}",
-            line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source,
-        )
+        raise YamlContractError("yaml-format-version", f"expected integer {expected} for '{key}', found {ver_node.kind} {ver_node.raw!r}", line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source)
     if ver_node.value == expected:
         return ver_node.value
     if ver_node.value in legacy_versions:
-        raise YamlContractError(
-            "yaml-format-version",
-            f"legacy format '{key}: {ver_node.value}' is not supported by this version (expected {expected}); "
-            "run tools/yaml_migrate_check.py to check for value or type changes before updating the version",
-            line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source,
-        )
-    raise YamlContractError(
-        "yaml-format-version",
-        f"unsupported '{key}: {ver_node.value}' (expected {expected})",
-        line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source,
-    )
+        raise YamlContractError("yaml-format-version", f"legacy format '{key}: {ver_node.value}' is not supported by this version (expected {expected}); run tools/yaml_migrate_check.py to check for value or type changes before updating the version", line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source)
+    raise YamlContractError("yaml-format-version", f"unsupported '{key}: {ver_node.value}' (expected {expected})", line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source)
 
 
 def _line_col_at(text: str, index: int) -> tuple[int, int]:
-    """Return 1-based `(line, Unicode scalar column)` at character offset `index` in `text`."""
-    prefix = text[:index]
+    prefix = text[: max(0, min(index, len(text)))]
     return prefix.count("\n") + 1, len(prefix) - prefix.rfind("\n")
 
 
@@ -201,210 +185,76 @@ def _mark_pos(mark: Any) -> tuple[int, int]:
 
 def _classify_yaml_error_code(exc: Any, *, saw_directive: bool = False) -> str:
     combined = f"{getattr(exc, 'context', '') or ''} {getattr(exc, 'problem', '') or ''}".lower()
-    if "directive" in combined or (saw_directive and "expected '<document start>'" in combined):
-        return "yaml-version"
-    return "yaml-syntax"
+    return "yaml-version" if ("directive" in combined or (saw_directive and "expected '<document start>'" in combined)) else "yaml-syntax"
 
 
 def _prescan_text(text: str | bytes, *, source: str | None, max_bytes: int | None) -> str:
-    """Validate UTF-8, byte budget, line endings, and forbidden raw characters; strip one leading BOM."""
+    """Validate byte budget, UTF-8, single leading BOM, line endings, and forbidden raw characters."""
     if isinstance(text, bytes):
         if max_bytes is not None and len(text) > max_bytes:
-            raise YamlContractError(
-                "yaml-limit", f"YAML input exceeds maximum size of {max_bytes} bytes ({len(text)} bytes)",
-                source=source,
-            )
+            raise YamlContractError("yaml-limit", f"YAML input exceeds maximum size of {max_bytes} bytes ({len(text)} bytes)", source=source)
         try:
             decoded = text.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise YamlContractError("yaml-syntax", f"input is not valid UTF-8 (byte {exc.start})", source=source) from None
     elif isinstance(text, str):
+        if max_bytes is not None:
+            if len(text) > max_bytes or len(text.encode("utf-8", errors="surrogatepass")) > max_bytes:
+                raise YamlContractError("yaml-limit", f"YAML input exceeds maximum size of {max_bytes} bytes", source=source)
         decoded = text
     else:
         raise TypeError(f"expected str or bytes, got {type(text).__name__}")
 
     clean = decoded[1:] if decoded.startswith("\ufeff") else decoded
+    if clean.startswith("\ufeff"):
+        raise YamlContractError("yaml-syntax", "duplicate UTF-8 BOM (U+FEFF) at start of document", line=1, column=1, raw="'\\ufeff'", source=source)
 
     match = _FORBIDDEN_RAW_RE.search(clean)
     if match is not None:
         ch = match.group(0)
         line, col = _line_col_at(clean, match.start())
         cp = ord(ch)
-        if ch == "\t":
-            msg = "raw tab characters are not allowed; use spaces for indentation or '\\t' inside double quotes"
-        elif ch == "\x00":
-            msg = "NUL byte (U+0000) is not allowed in YAML input"
-        elif ch == "\r":
-            msg = "standalone CR (U+000D) line ending is not allowed; use LF or CRLF"
-        elif ch in ("\u0085", "\u2028", "\u2029"):
-            names = {"\u0085": "NEL (U+0085)", "\u2028": "LS (U+2028)", "\u2029": "PS (U+2029)"}
-            msg = f"raw {names[ch]} line break character is not allowed; use '\\u{cp:04X}' inside double quotes if literal data is intended"
-        else:
-            msg = f"lone UTF-16 surrogate (U+{cp:04X}) is not allowed in UTF-8 YAML input"
+        raw_msgs = {
+            "\t": "raw tab characters are not allowed; use spaces for indentation or '\\t' inside double quotes",
+            "\x00": "NUL byte (U+0000) is not allowed in YAML input",
+            "\r": "standalone CR (U+000D) line ending is not allowed; use LF or CRLF",
+            "\u0085": "raw NEL (U+0085) line break character is not allowed; use '\\u0085' inside double quotes if literal data is intended",
+            "\u2028": "raw LS (U+2028) line break character is not allowed; use '\\u2028' inside double quotes if literal data is intended",
+            "\u2029": "raw PS (U+2029) line break character is not allowed; use '\\u2029' inside double quotes if literal data is intended",
+        }
+        msg = raw_msgs.get(ch, f"lone UTF-16 surrogate (U+{cp:04X}) is not allowed in UTF-8 YAML input")
         raise YamlContractError("yaml-syntax", msg, line=line, column=col, raw=repr(ch), source=source)
-
-    if isinstance(text, str) and max_bytes is not None:
-        byte_len = len(decoded.encode("utf-8"))
-        if byte_len > max_bytes:
-            raise YamlContractError(
-                "yaml-limit", f"YAML input exceeds maximum size of {max_bytes} bytes ({byte_len} bytes)",
-                source=source,
-            )
     return clean
 
 
 def _get_yaml_module(source: str | None) -> Any:
-    """Lazily import PyYAML (`yaml`). Always uses pure `yaml.SafeLoader`."""
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError as exc:  # pragma: no cover - exercised under python -S without PyYAML
-        raise YamlContractError(
-            "yaml-unavailable", "YAML parsing requires PyYAML (`pip install pyyaml` or `uv sync`)", source=source
-        ) from exc
+        raise YamlContractError("yaml-unavailable", "YAML parsing requires PyYAML (`pip install pyyaml` or `uv sync`)", source=source) from exc
     return yaml
 
 
-def _scan_tokens(
-    yaml_mod: Any,
-    clean_text: str,
-    *,
-    source: str | None,
-    max_depth: int | None,
-    max_nodes: int | None,
-    max_scalar_length: int | None,
-) -> None:
-    """Validate directives, anchors, aliases, tags, explicit keys, flow indicators, and early budgets."""
-    loader = yaml_mod.SafeLoader(clean_text)
-    seen_yaml_directive = False
-    pending_directive: tuple[int, int, str] | None = None
-    doc_end_count = 0
-    flow_depth = 0
-    depth = 0
-    approx_nodes = 0
-
-    def _check_limits(line: int, col: int, *, check_depth: bool = False) -> None:
-        if check_depth and max_depth is not None and depth > max_depth:
-            raise YamlContractError("yaml-limit", f"YAML nesting exceeds maximum depth of {max_depth}", line=line, column=col, source=source)
-        if max_nodes is not None and approx_nodes > max_nodes:
-            raise YamlContractError("yaml-limit", f"YAML document exceeds maximum of {max_nodes} nodes", line=line, column=col, source=source)
-
-    try:
-        while loader.check_token():
-            tok = loader.get_token()
-            sm, em = tok.start_mark, tok.end_mark
-            line, col = _mark_pos(sm)
-
-            if isinstance(tok, yaml_mod.DirectiveToken):
-                raw_dir = clean_text[sm.index : em.index]
-                if tok.name == "YAML":
-                    if seen_yaml_directive:
-                        raise YamlContractError("yaml-version", "duplicate %YAML directive is not allowed", line=line, column=col, raw=raw_dir, source=source)
-                    if tok.value != (1, 2) or _YAML_12_DIRECTIVE_RE.fullmatch(raw_dir) is None:
-                        raise YamlContractError(
-                            "yaml-version", f"unsupported YAML version directive {raw_dir!r}; only '%YAML 1.2' (or no directive) is supported",
-                            line=line, column=col, raw=raw_dir, source=source,
-                        )
-                    seen_yaml_directive = True
-                    pending_directive = (line, col, raw_dir)
-                elif tok.name == "TAG":
-                    raise YamlContractError("yaml-syntax", f"explicit %TAG directive {raw_dir!r} is not allowed", line=line, column=col, raw=raw_dir, source=source)
-                else:
-                    raise YamlContractError("yaml-version", f"unknown YAML directive '%{tok.name}' is not allowed", line=line, column=col, raw=raw_dir, source=source)
-            elif isinstance(tok, yaml_mod.DocumentStartToken):
-                pending_directive = None
-            elif pending_directive is not None and not isinstance(tok, yaml_mod.StreamStartToken):
-                raise YamlContractError("yaml-version", "'%YAML 1.2' directive must be followed by '---'", line=line, column=col, raw=pending_directive[2], source=source)
-            elif isinstance(tok, yaml_mod.DocumentEndToken):
-                doc_end_count += 1
-                if doc_end_count > 1:
-                    raise YamlContractError("yaml-syntax", "multiple document-end ('...') markers are not allowed", line=line, column=col, raw="...", source=source)
-            elif isinstance(tok, (yaml_mod.FlowMappingStartToken, yaml_mod.FlowSequenceStartToken)):
-                flow_depth += 1
-                depth += 1
-                approx_nodes += 1
-                _check_limits(line, col, check_depth=True)
-            elif isinstance(tok, (yaml_mod.FlowMappingEndToken, yaml_mod.FlowSequenceEndToken)):
-                flow_depth = max(0, flow_depth - 1)
-                depth = max(0, depth - 1)
-            elif isinstance(tok, (yaml_mod.BlockMappingStartToken, yaml_mod.BlockSequenceStartToken)):
-                depth += 1
-                approx_nodes += 1
-                _check_limits(line, col, check_depth=True)
-            elif isinstance(tok, yaml_mod.BlockEndToken):
-                depth = max(0, depth - 1)
-            elif isinstance(tok, yaml_mod.AnchorToken):
-                raise YamlContractError("yaml-syntax", f"YAML anchor '&{tok.value}' is not allowed", line=line, column=col, raw=f"&{tok.value}", source=source)
-            elif isinstance(tok, yaml_mod.AliasToken):
-                raise YamlContractError("yaml-syntax", f"YAML alias '*{tok.value}' is not allowed", line=line, column=col, raw=f"*{tok.value}", source=source)
-            elif isinstance(tok, yaml_mod.TagToken):
-                raw_tag = clean_text[sm.index : em.index]
-                raise YamlContractError("yaml-syntax", f"explicit YAML tag {raw_tag!r} is not allowed", line=line, column=col, raw=raw_tag, source=source)
-            elif isinstance(tok, yaml_mod.KeyToken):
-                if clean_text[sm.index : em.index] == "?":
-                    msg = (
-                        "unquoted leading '?' or explicit key in flow collection is not allowed; quote the string (e.g. \"?...\") if literal"
-                        if flow_depth > 0
-                        else "explicit mapping keys ('?') are not supported"
-                    )
-                    raise YamlContractError("yaml-syntax", msg, line=line, column=col, raw="?", source=source)
-            elif isinstance(tok, yaml_mod.ScalarToken):
-                approx_nodes += 1
-                _check_limits(line, col)
-                if max_scalar_length is not None and len(tok.value) > max_scalar_length * 2:
-                    raise YamlContractError("yaml-limit", f"scalar exceeds maximum length of {max_scalar_length} characters", line=line, column=col, source=source)
-                if tok.plain and flow_depth > 0:
-                    raw_tok = clean_text[sm.index : em.index]
-                    if raw_tok.startswith(("?", ":")) or raw_tok == "-":
-                        raise YamlContractError("yaml-syntax", f"unquoted scalar {raw_tok!r} in flow collection must be quoted", line=line, column=col, raw=raw_tok, source=source)
-    except YamlContractError:
-        raise
-    except yaml_mod.MarkedYAMLError as exc:
-        line, col = _mark_pos(exc.problem_mark or exc.context_mark)
-        code = _classify_yaml_error_code(exc, saw_directive=pending_directive is not None or seen_yaml_directive)
-        raise YamlContractError(code, exc.problem or str(exc), line=line, column=col, source=source) from None
-    except yaml_mod.YAMLError as exc:
-        raise YamlContractError("yaml-syntax", str(exc), source=source) from None
-    except ValueError as exc:
-        line, col = _mark_pos(loader.get_mark())
-        raise YamlContractError("yaml-syntax", f"invalid escape sequence in YAML scalar: {exc}", line=line, column=col, source=source) from None
-
-
-def _validate_and_decode_double_quoted(
-    clean_text: str,
-    start_index: int,
-    raw: str,
-    pyyaml_value: str,
-    *,
-    path: str,
-    source: str | None,
+def decode_double_quoted_scalar(
+    clean_text: str, start_index: int, raw: str, pyyaml_value: str, *, path: str = "", source: str | None = None
 ) -> str:
     """Validate escapes in a double-quoted scalar and combine valid UTF-16 surrogate pairs."""
     if not (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'):
         return pyyaml_value
-
-    inner = raw[1:-1]
-    n = len(inner)
-    i = 0
-    has_surrogate_pair = False
-
+    inner, n, i, has_surrogate_pair = raw[1:-1], len(raw) - 2, 0, False
     while i < n:
         if inner[i] != "\\":
             i += 1
             continue
-        esc_offset = start_index + 1 + i
         if i + 1 >= n:
             break
-        nxt = inner[i + 1]
+        esc_offset, nxt = start_index + 1 + i, inner[i + 1]
         if nxt == "x" and i + 4 <= n:
             hex_part = inner[i + 2 : i + 4]
             val = int(hex_part, 16)
             if val >= 0x80:
                 line, col = _line_col_at(clean_text, esc_offset)
-                raise YamlContractError(
-                    "yaml-syntax",
-                    f"active \\x80..\\xFF escape '\\x{hex_part}' in double-quoted string is not allowed; use UTF-8 directly or '\\u{val:04X}'",
-                    line=line, column=col, path=path, raw=f"\\x{hex_part}", source=source,
-                )
+                raise YamlContractError("yaml-syntax", f"active \\x80..\\xFF escape '\\x{hex_part}' in double-quoted string is not allowed; use UTF-8 directly or '\\u{val:04X}'", line=line, column=col, path=path, raw=f"\\x{hex_part}", source=source)
             i += 4
         elif nxt == "u" and i + 6 <= n:
             hex_part = inner[i + 2 : i + 6]
@@ -440,113 +290,190 @@ def _validate_and_decode_double_quoted(
 
     if not has_surrogate_pair:
         return pyyaml_value
-
-    out: list[str] = []
-    j, m = 0, len(pyyaml_value)
+    out, j, m = [], 0, len(pyyaml_value)
     while j < m:
         cp = ord(pyyaml_value[j])
-        if 0xD800 <= cp <= 0xDBFF and j + 1 < m:
-            lo = ord(pyyaml_value[j + 1])
-            if 0xDC00 <= lo <= 0xDFFF:
-                out.append(chr(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)))
-                j += 2
-                continue
+        if 0xD800 <= cp <= 0xDBFF and j + 1 < m and 0xDC00 <= ord(pyyaml_value[j + 1]) <= 0xDFFF:
+            out.append(chr(0x10000 + ((cp - 0xD800) << 10) + (ord(pyyaml_value[j + 1]) - 0xDC00)))
+            j += 2
+            continue
         out.append(pyyaml_value[j])
         j += 1
     return "".join(out)
 
 
+def _safe_int(clean: str, base: int) -> int | None:
+    if len(clean) > _MAX_SUGGESTION_DIGITS:
+        return None
+    try:
+        return int(clean, base)
+    except ValueError:
+        return None
+
+
+def _short_raw(raw: str) -> str:
+    return raw if len(raw) <= 64 else raw[:61] + "..."
+
+
 def _check_forbidden_number_spelling(
     val: str, *, raw: str, line: int, column: int, path: str, source: str | None
 ) -> None:
-    """Reject ambiguous or unsupported unquoted numeric spellings before Core type resolution."""
+    shown = _short_raw(raw)
+
     def _fail(msg: str) -> None:
         raise YamlContractError("yaml-number-spelling", msg, line=line, column=column, path=path, raw=raw, source=source)
 
     if _NON_FINITE_RE.fullmatch(val) is not None:
-        _fail(f"non-finite float '{raw}' is not allowed; quote it as \"{raw}\" if intended as a string")
+        _fail(f"non-finite float '{shown}' is not allowed; quote it as \"{shown}\" if intended as a string")
     if _OCTAL_RE.fullmatch(val) is not None:
-        _fail(f"octal '{raw}' is unsupported. Write {int(val.replace('_', ''), 8)}.")
+        dec = _safe_int(val.replace("_", ""), 8)
+        _fail(f"octal '{shown}' is unsupported." + (f" Write {dec}." if dec is not None else " Write a decimal integer."))
     if _BINARY_RE.fullmatch(val) is not None:
-        dec = int(val.replace("_", ""), 2)
-        suggestion = f"{dec} or 0x{dec:X}" if dec >= 0 else f"{dec}"
-        _fail(f"binary '{raw}' is unsupported. Write {suggestion}.")
+        dec = _safe_int(val.replace("_", ""), 2)
+        if dec is None:
+            _fail(f"binary '{shown}' is unsupported. Write a decimal or 0x hexadecimal integer.")
+        _fail(f"binary '{shown}' is unsupported. Write {f'{dec} or 0x{dec:X}' if dec >= 0 else dec}.")
     if _BROAD_HEX_RE.fullmatch(val) is not None and _VALID_HEX_RE.fullmatch(val) is None:
         clean = val.replace("_", "")
         if val[0] in ("+", "-"):
-            _fail(f"signed hexadecimal '{raw}' is unsupported. Write decimal {int(clean, 16)}.")
-        elif "_" in val:
-            _fail(f"digit separator '_' in '{raw}' is unsupported. Write 0x{clean[2:]}.")
-        else:
-            _fail(f"uppercase hexadecimal prefix in '{raw}' is unsupported. Write 0x{clean[2:]}.")
+            dec = _safe_int(clean, 16)
+            _fail(f"signed hexadecimal '{shown}' is unsupported." + (f" Write decimal {dec}." if dec is not None else " Write a decimal integer."))
+        hint = f" Write 0x{clean[2:]}." if len(clean) <= _MAX_SUGGESTION_DIGITS else ""
+        _fail((f"digit separator '_' in '{shown}'" if "_" in val else f"uppercase hexadecimal prefix in '{shown}'") + f" is unsupported.{hint}")
     if _LEADING_ZERO_DEC_RE.fullmatch(val) is not None:
         clean = val.replace("_", "")
         if "." in clean or "e" in clean or "E" in clean:
             stripped = re.sub(r"^([+-]?)0+([0-9])", r"\1\2", clean)
-            _fail(f"leading-zero number '{raw}' is not allowed. Write {stripped}.")
+            _fail(f"leading-zero number '{shown}' is not allowed." + (f" Write {stripped}." if len(stripped) <= _MAX_SUGGESTION_DIGITS else ""))
         elif re.fullmatch(r"^[+-]?0+$", clean):
-            _fail(f"leading-zero integer '{raw}' is not allowed. Write 0.")
+            _fail(f"leading-zero integer '{shown}' is not allowed. Write 0.")
         elif re.fullmatch(r"^[+-]?0[0-7]+$", clean):
-            _fail(f"'{raw}' is ambiguous. Write {int(clean, 10)} for decimal or {int(clean, 8)} for octal.")
+            dec, oct_v = _safe_int(clean, 10), _safe_int(clean, 8)
+            if dec is not None and oct_v is not None and dec != oct_v:
+                _fail(f"'{shown}' is ambiguous. Write {dec} for decimal or {oct_v} for octal.")
+            _fail(f"leading-zero integer '{shown}' is not allowed." + (f" Write {dec}." if dec is not None else ""))
         else:
-            _fail(f"leading-zero integer '{raw}' is not allowed. Write {int(clean, 10)}.")
+            dec = _safe_int(clean, 10)
+            _fail(f"leading-zero integer '{shown}' is not allowed." + (f" Write {dec}." if dec is not None else ""))
     if "_" in val and (_UNDERSCORE_INT_RE.fullmatch(val) is not None or _UNDERSCORE_FLOAT_RE.fullmatch(val) is not None):
-        _fail(f"digit separator '_' in '{raw}' is unsupported. Write {val.replace('_', '')}.")
+        cleaned = val.replace("_", "")
+        _fail(f"digit separator '_' in '{shown}' is unsupported." + (f" Write {cleaned}." if len(cleaned) <= _MAX_SUGGESTION_DIGITS else ""))
 
 
-def _resolve_plain_scalar(
-    val: str, *, raw: str, line: int, column: int, path: str, source: str | None
+def resolve_plain_scalar(
+    value: str, *, raw: str | None = None, line: int = 1, column: int = 1, path: str = "", source: str | None = None
 ) -> YamlNode:
     """Resolve an unquoted plain scalar according to the vehicle-sil YAML 1.2 Core contract."""
-    _check_forbidden_number_spelling(val, raw=raw, line=line, column=column, path=path, source=source)
+    raw_text = value if raw is None else raw
+    _check_forbidden_number_spelling(value, raw=raw_text, line=line, column=column, path=path, source=source)
 
-    if val in _NULL_TOKENS:
-        return YamlNode(kind="null", value=None, raw=raw, quoted=False, line=line, column=column, path=path)
-    if val in _TRUE_TOKENS:
-        return YamlNode(kind="bool", value=True, raw=raw, quoted=False, line=line, column=column, path=path)
-    if val in _FALSE_TOKENS:
-        return YamlNode(kind="bool", value=False, raw=raw, quoted=False, line=line, column=column, path=path)
-
-    if _VALID_DEC_INT_RE.fullmatch(val) is not None or _VALID_HEX_RE.fullmatch(val) is not None:
-        base = 16 if val.startswith("0x") else 10
-        try:
-            int_val = int(val, base)
-        except ValueError as exc:
-            raise YamlContractError("yaml-limit", f"integer literal exceeds conversion digit limit: {exc}", line=line, column=column, path=path, raw=raw, source=source) from None
-        return YamlNode(kind="int", value=int_val, raw=raw, quoted=False, line=line, column=column, path=path)
-
-    if _VALID_REAL_RE.fullmatch(val) is not None:
-        flt = float(val)
+    if value in _NULL_TOKENS:
+        return YamlNode("null", None, raw_text, False, line, column, path)
+    if value in _TRUE_TOKENS:
+        return YamlNode("bool", True, raw_text, False, line, column, path)
+    if value in _FALSE_TOKENS:
+        return YamlNode("bool", False, raw_text, False, line, column, path)
+    if _VALID_DEC_INT_RE.fullmatch(value) is not None:
+        if len(value.lstrip("+-")) > _MAX_INT_DECIMAL_DIGITS:
+            raise YamlContractError("yaml-limit", f"integer literal exceeds {_MAX_INT_DECIMAL_DIGITS} digits", line=line, column=column, path=path, raw=_short_raw(raw_text), source=source)
+        return YamlNode("int", int(value, 10), raw_text, False, line, column, path)
+    if _VALID_HEX_RE.fullmatch(value) is not None:
+        if len(value) - 2 > _MAX_HEX_DIGITS:
+            raise YamlContractError("yaml-limit", f"hexadecimal integer exceeds {_MAX_HEX_DIGITS} hex digits", line=line, column=column, path=path, raw=_short_raw(raw_text), source=source)
+        return YamlNode("int", int(value, 16), raw_text, False, line, column, path)
+    if _VALID_REAL_RE.fullmatch(value) is not None:
+        flt = float(value)
         if not math.isfinite(flt):
-            raise YamlContractError("yaml-number-range", f"real literal '{raw}' overflows IEEE 754 double", line=line, column=column, path=path, raw=raw, source=source)
-        mantissa = re.split(r"[eE]", val, maxsplit=1)[0]
-        if flt == 0.0 and any(ch in "123456789" for ch in mantissa):
-            raise YamlContractError("yaml-number-range", f"non-zero real literal '{raw}' underflows to 0.0 in IEEE 754 double", line=line, column=column, path=path, raw=raw, source=source)
-        return YamlNode(kind="real", value=flt, raw=raw, quoted=False, line=line, column=column, path=path)
-
-    return YamlNode(kind="string", value=val, raw=raw, quoted=False, line=line, column=column, path=path)
+            raise YamlContractError("yaml-number-range", f"real literal '{_short_raw(raw_text)}' overflows IEEE 754 double", line=line, column=column, path=path, raw=raw_text, source=source)
+        if flt == 0.0 and any(ch in "123456789" for ch in re.split(r"[eE]", value, maxsplit=1)[0]):
+            raise YamlContractError("yaml-number-range", f"non-zero real literal '{_short_raw(raw_text)}' underflows to 0.0 in IEEE 754 double", line=line, column=column, path=path, raw=raw_text, source=source)
+        return YamlNode("real", flt, raw_text, False, line, column, path)
+    return YamlNode("string", value, raw_text, False, line, column, path)
 
 
-@dataclass
-class _SeqFrame:
-    path: str
-    line: int
-    column: int
-    start_index: int
-    style: str
-    items: list[YamlNode]
+def _make_single_pass_loader(
+    yaml_mod: Any, clean_text: str, *, source: str | None, max_depth: int | None, max_nodes: int | None, max_scalar_length: int | None
+) -> Any:
+    """Create a pure `SafeLoader` subclass that validates tokens inline during single-pass parsing."""
+    flow_starts = (yaml_mod.FlowMappingStartToken, yaml_mod.FlowSequenceStartToken)
+    flow_ends = (yaml_mod.FlowMappingEndToken, yaml_mod.FlowSequenceEndToken)
+    block_starts = (yaml_mod.BlockMappingStartToken, yaml_mod.BlockSequenceStartToken)
 
+    class _ContractLoader(yaml_mod.SafeLoader):
+        def __init__(self, stream: str) -> None:
+            self._seen_yaml_directive = False
+            self._pending_directive: str | None = None
+            self._doc_end_count = self._flow_depth = self._tok_depth = self._tok_nodes = 0
+            super().__init__(stream)
 
-@dataclass
-class _MapFrame:
-    path: str
-    line: int
-    column: int
-    start_index: int
-    style: str
-    mapping: dict[str, YamlNode]
-    key_nodes: dict[str, YamlNode]
-    pending_key: YamlNode | None = None
+        def get_token(self) -> Any:
+            tok = super().get_token()
+            if tok is not None:
+                self._validate_token(tok)
+            return tok
+
+        def _validate_token(self, tok: Any) -> None:
+            sm, em = tok.start_mark, tok.end_mark
+            line, col = _mark_pos(sm)
+            if isinstance(tok, yaml_mod.DirectiveToken):
+                raw_dir = clean_text[sm.index : em.index]
+                if tok.name == "YAML":
+                    if self._seen_yaml_directive:
+                        raise YamlContractError("yaml-version", "duplicate %YAML directive is not allowed", line=line, column=col, raw=raw_dir, source=source)
+                    if tok.value != (1, 2) or not is_valid_yaml_12_directive(raw_dir):
+                        raise YamlContractError("yaml-version", f"unsupported YAML version directive {raw_dir!r}; only '%YAML 1.2' (or no directive) is supported", line=line, column=col, raw=raw_dir, source=source)
+                    self._seen_yaml_directive, self._pending_directive = True, raw_dir
+                elif tok.name == "TAG":
+                    raise YamlContractError("yaml-syntax", f"explicit %TAG directive {raw_dir!r} is not allowed", line=line, column=col, raw=raw_dir, source=source)
+                else:
+                    raise YamlContractError("yaml-version", f"unknown YAML directive '%{tok.name}' is not allowed", line=line, column=col, raw=raw_dir, source=source)
+            elif isinstance(tok, yaml_mod.DocumentStartToken):
+                self._pending_directive = None
+            elif self._pending_directive is not None and not isinstance(tok, yaml_mod.StreamStartToken):
+                raise YamlContractError("yaml-version", "'%YAML 1.2' directive must be followed by '---'", line=line, column=col, raw=self._pending_directive, source=source)
+            elif isinstance(tok, yaml_mod.DocumentEndToken):
+                self._doc_end_count += 1
+                if self._doc_end_count > 1:
+                    raise YamlContractError("yaml-syntax", "multiple document-end ('...') markers are not allowed", line=line, column=col, raw="...", source=source)
+            elif isinstance(tok, flow_starts + block_starts):
+                if isinstance(tok, flow_starts):
+                    self._flow_depth += 1
+                self._tok_depth += 1
+                self._tok_nodes += 1
+                if max_depth is not None and self._tok_depth > max_depth:
+                    raise YamlContractError("yaml-limit", f"YAML nesting exceeds maximum depth of {max_depth}", line=line, column=col, source=source)
+                if max_nodes is not None and self._tok_nodes > max_nodes:
+                    raise YamlContractError("yaml-limit", f"YAML document exceeds maximum of {max_nodes} nodes", line=line, column=col, source=source)
+            elif isinstance(tok, flow_ends + (yaml_mod.BlockEndToken,)):
+                if isinstance(tok, flow_ends):
+                    self._flow_depth = max(0, self._flow_depth - 1)
+                self._tok_depth = max(0, self._tok_depth - 1)
+            elif isinstance(tok, yaml_mod.AnchorToken):
+                raise YamlContractError("yaml-syntax", f"YAML anchor '&{tok.value}' is not allowed", line=line, column=col, raw=f"&{tok.value}", source=source)
+            elif isinstance(tok, yaml_mod.AliasToken):
+                raise YamlContractError("yaml-syntax", f"YAML alias '*{tok.value}' is not allowed", line=line, column=col, raw=f"*{tok.value}", source=source)
+            elif isinstance(tok, yaml_mod.TagToken):
+                raw_tag = clean_text[sm.index : em.index]
+                raise YamlContractError("yaml-syntax", f"explicit YAML tag {raw_tag!r} is not allowed", line=line, column=col, raw=raw_tag, source=source)
+            elif isinstance(tok, yaml_mod.KeyToken) and clean_text[sm.index : em.index] == "?":
+                msg = (
+                    "unquoted leading '?' or explicit key in flow collection is not allowed; quote the string (e.g. \"?...\") if literal"
+                    if self._flow_depth > 0
+                    else "explicit mapping keys ('?') are not supported"
+                )
+                raise YamlContractError("yaml-syntax", msg, line=line, column=col, raw="?", source=source)
+            elif isinstance(tok, yaml_mod.ScalarToken):
+                self._tok_nodes += 1
+                if max_nodes is not None and self._tok_nodes > max_nodes:
+                    raise YamlContractError("yaml-limit", f"YAML document exceeds maximum of {max_nodes} nodes", line=line, column=col, source=source)
+                if max_scalar_length is not None and len(tok.value) > max_scalar_length * 2:
+                    raise YamlContractError("yaml-limit", f"scalar exceeds maximum length of {max_scalar_length} characters", line=line, column=col, source=source)
+                if tok.plain and self._flow_depth > 0:
+                    raw_tok = clean_text[sm.index : em.index]
+                    if raw_tok.startswith(("?", ":")) or raw_tok == "-":
+                        raise YamlContractError("yaml-syntax", f"unquoted scalar {raw_tok!r} in flow collection must be quoted", line=line, column=col, raw=raw_tok, source=source)
+
+    return _ContractLoader(clean_text)
 
 
 def parse_yaml(
@@ -558,35 +485,24 @@ def parse_yaml(
     max_nodes: int | None = None,
     max_scalar_length: int | None = None,
 ) -> YamlNode:
-    """Parse UTF-8 YAML text according to the vehicle-sil YAML 1.2 Core contract.
-
-    Always uses PyYAML's pure `SafeLoader` (`CSafeLoader` is never used). Optional budget limits
-    (`max_bytes`, `max_depth`, `max_nodes`, `max_scalar_length`) are enforced before constructing
-    a full document tree.
-    """
+    """Parse UTF-8 YAML text in a single pass according to the vehicle-sil YAML 1.2 Core contract."""
     clean_text = _prescan_text(text, source=source, max_bytes=max_bytes)
     yaml_mod = _get_yaml_module(source)
 
-    _scan_tokens(
-        yaml_mod, clean_text, source=source,
-        max_depth=max_depth, max_nodes=max_nodes, max_scalar_length=max_scalar_length,
-    )
-
-    loader = yaml_mod.SafeLoader(clean_text)
-    documents = 0
-    nodes = 0
+    documents = nodes = 0
     root: YamlNode | None = None
-    stack: list[_SeqFrame | _MapFrame] = []
+    # Stack frames: ("seq", path, line, col, start_idx, style, items)
+    #            or ("map", path, line, col, start_idx, style, mapping, key_nodes, [pending_key])
+    stack: list[list[Any]] = []
+    loader: Any = None
 
     def _current_path() -> tuple[str, bool]:
         if not stack:
             return "", False
         top = stack[-1]
-        if isinstance(top, _SeqFrame):
-            return format_path(top.path, len(top.items)), False
-        if top.pending_key is None:
-            return top.path, True
-        return format_path(top.path, top.pending_key.value), False
+        if top[0] == "seq":
+            return format_path(top[1], len(top[6])), False
+        return (top[1], True) if top[8] is None else (format_path(top[1], top[8].value), False)
 
     def _attach(node: YamlNode) -> None:
         nonlocal root
@@ -594,39 +510,30 @@ def parse_yaml(
             root = node
             return
         top = stack[-1]
-        if isinstance(top, _SeqFrame):
-            top.items.append(node)
+        if top[0] == "seq":
+            top[6].append(node)
             return
-        if top.pending_key is None:
+        if top[8] is None:
             if node.kind != "string":
-                raise YamlContractError(
-                    "yaml-type",
-                    f"mapping key must be a string, found {node.kind} {node.raw!r}; quote it as \"{node.raw}\" if intended as a string key",
-                    line=node.line, column=node.column, path=top.path, raw=node.raw, source=source,
-                )
+                raise YamlContractError("yaml-type", f"mapping key must be a string, found {node.kind} {node.raw!r}; quote it as \"{node.raw}\" if intended as a string key", line=node.line, column=node.column, path=top[1], raw=node.raw, source=source)
             key_str: str = node.value
-            key_path = format_path(top.path, key_str)
+            key_path = format_path(top[1], key_str)
             if key_str == "<<":
-                raise YamlContractError(
-                    "yaml-syntax", "mapping key '<<' is reserved (YAML merge keys are not supported)",
-                    line=node.line, column=node.column, path=key_path, raw=node.raw, source=source,
-                )
-            if key_str in top.key_nodes:
-                first = top.key_nodes[key_str]
-                raise YamlContractError(
-                    "yaml-duplicate-key",
-                    f"duplicate key {key_str!r} (first defined at line {first.line}, column {first.column})",
-                    line=node.line, column=node.column, path=key_path, raw=node.raw,
-                    first_line=first.line, first_column=first.column, source=source,
-                )
-            top.pending_key = node
+                raise YamlContractError("yaml-syntax", "mapping key '<<' is reserved (YAML merge keys are not supported)", line=node.line, column=node.column, path=key_path, raw=node.raw, source=source)
+            if key_str in top[7]:
+                first = top[7][key_str]
+                raise YamlContractError("yaml-duplicate-key", f"duplicate key {key_str!r} (first defined at line {first.line}, column {first.column})", line=node.line, column=node.column, path=key_path, raw=node.raw, first_line=first.line, first_column=first.column, source=source)
+            top[8] = node
         else:
-            key_node = top.pending_key
-            top.mapping[key_node.value] = node
-            top.key_nodes[key_node.value] = key_node
-            top.pending_key = None
+            key_node = top[8]
+            top[6][key_node.value] = node
+            top[7][key_node.value] = key_node
+            top[8] = None
 
     try:
+        loader = _make_single_pass_loader(
+            yaml_mod, clean_text, source=source, max_depth=max_depth, max_nodes=max_nodes, max_scalar_length=max_scalar_length
+        )
         while loader.check_event():
             ev = loader.get_event()
             sm, em = getattr(ev, "start_mark", None), getattr(ev, "end_mark", None)
@@ -638,74 +545,56 @@ def parse_yaml(
                 documents += 1
                 if documents > 1:
                     raise YamlContractError("yaml-syntax", "expected a single YAML document, found a second document", line=line, column=col, raw="---", source=source)
-                if ev.version is not None and ev.version != (1, 2):
-                    raise YamlContractError("yaml-version", f"unsupported YAML version {ev.version[0]}.{ev.version[1]}; only YAML 1.2 is supported", line=line, column=col, source=source)
-                if ev.tags:
-                    raise YamlContractError("yaml-syntax", "explicit %TAG directives are not allowed", line=line, column=col, source=source)
                 continue
-            if isinstance(ev, yaml_mod.AliasEvent):
-                raise YamlContractError("yaml-syntax", f"YAML alias '*{ev.anchor}' is not allowed", line=line, column=col, raw=f"*{ev.anchor}", source=source)
-            if isinstance(ev, yaml_mod.SequenceEndEvent):
+            if isinstance(ev, (yaml_mod.SequenceEndEvent, yaml_mod.MappingEndEvent)):
                 frame = stack.pop()
-                assert isinstance(frame, _SeqFrame)
-                _attach(YamlNode("sequence", frame.items, clean_text[frame.start_index : em.index] if em else "", False, frame.line, frame.column, frame.path, frame.style))
-                continue
-            if isinstance(ev, yaml_mod.MappingEndEvent):
-                frame = stack.pop()
-                assert isinstance(frame, _MapFrame)
-                _attach(YamlNode("mapping", frame.mapping, clean_text[frame.start_index : em.index] if em else "", False, frame.line, frame.column, frame.path, frame.style, frame.key_nodes))
+                raw_slice = clean_text[frame[4] : em.index] if em is not None else ""
+                if frame[0] == "seq":
+                    _attach(YamlNode("sequence", frame[6], raw_slice, False, frame[2], frame[3], frame[1], frame[5]))
+                else:
+                    _attach(YamlNode("mapping", frame[6], raw_slice, False, frame[2], frame[3], frame[1], frame[5], frame[7]))
                 continue
 
             path, expecting_key = _current_path()
-            if getattr(ev, "anchor", None):
-                raise YamlContractError("yaml-syntax", f"YAML anchor '&{ev.anchor}' is not allowed", line=line, column=col, path=path, raw=f"&{ev.anchor}", source=source)
-            if getattr(ev, "tag", None) is not None:
-                raise YamlContractError("yaml-syntax", f"explicit YAML tag {ev.tag!r} is not allowed", line=line, column=col, path=path, raw=str(ev.tag), source=source)
-
             nodes += 1
             if max_nodes is not None and nodes > max_nodes:
                 raise YamlContractError("yaml-limit", f"YAML document exceeds maximum of {max_nodes} nodes", line=line, column=col, path=path, source=source)
 
             if isinstance(ev, (yaml_mod.SequenceStartEvent, yaml_mod.MappingStartEvent)):
-                kind_name = "sequence" if isinstance(ev, yaml_mod.SequenceStartEvent) else "mapping"
+                is_seq = isinstance(ev, yaml_mod.SequenceStartEvent)
                 if expecting_key:
-                    raise YamlContractError("yaml-syntax", f"mapping keys must be simple string scalars ({kind_name} keys are not supported)", line=line, column=col, path=path, source=source)
+                    raise YamlContractError("yaml-syntax", f"mapping keys must be simple string scalars ({'sequence' if is_seq else 'mapping'} keys are not supported)", line=line, column=col, path=path, source=source)
                 if max_depth is not None and len(stack) + 1 > max_depth:
                     raise YamlContractError("yaml-limit", f"YAML nesting exceeds maximum depth of {max_depth}", line=line, column=col, path=path, source=source)
-                start_idx = sm.index if sm is not None else 0
-                style_name = "flow" if ev.flow_style else "block"
-                if isinstance(ev, yaml_mod.SequenceStartEvent):
-                    stack.append(_SeqFrame(path, line, col, start_idx, style_name, []))
-                else:
-                    stack.append(_MapFrame(path, line, col, start_idx, style_name, {}, {}))
+                start_idx, style_name = (sm.index if sm is not None else 0), ("flow" if ev.flow_style else "block")
+                stack.append(["seq", path, line, col, start_idx, style_name, []] if is_seq else ["map", path, line, col, start_idx, style_name, {}, {}, None])
             elif isinstance(ev, yaml_mod.ScalarEvent):
                 start_idx = sm.index if sm is not None else 0
-                end_idx = em.index if em is not None else start_idx
-                raw = clean_text[start_idx:end_idx]
+                raw = clean_text[start_idx : (em.index if em is not None else start_idx)]
                 style = ev.style or ""
-                if style == '"':
-                    decoded = _validate_and_decode_double_quoted(clean_text, start_idx, raw, ev.value, path=path, source=source)
-                    if max_scalar_length is not None and len(decoded) > max_scalar_length:
-                        raise YamlContractError("yaml-limit", f"scalar exceeds maximum length of {max_scalar_length} characters", line=line, column=col, path=path, source=source)
-                    node = YamlNode("string", decoded, raw, True, line, col, path, style)
-                elif style in ("'", "|", ">"):
-                    if max_scalar_length is not None and len(ev.value) > max_scalar_length:
-                        raise YamlContractError("yaml-limit", f"scalar exceeds maximum length of {max_scalar_length} characters", line=line, column=col, path=path, source=source)
-                    node = YamlNode("string", ev.value, raw, True, line, col, path, style)
-                else:
-                    if max_scalar_length is not None and len(ev.value) > max_scalar_length:
-                        raise YamlContractError("yaml-limit", f"scalar exceeds maximum length of {max_scalar_length} characters", line=line, column=col, path=path, source=source)
-                    node = _resolve_plain_scalar(ev.value, raw=raw, line=line, column=col, path=path, source=source)
+                decoded = decode_double_quoted_scalar(clean_text, start_idx, raw, ev.value, path=path, source=source) if style == '"' else ev.value
+                if max_scalar_length is not None and len(decoded) > max_scalar_length:
+                    raise YamlContractError("yaml-limit", f"scalar exceeds maximum length of {max_scalar_length} characters", line=line, column=col, path=path, source=source)
+                node = (
+                    YamlNode("string", decoded, raw, True, line, col, path, style)
+                    if style in ('"', "'", "|", ">")
+                    else resolve_plain_scalar(decoded, raw=raw, line=line, column=col, path=path, source=source)
+                )
                 _attach(node)
     except YamlContractError:
         raise
+    except yaml_mod.reader.ReaderError as exc:
+        line, col = _line_col_at(clean_text, getattr(exc, "position", 0))
+        ch, reason = getattr(exc, "character", None), getattr(exc, "reason", str(exc))
+        raise YamlContractError("yaml-syntax", f"unacceptable character U+{ch:04X}: {reason}" if isinstance(ch, int) else str(exc), line=line, column=col, source=source) from None
     except yaml_mod.MarkedYAMLError as exc:
         line, col = _mark_pos(exc.problem_mark or exc.context_mark)
-        raise YamlContractError(_classify_yaml_error_code(exc), exc.problem or str(exc), line=line, column=col, source=source) from None
+        saw_dir = bool(loader is not None and (loader._pending_directive is not None or loader._seen_yaml_directive))
+        raise YamlContractError(_classify_yaml_error_code(exc, saw_directive=saw_dir), exc.problem or str(exc), line=line, column=col, source=source) from None
     except yaml_mod.YAMLError as exc:
         raise YamlContractError("yaml-syntax", str(exc), source=source) from None
     except ValueError as exc:
-        line, col = _mark_pos(loader.get_mark())
+        line, col = _mark_pos(loader.get_mark() if loader is not None else None)
         raise YamlContractError("yaml-syntax", f"invalid escape sequence in YAML scalar: {exc}", line=line, column=col, source=source) from None
 
     return root if root is not None else YamlNode("null", None, "", False, 1, 1, "")

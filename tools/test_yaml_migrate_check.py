@@ -279,6 +279,67 @@ class TestYamlMigrateCheck(unittest.TestCase):
         self.assertTrue(any(f.path == "vehicle_sil_dashboard" and f.category == "new_error" for f in findings))
         self.assertTrue(any(f.path == "sections[0].title" and f.category == "new_error" for f in findings))
 
+    def test_no_crash_on_local_tag_cyclic_alias_or_giant_forbidden_int(self) -> None:
+        for label, text in (
+            ("local_tag", "vehicle_sil_dashboard: 1\nsections:\n  - title: !local hello\n"),
+            ("cyclic_alias", "vehicle_sil_dashboard: 1\nsections: &a\n  - *a\n"),
+            ("giant_int", "vehicle_sil_dashboard: 1\nsections:\n  - x: 0" + "1" * 5000 + "\n"),
+        ):
+            with self.subTest(case=label):
+                kind, findings, _ = ymc.inspect_yaml_text(text, file_display="dash.yaml")
+                self.assertEqual(kind, "dashboard")
+                self.assertTrue(any(f.category == "new_error" for f in findings), findings)
+
+    def test_contract_errors_never_swallowed_and_first_key_tag_and_string_version(self) -> None:
+        for label, text in (
+            ("flow_q", "vehicle_sil_dashboard: 1\nsections:\n  - collapsed: on\n    items: [ ?foo ]\n"),
+            ("raw_tab_comment", "vehicle_sil_dashboard: 1\nsections:\n  - collapsed: on # \tbad\n"),
+            ("raw_nel", 'vehicle_sil_dashboard: 1\nsections:\n  - collapsed: on\n    title: "a\u0085b"\n'),
+            ("key_xE9", 'vehicle_sil_dashboard: 1\nsections:\n  - collapsed: on\n    "\\xE9": 1\n'),
+            ("surr_dup_key", 'vehicle_sil_dashboard: 1\nsections:\n  - collapsed: on\n    "🚀": 1\n    "\\uD83D\\uDE80": 2\n'),
+            ("second_key_tag", "vehicle_sil_dashboard: 1\nsections:\n  - collapsed: on\n    !!str title: ok\n"),
+            ("explicit_block_key", "vehicle_sil_dashboard: 1\nsections:\n  - collapsed: on\n    ? title\n    : ok\n"),
+            ("double_doc_end", "vehicle_sil_dashboard: 1\nsections:\n  - collapsed: on\n...\n...\n"),
+        ):
+            with self.subTest(case=label):
+                _, findings, _ = ymc.inspect_yaml_text(text, file_display="dash.yaml")
+                self.assertTrue(any(f.category == "both_ok_diff" for f in findings), findings)
+                self.assertTrue(any(f.category == "new_error" for f in findings), findings)
+
+        # First-key tag must not skip inspecting the mapping body.
+        _, findings, _ = ymc.inspect_yaml_text(
+            "vehicle_sil_dashboard: 1\nsections:\n  - !!str collapsed: on\n",
+            file_display="dash.yaml",
+        )
+        self.assertTrue(any(f.category == "both_ok_diff" and f.raw == "on" for f in findings), findings)
+        self.assertTrue(any(f.category == "new_error" and "!!str" in f.raw for f in findings), findings)
+
+        # String version header must be rejected.
+        _, findings, _ = ymc.inspect_yaml_text(
+            'vehicle_sil_dashboard: "1"\nsections: []\n',
+            file_display="dash.yaml",
+        )
+        self.assertTrue(any(f.path == "vehicle_sil_dashboard" and f.category == "new_error" for f in findings))
+
+    def test_multi_doc_include_following_and_unheadered_codec_anchor_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "inc_target.yaml").write_text("vehicle_sil_simulation: 2\ntime_step_ms: 010\n", encoding="utf-8")
+            (root / "sim.yaml").write_text(
+                "vehicle_sil_simulation: 2\ninclude: inc_target.yaml\n---\n{}\n",
+                encoding="utf-8",
+            )
+            checked, findings = ymc.inspect_paths([root / "sim.yaml"], base_dir=root)
+            self.assertEqual(set(checked), {"sim.yaml", "inc_target.yaml"})
+            self.assertTrue(any(f.file == "inc_target.yaml" and f.raw == "010" for f in findings))
+
+        kind, findings, _ = ymc.inspect_yaml_text(
+            "val: &v 0b100\nmessages:\n  - name: M\n    pgn: 0xFF00\n    signals:\n      - {name: s, start_bit: 0, length: *v}\n",
+            file_display="custom.yaml",
+        )
+        self.assertEqual(kind, "codec")
+        self.assertTrue(any(f.raw == "0b100" and f.category == "new_error" for f in findings), findings)
+
 
 if __name__ == "__main__":
     unittest.main()
