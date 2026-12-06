@@ -76,6 +76,8 @@ export interface ServerProblem {
   operation?: number;
   /** Last known operation state on `write-timeout` / `write-failed` (`detail.state`, e.g. `'sent'`). */
   state?: string;
+  /** Structured sub-reason on errors such as `unsupported` (`detail.reason`, e.g. `'inline-timeline'`). */
+  reason?: string;
 }
 
 /** Reads a server notice (`{code, message, detail}`). The `error` in an HTTP error has the same shape. */
@@ -117,6 +119,12 @@ export const readServerProblem: Reader<ServerProblem> = (value, path) => {
     const st = detail.state;
     if (typeof st === 'string' && st.length > 0) {
       problem.state = st;
+    }
+  }
+  if (typeof detail === 'object' && detail !== null && 'reason' in detail) {
+    const reason = detail.reason;
+    if (typeof reason === 'string' && reason.length > 0) {
+      problem.reason = reason;
     }
   }
   return problem;

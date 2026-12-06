@@ -81,6 +81,7 @@ struct Options
     std::int64_t burst_at_step_ms = -1;
     std::vector<BurstSegment> burst_segments{};
     bool burst_fd_64 = false;
+    bool j1939_tp_demo = false;
 };
 
 constexpr std::uint64_t kFnvOffsetBasis64 = 14695981039346656037ULL;
@@ -270,6 +271,10 @@ bool parse_args(int argc, char** argv, Options& opt)
         else if (arg == "--burst-fd-64")
         {
             opt.burst_fd_64 = true;
+        }
+        else if (arg == "--j1939-tp-demo")
+        {
+            opt.j1939_tp_demo = true;
         }
         else if (arg == "--help" || arg == "-h")
         {
@@ -578,6 +583,66 @@ int main(int argc, char** argv)
                         stop_sent_to_lifecycle = true;
                         print_line("STOPPING " + std::to_string(tx_sent.load(std::memory_order_acquire)));
                         lifecycle->Stop("stdin stop");
+                        ++steps;
+                        return;
+                    }
+
+                    if (opt.j1939_tp_demo)
+                    {
+                        if (opt.role == Role::Writer)
+                        {
+                            struct ScheduledJ1939Frame
+                            {
+                                std::int64_t at_ms;
+                                std::uint32_t can_id;
+                                std::array<std::uint8_t, 8> data;
+                            };
+                            static constexpr std::array<ScheduledJ1939Frame, 13> kSchedule{{
+                                // 5 ms: 8-byte PDU2 single (PGN 0xF004, SA=0x21, no DA) + 8-byte PDU1 specific (PGN 0xEF00, SA=0x21, DA=0x33)
+                                {5, 0x0CF00421u, {0xAAu, 0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u}},
+                                {5, 0x18EF3321u, {0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u}},
+                                // 10..25 ms: Wave-5 20-byte BAM (PGN 0xFECA, SA=0x21, DA=0xFF, payload 0x10..0x23)
+                                {10, 0x1CECFF21u, {0x20u, 0x14u, 0x00u, 0x03u, 0xFFu, 0xCAu, 0xFEu, 0x00u}},
+                                {15, 0x1CEBFF21u, {0x01u, 0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u}},
+                                {20, 0x1CEBFF21u, {0x02u, 0x17u, 0x18u, 0x19u, 0x1Au, 0x1Bu, 0x1Cu, 0x1Du}},
+                                {25, 0x1CEBFF21u, {0x03u, 0x1Eu, 0x1Fu, 0x20u, 0x21u, 0x22u, 0x23u, 0xFFu}},
+                                // 30..55 ms: 20-byte RTS/CTS (PGN 0xFECE, SA=0x10 -> DA=0x21, payload 0x30..0x43, DT3 at 45 ms, EOMA at 55 ms)
+                                {30, 0x1CEC2110u, {0x10u, 0x14u, 0x00u, 0x03u, 0xFFu, 0xCEu, 0xFEu, 0x00u}},
+                                {35, 0x1CEC1021u, {0x11u, 0x03u, 0x01u, 0xFFu, 0xFFu, 0xCEu, 0xFEu, 0x00u}},
+                                {40, 0x1CEB2110u, {0x01u, 0x30u, 0x31u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}},
+                                {40, 0x1CEB2110u, {0x02u, 0x37u, 0x38u, 0x39u, 0x3Au, 0x3Bu, 0x3Cu, 0x3Du}},
+                                {45, 0x1CEB2110u, {0x03u, 0x3Eu, 0x3Fu, 0x40u, 0x41u, 0x42u, 0x43u, 0xFFu}},
+                                {55, 0x1CEC1021u, {0x13u, 0x14u, 0x00u, 0x03u, 0xFFu, 0xCEu, 0xFEu, 0x00u}},
+                                // 60..65 ms: Aborted RTS/CTS (PGN 0xFEEB, SA=0x21 -> DA=0x10, receiver abort reason 2)
+                                {60, 0x1CEC1021u, {0x10u, 0x14u, 0x00u, 0x03u, 0xFFu, 0xEBu, 0xFEu, 0x00u}},
+                            }};
+                            static constexpr ScheduledJ1939Frame kAbortFrame{
+                                65, 0x1CEC2110u, {0xFFu, 0x02u, 0xFFu, 0xFFu, 0xFFu, 0xEBu, 0xFEu, 0x00u}};
+                            auto emit_ext = [&](const ScheduledJ1939Frame& item) {
+                                sk_can::CanFrame frame{};
+                                frame.canId = item.can_id;
+                                frame.flags = static_cast<sk_can::CanFrameFlagMask>(sk_can::CanFrameFlag::Ide);
+                                frame.dlc = 8u;
+                                frame.dataField = SilKit::Util::Span<const std::uint8_t>(
+                                    item.data.data(), item.data.size());
+                                tx_hash = hash_frame(tx_hash, frame.canId, frame.flags, frame.dlc,
+                                                     item.data.data(), item.data.size());
+                                can->SendFrame(frame);
+                                tx_sent.fetch_add(1u, std::memory_order_acq_rel);
+                            };
+                            const std::int64_t now_ms = now_ns / 1'000'000LL;
+                            for (const auto& item : kSchedule)
+                            {
+                                if (item.at_ms == now_ms)
+                                {
+                                    emit_ext(item);
+                                }
+                            }
+                            if (kAbortFrame.at_ms == now_ms)
+                            {
+                                emit_ext(kAbortFrame);
+                            }
+                        }
                         ++steps;
                         return;
                     }

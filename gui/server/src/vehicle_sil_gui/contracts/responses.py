@@ -483,3 +483,103 @@ class CanLatestResponse(ContractModel):
     retention: CanRetentionResponse
     entries: list[CanLatestApiEntry]
     overflow: NonNegInt
+
+
+CanJ1939Transport = Literal["single", "bam", "rts_cts"]
+
+CanJ1939MessageStatus = Literal[
+    "complete",
+    "in_progress",
+    "incomplete",
+    "aborted_by_sender",
+    "aborted_by_receiver",
+    "timed_out",
+    "replaced",
+    "lost",
+    "refused",
+    "evicted",
+    "orphan",
+]
+
+CanJ1939FrameRole = Literal[
+    "single",
+    "bam",
+    "rts",
+    "cts",
+    "dt",
+    "eom_ack",
+    "abort",
+    "orphan_data",
+    "orphan_control",
+    "malformed_announcement",
+    "no_session",
+]
+
+
+class CanJ1939MessageItem(ContractModel):
+    seq: PosInt
+    first_seq: PosInt
+    last_seq: PosInt
+    at_ns: StrictInt
+    at_ms: FiniteNumber
+    started_at_ns: StrictInt
+    started_at_ms: FiniteNumber
+    ack_at_ns: StrictInt | None
+    ack_at_ms: FiniteNumber | None
+    network: StrictStr
+    transport: CanJ1939Transport
+    status: CanJ1939MessageStatus
+    abort_reason: NonNegInt
+    priority: Annotated[StrictInt, Field(ge=0, le=7)]
+    pgn: Annotated[StrictInt, Field(ge=0, le=0x3FFFF)] | None
+    pgn_hex: NonEmptyStr | None
+    pdu1: StrictBool
+    sa: Annotated[StrictInt, Field(ge=0, le=0xFF)]
+    sa_hex: NonEmptyStr
+    da: Annotated[StrictInt, Field(ge=0, le=0xFF)] | None
+    da_hex: NonEmptyStr | None
+    da_kind: Literal["specific", "global", "none"]
+    length: NonNegInt
+    expected_length: NonNegInt
+    packets_expected: NonNegInt
+    packets_received: NonNegInt
+    frame_count: NonNegInt
+    retransmit_count: NonNegInt
+    conflicting_packets: NonNegInt
+    data: StrictStr
+
+
+class CanJ1939MessagesResponse(ContractModel):
+    retention: CanRetentionResponse
+    networks: list[StrictStr]
+    items: list[CanJ1939MessageItem]
+    has_more: StrictBool
+    scan_limited: StrictBool
+    cursor_at_ns: StrictInt | None
+    cursor_seq: NonNegInt | None
+    scanned_chunks: NonNegInt
+    skipped_chunks: NonNegInt
+    total_chunks_in_range: NonNegInt
+    requested_evicted: StrictBool
+    skipped_non_j1939_frames: NonNegInt
+
+
+class CanJ1939ConstituentFrame(ContractModel):
+    frame: CanQueryFrameItem
+    role: CanJ1939FrameRole
+    tp_seq: Annotated[StrictInt, Field(ge=0, le=255)] | None
+    retransmit: StrictBool
+    conflicting: StrictBool
+    bad_packet: StrictBool
+    from_responder: StrictBool
+    direction: Literal["initiator", "responder"]
+
+
+class CanJ1939MessageDetailResponse(ContractModel):
+    retention: CanRetentionResponse
+    networks: list[StrictStr]
+    found: StrictBool
+    evicted: StrictBool
+    partial_frames_evicted: StrictBool
+    message: CanJ1939MessageItem | None
+    frames: list[CanJ1939ConstituentFrame]

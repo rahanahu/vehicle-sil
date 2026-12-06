@@ -12,6 +12,7 @@
   --m: var(--mat-sys-on-surface-variant);
   --r: var(--mat-sys-corner-small);
   --s: var(--app-space-2);
+  --p: var(--pw-accent, var(--mat-sys-primary));
 }
 
 h1,
@@ -78,6 +79,7 @@ p,
   background: var(--mat-sys-surface-container-high);
 }
 
+.t-pri,
 [data-visibility='recording'],
 [data-kind='ext'] {
   background: var(--mat-sys-primary-container);
@@ -132,7 +134,8 @@ p,
 }
 
 .meta-item code,
-.raw-id-sub {
+.raw-id-sub,
+.tp-pill {
   margin-inline-start: var(--app-space-1);
 }
 
@@ -195,7 +198,7 @@ th,
 }
 
 .seg-btn[aria-pressed='true'] {
-  background: var(--pw-accent, var(--mat-sys-primary));
+  background: var(--p);
   color: var(--pw-on-accent, var(--mat-sys-on-primary));
 }
 
@@ -213,7 +216,7 @@ th,
 }
 
 .tool-btn[aria-pressed='true'] {
-  border-color: var(--pw-accent, var(--mat-sys-primary));
+  border-color: var(--p);
   background: var(--pw-accent-soft, var(--mat-sys-secondary-container));
   color: var(--pw-accent-ink, var(--mat-sys-on-secondary-container));
 }
@@ -227,7 +230,7 @@ th,
 .tool-btn:focus-visible,
 .table-wrapper:focus-visible,
 .tr:focus-visible {
-  outline: 2px solid var(--pw-accent, var(--mat-sys-primary));
+  outline: 2px solid var(--p);
   outline-offset: -2px;
 }
 
@@ -251,8 +254,8 @@ th,
 }
 
 .f-ctl:focus-within {
-  border-color: var(--pw-accent, var(--mat-sys-primary));
-  outline: 1px solid var(--pw-accent, var(--mat-sys-primary));
+  border-color: var(--p);
+  outline: 1px solid var(--p);
 }
 
 .f-lbl {
@@ -279,7 +282,7 @@ th,
   outline: none;
 }
 
-.f-ctl select.f-sel {
+select.f-sel {
   appearance: none;
   border: 0;
   border-radius: 0;
@@ -291,18 +294,18 @@ th,
   cursor: pointer;
 }
 
-.f-ctl select.f-sel:hover:not(:disabled),
-.f-ctl select.f-sel:focus-visible {
+select.f-sel:hover:not(:disabled),
+select.f-sel:focus-visible {
   border-color: transparent;
   background-color: transparent;
   box-shadow: none;
 }
 
-.f-ctl select.f-sel::picker-icon {
+select.f-sel::picker-icon {
   display: none;
 }
 
-[dir='rtl'] .f-ctl select.f-sel {
+[dir='rtl'] select.f-sel {
   padding: 2px 8px 2px 26px;
   background-position: left 8px center;
 }
@@ -342,7 +345,7 @@ th,
 
 @container (inline-size >= 960px) {
   .workspace.has-inspector {
-    grid-template-columns: minmax(0, 1fr) minmax(17rem, 20.5rem);
+    grid-template-columns: minmax(0, 1fr) minmax(17rem, 23rem);
   }
   .can-inspector {
     max-block-size: min(62dvh, 640px);
@@ -437,7 +440,11 @@ td {
 }
 
 .tr.focus-nearest td:first-child {
-  box-shadow: inset 3px 0 0 var(--pw-accent, var(--mat-sys-primary));
+  box-shadow: inset 3px 0 0 var(--p);
+}
+
+.is-incomplete td:first-child {
+  box-shadow: inset 3px 0 0 var(--mat-sys-error);
 }
 
 .tr.is-stale:not(.selected) td:not(:last-child),
@@ -521,4 +528,15 @@ dd {
 .insp-sec h3 {
   font: var(--mat-sys-title-small);
   margin: 0 0 var(--app-space-1);
+}
+
+.j-btn {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  margin-top: 4px;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
 }

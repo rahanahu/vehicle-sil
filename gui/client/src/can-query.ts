@@ -25,6 +25,11 @@ import type {
   CanFilterParams,
   CanFramesQueryParams,
   CanFramesQueryResponse,
+  CanJ1939MessageDetailResponse,
+  CanJ1939MessageFilterParams,
+  CanJ1939MessageItem,
+  CanJ1939MessagesQueryParams,
+  CanJ1939MessagesResponse,
   CanLatestApiEntry,
   CanLatestQueryParams,
   CanLatestResponse,
@@ -50,6 +55,9 @@ export const DEFAULT_CAN_MAX_PREDICATE_PAGES = 8;
 
 /** Pure client-side frame refinement predicate applied after server-side filtering. */
 export type CanFramePredicate = (frame: CanFrame) => boolean;
+
+/** Pure client-side reconstructed J1939 message predicate (e.g. free-text payload search). */
+export type CanJ1939MessagePredicate = (message: CanJ1939MessageItem) => boolean;
 
 /** Active display mode of `CanQueryController`. */
 export type CanQueryMode = 'live' | 'scrollback';
@@ -105,6 +113,38 @@ export interface CanQueryState {
   readonly latestLoaded: boolean;
   /** Last non-cancellation error message from `loadLatest()` (`null` when healthy). */
   readonly latestError: string | null;
+  /** Active server-side J1939 reconstructed message filter. */
+  readonly j1939Filter: Readonly<CanJ1939MessageFilterParams>;
+  /** Bounded sliding window of reconstructed J1939 messages in strictly ascending `(at_ns, first_seq)` order. */
+  readonly j1939Messages: readonly CanJ1939MessageItem[];
+  /** True when older reconstructed J1939 messages before the current window may exist on the server. */
+  readonly j1939HasOlder: boolean;
+  /** True when newer reconstructed J1939 messages after the current window may exist on the server. */
+  readonly j1939HasNewer: boolean;
+  /** True while a non-silent J1939 message query or continuation scan is in flight. */
+  readonly j1939Loading: boolean;
+  /** True after at least one J1939 message query succeeded for the current run. */
+  readonly j1939Loaded: boolean;
+  /** Non-null while a multi-hop `scan_limited` J1939 scan is advancing across chunks. */
+  readonly j1939Progress: CanQueryProgress | null;
+  /** True when the last J1939 query targeted history already evicted from the server ring buffer. */
+  readonly j1939RequestedEvicted: boolean;
+  /** Non-J1939 frames (11-bit, RTR, FD, DLC>8) skipped during the last J1939 query. */
+  readonly j1939SkippedNonJ1939Frames: number;
+  /** True when the backend reported HTTP 400 `unsupported` for J1939 reconstruction (degraded mode). */
+  readonly j1939Unsupported: boolean;
+  /** Optional machine-readable reason accompanying `j1939Unsupported` (e.g. `'grpc-connecting'`, `'inline-timeline'`). */
+  readonly j1939UnsupportedReason: string | null;
+  /** Last non-cancellation, non-unsupported error message from J1939 message queries. */
+  readonly j1939Error: string | null;
+  /** Currently loaded J1939 message detail (constituent raw frames), or `null`. */
+  readonly j1939Detail: CanJ1939MessageDetailResponse | null;
+  /** Canonical `first_seq` currently requested or displayed in `j1939Detail`. */
+  readonly j1939DetailSeq: number | null;
+  /** True while `loadJ1939Detail()` is in flight. */
+  readonly j1939DetailLoading: boolean;
+  /** Last non-cancellation error message from `loadJ1939Detail()`. */
+  readonly j1939DetailError: string | null;
   /** Last non-cancellation error message (`null` when healthy). */
   readonly error: string | null;
 }
@@ -126,6 +166,16 @@ export interface CanQueryClient {
     runId: string,
     options?: CanRequestOptions & CanLatestQueryParams,
   ): Promise<CanLatestResponse>;
+  queryCanJ1939Messages?(
+    runId: string,
+    params?: CanJ1939MessagesQueryParams,
+    options?: CanRequestOptions,
+  ): Promise<CanJ1939MessagesResponse>;
+  getCanJ1939MessageDetail?(
+    runId: string,
+    seq: number,
+    options?: CanRequestOptions,
+  ): Promise<CanJ1939MessageDetailResponse>;
 }
 
 /** Options for `createCanQueryController`. */
@@ -167,6 +217,18 @@ export interface CanBucketsLoadOptions {
 /** Options for `loadLatest`. */
 export interface CanLatestLoadOptions {
   maxKeys?: number;
+}
+
+/** Options for reconstructed J1939 message paging calls. */
+export interface CanJ1939QueryFetchOptions {
+  pageSize?: number;
+  scanLimitChunks?: number;
+  /** Optional client-side predicate (e.g. reconstructed payload substring search). */
+  predicate?: CanJ1939MessagePredicate;
+  /** Maximum full server pages scanned in this invocation while `predicate` is active. */
+  maxPredicatePages?: number;
+  /** When `true`, keep existing `j1939Messages` rendered without flashing `j1939Loading` (for live tail refresh). */
+  silent?: boolean;
 }
 
 /** Public framework-independent CAN scrollback & query controller interface. */
@@ -221,6 +283,42 @@ export interface CanQueryController {
     targetMs: number,
     options?: CanQueryFetchOptions & { filter?: CanFilterParams; contextBefore?: number },
   ): Promise<void>;
+  /**
+   * Jumps directly to canonical 1-based `targetSeq` in raw CAN scrollback mode by querying forward
+   * from `max(0, targetSeq - 1 - contextBefore)` (falling back to backward up to `targetSeq` if
+   * nothing exists at or after the starting cursor). Unlike `jumpToTime`, this always lands on
+   * `targetSeq` even when more than `pageSize` frames share the same virtual timestamp.
+   */
+  jumpToSeq(
+    targetSeq: number,
+    options?: CanQueryFetchOptions & { filter?: CanFilterParams; contextBefore?: number },
+  ): Promise<void>;
+  /** Loads the newest page of reconstructed J1939 messages (`direction: 'backward'`). */
+  queryJ1939Latest(
+    filter?: CanJ1939MessageFilterParams,
+    options?: CanJ1939QueryFetchOptions,
+  ): Promise<void>;
+  /** Loads older reconstructed J1939 messages before the current window using composite `(before_at_ns, before_seq)`. */
+  loadJ1939Older(options?: CanJ1939QueryFetchOptions): Promise<number>;
+  /** Loads newer reconstructed J1939 messages after the current window using composite `(after_at_ns, after_seq)`. */
+  loadJ1939Newer(options?: CanJ1939QueryFetchOptions): Promise<number>;
+  /** Jumps reconstructed J1939 trace to `targetMs` (forward from `targetMs` with fallback backward + optional `contextBefore`). */
+  jumpJ1939ToTime(
+    targetMs: number,
+    options?: CanJ1939QueryFetchOptions & {
+      filter?: CanJ1939MessageFilterParams;
+      contextBefore?: number;
+    },
+  ): Promise<void>;
+  /** Fetches `GET api/runs/{run_id}/can/j1939/messages/{seq}` (cancelling any stale in-flight detail fetch). */
+  loadJ1939Detail(
+    seq: number,
+    options?: { silent?: boolean },
+  ): Promise<CanJ1939MessageDetailResponse | null>;
+  /** Cancels any in-flight J1939 detail fetch and clears `j1939Detail`. */
+  clearJ1939Detail(): void;
+  /** Cancels the currently active J1939 message query / sparse continuation scan without clearing partial results. */
+  cancelJ1939(): void;
 }
 
 const EMPTY_FRAMES: readonly CanFrame[] = Object.freeze([]);
@@ -228,6 +326,110 @@ const EMPTY_BUCKETS: readonly CanBucketItem[] = Object.freeze([]);
 const EMPTY_NETWORKS: readonly CanNetworkSummary[] = Object.freeze([]);
 const EMPTY_LATEST_ENTRIES: readonly CanLatestEntry[] = Object.freeze([]);
 const EMPTY_FILTER: Readonly<CanFilterParams> = Object.freeze({});
+const EMPTY_J1939_MESSAGES: readonly CanJ1939MessageItem[] = Object.freeze([]);
+const EMPTY_J1939_FILTER: Readonly<CanJ1939MessageFilterParams> = Object.freeze({});
+
+interface J1939Cursor {
+  readonly atNs: number;
+  readonly seq: number;
+}
+
+function j1939KeyLess(aAtNs: number, aSeq: number, bAtNs: number, bSeq: number): boolean {
+  return aAtNs < bAtNs || (aAtNs === bAtNs && aSeq < bSeq);
+}
+
+function unsupportedReasonOf(error: unknown): string | null {
+  if (
+    !(error instanceof HttpError) ||
+    error.status !== 400 ||
+    error.problem?.code !== 'unsupported'
+  ) {
+    return null;
+  }
+  return error.problem.reason ?? 'unsupported-backend';
+}
+
+function isTransientJ1939Unavailable(error: unknown): boolean {
+  return (
+    error instanceof HttpError && error.status === 503 && error.problem?.code === 'unavailable'
+  );
+}
+
+function cloneJ1939Filter(
+  filter?: CanJ1939MessageFilterParams,
+): Readonly<CanJ1939MessageFilterParams> {
+  if (!filter) return EMPTY_J1939_FILTER;
+  const out: CanJ1939MessageFilterParams = {};
+  if (filter.networks && filter.networks.length > 0) out.networks = [...filter.networks];
+  if (filter.pgns && filter.pgns.length > 0) out.pgns = [...filter.pgns];
+  if (filter.pgn_prefix !== undefined && filter.pgn_prefix.trim().length > 0) {
+    out.pgn_prefix = filter.pgn_prefix.trim();
+  }
+  if (filter.sas && filter.sas.length > 0) out.sas = [...filter.sas];
+  if (filter.das && filter.das.length > 0) out.das = [...filter.das];
+  if (filter.da_kind !== undefined) out.da_kind = filter.da_kind;
+  if (filter.transports && filter.transports.length > 0) out.transports = [...filter.transports];
+  if (filter.statuses && filter.statuses.length > 0) out.statuses = [...filter.statuses];
+  if (filter.from_ns !== undefined) out.from_ns = filter.from_ns;
+  if (filter.to_ns !== undefined) out.to_ns = filter.to_ns;
+  if (filter.from_ms !== undefined) out.from_ms = filter.from_ms;
+  if (filter.to_ms !== undefined) out.to_ms = filter.to_ms;
+  return Object.keys(out).length === 0 ? EMPTY_J1939_FILTER : Object.freeze(out);
+}
+
+function mergeJ1939MessagesAscending(
+  older: readonly CanJ1939MessageItem[],
+  newer: readonly CanJ1939MessageItem[],
+): readonly CanJ1939MessageItem[] {
+  if (older.length === 0) return newer;
+  if (newer.length === 0) return older;
+  const bySeq = new Map<number, CanJ1939MessageItem>();
+  for (const msg of older) bySeq.set(msg.seq, msg);
+  for (const msg of newer) bySeq.set(msg.seq, msg);
+  return [...bySeq.values()].sort((a, b) => a.at_ns - b.at_ns || a.seq - b.seq);
+}
+
+function buildJ1939JumpForwardFilter(
+  activeFilter: Readonly<CanJ1939MessageFilterParams>,
+  targetMs: number,
+): CanJ1939MessageFilterParams {
+  const next: CanJ1939MessageFilterParams = { ...activeFilter, from_ms: targetMs };
+  delete next.from_ns;
+  if (next.to_ms !== undefined && next.to_ms < targetMs) delete next.to_ms;
+  if (next.to_ns !== undefined && next.to_ns < targetMs * 1e6) delete next.to_ns;
+  return next;
+}
+
+function buildJ1939JumpBackwardFilter(
+  activeFilter: Readonly<CanJ1939MessageFilterParams>,
+  targetMs: number,
+): CanJ1939MessageFilterParams {
+  const next: CanJ1939MessageFilterParams = { ...activeFilter, to_ms: targetMs };
+  delete next.to_ns;
+  if (next.from_ms !== undefined && next.from_ms > targetMs) delete next.from_ms;
+  if (next.from_ns !== undefined && next.from_ns > targetMs * 1e6) delete next.from_ns;
+  return next;
+}
+
+function stripJ1939TimeBounds(
+  activeFilter: Readonly<CanJ1939MessageFilterParams>,
+): CanJ1939MessageFilterParams {
+  const next: CanJ1939MessageFilterParams = { ...activeFilter };
+  delete next.from_ns;
+  delete next.from_ms;
+  delete next.to_ns;
+  delete next.to_ms;
+  return next;
+}
+
+interface J1939ScanAccumulation {
+  readonly items: readonly CanJ1939MessageItem[];
+  readonly lastResponse: CanJ1939MessagesResponse | null;
+  readonly nextCursor: J1939Cursor | null;
+  readonly anyRequestedEvicted: boolean;
+  readonly skippedNonJ1939: number;
+  readonly cancelled: boolean;
+}
 
 function isAbortError(error: unknown): boolean {
   if (error instanceof HttpError) {
@@ -517,6 +719,13 @@ class CanQueryControllerImpl implements CanQueryController {
   private latestAbort: AbortController | null = null;
   private latestInFlight: Promise<CanLatestResponse | null> | null = null;
   private latestInFlightMaxKeys: number | undefined = undefined;
+  private j1939Gen = 0;
+  private j1939Abort: AbortController | null = null;
+  private j1939ActivePredicate: CanJ1939MessagePredicate | undefined = undefined;
+  private j1939OlderCursor: J1939Cursor | null = null;
+  private j1939NewerCursor: J1939Cursor | null = null;
+  private j1939DetailGen = 0;
+  private j1939DetailAbort: AbortController | null = null;
 
   constructor(
     private readonly client: CanQueryClient,
@@ -576,6 +785,9 @@ class CanQueryControllerImpl implements CanQueryController {
     this.activePredicate = undefined;
     this.olderCursorSeq = null;
     this.newerCursorSeq = null;
+    this.j1939ActivePredicate = undefined;
+    this.j1939OlderCursor = null;
+    this.j1939NewerCursor = null;
     this.store.set(this.initialState(normalized));
   }
 
@@ -613,6 +825,32 @@ class CanQueryControllerImpl implements CanQueryController {
     const prev = this.store.get();
     if (!prev.loading && prev.progress === null) return;
     this.patch({ loading: false, progress: null });
+  }
+
+  cancelJ1939(): void {
+    this.abortJ1939();
+    const prev = this.store.get();
+    if (!prev.j1939Loading && prev.j1939Progress === null) return;
+    this.patch({ j1939Loading: false, j1939Progress: null });
+  }
+
+  clearJ1939Detail(): void {
+    this.abortJ1939Detail();
+    const prev = this.store.get();
+    if (
+      prev.j1939Detail === null &&
+      prev.j1939DetailSeq === null &&
+      !prev.j1939DetailLoading &&
+      prev.j1939DetailError === null
+    ) {
+      return;
+    }
+    this.patch({
+      j1939Detail: null,
+      j1939DetailSeq: null,
+      j1939DetailLoading: false,
+      j1939DetailError: null,
+    });
   }
 
   dispose(): void {
@@ -1317,6 +1555,782 @@ class CanQueryControllerImpl implements CanQueryController {
     }
   }
 
+  async jumpToSeq(
+    targetSeq: number,
+    options: CanQueryFetchOptions & { filter?: CanFilterParams; contextBefore?: number } = {},
+  ): Promise<void> {
+    const prev = this.store.get();
+    const runId = prev.runId;
+    if (runId === null || !Number.isFinite(targetSeq) || targetSeq < 1) return;
+    const cleanTargetSeq = Math.floor(targetSeq);
+    const activeFilter = options.filter !== undefined ? cloneFilter(options.filter) : prev.filter;
+    const activePredicate = 'predicate' in options ? options.predicate : this.activePredicate;
+    this.activePredicate = activePredicate;
+    this.olderCursorSeq = null;
+    this.newerCursorSeq = null;
+    const { gen, ac } = this.startQuery({
+      mode: 'scrollback',
+      filter: activeFilter,
+      frames: EMPTY_FRAMES,
+      hasOlder: false,
+      hasNewer: false,
+      error: null,
+      requestedEvicted: false,
+    });
+    const pageSize = options.pageSize ?? this.defaultPageSize;
+    const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
+    const rawContextBefore =
+      options.contextBefore !== undefined && Number.isFinite(options.contextBefore)
+        ? Math.floor(options.contextBefore)
+        : 0;
+    const beforeBudget =
+      rawContextBefore > 0
+        ? Math.min(rawContextBefore, Math.max(0, pageSize - 1), Math.max(0, this.maxWindowRows - 1))
+        : 0;
+    const afterSeq = Math.max(0, cleanTargetSeq - 1 - beforeBudget);
+
+    try {
+      const forwardScan = await this.runScanLoop(runId, gen, ac.signal, {
+        filter: activeFilter,
+        predicate: activePredicate,
+        direction: 'forward',
+        afterSeq: afterSeq > 0 ? afterSeq : undefined,
+        pageSize,
+        scanLimitChunks,
+        maxPredicatePages,
+        onHop: (partial) => {
+          this.newerCursorSeq = partial.nextCursor;
+          return {
+            frames: this.trimOldest(queryItemsToLazyFrames(partial.items)),
+            hasNewer: partial.nextCursor !== null,
+          };
+        },
+      });
+      if (gen !== this.queryGen || this.store.get().runId !== runId) return;
+
+      const forwardLast = forwardScan.lastResponse;
+      const forwardHasNewer = Boolean(
+        forwardLast &&
+        (forwardLast.has_more || (forwardLast.scan_limited && forwardLast.cursor_seq !== 0)) &&
+        (forwardScan.nextCursor !== null || forwardScan.items.length > 0),
+      );
+
+      if (forwardScan.items.length === 0 && !forwardScan.cancelled && afterSeq > 0) {
+        const backwardScan = await this.runScanLoop(runId, gen, ac.signal, {
+          filter: activeFilter,
+          predicate: activePredicate,
+          direction: 'backward',
+          beforeSeq: cleanTargetSeq + 1,
+          pageSize,
+          scanLimitChunks,
+          maxPredicatePages,
+          onHop: (partial) => {
+            this.olderCursorSeq = partial.nextCursor;
+            return {
+              frames: this.trimNewest(queryItemsToLazyFrames(partial.items)),
+              hasOlder: partial.nextCursor !== null,
+            };
+          },
+        });
+        if (gen !== this.queryGen || this.store.get().runId !== runId) return;
+
+        const rawFrames = queryItemsToLazyFrames(backwardScan.items);
+        const trimmed = rawFrames.length > this.maxWindowRows;
+        const frames = this.trimNewest(rawFrames);
+        const last = backwardScan.lastResponse;
+        const retention = last ? last.retention : this.store.get().retention;
+        const newestLoaded = frames.length > 0 ? frames[frames.length - 1].seq : 0;
+        const latestAvailable = retention?.latest_seq ?? 0;
+        const nextOlderCursor = trimmed
+          ? frames[0].seq
+          : (backwardScan.nextCursor ?? (frames.length > 0 ? frames[0].seq : null));
+        const hasOlder =
+          trimmed ||
+          Boolean(
+            last &&
+            (last.has_more || (last.scan_limited && last.cursor_seq !== 0)) &&
+            nextOlderCursor !== null &&
+            (retention === null ||
+              retention.oldest_seq === 0 ||
+              nextOlderCursor > retention.oldest_seq),
+          );
+        const hasNewer = forwardHasNewer || (newestLoaded > 0 && newestLoaded < latestAvailable);
+        this.olderCursorSeq = hasOlder ? nextOlderCursor : null;
+        this.newerCursorSeq = hasNewer
+          ? forwardHasNewer && forwardScan.nextCursor !== null
+            ? forwardScan.nextCursor
+            : newestLoaded > 0
+              ? newestLoaded
+              : null
+          : null;
+
+        this.patch({
+          frames,
+          hasOlder,
+          hasNewer,
+          loading: false,
+          progress: null,
+          retention,
+          requestedEvicted: forwardScan.anyRequestedEvicted || backwardScan.anyRequestedEvicted,
+          error: null,
+        });
+        return;
+      }
+
+      const forwardFrames = queryItemsToLazyFrames(forwardScan.items);
+      const forwardRetention = forwardLast ? forwardLast.retention : this.store.get().retention;
+      const trimmed = forwardFrames.length > this.maxWindowRows;
+      const frames = this.trimOldest(forwardFrames);
+      const oldestAvailable =
+        forwardRetention && forwardRetention.oldest_seq > 0 ? forwardRetention.oldest_seq : 1;
+      const oldestLoaded = frames.length > 0 ? frames[0].seq : 0;
+      const hasOlder = oldestLoaded > oldestAvailable;
+      const hasNewer = trimmed || forwardHasNewer;
+      this.olderCursorSeq = hasOlder ? oldestLoaded : null;
+      this.newerCursorSeq = hasNewer
+        ? trimmed
+          ? frames[frames.length - 1].seq
+          : (forwardScan.nextCursor ?? (frames.length > 0 ? frames[frames.length - 1].seq : null))
+        : null;
+
+      this.patch({
+        frames,
+        hasOlder,
+        hasNewer,
+        loading: false,
+        progress: null,
+        retention: forwardRetention,
+        requestedEvicted: forwardScan.anyRequestedEvicted,
+        error: null,
+      });
+    } catch (error) {
+      this.handleQueryError(gen, error);
+    } finally {
+      if (this.queryAbort === ac) this.queryAbort = null;
+    }
+  }
+
+  // --- Reconstructed J1939 1-message=1-row Queries ---------------------------------------------
+
+  async queryJ1939Latest(
+    filter?: CanJ1939MessageFilterParams,
+    options: CanJ1939QueryFetchOptions = {},
+  ): Promise<void> {
+    const runId = this.store.get().runId;
+    if (runId === null || typeof this.client.queryCanJ1939Messages !== 'function') return;
+    const cleanFilter = cloneJ1939Filter(filter);
+    const activePredicate = options.predicate;
+    const silent = options.silent === true && this.store.get().j1939Loaded;
+    this.j1939ActivePredicate = activePredicate;
+    this.j1939OlderCursor = null;
+    this.j1939NewerCursor = null;
+    const { gen, ac } = this.startJ1939Query(
+      silent
+        ? {
+            j1939Filter: cleanFilter,
+          }
+        : {
+            j1939Filter: cleanFilter,
+            j1939Messages: EMPTY_J1939_MESSAGES,
+            j1939HasOlder: false,
+            j1939HasNewer: false,
+            j1939RequestedEvicted: false,
+            j1939Unsupported: false,
+            j1939UnsupportedReason: null,
+            j1939Error: null,
+          },
+      silent,
+    );
+    const pageSize = options.pageSize ?? this.defaultPageSize;
+    const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
+
+    try {
+      const scan = await this.runJ1939ScanLoop(runId, gen, ac.signal, {
+        filter: cleanFilter,
+        predicate: activePredicate,
+        direction: 'backward',
+        pageSize,
+        scanLimitChunks,
+        maxPredicatePages,
+        silent,
+        onHop: silent
+          ? undefined
+          : (partial) => {
+              const partialMsgs = this.keepLastJ1939Window(partial.items);
+              this.j1939OlderCursor = partial.nextCursor;
+              return {
+                j1939Messages: partialMsgs,
+                j1939HasOlder: partial.nextCursor !== null,
+                j1939HasNewer: false,
+              };
+            },
+      });
+      if (gen !== this.j1939Gen || this.store.get().runId !== runId) return;
+      const trimmed = scan.items.length > this.maxWindowRows;
+      const messages = this.keepLastJ1939Window(scan.items);
+      const last = scan.lastResponse;
+      const retention = last ? last.retention : this.store.get().retention;
+      const nextOlderCursor: J1939Cursor | null = trimmed
+        ? { atNs: messages[0].at_ns, seq: messages[0].seq }
+        : (scan.nextCursor ??
+          (messages.length > 0 ? { atNs: messages[0].at_ns, seq: messages[0].seq } : null));
+      const hasOlder =
+        trimmed ||
+        Boolean(
+          last &&
+          (last.has_more || (last.scan_limited && last.cursor_seq !== null)) &&
+          nextOlderCursor !== null,
+        );
+      this.j1939OlderCursor = hasOlder ? nextOlderCursor : null;
+      this.j1939NewerCursor = null;
+      this.patch({
+        j1939Messages: messages,
+        j1939HasOlder: hasOlder,
+        j1939HasNewer: false,
+        j1939Loading: false,
+        j1939Loaded: true,
+        j1939Progress: null,
+        retention,
+        j1939RequestedEvicted: scan.anyRequestedEvicted,
+        j1939SkippedNonJ1939Frames: scan.skippedNonJ1939,
+        j1939Unsupported: false,
+        j1939UnsupportedReason: null,
+        j1939Error: null,
+      });
+    } catch (error) {
+      this.handleJ1939Error(gen, error, silent);
+    } finally {
+      if (this.j1939Abort === ac) this.j1939Abort = null;
+    }
+  }
+
+  async loadJ1939Older(options: CanJ1939QueryFetchOptions = {}): Promise<number> {
+    const prev = this.store.get();
+    const runId = prev.runId;
+    if (runId === null || typeof this.client.queryCanJ1939Messages !== 'function') return 0;
+
+    const baseMessages = prev.j1939Messages;
+    const activeFilter = prev.j1939Filter;
+    const activePredicate = 'predicate' in options ? options.predicate : this.j1939ActivePredicate;
+    this.j1939ActivePredicate = activePredicate;
+    const beforeCursor =
+      this.j1939OlderCursor ??
+      (baseMessages.length > 0 ? { atNs: baseMessages[0].at_ns, seq: baseMessages[0].seq } : null);
+
+    const { gen, ac } = this.startJ1939Query({ j1939Error: null }, false);
+    const pageSize = options.pageSize ?? this.defaultPageSize;
+    const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
+
+    const mergeOlder = (items: readonly CanJ1939MessageItem[]) => {
+      const merged = mergeJ1939MessagesAscending(items, baseMessages);
+      let trimmedNewer = false;
+      let nextMessages = merged;
+      if (merged.length > this.maxWindowRows) {
+        nextMessages = merged.slice(0, this.maxWindowRows);
+        trimmedNewer = true;
+      }
+      return { nextMessages, trimmedNewer };
+    };
+
+    try {
+      const scan = await this.runJ1939ScanLoop(runId, gen, ac.signal, {
+        filter: activeFilter,
+        predicate: activePredicate,
+        direction: 'backward',
+        beforeCursor: beforeCursor ?? undefined,
+        pageSize,
+        scanLimitChunks,
+        maxPredicatePages,
+        silent: false,
+        onHop: (partial) => {
+          const { nextMessages, trimmedNewer } = mergeOlder(partial.items);
+          this.j1939OlderCursor = partial.nextCursor;
+          if (trimmedNewer && nextMessages.length > 0) {
+            const lastItem = nextMessages[nextMessages.length - 1];
+            this.j1939NewerCursor = { atNs: lastItem.at_ns, seq: lastItem.seq };
+          }
+          return {
+            j1939Messages: nextMessages,
+            j1939HasOlder: partial.nextCursor !== null,
+            j1939HasNewer: prev.j1939HasNewer || trimmedNewer,
+          };
+        },
+      });
+      if (gen !== this.j1939Gen || this.store.get().runId !== runId) return 0;
+
+      const { nextMessages, trimmedNewer } = mergeOlder(scan.items);
+      const last = scan.lastResponse;
+      const retention = last ? last.retention : this.store.get().retention;
+      const nextOlderCursor =
+        scan.nextCursor ??
+        (nextMessages.length > 0
+          ? { atNs: nextMessages[0].at_ns, seq: nextMessages[0].seq }
+          : null);
+      const hasOlder = Boolean(
+        last &&
+        (last.has_more || (last.scan_limited && last.cursor_seq !== null)) &&
+        nextOlderCursor !== null,
+      );
+      this.j1939OlderCursor = hasOlder ? nextOlderCursor : null;
+      if (trimmedNewer && nextMessages.length > 0) {
+        const lastItem = nextMessages[nextMessages.length - 1];
+        this.j1939NewerCursor = { atNs: lastItem.at_ns, seq: lastItem.seq };
+      }
+      this.patch({
+        j1939Messages: nextMessages,
+        j1939HasOlder: hasOlder,
+        j1939HasNewer: prev.j1939HasNewer || trimmedNewer,
+        j1939Loading: false,
+        j1939Loaded: true,
+        j1939Progress: null,
+        retention,
+        j1939RequestedEvicted: prev.j1939RequestedEvicted || scan.anyRequestedEvicted,
+        j1939SkippedNonJ1939Frames: prev.j1939SkippedNonJ1939Frames + scan.skippedNonJ1939,
+        j1939Error: null,
+      });
+      return scan.items.length;
+    } catch (error) {
+      this.handleJ1939Error(gen, error);
+      return 0;
+    } finally {
+      if (this.j1939Abort === ac) this.j1939Abort = null;
+    }
+  }
+
+  async loadJ1939Newer(options: CanJ1939QueryFetchOptions = {}): Promise<number> {
+    const prev = this.store.get();
+    const runId = prev.runId;
+    if (runId === null || typeof this.client.queryCanJ1939Messages !== 'function') return 0;
+    const baseMessages = prev.j1939Messages;
+    const activePredicate = 'predicate' in options ? options.predicate : this.j1939ActivePredicate;
+    this.j1939ActivePredicate = activePredicate;
+    const afterCursor =
+      this.j1939NewerCursor ??
+      (baseMessages.length > 0
+        ? {
+            atNs: baseMessages[baseMessages.length - 1].at_ns,
+            seq: baseMessages[baseMessages.length - 1].seq,
+          }
+        : null);
+
+    const { gen, ac } = this.startJ1939Query({ j1939Error: null }, false);
+    const pageSize = options.pageSize ?? this.defaultPageSize;
+    const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
+
+    const mergeNewer = (items: readonly CanJ1939MessageItem[]) => {
+      const merged = mergeJ1939MessagesAscending(baseMessages, items);
+      let trimmedOlder = false;
+      let nextMessages = merged;
+      if (merged.length > this.maxWindowRows) {
+        nextMessages = merged.slice(merged.length - this.maxWindowRows);
+        trimmedOlder = true;
+      }
+      return { nextMessages, trimmedOlder };
+    };
+
+    try {
+      const scan = await this.runJ1939ScanLoop(runId, gen, ac.signal, {
+        filter: prev.j1939Filter,
+        predicate: activePredicate,
+        direction: 'forward',
+        afterCursor: afterCursor ?? undefined,
+        pageSize,
+        scanLimitChunks,
+        maxPredicatePages,
+        silent: false,
+        onHop: (partial) => {
+          const { nextMessages, trimmedOlder } = mergeNewer(partial.items);
+          this.j1939NewerCursor = partial.nextCursor;
+          if (trimmedOlder && nextMessages.length > 0) {
+            this.j1939OlderCursor = { atNs: nextMessages[0].at_ns, seq: nextMessages[0].seq };
+          }
+          return {
+            j1939Messages: nextMessages,
+            j1939HasOlder: prev.j1939HasOlder || trimmedOlder,
+            j1939HasNewer: partial.nextCursor !== null,
+          };
+        },
+      });
+      if (gen !== this.j1939Gen || this.store.get().runId !== runId) return 0;
+
+      const { nextMessages, trimmedOlder } = mergeNewer(scan.items);
+      const last = scan.lastResponse;
+      const nextNewerCursor =
+        scan.nextCursor ??
+        (nextMessages.length > 0
+          ? {
+              atNs: nextMessages[nextMessages.length - 1].at_ns,
+              seq: nextMessages[nextMessages.length - 1].seq,
+            }
+          : null);
+      const hasNewer = Boolean(
+        last &&
+        (last.has_more || (last.scan_limited && last.cursor_seq !== null)) &&
+        nextNewerCursor !== null,
+      );
+      if (trimmedOlder && nextMessages.length > 0) {
+        this.j1939OlderCursor = { atNs: nextMessages[0].at_ns, seq: nextMessages[0].seq };
+      }
+      this.j1939NewerCursor = hasNewer ? nextNewerCursor : null;
+      this.patch({
+        j1939Messages: nextMessages,
+        j1939HasOlder: prev.j1939HasOlder || trimmedOlder,
+        j1939HasNewer: hasNewer,
+        j1939Loading: false,
+        j1939Loaded: true,
+        j1939Progress: null,
+        retention: last ? last.retention : prev.retention,
+        j1939RequestedEvicted: prev.j1939RequestedEvicted || scan.anyRequestedEvicted,
+        j1939SkippedNonJ1939Frames: prev.j1939SkippedNonJ1939Frames + scan.skippedNonJ1939,
+        j1939Error: null,
+      });
+      return scan.items.length;
+    } catch (error) {
+      this.handleJ1939Error(gen, error);
+      return 0;
+    } finally {
+      if (this.j1939Abort === ac) this.j1939Abort = null;
+    }
+  }
+
+  async jumpJ1939ToTime(
+    targetMs: number,
+    options: CanJ1939QueryFetchOptions & {
+      filter?: CanJ1939MessageFilterParams;
+      contextBefore?: number;
+    } = {},
+  ): Promise<void> {
+    const runId = this.store.get().runId;
+    if (
+      runId === null ||
+      !Number.isFinite(targetMs) ||
+      typeof this.client.queryCanJ1939Messages !== 'function'
+    ) {
+      return;
+    }
+    const activeFilter =
+      options.filter !== undefined
+        ? cloneJ1939Filter(options.filter)
+        : this.store.get().j1939Filter;
+    const activePredicate =
+      'predicate' in options
+        ? options.predicate
+        : options.filter !== undefined
+          ? undefined
+          : this.j1939ActivePredicate;
+    this.j1939ActivePredicate = activePredicate;
+    this.j1939OlderCursor = null;
+    this.j1939NewerCursor = null;
+    const cleanTargetMs = Math.max(0, targetMs);
+    const { gen, ac } = this.startJ1939Query(
+      {
+        j1939Filter: activeFilter,
+        j1939Messages: EMPTY_J1939_MESSAGES,
+        j1939HasOlder: false,
+        j1939HasNewer: false,
+        j1939RequestedEvicted: false,
+        j1939Unsupported: false,
+        j1939UnsupportedReason: null,
+        j1939Error: null,
+      },
+      false,
+    );
+    const pageSize = options.pageSize ?? this.defaultPageSize;
+    const scanLimitChunks = options.scanLimitChunks ?? this.defaultScanLimitChunks;
+    const maxPredicatePages = normalizePositiveInt(
+      options.maxPredicatePages,
+      this.defaultMaxPredicatePages,
+    );
+    const rawContextBefore =
+      options.contextBefore !== undefined &&
+      Number.isFinite(options.contextBefore) &&
+      options.contextBefore > 0
+        ? Math.floor(options.contextBefore)
+        : 0;
+    const beforeBudget =
+      rawContextBefore > 0
+        ? Math.min(rawContextBefore, Math.max(0, pageSize - 1), Math.max(0, this.maxWindowRows - 1))
+        : 0;
+    const forwardPageSize = beforeBudget > 0 ? Math.max(1, pageSize - beforeBudget) : pageSize;
+
+    try {
+      const forwardFilter = buildJ1939JumpForwardFilter(activeFilter, cleanTargetMs);
+      const forwardScan = await this.runJ1939ScanLoop(runId, gen, ac.signal, {
+        filter: forwardFilter,
+        predicate: activePredicate,
+        direction: 'forward',
+        pageSize: forwardPageSize,
+        scanLimitChunks,
+        maxPredicatePages,
+        silent: false,
+        onHop: (partial) => {
+          this.j1939NewerCursor = partial.nextCursor;
+          return {
+            j1939Messages: this.keepFirstJ1939Window(partial.items),
+            j1939HasNewer: partial.nextCursor !== null,
+          };
+        },
+      });
+      if (gen !== this.j1939Gen || this.store.get().runId !== runId) return;
+
+      const forwardLast = forwardScan.lastResponse;
+      const forwardHasNewer = Boolean(
+        forwardLast &&
+        (forwardLast.has_more || (forwardLast.scan_limited && forwardLast.cursor_seq !== null)) &&
+        (forwardScan.nextCursor !== null || forwardScan.items.length > 0),
+      );
+
+      if (forwardScan.items.length === 0 && !forwardScan.cancelled) {
+        const backwardFilter = buildJ1939JumpBackwardFilter(activeFilter, cleanTargetMs);
+        const backwardScan = await this.runJ1939ScanLoop(runId, gen, ac.signal, {
+          filter: backwardFilter,
+          predicate: activePredicate,
+          direction: 'backward',
+          pageSize,
+          scanLimitChunks,
+          maxPredicatePages,
+          silent: false,
+          onHop: (partial) => {
+            this.j1939OlderCursor = partial.nextCursor;
+            return {
+              j1939Messages: this.keepLastJ1939Window(partial.items),
+              j1939HasOlder: partial.nextCursor !== null,
+            };
+          },
+        });
+        if (gen !== this.j1939Gen || this.store.get().runId !== runId) return;
+
+        const trimmed = backwardScan.items.length > this.maxWindowRows;
+        const messages = this.keepLastJ1939Window(backwardScan.items);
+        const last = backwardScan.lastResponse;
+        const retention = last ? last.retention : this.store.get().retention;
+        const nextOlderCursor = trimmed
+          ? { atNs: messages[0].at_ns, seq: messages[0].seq }
+          : (backwardScan.nextCursor ??
+            (messages.length > 0 ? { atNs: messages[0].at_ns, seq: messages[0].seq } : null));
+        const hasOlder =
+          trimmed ||
+          Boolean(
+            last &&
+            (last.has_more || (last.scan_limited && last.cursor_seq !== null)) &&
+            nextOlderCursor !== null,
+          );
+        const lastItem = messages.length > 0 ? messages[messages.length - 1] : null;
+        const hasNewer = forwardHasNewer;
+        this.j1939OlderCursor = hasOlder ? nextOlderCursor : null;
+        this.j1939NewerCursor = hasNewer
+          ? (forwardScan.nextCursor ??
+            (lastItem ? { atNs: lastItem.at_ns, seq: lastItem.seq } : null))
+          : null;
+        this.patch({
+          j1939Messages: messages,
+          j1939HasOlder: hasOlder,
+          j1939HasNewer: hasNewer,
+          j1939Loading: false,
+          j1939Loaded: true,
+          j1939Progress: null,
+          retention,
+          j1939RequestedEvicted:
+            forwardScan.anyRequestedEvicted || backwardScan.anyRequestedEvicted,
+          j1939SkippedNonJ1939Frames: forwardScan.skippedNonJ1939 + backwardScan.skippedNonJ1939,
+          j1939Error: null,
+        });
+        return;
+      }
+
+      const forwardMessages = forwardScan.items;
+      const forwardRetention = forwardLast ? forwardLast.retention : this.store.get().retention;
+      const firstForward = forwardMessages.length > 0 ? forwardMessages[0] : null;
+
+      if (beforeBudget > 0 && !forwardScan.cancelled && firstForward !== null) {
+        const beforeFilter = stripJ1939TimeBounds(activeFilter);
+        const beforeScan = await this.runJ1939ScanLoop(runId, gen, ac.signal, {
+          filter: beforeFilter,
+          predicate: activePredicate,
+          direction: 'backward',
+          beforeCursor: { atNs: firstForward.at_ns, seq: firstForward.seq },
+          pageSize: beforeBudget,
+          scanLimitChunks,
+          maxPredicatePages,
+          silent: false,
+          onHop: (partial) => {
+            this.j1939OlderCursor = partial.nextCursor;
+            if (partial.items.length === 0) return undefined;
+            const boundedBefore =
+              partial.items.length > beforeBudget
+                ? partial.items.slice(partial.items.length - beforeBudget)
+                : partial.items;
+            const mergedPartial = mergeJ1939MessagesAscending(boundedBefore, forwardMessages);
+            const trimmedPartial = mergedPartial.length > this.maxWindowRows;
+            return {
+              j1939Messages: this.keepFirstJ1939Window(mergedPartial),
+              j1939HasOlder: true,
+              j1939HasNewer: trimmedPartial || forwardHasNewer,
+            };
+          },
+        });
+        if (gen !== this.j1939Gen || this.store.get().runId !== runId) return;
+
+        const trimmedOlder = beforeScan.items.length > beforeBudget;
+        const boundedBefore = trimmedOlder
+          ? beforeScan.items.slice(beforeScan.items.length - beforeBudget)
+          : beforeScan.items;
+        const merged = mergeJ1939MessagesAscending(boundedBefore, forwardMessages);
+        const trimmedNewer = merged.length > this.maxWindowRows;
+        const messages = this.keepFirstJ1939Window(merged);
+        const beforeLast = beforeScan.lastResponse;
+        const retention = beforeLast ? beforeLast.retention : forwardRetention;
+        const nextOlderCursor = trimmedOlder
+          ? { atNs: messages[0].at_ns, seq: messages[0].seq }
+          : (beforeScan.nextCursor ??
+            (messages.length > 0 ? { atNs: messages[0].at_ns, seq: messages[0].seq } : null));
+        const hasOlder =
+          trimmedOlder ||
+          (Boolean(
+            beforeLast &&
+            (beforeLast.has_more || (beforeLast.scan_limited && beforeLast.cursor_seq !== null)),
+          ) &&
+            nextOlderCursor !== null);
+        const hasNewer = trimmedNewer || forwardHasNewer;
+        const lastItem = messages.length > 0 ? messages[messages.length - 1] : null;
+        this.j1939OlderCursor = hasOlder ? nextOlderCursor : null;
+        this.j1939NewerCursor = hasNewer
+          ? trimmedNewer && lastItem
+            ? { atNs: lastItem.at_ns, seq: lastItem.seq }
+            : (forwardScan.nextCursor ??
+              (lastItem ? { atNs: lastItem.at_ns, seq: lastItem.seq } : null))
+          : null;
+        this.patch({
+          j1939Messages: messages,
+          j1939HasOlder: hasOlder,
+          j1939HasNewer: hasNewer,
+          j1939Loading: false,
+          j1939Loaded: true,
+          j1939Progress: null,
+          retention,
+          j1939RequestedEvicted: forwardScan.anyRequestedEvicted || beforeScan.anyRequestedEvicted,
+          j1939SkippedNonJ1939Frames: forwardScan.skippedNonJ1939 + beforeScan.skippedNonJ1939,
+          j1939Error: null,
+        });
+        return;
+      }
+
+      const trimmed = forwardMessages.length > this.maxWindowRows;
+      const messages = this.keepFirstJ1939Window(forwardMessages);
+      const oldestMsg = messages.length > 0 ? messages[0] : null;
+      const oldestAvailableSeq =
+        forwardRetention && forwardRetention.oldest_seq > 0 ? forwardRetention.oldest_seq : 1;
+      const oldestAvailableAtNs =
+        forwardRetention && forwardRetention.oldest_at_ns !== null
+          ? forwardRetention.oldest_at_ns
+          : null;
+      const hasOlder =
+        oldestMsg !== null &&
+        (oldestMsg.first_seq > oldestAvailableSeq ||
+          (oldestAvailableAtNs !== null && oldestMsg.at_ns > oldestAvailableAtNs));
+      const hasNewer = trimmed || forwardHasNewer;
+      const lastItem = messages.length > 0 ? messages[messages.length - 1] : null;
+      this.j1939OlderCursor =
+        hasOlder && oldestMsg ? { atNs: oldestMsg.at_ns, seq: oldestMsg.seq } : null;
+      this.j1939NewerCursor = hasNewer
+        ? trimmed && lastItem
+          ? { atNs: lastItem.at_ns, seq: lastItem.seq }
+          : (forwardScan.nextCursor ??
+            (lastItem ? { atNs: lastItem.at_ns, seq: lastItem.seq } : null))
+        : null;
+
+      this.patch({
+        j1939Messages: messages,
+        j1939HasOlder: hasOlder,
+        j1939HasNewer: hasNewer,
+        j1939Loading: false,
+        j1939Loaded: true,
+        j1939Progress: null,
+        retention: forwardRetention,
+        j1939RequestedEvicted: forwardScan.anyRequestedEvicted,
+        j1939SkippedNonJ1939Frames: forwardScan.skippedNonJ1939,
+        j1939Error: null,
+      });
+    } catch (error) {
+      this.handleJ1939Error(gen, error);
+    } finally {
+      if (this.j1939Abort === ac) this.j1939Abort = null;
+    }
+  }
+
+  async loadJ1939Detail(
+    seq: number,
+    options: { silent?: boolean } = {},
+  ): Promise<CanJ1939MessageDetailResponse | null> {
+    const prev = this.store.get();
+    const runId = prev.runId;
+    if (
+      runId === null ||
+      !Number.isSafeInteger(seq) ||
+      seq < 1 ||
+      typeof this.client.getCanJ1939MessageDetail !== 'function'
+    ) {
+      return null;
+    }
+    this.abortJ1939Detail();
+    const gen = ++this.j1939DetailGen;
+    const ac = new AbortController();
+    this.j1939DetailAbort = ac;
+    const silent = options.silent === true && prev.j1939DetailSeq === seq;
+    if (!silent) {
+      this.patch({
+        j1939Detail: null,
+        j1939DetailSeq: seq,
+        j1939DetailLoading: true,
+        j1939DetailError: null,
+      });
+    }
+    try {
+      const resp = await this.client.getCanJ1939MessageDetail(runId, seq, { signal: ac.signal });
+      if (gen !== this.j1939DetailGen || this.store.get().runId !== runId) return null;
+      this.patch({
+        retention: resp.retention,
+        j1939Detail: resp,
+        j1939DetailSeq: seq,
+        j1939DetailLoading: false,
+        j1939DetailError: null,
+      });
+      return resp;
+    } catch (error) {
+      if (gen !== this.j1939DetailGen || isAbortError(error)) {
+        if (gen === this.j1939DetailGen && !silent) {
+          this.patch({ j1939DetailLoading: false });
+        }
+        return null;
+      }
+      if (!silent) {
+        this.patch({
+          j1939DetailLoading: false,
+          j1939DetailError: errorMessage(error),
+        });
+      }
+      return null;
+    } finally {
+      if (this.j1939DetailAbort === ac) this.j1939DetailAbort = null;
+    }
+  }
+
   // --- Internal Scan Loop & State Helpers ------------------------------------------------------
 
   private async runScanLoop(
@@ -1540,11 +2554,249 @@ class CanQueryControllerImpl implements CanQueryController {
     }
   }
 
+  private async runJ1939ScanLoop(
+    runId: string,
+    gen: number,
+    signal: AbortSignal,
+    spec: {
+      filter: CanJ1939MessageFilterParams;
+      predicate?: CanJ1939MessagePredicate;
+      direction: CanScanDirection;
+      afterCursor?: J1939Cursor;
+      beforeCursor?: J1939Cursor;
+      pageSize: number;
+      scanLimitChunks: number;
+      maxPredicatePages: number;
+      silent: boolean;
+      onHop?: (partial: J1939ScanAccumulation) => Partial<CanQueryState> | void;
+    },
+  ): Promise<J1939ScanAccumulation> {
+    const collected: CanJ1939MessageItem[] = [];
+    let afterCursor = spec.afterCursor;
+    let beforeCursor = spec.beforeCursor;
+    let lastResponse: CanJ1939MessagesResponse | null = null;
+    let nextCursor: J1939Cursor | null = null;
+    let anyRequestedEvicted = false;
+    let skippedNonJ1939 = 0;
+    let scannedChunks = 0;
+    let skippedChunks = 0;
+    let totalChunksInRange = 0;
+    let hops = 0;
+    let predicatePages = 0;
+
+    while (!signal.aborted && gen === this.j1939Gen && hops < this.maxScanHops) {
+      hops += 1;
+      const remaining =
+        spec.predicate !== undefined
+          ? spec.pageSize
+          : Math.max(1, spec.pageSize - collected.length);
+      const params: CanJ1939MessagesQueryParams = {
+        ...spec.filter,
+        direction: spec.direction,
+        limit: remaining,
+        scan_limit_chunks: spec.scanLimitChunks,
+        ...(afterCursor !== undefined
+          ? { after_at_ns: afterCursor.atNs, after_seq: afterCursor.seq }
+          : {}),
+        ...(beforeCursor !== undefined
+          ? { before_at_ns: beforeCursor.atNs, before_seq: beforeCursor.seq }
+          : {}),
+      };
+
+      const resp = await this.client.queryCanJ1939Messages!(runId, params, { signal });
+      if (gen !== this.j1939Gen || signal.aborted) {
+        return {
+          items: collected,
+          lastResponse,
+          nextCursor,
+          anyRequestedEvicted,
+          skippedNonJ1939,
+          cancelled: true,
+        };
+      }
+
+      lastResponse = resp;
+      if (resp.requested_evicted) anyRequestedEvicted = true;
+      skippedNonJ1939 += resp.skipped_non_j1939_frames;
+      scannedChunks += resp.scanned_chunks;
+      skippedChunks += resp.skipped_chunks;
+      if (totalChunksInRange === 0) {
+        totalChunksInRange = resp.total_chunks_in_range;
+      } else {
+        totalChunksInRange = Math.max(totalChunksInRange, scannedChunks + skippedChunks);
+      }
+
+      if (resp.items.length > 0) {
+        const accepted =
+          spec.predicate !== undefined ? resp.items.filter(spec.predicate) : resp.items;
+        if (accepted.length > 0) {
+          if (spec.direction === 'backward') {
+            collected.unshift(...accepted);
+          } else {
+            collected.push(...accepted);
+          }
+        }
+      }
+
+      if (!resp.scan_limited) {
+        predicatePages += 1;
+      }
+
+      let rawCursor: J1939Cursor | null = null;
+      if (resp.cursor_at_ns !== null && resp.cursor_seq !== null) {
+        rawCursor = { atNs: resp.cursor_at_ns, seq: resp.cursor_seq };
+      } else if (resp.items.length > 0) {
+        const edge =
+          spec.direction === 'backward' ? resp.items[0] : resp.items[resp.items.length - 1];
+        rawCursor = { atNs: edge.at_ns, seq: edge.seq };
+      }
+
+      const hasMoreAfterHop = resp.has_more || (resp.scan_limited && resp.cursor_seq !== null);
+      nextCursor = hasMoreAfterHop && rawCursor !== null && rawCursor.seq >= 1 ? rawCursor : null;
+
+      const cursorAdvances =
+        nextCursor !== null &&
+        (spec.direction === 'backward'
+          ? beforeCursor === undefined ||
+            j1939KeyLess(nextCursor.atNs, nextCursor.seq, beforeCursor.atNs, beforeCursor.seq)
+          : afterCursor === undefined ||
+            j1939KeyLess(afterCursor.atNs, afterCursor.seq, nextCursor.atNs, nextCursor.seq));
+
+      const shouldContinue =
+        (resp.scan_limited || (spec.predicate !== undefined && resp.has_more)) &&
+        cursorAdvances &&
+        collected.length < spec.pageSize &&
+        hops < this.maxScanHops &&
+        (spec.predicate === undefined ||
+          resp.scan_limited ||
+          predicatePages < spec.maxPredicatePages);
+
+      if (!shouldContinue) {
+        break;
+      }
+
+      if (spec.direction === 'backward') {
+        beforeCursor = nextCursor!;
+      } else {
+        afterCursor = nextCursor!;
+      }
+
+      const partialUpdate = spec.onHop?.({
+        items: collected,
+        lastResponse,
+        nextCursor,
+        anyRequestedEvicted,
+        skippedNonJ1939,
+        cancelled: false,
+      });
+
+      if (!spec.silent) {
+        this.patch({
+          ...(partialUpdate ?? {}),
+          retention: resp.retention,
+          j1939RequestedEvicted: this.store.get().j1939RequestedEvicted || anyRequestedEvicted,
+          j1939Progress: {
+            active: true,
+            direction: spec.direction,
+            scannedChunks,
+            skippedChunks,
+            totalChunksInRange,
+            cursorSeq: nextCursor?.seq ?? null,
+          },
+        });
+      }
+    }
+
+    return {
+      items: collected,
+      lastResponse,
+      nextCursor,
+      anyRequestedEvicted,
+      skippedNonJ1939,
+      cancelled: signal.aborted,
+    };
+  }
+
+  private startJ1939Query(
+    partial: Partial<CanQueryState>,
+    silent: boolean,
+  ): { gen: number; ac: AbortController } {
+    this.abortJ1939();
+    const gen = ++this.j1939Gen;
+    const ac = new AbortController();
+    this.j1939Abort = ac;
+    this.patch({
+      ...partial,
+      ...(silent ? {} : { j1939Loading: true, j1939Progress: null }),
+    });
+    return { gen, ac };
+  }
+
+  private handleJ1939Error(gen: number, error: unknown, silent = false): void {
+    if (gen !== this.j1939Gen) return;
+    if (isAbortError(error)) {
+      this.patch({ j1939Loading: false, j1939Progress: null });
+      return;
+    }
+    const unsupReason = unsupportedReasonOf(error);
+    if (unsupReason !== null) {
+      this.patch({
+        j1939Loading: false,
+        j1939Progress: null,
+        j1939Unsupported: true,
+        j1939UnsupportedReason: unsupReason,
+        j1939Error: null,
+      });
+      return;
+    }
+    if (silent && isTransientJ1939Unavailable(error)) {
+      this.patch({ j1939Loading: false, j1939Progress: null });
+      return;
+    }
+    this.patch({
+      j1939Loading: false,
+      j1939Progress: null,
+      j1939Error: errorMessage(error),
+    });
+  }
+
+  private keepFirstJ1939Window(
+    messages: readonly CanJ1939MessageItem[],
+  ): readonly CanJ1939MessageItem[] {
+    if (messages.length <= this.maxWindowRows) return messages;
+    return messages.slice(0, this.maxWindowRows);
+  }
+
+  private keepLastJ1939Window(
+    messages: readonly CanJ1939MessageItem[],
+  ): readonly CanJ1939MessageItem[] {
+    if (messages.length <= this.maxWindowRows) return messages;
+    return messages.slice(messages.length - this.maxWindowRows);
+  }
+
+  private abortJ1939(): void {
+    this.j1939Gen += 1;
+    if (this.j1939Abort) {
+      this.j1939Abort.abort();
+      this.j1939Abort = null;
+    }
+  }
+
+  private abortJ1939Detail(): void {
+    this.j1939DetailGen += 1;
+    if (this.j1939DetailAbort) {
+      this.j1939DetailAbort.abort();
+      this.j1939DetailAbort = null;
+    }
+  }
+
   private abortAll(): void {
     this.abortQuery();
     this.abortSummary();
     this.abortBuckets();
     this.abortLatest();
+    this.abortJ1939();
+    this.abortJ1939Detail();
   }
 
   private patch(update: Partial<CanQueryState>): void {
@@ -1573,6 +2825,22 @@ class CanQueryControllerImpl implements CanQueryController {
       latestLoading: false,
       latestLoaded: false,
       latestError: null,
+      j1939Filter: EMPTY_J1939_FILTER,
+      j1939Messages: EMPTY_J1939_MESSAGES,
+      j1939HasOlder: false,
+      j1939HasNewer: false,
+      j1939Loading: false,
+      j1939Loaded: false,
+      j1939Progress: null,
+      j1939RequestedEvicted: false,
+      j1939SkippedNonJ1939Frames: 0,
+      j1939Unsupported: false,
+      j1939UnsupportedReason: null,
+      j1939Error: null,
+      j1939Detail: null,
+      j1939DetailSeq: null,
+      j1939DetailLoading: false,
+      j1939DetailError: null,
       error: null,
     };
   }

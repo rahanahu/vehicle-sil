@@ -22,7 +22,8 @@ from . import client_files, timelines
 from .can_monitor import CanMonitorManager
 from .can_trace import CAN_LIMITS, CanLimits
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
-from .contracts import (AppResponse, CanBucketsResponse, CanFramesQueryResponse, CanLatestResponse,
+from .contracts import (AppResponse, CanBucketsResponse, CanFramesQueryResponse,
+                        CanJ1939MessageDetailResponse, CanJ1939MessagesResponse, CanLatestResponse,
                         CanMonitorResponse, CanMonitorStartRequest, CanMonitorStopRequest,
                         CanRunSummaryResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
@@ -235,6 +236,23 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               optional_query_params=("max_keys",),
               response_model=CanLatestResponse,
               error_statuses=(400, 401, 403, 404, 500)),
+    RouteSpec("GET", "/api/runs/{run_id}/can/j1939/messages", "get_run_can_j1939_messages", "queryRunCanJ1939Messages",
+              "Query reconstructed 1-message=1-row J1939 messages for a live or completed run",
+              tags=("artifacts",), path_params=("run_id",),
+              optional_query_params=(
+                  "network", "pgn", "pgn_prefix", "sa", "da", "da_kind", "transport", "status",
+                  "from_ns", "from_ms", "to_ns", "to_ms", "direction",
+                  "after_at_ns", "after_seq", "before_at_ns", "before_seq",
+                  "limit", "scan_limit_chunks",
+              ),
+              response_model=CanJ1939MessagesResponse,
+              error_statuses=(400, 401, 403, 404, 500, 503)),
+    RouteSpec("GET", "/api/runs/{run_id}/can/j1939/messages/{seq}", "get_run_can_j1939_message_detail",
+              "getRunCanJ1939MessageDetail",
+              "Get full reconstructed J1939 message and chronological constituent raw CAN frames",
+              tags=("artifacts",), path_params=("run_id", "seq"),
+              response_model=CanJ1939MessageDetailResponse,
+              error_statuses=(400, 401, 403, 404, 500, 503)),
     RouteSpec("GET", "/api/can-monitor", "get_can_monitor", "getCanMonitor",
               "Get the current or last standalone external CAN monitor status and CAN summary",
               tags=("can",), response_model=CanMonitorResponse, error_statuses=(401, 403)),
@@ -591,6 +609,16 @@ class GuiServer:
 
     async def get_run_can_latest(self, request: web.Request) -> web.Response:
         return web.json_response(await self.runs.get_can_latest(request.match_info["run_id"], request.query))
+
+    async def get_run_can_j1939_messages(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            await self.runs.query_can_j1939_messages(request.match_info["run_id"], request.query)
+        )
+
+    async def get_run_can_j1939_message_detail(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            await self.runs.get_can_j1939_message_detail(request.match_info["run_id"], request.match_info["seq"])
+        )
 
     async def get_can_monitor(self, request: web.Request) -> web.Response:
         return web.json_response(self.can_monitor.response_payload())

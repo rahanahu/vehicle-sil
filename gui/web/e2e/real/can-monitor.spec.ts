@@ -516,3 +516,154 @@ test('real 5,000-frame live Latest view (1x 0x123 + 4,999x 0x456) and small-ring
     rmSync(burstEvictFile, { force: true });
   }
 });
+
+test('J1939 TP live -> saved .canlog replay parity (20B BAM, RTS/CTS distinct ACK time, aborted status, constituent frames & jump-to-Raw)', async ({
+  page,
+}) => {
+  const launcher = process.env['VEHICLE_SIL_GUI_LAUNCHER'];
+  const e2eRoot = process.env['VEHICLE_SIL_GUI_E2E_ROOT'];
+  test.skip(
+    !launcher || !e2eRoot,
+    'requires VEHICLE_SIL_GUI_LAUNCHER and VEHICLE_SIL_GUI_E2E_ROOT',
+  );
+  const buildRoot = resolve(dirname(launcher!), '../..');
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const peerExe = join(buildRoot, 'tests', 'launch', `silkit_can_demo_peer${exe}`);
+  test.skip(!existsSync(peerExe), 'silkit_can_demo_peer not built next to launcher');
+
+  const tpDemoFile = join(e2eRoot!, 'j1939_tp_demo_e2e.yaml');
+  const peerPosix = peerExe!.replace(/\\/g, '/');
+  writeFileSync(
+    tpDemoFile,
+    `vehicle_sil_simulation: 2\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: J1939TpDemo\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '5', '--j1939-tp-demo']\n`,
+    'utf-8',
+  );
+
+  const origin = new URL(page.url()).origin;
+  const headers = {
+    Authorization: `Bearer ${guiToken()}`,
+    Origin: origin,
+    'Content-Type': 'application/json',
+  };
+
+  const captureRowSummary = async () => {
+    const rowEls = page.getByTestId('can-row');
+    const n = await rowEls.count();
+    const out: string[] = [];
+    for (let i = 0; i < n; i++) {
+      const r = rowEls.nth(i);
+      out.push(
+        [
+          await r.getAttribute('data-seq'),
+          await r.getAttribute('data-transport'),
+          await r.getAttribute('data-status'),
+          await r.getAttribute('data-pgn'),
+          await r.getAttribute('data-length'),
+        ].join('|'),
+      );
+    }
+    return out;
+  };
+
+  try {
+    const startRes = await page.request.post(`${origin}/api/run`, {
+      headers,
+      data: {
+        file: 'j1939_tp_demo_e2e.yaml',
+        start_paused: true,
+        stop_at_ms: 75,
+        speed: 'max',
+        record_can: true,
+      },
+    });
+    expect(startRes.ok()).toBe(true);
+    const { run_id: runId, instance } = (await startRes.json()) as {
+      run_id: string;
+      instance: string;
+    };
+
+    await expect
+      .poll(
+        async () => {
+          const s = await page.request.get(`${origin}/api/session`, { headers });
+          const body = (await s.json()) as {
+            session?: {
+              id?: string;
+              variables?: { state?: string };
+              launcher_state?: { allowed?: { step?: { ok?: boolean } } } | null;
+            };
+          };
+          return (
+            body.session?.id === runId &&
+            body.session?.variables?.state === 'ready' &&
+            body.session?.launcher_state?.allowed?.step?.ok === true
+          );
+        },
+        { timeout: RUN_TIMEOUT },
+      )
+      .toBe(true);
+
+    const stepRes = await page.request.post(`${origin}/api/time`, {
+      headers,
+      data: { command: 'step', ms: 70, id: 1, run_id: runId, instance },
+    });
+    expect(stepRes.ok()).toBe(true);
+
+    // 1. Live reconstructed J1939 view
+    await page.goto(`/can#token=${guiToken()}`);
+    await page.getByTestId('mode-j1939').click();
+    await expect(page.getByTestId('can-trace-table')).toHaveAttribute(
+      'data-j1939-reconstructed',
+      'true',
+      { timeout: RUN_TIMEOUT },
+    );
+    await expect(page.getByTestId('can-row')).toHaveCount(5, { timeout: RUN_TIMEOUT });
+    const liveSummary = await captureRowSummary();
+
+    const liveBamRow = page.locator('[data-testid="can-row"][data-pgn="0xFECA"]');
+    await liveBamRow.click();
+    await expect(page.getByTestId('inspector-j1939-payload')).toHaveText(
+      '10 11 12 13 14 15 16 17 18 19 1A 1B 1C 1D 1E 1F 20 21 22 23',
+      { timeout: RUN_TIMEOUT },
+    );
+    await expect(page.getByTestId('inspector-j1939-frame-row')).toHaveCount(4);
+
+    const shotsDir = process.env['VEHICLE_SIL_GUI_SHOTS'];
+    if (shotsDir) {
+      mkdirSync(shotsDir, { recursive: true });
+      await page.screenshot({ path: join(shotsDir, 'j1939-tp-live-bam.png'), fullPage: true });
+    }
+
+    // Resume to end run so .canlog is saved to disk
+    await page.request.post(`${origin}/api/time`, {
+      headers,
+      data: { command: 'resume', id: 2, run_id: runId, instance },
+    });
+    await expect(page.getByTestId('can-visibility-badge')).toContainText('終了', {
+      timeout: RUN_TIMEOUT,
+    });
+
+    // 2. Saved .canlog replay view -> exact parity with live!
+    await page.goto(`/can?timeline=api/timeline/${runId}&mode=j1939#token=${guiToken()}`);
+    await expect(page.getByTestId('can-replay-banner')).toBeVisible({ timeout: RUN_TIMEOUT });
+    await expect(page.getByTestId('can-row')).toHaveCount(5, { timeout: RUN_TIMEOUT });
+    expect(await captureRowSummary()).toEqual(liveSummary);
+
+    // Check RTS/CTS distinct Message time (45.000) vs ACK time (55.000) and reverse CTS/EOMA
+    await page.locator('[data-testid="can-row"][data-pgn="0xFECE"]').click();
+    await expect(page.getByTestId('inspector-j1939-time')).toHaveText('45.000');
+    await expect(page.getByTestId('inspector-j1939-ack-time')).toHaveText('55.000');
+    await expect(page.getByTestId('inspector-j1939-frame-row')).toHaveCount(6);
+    if (shotsDir) {
+      await page.screenshot({ path: join(shotsDir, 'j1939-tp-replay-rts.png'), fullPage: true });
+    }
+
+    // Click constituent CTS frame -> jumps to Raw CAN with individual TP frames intact
+    await page.locator('[data-testid="inspector-j1939-frame-row"][data-role="cts"]').click();
+    await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'raw');
+    await expect(page.getByTestId('inspector-raw-id')).toContainText('0x1CEC1021');
+  } finally {
+    await stopIfRunning(page).catch(() => undefined);
+    rmSync(tpDemoFile, { force: true });
+  }
+});
