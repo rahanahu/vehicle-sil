@@ -227,12 +227,13 @@ def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = No
             f.write("$ " + " ".join(cmd) + "\n")
             f.flush()
             cmd_start = time.monotonic()
-            # The web step's JSON summary is read from stdout; its own logs have the details.
-            stdout = subprocess.PIPE if step.name == "web" else f
+            # The web step's JSON summary is read from stdout of its final command; earlier setup commands log to f.
+            capture_stdout = step.name == "web" and idx == len(commands) - 1
+            stdout = subprocess.PIPE if capture_stdout else f
             process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=stdout, stderr=f,
                                        stdin=subprocess.DEVNULL, **group)
             try:
-                out = process.communicate()[0] if step.name == "web" else None
+                out = process.communicate()[0] if capture_stdout else None
                 step.code = process.wait()
             except BaseException:
                 stop_group(process)
@@ -428,10 +429,11 @@ def main() -> int:
         if npm is None:
             die_usage("npm is not on PATH: the web and contract steps run gui/web scripts (or pass --skip-web without --with-contract)")
     if skipped_web is None:
+        web_before = can_log_c_build_commands(shutil.which("cmake")) if skipped_server is not None else []
         web = [sys.executable, str(ROOT / "scripts" / "verify-web.py"), "--json", "--tag", f"{args.tag}-web"]
         web += ["--skip-install"] * args.skip_install + ["--skip-e2e"] * args.skip_e2e + ["--e2e-dev"] * args.e2e_dev
         web += ["--no-wait"] if args.no_wait else ["--wait-limit", f"{args.wait_limit:g}"]
-        steps.append(Step("web", web))
+        steps.append(Step("web", web, before=web_before))
     if skipped_contract is None:
         assert npm is not None
         contract_before = [
