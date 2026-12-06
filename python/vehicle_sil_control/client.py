@@ -22,6 +22,8 @@ from .grpc_helpers import (
     build_can_filter_proto,
     can_buckets_from_proto as _can_buckets_from_proto,
     can_frames_from_proto as _can_frames_from_proto,
+    can_j1939_message_detail_from_proto as _can_j1939_message_detail_from_proto,
+    can_j1939_messages_from_proto as _can_j1939_messages_from_proto,
     can_latest_from_proto as _can_latest_from_proto,
     can_summary_from_proto as _can_summary_from_proto,
     enum_name as _enum_name,
@@ -1271,6 +1273,84 @@ class Control:
         reply = self._call(self._stub.GetCanLatest, req, timeout=timeout)
         return _can_latest_from_proto(reply)
 
+    def query_can_j1939_messages(
+        self,
+        *,
+        network: Union[str, Sequence[str], None] = None,
+        networks: Union[str, Sequence[str], None] = None,
+        pgn: Optional[int] = None,
+        pgns: Optional[Sequence[int]] = None,
+        pgn_prefix: Optional[str] = None,
+        sa: Optional[int] = None,
+        sas: Optional[Sequence[int]] = None,
+        da: Optional[int] = None,
+        das: Optional[Sequence[int]] = None,
+        da_kind: Optional[Literal["specific", "global", "none"]] = None,
+        transport: Optional[str] = None,
+        transports: Optional[Sequence[str]] = None,
+        status: Optional[str] = None,
+        statuses: Optional[Sequence[str]] = None,
+        from_ns: Optional[int] = None,
+        to_ns: Optional[int] = None,
+        from_ms: Optional[float] = None,
+        to_ms: Optional[float] = None,
+        direction: Literal["forward", "backward"] = "forward",
+        after_at_ns: Optional[int] = None,
+        after_seq: Optional[int] = None,
+        before_at_ns: Optional[int] = None,
+        before_seq: Optional[int] = None,
+        limit: int = 500,
+        scan_limit_chunks: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Query reconstructed 1-message=1-row J1939 messages from the live CAN ring buffer."""
+        req, requested_limit = _build_can_j1939_messages_request(
+            pb,
+            network=network,
+            networks=networks,
+            pgn=pgn,
+            pgns=pgns,
+            pgn_prefix=pgn_prefix,
+            sa=sa,
+            sas=sas,
+            da=da,
+            das=das,
+            da_kind=da_kind,
+            transport=transport,
+            transports=transports,
+            status=status,
+            statuses=statuses,
+            from_ns=from_ns,
+            to_ns=to_ns,
+            from_ms=from_ms,
+            to_ms=to_ms,
+            direction=direction,
+            after_at_ns=after_at_ns,
+            after_seq=after_seq,
+            before_at_ns=before_at_ns,
+            before_seq=before_seq,
+            limit=limit,
+            scan_limit_chunks=scan_limit_chunks,
+        )
+        reply = self._call(self._stub.QueryCanJ1939Messages, req, timeout=timeout)
+        return _can_j1939_messages_from_proto(reply, requested_limit=requested_limit)
+
+    def get_can_j1939_message_detail(
+        self,
+        first_seq: int,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Return full reconstructed J1939 message + constituent frames from the live CAN ring buffer."""
+        if isinstance(first_seq, bool) or not isinstance(first_seq, int) or first_seq < 1:
+            raise ValueError(f"first_seq must be a positive integer, got {first_seq!r}")
+        reply = self._call(
+            self._stub.GetCanJ1939MessageDetail,
+            pb.GetCanJ1939MessageDetailRequest(first_seq=first_seq),
+            timeout=timeout,
+        )
+        return _can_j1939_message_detail_from_proto(reply)
+
 
 def _build_can_filter(
     proto_pb: Any,
@@ -1421,3 +1501,147 @@ def _build_can_latest_request(
     if isinstance(max_keys, bool) or not isinstance(max_keys, int) or max_keys < 1 or max_keys > 65536:
         raise ValueError(f"max_keys must be an integer in 1..65536, got {max_keys!r}")
     return proto_pb.GetCanLatestRequest(max_keys=max_keys)
+
+
+_PROTO_J1939_TRANSPORT_VALUES: Dict[str, str] = {
+    "single": "CAN_J1939_TRANSPORT_SINGLE",
+    "bam": "CAN_J1939_TRANSPORT_BAM",
+    "rts_cts": "CAN_J1939_TRANSPORT_RTS_CTS",
+}
+
+_PROTO_J1939_STATUS_VALUES: Dict[str, str] = {
+    "complete": "CAN_J1939_MESSAGE_STATUS_COMPLETE",
+    "in_progress": "CAN_J1939_MESSAGE_STATUS_IN_PROGRESS",
+    "incomplete": "CAN_J1939_MESSAGE_STATUS_INCOMPLETE",
+    "aborted_by_sender": "CAN_J1939_MESSAGE_STATUS_ABORTED_BY_SENDER",
+    "aborted_by_receiver": "CAN_J1939_MESSAGE_STATUS_ABORTED_BY_RECEIVER",
+    "timed_out": "CAN_J1939_MESSAGE_STATUS_TIMED_OUT",
+    "replaced": "CAN_J1939_MESSAGE_STATUS_REPLACED",
+    "lost": "CAN_J1939_MESSAGE_STATUS_LOST",
+    "refused": "CAN_J1939_MESSAGE_STATUS_REFUSED",
+    "evicted": "CAN_J1939_MESSAGE_STATUS_EVICTED",
+    "orphan": "CAN_J1939_MESSAGE_STATUS_ORPHAN",
+}
+
+
+def _build_can_j1939_messages_request(
+    proto_pb: Any,
+    *,
+    network: Union[str, Sequence[str], None] = None,
+    networks: Union[str, Sequence[str], None] = None,
+    pgn: Optional[int] = None,
+    pgns: Optional[Sequence[int]] = None,
+    pgn_prefix: Optional[str] = None,
+    sa: Optional[int] = None,
+    sas: Optional[Sequence[int]] = None,
+    da: Optional[int] = None,
+    das: Optional[Sequence[int]] = None,
+    da_kind: Optional[str] = None,
+    transport: Optional[str] = None,
+    transports: Optional[Sequence[str]] = None,
+    status: Optional[str] = None,
+    statuses: Optional[Sequence[str]] = None,
+    from_ns: Optional[int] = None,
+    to_ns: Optional[int] = None,
+    from_ms: Optional[float] = None,
+    to_ms: Optional[float] = None,
+    direction: str = "forward",
+    after_at_ns: Optional[int] = None,
+    after_seq: Optional[int] = None,
+    before_at_ns: Optional[int] = None,
+    before_seq: Optional[int] = None,
+    limit: int = 500,
+    scan_limit_chunks: Optional[int] = None,
+) -> Tuple[Any, int]:
+    if direction not in ("forward", "backward"):
+        raise ValueError(f"direction must be 'forward' or 'backward', got {direction!r}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0 or limit > 2000:
+        raise ValueError(f"limit must be an integer in 0..2000, got {limit!r}")
+    if scan_limit_chunks is not None and (
+        isinstance(scan_limit_chunks, bool)
+        or not isinstance(scan_limit_chunks, int)
+        or scan_limit_chunks < 0
+        or scan_limit_chunks > 256
+    ):
+        raise ValueError(f"scan_limit_chunks must be an integer in 0..256, got {scan_limit_chunks!r}")
+    if pgn_prefix is not None and not isinstance(pgn_prefix, str):
+        raise ValueError(f"pgn_prefix must be a string, got {pgn_prefix!r}")
+    for nm, val in (("after_at_ns", after_at_ns), ("before_at_ns", before_at_ns)):
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+            raise ValueError(f"{nm} must be an integer, got {val!r}")
+    for nm, val in (("after_seq", after_seq), ("before_seq", before_seq)):
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+            raise ValueError(f"{nm} must be a non-negative integer, got {val!r}")
+
+    norm = normalize_can_filter_args(
+        network=network,
+        networks=networks,
+        pgn=pgn,
+        pgns=pgns,
+        sa=sa,
+        sas=sas,
+        da=da,
+        das=das,
+        da_kind=da_kind,
+        from_ns=from_ns,
+        to_ns=to_ns,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        error_cls=ValueError,
+    )
+
+    tr_vals: List[int] = []
+    for raw_t in ([transport] if transport is not None else []) + (list(transports) if transports is not None else []):
+        if not isinstance(raw_t, str) or raw_t.strip().lower() not in _PROTO_J1939_TRANSPORT_VALUES:
+            raise ValueError(f"invalid transport: {raw_t!r}")
+        tr_vals.append(getattr(proto_pb, _PROTO_J1939_TRANSPORT_VALUES[raw_t.strip().lower()]))
+
+    st_vals: List[int] = []
+    for raw_s in ([status] if status is not None else []) + (list(statuses) if statuses is not None else []):
+        if not isinstance(raw_s, str) or raw_s.strip().lower() not in _PROTO_J1939_STATUS_VALUES:
+            raise ValueError(f"invalid status: {raw_s!r}")
+        st_vals.append(getattr(proto_pb, _PROTO_J1939_STATUS_VALUES[raw_s.strip().lower()]))
+
+    flt = proto_pb.CanJ1939MessageFilter()
+    if norm.networks is not None:
+        flt.networks.extend(sorted(norm.networks))
+    if norm.pgns is not None:
+        flt.pgns.extend(sorted(norm.pgns))
+    if pgn_prefix:
+        flt.pgn_prefix = pgn_prefix
+    if norm.sas is not None:
+        flt.sas.extend(sorted(norm.sas))
+    if norm.das is not None:
+        flt.das.extend(sorted(norm.das))
+    if norm.da_kind is not None:
+        flt.da_kind = norm.da_kind
+    if tr_vals:
+        flt.transports.extend(tr_vals)
+    if st_vals:
+        flt.statuses.extend(st_vals)
+    if norm.from_ns is not None:
+        flt.from_ns = norm.from_ns
+    if norm.to_ns is not None:
+        flt.to_ns = norm.to_ns
+
+    pb_dir = (
+        proto_pb.CAN_SCAN_DIRECTION_BACKWARD
+        if direction == "backward"
+        else proto_pb.CAN_SCAN_DIRECTION_FORWARD
+    )
+    wire_limit = 1 if limit == 0 else limit
+    req = proto_pb.QueryCanJ1939MessagesRequest(
+        filter=flt,
+        direction=pb_dir,
+        limit=wire_limit,
+        scan_limit_chunks=0 if scan_limit_chunks is None else scan_limit_chunks,
+    )
+    if after_at_ns is not None:
+        req.after_at_ns = after_at_ns
+    if after_seq is not None:
+        req.after_seq = after_seq
+    if before_at_ns is not None:
+        req.before_at_ns = before_at_ns
+    if before_seq is not None:
+        req.before_seq = before_seq
+    return req, limit

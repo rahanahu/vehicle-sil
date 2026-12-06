@@ -2629,6 +2629,86 @@ class Timeline:
             "cursor_seq": None,
         }
 
+    def can_j1939_messages(
+        self,
+        *,
+        network: Union[str, Sequence[str], None] = None,
+        networks: Union[str, Sequence[str], None] = None,
+        pgn: int | None = None,
+        pgns: Sequence[int] | None = None,
+        pgn_prefix: str | None = None,
+        sa: int | None = None,
+        sas: Sequence[int] | None = None,
+        da: int | None = None,
+        das: Sequence[int] | None = None,
+        da_kind: Literal["specific", "global", "none"] | None = None,
+        transport: str | None = None,
+        transports: Sequence[str] | None = None,
+        status: str | None = None,
+        statuses: Sequence[str] | None = None,
+        from_ms: float | None = None,
+        to_ms: float | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        direction: Literal["forward", "backward"] = "forward",
+        after_at_ns: int | None = None,
+        after_seq: int | None = None,
+        before_at_ns: int | None = None,
+        before_seq: int | None = None,
+        limit: int = 500,
+        scan_limit_chunks: int | None = None,
+    ) -> dict[str, Any]:
+        """Reconstruct and query 1-message=1-row J1939 messages from the sibling ``.canlog`` file."""
+        reader = self._get_can_log_reader()
+        if reader is None:
+            raise TimelineError(
+                "J1939 message reconstruction requires a binary .canlog sidecar "
+                "(not supported on inline-only timelines)"
+            )
+        try:
+            return reader.j1939_messages(
+                network=network,
+                networks=networks,
+                pgn=pgn,
+                pgns=pgns,
+                pgn_prefix=pgn_prefix,
+                sa=sa,
+                sas=sas,
+                da=da,
+                das=das,
+                da_kind=da_kind,
+                transport=transport,
+                transports=transports,
+                status=status,
+                statuses=statuses,
+                from_ms=from_ms,
+                to_ms=to_ms,
+                from_ns=from_ns,
+                to_ns=to_ns,
+                direction=direction,
+                after_at_ns=after_at_ns,
+                after_seq=after_seq,
+                before_at_ns=before_at_ns,
+                before_seq=before_seq,
+                limit=limit,
+                scan_limit_chunks=scan_limit_chunks,
+            )
+        except CanLogError as exc:
+            raise TimelineError(str(exc)) from exc
+
+    def can_j1939_message_detail(self, first_seq: int) -> dict[str, Any]:
+        """Return full reconstructed J1939 message + chronological constituent frames from ``.canlog``."""
+        reader = self._get_can_log_reader()
+        if reader is None:
+            raise TimelineError(
+                "J1939 message reconstruction requires a binary .canlog sidecar "
+                "(not supported on inline-only timelines)"
+            )
+        try:
+            return reader.j1939_message_detail(first_seq)
+        except CanLogError as exc:
+            raise TimelineError(str(exc)) from exc
+
     def can_frames(
         self,
         *,

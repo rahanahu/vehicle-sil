@@ -103,7 +103,7 @@ jobs:
           # gui/server unit tests, and the example dashboard and panels read by test_dashboard.py and
           # test_protocol_examples.py.
           gui_web_reads='^tests/launch/timeline/|^schema/(simulation\.schema|run-request\.schema|shared-constants)\.json$'
-          gui_reads="${gui_web_reads}"'|^examples/ecu_main/(simulation\.dashboard\.yaml$|panels/)|^libs/can_log/'
+          gui_reads="${gui_web_reads}"'|^examples/ecu_main/(simulation\.dashboard\.yaml$|panels/)|^libs/can_log/|^libs/j1939/(include/vehicle_sil/j1939/(types|transfer_sniffer)\.hpp|src/(types|transfer_sniffer)\.cpp|src/transport_wire\.hpp)$|^libs/can/include/vehicle_sil/can/frame\.hpp$'
           # The manuals that the GUI server's tests and the timeline's test hold against the code.
           gui_doc_reads='^docs/(ja/)?gui\.md$|^gui/protocol/README(\.ja)?\.md$'
           # The READMEs whose ```ts code blocks gui/client/pack.mjs (npm run pack:client) type-checks.

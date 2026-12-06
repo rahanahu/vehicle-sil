@@ -1378,3 +1378,174 @@ TEST_CASE(sniffer_ending_the_transfers_of_an_address_follows_the_handler_rules)
     TransferSniffer fresh;
     CHECK_EQ(fresh.end_transfers_of(kA, at(0ms)), 0u);
 }
+
+// --- frame event observer, tags, acknowledged_at, for_each_active & checkpoint/restore ----------
+
+TEST_CASE(sniffer_frame_events_tags_and_acknowledged_at_metadata)
+{
+    using vehicle_sil::j1939::ActiveTransfer;
+    using vehicle_sil::j1939::SniffFrameEvent;
+    using vehicle_sil::j1939::SniffFrameRole;
+
+    SnifferOptions opts = with_broadcasts();
+    opts.sessions = 2;
+    TransferSniffer sniffer(opts);
+
+    std::vector<SniffFrameEvent> events;
+    std::vector<SniffedTransfer> transfers;
+    std::vector<Bytes> payloads;
+    sniffer.on_frame_event([&](const SniffFrameEvent& ev) { events.push_back(ev); });
+    sniffer.on_transfer_end([&](const SniffedTransfer& t) {
+        transfers.push_back(t);
+        payloads.emplace_back(t.data.begin(), t.data.end());
+    });
+
+    auto feed_tagged = [&](SimTime time, const J1939Frame& f, std::uint64_t tag) {
+        const auto can_f = to_can(f);
+        const auto id = vehicle_sil::j1939::Identifier::decode(can_f);
+        CHECK(id.has_value());
+        sniffer.feed(SniffFrame{time, id->pgn, id->priority, id->source, id->destination, can_f.payload(), tag});
+    };
+
+    const Bytes msg = payload(20);
+    // Orphan data + orphan control + malformed announcement before any session starts.
+    feed_tagged(at(1ms), dt(kA, kB, 1, Bytes(7, 0xAA)), 101);
+    feed_tagged(at(2ms), eoma(kB, kA, 20, kPgn), 102);
+    feed_tagged(at(3ms), rts(kA, kGlobal, 20, kPgn), 103); // RTS to global address -> malformed
+
+    CHECK_EQ(events.size(), 3u);
+    CHECK(events[0].role == SniffFrameRole::OrphanData && events[0].session_id == 0u && events[0].tag == 101u &&
+          events[0].tp_seq == 1u);
+    CHECK(events[1].role == SniffFrameRole::OrphanControl && events[1].session_id == 0u && events[1].tag == 102u &&
+          events[1].from_responder);
+    CHECK(events[2].role == SniffFrameRole::MalformedAnnouncement && events[2].session_id == 0u &&
+          events[2].tag == 103u && events[2].bad_packet);
+
+    // Full RTS/CTS with retransmit (conflicting bytes) + KeepRunning ignored waiting RTS promotion!
+    events.clear();
+    feed_tagged(at(10ms), rts(kA, kB, 20, kPgn), 201);
+    feed_tagged(at(15ms), cts(kB, kA, 3, 1, kPgn), 202);
+    const auto pkts = dts(kA, kB, msg, 1, 3);
+    feed_tagged(at(20ms), pkts[0], 203);
+    feed_tagged(at(25ms), pkts[1], 204);
+    // Retransmit pkt 2 with conflicting byte
+    J1939Frame bad_dup = pkts[1];
+    bad_dup.data[1] ^= 0xFFu;
+    feed_tagged(at(28ms), bad_dup, 205);
+    feed_tagged(at(30ms), pkts[2], 206);
+    // Second RTS on different PGN while KeepRunning -> ignored + remembered with tag 207
+    feed_tagged(at(35ms), rts(kA, kB, 14, kOther), 207);
+    // EOMA arrives at 50ms (distinct from last data at 30ms!) -> promotes waiting RTS with tag 207!
+    feed_tagged(at(50ms), eoma(kB, kA, 20, kPgn), 208);
+
+    CHECK_EQ(transfers.size(), 1u);
+    CHECK(transfers[0].result == SniffResult::Completed);
+    CHECK(transfers[0].session_id != 0u);
+    CHECK(!transfers[0].broadcast);
+    CHECK_EQ(transfers[0].packets, 3u);
+    CHECK_EQ(transfers[0].packets_seen, 3u);
+    CHECK_EQ(transfers[0].conflicting_packets, 1u);
+    CHECK(transfers[0].time == at(30ms));
+    CHECK(transfers[0].acknowledged_at == std::optional<SimTime>{at(50ms)});
+    CHECK(payloads[0] == msg);
+
+    // Verify frame events: RTS(201), CTS(202), DT1(203), DT2(204), DT2-conflict(205), DT3(206),
+    // IgnoredAnnouncement(207), EOMA(208), promoted RTS(207)!
+    CHECK_EQ(events.size(), 9u);
+    const std::uint64_t sid1 = transfers[0].session_id;
+    CHECK(events[0].role == SniffFrameRole::Rts && events[0].session_id == sid1 && events[0].tag == 201u);
+    CHECK(events[1].role == SniffFrameRole::Cts && events[1].session_id == sid1 && events[1].tag == 202u &&
+          events[1].from_responder);
+    CHECK(events[4].role == SniffFrameRole::Data && events[4].session_id == sid1 && events[4].tag == 205u &&
+          events[4].retransmit && events[4].conflicting);
+    CHECK(events[6].role == SniffFrameRole::IgnoredAnnouncement && events[6].session_id == sid1 &&
+          events[6].tag == 207u);
+    CHECK(events[7].role == SniffFrameRole::EndOfMsgAck && events[7].session_id == sid1 && events[7].tag == 208u &&
+          events[7].from_responder);
+    // Promoted waiting RTS preserved tag 207 under a new session_id!
+    CHECK(events[8].role == SniffFrameRole::Rts && events[8].session_id != 0u && events[8].session_id != sid1 &&
+          events[8].tag == 207u);
+
+    // Fill max_transfers=2 (1 already active from promoted RTS) then trigger NoSession!
+    feed_tagged(at(60ms), bam(kC, 20, kPgn), 301);
+    events.clear();
+    feed_tagged(at(61ms), rts(kB, kC, 20, kPgn), 302);
+    CHECK_EQ(events.size(), 1u);
+    CHECK(events[0].role == SniffFrameRole::NoSession && events[0].session_id == 0u && events[0].tag == 302u);
+
+    // for_each_active reports the 2 active sessions without advancing clock or mutating state
+    std::vector<ActiveTransfer> active;
+    sniffer.for_each_active([&](const ActiveTransfer& a) { active.push_back(a); });
+    CHECK_EQ(active.size(), 2u);
+    CHECK_EQ(sniffer.active(), 2u);
+    CHECK(!active[0].broadcast && active[0].pgn.value() == kOther);
+    CHECK(active[1].broadcast && active[1].pgn.value() == kPgn);
+}
+
+TEST_CASE(sniffer_checkpoint_restore_preserves_mid_transfer_state_identically)
+{
+    SnifferOptions opts = with_broadcasts();
+    TransferSniffer live(opts);
+    std::vector<SniffedTransfer> live_done;
+    std::vector<Bytes> live_data;
+    live.on_transfer_end([&](const SniffedTransfer& t) {
+        live_done.push_back(t);
+        live_data.emplace_back(t.data.begin(), t.data.end());
+    });
+
+    const Bytes bam_msg = payload(20);
+    const Bytes rts_msg = payload(28);
+    const auto bam_dts = dts(kA, kGlobal, bam_msg, 1, 3);
+    const auto rts_dts = dts(kB, kC, rts_msg, 1, 4);
+
+    // Start both a BAM and an RTS/CTS, feed partial data, then checkpoint!
+    live.feed(TimedFrame{at(10ms), to_can(bam(kA, 20, kPgn))});
+    live.feed(TimedFrame{at(15ms), to_can(bam_dts[0])});
+    live.feed(TimedFrame{at(20ms), to_can(rts(kB, kC, 28, kOther))});
+    live.feed(TimedFrame{at(25ms), to_can(cts(kC, kB, 4, 1, kOther))});
+    live.feed(TimedFrame{at(30ms), to_can(rts_dts[0])});
+    live.feed(TimedFrame{at(35ms), to_can(rts_dts[1])});
+
+    const auto cp = live.checkpoint();
+    CHECK_EQ(cp.sessions.size(), 2u);
+
+    TransferSniffer restored(opts);
+    std::vector<SniffedTransfer> restored_done;
+    std::vector<Bytes> restored_data;
+    restored.on_transfer_end([&](const SniffedTransfer& t) {
+        restored_done.push_back(t);
+        restored_data.emplace_back(t.data.begin(), t.data.end());
+    });
+    restored.restore(cp);
+    CHECK_EQ(restored.active(), 2u);
+
+    // Feed identical remaining frames to both live and restored sniffers.
+    const std::vector<TimedFrame> tail = {
+        TimedFrame{at(40ms), to_can(bam_dts[1])},
+        TimedFrame{at(45ms), to_can(rts_dts[2])},
+        TimedFrame{at(50ms), to_can(bam_dts[2])},
+        TimedFrame{at(55ms), to_can(rts_dts[3])},
+        TimedFrame{at(70ms), to_can(eoma(kC, kB, 28, kOther))},
+    };
+    for (const auto& f : tail)
+    {
+        live.feed(f);
+        restored.feed(f);
+    }
+
+    CHECK_EQ(live_done.size(), 2u);
+    CHECK_EQ(restored_done.size(), 2u);
+    for (std::size_t i = 0; i < 2u; ++i)
+    {
+        CHECK(live_done[i].result == restored_done[i].result);
+        CHECK_EQ(live_done[i].session_id, restored_done[i].session_id);
+        CHECK_EQ(live_done[i].broadcast, restored_done[i].broadcast);
+        CHECK_EQ(live_done[i].pgn.value(), restored_done[i].pgn.value());
+        CHECK(live_done[i].started == restored_done[i].started);
+        CHECK(live_done[i].time == restored_done[i].time);
+        CHECK(live_done[i].acknowledged_at == restored_done[i].acknowledged_at);
+        CHECK_EQ(live_done[i].packets, restored_done[i].packets);
+        CHECK_EQ(live_done[i].packets_seen, restored_done[i].packets_seen);
+        CHECK(live_data[i] == restored_data[i]);
+    }
+}

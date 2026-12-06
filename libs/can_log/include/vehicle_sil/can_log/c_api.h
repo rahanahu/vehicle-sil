@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define VSL_CAN_LOG_C_ABI_VERSION 3u
+#define VSL_CAN_LOG_C_ABI_VERSION 4u
 
 typedef enum vsl_can_log_status {
     VSL_CAN_LOG_OK = 0,
@@ -57,6 +57,40 @@ enum {
     VSL_CAN_DA_KIND_SPECIFIC = 0,
     VSL_CAN_DA_KIND_GLOBAL = 1,
     VSL_CAN_DA_KIND_NONE = 2
+};
+
+enum {
+    VSL_CAN_J1939_TRANSPORT_SINGLE = 0,
+    VSL_CAN_J1939_TRANSPORT_BAM = 1,
+    VSL_CAN_J1939_TRANSPORT_RTS_CTS = 2
+};
+
+enum {
+    VSL_CAN_J1939_STATUS_COMPLETE = 0,
+    VSL_CAN_J1939_STATUS_IN_PROGRESS = 1,
+    VSL_CAN_J1939_STATUS_INCOMPLETE = 2,
+    VSL_CAN_J1939_STATUS_ABORTED_BY_SENDER = 3,
+    VSL_CAN_J1939_STATUS_ABORTED_BY_RECEIVER = 4,
+    VSL_CAN_J1939_STATUS_TIMED_OUT = 5,
+    VSL_CAN_J1939_STATUS_REPLACED = 6,
+    VSL_CAN_J1939_STATUS_LOST = 7,
+    VSL_CAN_J1939_STATUS_REFUSED = 8,
+    VSL_CAN_J1939_STATUS_EVICTED = 9,
+    VSL_CAN_J1939_STATUS_ORPHAN = 10
+};
+
+enum {
+    VSL_CAN_J1939_ROLE_SINGLE = 0,
+    VSL_CAN_J1939_ROLE_BAM = 1,
+    VSL_CAN_J1939_ROLE_RTS = 2,
+    VSL_CAN_J1939_ROLE_CTS = 3,
+    VSL_CAN_J1939_ROLE_DATA = 4,
+    VSL_CAN_J1939_ROLE_END_OF_MSG_ACK = 5,
+    VSL_CAN_J1939_ROLE_ABORT = 6,
+    VSL_CAN_J1939_ROLE_ORPHAN_DATA = 7,
+    VSL_CAN_J1939_ROLE_ORPHAN_CONTROL = 8,
+    VSL_CAN_J1939_ROLE_MALFORMED_ANNOUNCEMENT = 9,
+    VSL_CAN_J1939_ROLE_NO_SESSION = 10
 };
 
 typedef struct vsl_can_log_reader vsl_can_log_reader;
@@ -331,6 +365,117 @@ typedef struct vsl_can_diff_result {
     void* _owner;
 } vsl_can_diff_result;
 
+typedef struct vsl_can_j1939_messages_request {
+    const char* const* networks;
+    size_t network_count;
+    const uint32_t* pgns;
+    size_t pgn_count;
+    const char* pgn_prefix;
+    const uint8_t* sas;
+    size_t sa_count;
+    const uint8_t* das;
+    size_t da_count;
+    const uint8_t* transports;
+    size_t transport_count;
+    const uint8_t* statuses;
+    size_t status_count;
+    int64_t from_ns;
+    int64_t to_ns;
+    int64_t after_at_ns;
+    uint64_t after_seq;
+    int64_t before_at_ns;
+    uint64_t before_seq;
+    uint32_t limit;
+    uint32_t scan_limit_chunks;
+    int32_t direction;
+    int32_t da_kind;
+    uint8_t has_from_ns;
+    uint8_t has_to_ns;
+    uint8_t has_after_at_ns;
+    uint8_t has_after_seq;
+    uint8_t has_before_at_ns;
+    uint8_t has_before_seq;
+    uint8_t zero_limit_probe;
+    uint8_t allow_unbounded;
+} vsl_can_j1939_messages_request;
+
+typedef struct vsl_can_j1939_message {
+    uint64_t first_seq;
+    uint64_t last_seq;
+    int64_t at_ns;
+    int64_t started_at_ns;
+    int64_t ack_at_ns;
+    const uint8_t* data;
+    uint32_t pgn;
+    uint32_t length;
+    uint32_t expected_length;
+    uint32_t frame_count;
+    uint32_t retransmit_count;
+    uint32_t conflicting_packets;
+    uint16_t net_idx;
+    uint16_t packets_expected;
+    uint16_t packets_received;
+    uint8_t transport;
+    uint8_t status;
+    uint8_t abort_reason;
+    uint8_t priority;
+    uint8_t has_pgn;
+    uint8_t pdu1;
+    uint8_t sa;
+    uint8_t has_da;
+    uint8_t da;
+    uint8_t da_kind;
+    uint8_t has_ack_at_ns;
+    uint8_t reserved[7];
+} vsl_can_j1939_message;
+
+typedef struct vsl_can_j1939_messages_result {
+    vsl_can_retention retention;
+    const char* const* networks;
+    size_t network_count;
+    const vsl_can_j1939_message* items;
+    size_t item_count;
+    int64_t cursor_at_ns;
+    uint64_t cursor_seq;
+    uint64_t skipped_non_j1939_frames;
+    uint32_t scanned_chunks;
+    uint32_t skipped_chunks;
+    uint32_t total_chunks_in_range;
+    uint8_t has_more;
+    uint8_t scan_limited;
+    uint8_t has_cursor_at_ns;
+    uint8_t has_cursor_seq;
+    uint8_t requested_evicted;
+    uint8_t reserved[7];
+    void* _owner;
+} vsl_can_j1939_messages_result;
+
+typedef struct vsl_can_j1939_constituent_frame {
+    vsl_can_frame_record frame;
+    uint8_t role;
+    uint8_t has_tp_seq;
+    uint8_t tp_seq;
+    uint8_t retransmit;
+    uint8_t conflicting;
+    uint8_t bad_packet;
+    uint8_t from_responder;
+    uint8_t reserved;
+} vsl_can_j1939_constituent_frame;
+
+typedef struct vsl_can_j1939_message_detail_result {
+    vsl_can_retention retention;
+    const char* const* networks;
+    size_t network_count;
+    vsl_can_j1939_message message;
+    const vsl_can_j1939_constituent_frame* frames;
+    size_t frame_count;
+    uint8_t found;
+    uint8_t evicted;
+    uint8_t partial_frames_evicted;
+    uint8_t reserved[5];
+    void* _owner;
+} vsl_can_j1939_message_detail_result;
+
 /// Returns `VSL_CAN_LOG_C_ABI_VERSION`.
 VSL_CAN_LOG_API uint32_t vsl_can_log_c_abi_version(void);
 
@@ -413,6 +558,15 @@ VSL_CAN_LOG_API void vsl_can_log_stats_result_free(vsl_can_stats_result* result)
 VSL_CAN_LOG_API int32_t vsl_can_log_diff(const vsl_can_log_reader* before, const vsl_can_log_reader* after,
                                          const vsl_can_diff_request* request, vsl_can_diff_result* out_result);
 VSL_CAN_LOG_API void vsl_can_log_diff_result_free(vsl_can_diff_result* result);
+
+VSL_CAN_LOG_API int32_t vsl_can_log_reader_j1939_messages(const vsl_can_log_reader* reader,
+                                                          const vsl_can_j1939_messages_request* request,
+                                                          vsl_can_j1939_messages_result* out_result);
+VSL_CAN_LOG_API void vsl_can_log_j1939_messages_result_free(vsl_can_j1939_messages_result* result);
+
+VSL_CAN_LOG_API int32_t vsl_can_log_reader_j1939_message_detail(const vsl_can_log_reader* reader, uint64_t first_seq,
+                                                                vsl_can_j1939_message_detail_result* out_result);
+VSL_CAN_LOG_API void vsl_can_log_j1939_message_detail_result_free(vsl_can_j1939_message_detail_result* result);
 
 #ifdef __cplusplus
 } // extern "C"

@@ -26,7 +26,7 @@ elif sys.platform == "darwin":
 else:
     NATIVE_LIB_FILENAME = "libvehicle_sil_can_log_c.so"
 
-VSL_CAN_LOG_C_ABI_VERSION = 3
+VSL_CAN_LOG_C_ABI_VERSION = 4
 
 VSL_CAN_LOG_OK = 0
 VSL_CAN_LOG_ERR_INVALID_ARG = 1
@@ -48,6 +48,34 @@ VSL_CAN_DA_KIND_ANY = -1
 VSL_CAN_DA_KIND_SPECIFIC = 0
 VSL_CAN_DA_KIND_GLOBAL = 1
 VSL_CAN_DA_KIND_NONE = 2
+
+VSL_CAN_J1939_TRANSPORT_SINGLE = 0
+VSL_CAN_J1939_TRANSPORT_BAM = 1
+VSL_CAN_J1939_TRANSPORT_RTS_CTS = 2
+
+VSL_CAN_J1939_STATUS_COMPLETE = 0
+VSL_CAN_J1939_STATUS_IN_PROGRESS = 1
+VSL_CAN_J1939_STATUS_INCOMPLETE = 2
+VSL_CAN_J1939_STATUS_ABORTED_BY_SENDER = 3
+VSL_CAN_J1939_STATUS_ABORTED_BY_RECEIVER = 4
+VSL_CAN_J1939_STATUS_TIMED_OUT = 5
+VSL_CAN_J1939_STATUS_REPLACED = 6
+VSL_CAN_J1939_STATUS_LOST = 7
+VSL_CAN_J1939_STATUS_REFUSED = 8
+VSL_CAN_J1939_STATUS_EVICTED = 9
+VSL_CAN_J1939_STATUS_ORPHAN = 10
+
+VSL_CAN_J1939_ROLE_SINGLE = 0
+VSL_CAN_J1939_ROLE_BAM = 1
+VSL_CAN_J1939_ROLE_RTS = 2
+VSL_CAN_J1939_ROLE_CTS = 3
+VSL_CAN_J1939_ROLE_DATA = 4
+VSL_CAN_J1939_ROLE_END_OF_MSG_ACK = 5
+VSL_CAN_J1939_ROLE_ABORT = 6
+VSL_CAN_J1939_ROLE_ORPHAN_DATA = 7
+VSL_CAN_J1939_ROLE_ORPHAN_CONTROL = 8
+VSL_CAN_J1939_ROLE_MALFORMED_ANNOUNCEMENT = 9
+VSL_CAN_J1939_ROLE_NO_SESSION = 10
 
 _NS_PER_MS = 1_000_000
 _SIZE_T_MAX = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
@@ -378,6 +406,127 @@ class _VslCanDiffResult(ctypes.Structure):
     ]
 
 
+class _VslCanJ1939MessagesRequest(ctypes.Structure):
+    _fields_ = [
+        ("networks", ctypes.POINTER(ctypes.c_char_p)),
+        ("network_count", ctypes.c_size_t),
+        ("pgns", ctypes.POINTER(ctypes.c_uint32)),
+        ("pgn_count", ctypes.c_size_t),
+        ("pgn_prefix", ctypes.c_char_p),
+        ("sas", ctypes.POINTER(ctypes.c_uint8)),
+        ("sa_count", ctypes.c_size_t),
+        ("das", ctypes.POINTER(ctypes.c_uint8)),
+        ("da_count", ctypes.c_size_t),
+        ("transports", ctypes.POINTER(ctypes.c_uint8)),
+        ("transport_count", ctypes.c_size_t),
+        ("statuses", ctypes.POINTER(ctypes.c_uint8)),
+        ("status_count", ctypes.c_size_t),
+        ("from_ns", ctypes.c_int64),
+        ("to_ns", ctypes.c_int64),
+        ("after_at_ns", ctypes.c_int64),
+        ("after_seq", ctypes.c_uint64),
+        ("before_at_ns", ctypes.c_int64),
+        ("before_seq", ctypes.c_uint64),
+        ("limit", ctypes.c_uint32),
+        ("scan_limit_chunks", ctypes.c_uint32),
+        ("direction", ctypes.c_int32),
+        ("da_kind", ctypes.c_int32),
+        ("has_from_ns", ctypes.c_uint8),
+        ("has_to_ns", ctypes.c_uint8),
+        ("has_after_at_ns", ctypes.c_uint8),
+        ("has_after_seq", ctypes.c_uint8),
+        ("has_before_at_ns", ctypes.c_uint8),
+        ("has_before_seq", ctypes.c_uint8),
+        ("zero_limit_probe", ctypes.c_uint8),
+        ("allow_unbounded", ctypes.c_uint8),
+    ]
+
+
+class _VslCanJ1939Message(ctypes.Structure):
+    _fields_ = [
+        ("first_seq", ctypes.c_uint64),
+        ("last_seq", ctypes.c_uint64),
+        ("at_ns", ctypes.c_int64),
+        ("started_at_ns", ctypes.c_int64),
+        ("ack_at_ns", ctypes.c_int64),
+        ("data", ctypes.POINTER(ctypes.c_uint8)),
+        ("pgn", ctypes.c_uint32),
+        ("length", ctypes.c_uint32),
+        ("expected_length", ctypes.c_uint32),
+        ("frame_count", ctypes.c_uint32),
+        ("retransmit_count", ctypes.c_uint32),
+        ("conflicting_packets", ctypes.c_uint32),
+        ("net_idx", ctypes.c_uint16),
+        ("packets_expected", ctypes.c_uint16),
+        ("packets_received", ctypes.c_uint16),
+        ("transport", ctypes.c_uint8),
+        ("status", ctypes.c_uint8),
+        ("abort_reason", ctypes.c_uint8),
+        ("priority", ctypes.c_uint8),
+        ("has_pgn", ctypes.c_uint8),
+        ("pdu1", ctypes.c_uint8),
+        ("sa", ctypes.c_uint8),
+        ("has_da", ctypes.c_uint8),
+        ("da", ctypes.c_uint8),
+        ("da_kind", ctypes.c_uint8),
+        ("has_ack_at_ns", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 7),
+    ]
+
+
+class _VslCanJ1939MessagesResult(ctypes.Structure):
+    _fields_ = [
+        ("retention", _VslCanRetention),
+        ("networks", ctypes.POINTER(ctypes.c_char_p)),
+        ("network_count", ctypes.c_size_t),
+        ("items", ctypes.POINTER(_VslCanJ1939Message)),
+        ("item_count", ctypes.c_size_t),
+        ("cursor_at_ns", ctypes.c_int64),
+        ("cursor_seq", ctypes.c_uint64),
+        ("skipped_non_j1939_frames", ctypes.c_uint64),
+        ("scanned_chunks", ctypes.c_uint32),
+        ("skipped_chunks", ctypes.c_uint32),
+        ("total_chunks_in_range", ctypes.c_uint32),
+        ("has_more", ctypes.c_uint8),
+        ("scan_limited", ctypes.c_uint8),
+        ("has_cursor_at_ns", ctypes.c_uint8),
+        ("has_cursor_seq", ctypes.c_uint8),
+        ("requested_evicted", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 7),
+        ("_owner", ctypes.c_void_p),
+    ]
+
+
+class _VslCanJ1939ConstituentFrame(ctypes.Structure):
+    _fields_ = [
+        ("frame", _VslCanFrameRecord),
+        ("role", ctypes.c_uint8),
+        ("has_tp_seq", ctypes.c_uint8),
+        ("tp_seq", ctypes.c_uint8),
+        ("retransmit", ctypes.c_uint8),
+        ("conflicting", ctypes.c_uint8),
+        ("bad_packet", ctypes.c_uint8),
+        ("from_responder", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8),
+    ]
+
+
+class _VslCanJ1939MessageDetailResult(ctypes.Structure):
+    _fields_ = [
+        ("retention", _VslCanRetention),
+        ("networks", ctypes.POINTER(ctypes.c_char_p)),
+        ("network_count", ctypes.c_size_t),
+        ("message", _VslCanJ1939Message),
+        ("frames", ctypes.POINTER(_VslCanJ1939ConstituentFrame)),
+        ("frame_count", ctypes.c_size_t),
+        ("found", ctypes.c_uint8),
+        ("evicted", ctypes.c_uint8),
+        ("partial_frames_evicted", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 5),
+        ("_owner", ctypes.c_void_p),
+    ]
+
+
 _FRAME_RECORD_STRUCT = struct.Struct("=QqIHBBB64s7x")
 _FRAME_RECORD_SIZE = _FRAME_RECORD_STRUCT.size
 _BUCKET_STRUCT = struct.Struct("=qqQQQ")
@@ -438,6 +587,18 @@ if ctypes.sizeof(_VslCanDiffFrame) != _aligned_struct_size(
     ctypes.sizeof(ctypes.c_void_p) + 80, ctypes.alignment(_VslCanDiffFrame)
 ):  # pragma: no cover
     raise AssertionError(f"_VslCanDiffFrame size mismatch: {ctypes.sizeof(_VslCanDiffFrame)}")
+if ctypes.sizeof(_VslCanJ1939MessagesRequest) != 13 * ctypes.sizeof(ctypes.c_void_p) + 72:  # pragma: no cover
+    raise AssertionError(
+        f"_VslCanJ1939MessagesRequest size mismatch: {ctypes.sizeof(_VslCanJ1939MessagesRequest)}"
+    )
+if ctypes.sizeof(_VslCanJ1939Message) != _aligned_struct_size(
+    ctypes.sizeof(ctypes.c_void_p) + 88, ctypes.alignment(_VslCanJ1939Message)
+):  # pragma: no cover
+    raise AssertionError(f"_VslCanJ1939Message size mismatch: {ctypes.sizeof(_VslCanJ1939Message)}")
+if ctypes.sizeof(_VslCanJ1939ConstituentFrame) != 104:  # pragma: no cover
+    raise AssertionError(
+        f"_VslCanJ1939ConstituentFrame size mismatch: {ctypes.sizeof(_VslCanJ1939ConstituentFrame)}"
+    )
 
 
 def _is_sanitizer_build_dir(build_dir: pathlib.Path) -> bool:
@@ -721,6 +882,30 @@ class _LoadedNativeLib:
 
             cdll.vsl_can_log_diff_result_free.argtypes = [ctypes.POINTER(_VslCanDiffResult)]
             cdll.vsl_can_log_diff_result_free.restype = None
+
+            cdll.vsl_can_log_reader_j1939_messages.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_VslCanJ1939MessagesRequest),
+                ctypes.POINTER(_VslCanJ1939MessagesResult),
+            ]
+            cdll.vsl_can_log_reader_j1939_messages.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_j1939_messages_result_free.argtypes = [
+                ctypes.POINTER(_VslCanJ1939MessagesResult)
+            ]
+            cdll.vsl_can_log_j1939_messages_result_free.restype = None
+
+            cdll.vsl_can_log_reader_j1939_message_detail.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.POINTER(_VslCanJ1939MessageDetailResult),
+            ]
+            cdll.vsl_can_log_reader_j1939_message_detail.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_j1939_message_detail_result_free.argtypes = [
+                ctypes.POINTER(_VslCanJ1939MessageDetailResult)
+            ]
+            cdll.vsl_can_log_j1939_message_detail_result_free.restype = None
         except NativeCanLogUnavailableError:
             self._close_dll_dir()
             raise
@@ -1691,3 +1876,263 @@ class NativeCanLogReader:
                 return _invoke(ha, hb)
         with after._borrow_handle() as hb, before._borrow_handle() as ha:
             return _invoke(ha, hb)
+
+    @staticmethod
+    def _unpack_j1939_message(m: _VslCanJ1939Message) -> tuple[Any, ...]:
+        dlen = int(m.length)
+        data_bytes = bytes(ctypes.string_at(m.data, dlen)) if dlen > 0 and m.data else b""
+        return (
+            int(m.first_seq),
+            int(m.last_seq),
+            int(m.at_ns),
+            int(m.started_at_ns),
+            int(m.ack_at_ns) if m.has_ack_at_ns else None,
+            int(m.net_idx),
+            int(m.transport),
+            int(m.status),
+            int(m.abort_reason),
+            int(m.priority),
+            int(m.pgn) if m.has_pgn else None,
+            bool(m.pdu1),
+            int(m.sa),
+            int(m.da) if m.has_da else None,
+            int(m.da_kind),
+            dlen,
+            int(m.expected_length),
+            int(m.packets_expected),
+            int(m.packets_received),
+            int(m.frame_count),
+            int(m.retransmit_count),
+            int(m.conflicting_packets),
+            data_bytes,
+        )
+
+    def j1939_messages_raw(
+        self,
+        *,
+        networks: Sequence[str] = (),
+        pgns: Sequence[int] = (),
+        pgn_prefix: str = "",
+        sas: Sequence[int] = (),
+        das: Sequence[int] = (),
+        da_kind: str | None = None,
+        transports: Sequence[int] = (),
+        statuses: Sequence[int] = (),
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        direction: str = "forward",
+        after_at_ns: int | None = None,
+        after_seq: int | None = None,
+        before_at_ns: int | None = None,
+        before_seq: int | None = None,
+        limit: int = 500,
+        scan_limit_chunks: int = 0,
+        allow_unbounded: bool = False,
+    ) -> tuple[
+        dict[str, Any],
+        list[str],
+        list[tuple[Any, ...]],
+        bool,
+        bool,
+        int | None,
+        int | None,
+        int,
+        int,
+        int,
+        bool,
+        int,
+    ]:
+        if direction not in ("forward", "backward"):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"direction must be 'forward' or 'backward', got {direction!r}"
+            )
+        for name, val in (
+            ("from_ns", from_ns),
+            ("to_ns", to_ns),
+            ("after_at_ns", after_at_ns),
+            ("before_at_ns", before_at_ns),
+        ):
+            if val is not None and (
+                not isinstance(val, int) or isinstance(val, bool) or not (_INT64_MIN <= val <= _INT64_MAX)
+            ):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"{name} out of int64 range: {val!r}"
+                )
+        for name, val in (("after_seq", after_seq), ("before_seq", before_seq)):
+            if val is not None and (
+                not isinstance(val, int) or isinstance(val, bool) or not (0 <= val <= _UINT64_MAX)
+            ):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"{name} out of uint64 range: {val!r}"
+                )
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0 or limit > _UINT32_MAX:
+            raise NativeCanLogCallError(VSL_CAN_LOG_ERR_INVALID_ARG, f"invalid limit: {limit!r}")
+        if (
+            not isinstance(scan_limit_chunks, int)
+            or isinstance(scan_limit_chunks, bool)
+            or scan_limit_chunks < 0
+            or scan_limit_chunks > _UINT32_MAX
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"invalid scan_limit_chunks: {scan_limit_chunks!r}"
+            )
+
+        req = _VslCanJ1939MessagesRequest()
+        net_encoded = [s.encode("utf-8") for s in networks]
+        net_arr = (ctypes.c_char_p * len(net_encoded))(*net_encoded) if net_encoded else None
+        pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
+        prefix_bytes = pgn_prefix.encode("utf-8") if pgn_prefix else None
+        sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
+        da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
+        tr_arr = (ctypes.c_uint8 * len(transports))(*transports) if transports else None
+        st_arr = (ctypes.c_uint8 * len(statuses))(*statuses) if statuses else None
+
+        req.networks = net_arr if net_arr is not None else ctypes.POINTER(ctypes.c_char_p)()
+        req.network_count = len(net_encoded)
+        req.pgns = pgn_arr if pgn_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
+        req.pgn_count = len(pgns)
+        req.pgn_prefix = prefix_bytes
+        req.sas = sa_arr if sa_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
+        req.sa_count = len(sas)
+        req.das = da_arr if da_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
+        req.da_count = len(das)
+        req.transports = tr_arr if tr_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
+        req.transport_count = len(transports)
+        req.statuses = st_arr if st_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
+        req.status_count = len(statuses)
+
+        if da_kind is None:
+            req.da_kind = VSL_CAN_DA_KIND_ANY
+        elif da_kind == "specific":
+            req.da_kind = VSL_CAN_DA_KIND_SPECIFIC
+        elif da_kind == "global":
+            req.da_kind = VSL_CAN_DA_KIND_GLOBAL
+        elif da_kind == "none":
+            req.da_kind = VSL_CAN_DA_KIND_NONE
+        else:
+            raise NativeCanLogCallError(VSL_CAN_LOG_ERR_INVALID_ARG, f"invalid da_kind: {da_kind!r}")
+
+        req.direction = VSL_CAN_DIRECTION_BACKWARD if direction == "backward" else VSL_CAN_DIRECTION_FORWARD
+        if from_ns is not None:
+            req.has_from_ns = 1
+            req.from_ns = from_ns
+        if to_ns is not None:
+            req.has_to_ns = 1
+            req.to_ns = to_ns
+        if after_at_ns is not None:
+            req.has_after_at_ns = 1
+            req.after_at_ns = after_at_ns
+        if after_seq is not None:
+            req.has_after_seq = 1
+            req.after_seq = after_seq
+        if before_at_ns is not None:
+            req.has_before_at_ns = 1
+            req.before_at_ns = before_at_ns
+        if before_seq is not None:
+            req.has_before_seq = 1
+            req.before_seq = before_seq
+        if limit == 0:
+            req.zero_limit_probe = 1
+            req.limit = 0
+        else:
+            req.limit = limit
+        req.scan_limit_chunks = scan_limit_chunks
+        req.allow_unbounded = 1 if allow_unbounded else 0
+
+        with self._borrow_handle() as h:
+            c_res = _VslCanJ1939MessagesResult()
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_j1939_messages(h, ctypes.byref(req), ctypes.byref(c_res))
+            )
+            try:
+                retention = _unpack_retention(c_res.retention)
+                res_nets = [
+                    c_res.networks[i].decode("utf-8", errors="replace") if c_res.networks[i] else ""
+                    for i in range(int(c_res.network_count))
+                ]
+                raw_items = [
+                    self._unpack_j1939_message(c_res.items[i]) for i in range(int(c_res.item_count))
+                ]
+                cursor_at_ns = int(c_res.cursor_at_ns) if c_res.has_cursor_at_ns else None
+                cursor_seq = int(c_res.cursor_seq) if c_res.has_cursor_seq else None
+                return (
+                    retention,
+                    res_nets,
+                    raw_items,
+                    bool(c_res.has_more),
+                    bool(c_res.scan_limited),
+                    cursor_at_ns,
+                    cursor_seq,
+                    int(c_res.scanned_chunks),
+                    int(c_res.skipped_chunks),
+                    int(c_res.total_chunks_in_range),
+                    bool(c_res.requested_evicted),
+                    int(c_res.skipped_non_j1939_frames),
+                )
+            finally:
+                self._lib.cdll.vsl_can_log_j1939_messages_result_free(ctypes.byref(c_res))
+
+    def j1939_message_detail_raw(
+        self, first_seq: int
+    ) -> tuple[
+        dict[str, Any],
+        list[str],
+        bool,
+        bool,
+        bool,
+        tuple[Any, ...] | None,
+        list[tuple[int, int, int, int, int, int, bytes, int, int | None, bool, bool, bool, bool]],
+    ]:
+        if not isinstance(first_seq, int) or isinstance(first_seq, bool) or not (0 <= first_seq <= _UINT64_MAX):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"first_seq out of uint64 range: {first_seq!r}"
+            )
+        with self._borrow_handle() as h:
+            c_res = _VslCanJ1939MessageDetailResult()
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_j1939_message_detail(
+                    h, ctypes.c_uint64(first_seq), ctypes.byref(c_res)
+                )
+            )
+            try:
+                retention = _unpack_retention(c_res.retention)
+                res_nets = [
+                    c_res.networks[i].decode("utf-8", errors="replace") if c_res.networks[i] else ""
+                    for i in range(int(c_res.network_count))
+                ]
+                found = bool(c_res.found)
+                msg_tuple = self._unpack_j1939_message(c_res.message) if found else None
+                raw_frames: list[
+                    tuple[int, int, int, int, int, int, bytes, int, int | None, bool, bool, bool, bool]
+                ] = []
+                for i in range(int(c_res.frame_count)):
+                    cf = c_res.frames[i]
+                    fr = cf.frame
+                    dlen = int(fr.data_len)
+                    data_bytes = bytes(ctypes.string_at(ctypes.addressof(fr.data), dlen)) if dlen > 0 else b""
+                    raw_frames.append((
+                        int(fr.seq),
+                        int(fr.at_ns),
+                        int(fr.net_idx),
+                        int(fr.id),
+                        int(fr.flags),
+                        int(fr.dlc),
+                        data_bytes,
+                        int(cf.role),
+                        int(cf.tp_seq) if cf.has_tp_seq else None,
+                        bool(cf.retransmit),
+                        bool(cf.conflicting),
+                        bool(cf.bad_packet),
+                        bool(cf.from_responder),
+                    ))
+                return (
+                    retention,
+                    res_nets,
+                    found,
+                    bool(c_res.evicted),
+                    bool(c_res.partial_frames_evicted),
+                    msg_tuple,
+                    raw_frames,
+                )
+            finally:
+                self._lib.cdll.vsl_can_log_j1939_message_detail_result_free(ctypes.byref(c_res))

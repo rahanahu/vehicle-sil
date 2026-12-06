@@ -767,6 +767,21 @@ TEST_CASE(control_server_can_query_rpcs)
             CHECK(stub->GetCanLatest(&ctx, v1::GetCanLatestRequest{}, &rep).ok());
             CHECK(!rep.retention().available());
         }
+        {
+            grpc::ClientContext ctx;
+            v1::QueryCanJ1939MessagesReply rep;
+            CHECK(stub->QueryCanJ1939Messages(&ctx, v1::QueryCanJ1939MessagesRequest{}, &rep).ok());
+            CHECK(!rep.retention().available());
+        }
+        {
+            grpc::ClientContext ctx;
+            v1::GetCanJ1939MessageDetailRequest req;
+            req.set_first_seq(1);
+            v1::GetCanJ1939MessageDetailReply rep;
+            CHECK(stub->GetCanJ1939MessageDetail(&ctx, req, &rep).ok());
+            CHECK(!rep.retention().available());
+            CHECK(!rep.found());
+        }
     }
 
     // 2. With a CanQuerySource attached: full filter/cursor/buckets/latest round-trip + invalid arg validation.
@@ -776,6 +791,8 @@ TEST_CASE(control_server_can_query_rpcs)
         mutable control_grpc::CanQueryRequest last_query{};
         mutable control_grpc::CanBucketsRequest last_buckets{};
         mutable std::uint32_t last_latest_max_keys = 0;
+        mutable control_grpc::CanJ1939MessagesRequest last_j1939_query{};
+        mutable std::uint64_t last_j1939_detail_seq = 0;
 
         [[nodiscard]] control_grpc::CanSummaryResult summary() const override
         {
@@ -887,6 +904,91 @@ TEST_CASE(control_server_can_query_rpcs)
             r.entries.push_back(e1);
 
             r.overflow = 7;
+            return r;
+        }
+
+        [[nodiscard]] control_grpc::CanJ1939MessagesResult
+        j1939_messages(const control_grpc::CanJ1939MessagesRequest& req) const override
+        {
+            {
+                const std::lock_guard lock(mu);
+                last_j1939_query = req;
+            }
+            control_grpc::CanJ1939MessagesResult r;
+            r.retention = summary().retention;
+            r.can_networks = {"J1939_CAN", "BODY_CAN"};
+            control_grpc::CanJ1939Message m;
+            m.first_seq = 200;
+            m.last_seq = 206;
+            m.at_ns = 300'000'000;
+            m.ack_at_ns = 315'000'000;
+            m.started_at_ns = 250'000'000;
+            m.net_idx = 0;
+            m.transport = control_grpc::CanJ1939Transport::RtsCts;
+            m.status = control_grpc::CanJ1939MessageStatus::Complete;
+            m.abort_reason = 0;
+            m.priority = 6;
+            m.pgn = 0xEF00u;
+            m.has_pgn = true;
+            m.pdu1 = true;
+            m.sa = 0x21;
+            m.da = 0x33;
+            m.da_kind = control_grpc::CanDaKind::Specific;
+            m.length = 20;
+            m.expected_length = 20;
+            m.packets_expected = 3;
+            m.packets_received = 3;
+            m.frame_count = 6;
+            m.conflicting_packets = 1;
+            m.retransmit_count = 1;
+            m.data.assign(20, std::uint8_t{0x42});
+            r.items.push_back(std::move(m));
+            r.has_more = true;
+            r.scan_limited = false;
+            r.cursor_at_ns = 300'000'000;
+            r.cursor_seq = 200;
+            r.scanned_chunks = 2;
+            r.skipped_chunks = 5;
+            r.total_chunks_in_range = 7;
+            r.skipped_non_j1939_frames = 3;
+            return r;
+        }
+
+        [[nodiscard]] control_grpc::CanJ1939MessageDetailResult
+        j1939_message_detail(std::uint64_t first_seq) const override
+        {
+            {
+                const std::lock_guard lock(mu);
+                last_j1939_detail_seq = first_seq;
+            }
+            control_grpc::CanJ1939MessageDetailResult r;
+            r.retention = summary().retention;
+            r.can_networks = {"J1939_CAN", "BODY_CAN"};
+            r.found = true;
+            r.message = j1939_messages(control_grpc::CanJ1939MessagesRequest{}).items[0];
+            control_grpc::CanJ1939ConstituentFrame cf;
+            cf.frame.seq = first_seq;
+            cf.frame.at_ns = 250'000'000;
+            cf.frame.net_idx = 0;
+            cf.frame.id = 0x1CEC3321u;
+            cf.frame.flags = 1u;
+            cf.frame.dlc = 8;
+            cf.frame.data_len = 8;
+            cf.role = control_grpc::CanJ1939FrameRole::Rts;
+            cf.retransmit = false;
+            cf.from_responder = false;
+            r.frames.push_back(cf);
+            control_grpc::CanJ1939ConstituentFrame ack_cf;
+            ack_cf.frame.seq = first_seq + 6;
+            ack_cf.frame.at_ns = 315'000'000;
+            ack_cf.frame.net_idx = 0;
+            ack_cf.frame.id = 0x1CEC2133u;
+            ack_cf.frame.flags = 1u;
+            ack_cf.frame.dlc = 8;
+            ack_cf.frame.data_len = 8;
+            ack_cf.role = control_grpc::CanJ1939FrameRole::EndOfMsgAck;
+            ack_cf.from_responder = true;
+            r.frames.push_back(ack_cf);
             return r;
         }
     };
@@ -1045,5 +1147,108 @@ TEST_CASE(control_server_can_query_rpcs)
         req.mutable_filter()->set_da_kind("bogus");
         v1::GetCanBucketsReply rep;
         CHECK(stub->GetCanBuckets(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+
+    // 3. J1939 reconstructed message query + detail round-trip and INVALID_ARGUMENT validation.
+    {
+        grpc::ClientContext ctx;
+        v1::QueryCanJ1939MessagesRequest req;
+        auto* f = req.mutable_filter();
+        f->add_networks("J1939_CAN");
+        f->add_pgns(0xEF00u);
+        f->set_pgn_prefix("EF");
+        f->add_sas(0x21u);
+        f->add_das(0x33u);
+        f->set_da_kind("specific");
+        f->add_transports(v1::CAN_J1939_TRANSPORT_RTS_CTS);
+        f->add_statuses(v1::CAN_J1939_MESSAGE_STATUS_COMPLETE);
+        f->set_from_ns(200'000'000);
+        f->set_to_ns(400'000'000);
+        req.set_after_at_ns(210'000'000);
+        req.set_after_seq(150);
+        req.set_direction(v1::CAN_SCAN_DIRECTION_FORWARD);
+        req.set_limit(100);
+        req.set_scan_limit_chunks(16);
+
+        v1::QueryCanJ1939MessagesReply rep;
+        CHECK(stub->QueryCanJ1939Messages(&ctx, req, &rep).ok());
+        CHECK(rep.retention().available());
+        CHECK_EQ(rep.networks_size(), 2);
+        CHECK_EQ(rep.items_size(), 1);
+        const auto& m = rep.items(0);
+        CHECK_EQ(m.first_seq(), std::uint64_t{200});
+        CHECK_EQ(m.last_seq(), std::uint64_t{206});
+        CHECK_EQ(m.at_ns(), std::int64_t{300'000'000});
+        CHECK(m.has_ack_at_ns() && m.ack_at_ns() == 315'000'000);
+        CHECK_EQ(m.started_at_ns(), std::int64_t{250'000'000});
+        CHECK(m.transport() == v1::CAN_J1939_TRANSPORT_RTS_CTS);
+        CHECK(m.status() == v1::CAN_J1939_MESSAGE_STATUS_COMPLETE);
+        CHECK(m.has_pgn() && m.pgn() == 0xEF00u && m.pdu1());
+        CHECK(m.sa() == 0x21u && m.has_da() && m.da() == 0x33u && m.da_kind() == "specific");
+        CHECK_EQ(m.length(), std::uint32_t{20});
+        CHECK_EQ(m.expected_length(), std::uint32_t{20});
+        CHECK_EQ(m.packets_expected(), std::uint32_t{3});
+        CHECK_EQ(m.packets_received(), std::uint32_t{3});
+        CHECK_EQ(m.frame_count(), std::uint32_t{6});
+        CHECK_EQ(m.conflicting_packets(), std::uint32_t{1});
+        CHECK_EQ(m.retransmit_count(), std::uint32_t{1});
+        CHECK_EQ(m.data().size(), std::size_t{20});
+        CHECK(rep.has_more());
+        CHECK(rep.has_cursor_at_ns() && rep.cursor_at_ns() == 300'000'000);
+        CHECK(rep.has_cursor_seq() && rep.cursor_seq() == 200);
+        CHECK_EQ(rep.skipped_non_j1939_frames(), std::uint64_t{3});
+
+        const std::lock_guard lock(fake->mu);
+        CHECK(fake->last_j1939_query.filter.pgn_prefix == "EF");
+        CHECK(fake->last_j1939_query.filter.da_kind == control_grpc::CanDaKind::Specific);
+        CHECK(fake->last_j1939_query.filter.transports ==
+              std::vector<control_grpc::CanJ1939Transport>{control_grpc::CanJ1939Transport::RtsCts});
+        CHECK(fake->last_j1939_query.filter.statuses ==
+              std::vector<control_grpc::CanJ1939MessageStatus>{control_grpc::CanJ1939MessageStatus::Complete});
+        CHECK(fake->last_j1939_query.after_at_ns == std::optional<std::int64_t>{210'000'000});
+        CHECK(fake->last_j1939_query.after_seq == std::optional<std::uint64_t>{150});
+    }
+
+    {
+        grpc::ClientContext ctx;
+        v1::GetCanJ1939MessageDetailRequest req;
+        req.set_first_seq(200);
+        v1::GetCanJ1939MessageDetailReply rep;
+        CHECK(stub->GetCanJ1939MessageDetail(&ctx, req, &rep).ok());
+        CHECK(rep.found() && !rep.evicted() && !rep.partial_frames_evicted());
+        CHECK_EQ(rep.message().first_seq(), std::uint64_t{200});
+        CHECK_EQ(rep.frames_size(), 2);
+        CHECK(rep.frames(0).role() == v1::CAN_J1939_FRAME_ROLE_RTS && !rep.frames(0).from_responder());
+        CHECK(rep.frames(1).role() == v1::CAN_J1939_FRAME_ROLE_END_OF_MSG_ACK && rep.frames(1).from_responder());
+    }
+
+    // Invalid J1939 filter & detail args -> INVALID_ARGUMENT
+    {
+        grpc::ClientContext ctx;
+        v1::QueryCanJ1939MessagesRequest req;
+        req.mutable_filter()->add_transports(v1::CAN_J1939_TRANSPORT_UNSPECIFIED);
+        v1::QueryCanJ1939MessagesReply rep;
+        CHECK(stub->QueryCanJ1939Messages(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::QueryCanJ1939MessagesRequest req;
+        req.mutable_filter()->add_statuses(v1::CAN_J1939_MESSAGE_STATUS_UNSPECIFIED);
+        v1::QueryCanJ1939MessagesReply rep;
+        CHECK(stub->QueryCanJ1939Messages(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::QueryCanJ1939MessagesRequest req;
+        req.mutable_filter()->add_pgns(0x40000u);
+        v1::QueryCanJ1939MessagesReply rep;
+        CHECK(stub->QueryCanJ1939Messages(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::GetCanJ1939MessageDetailRequest req;
+        req.set_first_seq(0);
+        v1::GetCanJ1939MessageDetailReply rep;
+        CHECK(stub->GetCanJ1939MessageDetail(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
     }
 }

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bitset>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -24,16 +25,20 @@ struct TransferSniffer::Announcement
     std::uint16_t length = 0;
     std::uint16_t packets = 0;
     SimTime time{};
+    std::uint64_t tag = 0;
 };
 
 struct TransferSniffer::Session
 {
+    std::uint64_t id = 0;
     bool active = false;
     bool broadcast = false;
     /// An RTS for another group was ignored: only an acknowledgement completes the transfer.
     bool ignored = false;
     /// The receiver acknowledged while packets were missing: decided when the time moves on.
     bool acknowledged = false;
+    /// True once an End of Message Acknowledgement frame has been seen for this session.
+    bool has_ack_time = false;
     /// `completed_at` is set (see on_data()).
     bool settled = false;
     /// `waiting` is the latest RTS for another group that was ignored, and `unanswered` says
@@ -138,6 +143,192 @@ void TransferSniffer::on_transfer_end(Handler handler)
 {
     check_not_in_handler("on_transfer_end()");
     handler_ = std::move(handler);
+}
+
+void TransferSniffer::on_frame_event(FrameEventHandler handler)
+{
+    check_not_in_handler("on_frame_event()");
+    frame_event_handler_ = std::move(handler);
+}
+
+void TransferSniffer::emit_frame_event(const SniffFrameEvent& event)
+{
+    if (!frame_event_handler_)
+    {
+        return;
+    }
+    const Flag calling(in_handler_);
+    try
+    {
+        frame_event_handler_(event);
+    }
+    catch (...)
+    {
+        if (!thrown_)
+        {
+            thrown_ = std::current_exception();
+        }
+    }
+}
+
+void TransferSniffer::for_each_active(const std::function<void(const ActiveTransfer&)>& fn) const
+{
+    if (!fn || active_ == 0)
+    {
+        return;
+    }
+    std::uint64_t prev_id = 0;
+    for (std::size_t visited = 0; visited < active_; ++visited)
+    {
+        const Session* best = nullptr;
+        for (const Session& s : sessions_)
+        {
+            if (!s.active || s.id <= prev_id)
+            {
+                continue;
+            }
+            if (best == nullptr || s.id < best->id)
+            {
+                best = &s;
+            }
+        }
+        if (best == nullptr)
+        {
+            break;
+        }
+        prev_id = best->id;
+        ActiveTransfer active;
+        active.session_id = best->id;
+        active.broadcast = best->broadcast;
+        active.pgn = Pgn{best->raw_pgn};
+        active.priority = best->priority;
+        active.source = best->source;
+        active.destination = best->destination;
+        active.length = best->length;
+        active.packets = best->packets;
+        active.packets_seen = best->seen;
+        active.conflicting_packets = best->conflicts;
+        active.started = best->started;
+        active.last = best->last;
+        active.last_data = best->last_data;
+        if (best->has_ack_time)
+        {
+            active.acknowledged_at = best->acknowledged_at;
+        }
+        fn(active);
+    }
+}
+
+TransferSniffer::Checkpoint TransferSniffer::checkpoint() const
+{
+    Checkpoint out;
+    out.now = now_;
+    out.started = started_;
+    out.next_session_id = next_session_id_;
+    out.sessions.reserve(active_);
+    for (const Session& s : sessions_)
+    {
+        if (!s.active)
+        {
+            continue;
+        }
+        Checkpoint::SessionSnapshot snap;
+        snap.id = s.id;
+        snap.broadcast = s.broadcast;
+        snap.ignored = s.ignored;
+        snap.acknowledged = s.acknowledged;
+        snap.has_ack_time = s.has_ack_time;
+        snap.settled = s.settled;
+        snap.unanswered = s.unanswered;
+        snap.waiting = Checkpoint::AnnouncementSnapshot{s.waiting.source, s.waiting.destination, s.waiting.priority,
+                                                        s.waiting.raw_pgn, s.waiting.length, s.waiting.packets,
+                                                        s.waiting.time, s.waiting.tag};
+        snap.source = s.source;
+        snap.destination = s.destination;
+        snap.priority = s.priority;
+        snap.raw_pgn = s.raw_pgn;
+        snap.ignored_pgn = s.ignored_pgn;
+        snap.length = s.length;
+        snap.packets = s.packets;
+        snap.seen = s.seen;
+        snap.next = s.next;
+        snap.highest = s.highest;
+        snap.requested_end = s.requested_end;
+        snap.conflicts = s.conflicts;
+        snap.started = s.started;
+        snap.last = s.last;
+        snap.last_data = s.last_data;
+        snap.completed_at = s.completed_at;
+        snap.acknowledged_at = s.acknowledged_at;
+        snap.have = s.have;
+        snap.latest = s.latest;
+        const std::size_t copy_len = std::min<std::size_t>(s.length, s.buffer.size());
+        snap.buffer.assign(s.buffer.begin(), s.buffer.begin() + static_cast<std::ptrdiff_t>(copy_len));
+        out.sessions.push_back(std::move(snap));
+    }
+    std::sort(out.sessions.begin(), out.sessions.end(),
+              [](const Checkpoint::SessionSnapshot& a, const Checkpoint::SessionSnapshot& b) { return a.id < b.id; });
+    return out;
+}
+
+void TransferSniffer::restore(const Checkpoint& state)
+{
+    check_not_in_handler("restore()");
+    if (state.sessions.size() > sessions_.size())
+    {
+        throw std::invalid_argument("vehicle_sil::j1939::TransferSniffer::restore: checkpoint has more active sessions "
+                                    "than SnifferOptions::sessions");
+    }
+    for (Session& s : sessions_)
+    {
+        s.active = false;
+        s.id = 0;
+        s.unanswered = 0;
+    }
+    now_ = state.now;
+    started_ = state.started;
+    next_session_id_ = state.next_session_id == 0 ? 1 : state.next_session_id;
+    active_ = state.sessions.size();
+    for (std::size_t i = 0; i < state.sessions.size(); ++i)
+    {
+        const Checkpoint::SessionSnapshot& snap = state.sessions[i];
+        Session& s = sessions_[i];
+        s.id = snap.id;
+        s.active = true;
+        s.broadcast = snap.broadcast;
+        s.ignored = snap.ignored;
+        s.acknowledged = snap.acknowledged;
+        s.has_ack_time = snap.has_ack_time;
+        s.settled = snap.settled;
+        s.unanswered = snap.unanswered;
+        s.waiting = Announcement{snap.waiting.source, snap.waiting.destination, snap.waiting.priority,
+                                 snap.waiting.raw_pgn, snap.waiting.length, snap.waiting.packets, snap.waiting.time,
+                                 snap.waiting.tag};
+        s.source = snap.source;
+        s.destination = snap.destination;
+        s.priority = snap.priority;
+        s.raw_pgn = snap.raw_pgn;
+        s.ignored_pgn = snap.ignored_pgn;
+        s.length = snap.length;
+        s.packets = snap.packets;
+        s.seen = snap.seen;
+        s.next = snap.next;
+        s.highest = snap.highest;
+        s.requested_end = snap.requested_end;
+        s.conflicts = snap.conflicts;
+        s.started = snap.started;
+        s.last = snap.last;
+        s.last_data = snap.last_data;
+        s.completed_at = snap.completed_at;
+        s.acknowledged_at = snap.acknowledged_at;
+        s.have = snap.have;
+        s.latest = snap.latest;
+        const std::size_t copy_len = std::min<std::size_t>(snap.buffer.size(), s.buffer.size());
+        if (copy_len > 0)
+        {
+            std::copy_n(snap.buffer.begin(), copy_len, s.buffer.begin());
+        }
+    }
 }
 
 // --- time ---------------------------------------------------------------------------------
@@ -349,6 +540,14 @@ void TransferSniffer::report(const Session& session, SniffResult how, SimTime ti
     transfer.noticed = now_;
     transfer.reason = reason;
     transfer.conflicting_packets = session.conflicts;
+    transfer.session_id = session.id;
+    transfer.broadcast = session.broadcast;
+    transfer.packets = session.packets;
+    transfer.packets_seen = session.seen;
+    if (session.has_ack_time)
+    {
+        transfer.acknowledged_at = session.acknowledged_at;
+    }
     if (how == SniffResult::Completed)
     {
         transfer.data = std::span<const std::uint8_t>(session.buffer.data(), session.length);
@@ -383,7 +582,8 @@ TransferSniffer::Announcement TransferSniffer::announcement(const SniffFrame& fr
                         raw_pgn_of(frame.data),
                         static_cast<std::uint16_t>(announced_size(frame.data)),
                         frame.data[3],
-                        frame.time};
+                        frame.time,
+                        frame.tag};
 }
 
 TransferSniffer::Session* TransferSniffer::start(const Announcement& a, bool broadcast)
@@ -392,13 +592,16 @@ TransferSniffer::Session* TransferSniffer::start(const Announcement& a, bool bro
     if (free == sessions_.end())
     {
         ++statistics_.no_session;
+        emit_frame_event(SniffFrameEvent{0, a.tag, SniffFrameRole::NoSession, 0, false, false, false, false});
         return nullptr;
     }
     Session& s = *free;
+    s.id = next_session_id_++;
     s.active = true;
     s.broadcast = broadcast;
     s.ignored = false;
     s.acknowledged = false;
+    s.has_ack_time = false;
     s.settled = false;
     s.unanswered = 0;
     s.source = a.source;
@@ -420,6 +623,8 @@ TransferSniffer::Session* TransferSniffer::start(const Announcement& a, bool bro
     s.latest.reset();
     ++active_;
     ++statistics_.started;
+    emit_frame_event(
+        SniffFrameEvent{s.id, a.tag, broadcast ? SniffFrameRole::Bam : SniffFrameRole::Rts, 0, false, false, false, false});
     return &s;
 }
 
@@ -427,6 +632,7 @@ void TransferSniffer::on_control(const SniffFrame& frame)
 {
     if (frame.data.size() < 8)
     {
+        emit_frame_event(SniffFrameEvent{0, frame.tag, SniffFrameRole::OrphanControl, 0, false, false, true, false});
         return;
     }
     switch (frame.data[0])
@@ -447,6 +653,7 @@ void TransferSniffer::on_control(const SniffFrame& frame)
         on_abort(frame);
         break;
     default:
+        emit_frame_event(SniffFrameEvent{0, frame.tag, SniffFrameRole::OrphanControl, 0, false, false, true, false});
         break;
     }
 }
@@ -456,6 +663,8 @@ void TransferSniffer::on_rts(const SniffFrame& frame)
     if (frame.destination == kGlobalAddress)
     {
         ++statistics_.announcements_malformed;
+        emit_frame_event(
+            SniffFrameEvent{0, frame.tag, SniffFrameRole::MalformedAnnouncement, 0, false, false, true, false});
         return;
     }
     const std::uint32_t raw = raw_pgn_of(frame.data);
@@ -486,11 +695,15 @@ void TransferSniffer::on_rts(const SniffFrame& frame)
                 {
                     existing->waiting = announcement(frame);
                 }
+                emit_frame_event(SniffFrameEvent{existing->id, frame.tag, SniffFrameRole::IgnoredAnnouncement, 0, false,
+                                                 false, !wellFormed, false});
                 return;
             }
             if (!wellFormed)
             {
                 ++statistics_.announcements_malformed;
+                emit_frame_event(SniffFrameEvent{0, frame.tag, SniffFrameRole::MalformedAnnouncement, 0, false, false,
+                                                 true, false});
                 return;
             }
         }
@@ -499,6 +712,8 @@ void TransferSniffer::on_rts(const SniffFrame& frame)
     if (!wellFormed)
     {
         ++statistics_.announcements_malformed;
+        emit_frame_event(
+            SniffFrameEvent{0, frame.tag, SniffFrameRole::MalformedAnnouncement, 0, false, false, true, false});
         return;
     }
     start(announcement(frame), false);
@@ -514,6 +729,8 @@ void TransferSniffer::on_bam(const SniffFrame& frame)
         check_bam(announced_size(frame.data), frame.data[3], raw_pgn_of(frame.data)) != Shape::Ok)
     {
         ++statistics_.announcements_malformed; // the running broadcast (if any) goes on
+        emit_frame_event(
+            SniffFrameEvent{0, frame.tag, SniffFrameRole::MalformedAnnouncement, 0, false, false, true, false});
         return;
     }
     if (Session* existing = find(frame.source, kGlobalAddress))
@@ -549,16 +766,19 @@ void TransferSniffer::on_cts(const SniffFrame& frame)
     if (s == nullptr || s->raw_pgn != raw)
     {
         ++statistics_.orphan_control;
+        emit_frame_event(SniffFrameEvent{0, frame.tag, SniffFrameRole::OrphanControl, 0, false, false, false, true});
         return;
     }
     s->last = frame.time;
     const std::uint8_t count = frame.data[1];
     const std::uint8_t first = frame.data[2];
+    const bool retransmit_req = (count != 0 && first <= s->highest);
+    emit_frame_event(SniffFrameEvent{s->id, frame.tag, SniffFrameRole::Cts, 0, retransmit_req, false, false, true});
     if (count == 0)
     {
         return; // holds the connection
     }
-    if (first <= s->highest)
+    if (retransmit_req)
     {
         ++statistics_.retransmit_requests;
     }
@@ -577,16 +797,21 @@ void TransferSniffer::on_acknowledgement(const SniffFrame& frame)
     if (s == nullptr || s->raw_pgn != raw_pgn_of(frame.data))
     {
         ++statistics_.orphan_control;
+        emit_frame_event(SniffFrameEvent{0, frame.tag, SniffFrameRole::OrphanControl, 0, false, false, false, true});
         return;
     }
+    emit_frame_event(SniffFrameEvent{s->id, frame.tag, SniffFrameRole::EndOfMsgAck, 0, false, false, false, true});
     if (s->seen == s->packets)
     {
+        s->has_ack_time = true;
+        s->acknowledged_at = frame.time;
         complete(*s, s->settled ? s->completed_at : s->last_data);
         return;
     }
     if (!s->acknowledged)
     {
         s->acknowledged = true;
+        s->has_ack_time = true;
         s->acknowledged_at = frame.time;
     }
 }
@@ -596,6 +821,7 @@ void TransferSniffer::on_abort(const SniffFrame& frame)
     if (frame.destination == kGlobalAddress)
     {
         ++statistics_.orphan_control;
+        emit_frame_event(SniffFrameEvent{0, frame.tag, SniffFrameRole::OrphanControl, 0, false, false, false, false});
         return;
     }
     const std::uint32_t raw = raw_pgn_of(frame.data);
@@ -604,11 +830,14 @@ void TransferSniffer::on_abort(const SniffFrame& frame)
     Session* toSender = find(frame.destination, frame.source);
     if (toSender != nullptr && toSender->raw_pgn == raw)
     {
+        emit_frame_event(SniffFrameEvent{toSender->id, frame.tag, SniffFrameRole::Abort, 0, false, false, false, true});
         end(*toSender, SniffResult::AbortedByReceiver, frame.time, static_cast<AbortReason>(frame.data[1]));
         return;
     }
     if (Session* fromSender = find(frame.source, frame.destination); fromSender != nullptr && fromSender->raw_pgn == raw)
     {
+        emit_frame_event(
+            SniffFrameEvent{fromSender->id, frame.tag, SniffFrameRole::Abort, 0, false, false, false, false});
         end(*fromSender, SniffResult::AbortedBySender, frame.time, static_cast<AbortReason>(frame.data[1]));
         return;
     }
@@ -623,10 +852,13 @@ void TransferSniffer::on_abort(const SniffFrame& frame)
         }
         if (remembered || toSender->ignored_pgn == raw)
         {
+            emit_frame_event(
+                SniffFrameEvent{toSender->id, frame.tag, SniffFrameRole::IgnoredAnnouncement, 0, false, false, false, true});
             return;
         }
     }
     ++statistics_.orphan_control;
+    emit_frame_event(SniffFrameEvent{0, frame.tag, SniffFrameRole::OrphanControl, 0, false, false, false, false});
 }
 
 void TransferSniffer::on_data(const SniffFrame& frame)
@@ -635,23 +867,27 @@ void TransferSniffer::on_data(const SniffFrame& frame)
     {
         return; // told not to follow broadcasts: their packets are not frames without a transfer
     }
+    const std::uint8_t sequence = frame.data.empty() ? std::uint8_t{0} : frame.data[0];
     Session* s = find(frame.source, frame.destination);
     if (s == nullptr)
     {
         ++statistics_.orphan_data;
+        emit_frame_event(SniffFrameEvent{0, frame.tag, SniffFrameRole::OrphanData, sequence, false, false, false, false});
         return;
     }
-    const std::uint8_t sequence = frame.data.empty() ? std::uint8_t{0} : frame.data[0];
     if (s->broadcast)
     {
         if (frame.data.empty())
         {
             ++statistics_.bad_packets;
+            emit_frame_event(SniffFrameEvent{s->id, frame.tag, SniffFrameRole::Data, 0, false, false, true, false});
             return;
         }
         if (sequence != s->next)
         {
             // A broadcast cannot ask for packets again.
+            emit_frame_event(
+                SniffFrameEvent{s->id, frame.tag, SniffFrameRole::Data, sequence, sequence < s->next, false, true, false});
             end(*s, SniffResult::Lost, frame.time);
             return;
         }
@@ -662,6 +898,7 @@ void TransferSniffer::on_data(const SniffFrame& frame)
         if (sequence == 0 || sequence > s->packets)
         {
             ++statistics_.bad_packets;
+            emit_frame_event(SniffFrameEvent{s->id, frame.tag, SniffFrameRole::Data, sequence, false, false, true, false});
             return;
         }
     }
@@ -670,15 +907,20 @@ void TransferSniffer::on_data(const SniffFrame& frame)
     if (frame.data.size() < 1 + count)
     {
         ++statistics_.bad_packets; // too short: as if it had not arrived
+        emit_frame_event(SniffFrameEvent{s->id, frame.tag, SniffFrameRole::Data, sequence, false, false, true, false});
         return;
     }
     const auto at = s->buffer.begin() + static_cast<std::ptrdiff_t>(offset);
+    bool repeated = false;
+    bool conflicting = false;
     if (s->have.test(sequence))
     {
         // The first one stays: the receiver took it (or asks again, and gets the same bytes).
+        repeated = true;
         ++statistics_.repeated_packets;
         if (!std::equal(frame.data.begin() + 1, frame.data.begin() + 1 + static_cast<std::ptrdiff_t>(count), at))
         {
+            conflicting = true;
             ++statistics_.conflicting_packets;
             ++s->conflicts;
         }
@@ -689,6 +931,8 @@ void TransferSniffer::on_data(const SniffFrame& frame)
         s->have.set(sequence);
         ++s->seen;
     }
+    emit_frame_event(
+        SniffFrameEvent{s->id, frame.tag, SniffFrameRole::Data, sequence, repeated, conflicting, false, false});
     s->highest = std::max<std::uint16_t>(s->highest, sequence);
     if (s->last_data != frame.time)
     {

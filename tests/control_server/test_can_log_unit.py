@@ -2820,6 +2820,314 @@ class CanLogUnitTest(unittest.TestCase):
                 self.assertIn("tools archive", msg)
                 self.assertIn("Timeline", msg)
 
+    def test_j1939_messages_and_detail_wave5_bam_rts_eviction_and_grpc_schema_parity(self) -> None:
+        import subprocess
+        from vehicle_sil_control import grpc_helpers
+
+        bam_payload = bytes(range(0x10, 0x10 + 20))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+
+            # 1. Wave-5 20-byte BAM split across 4 separate chunks (announcement & TP.DT on separate
+            #    chunks/pages) with same-SA (0x21) CAN2 traffic (single frames, decoy orphan DT,
+            #    decoy 9-byte BAM 0xFEEB) interleaved.
+            wave5_chunks = [
+                [
+                    _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x1CECFF21, extended=True, dlc=8,
+                              data=bytes([0x20, 0x14, 0x00, 0x03, 0xFF, 0xCA, 0xFE, 0x00])),
+                    _RawFrame(at_ns=2_000_000, net_idx=1, can_id=0x0CF00421, extended=True, dlc=8,
+                              data=b"\xAA" * 8),
+                ],
+                [
+                    _RawFrame(at_ns=3_000_000, net_idx=1, can_id=0x1CEBFF21, extended=True, dlc=8,
+                              data=bytes([0x01, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00])),
+                    _RawFrame(at_ns=4_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                              data=bytes([0x01]) + bam_payload[0:7]),
+                ],
+                [
+                    _RawFrame(at_ns=5_000_000, net_idx=1, can_id=0x18FEF121, extended=True, dlc=8,
+                              data=b"\xBB" * 8),
+                    _RawFrame(at_ns=6_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                              data=bytes([0x02]) + bam_payload[7:14]),
+                ],
+                [
+                    _RawFrame(at_ns=7_000_000, net_idx=1, can_id=0x1CECFF21, extended=True, dlc=8,
+                              data=bytes([0x20, 0x09, 0x00, 0x02, 0xFF, 0xEB, 0xFE, 0x00])),
+                    _RawFrame(at_ns=8_000_000, net_idx=0, can_id=0x1CEBFF21, extended=True, dlc=8,
+                              data=bytes([0x03]) + bam_payload[14:20] + b"\xFF"),
+                    _RawFrame(at_ns=9_000_000, net_idx=1, can_id=0x18FEFF21, extended=True, dlc=8,
+                              data=b"\xCC" * 8),
+                ],
+            ]
+            p_bam = write_test_canlog(tmp_dir / "wave5_bam_chunked.canlog", ["CAN1", "CAN2"], wave5_chunks)
+            with CanLogReader(p_bam) as r:
+                # Filter by original PGN 0xFECA -> 1 exact 20-byte complete BAM row!
+                res_feca = r.j1939_messages(pgn=0xFECA)
+                self.assertEqual(len(res_feca["items"]), 1)
+                m = res_feca["items"][0]
+                self.assertEqual(m["first_seq"], 1)
+                self.assertEqual(m["last_seq"], 8)
+                self.assertEqual(m["at_ns"], 8_000_000)
+                self.assertEqual(m["at_ms"], 8.0)
+                self.assertEqual(m["started_at_ns"], 1_000_000)
+                self.assertIsNone(m["ack_at_ns"])
+                self.assertIsNone(m["ack_at_ms"])
+                self.assertEqual(m["network"], "CAN1")
+                self.assertEqual(m["transport"], "bam")
+                self.assertEqual(m["status"], "complete")
+                self.assertEqual(m["pgn"], 0xFECA)
+                self.assertEqual(m["pgn_hex"], "0xFECA")
+                self.assertFalse(m["pdu1"])
+                self.assertEqual(m["sa"], 0x21)
+                self.assertEqual(m["sa_hex"], "0x21")
+                self.assertEqual(m["da"], 0xFF)
+                self.assertEqual(m["da_hex"], "0xFF")
+                self.assertEqual(m["da_kind"], "global")
+                self.assertEqual(m["length"], 20)
+                self.assertEqual(m["expected_length"], 20)
+                self.assertEqual(m["packets_expected"], 3)
+                self.assertEqual(m["packets_received"], 3)
+                self.assertEqual(m["frame_count"], 4)
+                self.assertEqual(m["data"], bam_payload.hex().upper())
+
+                # Post-reconstruction pgn_prefix filter matches original PGN 0xFECA on CAN1.
+                res_pfx = r.j1939_messages(network="CAN1", pgn_prefix="FE")
+                self.assertEqual(res_pfx["items"], res_feca["items"])
+
+                # Detail lookup returns all 4 constituent frames in chronological order.
+                det = r.j1939_message_detail(1)
+                self.assertTrue(det["found"])
+                self.assertFalse(det["evicted"])
+                self.assertFalse(det["partial_frames_evicted"])
+                self.assertEqual(det["message"], m)
+                self.assertEqual([cf["frame"]["seq"] for cf in det["frames"]], [1, 4, 6, 8])
+                self.assertEqual([cf["role"] for cf in det["frames"]], ["bam", "dt", "dt", "dt"])
+                self.assertEqual([cf["tp_seq"] for cf in det["frames"]], [None, 1, 2, 3])
+                self.assertEqual([cf["direction"] for cf in det["frames"]], ["initiator"] * 4)
+
+                # Forward & backward limit=1 composite-cursor paging match bulk scan identically.
+                bulk = r.j1939_messages(limit=500)["items"]
+                self.assertEqual(len(bulk), 6)  # 3 single + 1 BAM complete + 1 CAN2 orphan + 1 CAN2 in_progress
+                fwd_items: list[dict[str, Any]] = []
+                after_at: int | None = None
+                after_seq: int | None = None
+                while True:
+                    pg = r.j1939_messages(direction="forward", after_at_ns=after_at, after_seq=after_seq, limit=1)
+                    fwd_items.extend(pg["items"])
+                    if not pg["has_more"]:
+                        break
+                    after_at = pg["cursor_at_ns"]
+                    after_seq = pg["cursor_seq"]
+                self.assertEqual(fwd_items, bulk)
+
+                bwd_items: list[dict[str, Any]] = []
+                before_at: int | None = None
+                before_seq: int | None = None
+                while True:
+                    pg = r.j1939_messages(direction="backward", before_at_ns=before_at, before_seq=before_seq, limit=1)
+                    bwd_items = pg["items"] + bwd_items
+                    if not pg["has_more"]:
+                        break
+                    before_at = pg["cursor_at_ns"]
+                    before_seq = pg["cursor_seq"]
+                self.assertEqual(bwd_items, bulk)
+
+                # limit=0 probe
+                probe = r.j1939_messages(limit=0)
+                self.assertEqual(probe["items"], [])
+                self.assertTrue(probe["has_more"])
+                self.assertIsNone(probe["cursor_seq"])
+
+                # Invalid argument validation
+                with self.assertRaises(ValueError):
+                    r.j1939_messages(transports=["bogus"])
+                with self.assertRaises(ValueError):
+                    r.j1939_messages(statuses=["bogus"])
+                with self.assertRaises(ValueError):
+                    r.j1939_messages(da_kind="bogus")
+                with self.assertRaises(ValueError):
+                    r.j1939_message_detail(0)
+
+            # 2. RTS/CTS (at_ns != ack_at_ns + retransmit + reverse CTS/EOMA) + PDU1/PDU2 single frames.
+            rts_payload = bytes(range(0x30, 0x30 + 20))
+            rts_frames = [
+                # seq 1: PDU1 single frame (specific DA=0x25, SA=0x10, PGN=0xEF00)
+                _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x18EF2510, extended=True, dlc=8, data=b"\x01" * 8),
+                # seq 2: PDU2 single frame (no DA -> da=None, da_kind="none", PGN=0xF004)
+                _RawFrame(at_ns=2_000_000, net_idx=0, can_id=0x0CF00410, extended=True, dlc=8, data=b"\x02" * 8),
+                # seq 3..9: RTS/CTS (SA=0x10 -> DA=0x20, PGN=0xEF00, 20 B, retransmit pkt 2, EOMA at 50ms)
+                _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x1CEC2010, extended=True, dlc=8,
+                          data=bytes([0x10, 0x14, 0x00, 0x03, 0x03, 0x00, 0xEF, 0x00])),
+                _RawFrame(at_ns=12_000_000, net_idx=0, can_id=0x1CEC1020, extended=True, dlc=8,
+                          data=bytes([0x11, 0x03, 0x01, 0xFF, 0xFF, 0x00, 0xEF, 0x00])),
+                _RawFrame(at_ns=15_000_000, net_idx=0, can_id=0x1CEB2010, extended=True, dlc=8,
+                          data=bytes([0x01]) + rts_payload[0:7]),
+                _RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x1CEB2010, extended=True, dlc=8,
+                          data=bytes([0x02]) + rts_payload[7:14]),
+                _RawFrame(at_ns=25_000_000, net_idx=0, can_id=0x1CEB2010, extended=True, dlc=8,
+                          data=bytes([0x02]) + rts_payload[7:14]),
+                _RawFrame(at_ns=30_000_000, net_idx=0, can_id=0x1CEB2010, extended=True, dlc=8,
+                          data=bytes([0x03]) + rts_payload[14:20] + b"\xFF"),
+                _RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x1CEC1020, extended=True, dlc=8,
+                          data=bytes([0x13, 0x14, 0x00, 0x03, 0xFF, 0x00, 0xEF, 0x00])),
+            ]
+            p_rts = write_test_canlog(tmp_dir / "rts_cts.canlog", ["CAN0"], [rts_frames])
+            with CanLogReader(p_rts) as r_rts:
+                pdu2_only = r_rts.j1939_messages(da_kind="none")["items"]
+                self.assertEqual(len(pdu2_only), 1)
+                self.assertIsNone(pdu2_only[0]["da"])
+                self.assertIsNone(pdu2_only[0]["da_hex"])
+                self.assertFalse(pdu2_only[0]["pdu1"])
+
+                rts_res = r_rts.j1939_messages(transports=["rts_cts"])
+                self.assertEqual(len(rts_res["items"]), 1)
+                rm = rts_res["items"][0]
+                self.assertEqual(rm["at_ns"], 30_000_000)
+                self.assertEqual(rm["ack_at_ns"], 50_000_000)
+                self.assertNotEqual(rm["at_ns"], rm["ack_at_ns"])
+                self.assertEqual(rm["retransmit_count"], 1)
+                self.assertEqual(rm["data"], rts_payload.hex().upper())
+
+                rts_det = r_rts.j1939_message_detail(rm["first_seq"])
+                self.assertEqual(
+                    [(cf["role"], cf["direction"], cf["retransmit"]) for cf in rts_det["frames"]],
+                    [
+                        ("rts", "initiator", False),
+                        ("cts", "responder", False),
+                        ("dt", "initiator", False),
+                        ("dt", "initiator", False),
+                        ("dt", "initiator", True),
+                        ("dt", "initiator", False),
+                        ("eom_ack", "responder", False),
+                    ],
+                )
+
+                # 3. Verify exact schema & value parity between grpc_helpers and CanLogReader!
+                class _FakeMsg:
+                    def __init__(self, **kw: Any) -> None:
+                        self.__dict__.update(kw)
+
+                    def HasField(self, name: str) -> bool:
+                        return getattr(self, name, None) is not None
+
+                ret_d = rts_res["retention"]
+                fake_ret = _FakeMsg(**ret_d)
+                fake_item = _FakeMsg(
+                    first_seq=rm["first_seq"],
+                    last_seq=rm["last_seq"],
+                    at_ns=rm["at_ns"],
+                    started_at_ns=rm["started_at_ns"],
+                    ack_at_ns=rm["ack_at_ns"],
+                    net_idx=0,
+                    transport=3,  # RTS_CTS
+                    status=1,  # COMPLETE
+                    abort_reason=rm["abort_reason"],
+                    priority=rm["priority"],
+                    pgn=rm["pgn"],
+                    pdu1=rm["pdu1"],
+                    sa=rm["sa"],
+                    da=rm["da"],
+                    da_kind=rm["da_kind"],
+                    length=rm["length"],
+                    expected_length=rm["expected_length"],
+                    packets_expected=rm["packets_expected"],
+                    packets_received=rm["packets_received"],
+                    frame_count=rm["frame_count"],
+                    retransmit_count=rm["retransmit_count"],
+                    conflicting_packets=rm["conflicting_packets"],
+                    data=bytes.fromhex(rm["data"]),
+                )
+                fake_query_reply = _FakeMsg(
+                    retention=fake_ret,
+                    networks=rts_res["networks"],
+                    items=[fake_item],
+                    has_more=rts_res["has_more"],
+                    scan_limited=rts_res["scan_limited"],
+                    cursor_at_ns=rts_res["cursor_at_ns"],
+                    cursor_seq=rts_res["cursor_seq"],
+                    scanned_chunks=rts_res["scanned_chunks"],
+                    skipped_chunks=rts_res["skipped_chunks"],
+                    total_chunks_in_range=rts_res["total_chunks_in_range"],
+                    requested_evicted=rts_res["requested_evicted"],
+                    skipped_non_j1939_frames=rts_res["skipped_non_j1939_frames"],
+                )
+                self.assertEqual(grpc_helpers.can_j1939_messages_from_proto(fake_query_reply), rts_res)
+
+                role_to_proto = {"rts": 3, "cts": 4, "dt": 5, "eom_ack": 6}
+                fake_frames = [
+                    _FakeMsg(
+                        frame=_FakeMsg(
+                            seq=cf["frame"]["seq"],
+                            at_ns=cf["frame"]["at_ns"],
+                            net_idx=0,
+                            id=cf["frame"]["id"],
+                            flags=1,
+                            dlc=cf["frame"]["dlc"],
+                            data=bytes.fromhex(cf["frame"]["data"]),
+                        ),
+                        role=role_to_proto[cf["role"]],
+                        tp_seq=cf["tp_seq"],
+                        retransmit=cf["retransmit"],
+                        conflicting=cf["conflicting"],
+                        bad_packet=cf["bad_packet"],
+                        from_responder=cf["from_responder"],
+                    )
+                    for cf in rts_det["frames"]
+                ]
+                fake_detail_reply = _FakeMsg(
+                    retention=fake_ret,
+                    networks=rts_det["networks"],
+                    found=True,
+                    evicted=False,
+                    partial_frames_evicted=False,
+                    message=fake_item,
+                    frames=fake_frames,
+                )
+                self.assertEqual(grpc_helpers.can_j1939_message_detail_from_proto(fake_detail_reply), rts_det)
+
+            # 4. Evicted orphan transfer (net_drops > 0) -> status == "evicted", empty data, never "complete".
+            ev_frames = [
+                _RawFrame(at_ns=120_000_000, net_idx=0, can_id=0x1CEB2033, extended=True, dlc=8,
+                          data=bytes([0x02]) + bam_payload[7:14]),
+                _RawFrame(at_ns=130_000_000, net_idx=0, can_id=0x1CEC3320, extended=True, dlc=8,
+                          data=bytes([0x13, 0x14, 0x00, 0x03, 0xFF, 0x00, 0xEF, 0x00])),
+            ]
+            p_ev = write_test_canlog(
+                tmp_dir / "evicted_tp.canlog",
+                ["CAN0"],
+                [ev_frames],
+                first_seq=51,
+                total_frames=52,
+                net_drops=[(52, 50, 0, 10_000_000, 120_000_000)],
+                max_bytes=65536,
+            )
+            with CanLogReader(p_ev) as r_ev:
+                ev_res = r_ev.j1939_messages()
+                self.assertEqual(len(ev_res["items"]), 1)
+                self.assertEqual(ev_res["items"][0]["status"], "evicted")
+                self.assertEqual(ev_res["items"][0]["data"], "")
+                self.assertEqual(ev_res["items"][0]["length"], 0)
+                self.assertEqual(ev_res["items"][0]["pgn"], 0xEF00)
+                self.assertEqual(ev_res["items"][0]["frame_count"], 2)
+
+            # 5. Offline stdlib-only check (`python -S`, zero gRPC import).
+            env_s = os.environ.copy()
+            env_s["PYTHONPATH"] = str(pathlib.Path(__file__).resolve().parents[2] / "python")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    "import sys, vehicle_sil_control.can_log, vehicle_sil_control.timeline; "
+                    "assert 'grpc' not in sys.modules",
+                ],
+                env=env_s,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1371,6 +1371,387 @@ class CanLogReader:
             after_seq = cursor
         return counts
 
+    def j1939_messages(
+        self,
+        *,
+        network: Union[str, Sequence[str], None] = None,
+        networks: Union[str, Sequence[str], None] = None,
+        pgn: int | None = None,
+        pgns: Sequence[int] | None = None,
+        pgn_prefix: str | None = None,
+        sa: int | None = None,
+        sas: Sequence[int] | None = None,
+        da: int | None = None,
+        das: Sequence[int] | None = None,
+        da_kind: Literal["specific", "global", "none"] | None = None,
+        transport: str | None = None,
+        transports: Sequence[str] | None = None,
+        status: str | None = None,
+        statuses: Sequence[str] | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        from_ms: float | None = None,
+        to_ms: float | None = None,
+        direction: Literal["forward", "backward"] = "forward",
+        after_at_ns: int | None = None,
+        after_seq: int | None = None,
+        before_at_ns: int | None = None,
+        before_seq: int | None = None,
+        limit: int = 500,
+        scan_limit_chunks: int | None = None,
+        allow_unbounded: bool = True,
+    ) -> dict[str, Any]:
+        """Reconstruct and query 1-message=1-row J1939 messages via ``vehicle_sil_can_log_c``.
+
+        Reuses C++ ``vehicle_sil::j1939::TransferSniffer`` per ``(Run, Bus)`` with per-chunk
+        checkpoint caching and post-reconstruction filtering (including ``pgn_prefix``).
+        """
+        native = self._require_native()
+        if direction not in ("forward", "backward"):
+            raise CanLogError(f"direction must be 'forward' or 'backward', got {direction!r}")
+        if not _is_strict_int(limit) or limit < 0:
+            raise CanLogError(f"limit must be a non-negative integer, got {limit!r}")
+        if scan_limit_chunks is not None and (
+            not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0
+        ):
+            raise CanLogError(
+                f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
+            )
+        for nm, val in (("after_at_ns", after_at_ns), ("before_at_ns", before_at_ns)):
+            if val is not None and (not _is_strict_int(val) or not (_INT64_MIN <= val <= _INT64_MAX)):
+                raise CanLogError(f"{nm} out of int64 range: {val!r}")
+        if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0 or after_seq > _UINT64_MAX):
+            raise CanLogError(f"after_seq out of uint64 range: {after_seq!r}")
+        if before_seq is not None and (not _is_strict_int(before_seq) or before_seq < 0 or before_seq > _UINT64_MAX):
+            raise CanLogError(f"before_seq out of uint64 range: {before_seq!r}")
+        if pgn_prefix is not None and not isinstance(pgn_prefix, str):
+            raise CanLogError(f"pgn_prefix must be a string, got {pgn_prefix!r}")
+
+        norm = normalize_can_filter_args(
+            network=network,
+            networks=networks,
+            pgn=pgn,
+            pgns=pgns,
+            sa=sa,
+            sas=sas,
+            da=da,
+            das=das,
+            da_kind=da_kind,
+            from_ns=from_ns,
+            to_ns=to_ns,
+            from_ms=from_ms,
+            to_ms=to_ms,
+            error_cls=CanLogError,
+        )
+        if norm.from_ns is not None and not (_INT64_MIN <= norm.from_ns <= _INT64_MAX):
+            raise CanLogError(f"from_ns out of int64 range: {norm.from_ns!r}")
+        if norm.to_ns is not None and not (_INT64_MIN <= norm.to_ns <= _INT64_MAX):
+            raise CanLogError(f"to_ns out of int64 range: {norm.to_ns!r}")
+
+        tr_codes = _normalize_j1939_enum_list(
+            transport, transports, _J1939_TRANSPORT_TO_INT, "transport", "transports", CanLogError
+        )
+        st_codes = _normalize_j1939_enum_list(
+            status, statuses, _J1939_STATUS_TO_INT, "status", "statuses", CanLogError
+        )
+
+        impossible = norm.impossible or (
+            norm.networks is not None and not any(n in self._net_name_set for n in norm.networks)
+        )
+        if impossible:
+            return {
+                "retention": dict(self._initial_retention),
+                "networks": list(self._networks),
+                "items": [],
+                "has_more": False,
+                "scan_limited": False,
+                "cursor_at_ns": None,
+                "cursor_seq": None,
+                "scanned_chunks": 0,
+                "skipped_chunks": 0,
+                "total_chunks_in_range": 0,
+                "requested_evicted": False,
+                "skipped_non_j1939_frames": 0,
+            }
+
+        try:
+            (
+                retention,
+                res_nets,
+                raw_items,
+                has_more,
+                scan_limited,
+                cursor_at_ns,
+                cursor_seq,
+                scanned_chunks,
+                skipped_chunks,
+                total_chunks_in_range,
+                requested_evicted,
+                skipped_non_j1939_frames,
+            ) = native.j1939_messages_raw(
+                networks=tuple(sorted(norm.networks)) if norm.networks is not None else (),
+                pgns=tuple(sorted(norm.pgns)) if norm.pgns is not None else (),
+                pgn_prefix=pgn_prefix or "",
+                sas=tuple(sorted(norm.sas)) if norm.sas is not None else (),
+                das=tuple(sorted(norm.das)) if norm.das is not None else (),
+                da_kind=norm.da_kind,
+                transports=tr_codes,
+                statuses=st_codes,
+                from_ns=norm.from_ns,
+                to_ns=norm.to_ns,
+                direction=direction,
+                after_at_ns=after_at_ns,
+                after_seq=after_seq,
+                before_at_ns=before_at_ns,
+                before_seq=before_seq,
+                limit=limit,
+                scan_limit_chunks=0 if scan_limit_chunks is None else scan_limit_chunks,
+                allow_unbounded=allow_unbounded,
+            )
+        except Exception as exc:
+            raise CanLogError(f"native CAN log j1939_messages() failed for {self._path}: {exc}") from exc
+
+        items = [_format_j1939_message_dict(raw_m, res_nets) for raw_m in raw_items]
+        return {
+            "retention": retention,
+            "networks": res_nets,
+            "items": items,
+            "has_more": has_more,
+            "scan_limited": scan_limited,
+            "cursor_at_ns": cursor_at_ns,
+            "cursor_seq": cursor_seq,
+            "scanned_chunks": scanned_chunks,
+            "skipped_chunks": skipped_chunks,
+            "total_chunks_in_range": total_chunks_in_range,
+            "requested_evicted": requested_evicted,
+            "skipped_non_j1939_frames": skipped_non_j1939_frames,
+        }
+
+    def j1939_message_detail(self, first_seq: int) -> dict[str, Any]:
+        """Return full reconstructed J1939 message + chronological constituent raw frames for ``first_seq``."""
+        native = self._require_native()
+        if not _is_strict_int(first_seq) or first_seq < 1 or first_seq > _UINT64_MAX:
+            raise CanLogError(f"first_seq must be a positive uint64 integer, got {first_seq!r}")
+
+        try:
+            (
+                retention,
+                res_nets,
+                found,
+                evicted,
+                partial_frames_evicted,
+                raw_msg,
+                raw_frames,
+            ) = native.j1939_message_detail_raw(first_seq)
+        except Exception as exc:
+            raise CanLogError(
+                f"native CAN log j1939_message_detail() failed for {self._path}: {exc}"
+            ) from exc
+
+        ns_per_ms = _NS_PER_MS
+        message = _format_j1939_message_dict(raw_msg, res_nets) if (found and raw_msg is not None) else None
+        frames_out: list[dict[str, Any]] = []
+        for (
+            seq,
+            at_ns,
+            net_idx,
+            cid,
+            flags,
+            dlc,
+            data_bytes,
+            role_i,
+            tp_seq,
+            retransmit,
+            conflicting,
+            bad_packet,
+            from_responder,
+        ) in raw_frames:
+            ext = bool(flags & 0x01)
+            role_s = _J1939_ROLE_NAMES[role_i] if 0 <= role_i < len(_J1939_ROLE_NAMES) else "dt"
+            frames_out.append({
+                "frame": {
+                    "seq": seq,
+                    "at_ns": at_ns,
+                    "at_ms": at_ns / ns_per_ms,
+                    "network": res_nets[net_idx] if net_idx < len(res_nets) else "",
+                    "id": cid,
+                    "id_hex": _format_can_id_hex(cid, ext),
+                    "extended": ext,
+                    "dlc": dlc,
+                    "data": data_bytes.hex().upper() if data_bytes else "",
+                    "rtr": bool(flags & 0x02),
+                    "fd": bool(flags & 0x04),
+                    "j1939": _decode_j1939_id(cid) if ext else None,
+                },
+                "role": role_s,
+                "tp_seq": tp_seq,
+                "retransmit": retransmit,
+                "conflicting": conflicting,
+                "bad_packet": bad_packet,
+                "from_responder": from_responder,
+                "direction": "responder" if from_responder else "initiator",
+            })
+
+        return {
+            "retention": retention,
+            "networks": res_nets,
+            "found": found,
+            "evicted": evicted,
+            "partial_frames_evicted": partial_frames_evicted,
+            "message": message,
+            "frames": frames_out,
+        }
+
+
+_J1939_TRANSPORT_NAMES: tuple[str, ...] = ("single", "bam", "rts_cts")
+_J1939_TRANSPORT_TO_INT: dict[str, int] = {name: i for i, name in enumerate(_J1939_TRANSPORT_NAMES)}
+
+_J1939_STATUS_NAMES: tuple[str, ...] = (
+    "complete",
+    "in_progress",
+    "incomplete",
+    "aborted_by_sender",
+    "aborted_by_receiver",
+    "timed_out",
+    "replaced",
+    "lost",
+    "refused",
+    "evicted",
+    "orphan",
+)
+_J1939_STATUS_TO_INT: dict[str, int] = {name: i for i, name in enumerate(_J1939_STATUS_NAMES)}
+
+_J1939_ROLE_NAMES: tuple[str, ...] = (
+    "single",
+    "bam",
+    "rts",
+    "cts",
+    "dt",
+    "eom_ack",
+    "abort",
+    "orphan_data",
+    "orphan_control",
+    "malformed_announcement",
+    "no_session",
+)
+
+_DA_KIND_INT_TO_NAME: tuple[str, ...] = ("specific", "global", "none")
+
+
+def _format_j1939_message_dict(
+    raw_msg: tuple[Any, ...],
+    networks: Sequence[str],
+) -> dict[str, Any]:
+    (
+        first_seq,
+        last_seq,
+        at_ns,
+        started_at_ns,
+        ack_at_ns,
+        net_idx,
+        transport_i,
+        status_i,
+        abort_reason,
+        priority,
+        pgn,
+        pdu1,
+        sa,
+        da,
+        da_kind_i,
+        length,
+        expected_length,
+        packets_expected,
+        packets_received,
+        frame_count,
+        retransmit_count,
+        conflicting_packets,
+        data_bytes,
+    ) = raw_msg
+    ns_per_ms = _NS_PER_MS
+    net_name = networks[net_idx] if net_idx < len(networks) else ""
+    transport_s = (
+        _J1939_TRANSPORT_NAMES[transport_i]
+        if 0 <= transport_i < len(_J1939_TRANSPORT_NAMES)
+        else "single"
+    )
+    status_s = (
+        _J1939_STATUS_NAMES[status_i]
+        if 0 <= status_i < len(_J1939_STATUS_NAMES)
+        else "incomplete"
+    )
+    da_kind_s = (
+        _DA_KIND_INT_TO_NAME[da_kind_i]
+        if 0 <= da_kind_i < len(_DA_KIND_INT_TO_NAME)
+        else "none"
+    )
+    return {
+        "seq": first_seq,
+        "first_seq": first_seq,
+        "last_seq": last_seq,
+        "at_ns": at_ns,
+        "at_ms": at_ns / ns_per_ms,
+        "started_at_ns": started_at_ns,
+        "started_at_ms": started_at_ns / ns_per_ms,
+        "ack_at_ns": ack_at_ns,
+        "ack_at_ms": (ack_at_ns / ns_per_ms) if ack_at_ns is not None else None,
+        "network": net_name,
+        "transport": transport_s,
+        "status": status_s,
+        "abort_reason": abort_reason,
+        "priority": priority,
+        "pgn": pgn,
+        "pgn_hex": f"0x{pgn:04X}" if pgn is not None else None,
+        "pdu1": pdu1,
+        "sa": sa,
+        "sa_hex": f"0x{sa:02X}",
+        "da": da,
+        "da_hex": f"0x{da:02X}" if da is not None else None,
+        "da_kind": da_kind_s,
+        "length": length,
+        "expected_length": expected_length,
+        "packets_expected": packets_expected,
+        "packets_received": packets_received,
+        "frame_count": frame_count,
+        "retransmit_count": retransmit_count,
+        "conflicting_packets": conflicting_packets,
+        "data": data_bytes.hex().upper() if data_bytes else "",
+    }
+
+
+def _normalize_j1939_enum_list(
+    single: str | None,
+    plural: Sequence[str] | None,
+    mapping: Mapping[str, int],
+    singular_name: str,
+    plural_name: str,
+    error_cls: type[Exception],
+) -> tuple[int, ...]:
+    vals: list[str] = []
+    if single is not None:
+        if not isinstance(single, str):
+            raise error_cls(f"{singular_name} must be a string, got {single!r}")
+        vals.append(single)
+    if plural is not None:
+        if isinstance(plural, (str, bytes)):
+            raise error_cls(f"{plural_name} must be a sequence of strings, got {plural!r}")
+        for item in plural:
+            if not isinstance(item, str):
+                raise error_cls(f"{plural_name} entries must be strings, got {item!r}")
+            vals.append(item)
+    out: list[int] = []
+    seen: set[int] = set()
+    for v in vals:
+        key = v.strip().lower()
+        if key not in mapping:
+            raise error_cls(
+                f"invalid {singular_name} {v!r}; expected one of {sorted(mapping.keys())}"
+            )
+        code = mapping[key]
+        if code not in seen:
+            seen.add(code)
+            out.append(code)
+    return tuple(out)
+
 
 def _reader_evicted_in_range(
     reader: CanLogReader,

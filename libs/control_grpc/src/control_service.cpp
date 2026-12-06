@@ -1052,6 +1052,71 @@ public:
         });
     }
 
+    grpc::Status QueryCanJ1939Messages(grpc::ServerContext* context, const v1::QueryCanJ1939MessagesRequest* r,
+                                       v1::QueryCanJ1939MessagesReply* reply) override
+    {
+        return guarded(context, "QueryCanJ1939Messages", [&](const Call&) -> grpc::Status {
+            CanJ1939MessagesRequest req;
+            if (r->has_filter())
+            {
+                std::string error;
+                if (!detail::from_proto(r->filter(), req.filter, error))
+                {
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error);
+                }
+            }
+            if (!options_.can_query)
+            {
+                CanJ1939MessagesResult empty;
+                empty.retention.available = false;
+                detail::to_proto(empty, *reply);
+                return grpc::Status::OK;
+            }
+            req.direction = (r->direction() == v1::CAN_SCAN_DIRECTION_BACKWARD) ? CanScanDirection::Backward
+                                                                                : CanScanDirection::Forward;
+            if (r->has_after_at_ns())
+            {
+                req.after_at_ns = r->after_at_ns();
+            }
+            if (r->has_after_seq())
+            {
+                req.after_seq = r->after_seq();
+            }
+            if (r->has_before_at_ns())
+            {
+                req.before_at_ns = r->before_at_ns();
+            }
+            if (r->has_before_seq())
+            {
+                req.before_seq = r->before_seq();
+            }
+            req.limit = r->limit();
+            req.scan_limit_chunks = r->scan_limit_chunks();
+            detail::to_proto(options_.can_query->j1939_messages(req), *reply);
+            return grpc::Status::OK;
+        });
+    }
+
+    grpc::Status GetCanJ1939MessageDetail(grpc::ServerContext* context, const v1::GetCanJ1939MessageDetailRequest* r,
+                                          v1::GetCanJ1939MessageDetailReply* reply) override
+    {
+        return guarded(context, "GetCanJ1939MessageDetail", [&](const Call&) -> grpc::Status {
+            if (r->first_seq() == 0)
+            {
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "first_seq must be >= 1");
+            }
+            if (!options_.can_query)
+            {
+                CanJ1939MessageDetailResult empty;
+                empty.retention.available = false;
+                detail::to_proto(empty, *reply);
+                return grpc::Status::OK;
+            }
+            detail::to_proto(options_.can_query->j1939_message_detail(r->first_seq()), *reply);
+            return grpc::Status::OK;
+        });
+    }
+
     void close_watches()
     {
         std::vector<std::shared_ptr<control::Subscription>> to_close;

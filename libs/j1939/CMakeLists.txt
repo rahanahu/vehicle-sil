@@ -1,3 +1,19 @@
+# vehicle_sil::j1939_sniffer - pure value types + TransferSniffer with zero Network/Port/SIL Kit
+# dependencies (depends only on vehicle_sil::sim_base and header-only vehicle_sil/can/frame.hpp).
+add_library(vehicle_sil_j1939_sniffer STATIC
+  src/transfer_sniffer.cpp
+  src/types.cpp
+)
+add_library(vehicle_sil::j1939_sniffer ALIAS vehicle_sil_j1939_sniffer)
+set_target_properties(vehicle_sil_j1939_sniffer PROPERTIES
+  EXPORT_NAME j1939_sniffer
+  POSITION_INDEPENDENT_CODE ON)
+target_include_directories(vehicle_sil_j1939_sniffer PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../can/include>)
+target_link_libraries(vehicle_sil_j1939_sniffer PUBLIC vehicle_sil::sim_base)
+vehicle_sil_target_defaults(vehicle_sil_j1939_sniffer)
+
 # vehicle_sil::j1939 - the J1939 stack (namespace vehicle_sil::j1939, headers
 # vehicle_sil/j1939/). Runs on vehicle_sil::can only: no SIL Kit, no Vector XL.
 add_library(vehicle_sil_j1939 STATIC
@@ -7,14 +23,12 @@ add_library(vehicle_sil_j1939 STATIC
   src/node_override.cpp
   src/timer_set.cpp
   src/toolbox.cpp
-  src/transfer_sniffer.cpp
   src/transport.cpp
-  src/types.cpp
 )
 add_library(vehicle_sil::j1939 ALIAS vehicle_sil_j1939)
 set_target_properties(vehicle_sil_j1939 PROPERTIES EXPORT_NAME j1939)
 target_include_directories(vehicle_sil_j1939 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(vehicle_sil_j1939 PUBLIC vehicle_sil::can)
+target_link_libraries(vehicle_sil_j1939 PUBLIC vehicle_sil::j1939_sniffer vehicle_sil::can)
 vehicle_sil_target_defaults(vehicle_sil_j1939)
 
 # Protocol parts: one target each, built on the public API and the toolbox above only

@@ -480,3 +480,165 @@ def can_latest_from_proto(reply: Any) -> dict[str, Any]:
         "entries": entries,
         "overflow": int(reply.overflow),
     }
+
+
+_PROTO_J1939_TRANSPORT_NAMES: dict[int, str] = {
+    1: "single",
+    2: "bam",
+    3: "rts_cts",
+}
+
+_PROTO_J1939_STATUS_NAMES: dict[int, str] = {
+    1: "complete",
+    2: "in_progress",
+    3: "incomplete",
+    4: "aborted_by_sender",
+    5: "aborted_by_receiver",
+    6: "timed_out",
+    7: "replaced",
+    8: "lost",
+    9: "refused",
+    10: "evicted",
+    11: "orphan",
+}
+
+_PROTO_J1939_ROLE_NAMES: dict[int, str] = {
+    1: "single",
+    2: "bam",
+    3: "rts",
+    4: "cts",
+    5: "dt",
+    6: "eom_ack",
+    7: "abort",
+    8: "orphan_data",
+    9: "orphan_control",
+    10: "malformed_announcement",
+    11: "no_session",
+}
+
+
+def _j1939_message_from_proto(msg: Any, networks: Sequence[str]) -> dict[str, Any]:
+    first_seq = int(msg.first_seq)
+    at_ns = int(msg.at_ns)
+    started_at_ns = int(msg.started_at_ns)
+    ack_at_ns = int(msg.ack_at_ns) if msg.HasField("ack_at_ns") else None
+    net_idx = int(msg.net_idx)
+    pgn = int(msg.pgn) if msg.HasField("pgn") else None
+    sa = int(msg.sa)
+    da = int(msg.da) if msg.HasField("da") else None
+    data_bytes = bytes(msg.data)
+    return {
+        "seq": first_seq,
+        "first_seq": first_seq,
+        "last_seq": int(msg.last_seq),
+        "at_ns": at_ns,
+        "at_ms": at_ns / _NS_PER_MS,
+        "started_at_ns": started_at_ns,
+        "started_at_ms": started_at_ns / _NS_PER_MS,
+        "ack_at_ns": ack_at_ns,
+        "ack_at_ms": (ack_at_ns / _NS_PER_MS) if ack_at_ns is not None else None,
+        "network": networks[net_idx] if net_idx < len(networks) else "",
+        "transport": _PROTO_J1939_TRANSPORT_NAMES.get(int(msg.transport), "single"),
+        "status": _PROTO_J1939_STATUS_NAMES.get(int(msg.status), "incomplete"),
+        "abort_reason": int(msg.abort_reason),
+        "priority": int(msg.priority),
+        "pgn": pgn,
+        "pgn_hex": f"0x{pgn:04X}" if pgn is not None else None,
+        "pdu1": bool(msg.pdu1),
+        "sa": sa,
+        "sa_hex": f"0x{sa:02X}",
+        "da": da,
+        "da_hex": f"0x{da:02X}" if da is not None else None,
+        "da_kind": str(msg.da_kind) if msg.da_kind else "none",
+        "length": int(msg.length),
+        "expected_length": int(msg.expected_length),
+        "packets_expected": int(msg.packets_expected),
+        "packets_received": int(msg.packets_received),
+        "frame_count": int(msg.frame_count),
+        "retransmit_count": int(msg.retransmit_count),
+        "conflicting_packets": int(msg.conflicting_packets),
+        "data": data_bytes.hex().upper() if data_bytes else "",
+    }
+
+
+def can_j1939_messages_from_proto(
+    reply: Any, *, requested_limit: int | None = None
+) -> dict[str, Any]:
+    """Convert a ``QueryCanJ1939MessagesReply`` protobuf message to the canonical dictionary."""
+    retention = can_retention_from_proto(reply.retention)
+    networks = [str(name) for name in reply.networks]
+    if requested_limit == 0:
+        has_more = bool(reply.items) or bool(reply.has_more)
+        items: list[dict[str, Any]] = []
+        cursor_at_ns: int | None = None
+        cursor_seq: int | None = None
+    else:
+        has_more = bool(reply.has_more)
+        cursor_at_ns = int(reply.cursor_at_ns) if reply.HasField("cursor_at_ns") else None
+        cursor_seq = int(reply.cursor_seq) if reply.HasField("cursor_seq") else None
+        items = [_j1939_message_from_proto(m, networks) for m in reply.items]
+    return {
+        "retention": retention,
+        "networks": networks,
+        "items": items,
+        "has_more": has_more,
+        "scan_limited": bool(reply.scan_limited),
+        "cursor_at_ns": cursor_at_ns,
+        "cursor_seq": cursor_seq,
+        "scanned_chunks": int(reply.scanned_chunks),
+        "skipped_chunks": int(reply.skipped_chunks),
+        "total_chunks_in_range": int(reply.total_chunks_in_range),
+        "requested_evicted": bool(reply.requested_evicted),
+        "skipped_non_j1939_frames": int(reply.skipped_non_j1939_frames),
+    }
+
+
+def can_j1939_message_detail_from_proto(reply: Any) -> dict[str, Any]:
+    """Convert a ``GetCanJ1939MessageDetailReply`` protobuf message to the canonical dictionary."""
+    retention = can_retention_from_proto(reply.retention)
+    networks = [str(name) for name in reply.networks]
+    found = bool(reply.found)
+    message = _j1939_message_from_proto(reply.message, networks) if (found and reply.HasField("message")) else None
+    frames_out: list[dict[str, Any]] = []
+    for cf in reply.frames:
+        rec = cf.frame
+        flags = int(rec.flags)
+        extended = bool(flags & 1)
+        rtr = bool(flags & 2)
+        fd = bool(flags & 4)
+        at_ns = int(rec.at_ns)
+        cid = int(rec.id)
+        net_idx = int(rec.net_idx)
+        from_resp = bool(cf.from_responder)
+        frames_out.append({
+            "frame": {
+                "seq": int(rec.seq),
+                "at_ns": at_ns,
+                "at_ms": at_ns / _NS_PER_MS,
+                "network": networks[net_idx] if net_idx < len(networks) else "",
+                "id": cid,
+                "id_hex": _format_can_id_hex(cid, extended),
+                "extended": extended,
+                "dlc": int(rec.dlc),
+                "data": bytes(rec.data).hex().upper(),
+                "rtr": rtr,
+                "fd": fd,
+                "j1939": _decode_j1939_id(cid) if extended else None,
+            },
+            "role": _PROTO_J1939_ROLE_NAMES.get(int(cf.role), "dt"),
+            "tp_seq": int(cf.tp_seq) if cf.HasField("tp_seq") else None,
+            "retransmit": bool(cf.retransmit),
+            "conflicting": bool(cf.conflicting),
+            "bad_packet": bool(cf.bad_packet),
+            "from_responder": from_resp,
+            "direction": "responder" if from_resp else "initiator",
+        })
+    return {
+        "retention": retention,
+        "networks": networks,
+        "found": found,
+        "evicted": bool(reply.evicted),
+        "partial_frames_evicted": bool(reply.partial_frames_evicted),
+        "message": message,
+        "frames": frames_out,
+    }

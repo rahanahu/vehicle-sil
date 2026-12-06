@@ -34,6 +34,25 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       endif()
     endfunction()
   endif()
+  if(NOT TARGET vehicle_sil::j1939_sniffer)
+    set(VEHICLE_SIL_J1939_DIR
+        "${CMAKE_CURRENT_SOURCE_DIR}/../j1939"
+        CACHE PATH "Directory containing standalone TransferSniffer sources")
+    set(VEHICLE_SIL_CAN_INCLUDE_DIR
+        "${CMAKE_CURRENT_SOURCE_DIR}/../can/include"
+        CACHE PATH "Directory containing header-only vehicle_sil/can/frame.hpp")
+    add_library(vehicle_sil_j1939_sniffer STATIC
+      "${VEHICLE_SIL_J1939_DIR}/src/transfer_sniffer.cpp"
+      "${VEHICLE_SIL_J1939_DIR}/src/types.cpp"
+    )
+    add_library(vehicle_sil::j1939_sniffer ALIAS vehicle_sil_j1939_sniffer)
+    set_target_properties(vehicle_sil_j1939_sniffer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(vehicle_sil_j1939_sniffer PUBLIC
+      "${VEHICLE_SIL_J1939_DIR}/include"
+      "${VEHICLE_SIL_CAN_INCLUDE_DIR}")
+    target_link_libraries(vehicle_sil_j1939_sniffer PUBLIC vehicle_sil::sim_base)
+    vehicle_sil_target_defaults(vehicle_sil_j1939_sniffer)
+  endif()
 endif()
 
 add_library(vehicle_sil_can_log STATIC
@@ -46,6 +65,17 @@ target_link_libraries(vehicle_sil_can_log PUBLIC vehicle_sil::sim_base)
 set_target_properties(vehicle_sil_can_log PROPERTIES POSITION_INDEPENDENT_CODE ON)
 vehicle_sil_target_defaults(vehicle_sil_can_log)
 
+# J1939 1-message=1-row trace reconstruction engine built on vehicle_sil::can_log and
+# vehicle_sil::j1939_sniffer (TransferSniffer only; no j1939::Network, no can::Port, no SIL Kit).
+add_library(vehicle_sil_can_log_j1939 STATIC
+  src/j1939_messages.cpp
+)
+add_library(vehicle_sil::can_log_j1939 ALIAS vehicle_sil_can_log_j1939)
+target_include_directories(vehicle_sil_can_log_j1939 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(vehicle_sil_can_log_j1939 PUBLIC vehicle_sil::can_log vehicle_sil_j1939_sniffer)
+set_target_properties(vehicle_sil_can_log_j1939 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+vehicle_sil_target_defaults(vehicle_sil_can_log_j1939)
+
 # Explicitly SHARED even when BUILD_SHARED_LIBS=OFF / VEHICLE_SIL_STATIC=ON so Python ctypes can
 # dlopen / LoadLibraryW the private C ABI directly without gRPC or subprocesses.
 add_library(vehicle_sil_can_log_c SHARED
@@ -54,7 +84,7 @@ add_library(vehicle_sil_can_log_c SHARED
 add_library(vehicle_sil::can_log_c ALIAS vehicle_sil_can_log_c)
 target_compile_definitions(vehicle_sil_can_log_c PRIVATE VEHICLE_SIL_CAN_LOG_C_BUILD=1)
 target_include_directories(vehicle_sil_can_log_c PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(vehicle_sil_can_log_c PRIVATE vehicle_sil::can_log)
+target_link_libraries(vehicle_sil_can_log_c PRIVATE vehicle_sil::can_log vehicle_sil::can_log_j1939)
 vehicle_sil_target_defaults(vehicle_sil_can_log_c)
 set_target_properties(vehicle_sil_can_log_c PROPERTIES DEBUG_POSTFIX "")
 if(WIN32)
