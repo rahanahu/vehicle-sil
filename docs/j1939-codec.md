@@ -589,6 +589,24 @@ with CanCodecRegistry() as codecs:
 
 Convenience helpers `decode_frame(item)` and `decode_j1939_message(item)` accept row dicts directly from `CanLogReader`, `Control`, or `Timeline`.
 
+### Offline CLI (`timeline can` and `timeline j1939`)
+
+Both `timeline can` (raw CAN wire frames) and `timeline j1939` (reconstructed J1939 messages from `.canlog` or verified `.timeline.json` sidecars) support signal decoding via `CanCodecRegistry` with zero gRPC dependencies (`python -S` safe for `.dbc` and `.json`; `.yaml`/`.yml` lazily imports PyYAML):
+
+```sh
+# Raw wire frames (`--pgn` matches raw 29-bit frame headers such as TP.CM 0xEC00 / TP.DT 0xEB00):
+python3 -S -m vehicle_sil_control timeline can run.timeline.json --network CAN1 --id 0x100 --codec raw.dbc --json
+
+# Reconstructed J1939 messages (`--pgn` matches original payload PGNs across single-frame, BAM, and RTS/CTS):
+python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
+
+# Full reconstructed payload (1..1785 B), chronological constituent raw frames, and decoded signals for one message:
+python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json
+```
+
+- **Codec binding (`--codec` and `--dbc-mode`):** Repeat `--codec <NETWORK>=<FILE>` to register `.dbc`, `.yaml`, `.yml`, or `.json` definitions per bus (bare `--codec <FILE>` is allowed only when exactly one `--network` is passed). Use `--dbc-mode {auto,raw,j1939}` (default `auto`) to control `.dbc` Raw vs J1939 classification. Overlapping definitions on the same bus fail atomically with exit code 1 naming both files and definition names.
+- **Compact list vs `--detail <FIRST_SEQ>`:** In `timeline j1939` list mode, constituent `frames[]` are omitted and payloads longer than 16 bytes are compacted to `data_preview` (first 16 bytes) with `data_truncated: true` (omitting full `data` unless `--full-data` is passed); when `--codec` is supplied, decoding runs against the full payload in memory before compacting. `--detail <FIRST_SEQ>` (mutually exclusive with list filter/paging flags) returns the full reconstructed payload, all chronological constituent raw `frames[]`, and `decoded` matching GUI parity (>8-byte signals, exact 64-bit decimal string `raw`/`raw_min`/`raw_max` + `raw_hex`, negative scale, and `status: "transfer_incomplete"` with `signals: []` for incomplete/aborted transfers).
+
 ### GUI Server REST API (`/api/can-codecs*`)
 
 The GUI server exposes four `GET`/`POST` endpoints backed by a server-scoped, network-keyed `CanCodecRegistry` that persists across Run switches and works identically for Live runs, `.canlog` replays, external passive monitors, and browser-loaded `.timeline.json` degraded views (where only Raw `can_id` rows exist):

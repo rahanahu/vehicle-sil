@@ -48,9 +48,13 @@ CHALLENGER_PLUGIN = ".agents/plugins/challenger/agents/challenger.md"
 CONTROL_STDLIB_MODULES = (
     "__init__.py",
     "__main__.py",
+    "_cli_can.py",
     "_native_can_log.py",
+    "can_codec.py",
     "can_export.py",
     "can_log.py",
+    "codec_yaml.py",
+    "dbc_convert.py",
     "sim_time.py",
     "check.py",
     "protocol.py",
