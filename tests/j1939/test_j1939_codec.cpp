@@ -590,6 +590,7 @@ TEST_CASE(every_raw_value_round_trips)
     check_every_raw_value(Wide{});
     check_every_raw_value(SetPoint{});
     check_every_raw_value(Reset{});
+    check_every_raw_value(Inverted{});
 }
 
 TEST_CASE(every_valid_raw_value_round_trips_through_its_physical_value)
@@ -646,4 +647,212 @@ TEST_CASE(names_that_clash_with_the_generated_code_still_work)
                   names::Pgn::Signals::array::enumerator_names[0].value == 0xF000000000000000ull);
     static_assert(names::Pgn::Signals::array::enumerator_names[1].name == "small" &&
                   names::Pgn::Signals::array::enumerator_names[1].value == 1ull);
+}
+
+TEST_CASE(to_physical_free_helpers_and_negative_scale)
+{
+    // Free non-FMA helpers: same two-step rounding as Signal::to_physical.
+    CHECK_EQ(codec::to_physical_unsigned(33000, 0.1, -3200.0), 100.0);
+    CHECK_EQ(codec::to_physical_unsigned(33000, -0.1, 3200.0), -100.0);
+    CHECK_EQ(codec::to_physical_signed(-401, 0.25, 0.0), -100.25);
+    CHECK_EQ(codec::to_physical_signed(-401, -0.25, 0.0), 100.25);
+
+    using Declining = decltype(Inverted::declining);
+    using InvertedJ1939 = decltype(Inverted::inverted_j1939);
+    using Bias = decltype(Inverted::bias);
+    using BigUnsigned = decltype(Inverted::big_unsigned);
+    using BigSigned = decltype(Inverted::big_signed);
+
+    // resolution() is always positive |scale| and constexpr.
+    static_assert(Declining::resolution() == 0.5);
+    static_assert(InvertedJ1939::resolution() == 1.0);
+    static_assert(Bias::resolution() == 0.25);
+    static_assert(BigUnsigned::resolution() == 1.0);
+    static_assert(BigSigned::resolution() == 1.0);
+
+    // Raw ranges narrowed properly for negative scale.
+    static_assert(Declining::raw_min == 10 && Declining::raw_max == 230);
+    static_assert(InvertedJ1939::raw_min == 0 && InvertedJ1939::raw_max == 0xFA);
+    static_assert(Bias::raw_min == -760 && Bias::raw_max == 440);
+
+    // Physical min() <= max() even when scale < 0 (raw_max -> min(), raw_min -> max()).
+    CHECK_EQ((Declining::min)(), 10.0);
+    CHECK_EQ((Declining::max)(), 120.0);
+    CHECK_EQ((InvertedJ1939::min)(), 0.0);
+    CHECK_EQ((InvertedJ1939::max)(), 250.0);
+    CHECK_EQ((Bias::min)(), -100.0);
+    CHECK_EQ((Bias::max)(), 200.0);
+
+    Inverted inv;
+    // Defaults: signals with not_available start NotAvailable, others raw 0.
+    CHECK(inv.declining.state() == SignalState::NotAvailable);
+    CHECK(inv.inverted_j1939.state() == SignalState::NotAvailable);
+    CHECK(inv.bias.state() == SignalState::NotAvailable);
+    CHECK(inv.big_unsigned.state() == SignalState::Valid);
+    CHECK_EQ(inv.big_unsigned.raw(), std::uint64_t{0});
+    CHECK(inv.big_signed.state() == SignalState::Valid);
+    CHECK_EQ(inv.big_signed.raw(), std::int64_t{0});
+
+    // In-range values and exact halves (halves away from zero in raw space).
+    CHECK(inv.declining.set(100.0)); // (100 - 125) / -0.5 = 50
+    CHECK_EQ(inv.declining.raw(), std::uint64_t{50});
+    CHECK(inv.declining.value() == std::optional<double>(100.0));
+    CHECK(inv.declining.set(99.75)); // (99.75 - 125) / -0.5 = 50.5 -> 51
+    CHECK_EQ(inv.declining.raw(), std::uint64_t{51});
+    CHECK(inv.declining.value() == std::optional<double>(99.5));
+
+    CHECK(inv.bias.set(9.875)); // (9.875 - 10) / -0.25 = +0.5 -> +1
+    CHECK_EQ(inv.bias.raw(), std::int64_t{1});
+    CHECK(inv.bias.set(10.125)); // (10.125 - 10) / -0.25 = -0.5 -> -1
+    CHECK_EQ(inv.bias.raw(), std::int64_t{-1});
+    CHECK(inv.bias.set(-100.0));
+    CHECK_EQ(inv.bias.raw(), std::int64_t{440});
+    CHECK(inv.bias.set(200.0));
+    CHECK_EQ(inv.bias.raw(), std::int64_t{-760});
+
+    // Out-of-range clamping: above max() -> raw_min, below min() -> raw_max, +inf -> raw_min, -inf -> raw_max.
+    CHECK(!inv.declining.set(121.0));
+    CHECK_EQ(inv.declining.raw(), std::uint64_t{10});
+    CHECK(inv.declining.value() == std::optional<double>(120.0));
+    CHECK(!inv.declining.set(9.0));
+    CHECK_EQ(inv.declining.raw(), std::uint64_t{230});
+    CHECK(inv.declining.value() == std::optional<double>(10.0));
+    CHECK(!inv.declining.set(std::numeric_limits<double>::infinity()));
+    CHECK_EQ(inv.declining.raw(), std::uint64_t{10});
+    CHECK(!inv.declining.set(-std::numeric_limits<double>::infinity()));
+    CHECK_EQ(inv.declining.raw(), std::uint64_t{230});
+
+    CHECK(!inv.bias.set(250.0));
+    CHECK_EQ(inv.bias.raw(), std::int64_t{-760});
+    CHECK(!inv.bias.set(-150.0));
+    CHECK_EQ(inv.bias.raw(), std::int64_t{440});
+    CHECK(!inv.bias.set(std::numeric_limits<double>::infinity()));
+    CHECK_EQ(inv.bias.raw(), std::int64_t{-760});
+    CHECK(!inv.bias.set(-std::numeric_limits<double>::infinity()));
+    CHECK_EQ(inv.bias.raw(), std::int64_t{440});
+
+    // Special values & OutOfRange on negative-scale signals.
+    inv.declining.set_raw(9);
+    CHECK(inv.declining.state() == SignalState::OutOfRange);
+    inv.declining.set_raw(231);
+    CHECK(inv.declining.state() == SignalState::OutOfRange);
+    inv.declining.set_error();
+    CHECK(inv.declining.state() == SignalState::Error);
+    CHECK_EQ(inv.declining.raw(), std::uint64_t{0xFE});
+    inv.declining.set_raw(0xFB);
+    CHECK(inv.declining.state() == SignalState::Special);
+    CHECK(inv.declining.special() == std::optional<std::string_view>("parameter_specific"));
+    CHECK(!inv.declining.set(std::nan("")));
+    CHECK(inv.declining.state() == SignalState::NotAvailable);
+    CHECK_EQ(inv.declining.raw(), std::uint64_t{0xFF});
+
+    inv.bias.set_error();
+    CHECK(inv.bias.state() == SignalState::Error);
+    CHECK_EQ(inv.bias.raw(), std::int64_t{0x7FE});
+    CHECK(!inv.bias.set(std::nan("")));
+    CHECK(inv.bias.state() == SignalState::NotAvailable);
+    CHECK_EQ(inv.bias.raw(), std::int64_t{0x7FF});
+
+    // 64-bit unsigned & signed ends with negative scale, plus NaN without not_available.
+    CHECK(inv.big_unsigned.set((BigUnsigned::min)())); // -2^64 -> raw_max = UINT64_MAX
+    CHECK_EQ(inv.big_unsigned.raw(), ~std::uint64_t{0});
+    CHECK(!inv.big_unsigned.set(-1e30));
+    CHECK_EQ(inv.big_unsigned.raw(), ~std::uint64_t{0});
+    CHECK(inv.big_unsigned.set(0.0));
+    CHECK_EQ(inv.big_unsigned.raw(), std::uint64_t{0});
+    CHECK(!inv.big_unsigned.set(0.6));
+    CHECK_EQ(inv.big_unsigned.raw(), std::uint64_t{0});
+    CHECK(!inv.big_unsigned.set(std::numeric_limits<double>::infinity()));
+    CHECK_EQ(inv.big_unsigned.raw(), std::uint64_t{0});
+    CHECK(!inv.big_unsigned.set(-std::numeric_limits<double>::infinity()));
+    CHECK_EQ(inv.big_unsigned.raw(), ~std::uint64_t{0});
+    inv.big_unsigned.set_raw(42);
+    CHECK(!inv.big_unsigned.set(std::nan(""))); // no not_available: unchanged
+    CHECK_EQ(inv.big_unsigned.raw(), std::uint64_t{42});
+
+    CHECK(inv.big_signed.set((BigSigned::min)())); // -2^63 -> INT64_MAX
+    CHECK_EQ(inv.big_signed.raw(), (std::numeric_limits<std::int64_t>::max)());
+    CHECK(inv.big_signed.set((BigSigned::max)())); // +2^63 -> INT64_MIN
+    CHECK_EQ(inv.big_signed.raw(), (std::numeric_limits<std::int64_t>::min)());
+    CHECK(!inv.big_signed.set(-1e30));
+    CHECK_EQ(inv.big_signed.raw(), (std::numeric_limits<std::int64_t>::max)());
+    CHECK(!inv.big_signed.set(1e30));
+    CHECK_EQ(inv.big_signed.raw(), (std::numeric_limits<std::int64_t>::min)());
+
+    // Full encode/decode round-trip of negative-scale signals.
+    CHECK(inv.declining.set(55.5));
+    CHECK(inv.inverted_j1939.set(123.0));
+    CHECK(inv.bias.set(-42.75));
+    inv.big_unsigned.set_raw(0x0123456789ABCDEFu);
+    inv.big_signed.set_raw(-9876543210123456LL);
+    const auto decoded = round_trip(inv);
+    CHECK(decoded == inv);
+    CHECK(decoded.declining.value() == std::optional<double>(55.5));
+    CHECK(decoded.inverted_j1939.value() == std::optional<double>(123.0));
+    CHECK(decoded.bias.value() == std::optional<double>(-42.75));
+
+    // Every valid raw value of the small negative-scale signals round-trips through physical value.
+    auto check_physical_round_trip = [](auto& signal) {
+        using S = std::remove_cvref_t<decltype(signal)>;
+        for (auto raw = S::raw_min;; ++raw)
+        {
+            signal.set_raw(raw);
+            const auto physical = signal.value();
+            CHECK(physical.has_value());
+            CHECK_EQ(*physical, S::to_physical(raw));
+            CHECK(*physical >= (S::min)() && *physical <= (S::max)());
+            S other;
+            CHECK(other.set(*physical));
+            CHECK(other.raw() == raw);
+            if (raw == S::raw_max)
+            {
+                break;
+            }
+        }
+    };
+    check_physical_round_trip(inv.declining);
+    check_physical_round_trip(inv.inverted_j1939);
+    check_physical_round_trip(inv.bias);
+}
+
+TEST_CASE(negative_scale_64bit_clamping_at_extremes)
+{
+    using BigUnsigned = decltype(Inverted::big_unsigned);
+    using BigSigned = decltype(Inverted::big_signed);
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    constexpr double kMaxDouble = (std::numeric_limits<double>::max)();
+
+    Inverted inv;
+
+    // 64-bit unsigned negative scale: +extreme -> raw_min (0), -extreme -> raw_max (UINT64_MAX).
+    for (const double high_phys : {1e30, kMaxDouble, kInf})
+    {
+        inv.big_unsigned.set_raw(12345);
+        CHECK(!inv.big_unsigned.set(high_phys));
+        CHECK_EQ(inv.big_unsigned.raw(), BigUnsigned::raw_min);
+        CHECK(inv.big_unsigned.valid());
+    }
+    for (const double low_phys : {-1e30, -kMaxDouble, -kInf})
+    {
+        inv.big_unsigned.set_raw(12345);
+        CHECK(!inv.big_unsigned.set(low_phys));
+        CHECK_EQ(inv.big_unsigned.raw(), BigUnsigned::raw_max);
+        CHECK(inv.big_unsigned.valid());
+    }
+
+    // 64-bit signed negative scale: +extreme -> raw_min (INT64_MIN), -extreme -> raw_max (INT64_MAX).
+    for (const double high_phys : {1e30, kMaxDouble, kInf})
+    {
+        inv.big_signed.set_raw(12345);
+        CHECK(!inv.big_signed.set(high_phys));
+        CHECK_EQ(inv.big_signed.raw(), BigSigned::raw_min);
+        CHECK(inv.big_signed.valid());
+    }
+    for (const double low_phys : {-1e30, -kMaxDouble, -kInf})
+    {
+        inv.big_signed.set_raw(-12345);
+        CHECK(!inv.big_signed.set(low_phys));
+        CHECK_EQ(inv.big_signed.raw(), BigSigned::raw_max);
+        CHECK(inv.big_signed.valid());
+    }
 }

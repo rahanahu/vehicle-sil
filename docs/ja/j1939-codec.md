@@ -125,8 +125,8 @@ messages:
 | `start_bit`、`length` | 位置と長さ（1〜64 ビット。下の「ビットの位置」） |
 | `byte_order` | `little`（既定）か `big` |
 | `signed` | `true` で 2 の補数（既定 `false`） |
-| `scale`、`offset` | 物理値 = raw × `scale` + `offset`（既定 1 と 0、`scale` は正の数）。数のほかに `"1/8"`、`"1e-3"` のような文字列も書ける |
-| `min`、`max` | 物理値の有効範囲。raw の有効範囲は、この範囲に入る raw 値（`min` に当たる raw の端は切り上げ、`max` に当たる端は切り捨て）に狭まる |
+| `scale`、`offset` | 物理値 = raw × `scale` + `offset`（既定 1 と 0、`scale` は 0 以外の有限値で負の数も可）。数のほかに `"1/8"`、`"-1/8"`、`"1e-3"` のような文字列も書ける |
+| `min`、`max` | 物理値の有効範囲。raw の有効範囲は、物理値が `[min, max]` の内側に収まる raw 値に狭まる（`scale < 0` のときは `min` が raw の上限、`max` が raw の下限を狭める） |
 | `unit` | 単位（文字列） |
 | `indicators` | この信号の、特別な値のプロファイル（既定はメッセージの `indicators`）。下の「特別な値」 |
 | `special_values` | この信号だけの特別な値（名前と値。書き方はプロファイルの `values` と同じ）。継承したプロファイルを置き換える |
@@ -404,7 +404,7 @@ struct EngineStatus
 | `set_not_available()`、`set_error()` | `set_special("not_available")`、`set_special("error")`（その送信する値を書く）。その特別な値がない信号ではコンパイルエラー |
 | `has_special(name)`、`specials` | 名前の特別な値があるか（constexpr）、特別な値の定義の配列（`SpecialValue`: `name`、`first`、`last`、`send`） |
 | `enumerator_names` | 定義順の `codec::Enumerator`（`name`、`value`）の constexpr 配列（`EnumSignal` と `Signals::<信号>::enumerator_names`。`enumerator_names` のない手書き `Spec` では空） |
-| `min()`、`max()`、`resolution()`、`to_physical(raw)` | 有効な物理値の範囲、raw 1 あたりの物理値、raw から物理値（`Signal` だけ。`resolution()` は constexpr） |
+| `min()`、`max()`、`resolution()`、`to_physical(raw)` | 有効な物理値の範囲（`scale < 0` でも `min() <= max()`）、raw 1 あたりの変化幅 `|scale|`（正の値）、raw から物理値（`Signal` だけ。`resolution()` は constexpr） |
 | `raw_min`、`raw_max`、`lowest_raw()`、`highest_raw()` | 有効な raw 値の範囲（`EnumSignal` では最小と最大の列挙子）と、ビットに入る raw 値の範囲 |
 | `layout`、`name`、`unit`、`spn` | 定義（constexpr） |
 
