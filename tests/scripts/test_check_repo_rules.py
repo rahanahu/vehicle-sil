@@ -98,14 +98,16 @@ class TestCheckRepoRules(unittest.TestCase):
             self.assertEqual(run_check(root).returncode, 0)
 
     def test_tests_cmake_isolation_single_multiline_and_elseif(self) -> None:
-        for snippet in (
-            "if(TARGET area_a_tests)\nendif()\n",
-            "if(TARGET vehicle_sil_launch AND\n   TARGET area_a_tests)\nendif()\n",
-            "if(WIN32)\nelseif(TARGET area_a_tests)\nendif()\n",
+        for area_a, snippet in (
+            ("add_executable(area_a_tests main.cpp)\n", "if(TARGET area_a_tests)\nendif()\n"),
+            ("add_executable(area_a_tests main.cpp)\n", "if(TARGET vehicle_sil_launch AND\n   TARGET area_a_tests)\nendif()\n"),
+            ("add_executable(area_a_tests main.cpp)\n", "if(TARGET\n   area_a_tests)\nendif()\n"),
+            ("add_executable(area_a_tests main.cpp)\n", "if(WIN32)\nelseif(TARGET area_a_tests)\nendif()\n"),
+            ("vehicle_sil_add_harness_tests(area_a_tests PREFIX a SOURCES main.cpp)\n", "if(TARGET area_a_tests)\nendif()\n"),
         ):
             with self.subTest(snippet=snippet), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                write_file(root, "tests/area_a/CMakeLists.txt", "add_executable(area_a_tests main.cpp)\n")
+                write_file(root, "tests/area_a/CMakeLists.txt", area_a)
                 write_file(root, "tests/area_b/CMakeLists.txt", snippet)
                 proc = run_check(root)
                 self.assertEqual(proc.returncode, 1, snippet)
@@ -117,9 +119,14 @@ class TestCheckRepoRules(unittest.TestCase):
             ("python/vehicle_sil_control/timeline.py", "try:\n    import grpc\nexcept ImportError:\n    pass\n"),
             ("python/vehicle_sil_control/timeline.py", "if True:\n    import requests\n"),
             ("python/vehicle_sil_control/__main__.py", "import grpc\n"),
+            ("python/vehicle_sil_control/_native_can_log.py", "from . import client\n"),
+            ("python/vehicle_sil_control/timeline.py", "from .client import Control\n"),
+            ("python/vehicle_sil_control/can_log.py", "from vehicle_sil_control.client import Control\n"),
+            ("python/vehicle_sil_control/serve.py", "import vehicle_sil_control.grpc_helpers\n"),
         ):
             with self.subTest(rel=rel, code=code), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
+                write_file(root, "python/vehicle_sil_control/client.py", "class Control: pass\n")
                 write_file(root, rel, code)
                 proc = run_check(root)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)

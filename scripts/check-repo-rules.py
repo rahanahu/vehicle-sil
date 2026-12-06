@@ -243,37 +243,41 @@ def check_docs_no_local_links(root: Path) -> list[str]:
 
 
 def _iter_cmake_if_expressions(text: str) -> list[tuple[int, str]]:
-    """Return (lineno, fragment) for lines inside if(...) or elseif(...) expressions (comments stripped)."""
+    """Return (start_lineno, full_expr) for balanced if(...) or elseif(...) expressions (comments stripped)."""
     results: list[tuple[int, str]] = []
     if_start = re.compile(r"\b(?:else)?if\s*\(", re.IGNORECASE)
     depth = 0
+    start_line = 0
+    buf: list[str] = []
     for lineno, raw_line in enumerate(text.splitlines(), 1):
         line = raw_line.split("#", 1)[0]
-        if depth == 0:
-            m = if_start.search(line)
-            if not m:
-                continue
-            segment = line[m.start() :]
-        else:
-            segment = line
-        # Track parenthesis balance across multi-line if(...) / elseif(...)
-        buf: list[str] = []
-        started = depth > 0
-        for ch in segment:
+        pos = 0
+        while pos < len(line):
+            if depth == 0:
+                m = if_start.search(line, pos)
+                if not m:
+                    break
+                start_line = lineno
+                buf = []
+                # Start right at the opening '(' of if( / elseif(
+                pos = m.end() - 1
+            ch = line[pos]
             if ch == "(":
                 depth += 1
-                started = True
                 buf.append(ch)
             elif ch == ")":
-                if started:
-                    buf.append(ch)
-                    depth = max(0, depth - 1)
-                    if depth == 0:
-                        break
-            elif started:
                 buf.append(ch)
-        if buf:
-            results.append((lineno, "".join(buf)))
+                depth = max(0, depth - 1)
+                if depth == 0:
+                    results.append((start_line, "".join(buf)))
+                    buf = []
+            else:
+                buf.append(ch)
+            pos += 1
+        if depth > 0:
+            buf.append("\n")
+    if buf:
+        results.append((start_line, "".join(buf)))
     return results
 
 
@@ -283,10 +287,14 @@ def check_tests_cmake_isolation(root: Path) -> list[str]:
         return []
     area_targets: dict[str, set[str]] = {}
     cmake_files = sorted(tests_dir.glob("*/CMakeLists.txt"))
-    def_re = re.compile(r"\b(?:add_executable|add_library)\s*\(\s*([A-Za-z0-9_.-]+)")
+    def_re = re.compile(
+        r"\b(?:add_executable|add_library|vehicle_sil_add_harness_tests|vehicle_sil_add_j1939_codec)\s*\(\s*([A-Za-z0-9_.-]+)"
+    )
     for path in cmake_files:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        area_targets[path.parent.name] = set(def_re.findall(text))
+        stripped_text = "\n".join(
+            ln.split("#", 1)[0] for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()
+        )
+        area_targets[path.parent.name] = set(def_re.findall(stripped_text))
     problems: list[str] = []
     target_re = re.compile(r"\bTARGET\s+([A-Za-z0-9_.-]+)")
     for path in cmake_files:
@@ -345,6 +353,8 @@ def check_control_stdlib(root: Path) -> list[str]:
     pkg_dir = root / "python" / "vehicle_sil_control"
     if not pkg_dir.is_dir():
         return []
+    stdlib_stems = {Path(m).stem for m in CONTROL_STDLIB_MODULES}
+    non_stdlib_stems = {p.stem for p in pkg_dir.glob("*.py") if p.stem not in stdlib_stems}
     problems: list[str] = []
     for name in CONTROL_STDLIB_MODULES:
         path = pkg_dir / name
@@ -359,17 +369,53 @@ def check_control_stdlib(root: Path) -> list[str]:
         for node in _iter_module_load_imports(tree.body):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    top = alias.name.split(".")[0]
-                    if top not in sys.stdlib_module_names and top != "vehicle_sil_control":
+                    parts = alias.name.split(".")
+                    top = parts[0]
+                    if top == "vehicle_sil_control":
+                        if len(parts) > 1 and parts[1] not in stdlib_stems:
+                            problems.append(
+                                f"{rel}:{node.lineno}: control-stdlib: top-level import of non-stdlib submodule {alias.name!r}"
+                            )
+                    elif top not in sys.stdlib_module_names:
                         problems.append(
                             f"{rel}:{node.lineno}: control-stdlib: top-level non-stdlib import {top!r}"
                         )
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                top = node.module.split(".")[0]
-                if top not in sys.stdlib_module_names and top != "vehicle_sil_control":
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 1:
                     problems.append(
-                        f"{rel}:{node.lineno}: control-stdlib: top-level non-stdlib import {top!r}"
+                        f"{rel}:{node.lineno}: control-stdlib: unsupported relative import level {node.level}"
                     )
+                elif node.level == 1:
+                    if node.module:
+                        sub = node.module.split(".")[0]
+                        if sub not in stdlib_stems:
+                            problems.append(
+                                f"{rel}:{node.lineno}: control-stdlib: top-level relative import from non-stdlib submodule {node.module!r}"
+                            )
+                    else:
+                        for alias in node.names:
+                            if alias.name == "*" or alias.name not in stdlib_stems:
+                                problems.append(
+                                    f"{rel}:{node.lineno}: control-stdlib: top-level relative import of non-stdlib submodule {alias.name!r}"
+                                )
+                elif node.module:
+                    parts = node.module.split(".")
+                    top = parts[0]
+                    if top == "vehicle_sil_control":
+                        if len(parts) > 1 and parts[1] not in stdlib_stems:
+                            problems.append(
+                                f"{rel}:{node.lineno}: control-stdlib: top-level import from non-stdlib submodule {node.module!r}"
+                            )
+                        elif len(parts) == 1:
+                            for alias in node.names:
+                                if alias.name == "*" or alias.name in non_stdlib_stems:
+                                    problems.append(
+                                        f"{rel}:{node.lineno}: control-stdlib: top-level import of non-stdlib submodule {alias.name!r}"
+                                    )
+                    elif top not in sys.stdlib_module_names:
+                        problems.append(
+                            f"{rel}:{node.lineno}: control-stdlib: top-level non-stdlib import {top!r}"
+                        )
     return problems
 
 
@@ -470,6 +516,8 @@ def run_all(root: Path) -> list[str]:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(
         prog="scripts/check-repo-rules.py",
         description="Check mechanical repository rules (AGENTS.md size budget, challenger sync, CLAUDE.md pointer, "

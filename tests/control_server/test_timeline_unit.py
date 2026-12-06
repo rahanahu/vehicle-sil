@@ -2315,6 +2315,23 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             sig = inspect.signature(fn)
             self.assertIsNot(sig.return_annotation, inspect.Signature.empty, f"{fn.__name__} missing return annotation")
 
+        for cls in (Timeline, TimelineError):
+            self.assertTrue(cls.__doc__, f"{cls.__name__} missing class docstring")
+            for name, member in vars(cls).items():
+                if name.startswith("_"):
+                    continue
+                if isinstance(member, property):
+                    self.assertTrue(member.fget and member.fget.__doc__, f"{cls.__name__}.{name} missing docstring")
+                elif isinstance(member, (classmethod, staticmethod)):
+                    func = member.__func__
+                    self.assertTrue(func.__doc__, f"{cls.__name__}.{name} missing docstring")
+                    sig = inspect.signature(func)
+                    self.assertIsNot(sig.return_annotation, inspect.Signature.empty, f"{cls.__name__}.{name} missing return annotation")
+                elif callable(member):
+                    self.assertTrue(member.__doc__, f"{cls.__name__}.{name} missing docstring")
+                    sig = inspect.signature(member)
+                    self.assertIsNot(sig.return_annotation, inspect.Signature.empty, f"{cls.__name__}.{name} missing return annotation")
+
     def test_is_wall_clock_variable_requires_participant_prefix(self) -> None:
         from vehicle_sil_control import timeline
 
@@ -2336,23 +2353,6 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             self.assertFalse(timeline.is_wall_clock_variable(non_wall), non_wall)
         with self.assertRaises(TypeError):
             timeline.is_wall_clock_variable(123)  # type: ignore[arg-type]
-
-        for cls in (Timeline, TimelineError):
-            self.assertTrue(cls.__doc__, f"{cls.__name__} missing class docstring")
-            for name, member in vars(cls).items():
-                if name.startswith("_"):
-                    continue
-                if isinstance(member, property):
-                    self.assertTrue(member.fget and member.fget.__doc__, f"{cls.__name__}.{name} missing docstring")
-                elif isinstance(member, (classmethod, staticmethod)):
-                    func = member.__func__
-                    self.assertTrue(func.__doc__, f"{cls.__name__}.{name} missing docstring")
-                    sig = inspect.signature(func)
-                    self.assertIsNot(sig.return_annotation, inspect.Signature.empty, f"{cls.__name__}.{name} missing return annotation")
-                elif callable(member):
-                    self.assertTrue(member.__doc__, f"{cls.__name__}.{name} missing docstring")
-                    sig = inspect.signature(member)
-                    self.assertIsNot(sig.return_annotation, inspect.Signature.empty, f"{cls.__name__}.{name} missing return annotation")
 
 
 if __name__ == "__main__":
