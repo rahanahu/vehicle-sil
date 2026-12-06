@@ -49,6 +49,7 @@ CONTROL_STDLIB_MODULES = (
     "__init__.py",
     "__main__.py",
     "_native_can_log.py",
+    "can_export.py",
     "can_log.py",
     "sim_time.py",
     "check.py",

@@ -122,6 +122,7 @@ class TestCheckRepoRules(unittest.TestCase):
             ("python/vehicle_sil_control/_native_can_log.py", "from . import client\n"),
             ("python/vehicle_sil_control/timeline.py", "from .client import Control\n"),
             ("python/vehicle_sil_control/can_log.py", "from vehicle_sil_control.client import Control\n"),
+            ("python/vehicle_sil_control/can_export.py", "from . import client\n"),
             ("python/vehicle_sil_control/serve.py", "import vehicle_sil_control.grpc_helpers\n"),
         ):
             with self.subTest(rel=rel, code=code), tempfile.TemporaryDirectory() as tmp:

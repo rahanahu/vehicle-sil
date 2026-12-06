@@ -276,7 +276,8 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             return False
         return all([
             s.run([python, "-S", "-c",
-                   "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, vehicle_sil_control._native_can_log; "
+                   "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, "
+                   "vehicle_sil_control.can_export, vehicle_sil_control._native_can_log; "
                    "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
                    "Timeline, TimelineError, decode_j1939_id, diff_timelines, "
                    "SimTime, ms, ns, s, check_config, CheckResult; "
@@ -292,6 +293,8 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             s.run([python, "-m", "unittest", "-v", "test_timeline_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-S", "-m", "vehicle_sil_control", "--help"]),
             s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "--help"]),
+            s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "export", "--help"]),
+            s.run([python, "-S", "examples/can_export/export_tsv.py", "--help"]),
             s.run([python, "-m", "py_compile", "examples/launch_control/write_and_read.py"]),
             s.run([python, "examples/launch_control/write_before_start.py", "--help"]),
             s.run([python, "examples/launch_control/pause_and_step.py", "--help"]),

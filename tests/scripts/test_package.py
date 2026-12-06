@@ -1159,6 +1159,10 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                     with zipfile.ZipFile(self.dir / "dist-win" / f"{top}.zip") as zf:
                         self.assertIn(f"{top}/bin/vehicle_sil_can_bus_simulator.exe", zf.namelist())
                         self.assertIn(
+                            f"{top}/python/vehicle_sil_control/can_export.py",
+                            zf.namelist(),
+                        )
+                        self.assertIn(
                             f"{top}/python/vehicle_sil_control/_native/vehicle_sil_can_log_c.dll",
                             zf.namelist(),
                         )
@@ -1185,6 +1189,10 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                     )
                     with tarfile.open(self.dir / "dist-linux" / f"{top}.tar.gz", "r:gz") as tf:
                         self.assertIn(f"{top}/bin/vehicle_sil_can_bus_simulator", tf.getnames())
+                        self.assertIn(
+                            f"{top}/python/vehicle_sil_control/can_export.py",
+                            tf.getnames(),
+                        )
                         self.assertIn(
                             f"{top}/python/vehicle_sil_control/_native/libvehicle_sil_can_log_c.so",
                             tf.getnames(),

@@ -27,6 +27,7 @@
 | Python から値を書き込み、時間を進めて、読む（最短） | [launch_control](launch_control) | `write_and_read.py` |
 | 動いているシミュレーションを止めて、時刻を指定して書き込む | [launch_control](launch_control) | `pause_and_step.py` |
 | 1 つの常駐ランチャーで順に複数のシミュレーションを実行する（`Serve`、`RunHandle`） | [launch_control](launch_control) | `serve_runs.py` |
+| `.canlog` / `.timeline.json` から指定バス・時刻範囲を独自 TSV 形式へ書き出す（`CanFrameWriter`、`python -S` 対応） | [can_export](can_export) | `export_tsv.py` |
 | ブラウザの GUI のサーバーを、画面を使わずに呼び出す | [gui_client](gui_client) | `run.mjs`、`time-and-stop.mjs`、`run-with-library.mjs`、`variables.mjs`（素の JavaScript） |
 | ブラウザの GUI に、自分の画面を作る | [gui_starter](gui_starter) | 部品を並べた HTML と短いスクリプト（ビルドなし） |
 | 層を自分で組み立てる（バス、ホスト、ドライバー、ネットワーク） | [low_level](low_level) | `vehicle_sil_low_level` |
@@ -131,6 +132,10 @@ EtherType の既定（0x88B5）と MAC アドレス（ローカル管理のア�
 どれも、`VEHICLE_SIL_BUILD_CONTROL_SERVER=ON` のビルドと、gRPC のある Python が必要です（[docs/control-api.md](../docs/ja/control-api.md) の「Python」）。
 
 ECU を自分で起動する（デバッガーから動かすなど）ときも、その participant を `manual` にして同じランチャーに接続します（[docs/simulation-config.md](../docs/ja/simulation-config.md) の「participant を自分で起動する」）。
+
+### can_export
+
+`vehicle_sil_control.can_export`（`CanFrameWriter` と `export_can_log()`）の上で独自のオフライン CAN ログ書き出しツールを書くときの例です。`export_tsv.py` は Python 標準ライブラリだけで動作し（`python -S` 対応、gRPC 依存なし。`.canlog` 読み込み時に `vehicle_sil_can_log_c` を遅延読込）、指定したバス（`--network`）と時刻範囲（`--from-ms`、`--to-ms`）を独自 TSV 形式へ書き出して 3 軸の `ExportReport`（`--json`）を出力します。詳細は [CAN ログを書き出す（`can_export`）](../docs/ja/control-api.md#can-ログを書き出すcan_export) にあります。
 
 ### gui_client
 

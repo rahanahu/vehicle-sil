@@ -33,6 +33,12 @@ if("${VEHICLE_SIL_SANITIZERS}" STREQUAL "")
     set_tests_properties(can_log.timeline_python_unit PROPERTIES
       LABELS "unit;can_log;python" TIMEOUT 60
       ENVIRONMENT "${_can_log_py_env}")
+    add_test(NAME can_log.export_python_unit
+             COMMAND "${_can_log_python}" -S -m unittest -v test_can_export_unit
+             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/can_log")
+    set_tests_properties(can_log.export_python_unit PROPERTIES
+      LABELS "unit;can_log;python" TIMEOUT 60
+      ENVIRONMENT "${_can_log_py_env}")
   endif()
 endif()
 
