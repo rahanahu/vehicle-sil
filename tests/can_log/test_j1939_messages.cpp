@@ -794,3 +794,499 @@ TEST_CASE(j1939_pgn_prefix_rules_run_isolation_and_c_abi_v4_concurrency)
     vsl_can_log_reader_destroy(rA);
     vsl_can_log_reader_destroy(rB);
 }
+
+// 7. Regression for B1: bounded scan_limit_chunks (default 64 & 1) forward/backward monotonicity,
+//    53-bit JS-safe cursors (never UINT64_MAX), equal-timestamp chunk splits, and active RTS/CTS.
+TEST_CASE(j1939_bounded_scan_limit_pagination_monotonicity_and_active_rts_preservation)
+{
+    constexpr std::uint64_t kJsMaxSafe = (std::uint64_t{1} << 53) - 1u;
+
+    auto assert_full_pagination = [&](const CanRingLog& ring, std::uint32_t limit, std::uint32_t scan_limit,
+                                      CanScanDirection dir) {
+        CanJ1939MessagesRequest gt_req;
+        gt_req.allow_unbounded = true;
+        gt_req.limit = 10000;
+        gt_req.scan_limit_chunks = 0;
+        const auto gt = query_j1939_messages(ring, gt_req);
+
+        J1939IndexCache cache;
+        std::vector<CanJ1939Message> paged;
+        std::optional<std::int64_t> cur_at;
+        std::optional<std::uint64_t> cur_seq;
+
+        int hops = 0;
+        while (true)
+        {
+            ++hops;
+            CHECK(hops <= 500);
+            CanJ1939MessagesRequest req;
+            req.direction = dir;
+            req.limit = limit;
+            req.scan_limit_chunks = scan_limit;
+            if (dir == CanScanDirection::Forward)
+            {
+                req.after_at_ns = cur_at;
+                req.after_seq = cur_seq;
+            }
+            else
+            {
+                req.before_at_ns = cur_at;
+                req.before_seq = cur_seq;
+            }
+            const auto page = query_j1939_messages(ring, req, &cache);
+            if (dir == CanScanDirection::Forward)
+            {
+                paged.insert(paged.end(), page.items.begin(), page.items.end());
+            }
+            else
+            {
+                paged.insert(paged.begin(), page.items.begin(), page.items.end());
+            }
+            if (!page.has_more)
+            {
+                break;
+            }
+            CHECK(page.cursor_at_ns.has_value());
+            CHECK(page.cursor_seq.has_value());
+            CHECK(*page.cursor_seq <= kJsMaxSafe);
+            if (cur_at.has_value() && cur_seq.has_value())
+            {
+                if (dir == CanScanDirection::Forward)
+                {
+                    CHECK((*page.cursor_at_ns > *cur_at) ||
+                          (*page.cursor_at_ns == *cur_at && *page.cursor_seq > *cur_seq));
+                }
+                else
+                {
+                    CHECK((*page.cursor_at_ns < *cur_at) ||
+                          (*page.cursor_at_ns == *cur_at && *page.cursor_seq < *cur_seq));
+                }
+            }
+            cur_at = page.cursor_at_ns;
+            cur_seq = page.cursor_seq;
+        }
+
+        CHECK_EQ(paged.size(), gt.items.size());
+        for (std::size_t i = 0; i < gt.items.size(); ++i)
+        {
+            CHECK_EQ(paged[i].first_seq, gt.items[i].first_seq);
+            CHECK_EQ(paged[i].at_ns, gt.items[i].at_ns);
+            CHECK(paged[i].status == gt.items[i].status);
+            CHECK(paged[i].data == gt.items[i].data);
+        }
+    };
+
+    // Part A: Dense 80-chunk log (800 single frames + 20B BAM inside < 1500 ms), default scan_limit=64.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 2 * 1024 * 1024;
+        opts.chunk_target_bytes = kMinCanChunkTargetBytes; // 256 B -> ~80+ chunks
+        CanRingLog ring({"CAN0"}, opts);
+
+        std::vector<std::uint8_t> p20(20);
+        for (std::size_t i = 0; i < 20; ++i)
+        {
+            p20[i] = static_cast<std::uint8_t>(0x10 + i);
+        }
+        const std::array<std::uint8_t, 8> sf{1, 2, 3, 4, 5, 6, 7, 8};
+        for (int i = 0; i < 800; ++i)
+        {
+            ring.append(ms(1 + i), 0, j1939_id(6, 0xF004, 0x00, static_cast<std::uint8_t>(0x10 + (i % 5))), true,
+                        false, false, 8, sf);
+            if (i == 400)
+            {
+                ring.append(ms(401), 0, 0x1CECFF21u, true, false, false, 8, make_bam_cm(20, 3, 0xFECA));
+                ring.append(ms(402), 0, 0x1CEBFF21u, true, false, false, 8, make_dt(1, p20));
+                ring.append(ms(403), 0, 0x1CEBFF21u, true, false, false, 8, make_dt(2, p20));
+                ring.append(ms(404), 0, 0x1CEBFF21u, true, false, false, 8, make_dt(3, p20));
+            }
+        }
+        ring.close();
+        CHECK(ring.summary().retention.chunk_count > 64u);
+
+        assert_full_pagination(ring, 50, kDefaultCanScanLimitChunks, CanScanDirection::Backward);
+        assert_full_pagination(ring, 50, kDefaultCanScanLimitChunks, CanScanDirection::Forward);
+    }
+
+    // Part B: scan_limit_chunks=1 across multi-chunk RTS/CTS + intervening single frames + equal-timestamp split.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 2 * 1024 * 1024;
+        opts.chunk_target_bytes = kMinCanChunkTargetBytes;
+        CanRingLog ring({"CAN0"}, opts);
+
+        std::vector<std::uint8_t> p20(20, 0x5Au);
+        const std::array<std::uint8_t, 8> sf{9, 8, 7, 6, 5, 4, 3, 2};
+
+        ring.append(ms(10), 0, j1939_id(7, 0xEC00, 0x20, 0x10), true, false, false, 8,
+                    make_rts_cm(20, 3, 3, 0xEF00));
+        ring.append(ms(11), 0, j1939_id(7, 0xEC00, 0x10, 0x20), true, false, false, 8, make_cts_cm(3, 1, 0xEF00));
+        ring.append(ms(12), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(1, p20));
+        ring.append(ms(13), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(2, p20));
+        ring.append(ms(14), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(3, p20));
+        // Intervening single frames at 15..49ms (including equal-timestamp cluster at 30ms spanning chunks!)
+        for (int i = 0; i < 15; ++i)
+        {
+            ring.append(ms(15 + i), 0, j1939_id(6, 0xF004, 0x00, 0x33), true, false, false, 8, sf);
+        }
+        for (int i = 0; i < 15; ++i)
+        {
+            ring.append(ms(30), 0, j1939_id(6, 0xF005, 0x00, 0x34), true, false, false, 8, sf);
+        }
+        for (int i = 0; i < 10; ++i)
+        {
+            ring.append(ms(40 + i), 0, j1939_id(6, 0xF004, 0x00, 0x35), true, false, false, 8, sf);
+        }
+        // EOMA arrives in a later chunk at 50ms while SniffedTransfer::time is 14ms!
+        ring.append(ms(50), 0, j1939_id(7, 0xEC00, 0x10, 0x20), true, false, false, 8, make_eoma_cm(20, 3, 0xEF00));
+        ring.close();
+        CHECK(ring.summary().retention.chunk_count >= 4u);
+
+        assert_full_pagination(ring, 500, 1, CanScanDirection::Forward);
+        assert_full_pagination(ring, 500, 1, CanScanDirection::Backward);
+        assert_full_pagination(ring, 3, 1, CanScanDirection::Forward);
+        assert_full_pagination(ring, 3, 1, CanScanDirection::Backward);
+    }
+}
+
+// 8. Regression for B2: dynamic TP continuation past `to_ns`/`before_at_ns` for multi-second
+//    CTS(0)-held RTS/CTS, quiet-gap orphan expiration, and silence-gap `[from_ns, to_ns]` windows.
+TEST_CASE(j1939_dynamic_tp_continuation_cts_hold_and_silence_gap_window)
+{
+    std::vector<std::uint8_t> p20(20);
+    for (std::size_t i = 0; i < 20; ++i)
+    {
+        p20[i] = static_cast<std::uint8_t>(0x30 + i);
+    }
+    const std::array<std::uint8_t, 8> sf{1, 2, 3, 4, 5, 6, 7, 8};
+
+    // Part A: Multi-second CTS(0)-held RTS/CTS (last DT at 100ms, CTS(0) at 1000ms, EOMA at 1800ms > 150ms + 1500ms).
+    {
+        CanRingOptions opts;
+        opts.chunk_target_bytes = kMinCanChunkTargetBytes;
+        CanRingLog ring({"CAN0"}, opts);
+
+        const auto s_rts = ring.append(ms(10), 0, j1939_id(7, 0xEC00, 0x20, 0x10), true, false, false, 8,
+                                       make_rts_cm(20, 3, 3, 0xEF00));
+        ring.append(ms(20), 0, j1939_id(7, 0xEC00, 0x10, 0x20), true, false, false, 8, make_cts_cm(3, 1, 0xEF00));
+        ring.append(ms(40), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(1, p20));
+        ring.append(ms(70), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(2, p20));
+        ring.append(ms(100), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(3, p20));
+        // Push filler frames to seal chunks cleanly before CTS(0) at 1000ms and EOMA at 1800ms.
+        for (int i = 0; i < 12; ++i)
+        {
+            ring.append(ms(200 + i), 0, j1939_id(6, 0xF004, 0x00, 0x55), true, false, false, 8, sf);
+        }
+        ring.append(ms(1000), 0, j1939_id(7, 0xEC00, 0x10, 0x20), true, false, false, 8, make_cts_cm(0, 0, 0xEF00));
+        for (int i = 0; i < 12; ++i)
+        {
+            ring.append(ms(1100 + i), 0, j1939_id(6, 0xF004, 0x00, 0x55), true, false, false, 8, sf);
+        }
+        ring.append(ms(1800), 0, j1939_id(7, 0xEC00, 0x10, 0x20), true, false, false, 8, make_eoma_cm(20, 3, 0xEF00));
+        ring.close();
+
+        for (const auto dir : {CanScanDirection::Forward, CanScanDirection::Backward})
+        {
+            CanJ1939MessagesRequest req;
+            req.direction = dir;
+            req.filter.to_ns = 150'000'000LL;
+            const auto res = query_j1939_messages(ring, req);
+            CHECK_EQ(res.items.size(), 1u);
+            CHECK_EQ(res.items[0].first_seq, s_rts);
+            CHECK(res.items[0].status == CanJ1939MessageStatus::Complete);
+            CHECK_EQ(res.items[0].at_ns, 100'000'000LL);
+            CHECK(res.items[0].ack_at_ns == std::optional<std::int64_t>{1'800'000'000LL});
+            CHECK(res.items[0].data == p20);
+        }
+    }
+
+    // Part B: Orphan DT at 10ms followed by next chunk at 2000ms -> to_ns=50ms still returns the Orphan.
+    // Part C: Active BAM at 15ms followed by next chunk at 2000ms -> [from_ns=700ms, to_ns=800ms] returns TimedOut@765ms!
+    {
+        CanRingOptions opts;
+        opts.chunk_target_bytes = kMinCanChunkTargetBytes;
+        CanRingLog ring({"CAN0"}, opts);
+
+        const auto s_orp = ring.append(ms(10), 0, j1939_id(7, 0xEB00, 0x20, 0x41), true, false, false, 8,
+                                       make_dt(1, p20));
+        const auto s_bam = ring.append(ms(15), 0, 0x1CECFF21u, true, false, false, 8, make_bam_cm(20, 3, 0xFECA));
+        for (int i = 0; i < 12; ++i)
+        {
+            ring.append(ms(20 + i), 0, j1939_id(6, 0xF004, 0x00, 0x55), true, false, false, 8, sf);
+        }
+        // Jump > 1500ms to 2000ms in next chunk.
+        ring.append(ms(2000), 0, j1939_id(6, 0xF004, 0x00, 0x55), true, false, false, 8, sf);
+        ring.close();
+
+        for (const auto dir : {CanScanDirection::Forward, CanScanDirection::Backward})
+        {
+            CanJ1939MessagesRequest req_orp;
+            req_orp.direction = dir;
+            req_orp.filter.to_ns = 50'000'000LL;
+            req_orp.filter.sas = {0x41};
+            const auto res_orp = query_j1939_messages(ring, req_orp);
+            CHECK_EQ(res_orp.items.size(), 1u);
+            CHECK_EQ(res_orp.items[0].first_seq, s_orp);
+            CHECK(res_orp.items[0].status == CanJ1939MessageStatus::Orphan);
+
+            CanJ1939MessagesRequest req_gap;
+            req_gap.direction = dir;
+            req_gap.filter.from_ns = 700'000'000LL;
+            req_gap.filter.to_ns = 800'000'000LL;
+            const auto res_gap = query_j1939_messages(ring, req_gap);
+            CHECK_EQ(res_gap.items.size(), 1u);
+            CHECK_EQ(res_gap.items[0].first_seq, s_bam);
+            CHECK(res_gap.items[0].status == CanJ1939MessageStatus::TimedOut);
+            CHECK_EQ(res_gap.items[0].at_ns, 765'000'000LL);
+        }
+    }
+}
+
+// 9. Regression for B3 (#10.5): multi-bus silent clock advancement at chunk exit (EOF + Backward->Forward->Detail).
+TEST_CASE(j1939_multibus_silent_clock_eof_and_backward_to_forward_cache_parity)
+{
+    const std::array<std::uint8_t, 8> sf{1, 2, 3, 4, 5, 6, 7, 8};
+
+    // Part A: CAN1 starts BAM at 1ms and goes silent while CAN2 runs to 811ms -> EOF TimedOut (751ms), NOT InProgress!
+    {
+        CanRingLog ring({"CAN1", "CAN2"});
+        const auto s_bam = ring.append(ms(1), 0, 0x1CECFF21u, true, false, false, 8, make_bam_cm(20, 3, 0xFECA));
+        ring.append(ms(811), 1, j1939_id(6, 0xF004, 0x00, 0x05), true, false, false, 8, sf);
+        ring.close();
+
+        CanJ1939MessagesRequest req;
+        req.filter.can_networks = {"CAN1"};
+        const auto res = query_j1939_messages(ring, req);
+        CHECK_EQ(res.items.size(), 1u);
+        CHECK_EQ(res.items[0].first_seq, s_bam);
+        CHECK(res.items[0].status == CanJ1939MessageStatus::TimedOut);
+        CHECK_EQ(res.items[0].at_ns, 751'000'000LL);
+    }
+
+    // Part B: CAN1 silent during chunk 1 (CAN2 runs to 900ms), CAN1 resumes in chunk 2 (1000ms).
+    // Backward tail first -> Forward -> Detail on shared cache MUST match cold Forward identically!
+    {
+        CanRingOptions opts;
+        opts.chunk_target_bytes = kMinCanChunkTargetBytes;
+        CanRingLog ring({"CAN1", "CAN2"}, opts);
+
+        const auto s_bam = ring.append(ms(1), 0, 0x1CECFF21u, true, false, false, 8, make_bam_cm(20, 3, 0xFECA));
+        for (int i = 0; i < 15; ++i)
+        {
+            ring.append(ms(2 + i), 1, j1939_id(6, 0xF004, 0x00, 0x05), true, false, false, 8, sf);
+        }
+        // Chunk 1+: CAN2 runs past 751ms while CAN1 stays silent.
+        for (int i = 0; i < 15; ++i)
+        {
+            ring.append(ms(800 + i), 1, j1939_id(6, 0xF004, 0x00, 0x05), true, false, false, 8, sf);
+        }
+        // Final chunk: CAN1 resumes at 1000ms.
+        const auto s_resume = ring.append(ms(1000), 0, j1939_id(6, 0xF005, 0x00, 0x21), true, false, false, 8, sf);
+        ring.close();
+        CHECK(ring.summary().retention.chunk_count >= 3u);
+
+        CanJ1939MessagesRequest can1_req;
+        can1_req.filter.can_networks = {"CAN1"};
+        J1939IndexCache cold_cache;
+        const auto cold_fwd = query_j1939_messages(ring, can1_req, &cold_cache);
+        CHECK_EQ(cold_fwd.items.size(), 2u);
+        CHECK_EQ(cold_fwd.items[0].first_seq, s_bam);
+        CHECK(cold_fwd.items[0].status == CanJ1939MessageStatus::TimedOut);
+        CHECK_EQ(cold_fwd.items[0].at_ns, 751'000'000LL);
+        CHECK_EQ(cold_fwd.items[1].first_seq, s_resume);
+
+        // Shared cache: Backward tail query FIRST (GUI default), then Forward, then Detail!
+        J1939IndexCache shared_cache;
+        CanJ1939MessagesRequest bwd_req;
+        bwd_req.direction = CanScanDirection::Backward;
+        bwd_req.limit = 5;
+        const auto bwd = query_j1939_messages(ring, bwd_req, &shared_cache);
+        CHECK(!bwd.items.empty());
+
+        const auto warm_fwd = query_j1939_messages(ring, can1_req, &shared_cache);
+        CHECK_EQ(warm_fwd.items.size(), cold_fwd.items.size());
+        CHECK_EQ(warm_fwd.items[0].first_seq, s_bam);
+        CHECK(warm_fwd.items[0].status == CanJ1939MessageStatus::TimedOut);
+        CHECK_EQ(warm_fwd.items[1].first_seq, s_resume);
+
+        const auto det = get_j1939_message_detail(ring, s_bam, &shared_cache);
+        CHECK(det.found);
+        CHECK(det.message.status == CanJ1939MessageStatus::TimedOut);
+        CHECK_EQ(det.frames.size(), 1u);
+    }
+}
+
+// 10. Regression for B4 (#10.4): quiescent-gap lookback anchored at `(target_ci - 1).max_at_ns`
+//     preserves both `Incomplete` and `TimedOut` across >1500ms chunk silence gaps without cache poisoning.
+TEST_CASE(j1939_quiescent_gap_lookback_preserves_incomplete_and_timed_out_cache_parity)
+{
+    CanRingOptions opts;
+    opts.chunk_target_bytes = kMinCanChunkTargetBytes;
+    CanRingLog ring({"CAN0"}, opts);
+
+    const std::array<std::uint8_t, 8> sf{1, 2, 3, 4, 5, 6, 7, 8};
+    // Chunk 0..1: filler + an early-EOMA RTS (becomes Incomplete when time > 20ms) + active BAM (TimedOut @ 765ms).
+    for (int i = 0; i < 12; ++i)
+    {
+        ring.append(ms(1 + i), 0, j1939_id(6, 0xF004, 0x00, 0x01), true, false, false, 8, sf);
+    }
+    const auto s_bam = ring.append(ms(15), 0, 0x1CECFF21u, true, false, false, 8, make_bam_cm(20, 3, 0xFECA));
+    const auto s_inc = ring.append(ms(18), 0, j1939_id(7, 0xEC00, 0x20, 0x10), true, false, false, 8,
+                                   make_rts_cm(20, 3, 3, 0xEF00));
+    ring.append(ms(20), 0, j1939_id(7, 0xEC00, 0x10, 0x20), true, false, false, 8, make_eoma_cm(20, 3, 0xEF00));
+    // Push enough frames AT 20ms so the chunk seals at max_at_ns=20ms before the 2000ms jump!
+    for (int i = 0; i < 12; ++i)
+    {
+        ring.append(ms(20), 0, j1939_id(6, 0xF005, 0x00, 0x02), true, false, false, 8, sf);
+    }
+    // Next chunk starts after >1500ms silence at 2000ms.
+    ring.append(ms(2000), 0, j1939_id(6, 0xF006, 0x00, 0x03), true, false, false, 8, sf);
+    ring.close();
+    CHECK(ring.summary().retention.chunk_count >= 3u);
+
+    CanJ1939MessagesRequest full_req;
+    full_req.allow_unbounded = true;
+    full_req.scan_limit_chunks = 0;
+    full_req.limit = 500;
+    const auto cold_fwd = query_j1939_messages(ring, full_req);
+
+    // Run Backward tail query first on shared cache, then Forward, then Seek, then Detail!
+    J1939IndexCache shared_cache;
+    CanJ1939MessagesRequest bwd_req = full_req;
+    bwd_req.direction = CanScanDirection::Backward;
+    const auto cold_bwd = query_j1939_messages(ring, bwd_req, &shared_cache);
+    const auto warm_fwd = query_j1939_messages(ring, full_req, &shared_cache);
+
+    CHECK_EQ(cold_bwd.items.size(), cold_fwd.items.size());
+    CHECK_EQ(warm_fwd.items.size(), cold_fwd.items.size());
+    for (std::size_t i = 0; i < cold_fwd.items.size(); ++i)
+    {
+        CHECK_EQ(cold_bwd.items[i].first_seq, cold_fwd.items[i].first_seq);
+        CHECK(cold_bwd.items[i].status == cold_fwd.items[i].status);
+        CHECK_EQ(warm_fwd.items[i].first_seq, cold_fwd.items[i].first_seq);
+        CHECK(warm_fwd.items[i].status == cold_fwd.items[i].status);
+    }
+
+    // Cold seek from_ns = 700ms MUST return both BAM TimedOut@765ms and SF@2000ms.
+    CanJ1939MessagesRequest seek_req;
+    seek_req.filter.from_ns = 700'000'000LL;
+    const auto seek_res = query_j1939_messages(ring, seek_req);
+    CHECK_EQ(seek_res.items.size(), 2u);
+    CHECK_EQ(seek_res.items[0].first_seq, s_bam);
+    CHECK(seek_res.items[0].status == CanJ1939MessageStatus::TimedOut);
+    CHECK_EQ(seek_res.items[0].at_ns, 765'000'000LL);
+    CHECK_EQ(seek_res.items[1].at_ns, 2'000'000'000LL);
+
+    // Detail lookups on both cold and warm cache MUST find both Incomplete and TimedOut!
+    const auto det_inc_cold = get_j1939_message_detail(ring, s_inc);
+    const auto det_bam_cold = get_j1939_message_detail(ring, s_bam);
+    const auto det_inc_warm = get_j1939_message_detail(ring, s_inc, &shared_cache);
+    const auto det_bam_warm = get_j1939_message_detail(ring, s_bam, &shared_cache);
+    CHECK(det_inc_cold.found && det_inc_cold.message.status == CanJ1939MessageStatus::Incomplete);
+    CHECK(det_bam_cold.found && det_bam_cold.message.status == CanJ1939MessageStatus::TimedOut);
+    CHECK(det_inc_warm.found && det_inc_warm.message.status == CanJ1939MessageStatus::Incomplete);
+    CHECK(det_bam_warm.found && det_bam_warm.message.status == CanJ1939MessageStatus::TimedOut);
+}
+
+// 11. Regression for #10.3 (live eviction frontier cache invalidation), reverse-direction orphan
+//     Abort grouping, and C ABI v4 `from_ns > to_ns` INVALID_ARG parity.
+TEST_CASE(j1939_live_ring_eviction_frontier_warm_vs_cold_canlog_parity_and_orphan_abort)
+{
+    TempDir tmp("evict_frontier");
+    CanRingOptions opts;
+    opts.max_bytes = kMinCanMaxBytes; // 64 KiB
+    opts.chunk_target_bytes = kMinCanChunkTargetBytes;
+    CanRingLog ring({"CAN0"}, opts);
+
+    std::vector<std::uint8_t> p20(20, 0x7Bu);
+    const std::array<std::uint8_t, 8> sf{1, 2, 3, 4, 5, 6, 7, 8};
+
+    // Start RTS in chunk 0, push enough frames to seal chunk 0, then finish DTs + EOMA in chunk 1.
+    const auto s_rts = ring.append(ms(1), 0, j1939_id(7, 0xEC00, 0x20, 0x33), true, false, false, 8,
+                                   make_rts_cm(20, 3, 3, 0xEF00));
+    for (int i = 0; i < 12; ++i)
+    {
+        ring.append(ms(2), 0, j1939_id(6, 0xF004, 0x00, 0x01), true, false, false, 8, sf);
+    }
+    const auto s_dt1 = ring.append(ms(5), 0, j1939_id(7, 0xEB00, 0x20, 0x33), true, false, false, 8, make_dt(1, p20));
+    ring.append(ms(6), 0, j1939_id(7, 0xEB00, 0x20, 0x33), true, false, false, 8, make_dt(2, p20));
+    ring.append(ms(7), 0, j1939_id(7, 0xEB00, 0x20, 0x33), true, false, false, 8, make_dt(3, p20));
+    ring.append(ms(8), 0, j1939_id(7, 0xEC00, 0x33, 0x20), true, false, false, 8, make_eoma_cm(20, 3, 0xEF00));
+    // Also seal chunk 1 so it becomes cacheable in `live_cache` BEFORE eviction!
+    for (int i = 0; i < 12; ++i)
+    {
+        ring.append(ms(9), 0, j1939_id(6, 0xF004, 0x00, 0x01), true, false, false, 8, sf);
+    }
+
+    // Warm `live_cache` BEFORE eviction: chunk 1 now caches RTS as `Complete` (first_seq == s_rts).
+    J1939IndexCache live_cache;
+    CanJ1939MessagesRequest q_sa33;
+    q_sa33.filter.sas = {0x33};
+    const auto pre_evict = query_j1939_messages(ring, q_sa33, &live_cache);
+    CHECK_EQ(pre_evict.items.size(), 1u);
+    CHECK_EQ(pre_evict.items[0].first_seq, s_rts);
+    CHECK(pre_evict.items[0].status == CanJ1939MessageStatus::Complete);
+
+    // Append filler frames until chunk 0 (containing s_rts) evicts while chunk 1 (containing s_dt1) stays retained!
+    while (ring.summary().retention.oldest_seq <= s_rts)
+    {
+        ring.append(ms(15), 0, j1939_id(6, 0xF004, 0x00, 0x01), true, false, false, 8, sf);
+    }
+    CHECK(ring.summary().retention.oldest_seq > s_rts);
+    CHECK(ring.summary().retention.oldest_seq <= s_dt1);
+
+    // Also append a receiver-sent orphan Abort for SA=0x44 -> DA=0x25 (DT from 0x44->0x25, Abort from 0x25->0x44).
+    const auto s_orp_dt = ring.append(ms(20), 0, j1939_id(7, 0xEB00, 0x25, 0x44), true, false, false, 8,
+                                      make_dt(2, p20));
+    const auto s_orp_ab = ring.append(ms(21), 0, j1939_id(7, 0xEC00, 0x44, 0x25), true, false, false, 8,
+                                      make_abort_cm(3, 0xEF00));
+    ring.close();
+
+    // Flush to `.canlog` and compare warm live query vs brand-new cold `.canlog` query!
+    const auto file_path = tmp.path / "evict_frontier.canlog";
+    CHECK(ring.write_file(file_path).empty());
+    CanLogFileReader reader;
+    CHECK(reader.open(file_path).empty());
+
+    const auto warm_live = query_j1939_messages(ring, q_sa33, &live_cache);
+    const auto cold_file = query_j1939_messages(reader, q_sa33);
+
+    CHECK_EQ(warm_live.items.size(), 1u);
+    CHECK_EQ(cold_file.items.size(), 1u);
+    CHECK(warm_live.items[0].status == CanJ1939MessageStatus::Evicted);
+    CHECK(cold_file.items[0].status == CanJ1939MessageStatus::Evicted);
+    CHECK_EQ(warm_live.items[0].first_seq, s_dt1);
+    CHECK_EQ(cold_file.items[0].first_seq, s_dt1);
+    CHECK(warm_live.items[0].data.empty());
+    CHECK(cold_file.items[0].data.empty());
+
+    // Reverse-direction orphan Abort attached to DT group (frame_count=2, responder flag set, abort_reason=3).
+    CanJ1939MessagesRequest q_sa44;
+    q_sa44.filter.sas = {0x44};
+    const auto orp_res = query_j1939_messages(ring, q_sa44, &live_cache);
+    CHECK_EQ(orp_res.items.size(), 1u);
+    CHECK_EQ(orp_res.items[0].first_seq, s_orp_dt);
+    CHECK_EQ(orp_res.items[0].last_seq, s_orp_ab);
+    CHECK_EQ(orp_res.items[0].frame_count, 2u);
+    CHECK_EQ(orp_res.items[0].abort_reason, 3u);
+    CHECK(orp_res.items[0].status == CanJ1939MessageStatus::Evicted);
+    const auto orp_det = get_j1939_message_detail(ring, s_orp_dt, &live_cache);
+    CHECK(orp_det.found && orp_det.frames.size() == 2u);
+    CHECK(!orp_det.frames[0].from_responder);
+    CHECK(orp_det.frames[1].from_responder);
+
+    // C ABI v4: from_ns > to_ns returns VSL_CAN_LOG_ERR_INVALID_ARG (matching vsl_can_log_reader_query).
+    vsl_can_log_reader* cr = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&cr), VSL_CAN_LOG_OK);
+    CHECK_EQ(vsl_can_log_reader_open(cr, file_path.string().c_str()), VSL_CAN_LOG_OK);
+    vsl_can_j1939_messages_request creq{};
+    creq.has_from_ns = 1;
+    creq.from_ns = 100'000'000LL;
+    creq.has_to_ns = 1;
+    creq.to_ns = 50'000'000LL;
+    creq.direction = VSL_CAN_DIRECTION_FORWARD;
+    creq.limit = 10;
+    vsl_can_j1939_messages_result cres{};
+    CHECK_EQ(vsl_can_log_reader_j1939_messages(cr, &creq, &cres), VSL_CAN_LOG_ERR_INVALID_ARG);
+    vsl_can_log_reader_destroy(cr);
+}

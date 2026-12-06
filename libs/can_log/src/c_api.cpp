@@ -47,7 +47,8 @@ static_assert(sizeof(vsl_can_pgn_stats) == 2 * sizeof(void*) + 32, "unexpected v
 static_assert(sizeof(vsl_can_diff_request) == 32, "unexpected vsl_can_diff_request layout");
 static_assert(sizeof(vsl_can_diff_frame) == aligned_struct_size(sizeof(void*) + 80, alignof(vsl_can_diff_frame)),
               "unexpected vsl_can_diff_frame layout");
-static_assert(sizeof(vsl_can_j1939_messages_request) == 13 * sizeof(void*) + 72,
+static_assert(sizeof(vsl_can_j1939_messages_request) ==
+                  aligned_struct_size(13 * sizeof(void*), alignof(int64_t)) + 72,
               "unexpected vsl_can_j1939_messages_request layout");
 static_assert(sizeof(vsl_can_j1939_message) == aligned_struct_size(sizeof(void*) + 88, alignof(vsl_can_j1939_message)),
               "unexpected vsl_can_j1939_message layout");
@@ -333,6 +334,195 @@ int32_t populate_filter_from_c(const char* const* networks, size_t network_count
         out_filter.to_ns = to_ns;
     }
     return VSL_CAN_LOG_OK;
+}
+
+struct J1939MessagesOwner
+{
+    std::vector<std::string> network_names;
+    std::vector<const char*> network_ptrs;
+    std::vector<std::vector<uint8_t>> payloads;
+    std::vector<vsl_can_j1939_message> items;
+};
+
+struct J1939DetailOwner
+{
+    std::vector<std::string> network_names;
+    std::vector<const char*> network_ptrs;
+    std::vector<uint8_t> payload;
+    std::vector<vsl_can_j1939_constituent_frame> frames;
+};
+
+void fill_j1939_message(const CanJ1939Message& src, const uint8_t* data_ptr, vsl_can_j1939_message& dst) noexcept
+{
+    std::memset(&dst, 0, sizeof(dst));
+    dst.first_seq = src.first_seq;
+    dst.last_seq = src.last_seq;
+    dst.at_ns = src.at_ns;
+    dst.started_at_ns = src.started_at_ns;
+    if (src.ack_at_ns.has_value())
+    {
+        dst.ack_at_ns = *src.ack_at_ns;
+        dst.has_ack_at_ns = 1u;
+    }
+    dst.data = data_ptr;
+    dst.pgn = src.pgn;
+    dst.length = src.length;
+    dst.expected_length = src.expected_length;
+    dst.frame_count = src.frame_count;
+    dst.retransmit_count = src.retransmit_count;
+    dst.conflicting_packets = src.conflicting_packets;
+    dst.net_idx = src.net_idx;
+    dst.packets_expected = src.packets_expected;
+    dst.packets_received = src.packets_received;
+    dst.transport = static_cast<uint8_t>(src.transport);
+    dst.status = static_cast<uint8_t>(src.status);
+    dst.abort_reason = src.abort_reason;
+    dst.priority = src.priority;
+    dst.has_pgn = src.has_pgn ? 1u : 0u;
+    dst.pdu1 = src.pdu1 ? 1u : 0u;
+    dst.sa = src.sa;
+    if (src.da.has_value())
+    {
+        dst.has_da = 1u;
+        dst.da = *src.da;
+    }
+    dst.da_kind = static_cast<uint8_t>(src.da_kind);
+}
+
+bool parse_j1939_messages_request(const vsl_can_j1939_messages_request& req, CanJ1939MessagesRequest& out,
+                                  std::string& error)
+{
+    if (req.network_count > 0 && req.networks == nullptr)
+    {
+        error = "networks pointer is null with non-zero network_count";
+        return false;
+    }
+    if (req.pgn_count > 0 && req.pgns == nullptr)
+    {
+        error = "pgns pointer is null with non-zero pgn_count";
+        return false;
+    }
+    if (req.sa_count > 0 && req.sas == nullptr)
+    {
+        error = "sas pointer is null with non-zero sa_count";
+        return false;
+    }
+    if (req.da_count > 0 && req.das == nullptr)
+    {
+        error = "das pointer is null with non-zero da_count";
+        return false;
+    }
+    if (req.transport_count > 0 && req.transports == nullptr)
+    {
+        error = "transports pointer is null with non-zero transport_count";
+        return false;
+    }
+    if (req.status_count > 0 && req.statuses == nullptr)
+    {
+        error = "statuses pointer is null with non-zero status_count";
+        return false;
+    }
+
+    out.filter.can_networks.reserve(req.network_count);
+    for (size_t i = 0; i < req.network_count; ++i)
+    {
+        if (req.networks[i] == nullptr)
+        {
+            error = "networks array contains a null string";
+            return false;
+        }
+        out.filter.can_networks.emplace_back(req.networks[i]);
+    }
+    out.filter.pgns.reserve(req.pgn_count);
+    for (size_t i = 0; i < req.pgn_count; ++i)
+    {
+        if (req.pgns[i] > 0x3FFFFu)
+        {
+            error = "pgn filter out of 18-bit range";
+            return false;
+        }
+        out.filter.pgns.push_back(req.pgns[i]);
+    }
+    if (req.pgn_prefix != nullptr)
+    {
+        out.filter.pgn_prefix.assign(req.pgn_prefix);
+    }
+    if (req.sa_count > 0)
+    {
+        out.filter.sas.assign(req.sas, req.sas + req.sa_count);
+    }
+    if (req.da_count > 0)
+    {
+        out.filter.das.assign(req.das, req.das + req.da_count);
+    }
+    out.filter.transports.reserve(req.transport_count);
+    for (size_t i = 0; i < req.transport_count; ++i)
+    {
+        if (req.transports[i] > VSL_CAN_J1939_TRANSPORT_RTS_CTS)
+        {
+            error = "transport filter value out of range";
+            return false;
+        }
+        out.filter.transports.push_back(static_cast<CanJ1939Transport>(req.transports[i]));
+    }
+    out.filter.statuses.reserve(req.status_count);
+    for (size_t i = 0; i < req.status_count; ++i)
+    {
+        if (req.statuses[i] > VSL_CAN_J1939_STATUS_ORPHAN)
+        {
+            error = "status filter value out of range";
+            return false;
+        }
+        out.filter.statuses.push_back(static_cast<CanJ1939MessageStatus>(req.statuses[i]));
+    }
+    switch (req.da_kind)
+    {
+    case VSL_CAN_DA_KIND_ANY: break;
+    case VSL_CAN_DA_KIND_SPECIFIC: out.filter.da_kind = CanDaKind::Specific; break;
+    case VSL_CAN_DA_KIND_GLOBAL: out.filter.da_kind = CanDaKind::Global; break;
+    case VSL_CAN_DA_KIND_NONE: out.filter.da_kind = CanDaKind::None; break;
+    default: error = "invalid da_kind enum value"; return false;
+    }
+    switch (req.direction)
+    {
+    case VSL_CAN_DIRECTION_FORWARD: out.direction = CanScanDirection::Forward; break;
+    case VSL_CAN_DIRECTION_BACKWARD: out.direction = CanScanDirection::Backward; break;
+    default: error = "invalid direction enum value"; return false;
+    }
+    if (req.has_from_ns != 0 && req.has_to_ns != 0 && req.from_ns > req.to_ns)
+    {
+        error = "from_ns must be <= to_ns";
+        return false;
+    }
+    if (req.has_from_ns != 0)
+    {
+        out.filter.from_ns = req.from_ns;
+    }
+    if (req.has_to_ns != 0)
+    {
+        out.filter.to_ns = req.to_ns;
+    }
+    if (req.has_after_at_ns != 0)
+    {
+        out.after_at_ns = req.after_at_ns;
+    }
+    if (req.has_after_seq != 0)
+    {
+        out.after_seq = req.after_seq;
+    }
+    if (req.has_before_at_ns != 0)
+    {
+        out.before_at_ns = req.before_at_ns;
+    }
+    if (req.has_before_seq != 0)
+    {
+        out.before_seq = req.before_seq;
+    }
+    out.limit = req.limit;
+    out.scan_limit_chunks = req.scan_limit_chunks;
+    out.zero_limit_probe = (req.zero_limit_probe != 0);
+    out.allow_unbounded = (req.allow_unbounded != 0);
+    return true;
 }
 
 } // namespace
@@ -1332,194 +1522,6 @@ void vsl_can_log_diff_result_free(vsl_can_diff_result* result)
     delete static_cast<DiffOwner*>(result->_owner);
     std::memset(result, 0, sizeof(*result));
 }
-
-namespace {
-
-struct J1939MessagesOwner
-{
-    std::vector<std::string> network_names;
-    std::vector<const char*> network_ptrs;
-    std::vector<std::vector<uint8_t>> payloads;
-    std::vector<vsl_can_j1939_message> items;
-};
-
-struct J1939DetailOwner
-{
-    std::vector<std::string> network_names;
-    std::vector<const char*> network_ptrs;
-    std::vector<uint8_t> payload;
-    std::vector<vsl_can_j1939_constituent_frame> frames;
-};
-
-void fill_j1939_message(const CanJ1939Message& src, const uint8_t* data_ptr, vsl_can_j1939_message& dst) noexcept
-{
-    std::memset(&dst, 0, sizeof(dst));
-    dst.first_seq = src.first_seq;
-    dst.last_seq = src.last_seq;
-    dst.at_ns = src.at_ns;
-    dst.started_at_ns = src.started_at_ns;
-    if (src.ack_at_ns.has_value())
-    {
-        dst.ack_at_ns = *src.ack_at_ns;
-        dst.has_ack_at_ns = 1u;
-    }
-    dst.data = data_ptr;
-    dst.pgn = src.pgn;
-    dst.length = src.length;
-    dst.expected_length = src.expected_length;
-    dst.frame_count = src.frame_count;
-    dst.retransmit_count = src.retransmit_count;
-    dst.conflicting_packets = src.conflicting_packets;
-    dst.net_idx = src.net_idx;
-    dst.packets_expected = src.packets_expected;
-    dst.packets_received = src.packets_received;
-    dst.transport = static_cast<uint8_t>(src.transport);
-    dst.status = static_cast<uint8_t>(src.status);
-    dst.abort_reason = src.abort_reason;
-    dst.priority = src.priority;
-    dst.has_pgn = src.has_pgn ? 1u : 0u;
-    dst.pdu1 = src.pdu1 ? 1u : 0u;
-    dst.sa = src.sa;
-    if (src.da.has_value())
-    {
-        dst.has_da = 1u;
-        dst.da = *src.da;
-    }
-    dst.da_kind = static_cast<uint8_t>(src.da_kind);
-}
-
-bool parse_j1939_messages_request(const vsl_can_j1939_messages_request& req, CanJ1939MessagesRequest& out,
-                                  std::string& error)
-{
-    if (req.network_count > 0 && req.networks == nullptr)
-    {
-        error = "networks pointer is null with non-zero network_count";
-        return false;
-    }
-    if (req.pgn_count > 0 && req.pgns == nullptr)
-    {
-        error = "pgns pointer is null with non-zero pgn_count";
-        return false;
-    }
-    if (req.sa_count > 0 && req.sas == nullptr)
-    {
-        error = "sas pointer is null with non-zero sa_count";
-        return false;
-    }
-    if (req.da_count > 0 && req.das == nullptr)
-    {
-        error = "das pointer is null with non-zero da_count";
-        return false;
-    }
-    if (req.transport_count > 0 && req.transports == nullptr)
-    {
-        error = "transports pointer is null with non-zero transport_count";
-        return false;
-    }
-    if (req.status_count > 0 && req.statuses == nullptr)
-    {
-        error = "statuses pointer is null with non-zero status_count";
-        return false;
-    }
-
-    out.filter.can_networks.reserve(req.network_count);
-    for (size_t i = 0; i < req.network_count; ++i)
-    {
-        if (req.networks[i] == nullptr)
-        {
-            error = "networks array contains a null string";
-            return false;
-        }
-        out.filter.can_networks.emplace_back(req.networks[i]);
-    }
-    out.filter.pgns.reserve(req.pgn_count);
-    for (size_t i = 0; i < req.pgn_count; ++i)
-    {
-        if (req.pgns[i] > 0x3FFFFu)
-        {
-            error = "pgn filter out of 18-bit range";
-            return false;
-        }
-        out.filter.pgns.push_back(req.pgns[i]);
-    }
-    if (req.pgn_prefix != nullptr)
-    {
-        out.filter.pgn_prefix.assign(req.pgn_prefix);
-    }
-    if (req.sa_count > 0)
-    {
-        out.filter.sas.assign(req.sas, req.sas + req.sa_count);
-    }
-    if (req.da_count > 0)
-    {
-        out.filter.das.assign(req.das, req.das + req.da_count);
-    }
-    out.filter.transports.reserve(req.transport_count);
-    for (size_t i = 0; i < req.transport_count; ++i)
-    {
-        if (req.transports[i] > VSL_CAN_J1939_TRANSPORT_RTS_CTS)
-        {
-            error = "transport filter value out of range";
-            return false;
-        }
-        out.filter.transports.push_back(static_cast<CanJ1939Transport>(req.transports[i]));
-    }
-    out.filter.statuses.reserve(req.status_count);
-    for (size_t i = 0; i < req.status_count; ++i)
-    {
-        if (req.statuses[i] > VSL_CAN_J1939_STATUS_ORPHAN)
-        {
-            error = "status filter value out of range";
-            return false;
-        }
-        out.filter.statuses.push_back(static_cast<CanJ1939MessageStatus>(req.statuses[i]));
-    }
-    switch (req.da_kind)
-    {
-    case VSL_CAN_DA_KIND_ANY: break;
-    case VSL_CAN_DA_KIND_SPECIFIC: out.filter.da_kind = CanDaKind::Specific; break;
-    case VSL_CAN_DA_KIND_GLOBAL: out.filter.da_kind = CanDaKind::Global; break;
-    case VSL_CAN_DA_KIND_NONE: out.filter.da_kind = CanDaKind::None; break;
-    default: error = "invalid da_kind enum value"; return false;
-    }
-    switch (req.direction)
-    {
-    case VSL_CAN_DIRECTION_FORWARD: out.direction = CanScanDirection::Forward; break;
-    case VSL_CAN_DIRECTION_BACKWARD: out.direction = CanScanDirection::Backward; break;
-    default: error = "invalid direction enum value"; return false;
-    }
-    if (req.has_from_ns != 0)
-    {
-        out.filter.from_ns = req.from_ns;
-    }
-    if (req.has_to_ns != 0)
-    {
-        out.filter.to_ns = req.to_ns;
-    }
-    if (req.has_after_at_ns != 0)
-    {
-        out.after_at_ns = req.after_at_ns;
-    }
-    if (req.has_after_seq != 0)
-    {
-        out.after_seq = req.after_seq;
-    }
-    if (req.has_before_at_ns != 0)
-    {
-        out.before_at_ns = req.before_at_ns;
-    }
-    if (req.has_before_seq != 0)
-    {
-        out.before_seq = req.before_seq;
-    }
-    out.limit = req.limit;
-    out.scan_limit_chunks = req.scan_limit_chunks;
-    out.zero_limit_probe = (req.zero_limit_probe != 0);
-    out.allow_unbounded = (req.allow_unbounded != 0);
-    return true;
-}
-
-} // namespace
 
 int32_t vsl_can_log_reader_j1939_messages(const vsl_can_log_reader* reader,
                                           const vsl_can_j1939_messages_request* request,

@@ -1590,17 +1590,30 @@ def _build_can_j1939_messages_request(
         error_cls=ValueError,
     )
 
+    if transports is not None and isinstance(transports, (str, bytes)):
+        raise ValueError("transports must be a sequence of transport names, not a bare string; use transport=...")
+    if statuses is not None and isinstance(statuses, (str, bytes)):
+        raise ValueError("statuses must be a sequence of status names, not a bare string; use status=...")
+
     tr_vals: List[int] = []
+    tr_seen: set[int] = set()
     for raw_t in ([transport] if transport is not None else []) + (list(transports) if transports is not None else []):
         if not isinstance(raw_t, str) or raw_t.strip().lower() not in _PROTO_J1939_TRANSPORT_VALUES:
             raise ValueError(f"invalid transport: {raw_t!r}")
-        tr_vals.append(getattr(proto_pb, _PROTO_J1939_TRANSPORT_VALUES[raw_t.strip().lower()]))
+        v = getattr(proto_pb, _PROTO_J1939_TRANSPORT_VALUES[raw_t.strip().lower()])
+        if v not in tr_seen:
+            tr_seen.add(v)
+            tr_vals.append(v)
 
     st_vals: List[int] = []
+    st_seen: set[int] = set()
     for raw_s in ([status] if status is not None else []) + (list(statuses) if statuses is not None else []):
         if not isinstance(raw_s, str) or raw_s.strip().lower() not in _PROTO_J1939_STATUS_VALUES:
             raise ValueError(f"invalid status: {raw_s!r}")
-        st_vals.append(getattr(proto_pb, _PROTO_J1939_STATUS_VALUES[raw_s.strip().lower()]))
+        v = getattr(proto_pb, _PROTO_J1939_STATUS_VALUES[raw_s.strip().lower()])
+        if v not in st_seen:
+            st_seen.add(v)
+            st_vals.append(v)
 
     flt = proto_pb.CanJ1939MessageFilter()
     if norm.networks is not None:

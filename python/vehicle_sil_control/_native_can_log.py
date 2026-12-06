@@ -587,7 +587,9 @@ if ctypes.sizeof(_VslCanDiffFrame) != _aligned_struct_size(
     ctypes.sizeof(ctypes.c_void_p) + 80, ctypes.alignment(_VslCanDiffFrame)
 ):  # pragma: no cover
     raise AssertionError(f"_VslCanDiffFrame size mismatch: {ctypes.sizeof(_VslCanDiffFrame)}")
-if ctypes.sizeof(_VslCanJ1939MessagesRequest) != 13 * ctypes.sizeof(ctypes.c_void_p) + 72:  # pragma: no cover
+if ctypes.sizeof(_VslCanJ1939MessagesRequest) != _aligned_struct_size(
+    13 * ctypes.sizeof(ctypes.c_void_p), ctypes.alignment(ctypes.c_int64)
+) + 72:  # pragma: no cover
     raise AssertionError(
         f"_VslCanJ1939MessagesRequest size mismatch: {ctypes.sizeof(_VslCanJ1939MessagesRequest)}"
     )

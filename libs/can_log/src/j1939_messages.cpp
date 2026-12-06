@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <cctype>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <deque>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -32,7 +34,6 @@ namespace {
 inline constexpr std::uint32_t kPgnTpCm = 0xEC00u;
 inline constexpr std::uint32_t kPgnTpDt = 0xEB00u;
 
-inline constexpr std::uint8_t kTpCtrlRts = 16;
 inline constexpr std::uint8_t kTpCtrlCts = 17;
 inline constexpr std::uint8_t kTpCtrlEoma = 19;
 inline constexpr std::uint8_t kTpCtrlBam = 32;
@@ -141,9 +142,18 @@ struct CompiledPgnPrefix
 {
     bool active = false;
     bool impossible = false;
-    std::vector<PgnRange> ranges{};
+    std::array<PgnRange, 8> ranges{};
+    std::size_t range_count = 0;
 
-    [[nodiscard]] static CompiledPgnPrefix compile(std::string_view raw)
+    void push_range(PgnRange r) noexcept
+    {
+        if (range_count < ranges.size())
+        {
+            ranges[range_count++] = r;
+        }
+    }
+
+    [[nodiscard]] static CompiledPgnPrefix compile(std::string_view raw) noexcept
     {
         CompiledPgnPrefix out;
         std::size_t begin = 0;
@@ -197,19 +207,19 @@ struct CompiledPgnPrefix
 
         constexpr std::uint64_t kMaxPgn = 0x3FFFFULL;
         const std::size_t len = sv.size();
-        auto add_clamped = [&](std::uint64_t lo, std::uint64_t hi, std::uint64_t band_lo, std::uint64_t band_hi) {
+        auto add_clamped = [&](std::uint64_t lo, std::uint64_t hi, std::uint64_t band_lo, std::uint64_t band_hi) noexcept {
             const std::uint64_t a = std::max(lo, band_lo);
             const std::uint64_t b = std::min(hi, band_hi);
             if (a <= b)
             {
-                out.ranges.push_back(PgnRange{static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)});
+                out.push_range(PgnRange{static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)});
             }
         };
 
         // Rule 1: exact numeric match (ignoring leading zeros).
         if (val <= kMaxPgn)
         {
-            out.ranges.push_back(PgnRange{static_cast<std::uint32_t>(val), static_cast<std::uint32_t>(val)});
+            out.push_range(PgnRange{static_cast<std::uint32_t>(val), static_cast<std::uint32_t>(val)});
         }
 
         // Rule 2: padded hex prefix (4 digits for 0..0xFFFF, 5 digits for 0x10000..0x3FFFF).
@@ -233,7 +243,7 @@ struct CompiledPgnPrefix
         {
             if (len == 1)
             {
-                out.ranges.push_back(PgnRange{0u, 0u});
+                out.push_range(PgnRange{0u, 0u});
             }
         }
         else if (len <= 5)
@@ -247,27 +257,27 @@ struct CompiledPgnPrefix
             }
         }
 
-        if (out.ranges.empty())
+        if (out.range_count == 0)
         {
             out.impossible = true;
             return out;
         }
-        std::sort(out.ranges.begin(), out.ranges.end(),
-                  [](const PgnRange& a, const PgnRange& b) { return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi; });
-        std::vector<PgnRange> merged;
-        merged.reserve(out.ranges.size());
-        for (const PgnRange& r : out.ranges)
+        std::sort(out.ranges.begin(), out.ranges.begin() + static_cast<std::ptrdiff_t>(out.range_count),
+                  [](const PgnRange& a, const PgnRange& b) noexcept { return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi; });
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < out.range_count; ++i)
         {
-            if (!merged.empty() && r.lo <= merged.back().hi + 1u)
+            const PgnRange& r = out.ranges[i];
+            if (write > 0 && r.lo <= out.ranges[write - 1].hi + 1u)
             {
-                merged.back().hi = std::max(merged.back().hi, r.hi);
+                out.ranges[write - 1].hi = std::max(out.ranges[write - 1].hi, r.hi);
             }
             else
             {
-                merged.push_back(r);
+                out.ranges[write++] = r;
             }
         }
-        out.ranges = std::move(merged);
+        out.range_count = write;
         return out;
     }
 
@@ -281,9 +291,9 @@ struct CompiledPgnPrefix
         {
             return false;
         }
-        for (const PgnRange& r : ranges)
+        for (std::size_t i = 0; i < range_count; ++i)
         {
-            if (pgn >= r.lo && pgn <= r.hi)
+            if (pgn >= ranges[i].lo && pgn <= ranges[i].hi)
             {
                 return true;
             }
@@ -293,7 +303,7 @@ struct CompiledPgnPrefix
 
     [[nodiscard]] std::optional<std::uint32_t> single_exact_pgn() const noexcept
     {
-        if (active && !impossible && ranges.size() == 1 && ranges[0].lo == ranges[0].hi)
+        if (active && !impossible && range_count == 1 && ranges[0].lo == ranges[0].hi)
         {
             return ranges[0].lo;
         }
@@ -1165,6 +1175,7 @@ private:
         CanJ1939Transport transport = (frame_da == 0xFFu) ? CanJ1939Transport::Bam : CanJ1939Transport::RtsCts;
         std::uint8_t ctrl = 0;
         bool is_ctrl_8 = false;
+        bool abort_from_responder = false;
         if (ev.role == j1939::SniffFrameRole::OrphanControl && rec.data_len >= 8)
         {
             ctrl = rec.data[0];
@@ -1174,6 +1185,16 @@ private:
                 logical_sa = frame_da;
                 logical_da = frame_sa;
                 transport = CanJ1939Transport::RtsCts;
+            }
+            else if (ctrl == kTpCtrlAbort && frame_da != 0xFFu &&
+                     open_orphans_.find(pair_key(frame_da, frame_sa)) != open_orphans_.end())
+            {
+                // TransferSniffer sets from_responder=false when no active session exists for an Abort;
+                // attach receiver-sent orphan Aborts to the open reverse-direction (frame_da -> frame_sa) group.
+                logical_sa = frame_da;
+                logical_da = frame_sa;
+                transport = CanJ1939Transport::RtsCts;
+                abort_from_responder = true;
             }
         }
 
@@ -1210,7 +1231,12 @@ private:
 
         OpenOrphanGroup& group = it->second;
         group.last_at_ns = rec.at_ns;
-        group.frames.push_back(make_frame_ref(ev));
+        FrameRef fref = make_frame_ref(ev);
+        if (abort_from_responder)
+        {
+            fref.flags |= kFrameRefFlagFromResponder;
+        }
+        group.frames.push_back(fref);
         if (ev.role == j1939::SniffFrameRole::OrphanData && ev.tp_seq > 0)
         {
             group.have_seq.set(ev.tp_seq);
@@ -1339,18 +1365,63 @@ struct CachedChunkEntry
 {
     ChunkKey key{};
     bool has_full_summary = false;
+    bool entry_idle = true;
+    std::int64_t min_at_ns = 0;
+    std::uint64_t min_referenced_seq = 0;
     std::vector<BusCheckpoint> exit_state{};
     std::vector<CachedTpTransfer> ended_tp{};
     ChunkJ1939Summary summary{};
 };
+
+[[nodiscard]] std::uint64_t compute_min_referenced_seq(std::uint64_t chunk_first_seq,
+                                                       const std::vector<CachedTpTransfer>& ended_tp,
+                                                       const std::vector<BusCheckpoint>& exit_state) noexcept
+{
+    std::uint64_t m = chunk_first_seq;
+    for (const auto& tp : ended_tp)
+    {
+        if (tp.message.first_seq > 0 && tp.message.first_seq < m)
+        {
+            m = tp.message.first_seq;
+        }
+    }
+    for (const auto& cp : exit_state)
+    {
+        for (const auto& tr : cp.active_traces)
+        {
+            if (!tr.frames.empty() && tr.frames.front().seq < m)
+            {
+                m = tr.frames.front().seq;
+            }
+        }
+        for (const auto& g : cp.open_orphans)
+        {
+            if (!g.frames.empty() && g.frames.front().seq < m)
+            {
+                m = g.frames.front().seq;
+            }
+        }
+    }
+    return m;
+}
+
+[[nodiscard]] constexpr bool gap_exceeds_tp_window(std::int64_t later_ns, std::int64_t earlier_ns) noexcept
+{
+    if (later_ns <= earlier_ns)
+    {
+        return false;
+    }
+    const std::uint64_t diff = static_cast<std::uint64_t>(later_ns) - static_cast<std::uint64_t>(earlier_ns);
+    return diff > static_cast<std::uint64_t>(kMaxTpWindowNs);
+}
 
 } // namespace
 
 struct J1939IndexCache::Impl
 {
     mutable std::shared_mutex mutex;
-    std::uint64_t cached_oldest_seq = 0;
-    std::unordered_map<std::uint64_t, std::shared_ptr<const CachedChunkEntry>> chunks{};
+    std::atomic<std::uint64_t> cached_oldest_seq{0};
+    std::map<std::uint64_t, std::shared_ptr<const CachedChunkEntry>> chunks{};
 
     struct PayloadLruEntry
     {
@@ -1361,28 +1432,57 @@ struct J1939IndexCache::Impl
     std::list<PayloadLruEntry> payload_lru{};
     std::unordered_map<ChunkKey, std::list<PayloadLruEntry>::iterator, ChunkKeyHash> payload_map{};
 
-    void prune_evicted(std::uint64_t oldest_seq)
+    void prune_evicted(std::uint64_t oldest_seq, std::optional<std::int64_t> oldest_at_ns)
     {
-        if (oldest_seq <= cached_oldest_seq)
+        if (oldest_seq <= cached_oldest_seq.load(std::memory_order_acquire))
         {
             return;
         }
         {
             const std::unique_lock lock(mutex);
-            if (oldest_seq > cached_oldest_seq)
+            if (oldest_seq > cached_oldest_seq.load(std::memory_order_relaxed))
             {
-                for (auto it = chunks.begin(); it != chunks.end();)
+                // 1. Drop all evicted chunks (< oldest_seq).
+                auto it = chunks.begin();
+                while (it != chunks.end() && it->first < oldest_seq)
                 {
-                    if (it->first < oldest_seq)
+                    it = chunks.erase(it);
+                }
+
+                // 2. Invalidate the eviction frontier so live-ring warm queries match cold `.canlog`
+                //    replay: drop every retained cached chunk that references an evicted frame, began
+                //    with non-idle buses, lies within 2 * kMaxTpWindowNs of the new oldest_at_ns, plus
+                //    one boundary chunk immediately past the frontier (where an orphan inside the
+                //    horizon could expire on entry).
+                constexpr std::int64_t kFrontierSpanNs = 2 * kMaxTpWindowNs;
+                const std::int64_t horizon_limit =
+                    oldest_at_ns.has_value()
+                        ? ((*oldest_at_ns <= std::numeric_limits<std::int64_t>::max() - kFrontierSpanNs)
+                               ? (*oldest_at_ns + kFrontierSpanNs)
+                               : std::numeric_limits<std::int64_t>::max())
+                        : std::numeric_limits<std::int64_t>::max();
+                bool need_boundary_guard = true;
+                while (it != chunks.end())
+                {
+                    const CachedChunkEntry& e = *it->second;
+                    const bool must_erase = (e.min_referenced_seq < oldest_seq) || !e.entry_idle ||
+                                            (oldest_at_ns.has_value() && e.min_at_ns <= horizon_limit);
+                    if (must_erase)
                     {
                         it = chunks.erase(it);
+                        need_boundary_guard = true;
+                    }
+                    else if (need_boundary_guard)
+                    {
+                        it = chunks.erase(it);
+                        need_boundary_guard = false;
                     }
                     else
                     {
-                        ++it;
+                        break;
                     }
                 }
-                cached_oldest_seq = oldest_seq;
+                cached_oldest_seq.store(oldest_seq, std::memory_order_release);
             }
         }
         {
@@ -1413,9 +1513,15 @@ struct J1939IndexCache::Impl
         return it->second;
     }
 
-    void put_chunk(std::shared_ptr<const CachedChunkEntry> entry)
+    void put_chunk(std::shared_ptr<const CachedChunkEntry> entry, std::uint64_t expected_oldest_seq)
     {
         const std::unique_lock lock(mutex);
+        const std::uint64_t cur_oldest = cached_oldest_seq.load(std::memory_order_relaxed);
+        if (cur_oldest != expected_oldest_seq || entry->key.first_seq < cur_oldest ||
+            entry->min_referenced_seq < cur_oldest)
+        {
+            return; // Eviction occurred concurrently while this entry was computed.
+        }
         const auto it = chunks.find(entry->key.first_seq);
         if (it != chunks.end() && it->second->key == entry->key && it->second->has_full_summary &&
             !entry->has_full_summary)
@@ -1462,7 +1568,7 @@ struct J1939IndexCache::Impl
         {
             const std::unique_lock lock(mutex);
             chunks.clear();
-            cached_oldest_seq = 0;
+            cached_oldest_seq.store(0, std::memory_order_release);
         }
         {
             const std::lock_guard lock(payload_mutex);
@@ -1615,7 +1721,7 @@ template <typename GetHeaderFn>
     for (std::size_t p = ci; p-- > 0;)
     {
         const CanChunkHeader& ph = get_header(p);
-        if (prev_max - ph.max_at_ns > kMaxTpWindowNs)
+        if (gap_exceeds_tp_window(prev_max, ph.max_at_ns))
         {
             return false;
         }
@@ -1628,10 +1734,11 @@ template <typename GetHeaderFn>
 }
 
 /// Exact context lookback to initialize `buses` at the entry of `target_ci`.
-/// Stops at: (1) cached checkpoint, (2) proven quiescent gap (> kMaxTpWindowNs with no TP chunks),
-/// or (3) `ci == 0`. Non-TP chunks during lookback advance time in O(1) without disk reads.
+/// Stops at: (1) cached checkpoint, (2) proven quiescent gap (> kMaxTpWindowNs with no TP chunks
+/// before `target_ci - 1`'s exit clock), or (3) `ci == 0`. Non-TP chunks during lookback advance
+/// time in O(1) without disk reads.
 template <typename GetHeaderFn, typename GetPayloadFn>
-void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chunks,
+void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chunks, std::uint64_t oldest_seq,
                                const std::vector<CanNetworkSummary>& net_summaries,
                                std::optional<std::int64_t> oldest_at_ns, GetHeaderFn&& get_header,
                                GetPayloadFn&& get_payload, J1939IndexCache::Impl* cache,
@@ -1656,8 +1763,10 @@ void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chun
         }
     }
 
-    // Walk backward to find the nearest cached checkpoint, a proven quiescent gap, or chunk 0.
-    std::int64_t watermark_ns = get_header(target_ci).min_at_ns;
+    // Anchor quiescent-gap watermark at `(target_ci - 1).max_at_ns` (the clock BEFORE entering
+    // `target_ci`) so transfers active at the exit of `target_ci - 1` that time out or resolve as
+    // `Incomplete` upon entering `target_ci` are never skipped across a silence gap.
+    std::int64_t watermark_ns = get_header(target_ci - 1).max_at_ns;
     std::size_t start_ci = 0;
     std::shared_ptr<const CachedChunkEntry> start_entry{};
     bool hit_quiescent_gap = false;
@@ -1675,7 +1784,7 @@ void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chun
                 break;
             }
         }
-        if (hdr.frame_count > 0 && hdr.max_at_ns <= watermark_ns - kMaxTpWindowNs - 1)
+        if (hdr.frame_count > 0 && gap_exceeds_tp_window(watermark_ns, hdr.max_at_ns))
         {
             start_ci = ci + 1;
             hit_quiescent_gap = true;
@@ -1702,9 +1811,10 @@ void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chun
         {
             continue;
         }
+        const bool entry_was_idle = all_buses_idle(buses);
         if (!chunk_header_may_have_tp(hdr))
         {
-            if (!all_buses_idle(buses))
+            if (!entry_was_idle)
             {
                 for (auto& b : buses)
                 {
@@ -1716,8 +1826,12 @@ void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chun
                 auto cp_entry = std::make_shared<CachedChunkEntry>();
                 cp_entry->key = chunk_key_of(hdr);
                 cp_entry->has_full_summary = false;
+                cp_entry->entry_idle = entry_was_idle;
+                cp_entry->min_at_ns = hdr.min_at_ns;
                 cp_entry->exit_state = checkpoint_all_buses(buses);
-                cache->put_chunk(std::move(cp_entry));
+                cp_entry->min_referenced_seq =
+                    compute_min_referenced_seq(hdr.first_seq, cp_entry->ended_tp, cp_entry->exit_state);
+                cache->put_chunk(std::move(cp_entry), oldest_seq);
             }
             continue;
         }
@@ -1760,8 +1874,12 @@ void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chun
             auto cp_entry = std::make_shared<CachedChunkEntry>();
             cp_entry->key = chunk_key_of(hdr);
             cp_entry->has_full_summary = false;
+            cp_entry->entry_idle = entry_was_idle;
+            cp_entry->min_at_ns = hdr.min_at_ns;
             cp_entry->exit_state = checkpoint_all_buses(buses);
-            cache->put_chunk(std::move(cp_entry));
+            cp_entry->min_referenced_seq =
+                compute_min_referenced_seq(hdr.first_seq, cp_entry->ended_tp, cp_entry->exit_state);
+            cache->put_chunk(std::move(cp_entry), oldest_seq);
         }
     }
 }
@@ -1771,15 +1889,17 @@ void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chun
 /// `out_messages`.
 template <typename GetHeaderFn, typename GetPayloadFn>
 std::shared_ptr<const CachedChunkEntry>
-process_chunk_full(std::size_t ci, std::size_t cacheable_chunks, GetHeaderFn&& get_header, GetPayloadFn&& get_payload,
-                   J1939IndexCache::Impl* cache, std::vector<std::unique_ptr<BusReconstructor>>& buses,
-                   const CompiledJ1939Filter* emit_filter, std::vector<CanJ1939Message>* out_messages,
-                   std::vector<std::uint8_t>& scratch)
+process_chunk_full(std::size_t ci, std::size_t cacheable_chunks, std::uint64_t oldest_seq, GetHeaderFn&& get_header,
+                   GetPayloadFn&& get_payload, J1939IndexCache::Impl* cache,
+                   std::vector<std::unique_ptr<BusReconstructor>>& buses, const CompiledJ1939Filter* emit_filter,
+                   std::vector<CanJ1939Message>* out_messages, std::vector<std::uint8_t>& scratch)
 {
     const CanChunkHeader& hdr = get_header(ci);
     auto entry = std::make_shared<CachedChunkEntry>();
     entry->key = chunk_key_of(hdr);
     entry->has_full_summary = true;
+    entry->entry_idle = all_buses_idle(buses);
+    entry->min_at_ns = hdr.min_at_ns;
 
     std::vector<CachedTpTransfer> ended_tp;
     for (auto& b : buses)
@@ -1835,6 +1955,16 @@ process_chunk_full(std::size_t ci, std::size_t cacheable_chunks, GetHeaderFn&& g
         }
     }
 
+    // Advance ALL buses to the chunk's global virtual clock (`hdr.max_at_ns`) BEFORE detaching the
+    // sink so silent buses share the exact same exit clock across forward, EOF, lookback, and cache.
+    if (hdr.frame_count > 0)
+    {
+        for (auto& b : buses)
+        {
+            b->advance_time(hdr.max_at_ns);
+        }
+    }
+
     for (auto& b : buses)
     {
         b->set_sink(nullptr);
@@ -1850,10 +1980,11 @@ process_chunk_full(std::size_t ci, std::size_t cacheable_chunks, GetHeaderFn&& g
     }
     entry->ended_tp = std::move(ended_tp);
     entry->exit_state = checkpoint_all_buses(buses);
+    entry->min_referenced_seq = compute_min_referenced_seq(hdr.first_seq, entry->ended_tp, entry->exit_state);
 
     if (cache != nullptr && ci < cacheable_chunks)
     {
-        cache->put_chunk(entry);
+        cache->put_chunk(entry, oldest_seq);
     }
     return entry;
 }
@@ -1861,10 +1992,10 @@ process_chunk_full(std::size_t ci, std::size_t cacheable_chunks, GetHeaderFn&& g
 /// Emits matching messages from an already-cached full `CachedChunkEntry` (reading chunk payload
 /// ONLY when single frames are needed by `cf`).
 template <typename GetHeaderFn, typename GetPayloadFn>
-void emit_from_cached_chunk(std::size_t ci, std::size_t cacheable_chunks, const CachedChunkEntry& entry,
-                            const CompiledJ1939Filter& cf, GetHeaderFn&& get_header, GetPayloadFn&& get_payload,
-                            J1939IndexCache::Impl* cache, std::vector<CanJ1939Message>& out_messages,
-                            std::vector<std::uint8_t>& scratch)
+void emit_from_cached_chunk(std::size_t ci, std::size_t cacheable_chunks, std::size_t net_count,
+                            const CachedChunkEntry& entry, const CompiledJ1939Filter& cf, GetHeaderFn&& get_header,
+                            GetPayloadFn&& get_payload, J1939IndexCache::Impl* cache,
+                            std::vector<CanJ1939Message>& out_messages, std::vector<std::uint8_t>& scratch)
 {
     for (const auto& tp : entry.ended_tp)
     {
@@ -1897,7 +2028,7 @@ void emit_from_cached_chunk(std::size_t ci, std::size_t cacheable_chunks, const 
                                      std::to_string(hdr.file_offset));
         }
         off = next_off;
-        if (!is_classic_j1939_frame(rec))
+        if (rec.net_idx >= net_count || !is_classic_j1939_frame(rec))
         {
             continue;
         }
@@ -1989,6 +2120,148 @@ void collect_eof_matching_from_checkpoint(const std::vector<BusCheckpoint>& cps,
     collect_eof_matching(buses, cf, req, out);
 }
 
+/// Dynamic TP-only continuation starting at `start_ci` (`start_ci < chunk_count`) to resolve all
+/// pending TP transfers / open orphan groups that may still settle with `at_ns <= max_at_bound`
+/// (including multi-second `CTS(0)`-held RTS/CTS and quiet-gap `TimedOut`/`Incomplete`/`Orphan`
+/// transfers). Uses O(1) cache hits and O(1) `advance_time` on non-TP chunks without reading
+/// non-TP payloads or mutating `scanned_chunks`.
+template <typename GetHeaderFn, typename GetPayloadFn>
+void resolve_pending_past_bound(std::size_t start_ci, std::size_t chunk_count, std::size_t cacheable_chunks,
+                                const std::vector<CanNetworkSummary>& net_summaries,
+                                std::optional<std::int64_t> oldest_at_ns, std::optional<std::int64_t> max_at_bound,
+                                GetHeaderFn&& get_header, GetPayloadFn&& get_payload, J1939IndexCache::Impl* cache,
+                                std::vector<std::unique_ptr<BusReconstructor>>& buses, bool& buses_synced,
+                                std::vector<BusCheckpoint>& current_exit_cp, bool& has_current_exit_cp,
+                                const CompiledJ1939Filter& cf, const CanJ1939MessagesRequest& req,
+                                std::vector<CanJ1939Message>& out, std::vector<std::uint8_t>& scratch)
+{
+    auto pending_can_settle_in_bound = [&]() -> bool {
+        const std::optional<std::int64_t> lb =
+            buses_synced ? min_pending_across_buses(buses)
+                         : (has_current_exit_cp ? min_pending_from_checkpoint(current_exit_cp) : std::nullopt);
+        if (!lb.has_value())
+        {
+            return false;
+        }
+        return !max_at_bound.has_value() || (*lb <= *max_at_bound);
+    };
+
+    if (!pending_can_settle_in_bound())
+    {
+        return;
+    }
+
+    std::vector<CachedTpTransfer> ended_tp;
+    for (std::size_t ci = start_ci; ci < chunk_count; ++ci)
+    {
+        const CanChunkHeader& hdr = get_header(ci);
+        std::shared_ptr<const CachedChunkEntry> cached;
+        if (cache != nullptr && ci < cacheable_chunks)
+        {
+            cached = cache->find_chunk(chunk_key_of(hdr));
+        }
+
+        if (cached && cached->has_full_summary)
+        {
+            for (const auto& tp : cached->ended_tp)
+            {
+                if (cf.matches(tp.message) && passes_cursor(tp.message, req))
+                {
+                    out.push_back(tp.message);
+                }
+            }
+            current_exit_cp = cached->exit_state;
+            has_current_exit_cp = true;
+            buses_synced = false;
+        }
+        else
+        {
+            if (!buses_synced)
+            {
+                buses = make_bus_reconstructors(current_exit_cp.size(), net_summaries, oldest_at_ns,
+                                                /*allow_eviction_mark=*/true);
+                restore_all_buses(buses, current_exit_cp);
+                buses_synced = true;
+            }
+            ended_tp.clear();
+            for (auto& b : buses)
+            {
+                b->set_sink(&ended_tp);
+            }
+            if (hdr.frame_count > 0 && chunk_header_may_have_tp(hdr))
+            {
+                std::shared_ptr<const std::vector<std::uint8_t>> holder;
+                const std::span<const std::uint8_t> payload =
+                    load_chunk_payload(ci, cacheable_chunks, get_header, get_payload, cache, holder, scratch);
+                std::size_t off = 0;
+                for (std::uint32_t r = 0; r < hdr.frame_count; ++r)
+                {
+                    const std::uint64_t seq = hdr.first_seq + r;
+                    CanFrameRecord rec{};
+                    std::size_t next_off = 0;
+                    if (!decode_can_record_at(payload, off, seq, rec, next_off))
+                    {
+                        for (auto& b : buses)
+                        {
+                            b->set_sink(nullptr);
+                        }
+                        throw std::runtime_error("corrupt CAN log frame record in chunk at offset " +
+                                                 std::to_string(hdr.file_offset));
+                    }
+                    off = next_off;
+                    if (rec.net_idx >= buses.size() || !is_classic_j1939_frame(rec))
+                    {
+                        continue;
+                    }
+                    const std::uint32_t pgn = can_j1939_pgn(rec.id);
+                    if (pgn == kPgnTpCm || pgn == kPgnTpDt)
+                    {
+                        buses[rec.net_idx]->feed_tp_frame(rec, pgn);
+                    }
+                }
+            }
+            if (hdr.frame_count > 0)
+            {
+                for (auto& b : buses)
+                {
+                    b->advance_time(hdr.max_at_ns);
+                }
+            }
+            for (auto& b : buses)
+            {
+                b->set_sink(nullptr);
+            }
+            for (auto& tp : ended_tp)
+            {
+                if (cf.matches(tp.message) && passes_cursor(tp.message, req))
+                {
+                    out.push_back(std::move(tp.message));
+                }
+            }
+            current_exit_cp = checkpoint_all_buses(buses);
+            has_current_exit_cp = true;
+        }
+
+        if (ci == chunk_count - 1)
+        {
+            if (buses_synced)
+            {
+                collect_eof_matching(buses, cf, req, out);
+            }
+            else if (has_current_exit_cp)
+            {
+                collect_eof_matching_from_checkpoint(current_exit_cp, net_summaries, oldest_at_ns, cf, req, out);
+            }
+            break;
+        }
+
+        if (!pending_can_settle_in_bound())
+        {
+            break;
+        }
+    }
+}
+
 // ---- Shared reconstruction query engine (live CanRingLog == offline CanLogFileReader) ----------
 
 template <typename GetHeaderFn, typename GetPayloadFn>
@@ -2070,7 +2343,7 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
     J1939IndexCache::Impl* cache = cache_opt != nullptr ? &cache_opt->impl() : nullptr;
     if (cache != nullptr)
     {
-        cache->prune_evicted(retention.oldest_seq);
+        cache->prune_evicted(retention.oldest_seq, retention.oldest_at_ns);
     }
 
     // Effective time bounds for chunk range narrowing.
@@ -2089,11 +2362,10 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
         return res;
     }
 
-    // Earliest chunk whose frames can finish a message with at_ns >= min_at_bound:
-    // A TP transfer's completion frame (EOMA/last DT/abort/timeout) is always >= at_ns, EXCEPT a
-    // Timeout whose `at_ns = last + timeout` can happen in a chunk after `last` (still >= last).
-    // So any message with `at_ns >= min_at_bound` is emitted in a chunk with `max_at_ns >= min_at_bound`
-    // (or `max_at_ns + kMaxTpWindowNs >= min_at_bound` at EOF for InProgress/TimedOut).
+    // Earliest chunk that can settle a message passing `min_at_bound` and `(after_at_ns, after_seq)`.
+    // Every message settled inside chunk `ci` satisfies `(m.at_ns, m.first_seq) <= (hdr.max_at_ns, hdr.last_seq())`.
+    const bool use_after_seq = req.after_at_ns.has_value() && req.after_seq.has_value() &&
+                               (!cf.from_ns.has_value() || *req.after_at_ns >= *cf.from_ns);
     std::size_t first_ci = 0;
     if (min_at_bound)
     {
@@ -2102,7 +2374,11 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
         while (lo < hi)
         {
             const std::size_t mid = lo + (hi - lo) / 2;
-            if (get_header(mid).max_at_ns < *min_at_bound)
+            const CanChunkHeader& mhdr = get_header(mid);
+            const bool strictly_before =
+                (mhdr.max_at_ns < *min_at_bound) ||
+                (use_after_seq && mhdr.max_at_ns == *min_at_bound && mhdr.last_seq() <= *req.after_seq);
+            if (strictly_before)
             {
                 lo = mid + 1;
             }
@@ -2118,20 +2394,25 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
         }
     }
 
-    // Latest chunk that may resolve a message with `at_ns <= max_at_bound` (bounded lookahead
-    // `kMaxTpWindowNs` so RTS/CTS whose last DT <= max_at_bound but EOMA > max_at_bound resolves).
-    std::size_t last_ci = chunk_count - 1;
+    // Latest core chunk that can contain a frame (or start a TP transfer) passing `max_at_bound`
+    // and `(before_at_ns, before_seq)`. Any TP transfer started in `<= core_last_ci` that settles in
+    // `> core_last_ci` is resolved dynamically via `resolve_pending_past_bound` (no fixed +1500ms cap).
+    const bool use_before_seq = req.before_at_ns.has_value() && req.before_seq.has_value() &&
+                                (!cf.to_ns.has_value() || *req.before_at_ns <= *cf.to_ns);
+    std::size_t core_last_ci = chunk_count - 1;
+    std::vector<std::uint8_t> scratch;
     if (max_at_bound)
     {
-        const std::int64_t lookahead_ns = (*max_at_bound <= std::numeric_limits<std::int64_t>::max() - kMaxTpWindowNs)
-                                              ? (*max_at_bound + kMaxTpWindowNs)
-                                              : std::numeric_limits<std::int64_t>::max();
         std::size_t lo = first_ci;
         std::size_t hi = chunk_count;
         while (lo < hi)
         {
             const std::size_t mid = lo + (hi - lo) / 2;
-            if (get_header(mid).min_at_ns <= lookahead_ns)
+            const CanChunkHeader& mhdr = get_header(mid);
+            const bool in_bound =
+                (mhdr.min_at_ns < *max_at_bound) ||
+                (mhdr.min_at_ns == *max_at_bound && (!use_before_seq || mhdr.first_seq < *req.before_seq));
+            if (in_bound)
             {
                 lo = mid + 1;
             }
@@ -2142,13 +2423,53 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
         }
         if (lo <= first_ci)
         {
+            // No chunk >= first_ci starts within `max_at_bound`, EXCEPT a TP transfer started in
+            // `< first_ci` could still time out / resolve inside `[min_at_bound, max_at_bound]` when
+            // entering `first_ci` across a silence gap!
+            if (first_ci > 0 && has_nearby_prior_tp_chunk(first_ci, get_header))
+            {
+                std::vector<std::unique_ptr<BusReconstructor>> buses(networks.size());
+                initialize_buses_at_chunk(first_ci, cacheable_chunks, retention.oldest_seq, net_summaries,
+                                          retention.oldest_at_ns, get_header, get_payload, cache, buses, scratch);
+                bool buses_synced = true;
+                std::vector<BusCheckpoint> exit_cp = checkpoint_all_buses(buses);
+                bool has_exit_cp = true;
+                std::vector<CanJ1939Message> gap_items;
+                resolve_pending_past_bound(first_ci, chunk_count, cacheable_chunks, net_summaries,
+                                           retention.oldest_at_ns, max_at_bound, get_header, get_payload, cache, buses,
+                                           buses_synced, exit_cp, has_exit_cp, cf, req, gap_items, scratch);
+                std::sort(gap_items.begin(), gap_items.end(), message_less);
+                if (zero_probe)
+                {
+                    res.has_more = !gap_items.empty();
+                    return res;
+                }
+                if (gap_items.size() > limit)
+                {
+                    if (req.direction == CanScanDirection::Forward)
+                    {
+                        gap_items.resize(limit);
+                    }
+                    else
+                    {
+                        gap_items.erase(gap_items.begin(), gap_items.end() - static_cast<std::ptrdiff_t>(limit));
+                    }
+                    res.has_more = true;
+                }
+                res.items = std::move(gap_items);
+                if (res.has_more && !res.items.empty())
+                {
+                    const auto& edge = (req.direction == CanScanDirection::Forward) ? res.items.back() : res.items.front();
+                    res.cursor_at_ns = edge.at_ns;
+                    res.cursor_seq = edge.first_seq;
+                }
+            }
             return res;
         }
-        last_ci = lo - 1;
+        core_last_ci = lo - 1;
     }
 
-    res.total_chunks_in_range = static_cast<std::uint32_t>(last_ci - first_ci + 1);
-    std::vector<std::uint8_t> scratch;
+    res.total_chunks_in_range = static_cast<std::uint32_t>(core_last_ci - first_ci + 1);
 
     if (req.direction == CanScanDirection::Forward)
     {
@@ -2159,11 +2480,17 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
 
         std::vector<CanJ1939Message> candidates;
         std::vector<CanJ1939Message> chunk_msgs;
-        bool reached_eof = false;
         std::size_t last_processed_ci = first_ci;
         bool processed_any = false;
+        bool stopped_early_limit = false;
+        bool stopped_scan_limit = false;
 
-        for (std::size_t ci = first_ci; ci <= last_ci; ++ci)
+        auto current_pending_lb = [&]() -> std::optional<std::int64_t> {
+            return buses_synced ? min_pending_across_buses(buses)
+                                : (has_current_exit_cp ? min_pending_from_checkpoint(current_exit_cp) : std::nullopt);
+        };
+
+        for (std::size_t ci = first_ci; ci <= core_last_ci; ++ci)
         {
             const CanChunkHeader& hdr = get_header(ci);
             std::shared_ptr<const CachedChunkEntry> cached;
@@ -2172,21 +2499,23 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
                 cached = cache->find_chunk(chunk_key_of(hdr));
             }
 
-            // Fast O(1) skip when full chunk summary is already cached and cannot match the filter.
-            if (cached && cached->has_full_summary && !cf.summary_may_match(cached->summary))
+            // Fast O(1) skip when full chunk summary is already cached and cannot match filter/cursor.
+            const bool cached_skip =
+                cached && cached->has_full_summary &&
+                (!cf.summary_may_match(cached->summary) ||
+                 (min_at_bound && cached->summary.max_msg_at_ns < *min_at_bound) ||
+                 (max_at_bound && cached->summary.min_msg_at_ns > *max_at_bound));
+            if (cached_skip)
             {
                 ++res.skipped_chunks;
-                res.skipped_non_j1939_frames += cached->summary.skipped_non_j1939_frames;
                 current_exit_cp = cached->exit_state;
                 has_current_exit_cp = true;
                 buses_synced = false;
                 last_processed_ci = ci;
                 processed_any = true;
 
-                // Still handle EOF InProgress / open orphans at the last chunk of the log.
                 if (ci == chunk_count - 1)
                 {
-                    reached_eof = true;
                     collect_eof_matching_from_checkpoint(current_exit_cp, net_summaries, retention.oldest_at_ns, cf, req,
                                                          candidates);
                 }
@@ -2207,19 +2536,33 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
                     ++res.skipped_chunks;
                     last_processed_ci = ci;
                     processed_any = true;
-                    if (ci == chunk_count - 1)
-                    {
-                        reached_eof = true;
-                    }
                     continue;
                 }
             }
 
             if (scan_limit && res.scanned_chunks >= *scan_limit)
             {
-                res.scan_limited = true;
-                res.has_more = true;
-                break;
+                // Only stop for `scan_limit` once we can strictly advance the cursor without dropping
+                // any active pending TP transfer: either at least 1 candidate sits strictly before
+                // `pending_lb`, or no TP transfer is pending at `last_processed_ci` (so empty-page
+                // cursor `(lhdr.max_at_ns, lhdr.last_seq())` strictly advances past `after`).
+                const std::optional<std::int64_t> pending_lb = current_pending_lb();
+                bool has_safe_candidate = false;
+                for (const auto& m : candidates)
+                {
+                    if (!pending_lb.has_value() || m.at_ns < *pending_lb)
+                    {
+                        has_safe_candidate = true;
+                        break;
+                    }
+                }
+                if (has_safe_candidate || (!pending_lb.has_value() && processed_any))
+                {
+                    stopped_scan_limit = true;
+                    res.scan_limited = true;
+                    res.has_more = true;
+                    break;
+                }
             }
             ++res.scanned_chunks;
 
@@ -2227,8 +2570,8 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
             if (cached && cached->has_full_summary)
             {
                 res.skipped_non_j1939_frames += cached->summary.skipped_non_j1939_frames;
-                emit_from_cached_chunk(ci, cacheable_chunks, *cached, cf, get_header, get_payload, cache, chunk_msgs,
-                                       scratch);
+                emit_from_cached_chunk(ci, cacheable_chunks, networks.size(), *cached, cf, get_header, get_payload, cache,
+                                       chunk_msgs, scratch);
                 current_exit_cp = cached->exit_state;
                 has_current_exit_cp = true;
                 buses_synced = false;
@@ -2246,13 +2589,13 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
                     else
                     {
                         buses.resize(networks.size());
-                        initialize_buses_at_chunk(ci, cacheable_chunks, net_summaries, retention.oldest_at_ns,
-                                                  get_header, get_payload, cache, buses, scratch);
+                        initialize_buses_at_chunk(ci, cacheable_chunks, retention.oldest_seq, net_summaries,
+                                                  retention.oldest_at_ns, get_header, get_payload, cache, buses, scratch);
                     }
                     buses_synced = true;
                 }
-                const auto entry = process_chunk_full(ci, cacheable_chunks, get_header, get_payload, cache, buses, &cf,
-                                                      &chunk_msgs, scratch);
+                const auto entry = process_chunk_full(ci, cacheable_chunks, retention.oldest_seq, get_header, get_payload,
+                                                      cache, buses, &cf, &chunk_msgs, scratch);
                 res.skipped_non_j1939_frames += entry->summary.skipped_non_j1939_frames;
                 current_exit_cp = entry->exit_state;
                 has_current_exit_cp = true;
@@ -2270,7 +2613,6 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
 
             if (ci == chunk_count - 1)
             {
-                reached_eof = true;
                 if (buses_synced)
                 {
                     collect_eof_matching(buses, cf, req, candidates);
@@ -2289,34 +2631,44 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
             {
                 if (zero_probe)
                 {
+                    stopped_early_limit = true;
                     res.has_more = true;
                     break;
                 }
                 std::sort(candidates.begin(), candidates.end(), message_less);
                 const std::int64_t nth_at_ns = candidates[limit - 1].at_ns;
                 const std::int64_t next_min_at_ns = get_header(ci + 1).min_at_ns;
-                const std::optional<std::int64_t> pending_lb =
-                    buses_synced ? min_pending_across_buses(buses)
-                                 : (has_current_exit_cp ? min_pending_from_checkpoint(current_exit_cp) : std::nullopt);
+                const std::optional<std::int64_t> pending_lb = current_pending_lb();
                 const bool pending_safe = !pending_lb.has_value() || (*pending_lb > nth_at_ns);
                 if (next_min_at_ns > nth_at_ns && pending_safe)
                 {
+                    stopped_early_limit = true;
                     res.has_more = true;
                     break;
                 }
             }
+        }
 
-            // Early-stop past `max_at_bound` once no pending session can settle at <= max_at_bound.
-            if (max_at_bound && ci + 1 <= last_ci && get_header(ci + 1).min_at_ns > *max_at_bound)
+        if (stopped_scan_limit)
+        {
+            // Hold back any candidate with `at_ns >= *pending_lb` so an active TP transfer that
+            // settles earlier in a later chunk is never skipped by advancing the cursor past it.
+            const std::optional<std::int64_t> pending_lb = current_pending_lb();
+            if (pending_lb.has_value())
             {
-                const std::optional<std::int64_t> pending_lb =
-                    buses_synced ? min_pending_across_buses(buses)
-                                 : (has_current_exit_cp ? min_pending_from_checkpoint(current_exit_cp) : std::nullopt);
-                if (!pending_lb.has_value() || *pending_lb > *max_at_bound)
-                {
-                    break;
-                }
+                candidates.erase(
+                    std::remove_if(candidates.begin(), candidates.end(),
+                                   [&](const CanJ1939Message& m) { return m.at_ns >= *pending_lb; }),
+                    candidates.end());
             }
+        }
+        else if (!stopped_early_limit && core_last_ci + 1 < chunk_count)
+        {
+            // Dynamically resolve any pending TP transfers / open orphans started in <= core_last_ci
+            // that settle in later chunks with `at_ns <= max_at_bound` (even > 1500ms later via CTS(0)).
+            resolve_pending_past_bound(core_last_ci + 1, chunk_count, cacheable_chunks, net_summaries,
+                                       retention.oldest_at_ns, max_at_bound, get_header, get_payload, cache, buses,
+                                       buses_synced, current_exit_cp, has_current_exit_cp, cf, req, candidates, scratch);
         }
 
         std::sort(candidates.begin(), candidates.end(), message_less);
@@ -2333,46 +2685,47 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
                 res.cursor_at_ns = res.items.back().at_ns;
                 res.cursor_seq = res.items.back().first_seq;
             }
-            else if (res.scan_limited && processed_any)
+            else if (stopped_scan_limit && processed_any)
             {
                 const CanChunkHeader& lhdr = get_header(last_processed_ci);
-                const std::optional<std::int64_t> pending_lb =
-                    buses_synced ? min_pending_across_buses(buses)
-                                 : (has_current_exit_cp ? min_pending_from_checkpoint(current_exit_cp) : std::nullopt);
-                std::int64_t safe_at = lhdr.max_at_ns;
-                if (pending_lb && *pending_lb <= safe_at)
-                {
-                    safe_at = *pending_lb - 1;
-                }
-                res.cursor_at_ns = safe_at;
-                res.cursor_seq = std::numeric_limits<std::uint64_t>::max();
+                res.cursor_at_ns = lhdr.max_at_ns;
+                res.cursor_seq = lhdr.last_seq();
             }
         }
-        static_cast<void>(reached_eof);
         return res;
     }
 
     // ---- Backward scan (newest -> oldest, returning ascending `(at_ns, first_seq)`) -------------
     std::vector<CanJ1939Message> collected;
     std::vector<CanJ1939Message> chunk_msgs;
-    std::size_t win_end = last_ci;
+    std::size_t win_end = core_last_ci;
     std::size_t step_chunks = 1;
     bool more_before_window = false;
-    std::size_t earliest_scanned_ci = last_ci;
+    bool stopped_scan_limit = false;
+    std::size_t earliest_scanned_ci = core_last_ci;
     bool scanned_any_window = false;
 
     while (true)
     {
-        const std::size_t win_start = (win_end >= first_ci + step_chunks - 1) ? (win_end - (step_chunks - 1)) : first_ci;
+        if (scan_limit && res.scanned_chunks >= *scan_limit)
+        {
+            stopped_scan_limit = true;
+            res.scan_limited = true;
+            res.has_more = true;
+            break;
+        }
 
-        // First count how many chunks in [win_start..win_end] actually need scanning vs O(1) skip.
+        const std::size_t budget_left =
+            scan_limit ? static_cast<std::size_t>(*scan_limit - res.scanned_chunks) : step_chunks;
+        const std::size_t eff_step = std::max<std::size_t>(1, std::min(step_chunks, budget_left));
+        const std::size_t win_start = (win_end >= first_ci + eff_step - 1) ? (win_end - (eff_step - 1)) : first_ci;
+
         std::vector<std::unique_ptr<BusReconstructor>> buses;
         bool buses_synced = false;
         std::vector<BusCheckpoint> current_exit_cp;
         bool has_current_exit_cp = false;
-        bool hit_scan_limit = false;
 
-        // Sweep forward inside the small backward window [win_start .. win_end].
+        // Sweep forward atomically inside the small backward window [win_start .. win_end].
         for (std::size_t ci = win_start; ci <= win_end; ++ci)
         {
             const CanChunkHeader& hdr = get_header(ci);
@@ -2382,10 +2735,14 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
                 cached = cache->find_chunk(chunk_key_of(hdr));
             }
 
-            if (cached && cached->has_full_summary && !cf.summary_may_match(cached->summary))
+            const bool cached_skip =
+                cached && cached->has_full_summary &&
+                (!cf.summary_may_match(cached->summary) ||
+                 (min_at_bound && cached->summary.max_msg_at_ns < *min_at_bound) ||
+                 (max_at_bound && cached->summary.min_msg_at_ns > *max_at_bound));
+            if (cached_skip)
             {
                 ++res.skipped_chunks;
-                res.skipped_non_j1939_frames += cached->summary.skipped_non_j1939_frames;
                 current_exit_cp = cached->exit_state;
                 has_current_exit_cp = true;
                 buses_synced = false;
@@ -2411,21 +2768,14 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
                 }
             }
 
-            if (scan_limit && res.scanned_chunks >= *scan_limit)
-            {
-                hit_scan_limit = true;
-                res.scan_limited = true;
-                res.has_more = true;
-                break;
-            }
             ++res.scanned_chunks;
 
             chunk_msgs.clear();
             if (cached && cached->has_full_summary)
             {
                 res.skipped_non_j1939_frames += cached->summary.skipped_non_j1939_frames;
-                emit_from_cached_chunk(ci, cacheable_chunks, *cached, cf, get_header, get_payload, cache, chunk_msgs,
-                                       scratch);
+                emit_from_cached_chunk(ci, cacheable_chunks, networks.size(), *cached, cf, get_header, get_payload, cache,
+                                       chunk_msgs, scratch);
                 current_exit_cp = cached->exit_state;
                 has_current_exit_cp = true;
                 buses_synced = false;
@@ -2443,13 +2793,13 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
                     else
                     {
                         buses.resize(networks.size());
-                        initialize_buses_at_chunk(ci, cacheable_chunks, net_summaries, retention.oldest_at_ns,
-                                                  get_header, get_payload, cache, buses, scratch);
+                        initialize_buses_at_chunk(ci, cacheable_chunks, retention.oldest_seq, net_summaries,
+                                                  retention.oldest_at_ns, get_header, get_payload, cache, buses, scratch);
                     }
                     buses_synced = true;
                 }
-                const auto entry = process_chunk_full(ci, cacheable_chunks, get_header, get_payload, cache, buses, &cf,
-                                                      &chunk_msgs, scratch);
+                const auto entry = process_chunk_full(ci, cacheable_chunks, retention.oldest_seq, get_header, get_payload,
+                                                      cache, buses, &cf, &chunk_msgs, scratch);
                 res.skipped_non_j1939_frames += entry->summary.skipped_non_j1939_frames;
                 current_exit_cp = entry->exit_state;
                 has_current_exit_cp = true;
@@ -2477,15 +2827,21 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
             }
         }
 
-        if (!hit_scan_limit)
+        // On the initial window ending at `core_last_ci < chunk_count - 1`, dynamically resolve any
+        // TP transfers started in `<= core_last_ci` whose EOMA/timeout/orphan settles in `> core_last_ci`.
+        if (win_end == core_last_ci && core_last_ci + 1 < chunk_count)
         {
-            earliest_scanned_ci = win_start;
-            scanned_any_window = true;
+            if (buses_synced || has_current_exit_cp)
+            {
+                resolve_pending_past_bound(core_last_ci + 1, chunk_count, cacheable_chunks, net_summaries,
+                                           retention.oldest_at_ns, max_at_bound, get_header, get_payload, cache, buses,
+                                           buses_synced, current_exit_cp, has_current_exit_cp, cf, req, collected,
+                                           scratch);
+            }
         }
-        else
-        {
-            break;
-        }
+
+        earliest_scanned_ci = win_start;
+        scanned_any_window = true;
 
         // Check if we already have > limit matching messages AND earlier chunks cannot overtake
         // the `limit`-th newest message.
@@ -2498,8 +2854,10 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
             }
             std::sort(collected.begin(), collected.end(), message_less);
             const std::size_t keep_start = collected.size() - limit;
-            const std::int64_t oldest_kept_at = collected[keep_start].at_ns;
-            if (win_start == first_ci || get_header(win_start - 1).max_at_ns < oldest_kept_at)
+            const auto& oldest_kept = collected[keep_start];
+            if (win_start == first_ci ||
+                message_key_less(get_header(win_start - 1).max_at_ns, get_header(win_start - 1).last_seq(),
+                                 oldest_kept.at_ns, oldest_kept.first_seq))
             {
                 more_before_window = true;
                 break;
@@ -2512,6 +2870,21 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
         }
         win_end = win_start - 1;
         step_chunks = std::min<std::size_t>(step_chunks * 2, 8);
+    }
+
+    // If backward scanning stopped due to `scan_limit` before reaching `first_ci`, hold back any
+    // collected message with `(at_ns, first_seq) <= (prev_hdr.max_at_ns, prev_hdr.last_seq())` so
+    // the returned cursor NEVER leaps backward past unscanned messages in `earliest_scanned_ci - 1`.
+    if (stopped_scan_limit && scanned_any_window && earliest_scanned_ci > first_ci)
+    {
+        const CanChunkHeader& prev_hdr = get_header(earliest_scanned_ci - 1);
+        const std::int64_t prev_max_at = prev_hdr.max_at_ns;
+        const std::uint64_t prev_last_seq = prev_hdr.last_seq();
+        collected.erase(std::remove_if(collected.begin(), collected.end(),
+                                       [&](const CanJ1939Message& m) {
+                                           return !message_key_less(prev_max_at, prev_last_seq, m.at_ns, m.first_seq);
+                                       }),
+                        collected.end());
     }
 
     std::sort(collected.begin(), collected.end(), message_less);
@@ -2532,10 +2905,11 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
             res.cursor_at_ns = res.items.front().at_ns;
             res.cursor_seq = res.items.front().first_seq;
         }
-        else if (res.scan_limited && scanned_any_window)
+        else if (stopped_scan_limit && scanned_any_window && earliest_scanned_ci > first_ci)
         {
-            res.cursor_at_ns = get_header(earliest_scanned_ci).min_at_ns;
-            res.cursor_seq = 0;
+            const CanChunkHeader& prev_hdr = get_header(earliest_scanned_ci - 1);
+            res.cursor_at_ns = prev_hdr.max_at_ns;
+            res.cursor_seq = prev_hdr.last_seq() + 1;
         }
     }
     return res;
@@ -2631,7 +3005,7 @@ CanJ1939MessageDetailResult run_j1939_message_detail_engine(const CanRetention& 
     J1939IndexCache::Impl* cache = cache_opt != nullptr ? &cache_opt->impl() : nullptr;
     if (cache != nullptr)
     {
-        cache->prune_evicted(retention.oldest_seq);
+        cache->prune_evicted(retention.oldest_seq, retention.oldest_at_ns);
     }
 
     // Binary search for chunk ci0 containing first_seq.
@@ -2725,13 +3099,13 @@ CanJ1939MessageDetailResult run_j1939_message_detail_engine(const CanRetention& 
                 }
                 else
                 {
-                    initialize_buses_at_chunk(ci, cacheable_chunks, net_summaries, retention.oldest_at_ns, get_header,
-                                              get_payload, cache, buses, scratch);
+                    initialize_buses_at_chunk(ci, cacheable_chunks, retention.oldest_seq, net_summaries,
+                                              retention.oldest_at_ns, get_header, get_payload, cache, buses, scratch);
                 }
                 buses_synced = true;
             }
-            const auto entry = process_chunk_full(ci, cacheable_chunks, get_header, get_payload, cache, buses, nullptr,
-                                                  nullptr, scratch);
+            const auto entry = process_chunk_full(ci, cacheable_chunks, retention.oldest_seq, get_header, get_payload,
+                                                  cache, buses, nullptr, nullptr, scratch);
             for (const auto& tp : entry->ended_tp)
             {
                 if (tp.message.first_seq == first_seq)
