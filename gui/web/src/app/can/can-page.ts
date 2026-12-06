@@ -18,9 +18,6 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
-  CAN_FLAG_EXTENDED,
-  CAN_FLAG_FD,
-  CAN_FLAG_RTR,
   CanFilterParams,
   CanFrame,
   CanFramePredicate,
@@ -31,17 +28,16 @@ import {
   CanJ1939MessagePredicate,
   CanJ1939MessageStatus,
   CanLatestEntry,
-  CanQueryFrameItem,
   CanQueryState,
   CanVisibilityState,
   DEFAULT_CAN_QUERY_PAGE_SIZE,
   MAX_WINDOW_ROWS,
   createCanQueryController,
-  createLazyCanFrame,
   errorMessage,
   formatCanDataHex,
   isCanLatestStale,
   isRunActive,
+  queryItemToCanFrame,
 } from '@vehicle-sil/gui-client';
 import { EMPTY, Subject, map, switchMap, takeUntil } from 'rxjs';
 import { AuthToken } from '../core/auth/auth-token';
@@ -157,26 +153,6 @@ interface LiveDisplaySlice {
 function splitSpacedBytes(dataSpaced: string): readonly string[] {
   const trimmed = dataSpaced.trim();
   return trimmed ? trimmed.split(/\s+/) : [];
-}
-
-function queryItemToCanFrame(item: CanQueryFrameItem): CanFrame {
-  let flags = 0;
-  if (item.extended) flags |= CAN_FLAG_EXTENDED;
-  if (item.rtr) flags |= CAN_FLAG_RTR;
-  if (item.fd) flags |= CAN_FLAG_FD;
-  return createLazyCanFrame(
-    {
-      seq: item.seq,
-      atMs: item.at_ms,
-      deltaMs: null,
-      netIdx: 0,
-      id: item.id,
-      flags,
-      dlc: item.dlc,
-      dataHex: item.data,
-    },
-    [item.network],
-  );
 }
 
 function formatJ1939DataPreview(dataHex: string, maxBytes = 32): string {
