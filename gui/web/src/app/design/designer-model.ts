@@ -9,6 +9,7 @@ import {
   isSeq,
   parse,
   parseDocument,
+  visit,
 } from 'yaml';
 
 /*
@@ -25,7 +26,7 @@ export interface DesignerModel {
   readonly editable: boolean;
   /** 文が YAML として読めないときの誤り（なければ空）。 */
   readonly errors: readonly { message: string; line: number | null }[];
-  /** JSON の構成（先頭が `{`）。ランチャーは JSON として読むので、表で書き換えない。 */
+  /** 先頭が `{` の構成（JSON または root flow map）。表では書き換えず文の欄だけで編集する。 */
   readonly json: boolean;
   /** 元の文の書式（書き出しで保つ）。 */
   readonly style: { eol: '\n' | '\r\n'; indent: number; indentSeq: boolean };
@@ -85,15 +86,59 @@ export function open(text: string): DesignerModel {
 /**
  * 書き出す。エイリアスは書かない（ランチャーはアンカーとエイリアスを読まない）。長い行を折り返さない。元の文の字下げの
  * 幅、`- ` の列、改行（CRLF）を保つ。保てないもの: 行末のコメントの揃え、続く空行（1 行になる）、`>-` の折り返し。
+ * 二重引用内の DEL / C1 (U+007F..U+009F、NEL を含む) および LS/PS (U+2028/U+2029) は `\uXXXX` へ正規化する。
  */
 export function text(model: DesignerModel): string {
-  const out = model.doc.toString({
+  let out = model.doc.toString({
     flowCollectionPadding: false,
     lineWidth: 0,
     indent: model.style.indent,
     indentSeq: model.style.indentSeq,
   });
+  out = escapeDoubleQuotedSpecials(out);
   return model.style.eol === '\r\n' ? out.replace(/\r?\n/g, '\r\n') : out;
+}
+
+/** 文字列に DEL / C1 (U+007F..U+009F) または LS/PS (U+2028/U+2029) が含まれるか。 */
+function hasUnsafeQuotedChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if ((code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) return true;
+  }
+  return false;
+}
+
+/** 二重引用リテラル内の DEL / C1 / NEL / LS / PS を `\uXXXX` へエスケープする（他の箇所は不変）。 */
+function escapeDoubleQuotedSpecials(source: string): string {
+  if (!hasUnsafeQuotedChar(source)) return source;
+  const reparsed = parseDocument(source, { schema: 'failsafe', keepSourceTokens: false });
+  if (reparsed.errors.length > 0) return source;
+  const patches: [number, number, string][] = [];
+  visit(reparsed, {
+    Scalar(_, node) {
+      if (node.type !== Scalar.QUOTE_DOUBLE || !node.range) return;
+      const [start, end] = node.range;
+      const slice = source.slice(start, end);
+      if (!hasUnsafeQuotedChar(slice)) return;
+      let escaped = '';
+      for (let i = 0; i < slice.length; i++) {
+        const code = slice.charCodeAt(i);
+        if ((code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+          escaped += `\\u${code.toString(16).padStart(4, '0')}`;
+        } else {
+          escaped += slice[i];
+        }
+      }
+      patches.push([start, end, escaped]);
+    },
+  });
+  if (patches.length === 0) return source;
+  patches.sort((a, b) => b[0] - a[0]);
+  let out = source;
+  for (const [start, end, replacement] of patches) {
+    out = out.slice(0, start) + replacement + out.slice(end);
+  }
+  return out;
 }
 
 /** 共通の部分の `participants` の名前（保存した文と比べるのに使う）。 */
@@ -267,19 +312,49 @@ export function view(model: DesignerModel, check: CheckResult): DesignerView {
 
 // --- 書き換える（共通の部分だけ。variant の中は書き換えない） --------------------------------------------------
 
+const YAML_BOOL_OR_NULL_RE = /^(?:true|false|on|off|yes|no|y|n|null|~)$/i;
+const YAML_NON_FINITE_RE = /^[+-]?\.(?:inf|nan)$/i;
+const YAML_RADIX_NUMBER_RE =
+  /^[+-]?(?:0[oO][0-7](?:_+[0-7]|[0-7])*|0[bB][01](?:_+[01]|[01])*|0[xX][0-9a-fA-F](?:_+[0-9a-fA-F]|[0-9a-fA-F])*)$/;
+const YAML_DEC_OR_FLOAT_RE =
+  /^[+-]?(?:[0-9](?:_+[0-9]|[0-9])*(?:\.(?:[0-9](?:_+[0-9]|[0-9])*)?)?(?:[eE][+-]?[0-9](?:_+[0-9]|[0-9])*)?|\.[0-9](?:_+[0-9]|[0-9])*(?:[eE][+-]?[0-9](?:_+[0-9]|[0-9])*)?)$/;
+const YAML_INDICATOR_START_RE = /^[?:,[\]{}#&*!|>'"%@`-]/;
+
 /**
- * 新しく書く文字列の節。core schema で文字列以外に読める綴り（`123`、`true`、`~` など）は二重引用符にする
- * （failsafe で書き出すと素で書かれ、次に読むときに別の値になる）。
+ * 新規に書く文字列が、YAML 1.2 Core 契約（および禁止数値表記・予約キー・YAML 1.1 互換・制御文字制限）の下で
+ * 裸のままでは文字列として安全に再読込できないか判定する。
+ */
+function needsDoubleQuoting(value: string): boolean {
+  if (value === '' || value === '<<' || value.trim() !== value) return true;
+  if (
+    YAML_BOOL_OR_NULL_RE.test(value) ||
+    YAML_NON_FINITE_RE.test(value) ||
+    YAML_RADIX_NUMBER_RE.test(value) ||
+    YAML_DEC_OR_FLOAT_RE.test(value) ||
+    YAML_INDICATOR_START_RE.test(value)
+  ) {
+    return true;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  try {
+    return parse(value) !== value;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * 新しく書く文字列の節。YAML 1.2 Core 契約で非文字列または禁止表記・予約構文に読まれ得る綴り
+ * （`0b1010`, `1_000`, `0X1F`, `010`, `true`, `on`, `<<`, `?foo`, `:bar`, 制御文字など）は二重引用符にする。
  */
 function stringNode(value: string): Scalar<string> {
   const node = new Scalar(value);
-  let plain: boolean;
-  try {
-    plain = typeof parse(value) === 'string';
-  } catch {
-    plain = false;
-  }
-  if (!plain) node.type = Scalar.QUOTE_DOUBLE;
+  if (needsDoubleQuoting(value)) node.type = Scalar.QUOTE_DOUBLE;
   return node;
 }
 

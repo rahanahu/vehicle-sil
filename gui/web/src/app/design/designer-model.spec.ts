@@ -1,4 +1,5 @@
 import { CheckParticipant, CheckResult } from '@vehicle-sil/gui-client';
+import { parse } from 'yaml';
 import { open, text, view, addNetwork, removeNetwork, wire } from './designer-model';
 
 interface Channel {
@@ -229,6 +230,164 @@ participants:
       { name: '123', kind: 'ethernet' },
       { name: 'true', kind: 'ethernet' },
     ]);
+  });
+
+  it('safely double-quotes forbidden numeric spellings, YAML 1.1 words, reserved/flow keys, and control chars on roundtrip', () => {
+    const mustQuote = [
+      // forbidden numeric spellings
+      '010',
+      '-010',
+      '+010',
+      '00',
+      '01.5',
+      '01e3',
+      '0o10',
+      '0O10',
+      '-0o10',
+      '+0o10',
+      '0b1010',
+      '0B1010',
+      '-0b1010',
+      '+0b1010',
+      '1_000',
+      '0x1_0',
+      '1_0.5',
+      '1_0e2',
+      '0X1F',
+      '-0x10',
+      '+0x10',
+      '.nan',
+      '.inf',
+      '+.inf',
+      '-.inf',
+      // valid YAML 1.2 Core non-strings
+      '0x0A',
+      '+5',
+      '.5',
+      '1e3',
+      'true',
+      'True',
+      'TRUE',
+      'false',
+      'False',
+      'FALSE',
+      'null',
+      'Null',
+      'NULL',
+      '~',
+      // YAML 1.1 bool compatibility
+      'on',
+      'off',
+      'yes',
+      'no',
+      'y',
+      'n',
+      'On',
+      'OFF',
+      'tRuE',
+      // reserved / flow / comment / control & line-separator chars
+      '<<',
+      '?foo',
+      ':bar',
+      '-',
+      '- 1',
+      'a # comment',
+      'a\tb',
+      'a\u0085b',
+      'a\u2028b',
+      'a\u2029b',
+      'a\u007fb',
+      'a\u0080b',
+    ];
+
+    for (const name of mustQuote) {
+      const m = open(START);
+      addNetwork(m, name, 'ethernet');
+      wire(m, 'ECU_A', 'eth0', name);
+      const out = text(m);
+
+      // Output must never emit raw tabs, DEL/C1, NEL, LS, or PS
+      for (let i = 0; i < out.length; i++) {
+        const code = out.charCodeAt(i);
+        expect(code).not.toBe(0x09);
+        expect(code < 0x7f || code > 0x9f).toBe(true);
+        expect(code).not.toBe(0x2028);
+        expect(code).not.toBe(0x2029);
+      }
+
+      // Emitted YAML must re-open cleanly and parse back as an exact string under YAML 1.2 Core
+      const reopened = open(out);
+      expect(reopened.editable).toBe(true);
+      expect(reopened.errors).toEqual([]);
+      const parsed = parse(out) as {
+        networks: { name: unknown; kind: unknown }[];
+        participants: { network_names?: Record<string, unknown> }[];
+      };
+      expect(typeof parsed.networks[0].name).toBe('string');
+      expect(parsed.networks[0].name).toBe(name);
+      expect(parsed.participants[0].network_names?.[name]).toBe('eth0');
+    }
+
+    // Verify explicit \uXXXX escapes for NEL, LS, PS and \t for tab
+    const m = open(START);
+    addNetwork(m, 'x\u0085y\u2028z\u2029w\t1', 'ethernet');
+    const escaped = text(m);
+    expect(escaped).toContain('"x\\u0085y\\u2028z\\u2029w\\t1"');
+
+    // Ordinary safe identifiers remain unquoted
+    const plain = open(START);
+    for (const safe of ['ETH_AB', 'CAN1', 'Engine_1', '010_port', 'J1939_CAN']) {
+      addNetwork(plain, safe, 'can');
+    }
+    const plainOut = text(plain);
+    for (const safe of ['ETH_AB', 'CAN1', 'Engine_1', '010_port', 'J1939_CAN']) {
+      expect(plainOut).toContain(`name: ${safe}\n`);
+    }
+  });
+
+  it('preserves untouched quotes, YAML 1.2 directive, and exact 64-bit integers when editing another field', () => {
+    const source = `%YAML 1.2
+---
+vehicle_sil_simulation: 2
+networks:
+  - name: "010"
+    kind: can
+  - name: 'true'
+    kind: ethernet
+participants:
+  - name: ECU_A
+    command: [./a, "0b1010", '1_000', on, off, yes]
+    params:
+      p_bool: True
+      p_hex: 0x1F
+      p_plus: +5
+      p_dot: .5
+      p_exp: 1e3
+      p_null: null
+      p_safe_plus1: 9007199254740993
+      p_u64_max: 18446744073709551615
+      p_i64_min: -9223372036854775808
+`;
+    const m = open(source);
+    addNetwork(m, '0b1010', 'ethernet');
+    wire(m, 'ECU_A', 'eth0', '0b1010');
+    const out = text(m);
+    expect(out).toContain('%YAML 1.2');
+    expect(out).toContain('name: "010"');
+    expect(out).toContain("name: 'true'");
+    expect(out).toContain('command: [./a, "0b1010", \'1_000\', on, off, yes]');
+    expect(out).toContain('p_bool: True');
+    expect(out).toContain('p_hex: 0x1F');
+    expect(out).toContain('p_plus: +5');
+    expect(out).toContain('p_dot: .5');
+    expect(out).toContain('p_exp: 1e3');
+    expect(out).toContain('p_null: null');
+    expect(out).toContain('p_safe_plus1: 9007199254740993');
+    expect(out).toContain('p_u64_max: 18446744073709551615');
+    expect(out).toContain('p_i64_min: -9223372036854775808');
+    expect(out).toContain('name: "0b1010"');
+    expect(out).toContain('"0b1010": eth0');
+    expect(open(out).editable).toBe(true);
   });
 
   it('keeps the line ends and the indentation of the text', () => {
