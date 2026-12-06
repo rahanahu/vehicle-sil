@@ -79,7 +79,7 @@ struct SignalLayout
     std::uint8_t length = 1;     ///< Bits, 1 .. 64.
     ByteOrder byte_order = ByteOrder::LittleEndian;
     bool is_signed = false; ///< Two's complement.
-    double scale = 1.0;     ///< physical = raw * scale + offset (scale > 0).
+    double scale = 1.0;     ///< physical = raw * scale + offset (finite, non-zero).
     double offset = 0.0;
     /// The valid raw values raw_min .. raw_max, as bit patterns (two's complement for a signed
     /// signal, sign-extended to 64 bits).
@@ -184,6 +184,22 @@ constexpr void insert(std::span<std::uint8_t> data, const SignalLayout& layout, 
     return static_cast<std::int64_t>(bits);
 }
 
+/// Physical value of an unsigned raw value: the product rounded to a double, then the sum rounded.
+/// The same on every compiler: the product is stored first, so no compiler fuses the two into one
+/// multiply-add (which rounds once and can give another last bit).
+[[nodiscard]] inline double to_physical_unsigned(std::uint64_t raw, double scale, double offset) noexcept
+{
+    const volatile double product = static_cast<double>(raw) * scale;
+    return product + offset;
+}
+
+/// Physical value of a signed raw value (same non-FMA two-step rounding as to_physical_unsigned).
+[[nodiscard]] inline double to_physical_signed(std::int64_t raw, double scale, double offset) noexcept
+{
+    const volatile double product = static_cast<double>(raw) * scale;
+    return product + offset;
+}
+
 namespace detail {
 
 template <typename Spec>
@@ -251,7 +267,12 @@ public:
     using raw_type = std::conditional_t<layout.is_signed, std::int64_t, std::uint64_t>;
 
     static_assert(layout.length >= 1 && layout.length <= 64, "a signal has 1 .. 64 bits");
-    static_assert(layout.scale > 0, "a signal's scale is above 0");
+    static_assert(layout.scale != 0.0 && layout.scale <= (std::numeric_limits<double>::max)() &&
+                      layout.scale >= -(std::numeric_limits<double>::max)(),
+                  "a signal's scale must be finite and non-zero");
+    static_assert(layout.offset <= (std::numeric_limits<double>::max)() &&
+                      layout.offset >= -(std::numeric_limits<double>::max)(),
+                  "a signal's offset must be finite");
 
     /// The lowest and highest valid raw values.
     static constexpr raw_type raw_min = static_cast<raw_type>(layout.raw_min);
@@ -472,14 +493,29 @@ public:
     /// one multiply-add (which rounds once and can give another last bit).
     [[nodiscard]] static double to_physical(raw_type raw) noexcept
     {
-        const volatile double product = static_cast<double>(raw) * layout.scale;
-        return product + layout.offset;
+        if constexpr (layout.is_signed)
+        {
+            return to_physical_signed(raw, layout.scale, layout.offset);
+        }
+        else
+        {
+            return to_physical_unsigned(raw, layout.scale, layout.offset);
+        }
     }
-    /// The valid range of the physical value, and the step between two raw values. (In
+    /// The valid range of the physical value, and the step magnitude between two raw values. (In
     /// parentheses: also with the min and max macros of <windows.h> without NOMINMAX.)
-    [[nodiscard]] static double(min)() noexcept { return to_physical(raw_min); }
-    [[nodiscard]] static double(max)() noexcept { return to_physical(raw_max); }
-    [[nodiscard]] static constexpr double resolution() noexcept { return layout.scale; }
+    [[nodiscard]] static double(min)() noexcept
+    {
+        return to_physical(layout.scale < 0.0 ? raw_max : raw_min);
+    }
+    [[nodiscard]] static double(max)() noexcept
+    {
+        return to_physical(layout.scale < 0.0 ? raw_min : raw_max);
+    }
+    [[nodiscard]] static constexpr double resolution() noexcept
+    {
+        return layout.scale < 0.0 ? -layout.scale : layout.scale;
+    }
 
     /// The physical value while the signal is Valid; empty otherwise (no "not available" or
     /// error value turns into a number).

@@ -133,10 +133,25 @@ class Errors(Checks):
     def test_values(self):
         self.assertError(message("""
             - {name: a, start_bit: 0, length: 8, scale: 0}
-        """), "must be above 0")
+        """), "must not be 0")
         self.assertError(message("""
-            - {name: a, start_bit: 0, length: 8, scale: -1}
-        """), "must be above 0")
+            - {name: a, start_bit: 0, length: 8, scale: -0.0}
+        """), "must not be 0")
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 8, scale: "0/8"}
+        """), "must not be 0")
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 8, scale: -.inf}
+        """), "expected a finite number")
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 8, scale: .nan}
+        """), "expected a finite number")
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 8, scale: "-1e400"}
+        """), "does not fit in a double")
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 8, scale: "-1e-400"}
+        """), "does not fit in a double")
         self.assertError(message("""
             - {name: a, start_bit: 0, length: 8, min: 300}
         """), "the valid range is empty")
@@ -345,6 +360,45 @@ class Output(Checks):
         self.assertEqual(code, 0, header)
         # ceil(2.4) = 3 .. floor(7.8) = 7
         self.assertIn(".scale = 0.5, .offset = 0.0, .raw_min = 0x3ull, .raw_max = 0x7ull}", header)
+
+    def test_negative_scale(self):
+        code, header = run(message("""
+            - {name: neg_int, start_bit: 0, length: 8, scale: -2, offset: 100}
+            - {name: neg_float, start_bit: 8, length: 8, scale: -0.5, offset: 100, min: 90.2, max: 98.8}
+            - {name: neg_frac, start_bit: 16, length: 8, signed: true, scale: "-1/8", min: -5, max: 10}
+            - {name: neg_special, start_bit: 24, length: 8, scale: -1, offset: 250, indicators: j1939}
+            - {name: neg_special_low, start_bit: 32, length: 8, scale: -1, offset: 100, not_available: [0, 9], max: 95}
+        """))
+        self.assertEqual(code, 0, header)
+        # neg_int: full 8-bit unsigned range 0..255
+        self.assertIn(".scale = -2.0, .offset = 100.0, .raw_min = 0x0ull, .raw_max = 0xFFull}", header)
+        # neg_float: min 90.2 -> high = floor((90.2-100)/-0.5) = floor(19.6) = 19 (0x13);
+        #            max 98.8 -> low  = ceil((98.8-100)/-0.5) = ceil(2.4) = 3 (0x3)
+        self.assertIn(".scale = -0.5, .offset = 100.0, .raw_min = 0x3ull, .raw_max = 0x13ull}", header)
+        # neg_frac: min -5 -> high = floor(-5 / (-1/8)) = 40 (0x28);
+        #           max 10 -> low  = ceil(10 / (-1/8)) = -80 (0xFFFFFFFFFFFFFFB0)
+        self.assertIn(".scale = -0.125, .offset = 0.0, .raw_min = 0xFFFFFFFFFFFFFFB0ull, .raw_max = 0x28ull}", header)
+        # neg_special: j1939 trims 0xFB..0xFF -> 0..0xFA
+        self.assertIn(".scale = -1.0, .offset = 250.0, .raw_min = 0x0ull, .raw_max = 0xFAull}", header)
+        # neg_special_low: max 95 -> low = ceil((95-100)/-1) = 5, then not_available [0, 9] trims low to 10 (0xA)
+        self.assertIn(".scale = -1.0, .offset = 100.0, .raw_min = 0xAull, .raw_max = 0xFFull}", header)
+
+        # min > max with negative scale -> empty range error
+        self.assertError(message("""
+            - {name: inverted, start_bit: 0, length: 8, scale: -0.5, offset: 100, min: 98, max: 90}
+        """), "the valid range is empty")
+        # min above physical max -> empty range error
+        self.assertError(message("""
+            - {name: too_high, start_bit: 0, length: 8, scale: -0.5, offset: 100, min: 105}
+        """), "the valid range is empty")
+        # max below physical min -> empty range error
+        self.assertError(message("""
+            - {name: too_low, start_bit: 0, length: 8, scale: -0.5, offset: 100, max: -50}
+        """), "the valid range is empty")
+        # special value inside valid range with negative scale is still rejected
+        self.assertError(message("""
+            - {name: mid_special, start_bit: 0, length: 8, scale: -1, offset: 100, not_available: 0x80}
+        """), "special value 'not_available' (0x80, the signal's own) lies inside the valid range 0x0 .. 0xFF")
 
     def test_a_profile_chosen_for_a_signal_must_have_a_rule(self):
         self.assertError(message("""

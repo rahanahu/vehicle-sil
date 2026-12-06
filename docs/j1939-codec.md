@@ -125,8 +125,8 @@ Write exactly one of `pgn`, `proprietary_a` and `proprietary_b`.
 | `start_bit`, `length` | Position and length (1–64 bits; see "Bit positions" below) |
 | `byte_order` | `little` (default) or `big` |
 | `signed` | `true` for two's complement (default `false`) |
-| `scale`, `offset` | Physical value = raw × `scale` + `offset` (defaults 1 and 0; `scale` is positive). Besides numbers, you can write strings such as `"1/8"` and `"1e-3"` |
-| `min`, `max` | Valid range of the physical value. The valid raw range narrows to the raw values inside this range (the raw end for `min` is rounded up, the raw end for `max` is rounded down) |
+| `scale`, `offset` | Physical value = raw × `scale` + `offset` (defaults 1 and 0; `scale` must be finite and non-zero, and may be negative). Besides numbers, you can write strings such as `"1/8"`, `"-1/8"` and `"1e-3"` |
+| `min`, `max` | Valid range of the physical value. The valid raw range narrows inward to the raw values whose physical values lie within `[min, max]` (when `scale < 0`, `min` narrows the upper raw end and `max` narrows the lower raw end) |
 | `unit` | Unit (a string) |
 | `indicators` | Special value profile for this signal (default: the message's `indicators`). See "Special values" below |
 | `special_values` | Special values of this signal only (names and values, written like `values` in a profile). Replaces the inherited profile |
@@ -404,7 +404,7 @@ struct EngineStatus
 | `set_not_available()`, `set_error()` | `set_special("not_available")`, `set_special("error")` (write the values sent for them). A compile error for a signal without that special value |
 | `has_special(name)`, `specials` | Whether there is a special value with that name (constexpr); the array of special value definitions (`SpecialValue`: `name`, `first`, `last`, `send`) |
 | `enumerator_names` | Constexpr array of `codec::Enumerator` (`name`, `value`) in definition order (`EnumSignal` and `Signals::<signal>::enumerator_names`; empty for a hand-written `Spec` without `enumerator_names`) |
-| `min()`, `max()`, `resolution()`, `to_physical(raw)` | Valid range of the physical value, physical value per raw step of 1, raw to physical (`Signal` only; `resolution()` is constexpr) |
+| `min()`, `max()`, `resolution()`, `to_physical(raw)` | Valid range of the physical value (`min() <= max()` even when `scale < 0`), positive step magnitude `|scale|` per raw step of 1, raw to physical (`Signal` only; `resolution()` is constexpr) |
 | `raw_min`, `raw_max`, `lowest_raw()`, `highest_raw()` | Valid range of raw values (for `EnumSignal`, the lowest and highest enumerators), and the range of raw values that fit in the bits |
 | `layout`, `name`, `unit`, `spn` | The definition (constexpr) |
 

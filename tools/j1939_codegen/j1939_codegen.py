@@ -446,8 +446,8 @@ def parse_signal(where, s, inherited, profiles, message_bits):
         fail(where + ".signed", "expected true or false")
     sig.scale = number(where + ".scale", s.get("scale", 1))
     sig.offset = number(where + ".offset", s.get("offset", 0))
-    if sig.scale <= 0:
-        fail(where + ".scale", "must be above 0")
+    if sig.scale == 0:
+        fail(where + ".scale", "must not be 0")
     sig.unit = text(where + ".unit", s.get("unit", ""))
     sig.comment = text(where + ".comment", s.get("comment", ""))
     sig.spn = integer(where + ".spn", s["spn"], 0, (1 << 32) - 1) if "spn" in s else None
@@ -482,10 +482,16 @@ def parse_signal(where, s, inherited, profiles, message_bits):
             sig.enumerators.append((name, raw))
         low, high = min(seen), max(seen)
     else:
-        if "min" in s:
-            low = max(low, math.ceil((number(where + ".min", s["min"]) - sig.offset) / sig.scale))
-        if "max" in s:
-            high = min(high, math.floor((number(where + ".max", s["max"]) - sig.offset) / sig.scale))
+        if sig.scale > 0:
+            if "min" in s:
+                low = max(low, math.ceil((number(where + ".min", s["min"]) - sig.offset) / sig.scale))
+            if "max" in s:
+                high = min(high, math.floor((number(where + ".max", s["max"]) - sig.offset) / sig.scale))
+        else:
+            if "min" in s:
+                high = min(high, math.floor((number(where + ".min", s["min"]) - sig.offset) / sig.scale))
+            if "max" in s:
+                low = max(low, math.ceil((number(where + ".max", s["max"]) - sig.offset) / sig.scale))
         if low > high:
             fail(where, "the valid range is empty (min, max, special values)")
         low, high = without_special_values(where, low, high, sig.specials, source, length)

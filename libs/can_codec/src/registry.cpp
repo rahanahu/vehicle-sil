@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: MIT
+//
+// Thread-safe, network-scoped CodecRegistry with transactional registration, Q8 conflict
+// detection, and raw CAN / J1939 message lookup & dispatch.
+#include "internal.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace vehicle_sil::can_codec {
+namespace {
+
+constexpr std::uint64_t make_raw_key(bool extended, std::uint32_t can_id) noexcept
+{
+    return (static_cast<std::uint64_t>(extended ? 1u : 0u) << 32) | can_id;
+}
+
+struct RegisteredEntry
+{
+    std::string source_id{};
+    std::string filename{};
+    MessageDef def{};
+    detail::SelectorConstraints selector_bits{};
+};
+
+struct NetworkIndex
+{
+    std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<const RegisteredEntry>>> raw_by_key{};
+    std::unordered_map<std::uint32_t, std::vector<std::shared_ptr<const RegisteredEntry>>> j1939_by_pgn{};
+};
+
+void decode_from_candidates(const std::vector<std::shared_ptr<const RegisteredEntry>>& candidates,
+                            std::span<const std::uint8_t> payload, DecodeResult& res)
+{
+    if (candidates.empty())
+    {
+        res.status = DecodeStatus::Unmatched;
+        return;
+    }
+
+    const RegisteredEntry* matched = nullptr;
+    bool too_short_for_selector = false;
+    std::uint32_t min_selector_bytes = 0;
+
+    for (const auto& entry : candidates)
+    {
+        if (!entry->def.selector)
+        {
+            matched = entry.get();
+            break;
+        }
+        const std::size_t need = j1939::codec::end_byte(entry->def.selector->layout);
+        if (payload.size() < need)
+        {
+            const auto need_u32 = static_cast<std::uint32_t>(need);
+            if (!too_short_for_selector || need_u32 < min_selector_bytes)
+            {
+                min_selector_bytes = need_u32;
+            }
+            too_short_for_selector = true;
+            continue;
+        }
+        if (j1939::codec::extract(payload, entry->def.selector->layout) == entry->def.selector->value)
+        {
+            matched = entry.get();
+            break;
+        }
+    }
+
+    if (!matched)
+    {
+        if (too_short_for_selector)
+        {
+            res.status = DecodeStatus::PayloadTooShort;
+            res.expected_length = min_selector_bytes;
+            res.reason = "payload length (" + std::to_string(payload.size()) +
+                         ") is too short to evaluate message selector (need " + std::to_string(min_selector_bytes) +
+                         " bytes)";
+        }
+        else
+        {
+            res.status = DecodeStatus::Unmatched;
+        }
+        return;
+    }
+
+    res.matched = true;
+    res.source_id = matched->source_id;
+    res.filename = matched->filename;
+    res.definition = detail::make_definition_info(matched->def);
+    res.expected_length = matched->def.length;
+
+    if (payload.size() < matched->def.length)
+    {
+        res.status = DecodeStatus::PayloadTooShort;
+        res.reason = "payload length (" + std::to_string(payload.size()) +
+                     ") is shorter than definition length (" + std::to_string(matched->def.length) + ")";
+        return;
+    }
+
+    res.status = DecodeStatus::Decoded;
+    res.signals = detail::decode_signals_for_definition(matched->def, payload);
+}
+
+void collect_bucket_conflicts(const std::vector<std::shared_ptr<const RegisteredEntry>>& bucket,
+                              const std::string& network, std::string_view incoming_file, const MessageDef& incoming,
+                              const detail::SelectorConstraints& incoming_sel, std::vector<ConflictInfo>& conflicts)
+{
+    for (const auto& existing : bucket)
+    {
+        std::string reason;
+        if (detail::messages_conflict(existing->def, existing->selector_bits, incoming, incoming_sel, reason))
+        {
+            conflicts.push_back(ConflictInfo{
+                .network = network,
+                .existing_id = existing->source_id,
+                .existing_file = existing->filename,
+                .existing_definition = existing->def.name,
+                .incoming_file = std::string(incoming_file),
+                .incoming_definition = incoming.name,
+                .reason = std::move(reason),
+            });
+        }
+    }
+}
+
+} // namespace
+
+struct CodecRegistry::Impl
+{
+    std::vector<SourceSummary> sources{};
+    std::unordered_set<std::string> source_ids{};
+    std::unordered_map<std::string, NetworkIndex> by_network{};
+    std::uint64_t next_auto_id = 1;
+
+    std::string allocate_source_id()
+    {
+        while (true)
+        {
+            std::string candidate = "src-" + std::to_string(next_auto_id++);
+            if (!source_ids.contains(candidate))
+            {
+                return candidate;
+            }
+        }
+    }
+
+    void remove_entries_for_source(const std::string& network, std::string_view source_id)
+    {
+        const auto net_it = by_network.find(network);
+        if (net_it == by_network.end())
+        {
+            return;
+        }
+        auto prune_map = [source_id](auto& map) {
+            for (auto it = map.begin(); it != map.end();)
+            {
+                auto& vec = it->second;
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [source_id](const auto& e) { return e->source_id == source_id; }),
+                          vec.end());
+                it = vec.empty() ? map.erase(it) : std::next(it);
+            }
+        };
+        prune_map(net_it->second.raw_by_key);
+        prune_map(net_it->second.j1939_by_pgn);
+        if (net_it->second.raw_by_key.empty() && net_it->second.j1939_by_pgn.empty())
+        {
+            by_network.erase(net_it);
+        }
+    }
+};
+
+CodecRegistry::CodecRegistry() : impl_(std::make_unique<Impl>()) {}
+CodecRegistry::~CodecRegistry() = default;
+
+RegisterResult CodecRegistry::register_json(std::string_view network, std::string_view source_id,
+                                            std::string_view filename, std::string_view json_text)
+{
+    if (network.empty())
+    {
+        return RegisterResult{.ok = false, .error = "network name must not be empty"};
+    }
+    if (filename.empty())
+    {
+        return RegisterResult{.ok = false, .error = "filename must not be empty"};
+    }
+
+    auto parsed = parse_definition_json(json_text, filename);
+    if (!parsed.ok())
+    {
+        return RegisterResult{.ok = false, .error = std::move(parsed.error)};
+    }
+
+    auto& messages = parsed.document->messages;
+    std::vector<detail::SelectorConstraints> incoming_sels;
+    incoming_sels.reserve(messages.size());
+    for (const auto& msg : messages)
+    {
+        incoming_sels.push_back(detail::build_selector_constraints(msg.selector));
+    }
+
+    std::unique_lock lock(mutex_);
+
+    std::string resolved_id;
+    if (source_id.empty())
+    {
+        resolved_id = impl_->allocate_source_id();
+    }
+    else
+    {
+        resolved_id = std::string(source_id);
+        if (impl_->source_ids.contains(resolved_id))
+        {
+            return RegisterResult{.ok = false,
+                                  .error = "source_id '" + resolved_id + "' is already registered"};
+        }
+    }
+
+    std::vector<ConflictInfo> conflicts;
+    const std::string net_str(network);
+
+    // 1. Intra-file conflict check.
+    for (std::size_t i = 0; i < messages.size(); ++i)
+    {
+        for (std::size_t j = i + 1; j < messages.size(); ++j)
+        {
+            std::string reason;
+            if (detail::messages_conflict(messages[i], incoming_sels[i], messages[j], incoming_sels[j], reason))
+            {
+                conflicts.push_back(ConflictInfo{
+                    .network = net_str,
+                    .existing_id = resolved_id,
+                    .existing_file = std::string(filename),
+                    .existing_definition = messages[i].name,
+                    .incoming_file = std::string(filename),
+                    .incoming_definition = messages[j].name,
+                    .reason = std::move(reason),
+                });
+            }
+        }
+    }
+
+    // 2. Cross-file conflict check against existing definitions on the same network.
+    if (const auto net_it = impl_->by_network.find(net_str); net_it != impl_->by_network.end())
+    {
+        const NetworkIndex& idx = net_it->second;
+        for (std::size_t i = 0; i < messages.size(); ++i)
+        {
+            const auto& msg = messages[i];
+            if (msg.kind == MatchKind::Raw)
+            {
+                if (const auto b = idx.raw_by_key.find(make_raw_key(msg.extended, msg.can_id));
+                    b != idx.raw_by_key.end())
+                {
+                    collect_bucket_conflicts(b->second, net_str, filename, msg, incoming_sels[i], conflicts);
+                }
+            }
+            else
+            {
+                if (const auto b = idx.j1939_by_pgn.find(msg.pgn); b != idx.j1939_by_pgn.end())
+                {
+                    collect_bucket_conflicts(b->second, net_str, filename, msg, incoming_sels[i], conflicts);
+                }
+            }
+        }
+    }
+
+    if (!conflicts.empty())
+    {
+        std::string err = detail::format_conflicts_error(network, conflicts);
+        return RegisterResult{.ok = false, .source = std::nullopt, .error = std::move(err), .conflicts = std::move(conflicts)};
+    }
+
+    // 3. Transactional commit.
+    SourceSummary summary{
+        .id = resolved_id,
+        .network = net_str,
+        .filename = std::string(filename),
+        .message_count = messages.size(),
+        .raw_count = 0,
+        .j1939_count = 0,
+    };
+    NetworkIndex& net_idx = impl_->by_network[net_str];
+    for (std::size_t i = 0; i < messages.size(); ++i)
+    {
+        auto entry = std::make_shared<RegisteredEntry>(RegisteredEntry{
+            .source_id = resolved_id,
+            .filename = std::string(filename),
+            .def = std::move(messages[i]),
+            .selector_bits = incoming_sels[i],
+        });
+        if (entry->def.kind == MatchKind::Raw)
+        {
+            ++summary.raw_count;
+            net_idx.raw_by_key[make_raw_key(entry->def.extended, entry->def.can_id)].push_back(std::move(entry));
+        }
+        else
+        {
+            ++summary.j1939_count;
+            net_idx.j1939_by_pgn[entry->def.pgn].push_back(std::move(entry));
+        }
+    }
+
+    impl_->source_ids.insert(resolved_id);
+    impl_->sources.push_back(summary);
+    return RegisterResult{.ok = true, .source = std::move(summary), .error = {}, .conflicts = {}};
+}
+
+bool CodecRegistry::unregister(std::string_view source_id)
+{
+    std::unique_lock lock(mutex_);
+    const auto it = std::find_if(impl_->sources.begin(), impl_->sources.end(),
+                                 [source_id](const SourceSummary& s) { return s.id == source_id; });
+    if (it == impl_->sources.end())
+    {
+        return false;
+    }
+    const std::string network = it->network;
+    const std::string id = it->id;
+    impl_->sources.erase(it);
+    impl_->source_ids.erase(id);
+    impl_->remove_entries_for_source(network, id);
+    return true;
+}
+
+std::vector<std::string> CodecRegistry::clear_network(std::string_view network)
+{
+    std::unique_lock lock(mutex_);
+    std::vector<std::string> removed;
+    for (auto it = impl_->sources.begin(); it != impl_->sources.end();)
+    {
+        if (it->network == network)
+        {
+            removed.push_back(it->id);
+            impl_->source_ids.erase(it->id);
+            it = impl_->sources.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    impl_->by_network.erase(std::string(network));
+    return removed;
+}
+
+std::vector<std::string> CodecRegistry::clear_all()
+{
+    std::unique_lock lock(mutex_);
+    std::vector<std::string> removed;
+    removed.reserve(impl_->sources.size());
+    for (const auto& s : impl_->sources)
+    {
+        removed.push_back(s.id);
+    }
+    impl_->sources.clear();
+    impl_->source_ids.clear();
+    impl_->by_network.clear();
+    return removed;
+}
+
+std::vector<SourceSummary> CodecRegistry::list_sources(std::optional<std::string_view> network) const
+{
+    std::shared_lock lock(mutex_);
+    if (!network)
+    {
+        return impl_->sources;
+    }
+    std::vector<SourceSummary> out;
+    for (const auto& s : impl_->sources)
+    {
+        if (s.network == *network)
+        {
+            out.push_back(s);
+        }
+    }
+    return out;
+}
+
+DecodeResult CodecRegistry::decode_raw(const RawFrameInput& input) const
+{
+    DecodeResult res{};
+    res.kind = MatchKind::Raw;
+    res.network = std::string(input.network);
+    res.payload_length = static_cast<std::uint32_t>(input.data.size());
+
+    std::shared_lock lock(mutex_);
+    const auto net_it = impl_->by_network.find(res.network);
+    const std::vector<std::shared_ptr<const RegisteredEntry>>* bucket = nullptr;
+    if (net_it != impl_->by_network.end())
+    {
+        if (const auto id_it = net_it->second.raw_by_key.find(make_raw_key(input.extended, input.can_id));
+            id_it != net_it->second.raw_by_key.end())
+        {
+            bucket = &id_it->second;
+        }
+    }
+
+    if (input.rtr)
+    {
+        res.status = DecodeStatus::RtrFrame;
+        res.reason = "RTR frame carries no payload";
+        if (bucket && bucket->size() == 1 && !(*bucket)[0]->def.selector)
+        {
+            const auto& entry = *(*bucket)[0];
+            res.matched = true;
+            res.source_id = entry.source_id;
+            res.filename = entry.filename;
+            res.definition = detail::make_definition_info(entry.def);
+            res.expected_length = entry.def.length;
+        }
+        return res;
+    }
+
+    if (!bucket)
+    {
+        res.status = DecodeStatus::Unmatched;
+        return res;
+    }
+    decode_from_candidates(*bucket, input.data, res);
+    return res;
+}
+
+DecodeResult CodecRegistry::decode_j1939(const J1939MessageInput& input) const
+{
+    DecodeResult res{};
+    res.kind = MatchKind::J1939;
+    res.network = std::string(input.network);
+    res.transfer_status = input.transfer_status;
+    res.payload_length = static_cast<std::uint32_t>(input.data.size());
+    res.expected_length = input.expected_length;
+
+    if (!input.has_pgn)
+    {
+        res.status = DecodeStatus::TransferIncomplete;
+        res.reason = "J1939 transfer has no known original PGN (" + std::string(to_string(input.transfer_status)) + ")";
+        return res;
+    }
+
+    std::shared_lock lock(mutex_);
+    std::vector<std::shared_ptr<const RegisteredEntry>> matching;
+    if (const auto net_it = impl_->by_network.find(res.network); net_it != impl_->by_network.end())
+    {
+        if (const auto pgn_it = net_it->second.j1939_by_pgn.find(input.pgn);
+            pgn_it != net_it->second.j1939_by_pgn.end())
+        {
+            for (const auto& entry : pgn_it->second)
+            {
+                if (entry->def.sa && *entry->def.sa != input.sa)
+                {
+                    continue;
+                }
+                if (entry->def.da && (!input.da || *entry->def.da != *input.da))
+                {
+                    continue;
+                }
+                matching.push_back(entry);
+            }
+        }
+    }
+
+    if (input.transfer_status != TransferStatus::Complete)
+    {
+        res.status = DecodeStatus::TransferIncomplete;
+        res.reason = "J1939 transfer is not complete (" + std::string(to_string(input.transfer_status)) + ")";
+        if (matching.size() == 1 && !matching[0]->def.selector)
+        {
+            const auto& entry = *matching[0];
+            res.matched = true;
+            res.source_id = entry.source_id;
+            res.filename = entry.filename;
+            res.definition = detail::make_definition_info(entry.def);
+            if (!res.expected_length)
+            {
+                res.expected_length = entry.def.length;
+            }
+        }
+        return res;
+    }
+
+    decode_from_candidates(matching, input.data, res);
+    return res;
+}
+
+} // namespace vehicle_sil::can_codec

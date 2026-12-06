@@ -96,3 +96,42 @@ messages:
   - name: Empty
     proprietary_b: {group_extension: 0x11, data_page: 1}
     length: 1
+
+  - name: Inverted
+    comment: Negative-scale signals (unsigned, signed, special values, 64-bit ends).
+    proprietary_b: 0x12
+    length: 20
+    signals:
+      - name: declining        # 8-bit unsigned, j1939 indicators, min/max inverted in raw space
+        start_bit: 0
+        length: 8
+        scale: -0.5
+        offset: 125
+        min: 10
+        max: 120
+      - name: inverted_j1939   # 8-bit unsigned, j1939 indicators trimming top raw values (min physical end)
+        start_bit: 8
+        length: 8
+        scale: -1
+        offset: 250
+      - name: bias             # 12-bit signed, negative scale, min/max and explicit special values
+        start_bit: 16
+        length: 12
+        signed: true
+        scale: "-1/4"
+        offset: 10
+        min: -100
+        max: 200
+        not_available: 0x7FF
+        error: 0x7FE
+      - name: big_unsigned     # 64-bit unsigned, negative scale, no indicators
+        start_bit: 32
+        length: 64
+        scale: -1
+        indicators: none
+      - name: big_signed       # 64-bit signed, negative scale, no indicators
+        start_bit: 96
+        length: 64
+        signed: true
+        scale: -1
+        indicators: none
