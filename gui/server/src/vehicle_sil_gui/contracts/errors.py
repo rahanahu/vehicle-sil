@@ -62,6 +62,7 @@ class ErrorCode(StrEnum):
     CONFIG_CHANGED = ("config-changed", 409)
     CONFIG_BUSY = ("config-busy", 409)
     VARIABLES_NOT_READY = ("variables-not-ready", 409)
+    CODEC_CONFLICT = ("codec-conflict", 409)
     # HTTP 413
     TOO_LARGE = ("too-large", 413)
     TEXT_TOO_LARGE = ("text-too-large", 413)
@@ -71,6 +72,7 @@ class ErrorCode(StrEnum):
     # HTTP 422
     CHECK_FAILED = ("check-failed", 422)
     CONFIG_UNREADABLE = ("config-unreadable", 422)
+    INVALID_CODEC = ("invalid-codec", 422)
     # HTTP 500
     INTERNAL = ("internal", 500)
     REQUEST_FILE = ("request-file", 500)
@@ -84,6 +86,7 @@ class ErrorCode(StrEnum):
     WRITE_BUSY = ("write-busy", 503)
     SHUTTING_DOWN = ("shutting-down", 503)
     TOO_MANY_CONNECTIONS = ("too-many-connections", 503)
+    CODEC_UNAVAILABLE = ("codec-unavailable", 503)
     # HTTP 504
     CHECK_TIMEOUT = ("check-timeout", 504)
     WRITE_TIMEOUT = ("write-timeout", 504)

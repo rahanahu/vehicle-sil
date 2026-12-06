@@ -277,11 +277,13 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 409 | `config-changed` | `POST api/config`: the file's content no longer has `stamp`, or a new file (`stamp` `null`) is there already |
 | 409 | `config-busy` | `POST api/config`: the file could not be replaced (the message says why) |
 | 409 | `variables-not-ready` | `api/write`: the variable feature is not `ready` (the message includes `variables.reason` of the summary) |
-| 413 | `too-large` | The body exceeds 64 KiB (of `api/check` and `POST api/config`: 6 MiB + 64 KiB) |
+| 409 | `codec-conflict` | `POST api/can-codecs/register`: an incoming definition can match the same bus and row as an existing or intra-file definition (`detail` holds `{conflicts: [{network, existing_id, existing_file, existing_definition, incoming_file, incoming_definition, reason}]}`) |
+| 413 | `too-large` | The body exceeds 64 KiB (of `api/check` and `POST api/config`: 6 MiB + 64 KiB; of `POST api/can-codecs/register`: 8 MiB body / 4 MiB definition text) |
 | 413 | `text-too-large` | `api/check`, `POST api/config`: `text` exceeds 1 MiB as UTF-8 |
 | 413 | `config-too-large` | `api/config`: the file exceeds 1 MiB |
 | 415 | `unsupported-media-type` | There is a body, but not `Content-Type: application/json` |
 | 422 | `config-unreadable` | `api/config`: the file is not UTF-8 text (a NUL byte, bytes that are not UTF-8) or cannot be read (also `text` of `api/check` and `api/describe`: cannot be read). `POST api/config`: the launcher cannot read the text as a configuration (`detail` holds `{result, commands, findings}`), or the text has no `vehicle_sil_simulation` in its first 4096 bytes. Example: `error-config-unreadable.json` |
+| 422 | `invalid-codec` | `POST api/can-codecs/register`: YAML, DBC, or canonical JSON definition is malformed, unreadable, or uses an unsupported feature such as DBC multiplexing (`detail` includes `reason`, e.g. `"multiplexing-unsupported"`, `filename`, `message_name`, `signal_name`, `line`) |
 | 500 | `internal` | A server bug (no example; if it happens, look at stderr) |
 | 502 | `launcher-start` | The launcher cannot be started |
 | 502 | `launcher-output` | `check --json` did not write a check result, or `connections --json` no list |
@@ -291,6 +293,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 503 | `write-busy` | `api/write`: 32 writes are already in flight, or an earlier write held submission for longer than `limits.write_timeout_s`, so this write was not sent |
 | 503 | `shutting-down` | The server is shutting down |
 | 503 | `too-many-connections` | WebSocket connection limit (handshake response) |
+| 503 | `codec-unavailable` | `POST api/can-codecs/*`: the native `vehicle_sil_can_log_c` ABI v5+ library is unavailable on this server |
 | 500 | `request-file` | The temporary file that carries the request to the launcher could not be made (no space, or a temporary directory that cannot be written: set `TMPDIR`) |
 | 504 | `check-timeout` | The check (or the list of `api/connections`) did not finish within the time limit (it was stopped) |
 | 504 | `write-timeout` | `api/write`: the Control Server or target ECUs did not queue the write within `limits.write_timeout_s` (once an operation number was assigned, `detail` holds `{operation, state: "sent"}`). It may still take effect (do not resend) |
@@ -776,6 +779,21 @@ When the launcher advertises the `can-monitor` feature, clients can attach a pas
 - **Feature gate (`400 unsupported`)**: `POST api/can-monitor` returns `400 unsupported` when the configured launcher does not advertise `"can-monitor"` in `version --json`.
 - **Summary and WebSocket notifications**: `CanMonitorMeta` is `{id, registry_uri, networks, participant_name, state, error}` (`id`: `"can-monitor-<n>"`, `state`: `"connecting" | "recording" | "ended" | "failed"`, `error`: string or `null`), and `CanMonitorSummary` adds `can` (`CanSummary`). State changes broadcast `can_status` with `run_id: monitor.id`, `can`, and `monitor: CanMonitorMeta`; `hello` carries `can_monitor: CanMonitorSummary | null` when the external monitor is the active (or most recently started) CAN source. Subscribed `watch_can` clients receive `can_frames` from the active source with `run_id` set to the monitor's `id`, and untimed external frames arrive with `at_ms: null` in the 7-element frame tuple.
 - **Graceful stop**: `POST api/can-monitor/stop` sends `{"command":"stop"}` + stdin EOF to `vehicle_sil_launch monitor` with bounded signal/process-group termination fallback and is idempotent when no monitor is active.
+
+### Runtime CAN/J1939 signal codecs (`api/can-codecs*`)
+
+The GUI server holds a server-scoped, network-keyed C++ `vehicle_sil::can_codec::CodecRegistry` (via `vehicle_sil_can_log_c` ABI v5+) that persists across Run switches and decodes selected rows uniformly across Live runs, `.canlog` replays, external passive monitors, and browser-loaded `.timeline.json` degraded views.
+
+| Endpoint | Request | Response |
+|---|---|---|
+| `GET api/can-codecs` | Optional query `network` | `{instance, available, reason, networks, items}` (`CanCodecInfo`: `{id, network, filename, format, source_kind, file, message_count, raw_count, j1939_count}`) |
+| `POST api/can-codecs/register` | `{network, file, format?, mode?}` or `{network, filename, text, format?, mode?}` | `{instance, codec, warnings}` |
+| `POST api/can-codecs/unregister` | Exactly one of `{id}`, `{network}`, or `{all: true}` | `{instance, removed_ids}` |
+| `POST api/can-codecs/decode` | `{kind: "raw", network, can_id, extended, rtr?, data}` or `{kind: "j1939", network, pgn, sa, da?, transport?, status?, expected_length?, data}` | `{kind, network, matched, status, transfer_status, source_id, filename, definition, payload_length, expected_length, reason, signals}` |
+
+- **Format and security**: Workspace `file` paths are restricted to regular `.yaml`, `.yml`, `.dbc`, and `.json` files under `--root` without hidden `.` segments or symlink escapes (`400 invalid-path`/`outside-root`, `404 file-not-found`). Text and file size are capped at 4 MiB (`413 too-large`). DBC files accept UTF-8 or Windows-1252; YAML and JSON require UTF-8.
+- **Conflict and multiplexing errors**: Overlapping definitions on the same bus fail atomically with `409 codec-conflict` naming both files and definitions in `detail.conflicts`. Unsupported DBC multiplexing (`M`/`m0`/`m1`/`m0M`/`SG_MUL_VAL_`) fails with `422 invalid-codec` and `detail.reason == "multiplexing-unsupported"`.
+- **64-bit precision and J1939 TP**: All 64-bit raw integer fields (`raw`, `raw_min`, `raw_max`) in `signals[]` are strings. Non-complete J1939 transfers (`status != "complete"`) return `status: "transfer_incomplete"`, `transfer_status`, and `signals: []`. See [docs/j1939-codec.md](../../docs/j1939-codec.md#runtime-signal-decoding-yaml-dbc-python-sdk-and-gui-rest-api) for the full contract.
 
 ## Scenarios
 

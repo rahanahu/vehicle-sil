@@ -583,3 +583,106 @@ class CanJ1939MessageDetailResponse(ContractModel):
     partial_frames_evicted: StrictBool
     message: CanJ1939MessageItem | None
     frames: list[CanJ1939ConstituentFrame]
+
+
+# ------------------------------------------------------------ CAN/J1939 runtime signal codec responses
+
+
+CanCodecSourceFormat = Literal["yaml", "dbc", "json"]
+CanCodecSourceKind = Literal["file", "text"]
+CanCodecDecodeStatus = Literal[
+    "decoded",
+    "unmatched",
+    "transfer_incomplete",
+    "payload_too_short",
+    "rtr_frame",
+]
+CanCodecSignalState = Literal[
+    "valid",
+    "out_of_range",
+    "error",
+    "not_available",
+    "special",
+    "undefined",
+]
+
+
+class CanCodecInfo(ContractModel):
+    id: NonEmptyStr
+    network: NonEmptyStr
+    filename: NonEmptyStr
+    format: CanCodecSourceFormat
+    source_kind: CanCodecSourceKind
+    file: StrictStr | None
+    message_count: NonNegInt
+    raw_count: NonNegInt
+    j1939_count: NonNegInt
+
+
+class CanCodecsListResponse(ContractModel):
+    instance: NonEmptyStr
+    available: StrictBool
+    reason: StrictStr | None
+    networks: dict[StrictStr, list[CanCodecInfo]]
+    items: list[CanCodecInfo]
+
+
+class CanCodecRegisterResponse(ContractModel):
+    instance: NonEmptyStr
+    codec: CanCodecInfo
+    warnings: list[StrictStr]
+
+
+class CanCodecUnregisterResponse(ContractModel):
+    instance: NonEmptyStr
+    removed_ids: list[NonEmptyStr]
+
+
+class CanCodecDecodedDefinition(ContractModel):
+    name: NonEmptyStr
+    comment: StrictStr
+    match_kind: Literal["raw", "j1939"]
+    pgn: Annotated[StrictInt, Field(ge=0, le=0x3FFFF)] | None
+    pgn_hex: NonEmptyStr | None
+    can_id: CanId | None
+    can_id_hex: NonEmptyStr | None
+    extended: StrictBool | None
+    sa: Annotated[StrictInt, Field(ge=0, le=0xFF)] | None
+    da: Annotated[StrictInt, Field(ge=0, le=0xFF)] | None
+    length: NonNegInt
+
+
+class CanCodecDecodedSignal(ContractModel):
+    name: NonEmptyStr
+    state: CanCodecSignalState
+    raw: NonEmptyStr
+    raw_hex: NonEmptyStr
+    physical: FiniteNumber | None
+    unit: StrictStr
+    enum_name: StrictStr | None
+    special_name: StrictStr | None
+    spn: NonNegInt | None
+    start_bit: NonNegInt
+    length: Annotated[StrictInt, Field(ge=1, le=64)]
+    byte_order: Literal["little", "big"]
+    signed: StrictBool
+    scale: FiniteNumber
+    offset: FiniteNumber
+    raw_min: NonEmptyStr
+    raw_max: NonEmptyStr
+    comment: StrictStr
+
+
+class CanCodecDecodeResponse(ContractModel):
+    kind: Literal["raw", "j1939"]
+    network: NonEmptyStr
+    matched: StrictBool
+    status: CanCodecDecodeStatus
+    transfer_status: CanJ1939MessageStatus | None
+    source_id: NonEmptyStr | None
+    filename: NonEmptyStr | None
+    definition: CanCodecDecodedDefinition | None
+    payload_length: NonNegInt
+    expected_length: NonNegInt | None
+    reason: StrictStr | None
+    signals: list[CanCodecDecodedSignal]

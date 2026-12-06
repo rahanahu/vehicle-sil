@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 SUFFIXES = (".yaml", ".yml")
+CODEC_SUFFIXES = (".yaml", ".yml", ".dbc", ".json")
 EXCLUDED_DIRS = frozenset({"build", "node_modules", "tools", "__pycache__"})
 MAX_DEPTH = 6  # directories below the root that the listing enters
 MAX_FILES = 1000  # files the listing returns
@@ -85,6 +87,55 @@ class ConfigRoot:
                                                       "a .yaml or .yml file")
         if not absolute.is_file():
             raise PathRejected("not-a-configuration", f"{relative!r} is not a regular file")
+        return ConfigFile("/".join(parts), absolute)
+
+    def resolve_codec(self, relative: object) -> ConfigFile:
+        """Checks a codec file path (.yaml/.yml/.dbc/.json) under the root, rejecting hidden segments and escapes."""
+        parts = self.parts(relative)
+        assert isinstance(relative, str)
+        if not relative.lower().endswith(CODEC_SUFFIXES):
+            raise PathRejected(
+                "invalid-path",
+                f"{relative!r} must be a .yaml, .yml, .dbc, or .json file",
+            )
+        if any(p.startswith(".") for p in parts):
+            raise PathRejected(
+                "invalid-path",
+                f"{relative!r} has a hidden path segment starting with '.'",
+            )
+        try:
+            absolute = (self.root / Path(*parts)).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            raise PathRejected(
+                "file-not-found",
+                f"{relative!r} does not exist under the root ({self.root})",
+            ) from None
+        if not absolute.is_relative_to(self.root):
+            raise PathRejected(
+                "outside-root",
+                f"{relative!r} leads outside the root ({self.root}) through a symbolic link: "
+                "only files under the root can be used",
+            )
+        inside = absolute.relative_to(self.root).parts
+        if any(p.startswith(".") for p in inside):
+            raise PathRejected(
+                "invalid-path",
+                f"{relative!r} resolves to a hidden path segment starting with '.'",
+            )
+        if not absolute.name.lower().endswith(CODEC_SUFFIXES):
+            raise PathRejected(
+                "invalid-path",
+                f"{relative!r} is a link to {absolute.name}, which is not a .yaml, .yml, .dbc, or .json file",
+            )
+        try:
+            st = absolute.stat()
+        except OSError:
+            raise PathRejected(
+                "file-not-found",
+                f"{relative!r} does not exist under the root ({self.root})",
+            ) from None
+        if not stat.S_ISREG(st.st_mode):
+            raise PathRejected("invalid-path", f"{relative!r} is not a regular file")
         return ConfigFile("/".join(parts), absolute)
 
     def configuration(self, relative: object) -> ConfigFile:

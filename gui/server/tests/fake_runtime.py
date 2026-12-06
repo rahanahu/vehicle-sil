@@ -616,6 +616,7 @@ async def in_process_gui(
     source: Callable[[str, str], object] | None = None,
     variable_limits: object | None = None,
     can_limits: object | None = None,
+    can_codec_registry_factory: Callable[[], object] | None = None,
     stop_timeout_s: float | None = 1.0,
     silent_after_s: float = 5.0,
     token: str = "test-token",
@@ -637,6 +638,8 @@ async def in_process_gui(
         extra["variable_limits"] = variable_limits
     if can_limits is not None:
         extra["can_limits"] = can_limits
+    if can_codec_registry_factory is not None:
+        extra["can_codec_registry_factory"] = can_codec_registry_factory
     server = GuiServer(Options(
         root=root,
         launcher=FakeLauncher(features=features),
