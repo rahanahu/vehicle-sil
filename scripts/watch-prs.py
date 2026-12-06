@@ -80,7 +80,7 @@ def _default_state_dir() -> Path:
             if not common.is_absolute():
                 common = (ROOT / common).resolve()
             return common / "watch-prs"
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     return ROOT / "build" / "watch-prs"
 
@@ -110,7 +110,7 @@ class NoSuchPr(Exception):
 
 def gh(*args: str) -> str:
     try:
-        p = subprocess.run([GH, *args], capture_output=True, text=True, timeout=120)
+        p = subprocess.run([GH, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise GhError(str(e)) from e
     if p.returncode != 0:
@@ -568,13 +568,16 @@ def logs(run: int) -> int:
         # The job's own log: available as soon as the job ends, even while the run goes on.
         text = gh("api", "--allow-escape-sequences", f"repos/{REPO}/actions/jobs/{j['databaseId']}/logs")
         path = d / f"{run}-{j['databaseId']}.log"
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
         print(f"== {j['name']}  (full log: {path})")
         print("\n".join(excerpt(text)))
     return 0
 
 
 def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pr", nargs="*", type=int)
     ap.add_argument("--main", nargs="?", const="", action="append", metavar="SHA",
@@ -602,6 +605,11 @@ def main(argv: list[str]) -> int:
             return logs(a.log)
         if a.once:
             return once(a.pr)
+        if not a.pr and not a.main:
+            ap.error("name the pull requests to watch (or --main, --once, --log, --stop)")
+        if fcntl is None:
+            print("watch-prs: watch mode requires POSIX (fcntl)", file=sys.stderr)
+            return 2
         mains = []
         for s in a.main or []:
             if not s:
@@ -610,17 +618,12 @@ def main(argv: list[str]) -> int:
                     ap.error("main has no CI run yet: give the SHA")
                 s = runs[-1]["headSha"]  # fixed now, so that later merges do not move the target
             mains.append(MainTarget(full_sha(s)))
-        if not a.pr and not mains:
-            ap.error("name the pull requests to watch (or --main, --once, --log, --stop)")
         seen = {}
         for x in a.seen:
             n, _, h = x.partition(":")
             if not (n.isdigit() and h):
                 ap.error(f"--seen takes PR:HASH (got {x})")
             seen[f"pr{n}"] = h
-        if fcntl is None:
-            print("watch-prs: watch mode requires POSIX (fcntl)", file=sys.stderr)
-            return 2
         return watch(sorted(set(a.pr)), mains, seen, a)
     except ValueError as e:
         print(f"watch-prs: {e}", file=sys.stderr)

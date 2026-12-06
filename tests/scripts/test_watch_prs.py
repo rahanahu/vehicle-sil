@@ -51,7 +51,7 @@ FAKE_GH = textwrap.dedent('''\
     elif kind == "view":
         print(json.dumps({"jobs": sc.get("jobs", [])}))
     elif kind == "joblog":
-        print(sc.get("joblog", ""), end="")
+        sys.stdout.buffer.write(sc.get("joblog", "").encode("utf-8"))
 ''')
 
 
@@ -366,6 +366,138 @@ class WatchPrs(unittest.TestCase):
         p = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 2)
         self.assertIn("name the pull requests", p.stderr)
+
+
+class WatchPrsCrossPlatform(unittest.TestCase):
+    """Tests that run on Linux and Windows (mocking non-POSIX fcntl=None and testing _default_state_dir)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.fake_gh = self.d / "gh"
+        self.fake_gh.write_text(FAKE_GH, encoding="utf-8")
+        if os.name == "posix":
+            self.fake_gh.chmod(0o755)
+        self.env = {**os.environ, "FAKE_DIR": str(self.d), "WATCH_PRS_GH": str(self.fake_gh),
+                    "WATCH_PRS_STATE": str(self.d / "state")}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_without_fcntl(self, args: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        # Block `import fcntl` via sys.meta_path to exercise the Windows code path on Linux.
+        harness = textwrap.dedent(f"""\
+            import runpy, sys
+            class _NoFcntl:
+                def find_spec(self, name, path, target=None):
+                    if name == "fcntl":
+                        raise ImportError("simulated Windows without fcntl")
+                    return None
+            sys.meta_path.insert(0, _NoFcntl())
+            sys.argv = [{str(SCRIPT)!r}, *{args!r}]
+            runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
+        """)
+        env = {**self.env, **(extra_env or {})}
+        return subprocess.run([sys.executable, "-B", "-c", harness], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", env=env)
+
+    @unittest.skipUnless(os.name == "posix", "fake gh uses #!/usr/bin/env python3")
+    def test_utf8_bom_and_non_ascii_log_under_c_locale(self):
+        log_text = "\ufeff2026-12-06T00:00:00Z ##[error]失敗: boom\n"
+        (self.d / "scenario.json").write_text(json.dumps({
+            "jobs": [{"databaseId": 99, "name": "linux", "conclusion": "failure"}],
+            "joblog": log_text,
+        }), encoding="utf-8")
+        c_env = {**self.env, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+        p = subprocess.run([sys.executable, "-B", str(SCRIPT), "--log", "100"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=c_env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("boom", p.stdout)
+        saved = (self.d / "state" / "logs" / "100-99.log").read_text(encoding="utf-8")
+        self.assertEqual(saved, log_text)
+
+    @unittest.skipUnless(os.name == "posix", "fake gh uses #!/usr/bin/env python3")
+    def test_without_fcntl_modes_and_fail_fast(self):
+        (self.d / "scenario.json").write_text(json.dumps({
+            "prs": {"7": [pr(checks=[check("all checks", "SUCCESS")])]},
+            "runs": [[]],
+            "jobs": [{"databaseId": 99, "name": "linux", "conclusion": "failure"}],
+            "joblog": "2026-12-06T00:00:00Z ##[error]boom\n",
+        }), encoding="utf-8")
+
+        p_help = self._run_without_fcntl(["--help"])
+        self.assertEqual(p_help.returncode, 0, p_help.stderr)
+
+        p_once = self._run_without_fcntl(["--once", "7"])
+        self.assertEqual(p_once.returncode, 0, p_once.stderr)
+        self.assertIn("#7", p_once.stdout)
+
+        p_log = self._run_without_fcntl(["--log", "100"])
+        self.assertEqual(p_log.returncode, 0, p_log.stderr)
+        self.assertIn("boom", p_log.stdout)
+
+        # Reset fake gh call counter and verify --stop and watch modes fail fast with 0 gh calls.
+        cnt_file = self.d / "count.json"
+        cnt_file.unlink(missing_ok=True)
+        for args, expected in (
+            (["--stop", "7"], "--stop requires POSIX"),
+            (["7"], "watch mode requires POSIX"),
+            (["--main"], "watch mode requires POSIX"),
+            (["--main", "abcdef1"], "watch mode requires POSIX"),
+        ):
+            with self.subTest(args=args):
+                p = self._run_without_fcntl(args)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn(expected, p.stderr)
+        self.assertFalse(cnt_file.exists(), "non-POSIX fail-fast must not invoke gh")
+
+    def test_default_state_dir_override_worktree_and_nongit(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("watch_prs_mod", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Explicit WATCH_PRS_STATE override
+        old_env = os.environ.get("WATCH_PRS_STATE")
+        try:
+            os.environ["WATCH_PRS_STATE"] = str(self.d / "override")
+            self.assertEqual(mod._default_state_dir(), self.d / "override")
+        finally:
+            if old_env is None:
+                os.environ.pop("WATCH_PRS_STATE", None)
+            else:
+                os.environ["WATCH_PRS_STATE"] = old_env
+
+        # 2. Non-git directory falls back to <ROOT>/build/watch-prs
+        nongit = self.d / "nongit"
+        nongit.mkdir()
+        old_root = mod.ROOT
+        try:
+            os.environ.pop("WATCH_PRS_STATE", None)
+            mod.ROOT = nongit
+            self.assertEqual(mod._default_state_dir(), nongit / "build" / "watch-prs")
+
+            # 3. Git repo and linked worktree resolve to the same <main>/.git/watch-prs
+            repo = self.d / "repo"
+            repo.mkdir()
+            git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+            subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+            (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=git_env, check=True)
+            wt = self.d / "linked_wt"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "wt", str(wt)], cwd=repo, env=git_env, check=True)
+            mod.ROOT = repo
+            main_state = mod._default_state_dir()
+            mod.ROOT = wt
+            wt_state = mod._default_state_dir()
+            self.assertEqual(main_state, (repo / ".git" / "watch-prs").resolve())
+            self.assertEqual(wt_state, main_state)
+        finally:
+            mod.ROOT = old_root
+            if old_env is not None:
+                os.environ["WATCH_PRS_STATE"] = old_env
 
 
 if __name__ == "__main__":
