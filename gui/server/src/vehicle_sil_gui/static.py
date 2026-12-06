@@ -33,7 +33,7 @@ MEDIA_TYPES = {
 
 # The server's own: a wrong path there is a 404, never the screen (also one with an encoded slash, /vsil%2Fx,
 # which no route of the server matches).
-RESERVED = ("api", "ws", "panels", "vsil", "timeline")
+RESERVED = ("api", "ws", "panels", "vsil", "timeline", "can-exports")
 
 NOT_BUILT = """<!doctype html>
 <html lang="ja">

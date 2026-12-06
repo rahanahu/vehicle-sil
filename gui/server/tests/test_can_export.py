@@ -601,3 +601,167 @@ def test_can_export_request_model_contract() -> None:
         "on_unsupported": "skip",
     })
     assert req_full.from_ms == 0.5 and req_full.to_ms == 10.5
+
+
+def test_can_export_cancellation_closes_reader_off_loop_and_leaves_no_orphan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling an in-flight export neither blocks the event loop nor leaves an orphaned `.asc` file."""
+    import asyncio
+    import threading
+
+    import vehicle_sil_gui.run_manager as run_manager_mod
+
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+    worker_done_ev = threading.Event()
+    close_thread_ids: list[int] = []
+
+    orig_export = run_manager_mod.export_saved_can_log
+
+    def slow_export(reader: Any, req: Any, output_path: Path) -> Any:
+        orig_close = reader.close
+
+        def tracked_close() -> None:
+            close_thread_ids.append(threading.get_ident())
+            orig_close()
+            worker_done_ev.set()
+
+        reader.close = tracked_close  # type: ignore[method-assign]
+        started_ev.set()
+        assert release_ev.wait(timeout=5.0), "test timed out waiting to release export worker"
+        return orig_export(reader, req, output_path)
+
+    monkeypatch.setattr(run_manager_mod, "export_saved_can_log", slow_export)
+
+    async def scenario() -> None:
+        loop_thread_id = threading.get_ident()
+        async with in_process_gui() as env:
+            _register_saved_run(
+                env.server.runs.timelines,
+                "run-cancel",
+                frames=[(1_000_000, 0, 0x100, 0, b"\x01\x02")],
+            )
+            task = asyncio.create_task(
+                env.server.runs.create_can_export("run-cancel", CanExportCreateRequest())
+            )
+            await asyncio.to_thread(started_ev.wait, 5.0)
+            assert started_ev.is_set()
+
+            # Cancel while worker is still blocked inside slow_export: event loop must unwind immediately
+            # without waiting on reader.close().
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1.0)
+            assert close_thread_ids == []
+
+            # Let the worker finish writing staged_path; it must close reader on the worker thread
+            # and unlink staged_path rather than registering or leaving an orphan on disk.
+            release_ev.set()
+            assert await asyncio.to_thread(worker_done_ev.wait, 5.0)
+            # Yield briefly so the worker thread's outer finally finishes unlinking staged_path.
+            for _ in range(50):
+                export_dir = env.server.runs.can_exports.directory
+                if export_dir is None or list(export_dir.iterdir()) == []:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert close_thread_ids and close_thread_ids[0] != loop_thread_id
+            export_dir = env.server.runs.can_exports.directory
+            assert export_dir is None or list(export_dir.iterdir()) == []
+            assert len(env.server.runs.can_exports._entries) == 0
+
+    asyncio.run(scenario())
+
+
+def test_can_export_http_500_sanitizes_host_temp_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP 500 responses on missing `.canlog` or export I/O errors never leak host or temp paths."""
+    import asyncio
+
+    import vehicle_sil_gui.run_manager as run_manager_mod
+    from vehicle_sil_control.can_export import CanExportError
+
+    secret_dir = tmp_path / "secret-host-export-dir"
+    secret_dir.mkdir()
+
+    async def scenario() -> None:
+        async with in_process_gui() as env:
+            # 1. Missing sibling .canlog sidecar -> 500 internal with no host path in JSON body
+            tl_path = _register_saved_run(
+                env.server.runs.timelines,
+                "run-missing-sidecar",
+                frames=[(1_000_000, 0, 0x100, 0, b"\x01\x02")],
+            )
+            cl_path = can_log_path_for(tl_path)
+            cl_path.unlink()
+            st, body = await env.client.post("api/runs/run-missing-sidecar/can/exports", {})
+            assert st == 500 and body["error"]["code"] == "internal", (st, body)
+            raw = json.dumps(body)
+            assert str(tl_path.parent) not in raw
+            assert str(tl_path) not in raw
+            assert str(cl_path) not in raw
+            assert cl_path.name not in raw
+            assert "/tmp" not in raw
+
+            # 2. Export failure carrying a host temp path -> 500 internal sanitized & zero staged files left
+            _register_saved_run(
+                env.server.runs.timelines,
+                "run-io-fail",
+                frames=[(1_000_000, 0, 0x100, 0, b"\x01\x02")],
+            )
+
+            def failing_export(reader: Any, req: Any, output_path: Path) -> Any:
+                raise CanExportError(f"disk full writing {output_path} from {secret_dir}/source.canlog")
+
+            monkeypatch.setattr(run_manager_mod, "export_saved_can_log", failing_export)
+            st2, body2 = await env.client.post("api/runs/run-io-fail/can/exports", {})
+            assert st2 == 500 and body2["error"]["code"] == "internal", (st2, body2)
+            raw2 = json.dumps(body2)
+            assert "secret-host-export-dir" not in raw2
+            assert str(secret_dir) not in raw2
+            assert "vehicle-sil-gui-can-exports-" not in raw2
+            assert "/tmp" not in raw2
+            export_dir = env.server.runs.can_exports.directory
+            assert export_dir is None or list(export_dir.iterdir()) == []
+
+    asyncio.run(scenario())
+
+
+def test_malformed_can_exports_paths_return_404_never_spa_html(tmp_path: Path) -> None:
+    """With a built SPA `web_dir`, malformed `/can-exports/*` paths return 404 instead of 200 HTML."""
+    import asyncio
+    from aiohttp.test_utils import TestServer
+
+    from conftest import CONFIGS, REPLAY, free_port
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.server import GuiServer, Options
+
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<!doctype html><title>SPA</title>", encoding="utf-8")
+
+    async def scenario() -> None:
+        port = free_port()
+        gui = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=port, token="t", web_dir=web))
+        server = TestServer(gui.app(), host="127.0.0.1", port=port)
+        await server.start_server()
+        try:
+            async with aiohttp.ClientSession() as http:
+                for path in (
+                    "/can-exports/",
+                    "/can-exports/some-ticket",
+                    "/can-exports/some-ticket/sub/file.asc",
+                    "/can-exports/some-ticket/bad%2Fname.asc",
+                ):
+                    url = server.make_url("/").with_path(path, encoded=True)
+                    async with http.get(url) as resp:
+                        text = await resp.text()
+                        assert resp.status == 404, (path, resp.status, text)
+                        assert "text/html" not in resp.headers.get("Content-Type", ""), path
+                        assert "<title>SPA</title>" not in text, path
+        finally:
+            await server.close()
+
+    asyncio.run(scenario())

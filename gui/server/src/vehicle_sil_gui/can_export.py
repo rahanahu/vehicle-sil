@@ -165,6 +165,21 @@ class CanExportStore:
         """Remove an unregistered staging file on error (best effort)."""
         _unlink_best_effort(path)
 
+    def remove(self, export_id: str) -> bool:
+        """Remove and unlink a registered export by ``export_id`` (idempotent, best effort)."""
+        if not export_id:
+            return False
+        path: Path | None = None
+        with self._lock:
+            entry = self._entries.pop(export_id, None)
+            if entry is not None:
+                self._total_bytes = max(0, self._total_bytes - entry.size_bytes)
+                path = entry.path
+        if path is not None:
+            _unlink_best_effort(path)
+            return True
+        return False
+
     def register(
         self,
         *,

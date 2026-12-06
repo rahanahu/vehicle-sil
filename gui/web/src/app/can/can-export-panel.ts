@@ -695,6 +695,7 @@ export class CanExportPanel {
 
   private busDirty = false;
   private hasInitializedResult = false;
+  private lastRunId: string | null = null;
   private lastTriggeredExportId: string | null = null;
 
   protected readonly busOptions = computed<readonly string[]>(() => {
@@ -748,6 +749,24 @@ export class CanExportPanel {
   protected readonly formatAffectedNetwork = formatAffectedNetworkGap;
 
   constructor() {
+    // Reset form state when switching directly between exportable runs (runA -> runB),
+    // carrying over ONLY the active Bus filter (never J1939 PGN/Src/Dest/data filters).
+    effect(() => {
+      const nextRunId = this.runId();
+      if (this.lastRunId !== null && this.lastRunId !== nextRunId) {
+        this.busDirty = false;
+        this.lastTriggeredExportId = null;
+        untracked(() => {
+          this.selectedBus.set(this.currentBusFilter());
+          this.fromMsText.set('');
+          this.toMsText.set('');
+          this.onUnsupported.set('error');
+          this.validationError.set(null);
+        });
+      }
+      this.lastRunId = nextRunId;
+    });
+
     // Carry over ONLY the active Bus filter on initial open (never J1939 PGN/Src/Dest/data filters).
     effect(() => {
       const bus = this.currentBusFilter();

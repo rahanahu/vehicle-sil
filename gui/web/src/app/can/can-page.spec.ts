@@ -8053,4 +8053,131 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       clickSpy.mockRestore();
     }
   });
+
+  it('uses authoritative /can/summary for ended-run ASC export gating even when can_status omits max_bytes', async () => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 2048,
+      chunk_count: 1,
+      total_frames: 4,
+      retained_frames: 4,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 4,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 10_000_000,
+      oldest_ms: 1,
+      latest_ms: 10,
+    };
+
+    httpMock.expectOne('api/can-codecs').flush(codecListPayload([]));
+    fake.last().open();
+
+    // 1. Ended run where WS can_status omits max_bytes (ringLogBacked=false),
+    //    but authoritative GET /can/summary confirms format=1 and retention.available=true -> ENABLED!
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: 'sim.yaml', reason: null, message: null },
+      session: {
+        ...makeSession('run-ended-no-max', false),
+        state: 'ended',
+        phase: 'ended',
+        timeline_url: 'api/timeline/run-ended-no-max',
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        can: {
+          ...makeSession('run-ended-no-max', false).can,
+          state: 'ended',
+          max_bytes: null,
+        },
+      },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      replay: null,
+      can_monitor: null,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    // Before /can/summary resolves, toggle must remain disabled
+    const toggleBtn = byId<HTMLButtonElement>('can-export-toggle')!;
+    expect(toggleBtn.disabled).toBe(true);
+
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-ended-no-max/can/'))) {
+      r.flush({
+        format: 1,
+        retention,
+        networks: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 10_000_000,
+        from_ms: 1,
+        to_ms: 10,
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    await settle();
+    expect(toggleBtn.disabled).toBe(false);
+
+    // 2. Ended run whose WS can_status had max_bytes, but authoritative /can/summary returns format: null
+    //    (inline-only timeline, no .canlog) -> stays DISABLED!
+    fake.last().send({
+      type: 'session',
+      stream_seq: 2,
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      session: {
+        ...makeSession('run-ended-inline', true),
+        state: 'ended',
+        phase: 'ended',
+        timeline_url: 'api/timeline/run-ended-inline',
+        launcher: {
+          mode: 'cold',
+          pid: 2,
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        can: { ...makeSession('run-ended-inline', true).can, state: 'ended' },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-ended-inline/can/'))) {
+      r.flush({
+        format: null,
+        retention: { ...retention, available: false, chunk_count: 0 },
+        networks: [],
+        buckets: [],
+        from_ns: 1_000_000,
+        to_ns: 10_000_000,
+        from_ms: 1,
+        to_ms: 10,
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    }
+    await settle();
+    expect(toggleBtn.disabled).toBe(true);
+  });
 });

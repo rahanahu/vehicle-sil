@@ -126,6 +126,67 @@ test.describe('GUI ASC export from saved .canlog recordings', () => {
     }
   });
 
+  test('exports ASC directly on /can (without ?timeline=) after a run with saved .canlog ends', async ({
+    page,
+  }) => {
+    test.skip(test.info().project.name !== 'static', 'runs against built static server');
+    const server: GuiServer = await launchGuiServer({
+      launcher: REPLAY_LAUNCHER,
+      root: CONFIGS,
+      config: join(CONFIGS, 'simulation.yaml'),
+      env: { REPLAY_TICK_MS: '10', REPLAY_WRITE_CANLOG: '1' },
+      port: 0,
+    });
+    try {
+      const origin = new URL(server.url).origin;
+      const authHeaders = {
+        Authorization: `Bearer ${server.token}`,
+        Origin: origin,
+        'Content-Type': 'application/json',
+      };
+
+      // Open /can directly (live mode, no ?timeline= query param)
+      await page.goto(`${origin}/can#token=${server.token}`);
+      await expect(page.getByTestId('can-export-toggle')).toBeDisabled({ timeout: RUN_TIMEOUT });
+
+      // Start a scenario with record_can=true and wait for it to finish cleanly while staying on /can
+      const startRes = await page.request.post(`${origin}/api/run`, {
+        headers: authHeaders,
+        data: {
+          file: 'simulation.yaml',
+          scenario: 'scenarios/throttle.yaml',
+          record_can: true,
+        },
+      });
+      expect(startRes.status(), await startRes.text()).toBe(200);
+      const started = (await startRes.json()) as { run_id: string };
+      const runId = started.run_id;
+
+      // Once ended with a verified .canlog sidecar, /can enables ASC export directly without navigating to ?timeline=
+      await expect(page.getByTestId('can-export-toggle')).toBeEnabled({ timeout: RUN_TIMEOUT });
+      expect(page.url()).not.toContain('timeline=');
+
+      await page.getByTestId('can-export-toggle').click();
+      await expect(page.getByTestId('can-export-panel')).toBeVisible();
+      await expect(page.getByTestId('can-export-scope-run')).toContainText(runId);
+
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        page.getByTestId('can-export-submit').click(),
+      ]);
+      expect(download.suggestedFilename()).toMatch(/\.asc$/);
+      const ascText = readFileSync((await download.path())!, 'utf8');
+      expect(ascText).toContain('// channel-map: 1=J1939_CAN, 2=AUX_CAN');
+      expect(ascText).toContain('18ECFF00x');
+      expect(ascText).toContain('DE AD BE EF');
+      await expect(page.getByTestId('can-export-written')).toHaveText('4');
+      await expect(page.getByTestId('can-export-source-gaps-ok')).toBeVisible();
+      await expect(page.getByTestId('can-export-conversion-ok')).toBeVisible();
+    } finally {
+      await server.stop();
+    }
+  });
+
   test('displays source-gap and conversion-loss warnings, handles 422 format error without download, and disables export for local inline timelines', async ({
     page,
   }) => {

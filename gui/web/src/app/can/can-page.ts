@@ -345,12 +345,26 @@ export class CanPage {
   protected readonly isServerReplay = computed(
     () => this.isReplay() && this.serverReplayRunId() !== null,
   );
-  /** 現在の表示が C++ `CanRingLog` または `.canlog` で裏付けられているか（ライブは WS `ring_log_backed` が正）。 */
-  protected readonly hasServerRingLog = computed(() =>
-    this.isReplay()
-      ? this.isServerReplay()
-      : this.externalMonitor() === null && this.snapshot().ringLogBacked,
-  );
+  /** 現在の表示が C++ `CanRingLog` または `.canlog` で裏付けられているか（WS `ring_log_backed` または `/can/summary` が正）。 */
+  protected readonly hasServerRingLog = computed(() => {
+    if (this.isReplay()) {
+      return this.isServerReplay();
+    }
+    if (this.externalMonitor() !== null) {
+      return false;
+    }
+    if (this.snapshot().ringLogBacked) {
+      return true;
+    }
+    const runId = this.monitor.runId();
+    const qs = this.queryState();
+    return (
+      runId !== null &&
+      qs.runId === runId &&
+      qs.summaryFormat !== null &&
+      qs.retention?.available === true
+    );
+  });
   /** `CanQueryController`（保持統計・密度バケット・スクロールバック）を画面に反映する対象か。 */
   protected readonly isQueryBacked = computed(
     () => this.isServerReplay() || (!this.isReplay() && this.externalMonitor() === null),
@@ -450,7 +464,7 @@ export class CanPage {
 
   /**
    * ASC エクスポート可能なサーバー側保存済み `.canlog` の実行 ID（不可時は null）。
-   * サーバー `.canlog` リプレイ、または終了済みで保存済みタイムライン＋`.canlog` を持つ実行のみ許可する。
+   * サーバー `.canlog` リプレイ、または終了済みで保存済みタイムライン＋`/can/summary` で確認された `.canlog` を持つ実行のみ許可する。
    */
   protected readonly exportableRunId = computed<string | null>(() => {
     if (this.isReplay()) {
@@ -459,12 +473,21 @@ export class CanPage {
     if (this.externalMonitor() !== null) {
       return null;
     }
-    if (this.visibility() !== 'ended' || !this.hasServerRingLog()) {
+    if (this.visibility() !== 'ended') {
       return null;
     }
     const runId = this.monitor.runId();
     const tlUrl = normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null);
-    if (runId && tlUrl === `api/timeline/${runId}`) {
+    if (!runId || tlUrl !== `api/timeline/${runId}`) {
+      return null;
+    }
+    const qs = this.queryState();
+    if (
+      qs.runId === runId &&
+      qs.summaryFormat !== null &&
+      qs.retention?.available === true &&
+      qs.retention.recording === false
+    ) {
       return runId;
     }
     return null;
@@ -1296,7 +1319,7 @@ export class CanPage {
       this.queryController.dispose();
     });
 
-    // 初回表示時および WebSocket 再接続時に登録済み CAN/J1939 シグナル定義一覧を同期する
+    // ASC エクスポート対象 Run が切り替わった・無効になった際に進行中リクエストと結果・パネル開閉をリセットする
     effect(() => {
       const targetRunId = this.exportableRunId();
       if (targetRunId !== this.lastExportRunId) {
@@ -1495,7 +1518,12 @@ export class CanPage {
         this.j1939Scrollback.set(false);
       }
       this.queryController.setRun(runId);
-      const overviewKey = `${runId}:${vis}`;
+      const tlReady =
+        normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null) ===
+        `api/timeline/${runId}`
+          ? 'tl'
+          : 'no-tl';
+      const overviewKey = `${runId}:${vis}:${tlReady}`;
       if (overviewKey !== this.lastFetchedOverviewKey) {
         this.lastFetchedOverviewKey = overviewKey;
         const filter = untracked(() => this.bucketFilterParams());

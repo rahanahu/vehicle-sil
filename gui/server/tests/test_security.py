@@ -168,7 +168,8 @@ def test_your_own_screen_is_served_from_its_directory_only(tmp_path: Path) -> No
             r = await request(c, "GET", "assets/app.js", {})
             assert r.status == 200 and r.headers["Content-Type"] == "text/javascript; charset=utf-8"
             for path in (".env", "notes.md", "../outside.js", "%2e%2e/outside.js", "assets/../../outside.js",
-                         "missing.js", "out.js", "in.js", "up/outside.js", "panels/x.js"):
+                         "missing.js", "out.js", "in.js", "up/outside.js", "panels/x.js",
+                         "can-exports/", "can-exports/some-ticket", "can-exports/some-ticket/sub/file.asc"):
                 r = await request(c, "GET", path, {})
                 assert r.status == 404, path
                 assert "secret" not in await r.text(), path

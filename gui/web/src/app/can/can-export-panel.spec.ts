@@ -286,4 +286,38 @@ describe('CanExportPanel', () => {
       clickSpy.mockRestore();
     }
   });
+
+  it('resets form state cleanly when runId transitions directly from runA to runB', () => {
+    host.runId.set('run-A');
+    host.currentBusFilter.set('CAN1');
+    fixture.detectChanges();
+
+    // Dirty bus, time range, on_unsupported, and trigger a validation error on run-A
+    const busSel = byId<HTMLSelectElement>('can-export-bus')!;
+    busSel.value = 'CAN2';
+    busSel.dispatchEvent(new Event('change'));
+    const fromInput = byId<HTMLInputElement>('can-export-from-ms')!;
+    fromInput.value = '50';
+    fromInput.dispatchEvent(new Event('input'));
+    const toInput = byId<HTMLInputElement>('can-export-to-ms')!;
+    toInput.value = '10';
+    toInput.dispatchEvent(new Event('input'));
+    const onUnsup = byId<HTMLSelectElement>('can-export-on-unsupported')!;
+    onUnsup.value = 'skip';
+    onUnsup.dispatchEvent(new Event('change'));
+    byId<HTMLButtonElement>('can-export-submit')!.click();
+    fixture.detectChanges();
+    expect(byId('can-export-error')).not.toBeNull();
+
+    // Direct transition run-A -> run-B without unmounting resets all form inputs and error
+    host.currentBusFilter.set('CAN1');
+    host.runId.set('run-B');
+    fixture.detectChanges();
+
+    expect(byId<HTMLSelectElement>('can-export-bus')!.value).toBe('CAN1');
+    expect(byId<HTMLInputElement>('can-export-from-ms')!.value).toBe('');
+    expect(byId<HTMLInputElement>('can-export-to-ms')!.value).toBe('');
+    expect(byId<HTMLSelectElement>('can-export-on-unsupported')!.value).toBe('error');
+    expect(byId('can-export-error')).toBeNull();
+  });
 });

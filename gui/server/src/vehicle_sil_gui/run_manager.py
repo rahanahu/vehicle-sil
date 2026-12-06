@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -675,75 +676,119 @@ class RunManager:
                 f"run {run_id!r} is still running: stop or finish the run before exporting its saved .canlog",
                 {"run_id": run_id},
             )
-        try:
-            opened = await asyncio.to_thread(self.timelines.open_verified_can_log, run_id)
-        except CanLogError as exc:
-            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
-        if opened is None:
-            tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
-            if tl_entry is not None:
-                raise Refused(
-                    400,
-                    "unsupported",
-                    f"ASC export is unavailable for run {run_id!r}: "
-                    "inline timeline recordings have no .canlog sidecar",
-                    {"run_id": run_id, "reason": "inline-timeline"},
-                )
-            if session is not None:
-                raise Refused(
-                    400,
-                    "unsupported",
-                    f"ASC export is unavailable for run {run_id!r}: no saved .canlog sidecar is available",
-                    {"run_id": run_id, "reason": "no-can-log"},
-                )
-            raise Refused(
-                404,
-                "not-found",
-                f"no saved CAN recording is available for run {run_id!r}",
-                {"run_id": run_id},
-            )
 
-        reader, stem = opened
-        staged_path: Path | None = None
-        try:
+        cancelled = threading.Event()
+        registered_id: list[str] = []
+
+        class _ExportCancelled(Exception):
+            pass
+
+        def _run_export() -> tuple[StagedCanExport, dict[str, Any], dict[str, Any]]:
+            if cancelled.is_set():
+                raise _ExportCancelled()
             try:
-                staged_path = await asyncio.to_thread(self.can_exports.stage_path)
-            except RuntimeError:
-                raise Refused(503, "shutting-down", "the GUI server is stopping: start it again to go on") from None
-            try:
-                scope_dict, report_dict, size_bytes = await asyncio.to_thread(
-                    export_saved_can_log, reader, req, staged_path
-                )
-            except CanExportFormatError as exc:
-                self.can_exports.discard_path(staged_path)
+                opened = self.timelines.open_verified_can_log(run_id)
+            except CanLogError:
+                log.warning("CAN log for run %r could not be read for export", run_id, exc_info=True)
                 raise Refused(
-                    422,
-                    "export-format-error",
-                    str(exc),
-                    {"run_id": run_id, "format": req.format},
+                    500,
+                    "internal",
+                    f"CAN log for run {run_id!r} could not be read",
+                    {"run_id": run_id},
                 ) from None
-            except (CanExportError, CanLogError) as exc:
-                self.can_exports.discard_path(staged_path)
-                raise Refused(500, "internal", f"CAN export for run {run_id!r} failed: {exc}") from None
-            except BaseException:
-                self.can_exports.discard_path(staged_path)
-                raise
-        finally:
-            reader.close()
+            if opened is None:
+                tl_entry = self.timelines.file_of(run_id)
+                if tl_entry is not None:
+                    raise Refused(
+                        400,
+                        "unsupported",
+                        f"ASC export is unavailable for run {run_id!r}: "
+                        "inline timeline recordings have no .canlog sidecar",
+                        {"run_id": run_id, "reason": "inline-timeline"},
+                    )
+                if session is not None:
+                    raise Refused(
+                        400,
+                        "unsupported",
+                        f"ASC export is unavailable for run {run_id!r}: no saved .canlog sidecar is available",
+                        {"run_id": run_id, "reason": "no-can-log"},
+                    )
+                raise Refused(
+                    404,
+                    "not-found",
+                    f"no saved CAN recording is available for run {run_id!r}",
+                    {"run_id": run_id},
+                )
 
-        filename = sanitize_export_filename(stem, run_id=run_id)
+            reader, stem = opened
+            staged_path: Path | None = None
+            registered = False
+            try:
+                try:
+                    if cancelled.is_set():
+                        raise _ExportCancelled()
+                    try:
+                        staged_path = self.can_exports.stage_path()
+                    except RuntimeError:
+                        raise Refused(
+                            503, "shutting-down", "the GUI server is stopping: start it again to go on"
+                        ) from None
+                    try:
+                        scope_dict, report_dict, size_bytes = export_saved_can_log(reader, req, staged_path)
+                    except CanExportFormatError as exc:
+                        raise Refused(
+                            422,
+                            "export-format-error",
+                            str(exc),
+                            {"run_id": run_id, "format": req.format},
+                        ) from None
+                    except (CanExportError, CanLogError, OSError):
+                        log.warning("CAN export for run %r failed", run_id, exc_info=True)
+                        raise Refused(
+                            500,
+                            "internal",
+                            f"CAN export for run {run_id!r} failed",
+                            {"run_id": run_id},
+                        ) from None
+                finally:
+                    reader.close()
+
+                if cancelled.is_set():
+                    raise _ExportCancelled()
+
+                filename = sanitize_export_filename(stem, run_id=run_id)
+                try:
+                    staged = self.can_exports.register(
+                        run_id=run_id,
+                        filename=filename,
+                        staged_path=staged_path,
+                        size_bytes=size_bytes,
+                    )
+                except CanExportTooLargeError as exc:
+                    raise Refused(
+                        413, "too-large", str(exc), {"run_id": run_id, "size_bytes": size_bytes}
+                    ) from None
+                except RuntimeError:
+                    raise Refused(
+                        503, "shutting-down", "the GUI server is stopping: start it again to go on"
+                    ) from None
+                registered = True
+                registered_id.append(staged.export_id)
+                if cancelled.is_set():
+                    self.can_exports.remove(staged.export_id)
+                    raise _ExportCancelled()
+                return staged, scope_dict, report_dict
+            finally:
+                if not registered and staged_path is not None:
+                    self.can_exports.discard_path(staged_path)
+
         try:
-            staged = await asyncio.to_thread(
-                self.can_exports.register,
-                run_id=run_id,
-                filename=filename,
-                staged_path=staged_path,
-                size_bytes=size_bytes,
-            )
-        except CanExportTooLargeError as exc:
-            raise Refused(413, "too-large", str(exc), {"run_id": run_id, "size_bytes": size_bytes}) from None
-        except RuntimeError:
-            raise Refused(503, "shutting-down", "the GUI server is stopping: start it again to go on") from None
+            staged, scope_dict, report_dict = await asyncio.to_thread(_run_export)
+        except BaseException:
+            cancelled.set()
+            if registered_id:
+                self.can_exports.remove(registered_id[0])
+            raise
 
         return {
             "instance": self.instance,
