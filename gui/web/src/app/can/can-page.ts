@@ -1190,6 +1190,7 @@ export class CanPage {
         this.lastLiveJ1939Key = null;
         this.lastLiveJ1939AttemptKey = null;
         this.lastJ1939QueryKey = null;
+        this.clearScrollIntent();
         this.j1939Scrollback.set(false);
         this.queryController.setRun(null);
         return;
@@ -1210,6 +1211,7 @@ export class CanPage {
         this.lastLiveJ1939Key = null;
         this.lastLiveJ1939AttemptKey = null;
         this.lastJ1939QueryKey = null;
+        this.clearScrollIntent();
         this.j1939Scrollback.set(false);
         this.queryController.setRun(null);
         return;
@@ -1226,6 +1228,7 @@ export class CanPage {
         this.lastLiveJ1939Key = null;
         this.lastLiveJ1939AttemptKey = null;
         this.lastJ1939QueryKey = null;
+        this.clearScrollIntent();
         this.j1939Scrollback.set(false);
       }
       this.queryController.setRun(runId);
@@ -1440,9 +1443,7 @@ export class CanPage {
             contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
           });
         } else {
-          if (wasSameRun) {
-            this.clearScrollIntent();
-          }
+          this.clearScrollIntent();
           void this.queryController.queryJ1939Latest(curParams, { predicate: curPred });
         }
       };
@@ -1947,6 +1948,11 @@ export class CanPage {
       if (replay) {
         this.focusRequestSeq();
       }
+      if (this.scrollIntent.kind === 'raw-seq' && (isJ1939 || (!qs.loading && rowCount === 0))) {
+        this.clearScrollIntent();
+      } else if (this.scrollIntent.kind === 'focus-time' && !replay) {
+        this.clearScrollIntent();
+      }
       if (!viewport || rowCount === 0) return;
 
       viewport.checkViewportSize();
@@ -1956,6 +1962,9 @@ export class CanPage {
   }
 
   protected setViewKind(next: CanViewKind): void {
+    if (next !== 'trace' && this.hasPendingRawJump()) {
+      this.clearScrollIntent();
+    }
     this.viewKind.set(next);
     if (next === 'latest') {
       this.ensureServerLatestLoaded({ retryOnError: true });
@@ -1967,6 +1976,9 @@ export class CanPage {
   }
 
   protected setMode(next: CanTraceMode): void {
+    if (this.mode() !== next && this.hasPendingRawJump()) {
+      this.clearScrollIntent();
+    }
     this.mode.set(next);
   }
 
@@ -2544,7 +2556,12 @@ export class CanPage {
     const intent = this.scrollIntent;
     switch (intent.kind) {
       case 'raw-seq': {
-        if (isJ1939 || qs.loading) {
+        if (isJ1939) {
+          this.clearScrollIntent();
+          this.applyLiveTailScroll(viewport, isJ1939, rowCount, replay);
+          return;
+        }
+        if (qs.loading) {
           this.syncTraceHeaderOffset();
           return;
         }
@@ -2567,7 +2584,7 @@ export class CanPage {
       case 'focus-time': {
         if (!replay) {
           this.clearScrollIntent();
-          this.syncTraceHeaderOffset();
+          this.applyLiveTailScroll(viewport, isJ1939, rowCount, replay);
           return;
         }
         const serverLoading = this.isServerReplay() && (isJ1939 ? qs.j1939Loading : qs.loading);
@@ -2590,29 +2607,38 @@ export class CanPage {
       }
 
       case 'none': {
-        if (replay) {
-          this.syncTraceHeaderOffset();
-          return;
-        }
-        const scrollbackActive = isJ1939 ? this.j1939Scrollback() : this.isScrollback();
-        if (!this.isLiveRunning() || this.pausedFollow() || scrollbackActive) {
-          this.syncTraceHeaderOffset();
-          return;
-        }
-        const el = viewport.elementRef.nativeElement;
-        const targetBottom = Math.max(
-          0,
-          el.scrollHeight - el.clientHeight,
-          rowCount * CAN_TRACE_ROW_PX + CAN_TRACE_HEADER_PX - el.clientHeight,
-        );
-        if (targetBottom > 0) {
-          viewport.scrollToOffset(targetBottom);
-        }
-        this.lastScrollTop = el.scrollTop;
-        this.syncTraceHeaderOffset();
+        this.applyLiveTailScroll(viewport, isJ1939, rowCount, replay);
         return;
       }
     }
+  }
+
+  private applyLiveTailScroll(
+    viewport: CdkVirtualScrollViewport,
+    isJ1939: boolean,
+    rowCount: number,
+    replay: boolean,
+  ): void {
+    if (replay) {
+      this.syncTraceHeaderOffset();
+      return;
+    }
+    const scrollbackActive = isJ1939 ? this.j1939Scrollback() : this.isScrollback();
+    if (!this.isLiveRunning() || this.pausedFollow() || scrollbackActive) {
+      this.syncTraceHeaderOffset();
+      return;
+    }
+    const el = viewport.elementRef.nativeElement;
+    const targetBottom = Math.max(
+      0,
+      el.scrollHeight - el.clientHeight,
+      rowCount * CAN_TRACE_ROW_PX + CAN_TRACE_HEADER_PX - el.clientHeight,
+    );
+    if (targetBottom > 0) {
+      viewport.scrollToOffset(targetBottom);
+    }
+    this.lastScrollTop = el.scrollTop;
+    this.syncTraceHeaderOffset();
   }
 
   private clearLiveThrottleTimer(): void {
