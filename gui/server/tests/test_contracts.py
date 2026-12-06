@@ -414,7 +414,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 26
+    assert len(specs) == 30
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -843,6 +843,105 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
             },
         },
         ("POST", "/api/can-monitor/stop"): {"instance": "0123456789abcdef", "monitor": None},
+        ("GET", "/api/can-codecs"): {
+            "instance": "0123456789abcdef",
+            "available": True,
+            "reason": None,
+            "networks": {
+                "CAN1": [
+                    {
+                        "id": "codec-1",
+                        "network": "CAN1",
+                        "filename": "engine.yaml",
+                        "format": "yaml",
+                        "source_kind": "file",
+                        "file": "engine.yaml",
+                        "message_count": 2,
+                        "raw_count": 1,
+                        "j1939_count": 1,
+                    },
+                ],
+            },
+            "items": [
+                {
+                    "id": "codec-1",
+                    "network": "CAN1",
+                    "filename": "engine.yaml",
+                    "format": "yaml",
+                    "source_kind": "file",
+                    "file": "engine.yaml",
+                    "message_count": 2,
+                    "raw_count": 1,
+                    "j1939_count": 1,
+                },
+            ],
+        },
+        ("POST", "/api/can-codecs/register"): {
+            "instance": "0123456789abcdef",
+            "codec": {
+                "id": "codec-1",
+                "network": "CAN1",
+                "filename": "engine.yaml",
+                "format": "yaml",
+                "source_kind": "text",
+                "file": None,
+                "message_count": 1,
+                "raw_count": 1,
+                "j1939_count": 0,
+            },
+            "warnings": [],
+        },
+        ("POST", "/api/can-codecs/unregister"): {
+            "instance": "0123456789abcdef",
+            "removed_ids": ["codec-1"],
+        },
+        ("POST", "/api/can-codecs/decode"): {
+            "kind": "raw",
+            "network": "CAN1",
+            "matched": True,
+            "status": "decoded",
+            "transfer_status": None,
+            "source_id": "codec-1",
+            "filename": "engine.yaml",
+            "definition": {
+                "name": "EngineRaw",
+                "comment": "",
+                "match_kind": "raw",
+                "pgn": None,
+                "pgn_hex": None,
+                "can_id": 0x100,
+                "can_id_hex": "0x100",
+                "extended": False,
+                "sa": None,
+                "da": None,
+                "length": 8,
+            },
+            "payload_length": 8,
+            "expected_length": None,
+            "reason": None,
+            "signals": [
+                {
+                    "name": "speed",
+                    "state": "valid",
+                    "raw": "1600",
+                    "raw_hex": "0x640",
+                    "physical": 200.0,
+                    "unit": "rpm",
+                    "enum_name": None,
+                    "special_name": None,
+                    "spn": 190,
+                    "start_bit": 0,
+                    "length": 16,
+                    "byte_order": "little",
+                    "signed": False,
+                    "scale": 0.125,
+                    "offset": 0.0,
+                    "raw_min": "0",
+                    "raw_max": "64000",
+                    "comment": "",
+                },
+            ],
+        },
     }
     assert set(http_responses) == set(http_resp_models)
     for route, payload in http_responses.items():
@@ -882,6 +981,19 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/write"): [{"run_id": "1", "instance": "0123456789abcdef", "writes": {"Engine": {"engine.demand": 40}}}],
         ("POST", "/api/can-monitor"): [{"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]}],
         ("POST", "/api/can-monitor/stop"): [{}],
+        ("POST", "/api/can-codecs/register"): [
+            {"network": "CAN1", "file": "codecs/engine.yaml"},
+            {"network": "CAN1", "filename": "engine.dbc", "text": 'BO_ 256 M: 8 E\n', "format": "dbc", "mode": "raw"},
+        ],
+        ("POST", "/api/can-codecs/unregister"): [
+            {"id": "codec-1"},
+            {"network": "CAN1"},
+            {"all": True},
+        ],
+        ("POST", "/api/can-codecs/decode"): [
+            {"kind": "raw", "network": "CAN1", "can_id": 0x100, "extended": False, "rtr": False, "data": "4006000000000000"},
+            {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 0x00, "da": None, "transport": "single", "status": "complete", "expected_length": 8, "data": "0000004006000000"},
+        ],
     }
     assert set(http_requests) == set(http_req_models)
     for route, payloads in http_requests.items():
@@ -895,6 +1007,15 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 req_model = C.CheckTextRequest if "text" in payload else C.CheckFileRequest
                 validated = req_model.model_validate(payload)
                 req_model.model_validate(validated.model_dump(mode="json", exclude_none=True))
+            elif route == ("POST", "/api/can-codecs/register"):
+                req_model = C.CanCodecRegisterTextRequest if "text" in payload else C.CanCodecRegisterFileRequest
+                validated = req_model.model_validate(payload)
+                req_model.model_validate(validated.model_dump(mode="json", exclude_none=True))
+            elif route == ("POST", "/api/can-codecs/decode"):
+                validated = C.CAN_CODEC_DECODE_REQUEST_ADAPTER.validate_python(payload)
+                C.CAN_CODEC_DECODE_REQUEST_ADAPTER.validate_python(
+                    C.CAN_CODEC_DECODE_REQUEST_ADAPTER.dump_python(validated, mode="json", exclude_unset=True)
+                )
             else:
                 validated = http_req_models[route].model_validate(payload)
                 http_req_models[route].model_validate(validated.model_dump(mode="json", exclude_none=True))

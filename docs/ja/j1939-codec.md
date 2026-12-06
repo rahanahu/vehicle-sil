@@ -17,6 +17,7 @@ YAML で定義すると、ビルドのときに C++ の型ができます。ア�
 | 型でメッセージを送受信する | `codec::attach_sender`、`codec::on_message` など | [ノードで使う（`vehicle_sil/j1939/codec_node.hpp`）](#ノードで使うvehicle_silj1939codec_nodehpp) |
 | 境界値と特別な値をテストする | `set_raw()`、`for_each_signal` | [テストで使う](#テストで使う) |
 | 生成器を使わずに型を書く | `codec::MessageType` | [手で書く型](#手で書く型) |
+| 実行時に CAN／J1939 トレースをデコードする | 拡張 YAML・DBC・Python SDK・GUI REST API | [ランタイム信号デコード（YAML・DBC・Python SDK・GUI REST API）](#ランタイム信号デコードyamldbcpython-sdkgui-rest-api) |
 
 [examples/j1939/ecu_pair/ecu_pair.hpp](../../examples/j1939/ecu_pair/ecu_pair.hpp) の `install_engine()` の一部です（`node` はノード、`engine` はモデル）。メッセージの定義は、同じディレクトリの `ecu_pair_messages.yaml` です。
 
@@ -499,6 +500,177 @@ if (const auto v = m.speed.value()) {
 |---|---|
 | コンパイルのとき | 有効範囲、特別な値の範囲と送信する値、列挙の値が信号のビットに収まること、信号がメッセージの長さに収まること |
 | 確認しない（生成器のルールに合わせて書く） | 特別な値と有効範囲の重なり、同じ PGN の型の区別 |
+
+## ランタイム信号デコード（YAML・DBC・Python SDK・GUI REST API）
+
+コンパイル時の C++ コード生成に加え、`vehicle-sil` は `vehicle_sil_can_log_c` C ABI（v5 以降）、Python SDK（`vehicle_sil_control`）、GUI サーバー REST API（`/api/can-codecs*`）から利用できる C++ ランタイム CAN／J1939 信号デコーダ（`vehicle_sil::can_codec`）を備えています。
+
+### ランタイムデコード向け拡張 Codec YAML
+
+既存の C++ コード生成用 YAML をそのまま読み込めるほか、次の拡張キーを利用できます。
+
+| キー | 対象 | 意味 |
+|---|---|---|
+| `namespace` | ファイル最上位 | ランタイムデコード専用 YAML では省略可（`j1939_codegen.py` では引き続き必須）。 |
+| `can_id` | メッセージ | 生 CAN フレーム ID（`extended: false` では `0..0x7FF`、`extended: true` では `0..0x1FFFFFFF`）。`pgn`／`proprietary_a`／`proprietary_b`・`sa`・`da` とは排他。 |
+| `extended` | メッセージ（`can_id`） | `false`（既定、11 ビット標準）または `true`（29 ビット拡張）。`0x7FF` を超える値は `extended: true` が必須。 |
+| `sa`、`da` | メッセージ（J1939） | 任意の 8 ビット送信元／宛先アドレスフィルタ（`0..0xFF`）。省略時は任意アドレスに一致。`da` は PDU1 PGN（`PF < 0xF0`）のみ指定可。 |
+| `scale` | 信号 | 有限かつ 0 以外の数値（`-0.5` や `"-1/2"` などの負値を含む）。`scale < 0` のとき `min`／`max` は `raw_max`／`raw_min` を逆向きに狭める。 |
+
+- 生 CAN フレーム行には `can_id` 定義のみが適用されます（標準／拡張フラグと ID 数値の完全一致）。
+- 再構成済み J1939 メッセージ行には PGN 定義（`pgn`／`proprietary_a`／`proprietary_b`、および任意の `sa`・`da`・ペイロード `selector`）のみが適用され、9〜1785 バイトの J1939 TP ペイロードもデコードします。転送中・欠落・中断の転送は転送状態のみを返し、物理値は出力しません。
+- 定義は**ネットワーク（バス）単位**で登録します。同一バスの同一行に複数定義が成立し得る場合は登録時に原子的にエラーとなり、両方のファイル名と定義名を表示します。生 CAN（`can_id`）定義と J1939（`pgn`）定義は同じバス上で共存できます。
+
+### DBC 変換と制限
+
+Vector `.dbc` ファイルは入口（`dbc_to_codec_json()`／`dbc_file_to_codec_json()` または `POST /api/can-codecs/register`）で正準 JSON 形式へ変換してから C++ ランタイムへ渡します。
+
+- **標準ライブラリのみ**: DBC 変換は Python 3.11 以上の標準ライブラリだけで動作します（`python -S` 対応）。
+- **文字コード**: `.dbc` ファイルは UTF-8（BOM 付き可）を読み取り、UTF-8 でない場合は Windows-1252（`cp1252`）へフォールバックします。
+- **ビット配置とスケール**: `@1` は `"little"`（Intel）、`@0` は `"big"`（Motorola、`codec.hpp` と 1:1 対応）に対応します。`[0|0]` は範囲未指定として扱い、負の `scale` にも対応します。`VAL_`、`CM_`、`BA_ "SPN"` も引き継ぎます。
+- **Raw と J1939 の切替（`mode`）**: `"auto"`（既定）では既定で Raw `can_id` 定義を出力し、`BA_ "ProtocolType" "J1939"` またはメッセージごとの `BA_ "VFrameFormat" BO_ <id> 3` が付いた 29 ビットメッセージは J1939 定義として出力します（SA `0xFE`/`0xFF` と PDU1 の DA `0xFE`/`0xFF` はワイルドカード扱い）。`"raw"` または `"j1939"` で明示指定もできます。
+- **マルチプレクス未対応**: DBC マルチプレクス（`M`、`m0`、`m1`、`m0M`、および `SG_MUL_VAL_`）と IEEE-754 浮動小数点信号（`SIG_VALTYPE_` 1 または 2）はファイル名・行番号・メッセージ名・信号名付きで明示的に拒否します。識別値でレイアウトが分かれるメッセージは YAML の `selector` で別メッセージ定義に分けて記述してください。
+
+### 正準 JSON 契約（`schema_version: 1`）
+
+C++ ランタイム（`vehicle_sil::can_codec`）は、JavaScript クライアントでの IEEE-754 53 ビット丸めを防ぐため、**64 ビット整数フィールドを文字列**（`raw`、`raw_min`、`raw_max`、`special_values[*].first/last/send`、`enumerators[*].value`、`selector.value`）として入出力します。
+
+```json
+{
+  "schema_version": 1,
+  "source_name": "engine.yaml",
+  "messages": [
+    {
+      "name": "EngineSpeed",
+      "kind": "j1939",
+      "pgn": 61444,
+      "sa": 0,
+      "length": 8,
+      "comment": "",
+      "signals": [
+        {
+          "name": "speed",
+          "start_bit": 24,
+          "length": 16,
+          "byte_order": "little",
+          "signed": false,
+          "kind": "numeric",
+          "scale": 0.125,
+          "offset": 0.0,
+          "raw_min": "0",
+          "raw_max": "64255",
+          "unit": "rpm",
+          "comment": "",
+          "spn": 190
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Python SDK（`vehicle_sil_control`）
+
+`CanCodecRegistry`、`dbc_to_codec_json`、`yaml_to_codec_json` は `vehicle_sil_control` から遅延エクスポートされます（インポート時は `python -S` 安全・gRPC 依存なし。PyYAML は YAML 解析時のみ遅延インポートします）。
+
+```python
+from vehicle_sil_control import CanCodecRegistry
+
+with CanCodecRegistry() as codecs:
+    codecs.register_dbc("CAN1", "vehicle.dbc")
+    codecs.register_yaml("J1939_CAN", "engine.yaml")
+    raw_result = codecs.decode_raw(
+        network="CAN1", can_id=0x100, extended=False, data="4006000000000000"
+    )
+    j1939_result = codecs.decode_j1939(
+        network="J1939_CAN", pgn=0xF004, sa=0x00, status="complete", data="0000004006000000"
+    )
+```
+
+補助メソッド `decode_frame(item)` と `decode_j1939_message(item)` には `CanLogReader`、`Control`、`Timeline` が返す行辞書をそのまま渡せます。
+
+### GUI サーバー REST API（`/api/can-codecs*`）
+
+GUI サーバーは、サーバー単位・ネットワーク単位の `CanCodecRegistry` を持つ 4 つの `GET`/`POST` エンドポイントを提供します。登録した定義は Run 切替をまたいで保持され、ライブ実行・`.canlog` リプレイ・外部パッシブモニター・ローカル `.timeline.json` 縮退表示（Raw `can_id` 行のみ対象）で同一に利用できます。
+
+| エンドポイント | リクエスト | 成功レスポンス（`200`） |
+|---|---|---|
+| `GET /api/can-codecs` | 任意のクエリ `network` | `{instance, available, reason, networks, items}` |
+| `POST /api/can-codecs/register` | `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `{instance, codec, warnings}` |
+| `POST /api/can-codecs/unregister` | `{id}`、`{network}`、`{all: true}` のいずれか 1 つ | `{instance, removed_ids}` |
+| `POST /api/can-codecs/decode` | `kind`（`"raw"` \| `"j1939"`）で判別する Raw／J1939 行オブジェクト | `CanCodecDecodeResponse` |
+
+`POST /api/can-codecs/decode` のリクエストとレスポンス例:
+
+```json
+{
+  "kind": "j1939",
+  "network": "J1939_CAN",
+  "pgn": 61444,
+  "sa": 0,
+  "da": null,
+  "transport": "single",
+  "status": "complete",
+  "expected_length": 8,
+  "data": "0000004006000000"
+}
+```
+
+```json
+{
+  "kind": "j1939",
+  "network": "J1939_CAN",
+  "matched": true,
+  "status": "decoded",
+  "transfer_status": "complete",
+  "source_id": "codec-1",
+  "filename": "engine.yaml",
+  "definition": {
+    "name": "EngineSpeed",
+    "comment": "",
+    "match_kind": "j1939",
+    "pgn": 61444,
+    "pgn_hex": "0x0F004",
+    "can_id": null,
+    "can_id_hex": null,
+    "extended": null,
+    "sa": 0,
+    "da": null,
+    "length": 8
+  },
+  "payload_length": 8,
+  "expected_length": 8,
+  "reason": null,
+  "signals": [
+    {
+      "name": "speed",
+      "state": "valid",
+      "raw": "1600",
+      "raw_hex": "0x640",
+      "physical": 200.0,
+      "unit": "rpm",
+      "enum_name": null,
+      "special_name": null,
+      "spn": 190,
+      "start_bit": 24,
+      "length": 16,
+      "byte_order": "little",
+      "signed": false,
+      "scale": 0.125,
+      "offset": 0.0,
+      "raw_min": "0",
+      "raw_max": "64255",
+      "comment": ""
+    }
+  ]
+}
+```
+
+エラーレスポンスは GUI サーバー共通の `{"error": {"code", "message", "detail"}}` 形式を返します。
+- `409 codec-conflict`: 同一バス上の定義競合（`detail.conflicts[]` に `network`、`existing_id`、`existing_file`、`existing_definition`、`incoming_file`、`incoming_definition`、`reason`）。
+- `422 invalid-codec`: YAML／DBC／JSON の不正または DBC 未対応機能（`detail` に `reason`、例 `"multiplexing-unsupported"`、`filename`、`message_name`、`signal_name`、`line`）。
+- `413 too-large`: リクエスト本文が 8 MiB 超、または定義テキスト／ファイルが 4 MiB 超。
+- `503 codec-unavailable`: サーバー上で `vehicle_sil_can_log_c` ABI v5 以降が利用不可。
 
 ## 制限
 

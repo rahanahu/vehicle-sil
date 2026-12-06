@@ -33,11 +33,11 @@ def _simple_root(tmp_path: Path) -> Path:
     return root
 
 
-def test_route_specs_cover_all_26_api_endpoints_and_match_aiohttp_router() -> None:
+def test_route_specs_cover_all_30_api_endpoints_and_match_aiohttp_router() -> None:
     specs = route_specs()
-    assert len(specs) == 26
-    assert len({(s.method, s.path) for s in specs}) == 26
-    assert len({s.operation_id for s in specs}) == 26
+    assert len(specs) == 30
+    assert len({(s.method, s.path) for s in specs}) == 30
+    assert len({s.operation_id for s in specs}) == 30
     for spec in specs:
         assert spec.path.startswith("/api/")
         assert spec.tags
@@ -105,6 +105,7 @@ def test_package_import_dag_is_strictly_acyclic_and_respects_service_boundaries(
     assert not (graph["config_service"] & {"run_manager", "ws_gateway", "server", "session", "hub", "variables", "runtime"})
     assert not (graph["run_manager"] & {"ws_gateway", "server"})
     assert not (graph["ws_gateway"] & {"config_service", "server", "runtime"})
+    assert not (graph["can_codec"] & {"config_service", "run_manager", "ws_gateway", "server", "session", "runtime"})
     # Session no longer carries circular back-callbacks to server/runtime.
     s = Session("1", "simple.yaml", [], None, False)
     assert not hasattr(s, "facts")

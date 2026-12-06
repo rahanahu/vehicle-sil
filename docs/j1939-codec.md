@@ -17,6 +17,7 @@ When you define messages in YAML, the build generates C++ types from them. The a
 | Send and receive messages as types | `codec::attach_sender`, `codec::on_message` and others | [Use with a node (`vehicle_sil/j1939/codec_node.hpp`)](#use-with-a-node-vehicle_silj1939codec_nodehpp) |
 | Test boundary values and special values | `set_raw()`, `for_each_signal` | [Use in tests](#use-in-tests) |
 | Write types without the generator | `codec::MessageType` | [Hand-written types](#hand-written-types) |
+| Decode CAN/J1939 traces at runtime | Extended YAML, DBC, Python SDK, GUI REST API | [Runtime signal decoding (YAML, DBC, Python SDK, and GUI REST API)](#runtime-signal-decoding-yaml-dbc-python-sdk-and-gui-rest-api) |
 
 Here is part of `install_engine()` in [examples/j1939/ecu_pair/ecu_pair.hpp](../examples/j1939/ecu_pair/ecu_pair.hpp) (`node` is the node, `engine` the model). The messages are defined in `ecu_pair_messages.yaml` in the same directory.
 
@@ -499,6 +500,177 @@ You can write a type of the same form in C++ without the generator. The type mus
 |---|---|
 | At compile time | That the valid range, the special value ranges and values sent, and the enumerator values fit in the signal's bits, and that the signals fit in the message length |
 | Not checked (follow the generator's rules yourself) | Overlap between special values and the valid range, and telling apart types with the same PGN |
+
+## Runtime signal decoding (YAML, DBC, Python SDK, and GUI REST API)
+
+In addition to compile-time C++ code generation, `vehicle-sil` includes a C++ runtime CAN/J1939 signal decoder (`vehicle_sil::can_codec`) exposed via the `vehicle_sil_can_log_c` C ABI (v5+), the Python SDK (`vehicle_sil_control`), and the GUI server REST API (`/api/can-codecs*`).
+
+### Extended Codec YAML for runtime decoding
+
+Runtime decoding accepts any existing C++ codegen YAML file as-is and adds the following extensions:
+
+| Key | Scope | Meaning |
+|---|---|---|
+| `namespace` | Top level | Optional for runtime decode-only YAML (still required by `j1939_codegen.py`). |
+| `can_id` | Message | Raw CAN frame ID (`0..0x7FF` when `extended: false`, `0..0x1FFFFFFF` when `extended: true`). Mutually exclusive with `pgn` / `proprietary_a` / `proprietary_b`, `sa`, and `da`. |
+| `extended` | Message (`can_id`) | `false` (default, 11-bit standard) or `true` (29-bit extended). Values above `0x7FF` require `extended: true`. |
+| `sa`, `da` | Message (J1939) | Optional 8-bit source / destination address filters (`0..0xFF`). Omit to match any address. `da` is valid for PDU1 PGNs (`PF < 0xF0`) only. |
+| `scale` | Signal | Any finite non-zero number (including negative values such as `-0.5` or `"-1/2"`). When `scale < 0`, `min` and `max` narrow `raw_max` and `raw_min` inversely. |
+
+- Raw CAN frame rows match only `can_id` definitions (exact standard/extended flag and numeric ID).
+- Reconstructed J1939 message rows match only PGN definitions (`pgn` / `proprietary_a` / `proprietary_b`, plus optional `sa`, `da`, and payload `selector`), including 9–1785 byte J1939 TP payloads. Incomplete, in-progress, or aborted TP transfers report transfer status only with no physical signal values.
+- Definitions are scoped per **network (bus)**. Overlapping definitions that can match the same bus and row fail atomically at registration time, reporting both filenames and definition names. Raw (`can_id`) and J1939 (`pgn`) definitions coexist on the same bus.
+
+### DBC conversion and limitations
+
+Vector `.dbc` files are converted at the entry point (`dbc_to_codec_json()` / `dbc_file_to_codec_json()` or `POST /api/can-codecs/register`) into the canonical JSON format before entering the C++ runtime:
+
+- **Stdlib-only**: DBC conversion requires only the Python 3.11+ standard library (`python -S` safe).
+- **Encoding**: `.dbc` files accept UTF-8 (with optional BOM) and fall back to Windows-1252 (`cp1252`).
+- **Bit layout and scaling**: `@1` maps to `"little"` (Intel) and `@0` maps to `"big"` (Motorola, 1:1 with `codec.hpp`); `[0|0]` is treated as unconstrained; negative `scale` is supported; `VAL_`, `CM_`, and `BA_ "SPN"` are preserved.
+- **Raw vs J1939 (`mode`)**: `"auto"` (default) emits Raw `can_id` definitions unless `BA_ "ProtocolType" "J1939"` or per-message `BA_ "VFrameFormat" BO_ <id> 3` marks a 29-bit message as J1939 (in which case SA `0xFE`/`0xFF` and PDU1 DA `0xFE`/`0xFF` act as wildcards). Pass `"raw"` or `"j1939"` to override.
+- **Multiplexing unsupported**: DBC multiplexing (`M`, `m0`, `m1`, `m0M`, and `SG_MUL_VAL_`) and IEEE-754 float/double signals (`SIG_VALTYPE_` 1 or 2) are rejected explicitly with the filename, line, message name, and signal name. For selector-based messages, split them into separate message definitions using YAML `selector`.
+
+### Canonical JSON contract (`schema_version: 1`)
+
+The C++ runtime (`vehicle_sil::can_codec`) consumes and produces JSON with **64-bit integer fields represented as strings** (`raw`, `raw_min`, `raw_max`, `special_values[*].first/last/send`, `enumerators[*].value`, `selector.value`) to avoid IEEE-754 53-bit truncation in JavaScript clients:
+
+```json
+{
+  "schema_version": 1,
+  "source_name": "engine.yaml",
+  "messages": [
+    {
+      "name": "EngineSpeed",
+      "kind": "j1939",
+      "pgn": 61444,
+      "sa": 0,
+      "length": 8,
+      "comment": "",
+      "signals": [
+        {
+          "name": "speed",
+          "start_bit": 24,
+          "length": 16,
+          "byte_order": "little",
+          "signed": false,
+          "kind": "numeric",
+          "scale": 0.125,
+          "offset": 0.0,
+          "raw_min": "0",
+          "raw_max": "64255",
+          "unit": "rpm",
+          "comment": "",
+          "spn": 190
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Python SDK (`vehicle_sil_control`)
+
+`CanCodecRegistry`, `dbc_to_codec_json`, and `yaml_to_codec_json` are lazily exported from `vehicle_sil_control` (`python -S` safe at import time; zero gRPC dependencies; PyYAML is imported lazily only when parsing YAML):
+
+```python
+from vehicle_sil_control import CanCodecRegistry
+
+with CanCodecRegistry() as codecs:
+    codecs.register_dbc("CAN1", "vehicle.dbc")
+    codecs.register_yaml("J1939_CAN", "engine.yaml")
+    raw_result = codecs.decode_raw(
+        network="CAN1", can_id=0x100, extended=False, data="4006000000000000"
+    )
+    j1939_result = codecs.decode_j1939(
+        network="J1939_CAN", pgn=0xF004, sa=0x00, status="complete", data="0000004006000000"
+    )
+```
+
+Convenience helpers `decode_frame(item)` and `decode_j1939_message(item)` accept row dicts directly from `CanLogReader`, `Control`, or `Timeline`.
+
+### GUI Server REST API (`/api/can-codecs*`)
+
+The GUI server exposes four `GET`/`POST` endpoints backed by a server-scoped, network-keyed `CanCodecRegistry` that persists across Run switches and works identically for Live runs, `.canlog` replays, external passive monitors, and browser-loaded `.timeline.json` degraded views (where only Raw `can_id` rows exist):
+
+| Endpoint | Request | Success response (`200`) |
+|---|---|---|
+| `GET /api/can-codecs` | Optional query `network` | `{instance, available, reason, networks, items}` |
+| `POST /api/can-codecs/register` | `{network, file, format?, mode?}` or `{network, filename, text, format?, mode?}` | `{instance, codec, warnings}` |
+| `POST /api/can-codecs/unregister` | Exactly one of `{id}`, `{network}`, or `{all: true}` | `{instance, removed_ids}` |
+| `POST /api/can-codecs/decode` | Raw or J1939 row object discriminated by `kind` (`"raw"` \| `"j1939"`) | `CanCodecDecodeResponse` |
+
+Example `POST /api/can-codecs/decode` request and response:
+
+```json
+{
+  "kind": "j1939",
+  "network": "J1939_CAN",
+  "pgn": 61444,
+  "sa": 0,
+  "da": null,
+  "transport": "single",
+  "status": "complete",
+  "expected_length": 8,
+  "data": "0000004006000000"
+}
+```
+
+```json
+{
+  "kind": "j1939",
+  "network": "J1939_CAN",
+  "matched": true,
+  "status": "decoded",
+  "transfer_status": "complete",
+  "source_id": "codec-1",
+  "filename": "engine.yaml",
+  "definition": {
+    "name": "EngineSpeed",
+    "comment": "",
+    "match_kind": "j1939",
+    "pgn": 61444,
+    "pgn_hex": "0x0F004",
+    "can_id": null,
+    "can_id_hex": null,
+    "extended": null,
+    "sa": 0,
+    "da": null,
+    "length": 8
+  },
+  "payload_length": 8,
+  "expected_length": 8,
+  "reason": null,
+  "signals": [
+    {
+      "name": "speed",
+      "state": "valid",
+      "raw": "1600",
+      "raw_hex": "0x640",
+      "physical": 200.0,
+      "unit": "rpm",
+      "enum_name": null,
+      "special_name": null,
+      "spn": 190,
+      "start_bit": 24,
+      "length": 16,
+      "byte_order": "little",
+      "signed": false,
+      "scale": 0.125,
+      "offset": 0.0,
+      "raw_min": "0",
+      "raw_max": "64255",
+      "comment": ""
+    }
+  ]
+}
+```
+
+Error responses use the standard GUI server envelope `{"error": {"code", "message", "detail"}}`:
+- `409 codec-conflict`: overlapping definitions on the same bus (`detail.conflicts[]` lists `network`, `existing_id`, `existing_file`, `existing_definition`, `incoming_file`, `incoming_definition`, `reason`).
+- `422 invalid-codec`: invalid YAML/DBC/JSON or unsupported DBC feature (`detail` includes `reason`, e.g. `"multiplexing-unsupported"`, `filename`, `message_name`, `signal_name`, `line`).
+- `413 too-large`: request body exceeds 8 MiB or definition text/file exceeds 4 MiB.
+- `503 codec-unavailable`: `vehicle_sil_can_log_c` ABI v5+ is unavailable on the server.
 
 ## Limitations
 

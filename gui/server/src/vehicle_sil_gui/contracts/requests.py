@@ -5,16 +5,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import Field, StrictStr, TypeAdapter, ValidationError, ValidationInfo, field_validator, model_validator
+from pydantic import Field, StrictBool, StrictInt, StrictStr, TypeAdapter, ValidationError, ValidationInfo, field_validator, model_validator
 
 from .base import (
     AtMs,
+    CanId,
     ContractModel,
     DEFAULT_WRITES_PER_REQUEST,
     ExactLiteral1,
     LatePolicy,
     NonEmptyStr,
     NonEmptyUtf8Str,
+    NonNegInt,
     OmitAfterScenario,
     OmitAtMs,
     OmitBool,
@@ -39,6 +41,7 @@ from .base import (
     _check_unique_names,
 )
 from .errors import format_validation_error
+from .responses import CanJ1939MessageStatus, CanJ1939Transport
 
 
 # ------------------------------------------------------------ POST /api/time contracts
@@ -291,3 +294,95 @@ class CanMonitorStartRequest(ContractModel):
 
 class CanMonitorStopRequest(ContractModel):
     pass
+
+
+CanCodecFormat = Literal["yaml", "dbc", "json"]
+CanCodecDbcMode = Literal["auto", "raw", "j1939"]
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _validate_hex_payload(value: str, *, max_bytes: int) -> str:
+    compact = "".join(ch for ch in value if ch not in " \t\r\n\f\v")
+    if len(compact) % 2 != 0:
+        raise ValueError(f"data must contain an even number of hex digits, got {len(compact)}")
+    if len(compact) > max_bytes * 2:
+        raise ValueError(f"data exceeds maximum {max_bytes} bytes ({max_bytes * 2} hex characters)")
+    if not all(ch in _HEX_DIGITS for ch in compact):
+        raise ValueError("data must contain only hexadecimal characters (0-9, a-f, A-F)")
+    return compact
+
+
+class CanCodecRegisterFileRequest(ContractModel):
+    network: NonEmptyStr
+    file: NonEmptyStr
+    format: Annotated[CanCodecFormat | None, OmitOnly] = None
+    mode: Annotated[CanCodecDbcMode | None, OmitOnly] = None
+
+
+class CanCodecRegisterTextRequest(ContractModel):
+    network: NonEmptyStr
+    filename: NonEmptyStr
+    text: Utf8Str
+    format: Annotated[CanCodecFormat | None, OmitOnly] = None
+    mode: Annotated[CanCodecDbcMode | None, OmitOnly] = None
+
+
+CanCodecRegisterRequest = CanCodecRegisterFileRequest | CanCodecRegisterTextRequest
+
+
+class CanCodecUnregisterRequest(ContractModel):
+    id: OmitNonEmptyStr = None
+    network: OmitNonEmptyStr = None
+    all: OmitBool = False
+
+    @model_validator(mode="after")
+    def _check_exactly_one_target(self) -> CanCodecUnregisterRequest:
+        targets = int(self.id is not None) + int(self.network is not None) + int(self.all is True)
+        if targets != 1:
+            raise ValueError("specify exactly one of 'id', 'network', or 'all': true")
+        return self
+
+
+class CanCodecDecodeRawRequest(ContractModel):
+    kind: Literal["raw"]
+    network: NonEmptyStr
+    can_id: CanId
+    extended: StrictBool
+    rtr: OmitBool = False
+    data: StrictStr = ""
+
+    @field_validator("data")
+    @classmethod
+    def _check_raw_data(cls, value: str) -> str:
+        return _validate_hex_payload(value, max_bytes=64)
+
+    @model_validator(mode="after")
+    def _check_id_width(self) -> CanCodecDecodeRawRequest:
+        if not self.extended and self.can_id > 0x7FF:
+            raise ValueError(f"standard CAN ID must be <= 0x7FF when extended is false, got 0x{self.can_id:X}")
+        return self
+
+
+class CanCodecDecodeJ1939Request(ContractModel):
+    kind: Literal["j1939"]
+    network: NonEmptyStr
+    pgn: Annotated[StrictInt, Field(ge=0, le=0x3FFFF)] | None
+    sa: Annotated[StrictInt, Field(ge=0, le=0xFF)]
+    da: Annotated[StrictInt, Field(ge=0, le=0xFF)] | None = None
+    transport: Annotated[CanJ1939Transport, OmitOnly] = "single"
+    status: Annotated[CanJ1939MessageStatus, OmitOnly] = "complete"
+    expected_length: Annotated[StrictInt, Field(ge=0, le=0xFFFFFFFF)] | None = None
+    data: StrictStr = ""
+
+    @field_validator("data")
+    @classmethod
+    def _check_j1939_data(cls, value: str) -> str:
+        return _validate_hex_payload(value, max_bytes=1785)
+
+
+CanCodecDecodeRequest = Annotated[
+    Union[CanCodecDecodeRawRequest, CanCodecDecodeJ1939Request],
+    Field(discriminator="kind"),
+]
+CAN_CODEC_DECODE_REQUEST_ADAPTER: TypeAdapter[CanCodecDecodeRequest] = TypeAdapter(CanCodecDecodeRequest)

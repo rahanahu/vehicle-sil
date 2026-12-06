@@ -987,73 +987,66 @@ def _parse_ms_to_ns(raw: str, name: str) -> int:
     return int(round(scaled))
 
 
-def parse_can_query_params(
+def _query_getall(query: Any, key: str) -> list[str]:
+    if hasattr(query, "getall"):
+        return list(query.getall(key, []))
+    val = query.get(key)
+    if val is None:
+        return []
+    return [val] if isinstance(val, str) else list(val)
+
+
+def _query_getone(query: Any, key: str) -> str | None:
+    vals = _query_getall(query, key)
+    if not vals:
+        return None
+    if len(vals) > 1:
+        raise ValueError(f"{key} may be given at most once")
+    return vals[0]
+
+
+def _parse_optional_int_list(
     query: Any,
+    key: str,
     *,
-    for_buckets: bool = False,
-) -> dict[str, Any]:
-    """Parses and validates query parameters for `GET /api/runs/{run_id}/can/{frames,buckets}`."""
-    def getall(key: str) -> list[str]:
-        if hasattr(query, "getall"):
-            return list(query.getall(key, []))
-        val = query.get(key)
-        if val is None:
-            return []
-        return [val] if isinstance(val, str) else list(val)
+    min_val: int,
+    max_val: int,
+    allow_hex: bool = False,
+) -> list[int] | None:
+    raw_vals = _query_getall(query, key)
+    if not raw_vals:
+        return None
+    return [_parse_int_param(v, key, min_val=min_val, max_val=max_val, allow_hex=allow_hex) for v in raw_vals]
 
-    def getone(key: str) -> str | None:
-        vals = getall(key)
-        if not vals:
-            return None
-        if len(vals) > 1:
-            raise ValueError(f"{key} may be given at most once")
-        return vals[0]
 
-    networks_raw = getall("network")
+def _parse_common_can_filters(query: Any) -> dict[str, Any]:
+    networks_raw = _query_getall(query, "network")
     networks: list[str] | None = None
     if networks_raw:
         if any(not n for n in networks_raw):
             raise ValueError("network must be a non-empty string")
         networks = networks_raw
 
-    can_ids_raw = getall("can_id")
-    can_ids = (
-        [_parse_int_param(v, "can_id", min_val=0, max_val=0x1FFFFFFF, allow_hex=True) for v in can_ids_raw]
-        if can_ids_raw
-        else None
-    )
-    pgns_raw = getall("pgn")
-    pgns = (
-        [_parse_int_param(v, "pgn", min_val=0, max_val=0x3FFFF, allow_hex=True) for v in pgns_raw]
-        if pgns_raw
-        else None
-    )
-    sas_raw = getall("sa")
-    sas = (
-        [_parse_int_param(v, "sa", min_val=0, max_val=0xFF, allow_hex=True) for v in sas_raw]
-        if sas_raw
-        else None
-    )
-    das_raw = getall("da")
-    das = (
-        [_parse_int_param(v, "da", min_val=0, max_val=0xFF, allow_hex=True) for v in das_raw]
-        if das_raw
-        else None
-    )
+    pgns = _parse_optional_int_list(query, "pgn", min_val=0, max_val=0x3FFFF, allow_hex=True)
+    sas = _parse_optional_int_list(query, "sa", min_val=0, max_val=0xFF, allow_hex=True)
+    das = _parse_optional_int_list(query, "da", min_val=0, max_val=0xFF, allow_hex=True)
 
-    ext_s = getone("extended")
-    extended = _parse_bool_param(ext_s, "extended") if ext_s is not None else None
-    rtr_s = getone("rtr")
-    rtr = _parse_bool_param(rtr_s, "rtr") if rtr_s is not None else None
-    fd_s = getone("fd")
-    fd = _parse_bool_param(fd_s, "fd") if fd_s is not None else None
-
-    da_kind = getone("da_kind")
+    da_kind = _query_getone(query, "da_kind")
     if da_kind is not None and da_kind not in ("specific", "global", "none"):
         raise ValueError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
 
-    from_ns_s = getone("from_ns")
-    from_ms_s = getone("from_ms")
+    return {
+        "networks": networks,
+        "pgns": pgns,
+        "sas": sas,
+        "das": das,
+        "da_kind": da_kind,
+    }
+
+
+def _parse_time_range(query: Any) -> tuple[int | None, int | None]:
+    from_ns_s = _query_getone(query, "from_ns")
+    from_ms_s = _query_getone(query, "from_ms")
     if from_ns_s is not None and from_ms_s is not None:
         raise ValueError("cannot specify both from_ns and from_ms")
     from_ns = (
@@ -1062,8 +1055,8 @@ def parse_can_query_params(
         else (_parse_ms_to_ns(from_ms_s, "from_ms") if from_ms_s is not None else None)
     )
 
-    to_ns_s = getone("to_ns")
-    to_ms_s = getone("to_ms")
+    to_ns_s = _query_getone(query, "to_ns")
+    to_ms_s = _query_getone(query, "to_ms")
     if to_ns_s is not None and to_ms_s is not None:
         raise ValueError("cannot specify both to_ns and to_ms")
     to_ns = (
@@ -1073,77 +1066,125 @@ def parse_can_query_params(
     )
     if from_ns is not None and to_ns is not None and from_ns > to_ns:
         raise ValueError(f"from_ns ({from_ns}) must be <= to_ns ({to_ns})")
+    return from_ns, to_ns
 
-    after_seq_s = getone("after_seq")
+
+def _parse_paging_params(query: Any, *, include_composite_ts: bool = False) -> dict[str, Any]:
+    direction_raw = _query_getone(query, "direction")
+    direction = "forward" if direction_raw is None else direction_raw
+    if direction not in ("forward", "backward"):
+        raise ValueError(f"direction must be 'forward' or 'backward', got {direction!r}")
+
+    after_seq_s = _query_getone(query, "after_seq")
     after_seq = (
         _parse_int_param(after_seq_s, "after_seq", min_val=0, max_val=(1 << 63) - 1)
         if after_seq_s is not None
         else None
     )
-    scan_s = getone("scan_limit_chunks")
+    before_seq_s = _query_getone(query, "before_seq")
+    before_seq = (
+        _parse_int_param(before_seq_s, "before_seq", min_val=1, max_val=(1 << 63) - 1)
+        if before_seq_s is not None
+        else None
+    )
+    limit_s = _query_getone(query, "limit")
+    limit = _parse_int_param(limit_s, "limit", min_val=0, max_val=2000) if limit_s is not None else 500
+    scan_s = _query_getone(query, "scan_limit_chunks")
     scan_limit_chunks = (
         _parse_int_param(scan_s, "scan_limit_chunks", min_val=1, max_val=256)
         if scan_s is not None
         else 64
     )
 
+    out: dict[str, Any] = {
+        "direction": direction,
+        "after_seq": after_seq,
+        "before_seq": before_seq,
+        "limit": limit,
+        "scan_limit_chunks": scan_limit_chunks,
+    }
+    if include_composite_ts:
+        after_at_ns_s = _query_getone(query, "after_at_ns")
+        out["after_at_ns"] = (
+            _parse_int_param(after_at_ns_s, "after_at_ns", min_val=-(1 << 62), max_val=(1 << 62))
+            if after_at_ns_s is not None
+            else None
+        )
+        before_at_ns_s = _query_getone(query, "before_at_ns")
+        out["before_at_ns"] = (
+            _parse_int_param(before_at_ns_s, "before_at_ns", min_val=-(1 << 62), max_val=(1 << 62))
+            if before_at_ns_s is not None
+            else None
+        )
+    return out
+
+
+def parse_can_query_params(
+    query: Any,
+    *,
+    for_buckets: bool = False,
+) -> dict[str, Any]:
+    """Parses and validates query parameters for `GET /api/runs/{run_id}/can/{frames,buckets}`."""
+    common = _parse_common_can_filters(query)
+    can_ids = _parse_optional_int_list(query, "can_id", min_val=0, max_val=0x1FFFFFFF, allow_hex=True)
+
+    ext_s = _query_getone(query, "extended")
+    extended = _parse_bool_param(ext_s, "extended") if ext_s is not None else None
+    rtr_s = _query_getone(query, "rtr")
+    rtr = _parse_bool_param(rtr_s, "rtr") if rtr_s is not None else None
+    fd_s = _query_getone(query, "fd")
+    fd = _parse_bool_param(fd_s, "fd") if fd_s is not None else None
+
+    from_ns, to_ns = _parse_time_range(query)
+
     params: dict[str, Any] = {
-        "networks": networks,
+        "networks": common["networks"],
         "can_ids": can_ids,
         "extended": extended,
         "rtr": rtr,
         "fd": fd,
-        "pgns": pgns,
-        "sas": sas,
-        "das": das,
-        "da_kind": da_kind,
+        "pgns": common["pgns"],
+        "sas": common["sas"],
+        "das": common["das"],
+        "da_kind": common["da_kind"],
         "from_ns": from_ns,
         "to_ns": to_ns,
-        "after_seq": after_seq,
-        "scan_limit_chunks": scan_limit_chunks,
     }
     if for_buckets:
-        bc_s = getone("bucket_count")
+        after_seq_s = _query_getone(query, "after_seq")
+        params["after_seq"] = (
+            _parse_int_param(after_seq_s, "after_seq", min_val=0, max_val=(1 << 63) - 1)
+            if after_seq_s is not None
+            else None
+        )
+        scan_s = _query_getone(query, "scan_limit_chunks")
+        params["scan_limit_chunks"] = (
+            _parse_int_param(scan_s, "scan_limit_chunks", min_val=1, max_val=256)
+            if scan_s is not None
+            else 64
+        )
+        bc_s = _query_getone(query, "bucket_count")
         params["bucket_count"] = (
             _parse_int_param(bc_s, "bucket_count", min_val=1, max_val=500)
             if bc_s is not None
             else 120
         )
     else:
-        direction_raw = getone("direction")
-        direction = "forward" if direction_raw is None else direction_raw
-        if direction not in ("forward", "backward"):
-            raise ValueError(f"direction must be 'forward' or 'backward', got {direction!r}")
-        before_seq_s = getone("before_seq")
-        before_seq = (
-            _parse_int_param(before_seq_s, "before_seq", min_val=1, max_val=(1 << 63) - 1)
-            if before_seq_s is not None
-            else None
-        )
-        limit_s = getone("limit")
-        limit = (
-            _parse_int_param(limit_s, "limit", min_val=0, max_val=2000)
-            if limit_s is not None
-            else 500
-        )
-        params["direction"] = direction
-        params["before_seq"] = before_seq
-        params["limit"] = limit
+        paging = _parse_paging_params(query, include_composite_ts=False)
+        params["after_seq"] = paging["after_seq"]
+        params["scan_limit_chunks"] = paging["scan_limit_chunks"]
+        params["direction"] = paging["direction"]
+        params["before_seq"] = paging["before_seq"]
+        params["limit"] = paging["limit"]
     return params
 
 
 def parse_can_latest_params(query: Any) -> dict[str, Any]:
     """Parses and validates query parameters for `GET /api/runs/{run_id}/can/latest`."""
-    if hasattr(query, "getall"):
-        vals = list(query.getall("max_keys", []))
-    else:
-        val = query.get("max_keys")
-        vals = [] if val is None else ([val] if isinstance(val, str) else list(val))
-    if not vals:
+    raw_val = _query_getone(query, "max_keys")
+    if raw_val is None:
         return {}
-    if len(vals) > 1:
-        raise ValueError("max_keys may be given at most once")
-    return {"max_keys": _parse_int_param(vals[0], "max_keys", min_val=1, max_val=65536)}
+    return {"max_keys": _parse_int_param(raw_val, "max_keys", min_val=1, max_val=65536)}
 
 
 _J1939_TRANSPORTS = frozenset(("single", "bam", "rts_cts"))
@@ -1164,37 +1205,9 @@ _J1939_STATUSES = frozenset((
 
 def parse_can_j1939_messages_params(query: Any) -> dict[str, Any]:
     """Parses and validates query parameters for `GET /api/runs/{run_id}/can/j1939/messages`."""
-    def getall(key: str) -> list[str]:
-        if hasattr(query, "getall"):
-            return list(query.getall(key, []))
-        val = query.get(key)
-        if val is None:
-            return []
-        return [val] if isinstance(val, str) else list(val)
+    common = _parse_common_can_filters(query)
 
-    def getone(key: str) -> str | None:
-        vals = getall(key)
-        if not vals:
-            return None
-        if len(vals) > 1:
-            raise ValueError(f"{key} may be given at most once")
-        return vals[0]
-
-    networks_raw = getall("network")
-    networks: list[str] | None = None
-    if networks_raw:
-        if any(not n for n in networks_raw):
-            raise ValueError("network must be a non-empty string")
-        networks = networks_raw
-
-    pgns_raw = getall("pgn")
-    pgns = (
-        [_parse_int_param(v, "pgn", min_val=0, max_val=0x3FFFF, allow_hex=True) for v in pgns_raw]
-        if pgns_raw
-        else None
-    )
-
-    pgn_prefix_raw = getone("pgn_prefix")
+    pgn_prefix_raw = _query_getone(query, "pgn_prefix")
     pgn_prefix: str | None = None
     if pgn_prefix_raw is not None:
         if len(pgn_prefix_raw) > 64 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in pgn_prefix_raw):
@@ -1202,24 +1215,7 @@ def parse_can_j1939_messages_params(query: Any) -> dict[str, Any]:
         stripped = pgn_prefix_raw.strip()
         pgn_prefix = stripped if stripped else None
 
-    sas_raw = getall("sa")
-    sas = (
-        [_parse_int_param(v, "sa", min_val=0, max_val=0xFF, allow_hex=True) for v in sas_raw]
-        if sas_raw
-        else None
-    )
-    das_raw = getall("da")
-    das = (
-        [_parse_int_param(v, "da", min_val=0, max_val=0xFF, allow_hex=True) for v in das_raw]
-        if das_raw
-        else None
-    )
-
-    da_kind = getone("da_kind")
-    if da_kind is not None and da_kind not in ("specific", "global", "none"):
-        raise ValueError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
-
-    transports_raw = getall("transport")
+    transports_raw = _query_getall(query, "transport")
     transports: list[str] | None = None
     if transports_raw:
         transports = []
@@ -1229,7 +1225,7 @@ def parse_can_j1939_messages_params(query: Any) -> dict[str, Any]:
                 raise ValueError(f"transport must be one of {sorted(_J1939_TRANSPORTS)}, got {raw_t!r}")
             transports.append(norm_t)
 
-    statuses_raw = getall("status")
+    statuses_raw = _query_getall(query, "status")
     statuses: list[str] | None = None
     if statuses_raw:
         statuses = []
@@ -1239,89 +1235,27 @@ def parse_can_j1939_messages_params(query: Any) -> dict[str, Any]:
                 raise ValueError(f"status must be one of {sorted(_J1939_STATUSES)}, got {raw_s!r}")
             statuses.append(norm_s)
 
-    from_ns_s = getone("from_ns")
-    from_ms_s = getone("from_ms")
-    if from_ns_s is not None and from_ms_s is not None:
-        raise ValueError("cannot specify both from_ns and from_ms")
-    from_ns = (
-        _parse_int_param(from_ns_s, "from_ns", min_val=-(1 << 62), max_val=(1 << 62))
-        if from_ns_s is not None
-        else (_parse_ms_to_ns(from_ms_s, "from_ms") if from_ms_s is not None else None)
-    )
-
-    to_ns_s = getone("to_ns")
-    to_ms_s = getone("to_ms")
-    if to_ns_s is not None and to_ms_s is not None:
-        raise ValueError("cannot specify both to_ns and to_ms")
-    to_ns = (
-        _parse_int_param(to_ns_s, "to_ns", min_val=-(1 << 62), max_val=(1 << 62))
-        if to_ns_s is not None
-        else (_parse_ms_to_ns(to_ms_s, "to_ms") if to_ms_s is not None else None)
-    )
-    if from_ns is not None and to_ns is not None and from_ns > to_ns:
-        raise ValueError(f"from_ns ({from_ns}) must be <= to_ns ({to_ns})")
-
-    direction_raw = getone("direction")
-    direction = "forward" if direction_raw is None else direction_raw
-    if direction not in ("forward", "backward"):
-        raise ValueError(f"direction must be 'forward' or 'backward', got {direction!r}")
-
-    after_at_ns_s = getone("after_at_ns")
-    after_at_ns = (
-        _parse_int_param(after_at_ns_s, "after_at_ns", min_val=-(1 << 62), max_val=(1 << 62))
-        if after_at_ns_s is not None
-        else None
-    )
-    after_seq_s = getone("after_seq")
-    after_seq = (
-        _parse_int_param(after_seq_s, "after_seq", min_val=0, max_val=(1 << 63) - 1)
-        if after_seq_s is not None
-        else None
-    )
-    before_at_ns_s = getone("before_at_ns")
-    before_at_ns = (
-        _parse_int_param(before_at_ns_s, "before_at_ns", min_val=-(1 << 62), max_val=(1 << 62))
-        if before_at_ns_s is not None
-        else None
-    )
-    before_seq_s = getone("before_seq")
-    before_seq = (
-        _parse_int_param(before_seq_s, "before_seq", min_val=1, max_val=(1 << 63) - 1)
-        if before_seq_s is not None
-        else None
-    )
-
-    limit_s = getone("limit")
-    limit = (
-        _parse_int_param(limit_s, "limit", min_val=0, max_val=2000)
-        if limit_s is not None
-        else 500
-    )
-    scan_s = getone("scan_limit_chunks")
-    scan_limit_chunks = (
-        _parse_int_param(scan_s, "scan_limit_chunks", min_val=1, max_val=256)
-        if scan_s is not None
-        else 64
-    )
+    from_ns, to_ns = _parse_time_range(query)
+    paging = _parse_paging_params(query, include_composite_ts=True)
 
     return {
-        "networks": networks,
-        "pgns": pgns,
+        "networks": common["networks"],
+        "pgns": common["pgns"],
         "pgn_prefix": pgn_prefix,
-        "sas": sas,
-        "das": das,
-        "da_kind": da_kind,
+        "sas": common["sas"],
+        "das": common["das"],
+        "da_kind": common["da_kind"],
         "transports": transports,
         "statuses": statuses,
         "from_ns": from_ns,
         "to_ns": to_ns,
-        "direction": direction,
-        "after_at_ns": after_at_ns,
-        "after_seq": after_seq,
-        "before_at_ns": before_at_ns,
-        "before_seq": before_seq,
-        "limit": limit,
-        "scan_limit_chunks": scan_limit_chunks,
+        "direction": paging["direction"],
+        "after_at_ns": paging["after_at_ns"],
+        "after_seq": paging["after_seq"],
+        "before_at_ns": paging["before_at_ns"],
+        "before_seq": paging["before_seq"],
+        "limit": paging["limit"],
+        "scan_limit_chunks": paging["scan_limit_chunks"],
     }
 
 

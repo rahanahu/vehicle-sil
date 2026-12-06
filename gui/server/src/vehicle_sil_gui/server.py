@@ -19,12 +19,16 @@ from aiohttp import web
 from pydantic import ValidationError
 
 from . import client_files, timelines
+from .can_codec import CanCodecService, MAX_CODEC_BODY
 from .can_monitor import CanMonitorManager
 from .can_trace import CAN_LIMITS, CanLimits
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
-from .contracts import (AppResponse, CanBucketsResponse, CanFramesQueryResponse,
-                        CanJ1939MessageDetailResponse, CanJ1939MessagesResponse, CanLatestResponse,
-                        CanMonitorResponse, CanMonitorStartRequest, CanMonitorStopRequest,
+from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeJ1939Request, CanCodecDecodeRawRequest,
+                        CanCodecDecodeRequest, CanCodecDecodeResponse, CanCodecRegisterFileRequest,
+                        CanCodecRegisterRequest, CanCodecRegisterResponse, CanCodecRegisterTextRequest,
+                        CanCodecUnregisterRequest, CanCodecUnregisterResponse, CanCodecsListResponse,
+                        CanFramesQueryResponse, CanJ1939MessageDetailResponse, CanJ1939MessagesResponse,
+                        CanLatestResponse, CanMonitorResponse, CanMonitorStartRequest, CanMonitorStopRequest,
                         CanRunSummaryResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
@@ -271,8 +275,43 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               request_body_required=False,
               error_statuses=(400, 401, 403, 413, 415),
               description=(
-                  "Gracefully disconnects the active standalone CAN monitor via stdin stop command + EOF with "
+                  "Gracefully disconnects the active standalone external CAN monitor via stdin stop command + EOF with "
                   "process-group termination fallback. Idempotent when no monitor is active."
+              )),
+    RouteSpec("GET", "/api/can-codecs", "get_can_codecs", "listCanCodecs",
+              "List registered CAN/J1939 runtime signal codec definitions",
+              tags=("can",), optional_query_params=("network",),
+              response_model=CanCodecsListResponse,
+              error_statuses=(400, 401, 403),
+              description=(
+                  "Lists network-scoped CAN/J1939 signal codec definitions registered on this GUI server. "
+                  "Reports `available: false` with a `reason` when the native C ABI v5+ library is unavailable."
+              )),
+    RouteSpec("POST", "/api/can-codecs/register", "post_can_codecs_register", "registerCanCodec",
+              "Register a YAML, DBC, or canonical JSON signal codec definition on a CAN network",
+              tags=("can",), request_model=CanCodecRegisterRequest, response_model=CanCodecRegisterResponse,
+              max_body=MAX_CODEC_BODY,
+              error_statuses=(400, 401, 403, 404, 409, 413, 415, 422, 503),
+              description=(
+                  "Converts a workspace-relative `.yaml`/`.yml`/`.dbc`/`.json` file (`file`) or uploaded definition "
+                  "text (`filename` + `text`) into canonical schema v1 JSON and atomically registers it on `network`. "
+                  "Rejects overlapping definitions on the same bus with `409 codec-conflict` (naming both files and "
+                  "definitions) and rejects unsupported DBC multiplexing with `422 invalid-codec`."
+              )),
+    RouteSpec("POST", "/api/can-codecs/unregister", "post_can_codecs_unregister", "unregisterCanCodec",
+              "Unregister one CAN/J1939 signal codec by id, clear a network, or clear all networks",
+              tags=("can",), request_model=CanCodecUnregisterRequest, response_model=CanCodecUnregisterResponse,
+              error_statuses=(400, 401, 403, 404, 413, 415, 503)),
+    RouteSpec("POST", "/api/can-codecs/decode", "post_can_codecs_decode", "decodeCanRow",
+              "Statelessly decode a selected Raw CAN frame or reconstructed J1939 message row",
+              tags=("can",), request_model=CanCodecDecodeRequest, response_model=CanCodecDecodeResponse,
+              error_statuses=(400, 401, 403, 413, 415, 503),
+              description=(
+                  "Decodes a selected Raw CAN frame (`kind: \"raw\"`) or reconstructed J1939 message (`kind: \"j1939\"`) "
+                  "against definitions registered on `network`. Works identically for Live runs, `.canlog` replays, "
+                  "external passive monitors, and browser-loaded `.timeline.json` degraded views. 64-bit integer fields "
+                  "(`raw`, `raw_min`, `raw_max`) are always strings; incomplete J1939 transfers return transfer status "
+                  "only with empty `signals`."
               )),
 )
 _ROUTE_MAX_BODY: dict[str, int] = {spec.handler: spec.max_body for spec in API_ROUTES}
@@ -312,6 +351,7 @@ class Options:
     runtime: LauncherRuntime | None = None
     auth: bool = True  # require token authentication on HTTP API and WebSocket (not --no-auth)
     check_runner: CheckRunner | None = None  # injectable stand-in for `check --json` subprocesses in tests
+    can_codec_registry_factory: Callable[[], Any] | None = None  # injectable factory for CanCodecService tests
 
 
 class GuiServer:
@@ -375,6 +415,11 @@ class GuiServer:
             next_source_order=self.runs.next_can_source_order,
             on_state_changed=self.runs.push_allowed,
         )
+        self.can_codecs = CanCodecService(
+            instance=self.instance,
+            root=self.configs.root,
+            registry_factory=options.can_codec_registry_factory,
+        )
         self.runs.bind_can_monitor_active(self.can_monitor.is_active)
         self.ws = WsGateway(
             self.runs,
@@ -410,6 +455,7 @@ class GuiServer:
         await self.ws.shutdown()
         await self.runs.cleanup_timelines()
         await self.configs.cleanup()
+        self.can_codecs.close()
 
     def kill_all(self) -> None:
         """Last-resort process-tree kill when shutdown exceeds its budget."""
@@ -639,6 +685,53 @@ class GuiServer:
                     raise Refused(400, "invalid-json", str(e)) from None
                 self._validate(CanMonitorStopRequest, body, endpoint="api/can-monitor/stop")
         return web.json_response(await self.can_monitor.stop())
+
+    async def get_can_codecs(self, request: web.Request) -> web.Response:
+        nets = list(request.query.getall("network", []))
+        if len(nets) > 1:
+            raise Refused(400, "invalid-field", "network may be given at most once")
+        return web.json_response(await self.can_codecs.list_codecs(nets[0] if nets else None))
+
+    async def post_can_codecs_register(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        body = await self._body(request, max_size=_ROUTE_MAX_BODY["post_can_codecs_register"])
+        has_file = "file" in body
+        has_text = "text" in body
+        if has_file == has_text:
+            raise Refused(
+                400,
+                "invalid-field",
+                "api/can-codecs/register requires either 'file' or 'text' and 'filename' (not both)",
+            )
+        if has_text:
+            req_text = self._validate(CanCodecRegisterTextRequest, body, endpoint="api/can-codecs/register")
+            return web.json_response(await self.can_codecs.register(req_text))
+        req_file = self._validate(
+            CanCodecRegisterFileRequest, body, endpoint="api/can-codecs/register", defer_file=True
+        )
+        return web.json_response(await self.can_codecs.register(req_file, raw_file=body.get("file")))
+
+    async def post_can_codecs_unregister(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        req, _ = await self._body_model(
+            request,
+            CanCodecUnregisterRequest,
+            endpoint="api/can-codecs/unregister",
+            max_size=_ROUTE_MAX_BODY["post_can_codecs_unregister"],
+        )
+        return web.json_response(await self.can_codecs.unregister(req))
+
+    async def post_can_codecs_decode(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        body = await self._body(request, max_size=_ROUTE_MAX_BODY["post_can_codecs_decode"])
+        kind = body.get("kind")
+        if kind == "raw":
+            req_raw = self._validate(CanCodecDecodeRawRequest, body, endpoint="api/can-codecs/decode")
+            return web.json_response(await self.can_codecs.decode(req_raw))
+        if kind == "j1939":
+            req_j1939 = self._validate(CanCodecDecodeJ1939Request, body, endpoint="api/can-codecs/decode")
+            return web.json_response(await self.can_codecs.decode(req_j1939))
+        raise Refused(400, "invalid-field", "kind must be 'raw' or 'j1939'")
 
     async def api_not_found(self, request: web.Request) -> web.Response:
         return error(404, "not-found", f"{request.method} {request.path}: no such API")

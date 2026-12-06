@@ -275,11 +275,13 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `config-changed` | `POST api/config`: ファイルの中身がもう `stamp` でない、または新しいファイル（`stamp` が `null`）がすでにある |
 | 409 | `config-busy` | `POST api/config`: ファイルを置き換えられなかった（理由はメッセージに） |
 | 409 | `variables-not-ready` | `api/write`: 変数の機能の状態が `ready` でない（文言に、要約の `variables.reason`） |
-| 413 | `too-large` | 本文が 64 KiB を超える（`api/check` と `POST api/config` は 6 MiB + 64 KiB） |
+| 409 | `codec-conflict` | `POST api/can-codecs/register`: 同一バス・同一行に一致し得る定義が既存または同一ファイル内の定義と競合した（`detail` に `{conflicts: [{network, existing_id, existing_file, existing_definition, incoming_file, incoming_definition, reason}]}`） |
+| 413 | `too-large` | 本文が 64 KiB を超える（`api/check` と `POST api/config` は 6 MiB + 64 KiB、`POST api/can-codecs/register` は本文 8 MiB / 定義テキスト 4 MiB） |
 | 413 | `text-too-large` | `api/check`、`POST api/config`: `text` が UTF-8 で 1 MiB を超える |
 | 413 | `config-too-large` | `api/config`: ファイルが 1 MiB を超える |
 | 415 | `unsupported-media-type` | 本文があるのに `Content-Type: application/json` でない |
 | 422 | `config-unreadable` | `api/config`: ファイルが UTF-8 の文でない（NUL のバイト、UTF-8 でないバイト列）か、読めない（`api/check` の `text` と `api/describe` でも、読めないとき）。`POST api/config`: ランチャーが文を構成として読めない（`detail` は `{result, commands, findings}`）、または文の先頭の 4096 バイトに `vehicle_sil_simulation` がない。例: `error-config-unreadable.json` |
+| 422 | `invalid-codec` | `POST api/can-codecs/register`: YAML・DBC・正準 JSON の構文またはスキーマが不正、読めない、または DBC マルチプレクス等の未対応機能を使用している（`detail` に `reason`、例 `"multiplexing-unsupported"`、`filename`、`message_name`、`signal_name`、`line`） |
 | 500 | `internal` | サーバーの不具合（例はない。起きたら標準エラーを見る） |
 | 502 | `launcher-start` | ランチャーを起動できない |
 | 502 | `launcher-output` | `check --json` が照合の結果を、または `connections --json` が一覧を書かなかった |
@@ -289,6 +291,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 503 | `write-busy` | `api/write`: すでに 32 件の書き込みが処理中か、前の書き込みの送信登録が `limits.write_timeout_s` を超えて順番が来なかった（送っていない） |
 | 503 | `shutting-down` | サーバーが終了しようとしている |
 | 503 | `too-many-connections` | WebSocket の数の上限（ハンドシェイクのレスポンス） |
+| 503 | `codec-unavailable` | `POST api/can-codecs/*`: ネイティブ `vehicle_sil_can_log_c` ABI v5 以降がこのサーバーで利用できない |
 | 500 | `request-file` | ランチャーに要求を渡す一時ファイルを作れなかった（空きがない、一時ディレクトリに書けない。`TMPDIR` を設定する） |
 | 504 | `check-timeout` | 照合（または `api/connections` の一覧）が時間の上限までに終わらなかった（止めた） |
 | 504 | `write-timeout` | `api/write`: `limits.write_timeout_s` 以内に Control Server の応答または全対象 ECU のキュー投入が完了しなかった（操作番号の確定後は `detail` に `{operation, state: "sent"}`）。反映される可能性がある（送り直さない） |
@@ -770,6 +773,21 @@ WebSocket 接続は認証後にオプトインできます:
 - **機能ゲート（`400 unsupported`）**: ランチャーの `version --json` に `"can-monitor"` が含まれない場合、`POST api/can-monitor` は `400 unsupported` を返します。
 - **要約と WebSocket 通知**: `CanMonitorMeta` は `{id, registry_uri, networks, participant_name, state, error}`（`id`: `"can-monitor-<n>"`、`state`: `"connecting" | "recording" | "ended" | "failed"`、`error`: 文字列または `null`）、`CanMonitorSummary` はこれに `can`（`CanSummary`）を加えた形です。状態変化時は `run_id: monitor.id`、`can`、`monitor: CanMonitorMeta` を持つ `can_status` を全接続へ送信し、外部モニターが有効（または直近）の CAN ソースである場合は `hello` に `can_monitor: CanMonitorSummary | null` を含めます。`watch_can` を購読中の接続には有効なソースから `run_id` をモニター ID とする `can_frames` が届き、時刻なしの外部フレームは 7 要素タプルの `at_ms` が `null` で届きます。
 - **正常停止**: `POST api/can-monitor/stop` は `vehicle_sil_launch monitor` へ標準入力 `{"command":"stop"}` + EOF を送り（タイムアウト時はシグナル・プロセスグループ終了へフォールバック）、稼働中のモニターがなくても冪等に 200 を返します。
+
+### ランタイム CAN／J1939 信号デコード（`api/can-codecs*`）
+
+GUI サーバーは、サーバー単位・ネットワーク（バス）単位の C++ `vehicle_sil::can_codec::CodecRegistry`（`vehicle_sil_can_log_c` ABI v5 以降）を保持します。登録した定義は Run 切替をまたいで維持され、ライブ実行・`.canlog` リプレイ・スタンドアロン外部パッシブモニター・ブラウザ読込のローカル `.timeline.json` 縮退表示のすべてで選択行を同一経路でデコードします。
+
+| エンドポイント | リクエスト | レスポンス |
+|---|---|---|
+| `GET api/can-codecs` | 任意のクエリ `network` | `{instance, available, reason, networks, items}`（`CanCodecInfo`: `{id, network, filename, format, source_kind, file, message_count, raw_count, j1939_count}`） |
+| `POST api/can-codecs/register` | `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `{instance, codec, warnings}` |
+| `POST api/can-codecs/unregister` | `{id}`、`{network}`、`{all: true}` のいずれか 1 つ | `{instance, removed_ids}` |
+| `POST api/can-codecs/decode` | `{kind: "raw", network, can_id, extended, rtr?, data}` または `{kind: "j1939", network, pgn, sa, da?, transport?, status?, expected_length?, data}` | `{kind, network, matched, status, transfer_status, source_id, filename, definition, payload_length, expected_length, reason, signals}` |
+
+- **形式と安全性**: `--root` 相対の `file` は隠しセグメント（`.` 始まり）やシンボリックリンク脱出のない通常の `.yaml`/`.yml`/`.dbc`/`.json` に限定されます（`400 invalid-path`/`outside-root`、`404 file-not-found`）。テキスト・ファイルサイズは 4 MiB 上限です（`413 too-large`）。DBC は UTF-8 または Windows-1252、YAML／JSON は UTF-8 のみ受け付けます。
+- **競合とマルチプレクスのエラー**: 同一バス上の重なりは登録時に `409 codec-conflict` で原子的に失敗し、`detail.conflicts` に両方のファイル名と定義名を返します。未対応の DBC マルチプレクス（`M`/`m0`/`m1`/`m0M`/`SG_MUL_VAL_`）は `422 invalid-codec`（`detail.reason == "multiplexing-unsupported"`）で拒否します。
+- **64 ビット精度と J1939 TP**: `signals[]` の 64 ビット整数フィールド（`raw`、`raw_min`、`raw_max`）はすべて文字列です。未完了の J1939 転送（`status != "complete"`）は `status: "transfer_incomplete"` と `transfer_status` を返し、`signals` は空配列です。契約の詳細は [docs/ja/j1939-codec.md](../../docs/ja/j1939-codec.md#ランタイム信号デコードyamldbcpython-sdkgui-rest-api) を参照してください。
 
 ## シナリオ
 

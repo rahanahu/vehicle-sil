@@ -3,7 +3,7 @@
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
 
-  - `build/gui-protocol/openapi.yaml`                        (all 26 `/api/*` HTTP endpoints)
+  - `build/gui-protocol/openapi.yaml`                        (all 30 `/api/*` HTTP endpoints)
   - `build/gui-protocol/schemas/ws-server.schema.json`       (all 15 server -> client WebSocket frames)
   - `build/gui-protocol/schemas/ws-client.schema.json`       (all 5 client -> server WebSocket frames)
   - `build/gui-protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
@@ -27,8 +27,11 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, TypeAdapter
 
+from .can_codec import MAX_CODEC_BODY, MAX_CODEC_TEXT
 from .config_service import MAX_TEXT, MAX_TEXT_BODY
 from .contracts import (
+    CanCodecDecodeRequest,
+    CanCodecRegisterRequest,
     CheckRequest,
     CliReadyMessage,
     ContractJsonSchemaGenerator,
@@ -56,7 +59,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all 26 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
+    "OpenAPI 3.1.0 schema covering all 30 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -72,7 +75,7 @@ TAGS: list[dict[str, str]] = [
     {"name": "runs", "description": "Persistent runtime preparation, run lifecycle, stopping, and current session summary."},
     {"name": "control", "description": "Interactive simulation time commands and ECU variable writes."},
     {"name": "artifacts", "description": "Recorded variable-write scenarios and completed scenario timelines."},
-    {"name": "can", "description": "Standalone passive external SIL Kit CAN monitor lifecycle."},
+    {"name": "can", "description": "Standalone passive external SIL Kit CAN monitor lifecycle and runtime CAN/J1939 signal codecs."},
 ]
 
 REQUEST_EXAMPLES: dict[str, dict[str, Any]] = {
@@ -125,13 +128,13 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     401: "Missing or wrong bearer token (`unauthorized`). Skipped when the server is started with `--no-auth`.",
     403: "Forbidden `Host` or `Origin` header, CORS preflight, disabled save, or disallowed command change (`forbidden-host`, `forbidden-origin`, `cors-not-allowed`, `save-disabled`, `commands-changed`).",
     404: "Requested resource, file, or timeline was not found (`file-not-found`, `not-found`, `no-timeline`).",
-    409: "Conflict with current server, run, or file state (`already-running`, `starting`, `not-running`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `variables-not-ready`).",
+    409: "Conflict with current server, run, or file state (`already-running`, `starting`, `not-running`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `variables-not-ready`, `codec-conflict`).",
     413: "Request body or file exceeds the configured size limit (`too-large`, `text-too-large`, `config-too-large`).",
     415: "`Content-Type` is not `application/json` (`unsupported-media-type`).",
-    422: "Configuration check failed or file is not valid UTF-8 (`check-failed`, `config-unreadable`).",
+    422: "Configuration check failed, file is not valid UTF-8, or CAN/J1939 codec definition is invalid/unsupported (`check-failed`, `config-unreadable`, `invalid-codec`).",
     500: "Internal server error or request-file write failure (`internal`, `request-file`).",
     502: "Launcher start/output failure or Control Server write/queue RPC failure (`launcher-start`, `launcher-output`, `write-failed`; post-registration `write-failed` includes `detail: {operation, state: \"sent\"}`).",
-    503: "Server is shutting down, launcher is unusable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `check-busy`, `write-busy`, `too-many-connections`).",
+    503: "Server is shutting down, launcher is unusable, native CAN codec library is unavailable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `check-busy`, `write-busy`, `too-many-connections`, `codec-unavailable`).",
     504: "Launcher check or Control Server write/queue wait timed out (`check-timeout`, `write-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`).",
 }
 
@@ -220,6 +223,19 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
             "Request body for `POST /api/check`: either unsaved configuration text (`CheckTextRequest`) or "
             "a saved configuration file with optional run-request overrides (`RunRequest`).",
         ),
+        (
+            "CanCodecRegisterRequest",
+            CanCodecRegisterRequest,
+            "Request body for `POST /api/can-codecs/register`: either a workspace-relative codec file "
+            "(`CanCodecRegisterFileRequest`) or uploaded codec text (`CanCodecRegisterTextRequest`).",
+        ),
+        (
+            "CanCodecDecodeRequest",
+            CanCodecDecodeRequest,
+            "Request body for `POST /api/can-codecs/decode`: either a Raw CAN frame row "
+            "(`CanCodecDecodeRawRequest`, `kind: \"raw\"`) or a reconstructed J1939 message row "
+            "(`CanCodecDecodeJ1939Request`, `kind: \"j1939\"`).",
+        ),
     ]
     union_names: dict[Any, str] = {typ: name for name, typ, _ in named_unions}
     named_unions_map: dict[str, Any] = {name: typ for name, typ, _ in named_unions}
@@ -280,7 +296,7 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
 
 
 def build_openapi_document() -> dict[str, Any]:
-    """Builds the complete OpenAPI 3.1.0 document for all 26 `/api/*` endpoints."""
+    """Builds the complete OpenAPI 3.1.0 document for all 30 `/api/*` endpoints."""
     routes = route_specs()
     refs, schemas = _collect_openapi_schemas(routes)
 
@@ -345,6 +361,11 @@ def build_openapi_document() -> dict[str, Any]:
                     err_desc = (
                         f"Request body exceeds {spec.max_body} bytes (`too-large`) or UTF-8 `text` "
                         f"exceeds {MAX_TEXT} bytes (`text-too-large`)."
+                    )
+                elif spec.max_body == MAX_CODEC_BODY:
+                    err_desc = (
+                        f"Request body exceeds {spec.max_body} bytes or codec file/text exceeds "
+                        f"{MAX_CODEC_TEXT} bytes (`too-large`)."
                     )
                 else:
                     err_desc = f"Request body exceeds {spec.max_body} bytes (`too-large`)."
