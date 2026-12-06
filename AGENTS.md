@@ -4,6 +4,8 @@ Instructions for developers and AI agents working on `vehicle-sil`.
 
 ## What to protect
 
+Ordinary changes to tracked files (design, edits, refactors, verification, PR) need no separate approval—proceed end-to-end unless a step hits an item below or a genuine product ambiguity.
+
 Ask the owner first (or stop) before any step that would:
 - discard or overwrite someone else's work (uncommitted changes, another worktree, an unmerged branch);
 - delete or overwrite untracked local data (`.local/`, backups, VM images);
@@ -16,7 +18,7 @@ Ask the owner first (or stop) before any step that would:
 
 ## Architecture and PR boundaries
 
-- **Slice PRs by responsibility and contract, not by disjoint files**: use cross-layer or ordered dependent PRs when a fix spans layers.
+- **Design and execute vertically end-to-end, not by language/layer**: trace the full contract from upstream C++ through Python/protocol to UI as one vertical slice before editing, and slice PRs (or worker ownership) by responsibility and contract rather than C++ vs Python vs TypeScript silos.
 - **Establish truth upstream instead of guessing downstream**: have the owning layer publish authoritative state rather than adding downstream heuristics, polling, or shadow state machines.
 - **Reuse existing C++ implementations for heavy data work**: keep heavy CAN-log analytics, scanning, and diffs in C++, leaving Python/GUI server to API translation, orchestration, and transport while keeping bare-Python startup paths free of eager heavy dependencies.
 - **Fix view bugs on existing state boundaries**: extend `gui/client` and Angular UI directly on existing models (`Front`, `WriteBlock`, `@vehicle-sil/gui-client`) rather than inventing shadow view-controller abstractions.
