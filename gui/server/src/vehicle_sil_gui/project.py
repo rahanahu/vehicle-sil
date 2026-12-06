@@ -1,8 +1,8 @@
 """Optional project-level path configuration (`vehicle-sil.yaml` at `--root`).
 
-Format version 1 (`vehicle_sil_project: 1`):
+Format version 2 (`vehicle_sil_project: 2`):
 
-    vehicle_sil_project: 1
+    vehicle_sil_project: 2
     simulation: configs/bench/simulation.yaml        # optional default simulation config
     paths:
       scenarios:                                     # optional: string or list of root-relative directories
@@ -11,11 +11,11 @@ Format version 1 (`vehicle_sil_project: 1`):
       dashboard: dashboards/bench.dashboard.yaml     # optional: root-relative dashboard YAML file
       recordings: recordings                         # optional: root-relative recordings directory
 
-Reading follows the same defensive bounds as `dashboard.py` and `paths.py`:
+Reading follows the shared vehicle-sil YAML 1.2 Core input contract and defensive bounds:
 - `vehicle-sil.yaml` is optional: when absent, `load_project()` returns `None` and legacy resolution applies.
-- Bounded size (`MAX_FILE_BYTES`), UTF-8 without NUL, PyYAML safe loader, no aliases, bounded nesting
-  (`MAX_DEPTH`), bounded nodes (`MAX_NODES`), bounded scalar length (`MAX_TEXT`), single YAML document,
-  no duplicate keys, and no unknown keys.
+- Bounded size (`MAX_FILE_BYTES`), UTF-8 without NUL, pure YAML 1.2 Core contract parser, no anchors/aliases,
+  no explicit tags, bounded nesting (`MAX_DEPTH`), bounded nodes (`MAX_NODES`), bounded scalar length
+  (`MAX_TEXT`), single YAML document, no duplicate keys, and no unknown keys.
 - Every path must stay strictly under `ConfigRoot.root`: no `..`, `.`, empty segments, backslashes,
   leading `/`, drive letters or `:`, hidden `.`-prefixed parts, or symlinks escaping the root.
   For directory paths (`paths.scenarios` and `paths.recordings`), symbolic links anywhere in the directory
@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import yaml
+from vehicle_sil_control.yaml_contract import YamlContractError, YamlNode, parse_yaml
 
 from .paths import SUFFIXES, PathRejected
 
@@ -38,14 +38,13 @@ if TYPE_CHECKING:
     from .paths import ConfigRoot
 
 PROJECT_FILE = "vehicle-sil.yaml"
-FORMAT = 1
+FORMAT = 2
+LEGACY_FORMATS = (1,)
 MAX_FILE_BYTES = 64 * 1024
 MAX_DEPTH = 8
 MAX_NODES = 1000
 MAX_TEXT = 1024
 MAX_SCENARIO_DIRS = 32
-
-Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 class ProjectConfigError(PathRejected):
@@ -294,195 +293,84 @@ def _read_project_bytes(root: ConfigRoot) -> bytes | None:
     return data
 
 
-def _mark(error: yaml.MarkedYAMLError) -> tuple[int, int]:
-    mark = error.problem_mark or error.context_mark
-    return (mark.line + 1, mark.column + 1) if mark else (1, 1)
-
-
-def _compose(text: str) -> yaml.Node | None:
-    """Composes one YAML document after verifying bounded events (no aliases, bounded depth/nodes/scalars)."""
-    depth = nodes = documents = 0
-    try:
-        for event in yaml.parse(text, Loader=Loader):
-            if isinstance(event, yaml.AliasEvent):
-                m = event.start_mark
-                raise ProjectConfigError(
-                    "invalid-path",
-                    f"{PROJECT_FILE}:{m.line + 1}:{m.column + 1}: *{event.anchor}: aliases are not used in "
-                    f"{PROJECT_FILE}: write the value out where it is needed",
-                    line=m.line + 1,
-                    column=m.column + 1,
-                )
-            if isinstance(event, yaml.DocumentStartEvent):
-                documents += 1
-                if documents > 1:
-                    m = event.start_mark
-                    raise ProjectConfigError(
-                        "invalid-path",
-                        f"{PROJECT_FILE}:{m.line + 1}:{m.column + 1}: a second document (---): "
-                        f"{PROJECT_FILE} has one",
-                        line=m.line + 1,
-                        column=m.column + 1,
-                    )
-            if isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
-                depth += 1
-                if depth > MAX_DEPTH:
-                    m = event.start_mark
-                    raise ProjectConfigError(
-                        "invalid-path",
-                        f"{PROJECT_FILE}:{m.line + 1}:{m.column + 1}: nested more than {MAX_DEPTH} levels deep",
-                        line=m.line + 1,
-                        column=m.column + 1,
-                    )
-            elif isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
-                depth -= 1
-            if isinstance(event, yaml.ScalarEvent) and len(event.value) > MAX_TEXT:
-                m = event.start_mark
-                raise ProjectConfigError(
-                    "invalid-path",
-                    f"{PROJECT_FILE}:{m.line + 1}:{m.column + 1}: a value longer than {MAX_TEXT} characters",
-                    line=m.line + 1,
-                    column=m.column + 1,
-                )
-            if isinstance(event, (yaml.ScalarEvent, yaml.MappingStartEvent, yaml.SequenceStartEvent)):
-                nodes += 1
-                if nodes > MAX_NODES:
-                    m = event.start_mark
-                    raise ProjectConfigError(
-                        "invalid-path",
-                        f"{PROJECT_FILE}:{m.line + 1}:{m.column + 1}: more than {MAX_NODES} values: "
-                        f"{PROJECT_FILE} must be smaller",
-                        line=m.line + 1,
-                        column=m.column + 1,
-                    )
-        return yaml.compose(text, Loader=Loader)
-    except ProjectConfigError:
-        raise
-    except yaml.MarkedYAMLError as e:
-        line, column = _mark(e)
-        raise ProjectConfigError(
-            "invalid-path",
-            f"{PROJECT_FILE}:{line}:{column}: not YAML: {e.problem or e}",
-            line=line,
-            column=column,
-        ) from None
-    except yaml.YAMLError as e:
-        raise ProjectConfigError("invalid-path", f"{PROJECT_FILE}: not YAML: {e}") from None
-
-
-def _scalar(node: yaml.Node, constructor: yaml.SafeLoader) -> object:
-    if not isinstance(node, yaml.ScalarNode):
-        return None
-    try:
-        return constructor.construct_object(node)
-    except (yaml.YAMLError, ValueError) as e:
-        line, column = node.start_mark.line + 1, node.start_mark.column + 1
-        raise ProjectConfigError(
-            "invalid-path",
-            f"{PROJECT_FILE}:{line}:{column}: {node.tag}: {getattr(e, 'problem', None) or e}: write a plain value",
-            line=line,
-            column=column,
-        ) from None
-
-
 def _mapping(
-    node: yaml.Node,
-    constructor: yaml.SafeLoader,
+    node: YamlNode,
     keys: dict[str, bool],
     what: str,
-) -> dict[str, yaml.Node]:
-    if not isinstance(node, yaml.MappingNode):
-        line, column = node.start_mark.line + 1, node.start_mark.column + 1
+) -> dict[str, YamlNode]:
+    if node.kind != "mapping":
         raise ProjectConfigError(
             "invalid-path",
-            f"{PROJECT_FILE}:{line}:{column}: {what} must be a mapping (key: value); its keys: {', '.join(keys)}",
-            line=line,
-            column=column,
+            f"{PROJECT_FILE}:{node.line}:{node.column}: [yaml-type] {what} must be a mapping (key: value), "
+            f"found {node.kind}; its keys: {', '.join(keys)}",
+            line=node.line,
+            column=node.column,
         )
-    found: dict[str, yaml.Node] = {}
-    for key_node, value_node in node.value:
-        key = _scalar(key_node, constructor)
-        line, column = key_node.start_mark.line + 1, key_node.start_mark.column + 1
-        if not isinstance(key, str):
-            raise ProjectConfigError(
-                "invalid-path",
-                f"{PROJECT_FILE}:{line}:{column}: {what}: a key must be a string; the keys here: {', '.join(keys)}",
-                line=line,
-                column=column,
-            )
-        if key in found:
-            raise ProjectConfigError(
-                "invalid-path",
-                f"{PROJECT_FILE}:{line}:{column}: {key} is given twice: keep one",
-                line=line,
-                column=column,
-            )
+    key_nodes: dict[str, YamlNode] = node.keys or {}
+    found: dict[str, YamlNode] = node.value
+    for key in found:
         if key not in keys:
+            key_node = key_nodes.get(key, node)
             raise ProjectConfigError(
                 "invalid-path",
-                f"{PROJECT_FILE}:{line}:{column}: unknown key {key!r} in {what}: "
+                f"{PROJECT_FILE}:{key_node.line}:{key_node.column}: unknown key {key!r} in {what}: "
                 f"the keys here are {', '.join(keys)}",
-                line=line,
-                column=column,
+                line=key_node.line,
+                column=key_node.column,
             )
-        found[key] = value_node
     for key, required in keys.items():
         if required and key not in found:
-            line, column = node.start_mark.line + 1, node.start_mark.column + 1
             raise ProjectConfigError(
                 "invalid-path",
-                f"{PROJECT_FILE}:{line}:{column}: {what} has no {key}: add it",
-                line=line,
-                column=column,
+                f"{PROJECT_FILE}:{node.line}:{node.column}: {what} has no {key}: add it",
+                line=node.line,
+                column=node.column,
             )
     return found
 
 
-def _text_scalar(node: yaml.Node, constructor: yaml.SafeLoader, field: str) -> str:
-    value = _scalar(node, constructor)
-    if not isinstance(value, str) or not value.strip():
-        line, column = node.start_mark.line + 1, node.start_mark.column + 1
+def _text_scalar(node: YamlNode, field: str) -> str:
+    if node.kind != "string" or not node.value.strip():
         raise ProjectConfigError(
             "invalid-path",
-            f"{PROJECT_FILE}:{line}:{column}: {field} must be a non-empty string",
-            line=line,
-            column=column,
+            f"{PROJECT_FILE}:{node.line}:{node.column}: [yaml-type] {field} must be a non-empty string, "
+            f"found {node.kind} {node.raw!r}",
+            line=node.line,
+            column=node.column,
         )
-    return value
+    return node.value
 
 
-def _parse_scenarios(root: ConfigRoot, node: yaml.Node, constructor: yaml.SafeLoader) -> tuple[str, ...]:
+def _parse_scenarios(root: ConfigRoot, node: YamlNode) -> tuple[str, ...]:
     raw_items: list[str] = []
-    if isinstance(node, yaml.ScalarNode):
-        raw_items.append(_text_scalar(node, constructor, "paths.scenarios"))
-    elif isinstance(node, yaml.SequenceNode):
+    if node.kind == "string":
+        raw_items.append(_text_scalar(node, "paths.scenarios"))
+    elif node.kind == "sequence":
         if not node.value:
-            line, column = node.start_mark.line + 1, node.start_mark.column + 1
             raise ProjectConfigError(
                 "invalid-path",
-                f"{PROJECT_FILE}:{line}:{column}: paths.scenarios must be a non-empty list of directories "
+                f"{PROJECT_FILE}:{node.line}:{node.column}: paths.scenarios must be a non-empty list of directories "
                 "(or omit paths.scenarios to use the default sibling scenarios/ directory)",
-                line=line,
-                column=column,
+                line=node.line,
+                column=node.column,
             )
         if len(node.value) > MAX_SCENARIO_DIRS:
-            line, column = node.start_mark.line + 1, node.start_mark.column + 1
             raise ProjectConfigError(
                 "invalid-path",
-                f"{PROJECT_FILE}:{line}:{column}: paths.scenarios has {len(node.value)} directories; "
+                f"{PROJECT_FILE}:{node.line}:{node.column}: paths.scenarios has {len(node.value)} directories; "
                 f"at most {MAX_SCENARIO_DIRS}",
-                line=line,
-                column=column,
+                line=node.line,
+                column=node.column,
             )
         for i, item in enumerate(node.value):
-            raw_items.append(_text_scalar(item, constructor, f"paths.scenarios[{i}]"))
+            raw_items.append(_text_scalar(item, f"paths.scenarios[{i}]"))
     else:
-        line, column = node.start_mark.line + 1, node.start_mark.column + 1
         raise ProjectConfigError(
             "invalid-path",
-            f"{PROJECT_FILE}:{line}:{column}: paths.scenarios must be a directory path string or a list of them",
-            line=line,
-            column=column,
+            f"{PROJECT_FILE}:{node.line}:{node.column}: [yaml-type] paths.scenarios must be a directory path "
+            f"string or a list of them, found {node.kind}",
+            line=node.line,
+            column=node.column,
         )
     validated = [validate_directory_chain(root, raw, field="paths.scenarios")[0] for raw in raw_items]
     return tuple(dict.fromkeys(validated))
@@ -505,36 +393,67 @@ def load_project(root: ConfigRoot) -> ProjectConfig | None:
             "config-unreadable",
             f"{PROJECT_FILE} is not UTF-8 (byte {e.start}): save it as UTF-8",
         ) from None
-    node = _compose(text)
-    if node is None:
+    try:
+        node = parse_yaml(
+            text,
+            source=PROJECT_FILE,
+            max_bytes=MAX_FILE_BYTES,
+            max_depth=MAX_DEPTH,
+            max_nodes=MAX_NODES,
+            max_scalar_length=MAX_TEXT,
+        )
+    except YamlContractError as e:
+        raise ProjectConfigError(
+            "invalid-path",
+            e.format(PROJECT_FILE),
+            line=e.line,
+            column=e.column,
+        ) from None
+    if node.kind == "null" and node.raw == "":
         raise ProjectConfigError(
             "invalid-path",
             f"{PROJECT_FILE} is empty: start it with vehicle_sil_project: {FORMAT}",
             line=1,
             column=1,
         )
-    constructor = yaml.SafeLoader("")
     top = _mapping(
         node,
-        constructor,
         {"vehicle_sil_project": True, "simulation": False, "paths": False},
         PROJECT_FILE,
     )
     version_node = top["vehicle_sil_project"]
-    version = _scalar(version_node, constructor)
-    if type(version) is not int or version != FORMAT:
-        line, column = version_node.start_mark.line + 1, version_node.start_mark.column + 1
+    if version_node.kind != "int":
         raise ProjectConfigError(
             "invalid-path",
-            f"{PROJECT_FILE}:{line}:{column}: vehicle_sil_project is {version!r}: "
+            f"{PROJECT_FILE}:{version_node.line}:{version_node.column}: [yaml-format-version] "
+            f"vehicle_sil_project must be integer {FORMAT}, found {version_node.kind} {version_node.raw!r}: "
             f"this GUI server reads format {FORMAT} (write vehicle_sil_project: {FORMAT})",
-            line=line,
-            column=column,
+            line=version_node.line,
+            column=version_node.column,
+        )
+    if version_node.value in LEGACY_FORMATS:
+        raise ProjectConfigError(
+            "invalid-path",
+            f"{PROJECT_FILE}:{version_node.line}:{version_node.column}: [yaml-format-version] "
+            f"legacy format vehicle_sil_project: {version_node.value} is not supported "
+            f"(this GUI server reads format {FORMAT}); run tools/yaml_migrate_check.py to check for "
+            f"value or type changes before upgrading",
+            line=version_node.line,
+            column=version_node.column,
+        )
+    if version_node.value != FORMAT:
+        raise ProjectConfigError(
+            "invalid-path",
+            f"{PROJECT_FILE}:{version_node.line}:{version_node.column}: [yaml-format-version] "
+            f"vehicle_sil_project is {version_node.value!r}: "
+            f"this GUI server reads format {FORMAT} (write vehicle_sil_project: {FORMAT})",
+            line=version_node.line,
+            column=version_node.column,
         )
 
     simulation: str | None = None
     if "simulation" in top:
-        raw_sim = _text_scalar(top["simulation"], constructor, "simulation")
+        raw_sim = _text_scalar(top["simulation"], "simulation")
         simulation = _validate_file_path(root, raw_sim, field="simulation")
 
     scenarios: tuple[str, ...] | None = None
@@ -543,17 +462,16 @@ def load_project(root: ConfigRoot) -> ProjectConfig | None:
     if "paths" in top:
         paths_map = _mapping(
             top["paths"],
-            constructor,
             {"scenarios": False, "dashboard": False, "recordings": False},
             "paths",
         )
         if "scenarios" in paths_map:
-            scenarios = _parse_scenarios(root, paths_map["scenarios"], constructor)
+            scenarios = _parse_scenarios(root, paths_map["scenarios"])
         if "dashboard" in paths_map:
-            raw_dash = _text_scalar(paths_map["dashboard"], constructor, "paths.dashboard")
+            raw_dash = _text_scalar(paths_map["dashboard"], "paths.dashboard")
             dashboard = _validate_file_path(root, raw_dash, field="paths.dashboard")
         if "recordings" in paths_map:
-            raw_rec = _text_scalar(paths_map["recordings"], constructor, "paths.recordings")
+            raw_rec = _text_scalar(paths_map["recordings"], "paths.recordings")
             recordings = validate_directory_chain(root, raw_rec, field="paths.recordings")[0]
 
     return ProjectConfig(

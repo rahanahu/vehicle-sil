@@ -1,12 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "vehicle-sil GUI dashboard file (<configuration>.dashboard.yaml), format 1",
-  "description": "Which ECU variables the browser GUI shows, with which widget, in which order. The GUI server checks the same rules and says the line of each mistake (docs/gui.md).",
+  "title": "vehicle-sil GUI dashboard file (<configuration>.dashboard.yaml), format 2",
+  "description": "Which ECU variables the browser GUI shows, with which widget, in which order. The GUI server checks the same rules under the vehicle-sil YAML 1.2 Core input contract (single document, no anchors/aliases/merge/explicit tags/tabs/duplicate keys, decimal or 0x integers only, finite numbers only, integer vs real distinction) and reports the line and column of each mistake (docs/gui.md).",
   "type": "object",
   "additionalProperties": false,
   "required": ["vehicle_sil_dashboard", "sections"],
   "properties": {
-    "vehicle_sil_dashboard": { "const": 1, "description": "The format version. Always 1." },
+    "vehicle_sil_dashboard": {
+      "type": "integer",
+      "const": 2,
+      "description": "The format version. Always integer 2 (2.0, strings, and booleans are rejected by the GUI server)."
+    },
     "title": { "$ref": "#/$defs/text", "description": "Shown above the dashboard." },
     "panels": {
       "type": "array",
@@ -23,7 +27,10 @@
         "required": ["title", "items"],
         "properties": {
           "title": { "$ref": "#/$defs/text" },
-          "collapsed": { "type": "boolean", "description": "Start folded (its widgets are made when opened)." },
+          "collapsed": {
+            "type": "boolean",
+            "description": "Start folded (its widgets are made when opened). Omit to default to false; null and non-boolean strings such as on are rejected."
+          },
           "items": { "type": "array", "items": { "$ref": "#/$defs/item" } }
         }
       }
@@ -37,7 +44,10 @@
       "maxLength": 1024,
       "description": "<participant>.<variable>: up to the first '.' is the participant (Engine.engine.speed)."
     },
-    "options": { "type": "object", "description": "Settings of the widget or the panel." },
+    "options": {
+      "type": "object",
+      "description": "Settings of the widget or the panel. Uses YAML 1.2 Core JSON values: explicit null is preserved as JSON null, bare on/off/yes/no are strings, and integers must stay within the JavaScript safe integer range ±(2^53 - 1) (±9007199254740991); write larger exact identifiers as quoted strings."
+    },
     "item": {
       "oneOf": [
         {

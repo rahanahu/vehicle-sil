@@ -982,7 +982,7 @@ def test_dashboard_examples(tmp_path: Path) -> None:
     shutil.copy(example / "simulation.dashboard.yaml", root / "simulation.dashboard.yaml")
     shutil.copytree(example / "panels", root / "panels")
     (root / "bench.dashboard.yaml").write_text(
-        "vehicle_sil_dashboard: 1\nsections:\n  - title: Engine\n    items:\n      - variable: speed\n"
+        "vehicle_sil_dashboard: 2\nsections:\n  - title: Engine\n    items:\n      - variable: speed\n"
         "      - variable: Engine.engine.speed\n        colour: red\n", encoding="utf-8")
     with gui_server(tmp_path, root=root) as gui:
         async def talk(c: Client) -> None:
