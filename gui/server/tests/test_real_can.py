@@ -1075,15 +1075,28 @@ def test_real_j1939_tp_live_to_saved_replay_parity(tmp_path: Path) -> None:
         )
         assert st_step == 200, step_body
 
-        # Poll live /can/j1939/messages until all 5 reconstructed messages are present
+        # Wait for the 70 ms step to finish and pause before checking live J1939 messages
+        while True:
+            _, sess = await c.get("api/session")
+            s = sess.get("session") or {}
+            if (
+                s.get("id") == run_id
+                and ((s.get("time") or {}).get("sim_ms") or 0) >= 70
+                and (((s.get("launcher_state") or {}).get("allowed") or {}).get("step") or {}).get("ok") is True
+            ):
+                break
+            assert time.monotonic() < deadline, f"timed out waiting for 70 ms step pause: {sess}"
+            await asyncio.sleep(0.05)
+
+        # Poll live /can/j1939/messages until all 5 reconstructed messages are settled (no in_progress)
         live_msgs: dict = {}
         while True:
             st_live, live_msgs = await c.get(f"api/runs/{run_id}/can/j1939/messages?direction=forward&limit=50")
             assert st_live == 200, live_msgs
-            if len(live_msgs["items"]) >= 5:
+            if len(live_msgs["items"]) >= 5 and all(m.get("status") != "in_progress" for m in live_msgs["items"]):
                 break
-            assert time.monotonic() < deadline, f"timed out waiting for 5 live J1939 messages: {live_msgs}"
-            await asyncio.sleep(0.1)
+            assert time.monotonic() < deadline, f"timed out waiting for 5 settled live J1939 messages: {live_msgs}"
+            await asyncio.sleep(0.05)
 
         by_pgn_live = {m["pgn_hex"]: m for m in live_msgs["items"]}
         assert set(by_pgn_live.keys()) == {"0xF004", "0xEF00", "0xFECA", "0xFECE", "0xFEEB"}
