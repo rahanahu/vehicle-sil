@@ -1050,7 +1050,7 @@ const readJ1939Transport: Reader<CanJ1939Transport> = (value, path) => {
   throw new ProtocolError(path, '"single", "bam", or "rts_cts"');
 };
 
-const readJ1939Status: Reader<CanJ1939MessageStatus> = (value, path) => {
+export const readJ1939Status: Reader<CanJ1939MessageStatus> = (value, path) => {
   if (typeof value === 'string' && VALID_J1939_STATUSES.has(value)) {
     return value as CanJ1939MessageStatus;
   }

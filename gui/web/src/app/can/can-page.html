@@ -78,6 +78,18 @@
         >
           記録を開く
         </button>
+        <button
+          type="button"
+          class="tool-btn"
+          data-testid="can-codec-toggle"
+          [attr.aria-pressed]="codecPanelOpen()"
+          (click)="toggleCodecPanel()"
+        >
+          <ng-container i18n="@@canCodecToggleBtn">シグナル定義</ng-container>
+          @if (codecs().length > 0) {
+            <span class="pill codec-count-pill" lang="en">{{ codecs().length }}</span>
+          }
+        </button>
         @if (isReplay()) {
           <button
             type="button"
@@ -192,6 +204,22 @@
       }
     }
   </section>
+
+  @if (codecPanelOpen()) {
+    <app-can-codec-panel
+      [available]="codecsAvailable()"
+      [unavailableReason]="codecsUnavailableReason()"
+      [items]="codecs()"
+      [availableBuses]="availableBuses()"
+      [loading]="codecsLoading()"
+      [busy]="codecsBusy()"
+      [error]="codecError()"
+      [conflictDetail]="codecConflictDetail()"
+      [invalidDetail]="codecInvalidDetail()"
+      (register)="registerCodec($event)"
+      (unregister)="unregisterCodec($event)"
+    />
+  }
 
   @if (!isReplay() && externalPanelOpen()) {
     <section
@@ -1413,6 +1441,10 @@
         [j1939Detail]="selectedJ1939Detail()"
         [j1939DetailLoading]="selectedJ1939DetailLoading()"
         [j1939DetailError]="selectedJ1939DetailError()"
+        [decodeResult]="decodeResult()"
+        [decodeLoading]="decodeLoading()"
+        [decodeError]="decodeError()"
+        [codecCountForBus]="selectedBusCodecCount()"
         [timelineUrl]="inspectorTimelineUrl()"
         [canOpenInRunTimeline]="canOpenInRunTimeline()"
         [standaloneTimelineHref]="standaloneTimelineHref()"

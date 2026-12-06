@@ -101,6 +101,46 @@ export type {
   WriteAnswer,
 } from './server-http';
 
+export {
+  buildCanCodecsListPath,
+  extractCanCodecConflictDetail,
+  extractCanCodecInvalidDetail,
+  isCanCodecUnavailableError,
+  readCanCodecConflictDetail,
+  readCanCodecDecodeResponse,
+  readCanCodecInvalidDetail,
+  readCanCodecRegisterResponse,
+  readCanCodecUnregisterResponse,
+  readCanCodecsListResponse,
+} from './server-can-codec';
+export type {
+  CanCodecByteOrder,
+  CanCodecConflictDetail,
+  CanCodecConflictItem,
+  CanCodecDbcMode,
+  CanCodecDecodeJ1939Request,
+  CanCodecDecodeRawRequest,
+  CanCodecDecodeRequest,
+  CanCodecDecodeResponse,
+  CanCodecDecodeStatus,
+  CanCodecDecodedDefinition,
+  CanCodecDecodedSignal,
+  CanCodecErrorCode,
+  CanCodecFormat,
+  CanCodecInfo,
+  CanCodecInvalidDetail,
+  CanCodecMatchKind,
+  CanCodecRegisterFileRequest,
+  CanCodecRegisterRequest,
+  CanCodecRegisterResponse,
+  CanCodecRegisterTextRequest,
+  CanCodecSignalState,
+  CanCodecSourceKind,
+  CanCodecUnregisterRequest,
+  CanCodecUnregisterResponse,
+  CanCodecsListResponse,
+} from './server-can-codec';
+
 export { readDashboardResponse } from './server-dashboard';
 export type {
   DashboardFile,

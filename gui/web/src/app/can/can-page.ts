@@ -18,6 +18,15 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
+  CanCodecConflictDetail,
+  CanCodecDecodeJ1939Request,
+  CanCodecDecodeRawRequest,
+  CanCodecDecodeRequest,
+  CanCodecDecodeResponse,
+  CanCodecInfo,
+  CanCodecInvalidDetail,
+  CanCodecRegisterRequest,
+  CanCodecUnregisterRequest,
   CanFilterParams,
   CanFrame,
   CanFramePredicate,
@@ -29,9 +38,13 @@ import {
   CanQueryState,
   CanVisibilityState,
   DEFAULT_CAN_QUERY_PAGE_SIZE,
+  HttpError,
   MAX_WINDOW_ROWS,
   createCanQueryController,
   errorMessage,
+  extractCanCodecConflictDetail,
+  extractCanCodecInvalidDetail,
+  isCanCodecUnavailableError,
   isCanLatestStale,
   isRunActive,
   queryItemToCanFrame,
@@ -43,6 +56,7 @@ import { CanMonitor } from '../core/session/can-monitor';
 import { GUI_CLIENT, readableSignal } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
+import { CanCodecPanel } from './can-codec-panel';
 import { CanDensityBar } from './can-density-bar';
 import { CanFaultBanner } from './can-fault-banner';
 import {
@@ -163,6 +177,13 @@ type TraceScrollIntent =
   | { readonly kind: 'focus-time'; retries: number }
   | { readonly kind: 'raw-seq'; readonly seq: number; retries: number };
 
+function isAbortError(error: unknown): boolean {
+  if (error instanceof HttpError) {
+    return error.status === 0 && error.statusText === 'aborted';
+  }
+  return error instanceof Error && error.name === 'AbortError';
+}
+
 function replayErrorText(result: Extract<CanReplayLoadResult, { ok: false }>): string {
   switch (result.code) {
     case 'invalid-url':
@@ -208,6 +229,7 @@ export interface DropBreakdownItem {
   selector: 'app-can-page',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    CanCodecPanel,
     CanDensityBar,
     CanFaultBanner,
     CanInspector,
@@ -269,6 +291,18 @@ export class CanPage {
   private lastJ1939DetailSyncSig: string | null = null;
   private pendingBucketsRefresh = false;
   private pendingLiveSlice: LiveDisplaySlice | null = null;
+  private codecListAbort: AbortController | null = null;
+  private codecListGen = 0;
+  private codecActionAbort: AbortController | null = null;
+  private codecActionGen = 0;
+  private decodeAbort: AbortController | null = null;
+  private decodeGen = 0;
+  private codecInitRequested = false;
+  private codecWasOpen = false;
+  private codecHadDisconnect = false;
+  private codecsLoaded = false;
+  private lastDecodedKey: string | null = null;
+  private lastDecodeTargetKey: string | null = null;
 
   protected readonly queryState = signal<CanQueryState>(this.queryController.state());
   protected readonly serverSearchPending = signal(false);
@@ -384,6 +418,36 @@ export class CanPage {
     computation: () => null,
   });
   private externalInputsDirty = false;
+
+  /** CAN / J1939 シグナル定義（サーバー単位・ネットワーク単位）と選択行デコード状態。 */
+  protected readonly codecPanelOpen = signal(false);
+  protected readonly codecsAvailable = signal(true);
+  protected readonly codecsUnavailableReason = signal<string | null>(null);
+  protected readonly codecs = signal<readonly CanCodecInfo[]>([]);
+  protected readonly codecsLoading = signal(false);
+  protected readonly codecsBusy = signal(false);
+  protected readonly codecError = signal<string | null>(null);
+  protected readonly codecConflictDetail = signal<CanCodecConflictDetail | null>(null);
+  protected readonly codecInvalidDetail = signal<CanCodecInvalidDetail | null>(null);
+  private readonly codecRevision = signal(0);
+
+  protected readonly decodeResult = signal<CanCodecDecodeResponse | null>(null);
+  protected readonly decodeLoading = signal(false);
+  protected readonly decodeError = signal<string | null>(null);
+
+  private readonly codecCountsByNetwork = computed(() => {
+    const counts = new Map<string, number>();
+    for (const item of this.codecs()) {
+      counts.set(item.network, (counts.get(item.network) ?? 0) + 1);
+    }
+    return counts;
+  });
+
+  protected readonly selectedBusCodecCount = computed(() => {
+    const net = this.selectedFrame()?.network ?? this.activeJ1939Message()?.network ?? null;
+    if (!net) return 0;
+    return this.codecCountsByNetwork().get(net) ?? 0;
+  });
 
   protected readonly snapshot = this.monitor.snapshot;
   protected readonly summary = this.monitor.summary;
@@ -1146,6 +1210,9 @@ export class CanPage {
     this.destroyRef.onDestroy(() => {
       this.replayVersion.update((v) => v + 1);
       stopQuerySub();
+      this.abortCodecList();
+      this.abortCodecAction();
+      this.abortDecode();
       this.clearScrollIntent();
       this.clearLiveThrottleTimer();
       this.clearLiveSummaryTimer();
@@ -1154,6 +1221,114 @@ export class CanPage {
       this.clearServerFilterTimer();
       this.clearJ1939FilterTimer();
       this.queryController.dispose();
+    });
+
+    // 初回表示時および WebSocket 再接続時に登録済み CAN/J1939 シグナル定義一覧を同期する
+    effect(() => {
+      const authBlocked = this.auth.rejected() && !this.auth.token();
+      const connState = this.server.connectionState();
+      if (authBlocked) return;
+      if (!this.codecInitRequested) {
+        this.codecInitRequested = true;
+        this.codecWasOpen = connState === 'open';
+        void this.refreshCodecs({ silent: true });
+        return;
+      }
+      if (connState === 'open' && !this.codecWasOpen) {
+        this.codecWasOpen = true;
+        if (this.codecHadDisconnect || !this.codecsLoaded) {
+          this.codecHadDisconnect = false;
+          void this.refreshCodecs({ silent: true });
+        }
+        return;
+      }
+      if (connState !== 'open') {
+        if (this.codecWasOpen) {
+          this.codecHadDisconnect = true;
+        }
+        this.codecWasOpen = false;
+      }
+    });
+
+    // 選択行（Raw フレームまたは完了済み J1939 メッセージ）のシグナルデコード。
+    // 選択切替・インスペクター閉鎖・Run 切替・定義更新・破棄時に進行中のデコードを中断する。
+    effect((onCleanup) => {
+      const sourceKey = this.activeSourceKey();
+      const rev = this.codecRevision();
+      const available = this.codecsAvailable();
+      const frame = this.selectedFrame();
+      const j1939 = this.activeJ1939Message();
+      const busCodecCount = this.selectedBusCodecCount();
+
+      onCleanup(() => {
+        this.abortDecode();
+      });
+
+      if (!frame && !j1939) {
+        this.resetDecodeState();
+        return;
+      }
+
+      if (j1939 !== null && frame === null) {
+        if (j1939.status !== 'complete') {
+          // Q3 ガード: 未完了転送は物理値デコードを行わず、インスペクター側で転送状態のみ表示する
+          this.resetDecodeState();
+          return;
+        }
+        const targetKey = `${sourceKey}|j1939|${j1939.seq}`;
+        if (!available) {
+          this.setUnavailableDecodeState(targetKey, busCodecCount);
+          return;
+        }
+        if (busCodecCount === 0) {
+          this.resetDecodeState();
+          return;
+        }
+        const dataHex = (j1939.data ?? '').replace(/\s+/g, '');
+        const req: CanCodecDecodeJ1939Request = {
+          kind: 'j1939',
+          network: j1939.network,
+          pgn: j1939.pgn,
+          sa: j1939.sa,
+          da: j1939.da,
+          transport: j1939.transport,
+          status: j1939.status,
+          expected_length: j1939.expected_length,
+          data: dataHex,
+        };
+        const key = `${sourceKey}|${rev}|j1939|${j1939.seq}|${j1939.network}|${j1939.pgn ?? ''}|${j1939.sa}|${j1939.da ?? ''}|${j1939.transport}|${j1939.status}|${j1939.expected_length}|${dataHex}`;
+        if (key === this.lastDecodedKey && untracked(() => this.decodeResult() !== null)) return;
+        this.lastDecodeTargetKey = targetKey;
+        this.lastDecodedKey = key;
+        this.runRowDecode(req);
+        return;
+      }
+
+      if (frame !== null) {
+        const targetKey = `${sourceKey}|raw|${frame.seq}`;
+        if (!available) {
+          this.setUnavailableDecodeState(targetKey, busCodecCount);
+          return;
+        }
+        if (busCodecCount === 0) {
+          this.resetDecodeState();
+          return;
+        }
+        const dataHex = frame.dataHex.replace(/\s+/g, '');
+        const req: CanCodecDecodeRawRequest = {
+          kind: 'raw',
+          network: frame.network,
+          can_id: frame.id,
+          extended: frame.extended,
+          rtr: frame.rtr,
+          data: dataHex,
+        };
+        const key = `${sourceKey}|${rev}|raw|${frame.seq}|${frame.network}|${frame.id}|${frame.extended ? 1 : 0}|${frame.rtr ? 1 : 0}|${dataHex}`;
+        if (key === this.lastDecodedKey && untracked(() => this.decodeResult() !== null)) return;
+        this.lastDecodeTargetKey = targetKey;
+        this.lastDecodedKey = key;
+        this.runRowDecode(req);
+      }
     });
 
     // ライブ表示中のみ watch_can を購読し、リプレイ中は unwatch_can で停止する（DestroyRef を増やさない）
@@ -2075,6 +2250,203 @@ export class CanPage {
 
   protected isJ1939FocusNearest(msg: CanJ1939MessageItem): boolean {
     return this.focusJ1939Match()?.nearestSeqs.has(msg.seq) ?? false;
+  }
+
+  protected toggleCodecPanel(): void {
+    const nextOpen = !this.codecPanelOpen();
+    this.codecPanelOpen.set(nextOpen);
+    if (nextOpen && !this.codecsLoaded && !this.codecsLoading()) {
+      void this.refreshCodecs();
+    }
+  }
+
+  protected async registerCodec(request: CanCodecRegisterRequest): Promise<void> {
+    if (this.codecsBusy()) return;
+    this.abortCodecAction();
+    const gen = ++this.codecActionGen;
+    const ac = new AbortController();
+    this.codecActionAbort = ac;
+    this.codecsBusy.set(true);
+    this.clearCodecErrors();
+    try {
+      await this.guiClient.registerCanCodec(request, { signal: ac.signal });
+      if (gen !== this.codecActionGen || ac.signal.aborted) return;
+      await this.refreshCodecs();
+    } catch (err: unknown) {
+      if (gen !== this.codecActionGen || ac.signal.aborted || isAbortError(err)) return;
+      this.applyCodecActionError(err);
+    } finally {
+      if (this.codecActionAbort === ac) {
+        this.codecActionAbort = null;
+      }
+      if (gen === this.codecActionGen) {
+        this.codecsBusy.set(false);
+      }
+    }
+  }
+
+  protected async unregisterCodec(request: CanCodecUnregisterRequest): Promise<void> {
+    if (this.codecsBusy()) return;
+    this.abortCodecAction();
+    const gen = ++this.codecActionGen;
+    const ac = new AbortController();
+    this.codecActionAbort = ac;
+    this.codecsBusy.set(true);
+    this.clearCodecErrors();
+    try {
+      await this.guiClient.unregisterCanCodec(request, { signal: ac.signal });
+      if (gen !== this.codecActionGen || ac.signal.aborted) return;
+      await this.refreshCodecs();
+    } catch (err: unknown) {
+      if (gen !== this.codecActionGen || ac.signal.aborted || isAbortError(err)) return;
+      this.applyCodecActionError(err);
+    } finally {
+      if (this.codecActionAbort === ac) {
+        this.codecActionAbort = null;
+      }
+      if (gen === this.codecActionGen) {
+        this.codecsBusy.set(false);
+      }
+    }
+  }
+
+  private async refreshCodecs(options: { silent?: boolean } = {}): Promise<void> {
+    this.abortCodecList();
+    const gen = ++this.codecListGen;
+    const ac = new AbortController();
+    this.codecListAbort = ac;
+    this.codecsLoading.set(true);
+    try {
+      const resp = await this.guiClient.listCanCodecs(undefined, { signal: ac.signal });
+      if (gen !== this.codecListGen || ac.signal.aborted) return;
+      this.codecsLoaded = true;
+      this.codecsAvailable.set(resp.available);
+      this.codecsUnavailableReason.set(resp.reason);
+      this.codecs.set(resp.items);
+      this.codecRevision.update((v) => v + 1);
+    } catch (err: unknown) {
+      if (gen !== this.codecListGen || ac.signal.aborted || isAbortError(err)) return;
+      if (isCanCodecUnavailableError(err)) {
+        this.codecsLoaded = true;
+        this.codecsAvailable.set(false);
+        this.codecsUnavailableReason.set(errorMessage(err));
+      } else if (!options.silent) {
+        this.codecError.set(errorMessage(err));
+      }
+    } finally {
+      if (this.codecListAbort === ac) {
+        this.codecListAbort = null;
+      }
+      if (gen === this.codecListGen) {
+        this.codecsLoading.set(false);
+      }
+    }
+  }
+
+  private runRowDecode(request: CanCodecDecodeRequest): void {
+    this.abortDecode();
+    const gen = ++this.decodeGen;
+    const ac = new AbortController();
+    this.decodeAbort = ac;
+    this.decodeLoading.set(true);
+    this.decodeError.set(null);
+    this.decodeResult.set(null);
+    void this.guiClient
+      .decodeCanRow(request, { signal: ac.signal })
+      .then((res) => {
+        if (gen !== this.decodeGen || ac.signal.aborted) return;
+        this.decodeResult.set(res);
+        this.decodeLoading.set(false);
+      })
+      .catch((err: unknown) => {
+        if (gen !== this.decodeGen || ac.signal.aborted || isAbortError(err)) return;
+        this.decodeLoading.set(false);
+        if (isCanCodecUnavailableError(err)) {
+          this.codecsAvailable.set(false);
+          this.codecsUnavailableReason.set(errorMessage(err));
+        }
+        this.decodeError.set(errorMessage(err));
+      })
+      .finally(() => {
+        if (this.decodeAbort === ac) {
+          this.decodeAbort = null;
+        }
+      });
+  }
+
+  private clearCodecErrors(): void {
+    this.codecError.set(null);
+    this.codecConflictDetail.set(null);
+    this.codecInvalidDetail.set(null);
+  }
+
+  private applyCodecActionError(err: unknown): void {
+    if (isCanCodecUnavailableError(err)) {
+      this.codecsAvailable.set(false);
+      this.codecsUnavailableReason.set(errorMessage(err));
+      return;
+    }
+    const conflict = extractCanCodecConflictDetail(err);
+    if (conflict && conflict.conflicts.length > 0) {
+      this.codecConflictDetail.set(conflict);
+      this.codecError.set(errorMessage(err));
+      return;
+    }
+    const invalid = extractCanCodecInvalidDetail(err);
+    if (invalid) {
+      this.codecInvalidDetail.set(invalid);
+      this.codecError.set(errorMessage(err));
+      return;
+    }
+    this.codecError.set(errorMessage(err));
+  }
+
+  private abortCodecList(): void {
+    this.codecListGen += 1;
+    if (this.codecListAbort) {
+      this.codecListAbort.abort();
+      this.codecListAbort = null;
+    }
+  }
+
+  private abortCodecAction(): void {
+    this.codecActionGen += 1;
+    if (this.codecActionAbort) {
+      this.codecActionAbort.abort();
+      this.codecActionAbort = null;
+    }
+  }
+
+  private abortDecode(): void {
+    this.decodeGen += 1;
+    if (this.decodeAbort) {
+      this.decodeAbort.abort();
+      this.decodeAbort = null;
+    }
+  }
+
+  private resetDecodeState(): void {
+    this.lastDecodedKey = null;
+    this.lastDecodeTargetKey = null;
+    this.decodeResult.set(null);
+    this.decodeLoading.set(false);
+    this.decodeError.set(null);
+  }
+
+  private setUnavailableDecodeState(targetKey: string, busCodecCount: number): void {
+    const sameTarget = targetKey === this.lastDecodeTargetKey;
+    this.lastDecodedKey = null;
+    this.lastDecodeTargetKey = targetKey;
+    this.decodeResult.set(null);
+    this.decodeLoading.set(false);
+    if (sameTarget && untracked(() => this.decodeError()) !== null) {
+      return;
+    }
+    if (busCodecCount > 0) {
+      this.decodeError.set(untracked(() => this.codecsUnavailableReason()));
+      return;
+    }
+    this.decodeError.set(null);
   }
 
   protected togglePauseFollow(): void {

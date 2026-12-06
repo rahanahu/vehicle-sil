@@ -667,3 +667,142 @@ test('J1939 TP live -> saved .canlog replay parity (20B BAM, RTS/CTS distinct AC
     rmSync(tpDemoFile, { force: true });
   }
 });
+
+test('registers a real YAML codec via /can UI and decodes real 20B J1939 BAM signals past byte 8 while suppressing aborted transfers', async ({
+  page,
+}) => {
+  const launcher = process.env['VEHICLE_SIL_GUI_LAUNCHER'];
+  const e2eRoot = process.env['VEHICLE_SIL_GUI_E2E_ROOT'];
+  test.skip(
+    !launcher || !e2eRoot,
+    'requires VEHICLE_SIL_GUI_LAUNCHER and VEHICLE_SIL_GUI_E2E_ROOT',
+  );
+  const buildRoot = resolve(dirname(launcher!), '../..');
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const peerExe = join(buildRoot, 'tests', 'launch', `silkit_can_demo_peer${exe}`);
+  test.skip(!existsSync(peerExe), 'silkit_can_demo_peer not built next to launcher');
+
+  const tpDemoFile = join(e2eRoot!, 'j1939_tp_codec_e2e.yaml');
+  const peerPosix = peerExe!.replace(/\\/g, '/');
+  writeFileSync(
+    tpDemoFile,
+    `vehicle_sil_simulation: 2\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: J1939TpCodecDemo\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '5', '--j1939-tp-demo']\n`,
+    'utf-8',
+  );
+
+  const origin = new URL(page.url()).origin;
+  const headers = {
+    Authorization: `Bearer ${guiToken()}`,
+    Origin: origin,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // Ensure clean codec registry before test
+    await page.request
+      .post(`${origin}/api/can-codecs/unregister`, { headers, data: { all: true } })
+      .catch(() => undefined);
+
+    const startRes = await page.request.post(`${origin}/api/run`, {
+      headers,
+      data: {
+        file: 'j1939_tp_codec_e2e.yaml',
+        start_paused: true,
+        stop_at_ms: 75,
+        speed: 'max',
+        record_can: true,
+      },
+    });
+    expect(startRes.ok()).toBe(true);
+    const { run_id: runId, instance } = (await startRes.json()) as {
+      run_id: string;
+      instance: string;
+    };
+
+    await expect
+      .poll(
+        async () => {
+          const s = await page.request.get(`${origin}/api/session`, { headers });
+          const body = (await s.json()) as {
+            session?: {
+              id?: string;
+              variables?: { state?: string };
+              launcher_state?: { allowed?: { step?: { ok?: boolean } } } | null;
+            };
+          };
+          return (
+            body.session?.id === runId &&
+            body.session?.variables?.state === 'ready' &&
+            body.session?.launcher_state?.allowed?.step?.ok === true
+          );
+        },
+        { timeout: RUN_TIMEOUT },
+      )
+      .toBe(true);
+
+    const stepRes = await page.request.post(`${origin}/api/time`, {
+      headers,
+      data: { command: 'step', ms: 70, id: 1, run_id: runId, instance },
+    });
+    expect(stepRes.ok()).toBe(true);
+
+    await page.goto(`/can#token=${guiToken()}`);
+    await page.getByTestId('mode-j1939').click();
+    await expect(page.getByTestId('can-trace-table')).toHaveAttribute(
+      'data-j1939-reconstructed',
+      'true',
+      { timeout: RUN_TIMEOUT },
+    );
+    await expect(page.getByTestId('can-row')).toHaveCount(5, { timeout: RUN_TIMEOUT });
+
+    // Register a real YAML codec definition on CAN1 via the /can codec panel
+    await page.getByTestId('can-codec-toggle').click();
+    await expect(page.getByTestId('can-codec-panel')).toBeVisible();
+    await page.getByTestId('can-codec-network').fill('CAN1');
+    await page.getByTestId('can-codec-file-input').setInputFiles({
+      name: 'j1939_tp_demo.yaml',
+      mimeType: 'text/yaml',
+      buffer: Buffer.from(
+        [
+          'messages:',
+          '  - name: DM1Demo20B',
+          '    pgn: 0xFECA',
+          '    length: 20',
+          '    signals:',
+          '      - {name: head_byte, start_bit: 0, length: 8, indicators: none}',
+          '      - {name: tail_speed, spn: 520192, start_bit: 80, length: 16, scale: 0.5, unit: rpm, indicators: none}',
+          '',
+        ].join('\n'),
+        'utf-8',
+      ),
+    });
+    await page.getByTestId('can-codec-register-btn').click();
+    await expect(page.getByTestId('can-codec-item')).toHaveCount(1);
+    await expect(page.getByTestId('can-codec-item').first()).toContainText('j1939_tp_demo.yaml');
+
+    // Select real 20B BAM message (PGN 0xFECA) -> decoded signals past byte 8 render from real C++ registry
+    await page.locator('[data-testid="can-row"][data-pgn="0xFECA"]').click();
+    await expect(page.getByTestId('inspector-signals-definition')).toContainText('DM1Demo20B');
+    const headRow = page.locator(
+      '[data-testid="inspector-signal-row"][data-signal-name="head_byte"]',
+    );
+    await expect(headRow.getByTestId('inspector-signal-raw')).toContainText('16');
+    const tailRow = page.locator(
+      '[data-testid="inspector-signal-row"][data-signal-name="tail_speed"]',
+    );
+    await expect(tailRow).toContainText('SPN 520192');
+    await expect(tailRow.getByTestId('inspector-signal-physical')).toContainText('3469 rpm');
+    await expect(tailRow.getByTestId('inspector-signal-raw')).toContainText('6938');
+
+    // Select real aborted TP message (PGN 0xFEEB) -> transfer-incomplete guard suppresses physical values
+    await page.locator('[data-testid="can-row"][data-pgn="0xFEEB"]').click();
+    await expect(page.getByTestId('inspector-signals-transfer-incomplete')).toBeVisible();
+    await expect(page.getByTestId('inspector-signals-table')).toHaveCount(0);
+  } finally {
+    await page.request
+      .post(`${origin}/api/can-codecs/unregister`, { headers, data: { all: true } })
+      .catch(() => undefined);
+    await stopIfRunning(page).catch(() => undefined);
+    rmSync(tpDemoFile, { force: true });
+  }
+});

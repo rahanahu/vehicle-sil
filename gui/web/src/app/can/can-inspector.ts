@@ -1,7 +1,10 @@
+import { NgTemplateOutlet } from '@angular/common';
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import {
+  CanCodecDecodeResponse,
+  CanCodecDecodedSignal,
   CanFrame,
   CanJ1939ConstituentFrame,
   CanJ1939MessageDetailResponse,
@@ -42,7 +45,7 @@ export interface SelectedLatestMeta {
 @Component({
   selector: 'app-can-inspector',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatButtonModule, MatCardModule],
+  imports: [MatButtonModule, MatCardModule, NgTemplateOutlet],
   template: `
     @if (frame(); as frame) {
       <mat-card
@@ -246,6 +249,8 @@ export interface SelectedLatestMeta {
               </dl>
             </div>
           }
+
+          <ng-container [ngTemplateOutlet]="signalsSection" />
         </mat-card-content>
       </mat-card>
     } @else if (j1939Message(); as msg) {
@@ -474,6 +479,8 @@ export interface SelectedLatestMeta {
             }
           </dl>
 
+          <ng-container [ngTemplateOutlet]="signalsSection" />
+
           <div class="insp-sec" data-testid="inspector-j1939-frames">
             <h3 i18n="@@canJ1939ConstituentFramesTitle">
               構成フレーム（時系列・クリックで Raw CAN へ移動）
@@ -578,6 +585,168 @@ export interface SelectedLatestMeta {
         </mat-card-content>
       </mat-card>
     }
+
+    <ng-template #signalsSection>
+      <div class="insp-sec" data-testid="inspector-signals">
+        <h3 i18n="@@canInspectorSignalsTitle">デコード済みシグナル</h3>
+        @if (isTransferIncomplete()) {
+          <p
+            class="pad banner t-err"
+            data-testid="inspector-signals-transfer-incomplete"
+            i18n="@@canInspectorSignalsTransferIncomplete"
+          >
+            J1939 転送が未完了（{{
+              incompleteTransferStatusLabel()
+            }}）のため、物理値シグナルはデコード・表示しません。
+          </p>
+        } @else if (decodeLoading()) {
+          <p
+            class="sub"
+            data-testid="inspector-signals-loading"
+            i18n="@@canInspectorSignalsLoading"
+          >
+            シグナルをデコードしています…
+          </p>
+        } @else if (decodeError(); as dErr) {
+          <p class="pad banner t-err" role="alert" data-testid="inspector-signals-error">
+            {{ dErr }}
+          </p>
+        } @else if (decodedResult(); as res) {
+          @if (res.definition; as def) {
+            <p class="sub sig-def" data-testid="inspector-signals-definition">
+              <strong lang="en">{{ def.name }}</strong>
+              @if (res.filename) {
+                <span class="muted" lang="en"> ({{ res.filename }})</span>
+              }
+            </p>
+          } @else if (res.filename) {
+            <p class="sub sig-def" data-testid="inspector-signals-definition">
+              <span lang="en">{{ res.filename }}</span>
+            </p>
+          }
+          @if (res.signals.length > 0) {
+            <div class="sig-table-wrap">
+              <table class="sig-table" data-testid="inspector-signals-table">
+                <thead>
+                  <tr>
+                    <th scope="col" i18n="@@canInspectorSignalColName">シグナル</th>
+                    <th scope="col" i18n="@@canInspectorSignalColValue">値</th>
+                    <th scope="col" i18n="@@canInspectorSignalColRaw">生値</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (sig of res.signals; track sig.name + ':' + sig.start_bit) {
+                    <tr
+                      data-testid="inspector-signal-row"
+                      [attr.data-signal-name]="sig.name"
+                      [attr.data-signal-state]="sig.state"
+                    >
+                      <td class="sig-name-cell">
+                        <span class="sig-name" lang="en">{{ sig.name }}</span>
+                        @if (sig.spn !== null) {
+                          <span class="muted pw-mono sig-spn" lang="en">{{
+                            'SPN ' + sig.spn
+                          }}</span>
+                        }
+                      </td>
+                      <td class="sig-val-cell" data-testid="inspector-signal-physical">
+                        <span class="sig-val-wrap">
+                          @if (sig.enum_name !== null && sig.enum_name.length > 0) {
+                            <span class="sig-enum" lang="en">{{ sig.enum_name }}</span>
+                          }
+                          @if (sig.physical !== null) {
+                            <span class="pw-mono sig-phys" lang="en">{{
+                              sig.unit ? sig.physical + ' ' + sig.unit : sig.physical
+                            }}</span>
+                          }
+                          @if (sig.state !== 'valid') {
+                            <span
+                              class="pill sig-state"
+                              [class.t-err]="sig.state === 'error' || sig.state === 'out_of_range'"
+                              [class.t-ter]="
+                                sig.state === 'not_available' ||
+                                sig.state === 'special' ||
+                                sig.state === 'undefined'
+                              "
+                              data-testid="inspector-signal-state"
+                              [attr.data-state]="sig.state"
+                              >{{ signalStateLabel(sig) }}</span
+                            >
+                          }
+                          @if (
+                            (sig.enum_name === null || sig.enum_name.length === 0) &&
+                            sig.physical === null &&
+                            sig.state === 'valid'
+                          ) {
+                            <span class="muted">—</span>
+                          }
+                        </span>
+                      </td>
+                      <td class="pw-mono sig-raw-cell" lang="en" data-testid="inspector-signal-raw">
+                        <span>{{ sig.raw }}</span>
+                        <span class="muted sig-raw-hex">({{ sig.raw_hex }})</span>
+                      </td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          } @else {
+            <p
+              class="sub"
+              data-testid="inspector-signals-empty"
+              i18n="@@canInspectorSignalsNoFields"
+            >
+              一致した定義にシグナル項目がありません。
+            </p>
+          }
+        } @else {
+          <p class="sub" data-testid="inspector-signals-empty">
+            @switch (decodeResult()?.status) {
+              @case ('rtr_frame') {
+                <ng-container i18n="@@canInspectorSignalsRtr"
+                  >RTR フレームのためペイロードがなく、デコード対象外です。</ng-container
+                >
+              }
+              @case ('payload_too_short') {
+                @if (
+                  decodeResult()?.expected_length !== null &&
+                  decodeResult()?.expected_length !== undefined
+                ) {
+                  <ng-container i18n="@@canInspectorSignalsPayloadTooShortExpected"
+                    >ペイロード長が不足しています（受信 {{ decodeResult()!.payload_length }} B /
+                    必要 {{ decodeResult()!.expected_length }} B）。</ng-container
+                  >
+                } @else {
+                  <ng-container i18n="@@canInspectorSignalsPayloadTooShort"
+                    >ペイロード長が不足しているためデコードできませんでした（受信
+                    {{ decodeResult()!.payload_length }} B）。</ng-container
+                  >
+                }
+              }
+              @case ('unmatched') {
+                <ng-container i18n="@@canInspectorSignalsUnmatched"
+                  >登録済み定義に一致するメッセージがありません。</ng-container
+                >
+              }
+              @default {
+                @if (codecCountForBus() === 0) {
+                  <ng-container i18n="@@canInspectorSignalsNoCodecForBus"
+                    >このバス（{{
+                      selectedBusName()
+                    }}）にはシグナル定義が登録されていません。</ng-container
+                  >
+                } @else {
+                  <ng-container i18n="@@canInspectorSignalsUnavailable"
+                    >シグナルのデコード結果がありません。</ng-container
+                  >
+                }
+              }
+            }
+          </p>
+        }
+      </div>
+    </ng-template>
   `,
   styles: `
     :host,
@@ -810,6 +979,70 @@ export interface SelectedLatestMeta {
       text-align: start;
       cursor: pointer;
     }
+
+    .sig-def {
+      margin-block-end: var(--app-space-1);
+    }
+
+    .sig-table-wrap {
+      overflow-x: auto;
+    }
+
+    .sig-table {
+      width: 100%;
+      border-collapse: collapse;
+      font: var(--mat-sys-body-small);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sig-table th,
+    .sig-table td {
+      padding: 4px 6px;
+      border-block-end: 1px solid var(--b);
+      text-align: start;
+      vertical-align: top;
+    }
+
+    .sig-table th {
+      font: var(--mat-sys-label-small);
+      color: var(--m);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .sig-name-cell {
+      overflow-wrap: anywhere;
+    }
+
+    .sig-name {
+      display: block;
+      font-weight: 600;
+    }
+
+    .sig-spn {
+      display: block;
+      font-size: 11px;
+    }
+
+    .sig-val-wrap {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .sig-enum {
+      font-weight: 600;
+    }
+
+    .sig-raw-cell {
+      font-size: 11px;
+      overflow-wrap: anywhere;
+    }
+
+    .sig-raw-hex {
+      display: block;
+    }
   `,
 })
 export class CanInspector {
@@ -820,6 +1053,10 @@ export class CanInspector {
   readonly j1939Detail = input<CanJ1939MessageDetailResponse | null>(null);
   readonly j1939DetailLoading = input(false);
   readonly j1939DetailError = input<string | null>(null);
+  readonly decodeResult = input<CanCodecDecodeResponse | null>(null);
+  readonly decodeLoading = input(false);
+  readonly decodeError = input<string | null>(null);
+  readonly codecCountForBus = input(0);
   readonly timelineUrl = input<string | null>(null);
   readonly canOpenInRunTimeline = input(false);
   readonly standaloneTimelineHref = input<string | null>(null);
@@ -862,4 +1099,47 @@ export class CanInspector {
     if (!msg || msg.status !== 'complete' || !msg.data) return '';
     return formatAsciiPreview(msg.data);
   });
+
+  protected readonly selectedBusName = computed(
+    () => this.frame()?.network ?? this.j1939Message()?.network ?? '',
+  );
+
+  /**
+   * Q3 ガード: J1939 TP 転送が完了（`complete`）していない場合は、物理値シグナル表を一切表示せず
+   * 転送未完了ステータスのみを表示する。
+   */
+  protected readonly isTransferIncomplete = computed(() => {
+    const msg = this.j1939Message();
+    if (msg !== null && msg.status !== 'complete') return true;
+    return this.decodeResult()?.status === 'transfer_incomplete';
+  });
+
+  protected readonly incompleteTransferStatusLabel = computed(() => {
+    const status =
+      this.j1939Message()?.status ?? this.decodeResult()?.transfer_status ?? 'incomplete';
+    return j1939StatusLabel(status);
+  });
+
+  protected readonly decodedResult = computed<CanCodecDecodeResponse | null>(() => {
+    if (this.isTransferIncomplete()) return null;
+    const res = this.decodeResult();
+    return res && res.status === 'decoded' ? res : null;
+  });
+
+  protected signalStateLabel(sig: CanCodecDecodedSignal): string {
+    switch (sig.state) {
+      case 'not_available':
+        return 'NotAvailable';
+      case 'error':
+        return 'Error';
+      case 'out_of_range':
+        return $localize`:@@canCodecSignalStateOutOfRange:範囲外`;
+      case 'special':
+        return sig.special_name || $localize`:@@canCodecSignalStateSpecial:特殊値`;
+      case 'undefined':
+        return $localize`:@@canCodecSignalStateUndefined:未定義`;
+      case 'valid':
+        return '';
+    }
+  }
 }

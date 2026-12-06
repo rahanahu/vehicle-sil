@@ -54,6 +54,90 @@
       "source": "言語（Language）: {$language}",
       "target": "Language: {$language}"
     },
+    "canCodecPanelAria": {
+      "source": "CAN / J1939 シグナル定義",
+      "target": "CAN / J1939 signal definitions"
+    },
+    "canCodecUnavailableTitle": {
+      "source": " シグナルデコード機能はこのサーバーで利用できません。 ",
+      "target": "Signal decoding is not available on this server."
+    },
+    "canCodecNetworkLabel": {
+      "source": "バス",
+      "target": "Bus"
+    },
+    "canCodecPathLabel": {
+      "source": "ファイルパス",
+      "target": "File path"
+    },
+    "canCodecPathPlaceholder": {
+      "source": "codecs/j1939.yaml",
+      "target": "codecs/j1939.yaml"
+    },
+    "canCodecFileLabel": {
+      "source": "アップロード",
+      "target": "Upload"
+    },
+    "canCodecDbcModeLabel": {
+      "source": "DBC モード",
+      "target": "DBC mode"
+    },
+    "canCodecDbcModeAuto": {
+      "source": " 自動 (auto) ",
+      "target": "Auto (auto)"
+    },
+    "canCodecDbcModeRaw": {
+      "source": " Raw CAN (raw) ",
+      "target": "Raw CAN (raw)"
+    },
+    "canCodecDbcModeJ1939": {
+      "source": " J1939 (j1939) ",
+      "target": "J1939 (j1939)"
+    },
+    "canCodecRegisterBtn": {
+      "source": " 定義を登録 ",
+      "target": "Register definition"
+    },
+    "canCodecConflictTitle": {
+      "source": " 既存のシグナル定義と重複しているため登録できませんでした（原子的に拒否されました）。 ",
+      "target": "Registration was rejected atomically because definitions conflict with existing entries."
+    },
+    "canCodecConflictVersus": {
+      "source": "と",
+      "target": "vs"
+    },
+    "canCodecMultiplexTitle": {
+      "source": " DBC の多重化シグナル（M / m0 / m1）は v0.10.0 では非対応です。 ",
+      "target": "DBC multiplexed signals (M / m0 / m1) are not supported in v0.10.0."
+    },
+    "canCodecLoading": {
+      "source": "シグナル定義を読み込んでいます…",
+      "target": "Loading signal definitions…"
+    },
+    "canCodecEmpty": {
+      "source": " 登録済みのシグナル定義はありません（DBC / YAML / JSON をバスごとに登録できます）。 ",
+      "target": "No signal definitions are registered (register DBC, YAML, or JSON per bus)."
+    },
+    "canCodecGroupNetworkLabel": {
+      "source": "バス:",
+      "target": "Bus:"
+    },
+    "canCodecClearNetworkBtn": {
+      "source": " このバスの定義を解除 ",
+      "target": "Clear bus definitions"
+    },
+    "canCodecItemCounts": {
+      "source": " 計 {$INTERPOLATION} 件（Raw {$INTERPOLATION_1} / J1939 {$INTERPOLATION_2}） ",
+      "target": "{$INTERPOLATION} total (Raw {$INTERPOLATION_1} / J1939 {$INTERPOLATION_2})"
+    },
+    "canCodecUnregisterBtn": {
+      "source": " 解除 ",
+      "target": "Unregister"
+    },
+    "canCodecFileReadError": {
+      "source": "シグナル定義ファイルを読み込めませんでした。",
+      "target": "Could not read the signal definition file."
+    },
     "7654879803174676168": {
       "source": "CAN フレーム密度オーバービュー",
       "target": "CAN frame density overview"
@@ -122,6 +206,434 @@
       "source": "{$start} ms (未適用)",
       "target": "{$start} ms (not applied)"
     },
+    "canJ1939TransportSingle": {
+      "source": "単一フレーム",
+      "target": "Single"
+    },
+    "canJ1939StatusComplete": {
+      "source": "完了",
+      "target": "Complete"
+    },
+    "canJ1939StatusInProgress": {
+      "source": "受信中",
+      "target": "In progress"
+    },
+    "canJ1939StatusIncomplete": {
+      "source": "未完了",
+      "target": "Incomplete"
+    },
+    "canJ1939StatusAbortedSender": {
+      "source": "送信側中断",
+      "target": "Aborted (sender)"
+    },
+    "canJ1939StatusAbortedReceiver": {
+      "source": "受信側中断",
+      "target": "Aborted (receiver)"
+    },
+    "canJ1939StatusTimedOut": {
+      "source": "タイムアウト",
+      "target": "Timed out"
+    },
+    "canJ1939StatusReplaced": {
+      "source": "上書き中断",
+      "target": "Replaced"
+    },
+    "canJ1939StatusLost": {
+      "source": "パケット欠落",
+      "target": "Lost"
+    },
+    "canJ1939StatusRefused": {
+      "source": "拒否",
+      "target": "Refused"
+    },
+    "canJ1939StatusEvicted": {
+      "source": "リング押出",
+      "target": "Evicted"
+    },
+    "canJ1939StatusOrphan": {
+      "source": "孤立フレーム",
+      "target": "Orphan"
+    },
+    "canJ1939Abort1": {
+      "source": "{$hex}（既存セッション重複）",
+      "target": "{$hex} (Already in session)"
+    },
+    "canJ1939Abort2": {
+      "source": "{$hex}（リソース不足）",
+      "target": "{$hex} (Lack of resources)"
+    },
+    "canJ1939Abort3": {
+      "source": "{$hex}（タイムアウト）",
+      "target": "{$hex} (Timeout)"
+    },
+    "canJ1939Abort4": {
+      "source": "{$hex}（転送中の CTS 受信）",
+      "target": "{$hex} (CTS received during data transfer)"
+    },
+    "canJ1939Abort5": {
+      "source": "{$hex}（最大再送回数超過）",
+      "target": "{$hex} (Max retransmit limit reached)"
+    },
+    "canJ1939Abort6": {
+      "source": "{$hex}（予期しないデータパケット）",
+      "target": "{$hex} (Unexpected data transfer packet)"
+    },
+    "canJ1939Abort7": {
+      "source": "{$hex}（不正なシーケンス番号）",
+      "target": "{$hex} (Bad sequence number)"
+    },
+    "canJ1939Abort8": {
+      "source": "{$hex}（重複シーケンス番号）",
+      "target": "{$hex} (Duplicate sequence number)"
+    },
+    "canJ1939Abort9": {
+      "source": "{$hex}（総メッセージ長 > 1785 B）",
+      "target": "{$hex} (Total message size > 1785 B)"
+    },
+    "canJ1939Abort250": {
+      "source": "{$hex}（その他）",
+      "target": "{$hex} (Other)"
+    },
+    "8971356358667486271": {
+      "source": "フレーム詳細",
+      "target": "Frame details"
+    },
+    "4446680620378695510": {
+      "source": "フレーム詳細 #{$INTERPOLATION}",
+      "target": "Frame details #{$INTERPOLATION}"
+    },
+    "4705493718958076260": {
+      "source": " 閉じる ",
+      "target": " Close "
+    },
+    "5057221955854540041": {
+      "source": " この時刻の Timeline を開く ",
+      "target": " Open Timeline at this time "
+    },
+    "1096940625350100367": {
+      "source": "別タブで Timeline を開く",
+      "target": "Open Timeline in new tab"
+    },
+    "3555963037137248552": {
+      "source": "この時刻の Timeline を開く",
+      "target": "Open Timeline at this time"
+    },
+    "7763798207305806275": {
+      "source": "時刻 (ms)",
+      "target": "Time (ms)"
+    },
+    "8562415083880869662": {
+      "source": "Δt (ms)",
+      "target": "Δt (ms)"
+    },
+    "3988267319937717269": {
+      "source": "バス",
+      "target": "Bus"
+    },
+    "6403851100179384240": {
+      "source": "Raw CAN ID",
+      "target": "Raw CAN ID"
+    },
+    "4927704734264257758": {
+      "source": "形式",
+      "target": "Format"
+    },
+    "8309405281910362180": {
+      "source": "EXT (29-bit)",
+      "target": "EXT (29-bit)"
+    },
+    "8419980193284167922": {
+      "source": "STD (11-bit)",
+      "target": "STD (11-bit)"
+    },
+    "1874556206035318103": {
+      "source": "DLC",
+      "target": "DLC"
+    },
+    "6968833027404257399": {
+      "source": "データ (Hex)",
+      "target": "Data (Hex)"
+    },
+    "9069485500448783485": {
+      "source": "データ (ASCII)",
+      "target": "Data (ASCII)"
+    },
+    "6894173525181353381": {
+      "source": "最新値サマリー",
+      "target": "Latest value summary"
+    },
+    "7537078485897644324": {
+      "source": "前回データ (Hex)",
+      "target": "Previous Data (Hex)"
+    },
+    "1574608506135372493": {
+      "source": "変化バイト数",
+      "target": "Changed bytes"
+    },
+    "2484403595692361011": {
+      "source": "DLC 変化",
+      "target": "DLC changed"
+    },
+    "6341216751178960065": {
+      "source": "受信回数",
+      "target": "RX count"
+    },
+    "8466136002396510028": {
+      "source": "直近間隔 (ms)",
+      "target": "Last interval (ms)"
+    },
+    "2214833567533238854": {
+      "source": "SAE J1939 解釈（29-bit ID）",
+      "target": "SAE J1939 decode (29-bit ID)"
+    },
+    "624441622029543229": {
+      "source": " Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。 ",
+      "target": " In Raw CAN mode, 29-bit extended IDs are shown as a J1939 reference only. "
+    },
+    "7735922258209322572": {
+      "source": "PGN",
+      "target": "PGN"
+    },
+    "854644853554321426": {
+      "source": "PDU",
+      "target": "PDU"
+    },
+    "1292645563584196671": {
+      "source": "優先度 (Pri)",
+      "target": "Priority (Pri)"
+    },
+    "605960188315949708": {
+      "source": "送信元 (Src)",
+      "target": "Source (Src)"
+    },
+    "4806136980661961016": {
+      "source": "宛先 (Dest)",
+      "target": "Destination (Dest)"
+    },
+    "393444373821552025": {
+      "source": "（個別 / PDU1）",
+      "target": " (Specific / PDU1)"
+    },
+    "2666797149222966752": {
+      "source": "0xFF（PDU1）",
+      "target": "0xFF (PDU1)"
+    },
+    "7625864236478365997": {
+      "source": "—（PDU2 グループ拡張）",
+      "target": "— (PDU2 group extension)"
+    },
+    "canJ1939InspectorAria": {
+      "source": "J1939 メッセージ詳細",
+      "target": "J1939 message details"
+    },
+    "canJ1939InspectorTitle": {
+      "source": "J1939 メッセージ詳細 #{$INTERPOLATION}",
+      "target": "J1939 message details #{$INTERPOLATION}"
+    },
+    "canJ1939MsgTimeLabel": {
+      "source": "メッセージ時刻 (ms)",
+      "target": "Message time (ms)"
+    },
+    "canJ1939StartedTimeLabel": {
+      "source": "開始時刻 (ms)",
+      "target": "Started time (ms)"
+    },
+    "canJ1939AckTimeLabel": {
+      "source": "ACK 確認時刻 (ms)",
+      "target": "ACK time (ms)"
+    },
+    "canJ1939TransportLabel": {
+      "source": "転送方式",
+      "target": "Transport"
+    },
+    "9084130244021564389": {
+      "source": "状態",
+      "target": "Status"
+    },
+    "canJ1939AbortReasonLabel": {
+      "source": "中断理由 (Abort)",
+      "target": "Abort reason"
+    },
+    "canJ1939DaSpecificRtsCts": {
+      "source": "（個別 / RTS/CTS）",
+      "target": " (Specific / RTS/CTS)"
+    },
+    "canJ1939DaGlobalBam": {
+      "source": "0xFF（BAM ブロードキャスト）",
+      "target": "0xFF (BAM broadcast)"
+    },
+    "canJ1939DaNonePdu2": {
+      "source": "—（PDU2 宛先フィールドなし）",
+      "target": "— (PDU2 no DA field)"
+    },
+    "canJ1939LengthLabel": {
+      "source": "バイト長",
+      "target": "Byte length"
+    },
+    "canJ1939FramesCountLabel": {
+      "source": "構成フレーム",
+      "target": "Constituent frames"
+    },
+    "canJ1939AnomalyLabel": {
+      "source": "再送 / 競合パケット",
+      "target": "Retransmits / conflicts"
+    },
+    "canJ1939AnomalyValues": {
+      "source": " 再送: {$INTERPOLATION} / 競合: {$INTERPOLATION_1} ",
+      "target": " Retransmits: {$INTERPOLATION} / Conflicts: {$INTERPOLATION_1} "
+    },
+    "canJ1939PayloadLabel": {
+      "source": "再構成ペイロード (Hex)",
+      "target": "Reconstructed payload (Hex)"
+    },
+    "canJ1939IncompletePayloadNote": {
+      "source": " この転送は完了していません（{$INTERPOLATION}）。部分ペイロードは完了データとして表示せず、下の構成フレームから生データを確認できます。 ",
+      "target": " This transfer did not complete ({$INTERPOLATION}). Partial bytes are withheld from the complete payload view; inspect raw bytes in the constituent frames below. "
+    },
+    "canJ1939ConstituentFramesTitle": {
+      "source": " 構成フレーム（時系列・クリックで Raw CAN へ移動） ",
+      "target": " Constituent frames (chronological — click to jump to Raw CAN) "
+    },
+    "canJ1939FramesLoading": {
+      "source": " 構成フレームを読み込んでいます… ",
+      "target": " Loading constituent frames… "
+    },
+    "canJ1939DetailEvicted": {
+      "source": "このメッセージの構成フレームはリングバッファから押し出されました。",
+      "target": "The constituent frames for this message have been evicted from the ring buffer."
+    },
+    "canJ1939DetailPartialEvicted": {
+      "source": "一部の構成フレームはリングバッファから押し出されており、保持分のみ表示しています。",
+      "target": "Some constituent frames have been evicted from the ring buffer; showing retained frames only."
+    },
+    "canJ1939DirResponder": {
+      "source": "応答側",
+      "target": "Responder"
+    },
+    "canJ1939FlagRetransmit": {
+      "source": "再送",
+      "target": "Retransmit"
+    },
+    "canJ1939FlagConflicting": {
+      "source": "競合",
+      "target": "Conflict"
+    },
+    "canJ1939FlagBadPacket": {
+      "source": "不正",
+      "target": "Bad"
+    },
+    "canJ1939NoConstituentFrames": {
+      "source": "構成フレームがありません。",
+      "target": "No constituent frames available."
+    },
+    "canInspectorSignalsTitle": {
+      "source": "デコード済みシグナル",
+      "target": "Decoded signals"
+    },
+    "canInspectorSignalsTransferIncomplete": {
+      "source": " J1939 転送が未完了（{$INTERPOLATION}）のため、物理値シグナルはデコード・表示しません。 ",
+      "target": "J1939 transfer is not complete ({$INTERPOLATION}); physical signals are not decoded or displayed."
+    },
+    "canInspectorSignalsLoading": {
+      "source": " シグナルをデコードしています… ",
+      "target": "Decoding signals…"
+    },
+    "canInspectorSignalColName": {
+      "source": "シグナル",
+      "target": "Signal"
+    },
+    "canInspectorSignalColValue": {
+      "source": "値",
+      "target": "Value"
+    },
+    "canInspectorSignalColRaw": {
+      "source": "生値",
+      "target": "Raw"
+    },
+    "canInspectorSignalsNoFields": {
+      "source": " 一致した定義にシグナル項目がありません。 ",
+      "target": "The matched definition contains no signal fields."
+    },
+    "canInspectorSignalsRtr": {
+      "source": "RTR フレームのためペイロードがなく、デコード対象外です。",
+      "target": "RTR frames carry no payload and cannot be decoded."
+    },
+    "canInspectorSignalsPayloadTooShortExpected": {
+      "source": "ペイロード長が不足しています（受信 {$INTERPOLATION} B / 必要 {$INTERPOLATION_1} B）。",
+      "target": "Payload is too short (received {$INTERPOLATION} B, expected {$INTERPOLATION_1} B)."
+    },
+    "canInspectorSignalsPayloadTooShort": {
+      "source": "ペイロード長が不足しているためデコードできませんでした（受信 {$INTERPOLATION} B）。",
+      "target": "Payload is too short to decode (received {$INTERPOLATION} B)."
+    },
+    "canInspectorSignalsUnmatched": {
+      "source": "登録済み定義に一致するメッセージがありません。",
+      "target": "No registered definition matched this message."
+    },
+    "canInspectorSignalsNoCodecForBus": {
+      "source": "このバス（{$INTERPOLATION}）にはシグナル定義が登録されていません。",
+      "target": "No signal definition is registered for bus {$INTERPOLATION}."
+    },
+    "canInspectorSignalsUnavailable": {
+      "source": "シグナルのデコード結果がありません。",
+      "target": "No decoded signal result is available."
+    },
+    "canCodecSignalStateOutOfRange": {
+      "source": "範囲外",
+      "target": "Out of range"
+    },
+    "canCodecSignalStateSpecial": {
+      "source": "特殊値",
+      "target": "Special"
+    },
+    "canCodecSignalStateUndefined": {
+      "source": "未定義",
+      "target": "Undefined"
+    },
+    "1808193620245561284": {
+      "source": "CAN ID",
+      "target": "CAN ID"
+    },
+    "9086587758008185665": {
+      "source": "最新データ",
+      "target": "Latest Data"
+    },
+    "7177924031556344888": {
+      "source": "回数",
+      "target": "Count"
+    },
+    "1801167976028840257": {
+      "source": "間隔 (ms)",
+      "target": "Interval (ms)"
+    },
+    "2043460232336184689": {
+      "source": "最終時刻 (ms)",
+      "target": "Last Time (ms)"
+    },
+    "5712678727850234078": {
+      "source": "Src",
+      "target": "Src"
+    },
+    "2503548978004190493": {
+      "source": "Dest",
+      "target": "Dest"
+    },
+    "722845946731755797": {
+      "source": "Pri",
+      "target": "Pri"
+    },
+    "1456901357536647888": {
+      "source": "変化あり",
+      "target": "Changed"
+    },
+    "4868286916650066327": {
+      "source": "停滞",
+      "target": "Stale"
+    },
+    "3543400303505679840": {
+      "source": "更新中",
+      "target": "Active"
+    },
     "870048647450167629": {
       "source": "CAN モニター",
       "target": "CAN monitor"
@@ -153,6 +665,10 @@
     "7705066664329599907": {
       "source": " 記録を開く ",
       "target": " Open recording "
+    },
+    "canCodecToggleBtn": {
+      "source": "シグナル定義",
+      "target": "Signal definitions"
     },
     "1237130941256030675": {
       "source": " ライブへ戻る ",
@@ -378,25 +894,9 @@
       "source": "フィルター",
       "target": "Filters"
     },
-    "3988267319937717269": {
-      "source": "バス",
-      "target": "Bus"
-    },
     "7129416215527586830": {
       "source": "すべて",
       "target": "All"
-    },
-    "4927704734264257758": {
-      "source": "形式",
-      "target": "Format"
-    },
-    "8419980193284167922": {
-      "source": "STD (11-bit)",
-      "target": "STD (11-bit)"
-    },
-    "8309405281910362180": {
-      "source": "EXT (29-bit)",
-      "target": "EXT (29-bit)"
     },
     "5542124630203765685": {
       "source": "CAN ID (16進)",
@@ -405,10 +905,6 @@
     "4995107278954758503": {
       "source": "Src (16進)",
       "target": "Src (hex)"
-    },
-    "2503548978004190493": {
-      "source": "Dest",
-      "target": "Dest"
     },
     "3119342418173303285": {
       "source": " 個別 (0x00..0xFE) ",
@@ -566,18 +1062,6 @@
       "source": " {$INTERPOLATION} 件の ID 中 0 件を表示しています。 ",
       "target": " Showing 0 of {$INTERPOLATION} IDs. "
     },
-    "7763798207305806275": {
-      "source": "時刻 (ms)",
-      "target": "Time (ms)"
-    },
-    "5712678727850234078": {
-      "source": "Src",
-      "target": "Src"
-    },
-    "7735922258209322572": {
-      "source": "PGN",
-      "target": "PGN"
-    },
     "canJ1939ColLength": {
       "source": "長さ",
       "target": "Length"
@@ -585,238 +1069,6 @@
     "5109552029321239175": {
       "source": "データ",
       "target": "Data"
-    },
-    "8562415083880869662": {
-      "source": "Δt (ms)",
-      "target": "Δt (ms)"
-    },
-    "1808193620245561284": {
-      "source": "CAN ID",
-      "target": "CAN ID"
-    },
-    "1874556206035318103": {
-      "source": "DLC",
-      "target": "DLC"
-    },
-    "722845946731755797": {
-      "source": "Pri",
-      "target": "Pri"
-    },
-    "9086587758008185665": {
-      "source": "最新データ",
-      "target": "Latest Data"
-    },
-    "7177924031556344888": {
-      "source": "回数",
-      "target": "Count"
-    },
-    "1801167976028840257": {
-      "source": "間隔 (ms)",
-      "target": "Interval (ms)"
-    },
-    "2043460232336184689": {
-      "source": "最終時刻 (ms)",
-      "target": "Last Time (ms)"
-    },
-    "9084130244021564389": {
-      "source": "状態",
-      "target": "Status"
-    },
-    "8971356358667486271": {
-      "source": "フレーム詳細",
-      "target": "Frame details"
-    },
-    "4446680620378695510": {
-      "source": "フレーム詳細 #{$INTERPOLATION}",
-      "target": "Frame details #{$INTERPOLATION}"
-    },
-    "4705493718958076260": {
-      "source": " 閉じる ",
-      "target": " Close "
-    },
-    "5057221955854540041": {
-      "source": " この時刻の Timeline を開く ",
-      "target": " Open Timeline at this time "
-    },
-    "1096940625350100367": {
-      "source": "別タブで Timeline を開く",
-      "target": "Open Timeline in new tab"
-    },
-    "3555963037137248552": {
-      "source": "この時刻の Timeline を開く",
-      "target": "Open Timeline at this time"
-    },
-    "6403851100179384240": {
-      "source": "Raw CAN ID",
-      "target": "Raw CAN ID"
-    },
-    "6968833027404257399": {
-      "source": "データ (Hex)",
-      "target": "Data (Hex)"
-    },
-    "9069485500448783485": {
-      "source": "データ (ASCII)",
-      "target": "Data (ASCII)"
-    },
-    "6894173525181353381": {
-      "source": "最新値サマリー",
-      "target": "Latest value summary"
-    },
-    "7537078485897644324": {
-      "source": "前回データ (Hex)",
-      "target": "Previous Data (Hex)"
-    },
-    "1574608506135372493": {
-      "source": "変化バイト数",
-      "target": "Changed bytes"
-    },
-    "2484403595692361011": {
-      "source": "DLC 変化",
-      "target": "DLC changed"
-    },
-    "6341216751178960065": {
-      "source": "受信回数",
-      "target": "RX count"
-    },
-    "8466136002396510028": {
-      "source": "直近間隔 (ms)",
-      "target": "Last interval (ms)"
-    },
-    "2214833567533238854": {
-      "source": "SAE J1939 解釈（29-bit ID）",
-      "target": "SAE J1939 decode (29-bit ID)"
-    },
-    "624441622029543229": {
-      "source": " Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。 ",
-      "target": " In Raw CAN mode, 29-bit extended IDs are shown as a J1939 reference only. "
-    },
-    "854644853554321426": {
-      "source": "PDU",
-      "target": "PDU"
-    },
-    "1292645563584196671": {
-      "source": "優先度 (Pri)",
-      "target": "Priority (Pri)"
-    },
-    "605960188315949708": {
-      "source": "送信元 (Src)",
-      "target": "Source (Src)"
-    },
-    "4806136980661961016": {
-      "source": "宛先 (Dest)",
-      "target": "Destination (Dest)"
-    },
-    "393444373821552025": {
-      "source": "（個別 / PDU1）",
-      "target": " (Specific / PDU1)"
-    },
-    "2666797149222966752": {
-      "source": "0xFF（PDU1）",
-      "target": "0xFF (PDU1)"
-    },
-    "7625864236478365997": {
-      "source": "—（PDU2 グループ拡張）",
-      "target": "— (PDU2 group extension)"
-    },
-    "canJ1939InspectorAria": {
-      "source": "J1939 メッセージ詳細",
-      "target": "J1939 message details"
-    },
-    "canJ1939InspectorTitle": {
-      "source": "J1939 メッセージ詳細 #{$INTERPOLATION}",
-      "target": "J1939 message details #{$INTERPOLATION}"
-    },
-    "canJ1939MsgTimeLabel": {
-      "source": "メッセージ時刻 (ms)",
-      "target": "Message time (ms)"
-    },
-    "canJ1939StartedTimeLabel": {
-      "source": "開始時刻 (ms)",
-      "target": "Started time (ms)"
-    },
-    "canJ1939AckTimeLabel": {
-      "source": "ACK 確認時刻 (ms)",
-      "target": "ACK time (ms)"
-    },
-    "canJ1939TransportLabel": {
-      "source": "転送方式",
-      "target": "Transport"
-    },
-    "canJ1939AbortReasonLabel": {
-      "source": "中断理由 (Abort)",
-      "target": "Abort reason"
-    },
-    "canJ1939DaSpecificRtsCts": {
-      "source": "（個別 / RTS/CTS）",
-      "target": " (Specific / RTS/CTS)"
-    },
-    "canJ1939DaGlobalBam": {
-      "source": "0xFF（BAM ブロードキャスト）",
-      "target": "0xFF (BAM broadcast)"
-    },
-    "canJ1939DaNonePdu2": {
-      "source": "—（PDU2 宛先フィールドなし）",
-      "target": "— (PDU2 no DA field)"
-    },
-    "canJ1939LengthLabel": {
-      "source": "バイト長",
-      "target": "Byte length"
-    },
-    "canJ1939FramesCountLabel": {
-      "source": "構成フレーム",
-      "target": "Constituent frames"
-    },
-    "canJ1939AnomalyLabel": {
-      "source": "再送 / 競合パケット",
-      "target": "Retransmits / conflicts"
-    },
-    "canJ1939AnomalyValues": {
-      "source": " 再送: {$INTERPOLATION} / 競合: {$INTERPOLATION_1} ",
-      "target": " Retransmits: {$INTERPOLATION} / Conflicts: {$INTERPOLATION_1} "
-    },
-    "canJ1939PayloadLabel": {
-      "source": "再構成ペイロード (Hex)",
-      "target": "Reconstructed payload (Hex)"
-    },
-    "canJ1939IncompletePayloadNote": {
-      "source": " この転送は完了していません（{$INTERPOLATION}）。部分ペイロードは完了データとして表示せず、下の構成フレームから生データを確認できます。 ",
-      "target": " This transfer did not complete ({$INTERPOLATION}). Partial bytes are withheld from the complete payload view; inspect raw bytes in the constituent frames below. "
-    },
-    "canJ1939ConstituentFramesTitle": {
-      "source": " 構成フレーム（時系列・クリックで Raw CAN へ移動） ",
-      "target": " Constituent frames (chronological — click to jump to Raw CAN) "
-    },
-    "canJ1939FramesLoading": {
-      "source": " 構成フレームを読み込んでいます… ",
-      "target": " Loading constituent frames… "
-    },
-    "canJ1939DetailEvicted": {
-      "source": "このメッセージの構成フレームはリングバッファから押し出されました。",
-      "target": "The constituent frames for this message have been evicted from the ring buffer."
-    },
-    "canJ1939DetailPartialEvicted": {
-      "source": "一部の構成フレームはリングバッファから押し出されており、保持分のみ表示しています。",
-      "target": "Some constituent frames have been evicted from the ring buffer; showing retained frames only."
-    },
-    "canJ1939DirResponder": {
-      "source": "応答側",
-      "target": "Responder"
-    },
-    "canJ1939FlagRetransmit": {
-      "source": "再送",
-      "target": "Retransmit"
-    },
-    "canJ1939FlagConflicting": {
-      "source": "競合",
-      "target": "Conflict"
-    },
-    "canJ1939FlagBadPacket": {
-      "source": "不正",
-      "target": "Bad"
-    },
-    "canJ1939NoConstituentFrames": {
-      "source": "構成フレームがありません。",
-      "target": "No constituent frames available."
     },
     "1421302112652391662": {
       "source": "不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。",
@@ -945,106 +1197,6 @@
     "1850733118754003061": {
       "source": "監視する CAN ネットワーク名を 1 つ以上入力してください。",
       "target": "Enter at least one CAN network name to monitor."
-    },
-    "1456901357536647888": {
-      "source": "変化あり",
-      "target": "Changed"
-    },
-    "4868286916650066327": {
-      "source": "停滞",
-      "target": "Stale"
-    },
-    "3543400303505679840": {
-      "source": "更新中",
-      "target": "Active"
-    },
-    "canJ1939TransportSingle": {
-      "source": "単一フレーム",
-      "target": "Single"
-    },
-    "canJ1939StatusComplete": {
-      "source": "完了",
-      "target": "Complete"
-    },
-    "canJ1939StatusInProgress": {
-      "source": "受信中",
-      "target": "In progress"
-    },
-    "canJ1939StatusIncomplete": {
-      "source": "未完了",
-      "target": "Incomplete"
-    },
-    "canJ1939StatusAbortedSender": {
-      "source": "送信側中断",
-      "target": "Aborted (sender)"
-    },
-    "canJ1939StatusAbortedReceiver": {
-      "source": "受信側中断",
-      "target": "Aborted (receiver)"
-    },
-    "canJ1939StatusTimedOut": {
-      "source": "タイムアウト",
-      "target": "Timed out"
-    },
-    "canJ1939StatusReplaced": {
-      "source": "上書き中断",
-      "target": "Replaced"
-    },
-    "canJ1939StatusLost": {
-      "source": "パケット欠落",
-      "target": "Lost"
-    },
-    "canJ1939StatusRefused": {
-      "source": "拒否",
-      "target": "Refused"
-    },
-    "canJ1939StatusEvicted": {
-      "source": "リング押出",
-      "target": "Evicted"
-    },
-    "canJ1939StatusOrphan": {
-      "source": "孤立フレーム",
-      "target": "Orphan"
-    },
-    "canJ1939Abort1": {
-      "source": "{$hex}（既存セッション重複）",
-      "target": "{$hex} (Already in session)"
-    },
-    "canJ1939Abort2": {
-      "source": "{$hex}（リソース不足）",
-      "target": "{$hex} (Lack of resources)"
-    },
-    "canJ1939Abort3": {
-      "source": "{$hex}（タイムアウト）",
-      "target": "{$hex} (Timeout)"
-    },
-    "canJ1939Abort4": {
-      "source": "{$hex}（転送中の CTS 受信）",
-      "target": "{$hex} (CTS received during data transfer)"
-    },
-    "canJ1939Abort5": {
-      "source": "{$hex}（最大再送回数超過）",
-      "target": "{$hex} (Max retransmit limit reached)"
-    },
-    "canJ1939Abort6": {
-      "source": "{$hex}（予期しないデータパケット）",
-      "target": "{$hex} (Unexpected data transfer packet)"
-    },
-    "canJ1939Abort7": {
-      "source": "{$hex}（不正なシーケンス番号）",
-      "target": "{$hex} (Bad sequence number)"
-    },
-    "canJ1939Abort8": {
-      "source": "{$hex}（重複シーケンス番号）",
-      "target": "{$hex} (Duplicate sequence number)"
-    },
-    "canJ1939Abort9": {
-      "source": "{$hex}（総メッセージ長 > 1785 B）",
-      "target": "{$hex} (Total message size > 1785 B)"
-    },
-    "canJ1939Abort250": {
-      "source": "{$hex}（その他）",
-      "target": "{$hex} (Other)"
     },
     "7698381377817405864": {
       "source": "シミュレーション制御",

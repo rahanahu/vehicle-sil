@@ -149,6 +149,8 @@ export class ActionError extends Error {
     readonly outcome: 'refused' | 'unknown',
     /** For `check-failed`: the findings of the check that refused the start. */
     readonly findings: readonly Finding[] = [],
+    /** Optional structured `detail` from the server's error response (`codec-conflict`, `invalid-codec`, etc.). */
+    readonly detail?: unknown,
   ) {
     super(message);
     this.name = 'ActionError';

@@ -71,6 +71,7 @@ export function actionError(error: unknown): ActionError {
       error.message,
       'refused',
       error.problem?.findings ?? [],
+      error.problem?.detail,
     );
   }
   return new ActionError('failed', errorMessage(error), 'unknown');

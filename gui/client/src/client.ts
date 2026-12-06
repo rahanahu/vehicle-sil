@@ -14,6 +14,13 @@ import {
   AuthMessage,
   CanBucketsQueryParams,
   CanBucketsResponse,
+  CanCodecDecodeRequest,
+  CanCodecDecodeResponse,
+  CanCodecRegisterRequest,
+  CanCodecRegisterResponse,
+  CanCodecUnregisterRequest,
+  CanCodecUnregisterResponse,
+  CanCodecsListResponse,
   CanFramesQueryParams,
   CanFramesQueryResponse,
   CanJ1939MessageDetailResponse,
@@ -41,6 +48,7 @@ import {
   SavedConfig,
   ScenarioList,
   buildCanBucketsQueryPath,
+  buildCanCodecsListPath,
   buildCanFramesQueryPath,
   buildCanJ1939MessageDetailPath,
   buildCanJ1939MessagesPath,
@@ -48,6 +56,10 @@ import {
   buildCanSummaryPath,
   readAppInfo,
   readCanBuckets,
+  readCanCodecDecodeResponse,
+  readCanCodecRegisterResponse,
+  readCanCodecUnregisterResponse,
+  readCanCodecsListResponse,
   readCanFramesQuery,
   readCanJ1939MessageDetail,
   readCanJ1939Messages,
@@ -278,6 +290,23 @@ export interface GuiClient {
     seq: number,
     options?: CanRequestOptions,
   ): Promise<CanJ1939MessageDetailResponse>;
+  /** `GET api/can-codecs` (optionally filtered to `network`): registered CAN/J1939 runtime signal codecs. */
+  listCanCodecs(network?: string, options?: CanRequestOptions): Promise<CanCodecsListResponse>;
+  /** `POST api/can-codecs/register`: register a workspace file or uploaded YAML/DBC/JSON signal codec on a network. */
+  registerCanCodec(
+    request: CanCodecRegisterRequest,
+    options?: CanRequestOptions,
+  ): Promise<CanCodecRegisterResponse>;
+  /** `POST api/can-codecs/unregister`: remove one codec by `id`, clear one `network`, or clear all (`all: true`). */
+  unregisterCanCodec(
+    request: CanCodecUnregisterRequest,
+    options?: CanRequestOptions,
+  ): Promise<CanCodecUnregisterResponse>;
+  /** `POST api/can-codecs/decode`: statelessly decode a Raw CAN frame or reconstructed J1939 message row. */
+  decodeCanRow(
+    request: CanCodecDecodeRequest,
+    options?: CanRequestOptions,
+  ): Promise<CanCodecDecodeResponse>;
 }
 
 /**
@@ -781,6 +810,49 @@ export function buildClient(options: ClientOptions): ClientParts {
           ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
         },
         readCanJ1939MessageDetail,
+      ),
+    listCanCodecs: (network, reqOptions) =>
+      call(
+        {
+          method: 'GET',
+          path: buildCanCodecsListPath(network),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanCodecsListResponse,
+      ),
+    registerCanCodec: (body, reqOptions) =>
+      call(
+        {
+          method: 'POST',
+          path: 'api/can-codecs/register',
+          body,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanCodecRegisterResponse,
+      ),
+    unregisterCanCodec: (body, reqOptions) =>
+      call(
+        {
+          method: 'POST',
+          path: 'api/can-codecs/unregister',
+          body,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanCodecUnregisterResponse,
+      ),
+    decodeCanRow: (body, reqOptions) =>
+      call(
+        {
+          method: 'POST',
+          path: 'api/can-codecs/decode',
+          body,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanCodecDecodeResponse,
       ),
     check: (body) =>
       call(

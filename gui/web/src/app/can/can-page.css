@@ -437,3 +437,7 @@ td {
   font-size: 11px;
   background: var(--mat-sys-surface-container-high);
 }
+
+.codec-count-pill {
+  margin-inline-start: 6px;
+}
