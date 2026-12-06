@@ -3,8 +3,9 @@
 // Private in-process C ABI for `vehicle_sil::can_log::CanLogFileReader` (`vehicle_sil_can_log_c`).
 // Exposes an opaque, thread-safe reader handle over pinned OS file descriptors/HANDLEs with fixed-
 // width binary structs, explicit status codes, thread-local error strings, and explicit free calls
-// so Python `ctypes` can execute `latest()` and cursor-paged `query()` in-process with zero C++
-// exceptions crossing the ABI and zero subprocess or path-reopen overhead.
+// so Python `ctypes` can execute `summary()`, `latest()`, cursor-paged `query()`, `buckets()`,
+// `stats()`, and `diff()` in-process with zero C++ exceptions crossing the ABI and zero subprocess
+// or path-reopen overhead.
 #ifndef VEHICLE_SIL_CAN_LOG_C_API_H
 #define VEHICLE_SIL_CAN_LOG_C_API_H
 
@@ -27,7 +28,7 @@
 extern "C" {
 #endif
 
-#define VSL_CAN_LOG_C_ABI_VERSION 2u
+#define VSL_CAN_LOG_C_ABI_VERSION 3u
 
 typedef enum vsl_can_log_status {
     VSL_CAN_LOG_OK = 0,
@@ -36,7 +37,8 @@ typedef enum vsl_can_log_status {
     VSL_CAN_LOG_ERR_IO = 3,
     VSL_CAN_LOG_ERR_CORRUPT = 4,
     VSL_CAN_LOG_ERR_OOM = 5,
-    VSL_CAN_LOG_ERR_INTERNAL = 6
+    VSL_CAN_LOG_ERR_INTERNAL = 6,
+    VSL_CAN_LOG_ERR_NOT_FOUND = 7
 } vsl_can_log_status;
 
 enum {
@@ -201,6 +203,134 @@ typedef struct vsl_can_query_result {
     void* _owner;
 } vsl_can_query_result;
 
+typedef struct vsl_can_buckets_request {
+    const char* const* networks;
+    size_t network_count;
+    const uint32_t* can_ids;
+    size_t can_id_count;
+    const uint32_t* pgns;
+    size_t pgn_count;
+    const uint8_t* sas;
+    size_t sa_count;
+    const uint8_t* das;
+    size_t da_count;
+    int64_t from_ns;
+    int64_t to_ns;
+    uint64_t after_seq;
+    uint32_t bucket_count;
+    uint32_t scan_limit_chunks;
+    int32_t da_kind;
+    int8_t extended; /* -1 any, 0 false, 1 true */
+    int8_t rtr;      /* -1 any, 0 false, 1 true */
+    int8_t fd;       /* -1 any, 0 false, 1 true */
+    uint8_t has_from_ns;
+    uint8_t has_to_ns;
+    uint8_t has_after_seq;
+    uint8_t exact;
+    uint8_t force_empty;
+    uint8_t allow_unbounded;
+    uint8_t reserved[3];
+} vsl_can_buckets_request;
+
+typedef struct vsl_can_bucket {
+    int64_t from_ns;
+    int64_t to_ns;
+    uint64_t count;
+    uint64_t first_seq;
+    uint64_t last_seq;
+} vsl_can_bucket;
+
+typedef struct vsl_can_buckets_result {
+    vsl_can_retention retention;
+    int64_t range_from_ns;
+    int64_t range_to_ns;
+    const vsl_can_bucket* buckets;
+    size_t bucket_count;
+    uint64_t cursor_seq;
+    uint32_t scanned_chunks;
+    uint32_t skipped_chunks;
+    uint8_t approximate;
+    uint8_t complete;
+    uint8_t has_cursor_seq;
+    uint8_t reserved[5];
+    void* _owner;
+} vsl_can_buckets_result;
+
+typedef struct vsl_can_id_stats {
+    uint64_t count;
+    int64_t first_at_ns;
+    int64_t last_at_ns;
+    const char* network;
+    uint32_t id;
+    uint8_t extended;
+    uint8_t reserved[3];
+} vsl_can_id_stats;
+
+typedef struct vsl_can_pgn_stats {
+    const char* network;
+    const uint8_t* sources;
+    uint64_t count;
+    int64_t first_at_ns;
+    int64_t last_at_ns;
+    uint32_t pgn;
+    uint32_t source_count;
+} vsl_can_pgn_stats;
+
+typedef struct vsl_can_stats_result {
+    vsl_can_retention retention;
+    const vsl_can_network_summary* networks;
+    size_t network_count;
+    const char* const* by_network_names;
+    const uint64_t* by_network_counts;
+    size_t by_network_count;
+    const vsl_can_id_stats* by_id;
+    size_t by_id_count;
+    const vsl_can_pgn_stats* by_pgn;
+    size_t by_pgn_count;
+    uint64_t scanned_frames;
+    uint32_t scanned_chunks;
+    uint8_t complete;
+    uint8_t reserved[3];
+    void* _owner;
+} vsl_can_stats_result;
+
+typedef struct vsl_can_diff_request {
+    int64_t from_ns;
+    int64_t to_ns;
+    uint64_t max_diffs;
+    uint8_t has_from_ns;
+    uint8_t has_to_ns;
+    uint8_t reserved[6];
+} vsl_can_diff_request;
+
+typedef struct vsl_can_diff_frame {
+    int64_t at_ns;
+    const char* network;
+    uint32_t id;
+    uint8_t flags;
+    uint8_t dlc;
+    uint8_t data_len;
+    uint8_t data[64];
+    uint8_t reserved;
+} vsl_can_diff_frame;
+
+typedef struct vsl_can_diff_result {
+    const vsl_can_diff_frame* only_before;
+    size_t only_before_count;
+    const vsl_can_diff_frame* only_after;
+    size_t only_after_count;
+    uint64_t total_before;
+    uint64_t total_after;
+    uint32_t fast_skipped_chunks;
+    uint32_t scanned_chunks_before;
+    uint32_t scanned_chunks_after;
+    uint8_t identical;
+    uint8_t requested_evicted_before;
+    uint8_t requested_evicted_after;
+    uint8_t reserved;
+    void* _owner;
+} vsl_can_diff_result;
+
 /// Returns `VSL_CAN_LOG_C_ABI_VERSION`.
 VSL_CAN_LOG_API uint32_t vsl_can_log_c_abi_version(void);
 
@@ -267,6 +397,22 @@ VSL_CAN_LOG_API int32_t vsl_can_log_reader_query(const vsl_can_log_reader* reade
                                                  const vsl_can_query_request* request,
                                                  vsl_can_query_result* out_result);
 VSL_CAN_LOG_API void vsl_can_log_query_result_free(vsl_can_query_result* result);
+
+VSL_CAN_LOG_API int32_t vsl_can_log_reader_buckets(const vsl_can_log_reader* reader,
+                                                   const vsl_can_buckets_request* request,
+                                                   vsl_can_buckets_result* out_result);
+VSL_CAN_LOG_API void vsl_can_log_buckets_result_free(vsl_can_buckets_result* result);
+
+VSL_CAN_LOG_API int32_t vsl_can_log_reader_stats(const vsl_can_log_reader* reader,
+                                                 vsl_can_stats_result* out_result);
+VSL_CAN_LOG_API void vsl_can_log_stats_result_free(vsl_can_stats_result* result);
+
+/// Compares two opened `.canlog` reader handles over `[request->from_ns, request->to_ns]`.
+/// Safe when `before == after` (acquires a single shared lock) and deadlock-free under concurrent
+/// `diff(a, b)`, `diff(b, a)`, and `close()` via canonical address lock ordering.
+VSL_CAN_LOG_API int32_t vsl_can_log_diff(const vsl_can_log_reader* before, const vsl_can_log_reader* after,
+                                         const vsl_can_diff_request* request, vsl_can_diff_result* out_result);
+VSL_CAN_LOG_API void vsl_can_log_diff_result_free(vsl_can_diff_result* result);
 
 #ifdef __cplusplus
 } // extern "C"

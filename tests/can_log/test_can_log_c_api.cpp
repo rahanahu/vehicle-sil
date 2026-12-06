@@ -495,6 +495,9 @@ TEST_CASE(c_api_lifecycle_open_handle_errors_and_cursor_paging)
     vsl_can_log_summary_result_free(nullptr);
     vsl_can_log_latest_result_free(nullptr);
     vsl_can_log_query_result_free(nullptr);
+    vsl_can_log_buckets_result_free(nullptr);
+    vsl_can_log_stats_result_free(nullptr);
+    vsl_can_log_diff_result_free(nullptr);
 
     vsl_can_log_reader* reader = nullptr;
     CHECK_EQ(vsl_can_log_reader_create(&reader), VSL_CAN_LOG_OK);
@@ -1285,4 +1288,580 @@ TEST_CASE(query_allow_unbounded_zero_limit_probe_ring_cap_and_corrupt_record)
     }
     vsl_can_log_reader_destroy(bad_c);
     CHECK(last_da88_seq == 3300u);
+}
+
+TEST_CASE(c_api_v3_not_found_buckets_stats_and_diff_parity)
+{
+    TempDirGuard tmp{unique_temp_dir("v3_agg_diff")};
+    CHECK_EQ(vsl_can_log_c_abi_version(), 3u);
+
+    // 1. VSL_CAN_LOG_ERR_NOT_FOUND vs VSL_CAN_LOG_ERR_IO (missing file vs directory)
+    {
+        vsl_can_log_reader* r = nullptr;
+        CHECK_EQ(vsl_can_log_reader_create(&r), VSL_CAN_LOG_OK);
+        const std::string missing_utf8 = path_to_utf8(tmp.dir / "does_not_exist.canlog");
+        CHECK_EQ(vsl_can_log_reader_open(r, missing_utf8.c_str()), VSL_CAN_LOG_ERR_NOT_FOUND);
+        CHECK(std::string_view(vsl_can_log_last_error()).find("not found") != std::string_view::npos);
+
+        const std::string dir_utf8 = path_to_utf8(tmp.dir);
+        CHECK_EQ(vsl_can_log_reader_open(r, dir_utf8.c_str()), VSL_CAN_LOG_ERR_IO);
+
+        // Null / closed checks for buckets, stats, diff
+        vsl_can_buckets_request breq{};
+        breq.bucket_count = 4;
+        breq.extended = -1;
+        breq.rtr = -1;
+        breq.fd = -1;
+        breq.da_kind = VSL_CAN_DA_KIND_ANY;
+        vsl_can_buckets_result bres{};
+        CHECK_EQ(vsl_can_log_reader_buckets(nullptr, &breq, &bres), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_reader_buckets(r, nullptr, &bres), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_reader_buckets(r, &breq, nullptr), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_reader_buckets(r, &breq, &bres), VSL_CAN_LOG_ERR_NOT_OPEN);
+
+        breq.bucket_count = 0;
+        CHECK_EQ(vsl_can_log_reader_buckets(r, &breq, &bres), VSL_CAN_LOG_ERR_INVALID_ARG);
+        breq.bucket_count = 501;
+        CHECK_EQ(vsl_can_log_reader_buckets(r, &breq, &bres), VSL_CAN_LOG_ERR_INVALID_ARG);
+
+        vsl_can_stats_result sres{};
+        CHECK_EQ(vsl_can_log_reader_stats(nullptr, &sres), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_reader_stats(r, nullptr), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_reader_stats(r, &sres), VSL_CAN_LOG_ERR_NOT_OPEN);
+
+        vsl_can_diff_request dreq{};
+        dreq.max_diffs = 10;
+        vsl_can_diff_result dres{};
+        CHECK_EQ(vsl_can_log_diff(nullptr, r, &dreq, &dres), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_diff(r, nullptr, &dreq, &dres), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_diff(r, r, nullptr, &dres), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_diff(r, r, &dreq, nullptr), VSL_CAN_LOG_ERR_INVALID_ARG);
+        CHECK_EQ(vsl_can_log_diff(r, r, &dreq, &dres), VSL_CAN_LOG_ERR_NOT_OPEN);
+        vsl_can_log_reader_destroy(r);
+    }
+
+    // 2. Build a 270-chunk file with mixed std + J1939 ext + multiple SAs per PGN + same-ts duplicates
+    CanRingOptions opts;
+    opts.max_bytes = 16 * 1024 * 1024;
+    opts.chunk_target_bytes = 256; // ~10 frames/chunk -> 270+ chunks for 3000 frames
+    CanRingLog ring_a({"CAN0", "CAN1"}, opts);
+    CanRingLog ring_b({"CAN0", "CAN1"}, opts);
+    for (std::size_t i = 0; i < 3000; ++i)
+    {
+        // First 4 frames share exact same timestamp (500_000 ns) with duplicate payloads on i=0,1,2
+        const std::int64_t at_ns = (i < 4) ? 500'000LL : static_cast<std::int64_t>((i + 1) * 1'000'000LL);
+        const std::uint16_t net = static_cast<std::uint16_t>(i % 2u);
+        const bool ext = (i % 3u != 0u);
+        const std::uint32_t cid =
+            ext ? (0x0CF00400u | static_cast<std::uint32_t>(i % 4u)) : (0x100u + static_cast<std::uint32_t>(i % 3u));
+        std::array<std::uint8_t, 8> data_a{0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44};
+        if (i >= 3)
+        {
+            data_a[0] = static_cast<std::uint8_t>(i & 0xFFu);
+            data_a[1] = static_cast<std::uint8_t>((i >> 8) & 0xFFu);
+        }
+        ring_a.append(from_ns(at_ns), net, cid, ext, false, false, 8, data_a);
+
+        // In ring_b: drop one of the 3 identical same-timestamp frames (i == 1), and mutate i == 1500 & i == 2500.
+        if (i == 1)
+        {
+            continue;
+        }
+        std::array<std::uint8_t, 8> data_b = data_a;
+        if (i == 1500 || i == 2500)
+        {
+            data_b[7] ^= 0xFFu;
+        }
+        ring_b.append(from_ns(at_ns), net, cid, ext, false, false, 8, data_b);
+    }
+    ring_a.close();
+    ring_b.close();
+
+    const fs::path path_a = tmp.dir / "a.canlog";
+    const fs::path path_b = tmp.dir / "b.canlog";
+    CHECK(ring_a.write_file(path_a).empty());
+    CHECK(ring_b.write_file(path_b).empty());
+
+    CanLogFileReader cpp_a;
+    CHECK(cpp_a.open(path_a).empty());
+    CHECK(cpp_a.chunks().size() > 260u);
+
+    vsl_can_log_reader* ca = nullptr;
+    vsl_can_log_reader* cb = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&ca), VSL_CAN_LOG_OK);
+    CHECK_EQ(vsl_can_log_reader_create(&cb), VSL_CAN_LOG_OK);
+    const std::string utf8_a = path_to_utf8(path_a);
+    const std::string utf8_b = path_to_utf8(path_b);
+    CHECK_EQ(vsl_can_log_reader_open(ca, utf8_a.c_str()), VSL_CAN_LOG_OK);
+    CHECK_EQ(vsl_can_log_reader_open(cb, utf8_b.c_str()), VSL_CAN_LOG_OK);
+
+    // 3. Buckets: approximate, exact bounded + continuation, allow_unbounded, force_empty, range_from > range_to
+    {
+        vsl_can_buckets_request breq{};
+        breq.bucket_count = 10;
+        breq.extended = -1;
+        breq.rtr = -1;
+        breq.fd = -1;
+        breq.da_kind = VSL_CAN_DA_KIND_ANY;
+        breq.exact = 0;
+        vsl_can_buckets_result bres{};
+        CHECK_EQ(vsl_can_log_reader_buckets(ca, &breq, &bres), VSL_CAN_LOG_OK);
+        CHECK_EQ(bres.approximate, 1u);
+        CHECK_EQ(bres.complete, 1u);
+        CHECK_EQ(bres.bucket_count, 10u);
+        std::uint64_t sum = 0;
+        for (size_t i = 0; i < bres.bucket_count; ++i)
+        {
+            sum += bres.buckets[i].count;
+        }
+        CHECK_EQ(sum, 3000u);
+        CHECK_EQ(bres.range_from_ns, 500'000LL);
+        CHECK_EQ(bres.range_to_ns, 3'000'000'000LL);
+        vsl_can_log_buckets_result_free(&bres);
+    }
+    {
+        // Exact bounded at 256 chunks -> complete=0 with cursor_seq, then resume with after_seq!
+        vsl_can_buckets_request breq{};
+        breq.bucket_count = 10;
+        breq.extended = -1;
+        breq.rtr = -1;
+        breq.fd = -1;
+        breq.da_kind = VSL_CAN_DA_KIND_ANY;
+        breq.exact = 1;
+        breq.scan_limit_chunks = 0; // bounded default = 256
+        breq.allow_unbounded = 0;
+        vsl_can_buckets_result b1{};
+        CHECK_EQ(vsl_can_log_reader_buckets(ca, &breq, &b1), VSL_CAN_LOG_OK);
+        CHECK_EQ(b1.approximate, 0u);
+        CHECK_EQ(b1.complete, 0u);
+        CHECK_EQ(b1.has_cursor_seq, 1u);
+        CHECK_EQ(b1.scanned_chunks, 256u);
+        std::uint64_t sum1 = 0;
+        for (size_t i = 0; i < b1.bucket_count; ++i)
+        {
+            sum1 += b1.buckets[i].count;
+        }
+        const std::uint64_t next_after = b1.cursor_seq;
+        vsl_can_log_buckets_result_free(&b1);
+
+        breq.has_after_seq = 1;
+        breq.after_seq = next_after;
+        vsl_can_buckets_result b2{};
+        CHECK_EQ(vsl_can_log_reader_buckets(ca, &breq, &b2), VSL_CAN_LOG_OK);
+        CHECK_EQ(b2.complete, 1u);
+        CHECK_EQ(b2.has_cursor_seq, 0u);
+        std::uint64_t sum2 = 0;
+        for (size_t i = 0; i < b2.bucket_count; ++i)
+        {
+            sum2 += b2.buckets[i].count;
+        }
+        CHECK_EQ(sum1 + sum2, 3000u);
+        vsl_can_log_buckets_result_free(&b2);
+
+        // allow_unbounded = 1 scans all >260 chunks in one call
+        breq.has_after_seq = 0;
+        breq.after_seq = 0;
+        breq.allow_unbounded = 1;
+        vsl_can_buckets_result bunb{};
+        CHECK_EQ(vsl_can_log_reader_buckets(ca, &breq, &bunb), VSL_CAN_LOG_OK);
+        CHECK_EQ(bunb.complete, 1u);
+        std::uint64_t sum_unb = 0;
+        for (size_t i = 0; i < bunb.bucket_count; ++i)
+        {
+            sum_unb += bunb.buckets[i].count;
+        }
+        CHECK_EQ(sum_unb, 3000u);
+        vsl_can_log_buckets_result_free(&bunb);
+    }
+    {
+        // force_empty = 1 returns bucket_count zero-count buckets with approximate=0, complete=1
+        vsl_can_buckets_request breq{};
+        breq.bucket_count = 7;
+        breq.extended = -1;
+        breq.rtr = -1;
+        breq.fd = -1;
+        breq.da_kind = VSL_CAN_DA_KIND_ANY;
+        breq.force_empty = 1;
+        vsl_can_buckets_result bres{};
+        CHECK_EQ(vsl_can_log_reader_buckets(ca, &breq, &bres), VSL_CAN_LOG_OK);
+        CHECK_EQ(bres.approximate, 0u);
+        CHECK_EQ(bres.complete, 1u);
+        CHECK_EQ(bres.bucket_count, 7u);
+        CHECK_EQ(bres.scanned_chunks, 0u);
+        for (size_t i = 0; i < bres.bucket_count; ++i)
+        {
+            CHECK_EQ(bres.buckets[i].count, 0u);
+            CHECK_EQ(bres.buckets[i].first_seq, 0u);
+            CHECK_EQ(bres.buckets[i].last_seq, 0u);
+        }
+        vsl_can_log_buckets_result_free(&bres);
+
+        // range_from > range_to returns 0 buckets
+        breq.force_empty = 0;
+        breq.has_from_ns = 1;
+        breq.from_ns = 9'000'000'000LL;
+        vsl_can_buckets_result bempty{};
+        CHECK_EQ(vsl_can_log_reader_buckets(ca, &breq, &bempty), VSL_CAN_LOG_OK);
+        CHECK_EQ(bempty.bucket_count, 0u);
+        CHECK_EQ(bempty.range_from_ns, 9'000'000'000LL);
+        CHECK_EQ(bempty.range_to_ns, 3'000'000'000LL);
+        vsl_can_log_buckets_result_free(&bempty);
+    }
+
+    // 4. Stats exact parity with CanLogFileReader::stats()
+    {
+        const CanStatsResult cpp_st = cpp_a.stats();
+        vsl_can_stats_result c_st{};
+        CHECK_EQ(vsl_can_log_reader_stats(ca, &c_st), VSL_CAN_LOG_OK);
+        CHECK_EQ(c_st.complete != 0, cpp_st.complete);
+        CHECK_EQ(c_st.scanned_frames, cpp_st.scanned_frames);
+        CHECK_EQ(c_st.scanned_chunks, cpp_st.scanned_chunks);
+        CHECK_EQ(c_st.by_network_count, cpp_st.by_network.size());
+        for (size_t i = 0; i < cpp_st.by_network.size(); ++i)
+        {
+            CHECK(std::string(c_st.by_network_names[i]) == cpp_st.by_network[i].first);
+            CHECK_EQ(c_st.by_network_counts[i], cpp_st.by_network[i].second);
+        }
+        CHECK_EQ(c_st.by_id_count, cpp_st.by_id.size());
+        for (size_t i = 0; i < cpp_st.by_id.size(); ++i)
+        {
+            CHECK(std::string(c_st.by_id[i].network) == cpp_st.by_id[i].network);
+            CHECK_EQ(c_st.by_id[i].id, cpp_st.by_id[i].id);
+            CHECK_EQ(c_st.by_id[i].extended != 0, cpp_st.by_id[i].extended);
+            CHECK_EQ(c_st.by_id[i].count, cpp_st.by_id[i].count);
+            CHECK_EQ(c_st.by_id[i].first_at_ns, cpp_st.by_id[i].first_at_ns);
+            CHECK_EQ(c_st.by_id[i].last_at_ns, cpp_st.by_id[i].last_at_ns);
+        }
+        CHECK_EQ(c_st.by_pgn_count, cpp_st.by_pgn.size());
+        for (size_t i = 0; i < cpp_st.by_pgn.size(); ++i)
+        {
+            CHECK(std::string(c_st.by_pgn[i].network) == cpp_st.by_pgn[i].network);
+            CHECK_EQ(c_st.by_pgn[i].pgn, cpp_st.by_pgn[i].pgn);
+            CHECK_EQ(c_st.by_pgn[i].count, cpp_st.by_pgn[i].count);
+            CHECK_EQ(c_st.by_pgn[i].source_count, cpp_st.by_pgn[i].sources.size());
+            for (size_t s = 0; s < cpp_st.by_pgn[i].sources.size(); ++s)
+            {
+                CHECK_EQ(c_st.by_pgn[i].sources[s], cpp_st.by_pgn[i].sources[s]);
+            }
+        }
+        vsl_can_log_stats_result_free(&c_st);
+    }
+
+    // 5. Diff: self-diff (same handle!), diverging with same-ts dupes & max_diffs=0, from_ns > to_ns
+    {
+        vsl_can_diff_request dreq{};
+        dreq.max_diffs = 20;
+        vsl_can_diff_result dself{};
+        CHECK_EQ(vsl_can_log_diff(ca, ca, &dreq, &dself), VSL_CAN_LOG_OK);
+        CHECK_EQ(dself.identical, 1u);
+        CHECK_EQ(dself.total_before, 0u);
+        CHECK_EQ(dself.total_after, 0u);
+        CHECK_EQ(dself.fast_skipped_chunks, cpp_a.chunks().size());
+        CHECK_EQ(dself.scanned_chunks_before, 0u);
+        CHECK_EQ(dself.scanned_chunks_after, 0u);
+        vsl_can_log_diff_result_free(&dself);
+
+        // Diverging a vs b: 1 dropped same-ts frame (only_before) + 2 mutated frames (both sides) -> 3 before, 2 after
+        vsl_can_diff_result ddiv{};
+        CHECK_EQ(vsl_can_log_diff(ca, cb, &dreq, &ddiv), VSL_CAN_LOG_OK);
+        CHECK_EQ(ddiv.identical, 0u);
+        CHECK_EQ(ddiv.total_before, 3u);
+        CHECK_EQ(ddiv.total_after, 2u);
+        CHECK_EQ(ddiv.only_before_count, 3u);
+        CHECK_EQ(ddiv.only_after_count, 2u);
+        CHECK_EQ(ddiv.only_before[0].at_ns, 500'000LL);
+        vsl_can_log_diff_result_free(&ddiv);
+
+        // max_diffs == 0 preserves exact totals and identical == 0 with 0 returned items
+        dreq.max_diffs = 0;
+        vsl_can_diff_result dzero{};
+        CHECK_EQ(vsl_can_log_diff(ca, cb, &dreq, &dzero), VSL_CAN_LOG_OK);
+        CHECK_EQ(dzero.identical, 0u);
+        CHECK_EQ(dzero.total_before, 3u);
+        CHECK_EQ(dzero.total_after, 2u);
+        CHECK_EQ(dzero.only_before_count, 0u);
+        CHECK_EQ(dzero.only_after_count, 0u);
+        vsl_can_log_diff_result_free(&dzero);
+
+        // from_ns > to_ns -> identical == 1, 0 totals
+        dreq.max_diffs = 20;
+        dreq.has_from_ns = 1;
+        dreq.has_to_ns = 1;
+        dreq.from_ns = 2'000'000LL;
+        dreq.to_ns = 1'000'000LL;
+        vsl_can_diff_result dinv{};
+        CHECK_EQ(vsl_can_log_diff(ca, cb, &dreq, &dinv), VSL_CAN_LOG_OK);
+        CHECK_EQ(dinv.identical, 1u);
+        CHECK_EQ(dinv.total_before, 0u);
+        CHECK_EQ(dinv.total_after, 0u);
+        vsl_can_log_diff_result_free(&dinv);
+    }
+
+    // 6. One-sided eviction forces identical == 0 with asymmetric requested_evicted flags
+    {
+        CanRingOptions tiny;
+        tiny.max_bytes = 1024;
+        tiny.chunk_target_bytes = 256;
+        CanRingLog ev_ring({"CAN0"}, tiny);
+        for (std::size_t i = 0; i < 200; ++i)
+        {
+            const std::array<std::uint8_t, 8> d{static_cast<std::uint8_t>(i & 0xFFu), 1, 2, 3, 4, 5, 6, 7};
+            ev_ring.append(from_ns(static_cast<std::int64_t>((i + 1) * 1'000'000LL)), 0, 0x100, false, false, false, 8, d);
+        }
+        ev_ring.close();
+        const fs::path path_ev = tmp.dir / "ev.canlog";
+        CHECK(ev_ring.write_file(path_ev).empty());
+
+        vsl_can_log_reader* cev = nullptr;
+        CHECK_EQ(vsl_can_log_reader_create(&cev), VSL_CAN_LOG_OK);
+        const std::string utf8_ev = path_to_utf8(path_ev);
+        CHECK_EQ(vsl_can_log_reader_open(cev, utf8_ev.c_str()), VSL_CAN_LOG_OK);
+
+        vsl_can_diff_request dreq{};
+        dreq.max_diffs = 5;
+        vsl_can_diff_result dev{};
+        CHECK_EQ(vsl_can_log_diff(ca, cev, &dreq, &dev), VSL_CAN_LOG_OK);
+        CHECK_EQ(dev.identical, 0u);
+        CHECK_EQ(dev.requested_evicted_before, 0u);
+        CHECK_EQ(dev.requested_evicted_after, 1u);
+        vsl_can_log_diff_result_free(&dev);
+        vsl_can_log_reader_destroy(cev);
+    }
+
+    // 7. Corrupt mid-chunk framing in run_buckets_engine throws in C++ and returns ERR_CORRUPT in C ABI
+    {
+        const fs::path bad_rec_path = tmp.dir / "bad_buckets_record.canlog";
+        std::vector<std::uint8_t> bad_payload(32, 0);
+        put_i64_le(bad_payload.data() + 0, 1'000'000LL);
+        put_u32_le(bad_payload.data() + 8, 0x100u);
+        put_u16_le(bad_payload.data() + 12, 0);
+        bad_payload[14] = 8;
+        bad_payload[15] = 20; // corrupt: 16 + 20 > 32
+        const std::uint32_t crc = can_log_crc32(bad_payload);
+
+        const std::size_t chunk_off = 72;
+        const std::size_t index_off = chunk_off + kCanLogChunkHeaderBytes + bad_payload.size();
+        const std::size_t drop_off = index_off + kCanLogChunkHeaderBytes;
+        const std::size_t footer_off = drop_off + kCanLogDropEntryBytes;
+        std::vector<std::uint8_t> file_bytes(footer_off + kCanLogFileFooterBytes, 0);
+        std::memcpy(file_bytes.data() + 0, kCanLogFileMagic.data(), 8);
+        put_u16_le(file_bytes.data() + 8, kCanLogFormatVersion);
+        put_u16_le(file_bytes.data() + 10, static_cast<std::uint16_t>(kCanLogFileHeaderBytes));
+        put_u32_le(file_bytes.data() + 12, kCanLogFileFlagLittleEndian);
+        put_u64_le(file_bytes.data() + 16, kDefaultCanMaxBytes);
+        put_u32_le(file_bytes.data() + 24, kDefaultCanChunkTargetBytes);
+        put_u32_le(file_bytes.data() + 28, 1);
+        put_u64_le(file_bytes.data() + 32, 64);
+        put_u64_le(file_bytes.data() + 40, chunk_off);
+        put_u16_le(file_bytes.data() + 64, 4);
+        std::memcpy(file_bytes.data() + 66, "CAN0", 4);
+
+        std::uint8_t* ch = file_bytes.data() + chunk_off;
+        std::memcpy(ch + 0, kCanLogChunkMagic.data(), 4);
+        ch[4] = kCanLogCodecNone;
+        ch[5] = kCanChunkFlagHasStd;
+        put_u64_le(ch + 8, 1);
+        put_u32_le(ch + 16, 2);
+        put_u32_le(ch + 20, static_cast<std::uint32_t>(bad_payload.size()));
+        put_u32_le(ch + 24, static_cast<std::uint32_t>(bad_payload.size()));
+        put_u32_le(ch + 28, crc);
+        put_i64_le(ch + 32, 1'000'000LL);
+        put_i64_le(ch + 40, 10'000'000LL); // spans [1ms, 10ms] so [2ms, 8ms] straddles boundary chunk!
+        put_u64_le(ch + 48, 1ULL);
+        put_u64_le(ch + 56, chunk_off);
+        std::memcpy(ch + kCanLogChunkHeaderBytes, bad_payload.data(), bad_payload.size());
+        std::memcpy(file_bytes.data() + index_off, ch, kCanLogChunkHeaderBytes);
+        std::uint8_t* dt = file_bytes.data() + drop_off;
+        put_u64_le(dt + 0, 2);
+        put_i64_le(dt + 24, -1);
+        put_i64_le(dt + 32, -1);
+        std::uint8_t* ft = file_bytes.data() + footer_off;
+        put_u64_le(ft + 0, index_off);
+        put_u64_le(ft + 8, drop_off);
+        put_u32_le(ft + 16, 1);
+        put_u32_le(ft + 20, kCanLogFooterFlagCleanClose);
+        put_u64_le(ft + 24, 2);
+        put_u64_le(ft + 32, 2);
+        put_u64_le(ft + 40, 1);
+        put_u64_le(ft + 48, 2);
+        std::memcpy(ft + 56, kCanLogFooterMagic.data(), 8);
+
+        std::ofstream out(bad_rec_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(file_bytes.data()), static_cast<std::streamsize>(file_bytes.size()));
+        out.close();
+
+        vsl_can_log_reader* bad_r = nullptr;
+        CHECK_EQ(vsl_can_log_reader_create(&bad_r), VSL_CAN_LOG_OK);
+        const std::string utf8_bad = path_to_utf8(bad_rec_path);
+        CHECK_EQ(vsl_can_log_reader_open(bad_r, utf8_bad.c_str()), VSL_CAN_LOG_OK);
+
+        // Exact path hits corrupt record -> ERR_CORRUPT
+        vsl_can_buckets_request breq{};
+        breq.bucket_count = 4;
+        breq.extended = -1;
+        breq.rtr = -1;
+        breq.fd = -1;
+        breq.da_kind = VSL_CAN_DA_KIND_ANY;
+        breq.exact = 1;
+        vsl_can_buckets_result bres{};
+        CHECK_EQ(vsl_can_log_reader_buckets(bad_r, &breq, &bres), VSL_CAN_LOG_ERR_CORRUPT);
+
+        // Approximate straddling boundary chunk path hits corrupt record -> ERR_CORRUPT
+        breq.exact = 0;
+        breq.has_from_ns = 1;
+        breq.from_ns = 2'000'000LL;
+        breq.has_to_ns = 1;
+        breq.to_ns = 8'000'000LL;
+        CHECK_EQ(vsl_can_log_reader_buckets(bad_r, &breq, &bres), VSL_CAN_LOG_ERR_CORRUPT);
+
+        vsl_can_log_reader_destroy(bad_r);
+    }
+
+    // 8. Concurrent diff(a,b), diff(b,a), diff(a,a), buckets, stats, and close() under TSan (zero ABBA deadlocks)
+    {
+        std::atomic<bool> failed{false};
+        std::atomic<bool> start{false};
+        std::vector<std::thread> threads;
+        threads.reserve(5);
+
+        // Worker 0: diff(ca, cb)
+        threads.emplace_back([ca, cb, &start, &failed] {
+            while (!start.load(std::memory_order_acquire))
+            {
+            }
+            for (int i = 0; i < 40; ++i)
+            {
+                vsl_can_diff_request dreq{};
+                dreq.max_diffs = 10;
+                vsl_can_diff_result dres{};
+                const int32_t st = vsl_can_log_diff(ca, cb, &dreq, &dres);
+                if (st == VSL_CAN_LOG_OK)
+                {
+                    if (dres.total_before != 3u || dres.total_after != 2u)
+                    {
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                    vsl_can_log_diff_result_free(&dres);
+                }
+                else if (st != VSL_CAN_LOG_ERR_NOT_OPEN)
+                {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+        // Worker 1: diff(cb, ca) — opposite argument order to stress canonical lock ordering!
+        threads.emplace_back([ca, cb, &start, &failed] {
+            while (!start.load(std::memory_order_acquire))
+            {
+            }
+            for (int i = 0; i < 40; ++i)
+            {
+                vsl_can_diff_request dreq{};
+                dreq.max_diffs = 10;
+                vsl_can_diff_result dres{};
+                const int32_t st = vsl_can_log_diff(cb, ca, &dreq, &dres);
+                if (st == VSL_CAN_LOG_OK)
+                {
+                    if (dres.total_before != 2u || dres.total_after != 3u)
+                    {
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                    vsl_can_log_diff_result_free(&dres);
+                }
+                else if (st != VSL_CAN_LOG_ERR_NOT_OPEN)
+                {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+        // Worker 2: diff(ca, ca) — self-diff racing with close(ca)!
+        threads.emplace_back([ca, &start, &failed] {
+            while (!start.load(std::memory_order_acquire))
+            {
+            }
+            for (int i = 0; i < 40; ++i)
+            {
+                vsl_can_diff_request dreq{};
+                dreq.max_diffs = 10;
+                vsl_can_diff_result dres{};
+                const int32_t st = vsl_can_log_diff(ca, ca, &dreq, &dres);
+                if (st == VSL_CAN_LOG_OK)
+                {
+                    if (dres.identical != 1u)
+                    {
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                    vsl_can_log_diff_result_free(&dres);
+                }
+                else if (st != VSL_CAN_LOG_ERR_NOT_OPEN)
+                {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+        // Worker 3: buckets + stats on cb
+        threads.emplace_back([cb, &start, &failed] {
+            while (!start.load(std::memory_order_acquire))
+            {
+            }
+            for (int i = 0; i < 20; ++i)
+            {
+                vsl_can_buckets_request breq{};
+                breq.bucket_count = 8;
+                breq.extended = -1;
+                breq.rtr = -1;
+                breq.fd = -1;
+                breq.da_kind = VSL_CAN_DA_KIND_ANY;
+                vsl_can_buckets_result bres{};
+                const int32_t bst = vsl_can_log_reader_buckets(cb, &breq, &bres);
+                if (bst == VSL_CAN_LOG_OK)
+                {
+                    vsl_can_log_buckets_result_free(&bres);
+                }
+                else if (bst != VSL_CAN_LOG_ERR_NOT_OPEN)
+                {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+
+                vsl_can_stats_result sres{};
+                const int32_t sst = vsl_can_log_reader_stats(cb, &sres);
+                if (sst == VSL_CAN_LOG_OK)
+                {
+                    if (sres.scanned_frames != 2999u)
+                    {
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                    vsl_can_log_stats_result_free(&sres);
+                }
+                else if (sst != VSL_CAN_LOG_ERR_NOT_OPEN)
+                {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+        // Worker 4: close both readers mid-flight
+        threads.emplace_back([ca, cb, &start, &failed] {
+            while (!start.load(std::memory_order_acquire))
+            {
+            }
+            for (int spin = 0; spin < 5; ++spin)
+            {
+                std::this_thread::yield();
+            }
+            if (vsl_can_log_reader_close(ca) != VSL_CAN_LOG_OK || vsl_can_log_reader_close(cb) != VSL_CAN_LOG_OK)
+            {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        });
+
+        start.store(true, std::memory_order_release);
+        for (std::thread& th : threads)
+        {
+            th.join();
+        }
+        CHECK(!failed.load());
+    }
+
+    vsl_can_log_reader_destroy(ca);
+    vsl_can_log_reader_destroy(cb);
 }

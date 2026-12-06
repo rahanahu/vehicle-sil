@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <new>
 #include <shared_mutex>
@@ -24,12 +26,25 @@ namespace {
 
 using namespace vehicle_sil::can_log;
 
+constexpr size_t aligned_struct_size(size_t raw_size, size_t align) noexcept
+{
+    return ((raw_size + align - 1u) / align) * align;
+}
+
 static_assert(sizeof(vsl_can_file_identity) == 32, "unexpected vsl_can_file_identity layout");
 static_assert(sizeof(vsl_can_chunk_meta) == 32, "unexpected vsl_can_chunk_meta layout");
 static_assert(sizeof(vsl_can_retention) == 96, "unexpected vsl_can_retention layout");
 static_assert(sizeof(vsl_can_frame_record) == 96, "unexpected vsl_can_frame_record layout");
 static_assert(sizeof(vsl_can_latest_entry) == 192, "unexpected vsl_can_latest_entry layout");
 static_assert(sizeof(vsl_can_query_request) == 10 * sizeof(void*) + 64, "unexpected vsl_can_query_request layout");
+static_assert(sizeof(vsl_can_buckets_request) == 10 * sizeof(void*) + 48, "unexpected vsl_can_buckets_request layout");
+static_assert(sizeof(vsl_can_bucket) == 40, "unexpected vsl_can_bucket layout");
+static_assert(sizeof(vsl_can_id_stats) == aligned_struct_size(sizeof(void*) + 32, alignof(vsl_can_id_stats)),
+              "unexpected vsl_can_id_stats layout");
+static_assert(sizeof(vsl_can_pgn_stats) == 2 * sizeof(void*) + 32, "unexpected vsl_can_pgn_stats layout");
+static_assert(sizeof(vsl_can_diff_request) == 32, "unexpected vsl_can_diff_request layout");
+static_assert(sizeof(vsl_can_diff_frame) == aligned_struct_size(sizeof(void*) + 80, alignof(vsl_can_diff_frame)),
+              "unexpected vsl_can_diff_frame layout");
 
 thread_local std::string g_last_error;
 
@@ -53,6 +68,10 @@ int32_t fail_with(vsl_can_log_status code, std::string_view msg) noexcept
 
 vsl_can_log_status classify_open_or_read_error(std::string_view msg) noexcept
 {
+    if (msg.starts_with("CAN log file not found"))
+    {
+        return VSL_CAN_LOG_ERR_NOT_FOUND;
+    }
     if (msg.find("CRC-32") != std::string_view::npos || msg.find("corrupt") != std::string_view::npos ||
         msg.find("invalid CAN log") != std::string_view::npos ||
         msg.find("unsupported CAN log") != std::string_view::npos ||
@@ -157,6 +176,156 @@ struct QueryOwner
     std::vector<const char*> network_ptrs;
     std::vector<vsl_can_frame_record> items;
 };
+
+struct BucketsOwner
+{
+    std::vector<vsl_can_bucket> buckets;
+};
+
+struct StatsOwner
+{
+    std::vector<std::string> network_names;
+    std::vector<vsl_can_network_summary> networks;
+    std::vector<std::string> by_network_names;
+    std::vector<const char*> by_network_name_ptrs;
+    std::vector<uint64_t> by_network_counts;
+    std::vector<std::string> id_network_names;
+    std::vector<vsl_can_id_stats> by_id;
+    std::vector<std::string> pgn_network_names;
+    std::vector<std::vector<uint8_t>> pgn_sources;
+    std::vector<vsl_can_pgn_stats> by_pgn;
+};
+
+struct DiffOwner
+{
+    std::vector<std::string> before_nets;
+    std::vector<vsl_can_diff_frame> only_before;
+    std::vector<std::string> after_nets;
+    std::vector<vsl_can_diff_frame> only_after;
+};
+
+void fill_network_summaries(const std::vector<CanNetworkSummary>& src, std::vector<std::string>& out_names,
+                            std::vector<vsl_can_network_summary>& out_networks)
+{
+    out_names.reserve(src.size());
+    out_networks.resize(src.size());
+    for (size_t i = 0; i < src.size(); ++i)
+    {
+        const CanNetworkSummary& ns = src[i];
+        out_names.push_back(ns.name);
+        vsl_can_network_summary& dst = out_networks[i];
+        std::memset(&dst, 0, sizeof(dst));
+        dst.name = out_names[i].c_str();
+        dst.total_frames = ns.total_frames;
+        dst.dropped_frames = ns.dropped_frames;
+        dst.untimed_dropped = ns.untimed_dropped;
+        if (ns.dropped_from_ns.has_value())
+        {
+            dst.dropped_from_ns = *ns.dropped_from_ns;
+            dst.has_dropped_from_ns = 1u;
+        }
+        if (ns.dropped_before_ns.has_value())
+        {
+            dst.dropped_before_ns = *ns.dropped_before_ns;
+            dst.has_dropped_before_ns = 1u;
+        }
+    }
+}
+
+void fill_diff_frames(const std::vector<CanDiffFrame>& src, std::vector<std::string>& out_nets,
+                      std::vector<vsl_can_diff_frame>& out_frames)
+{
+    out_nets.reserve(src.size());
+    out_frames.resize(src.size());
+    for (size_t i = 0; i < src.size(); ++i)
+    {
+        const CanDiffFrame& fr = src[i];
+        out_nets.push_back(fr.network);
+        vsl_can_diff_frame& dst = out_frames[i];
+        std::memset(&dst, 0, sizeof(dst));
+        dst.at_ns = fr.at_ns;
+        dst.network = out_nets[i].c_str();
+        dst.id = fr.id;
+        dst.flags = fr.flags;
+        dst.dlc = fr.dlc;
+        dst.data_len = std::min<uint8_t>(fr.data_len, 64u);
+        if (dst.data_len > 0)
+        {
+            std::memcpy(dst.data, fr.data.data(), dst.data_len);
+        }
+    }
+}
+
+int32_t populate_filter_from_c(const char* const* networks, size_t network_count, const uint32_t* can_ids,
+                               size_t can_id_count, const uint32_t* pgns, size_t pgn_count, const uint8_t* sas,
+                               size_t sa_count, const uint8_t* das, size_t da_count, int32_t da_kind, int8_t extended,
+                               int8_t rtr, int8_t fd, uint8_t has_from_ns, int64_t from_ns, uint8_t has_to_ns,
+                               int64_t to_ns, CanFilter& out_filter)
+{
+    if (da_kind != VSL_CAN_DA_KIND_ANY && da_kind != VSL_CAN_DA_KIND_SPECIFIC && da_kind != VSL_CAN_DA_KIND_GLOBAL &&
+        da_kind != VSL_CAN_DA_KIND_NONE)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "invalid filter da_kind");
+    }
+    if ((extended < -1 || extended > 1) || (rtr < -1 || rtr > 1) || (fd < -1 || fd > 1))
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "tri-state filter flags must be -1, 0, or 1");
+    }
+    if ((network_count > 0 && networks == nullptr) || (can_id_count > 0 && can_ids == nullptr) ||
+        (pgn_count > 0 && pgns == nullptr) || (sa_count > 0 && sas == nullptr) || (da_count > 0 && das == nullptr))
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "non-zero filter array count with null pointer");
+    }
+
+    out_filter.can_networks.reserve(network_count);
+    for (size_t i = 0; i < network_count; ++i)
+    {
+        if (networks[i] == nullptr)
+        {
+            return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "null network name pointer in request->networks");
+        }
+        out_filter.can_networks.emplace_back(networks[i]);
+    }
+    out_filter.can_ids.assign(can_ids, can_ids + can_id_count);
+    out_filter.pgns.assign(pgns, pgns + pgn_count);
+    out_filter.sas.assign(sas, sas + sa_count);
+    out_filter.das.assign(das, das + da_count);
+
+    if (extended >= 0)
+    {
+        out_filter.extended = (extended != 0);
+    }
+    if (rtr >= 0)
+    {
+        out_filter.rtr = (rtr != 0);
+    }
+    if (fd >= 0)
+    {
+        out_filter.fd = (fd != 0);
+    }
+    if (da_kind == VSL_CAN_DA_KIND_SPECIFIC)
+    {
+        out_filter.da_kind = CanDaKind::Specific;
+    }
+    else if (da_kind == VSL_CAN_DA_KIND_GLOBAL)
+    {
+        out_filter.da_kind = CanDaKind::Global;
+    }
+    else if (da_kind == VSL_CAN_DA_KIND_NONE)
+    {
+        out_filter.da_kind = CanDaKind::None;
+    }
+
+    if (has_from_ns != 0)
+    {
+        out_filter.from_ns = from_ns;
+    }
+    if (has_to_ns != 0)
+    {
+        out_filter.to_ns = to_ns;
+    }
+    return VSL_CAN_LOG_OK;
+}
 
 } // namespace
 
@@ -572,29 +741,7 @@ int32_t vsl_can_log_reader_summary(const vsl_can_log_reader* reader, vsl_can_sum
         CanSummaryResult sum = reader->impl.summary();
         lock.unlock();
         auto owner = std::make_unique<SummaryOwner>();
-        owner->names.reserve(sum.can_networks.size());
-        owner->networks.resize(sum.can_networks.size());
-        for (size_t i = 0; i < sum.can_networks.size(); ++i)
-        {
-            const CanNetworkSummary& ns = sum.can_networks[i];
-            owner->names.push_back(ns.name);
-            vsl_can_network_summary& dst = owner->networks[i];
-            std::memset(&dst, 0, sizeof(dst));
-            dst.name = owner->names[i].c_str();
-            dst.total_frames = ns.total_frames;
-            dst.dropped_frames = ns.dropped_frames;
-            dst.untimed_dropped = ns.untimed_dropped;
-            if (ns.dropped_from_ns.has_value())
-            {
-                dst.dropped_from_ns = *ns.dropped_from_ns;
-                dst.has_dropped_from_ns = 1u;
-            }
-            if (ns.dropped_before_ns.has_value())
-            {
-                dst.dropped_before_ns = *ns.dropped_before_ns;
-                dst.has_dropped_before_ns = 1u;
-            }
-        }
+        fill_network_summaries(sum.can_networks, owner->names, owner->networks);
         fill_retention(sum.retention, out_result->retention);
         out_result->networks = owner->networks.empty() ? nullptr : owner->networks.data();
         out_result->network_count = owner->networks.size();
@@ -741,24 +888,6 @@ int32_t vsl_can_log_reader_query(const vsl_can_log_reader* reader, const vsl_can
     {
         return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "invalid query direction");
     }
-    if (request->da_kind != VSL_CAN_DA_KIND_ANY && request->da_kind != VSL_CAN_DA_KIND_SPECIFIC &&
-        request->da_kind != VSL_CAN_DA_KIND_GLOBAL && request->da_kind != VSL_CAN_DA_KIND_NONE)
-    {
-        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "invalid query da_kind");
-    }
-    if ((request->extended < -1 || request->extended > 1) || (request->rtr < -1 || request->rtr > 1) ||
-        (request->fd < -1 || request->fd > 1))
-    {
-        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "tri-state filter flags must be -1, 0, or 1");
-    }
-    if ((request->network_count > 0 && request->networks == nullptr) ||
-        (request->can_id_count > 0 && request->can_ids == nullptr) ||
-        (request->pgn_count > 0 && request->pgns == nullptr) ||
-        (request->sa_count > 0 && request->sas == nullptr) ||
-        (request->da_count > 0 && request->das == nullptr))
-    {
-        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "non-zero filter array count with null pointer");
-    }
     if (request->has_before_seq != 0 && request->before_seq == 0)
     {
         return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "before_seq must be >= 1");
@@ -773,52 +902,14 @@ int32_t vsl_can_log_reader_query(const vsl_can_log_reader* reader, const vsl_can
         CanQueryRequest cpp_req{};
         cpp_req.direction =
             request->direction == VSL_CAN_DIRECTION_BACKWARD ? CanScanDirection::Backward : CanScanDirection::Forward;
-        cpp_req.filter.can_networks.reserve(request->network_count);
-        for (size_t i = 0; i < request->network_count; ++i)
+        const int32_t flt_status = populate_filter_from_c(
+            request->networks, request->network_count, request->can_ids, request->can_id_count, request->pgns,
+            request->pgn_count, request->sas, request->sa_count, request->das, request->da_count, request->da_kind,
+            request->extended, request->rtr, request->fd, request->has_from_ns, request->from_ns, request->has_to_ns,
+            request->to_ns, cpp_req.filter);
+        if (flt_status != VSL_CAN_LOG_OK)
         {
-            if (request->networks[i] == nullptr)
-            {
-                return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "null network name pointer in request->networks");
-            }
-            cpp_req.filter.can_networks.emplace_back(request->networks[i]);
-        }
-        cpp_req.filter.can_ids.assign(request->can_ids, request->can_ids + request->can_id_count);
-        cpp_req.filter.pgns.assign(request->pgns, request->pgns + request->pgn_count);
-        cpp_req.filter.sas.assign(request->sas, request->sas + request->sa_count);
-        cpp_req.filter.das.assign(request->das, request->das + request->da_count);
-
-        if (request->extended >= 0)
-        {
-            cpp_req.filter.extended = (request->extended != 0);
-        }
-        if (request->rtr >= 0)
-        {
-            cpp_req.filter.rtr = (request->rtr != 0);
-        }
-        if (request->fd >= 0)
-        {
-            cpp_req.filter.fd = (request->fd != 0);
-        }
-        if (request->da_kind == VSL_CAN_DA_KIND_SPECIFIC)
-        {
-            cpp_req.filter.da_kind = CanDaKind::Specific;
-        }
-        else if (request->da_kind == VSL_CAN_DA_KIND_GLOBAL)
-        {
-            cpp_req.filter.da_kind = CanDaKind::Global;
-        }
-        else if (request->da_kind == VSL_CAN_DA_KIND_NONE)
-        {
-            cpp_req.filter.da_kind = CanDaKind::None;
-        }
-
-        if (request->has_from_ns != 0)
-        {
-            cpp_req.filter.from_ns = request->from_ns;
-        }
-        if (request->has_to_ns != 0)
-        {
-            cpp_req.filter.to_ns = request->to_ns;
+            return flt_status;
         }
         if (request->has_after_seq != 0)
         {
@@ -899,6 +990,335 @@ void vsl_can_log_query_result_free(vsl_can_query_result* result)
         return;
     }
     delete static_cast<QueryOwner*>(result->_owner);
+    std::memset(result, 0, sizeof(*result));
+}
+
+int32_t vsl_can_log_reader_buckets(const vsl_can_log_reader* reader, const vsl_can_buckets_request* request,
+                                   vsl_can_buckets_result* out_result)
+{
+    clear_error();
+    if (reader == nullptr || request == nullptr || out_result == nullptr)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "reader, request, or out_result is null");
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    if (request->bucket_count < 1u || request->bucket_count > kMaxCanBucketCount)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "bucket_count must be in 1..500");
+    }
+
+    try
+    {
+        CanBucketsRequest cpp_req{};
+        const int32_t flt_status = populate_filter_from_c(
+            request->networks, request->network_count, request->can_ids, request->can_id_count, request->pgns,
+            request->pgn_count, request->sas, request->sa_count, request->das, request->da_count, request->da_kind,
+            request->extended, request->rtr, request->fd, request->has_from_ns, request->from_ns, request->has_to_ns,
+            request->to_ns, cpp_req.filter);
+        if (flt_status != VSL_CAN_LOG_OK)
+        {
+            return flt_status;
+        }
+        cpp_req.from_ns = cpp_req.filter.from_ns;
+        cpp_req.to_ns = cpp_req.filter.to_ns;
+        if (request->has_after_seq != 0)
+        {
+            cpp_req.after_seq = request->after_seq;
+        }
+        cpp_req.bucket_count = request->bucket_count;
+        cpp_req.scan_limit_chunks = request->scan_limit_chunks;
+        cpp_req.exact = (request->exact != 0);
+        cpp_req.force_empty = (request->force_empty != 0);
+        cpp_req.allow_unbounded = (request->allow_unbounded != 0);
+
+        std::shared_lock lock(reader->mutex);
+        if (!reader->impl.is_open())
+        {
+            return fail_with(VSL_CAN_LOG_ERR_NOT_OPEN, "CAN log reader is closed");
+        }
+        CanBucketsResult res = reader->impl.buckets(cpp_req);
+        lock.unlock();
+
+        int64_t range_from_ns = 0;
+        int64_t range_to_ns = 0;
+        if (!res.buckets.empty())
+        {
+            range_from_ns = res.buckets.front().from_ns;
+            range_to_ns = res.buckets.back().to_ns;
+        }
+        else
+        {
+            range_from_ns = cpp_req.from_ns.value_or(res.retention.oldest_at_ns.value_or(0));
+            range_to_ns = cpp_req.to_ns.value_or(res.retention.latest_at_ns.value_or(range_from_ns));
+        }
+
+        auto owner = std::make_unique<BucketsOwner>();
+        owner->buckets.resize(res.buckets.size());
+        for (size_t i = 0; i < res.buckets.size(); ++i)
+        {
+            const CanBucket& src = res.buckets[i];
+            vsl_can_bucket& dst = owner->buckets[i];
+            dst.from_ns = src.from_ns;
+            dst.to_ns = src.to_ns;
+            dst.count = src.count;
+            dst.first_seq = src.first_seq;
+            dst.last_seq = src.last_seq;
+        }
+
+        fill_retention(res.retention, out_result->retention);
+        out_result->range_from_ns = range_from_ns;
+        out_result->range_to_ns = range_to_ns;
+        out_result->buckets = owner->buckets.empty() ? nullptr : owner->buckets.data();
+        out_result->bucket_count = owner->buckets.size();
+        if (res.cursor_seq.has_value())
+        {
+            out_result->cursor_seq = *res.cursor_seq;
+            out_result->has_cursor_seq = 1u;
+        }
+        out_result->scanned_chunks = res.scanned_chunks;
+        out_result->skipped_chunks = res.skipped_chunks;
+        out_result->approximate = res.approximate ? 1u : 0u;
+        out_result->complete = res.complete ? 1u : 0u;
+        out_result->_owner = owner.release();
+        return VSL_CAN_LOG_OK;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_OOM, "out of memory in vsl_can_log_reader_buckets");
+    }
+    catch (const std::runtime_error& e)
+    {
+        return fail_with(classify_open_or_read_error(e.what()), e.what());
+    }
+    catch (const std::exception& e)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, e.what());
+    }
+    catch (...)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, "unexpected error in vsl_can_log_reader_buckets");
+    }
+}
+
+void vsl_can_log_buckets_result_free(vsl_can_buckets_result* result)
+{
+    if (result == nullptr)
+    {
+        return;
+    }
+    delete static_cast<BucketsOwner*>(result->_owner);
+    std::memset(result, 0, sizeof(*result));
+}
+
+int32_t vsl_can_log_reader_stats(const vsl_can_log_reader* reader, vsl_can_stats_result* out_result)
+{
+    clear_error();
+    if (reader == nullptr || out_result == nullptr)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "reader or out_result is null");
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    try
+    {
+        std::shared_lock lock(reader->mutex);
+        if (!reader->impl.is_open())
+        {
+            return fail_with(VSL_CAN_LOG_ERR_NOT_OPEN, "CAN log reader is closed");
+        }
+        CanStatsResult res = reader->impl.stats();
+        lock.unlock();
+
+        auto owner = std::make_unique<StatsOwner>();
+        fill_network_summaries(res.can_networks, owner->network_names, owner->networks);
+
+        owner->by_network_names.reserve(res.by_network.size());
+        owner->by_network_name_ptrs.reserve(res.by_network.size());
+        owner->by_network_counts.reserve(res.by_network.size());
+        for (const auto& [name, count] : res.by_network)
+        {
+            owner->by_network_names.push_back(name);
+            owner->by_network_name_ptrs.push_back(owner->by_network_names.back().c_str());
+            owner->by_network_counts.push_back(count);
+        }
+
+        owner->id_network_names.reserve(res.by_id.size());
+        owner->by_id.resize(res.by_id.size());
+        for (size_t i = 0; i < res.by_id.size(); ++i)
+        {
+            const CanIdStats& src = res.by_id[i];
+            owner->id_network_names.push_back(src.network);
+            vsl_can_id_stats& dst = owner->by_id[i];
+            std::memset(&dst, 0, sizeof(dst));
+            dst.network = owner->id_network_names[i].c_str();
+            dst.count = src.count;
+            dst.first_at_ns = src.first_at_ns;
+            dst.last_at_ns = src.last_at_ns;
+            dst.id = src.id;
+            dst.extended = src.extended ? 1u : 0u;
+        }
+
+        owner->pgn_network_names.reserve(res.by_pgn.size());
+        owner->pgn_sources.reserve(res.by_pgn.size());
+        owner->by_pgn.resize(res.by_pgn.size());
+        for (size_t i = 0; i < res.by_pgn.size(); ++i)
+        {
+            const CanPgnStats& src = res.by_pgn[i];
+            owner->pgn_network_names.push_back(src.network);
+            owner->pgn_sources.push_back(src.sources);
+            vsl_can_pgn_stats& dst = owner->by_pgn[i];
+            std::memset(&dst, 0, sizeof(dst));
+            dst.network = owner->pgn_network_names[i].c_str();
+            dst.sources = owner->pgn_sources[i].empty() ? nullptr : owner->pgn_sources[i].data();
+            dst.source_count = static_cast<uint32_t>(owner->pgn_sources[i].size());
+            dst.count = src.count;
+            dst.first_at_ns = src.first_at_ns;
+            dst.last_at_ns = src.last_at_ns;
+            dst.pgn = src.pgn;
+        }
+
+        fill_retention(res.retention, out_result->retention);
+        out_result->networks = owner->networks.empty() ? nullptr : owner->networks.data();
+        out_result->network_count = owner->networks.size();
+        out_result->by_network_names =
+            owner->by_network_name_ptrs.empty() ? nullptr : owner->by_network_name_ptrs.data();
+        out_result->by_network_counts = owner->by_network_counts.empty() ? nullptr : owner->by_network_counts.data();
+        out_result->by_network_count = owner->by_network_counts.size();
+        out_result->by_id = owner->by_id.empty() ? nullptr : owner->by_id.data();
+        out_result->by_id_count = owner->by_id.size();
+        out_result->by_pgn = owner->by_pgn.empty() ? nullptr : owner->by_pgn.data();
+        out_result->by_pgn_count = owner->by_pgn.size();
+        out_result->scanned_frames = res.scanned_frames;
+        out_result->scanned_chunks = res.scanned_chunks;
+        out_result->complete = res.complete ? 1u : 0u;
+        out_result->_owner = owner.release();
+        return VSL_CAN_LOG_OK;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_OOM, "out of memory in vsl_can_log_reader_stats");
+    }
+    catch (const std::runtime_error& e)
+    {
+        return fail_with(classify_open_or_read_error(e.what()), e.what());
+    }
+    catch (const std::exception& e)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, e.what());
+    }
+    catch (...)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, "unexpected error in vsl_can_log_reader_stats");
+    }
+}
+
+void vsl_can_log_stats_result_free(vsl_can_stats_result* result)
+{
+    if (result == nullptr)
+    {
+        return;
+    }
+    delete static_cast<StatsOwner*>(result->_owner);
+    std::memset(result, 0, sizeof(*result));
+}
+
+int32_t vsl_can_log_diff(const vsl_can_log_reader* before, const vsl_can_log_reader* after,
+                         const vsl_can_diff_request* request, vsl_can_diff_result* out_result)
+{
+    clear_error();
+    if (before == nullptr || after == nullptr || request == nullptr || out_result == nullptr)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INVALID_ARG, "before, after, request, or out_result is null");
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    try
+    {
+        CanDiffOptions opts{};
+        if (request->has_from_ns != 0)
+        {
+            opts.from_ns = request->from_ns;
+        }
+        if (request->has_to_ns != 0)
+        {
+            opts.to_ns = request->to_ns;
+        }
+        opts.max_diffs =
+            static_cast<size_t>(std::min<uint64_t>(request->max_diffs, std::numeric_limits<size_t>::max()));
+
+        std::shared_lock<std::shared_mutex> lock_first;
+        std::shared_lock<std::shared_mutex> lock_second;
+        if (before == after)
+        {
+            lock_first = std::shared_lock(before->mutex);
+        }
+        else if (std::less<const vsl_can_log_reader*>{}(before, after))
+        {
+            lock_first = std::shared_lock(before->mutex);
+            lock_second = std::shared_lock(after->mutex);
+        }
+        else
+        {
+            lock_first = std::shared_lock(after->mutex);
+            lock_second = std::shared_lock(before->mutex);
+        }
+
+        if (!before->impl.is_open() || !after->impl.is_open())
+        {
+            return fail_with(VSL_CAN_LOG_ERR_NOT_OPEN, "CAN log reader is closed");
+        }
+        CanDiffResult res = diff_can_logs(before->impl, after->impl, opts);
+        if (lock_second.owns_lock())
+        {
+            lock_second.unlock();
+        }
+        lock_first.unlock();
+
+        auto owner = std::make_unique<DiffOwner>();
+        fill_diff_frames(res.only_before, owner->before_nets, owner->only_before);
+        fill_diff_frames(res.only_after, owner->after_nets, owner->only_after);
+
+        out_result->only_before = owner->only_before.empty() ? nullptr : owner->only_before.data();
+        out_result->only_before_count = owner->only_before.size();
+        out_result->only_after = owner->only_after.empty() ? nullptr : owner->only_after.data();
+        out_result->only_after_count = owner->only_after.size();
+        out_result->total_before = res.total_before;
+        out_result->total_after = res.total_after;
+        out_result->fast_skipped_chunks = res.fast_skipped_chunks;
+        out_result->scanned_chunks_before = res.scanned_chunks_before;
+        out_result->scanned_chunks_after = res.scanned_chunks_after;
+        out_result->identical = res.identical ? 1u : 0u;
+        out_result->requested_evicted_before = res.requested_evicted_before ? 1u : 0u;
+        out_result->requested_evicted_after = res.requested_evicted_after ? 1u : 0u;
+        out_result->_owner = owner.release();
+        return VSL_CAN_LOG_OK;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_OOM, "out of memory in vsl_can_log_diff");
+    }
+    catch (const std::runtime_error& e)
+    {
+        return fail_with(classify_open_or_read_error(e.what()), e.what());
+    }
+    catch (const std::exception& e)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, e.what());
+    }
+    catch (...)
+    {
+        return fail_with(VSL_CAN_LOG_ERR_INTERNAL, "unexpected error in vsl_can_log_diff");
+    }
+}
+
+void vsl_can_log_diff_result_free(vsl_can_diff_result* result)
+{
+    if (result == nullptr)
+    {
+        return;
+    }
+    delete static_cast<DiffOwner*>(result->_owner);
     std::memset(result, 0, sizeof(*result));
 }
 

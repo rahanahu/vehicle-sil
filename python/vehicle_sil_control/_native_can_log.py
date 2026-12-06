@@ -2,7 +2,8 @@
 """Lazy ``ctypes`` binding for the private ``vehicle_sil_can_log_c`` shared library.
 
 Imported ONLY on demand when ``CanLogReader`` executes native ``.canlog`` operations
-(``query()`` / ``latest()`` / ``query_native()``) — never at ``import vehicle_sil_control``,
+(``summary()`` / ``query()`` / ``buckets()`` / ``latest()`` / ``stats()`` / ``diff_can_logs()`` /
+``query_native()``) — never at ``import vehicle_sil_control``,
 ``import vehicle_sil_control.can_log``, ``import vehicle_sil_control.timeline``, or
 ``Timeline.load()``, so JSON-only ``Timeline`` workflows run under ``python -S``
 without gRPC and without a compiled native library.
@@ -26,7 +27,7 @@ elif sys.platform == "darwin":
 else:
     NATIVE_LIB_FILENAME = "libvehicle_sil_can_log_c.so"
 
-VSL_CAN_LOG_C_ABI_VERSION = 2
+VSL_CAN_LOG_C_ABI_VERSION = 3
 
 VSL_CAN_LOG_OK = 0
 VSL_CAN_LOG_ERR_INVALID_ARG = 1
@@ -35,6 +36,7 @@ VSL_CAN_LOG_ERR_IO = 3
 VSL_CAN_LOG_ERR_CORRUPT = 4
 VSL_CAN_LOG_ERR_OOM = 5
 VSL_CAN_LOG_ERR_INTERNAL = 6
+VSL_CAN_LOG_ERR_NOT_FOUND = 7
 
 VSL_CAN_FRAME_FLAG_EXTENDED = 1 << 0
 VSL_CAN_FRAME_FLAG_RTR = 1 << 1
@@ -231,8 +233,156 @@ class _VslCanQueryResult(ctypes.Structure):
     ]
 
 
+class _VslCanBucketsRequest(ctypes.Structure):
+    _fields_ = [
+        ("networks", ctypes.POINTER(ctypes.c_char_p)),
+        ("network_count", ctypes.c_size_t),
+        ("can_ids", ctypes.POINTER(ctypes.c_uint32)),
+        ("can_id_count", ctypes.c_size_t),
+        ("pgns", ctypes.POINTER(ctypes.c_uint32)),
+        ("pgn_count", ctypes.c_size_t),
+        ("sas", ctypes.POINTER(ctypes.c_uint8)),
+        ("sa_count", ctypes.c_size_t),
+        ("das", ctypes.POINTER(ctypes.c_uint8)),
+        ("da_count", ctypes.c_size_t),
+        ("from_ns", ctypes.c_int64),
+        ("to_ns", ctypes.c_int64),
+        ("after_seq", ctypes.c_uint64),
+        ("bucket_count", ctypes.c_uint32),
+        ("scan_limit_chunks", ctypes.c_uint32),
+        ("da_kind", ctypes.c_int32),
+        ("extended", ctypes.c_int8),
+        ("rtr", ctypes.c_int8),
+        ("fd", ctypes.c_int8),
+        ("has_from_ns", ctypes.c_uint8),
+        ("has_to_ns", ctypes.c_uint8),
+        ("has_after_seq", ctypes.c_uint8),
+        ("exact", ctypes.c_uint8),
+        ("force_empty", ctypes.c_uint8),
+        ("allow_unbounded", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 3),
+    ]
+
+
+class _VslCanBucket(ctypes.Structure):
+    _fields_ = [
+        ("from_ns", ctypes.c_int64),
+        ("to_ns", ctypes.c_int64),
+        ("count", ctypes.c_uint64),
+        ("first_seq", ctypes.c_uint64),
+        ("last_seq", ctypes.c_uint64),
+    ]
+
+
+class _VslCanBucketsResult(ctypes.Structure):
+    _fields_ = [
+        ("retention", _VslCanRetention),
+        ("range_from_ns", ctypes.c_int64),
+        ("range_to_ns", ctypes.c_int64),
+        ("buckets", ctypes.POINTER(_VslCanBucket)),
+        ("bucket_count", ctypes.c_size_t),
+        ("cursor_seq", ctypes.c_uint64),
+        ("scanned_chunks", ctypes.c_uint32),
+        ("skipped_chunks", ctypes.c_uint32),
+        ("approximate", ctypes.c_uint8),
+        ("complete", ctypes.c_uint8),
+        ("has_cursor_seq", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 5),
+        ("_owner", ctypes.c_void_p),
+    ]
+
+
+class _VslCanIdStats(ctypes.Structure):
+    _fields_ = [
+        ("count", ctypes.c_uint64),
+        ("first_at_ns", ctypes.c_int64),
+        ("last_at_ns", ctypes.c_int64),
+        ("network", ctypes.c_char_p),
+        ("id", ctypes.c_uint32),
+        ("extended", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 3),
+    ]
+
+
+class _VslCanPgnStats(ctypes.Structure):
+    _fields_ = [
+        ("network", ctypes.c_char_p),
+        ("sources", ctypes.POINTER(ctypes.c_uint8)),
+        ("count", ctypes.c_uint64),
+        ("first_at_ns", ctypes.c_int64),
+        ("last_at_ns", ctypes.c_int64),
+        ("pgn", ctypes.c_uint32),
+        ("source_count", ctypes.c_uint32),
+    ]
+
+
+class _VslCanStatsResult(ctypes.Structure):
+    _fields_ = [
+        ("retention", _VslCanRetention),
+        ("networks", ctypes.POINTER(_VslCanNetworkSummary)),
+        ("network_count", ctypes.c_size_t),
+        ("by_network_names", ctypes.POINTER(ctypes.c_char_p)),
+        ("by_network_counts", ctypes.POINTER(ctypes.c_uint64)),
+        ("by_network_count", ctypes.c_size_t),
+        ("by_id", ctypes.POINTER(_VslCanIdStats)),
+        ("by_id_count", ctypes.c_size_t),
+        ("by_pgn", ctypes.POINTER(_VslCanPgnStats)),
+        ("by_pgn_count", ctypes.c_size_t),
+        ("scanned_frames", ctypes.c_uint64),
+        ("scanned_chunks", ctypes.c_uint32),
+        ("complete", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 3),
+        ("_owner", ctypes.c_void_p),
+    ]
+
+
+class _VslCanDiffRequest(ctypes.Structure):
+    _fields_ = [
+        ("from_ns", ctypes.c_int64),
+        ("to_ns", ctypes.c_int64),
+        ("max_diffs", ctypes.c_uint64),
+        ("has_from_ns", ctypes.c_uint8),
+        ("has_to_ns", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 6),
+    ]
+
+
+class _VslCanDiffFrame(ctypes.Structure):
+    _fields_ = [
+        ("at_ns", ctypes.c_int64),
+        ("network", ctypes.c_char_p),
+        ("id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint8),
+        ("dlc", ctypes.c_uint8),
+        ("data_len", ctypes.c_uint8),
+        ("data", ctypes.c_uint8 * 64),
+        ("reserved", ctypes.c_uint8),
+    ]
+
+
+class _VslCanDiffResult(ctypes.Structure):
+    _fields_ = [
+        ("only_before", ctypes.POINTER(_VslCanDiffFrame)),
+        ("only_before_count", ctypes.c_size_t),
+        ("only_after", ctypes.POINTER(_VslCanDiffFrame)),
+        ("only_after_count", ctypes.c_size_t),
+        ("total_before", ctypes.c_uint64),
+        ("total_after", ctypes.c_uint64),
+        ("fast_skipped_chunks", ctypes.c_uint32),
+        ("scanned_chunks_before", ctypes.c_uint32),
+        ("scanned_chunks_after", ctypes.c_uint32),
+        ("identical", ctypes.c_uint8),
+        ("requested_evicted_before", ctypes.c_uint8),
+        ("requested_evicted_after", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8),
+        ("_owner", ctypes.c_void_p),
+    ]
+
+
 _FRAME_RECORD_STRUCT = struct.Struct("=QqIHBBB64s7x")
 _FRAME_RECORD_SIZE = _FRAME_RECORD_STRUCT.size
+_BUCKET_STRUCT = struct.Struct("=qqQQQ")
+_BUCKET_SIZE = _BUCKET_STRUCT.size
 
 if ctypes.sizeof(_VslCanFileIdentity) != 32:  # pragma: no cover
     raise AssertionError(f"_VslCanFileIdentity size mismatch: {ctypes.sizeof(_VslCanFileIdentity)}")
@@ -259,6 +409,36 @@ if ctypes.sizeof(_VslCanLatestEntry) != 192:  # pragma: no cover
     raise AssertionError(f"_VslCanLatestEntry size mismatch: {ctypes.sizeof(_VslCanLatestEntry)}")
 if ctypes.sizeof(_VslCanQueryRequest) != 10 * ctypes.sizeof(ctypes.c_void_p) + 64:  # pragma: no cover
     raise AssertionError(f"_VslCanQueryRequest size mismatch: {ctypes.sizeof(_VslCanQueryRequest)}")
+if ctypes.sizeof(_VslCanBucketsRequest) != 10 * ctypes.sizeof(ctypes.c_void_p) + 48:  # pragma: no cover
+    raise AssertionError(f"_VslCanBucketsRequest size mismatch: {ctypes.sizeof(_VslCanBucketsRequest)}")
+if ctypes.sizeof(_VslCanBucket) != 40 or _BUCKET_SIZE != 40:  # pragma: no cover
+    raise AssertionError(
+        f"_VslCanBucket size mismatch: ctypes={ctypes.sizeof(_VslCanBucket)}, struct={_BUCKET_SIZE}"
+    )
+if (
+    _VslCanBucket.from_ns.offset != 0
+    or _VslCanBucket.to_ns.offset != 8
+    or _VslCanBucket.count.offset != 16
+    or _VslCanBucket.first_seq.offset != 24
+    or _VslCanBucket.last_seq.offset != 32
+):  # pragma: no cover
+    raise AssertionError("_VslCanBucket field offset mismatch")
+def _aligned_struct_size(raw_size: int, align: int) -> int:
+    return ((raw_size + align - 1) // align) * align
+
+
+if ctypes.sizeof(_VslCanIdStats) != _aligned_struct_size(
+    ctypes.sizeof(ctypes.c_void_p) + 32, ctypes.alignment(_VslCanIdStats)
+):  # pragma: no cover
+    raise AssertionError(f"_VslCanIdStats size mismatch: {ctypes.sizeof(_VslCanIdStats)}")
+if ctypes.sizeof(_VslCanPgnStats) != 2 * ctypes.sizeof(ctypes.c_void_p) + 32:  # pragma: no cover
+    raise AssertionError(f"_VslCanPgnStats size mismatch: {ctypes.sizeof(_VslCanPgnStats)}")
+if ctypes.sizeof(_VslCanDiffRequest) != 32:  # pragma: no cover
+    raise AssertionError(f"_VslCanDiffRequest size mismatch: {ctypes.sizeof(_VslCanDiffRequest)}")
+if ctypes.sizeof(_VslCanDiffFrame) != _aligned_struct_size(
+    ctypes.sizeof(ctypes.c_void_p) + 80, ctypes.alignment(_VslCanDiffFrame)
+):  # pragma: no cover
+    raise AssertionError(f"_VslCanDiffFrame size mismatch: {ctypes.sizeof(_VslCanDiffFrame)}")
 
 
 def _is_sanitizer_build_dir(build_dir: pathlib.Path) -> bool:
@@ -500,6 +680,36 @@ class _LoadedNativeLib:
 
             cdll.vsl_can_log_query_result_free.argtypes = [ctypes.POINTER(_VslCanQueryResult)]
             cdll.vsl_can_log_query_result_free.restype = None
+
+            cdll.vsl_can_log_reader_buckets.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_VslCanBucketsRequest),
+                ctypes.POINTER(_VslCanBucketsResult),
+            ]
+            cdll.vsl_can_log_reader_buckets.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_buckets_result_free.argtypes = [ctypes.POINTER(_VslCanBucketsResult)]
+            cdll.vsl_can_log_buckets_result_free.restype = None
+
+            cdll.vsl_can_log_reader_stats.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_VslCanStatsResult),
+            ]
+            cdll.vsl_can_log_reader_stats.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_stats_result_free.argtypes = [ctypes.POINTER(_VslCanStatsResult)]
+            cdll.vsl_can_log_stats_result_free.restype = None
+
+            cdll.vsl_can_log_diff.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(_VslCanDiffRequest),
+                ctypes.POINTER(_VslCanDiffResult),
+            ]
+            cdll.vsl_can_log_diff.restype = ctypes.c_int32
+
+            cdll.vsl_can_log_diff_result_free.argtypes = [ctypes.POINTER(_VslCanDiffResult)]
+            cdll.vsl_can_log_diff_result_free.restype = None
         except NativeCanLogUnavailableError:
             self._close_dll_dir()
             raise
@@ -566,6 +776,40 @@ def _unpack_retention(r: _VslCanRetention) -> dict[str, Any]:
         "oldest_ms": (oldest_ns / _NS_PER_MS) if oldest_ns is not None else None,
         "latest_ms": (latest_ns / _NS_PER_MS) if latest_ns is not None else None,
     }
+
+
+def _unpack_network_summaries(
+    networks_ptr: Any, network_count: int
+) -> list[dict[str, Any]]:
+    nets: list[dict[str, Any]] = []
+    for i in range(network_count):
+        ns = networks_ptr[i]
+        df_ns = int(ns.dropped_from_ns) if ns.has_dropped_from_ns else None
+        db_ns = int(ns.dropped_before_ns) if ns.has_dropped_before_ns else None
+        nets.append({
+            "name": ns.name.decode("utf-8", errors="replace") if ns.name else "",
+            "total_frames": int(ns.total_frames),
+            "dropped_frames": int(ns.dropped_frames),
+            "untimed_dropped": int(ns.untimed_dropped),
+            "dropped_from_ns": df_ns,
+            "dropped_before_ns": db_ns,
+            "dropped_from_ms": (df_ns / _NS_PER_MS) if df_ns is not None else None,
+            "dropped_before_ms": (db_ns / _NS_PER_MS) if db_ns is not None else None,
+        })
+    return nets
+
+
+def _unpack_diff_frames(
+    frames_ptr: Any, frame_count: int
+) -> list[tuple[int, str, int, int, int, bytes]]:
+    out: list[tuple[int, str, int, int, int, bytes]] = []
+    for i in range(frame_count):
+        fr = frames_ptr[i]
+        dlen = int(fr.data_len)
+        data_bytes = bytes(ctypes.string_at(ctypes.addressof(fr.data), dlen)) if dlen > 0 else b""
+        net_name = fr.network.decode("utf-8", errors="replace") if fr.network else ""
+        out.append((int(fr.at_ns), net_name, int(fr.id), int(fr.flags), int(fr.dlc), data_bytes))
+    return out
 
 
 class NativeCanLogReader:
@@ -789,21 +1033,7 @@ class NativeCanLogReader:
             self._lib.check(self._lib.cdll.vsl_can_log_reader_summary(h, ctypes.byref(c_res)))
             try:
                 retention = _unpack_retention(c_res.retention)
-                nets: list[dict[str, Any]] = []
-                for i in range(int(c_res.network_count)):
-                    ns = c_res.networks[i]
-                    df_ns = int(ns.dropped_from_ns) if ns.has_dropped_from_ns else None
-                    db_ns = int(ns.dropped_before_ns) if ns.has_dropped_before_ns else None
-                    nets.append({
-                        "name": ns.name.decode("utf-8", errors="replace") if ns.name else "",
-                        "total_frames": int(ns.total_frames),
-                        "dropped_frames": int(ns.dropped_frames),
-                        "untimed_dropped": int(ns.untimed_dropped),
-                        "dropped_from_ns": df_ns,
-                        "dropped_before_ns": db_ns,
-                        "dropped_from_ms": (df_ns / _NS_PER_MS) if df_ns is not None else None,
-                        "dropped_before_ms": (db_ns / _NS_PER_MS) if db_ns is not None else None,
-                    })
+                nets = _unpack_network_summaries(c_res.networks, int(c_res.network_count))
                 return {
                     "format": 1,
                     "retention": retention,
@@ -1112,3 +1342,341 @@ class NativeCanLogReader:
                 )
             finally:
                 self._lib.cdll.vsl_can_log_query_result_free(ctypes.byref(c_res))
+
+    def buckets_raw(
+        self,
+        *,
+        networks: Sequence[str] = (),
+        can_ids: Sequence[int] = (),
+        pgns: Sequence[int] = (),
+        sas: Sequence[int] = (),
+        das: Sequence[int] = (),
+        extended: bool | None = None,
+        rtr: bool | None = None,
+        fd: bool | None = None,
+        da_kind: str | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        after_seq: int | None = None,
+        bucket_count: int = 120,
+        scan_limit_chunks: int | None = None,
+        exact: bool = False,
+        force_empty: bool = False,
+        allow_unbounded: bool = False,
+    ) -> tuple[
+        dict[str, Any],
+        int,
+        int,
+        list[tuple[int, int, int, int, int]],
+        bool,
+        bool,
+        int | None,
+        int,
+        int,
+    ]:
+        if not isinstance(bucket_count, int) or isinstance(bucket_count, bool) or not (1 <= bucket_count <= 500):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"bucket_count must be in 1..500, got {bucket_count!r}"
+            )
+        if scan_limit_chunks is not None and (
+            not isinstance(scan_limit_chunks, int)
+            or isinstance(scan_limit_chunks, bool)
+            or scan_limit_chunks < 0
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG,
+                f"scan_limit_chunks must be >= 0 or None, got {scan_limit_chunks!r}",
+            )
+        if from_ns is not None and (
+            not isinstance(from_ns, int)
+            or isinstance(from_ns, bool)
+            or not (_INT64_MIN <= from_ns <= _INT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"from_ns out of int64 range: {from_ns!r}"
+            )
+        if to_ns is not None and (
+            not isinstance(to_ns, int)
+            or isinstance(to_ns, bool)
+            or not (_INT64_MIN <= to_ns <= _INT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"to_ns out of int64 range: {to_ns!r}"
+            )
+        if after_seq is not None and (
+            not isinstance(after_seq, int)
+            or isinstance(after_seq, bool)
+            or not (0 <= after_seq <= _UINT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"after_seq out of uint64 range: {after_seq!r}"
+            )
+        for cid in can_ids:
+            if not isinstance(cid, int) or isinstance(cid, bool) or not (0 <= cid <= _UINT32_MAX):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"can_id out of uint32 range: {cid!r}"
+                )
+        for pgn in pgns:
+            if not isinstance(pgn, int) or isinstance(pgn, bool) or not (0 <= pgn <= _UINT32_MAX):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"pgn out of uint32 range: {pgn!r}"
+                )
+        for sa in sas:
+            if not isinstance(sa, int) or isinstance(sa, bool) or not (0 <= sa <= _UINT8_MAX):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"sa out of uint8 range: {sa!r}"
+                )
+        for da in das:
+            if not isinstance(da, int) or isinstance(da, bool) or not (0 <= da <= _UINT8_MAX):
+                raise NativeCanLogCallError(
+                    VSL_CAN_LOG_ERR_INVALID_ARG, f"da out of uint8 range: {da!r}"
+                )
+
+        req = _VslCanBucketsRequest()
+
+        net_encoded = [s.encode("utf-8") for s in networks]
+        net_arr = (ctypes.c_char_p * len(net_encoded))(*net_encoded) if net_encoded else None
+        id_arr = (ctypes.c_uint32 * len(can_ids))(*can_ids) if can_ids else None
+        pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
+        sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
+        da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
+
+        req.networks = net_arr if net_arr is not None else ctypes.POINTER(ctypes.c_char_p)()
+        req.network_count = len(net_encoded)
+        req.can_ids = id_arr if id_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
+        req.can_id_count = len(can_ids)
+        req.pgns = pgn_arr if pgn_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
+        req.pgn_count = len(pgns)
+        req.sas = sa_arr if sa_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
+        req.sa_count = len(sas)
+        req.das = da_arr if da_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
+        req.da_count = len(das)
+
+        req.extended = -1 if extended is None else (1 if extended else 0)
+        req.rtr = -1 if rtr is None else (1 if rtr else 0)
+        req.fd = -1 if fd is None else (1 if fd else 0)
+
+        if da_kind is None:
+            req.da_kind = VSL_CAN_DA_KIND_ANY
+        elif da_kind == "specific":
+            req.da_kind = VSL_CAN_DA_KIND_SPECIFIC
+        elif da_kind == "global":
+            req.da_kind = VSL_CAN_DA_KIND_GLOBAL
+        elif da_kind == "none":
+            req.da_kind = VSL_CAN_DA_KIND_NONE
+        else:
+            raise NativeCanLogCallError(VSL_CAN_LOG_ERR_INVALID_ARG, f"invalid da_kind: {da_kind!r}")
+
+        if from_ns is not None:
+            req.has_from_ns = 1
+            req.from_ns = from_ns
+        if to_ns is not None:
+            req.has_to_ns = 1
+            req.to_ns = to_ns
+        if after_seq is not None:
+            req.has_after_seq = 1
+            req.after_seq = after_seq
+
+        req.bucket_count = bucket_count
+        req.exact = 1 if exact else 0
+        req.force_empty = 1 if force_empty else 0
+        req.allow_unbounded = 1 if allow_unbounded else 0
+        eff_scan = 0 if scan_limit_chunks is None else scan_limit_chunks
+        if allow_unbounded:
+            req.scan_limit_chunks = min(eff_scan, _UINT32_MAX) if eff_scan > 0 else 0
+        else:
+            req.scan_limit_chunks = min(eff_scan, 256) if eff_scan > 0 else 0
+
+        with self._borrow_handle() as h:
+            c_res = _VslCanBucketsResult()
+            self._lib.check(
+                self._lib.cdll.vsl_can_log_reader_buckets(h, ctypes.byref(req), ctypes.byref(c_res))
+            )
+            try:
+                retention = _unpack_retention(c_res.retention)
+                n_buckets = int(c_res.bucket_count)
+                if n_buckets > 0:
+                    raw_buf = ctypes.string_at(c_res.buckets, n_buckets * _BUCKET_SIZE)
+                    raw_buckets: list[tuple[int, int, int, int, int]] = list(
+                        _BUCKET_STRUCT.iter_unpack(raw_buf)
+                    )
+                else:
+                    raw_buckets = []
+                cursor_seq = int(c_res.cursor_seq) if c_res.has_cursor_seq else None
+                return (
+                    retention,
+                    int(c_res.range_from_ns),
+                    int(c_res.range_to_ns),
+                    raw_buckets,
+                    bool(c_res.approximate),
+                    bool(c_res.complete),
+                    cursor_seq,
+                    int(c_res.scanned_chunks),
+                    int(c_res.skipped_chunks),
+                )
+            finally:
+                self._lib.cdll.vsl_can_log_buckets_result_free(ctypes.byref(c_res))
+
+    def stats_raw(
+        self,
+    ) -> tuple[
+        dict[str, Any],
+        list[dict[str, Any]],
+        dict[str, int],
+        list[tuple[str, int, bool, int, int, int]],
+        list[tuple[str, int, int, bytes, int, int]],
+        int,
+        int,
+        bool,
+    ]:
+        with self._borrow_handle() as h:
+            c_res = _VslCanStatsResult()
+            self._lib.check(self._lib.cdll.vsl_can_log_reader_stats(h, ctypes.byref(c_res)))
+            try:
+                retention = _unpack_retention(c_res.retention)
+                nets = _unpack_network_summaries(c_res.networks, int(c_res.network_count))
+                by_network: dict[str, int] = {}
+                for i in range(int(c_res.by_network_count)):
+                    raw_name = c_res.by_network_names[i]
+                    name = raw_name.decode("utf-8", errors="replace") if raw_name else ""
+                    by_network[name] = int(c_res.by_network_counts[i])
+                raw_by_id: list[tuple[str, int, bool, int, int, int]] = []
+                for i in range(int(c_res.by_id_count)):
+                    it = c_res.by_id[i]
+                    net_name = it.network.decode("utf-8", errors="replace") if it.network else ""
+                    raw_by_id.append((
+                        net_name,
+                        int(it.id),
+                        bool(it.extended),
+                        int(it.count),
+                        int(it.first_at_ns),
+                        int(it.last_at_ns),
+                    ))
+                raw_by_pgn: list[tuple[str, int, int, bytes, int, int]] = []
+                for i in range(int(c_res.by_pgn_count)):
+                    pg = c_res.by_pgn[i]
+                    net_name = pg.network.decode("utf-8", errors="replace") if pg.network else ""
+                    scnt = int(pg.source_count)
+                    src_bytes = bytes(ctypes.string_at(pg.sources, scnt)) if scnt > 0 else b""
+                    raw_by_pgn.append((
+                        net_name,
+                        int(pg.pgn),
+                        int(pg.count),
+                        src_bytes,
+                        int(pg.first_at_ns),
+                        int(pg.last_at_ns),
+                    ))
+                return (
+                    retention,
+                    nets,
+                    by_network,
+                    raw_by_id,
+                    raw_by_pgn,
+                    int(c_res.scanned_frames),
+                    int(c_res.scanned_chunks),
+                    bool(c_res.complete),
+                )
+            finally:
+                self._lib.cdll.vsl_can_log_stats_result_free(ctypes.byref(c_res))
+
+    @staticmethod
+    def diff_raw(
+        before: NativeCanLogReader,
+        after: NativeCanLogReader,
+        *,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        max_diffs: int = 20,
+    ) -> tuple[
+        bool,
+        bool,
+        bool,
+        list[tuple[int, str, int, int, int, bytes]],
+        list[tuple[int, str, int, int, int, bytes]],
+        int,
+        int,
+        int,
+        int,
+        int,
+    ]:
+        if not isinstance(before, NativeCanLogReader) or not isinstance(after, NativeCanLogReader):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, "before and after must be NativeCanLogReader instances"
+            )
+        if before._lib.cdll is not after._lib.cdll:
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG,
+                "before and after were opened with different native CAN log library instances",
+            )
+        if not isinstance(max_diffs, int) or isinstance(max_diffs, bool) or max_diffs < 0:
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"max_diffs must be >= 0, got {max_diffs!r}"
+            )
+        if from_ns is not None and (
+            not isinstance(from_ns, int)
+            or isinstance(from_ns, bool)
+            or not (_INT64_MIN <= from_ns <= _INT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"from_ns out of int64 range: {from_ns!r}"
+            )
+        if to_ns is not None and (
+            not isinstance(to_ns, int)
+            or isinstance(to_ns, bool)
+            or not (_INT64_MIN <= to_ns <= _INT64_MAX)
+        ):
+            raise NativeCanLogCallError(
+                VSL_CAN_LOG_ERR_INVALID_ARG, f"to_ns out of int64 range: {to_ns!r}"
+            )
+
+        req = _VslCanDiffRequest()
+        if from_ns is not None:
+            req.has_from_ns = 1
+            req.from_ns = from_ns
+        if to_ns is not None:
+            req.has_to_ns = 1
+            req.to_ns = to_ns
+        req.max_diffs = min(max_diffs, _UINT64_MAX)
+
+        lib = before._lib
+
+        def _invoke(ha: ctypes.c_void_p, hb: ctypes.c_void_p) -> tuple[
+            bool,
+            bool,
+            bool,
+            list[tuple[int, str, int, int, int, bytes]],
+            list[tuple[int, str, int, int, int, bytes]],
+            int,
+            int,
+            int,
+            int,
+            int,
+        ]:
+            c_res = _VslCanDiffResult()
+            lib.check(lib.cdll.vsl_can_log_diff(ha, hb, ctypes.byref(req), ctypes.byref(c_res)))
+            try:
+                only_before = _unpack_diff_frames(c_res.only_before, int(c_res.only_before_count))
+                only_after = _unpack_diff_frames(c_res.only_after, int(c_res.only_after_count))
+                return (
+                    bool(c_res.identical),
+                    bool(c_res.requested_evicted_before),
+                    bool(c_res.requested_evicted_after),
+                    only_before,
+                    only_after,
+                    int(c_res.total_before),
+                    int(c_res.total_after),
+                    int(c_res.fast_skipped_chunks),
+                    int(c_res.scanned_chunks_before),
+                    int(c_res.scanned_chunks_after),
+                )
+            finally:
+                lib.cdll.vsl_can_log_diff_result_free(ctypes.byref(c_res))
+
+        if before is after:
+            with before._borrow_handle() as ha:
+                return _invoke(ha, ha)
+        if id(before) < id(after):
+            with before._borrow_handle() as ha, after._borrow_handle() as hb:
+                return _invoke(ha, hb)
+        with after._borrow_handle() as hb, before._borrow_handle() as ha:
+            return _invoke(ha, hb)
