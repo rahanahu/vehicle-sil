@@ -1058,7 +1058,11 @@ class Launcher:
 
     def configuration(self, text: str) -> list[dict]:
         # A file with variants is checked as one of them (without --variant, check says only that).
-        variants = load(text).get("variants")
+        try:
+            data = load(text)
+        except YamlContractError:
+            data = None
+        variants = data.get("variants") if isinstance(data, dict) else None
         names = [name for name in variants if not name.startswith("-")] if isinstance(variants, dict) else []
         return errors_of(check(str(self.write(text)), *(["--variant", names[0]] if names else [])))
 
