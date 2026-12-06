@@ -11,8 +11,8 @@
 | スキル | ファイル | 用途 |
 |---|---|---|
 | `vehicle-sil-scenarios` | [SKILL.md](../../skills/vehicle-sil-scenarios/SKILL.md) | `check --json` / `check_config()` による ECU・組み込み変数スキーマの発見、`simulation.yaml` と YAML シナリオ（`faults:` や `ecu.bus.<net>.*` を含む）の作成、`run --json` / `test --json` の実行。 |
-| `vehicle-sil-debug` | [SKILL.md](../../skills/vehicle-sil-debug/SKILL.md) | `failure`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline` での段階調査。 |
-| `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`write_and_apply`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`）または `--json` Control CLI による対話プローブ。 |
+| `vehicle-sil-debug` | [SKILL.md](../../skills/vehicle-sil-debug/SKILL.md) | `failure`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline`（`summary`、`window`、`can`、`j1939`、`--codec`、`export`）での段階調査。 |
+| `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`write_and_apply`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`、`CanCodecRegistry`）または `--json` Control CLI（ライブ `can` / `j1939` を含む）による対話プローブ。 |
 
 ### プロジェクトへの導入
 
@@ -53,7 +53,7 @@ done
 | 作業 | 推奨する手段 | 補足 |
 |---|---|---|
 | 回帰テスト、CI スイート、variant / case の網羅 | YAML シナリオ（`vehicle_sil_launch run --scenario`、`test`） | ECU の `--describe` と静的照合でき、決定論的で `--timeline` 記録に対応。 |
-| 単発のライブ確認や手動書き込み | Control CLI（`python -m vehicle_sil_control ... --json`） | `peers`、`show`、`snapshot`、`set`、`operation`、`step`、`run-until` を即実行可能。 |
+| 単発のライブ確認や手動書き込み | Control CLI（`python -m vehicle_sil_control ... --json`） | `peers`、`show`、`snapshot`、`set`、`operation`、`step`、`run-until` に加え、ライブ `can` / `j1939`（`--detail`、`--codec`）を即実行可能。 |
 | 条件分岐ループ、スイープ、反復実験 | Python SDK（`Launch` / `Serve` + `Control`） | `SimTime`、`write_and_apply`、`step_until`、`run_scenario`、`Timeline` で柔軟に制御可能。 |
 
 ## スキーマ発見と検証ループ
@@ -111,7 +111,7 @@ vehicle_sil_launch run --timeline fail.timeline.json --record-events --record-ca
 
 ### 3. オフラインでの段階解析と差分比較
 
-`timeline` サブコマンドはすべて **gRPC 不要**（`python -S` 対応）です。ここで「gRPC 不要」と「ネイティブライブラリ不要」を区別してください。JSON のみのタイムラインや旧インラインタイムライン（`can_log` なし）は Python 3.11+ 標準ライブラリだけで読めますが、バイナリ `.canlog`（`can_log` を宣言したタイムラインを含む）を読むときは `ctypes` 経由でネイティブ共有ライブラリ `vehicle_sil_can_log_c` を遅延読込します。ビルド済みの `tools` 配布物には `<tools>/python/vehicle_sil_control/_native/` に同梱済みで、ソースチェックアウトから使う場合は `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`（または通常の CMake ビルド）でビルドします（[control-api.md](control-api.md#python)）。`PYTHONPATH=<tools>/python`（リポジトリ直下では `PYTHONPATH=python`）を指定し、波形は `--var` と失敗前後の時間窓（`--limit` は全信号合計ではなく **1 信号あたりの上限** `limit_per_series`）、CAN はバス・PGN・件数で絞って照会します。
+`timeline` サブコマンドはすべて **gRPC 不要**（JSON／旧インラインタイムライン、バイナリ `.canlog`、`timeline export`、および `.dbc`/`.json` の `--codec` は `python -S` 対応。`.yaml`/`.yml` コーデックは PyYAML を遅延読込）です。ここで「gRPC 不要」と「ネイティブライブラリ不要」を区別してください。JSON のみのタイムラインや旧インラインタイムライン（`can_log` なし）は Python 3.11+ 標準ライブラリだけで読めますが、バイナリ `.canlog`（`can_log` を宣言したタイムラインを含む）や `--codec` デコードでは `ctypes` 経由でネイティブ共有ライブラリ `vehicle_sil_can_log_c` を遅延読込します。ビルド済みの `tools` 配布物には `<tools>/python/vehicle_sil_control/_native/` に同梱済みで、ソースチェックアウトから使う場合は `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`（または通常の CMake ビルド）でビルドします（[control-api.md](control-api.md#python)）。`PYTHONPATH=<tools>/python`（リポジトリ直下では `PYTHONPATH=python`）を指定し、波形は `--var` と失敗前後の時間窓（`--limit` は全信号合計ではなく **1 信号あたりの上限** `limit_per_series`）、CAN／J1939 はバス・PGN・時刻範囲・件数で絞って照会します。
 
 ```sh
 python -S -m vehicle_sil_control timeline summary fail.timeline.json --json
@@ -120,8 +120,13 @@ python -S -m vehicle_sil_control timeline stats fail.timeline.json --participant
 python -S -m vehicle_sil_control timeline events fail.timeline.json --level warning --json
 python -S -m vehicle_sil_control timeline can fail.timeline.json --summary --json
 python -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --pgn 0xFF10 --from-ms 150 --to-ms 350 --limit 50 --json
+python -S -m vehicle_sil_control timeline j1939 fail.timeline.json --network J1939_CAN --pgn 0x1FF20 --from-ms 150 --to-ms 350 --codec vehicle.dbc --json
+python -S -m vehicle_sil_control timeline j1939 fail.timeline.json --detail 3 --codec J1939_CAN=vehicle.dbc --json
+python -S -m vehicle_sil_control timeline export fail.timeline.json --format asc -o fail.asc --network J1939_CAN --from-ms 150 --to-ms 350 --json
 python -S -m vehicle_sil_control timeline diff fail.timeline.json fixed.timeline.json --json
 ```
+
+**再構成後のオリジナルペイロード PGN**（繰り返し指定可能な `--pgn`、`--pgn-prefix`、`--transport`、`--status`）で検索するには `timeline j1939`（シングルフレーム・BAM・RTS/CTS を 1 メッセージ = 1 行で再構成）を使い、1〜1785 バイトの全ペイロードと時系列の構成生フレーム `frames[]` を見るには各行の正準ハンドル `first_seq` を `--detail <FIRST_SEQ>` に渡します（`timeline can --pgn` は TP.CM `0xEC00` / TP.DT `0xEB00` などの生 29 ビットヘッダー PGN に一致）。どちらのコマンドも `--codec <NETWORK>=<FILE>`（`.dbc`/`.yaml`/`.yml`/`.json`。`--network` が 1 つだけのときはファイル名単独も可）に対応し、未完了／中断 TP 転送では物理値を抑止します。仕様の正本は [ランタイム信号デコード](j1939-codec.md#ランタイム信号デコードyamldbcpython-sdkgui-rest-api) と [CAN / J1939・信号デコードの 4 データソース対応表](control-api.md#can--j1939信号デコードの-4-データソース対応表) を参照してください。
 
 必ず最初に `timeline can ... --summary --json` で `retention.available`、`oldest_ms..latest_ms`、`dropped_frames` を確認し、CAN の空ページ（`items: []`）を「該当なし」と誤読しないように次の 4 つを区別してください。
 
@@ -165,7 +170,7 @@ with Timeline.load("fail.timeline.json") as tl:
 
 ## 対話プローブ（Code Mode と CLI）
 
-`Launch`、`Serve`、`RunHandle`、`SimTime`、`check_config`、JSON のみ／旧インライン `Timeline`、`diff_timelines` は Python 3.11 以降の標準ライブラリだけで動作します（`python -S` 対応、gRPC・ネイティブライブラリともに不要）。バイナリ `.canlog` 操作（`CanLogReader`、`diff_can_logs()`、`can_log` を宣言したタイムラインへの `Timeline` 照会）は実行時に `vehicle_sil_can_log_c` を遅延読込します（ビルド済み `tools` に同梱、ソースからは `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` でビルド）。ライブ gRPC 制御（`Control`、`launch.control()`、`run.control()`、およびライブ CLI サブコマンド）は使用時に `grpcio` と `protobuf` を遅延読込します（`<tools>/python/requirements-control.txt`）。
+`Launch`、`Serve`、`RunHandle`、`SimTime`、`check_config`、`dbc_to_codec_json`、JSON のみ／旧インライン `Timeline`、`diff_timelines` は Python 3.11 以降の標準ライブラリだけで動作します（`python -S` 対応、gRPC・ネイティブライブラリともに不要）。バイナリ `.canlog` およびランタイムコーデック操作（`CanLogReader`、`diff_can_logs()`、`export_can_log()`、`CanCodecRegistry`、`can_log` を宣言したタイムラインへの `Timeline` 照会）は実行時に `vehicle_sil_can_log_c` を遅延読込します（ビルド済み `tools` に同梱、ソースからは `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` でビルド。`.yaml`/`.yml` コーデック解析時のみ PyYAML を遅延読込）。ライブ gRPC 制御（`Control`、`launch.control()`、`run.control()`、および `can` / `j1939` を含むライブ CLI サブコマンド）は使用時に `grpcio` と `protobuf` を遅延読込します（`<tools>/python/requirements-control.txt`）。
 
 ### Python SDK（Code Mode）
 
@@ -220,6 +225,11 @@ python -m vehicle_sil_control run-until 500 --json
 python -m vehicle_sil_control operation <seq> --json
 # While running (not paused): --wait done waits until applied
 # python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 600 --wait done --json
+# Live CAN / J1939 queries (requires --record-can --control):
+python -m vehicle_sil_control can --summary --json
+python -m vehicle_sil_control can --latest --network J1939_CAN --codec vehicle.dbc --json
+python -m vehicle_sil_control j1939 --network J1939_CAN --pgn 0x1FF20 --codec vehicle.dbc --json
+python -m vehicle_sil_control j1939 --detail 3 --codec J1939_CAN=vehicle.dbc --json
 ```
 
 `set` は `--wait` が `queued` または `done` でいずれかの対象が失敗したときに終了コード 1 で終了します。
@@ -238,5 +248,6 @@ python -m vehicle_sil_control operation <seq> --json
 - [simulation-run.md](simulation-run.md) — `run --json`、`test --json`、`serve`、`--request`
 - [timeline.md](timeline.md) — `--timeline`、`--record`、`--record-events`、`--record-can`、`.canlog`、タイムライン JSON 形式
 - [scenario.md](scenario.md) — YAML シナリオの構文、テンプレート、variant、case
-- [control-api.md](control-api.md) — gRPC Control API、Python SDK、CLI リファレンス
+- [control-api.md](control-api.md) — gRPC Control API、Python SDK、CLI、`can_export`、4 データソース CAN/J1939 対応表
+- [j1939-codec.md](j1939-codec.md) — J1939 YAML/DBC ランタイム信号デコード、CLI/GUI ウォークスルー、`/api/can-codecs*`
 - [external-api.md](external-api.md) — 外部 API、OpenAPI、JSON Schema

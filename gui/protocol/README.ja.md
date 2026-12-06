@@ -101,14 +101,22 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/runs/<run_id>/can/frames` | 条件絞り込みと `frame_seq` カーソルページング付きの CAN フレーム照会（`network`、`can_id`、`extended`、`rtr`、`fd`、`pgn`、`sa`、`da`、`da_kind`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_seq`、`before_seq`、`limit`、`scan_limit_chunks`） | — |
 | `GET api/runs/<run_id>/can/buckets` | 等幅の時間バケットごとの CAN フレーム件数集計（同フィルターに加え `bucket_count`、`scan_limit_chunks`、`after_seq`） | — |
 | `GET api/runs/<run_id>/can/latest` | 保持済み記録全体に対する `(network, extended, id)` ごとの最新 CAN フレーム要約（初出順・省略可能な `max_keys` `1..65536`・既定 `4096`） | — |
+| `GET api/runs/<run_id>/can/j1939/messages` | `(at_ns, first_seq)` 昇順に再構成された 1 メッセージ = 1 行の J1939 メッセージ一覧（BAM・RTS/CTS・単一フレーム。`network`、`pgn`、`pgn_prefix`、`sa`、`da`、`da_kind`、`transport`、`status`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_at_ns`/`after_seq`、`before_at_ns`/`before_seq`、`limit`、`scan_limit_chunks`） | — |
+| `GET api/runs/<run_id>/can/j1939/messages/<seq>` | 正準 `first_seq` に対する完全な再構成 J1939 メッセージ＋時系列の構成生 CAN フレーム一覧（未検出かつ未追い出しは `404 not-found`、ライブ gRPC も `.canlog` もない場合は `400 unsupported`） | — |
+| `POST api/runs/<run_id>/can/exports` `{format?, networks?, can_ids?, extended?, rtr?, fd?, pgns?, sas?, das?, da_kind?, from_ns?, to_ns?, from_ms?, to_ms?, on_unsupported?}` | 完了済み実行の検証済み `.canlog` から Vector ASC（`.asc`）を一時生成し `{instance, run_id, export_id, filename, size_bytes, api_download_path, download_url, scope, report}` を返す（下の「保存済み CAN ログの ASC エクスポート」） | — |
+| `GET api/runs/<run_id>/can/exports/<export_id>` | 生成済み `.asc` の Bearer 認証付き添付ダウンロード（ブラウザの `<a download>` 向けには対応する `GET can-exports/<ticket>/<filename>` を使用） | — |
 | `GET api/can-monitor` | 現在または直近のスタンドアロン外部 CAN モニターの要約: `{instance, monitor}`（`monitor` は `CanMonitorSummary \| null`。下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」） | — |
 | `POST api/can-monitor` `{registry_uri, networks, participant_name}` | `{instance, monitor}`: ローカルのループバック SIL Kit レジストリへ受動的なスタンドアロン CAN モニター（`vehicle_sil_launch monitor`）を接続する（実行またはモニター稼働中は `409 already-running`、ランチャーが `can-monitor` 未対応なら `400 unsupported`） | — |
 | `POST api/can-monitor/stop`（`{}` または空本文） | `{instance, monitor}`: 稼働中のスタンドアロン外部 CAN モニターを正常切断する（冪等） | — |
+| `GET api/can-codecs`（任意の `?network=<name>`） | サーバー単位で登録済みのランタイム CAN／J1939 信号コーデック一覧: `{instance, available, reason, networks, items}`（下の「ランタイム CAN／J1939 信号デコード」） | — |
+| `POST api/can-codecs/register` `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `network` へ YAML/DBC/JSON 信号コーデックを登録する: `{instance, codec, warnings}`（`409 codec-conflict`、`422 invalid-codec`、`413 too-large`、`503 codec-unavailable`） | — |
+| `POST api/can-codecs/unregister` `{id}` / `{network}` / `{all: true}` | コーデック 1 件・バス単位・全件の登録解除: `{instance, removed_ids}` | — |
+| `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | 選択した Raw CAN フレームまたは再構成 J1939 メッセージを該当バスの登録済みコーデックでデコードする（`CanCodecDecodeResponse`） | — |
 
 - `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
-- `api/write` は下の「ECU の変数」、`api/can-monitor` は下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
+- `api/write` は下の「ECU の変数」、`api/runs/<run_id>/can/exports` は下の「保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）」、`api/can-monitor` は下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」、`api/can-codecs*` は下の「ランタイム CAN／J1939 信号デコード（`api/can-codecs*`）」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
 - サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`api/connections`、`api/time`、`api/write`、`POST api/can-monitor` は 503 `shutting-down` です。
 
 ### `disable` と `manual`
@@ -751,7 +759,9 @@ WebSocket 接続は認証後にオプトインできます:
 
 ### CAN 履歴の照会（`api/runs/<run_id>/can/*`）
 
-4 つの読み取り専用 CAN 照会エンドポイントは、リクエストごとに自動選択される 3 層のデータソース上で単一の正規化レスポンスモデルを共有します: (1) 実行中は Control Server gRPC（`GetCanSummary`、`QueryCanFrames`、`GetCanBuckets`、`GetCanLatest`）経由でランチャーの C++ `CanRingLog` を直接参照、(2) 実行終了後はタイムラインと並んで `--keep-runs` 分保持される `.canlog` v1 バイナリファイルを直接参照、(3) gRPC も `.canlog` も無い場合はメモリ上の `CanTraceStore` ライブ末尾 / インライン `Timeline` JSON にフォールバックします。
+先頭 4 つの読み取り専用 CAN 照会エンドポイントは、リクエストごとに自動選択される 3 層のデータソース上で単一の正規化レスポンスモデルを共有します: (1) 実行中は Control Server gRPC（`GetCanSummary`、`QueryCanFrames`、`GetCanBuckets`、`GetCanLatest`）経由でランチャーの C++ `CanRingLog` を直接参照、(2) 実行終了後はタイムラインと並んで `--keep-runs` 分保持される `.canlog` v1 バイナリファイルを直接参照、(3) gRPC も `.canlog` も無い場合はメモリ上の `CanTraceStore` ライブ末尾 / インライン `Timeline` JSON にフォールバックします。
+
+J1939 再構成の 2 エンドポイント（`GET api/runs/<run_id>/can/j1939/messages` および `GET api/runs/<run_id>/can/j1939/messages/<seq>`）は、ライブ Control Server gRPC（`QueryCanJ1939Messages`、`GetCanJ1939MessageDetail`）またはキャッシュ済み `.canlog` C ABI v4 を介した C++ `TransferSniffer` 再構成エンジンのみで提供されます（Python 側の TP フォールバックはありません）。ライブ gRPC リングも `.canlog` サイドカーもない実行では `400 unsupported`、一時的なライブ gRPC 失敗や実行終了直後の `.canlog` 登録待ちでは `503 unavailable`（`detail.reason`: `"grpc-unavailable"` または `"closing"`）、不明な実行やスタンドアロン外部モニターでは `404 not-found` を返します。
 
 | エンドポイント | クエリパラメーター | レスポンスの形 |
 |---|---|---|
@@ -759,6 +769,8 @@ WebSocket 接続は認証後にオプトインできます:
 | `GET api/runs/<run_id>/can/frames` | 省略可能: `network`（複数可）、`can_id`（複数可、10 進または `0x` 16 進）、`extended`、`rtr`、`fd`、`pgn`（複数可）、`sa`（複数可）、`da`（複数可）、`da_kind`（`specific`\|`global`\|`none`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_seq`、`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}`（`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`、常に `seq` 昇順） |
 | `GET api/runs/<run_id>/can/buckets` | 同フィルターに加え `bucket_count`（`1..500`、既定 `120`）、`scan_limit_chunks`、`after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}`（`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`） |
 | `GET api/runs/<run_id>/can/latest` | 省略可能: `max_keys`（`1..65536`、既定 `4096`） | `{retention, entries, overflow}`（`entries[]`: 初出 `(network, extended, id)` 順の `{latest, prev_data, prev_dlc, count, last_interval_ms, last_at_ms}`。`overflow` は `max_keys` 到達後に登録済み ID の更新を継続しつつ除外した未登録 ID のフレーム件数） |
+| `GET api/runs/<run_id>/can/j1939/messages` | 省略可能: `network`、`pgn`、`pgn_prefix`、`sa`、`da`、`da_kind`（`specific`\|`global`\|`none`）、`transport`（`single`\|`bam`\|`rts_cts`）、`status`（`complete`\|`in_progress`\|`incomplete`\|`aborted_by_sender`\|`aborted_by_receiver`\|`timed_out`\|`replaced`\|`lost`\|`refused`\|`evicted`\|`orphan`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_at_ns`/`after_seq`、`before_at_ns`/`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_at_ns, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted, skipped_non_j1939_frames}`（`items[]` は厳密に `(at_ns, first_seq)` 昇順。未完了行は常に空の `data` と `length: 0`） |
+| `GET api/runs/<run_id>/can/j1939/messages/<seq>` | なし（`seq` は 1 始まりの正準 `first_seq`） | `{retention, networks, found, evicted, partial_frames_evicted, message, frames}`（`frames[]`: 記録時系列の `{frame, role, tp_seq, retransmit, conflicting, bad_packet, from_responder, direction}`） |
 
 ### 保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）
 

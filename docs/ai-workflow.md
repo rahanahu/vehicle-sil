@@ -11,8 +11,8 @@ This guide explains how to use AI coding agents with `vehicle-sil` to author con
 | Skill | File | Purpose |
 |---|---|---|
 | `vehicle-sil-scenarios` | [SKILL.md](../skills/vehicle-sil-scenarios/SKILL.md) | Discover ECU and built-in variables with `check --json` / `check_config()`, author `simulation.yaml` and YAML scenarios (including `faults:` and `ecu.bus.<net>.*`), and run `run --json` / `test --json`. |
-| `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline`. |
-| `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`) or the `--json` Control CLI. |
+| `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline` (`summary`, `window`, `can`, `j1939`, `--codec`, `export`). |
+| `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`, `CanCodecRegistry`) or the `--json` Control CLI (including live `can` and `j1939`). |
 
 ### Installing skills in a project
 
@@ -53,7 +53,7 @@ Any `.claude/skills/<name>` symlinks pointing to `../../.agents/skills/<name>` f
 | Task | Recommended surface | Notes |
 |---|---|---|
 | Regression tests, CI suites, variant/case matrices | YAML scenarios (`vehicle_sil_launch run --scenario`, `test`) | Checked statically against ECU `--describe`, deterministic, records `--timeline`. |
-| Quick live inspection or manual writes | Control CLI (`python -m vehicle_sil_control ... --json`) | Fast one-shot `peers`, `show`, `snapshot`, `set`, `operation`, `step`, `run-until`. |
+| Quick live inspection or manual writes | Control CLI (`python -m vehicle_sil_control ... --json`) | Fast one-shot `peers`, `show`, `snapshot`, `set`, `operation`, `step`, `run-until`, plus live `can` / `j1939` (`--detail`, `--codec`). |
 | Adaptive loops, sweeps, or multi-step experiments | Python SDK (`Launch` / `Serve` + `Control`) | Programmatic control with `SimTime`, `write_and_apply`, `step_until`, `run_scenario`, and `Timeline`. |
 
 ## Discovering schemas and validating scenarios
@@ -111,7 +111,7 @@ When `--record-can` is passed with `--timeline fail.timeline.json`, the launcher
 
 ### 3. Progressive offline analysis and diff
 
-All `timeline` subcommands require **no gRPC packages** (`python -S` safe). Note the distinction between **no gRPC** and **no native library**: JSON-only and legacy inline timelines (where `can_log` is absent) run on the Python 3.11+ standard library alone with no native library, whereas reading binary `.canlog` files (or timelines declaring `can_log`) lazily loads `vehicle_sil_can_log_c` via `ctypes` — already bundled in prebuilt `tools` (`<tools>/python/vehicle_sil_control/_native/`); from a source checkout, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` (see [control-api.md](control-api.md#python)). Set `PYTHONPATH=<tools>/python` (or `PYTHONPATH=python` in a repository checkout) and narrow waveforms by `--var` and failure window (`--limit` is **per signal**, `limit_per_series`) and CAN queries by network, PGN, time window, and `--limit`:
+All `timeline` subcommands require **no gRPC packages** (`python -S` safe for JSON/inline timelines, binary `.canlog`, `timeline export`, and `--codec` with `.dbc`/`.json`; `.yaml`/`.yml` codecs import PyYAML lazily). Note the distinction between **no gRPC** and **no native library**: JSON-only and legacy inline timelines (where `can_log` is absent) run on the Python 3.11+ standard library alone with no native library, whereas reading binary `.canlog` files (or timelines declaring `can_log`) and `--codec` signal decoding lazily load `vehicle_sil_can_log_c` via `ctypes` — already bundled in prebuilt `tools` (`<tools>/python/vehicle_sil_control/_native/`); from a source checkout, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` (see [control-api.md](control-api.md#python)). Set `PYTHONPATH=<tools>/python` (or `PYTHONPATH=python` in a repository checkout) and narrow waveforms by `--var` and failure window (`--limit` is **per signal**, `limit_per_series`) and CAN / J1939 queries by network, PGN, time window, and `--limit`:
 
 ```sh
 python -S -m vehicle_sil_control timeline summary fail.timeline.json --json
@@ -120,8 +120,13 @@ python -S -m vehicle_sil_control timeline stats fail.timeline.json --participant
 python -S -m vehicle_sil_control timeline events fail.timeline.json --level warning --json
 python -S -m vehicle_sil_control timeline can fail.timeline.json --summary --json
 python -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --pgn 0xFF10 --from-ms 150 --to-ms 350 --limit 50 --json
+python -S -m vehicle_sil_control timeline j1939 fail.timeline.json --network J1939_CAN --pgn 0x1FF20 --from-ms 150 --to-ms 350 --codec vehicle.dbc --json
+python -S -m vehicle_sil_control timeline j1939 fail.timeline.json --detail 3 --codec J1939_CAN=vehicle.dbc --json
+python -S -m vehicle_sil_control timeline export fail.timeline.json --format asc -o fail.asc --network J1939_CAN --from-ms 150 --to-ms 350 --json
 python -S -m vehicle_sil_control timeline diff fail.timeline.json fixed.timeline.json --json
 ```
+
+Use `timeline j1939` (1 message = 1 row across single-frame, BAM, and RTS/CTS) to search by **reconstructed original payload PGN** (repeatable `--pgn`, `--pgn-prefix`, `--transport`, `--status`), and pass a row's canonical `first_seq` to `--detail <FIRST_SEQ>` for the full 1–1785 B payload and chronological constituent raw `frames[]` (`timeline can --pgn` filters raw 29-bit wire headers such as TP.CM `0xEC00` / TP.DT `0xEB00`). Both commands accept `--codec <NETWORK>=<FILE>` (`.dbc`, `.yaml`, `.yml`, `.json`; bare `<FILE>` when one `--network` is passed) and suppress physical values on incomplete/aborted TP transfers; see [Runtime signal decoding](j1939-codec.md#runtime-signal-decoding-yaml-dbc-python-sdk-and-gui-rest-api) and [CAN / J1939 and signal-decode capability matrix (4 data sources)](control-api.md#can--j1939-and-signal-decode-capability-matrix-4-data-sources).
 
 Always check `timeline can ... --summary --json` first to verify `retention.available`, `oldest_ms..latest_ms`, and `dropped_frames`, and never mistake an empty CAN page (`items: []`) for "no matching frames":
 
@@ -165,7 +170,7 @@ The same operations are available from Python via `with Timeline.load(path) as t
 
 ## Interactive probing (Code Mode and CLI)
 
-`Launch`, `Serve`, `RunHandle`, `SimTime`, `check_config`, JSON-only/inline `Timeline`, and `diff_timelines` require only the Python 3.11+ standard library (`python -S`, zero gRPC and zero native library); binary `.canlog` operations (`CanLogReader`, `diff_can_logs()`, or `Timeline` on timelines declaring `can_log`) additionally load `vehicle_sil_can_log_c` lazily (bundled in prebuilt `tools`; standalone build from source via `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`). Live gRPC control (`Control`, `launch.control()`, `run.control()`, and live CLI subcommands) loads `grpcio` and `protobuf` lazily (`<tools>/python/requirements-control.txt`).
+`Launch`, `Serve`, `RunHandle`, `SimTime`, `check_config`, `dbc_to_codec_json`, JSON-only/inline `Timeline`, and `diff_timelines` require only the Python 3.11+ standard library (`python -S`, zero gRPC and zero native library); binary `.canlog` and runtime codec operations (`CanLogReader`, `diff_can_logs()`, `export_can_log()`, `CanCodecRegistry`, or `Timeline` on timelines declaring `can_log`) additionally load `vehicle_sil_can_log_c` lazily (bundled in prebuilt `tools`; standalone build from source via `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`, with PyYAML imported lazily only for `.yaml`/`.yml` codecs). Live gRPC control (`Control`, `launch.control()`, `run.control()`, and live CLI subcommands including `can` and `j1939`) loads `grpcio` and `protobuf` lazily (`<tools>/python/requirements-control.txt`).
 
 ### Python SDK (Code Mode)
 
@@ -220,6 +225,11 @@ python -m vehicle_sil_control run-until 500 --json
 python -m vehicle_sil_control operation <seq> --json
 # While running (not paused): --wait done waits until applied
 # python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 600 --wait done --json
+# Live CAN / J1939 queries (requires --record-can --control):
+python -m vehicle_sil_control can --summary --json
+python -m vehicle_sil_control can --latest --network J1939_CAN --codec vehicle.dbc --json
+python -m vehicle_sil_control j1939 --network J1939_CAN --pgn 0x1FF20 --codec vehicle.dbc --json
+python -m vehicle_sil_control j1939 --detail 3 --codec J1939_CAN=vehicle.dbc --json
 ```
 
 `set` exits with code 1 when `--wait` is `queued` or `done` and any target fails.
@@ -238,5 +248,6 @@ python -m vehicle_sil_control operation <seq> --json
 - [simulation-run.md](simulation-run.md) — `run --json`, `test --json`, `serve`, and `--request`
 - [timeline.md](timeline.md) — `--timeline`, `--record`, `--record-events`, `--record-can`, `.canlog`, and timeline JSON format
 - [scenario.md](scenario.md) — YAML scenario syntax, templates, variants, and cases
-- [control-api.md](control-api.md) — gRPC Control API, Python SDK, and CLI reference
+- [control-api.md](control-api.md) — gRPC Control API, Python SDK, CLI, `can_export`, and 4-source CAN/J1939 matrix
+- [j1939-codec.md](j1939-codec.md) — J1939 YAML/DBC runtime signal decoding, CLI/GUI walkthrough, and `/api/can-codecs*`
 - [external-api.md](external-api.md) — External APIs, OpenAPI, and JSON Schemas

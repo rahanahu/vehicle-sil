@@ -13,7 +13,7 @@ Every `/api/*` request sends `Authorization: Bearer <token>`, where the token is
 | Resource | Path | Contents |
 |---|---|---|
 | Protocol specification | [gui/protocol/README.md](../gui/protocol/README.md) | Authoritative HTTP and WebSocket Protocol v5 (`vehicle_sil_gui: 5`) spec: auth, Origin, run targeting (`instance` + `run_id`), `/api/time`, `/api/stop-session`, `/api/write`, reconnect replay, behavioral ordering invariants, and limits |
-| OpenAPI 3.1.0 (all 24 endpoints) | `build/gui-protocol/openapi.yaml` (generated) | Offline-generated machine-readable contract for all 24 `/api/*` HTTP endpoints (`TimeCommandRequest` with required `run_id` and `instance`, `TimeCommandAck`, `CanMonitorStartRequest`/`CanMonitorResponse`, `ErrorResponse`, status codes, and `/api/runs/{run_id}/can/{summary,frames,buckets,latest}`); also bundled as `protocol/openapi.yaml` in the prebuilt tools archive |
+| OpenAPI 3.1.0 (all 32 HTTP endpoints across 30 paths) | `build/gui-protocol/openapi.yaml` (generated) | Offline-generated machine-readable contract for all 32 `/api/*` HTTP operations across 30 paths (`TimeCommandRequest` with required `run_id` and `instance`, `TimeCommandAck`, `CanMonitorStartRequest`/`CanMonitorResponse`, `ErrorResponse`, status codes, `/api/runs/{run_id}/can/{summary,frames,buckets,latest,j1939/messages,exports}`, and `/api/can-codecs*`); also bundled as `protocol/openapi.yaml` in the prebuilt tools archive |
 | WebSocket server frames schema | `build/gui-protocol/schemas/ws-server.schema.json` (generated) | Draft 2020-12 JSON Schema for all 15 server-to-client WebSocket frames (`hello`, `synced`, `session`, `event`, `allowed`, `runtime`, `variables`, `values`, `operation`, `availability`, `dropped`, `resync`, `error`, `can_status`, `can_frames`) |
 | WebSocket client frames schema | `build/gui-protocol/schemas/ws-client.schema.json` (generated) | Draft 2020-12 JSON Schema for all 5 client-to-server WebSocket frames (`auth`, `watch`, `unwatch`, `watch_can`, `unwatch_can`) |
 | WebSocket `command` event schema | `build/gui-protocol/schemas/ws-command-event.schema.json` (generated) | Draft 2020-12 JSON Schema for asynchronous WebSocket `command` events (`accepted`, `reason`, `message`, `id`, `asked_run`) |
@@ -48,7 +48,8 @@ For scenario files, **validate syntax with JSON Schema, and validate against the
 | Connecting a bus outside (`--connect`, `connections`) | [simulation-connect.md](simulation-connect.md) |
 | Timeline recording (`--timeline`) and `vehicle_sil_timeline: 2` format | [timeline.md](timeline.md) |
 | Events v4 (`serve [--once]`), stdin commands, and `version --json` | [simulation-events.md](simulation-events.md) |
-| Control API (gRPC) and Python SDK | [control-api.md](control-api.md) |
+| Control API (gRPC), Python SDK, CLI, and CAN/J1939 export | [control-api.md](control-api.md) |
+| J1939 typed messages and runtime CAN/J1939 signal codecs (YAML/DBC) | [j1939-codec.md](j1939-codec.md) |
 | AI coding agent workflow and bundled skills | [ai-workflow.md](ai-workflow.md) |
 | C++ build, FetchContent, and public CMake targets | [build.md](build.md#use-from-another-project-fetchcontent), [architecture.md](architecture.md#targets) |
 
