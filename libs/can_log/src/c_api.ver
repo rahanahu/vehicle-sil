@@ -1,6 +1,7 @@
 {
   global:
     vsl_can_log_*;
+    vsl_can_codec_*;
   local:
     *;
 };

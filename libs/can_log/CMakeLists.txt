@@ -53,6 +53,25 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(vehicle_sil_j1939_sniffer PUBLIC vehicle_sil::sim_base)
     vehicle_sil_target_defaults(vehicle_sil_j1939_sniffer)
   endif()
+  if(NOT TARGET vehicle_sil::j1939_codec_core)
+    add_library(vehicle_sil_j1939_codec_core INTERFACE)
+    add_library(vehicle_sil::j1939_codec_core ALIAS vehicle_sil_j1939_codec_core)
+    target_include_directories(vehicle_sil_j1939_codec_core INTERFACE
+      "${CMAKE_CURRENT_SOURCE_DIR}/../j1939/codec/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../j1939/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../can/include")
+    target_link_libraries(vehicle_sil_j1939_codec_core INTERFACE vehicle_sil::sim_base)
+    target_compile_features(vehicle_sil_j1939_codec_core INTERFACE cxx_std_20)
+  endif()
+  if(NOT TARGET vehicle_sil::json)
+    add_library(vehicle_sil_json INTERFACE)
+    add_library(vehicle_sil::json ALIAS vehicle_sil_json)
+    target_include_directories(vehicle_sil_json INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/../json/include")
+    target_compile_features(vehicle_sil_json INTERFACE cxx_std_20)
+  endif()
+  if(NOT TARGET vehicle_sil::can_codec)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../can_codec" "${CMAKE_CURRENT_BINARY_DIR}/can_codec")
+  endif()
 endif()
 
 add_library(vehicle_sil_can_log STATIC
@@ -80,11 +99,12 @@ vehicle_sil_target_defaults(vehicle_sil_can_log_j1939)
 # dlopen / LoadLibraryW the private C ABI directly without gRPC or subprocesses.
 add_library(vehicle_sil_can_log_c SHARED
   src/c_api.cpp
+  src/codec_c_api.cpp
 )
 add_library(vehicle_sil::can_log_c ALIAS vehicle_sil_can_log_c)
 target_compile_definitions(vehicle_sil_can_log_c PRIVATE VEHICLE_SIL_CAN_LOG_C_BUILD=1)
 target_include_directories(vehicle_sil_can_log_c PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(vehicle_sil_can_log_c PRIVATE vehicle_sil::can_log vehicle_sil::can_log_j1939)
+target_link_libraries(vehicle_sil_can_log_c PRIVATE vehicle_sil::can_log vehicle_sil::can_log_j1939 vehicle_sil::can_codec)
 vehicle_sil_target_defaults(vehicle_sil_can_log_c)
 set_target_properties(vehicle_sil_can_log_c PROPERTIES DEBUG_POSTFIX "")
 if(WIN32)

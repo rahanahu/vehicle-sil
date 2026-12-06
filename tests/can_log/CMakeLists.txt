@@ -5,8 +5,9 @@
 vehicle_sil_add_harness_tests(vehicle_sil_can_log_tests
   PREFIX can_log LABELS unit can_log TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   SOURCES
-    test_can_log_lifetime.cpp
+    test_can_codec_c_api.cpp
     test_can_log_c_api.cpp
+    test_can_log_lifetime.cpp
     test_j1939_messages.cpp
   LINK vehicle_sil::can_log vehicle_sil::can_log_j1939 vehicle_sil::can_log_c)
 
@@ -39,6 +40,18 @@ if("${VEHICLE_SIL_SANITIZERS}" STREQUAL "")
     set_tests_properties(can_log.export_python_unit PROPERTIES
       LABELS "unit;can_log;python" TIMEOUT 60
       ENVIRONMENT "${_can_log_py_env}")
+    add_test(NAME can_log.dbc_convert_python_unit
+             COMMAND "${_can_log_python}" -S -m unittest -v test_dbc_convert_unit
+             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/can_log")
+    set_tests_properties(can_log.dbc_convert_python_unit PROPERTIES
+      LABELS "unit;can_log;python" TIMEOUT 60
+      ENVIRONMENT "${_can_log_py_env}")
+    add_test(NAME can_log.codec_python_unit
+             COMMAND "${_can_log_python}" -S -m unittest -v test_can_codec_unit
+             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/can_log")
+    set_tests_properties(can_log.codec_python_unit PROPERTIES
+      LABELS "unit;can_log;python" TIMEOUT 60
+      ENVIRONMENT "${_can_log_py_env}")
   endif()
 endif()
 
@@ -50,14 +63,14 @@ add_test(NAME can_log.no_silkit_boundary
 # config, control, gRPC, launch, runner, process, ecu, can, j1939).
 add_test(NAME can_log.includes_no_upper_layers
          COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
-                 -DFILES=libs/can_log/include/vehicle_sil/can_log/can_log.hpp,libs/can_log/src/can_log.cpp,libs/can_log/include/vehicle_sil/can_log/c_api.h
+                 -DFILES=libs/can_log/include/vehicle_sil/can_log/can_log.hpp,libs/can_log/src/can_log.cpp,libs/can_log/include/vehicle_sil/can_log/c_api.h,libs/can_log/include/vehicle_sil/can_log/codec_c_api.h
                  -DFORBIDDEN_PREFIXES=vehicle_sil/scenario/,vehicle_sil/config/,vehicle_sil/control/,vehicle_sil/control_grpc/,vehicle_sil/launch/,vehicle_sil/runner/,vehicle_sil/process/,vehicle_sil/ecu/,vehicle_sil/can/,vehicle_sil/j1939/
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
-# ... and j1939_messages.{hpp,cpp} + c_api.cpp may use ONLY TransferSniffer + value types
+# ... and j1939_messages.{hpp,cpp} + c_api.cpp + codec_c_api.cpp may use ONLY TransferSniffer + value types + can_codec
 # (no j1939/network, listener, node, can/port, step, scenario, config, control, launch, runner, process, ecu).
 add_test(NAME can_log.j1939_no_network_boundary
          COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
-                 -DFILES=libs/can_log/include/vehicle_sil/can_log/j1939_messages.hpp,libs/can_log/src/j1939_messages.cpp,libs/can_log/src/c_api.cpp
+                 -DFILES=libs/can_log/include/vehicle_sil/can_log/j1939_messages.hpp,libs/can_log/src/j1939_messages.cpp,libs/can_log/src/c_api.cpp,libs/can_log/src/codec_c_api.cpp
                  -DFORBIDDEN_PREFIXES=vehicle_sil/scenario/,vehicle_sil/config/,vehicle_sil/control/,vehicle_sil/control_grpc/,vehicle_sil/launch/,vehicle_sil/runner/,vehicle_sil/process/,vehicle_sil/ecu/,vehicle_sil/step/,vehicle_sil/j1939/network.hpp,vehicle_sil/j1939/listener.hpp,vehicle_sil/j1939/observer.hpp,vehicle_sil/j1939/toolbox.hpp,vehicle_sil/can/port.hpp,vehicle_sil/can/host.hpp,vehicle_sil/can/raw_channel.hpp
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
 set_tests_properties(can_log.no_silkit_boundary can_log.includes_no_upper_layers can_log.j1939_no_network_boundary

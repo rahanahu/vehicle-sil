@@ -180,8 +180,11 @@ def can_log_c_build_commands(cmake: str | None) -> list[list[str]]:
         else:
             watch_files = [
                 *(p for p in (ROOT / "libs" / "can_log").rglob("*") if p.is_file()),
+                *(p for p in (ROOT / "libs" / "can_codec").rglob("*") if p.is_file()),
+                *(p for p in (ROOT / "libs" / "json").rglob("*") if p.is_file()),
                 ROOT / "libs" / "core" / "include" / "vehicle_sil" / "core" / "sim_time.hpp",
                 ROOT / "libs" / "can" / "include" / "vehicle_sil" / "can" / "frame.hpp",
+                ROOT / "libs" / "j1939" / "codec" / "include" / "vehicle_sil" / "j1939" / "codec.hpp",
                 ROOT / "libs" / "j1939" / "include" / "vehicle_sil" / "j1939" / "types.hpp",
                 ROOT / "libs" / "j1939" / "include" / "vehicle_sil" / "j1939" / "transfer_sniffer.hpp",
                 ROOT / "libs" / "j1939" / "src" / "transport_wire.hpp",
