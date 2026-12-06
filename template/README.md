@@ -76,7 +76,7 @@ python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
 
 Run the line that it prints after `put their bin directory on PATH`, and run it again in every new shell. On Linux and in an MSYS2 shell, it prints one `export PATH=...` line. Run from Command Prompt or PowerShell on Windows, it prints a line for each of the two: run the one named after your shell.
 
-To use the offline timeline CLI (`python3 -S -m vehicle_sil_control timeline ...`, standard library only) or the Python client, also run the `PYTHONPATH` line that `get_tools.py` prints (which adds `tools/vehicle-sil-tools-0.9.0-rc.1-<OS>/python` to `PYTHONPATH`).
+To use the offline timeline CLI (`python3 -S -m vehicle_sil_control timeline ...`, no gRPC packages required; JSON-only timelines use Python's standard library alone, and binary `.canlog` sidecars load `vehicle_sil_can_log_c` bundled in `python/vehicle_sil_control/_native/`) or the Python client, also run the `PYTHONPATH` line that `get_tools.py` prints (which adds `tools/vehicle-sil-tools-0.9.0-rc.1-<OS>/python` to `PYTHONPATH`). Always keep `*.timeline.json` and `*.canlog` together as a pair when copying or sharing them.
 
 ### Verify the tools
 
@@ -152,7 +152,7 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python your_script.py
 ```
 
-On Windows, use `tools/vehicle-sil-tools-0.9.0-rc.1-windows-x86_64` and add `--managed-python` after `--no-build`, so that uv uses its own Python (MSYS2's Python cannot install these packages). The `README.md` of the tools shows the same for the Command Prompt. `Launch` and `Serve` alone use only the standard library: `PYTHONPATH=$T/python python3 -S your_script.py` needs no packages.
+On Windows, use `tools/vehicle-sil-tools-0.9.0-rc.1-windows-x86_64` and add `--managed-python` after `--no-build`, so that uv uses its own Python (MSYS2's Python cannot install these packages). The `README.md` of the tools shows the same for the Command Prompt. `Launch`, `Serve`, and offline `Timeline` / `timeline` CLI require no packages from `requirements-control.txt`: `PYTHONPATH=$T/python python3 -S your_script.py` runs with zero gRPC dependencies (binary `.canlog` queries automatically use the bundled `vehicle_sil_can_log_c` native library under `$T/python/vehicle_sil_control/_native/`).
 
 To put your own modules on `PYTHONPATH` too, separate the directories as the Python's OS does:
 
@@ -231,7 +231,7 @@ Keep the ECUs and the tools on the same version of vehicle-sil. If the versions 
 | 3 | Rebuild with `cmake --build --preset linux` (`windows` on Windows). |
 | 4 | Open format 1 configurations in a local editor and set `vehicle_sil_simulation: 2`. Move `stop_at_ms`, `speed` and `late_tolerance_ms` to run options or a run request. Move `start_timeout_ms` and `stop_timeout_ms` to `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`. Keep `time_step_ms` in the configuration if you need a fixed step. |
 
-`get_tools.py` copies the JSON Schemas in the tools to `schema/` again and prints the copied files on one line. Editor completion and checks then know the keys of the new version. It unpacks the updated official agent skills into `tools/vehicle-sil-tools-<version>-<platform>/skills/`, but leaves `.agents/skills/` and `.claude/skills/` untouched so your edits and links are never silently overwritten; if you use the official skills, review local changes and copy `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` into `.agents/skills/` (see [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0-rc.1/docs/ai-workflow.md#updating-skills-in-an-existing-project)). The `CHANGELOG.md` of vehicle-sil lists the changes and what to do about them.
+`get_tools.py` copies the JSON Schemas in the tools to `schema/` again and prints the copied files on one line. Editor completion and checks then know the keys of the new version. Refresh `PATH` and `PYTHONPATH` from the lines printed by `get_tools.py` so commands and `vehicle_sil_control` (including its bundled `vehicle_sil_can_log_c` native library) come from the new tools directory. It unpacks the updated official agent skills into `tools/vehicle-sil-tools-<version>-<platform>/skills/`, but leaves `.agents/skills/` and `.claude/skills/` untouched so your edits and links are never silently overwritten; if you use the official skills, review local changes and copy `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` into `.agents/skills/` (see [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0-rc.1/docs/ai-workflow.md#updating-skills-in-an-existing-project)). The `CHANGELOG.md` of vehicle-sil lists the changes and what to do about them.
 
 ## What to read next
 

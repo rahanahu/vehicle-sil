@@ -77,7 +77,7 @@ README_PYTHON_POSIX = """The Control API client (`Control`, gRPC) from Python: p
     PYTHONPATH=<tools>/python uv run --no-project --no-build --python '{python_versions}' \\
       --with-requirements <tools>/python/requirements-control.txt python -P your_script.py
 
-`Launch` and `Serve` use only the Python standard library and need no `requirements-control.txt`:
+`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, while binary `.canlog` sidecars lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/` — always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
 
     PYTHONPATH=<tools>/python python3 -S your_launcher_script.py"""
 
@@ -87,7 +87,7 @@ and `/` paths, keeping `--managed-python`):
     set "PYTHONPATH=<tools>\\python"
     uv run --no-project --no-build --managed-python --python "{python_versions}" --with-requirements <tools>\\python\\requirements-control.txt python -P your_script.py
 
-`Launch` and `Serve` use only the Python standard library and need no `requirements-control.txt`:
+`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, while binary `.canlog` sidecars lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/` — always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
 
     set "PYTHONPATH=<tools>\\python"
     python -S your_launcher_script.py"""
@@ -103,7 +103,7 @@ vehicle-sil version (the ECU project template: GIT_TAG v{version}).
 | `bin/vehicle_sil_can_bus_simulator{exe}` | the simple CAN network simulator (arbitration, transmission time, selective CAN fault injection): `vehicle_sil_launch` starts it from here when a run declares `faults` rules |
 | `bin/vehicle_sil_ethernet_bridge{exe}` | the Ethernet bridge between a SIL Kit Ethernet network and a network interface of this computer: `vehicle_sil_launch run --connect <network>=<interface>` starts it from here. Its `npcap` (Windows) and `pcap` (Linux) backends need Npcap or libpcap installed, which this archive does not contain; `packet` and `tap` (Linux) need nothing. The Vector XL CAN bridge is not in this archive: build it with the Vector XL Driver Library and put it next to `vehicle_sil_launch` or in a directory on PATH |
 {socketcan_row}| `bin/vehicle-sil-gui`{cmd} | the browser GUI's server, with the launcher above (needs Python 3.11+; with uv, `uv run` installs its packages) |
-| `python/` | the GUI server (`vehicle_sil_gui`, with the built screen, the timeline page and the client files) and the Control API client (`vehicle_sil_control`, with its gRPC stubs); `requirements.txt` pins the GUI server and client packages with hashes, and `requirements-control.txt` pins only the Control API gRPC client packages (`Launch` and `Serve` need no packages) |
+| `python/` | the GUI server (`vehicle_sil_gui`, with the built screen, the timeline page and the client files) and the Control API client (`vehicle_sil_control`, with its gRPC stubs and bundled `vehicle_sil_can_log_c` native library under `vehicle_sil_control/_native/` for binary `.canlog` queries); `requirements.txt` pins the GUI server and client packages with hashes, and `requirements-control.txt` pins only the Control API gRPC client packages (`Launch`, `Serve`, and JSON/inline `Timeline` need no extra packages) |
 | `client/vehicle-sil-gui-client.mjs` | the GUI client library as one ES module (for a screen without a build: import it with a relative path, or load it from `vsil/vehicle-sil-gui-client.mjs` of the GUI server) |
 | `client/vehicle-sil-gui-elements.mjs` | the parts (`<vsil-run-controls>` and the others) as one ES module; it imports `./vehicle-sil-gui-client.mjs`, so keep the two files together (the GUI server serves both under `vsil/`) |
 | `client/vehicle-sil-gui-client-{version}.tgz` | the same library as an npm package with its types: `npm install <this file>`, then `import ... from '@vehicle-sil/gui-client'` |

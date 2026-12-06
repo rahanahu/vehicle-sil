@@ -76,7 +76,7 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 
 `put their bin directory on PATH` の後に表示された行を実行します。この行は、シェルを開くたびに実行します。Linux と MSYS2 のシェルでは、`export PATH=...` の 1 行が表示されます。Windows でコマンド プロンプトか PowerShell から実行したときは、その 2 つの行が表示されるので、自分のシェルの名前の行を実行します。
 
-オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`、標準ライブラリのみ）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.9.0-rc.1-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。
+オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`。gRPC パッケージ不要。JSON のみなら Python 標準ライブラリだけ、バイナリ `.canlog` サイドカーには `python/vehicle_sil_control/_native/` 同梱の `vehicle_sil_can_log_c` を使用）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.9.0-rc.1-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。コピーや共有の際は、必ず `*.timeline.json` と `*.canlog` をペアで扱ってください。
 
 ### 確認
 
@@ -152,7 +152,7 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python your_script.py
 ```
 
-Windows では `tools/vehicle-sil-tools-0.9.0-rc.1-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`Launch` と `Serve` だけなら標準ライブラリしか使わないので、`PYTHONPATH=$T/python python3 -S your_script.py` のようにパッケージなしで動きます。
+Windows では `tools/vehicle-sil-tools-0.9.0-rc.1-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`Launch`、`Serve`、およびオフラインの `Timeline` / `timeline` CLI には `requirements-control.txt` のパッケージは不要で、`PYTHONPATH=$T/python python3 -S your_script.py` のように gRPC なしで動きます（バイナリ `.canlog` の照会には `$T/python/vehicle_sil_control/_native/` 同梱のネイティブライブラリ `vehicle_sil_can_log_c` が自動で使われます）。
 
 自分のモジュールも `PYTHONPATH` に入れるときは、Python が動く OS の区切り文字でディレクトリを区切ります。
 
@@ -231,7 +231,7 @@ ECU とツールは、同じバージョンの vehicle-sil にそろえます。
 | 3 | `cmake --build --preset linux` でビルドし直します（Windows は `windows`）。 |
 | 4 | 形式 1 の設定ファイルはローカルのエディターで開いて `vehicle_sil_simulation: 2` に変更します。`stop_at_ms`、`speed`、`late_tolerance_ms` は実行時の引数か要求ファイルへ移します。`start_timeout_ms` と `stop_timeout_ms` は `--participant-start-timeout-ms` と `--participant-stop-timeout-ms` へ移します。刻みを固定する場合は `time_step_ms` を設定ファイルに残します。 |
 
-`get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、コピーしたファイルを 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。更新された公式スキルは `tools/vehicle-sil-tools-<version>-<platform>/skills/` へ展開されますが、`.agents/skills/` と `.claude/skills/` は利用者の編集やリンクを黙って上書きしないため変更されません。公式スキルを使う場合は差分を確認したうえで `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` を `.agents/skills/` へコピーしてください（手順は「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0-rc.1/docs/ja/ai-workflow.md#既存プロジェクトでのスキル更新)」を参照してください）。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
+`get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、コピーしたファイルを 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。`get_tools.py` が表示したコマンドで `PATH` と `PYTHONPATH` も新しいツールディレクトリへ更新してください（同梱の `vehicle_sil_can_log_c` もそこから読み込まれます）。更新された公式スキルは `tools/vehicle-sil-tools-<version>-<platform>/skills/` へ展開されますが、`.agents/skills/` と `.claude/skills/` は利用者の編集やリンクを黙って上書きしないため変更されません。公式スキルを使う場合は差分を確認したうえで `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` を `.agents/skills/` へコピーしてください（手順は「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0-rc.1/docs/ja/ai-workflow.md#既存プロジェクトでのスキル更新)」を参照してください）。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
 
 ## 次に読むもの
 

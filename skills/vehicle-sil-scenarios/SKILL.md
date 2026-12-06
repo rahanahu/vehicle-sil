@@ -158,15 +158,16 @@ Always validate with `check --json` before running:
 # 1. Static + ECU --describe validation (no simulation started)
 vehicle_sil_launch check simulation.yaml --scenario scenarios/throttle_step.yaml --json
 
-# 2. Single scenario run (bound wall-clock time with --timeout-ms)
+# 2. Single scenario run (save JSON and stderr separately; bound wall-clock time with --timeout-ms)
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml \
-  --speed max --timeout-ms 30000 --json
+  --speed max --timeout-ms 30000 --json > run.json 2> run.stderr.log
 
-# 3. Full suite (all variants x scenarios x cases)
-vehicle_sil_launch test simulation.yaml scenarios/ --timeout-ms 30000 --json
+# 3. Full suite (save JSON and stderr separately, then print a compact summary for AI triage)
+vehicle_sil_launch test simulation.yaml scenarios/ --timeout-ms 30000 --json > test.json 2> test.stderr.log
+python3 -S -c 'import json; d=json.load(open("test.json")); print({"result": d["result"], "passed": d["passed"], "failed": d["failed"], "skipped": d["skipped"], "failed_runs": [{"variant": r["variant"], "scenario": r["scenario"], "case": r.get("case"), "rerun_args": r.get("rerun_args")} for r in d["runs"] if r["result"] == "failed"]})'
 ```
 
-Inspect the command-specific JSON keys:
+Inspect only the compact summary and command-specific JSON keys first before opening any raw stderr log:
 
 - `check --json`: `result`, `errors`, `warnings`, `findings[]` (no top-level `ok`).
 - `run --json`: `result`, `ok`, `end`, `findings[]`, `scenario.steps[].failure`, `end_detail`.
