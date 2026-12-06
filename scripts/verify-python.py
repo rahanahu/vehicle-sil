@@ -278,7 +278,8 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             s.run([python, "-S", "-c",
                    "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, "
                    "vehicle_sil_control.can_export, vehicle_sil_control._native_can_log, "
-                   "vehicle_sil_control.can_codec, vehicle_sil_control.dbc_convert, vehicle_sil_control.codec_yaml; "
+                   "vehicle_sil_control.can_codec, vehicle_sil_control.dbc_convert, vehicle_sil_control.codec_yaml, "
+                   "vehicle_sil_control.yaml_contract; "
                    "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
                    "Timeline, TimelineError, decode_j1939_id, diff_timelines, "
                    "CanCodecRegistry, CanCodecError, CanCodecConflictError, CanCodecDbcError, dbc_to_codec_json, "
@@ -297,6 +298,8 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             s.run([python, "-m", "unittest", "-v", "test_cli_live_can_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-S", "-m", "unittest", "-v", "test_dbc_convert_unit"], cwd=ROOT / "tests" / "can_log"),
             s.run([python, "-m", "unittest", "-v", "test_codec_yaml_unit"], cwd=ROOT / "tests" / "can_log"),
+            s.run([python, "-m", "unittest", "discover", "-s", "tests/yaml_contract", "-v"]),
+            s.run([python, "tools/test_yaml_migrate_check.py"]),
             s.run([python, "-S", "-m", "vehicle_sil_control", "--help"]),
             s.run([python, "-S", "-m", "vehicle_sil_control", "can", "--help"]),
             s.run([python, "-S", "-m", "vehicle_sil_control", "j1939", "--help"]),
