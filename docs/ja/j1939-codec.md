@@ -589,6 +589,24 @@ with CanCodecRegistry() as codecs:
 
 補助メソッド `decode_frame(item)` と `decode_j1939_message(item)` には `CanLogReader`、`Control`、`Timeline` が返す行辞書をそのまま渡せます。
 
+### オフライン CLI（`timeline can`・`timeline j1939`）
+
+生 CAN フレームを扱う `timeline can` と、`.canlog` または検証済み `.timeline.json` サイドカーから再構成済み J1939 メッセージを扱う `timeline j1939` の双方で、`CanCodecRegistry` による信号デコードを gRPC なしで利用できます（`.dbc`・`.json` は `python -S` 安全、`.yaml`/`.yml` は PyYAML を遅延インポート）。
+
+```sh
+# 生ワイヤーフレーム（--pgn は TP.CM 0xEC00 や TP.DT 0xEB00 などの生 29 ビットヘッダー PGN に一致）:
+python3 -S -m vehicle_sil_control timeline can run.timeline.json --network CAN1 --id 0x100 --codec raw.dbc --json
+
+# 再構成済み J1939 メッセージ（--pgn はシングルフレーム・BAM・RTS/CTS のオリジナルペイロード PGN に一致）:
+python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
+
+# 1 件の完全な再構成ペイロード（1..1785 B）・時系列の構成生フレーム・信号デコード詳細:
+python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json
+```
+
+- **コーデック指定（`--codec`・`--dbc-mode`）:** `--codec <NETWORK>=<FILE>` を繰り返し指定してバスごとに `.dbc`・`.yaml`・`.yml`・`.json` を登録します（`--network` を 1 つだけ指定した場合に限り `--codec <FILE>` の省略形も使用可）。`.dbc` の Raw／J1939 判定は `--dbc-mode {auto,raw,j1939}`（既定 `auto`）で切り替えます。同一バス上で定義が競合すると、両方のファイル名と定義名を示して終了コード 1 で原子的に失敗します。
+- **一覧のコンパクト出力と `--detail <FIRST_SEQ>`:** `timeline j1939` の一覧モードでは構成フレーム配列 `frames[]` を省略し、16 バイト超のペイロードは先頭 16 バイトの `data_preview` と `data_truncated: true` にコンパクト化します（`--full-data` 指定時を除き完全な `data` は省略）。`--codec` 指定時はコンパクト化前にメモリ上の完全ペイロードをデコードして `decoded` を付与します。`--detail <FIRST_SEQ>`（一覧用の絞り込み・ページング引数とは排他）は完全な再構成ペイロード・時系列の構成生フレーム `frames[]`・GUI と同一仕様の `decoded`（8 バイト超信号、64 ビット厳密 10 進文字列 `raw`/`raw_min`/`raw_max` + `raw_hex`、負スケール、未完了／中断転送での `status: "transfer_incomplete"`・`signals: []`）を返します。
+
 ### GUI サーバー REST API（`/api/can-codecs*`）
 
 GUI サーバーは、サーバー単位・ネットワーク単位の `CanCodecRegistry` を持つ 4 つの `GET`/`POST` エンドポイントを提供します。登録した定義は Run 切替をまたいで保持され、ライブ実行・`.canlog` リプレイ・外部パッシブモニター・ローカル `.timeline.json` 縮退表示（Raw `can_id` 行のみ対象）で同一に利用できます。
