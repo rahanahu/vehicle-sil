@@ -14,6 +14,7 @@ from vehicle_sil_control.dbc_convert import CanCodecError
 class TestCodecYaml(unittest.TestCase):
     def test_extended_yaml_raw_j1939_profiles_negative_scale_and_64bit(self) -> None:
         text = """
+vehicle_sil_codec: 1
 indicators: j1939
 messages:
   - name: RawBrake
@@ -121,30 +122,41 @@ messages:
             self.assertGreater(len(doc["messages"]), 0)
 
     def test_strict_yaml_and_validation_rejections(self) -> None:
+        # Missing, float, string, or unsupported vehicle_sil_codec header rejected with migration hint.
+        with self.assertRaises(CanCodecYamlError) as ctx_hdr:
+            yaml_to_codec_json("messages:\n  - name: A\n    can_id: 1\n")
+        self.assertIn("yaml_migrate_check.py", str(ctx_hdr.exception))
+        for bad_hdr in ("vehicle_sil_codec: 1.0", 'vehicle_sil_codec: "1"', "vehicle_sil_codec: true", "vehicle_sil_codec: 2"):
+            with self.assertRaises(CanCodecYamlError):
+                yaml_to_codec_json(f"{bad_hdr}\nmessages: []\n")
+
         # Duplicate key rejected.
         with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("messages:\n  - name: A\n    can_id: 1\n    can_id: 2\n")
+            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    can_id: 2\n")
 
-        # YAML 1.1 octal rejected (read as string, fails integer check).
+        # YAML 1.1 octal, binary, digit separator, %YAML 1.1, explicit tags rejected.
+        for bad_val in ("010", "0o10", "0b100", "1_0", "0X1F", "!!int 1"):
+            with self.assertRaises(CanCodecYamlError, msg=bad_val):
+                yaml_to_codec_json(f"vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: {bad_val}\n")
         with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("messages:\n  - name: A\n    can_id: 010\n")
+            yaml_to_codec_json("%YAML 1.1\n---\nvehicle_sil_codec: 1\nmessages: []\n")
 
         # Standard can_id > 0x7FF without extended: true rejected.
         with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("messages:\n  - name: A\n    can_id: 0x800\n")
+            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 0x800\n")
 
         # da on PDU2 PGN rejected.
         with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("messages:\n  - name: A\n    pgn: 0xF004\n    da: 0x20\n")
+            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    pgn: 0xF004\n    da: 0x20\n")
 
         # Mixing can_id and pgn rejected.
         with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("messages:\n  - name: A\n    can_id: 1\n    pgn: 0xF004\n")
+            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    pgn: 0xF004\n")
 
         # Zero scale rejected.
         with self.assertRaises(CanCodecYamlError) as ctx:
             yaml_to_codec_json(
-                "messages:\n  - name: A\n    can_id: 1\n    signals:\n"
+                "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n"
                 "      - {name: s, start_bit: 0, length: 8, scale: 0}\n"
             )
         self.assertIsInstance(ctx.exception, CanCodecError)
@@ -152,44 +164,44 @@ messages:
         # File helper round-trip.
         with tempfile.TemporaryDirectory() as tmp:
             p = pathlib.Path(tmp) / "m.yaml"
-            p.write_text("messages:\n  - name: M\n    can_id: 1\n", encoding="utf-8")
+            p.write_text("vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n", encoding="utf-8")
             doc = yaml_file_to_codec_json(p)
             self.assertEqual(doc["source_name"], "m.yaml")
 
     def test_falsy_non_mapping_values_rejected(self) -> None:
         bad_docs = [
-            "indicator_profiles: []\nmessages: []\n",
-            "indicator_profiles: false\nmessages: []\n",
+            "vehicle_sil_codec: 1\nindicator_profiles: []\nmessages: []\n",
+            "vehicle_sil_codec: 1\nindicator_profiles: false\nmessages: []\n",
             (
-                "indicator_profiles:\n"
+                "vehicle_sil_codec: 1\nindicator_profiles:\n"
                 "  p:\n"
                 "    - when: false\n"
                 "      values: {error: 1}\n"
                 "messages: []\n"
             ),
             (
-                "indicator_profiles:\n"
+                "vehicle_sil_codec: 1\nindicator_profiles:\n"
                 "  p:\n"
                 "    - when: []\n"
                 "      values: {error: 1}\n"
                 "messages: []\n"
             ),
             (
-                "indicator_profiles:\n"
+                "vehicle_sil_codec: 1\nindicator_profiles:\n"
                 "  p:\n"
                 "    - when: {length: 8}\n"
                 "      values: []\n"
                 "messages: []\n"
             ),
             (
-                "messages:\n"
+                "vehicle_sil_codec: 1\nmessages:\n"
                 "  - name: M\n"
                 "    can_id: 1\n"
                 "    signals:\n"
                 "      - {name: s, start_bit: 0, length: 8, special_values: []}\n"
             ),
             (
-                "messages:\n"
+                "vehicle_sil_codec: 1\nmessages:\n"
                 "  - name: M\n"
                 "    can_id: 1\n"
                 "    signals:\n"
@@ -201,18 +213,19 @@ messages:
                 with self.assertRaises(CanCodecYamlError):
                     yaml_to_codec_json(bad)
 
-    def test_base60_rejection_merge_override_and_64bit_selector_and_signed_specials(self) -> None:
+    def test_base60_merge_rejection_nulls_exact_min_and_64bit_golden(self) -> None:
         # YAML 1.1 base-60 (1:10) stays a string and is rejected where an int or number is required.
         with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("messages:\n  - name: A\n    can_id: 1:10\n")
+            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1:10\n")
         with self.assertRaises(CanCodecYamlError):
             yaml_to_codec_json(
-                "messages:\n  - name: A\n    can_id: 1\n    signals:\n"
+                "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n"
                 "      - {name: s, start_bit: 0, length: 8, scale: 1:30.0}\n"
             )
 
-        # << merge key allows overriding merged keys without triggering duplicate-key error.
+        # Anchors, aliases, and << merge keys are rejected under the YAML 1.2 Core contract.
         merged = """
+vehicle_sil_codec: 1
 messages:
   - &base
     name: BaseMsg
@@ -224,15 +237,50 @@ messages:
     name: DerivedMsg
     can_id: 0x101
 """
-        doc_m = yaml_to_codec_json(merged, filename="merge.yaml")
-        self.assertEqual([m["name"] for m in doc_m["messages"]], ["BaseMsg", "DerivedMsg"])
-        self.assertEqual([m["can_id"] for m in doc_m["messages"]], [0x100, 0x101])
+        with self.assertRaises(CanCodecYamlError):
+            yaml_to_codec_json(merged, filename="merge.yaml")
 
-        # 64-bit selector.value and signed 64-bit special_values serialize as exact decimal strings.
+        # proprietary_a: null shorthand maps to PGN 0xEF00; other optional nulls are rejected with omit guidance.
+        pa_doc = yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - {name: A, proprietary_a: null}\n")
+        self.assertEqual(pa_doc["messages"][0]["pgn"], 0xEF00)
+        for bad_null, field_name in (
+            ("vehicle_sil_codec: 1\nnamespace: null\nmessages: []\n", "namespace"),
+            ("vehicle_sil_codec: 1\nmessages:\n  - {name: A, pgn: 0xFF00, selector: null}\n", "selector"),
+            ("vehicle_sil_codec: 1\nmessages:\n  - {name: A, pgn: 0xFF00, sa: null}\n", "sa"),
+            ("vehicle_sil_codec: 1\nmessages:\n  - {name: A, pgn: 0xEF00, da: null}\n", "da"),
+            ("vehicle_sil_codec: 1\nmessages:\n  - {name: A, pgn: 0xFF00, signals: [{name: s, start_bit: 0, length: 8, unit: null}]}\n", "unit"),
+        ):
+            with self.assertRaises(CanCodecYamlError) as ctx_n:
+                yaml_to_codec_json(bad_null)
+            self.assertIn(f"omit '{field_name}'", str(ctx_n.exception))
+
+        # Exact decimal min: 1.00000000000000001 (scale 1, offset 0) -> raw_min == "2".
+        exact_doc = yaml_to_codec_json(
+            "vehicle_sil_codec: 1\nmessages:\n  - name: M\n    proprietary_b: 0x0A\n"
+            "    signals:\n      - {name: s, start_bit: 0, length: 8, scale: 1, offset: 0, min: 1.00000000000000001}\n"
+        )
+        self.assertEqual(exact_doc["messages"][0]["signals"][0]["raw_min"], "2")
+
+        # Strict rational strings: "1/8", "1e-3", "10" accepted; "010" and " 1/8 " rejected.
+        ok_rat = yaml_to_codec_json(
+            "vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n    signals:\n"
+            '      - {name: a, start_bit: 0, length: 8, scale: 1/8, offset: "1e-3", max: "10"}\n'
+            '      - {name: b, start_bit: 8, length: 8, scale: "1/8"}\n'
+        )
+        self.assertEqual(ok_rat["messages"][0]["signals"][0]["scale"], 0.125)
+        for bad_s in ('"010"', '" 1/8 "', '"1/0"'):
+            with self.assertRaises(CanCodecYamlError, msg=bad_s):
+                yaml_to_codec_json(
+                    f"vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n"
+                    f"    signals:\n      - {{name: a, start_bit: 0, length: 8, scale: {bad_s}}}\n"
+                )
+
+        # 18-byte golden J1939 definition + 64-bit selector/enum/specials serialize as exact decimal strings.
         u64_max = (1 << 64) - 1
         i64_min = -(1 << 63)
         i64_max = (1 << 63) - 1
         wide_yaml = f"""
+vehicle_sil_codec: 1
 messages:
   - name: WideJ1939
     pgn: 0xFF30
@@ -249,6 +297,13 @@ messages:
         special_values:
           error: {i64_min}
           not_available: {i64_max}
+  - name: Golden18
+    proprietary_b: 0x0A
+    length: 18
+    selector: {{start_bit: 0, length: 64, value: 18446744073709551615}}
+    signals:
+      - {{name: wide_enum, start_bit: 64, length: 64, values: {{hi_id: 9007199254740993}}}}
+      - {{name: be_scaled, start_bit: 135, length: 16, byte_order: big, scale: 1/8, offset: -1}}
 """
         doc_w = yaml_to_codec_json(wide_yaml, filename="wide.yaml")
         m_w = doc_w["messages"][0]
@@ -261,6 +316,41 @@ messages:
         self.assertEqual(sv_map["error"]["last"], str(i64_min))
         self.assertEqual(sv_map["not_available"]["first"], str(i64_max))
         self.assertEqual(sv_map["not_available"]["send"], str(i64_max))
+
+        m_g = doc_w["messages"][1]
+        self.assertEqual(m_g["pgn"], 0xFF0A)
+        self.assertEqual(m_g["length"], 18)
+        self.assertEqual(m_g["selector"]["value"], "18446744073709551615")
+        self.assertEqual(m_g["signals"][0]["enumerators"], [{"name": "hi_id", "value": "9007199254740993"}])
+        self.assertEqual(m_g["signals"][1]["scale"], 0.125)
+        self.assertEqual(m_g["signals"][1]["offset"], -1.0)
+
+    def test_csafeloader_invariance(self) -> None:
+        from unittest import mock
+        import yaml  # type: ignore[import-untyped]
+
+        sample = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "messages:\n"
+            "  - name: M\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - {name: mode, start_bit: 0, length: 2, values: {off: 0, on: 1}}\n"
+            "      - {name: s, start_bit: 8, length: 8, scale: 1, offset: 0, min: 1.00000000000000001}\n"
+        )
+        baseline = yaml_to_codec_json(sample)
+        with mock.patch.object(yaml, "CSafeLoader", side_effect=AssertionError("CSafeLoader must not be used"), create=True):
+            self.assertEqual(yaml_to_codec_json(sample), baseline)
+        had_c = hasattr(yaml, "CSafeLoader")
+        orig_c = getattr(yaml, "CSafeLoader", None)
+        try:
+            if had_c:
+                delattr(yaml, "CSafeLoader")
+            self.assertEqual(yaml_to_codec_json(sample), baseline)
+        finally:
+            if had_c:
+                setattr(yaml, "CSafeLoader", orig_c)
 
 
 if __name__ == "__main__":

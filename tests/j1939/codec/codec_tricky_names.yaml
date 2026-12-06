@@ -1,5 +1,6 @@
 # Names that clash with what generated code uses (std, vehicle_sil, parameter and type names):
 # the generated header must still compile, without warnings.
+vehicle_sil_codec: 1
 namespace: codec_names::vehicle_sil::std
 messages:
   - name: std

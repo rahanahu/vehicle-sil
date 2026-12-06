@@ -1,5 +1,7 @@
+# yaml-language-server: $schema=../../schema/codec.schema.json
 # A message of this example (proprietary, with a layout of its own). vehicle_sil_add_j1939_codec()
 # turns it into consumer_messages.hpp.
+vehicle_sil_codec: 1
 namespace: consumer
 messages:
   - name: EngineTemperature

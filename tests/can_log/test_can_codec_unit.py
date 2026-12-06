@@ -199,6 +199,7 @@ BA_ "VFrameFormat" BO_ {propa_id} 3;
         from vehicle_sil_control import CanCodecYamlError
 
         yaml_text = """
+vehicle_sil_codec: 1
 messages:
   - name: BrakeRaw
     can_id: 0x300
@@ -218,9 +219,70 @@ messages:
                 dec = reg.decode_raw(network="CAN1", can_id=0x300, extended=False, data=bytes([55, 0, 0, 0, 0, 0, 0, 0]))
                 self.assertEqual(dec["status"], "decoded")
                 self.assertEqual(dec["signals"][0]["physical"], 200.0)
+
+                # Atomicity: failed YAML registration (missing header / forbidden spelling) preserves existing codecs.
+                for bad_yaml in (
+                    "messages:\n  - {name: LegacyNoHeader, can_id: 0x301}\n",
+                    "vehicle_sil_codec: 1\nmessages:\n  - {name: BadBin, can_id: 0b101}\n",
+                ):
+                    with self.assertRaises(CanCodecYamlError):
+                        reg.register_yaml("CAN1", text=bad_yaml, filename="bad.yaml")
+                still_dec = reg.decode_raw(network="CAN1", can_id=0x300, extended=False, data=bytes([55, 0, 0, 0, 0, 0, 0, 0]))
+                self.assertEqual(still_dec["status"], "decoded")
+                self.assertEqual(still_dec["signals"][0]["physical"], 200.0)
             else:
                 with self.assertRaises(CanCodecYamlError):
                     reg.register_yaml("CAN1", text=yaml_text, filename="brake.yaml")
+
+    def test_18byte_golden_j1939_and_raw_11_29_bit_distinction(self) -> None:
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML not available")
+
+        golden_yaml = """
+vehicle_sil_codec: 1
+namespace: bench
+messages:
+  - name: Golden18
+    proprietary_b: 0x0A
+    length: 18
+    selector: {start_bit: 0, length: 64, value: 18446744073709551615}
+    signals:
+      - {name: wide_enum, start_bit: 64, length: 64, values: {hi_id: 9007199254740993}}
+      - {name: be_scaled, start_bit: 135, length: 16, byte_order: big, scale: 1/8, offset: -1}
+  - name: Raw11
+    can_id: 0x123
+    extended: false
+    length: 8
+    signals:
+      - {name: v11, start_bit: 0, length: 8}
+  - name: Raw29
+    can_id: 0x123
+    extended: true
+    length: 8
+    signals:
+      - {name: v29, start_bit: 0, length: 8, scale: 2}
+"""
+        payload = bytes.fromhex("ffffffffffffffff01000000000020000018")
+        with CanCodecRegistry() as reg:
+            reg.register_yaml("CAN1", text=golden_yaml, filename="golden.yaml")
+            dec = reg.decode_j1939(network="CAN1", pgn=0xFF0A, sa=0x80, da=0xFF, data=payload)
+            self.assertEqual(dec["status"], "decoded")
+            self.assertEqual(dec["definition"]["name"], "Golden18")
+            sigs = {s["name"]: s for s in dec["signals"]}
+            self.assertEqual(sigs["wide_enum"]["raw"], "9007199254740993")
+            self.assertEqual(sigs["wide_enum"]["enum_name"], "hi_id")
+            self.assertEqual(sigs["be_scaled"]["raw"], "24")
+            self.assertEqual(sigs["be_scaled"]["physical"], 2.0)
+
+            # Same numeric can_id 0x123 resolves distinctly by extended flag (11-bit vs 29-bit).
+            d11 = reg.decode_raw(network="CAN1", can_id=0x123, extended=False, data=bytes([10, 0, 0, 0, 0, 0, 0, 0]))
+            d29 = reg.decode_raw(network="CAN1", can_id=0x123, extended=True, data=bytes([10, 0, 0, 0, 0, 0, 0, 0]))
+            self.assertEqual(d11["definition"]["name"], "Raw11")
+            self.assertEqual(d11["signals"][0]["physical"], 10.0)
+            self.assertEqual(d29["definition"]["name"], "Raw29")
+            self.assertEqual(d29["signals"][0]["physical"], 20.0)
 
     def test_embedded_nul_bytes_in_payloads_and_rejected_in_ids(self) -> None:
         raw_def = {

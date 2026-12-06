@@ -1,5 +1,7 @@
+# yaml-language-server: $schema=../../schema/codec.schema.json
 # The messages of examples/typed_messages: proprietary parameter groups with layouts of this
 # example. vehicle_sil_add_j1939_codec() turns this file into typed_messages_messages.hpp.
+vehicle_sil_codec: 1
 namespace: typed_messages::messages
 # Special values (not available, error, ...) are chosen per signal; this profile gives the
 # unsigned signals of 2, 8, 16 and 32 bits the usual "top of the range" ones. Signed signals and

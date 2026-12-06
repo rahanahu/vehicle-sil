@@ -1,5 +1,7 @@
+# yaml-language-server: $schema=../../../schema/codec.schema.json
 # The two parameter groups of examples/j1939/ecu_pair. Both are proprietary, with a layout of this
 # example. vehicle_sil_add_j1939_codec() turns this file into ecu_pair_messages.hpp.
+vehicle_sil_codec: 1
 namespace: ecu_pair::messages
 # Proprietary groups, with the J1939 special values chosen for them (not_available when the model
 # has no value yet). Without this line every bit pattern would be a value.

@@ -1,5 +1,6 @@
 # Proprietary B messages of a made-up vendor, the way a large definition is written: one profile
 # for the special values, chosen once for the whole file, and the exceptions where they are.
+vehicle_sil_codec: 1
 namespace: codec_profiles
 indicators: vendor               # every signal below, unless its message or itself says otherwise
 fill: 0x00                       # the vendor fills unused bits with 0

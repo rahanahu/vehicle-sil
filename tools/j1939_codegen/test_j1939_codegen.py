@@ -39,8 +39,9 @@ def run(source):
 
 def message(signals="", extra="pgn: 0xFF00", top=""):
     """One message M with `signals`; `top` adds lines at the top of the file (indicators, ...)."""
-    return "namespace: test\n%smessages:\n  - name: M\n    %s\n    signals:\n%s" % (
-        textwrap.dedent(top), extra, textwrap.indent(textwrap.dedent(signals), "      "))
+    sig_block = "    signals:\n%s" % textwrap.indent(textwrap.dedent(signals), "      ") if signals.strip() else ""
+    return "vehicle_sil_codec: 1\nnamespace: test\n%smessages:\n  - name: M\n    %s\n%s" % (
+        textwrap.dedent(top), extra, sig_block)
 
 
 def specials(header, signal):
@@ -110,7 +111,7 @@ class Errors(Checks):
             - {name: run_state, start_bit: 0, length: 2, values: {a: 0}}
             - {name: RunState, start_bit: 8, length: 8}
         """), "clashes")
-        self.assertError("namespace: a::2b\nmessages: []\n", "is not a C++ identifier")
+        self.assertError("vehicle_sil_codec: 1\nnamespace: a::2b\nmessages: []\n", "is not a C++ identifier")
 
     def test_duplicate_keys_and_unknown_keys(self):
         self.assertError(message("""
@@ -142,10 +143,10 @@ class Errors(Checks):
         """), "must not be 0")
         self.assertError(message("""
             - {name: a, start_bit: 0, length: 8, scale: -.inf}
-        """), "expected a finite number")
+        """), "yaml-number-spelling")
         self.assertError(message("""
             - {name: a, start_bit: 0, length: 8, scale: .nan}
-        """), "expected a finite number")
+        """), "yaml-number-spelling")
         self.assertError(message("""
             - {name: a, start_bit: 0, length: 8, scale: "-1e400"}
         """), "does not fit in a double")
@@ -213,16 +214,16 @@ class Errors(Checks):
             - {name: enumerator_names, start_bit: 0, length: 2, values: {a: 0, b: 1}}
         """), "signal name 'enumerator_names' is used by the generated type")
         # SPEC_MEMBERS names remain allowed as message names.
-        code, header = run("namespace: n\nmessages:\n  - {name: enumerator_names, pgn: 0xFF00}\n")
+        code, header = run("vehicle_sil_codec: 1\nnamespace: n\nmessages:\n  - {name: enumerator_names, pgn: 0xFF00}\n")
         self.assertEqual(code, 0, header)
         self.assertIn("struct enumerator_names\n", header)
-        self.assertError("namespace: n\nmessages:\n  - {name: Signals, pgn: 0xFF00}\n", "is used by the generated type")
-        self.assertError('namespace: n\nmessages:\n  - {name: "a\\n", pgn: 0xFF00}\n', "is not a C++ identifier")
+        self.assertError("vehicle_sil_codec: 1\nnamespace: n\nmessages:\n  - {name: Signals, pgn: 0xFF00}\n", "is used by the generated type")
+        self.assertError('vehicle_sil_codec: 1\nnamespace: n\nmessages:\n  - {name: "a\\n", pgn: 0xFF00}\n', "is not a C++ identifier")
 
     def test_yaml_numbers(self):
         self.assertError(message("""
             - {name: a, start_bit: 010, length: 8}
-        """), "expected an integer, got '010'")
+        """), "yaml-number-spelling")
         self.assertError(message("""
             - {name: a, start_bit: 1:10, length: 8}
         """), "expected an integer")
@@ -240,24 +241,64 @@ class Errors(Checks):
         """), "expected a number, got '1:30.0'")
         self.assertError(message("", "proprietary_b: 0x_"), "expected an integer")
         self.assertError(message("", "proprietary_b: 0b_"), "expected an integer")
+        # Binary literals and digit separators are rejected by the YAML 1.2 Core contract.
+        self.assertError(message("""
+            - {name: a, start_bit: 0x08, length: 0b100}
+        """), "yaml-number-spelling")
+        self.assertError(message("""
+            - {name: a, start_bit: 0x08, length: 4, values: {x: 0, y: 1_0}}
+        """), "yaml-number-spelling")
+        # Lowercase 0x hex remains valid.
         code, header = run(message("""
-            - {name: a, start_bit: 0x08, length: 0b100, values: {x: 0, y: 1_0}}
+            - {name: a, start_bit: 0x08, length: 4, values: {x: 0, y: 10}}
         """))
         self.assertEqual(code, 0, header)
         self.assertIn(".start_bit = 8, .length = 4,", header)
 
-    def test_merge_keys(self):
+    def test_merge_keys_and_anchors_rejected(self):
         source = message("""
             - &base {name: a, start_bit: 0, length: 8, scale: 2}
             - {<<: *base, name: b, start_bit: 8}
         """)
-        code, header = run(source)
-        self.assertEqual(code, 0, header)
-        self.assertIn("struct b", header)
+        self.assertError(source, "yaml-syntax")
         self.assertError(message("""
-            - &base {name: a, start_bit: 0, length: 8}
-            - {<<: *base, name: b, start_bit: 8, start_bit: 9}
-        """), "duplicate key 'start_bit'")
+            - {<<: {}, name: b, start_bit: 8, length: 8}
+        """), "yaml-syntax")
+
+    def test_format_version_nulls_and_exact_decimal_min(self):
+        # Missing, float, string, or unsupported vehicle_sil_codec header is rejected with migration hint.
+        self.assertError("namespace: n\nmessages: []\n", "yaml-format-version", "yaml_migrate_check.py")
+        self.assertError("vehicle_sil_codec: 1.0\nnamespace: n\nmessages: []\n", "yaml-format-version")
+        self.assertError('vehicle_sil_codec: "1"\nnamespace: n\nmessages: []\n', "yaml-format-version")
+        self.assertError("vehicle_sil_codec: 2\nnamespace: n\nmessages: []\n", "yaml-format-version")
+        self.assertError("%YAML 1.1\n---\nvehicle_sil_codec: 1\nnamespace: n\nmessages: []\n", "yaml-version")
+
+        # proprietary_a: null is accepted as legacy shorthand for PGN 0xEF00.
+        code, header = run(message("", "proprietary_a: null"))
+        self.assertEqual(code, 0, header)
+        self.assertIn("kPgn{0xEF00u}", header)
+
+        # Explicit null on other optional fields is rejected with omit guidance.
+        self.assertError(message("", "pgn: 0xFF00\n    selector: null"), "omit 'selector'")
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 8, unit: null}
+        """), "omit 'unit'")
+        self.assertError("vehicle_sil_codec: 1\nnamespace: null\nmessages: []\n", "expected a string")
+
+        # Exact decimal min: 1.00000000000000001 (scale 1, offset 0) computes raw_min = 2 (no float rounding).
+        code, header = run(message("""
+            - {name: a, start_bit: 0, length: 8, scale: 1, offset: 0, min: 1.00000000000000001}
+        """))
+        self.assertEqual(code, 0, header)
+        self.assertIn(".raw_min = 0x2ull", header)
+
+        # Strict rational string grammar rejects leading-zero "010" and whitespace " 1/8 ".
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 8, scale: "010"}
+        """), "expected a number")
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 8, scale: " 1/8 "}
+        """), "expected a number")
 
     def test_special_values_inside_the_valid_range(self):
         self.assertError(message("""
@@ -268,9 +309,9 @@ class Errors(Checks):
         """), "leave no valid value")
 
     def test_messages_of_one_pgn(self):
-        self.assertError("namespace: n\nmessages:\n  - {name: A, proprietary_b: 1}\n  - {name: B, proprietary_b: 1}\n",
+        self.assertError("vehicle_sil_codec: 1\nnamespace: n\nmessages:\n  - {name: A, proprietary_b: 1}\n  - {name: B, proprietary_b: 1}\n",
                          "messages A, B share PGN 0xFF01: each needs a selector")
-        two = ("namespace: n\nmessages:\n"
+        two = ("vehicle_sil_codec: 1\nnamespace: n\nmessages:\n"
                "  - {name: A, proprietary_a: {}, selector: {start_bit: 0, length: 8, value: %s}}\n"
                "  - {name: B, pgn: 0xEF00, selector: {start_bit: %s, length: 8, value: 2}}\n")
         self.assertError(two % (2, 0), "their selector values must differ")
@@ -279,11 +320,11 @@ class Errors(Checks):
         self.assertEqual(code, 0, header)
 
     def test_messages(self):
-        self.assertError("namespace: n\nmessages:\n  - {name: A, pgn: 0xFF00}\n  - {name: A, pgn: 0xFF01}\n",
+        self.assertError("vehicle_sil_codec: 1\nnamespace: n\nmessages:\n  - {name: A, pgn: 0xFF00}\n  - {name: A, pgn: 0xFF01}\n",
                          "message 'A' appears twice")
-        self.assertError("namespace: n\nmessages:\n  - {name: A, pgn: 0xFF00, length: 1786}\n", "outside 1 .. 1785")
-        self.assertError("messages: []\n", "'namespace' is missing")
-        self.assertError("namespace: n\nmessages: [\n", "while parsing")
+        self.assertError("vehicle_sil_codec: 1\nnamespace: n\nmessages:\n  - {name: A, pgn: 0xFF00, length: 1786}\n", "outside 1 .. 1785")
+        self.assertError("vehicle_sil_codec: 1\nmessages: []\n", "'namespace' is missing")
+        self.assertError("vehicle_sil_codec: 1\nnamespace: n\nmessages: [\n", "yaml-syntax")
 
 
 class Output(Checks):
@@ -432,6 +473,7 @@ class Output(Checks):
 
     def test_profiles_inheritance_and_overrides(self):
         source = """\
+            vehicle_sil_codec: 1
             namespace: test
             indicators: vendor                  # every signal of the file
             indicator_profiles:
@@ -584,7 +626,7 @@ class Output(Checks):
                          "give at least one length")
 
     def test_fill(self):
-        code, header = run("namespace: n\nfill: 0x00\nmessages:\n"
+        code, header = run("vehicle_sil_codec: 1\nnamespace: n\nfill: 0x00\nmessages:\n"
                            "  - {name: A, proprietary_b: 1}\n"
                            "  - {name: B, proprietary_b: 2, fill: 0xAA}\n"
                            "  - {name: C, proprietary_b: 3, length: 3, fill: [0xFF, 0x00, 0x55]}\n")
@@ -592,10 +634,10 @@ class Output(Checks):
         self.assertIn("kFill = 0x00;", header)
         self.assertIn("kFill = 0xAA;", header)
         self.assertIn("kFillBytes{0xFF, 0x00, 0x55};", header)
-        self.assertError("namespace: n\nmessages:\n  - {name: C, proprietary_b: 3, length: 3, fill: [1, 2]}\n",
+        self.assertError("vehicle_sil_codec: 1\nnamespace: n\nmessages:\n  - {name: C, proprietary_b: 3, length: 3, fill: [1, 2]}\n",
                          "a list of 3 bytes (the message's length), got 2")
-        self.assertError("namespace: n\nfill: [1]\nmessages: []\n", "the default fill is one byte")
-        self.assertError("namespace: n\nfill: 256\nmessages: []\n", "outside 0 .. 255")
+        self.assertError("vehicle_sil_codec: 1\nnamespace: n\nfill: [1]\nmessages: []\n", "the default fill is one byte")
+        self.assertError("vehicle_sil_codec: 1\nnamespace: n\nfill: 256\nmessages: []\n", "outside 0 .. 255")
 
     def test_proprietary_pgns(self):
         for extra, pgn in (("proprietary_a: {}", "0xEF00u"), ("proprietary_a: {data_page: 1}", "0x1EF00u"),
@@ -623,6 +665,36 @@ class Output(Checks):
             - {name: a, start_bit: 0, length: 16, scale: 0.05}
         """)
         self.assertEqual(run(source), run(source))
+
+    def test_18byte_64bit_golden_definition(self):
+        source = """\
+            vehicle_sil_codec: 1
+            namespace: golden
+            messages:
+              - name: GoldenMsg
+                proprietary_b: 0x0A
+                length: 18
+                selector: {start_bit: 0, length: 64, value: 18446744073709551615}
+                signals:
+                  - name: wide_enum
+                    start_bit: 64
+                    length: 64
+                    values: {hi_id: 9007199254740993}
+                  - name: be_scaled
+                    start_bit: 135
+                    length: 16
+                    byte_order: big
+                    scale: 1/8
+                    offset: -1
+        """
+        code, header = run(source)
+        self.assertEqual(code, 0, header)
+        self.assertIn("kPgn{0xFF0Au}", header)
+        self.assertIn("kLength = 18;", header)
+        self.assertIn("value = 0xFFFFFFFFFFFFFFFFull;", header)
+        self.assertIn("hi_id = 9007199254740993", header)
+        self.assertIn(".start_bit = 135, .length = 16, .byte_order = ::vehicle_sil::j1939::codec::ByteOrder::BigEndian", header)
+        self.assertIn(".scale = 0.125, .offset = -1.0,", header)
 
 
 if __name__ == "__main__":

@@ -1123,6 +1123,99 @@ class TestCliJ1939AndCodecOffline(unittest.TestCase):
                 r = self._run_cli(*inv)
                 self.assertEqual(r.returncode, 2, f"expected exit 2 for {inv}, got {r.returncode}: {r.stderr}")
 
+    def test_18byte_golden_4frame_bam_and_raw_11_29_yaml_v1(self) -> None:
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML not available")
+
+        golden_yaml = """\
+vehicle_sil_codec: 1
+namespace: bench
+messages:
+  - name: Golden18
+    proprietary_b: 0x0A
+    length: 18
+    selector: {start_bit: 0, length: 64, value: 18446744073709551615}
+    signals:
+      - {name: wide_enum, start_bit: 64, length: 64, values: {hi_id: 9007199254740993}}
+      - {name: be_scaled, start_bit: 135, length: 16, byte_order: big, scale: 1/8, offset: -1}
+  - name: Raw11
+    can_id: 0x123
+    extended: false
+    length: 8
+    signals:
+      - {name: v11, start_bit: 0, length: 8}
+  - name: Raw29
+    can_id: 0x123
+    extended: true
+    length: 8
+    signals:
+      - {name: v29, start_bit: 0, length: 8, scale: 2}
+"""
+        payload = bytes.fromhex("ffffffffffffffff01000000000020000018")
+        # 4-frame BAM sequence for PGN 0x00FF0A from SA 0x80: TP.CM_BAM + 3 TP.DT packets.
+        sa = 0x80
+        tp_cm_id = 0x18ECFF00 | sa
+        tp_dt_id = 0x18EBFF00 | sa
+        bam_cm = bytes([32, 18, 0, 3, 0xFF, 0x0A, 0xFF, 0x00])
+        dt1 = bytes([1]) + payload[0:7]
+        dt2 = bytes([2]) + payload[7:14]
+        dt3 = bytes([3]) + payload[14:18] + bytes([0xFF, 0xFF, 0xFF])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            canlog_path = tmp_dir / "golden.canlog"
+            codec_path = tmp_dir / "golden.yaml"
+            legacy_path = tmp_dir / "legacy.yaml"
+            codec_path.write_text(golden_yaml, encoding="utf-8")
+            legacy_path.write_text("messages:\n  - {name: Old, can_id: 0x123}\n", encoding="utf-8")
+
+            write_test_canlog(
+                canlog_path,
+                ["CAN1"],
+                [[
+                    _RawFrame(at_ns=10_000_000, net_idx=0, can_id=tp_cm_id, extended=True, dlc=8, data=bam_cm),
+                    _RawFrame(at_ns=20_000_000, net_idx=0, can_id=tp_dt_id, extended=True, dlc=8, data=dt1),
+                    _RawFrame(at_ns=30_000_000, net_idx=0, can_id=tp_dt_id, extended=True, dlc=8, data=dt2),
+                    _RawFrame(at_ns=40_000_000, net_idx=0, can_id=tp_dt_id, extended=True, dlc=8, data=dt3),
+                    _RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x123, extended=False, dlc=8, data=bytes([10]) + bytes(7)),
+                    _RawFrame(at_ns=60_000_000, net_idx=0, can_id=0x123, extended=True, dlc=8, data=bytes([10]) + bytes(7)),
+                ]],
+            )
+
+            # 1. Offline Trace CLI decodes the 4-frame BAM 18-byte payload identically to C++/SDK/GUI.
+            r_j = self._run_cli("timeline", "j1939", str(canlog_path), "--codec", f"CAN1={codec_path}", "--json", isolated=False)
+            self.assertEqual(r_j.returncode, 0, r_j.stderr)
+            j_out = json.loads(r_j.stdout)
+            items = [it for it in j_out["items"] if it["pgn"] == 0xFF0A]
+            self.assertEqual(len(items), 1, j_out)
+            dec = items[0]["decoded"]
+            self.assertEqual(dec["status"], "decoded")
+            self.assertEqual(dec["definition"]["name"], "Golden18")
+            sigs = {s["name"]: s for s in dec["signals"]}
+            self.assertEqual(sigs["wide_enum"]["raw"], "9007199254740993")
+            self.assertEqual(sigs["wide_enum"]["enum_name"], "hi_id")
+            self.assertEqual(sigs["be_scaled"]["raw"], "24")
+            self.assertEqual(sigs["be_scaled"]["physical"], 2.0)
+
+            # 2. Offline Trace CLI distinguishes Raw CAN 11-bit vs 29-bit for same numeric can_id 0x123.
+            r_c = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={codec_path}", "--json", isolated=False)
+            self.assertEqual(r_c.returncode, 0, r_c.stderr)
+            c_out = json.loads(r_c.stdout)
+            raw_frames = [f for f in c_out["items"] if f["id"] == 0x123]
+            self.assertEqual(len(raw_frames), 2, c_out)
+            by_ext = {f["extended"]: f["decoded"] for f in raw_frames}
+            self.assertEqual(by_ext[False]["definition"]["name"], "Raw11")
+            self.assertEqual(by_ext[False]["signals"][0]["physical"], 10.0)
+            self.assertEqual(by_ext[True]["definition"]["name"], "Raw29")
+            self.assertEqual(by_ext[True]["signals"][0]["physical"], 20.0)
+
+            # 3. Legacy unheadered YAML is rejected with migration hint.
+            r_old = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={legacy_path}", "--json", isolated=False)
+            self.assertEqual(r_old.returncode, 1)
+            self.assertIn("yaml_migrate_check.py", r_old.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
