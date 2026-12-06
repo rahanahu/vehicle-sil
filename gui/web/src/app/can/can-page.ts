@@ -22,11 +22,9 @@ import {
   CanFrame,
   CanFramePredicate,
   CanJ1939ConstituentFrame,
-  CanJ1939FrameRole,
   CanJ1939MessageFilterParams,
   CanJ1939MessageItem,
   CanJ1939MessagePredicate,
-  CanJ1939MessageStatus,
   CanLatestEntry,
   CanQueryState,
   CanVisibilityState,
@@ -34,7 +32,6 @@ import {
   MAX_WINDOW_ROWS,
   createCanQueryController,
   errorMessage,
-  formatCanDataHex,
   isCanLatestStale,
   isRunActive,
   queryItemToCanFrame,
@@ -48,6 +45,24 @@ import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
 import { CanDensityBar } from './can-density-bar';
 import { CanFaultBanner } from './can-fault-banner';
+import {
+  CAN_TRACE_ROW_PX,
+  formatAsciiPreview,
+  formatCanDestText,
+  formatDeltaMs,
+  formatIntervalMs,
+  formatJ1939DataPreview,
+  formatJ1939DestText,
+  formatJ1939FullDataSpaced,
+  formatJ1939LengthText,
+  formatTimeMs,
+  j1939StatusLabel,
+  j1939StatusSeverity,
+  j1939TransportLabel,
+  splitSpacedBytes,
+} from './can-format';
+import { CanInspector, SelectedLatestMeta } from './can-inspector';
+import { CanLatestRow, CanLatestStatus, CanLatestTable } from './can-latest-table';
 import {
   CanReplayFault,
   CanReplayLoadResult,
@@ -86,14 +101,22 @@ import {
 export type {
   CanFormatFilter,
   CanJ1939QueryPlan,
+  CanLatestRow,
+  CanLatestStatus,
   CanSearchCriteria,
   CanServerQueryPlan,
   CanTraceMode,
   J1939DestFilterMode,
+  SelectedLatestMeta,
 };
 export {
+  CAN_TRACE_ROW_PX,
   buildCanJ1939QueryPlan,
   buildCanServerQueryPlan,
+  formatAsciiPreview,
+  formatDeltaMs,
+  formatIntervalMs,
+  formatTimeMs,
   matchesJ1939MessageDataOrText,
   matchesJ1939Pgn,
   matchesRawCanId,
@@ -102,33 +125,10 @@ export {
 /** 表示ビューの種類: 時系列トレースまたは ID 別最新値（固定行）。 */
 export type CanViewKind = 'trace' | 'latest';
 
-/** ID 別最新値行の状態区分。 */
-export type CanLatestStatus = 'changed' | 'active' | 'stale';
-
-/** ID 別最新値テーブル 1 行分の表示モデル。 */
-export interface CanLatestRow {
-  entry: CanLatestEntry;
-  bytes: readonly string[];
-  status: CanLatestStatus;
-}
-
-/** ID 別最新値ビューから開いたインスペクターに付随する集計メタデータ。 */
-export interface SelectedLatestMeta {
-  key: string;
-  prevDataSpaced: string | null;
-  changedBytes: readonly boolean[];
-  changedByteCount: number;
-  lengthChanged: boolean;
-  count: number;
-  lastIntervalMs: number | null;
-}
-
 /** 既定で DOM に描画する最新フレーム件数の上限（仮想スクロールと併用して古い範囲を段階表示）。 */
 export const DEFAULT_RENDER_WINDOW = 300;
 /** 「さらに表示」で広げる件数。 */
 export const RENDER_WINDOW_STEP = 500;
-/** 仮想スクロール 1 行あたりの固定高さ（px）。CSS の `.tr` / `td` と一致させる。 */
-export const CAN_TRACE_ROW_PX = 28;
 /** 仮想スクロール表ヘッダーの目安高さ（px）。 */
 const CAN_TRACE_HEADER_PX = 34;
 /** ライブ追従中の WS `can_frames` バーストを UI シグナルへ反映する最小間隔（10 Hz）。 */
@@ -148,20 +148,6 @@ interface LiveDisplaySlice {
   readonly frames: readonly CanFrame[];
   readonly latest: readonly CanLatestEntry[];
   readonly maxAtMs: number | null;
-}
-
-function splitSpacedBytes(dataSpaced: string): readonly string[] {
-  const trimmed = dataSpaced.trim();
-  return trimmed ? trimmed.split(/\s+/) : [];
-}
-
-function formatJ1939DataPreview(dataHex: string, maxBytes = 32): string {
-  const clean = dataHex.replace(/\s+/g, '');
-  if (!clean) return '—';
-  const totalBytes = Math.floor(clean.length / 2);
-  if (totalBytes <= maxBytes) return formatCanDataHex(clean);
-  const head = formatCanDataHex(clean.slice(0, maxBytes * 2));
-  return `${head} … (+${totalBytes - maxBytes} B)`;
 }
 
 function replayErrorText(result: Extract<CanReplayLoadResult, { ok: false }>): string {
@@ -189,33 +175,6 @@ function replayErrorText(result: Extract<CanReplayLoadResult, { ok: false }>): s
   }
 }
 
-export function formatAsciiPreview(dataHex: string): string {
-  const clean = dataHex.replace(/\s+/g, '');
-  if (!clean) return '';
-  let out = '';
-  for (let i = 0; i + 1 < clean.length; i += 2) {
-    const code = Number.parseInt(clean.slice(i, i + 2), 16);
-    out += code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : '.';
-  }
-  return out;
-}
-
-export function formatTimeMs(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return '—';
-  return value.toFixed(3);
-}
-
-export function formatDeltaMs(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return '—';
-  const sign = value < 0 ? '-' : '+';
-  return `${sign}${Math.abs(value).toFixed(3)}`;
-}
-
-export function formatIntervalMs(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return '—';
-  return value.toFixed(3);
-}
-
 /** 欠落カウントの内訳 1 項目。 */
 export interface DropBreakdownItem {
   key: 'queue' | 'stream' | 'untimed' | 'buffer' | 'client';
@@ -238,6 +197,8 @@ export interface DropBreakdownItem {
   imports: [
     CanDensityBar,
     CanFaultBanner,
+    CanInspector,
+    CanLatestTable,
     MatButtonModule,
     MatCardModule,
     RouterLink,
@@ -261,7 +222,6 @@ export class CanPage {
   private readonly queryController = createCanQueryController(this.guiClient);
 
   private readonly traceViewport = viewChild<CdkVirtualScrollViewport>('traceViewport');
-  private readonly latestViewport = viewChild<CdkVirtualScrollViewport>('latestViewport');
   private readonly fileInput = viewChild<ElementRef<HTMLInputElement>>('fileInput');
   private readonly cancelUrlLoad$ = new Subject<void>();
   private lastScrollTop = 0;
@@ -308,11 +268,9 @@ export class CanPage {
   protected readonly traceMinBufferPx = CAN_TRACE_ROW_PX * 5;
   protected readonly traceMaxBufferPx = CAN_TRACE_ROW_PX * 10;
   protected readonly traceHeaderOffsetPx = signal(0);
-  protected readonly latestHeaderOffsetPx = signal(0);
   private readonly traceRangeTick = signal(0);
   protected readonly trackFrameBySeq = (_index: number, frame: CanFrame) => frame.seq;
   protected readonly trackJ1939MessageBySeq = (_index: number, msg: CanJ1939MessageItem) => msg.seq;
-  protected readonly trackLatestRow = (_index: number, row: CanLatestRow) => row.entry.key;
 
   /** ライブ追従中の WS バーストを最大 10 Hz に間引いて反映する表示スライス。 */
   private readonly throttledLive = signal<LiveDisplaySlice>({
@@ -1156,30 +1114,6 @@ export class CanPage {
     return this.selectedJ1939ListMessage() ?? this.selectedJ1939Detail()?.message ?? msg;
   });
 
-  protected readonly selectedJ1939PayloadSpaced = computed(() => {
-    const msg = this.activeJ1939Message();
-    if (!msg || msg.status !== 'complete' || !msg.data) return '';
-    return formatCanDataHex(msg.data);
-  });
-
-  protected readonly selectedJ1939Ascii = computed(() => {
-    const msg = this.activeJ1939Message();
-    if (!msg || msg.status !== 'complete' || !msg.data) return '';
-    return formatAsciiPreview(msg.data);
-  });
-
-  /** 選択中フレームの ASCII プレビュー。 */
-  protected readonly selectedAscii = computed(() => {
-    const frame = this.selectedFrame();
-    return frame ? formatAsciiPreview(frame.dataHex) : '';
-  });
-
-  /** 選択中フレームのバイト配列（最新値ビュー経由の差分強調に使用）。 */
-  protected readonly selectedPayloadBytes = computed<readonly string[]>(() => {
-    const frame = this.selectedFrame();
-    return frame ? splitSpacedBytes(frame.dataSpaced) : [];
-  });
-
   protected readonly tableRegionLabel = computed(() =>
     this.viewKind() === 'latest' ? $localize`ID 別最新 CAN 値一覧` : $localize`CAN トレース一覧`,
   );
@@ -1187,7 +1121,13 @@ export class CanPage {
   protected readonly defaultRenderWindow = DEFAULT_RENDER_WINDOW;
   protected readonly formatTime = formatTimeMs;
   protected readonly formatDelta = formatDeltaMs;
-  protected readonly formatInterval = formatIntervalMs;
+  protected readonly destText = formatCanDestText;
+  protected readonly j1939DestText = formatJ1939DestText;
+  protected readonly j1939LengthText = formatJ1939LengthText;
+  protected readonly j1939FullDataSpaced = formatJ1939FullDataSpaced;
+  protected readonly j1939TransportLabel = j1939TransportLabel;
+  protected readonly j1939StatusLabel = j1939StatusLabel;
+  protected readonly j1939StatusSeverity = j1939StatusSeverity;
 
   constructor() {
     const stopQuerySub = this.queryController.subscribe((next) => this.queryState.set(next));
@@ -1972,24 +1912,9 @@ export class CanPage {
       onCleanup(() => sub.unsubscribe());
     });
 
-    effect((onCleanup) => {
-      const viewport = this.latestViewport();
-      if (!viewport) return;
-      const sub = viewport.renderedRangeStream.subscribe(() => {
-        this.syncLatestHeaderOffset();
-      });
-      onCleanup(() => sub.unsubscribe());
-    });
-
     // ライブ追従中は末尾へ、リプレイのフォーカス時は最寄り行へ仮想スクロールする
     afterRenderEffect(() => {
       if (this.viewKind() === 'latest') {
-        const count = this.latestRows().length;
-        const viewport = this.latestViewport();
-        if (viewport && count > 0) {
-          viewport.checkViewportSize();
-          this.syncLatestHeaderOffset();
-        }
         return;
       }
 
@@ -2514,12 +2439,6 @@ export class CanPage {
     });
   }
 
-  protected isLatestRowSelected(row: CanLatestRow): boolean {
-    const meta = this.selectedLatestMeta();
-    if (meta) return meta.key === row.entry.key;
-    return this.selectedFrame()?.seq === row.entry.latestFrame.seq;
-  }
-
   protected closeInspector(): void {
     this.selectedFrame.set(null);
     this.selectedLatestMeta.set(null);
@@ -2538,13 +2457,6 @@ export class CanPage {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       this.selectJ1939Message(msg);
-    }
-  }
-
-  protected onLatestRowKeydown(event: KeyboardEvent, row: CanLatestRow): void {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      this.selectLatestRow(row);
     }
   }
 
@@ -2610,13 +2522,6 @@ export class CanPage {
     const offset = this.traceViewport()?.getOffsetToRenderedContentStart() ?? 0;
     if (offset !== untracked(() => this.traceHeaderOffsetPx())) {
       this.traceHeaderOffsetPx.set(offset);
-    }
-  }
-
-  protected syncLatestHeaderOffset(): void {
-    const offset = this.latestViewport()?.getOffsetToRenderedContentStart() ?? 0;
-    if (offset !== untracked(() => this.latestHeaderOffsetPx())) {
-      this.latestHeaderOffsetPx.set(offset);
     }
   }
 
@@ -2758,145 +2663,9 @@ export class CanPage {
     }
   }
 
-  protected statusLabel(status: CanLatestStatus): string {
-    switch (status) {
-      case 'changed':
-        return $localize`変化あり`;
-      case 'stale':
-        return $localize`停滞`;
-      case 'active':
-        return $localize`更新中`;
-    }
-  }
-
-  protected destText(frame: CanFrame): string {
-    const j = frame.j1939;
-    if (!j) return '—';
-    if (j.daKind === 'global' || j.daKind === 'specific') return j.daHex ?? '—';
-    return '—';
-  }
-
-  protected j1939DestText(msg: CanJ1939MessageItem): string {
-    if (msg.da_kind === 'specific') return msg.da_hex ?? '—';
-    if (msg.da_kind === 'global') {
-      return msg.transport === 'bam' ? '0xFF (BAM)' : '0xFF (PDU1)';
-    }
-    return '— (PDU2)';
-  }
-
-  protected j1939LengthText(msg: CanJ1939MessageItem): string {
-    if (msg.status === 'complete') return `${msg.length} B`;
-    if (msg.expected_length > 0) return `0 / ${msg.expected_length} B`;
-    return '0 B';
-  }
-
   protected j1939DataPreview(msg: CanJ1939MessageItem): string {
     if (msg.status !== 'complete') return '';
     return formatJ1939DataPreview(msg.data, 32);
-  }
-
-  protected j1939FullDataSpaced(dataHex: string): string {
-    return formatCanDataHex(dataHex) || '—';
-  }
-
-  protected j1939TransportLabel(transport: CanJ1939MessageItem['transport']): string {
-    switch (transport) {
-      case 'single':
-        return $localize`:@@canJ1939TransportSingle:単一フレーム`;
-      case 'bam':
-        return 'BAM';
-      case 'rts_cts':
-        return 'RTS/CTS';
-    }
-  }
-
-  protected j1939StatusLabel(status: CanJ1939MessageStatus): string {
-    switch (status) {
-      case 'complete':
-        return $localize`:@@canJ1939StatusComplete:完了`;
-      case 'in_progress':
-        return $localize`:@@canJ1939StatusInProgress:受信中`;
-      case 'incomplete':
-        return $localize`:@@canJ1939StatusIncomplete:未完了`;
-      case 'aborted_by_sender':
-        return $localize`:@@canJ1939StatusAbortedSender:送信側中断`;
-      case 'aborted_by_receiver':
-        return $localize`:@@canJ1939StatusAbortedReceiver:受信側中断`;
-      case 'timed_out':
-        return $localize`:@@canJ1939StatusTimedOut:タイムアウト`;
-      case 'replaced':
-        return $localize`:@@canJ1939StatusReplaced:上書き中断`;
-      case 'lost':
-        return $localize`:@@canJ1939StatusLost:パケット欠落`;
-      case 'refused':
-        return $localize`:@@canJ1939StatusRefused:拒否`;
-      case 'evicted':
-        return $localize`:@@canJ1939StatusEvicted:リング押出`;
-      case 'orphan':
-        return $localize`:@@canJ1939StatusOrphan:孤立フレーム`;
-    }
-  }
-
-  protected j1939StatusSeverity(status: CanJ1939MessageStatus): 'ok' | 'warn' | 'err' {
-    if (status === 'complete') return 'ok';
-    if (status === 'in_progress') return 'warn';
-    return 'err';
-  }
-
-  protected j1939FrameRoleLabel(cf: CanJ1939ConstituentFrame): string {
-    const role: CanJ1939FrameRole = cf.role;
-    switch (role) {
-      case 'single':
-        return 'Single';
-      case 'bam':
-        return 'BAM';
-      case 'rts':
-        return 'RTS';
-      case 'cts':
-        return 'CTS';
-      case 'dt':
-        return cf.tp_seq !== null ? `TP.DT #${cf.tp_seq}` : 'TP.DT';
-      case 'eom_ack':
-        return 'EOMA';
-      case 'abort':
-        return 'Abort';
-      case 'orphan_data':
-        return cf.tp_seq !== null ? `Orphan DT #${cf.tp_seq}` : 'Orphan DT';
-      case 'orphan_control':
-        return 'Orphan CM';
-      case 'malformed_announcement':
-        return 'Malformed';
-      case 'no_session':
-        return 'No session';
-    }
-  }
-
-  protected j1939AbortReasonText(code: number): string {
-    const hex = `0x${code.toString(16).toUpperCase().padStart(2, '0')}`;
-    switch (code) {
-      case 1:
-        return $localize`:@@canJ1939Abort1:${hex}:hex:（既存セッション重複）`;
-      case 2:
-        return $localize`:@@canJ1939Abort2:${hex}:hex:（リソース不足）`;
-      case 3:
-        return $localize`:@@canJ1939Abort3:${hex}:hex:（タイムアウト）`;
-      case 4:
-        return $localize`:@@canJ1939Abort4:${hex}:hex:（転送中の CTS 受信）`;
-      case 5:
-        return $localize`:@@canJ1939Abort5:${hex}:hex:（最大再送回数超過）`;
-      case 6:
-        return $localize`:@@canJ1939Abort6:${hex}:hex:（予期しないデータパケット）`;
-      case 7:
-        return $localize`:@@canJ1939Abort7:${hex}:hex:（不正なシーケンス番号）`;
-      case 8:
-        return $localize`:@@canJ1939Abort8:${hex}:hex:（重複シーケンス番号）`;
-      case 9:
-        return $localize`:@@canJ1939Abort9:${hex}:hex:（総メッセージ長 > 1785 B）`;
-      case 250:
-        return $localize`:@@canJ1939Abort250:${hex}:hex:（その他）`;
-      default:
-        return hex;
-    }
   }
 
   private jumpServerReplayTo(atMs: number): void {
