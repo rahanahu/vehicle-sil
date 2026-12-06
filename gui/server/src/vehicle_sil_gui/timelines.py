@@ -420,6 +420,8 @@ class Timelines:
                             f"missing sibling CAN log sidecar {open_spec.path}: "
                             f"timeline declares can_log metadata but the sidecar file does not exist"
                         ) from exc.__cause__
+                    if type(exc.__cause__).__name__ == "NativeCanLogUnavailableError":
+                        raise
                     raise CanLogError(
                         f"incomplete or corrupted CAN log sidecar {open_spec.path}: {exc}"
                     ) from exc

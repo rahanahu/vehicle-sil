@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: MIT
 """Lazy ``ctypes`` binding for the private ``vehicle_sil_can_log_c`` shared library.
 
-Imported ONLY on demand when ``CanLogReader`` executes native ``.canlog`` operations
-(``summary()`` / ``query()`` / ``buckets()`` / ``latest()`` / ``stats()`` / ``diff_can_logs()`` /
-``query_native()``) — never at ``import vehicle_sil_control``,
-``import vehicle_sil_control.can_log``, ``import vehicle_sil_control.timeline``, or
-``Timeline.load()``, so JSON-only ``Timeline`` workflows run under ``python -S``
-without gRPC and without a compiled native library.
+Imported ONLY on demand when ``CanLogReader`` opens a binary ``.canlog`` file —
+never at ``import vehicle_sil_control``, ``import vehicle_sil_control.can_log``,
+``import vehicle_sil_control.timeline``, or ``Timeline.load()``, so JSON-only and
+legacy inline ``Timeline`` workflows run under ``python -S`` without gRPC and
+without a compiled native library.
 """
 
 from __future__ import annotations
@@ -463,6 +462,18 @@ def _is_sanitizer_build_dir(build_dir: pathlib.Path) -> bool:
     return False
 
 
+def _native_lib_guidance(packaged: pathlib.Path) -> str:
+    return (
+        f"Binary .canlog operations require {NATIVE_LIB_FILENAME} "
+        f"(checked VEHICLE_SIL_CAN_LOG_LIB, {packaged}, "
+        f"build/can-log-c/{NATIVE_LIB_FILENAME}, and build/*/libs/can_log/{NATIVE_LIB_FILENAME}). "
+        f"From a source checkout, build it standalone with: "
+        f"cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c "
+        f"(or unpack a prebuilt vehicle-sil tools archive). "
+        f"JSON-only and legacy inline Timeline operations work without this native library."
+    )
+
+
 def resolve_native_lib_path() -> pathlib.Path:
     """Locate ``vehicle_sil_can_log_c`` following the documented discovery order.
 
@@ -471,17 +482,19 @@ def resolve_native_lib_path() -> pathlib.Path:
     3. Repository standalone build ``build/can-log-c/<lib>`` and CMake preset builds
        ``build/*/libs/can_log/<lib>`` (skipping sanitizer-instrumented build trees).
     """
+    pkg_dir = pathlib.Path(__file__).resolve().parent
+    packaged = pkg_dir / "_native" / NATIVE_LIB_FILENAME
+
     env_override = os.environ.get("VEHICLE_SIL_CAN_LOG_LIB", "").strip()
     if env_override:
         cand = pathlib.Path(env_override)
         if not cand.is_file():
             raise NativeCanLogUnavailableError(
-                f"VEHICLE_SIL_CAN_LOG_LIB={env_override!r} does not name an existing shared library"
+                f"VEHICLE_SIL_CAN_LOG_LIB={env_override!r} does not name an existing shared library. "
+                + _native_lib_guidance(packaged)
             )
         return cand.resolve()
 
-    pkg_dir = pathlib.Path(__file__).resolve().parent
-    packaged = pkg_dir / "_native" / NATIVE_LIB_FILENAME
     if packaged.is_file():
         return packaged
 
@@ -529,9 +542,7 @@ def resolve_native_lib_path() -> pathlib.Path:
                 return found[0][2]
 
     raise NativeCanLogUnavailableError(
-        f"{NATIVE_LIB_FILENAME} was not found (checked VEHICLE_SIL_CAN_LOG_LIB, "
-        f"{packaged}, build/can-log-c/{NATIVE_LIB_FILENAME}, and build/*/libs/can_log/{NATIVE_LIB_FILENAME}). "
-        f"Build it standalone with: cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c"
+        f"{NATIVE_LIB_FILENAME} was not found. " + _native_lib_guidance(packaged)
     )
 
 

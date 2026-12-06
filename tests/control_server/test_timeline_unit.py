@@ -2281,20 +2281,27 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 with self.assertRaises(TimelineError, msg=f"expected TimelineError for {bad_cl!r}"):
                     Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, can_log=bad_cl))
 
-            # 4. Missing / corrupted sibling sidecar raises distinct TimelineError without needing native library.
+            # 4. Without vehicle_sil_can_log_c (clean Python-only checkout), Timeline.load() on a timeline
+            #    declaring can_log stays lazy and binary CAN queries raise an actionable TimelineError
+            #    (never mislabeling a missing native library as "incomplete or corrupted CAN log sidecar").
+            #    Corrupted / missing sidecar verification against a built native library lives in
+            #    tests/can_log/test_timeline_canlog_unit.py.
+            from unittest import mock
+
             tl_path.write_text(
                 json.dumps(_minimal_timeline(recorded_to_ms=100, can_log=good_contract)),
                 encoding="utf-8",
             )
-            with Timeline.load(tl_path) as tl_corrupt:
-                with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
-                    tl_corrupt.can_frames()
-
-            canlog_path.unlink()
-            with Timeline.load(tl_path) as tl_missing:
-                with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar") as cm:
-                    tl_missing.can_frames()
-                self.assertIsNone(cm.exception.__cause__)
+            missing_lib = str(tmp_dir / "nonexistent_vehicle_sil_can_log_c.so")
+            with mock.patch.dict(os.environ, {"VEHICLE_SIL_CAN_LOG_LIB": missing_lib}):
+                with Timeline.load(tl_path) as tl_no_native:
+                    self.assertEqual(tl_no_native.can_log_path, canlog_path)
+                    with self.assertRaises(TimelineError) as cm_no_lib:
+                        tl_no_native.can_frames()
+                    msg = str(cm_no_lib.exception)
+                    self.assertIn("vehicle_sil_can_log_c", msg)
+                    self.assertIn("cmake -S libs/can_log -B build/can-log-c", msg)
+                    self.assertNotIn("incomplete or corrupted CAN log sidecar", msg)
 
 
 class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):

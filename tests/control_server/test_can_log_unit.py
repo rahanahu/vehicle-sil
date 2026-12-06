@@ -163,34 +163,52 @@ def _replace_file_while_open(staged: pathlib.Path, target: pathlib.Path) -> None
 
 from vehicle_sil_control import can_log  # noqa: E402
 from vehicle_sil_control.can_log import (  # noqa: E402
-    CAN_LOG_CHUNK_MAGIC,
-    CAN_LOG_FOOTER_MAGIC,
     CAN_LOG_FORMAT_VERSION,
-    CAN_LOG_MAGIC,
-    CHUNK_FLAG_HAS_EXT,
-    CHUNK_FLAG_HAS_FD,
-    CHUNK_FLAG_HAS_HIGH_NET_IDX,
-    CHUNK_FLAG_HAS_RTR,
-    CHUNK_FLAG_HAS_STD,
-    CHUNK_HEADER_SIZE,
-    CODEC_NONE,
-    FILE_FLAG_LITTLE_ENDIAN,
-    FILE_HEADER_SIZE,
-    FOOTER_FLAG_CLEAN_CLOSE,
-    FRAME_FLAG_EXTENDED,
-    FRAME_FLAG_FD,
-    FRAME_FLAG_RTR,
     CanLogError,
     CanLogReader,
     NormalizedCanFilter,
     can_log_path_for,
     decode_j1939_id,
     diff_can_logs,
-    id_bloom_bits,
     normalize_can_filter_args,
-    pgn_bloom_bits,
-    splitmix64,
 )
+
+# Test-only .canlog v1 binary format constants and Bloom helpers for write_test_canlog().
+CAN_LOG_MAGIC: bytes = b"VSLCAN01"
+CAN_LOG_FOOTER_MAGIC: bytes = b"VSLEND01"
+CAN_LOG_CHUNK_MAGIC: bytes = b"CHNK"
+FILE_HEADER_SIZE: int = 64
+CHUNK_HEADER_SIZE: int = 192
+FILE_FLAG_LITTLE_ENDIAN: int = 1 << 0
+FOOTER_FLAG_CLEAN_CLOSE: int = 1 << 0
+CODEC_NONE: int = 0
+CHUNK_FLAG_HAS_STD: int = 1 << 0
+CHUNK_FLAG_HAS_EXT: int = 1 << 1
+CHUNK_FLAG_HAS_RTR: int = 1 << 2
+CHUNK_FLAG_HAS_FD: int = 1 << 3
+CHUNK_FLAG_HAS_HIGH_NET_IDX: int = 1 << 4
+FRAME_FLAG_EXTENDED: int = 1 << 4
+FRAME_FLAG_RTR: int = 1 << 5
+FRAME_FLAG_FD: int = 1 << 6
+_MASK64: int = 0xFFFFFFFFFFFFFFFF
+
+
+def splitmix64(x: int) -> int:
+    x = (x + 0x9E3779B97F4A7C15) & _MASK64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return (x ^ (x >> 31)) & _MASK64
+
+
+def id_bloom_bits(can_id: int, extended: bool) -> tuple[int, int, int]:
+    key = ((1 << 32) if extended else 0) | (can_id & 0x1FFFFFFF)
+    h = splitmix64(key)
+    return (h & 511, (h >> 9) & 511, (h >> 18) & 511)
+
+
+def pgn_bloom_bits(pgn: int) -> tuple[int, int, int]:
+    h = splitmix64(pgn & 0x3FFFF)
+    return (h & 255, (h >> 8) & 255, (h >> 16) & 255)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -751,10 +769,60 @@ class CanLogUnitTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        for fn in (can_log.splitmix64, can_log.id_bloom_bits, can_log.pgn_bloom_bits, can_log.can_log_path_for):
+        for fn in (
+            can_log.can_log_path_for,
+            can_log.current_path_identity,
+            can_log.decode_j1939_id,
+            can_log.diff_can_logs,
+            can_log.normalize_can_filter_args,
+            can_log.validate_can_log_metadata,
+            can_log.verify_can_log_contract,
+            can_log.open_and_verify_can_log,
+        ):
             self.assertTrue(fn.__doc__, f"{fn.__name__} missing docstring")
             sig = inspect.signature(fn)
             self.assertIsNot(sig.return_annotation, inspect.Signature.empty)
+
+        # Obsolete pure-Python binary parser symbols and dual-handle helpers are removed.
+        for removed_name in (
+            "CAN_LOG_MAGIC",
+            "CAN_LOG_FOOTER_MAGIC",
+            "CAN_LOG_CHUNK_MAGIC",
+            "_FILE_HEADER_STRUCT",
+            "_FILE_FOOTER_STRUCT",
+            "_CHUNK_HEADER_STRUCT",
+            "_DROP_ENTRY_STRUCT",
+            "_FRAME_PREFIX_STRUCT",
+            "_open_canlog_readonly",
+            "_get_os_handle",
+            "_fstat_identity",
+            "_align8",
+            "_parse_chunk_header",
+            "ChunkMeta",
+            "NetworkDropStats",
+            "_CompiledFilter",
+            "splitmix64",
+            "id_bloom_bits",
+            "pgn_bloom_bits",
+            "_bloom_contains",
+            "_sa_bitmap_contains",
+            "_make_diff_frame_dict",
+        ):
+            self.assertFalse(hasattr(can_log, removed_name), f"obsolete symbol still present: {removed_name}")
+        for removed_method in (
+            "_ensure_native_reader",
+            "_try_load_clean_footer",
+            "_recover_chunks_forward",
+            "_pread_bytes",
+            "_read_chunk_payload",
+            "_chunk_range_for_seq",
+            "_retention_dict",
+            "_compile_filter",
+        ):
+            self.assertFalse(
+                hasattr(CanLogReader, removed_method),
+                f"obsolete CanLogReader method still present: {removed_method}",
+            )
 
     def test_challenger_regressions_b5_b8_od1_od4(self) -> None:
         # B8: case-insensitive .json suffix matching C++ can_log_path_for
@@ -1896,21 +1964,37 @@ class CanLogUnitTest(unittest.TestCase):
                 "assert len(tl_sc.window(from_ms=0.0, to_ms=30.0, include_can=False)['series']) == 1\n"
                 "assert 'ctypes' not in sys.modules\n"
                 "try:\n"
+                "    CanLogReader(sys.argv[4])\n"
+                "except CanLogError as exc:\n"
+                "    msg = str(exc)\n"
+                "    assert 'VEHICLE_SIL_CAN_LOG_LIB' in msg, msg\n"
+                "    assert 'vehicle_sil_can_log_c' in msg, msg\n"
+                "    assert 'cmake -S libs/can_log -B build/can-log-c' in msg, msg\n"
+                "    assert 'tools archive' in msg, msg\n"
+                "else:\n"
+                "    raise AssertionError('expected CanLogError when native lib is missing')\n"
+                "try:\n"
                 "    tl_sc.can_latest()\n"
                 "except TimelineError as exc:\n"
-                "    assert 'VEHICLE_SIL_CAN_LOG_LIB' in str(exc)\n"
+                "    msg = str(exc)\n"
+                "    assert 'VEHICLE_SIL_CAN_LOG_LIB' in msg, msg\n"
+                "    assert 'cmake -S libs/can_log -B build/can-log-c' in msg, msg\n"
+                "    assert 'incomplete or corrupted CAN log sidecar' not in msg, msg\n"
                 "else:\n"
                 "    raise AssertionError('expected TimelineError when native lib is missing')\n"
                 "try:\n"
                 "    tl_sc.can_frames()\n"
                 "except TimelineError as exc:\n"
-                "    assert 'VEHICLE_SIL_CAN_LOG_LIB' in str(exc)\n"
+                "    msg = str(exc)\n"
+                "    assert 'VEHICLE_SIL_CAN_LOG_LIB' in msg, msg\n"
+                "    assert 'vehicle_sil_can_log_c' in msg, msg\n"
+                "    assert 'incomplete or corrupted CAN log sidecar' not in msg, msg\n"
                 "else:\n"
                 "    raise AssertionError('expected TimelineError from can_frames() when native lib is missing')\n"
                 "tl_sc.close()\n"
             )
             proc = subprocess.run(
-                [sys.executable, "-S", "-c", code, str(tl_inline), str(tl_with_sidecar), str(tl_unrecorded)],
+                [sys.executable, "-S", "-c", code, str(tl_inline), str(tl_with_sidecar), str(tl_unrecorded), str(sc_canlog)],
                 env=sub_env,
                 capture_output=True,
                 text=True,
@@ -1936,8 +2020,8 @@ class CanLogUnitTest(unittest.TestCase):
                     with self.assertRaises(CanLogError, msg=f"expected CanLogError for {bad_kw}"):
                         r_bounds.query_native(**bad_kw)
 
-            # 5. Concurrent latest()/query_native()/query() racing with close() (both pre-attached
-            #    and lazy-attach paths) must never UAF, crash, or leak handles.
+            # 5. Concurrent summary()/latest()/query()/buckets()/stats()/diff_can_logs() racing with close()
+            #    must never UAF, crash, or leak handles, and close() releases the OS handle immediately.
             import threading
 
             p_race = write_test_canlog(
@@ -1957,11 +2041,9 @@ class CanLogUnitTest(unittest.TestCase):
                     for c in range(40)
                 ],
             )
-            for round_idx in range(12):
+            for _round_idx in range(12):
                 r_race = CanLogReader(p_race)
-                if round_idx % 2 == 0:
-                    # Pre-attach native reader on even rounds; test lazy-attach race on odd rounds.
-                    self.assertEqual(len(r_race.latest()["entries"]), 8)
+                self.assertTrue(r_race.native_library_path.is_file())
                 barrier = threading.Barrier(7)
                 unexpected: list[BaseException] = []
 
@@ -1970,18 +2052,31 @@ class CanLogUnitTest(unittest.TestCase):
                         barrier.wait(timeout=5.0)
                         for step in range(25):
                             try:
-                                if (tid + step) % 3 == 0:
+                                mode = (tid + step) % 6
+                                if mode == 0:
                                     res = r_race.latest()
                                     if len(res["entries"]) != 8:
                                         raise AssertionError(f"bad latest count: {len(res['entries'])}")
-                                elif (tid + step) % 3 == 1:
+                                elif mode == 1:
                                     q = r_race.query_native(limit=20, scan_limit_chunks=4)
                                     if len(q["items"]) != 20:
                                         raise AssertionError(f"bad query_native count: {len(q['items'])}")
-                                else:
+                                elif mode == 2:
                                     qp = r_race.query(limit=20, scan_limit_chunks=4)
                                     if len(qp["items"]) != 20:
                                         raise AssertionError(f"bad query count: {len(qp['items'])}")
+                                elif mode == 3:
+                                    bk = r_race.buckets(bucket_count=8, exact=True)
+                                    if sum(b["count"] for b in bk["buckets"]) != 640:
+                                        raise AssertionError(f"bad bucket sum: {bk}")
+                                elif mode == 4:
+                                    st = r_race.stats()
+                                    if st["scanned_frames"] != 640:
+                                        raise AssertionError(f"bad stats frames: {st['scanned_frames']}")
+                                else:
+                                    df = diff_can_logs(r_race, r_race)
+                                    if not df["identical"]:
+                                        raise AssertionError(f"bad self-diff: {df}")
                             except CanLogError:
                                 break
                     except BaseException as exc:  # pragma: no cover
@@ -2005,6 +2100,9 @@ class CanLogUnitTest(unittest.TestCase):
                 self.assertFalse(r_race.is_open)
                 with self.assertRaises(CanLogError):
                     r_race.latest()
+            # Deleting the file immediately after close() succeeds (including on Windows).
+            p_race.unlink()
+            self.assertFalse(p_race.exists())
 
             # 6. Missing-symbol shared library or ABI mismatch cleans up _dll_dir_handle and raises
             #    NativeCanLogUnavailableError (wrapped as CanLogError by CanLogReader).
@@ -2572,6 +2670,155 @@ class CanLogUnitTest(unittest.TestCase):
                     diff_can_logs(rda, rdb, from_ns=1 << 63)
                 with self.assertRaises(CanLogError):
                     diff_can_logs(rda, rdb, to_ns=-(1 << 63) - 1)
+
+    def test_pr3_single_native_handle_ownership_and_missing_lib_ux(self) -> None:
+        """PR 3 / #620: single C++ OS handle for verify+read, unlink-after-close, and missing-lib guidance."""
+        import hashlib
+        from unittest import mock
+
+        from vehicle_sil_control import _native_can_log
+        from vehicle_sil_control.can_log import open_and_verify_can_log
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            p_orig = write_test_canlog(
+                tmp_dir / "single_handle.canlog",
+                ["CAN0"],
+                [
+                    [_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x101, data=b"\x11\x22")],
+                    [_RawFrame(at_ns=2_000_000, net_idx=0, can_id=0x102, data=b"\x33\x44")],
+                ],
+            )
+            raw_orig = p_orig.read_bytes()
+            sha_orig = hashlib.sha256(raw_orig).hexdigest()
+            contract = {
+                "format": 1,
+                "max_bytes": 67_108_864,
+                "total_frames": 2,
+                "retained_frames": 2,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 2,
+                "oldest_ms": 1.0,
+                "latest_ms": 2.0,
+                "bytes": len(raw_orig),
+                "sha256": sha_orig,
+            }
+
+            # 1. open_and_verify_can_log opens ONE C++ OS handle (from_path called once; zero os.open / from_os_handle),
+            #    and every verification + query operation reuses that same single handle.
+            orig_from_path = _native_can_log.NativeCanLogReader.from_path
+            from_path_calls: list[str] = []
+
+            def counting_from_path(path: os.PathLike[str] | str) -> _native_can_log.NativeCanLogReader:
+                from_path_calls.append(str(path))
+                return orig_from_path(path)
+
+            with (
+                mock.patch.object(os, "open", side_effect=AssertionError("unexpected Python os.open")),
+                mock.patch.object(
+                    _native_can_log.NativeCanLogReader,
+                    "from_os_handle",
+                    side_effect=AssertionError("unexpected dual-handle from_os_handle"),
+                ),
+                mock.patch.object(_native_can_log.NativeCanLogReader, "from_path", side_effect=counting_from_path),
+            ):
+                r = open_and_verify_can_log(p_orig, contract)
+                self.assertEqual(len(from_path_calls), 1)
+                self.assertTrue(r.native_library_path.is_file())
+                self.assertFalse(hasattr(r, "_fp"))
+
+                # Unlink/replace on disk while open: single held handle still serves original bytes/sha256/frames.
+                p_other = write_test_canlog(
+                    tmp_dir / "other.canlog",
+                    ["CAN0"],
+                    [[_RawFrame(at_ns=9_000_000, net_idx=0, can_id=0x777, data=b"\xFF")]],
+                )
+                _replace_file_while_open(p_other, p_orig)
+                self.assertTrue(r.has_changed_on_disk())
+                self.assertEqual(r.file_size, len(raw_orig))
+                self.assertEqual(r.file_sha256(), sha_orig)
+                self.assertEqual([it["id"] for it in r.query()["items"]], [0x101, 0x102])
+                self.assertEqual(r.stats()["total"], 2)
+                self.assertTrue(diff_can_logs(r, r)["identical"])
+                self.assertEqual(len(from_path_calls), 1)
+                r.close()
+
+            # 2. Explicit CanLogReader recovers valid chunks from an incomplete (unclean-closed) file,
+            #    then releasing the handle via close() allows immediate unlink.
+            p_inc = write_test_canlog(
+                tmp_dir / "incomplete.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=5_000_000, net_idx=0, can_id=0x222, data=b"\xAA\xBB")]],
+                write_footer=False,
+            )
+            r_inc = CanLogReader(p_inc)
+            self.assertFalse(r_inc.clean_close)
+            self.assertEqual([it["id"] for it in r_inc.query()["items"]], [0x222])
+
+            # Concurrent close() serialization: neither closer may return while an active native call holds the handle.
+            import threading
+
+            in_borrow = threading.Event()
+            release_borrow = threading.Event()
+            closers_done: list[int] = []
+            errors: list[BaseException] = []
+
+            def holder() -> None:
+                try:
+                    with r_inc._native._borrow_handle():
+                        in_borrow.set()
+                        release_borrow.wait(timeout=5.0)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def closer(cid: int) -> None:
+                try:
+                    r_inc.close()
+                    closers_done.append(cid)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            t_hold = threading.Thread(target=holder)
+            t_hold.start()
+            self.assertTrue(in_borrow.wait(timeout=5.0))
+            t_c1 = threading.Thread(target=closer, args=(1,))
+            t_c2 = threading.Thread(target=closer, args=(2,))
+            t_c1.start()
+            t_c2.start()
+            # While holder still owns an active call, neither close() thread may finish early.
+            t_c1.join(timeout=0.05)
+            t_c2.join(timeout=0.05)
+            self.assertEqual(closers_done, [])
+            release_borrow.set()
+            t_hold.join(timeout=5.0)
+            t_c1.join(timeout=5.0)
+            t_c2.join(timeout=5.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(sorted(closers_done), [1, 2])
+            self.assertFalse(r_inc.is_open)
+            p_inc.unlink()
+            self.assertFalse(p_inc.exists())
+
+            # 3. Missing native library when VEHICLE_SIL_CAN_LOG_LIB is unset reports actionable build guidance.
+            fake_pkg_file = tmp_dir / "empty_repo" / "python" / "vehicle_sil_control" / "_native_can_log.py"
+            fake_pkg_file.parent.mkdir(parents=True)
+            fake_pkg_file.write_text("", encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_native_can_log, "__file__", str(fake_pkg_file)),
+            ):
+                os.environ.pop("VEHICLE_SIL_CAN_LOG_LIB", None)
+                with self.assertRaises(_native_can_log.NativeCanLogUnavailableError) as cm_missing:
+                    _native_can_log.resolve_native_lib_path()
+                msg = str(cm_missing.exception)
+                self.assertIn(_native_can_log.NATIVE_LIB_FILENAME, msg)
+                self.assertIn("VEHICLE_SIL_CAN_LOG_LIB", msg)
+                self.assertIn("build/can-log-c/", msg)
+                self.assertIn("cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c", msg)
+                self.assertIn("tools archive", msg)
+                self.assertIn("Timeline", msg)
 
 
 if __name__ == "__main__":

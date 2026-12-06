@@ -472,7 +472,7 @@ def verify_command(args: argparse.Namespace) -> int:
               cwd=project, env=env, timeout=60)
         s.run([sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "--help"],
               cwd=project, env=env, timeout=60)
-        # Native C ABI CanLogReader.latest() + query_native() smoke test under minimal PATH and python -S -P.
+        # Native C ABI CanLogReader + Timeline end-to-end smoke test under minimal PATH and python -S -P.
         native_dir = project / "scenarios_native_canlog"
         native_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -489,24 +489,41 @@ def verify_command(args: argparse.Namespace) -> int:
                 [sys.executable, "-S", "-P", "-c",
                  "import pathlib, sys; "
                  "from vehicle_sil_control import Timeline; "
-                 "from vehicle_sil_control.can_log import CanLogReader, can_log_path_for; "
+                 "from vehicle_sil_control.can_log import CanLogReader, can_log_path_for, diff_can_logs; "
                  "tl_path = pathlib.Path(sys.argv[1]); "
                  "exp_lib = pathlib.Path(sys.argv[2]).resolve(); "
                  "cl_path = can_log_path_for(tl_path); "
                  "assert cl_path.is_file(), f'missing {cl_path}'; "
                  "r = CanLogReader(cl_path); "
-                 "assert r.latest_backend == 'native_c_abi', r.latest_backend; "
-                 "lat = r.latest(); "
-                 "lib_loaded = r._ensure_native_reader().library_path.resolve(); "
-                 "assert lib_loaded == exp_lib, f'loaded {lib_loaded}, expected {exp_lib}'; "
-                 "assert len(lat['entries']) >= 1, lat; "
-                 "qp = r.query_native(limit=5); "
+                 "assert r.native_library_path.resolve() == exp_lib, "
+                 "f'loaded {r.native_library_path.resolve()}, expected {exp_lib}'; "
+                 "sm = r.summary(); "
+                 "retained = sm['retention']['retained_frames']; "
+                 "assert retained >= 1, sm; "
+                 "qp = r.query(limit=5); "
                  "assert len(qp['items']) >= 1, qp; "
-                 "r.close(); "
+                 "bk_a = r.buckets(bucket_count=4, exact=False); "
+                 "bk_e = r.buckets(bucket_count=4, exact=True); "
+                 "assert sum(b['count'] for b in bk_a['buckets']) == retained, bk_a; "
+                 "assert sum(b['count'] for b in bk_e['buckets']) == retained, bk_e; "
+                 "st = r.stats(); "
+                 "assert st['scanned_frames'] == retained, st; "
+                 "lat = r.latest(); "
+                 "assert len(lat['entries']) >= 1, lat; "
+                 "df = diff_can_logs(r, r); "
+                 "assert df['identical'] is True and df['fast_skipped_chunks'] >= 1, df; "
                  "tl = Timeline.load(tl_path); "
+                 "assert tl.summary()['can']['total'] == retained; "
+                 "assert tl.can_summary()['retention']['retained_frames'] == retained; "
+                 "assert len(tl.can_frames(limit=5)['items']) == len(qp['items']); "
+                 "assert sum(b['count'] for b in tl.can_buckets(bucket_count=4)['buckets']) == retained; "
                  "assert len(tl.can_latest()['entries']) == len(lat['entries']); "
+                 "assert tl.diff(tl)['identical'] is True; "
                  "tl.close(); "
-                 "print('native ctypes can_log ok', len(lat['entries']), 'keys')",
+                 "r.close(); "
+                 "cl_path.unlink(); "
+                 "assert not cl_path.exists(), f'failed to unlink {cl_path} after close'; "
+                 "print('native ctypes can_log ok', retained, 'frames', len(lat['entries']), 'keys')",
                  native_tl, expected_native],
                 cwd=project, env=minimal_env, timeout=60,
             )

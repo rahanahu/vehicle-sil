@@ -1,80 +1,43 @@
 # SPDX-License-Identifier: MIT
-"""Standard-library-only reader for vehicle-sil binary CAN log files (``.canlog``, format 1).
+"""Standard-library-only Python interface for vehicle-sil binary CAN log files (``.canlog``, format 1).
 
-Reads chunked binary CAN recordings produced by ``vehicle_sil_launch`` (and C++
-``vehicle_sil::can_log::CanRingLog``) with single-read index loading, SplitMix64
-Bloom / exact SA chunk pruning, CRC-32 verification, unclean-close forward chunk
-recovery, monotonic ``frame_seq`` cursor paging, and time-bucket density aggregation.
+Pure-Python helpers (path derivation, J1939 29-bit decoding, filter normalization, and
+``timeline.json`` ``can_log`` metadata validation) have zero gRPC and zero native-library
+dependencies and remain safe under ``python -S``.
 
-Uses only the Python standard library (safe under ``python -S``).
+Opening a binary ``.canlog`` file via :class:`CanLogReader` lazily loads the private
+``vehicle_sil_can_log_c`` shared library via ``ctypes`` and owns a single pinned OS file
+handle for all verification (``file_size``, ``file_sha256()``, handle/path identity) and
+query operations (``summary()``, ``query()``, ``query_native()``, ``buckets()``,
+``latest()``, ``stats()``, and :func:`diff_can_logs`) without subprocess spawns or path
+reopens.
 """
 from __future__ import annotations
 
-import bisect
 from collections import Counter
 import dataclasses
-import hashlib
+import errno
 import math
 import os
 import pathlib
 import stat
-import struct
+import sys
 import threading
-import zlib
-from typing import Any, BinaryIO, Literal, Mapping, NamedTuple, Sequence, Union
+from typing import Any, Literal, Mapping, NamedTuple, Sequence, Union
 
-CAN_LOG_MAGIC: bytes = b"VSLCAN01"
-CAN_LOG_FOOTER_MAGIC: bytes = b"VSLEND01"
-CAN_LOG_CHUNK_MAGIC: bytes = b"CHNK"
 CAN_LOG_FORMAT_VERSION: int = 1
+MAX_SCAN_LIMIT_CHUNKS: int = 256
 
-FILE_HEADER_SIZE: int = 64
-FILE_FOOTER_SIZE: int = 64
-CHUNK_HEADER_SIZE: int = 192
-DROP_ENTRY_SIZE: int = 40
-FRAME_HEADER_SIZE: int = 16
-
-FILE_FLAG_LITTLE_ENDIAN: int = 1 << 0
-FOOTER_FLAG_CLEAN_CLOSE: int = 1 << 0
-
-CODEC_NONE: int = 0
-CODEC_LZ4_BLOCK: int = 1
-CODEC_ZLIB_DEFLATE: int = 2
-
-CHUNK_FLAG_HAS_STD: int = 1 << 0
-CHUNK_FLAG_HAS_EXT: int = 1 << 1
-CHUNK_FLAG_HAS_RTR: int = 1 << 2
-CHUNK_FLAG_HAS_FD: int = 1 << 3
-CHUNK_FLAG_HAS_HIGH_NET_IDX: int = 1 << 4
-
-FRAME_FLAG_EXTENDED: int = 1 << 4
-FRAME_FLAG_RTR: int = 1 << 5
-FRAME_FLAG_FD: int = 1 << 6
-
-_MASK64: int = 0xFFFFFFFFFFFFFFFF
 _INT64_MIN: int = -(1 << 63)
 _INT64_MAX: int = (1 << 63) - 1
 _UINT64_MAX: int = (1 << 64) - 1
 _NS_PER_MS: int = 1_000_000
-MAX_SCAN_LIMIT_CHUNKS: int = 256
-
-_FILE_HEADER_STRUCT = struct.Struct("<8sHHIQIIQQ16s")
-_FILE_FOOTER_STRUCT = struct.Struct("<QQIIQQQQ8s")
-_CHUNK_HEADER_STRUCT = struct.Struct("<4sBBHQIIIIqqQQ8Q4Q4Q")
-_DROP_ENTRY_STRUCT = struct.Struct("<QQQqq")
-_FRAME_PREFIX_STRUCT = struct.Struct("<qIHBB")
-
-assert _FILE_HEADER_STRUCT.size == FILE_HEADER_SIZE
-assert _FILE_FOOTER_STRUCT.size == FILE_FOOTER_SIZE
-assert _CHUNK_HEADER_STRUCT.size == CHUNK_HEADER_SIZE
-assert _DROP_ENTRY_STRUCT.size == DROP_ENTRY_SIZE
-assert _FRAME_PREFIX_STRUCT.size == FRAME_HEADER_SIZE
 
 _PathLike = Union[str, os.PathLike[str]]
 
 
 class CanLogError(ValueError):
-    """Raised when a ``.canlog`` file is invalid/corrupt or a query argument is out of range."""
+    """Raised when a ``.canlog`` file is invalid/corrupt, unavailable, or a query argument is out of range."""
 
 
 class CanFileIdentity(NamedTuple):
@@ -97,103 +60,18 @@ def current_path_identity(path: _PathLike) -> CanFileIdentity | None:
     return CanFileIdentity(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _fstat_identity(fp: BinaryIO) -> CanFileIdentity | None:
-    try:
-        st = os.fstat(fp.fileno())
-    except (OSError, ValueError):
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
-        return None
-    return CanFileIdentity(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-
-
-def _open_canlog_readonly(path: pathlib.Path) -> BinaryIO:
-    """Open ``path`` unbuffered for positional reads, enabling ``FILE_SHARE_DELETE`` on Windows."""
-    if os.name == "nt":
-        import ctypes
-        import msvcrt
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        create_file = kernel32.CreateFileW
-        create_file.argtypes = [
-            ctypes.c_wchar_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-        ]
-        create_file.restype = ctypes.c_void_p
-        close_handle = kernel32.CloseHandle
-        close_handle.argtypes = [ctypes.c_void_p]
-        close_handle.restype = ctypes.c_int
-        get_file_type = kernel32.GetFileType
-        get_file_type.argtypes = [ctypes.c_void_p]
-        get_file_type.restype = ctypes.c_uint32
-
-        generic_read = 0x80000000
-        share_all = 0x00000001 | 0x00000002 | 0x00000004  # READ | WRITE | DELETE
-        open_existing = 3
-        file_attribute_normal = 0x00000080
-        file_type_disk = 0x0001
-        invalid_handle = ctypes.c_void_p(-1).value
-
-        handle = create_file(
-            os.fspath(path),
-            generic_read,
-            share_all,
-            None,
-            open_existing,
-            file_attribute_normal,
-            None,
-        )
-        if handle is None or handle == invalid_handle:
-            err = ctypes.get_last_error() or 2
-            raise OSError(0, ctypes.FormatError(err), os.fspath(path), err)
-        if get_file_type(handle) != file_type_disk:
-            close_handle(handle)
-            raise OSError(22, "not a regular disk file", os.fspath(path))
-        try:
-            fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
-        except BaseException:
-            close_handle(handle)
-            raise
-        try:
-            return os.fdopen(fd, "rb", buffering=0)
-        except BaseException:
-            os.close(fd)
-            raise
-
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(22, "not a regular file", os.fspath(path))
-        if hasattr(os, "set_blocking"):
-            os.set_blocking(fd, True)
-        return os.fdopen(fd, "rb", buffering=0)
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _get_os_handle(fp: BinaryIO) -> int:
-    fd = fp.fileno()
-    if os.name == "nt":
-        import msvcrt
-
-        return int(msvcrt.get_osfhandle(fd))
-    return fd
-
-
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _align8(offset: int) -> int:
-    return (offset + 7) & ~7
+def _is_native_unavailable_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    mod = sys.modules.get(f"{__package__}._native_can_log") if __package__ else None
+    if mod is None:
+        return False
+    err_cls = getattr(mod, "NativeCanLogUnavailableError", None)
+    return isinstance(err_cls, type) and isinstance(exc, err_cls)
 
 
 def _format_can_id_hex(can_id: int, extended: bool) -> str:
@@ -240,38 +118,6 @@ def decode_j1939_id(can_id: int) -> dict[str, Any]:
     if not _is_strict_int(can_id) or can_id < 0 or can_id > 0x1FFFFFFF:
         raise ValueError(f"29-bit CAN ID must be an integer in 0..0x1FFFFFFF, got {can_id!r}")
     return _decode_j1939_id(can_id)
-
-
-def splitmix64(x: int) -> int:
-    """Canonical 64-bit SplitMix64 hash matching C++ ``vehicle_sil::scenario::can_log``."""
-    x = (x + 0x9E3779B97F4A7C15) & _MASK64
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
-    return (x ^ (x >> 31)) & _MASK64
-
-
-def id_bloom_bits(can_id: int, extended: bool) -> tuple[int, int, int]:
-    """Return the three 512-bit ``id_bloom`` bit indices for ``(extended, can_id)``."""
-    key = ((1 << 32) if extended else 0) | (can_id & 0x1FFFFFFF)
-    h = splitmix64(key)
-    return (h & 511, (h >> 9) & 511, (h >> 18) & 511)
-
-
-def pgn_bloom_bits(pgn: int) -> tuple[int, int, int]:
-    """Return the three 256-bit ``pgn_bloom`` bit indices for a 18-bit J1939 ``pgn``."""
-    h = splitmix64(pgn & 0x3FFFF)
-    return (h & 255, (h >> 8) & 255, (h >> 16) & 255)
-
-
-def _bloom_contains(words: tuple[int, ...], bits: tuple[int, int, int]) -> bool:
-    for b in bits:
-        if ((words[b >> 6] >> (b & 63)) & 1) == 0:
-            return False
-    return True
-
-
-def _sa_bitmap_contains(words: tuple[int, ...], sa: int) -> bool:
-    return ((words[sa >> 6] >> (sa & 63)) & 1) != 0
 
 
 def can_log_path_for(timeline_path: _PathLike) -> pathlib.Path:
@@ -446,7 +292,9 @@ def open_and_verify_can_log(path: _PathLike, expected: Mapping[str, Any]) -> Can
     """Open ``path`` as a pinned ``CanLogReader`` and verify it against ``expected`` ``can_log`` metadata.
 
     Raises ``CanLogError`` with distinct messages for missing, incomplete/corrupted, or mismatched
-    (wrong-run) sidecars, closing the handle on any failure.
+    (wrong-run) sidecars, closing the handle on any failure. When the native ``vehicle_sil_can_log_c``
+    library is unavailable, re-raises the actionable ``CanLogError`` directly without mislabeling the
+    sidecar file as corrupted.
     """
     try:
         reader = CanLogReader(path)
@@ -456,6 +304,8 @@ def open_and_verify_can_log(path: _PathLike, expected: Mapping[str, Any]) -> Can
                 f"missing sibling CAN log sidecar {path}: "
                 f"timeline declares can_log metadata but the sidecar file does not exist"
             ) from exc.__cause__
+        if _is_native_unavailable_error(exc.__cause__):
+            raise
         raise CanLogError(f"incomplete or corrupted CAN log sidecar {path}: {exc}") from exc
     try:
         verify_can_log_contract(reader, expected)
@@ -674,514 +524,69 @@ def normalize_can_filter_args(
     )
 
 
-@dataclasses.dataclass(frozen=True)
-class ChunkMeta:
-    """Parsed 192-byte chunk header metadata."""
-
-    codec: int
-    chunk_flags: int
-    first_seq: int
-    frame_count: int
-    payload_size: int
-    uncompressed_size: int
-    payload_crc32: int
-    min_at_ns: int
-    max_at_ns: int
-    net_mask: int
-    file_offset: int
-    id_bloom: tuple[int, ...]
-    pgn_bloom: tuple[int, ...]
-    sa_bitmap: tuple[int, ...]
-
-    @property
-    def last_seq(self) -> int:
-        """Inclusive 1-based sequence number of the last frame in this chunk."""
-        return self.first_seq + self.frame_count - 1
-
-
-@dataclasses.dataclass(frozen=True)
-class NetworkDropStats:
-    """Per-network counters and dropped-interval bounds from the drop table."""
-
-    name: str
-    total_frames: int
-    dropped_frames: int
-    untimed_dropped: int
-    dropped_from_ns: int | None
-    dropped_before_ns: int | None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize per-network counters to a JSON-compatible dictionary."""
-        return {
-            "name": self.name,
-            "total_frames": self.total_frames,
-            "dropped_frames": self.dropped_frames,
-            "untimed_dropped": self.untimed_dropped,
-            "dropped_from_ns": self.dropped_from_ns,
-            "dropped_before_ns": self.dropped_before_ns,
-            "dropped_from_ms": (
-                self.dropped_from_ns / _NS_PER_MS if self.dropped_from_ns is not None else None
-            ),
-            "dropped_before_ms": (
-                self.dropped_before_ns / _NS_PER_MS if self.dropped_before_ns is not None else None
-            ),
-        }
-
-
-@dataclasses.dataclass(frozen=True)
-class _CompiledFilter:
-    net_indices: frozenset[int] | None
-    net_mask_low: int
-    has_high_net_filter: bool
-    impossible: bool
-    can_ids: frozenset[int] | None
-    id_bloom_candidates: tuple[tuple[tuple[int, int, int], ...], ...]
-    extended: bool | None
-    rtr: bool | None
-    fd: bool | None
-    pgns: frozenset[int] | None
-    pgn_bloom_candidates: tuple[tuple[int, int, int], ...]
-    sas: frozenset[int] | None
-    das: frozenset[int] | None
-    da_kind: Literal["specific", "global", "none"] | None
-    need_j1939: bool
-    from_ns: int | None
-    to_ns: int | None
-
-    @property
-    def is_unfiltered(self) -> bool:
-        return (
-            self.net_indices is None
-            and self.can_ids is None
-            and self.extended is None
-            and self.rtr is None
-            and self.fd is None
-            and not self.need_j1939
-        )
-
-    def chunk_may_match(self, chunk: ChunkMeta) -> bool:
-        if self.impossible:
-            return False
-        if self.from_ns is not None and chunk.max_at_ns < self.from_ns:
-            return False
-        if self.to_ns is not None and chunk.min_at_ns > self.to_ns:
-            return False
-        if self.net_indices is not None:
-            low_hit = (chunk.net_mask & self.net_mask_low) != 0
-            high_hit = self.has_high_net_filter and bool(chunk.chunk_flags & CHUNK_FLAG_HAS_HIGH_NET_IDX)
-            if not (low_hit or high_hit):
-                return False
-        if (self.extended is True or self.need_j1939) and not (chunk.chunk_flags & CHUNK_FLAG_HAS_EXT):
-            return False
-        if self.extended is False and not (chunk.chunk_flags & CHUNK_FLAG_HAS_STD):
-            return False
-        if self.rtr is True and not (chunk.chunk_flags & CHUNK_FLAG_HAS_RTR):
-            return False
-        if self.fd is True and not (chunk.chunk_flags & CHUNK_FLAG_HAS_FD):
-            return False
-        if self.id_bloom_candidates:
-            # At least one requested CAN ID must pass the 512-bit id_bloom (std or ext variant).
-            matched_any = False
-            for variants in self.id_bloom_candidates:
-                for bits in variants:
-                    if _bloom_contains(chunk.id_bloom, bits):
-                        matched_any = True
-                        break
-                if matched_any:
-                    break
-            if not matched_any:
-                return False
-        if self.pgn_bloom_candidates:
-            if not any(_bloom_contains(chunk.pgn_bloom, bits) for bits in self.pgn_bloom_candidates):
-                return False
-        if self.sas is not None:
-            if not any(_sa_bitmap_contains(chunk.sa_bitmap, sa) for sa in self.sas):
-                return False
-        return True
-
-    def matches_record(
-        self,
-        at_ns: int,
-        can_id: int,
-        net_idx: int,
-        extended: bool,
-        rtr: bool,
-        fd: bool,
-    ) -> bool:
-        if self.from_ns is not None and at_ns < self.from_ns:
-            return False
-        if self.to_ns is not None and at_ns > self.to_ns:
-            return False
-        if self.net_indices is not None and net_idx not in self.net_indices:
-            return False
-        if self.extended is not None and extended is not self.extended:
-            return False
-        if self.rtr is not None and rtr is not self.rtr:
-            return False
-        if self.fd is not None and fd is not self.fd:
-            return False
-        if self.can_ids is not None and can_id not in self.can_ids:
-            return False
-        if self.need_j1939:
-            if not extended:
-                return False
-            pf = (can_id >> 16) & 0xFF
-            ps = (can_id >> 8) & 0xFF
-            r_dp = (can_id >> 24) & 0x3
-            pdu1 = pf < 240
-            if self.pgns is not None:
-                pgn = (r_dp << 16) | (pf << 8) | (0 if pdu1 else ps)
-                if pgn not in self.pgns:
-                    return False
-            if self.sas is not None and (can_id & 0xFF) not in self.sas:
-                return False
-            if self.das is not None:
-                if not pdu1 or ps not in self.das:
-                    return False
-            if self.da_kind is not None:
-                kind = ("global" if ps == 0xFF else "specific") if pdu1 else "none"
-                if kind != self.da_kind:
-                    return False
-        return True
-
-
-def _parse_chunk_header(buf: bytes | memoryview, offset: int = 0, *, fallback_offset: int | None = None) -> ChunkMeta:
-    fields = _CHUNK_HEADER_STRUCT.unpack_from(buf, offset)
-    magic = fields[0]
-    if magic != CAN_LOG_CHUNK_MAGIC:
-        raise CanLogError(f"invalid chunk magic {magic!r} at offset {offset}")
-    codec = fields[1]
-    chunk_flags = fields[2]
-    first_seq = fields[4]
-    frame_count = fields[5]
-    payload_size = fields[6]
-    uncompressed_size = fields[7]
-    payload_crc32 = fields[8]
-    min_at_ns = fields[9]
-    max_at_ns = fields[10]
-    net_mask = fields[11]
-    file_offset = fields[12] if fallback_offset is None else fallback_offset
-    id_bloom = fields[13:21]
-    pgn_bloom = fields[21:25]
-    sa_bitmap = fields[25:29]
-    if frame_count < 1:
-        raise CanLogError(f"chunk at offset {file_offset} has invalid frame_count={frame_count}")
-    if first_seq < 1:
-        raise CanLogError(f"chunk at offset {file_offset} has invalid first_seq={first_seq}")
-    return ChunkMeta(
-        codec=codec,
-        chunk_flags=chunk_flags,
-        first_seq=first_seq,
-        frame_count=frame_count,
-        payload_size=payload_size,
-        uncompressed_size=uncompressed_size,
-        payload_crc32=payload_crc32,
-        min_at_ns=min_at_ns,
-        max_at_ns=max_at_ns,
-        net_mask=net_mask,
-        file_offset=file_offset,
-        id_bloom=id_bloom,
-        pgn_bloom=pgn_bloom,
-        sa_bitmap=sa_bitmap,
-    )
-
-
 class CanLogReader:
     """Reader and query engine for ``vehicle-sil`` binary ``.canlog`` files (format 1).
 
-    Opens the file once, reads the 64-byte header, network table, 64-byte footer,
-    EOF chunk index, and per-network drop table into memory for fast metadata-driven
-    chunk skipping. If a file was truncated before the footer was written, falls back
-    to forward chunk recovery and sets ``clean_close = False``.
+    Opens a single pinned OS file handle in-process via ``vehicle_sil_can_log_c`` (C++
+    ``CanLogFileReader``), reading the header, network table, footer/EOF chunk index, and
+    per-network drop table once (or falling back to forward chunk recovery with
+    ``clean_close = False`` when no clean-close footer is present). Every verification and
+    query operation executes directly on that single held OS handle without reopening by path.
     """
 
     def __init__(self, path: _PathLike) -> None:
-        """Open and validate a ``.canlog`` file at ``path``."""
+        """Open and validate a ``.canlog`` file at ``path`` via ``vehicle_sil_can_log_c``."""
         self._path = pathlib.Path(path)
-        self._abs_path = pathlib.Path(os.path.abspath(self._path))
-        self._io_lock = threading.Lock()
-        self._native_lock = threading.Lock()
-        self._closed: bool = False
-        self._native_reader: Any = None
-        self._fp: BinaryIO | None = None
+        self._close_lock = threading.Lock()
+        self._native: Any = None
         self._open_file_id: CanFileIdentity | None = None
+
+        from . import _native_can_log
+
         try:
-            self._fp = _open_canlog_readonly(self._path)
-            id_before = _fstat_identity(self._fp)
-        except OSError as exc:
-            if self._fp is not None:
-                try:
-                    self._fp.close()
-                finally:
-                    self._fp = None
+            native = _native_can_log.NativeCanLogReader.from_path(self._path)
+        except _native_can_log.NativeCanLogUnavailableError as exc:
+            raise CanLogError(f"cannot open CAN log file {self._path}: {exc}") from exc
+        except _native_can_log.NativeCanLogCallError as exc:
+            if exc.status == _native_can_log.VSL_CAN_LOG_ERR_NOT_FOUND:
+                fnf = FileNotFoundError(errno.ENOENT, str(exc), os.fspath(self._path))
+                raise CanLogError(f"cannot open CAN log file {self._path}: {exc}") from fnf
             raise CanLogError(f"cannot open CAN log file {self._path}: {exc}") from exc
 
-        if id_before is None:
-            self.close()
-            raise CanLogError(f"cannot open CAN log file {self._path}: not a regular file")
-
         try:
-            self._open_file_id = id_before
-            self._file_size = id_before.size
-            if self._file_size < FILE_HEADER_SIZE:
-                raise CanLogError(
-                    f"CAN log file {self._path} is too small ({self._file_size} bytes < {FILE_HEADER_SIZE})"
-                )
-
-            hdr_bytes = self._pread_bytes(0, FILE_HEADER_SIZE)
-            if len(hdr_bytes) != FILE_HEADER_SIZE:
-                raise CanLogError(f"CAN log file {self._path} header is truncated")
-
-            (
-                magic,
-                format_version,
-                header_size,
-                file_flags,
-                max_bytes,
-                chunk_target_bytes,
-                network_count,
-                network_table_offset,
-                chunks_offset,
-                _reserved,
-            ) = _FILE_HEADER_STRUCT.unpack(hdr_bytes)
-
-            if magic != CAN_LOG_MAGIC:
-                raise CanLogError(f"not a vehicle-sil CAN log file {self._path}: bad magic {magic!r}")
-            if format_version != CAN_LOG_FORMAT_VERSION:
-                raise CanLogError(
-                    f"unsupported CAN log format version {format_version} in {self._path}: "
-                    f"expected {CAN_LOG_FORMAT_VERSION}"
-                )
-            if header_size != FILE_HEADER_SIZE:
-                raise CanLogError(
-                    f"unexpected CAN log header_size {header_size} in {self._path}: expected {FILE_HEADER_SIZE}"
-                )
-            if (file_flags & FILE_FLAG_LITTLE_ENDIAN) == 0:
-                raise CanLogError(f"unsupported endianness flags {file_flags:#x} in {self._path}")
-            if network_table_offset < header_size or chunks_offset < network_table_offset:
-                raise CanLogError(f"invalid table offsets in {self._path}")
-            if chunks_offset > self._file_size or (chunks_offset % 8) != 0:
-                raise CanLogError(f"invalid chunks_offset {chunks_offset} in {self._path}")
-
-            self._format_version = format_version
-            self._max_bytes = max_bytes
-            self._chunk_target_bytes = chunk_target_bytes
-            self._chunks_offset = chunks_offset
-
-            # Parse Network Table.
-            net_table_len = chunks_offset - network_table_offset
-            net_bytes = self._pread_bytes(network_table_offset, net_table_len)
-            if len(net_bytes) != net_table_len:
-                raise CanLogError(f"truncated network table in {self._path}")
-
-            networks: list[str] = []
-            pos = 0
-            for idx in range(network_count):
-                if pos + 2 > len(net_bytes):
-                    raise CanLogError(f"truncated network entry {idx} in {self._path}")
-                (name_len,) = struct.unpack_from("<H", net_bytes, pos)
-                pos += 2
-                if pos + name_len > len(net_bytes):
-                    raise CanLogError(f"truncated network name {idx} in {self._path}")
-                try:
-                    net_name = net_bytes[pos : pos + name_len].decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise CanLogError(f"invalid UTF-8 in network name {idx}: {exc}") from exc
-                pos += name_len
-                networks.append(net_name)
-
-            self._networks: tuple[str, ...] = tuple(networks)
-            self._net_name_to_idx: dict[str, int] = {name: i for i, name in enumerate(self._networks)}
-
-            self._chunks: list[ChunkMeta] = []
-            self._first_seqs: list[int] = []
-            self._net_stats: list[NetworkDropStats] = []
-            self._clean_close: bool = False
-            self._total_frames: int = 0
-            self._retained_frames: int = 0
-            self._oldest_seq: int = 0
-            self._latest_seq: int = 0
-
-            if not self._try_load_clean_footer(network_count):
-                self._recover_chunks_forward()
-
-            self._first_seqs = [c.first_seq for c in self._chunks]
-            self._retained_bytes: int = sum(CHUNK_HEADER_SIZE + c.payload_size for c in self._chunks)
-            self._dropped_frames: int = max(0, self._total_frames - self._retained_frames)
-            self._untimed_dropped: int = sum(s.untimed_dropped for s in self._net_stats)
-            self._oldest_at_ns: int | None = (
-                min(c.min_at_ns for c in self._chunks) if self._chunks else None
-            )
-            self._latest_at_ns: int | None = (
-                max(c.max_at_ns for c in self._chunks) if self._chunks else None
-            )
+            open_id = native.open_file_identity()
+            if open_id is None:
+                raise CanLogError(f"cannot open CAN log file {self._path}: not a regular file")
+            initial_summary = native.summary()
+            ret = initial_summary["retention"]
+            self._open_file_id = CanFileIdentity(*open_id)
+            self._library_path: pathlib.Path = native.library_path
+            self._clean_close: bool = bool(ret["clean_close"])
+            self._networks: tuple[str, ...] = tuple(str(n["name"]) for n in initial_summary["networks"])
+            self._net_name_set: frozenset[str] = frozenset(self._networks)
+            self._chunk_count: int = int(ret["chunk_count"])
+            self._oldest_seq: int = int(ret["oldest_seq"])
+            self._latest_seq: int = int(ret["latest_seq"])
+            self._oldest_at_ns: int | None = ret["oldest_at_ns"]
+            self._latest_at_ns: int | None = ret["latest_at_ns"]
+            self._initial_retention: dict[str, Any] = dict(ret)
+            self._native = native
+        except _native_can_log.NativeCanLogCallError as exc:
+            native.close()
+            raise CanLogError(f"cannot open CAN log file {self._path}: {exc}") from exc
         except BaseException:
-            self.close()
+            native.close()
             raise
-
-    def _try_load_clean_footer(self, network_count: int) -> bool:
-        assert self._fp is not None
-        if self._file_size < self._chunks_offset + FILE_FOOTER_SIZE:
-            return False
-        footer_off = self._file_size - FILE_FOOTER_SIZE
-        footer_bytes = self._pread_bytes(footer_off, FILE_FOOTER_SIZE)
-        if len(footer_bytes) != FILE_FOOTER_SIZE:
-            return False
-
-        (
-            index_offset,
-            drop_table_offset,
-            chunk_count,
-            footer_flags,
-            total_frames,
-            retained_frames,
-            oldest_seq,
-            latest_seq,
-            footer_magic,
-        ) = _FILE_FOOTER_STRUCT.unpack(footer_bytes)
-
-        if footer_magic != CAN_LOG_FOOTER_MAGIC:
-            return False
-        if (footer_flags & FOOTER_FLAG_CLEAN_CLOSE) == 0:
-            return False
-
-        expected_drop_off = index_offset + chunk_count * CHUNK_HEADER_SIZE
-        expected_footer_off = drop_table_offset + network_count * DROP_ENTRY_SIZE
-        if not (
-            self._chunks_offset <= index_offset <= drop_table_offset <= footer_off
-            and expected_drop_off == drop_table_offset
-            and expected_footer_off == footer_off
-        ):
-            raise CanLogError(f"inconsistent footer offsets in {self._path}")
-
-        # Single positional read of the EOF chunk index, then per-network drop table.
-        index_bytes = self._pread_bytes(index_offset, chunk_count * CHUNK_HEADER_SIZE)
-        if len(index_bytes) != chunk_count * CHUNK_HEADER_SIZE:
-            raise CanLogError(f"truncated chunk index in {self._path}")
-
-        chunks: list[ChunkMeta] = []
-        prev_last_seq = 0
-        for i in range(chunk_count):
-            meta = _parse_chunk_header(index_bytes, i * CHUNK_HEADER_SIZE)
-            if meta.file_offset < self._chunks_offset or (
-                meta.file_offset + CHUNK_HEADER_SIZE + meta.payload_size > index_offset
-            ):
-                raise CanLogError(f"chunk {i} file_offset {meta.file_offset} out of bounds in {self._path}")
-            if prev_last_seq and meta.first_seq <= prev_last_seq:
-                raise CanLogError(
-                    f"chunk {i} first_seq {meta.first_seq} is not strictly greater than previous {prev_last_seq}"
-                )
-            prev_last_seq = meta.last_seq
-            chunks.append(meta)
-
-        drop_bytes = self._pread_bytes(drop_table_offset, network_count * DROP_ENTRY_SIZE)
-        if len(drop_bytes) != network_count * DROP_ENTRY_SIZE:
-            raise CanLogError(f"truncated per-network drop table in {self._path}")
-
-        net_stats: list[NetworkDropStats] = []
-        for i, name in enumerate(self._networks):
-            tot, drp, unt, from_ns, before_ns = _DROP_ENTRY_STRUCT.unpack_from(
-                drop_bytes, i * DROP_ENTRY_SIZE
-            )
-            net_stats.append(
-                NetworkDropStats(
-                    name=name,
-                    total_frames=tot,
-                    dropped_frames=drp,
-                    untimed_dropped=unt,
-                    dropped_from_ns=None if from_ns < 0 else from_ns,
-                    dropped_before_ns=None if before_ns < 0 else before_ns,
-                )
-            )
-
-        self._chunks = chunks
-        self._net_stats = net_stats
-        self._clean_close = True
-        self._total_frames = total_frames
-        self._retained_frames = retained_frames
-        self._oldest_seq = oldest_seq
-        self._latest_seq = latest_seq
-        return True
-
-    def _recover_chunks_forward(self) -> None:
-        """Recover intact chunks sequentially from ``chunks_offset`` when no clean footer is present."""
-        assert self._fp is not None
-        chunks: list[ChunkMeta] = []
-        per_net_counts = [0] * len(self._networks)
-        pos = self._chunks_offset
-        prev_last_seq = 0
-
-        while pos + CHUNK_HEADER_SIZE <= self._file_size:
-            hdr_bytes = self._pread_bytes(pos, CHUNK_HEADER_SIZE)
-            if len(hdr_bytes) != CHUNK_HEADER_SIZE:
-                break
-            if hdr_bytes[:4] != CAN_LOG_CHUNK_MAGIC:
-                break
-            try:
-                meta = _parse_chunk_header(hdr_bytes, 0, fallback_offset=pos)
-            except CanLogError:
-                break
-            if meta.codec != CODEC_NONE or meta.payload_size != meta.uncompressed_size:
-                break
-            if pos + CHUNK_HEADER_SIZE + meta.payload_size > self._file_size:
-                break
-            if prev_last_seq and meta.first_seq <= prev_last_seq:
-                break
-            payload = self._pread_bytes(pos + CHUNK_HEADER_SIZE, meta.payload_size)
-            if len(payload) != meta.payload_size:
-                break
-            if (zlib.crc32(payload) & 0xFFFFFFFF) != meta.payload_crc32:
-                break
-
-            # Verify record framing and tally per-network frame counts.
-            mv = memoryview(payload)
-            rec_off = 0
-            valid_payload = True
-            chunk_net_counts: list[int] = [0] * len(self._networks)
-            for _ in range(meta.frame_count):
-                if rec_off + FRAME_HEADER_SIZE > len(mv):
-                    valid_payload = False
-                    break
-                _at_ns, _cid, net_idx, _fdlc, data_len = _FRAME_PREFIX_STRUCT.unpack_from(mv, rec_off)
-                rec_off += FRAME_HEADER_SIZE + data_len
-                if rec_off > len(mv) or data_len > 64:
-                    valid_payload = False
-                    break
-                if net_idx < len(chunk_net_counts):
-                    chunk_net_counts[net_idx] += 1
-            if not valid_payload or rec_off != len(mv):
-                break
-
-            for i, cnt in enumerate(chunk_net_counts):
-                per_net_counts[i] += cnt
-            chunks.append(meta)
-            prev_last_seq = meta.last_seq
-            pos = _align8(pos + CHUNK_HEADER_SIZE + meta.payload_size)
-
-        self._chunks = chunks
-        self._clean_close = False
-        self._retained_frames = sum(c.frame_count for c in chunks)
-        self._oldest_seq = chunks[0].first_seq if chunks else 0
-        self._latest_seq = chunks[-1].last_seq if chunks else 0
-        self._total_frames = (
-            self._retained_frames + (self._oldest_seq - 1) if chunks else 0
-        )
-        self._net_stats = [
-            NetworkDropStats(
-                name=name,
-                total_frames=per_net_counts[i],
-                dropped_frames=0,
-                untimed_dropped=0,
-                dropped_from_ns=None,
-                dropped_before_ns=None,
-            )
-            for i, name in enumerate(self._networks)
-        ]
 
     @property
     def path(self) -> pathlib.Path:
         """Filesystem path of the opened ``.canlog`` file."""
         return self._path
+
+    @property
+    def native_library_path(self) -> pathlib.Path:
+        """Resolved path of the ``vehicle_sil_can_log_c`` shared library backing this reader."""
+        return self._library_path
 
     @property
     def clean_close(self) -> bool:
@@ -1196,7 +601,7 @@ class CanLogReader:
     @property
     def chunk_count(self) -> int:
         """Number of indexed chunks in the file."""
-        return len(self._chunks)
+        return self._chunk_count
 
     @property
     def oldest_seq(self) -> int:
@@ -1221,126 +626,73 @@ class CanLogReader:
     @property
     def is_open(self) -> bool:
         """True while the underlying OS file handle is open."""
-        return self._fp is not None
+        native = self._native
+        return native is not None and bool(native.is_open)
 
     @property
     def open_file_identity(self) -> CanFileIdentity | None:
         """OS file identity ``(dev, ino, size, mtime_ns)`` captured when opened, or ``None`` if closed."""
-        return self._open_file_id if self._fp is not None else None
+        return self._open_file_id if self._native is not None else None
 
     def live_handle_identity(self) -> CanFileIdentity | None:
-        """Live ``fstat`` identity of the currently open OS handle, or ``None`` if closed."""
-        fp = self._fp
-        return None if fp is None else _fstat_identity(fp)
+        """Live OS identity of the currently open handle, or ``None`` if closed."""
+        native = self._native
+        if native is None:
+            return None
+        try:
+            ident = native.live_handle_identity()
+        except Exception:
+            return None
+        return None if ident is None else CanFileIdentity(*ident)
 
     def current_path_identity(self) -> CanFileIdentity | None:
         """Current regular-file identity at the opened path on disk, or ``None`` if closed or missing."""
-        if self._fp is None:
+        native = self._native
+        if native is None:
             return None
-        return current_path_identity(self._abs_path)
+        try:
+            ident = native.current_path_identity()
+        except Exception:
+            return None
+        return None if ident is None else CanFileIdentity(*ident)
 
     def has_changed_on_disk(self) -> bool:
         """True when closed, when the path on disk changed, or when the open handle mutated in place."""
-        open_id = self.open_file_identity
-        if open_id is None:
+        native = self._native
+        if native is None:
             return True
-        if self.live_handle_identity() != open_id:
-            return True
-        return self.current_path_identity() != open_id
+        return bool(native.has_changed_on_disk())
 
     @property
     def file_size(self) -> int:
         """Byte size of the pinned open OS file handle (never reopens by path)."""
-        fp = self._require_open()
-        live = _fstat_identity(fp)
-        if live is None:
-            raise CanLogError(f"cannot stat open CAN log handle for {self._path}")
-        return live.size
+        native = self._require_native()
+        try:
+            return int(native.file_size())
+        except Exception as exc:
+            raise CanLogError(f"cannot stat open CAN log handle for {self._path}: {exc}") from exc
 
     def file_sha256(self) -> str:
         """Compute lowercase 64-hex-character SHA-256 over the pinned open OS file handle."""
-        fp = self._require_open()
-        id_before = _fstat_identity(fp)
-        if id_before is None:
-            raise CanLogError(f"cannot stat open CAN log handle for {self._path}")
-        hasher = hashlib.sha256()
-        total_size = id_before.size
-        offset = 0
-        chunk_size = 65536
-        while offset < total_size:
-            want = min(chunk_size, total_size - offset)
-            block = self._pread_bytes(offset, want)
-            if len(block) != want:
-                raise CanLogError(
-                    f"incomplete read while hashing CAN log file {self._path} "
-                    f"(expected {want} bytes at offset {offset}, got {len(block)})"
-                )
-            hasher.update(block)
-            offset += want
-        id_after = _fstat_identity(fp)
-        if id_after is None or id_after != id_before:
-            raise CanLogError(
-                f"CAN log file {self._path} changed concurrently while computing SHA-256"
-            )
-        return hasher.hexdigest()
+        native = self._require_native()
+        try:
+            return str(native.file_sha256())
+        except Exception as exc:
+            raise CanLogError(f"cannot hash open CAN log handle for {self._path}: {exc}") from exc
 
     def close(self) -> None:
-        """Close the underlying binary file handle (and any attached native C ABI reader)."""
-        with self._native_lock:
-            self._closed = True
-            native = self._native_reader
-            self._native_reader = None
-            with self._io_lock:
-                fp = self._fp
-                self._fp = None
-                self._open_file_id = None
-        if native is not None:
-            native.close()
-        if fp is not None:
-            fp.close()
+        """Close the native C ABI reader and release its underlying OS file handle."""
+        with self._close_lock:
+            native = self._native
+            self._native = None
+            self._open_file_id = None
+            if native is not None:
+                native.close()
 
     @property
     def latest_backend(self) -> str:
         """Backend identifier used by :meth:`latest` (always ``'native_c_abi'``)."""
         return "native_c_abi"
-
-    def _ensure_native_reader(self) -> Any:
-        if self._closed or self._fp is None:
-            raise CanLogError(f"CAN log reader for {self._path} is closed")
-        native = self._native_reader
-        if native is not None:
-            return native
-        with self._native_lock:
-            if self._closed or self._fp is None:
-                raise CanLogError(f"CAN log reader for {self._path} is closed")
-            if self._native_reader is not None:
-                return self._native_reader
-            try:
-                from . import _native_can_log
-
-                with self._io_lock:
-                    fp = self._require_open()
-                    os_handle = _get_os_handle(fp)
-                    reader = _native_can_log.NativeCanLogReader.from_os_handle(
-                        os_handle, str(self._path)
-                    )
-                expected_chunks = [
-                    (c.first_seq, c.file_offset, c.frame_count, c.payload_size, c.payload_crc32)
-                    for c in self._chunks
-                ]
-                actual_chunks = reader.chunk_metas()
-                if actual_chunks != expected_chunks:
-                    reader.close()
-                    raise CanLogError(
-                        f"CAN log file {self._path} was modified in place "
-                        f"(CRC-32 mismatch / chunk index changed since open)"
-                    )
-            except CanLogError:
-                raise
-            except Exception as exc:
-                raise CanLogError(f"native CAN log reader error for {self._path}: {exc}") from exc
-            self._native_reader = reader
-            return reader
 
     def __enter__(self) -> CanLogReader:
         return self
@@ -1348,214 +700,11 @@ class CanLogReader:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _require_open(self) -> BinaryIO:
-        fp = self._fp
-        if fp is None:
+    def _require_native(self) -> Any:
+        native = self._native
+        if native is None:
             raise CanLogError(f"CAN log reader for {self._path} is closed")
-        return fp
-
-    def _pread_bytes(self, offset: int, size: int) -> bytes:
-        fp = self._require_open()
-        if size <= 0:
-            return b""
-        if hasattr(os, "pread"):
-            try:
-                fd = fp.fileno()
-                parts: list[bytes] = []
-                rem = size
-                cur = offset
-                while rem > 0:
-                    chunk = os.pread(fd, rem, cur)
-                    if not chunk:
-                        break
-                    if len(chunk) == size:
-                        return chunk
-                    parts.append(chunk)
-                    got = len(chunk)
-                    rem -= got
-                    cur += got
-                return b"".join(parts)
-            except (OSError, ValueError) as exc:
-                raise CanLogError(f"failed reading CAN log file {self._path}: {exc}") from exc
-        with self._io_lock:
-            fp = self._require_open()
-            try:
-                fp.seek(offset)
-                parts = []
-                rem = size
-                while rem > 0:
-                    chunk = fp.read(rem)
-                    if not chunk:
-                        break
-                    if len(chunk) == size:
-                        return chunk
-                    parts.append(chunk)
-                    rem -= len(chunk)
-                return b"".join(parts)
-            except (OSError, ValueError) as exc:
-                raise CanLogError(f"failed reading CAN log file {self._path}: {exc}") from exc
-
-    def _retention_dict(self) -> dict[str, Any]:
-        oldest_ns = self.oldest_at_ns
-        latest_ns = self.latest_at_ns
-        return {
-            "available": True,
-            "recording": False,
-            "closed": True,
-            "clean_close": self._clean_close,
-            "max_bytes": self._max_bytes,
-            "retained_bytes": self._retained_bytes,
-            "chunk_count": len(self._chunks),
-            "total_frames": self._total_frames,
-            "retained_frames": self._retained_frames,
-            "dropped_frames": self._dropped_frames,
-            "untimed_dropped": self._untimed_dropped,
-            "oldest_seq": self._oldest_seq,
-            "latest_seq": self._latest_seq,
-            "oldest_at_ns": oldest_ns,
-            "latest_at_ns": latest_ns,
-            "oldest_ms": (oldest_ns / _NS_PER_MS) if oldest_ns is not None else None,
-            "latest_ms": (latest_ns / _NS_PER_MS) if latest_ns is not None else None,
-        }
-
-    def _read_chunk_payload(self, chunk: ChunkMeta) -> bytes:
-        self._require_open()
-        if chunk.codec != CODEC_NONE:
-            raise CanLogError(
-                f"unsupported chunk codec {chunk.codec} at offset {chunk.file_offset} in {self._path}"
-            )
-        if chunk.payload_size != chunk.uncompressed_size:
-            raise CanLogError(
-                f"uncompressed chunk size mismatch ({chunk.payload_size} != {chunk.uncompressed_size}) "
-                f"at offset {chunk.file_offset}"
-            )
-        payload = self._pread_bytes(chunk.file_offset + CHUNK_HEADER_SIZE, chunk.payload_size)
-        if len(payload) != chunk.payload_size:
-            raise CanLogError(
-                f"truncated chunk payload at offset {chunk.file_offset} in {self._path}"
-            )
-        actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
-        if actual_crc != chunk.payload_crc32:
-            raise CanLogError(
-                f"CRC-32 mismatch in chunk at offset {chunk.file_offset} "
-                f"(expected {chunk.payload_crc32:#010x}, got {actual_crc:#010x})"
-            )
-        return payload
-
-    def _compile_filter(
-        self,
-        *,
-        network: Union[str, Sequence[str], None] = None,
-        networks: Union[str, Sequence[str], None] = None,
-        can_id: int | None = None,
-        can_ids: Sequence[int] | None = None,
-        extended: bool | None = None,
-        rtr: bool | None = None,
-        fd: bool | None = None,
-        pgn: int | None = None,
-        pgns: Sequence[int] | None = None,
-        sa: int | None = None,
-        sas: Sequence[int] | None = None,
-        da: int | None = None,
-        das: Sequence[int] | None = None,
-        da_kind: Literal["specific", "global", "none"] | None = None,
-        from_ns: int | None = None,
-        to_ns: int | None = None,
-        from_ms: float | None = None,
-        to_ms: float | None = None,
-        _normalized: NormalizedCanFilter | None = None,
-    ) -> tuple[NormalizedCanFilter, _CompiledFilter]:
-        norm = (
-            _normalized
-            if _normalized is not None
-            else normalize_can_filter_args(
-                network=network,
-                networks=networks,
-                can_id=can_id,
-                can_ids=can_ids,
-                extended=extended,
-                rtr=rtr,
-                fd=fd,
-                pgn=pgn,
-                pgns=pgns,
-                sa=sa,
-                sas=sas,
-                da=da,
-                das=das,
-                da_kind=da_kind,
-                from_ns=from_ns,
-                to_ns=to_ns,
-                from_ms=from_ms,
-                to_ms=to_ms,
-                error_cls=CanLogError,
-            )
-        )
-
-        impossible = norm.impossible
-        net_indices: frozenset[int] | None = None
-        net_mask_low = 0
-        has_high_net = False
-        if norm.networks is not None:
-            resolved = [self._net_name_to_idx[n] for n in norm.networks if n in self._net_name_to_idx]
-            if not resolved:
-                impossible = True
-            net_indices = frozenset(resolved)
-            for idx in resolved:
-                if idx < 64:
-                    net_mask_low |= 1 << idx
-                else:
-                    has_high_net = True
-
-        id_bloom_candidates: list[tuple[tuple[int, int, int], ...]] = []
-        if norm.can_ids is not None:
-            for cid in norm.can_ids:
-                variants: list[tuple[int, int, int]] = []
-                if norm.extended is not True and cid <= 0x7FF:
-                    variants.append(id_bloom_bits(cid, False))
-                if norm.extended is not False:
-                    variants.append(id_bloom_bits(cid, True))
-                if variants:
-                    id_bloom_candidates.append(tuple(variants))
-            if not id_bloom_candidates:
-                impossible = True
-
-        pgn_bloom_candidates = (
-            tuple(pgn_bloom_bits(p) for p in norm.pgns) if norm.pgns is not None else ()
-        )
-
-        compiled = _CompiledFilter(
-            net_indices=net_indices,
-            net_mask_low=net_mask_low,
-            has_high_net_filter=has_high_net,
-            impossible=impossible,
-            can_ids=norm.can_ids,
-            id_bloom_candidates=tuple(id_bloom_candidates),
-            extended=norm.extended,
-            rtr=norm.rtr,
-            fd=norm.fd,
-            pgns=norm.pgns,
-            pgn_bloom_candidates=pgn_bloom_candidates,
-            sas=norm.sas,
-            das=norm.das,
-            da_kind=norm.da_kind,
-            need_j1939=norm.need_j1939,
-            from_ns=norm.from_ns,
-            to_ns=norm.to_ns,
-        )
-        return norm, compiled
-
-    def _chunk_range_for_seq(self, min_seq: int, max_seq: int) -> tuple[int, int]:
-        if not self._chunks or min_seq > max_seq:
-            return 0, 0
-        # First chunk with last_seq >= min_seq:
-        ci_lo = bisect.bisect_right(self._first_seqs, min_seq) - 1
-        if ci_lo < 0:
-            ci_lo = 0
-        while ci_lo < len(self._chunks) and self._chunks[ci_lo].last_seq < min_seq:
-            ci_lo += 1
-        # First chunk with first_seq > max_seq:
-        ci_hi = bisect.bisect_right(self._first_seqs, max_seq)
-        return ci_lo, max(ci_lo, ci_hi)
+        return native
 
     def _make_frame_dict(
         self,
@@ -1579,7 +728,7 @@ class CanLogReader:
             "id_hex": _format_can_id_hex(can_id, extended),
             "extended": extended,
             "dlc": dlc,
-            "data": data_bytes.hex().upper(),
+            "data": data_bytes.hex().upper() if data_bytes else "",
             "rtr": rtr,
             "fd": fd,
             "j1939": _decode_j1939_id(can_id) if extended else None,
@@ -1587,8 +736,7 @@ class CanLogReader:
 
     def summary(self) -> dict[str, Any]:
         """Return retention metadata and per-network frame/drop counters."""
-        self._require_open()
-        native = self._ensure_native_reader()
+        native = self._require_native()
         try:
             return native.summary()
         except Exception as exc:
@@ -1624,7 +772,7 @@ class CanLogReader:
         scan_limit_chunks: int | None,
         _normalized: NormalizedCanFilter | None,
     ) -> dict[str, Any]:
-        self._require_open()
+        native = self._require_native()
         if direction not in ("forward", "backward"):
             raise CanLogError(f"direction must be 'forward' or 'backward', got {direction!r}")
         if not _is_strict_int(limit) or limit < 0:
@@ -1644,35 +792,42 @@ class CanLogReader:
                 f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
             )
 
-        norm, flt = self._compile_filter(
-            network=network,
-            networks=networks,
-            can_id=can_id,
-            can_ids=can_ids,
-            extended=extended,
-            rtr=rtr,
-            fd=fd,
-            pgn=pgn,
-            pgns=pgns,
-            sa=sa,
-            sas=sas,
-            da=da,
-            das=das,
-            da_kind=da_kind,
-            from_ns=from_ns,
-            to_ns=to_ns,
-            from_ms=from_ms,
-            to_ms=to_ms,
-            _normalized=_normalized,
+        norm = (
+            _normalized
+            if _normalized is not None
+            else normalize_can_filter_args(
+                network=network,
+                networks=networks,
+                can_id=can_id,
+                can_ids=can_ids,
+                extended=extended,
+                rtr=rtr,
+                fd=fd,
+                pgn=pgn,
+                pgns=pgns,
+                sa=sa,
+                sas=sas,
+                da=da,
+                das=das,
+                da_kind=da_kind,
+                from_ns=from_ns,
+                to_ns=to_ns,
+                from_ms=from_ms,
+                to_ms=to_ms,
+                error_cls=CanLogError,
+            )
         )
         if norm.from_ns is not None and not (_INT64_MIN <= norm.from_ns <= _INT64_MAX):
             raise CanLogError(f"from_ns out of int64 range: {norm.from_ns!r}")
         if norm.to_ns is not None and not (_INT64_MIN <= norm.to_ns <= _INT64_MAX):
             raise CanLogError(f"to_ns out of int64 range: {norm.to_ns!r}")
 
-        if flt.impossible:
+        impossible = norm.impossible or (
+            norm.networks is not None and not any(n in self._net_name_set for n in norm.networks)
+        )
+        if impossible:
             return {
-                "retention": self._retention_dict(),
+                "retention": dict(self._initial_retention),
                 "networks": list(self._networks),
                 "items": [],
                 "has_more": False,
@@ -1684,7 +839,6 @@ class CanLogReader:
                 "requested_evicted": False,
             }
 
-        native = self._ensure_native_reader()
         try:
             (
                 retention,
@@ -1867,7 +1021,7 @@ class CanLogReader:
         _normalized: NormalizedCanFilter | None = None,
     ) -> dict[str, Any]:
         """Compute time-bucket density counts across ``[from_ns, to_ns]`` via ``vehicle_sil_can_log_c``."""
-        self._require_open()
+        native = self._require_native()
         if not _is_strict_int(bucket_count) or bucket_count < 1 or bucket_count > 500:
             raise CanLogError(f"bucket_count must be an integer in 1..500, got {bucket_count!r}")
         if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0):
@@ -1913,7 +1067,6 @@ class CanLogReader:
         if norm.to_ns is not None and not (_INT64_MIN <= norm.to_ns <= _INT64_MAX):
             raise CanLogError(f"to_ns out of int64 range: {norm.to_ns!r}")
 
-        native = self._ensure_native_reader()
         try:
             (
                 retention,
@@ -1985,13 +1138,12 @@ class CanLogReader:
         pinned OS file descriptor/HANDLE, preserving first-seen insertion order, exact nanosecond
         inter-frame intervals, and ``max_keys`` overflow accounting without evicting existing keys.
         """
-        self._require_open()
+        native = self._require_native()
         if not _is_strict_int(max_keys) or max_keys < 1:
             raise CanLogError(f"max_keys must be a positive integer, got {max_keys!r}")
         if not isinstance(include_prev_dlc, bool):
             raise CanLogError(f"include_prev_dlc must be a bool, got {include_prev_dlc!r}")
 
-        native = self._ensure_native_reader()
         try:
             retention, _networks, raw_entries, overflow = native.latest_raw(max_keys)
         except Exception as exc:
@@ -2108,11 +1260,10 @@ class CanLogReader:
         max_ids: int | None = None,
     ) -> dict[str, Any]:
         """Aggregate per-network, per-ID, and per-PGN statistics across 100% of retained chunks via ``vehicle_sil_can_log_c``."""
-        self._require_open()
+        native = self._require_native()
         if max_ids is not None and (not _is_strict_int(max_ids) or max_ids < 0):
             raise CanLogError(f"max_ids must be a non-negative integer or None, got {max_ids!r}")
 
-        native = self._ensure_native_reader()
         try:
             (
                 retention,
@@ -2186,7 +1337,7 @@ class CanLogReader:
 
     def frame_counts_in_range(self, from_ns: int, to_ns: int) -> Counter[tuple[Any, ...]]:
         """Stream retained frames in ``[from_ns, to_ns]`` into a canonical frame-tuple multiset."""
-        self._require_open()
+        self._require_native()
         from_ns = _validate_ns(from_ns, "from_ns")
         to_ns = _validate_ns(to_ns, "to_ns")
         counts: Counter[tuple[Any, ...]] = Counter()
@@ -2247,28 +1398,6 @@ def _reader_evicted_in_range(
     return False
 
 
-def _make_diff_frame_dict(
-    frame: tuple[int, str, int, int, int, bytes],
-) -> dict[str, Any]:
-    at_ns, net_name, cid, flags, dlc, data_bytes = frame
-    extended = bool(flags & 0x01)
-    rtr = bool(flags & 0x02)
-    fd = bool(flags & 0x04)
-    return {
-        "at_ns": at_ns,
-        "at_ms": at_ns / _NS_PER_MS,
-        "network": net_name,
-        "id": cid,
-        "id_hex": _format_can_id_hex(cid, extended),
-        "extended": extended,
-        "dlc": dlc,
-        "data": data_bytes.hex().upper() if data_bytes else "",
-        "rtr": rtr,
-        "fd": fd,
-        "j1939": _decode_j1939_id(cid) if extended else None,
-    }
-
-
 def diff_can_logs(
     before: CanLogReader,
     after: CanLogReader,
@@ -2286,8 +1415,8 @@ def diff_can_logs(
     """
     if not isinstance(before, CanLogReader) or not isinstance(after, CanLogReader):
         raise CanLogError("before and after must be CanLogReader instances")
-    before._require_open()
-    after._require_open()
+    native_a = before._require_native()
+    native_b = native_a if before is after else after._require_native()
     if from_ns is not None:
         from_ns = _validate_ns(from_ns, "from_ns")
         if not (_INT64_MIN <= from_ns <= _INT64_MAX):
@@ -2299,8 +1428,6 @@ def diff_can_logs(
     if not _is_strict_int(max_diffs) or max_diffs < 0:
         raise CanLogError(f"max_diffs must be a non-negative integer, got {max_diffs!r}")
 
-    native_a = before._ensure_native_reader()
-    native_b = native_a if before is after else after._ensure_native_reader()
     try:
         from . import _native_can_log
 
@@ -2327,8 +1454,39 @@ def diff_can_logs(
             f"native CAN log diff_can_logs() failed for {before._path} vs {after._path}: {exc}"
         ) from exc
 
-    only_before = [_make_diff_frame_dict(fr) for fr in raw_only_before]
-    only_after = [_make_diff_frame_dict(fr) for fr in raw_only_after]
+    ns_per_ms = _NS_PER_MS
+    only_before = [
+        {
+            "at_ns": at_ns,
+            "at_ms": at_ns / ns_per_ms,
+            "network": net_name,
+            "id": cid,
+            "id_hex": _format_can_id_hex(cid, bool(flags & 0x01)),
+            "extended": bool(flags & 0x01),
+            "dlc": dlc,
+            "data": data_bytes.hex().upper() if data_bytes else "",
+            "rtr": bool(flags & 0x02),
+            "fd": bool(flags & 0x04),
+            "j1939": _decode_j1939_id(cid) if (flags & 0x01) else None,
+        }
+        for at_ns, net_name, cid, flags, dlc, data_bytes in raw_only_before
+    ]
+    only_after = [
+        {
+            "at_ns": at_ns,
+            "at_ms": at_ns / ns_per_ms,
+            "network": net_name,
+            "id": cid,
+            "id_hex": _format_can_id_hex(cid, bool(flags & 0x01)),
+            "extended": bool(flags & 0x01),
+            "dlc": dlc,
+            "data": data_bytes.hex().upper() if data_bytes else "",
+            "rtr": bool(flags & 0x02),
+            "fd": bool(flags & 0x04),
+            "j1939": _decode_j1939_id(cid) if (flags & 0x01) else None,
+        }
+        for at_ns, net_name, cid, flags, dlc, data_bytes in raw_only_after
+    ]
     diff_total = total_before + total_after
     return {
         "identical": identical,

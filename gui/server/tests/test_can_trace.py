@@ -2001,22 +2001,33 @@ def test_gui_rest_canlog_replay_scan_limited_empty_hops_and_budgets(tmp_path: Pa
     import hashlib
     import struct
     import zlib
-    from vehicle_sil_control.can_log import (
-        CAN_LOG_CHUNK_MAGIC,
-        CAN_LOG_FOOTER_MAGIC,
-        CAN_LOG_FORMAT_VERSION,
-        CAN_LOG_MAGIC,
-        CHUNK_FLAG_HAS_EXT,
-        CODEC_NONE,
-        FILE_FLAG_LITTLE_ENDIAN,
-        FILE_HEADER_SIZE,
-        FOOTER_FLAG_CLEAN_CLOSE,
-        FRAME_FLAG_EXTENDED,
-        id_bloom_bits,
-        pgn_bloom_bits,
-    )
+    from vehicle_sil_control.can_log import CAN_LOG_FORMAT_VERSION
     from vehicle_sil_gui import contracts as C
     from vehicle_sil_gui.timelines import can_log_path_for
+
+    CAN_LOG_MAGIC = b"VSLCAN01"
+    CAN_LOG_FOOTER_MAGIC = b"VSLEND01"
+    CAN_LOG_CHUNK_MAGIC = b"CHNK"
+    FILE_HEADER_SIZE = 64
+    FILE_FLAG_LITTLE_ENDIAN = 1 << 0
+    FOOTER_FLAG_CLEAN_CLOSE = 1 << 0
+    CODEC_NONE = 0
+    CHUNK_FLAG_HAS_EXT = 1 << 1
+    FRAME_FLAG_EXTENDED = 1 << 4
+
+    def _splitmix64(x: int) -> int:
+        x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    def id_bloom_bits(can_id: int, extended: bool) -> tuple[int, int, int]:
+        h = _splitmix64(((1 << 32) if extended else 0) | (can_id & 0x1FFFFFFF))
+        return (h & 511, (h >> 9) & 511, (h >> 18) & 511)
+
+    def pgn_bloom_bits(pgn: int) -> tuple[int, int, int]:
+        h = _splitmix64(pgn & 0x3FFFF)
+        return (h & 255, (h >> 8) & 255, (h >> 16) & 255)
 
     def _write_multichunk_canlog(path: Path, n_chunks: int, match_chunk: int) -> dict[str, Any]:
         net_raw = b"CAN_A"

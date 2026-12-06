@@ -315,7 +315,28 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
             self.assertEqual(proc_direct.returncode, 0, proc_direct.stderr)
             self.assertEqual(len(json.loads(proc_direct.stdout)["items"]), 2)
 
-            # Valid sidecar attachment succeeds, while mismatched / incomplete / missing sidecars raise distinct errors.
+            # Undeclared adjacent .canlog MUST NEVER be opened or read by Timeline.load().
+            from unittest import mock
+
+            from vehicle_sil_control import _native_can_log, can_log as can_log_mod
+
+            tl_undecl_path = tmp_dir / "run.timeline.json"
+            tl_undecl_path.write_text(
+                json.dumps(_minimal_timeline(recorded_to_ms=100, can_frames=[])),
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                can_log_mod, "CanLogReader", side_effect=AssertionError("Timeline must not open undeclared .canlog")
+            ):
+                with Timeline.load(tl_undecl_path) as tl_undecl:
+                    self.assertIsNone(tl_undecl.can_log_path)
+                    self.assertEqual(tl_undecl.can_frames()["items"], [])
+                    self.assertEqual(tl_undecl.can_summary()["retention"]["total_frames"], 0)
+                    self.assertEqual(tl_undecl.can_latest()["entries"], [])
+                    self.assertEqual(tl_undecl.summary()["can"]["total"], 0)
+
+            # Valid sidecar attachment succeeds on ONE single OS handle (size + SHA-256 + reads, zero reopen),
+            # while mismatched / incomplete / missing sidecars raise distinct errors.
             good_contract = {
                 "format": 1,
                 "max_bytes": 67108864,
@@ -334,9 +355,30 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
                 json.dumps(_minimal_timeline(recorded_to_ms=100, can_log=good_contract)),
                 encoding="utf-8",
             )
-            with Timeline.load(tl_path) as tl_ok:
-                self.assertEqual(tl_ok.can_log_path, canlog_path)
-                self.assertEqual([f["id"] for f in tl_ok.can_frames()["items"]], [0x18EEFF00, 0x18FF1000])
+            orig_from_path = _native_can_log.NativeCanLogReader.from_path
+            opened_paths: list[str] = []
+
+            def track_from_path(p: os.PathLike[str] | str) -> _native_can_log.NativeCanLogReader:
+                opened_paths.append(str(p))
+                return orig_from_path(p)
+
+            with (
+                mock.patch.object(_native_can_log.NativeCanLogReader, "from_path", side_effect=track_from_path),
+                mock.patch.object(
+                    _native_can_log.NativeCanLogReader,
+                    "from_os_handle",
+                    side_effect=AssertionError("unexpected from_os_handle"),
+                ),
+            ):
+                with Timeline.load(tl_path) as tl_ok:
+                    self.assertEqual(tl_ok.can_log_path, canlog_path)
+                    self.assertEqual([f["id"] for f in tl_ok.can_frames()["items"]], [0x18EEFF00, 0x18FF1000])
+                    self.assertEqual(tl_ok.can_summary()["retention"]["retained_frames"], 2)
+                    self.assertEqual(len(tl_ok.can_latest()["entries"]), 2)
+                    self.assertEqual(sum(b["count"] for b in tl_ok.can_buckets(bucket_count=4)["buckets"]), 2)
+                    self.assertEqual(tl_ok.summary()["can"]["total"], 2)
+                    self.assertTrue(tl_ok.diff(tl_ok)["identical"])
+                    self.assertEqual(len(opened_paths), 1)
 
             # Wrong-run (mismatched) sidecar: different content at same path
             write_test_canlog(

@@ -432,25 +432,36 @@ def _write_minimal_canlog(path: Path, frames: list[tuple[int, int, int, int, byt
     """
     import struct
     import zlib
-    from vehicle_sil_control.can_log import (
-        CAN_LOG_CHUNK_MAGIC,
-        CAN_LOG_FOOTER_MAGIC,
-        CAN_LOG_FORMAT_VERSION,
-        CAN_LOG_MAGIC,
-        CHUNK_FLAG_HAS_EXT,
-        CHUNK_FLAG_HAS_FD,
-        CHUNK_FLAG_HAS_RTR,
-        CHUNK_FLAG_HAS_STD,
-        CODEC_NONE,
-        FILE_FLAG_LITTLE_ENDIAN,
-        FILE_HEADER_SIZE,
-        FOOTER_FLAG_CLEAN_CLOSE,
-        FRAME_FLAG_EXTENDED,
-        FRAME_FLAG_FD,
-        FRAME_FLAG_RTR,
-        id_bloom_bits,
-        pgn_bloom_bits,
-    )
+    from vehicle_sil_control.can_log import CAN_LOG_FORMAT_VERSION
+
+    CAN_LOG_MAGIC = b"VSLCAN01"
+    CAN_LOG_FOOTER_MAGIC = b"VSLEND01"
+    CAN_LOG_CHUNK_MAGIC = b"CHNK"
+    FILE_HEADER_SIZE = 64
+    FILE_FLAG_LITTLE_ENDIAN = 1 << 0
+    FOOTER_FLAG_CLEAN_CLOSE = 1 << 0
+    CODEC_NONE = 0
+    CHUNK_FLAG_HAS_STD = 1 << 0
+    CHUNK_FLAG_HAS_EXT = 1 << 1
+    CHUNK_FLAG_HAS_RTR = 1 << 2
+    CHUNK_FLAG_HAS_FD = 1 << 3
+    FRAME_FLAG_EXTENDED = 1 << 4
+    FRAME_FLAG_RTR = 1 << 5
+    FRAME_FLAG_FD = 1 << 6
+
+    def _splitmix64(x: int) -> int:
+        x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    def id_bloom_bits(can_id: int, extended: bool) -> tuple[int, int, int]:
+        h = _splitmix64(((1 << 32) if extended else 0) | (can_id & 0x1FFFFFFF))
+        return (h & 511, (h >> 9) & 511, (h >> 18) & 511)
+
+    def pgn_bloom_bits(pgn: int) -> tuple[int, int, int]:
+        h = _splitmix64(pgn & 0x3FFFF)
+        return (h & 255, (h >> 8) & 255, (h >> 16) & 255)
 
     net_raw = b"CAN_A"
     net_table = bytearray(struct.pack("<H", len(net_raw)) + net_raw)
@@ -769,9 +780,11 @@ def test_query_inline_timeline_delegates_to_timeline_can_methods(tmp_path: Path)
 def test_timelines_caches_completed_can_log_latest_safely_and_invalidates_on_change(monkeypatch) -> None:
     import os
 
-    from vehicle_sil_control.can_log import FRAME_FLAG_EXTENDED, CanLogError, CanLogReader
+    from vehicle_sil_control.can_log import CanLogError, CanLogReader
     from vehicle_sil_gui.can_trace import CanTraceStore
     from vehicle_sil_gui.timelines import _MAX_LATEST_CACHE_KEYS
+
+    FRAME_FLAG_EXTENDED = 1 << 4
 
     timelines = Timelines(kept=2)
     try:
