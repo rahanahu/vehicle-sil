@@ -289,6 +289,7 @@ private:
         const bool child_in_flow = in_flow || raw_tree_.type(id).is_flow();
 
         std::map<std::string, YamlLocation> seen_keys;
+        std::size_t prev_sibling_end = 0;
         for (ryml::id_type child = raw_tree_.first_child(id); child != ryml::NONE;
              child = raw_tree_.next_sibling(child))
         {
@@ -300,7 +301,7 @@ private:
 
             if (!json_mode_)
             {
-                if (has_explicit_question_indicator(idx_, k_token_offset))
+                if (has_explicit_question_indicator(idx_, k_token_offset, prev_sibling_end))
                 {
                     errors_.push_back(YamlContractError{
                         "yaml-syntax", "explicit '?' mapping key syntax is not supported", path, raw_key, kloc});
@@ -380,6 +381,7 @@ private:
             auto val_node = build(child, child_path, child_in_flow);
             node.mapping_entries.push_back(YamlMapEntry{
                 std::move(decoded_key), raw_key, kstyle, kloc, std::move(val_node)});
+            prev_sibling_end = std::max(prev_sibling_end, subtree_end_offset(child));
         }
     }
 
@@ -630,6 +632,40 @@ private:
         return inner_offset;
     }
 
+    [[nodiscard]] std::size_t subtree_end_offset(ryml::id_type root) const noexcept
+    {
+        std::size_t max_end = 0;
+        std::vector<ryml::id_type> stack{root};
+        while (!stack.empty())
+        {
+            const ryml::id_type cur = stack.back();
+            stack.pop_back();
+            if (raw_tree_.has_key(cur))
+            {
+                const ryml::csubstr k = raw_tree_.key(cur);
+                if (const auto off = arena_offset(arena_, src_size_, k.str))
+                {
+                    const bool dq = raw_tree_.is_key_squo(cur) || raw_tree_.is_key_dquo(cur);
+                    max_end = std::max(max_end, std::min(src_size_, *off + k.len + (dq ? 1U : 0U)));
+                }
+            }
+            if (raw_tree_.has_val(cur) && !raw_tree_.is_container(cur))
+            {
+                const ryml::csubstr v = raw_tree_.val(cur);
+                if (const auto off = arena_offset(arena_, src_size_, v.str))
+                {
+                    const bool dq = raw_tree_.is_val_squo(cur) || raw_tree_.is_val_dquo(cur);
+                    max_end = std::max(max_end, std::min(src_size_, *off + v.len + (dq ? 1U : 0U)));
+                }
+            }
+            for (ryml::id_type c = raw_tree_.first_child(cur); c != ryml::NONE; c = raw_tree_.next_sibling(c))
+            {
+                stack.push_back(c);
+            }
+        }
+        return max_end;
+    }
+
     [[nodiscard]] YamlLocation scalar_value_location(ryml::id_type id, YamlScalarStyle vstyle,
                                                      std::size_t inner_offset) const noexcept
     {
@@ -649,13 +685,16 @@ private:
                     return idx_.location_at(p);
                 }
             }
-            std::size_t pos = std::min(inner_offset, src.size());
-            while (pos > 0)
+            // Sequence item or root block scalar: locate indicator on the header line before any '# comment'.
+            const std::size_t clamped = std::min(inner_offset, src.size());
+            const std::size_t start_line =
+                clamped > 0 ? idx_.location_at(clamped - 1).line : idx_.location_at(0).line;
+            for (std::size_t line_no = start_line; line_no >= 1; --line_no)
             {
-                --pos;
-                if (src[pos] == indicator)
+                const std::string_view trimmed = strip_yaml_inline_comment(idx_.line_content(line_no));
+                if (const std::size_t pos = trimmed.find(indicator); pos != std::string_view::npos)
                 {
-                    return idx_.location_at(pos);
+                    return idx_.location_at(idx_.line_start_offset(line_no) + pos);
                 }
             }
         }
@@ -713,6 +752,12 @@ YamlContractResult parse_yaml_contract(std::string_view text, YamlContractOption
     if (text.substr(0, kUtf8Bom.size()) == kUtf8Bom)
     {
         text.remove_prefix(kUtf8Bom.size());
+        if (text.substr(0, kUtf8Bom.size()) == kUtf8Bom)
+        {
+            result.errors.push_back(
+                YamlContractError{"yaml-syntax", "duplicate UTF-8 BOM is not allowed", {}, {}, YamlLocation{1, 1}});
+            return result;
+        }
     }
 
     YamlSourceIndex idx;

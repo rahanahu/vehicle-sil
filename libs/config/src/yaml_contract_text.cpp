@@ -295,7 +295,8 @@ YamlLocation YamlSourceIndex::location_from_line_col_offset(std::size_t offset, 
         const std::size_t byte_col = col_1based > 0 ? col_1based - 1 : 0;
         return location_at(std::min(start + byte_col, line_end));
     }
-    return YamlLocation{line_1based, col_1based};
+    // Line numbers outside the source buffer (e.g. rapidyaml internal __LINE__) map to unknown.
+    return YamlLocation{0, 0};
 }
 
 std::size_t YamlSourceIndex::line_start_offset(std::size_t line_1based) const noexcept
@@ -654,6 +655,11 @@ bool is_blank_or_comment_line(std::string_view line) noexcept
     return i == line.size() || line[i] == '#';
 }
 
+std::string_view strip_yaml_inline_comment(std::string_view line) noexcept
+{
+    return strip_inline_comment(line);
+}
+
 void scan_yaml_prolog(const YamlSourceIndex& idx, bool& has_yaml_directive, std::size_t& doc_start_line,
                       std::vector<YamlContractError>& errors)
 {
@@ -759,7 +765,8 @@ void scan_yaml_prolog(const YamlSourceIndex& idx, bool& has_yaml_directive, std:
     }
 }
 
-bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key_token_offset) noexcept
+bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key_token_offset,
+                                     std::size_t min_offset) noexcept
 {
     const std::string_view text = idx.text();
     if (key_token_offset == 0 || key_token_offset > text.size())
@@ -773,7 +780,7 @@ bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key
     }
     if (p > 0 && p < key_token_offset && text[p - 1] == '?')
     {
-        return is_structural_question_pos(text, p - 1);
+        return (p - 1) >= min_offset && is_structural_question_pos(text, p - 1);
     }
     if (p > 0 && text[p - 1] != '\n' && text[p - 1] != '\r')
     {
@@ -782,7 +789,12 @@ bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key
     const std::size_t key_line = idx.location_at(key_token_offset).line;
     for (std::size_t line_no = key_line > 1 ? key_line - 1 : 0; line_no >= 1; --line_no)
     {
+        const std::size_t line_start = idx.line_start_offset(line_no);
         const std::string_view line = idx.line_content(line_no);
+        if (line_start + line.size() <= min_offset)
+        {
+            return false;
+        }
         if (is_blank_or_comment_line(line))
         {
             continue;
@@ -790,8 +802,8 @@ bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key
         const std::string_view trimmed = strip_inline_comment(line);
         if (!trimmed.empty() && trimmed.back() == '?')
         {
-            const std::size_t q_offset = idx.line_start_offset(line_no) + (trimmed.size() - 1);
-            return is_structural_question_pos(text, q_offset);
+            const std::size_t q_offset = line_start + (trimmed.size() - 1);
+            return q_offset >= min_offset && is_structural_question_pos(text, q_offset);
         }
         return false;
     }

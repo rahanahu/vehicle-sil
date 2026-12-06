@@ -62,9 +62,11 @@ bool decode_double_quoted_scalar(std::string_view raw_inner, std::size_t inner_s
 
 /// Pure line/text boundary helpers (no rapidyaml dependency).
 [[nodiscard]] bool is_blank_or_comment_line(std::string_view line) noexcept;
+[[nodiscard]] std::string_view strip_yaml_inline_comment(std::string_view line) noexcept;
 void scan_yaml_prolog(const YamlSourceIndex& idx, bool& has_yaml_directive, std::size_t& doc_start_line,
                       std::vector<YamlContractError>& errors);
-[[nodiscard]] bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key_token_offset) noexcept;
+[[nodiscard]] bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key_token_offset,
+                                                   std::size_t min_offset) noexcept;
 void validate_post_document_lines(const YamlSourceIndex& idx, std::size_t after_line_1based,
                                   std::vector<YamlContractError>& errors);
 [[nodiscard]] YamlLocation find_second_document_location(const YamlSourceIndex& idx, std::size_t first_doc_end_line,

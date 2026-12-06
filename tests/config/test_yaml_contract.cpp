@@ -143,6 +143,12 @@ TEST_CASE(yaml_contract_bom_lf_and_crlf_accepted)
     // Column after BOM is 1-based from the content start.
     CHECK(bom.root->find_entry("a")->key_location == (YamlLocation{1, 1}));
     CHECK(bom.root->find_entry("b")->key_location == (YamlLocation{2, 1}));
+
+    // Duplicate leading UTF-8 BOM is rejected at 1:1
+    const auto dup_bom = parse_yaml_contract_yaml("\xEF\xBB\xBF\xEF\xBB\xBF" "a: 1\n");
+    CHECK(!dup_bom.ok());
+    CHECK(has_error_code(dup_bom, "yaml-syntax"));
+    CHECK(dup_bom.errors[0].location == (YamlLocation{1, 1}));
 }
 
 TEST_CASE(yaml_contract_rejects_nul_lone_cr_raw_tabs_and_raw_unicode_linebreaks)
@@ -475,6 +481,12 @@ TEST_CASE(yaml_contract_double_quoted_escapes_and_surrogates)
         CHECK(empty_null.ok());
         CHECK(empty_null.root->find("v")->is_null());
         CHECK(empty_null.root->find("v")->location == (YamlLocation{1, 3}));
+
+        // Sequence block scalar with '|' inside trailing comment still points to indicator at 1:3
+        const auto seq_blk = parse_yaml_contract_yaml("- | # a | b\n  hello\n");
+        CHECK(seq_blk.ok());
+        CHECK(seq_blk.root->sequence_items[0]->as_string() == "hello\n");
+        CHECK(seq_blk.root->sequence_items[0]->location == (YamlLocation{1, 3}));
     }
 
     // Quoted and block scalars are ALWAYS String
@@ -533,12 +545,32 @@ TEST_CASE(yaml_contract_flow_special_prefixes_and_explicit_keys)
     CHECK(!parse_yaml_contract_yaml("?\n  \"foo\"\n: bar\n").ok());
     CHECK(!parse_yaml_contract_yaml("a:\n  ?\n    k\n  : v\n").ok());
     CHECK(!parse_yaml_contract_yaml("prev: ?\nnext: 1\n").ok());
+    // rapidyaml internal assertion lines must never leak out as huge line numbers
+    {
+        const auto bad_q = parse_yaml_contract_yaml("a: ?\nb: 1\n");
+        CHECK(!bad_q.ok());
+        CHECK(bad_q.errors[0].location.line <= 2);
+    }
     {
         const auto prev_q = parse_yaml_contract_yaml("prev: a?\nnext: 1\n");
         CHECK(prev_q.ok());
         CHECK(prev_q.root->find("prev")->as_string() == "a?");
         CHECK(prev_q.root->find("next")->as_int64() == 1);
     }
+    // Block scalars containing '?' / '- ?' lines followed by a sibling key are valid YAML 1.2
+    for (std::string_view valid_blk : {
+             "a: |\n  ?\nb: 1\n",
+             "a: >\n  line1\n  ?\nb: 1\n",
+             "a: |\n  - ?\nb: 1\n",
+             "a:\n  x: |\n    ?\nb: 1\n",
+         })
+    {
+        const auto res = parse_yaml_contract_yaml(valid_blk);
+        CHECK(res.ok());
+        CHECK(res.root->find("b")->as_int64() == 1);
+    }
+    // Multiline explicit '?' after a previous sibling is still rejected
+    CHECK(!parse_yaml_contract_yaml("a: 1\n?\n  b\n: 2\n").ok());
 
     // Quoted versions and non-standalone -foo / -1 inside flow are valid
     const auto quoted = parse_yaml_contract_yaml(
