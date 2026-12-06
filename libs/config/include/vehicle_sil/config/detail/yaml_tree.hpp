@@ -103,14 +103,23 @@ private:
     return std::string(s.str == nullptr ? "" : s.str, s.len);
 }
 
-/// One parsed text. YAML, or JSON if the first character that is not white space is '{' (a
-/// UTF-8 byte order mark first is skipped). Throws YamlSyntaxError.
+/// How YamlDocument selects the rapidyaml parser entry point.
+enum class YamlInputMode
+{
+    Auto, ///< Legacy auto-detection: JSON if the first non-whitespace byte is '{', else YAML.
+    Yaml, ///< Always parse as YAML (including root flow mappings starting with '{').
+    Json, ///< Always parse as JSON.
+};
+
+/// One parsed text. In Auto mode (default), parses as JSON if the first character that is not
+/// white space is '{', else YAML (a UTF-8 byte order mark first is skipped). Throws YamlSyntaxError.
 class YamlDocument
 {
 public:
-    explicit YamlDocument(std::string_view text) :
+    explicit YamlDocument(std::string_view text, YamlInputMode mode = YamlInputMode::Auto) :
       handler_(ryml::Callbacks(&source_, nullptr, nullptr, &on_error)),
-      parser_(std::make_unique<ryml::Parser>(&handler_, ryml::ParserOptions().locations(true)))
+      parser_(std::make_unique<ryml::Parser>(&handler_, ryml::ParserOptions().locations(true))),
+      mode_(mode)
     {
         if (text.substr(0, 3) == "\xEF\xBB\xBF")
         {
@@ -124,8 +133,10 @@ public:
         }
         source_ = text;
         const ryml::csubstr content(text.data(), text.size());
-        tree_ = text[first] == '{' ? ryml::parse_json_in_arena(parser_.get(), content)
-                                   : ryml::parse_in_arena(parser_.get(), content);
+        const bool parse_as_json =
+            mode_ == YamlInputMode::Json || (mode_ == YamlInputMode::Auto && text[first] == '{');
+        tree_ = parse_as_json ? ryml::parse_json_in_arena(parser_.get(), content)
+                              : ryml::parse_in_arena(parser_.get(), content);
         source_ = {};
     }
 
@@ -134,6 +145,7 @@ public:
 
     /// true if the text has nothing but white space.
     [[nodiscard]] bool empty() const noexcept { return empty_; }
+    [[nodiscard]] YamlInputMode mode() const noexcept { return mode_; }
     [[nodiscard]] const ryml::Tree& tree() const noexcept { return tree_; }
 
     /// The node of the (first) document, or ryml::NONE.
@@ -236,6 +248,7 @@ private:
     ryml::EventHandlerTree handler_;
     std::unique_ptr<ryml::Parser> parser_;
     ryml::Tree tree_;
+    YamlInputMode mode_ = YamlInputMode::Auto;
     bool empty_ = false;
 };
 
