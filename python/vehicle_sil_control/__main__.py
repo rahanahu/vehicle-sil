@@ -960,7 +960,11 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
         return 2
 
     from .can_codec import CanCodecError
-    from .client import Control, ControlError, EventInfo, Operation, Peer, Values
+    try:
+        from .client import Control, ControlError, EventInfo, Operation, Peer, Values
+    except ImportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     try:
         roots = None

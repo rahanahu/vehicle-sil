@@ -1070,7 +1070,7 @@ A failed call returns a gRPC status code. In Python, it raises the exception `Co
 
 | Status code | Returned when |
 |---|---|
-| `INVALID_ARGUMENT` | An argument is wrong (a speed out of range, a step of 0 or less, more than 1024 names for `snapshot()`, or invalid CAN filter/cursor/`max_keys` arguments in `QueryCanFrames` / `GetCanBuckets` / `GetCanLatest`). |
+| `INVALID_ARGUMENT` | An argument is wrong (a speed out of range, a step of 0 or less, more than 1024 names for `snapshot()`, or invalid CAN/J1939 filter/cursor/`max_keys`/`first_seq` arguments in `QueryCanFrames` / `GetCanBuckets` / `GetCanLatest` / `QueryCanJ1939Messages` / `GetCanJ1939MessageDetail`). |
 | `FAILED_PRECONDITION` | The call is not possible now (`step` while not paused, `Stop` after the end, writes during a scenario before handover, a pause or another speed in a run that is connected outside and keeps real time), or it is for another run than the server's (`run-changed`) or names no run where the server requires one (`run-required`). The Python client also raises it for a server of another vehicle-sil release. |
 | `UNAUTHENTICATED` / `PERMISSION_DENIED` | Missing/invalid bearer token (`UNAUTHENTICATED`) or insufficient role (`PERMISSION_DENIED`) when `--control-credentials` is enabled. |
 | `CANCELLED` | The server closed while the call was waiting (`WaitPaused`, which is otherwise refused with `FAILED_PRECONDITION` and `not-running` once the simulation is over). |

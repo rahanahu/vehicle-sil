@@ -98,11 +98,18 @@ def validate_da_and_da_kind(
 
 
 def validate_time_bounds(from_ms: float | None, to_ms: float | None) -> None:
-    """Ensure ``--from-ms`` and ``--to-ms`` are finite and ordered."""
-    if from_ms is not None and not math.isfinite(from_ms):
-        raise ValueError(f"--from-ms must be a finite number, got {from_ms!r}")
-    if to_ms is not None and not math.isfinite(to_ms):
-        raise ValueError(f"--to-ms must be a finite number, got {to_ms!r}")
+    """Ensure ``--from-ms`` and ``--to-ms`` are finite, within int64 ns range, and ordered."""
+    for label, val in (("--from-ms", from_ms), ("--to-ms", to_ms)):
+        if val is None:
+            continue
+        if not math.isfinite(val):
+            raise ValueError(f"{label} must be a finite number, got {val!r}")
+        scaled = val * 1_000_000
+        if not math.isfinite(scaled):
+            raise ValueError(f"{label} out of int64 nanosecond range, got {val!r}")
+        ns_val = int(round(scaled))
+        if not (_INT64_MIN <= ns_val <= _INT64_MAX):
+            raise ValueError(f"{label} out of int64 nanosecond range, got {val!r}")
     if from_ms is not None and to_ms is not None and from_ms > to_ms:
         raise ValueError(f"--from-ms ({from_ms:g}) must be <= --to-ms ({to_ms:g})")
 
@@ -481,12 +488,19 @@ def register_live_j1939_parser(
     return p
 
 
+def _parse_int_bounded(text: str, label: str, *, min_val: int, max_val: int) -> int:
+    val = parse_int_auto(text, label)
+    if val < min_val or val > max_val:
+        raise ValueError(f"{label} must be in {min_val}..0x{max_val:X}, got {text!r}")
+    return val
+
+
 def parse_raw_can_args(args: argparse.Namespace, *, is_live: bool = False) -> dict[str, Any]:
     """Validate and normalize CLI arguments for ``timeline can`` and live ``can``."""
-    can_id = parse_int_auto(args.can_id, "--id") if args.can_id is not None else None
-    pgn = parse_int_auto(args.pgn, "--pgn") if args.pgn is not None else None
-    sa = parse_int_auto(args.sa, "--sa") if args.sa is not None else None
-    da = parse_int_auto(args.da, "--da") if args.da is not None else None
+    can_id = _parse_int_bounded(args.can_id, "--id", min_val=0, max_val=0x1FFFFFFF) if args.can_id is not None else None
+    pgn = _parse_int_bounded(args.pgn, "--pgn", min_val=0, max_val=0x3FFFF) if args.pgn is not None else None
+    sa = _parse_int_bounded(args.sa, "--sa", min_val=0, max_val=0xFF) if args.sa is not None else None
+    da = _parse_int_bounded(args.da, "--da", min_val=0, max_val=0xFF) if args.da is not None else None
     da_kind = args.da_kind
     validate_da_and_da_kind([da] if da is not None else None, da_kind, [args.da] if args.da is not None else None)
     validate_time_bounds(args.from_ms, args.to_ms)
@@ -1135,7 +1149,13 @@ def run_timeline_j1939(
         if not result.get("found") and not result.get("evicted"):
             if use_json:
                 dump_json(result)
-            print(f"error: J1939 message with first_seq={first_seq} not found", file=sys.stderr)
+            ret = result.get("retention")
+            disabled_hint = (
+                " (live CAN recording is disabled; start run with --record-can)"
+                if isinstance(ret, Mapping) and ret.get("available") is False
+                else ""
+            )
+            print(f"error: J1939 message with first_seq={first_seq} not found{disabled_hint}", file=sys.stderr)
             return 1
         if use_json:
             dump_json(result)
@@ -1288,7 +1308,13 @@ def run_live_j1939(
         if not result.get("found") and not result.get("evicted"):
             if use_json:
                 dump_json(result)
-            print(f"error: J1939 message with first_seq={first_seq} not found", file=sys.stderr)
+            ret = result.get("retention")
+            disabled_hint = (
+                " (live CAN recording is disabled; start run with --record-can)"
+                if isinstance(ret, Mapping) and ret.get("available") is False
+                else ""
+            )
+            print(f"error: J1939 message with first_seq={first_seq} not found{disabled_hint}", file=sys.stderr)
             return 1
         if use_json:
             dump_json(result)

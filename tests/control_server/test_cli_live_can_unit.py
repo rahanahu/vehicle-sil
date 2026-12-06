@@ -229,8 +229,20 @@ class TestCliLiveCanPythonSSafety(unittest.TestCase):
             ("can", "--latest", "--limit", "10"),
             ("can", "--limit", "2001"),
             ("can", "--scan-limit-chunks", "257"),
+            ("can", "--id", "-1"),
+            ("can", "--id", "0x20000000"),
+            ("can", "--pgn", "-1"),
+            ("can", "--pgn", "0x40000"),
+            ("can", "--sa", "-1"),
+            ("can", "--sa", "999"),
+            ("can", "--da", "-1"),
+            ("can", "--da", "999"),
             ("can", "--da", "0x21", "--da-kind", "none"),
             ("can", "--from-ms", "50", "--to-ms", "10"),
+            ("can", "--from-ms", "1e20"),
+            ("can", "--to-ms", "1e20"),
+            ("can", "--from-ms", "-1e20"),
+            ("can", "--from-ms", "1e308"),
             ("can", "--codec", "bare.dbc"),
             ("j1939", "--detail", "0"),
             ("j1939", "--detail", "3", "--pgn", "0x1FF20"),
@@ -239,13 +251,45 @@ class TestCliLiveCanPythonSSafety(unittest.TestCase):
             ("j1939", "--detail", "3", "--codec", "bare.dbc"),
             ("j1939", "--limit", "2001"),
             ("j1939", "--scan-limit-chunks", "257"),
+            ("j1939", "--pgn", "0x40000"),
+            ("j1939", "--sa", "999"),
             ("j1939", "--da", "0xFF", "--da-kind", "specific"),
+            ("j1939", "--from-ms", "1e20"),
+            ("j1939", "--to-ms", "1e308"),
+            ("timeline", "can", "nonexistent.canlog", "--pgn", "0x40000"),
+            ("timeline", "can", "nonexistent.canlog", "--id", "0x20000000"),
+            ("timeline", "can", "nonexistent.canlog", "--from-ms", "1e20"),
         )
         for argv in bad_invocations:
             r = self._run_subprocess(*argv)
             self.assertEqual(r.returncode, 2, f"{argv}: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
             self.assertEqual(r.stdout, "", f"{argv}: unexpected stdout")
             self.assertIn("error:", r.stderr, f"{argv}: missing error prefix")
+            self.assertNotIn("Traceback", r.stderr, f"{argv}: unexpected traceback")
+
+    def test_missing_grpc_or_stubs_exits_1_cleanly_without_traceback(self) -> None:
+        # 1. Under `python -S`, `grpc` is unavailable; live commands must emit a clean `error:` and exit 1.
+        for argv in (("can", "--summary"), ("j1939",)):
+            r = self._run_subprocess(*argv, isolated=True)
+            self.assertEqual(r.returncode, 1, f"{argv}: rc={r.returncode} err={r.stderr!r}")
+            self.assertEqual(r.stdout, "")
+            self.assertIn("error:", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+        # 2. With `grpc` present (non-isolated) but missing stubs dir, also emit clean `error:` and exit 1.
+        with tempfile.TemporaryDirectory() as empty_stubs:
+            env = dict(os.environ, PYTHONPATH=str(_PYTHON_DIR), VEHICLE_SIL_CONTROL_STUBS=empty_stubs)
+            r = subprocess.run(
+                [sys.executable, "-m", "vehicle_sil_control", "can", "--summary"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 1, f"missing stubs: rc={r.returncode} err={r.stderr!r}")
+            self.assertEqual(r.stdout, "")
+            self.assertIn("error:", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
 
 
 class TestCliLiveCanMockedControl(unittest.TestCase):
