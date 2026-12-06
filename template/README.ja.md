@@ -76,7 +76,7 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 
 `put their bin directory on PATH` の後に表示された行を実行します。この行は、シェルを開くたびに実行します。Linux と MSYS2 のシェルでは、`export PATH=...` の 1 行が表示されます。Windows でコマンド プロンプトか PowerShell から実行したときは、その 2 つの行が表示されるので、自分のシェルの名前の行を実行します。
 
-オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`。gRPC パッケージ不要。JSON のみなら Python 標準ライブラリだけ、バイナリ `.canlog` サイドカーには `python/vehicle_sil_control/_native/` 同梱の `vehicle_sil_can_log_c` を使用）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.9.0-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。コピーや共有の際は、必ず `*.timeline.json` と `*.canlog` をペアで扱ってください。
+オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`。`summary`・`window`・`can`・`j1939`・`export --format asc` および `.dbc`/`.json` の `--codec` が gRPC パッケージ不要で動作。JSON のみなら Python 標準ライブラリだけ、バイナリ `.canlog` サイドカーと `--codec` は `python/vehicle_sil_control/_native/` 同梱の `vehicle_sil_can_log_c` を使用、`.yaml`/`.yml` コーデックは PyYAML を遅延読込）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.9.0-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。コピーや共有の際は、必ず `*.timeline.json` と `*.canlog` をペアで扱ってください。
 
 ### 確認
 
@@ -152,7 +152,7 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python your_script.py
 ```
 
-Windows では `tools/vehicle-sil-tools-0.9.0-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`Launch`、`Serve`、およびオフラインの `Timeline` / `timeline` CLI には `requirements-control.txt` のパッケージは不要で、`PYTHONPATH=$T/python python3 -S your_script.py` のように gRPC なしで動きます（バイナリ `.canlog` の照会には `$T/python/vehicle_sil_control/_native/` 同梱のネイティブライブラリ `vehicle_sil_can_log_c` が自動で使われます）。
+Windows では `tools/vehicle-sil-tools-0.9.0-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`Launch`、`Serve`、およびオフラインの `Timeline` / `timeline` CLI（`summary`・`can`・`j1939`・`export` および `.dbc`/`.json` の `--codec`）には `requirements-control.txt` のパッケージは不要で、`PYTHONPATH=$T/python python3 -S your_script.py` のように gRPC なしで動きます（バイナリ `.canlog` の照会と信号デコードには `$T/python/vehicle_sil_control/_native/` 同梱のネイティブライブラリ `vehicle_sil_can_log_c` が自動で使われ、`.yaml`/`.yml` コーデックのみ PyYAML を遅延読込します。ライブ `Control` およびライブ `can`/`j1939` CLI には `requirements-control.txt` を使います）。
 
 自分のモジュールも `PYTHONPATH` に入れるときは、Python が動く OS の区切り文字でディレクトリを区切ります。
 

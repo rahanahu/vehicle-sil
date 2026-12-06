@@ -77,7 +77,7 @@ README_PYTHON_POSIX = """The Control API client (`Control`, gRPC) from Python: p
     PYTHONPATH=<tools>/python uv run --no-project --no-build --python '{python_versions}' \\
       --with-requirements <tools>/python/requirements-control.txt python -P your_script.py
 
-`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, while binary `.canlog` sidecars lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/` — always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
+`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export --format asc`, and `.dbc`/`.json` `--codec`) need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, while binary `.canlog` sidecars and `--codec` lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/` and `.yaml`/`.yml` codecs import PyYAML lazily — always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
 
     PYTHONPATH=<tools>/python python3 -S your_launcher_script.py"""
 
@@ -87,7 +87,7 @@ and `/` paths, keeping `--managed-python`):
     set "PYTHONPATH=<tools>\\python"
     uv run --no-project --no-build --managed-python --python "{python_versions}" --with-requirements <tools>\\python\\requirements-control.txt python -P your_script.py
 
-`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, while binary `.canlog` sidecars lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/` — always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
+`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export --format asc`, and `.dbc`/`.json` `--codec`) need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, while binary `.canlog` sidecars and `--codec` lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/` and `.yaml`/`.yml` codecs import PyYAML lazily — always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
 
     set "PYTHONPATH=<tools>\\python"
     python -S your_launcher_script.py"""
@@ -110,7 +110,7 @@ vehicle-sil version (the ECU project template: GIT_TAG v{version}).
 | `client/vehicle-sil-timeline.js`, `.d.ts` | the element `<vehicle-sil-timeline>`, which draws a scenario run's timeline on a screen of your own: `<script src>` it, or import it (the npm package has it as `@vehicle-sil/gui-client/timeline`); the GUI server serves it as `timeline/vehicle-sil-timeline.js` |
 | `gui_starter/` | a screen of your own to start from (parts in HTML and a short script; it loads the library and the parts from the GUI server's `vsil/`, so it has no copy of them): `vehicle-sil-gui --web gui_starter simulation.yaml` |
 | `schema/` | the JSON Schemas of the configuration (`simulation.schema.json`), of a scenario (`scenario.schema.json`), of a scenario template (`scenario-template.schema.json`), of a request file of `vehicle_sil_launch run --request` (`run-request.schema.json`), of `<configuration>.dashboard.yaml` (`dashboard.schema.json`), and of `vehicle-sil.yaml` (`project.schema.json`), and of the files that `vehicle_sil_launch run --scenario --timeline` (`timeline.schema.json`) and `vehicle_sil_launch run --control-metrics` (`control-metrics.schema.json`) write (for tools that read them): an editor with a YAML language server completes and checks a file whose first line is `# yaml-language-server: $schema=<path of the schema>`. `get_tools.py` of the project template copies them to the project's `schema/` |
-| `protocol/` | offline machine-readable contracts for the GUI server API (`openapi.yaml` covering all 23 `/api/*` HTTP endpoints, and Draft 2020-12 JSON Schemas under `schemas/` for WebSocket frames and `vehicle-sil-gui --json`) |
+| `protocol/` | offline machine-readable contracts for the GUI server API (`openapi.yaml` covering all 32 `/api/*` HTTP endpoints across 30 paths, and Draft 2020-12 JSON Schemas under `schemas/` for WebSocket frames and `vehicle-sil-gui --json`) |
 | `skills/` | official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`) for AI coding agents; copy `skills/vehicle-sil-*` into your project's `.agents/skills/` (for Claude Code, also link them under `.claude/skills/`, e.g. `ln -s ../../.agents/skills/<name> .claude/skills/<name>`) |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` | the license of vehicle-sil and the notices and license texts of what these tools contain |
 
