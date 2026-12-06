@@ -1,8 +1,13 @@
 """Tests of scripts/watch-prs.py against a fake gh."""
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -12,6 +17,76 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "watch-prs.py"
+
+
+def _load_watch_prs():
+    spec = importlib.util.spec_from_file_location("watch_prs_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+WATCH_PRS = _load_watch_prs()
+
+
+class _FakeClock:
+    """Deterministic virtual clock for watch-prs polling/stall/limit tests."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        if seconds > 0:
+            self.now += seconds
+
+
+def _make_fake_gh(scenario: dict, mod):
+    """In-process fake gh matching FAKE_GH's scenario.json contract and call counting."""
+    cnt: dict = {}
+
+    def fake_gh(*args: str) -> str:
+        a = list(args)
+        path = next((x for x in a if x.startswith("repos/")), "")
+        kind = (
+            "graphql" if a[:2] == ["api", "graphql"]
+            else "joblog" if path.endswith("/logs")
+            else "protection" if a[0] == "api"
+            else "runs" if a[:2] == ["run", "list"]
+            else "view" if a[:2] == ["run", "view"]
+            else "other"
+        )
+        i = cnt.get(kind, 0)
+        cnt[kind] = i + 1
+        cnt["all"] = cnt.get("all", 0) + 1
+        if kind == "graphql":
+            asked = re.findall(r"p(\d+): pullRequest", a[-1])
+            cnt.setdefault("asked", []).append(asked)
+        if cnt["all"] <= scenario.get("fail", 0):
+            raise mod.GhError("error connecting to api.github.com")
+        if kind == "protection":
+            return json.dumps({"c": scenario.get("required", [])})
+        if kind == "graphql":
+            asked = cnt["asked"][-1]
+            prs = scenario["prs"]
+            missing = [n for n in asked if n not in prs]
+            if missing:
+                raise mod.NoSuchPr(missing[0])
+            repo = {f"p{n}": prs[n][min(i, len(prs[n]) - 1)] for n in asked}
+            return json.dumps({"data": {"repository": repo}})
+        if kind == "runs":
+            seq = scenario["runs"]
+            return json.dumps(seq[min(i, len(seq) - 1)])
+        if kind == "view":
+            return json.dumps({"jobs": scenario.get("jobs", [])})
+        if kind == "joblog":
+            return scenario.get("joblog", "")
+        return ""
+
+    return fake_gh, cnt
 
 # The fake gh answers from scenario.json. "prs": {number: [state per poll, the last repeats]};
 # "runs": [main run list per poll]; "fail": how many first calls fail; "required": protected checks.
@@ -88,19 +163,44 @@ class WatchPrs(unittest.TestCase):
         fake.chmod(0o755)
         self.env = {**os.environ, "WATCH_PRS_GH": str(fake), "FAKE_DIR": str(self.d),
                     "WATCH_PRS_STATE": str(self.d / "state")}
+        self._last_counts: dict = {}
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def go(self, scenario, *args, timing=("--interval", "0.01", "--stall", "0.2", "--limit", "3")):
-        (self.d / "scenario.json").write_text(json.dumps(scenario))
-        (self.d / "count.json").unlink(missing_ok=True)
-        p = subprocess.run([sys.executable, str(SCRIPT), *args, *timing], capture_output=True, text=True,
-                           env=self.env, timeout=30)
-        return p.returncode, p.stdout
+    def go(self, scenario, *args, timing=("--interval", "10", "--stall", "45", "--limit", "300")):
+        mod = WATCH_PRS
+        clock = _FakeClock()
+        fake_gh, cnt = _make_fake_gh(scenario, mod)
+        self._last_counts = cnt
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        old_state = mod.STATE_DIR
+        old_gh = mod.gh
+        old_monotonic = mod.time.monotonic
+        old_sleep = mod.time.sleep
+        old_sigterm = signal.getsignal(signal.SIGTERM)
+        old_watching = dict(mod.WATCHING)
+        try:
+            mod.STATE_DIR = self.d / "state"
+            mod.gh = fake_gh
+            mod.time.monotonic = clock.monotonic
+            mod.time.sleep = clock.sleep
+            mod.WATCHING.update(prs=[], mains=[], seen={})
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = mod.main([*args, *timing])
+        finally:
+            mod.STATE_DIR = old_state
+            mod.gh = old_gh
+            mod.time.monotonic = old_monotonic
+            mod.time.sleep = old_sleep
+            mod.WATCHING.clear()
+            mod.WATCHING.update(old_watching)
+            signal.signal(signal.SIGTERM, old_sigterm)
+        return rc, out_buf.getvalue()
 
     def calls(self):
-        return json.loads((self.d / "count.json").read_text())
+        return self._last_counts
 
     # --- normal waiting --------------------------------------------------------------------
 
@@ -189,7 +289,7 @@ class WatchPrs(unittest.TestCase):
         failed = pr(checks=[check("linux", "FAILURE")])
         rc, out = self.go({"prs": {"7": [failed]}}, "7")
         args = self.again(out)
-        rc, out = self.go({"prs": {"7": [failed]}}, *args, timing=("--interval", "0.01", "--limit", "0.3"))
+        rc, out = self.go({"prs": {"7": [failed]}}, *args, timing=("--interval", "10", "--stall", "45", "--limit", "30"))
         self.assertIn("watch-prs: limit", out)
         self.assertIn("#7 failed  head aaaaaaaa", out)  # the limit block still shows the state
         self.assertNotIn("watch-prs: #7 failed", out)
@@ -225,7 +325,7 @@ class WatchPrs(unittest.TestCase):
         rc, out = self.go({"prs": {"7": [green]}}, "7")
         self.assertIn("#7 stalled", out)
         rc, out = self.go({"prs": {"7": [green]}}, *self.again(out),
-                          timing=("--interval", "0.01", "--stall", "0.1", "--limit", "0.6"))
+                          timing=("--interval", "10", "--stall", "25", "--limit", "60"))
         self.assertIn("watch-prs: limit", out)
         self.assertNotIn("watch-prs: #7 stalled", out)
 
@@ -281,7 +381,7 @@ class WatchPrs(unittest.TestCase):
         b = pr(head="b" * 40, checks=GREEN, auto=True, ms="CLEAN")
         merged = pr(head="b" * 40, merged=True, merge_commit="d" * 40)
         sc = {"prs": {"7": [a] * 3 + [b_run] * 2 + [b] * 3 + [merged]}}
-        rc, out = self.go(sc, "7", timing=("--interval", "0.02", "--stall", "3.0", "--limit", "15"))
+        rc, out = self.go(sc, "7", timing=("--interval", "10", "--stall", "45", "--limit", "300"))
         self.assertIn("#7 merged", out)
         self.assertNotIn("stalled", out)
 
@@ -366,6 +466,22 @@ class WatchPrs(unittest.TestCase):
         p = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 2)
         self.assertIn("name the pull requests", p.stderr)
+
+    def test_cli_subprocess_with_fake_gh(self):
+        (self.d / "scenario.json").write_text(json.dumps({"prs": {"7": [pr(checks=GREEN, ms="CLEAN")]}}))
+        p_ok = subprocess.run(
+            [sys.executable, str(SCRIPT), "7", "--interval", "0.01", "--limit", "30"],
+            capture_output=True, text=True, env=self.env, timeout=30,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        self.assertIn("#7 passed", p_ok.stdout)
+
+        p_missing = subprocess.run(
+            [sys.executable, str(SCRIPT), "7", "99", "--interval", "0.01", "--limit", "30"],
+            capture_output=True, text=True, env=self.env, timeout=30,
+        )
+        self.assertEqual(p_missing.returncode, 2, p_missing.stderr)
+        self.assertIn("no pull request #99", p_missing.stdout)
 
 
 class WatchPrsCrossPlatform(unittest.TestCase):
