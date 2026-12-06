@@ -4,9 +4,9 @@ description: >-
   Drive vehicle-sil simulations interactively and iteratively from Python (Code Mode)
   or the vehicle_sil_control CLI. Use for multi-step probes, parameter sweeps,
   conditional stepping, live variable reads/writes, snapshot(settle=True) checks,
-  dynamic run_scenario() execution on an existing Run, and offline timeline checks
-  with Launch, Serve, Control, SimTime, check_config, write_and_apply, step_until,
-  and python -m vehicle_sil_control --json.
+  live CAN and reconstructed J1939 observation/decode (can, j1939, --codec,
+  CanCodecRegistry), dynamic run_scenario() execution on an existing Run, offline
+  timeline checks, and handing off recorded runs to vehicle-sil-debug.
 ---
 
 # Vehicle-SIL Interactive Probing (Code Mode & CLI)
@@ -17,11 +17,11 @@ Use the Python SDK (`vehicle_sil_control`) for deterministic, scriptable experim
 
 | Capability | Dependencies | Command |
 |---|---|---|
-| `SimTime` (`ms`/`s`/`ns`), `check_config`, `Launch`, `Serve`, `RunHandle`, `run_scenario`, JSON-only / legacy inline `Timeline` & `diff_timelines`, `decode_j1939_id` | Python 3.11+ standard library only (`python3 -S` safe, zero gRPC, zero native library) | `PYTHONPATH=<tools>/python python3 -S script.py` |
-| Binary `.canlog` (`CanLogReader`, `diff_can_logs`, `Timeline` on timelines declaring `can_log`, `timeline can`) | Python 3.11+ stdlib (`python3 -S`, zero gRPC) + `vehicle_sil_can_log_c` (bundled under `<tools>/python/vehicle_sil_control/_native/`) | `PYTHONPATH=<tools>/python python3 -S script.py` |
-| Live gRPC control (`Control`, `launch.control()`, `run.control()`, live CLI subcommands) | `grpcio` + `protobuf` + generated stubs (`<tools>/python/requirements-control.txt`) | `PYTHONPATH=<tools>/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements <tools>/python/requirements-control.txt python -P script.py` |
+| `SimTime` (`ms`/`s`/`ns`), `check_config`, `Launch`, `Serve`, `RunHandle`, `run_scenario`, JSON-only / legacy inline `Timeline` & `diff_timelines`, `decode_j1939_id`, `dbc_to_codec_json`, `can_export` import | Python 3.11+ standard library only (`python3 -S` safe, zero gRPC, zero native library) | `PYTHONPATH=<tools>/python python3 -S script.py` |
+| Binary `.canlog` & offline signal decode/export (`CanLogReader`, `diff_can_logs`, `CanCodecRegistry` with `.dbc`/`.json`, `export_can_log`/`AscWriter`, `Timeline` on timelines declaring `can_log`, `timeline can`/`j1939`/`export`) | Python 3.11+ stdlib (`python3 -S`, zero gRPC) + `vehicle_sil_can_log_c` (bundled under `<tools>/python/vehicle_sil_control/_native/`) | `PYTHONPATH=<tools>/python python3 -S script.py` |
+| Live gRPC control & live CAN/J1939 CLI (`Control`, `launch.control()`, `run.control()`, live CLI `peers`/`show`/`snapshot`/`set`/`can`/`j1939` with `.dbc`/`.json` `--codec`) | `grpcio` + `protobuf` + generated stubs (`<tools>/python/requirements-control.txt`) | `PYTHONPATH=<tools>/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements <tools>/python/requirements-control.txt python -P script.py` |
 
-On Windows with prebuilt tools, add `--managed-python` after `--no-build`. In a repository checkout without a build yet, build `vehicle_sil_can_log_c` standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`; for live gRPC, run `uv run python script.py` after `uv sync` and `python -m vehicle_sil_control.generate`. Always keep `*.timeline.json` and `*.canlog` paired when copying or sharing (sidecars are verified and opened only when `timeline.json` declares `can_log`).
+On Windows with prebuilt tools, add `--managed-python` after `--no-build`. **Codec PyYAML note**: `.dbc` and canonical `.json` codecs require zero PyYAML (they work under bare `python3 -S` offline and with `requirements-control.txt` live), whereas `.yaml`/`.yml` codecs lazily import PyYAML (`requirements-control.txt` intentionally excludes PyYAML — pass `--with-requirements <tools>/python/requirements.txt` or `--with pyyaml` when using YAML codecs). In a repository checkout without a build yet, build `vehicle_sil_can_log_c` standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`; for live gRPC, run `uv run python script.py` after `uv sync` and `python -m vehicle_sil_control.generate`. Always keep `*.timeline.json` and `*.canlog` paired when copying or sharing (sidecars are verified and opened only when `timeline.json` declares `can_log`).
 
 ## 2. Choose `Launch` vs `Serve`
 
@@ -196,7 +196,40 @@ python -m vehicle_sil_control stop --json
 
 `set` exits with code 1 when `--wait` is `queued` or `done` and any target fails (`invalid`, `late`, `rejected`, `cancelled`, `busy`, `unknown`, `disconnected`).
 
-## 5. Boundary rules and pitfalls
+### Live CAN / reconstructed J1939 observation and `--codec` decode
+
+When the live run was started with `--record-can --control` (`record_can=True`), query the live ring buffer with `can` (raw wire frames) and `j1939` (reconstructed 1-message = 1-row across single-frame, BAM, and RTS/CTS) using the exact same filter, compaction, and `--codec` contract as offline `timeline can` / `timeline j1939`:
+
+```sh
+# 1. Check live CAN ring retention and per-network drops first
+python -m vehicle_sil_control can --summary --json
+
+# 2. Raw CAN wire frames (--pgn matches raw 29-bit headers like TP.CM 0xEC00 / TP.DT 0xEB00) and per-ID latest
+python -m vehicle_sil_control can --network CAN1 --pgn 0xEC00 --json
+python -m vehicle_sil_control can --latest --network CAN1 --codec raw.dbc --json
+
+# 3. Reconstructed J1939 messages (--pgn matches original payload PGNs; compact list omits frames[] and caps >16 B data)
+python -m vehicle_sil_control j1939 --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
+python -m vehicle_sil_control j1939 --network CAN1 --transport rts_cts --status aborted_by_sender --codec wide20.dbc --json
+
+# 4. Drill into ONE reconstructed message by first_seq (full 1-1785 B payload, decoded signals, constituent raw frames[])
+python -m vehicle_sil_control j1939 --detail 3 --codec CAN1=wide20.dbc --json
+```
+
+Key live CAN/J1939 rules:
+- **Python SDK equivalents on `Control`**: `c.can_summary()`, `c.query_can_frames(...)`, `c.can_buckets(...)`, `c.can_latest(...)`, `c.query_can_j1939_messages(...)`, and `c.get_can_j1939_message_detail(first_seq)` (live server caps `limit <= 2000`, `scan_limit_chunks <= 256`). Pair with `CanCodecRegistry` (`register_file` / `register_dbc` / `register_yaml` / `register_json`, `decode_frame(item)`, `decode_j1939_message(item)`) for programmatic decoding.
+- **`--codec` and `--dbc-mode`**: Repeat `--codec <NETWORK>=<FILE>` (`.dbc`, `.yaml`, `.yml`, `.json`; bare `<FILE>` is allowed only when a single `--network` is passed — always pass `<NETWORK>=<FILE>` with `--detail`) and `--dbc-mode {auto,raw,j1939}`. Decoded output returns exact 64-bit decimal strings (`raw`, `raw_min`, `raw_max`) + `raw_hex`, decodes >8 B TP payloads, and suppresses physical values (`decoded.status == "transfer_incomplete"`, `signals: []`) on incomplete/aborted TP transfers.
+
+## 5. Handoff to `vehicle-sil-debug` for post-run analysis
+
+Live `can` / `j1939` is ideal for interactive checks while stepping, whereas post-run root-cause triage, Vector ASC export (`timeline export` is unavailable while the live ring is open), and before/after diffs belong in `vehicle-sil-debug` (offline, zero gRPC):
+
+1. Start the probe with `record_can=True` (`--record-can`) and `timeline="probe.timeline.json"` (plus `record_events=True` and targeted `record=(...)` if needed).
+2. Stop and finalize the run cleanly (`launch.stop(); launch.wait()`, `run.stop(); run.wait()`, or `python -m vehicle_sil_control stop --json`) so the `.canlog` footer closes cleanly (`clean_close: true`) and `probe.timeline.json` records `can_log`.
+3. Keep `probe.timeline.json` and its sibling `probe.timeline.canlog` together as a pair.
+4. Switch to `vehicle-sil-debug` to run zero-gRPC offline commands (`python3 -S -m vehicle_sil_control timeline summary|window|events|can|j1939|export|diff probe.timeline.json --json`).
+
+## 6. Boundary rules and pitfalls
 
 - **`SimTime` on `Control` / `c.sim` vs `*_ms: int` on `Launch` / `Serve`**: Every virtual-time or duration argument on `Control` / `c.sim` (`at`, `step`, `duration`, `max_duration`) requires a `SimTime` (`ms(x)`, `s(x)`, `ns(x)`, `SimTime.from_ms/from_s/from_ns`; read `.ns`, `.ms`, `.s`) and rejects bare `int` with `TypeError`. Conversely, all `*_ms` arguments on `Launch`, `Serve`, and `Serve.start` (`stop_at_ms`, `late_tolerance_ms`, `record_after_fail_ms`, `timeout_ms`, `describe_timeout_ms`, `participant_start_timeout_ms`, `participant_stop_timeout_ms`, `events_stall_ms`) take integer milliseconds (`int`, matching the JSON wire format) and reject `SimTime` with `TypeError` (pass `stop_at_ms=2000`, not `stop_at_ms=ms(2000)`).
 - **Avoid `at == paused_now` after simulation start**: Once paused at virtual time `P` after step 0, some ECUs have already executed their step at `P`. A write with `at=P` (or without `at`) can return `late` (default `late="reject"`) or vary across runs—and `write_and_apply()` forwards `at` unchanged (`step=...` advances time so `done` does not deadlock, it does not shift `at`). Schedule `at=P + ns(1)` (or pass `late="apply_next"`) together with `write_and_apply(..., at=P + ns(1), step=...)`. Only the pre-start `--start-paused` hold accepts `at=ms(0)` before step 0.
@@ -206,4 +239,4 @@ python -m vehicle_sil_control stop --json
 - **Determinism comparisons**: `builtin=False` / `--no-builtin` drops all built-in variables (including deterministic `ecu.connected`, `peer.steps`, `j1939.*`). To compare runs for determinism, keep `builtin=True` and exclude only the two wall-clock metrics `peer.speed` and `peer.app_time_max_us`.
 - **Manual-run timelines require a recording selector**: Passing `timeline=...` without `scenario=...` fails with a usage error unless at least one of `record`, `record_events=True`, or `record_can=True` is set.
 - **External bridges (`--connect` / `role: bridge`)**: Time-control calls (`pause`, `step`, `run_until`, non-1 `speed`) fail with `outside-real-time` unless the run was started with `--time-policy free`.
-- **CAN query matching and pagination (`c.query_can_frames` / `tl.can_frames`)**: SDK and CLI CAN ID / PGN / SA / DA filters perform **exact numeric match** (unlike GUI `/can` hex-prefix search), and SDK accepts `pgns=[...]` for multiple PGNs. Never treat an empty `items == []` page as "no matches" when `scan_limited == True` (`has_more == True`, `cursor_seq != None`)—continue paging with `after_seq=page["cursor_seq"]` (or `before_seq=...` for `backward`). Distinguish `requested_evicted` (loss in the requested query range) from `retention["dropped_frames"]` (recording-wide eviction count), and cross-check `faults[]`, receiver `events[]`, and ECU variables before concluding a frame was processed by the receiving ECU.
+- **CAN & J1939 query matching and pagination (`c.query_can_frames` / `c.query_can_j1939_messages` / `tl.can_*`)**: Distinguish `can --pgn` (raw 29-bit wire headers such as TP.CM `0xEC00` / TP.DT `0xEB00`, exact single numeric match in CLI) from `j1939 --pgn` (reconstructed original payload PGN, repeatable in CLI alongside `--pgn-prefix`, `--sa`, `--da`, `--transport`, `--status`). Never treat an empty `items == []` page as "no matches" when `scan_limited == True` (`has_more == True`, `cursor_seq != None`)—continue paging with `after_seq=page["cursor_seq"]` for raw frames, or composite `after_at_ns=page["cursor_at_ns"], after_seq=page["cursor_seq"]` for J1939 messages (or `before_*` for `backward`). Distinguish `requested_evicted` (loss in the requested range) from `retention["dropped_frames"]` (recording-wide eviction count), inspect `evicted` / `partial_frames_evicted` on `j1939 --detail`, and cross-check `faults[]`, receiver `events[]`, and ECU variables before concluding a frame was processed by the receiving ECU.
