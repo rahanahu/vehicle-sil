@@ -13,14 +13,15 @@ description: >-
 
 Use the Python SDK (`vehicle_sil_control`) for deterministic, scriptable experiments and multi-run sweeps, or the `--json` CLI for quick live inspection against a running `--control` launcher.
 
-## 1. Runtime requirements (stdlib-only vs gRPC)
+## 1. Runtime requirements (stdlib-only vs native `.canlog` vs gRPC)
 
 | Capability | Dependencies | Command |
 |---|---|---|
-| `SimTime` (`ms`/`s`/`ns`), `check_config`, `Launch`, `Serve`, `RunHandle`, `run_scenario`, `Timeline`, `diff_timelines`, `decode_j1939_id`, `timeline` CLI | Python 3.11+ standard library only (`python3 -S` safe) | `PYTHONPATH=<tools>/python python3 -S script.py` |
+| `SimTime` (`ms`/`s`/`ns`), `check_config`, `Launch`, `Serve`, `RunHandle`, `run_scenario`, JSON-only / legacy inline `Timeline` & `diff_timelines`, `decode_j1939_id` | Python 3.11+ standard library only (`python3 -S` safe, zero gRPC, zero native library) | `PYTHONPATH=<tools>/python python3 -S script.py` |
+| Binary `.canlog` (`CanLogReader`, `diff_can_logs`, `Timeline` on timelines declaring `can_log`, `timeline can`) | Python 3.11+ stdlib (`python3 -S`, zero gRPC) + `vehicle_sil_can_log_c` (bundled under `<tools>/python/vehicle_sil_control/_native/`) | `PYTHONPATH=<tools>/python python3 -S script.py` |
 | Live gRPC control (`Control`, `launch.control()`, `run.control()`, live CLI subcommands) | `grpcio` + `protobuf` + generated stubs (`<tools>/python/requirements-control.txt`) | `PYTHONPATH=<tools>/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements <tools>/python/requirements-control.txt python -P script.py` |
 
-On Windows with prebuilt tools, add `--managed-python` after `--no-build`. In a repository checkout, run `uv run python script.py` after `uv sync` and `python -m vehicle_sil_control.generate`.
+On Windows with prebuilt tools, add `--managed-python` after `--no-build`. In a repository checkout without a build yet, build `vehicle_sil_can_log_c` standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`; for live gRPC, run `uv run python script.py` after `uv sync` and `python -m vehicle_sil_control.generate`. Always keep `*.timeline.json` and `*.canlog` paired when copying or sharing (sidecars are verified and opened only when `timeline.json` declares `can_log`).
 
 ## 2. Choose `Launch` vs `Serve`
 
@@ -205,3 +206,4 @@ python -m vehicle_sil_control stop --json
 - **Determinism comparisons**: `builtin=False` / `--no-builtin` drops all built-in variables (including deterministic `ecu.connected`, `peer.steps`, `j1939.*`). To compare runs for determinism, keep `builtin=True` and exclude only the two wall-clock metrics `peer.speed` and `peer.app_time_max_us`.
 - **Manual-run timelines require a recording selector**: Passing `timeline=...` without `scenario=...` fails with a usage error unless at least one of `record`, `record_events=True`, or `record_can=True` is set.
 - **External bridges (`--connect` / `role: bridge`)**: Time-control calls (`pause`, `step`, `run_until`, non-1 `speed`) fail with `outside-real-time` unless the run was started with `--time-policy free`.
+- **CAN query matching and pagination (`c.query_can_frames` / `tl.can_frames`)**: SDK and CLI CAN ID / PGN / SA / DA filters perform **exact numeric match** (unlike GUI `/can` hex-prefix search), and SDK accepts `pgns=[...]` for multiple PGNs. Never treat an empty `items == []` page as "no matches" when `scan_limited == True` (`has_more == True`, `cursor_seq != None`)—continue paging with `after_seq=page["cursor_seq"]` (or `before_seq=...` for `backward`). Distinguish `requested_evicted` (loss in the requested query range) from `retention["dropped_frames"]` (recording-wide eviction count), and cross-check `faults[]`, receiver `events[]`, and ECU variables before concluding a frame was processed by the receiving ECU.

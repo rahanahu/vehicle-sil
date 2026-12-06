@@ -63,9 +63,12 @@ done
 ```sh
 vehicle_sil_launch check simulation.yaml --json
 vehicle_sil_launch check simulation.yaml --scenario scenarios/throttle_step.yaml --json
-vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --timeout-ms 30000 --json
-vehicle_sil_launch test simulation.yaml scenarios/ --timeout-ms 30000 --json
+vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --timeout-ms 30000 --json > run.json 2> run.stderr.log
+vehicle_sil_launch test simulation.yaml scenarios/ --timeout-ms 30000 --json > test.json 2> test.stderr.log
+python3 -S -c 'import json; d=json.load(open("test.json")); print({"result": d["result"], "passed": d["passed"], "failed": d["failed"], "skipped": d["skipped"], "failed_runs": [{"variant": r["variant"], "scenario": r["scenario"], "case": r.get("case"), "rerun_args": r.get("rerun_args")} for r in d["runs"] if r["result"] == "failed"]})'
 ```
+
+`run --json` / `test --json` の結果 JSON（`> run.json` / `> test.json`）と生 stderr ログ（`2> run.stderr.log` / `2> test.stderr.log`）は別ファイルに保存し、AI に最初に渡す出力は件数・失敗ケース・`rerun_args` だけに絞ります（ECU の生 stderr を丸ごと渡しません）。
 
 Python（標準ライブラリのみ、`python -S` 対応）からは、`check_config()` が `vehicle_sil_launch check --json` を呼び出して `CheckResult`（`.ok`、`.result`、`.findings`、`.participants`、`.networks`、`.scenario`、`.raw`、`.variables(participant=None, writable=None, include_builtin=False)`）を返します。
 
@@ -86,7 +89,7 @@ bus_vars = [v for v in res.variables(include_builtin=True) if v.get("builtin")]
 
 ### 1. JSON 出力からの一次切り分け
 
-まず `run --json` または `test --json` の構造化出力を確認します（[simulation-run.md](simulation-run.md#jsonrun---json)）。
+まず `run --json` / `test --json` の標準出力 JSON と生 stderr ログを別ファイル（`> run.json 2> run.stderr.log`、または `> test.json 2> test.stderr.log`）に保存し、生の stderr を開く前に件数・失敗ケース・`failure`・`end_detail`・`rerun_args` の要約だけを AI に渡して切り分けます（[simulation-run.md](simulation-run.md#jsonrun---json)）。
 
 - **`scenario.steps[].failure`**: `--timeline` なしでも失敗ステップに付与されます。`at_ms`、`code`、`conditions[]`（`variable`、`expected`、`actual`、`sample_ms`、任意の `compared`）、`writes[]`（`variable`、`at_ms`、`value`、`applied`、`reason`）を含みます。
 - **`end_detail`**: 異常終了時のみ付与されます（`failed_participant`、`failure_reason`、`timed_out`、`timeout_ms`。`timeout_ms` は `timed_out` が `true` のときのみ非 null）。
@@ -94,38 +97,75 @@ bus_vars = [v for v in res.variables(include_builtin=True) if v.get("builtin")]
 
 ### 2. 失敗ケースだけのタイムライン記録
 
-`failure` と `end_detail` だけでは足りない場合、失敗したケースだけ `--timeline`（必要に応じて `--record-events`、`--record-can`、`--record <P.var>`、`--record-after-fail-ms`）を付けて再実行します。
+`failure` と `end_detail` だけでは足りない場合、失敗したケース**だけ**を対象に `--timeline`（必要に応じて `--record-events`、`--record-can`、必要な追加信号の `--record <P.var>`、`--record-after-fail-ms`）を付けて再実行し、結果 JSON と stderr を別ファイルへ保存します（`> rerun.json 2> rerun.stderr.log`）。
 
 `rerun_args` からコマンドを組み立てるときは、追加フラグを末尾ではなく **`"run"` の直後**（または `"--"` の前）に挿入します。`-` で始まる設定ファイル名では `rerun_args` の末尾が `["--", "<config>"]` になるためです。
 
 ```sh
 vehicle_sil_launch run --timeline fail.timeline.json --record-events --record-can \
-  simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --json
+  --record Engine.engine.speed --record Dashboard.dashboard.engine_speed \
+  simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --json > rerun.json 2> rerun.stderr.log
 ```
 
-`--timeline fail.timeline.json --record-can` を指定すると、`fail.timeline.json`（`bytes` と `sha256` を含む `can_log` サイドカー契約と、ネットワークあたり最大 10,000 フレーム・合計 20,000 フレームの上限付きインラインプレビュー `can_frames[]` を記録）と、同じ場所に兄弟バイナリファイル `fail.timeline.canlog`（既定 64 MiB、`--can-max-bytes` で調整可能）がセットで出力されます。コピーや比較では必ず両方をセットで扱ってください（`timeline.json` が `can_log` を宣言している場合、オフラインツールは兄弟 `.canlog` をその契約と照合し、欠損・不完全/破損・不一致ならエラーにします。`--record-can` を付けなかった実行は `can_log` を出力せず、既存の兄弟 `.canlog` を無視します）。
+`--timeline fail.timeline.json --record-can` を指定すると、`fail.timeline.json`（`bytes` と `sha256` を含む `can_log` サイドカー契約と、ネットワークあたり最大 10,000 フレーム・合計 20,000 フレームの上限付きインラインプレビュー `can_frames[]` を記録）と、同じ場所に兄弟バイナリファイル `fail.timeline.canlog`（既定 64 MiB、`--can-max-bytes` で調整可能）がセットで出力されます。**移動・コピー・共有するときは必ず両方をペアで扱ってください**。オフラインツールは `timeline.json` が `can_log` を宣言している場合**だけ**対応する兄弟 `.canlog` を検証して読み込み、欠損・不完全/破損・不一致ならエラーにします（`--record-can` を付けなかった実行は `can_log` を出力せず、既存の兄弟 `.canlog` を無視します）。
 
 ### 3. オフラインでの段階解析と差分比較
 
-`timeline` サブコマンドはすべて Python 標準ライブラリのみで動作します（`python -S` 対応、gRPC 不要）。`PYTHONPATH=<tools>/python`（リポジトリ直下では `PYTHONPATH=python`）を指定して実行します。
+`timeline` サブコマンドはすべて **gRPC 不要**（`python -S` 対応）です。ここで「gRPC 不要」と「ネイティブライブラリ不要」を区別してください。JSON のみのタイムラインや旧インラインタイムライン（`can_log` なし）は Python 3.11+ 標準ライブラリだけで読めますが、バイナリ `.canlog`（`can_log` を宣言したタイムラインを含む）を読むときは `ctypes` 経由でネイティブ共有ライブラリ `vehicle_sil_can_log_c` を遅延読込します。ビルド済みの `tools` 配布物には `<tools>/python/vehicle_sil_control/_native/` に同梱済みで、ソースチェックアウトから使う場合は `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`（または通常の CMake ビルド）でビルドします（[control-api.md](control-api.md#python)）。`PYTHONPATH=<tools>/python`（リポジトリ直下では `PYTHONPATH=python`）を指定し、波形は `--var` と失敗前後の時間窓（`--limit` は全信号合計ではなく **1 信号あたりの上限** `limit_per_series`）、CAN はバス・PGN・件数で絞って照会します。
 
 ```sh
 python -S -m vehicle_sil_control timeline summary fail.timeline.json --json
-python -S -m vehicle_sil_control timeline window fail.timeline.json --around-failure --before-ms 200 --after-ms 100 --json
+python -S -m vehicle_sil_control timeline window fail.timeline.json --var Engine.engine.speed --var Dashboard.dashboard.engine_speed --around-failure --before-ms 200 --after-ms 100 --limit 50 --json
 python -S -m vehicle_sil_control timeline stats fail.timeline.json --participant Engine --json
 python -S -m vehicle_sil_control timeline events fail.timeline.json --level warning --json
 python -S -m vehicle_sil_control timeline can fail.timeline.json --summary --json
-python -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --pgn 0xFF10 --from-ms 150 --to-ms 350 --json
+python -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --pgn 0xFF10 --from-ms 150 --to-ms 350 --limit 50 --json
 python -S -m vehicle_sil_control timeline diff fail.timeline.json fixed.timeline.json --json
 ```
 
-必ず最初に `timeline can ... --summary --json` で `retention.available`、`oldest_ms..latest_ms`、`dropped_frames` を確認し、「未記録・保持範囲外（`requested_evicted`、`scan_limited`）」「保持範囲内だが該当フレームなし」「バス上にはあるが対象 ECU の受信は未確認（`faults[]` や受信 ECU 状態を確認）」を混同しないようにします。`timeline diff` でも `can.requested_evicted_before`、`can.requested_evicted_after`、`can.scan_limited`、`can.source_before`/`can.source_after`、および `limits.dropped` の欠損区間を確認し、比較できなかった範囲を挙動差と誤認しないでください。
+必ず最初に `timeline can ... --summary --json` で `retention.available`、`oldest_ms..latest_ms`、`dropped_frames` を確認し、CAN の空ページ（`items: []`）を「該当なし」と誤読しないように次の 4 つを区別してください。
+
+- **未走査（`scan_limited == true`、`has_more == true`、`cursor_seq != null`）**: チャンク走査上限に達して途中で止まっています。空ページでも継続カーソルがあれば `--after-seq <cursor_seq>`（逆順は `--before-seq <cursor_seq>`）で `has_more == false` まで読み進めます。
+- **要求範囲の欠落（`requested_evicted == true` または `retention.untimed_dropped > 0`）**: **要求した時刻・範囲**がリング追い出しや時刻なし破棄の影響を受けています（`requested_evicted` は要求範囲の欠落を示し、`retention.dropped_frames` は録画全体の破棄統計です）。
+- **走査完了して該当なし**: `retention.available == true`、`requested_evicted == false`、`scan_limited == false`、`has_more == false`、`retention.untimed_dropped == 0`、対象時刻が `[oldest_ms, latest_ms]` 内で、かつ `items == []` の場合です。
+- **CAN 上での観測と受信 ECU の処理の区別**: `--record-can` は仮想バス上の受動観測であり、CAN 上でフレームを観測しても受信 ECU が処理したとは限りません。受信側 `events[]`（`timeline events`）、受信側 ECU 変数（`timeline window` / `stats`）、および `faults[]` と照合してください。
+- **一致方式と複数 PGN の指定**: GUI `/can` 検索は数値一致に加えて 16 進前方一致にも対応しますが、CLI（`timeline can --id/--pgn/--sa/--da`）と SDK（`can_id`/`can_ids`、`pgn`/`pgns`、`sa`/`sas`、`da`/`das`）は**数値による完全一致**のみです。また `timeline can` の `--pgn` は単一値のみ受け付けるため、複数 PGN の絞り込みや空ページの継続走査は Python SDK の `pgns=[...]`（gRPC 不要、標準ライブラリ + 同梱/ビルド済み `vehicle_sil_can_log_c`）を使ってください。
+
+```python
+from vehicle_sil_control import Timeline
+
+with Timeline.load("fail.timeline.json") as tl:
+    after_seq = None
+    matches = []
+    while True:
+        page = tl.can_frames(
+            network="J1939_CAN",
+            pgns=[0xF004, 0xFF10],
+            from_ms=150,
+            to_ms=350,
+            after_seq=after_seq,
+            scan_limit_chunks=16,
+            limit=50,
+        )
+        matches.extend(page["items"])
+        if not page["has_more"] or page["cursor_seq"] is None or len(matches) >= 50:
+            break
+        after_seq = page["cursor_seq"]
+    print(
+        len(matches),
+        page["requested_evicted"],
+        page["scan_limited"],
+        page["retention"]["dropped_frames"],
+    )
+```
+
+`timeline diff` でも `can.requested_evicted_before`、`can.requested_evicted_after`、`can.scan_limited`、`can.source_before`/`can.source_after`、および `limits.dropped` の欠損区間を確認し、比較できなかった範囲を挙動差と誤認しないでください。
 
 同じ操作は Python からも `with Timeline.load(path) as tl:`、`Timeline.from_dict(data)`、`diff_timelines(before, after, ...)`、`decode_j1939_id(can_id)` で利用できます（不正入力時は `TimelineError` を送出します）。
 
 ## 対話プローブ（Code Mode と CLI）
 
-`Launch`、`Serve`、`RunHandle`、`SimTime`、`check_config`、`Timeline`、`diff_timelines` は Python 3.11 以降の標準ライブラリだけで動作します（`python -S` 対応）。ライブ gRPC 制御（`Control`、`launch.control()`、`run.control()`、およびライブ CLI サブコマンド）は使用時に `grpcio` と `protobuf` を遅延読込します（`<tools>/python/requirements-control.txt`）。
+`Launch`、`Serve`、`RunHandle`、`SimTime`、`check_config`、JSON のみ／旧インライン `Timeline`、`diff_timelines` は Python 3.11 以降の標準ライブラリだけで動作します（`python -S` 対応、gRPC・ネイティブライブラリともに不要）。バイナリ `.canlog` 操作（`CanLogReader`、`diff_can_logs()`、`can_log` を宣言したタイムラインへの `Timeline` 照会）は実行時に `vehicle_sil_can_log_c` を遅延読込します（ビルド済み `tools` に同梱、ソースからは `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` でビルド）。ライブ gRPC 制御（`Control`、`launch.control()`、`run.control()`、およびライブ CLI サブコマンド）は使用時に `grpcio` と `protobuf` を遅延読込します（`<tools>/python/requirements-control.txt`）。
 
 ### Python SDK（Code Mode）
 

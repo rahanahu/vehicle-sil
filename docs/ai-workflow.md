@@ -63,9 +63,12 @@ Before authoring or modifying a scenario, query the target ECUs rather than gues
 ```sh
 vehicle_sil_launch check simulation.yaml --json
 vehicle_sil_launch check simulation.yaml --scenario scenarios/throttle_step.yaml --json
-vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --timeout-ms 30000 --json
-vehicle_sil_launch test simulation.yaml scenarios/ --timeout-ms 30000 --json
+vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --timeout-ms 30000 --json > run.json 2> run.stderr.log
+vehicle_sil_launch test simulation.yaml scenarios/ --timeout-ms 30000 --json > test.json 2> test.stderr.log
+python3 -S -c 'import json; d=json.load(open("test.json")); print({"result": d["result"], "passed": d["passed"], "failed": d["failed"], "skipped": d["skipped"], "failed_runs": [{"variant": r["variant"], "scenario": r["scenario"], "case": r.get("case"), "rerun_args": r.get("rerun_args")} for r in d["runs"] if r["result"] == "failed"]})'
 ```
+
+Save structured JSON (`> run.json` / `> test.json`) and raw stderr logs (`2> run.stderr.log` / `2> test.stderr.log`) to separate files so the first summary passed to an AI agent contains only counts, failing cases, and `rerun_args` rather than full ECU stderr output.
 
 From Python (standard library only, `python -S` safe), `check_config()` wraps `vehicle_sil_launch check --json` and returns a `CheckResult` (`.ok`, `.result`, `.findings`, `.participants`, `.networks`, `.scenario`, `.raw`, and `.variables(participant=None, writable=None, include_builtin=False)`):
 
@@ -86,7 +89,7 @@ Do not read raw `*.timeline.json` or binary `*.canlog` files in full—timeline 
 
 ### 1. Triage from JSON output
 
-Inspect the structured output of `run --json` or `test --json` first (see [simulation-run.md](simulation-run.md#json-run---json)):
+Save stdout JSON and raw stderr to separate files (`> run.json 2> run.stderr.log` or `> test.json 2> test.stderr.log`). Pass only a compact summary (counts, failed cases, `failure`, `end_detail`, and `rerun_args`) to the AI agent first before reading any raw stderr log (see [simulation-run.md](simulation-run.md#json-run---json)):
 
 - **`scenario.steps[].failure`**: Present on failed scenario steps even without `--timeline`. Contains `at_ms`, `code`, `conditions[]` (`variable`, `expected`, `actual`, `sample_ms`, optional `compared`), and `writes[]` (`variable`, `at_ms`, `value`, `applied`, `reason`).
 - **`end_detail`**: Present only on abnormal termination (`failed_participant`, `failure_reason`, `timed_out`, `timeout_ms`; `timeout_ms` is non-null only when `timed_out` is `true`).
@@ -94,38 +97,75 @@ Inspect the structured output of `run --json` or `test --json` first (see [simul
 
 ### 2. Targeted timeline recording
 
-If `failure` and `end_detail` are not enough, re-run only the failing case with `--timeline` (plus `--record-events`, `--record-can`, `--record <P.var>`, or `--record-after-fail-ms` as needed).
+If `failure` and `end_detail` are not enough, re-run **only** the failing case with `--timeline` (plus `--record-events`, `--record-can`, `--record <P.var>`, or `--record-after-fail-ms` only for the signals you need), redirecting stdout JSON and stderr separately (`> rerun.json 2> rerun.stderr.log`).
 
 When building a command from `rerun_args`, insert extra flags **immediately after `"run"`** (or before `"--"`) rather than appending them at the end, because a configuration filename starting with `-` places `["--", "<config>"]` at the end of `rerun_args`:
 
 ```sh
 vehicle_sil_launch run --timeline fail.timeline.json --record-events --record-can \
-  simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --json
+  --record Engine.engine.speed --record Dashboard.dashboard.engine_speed \
+  simulation.yaml --scenario scenarios/throttle_step.yaml --speed max --json > rerun.json 2> rerun.stderr.log
 ```
 
-When `--record-can` is passed with `--timeline fail.timeline.json`, the launcher writes **both** `fail.timeline.json` (which records the `can_log` sidecar contract — including `bytes` and `sha256` — alongside a capped inline `can_frames[]` preview of up to `10,000` frames/network, `20,000` total) and a sibling binary ring log `fail.timeline.canlog` (default `64 MiB`, adjustable with `--can-max-bytes`). Keep both files together when copying or comparing—when `timeline.json` declares `can_log`, offline tools verify the sibling `.canlog` against that contract and raise an error if it is missing, incomplete/corrupted, or mismatched (runs without `--record-can` omit `can_log` and ignore any pre-existing sibling `.canlog`).
+When `--record-can` is passed with `--timeline fail.timeline.json`, the launcher writes **both** `fail.timeline.json` (which records the `can_log` sidecar contract — including `bytes` and `sha256` — alongside a capped inline `can_frames[]` preview of up to `10,000` frames/network, `20,000` total) and a sibling binary ring log `fail.timeline.canlog` (default `64 MiB`, adjustable with `--can-max-bytes`). **Always keep both files as a pair when moving, copying, or sharing them**: offline tools verify and read the sibling `.canlog` **only** when `timeline.json` declares `can_log`, raising an error if it is missing, incomplete/corrupted, or mismatched (runs without `--record-can` omit `can_log` and ignore any pre-existing sibling `.canlog`).
 
 ### 3. Progressive offline analysis and diff
 
-All `timeline` subcommands use only the Python standard library (`python -S` safe, no gRPC packages required). Set `PYTHONPATH=<tools>/python` (or `PYTHONPATH=python` in a repository checkout):
+All `timeline` subcommands require **no gRPC packages** (`python -S` safe). Note the distinction between **no gRPC** and **no native library**: JSON-only and legacy inline timelines (where `can_log` is absent) run on the Python 3.11+ standard library alone with no native library, whereas reading binary `.canlog` files (or timelines declaring `can_log`) lazily loads `vehicle_sil_can_log_c` via `ctypes` — already bundled in prebuilt `tools` (`<tools>/python/vehicle_sil_control/_native/`); from a source checkout, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` (see [control-api.md](control-api.md#python)). Set `PYTHONPATH=<tools>/python` (or `PYTHONPATH=python` in a repository checkout) and narrow waveforms by `--var` and failure window (`--limit` is **per signal**, `limit_per_series`) and CAN queries by network, PGN, time window, and `--limit`:
 
 ```sh
 python -S -m vehicle_sil_control timeline summary fail.timeline.json --json
-python -S -m vehicle_sil_control timeline window fail.timeline.json --around-failure --before-ms 200 --after-ms 100 --json
+python -S -m vehicle_sil_control timeline window fail.timeline.json --var Engine.engine.speed --var Dashboard.dashboard.engine_speed --around-failure --before-ms 200 --after-ms 100 --limit 50 --json
 python -S -m vehicle_sil_control timeline stats fail.timeline.json --participant Engine --json
 python -S -m vehicle_sil_control timeline events fail.timeline.json --level warning --json
 python -S -m vehicle_sil_control timeline can fail.timeline.json --summary --json
-python -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --pgn 0xFF10 --from-ms 150 --to-ms 350 --json
+python -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --pgn 0xFF10 --from-ms 150 --to-ms 350 --limit 50 --json
 python -S -m vehicle_sil_control timeline diff fail.timeline.json fixed.timeline.json --json
 ```
 
-Always check `timeline can ... --summary --json` first to verify `retention.available`, `oldest_ms..latest_ms`, and `dropped_frames`, and distinguish "not recorded / outside retention window (`requested_evicted`, `scan_limited`)" from "within retention window with no matching frame" and "frame observed on bus, target ECU reception unconfirmed" (check `faults[]` and target ECU state). In `timeline diff`, inspect `can.requested_evicted_before`, `can.requested_evicted_after`, `can.scan_limited`, `can.source_before`/`can.source_after`, and `limits.dropped` gaps so uncomparable intervals are not mistaken for behavioral differences.
+Always check `timeline can ... --summary --json` first to verify `retention.available`, `oldest_ms..latest_ms`, and `dropped_frames`, and never mistake an empty CAN page (`items: []`) for "no matching frames":
+
+- **Not yet scanned (`scan_limited == true`, `has_more == true`, `cursor_seq != null`)**: the chunk scan budget was reached before scanning the rest of the range. Even when `items` is empty, advance with `--after-seq <cursor_seq>` (`--before-seq <cursor_seq>` for `backward`) until `has_more == false`.
+- **Requested range missing/evicted (`requested_evicted == true` or `retention.untimed_dropped > 0`)**: frames in the **requested query range** were evicted or untimed (`requested_evicted` checks the requested range, whereas `retention.dropped_frames` is the recording-wide eviction total across the whole run).
+- **Scan complete, no matches**: `retention.available == true`, `requested_evicted == false`, `scan_limited == false`, `has_more == false`, `retention.untimed_dropped == 0`, target time within `[oldest_ms, latest_ms]`, and `items == []`.
+- **Observed on bus vs processed by target ECU**: `--record-can` taps the simulated bus passively, so seeing a frame on CAN does not prove the receiving ECU processed it—cross-check `faults[]`, receiver `events[]` (`timeline events`), and receiver ECU variables (`timeline window` / `stats`).
+- **Filter matching & multiple PGNs**: GUI `/can` search supports hex prefix matching in addition to numeric match, whereas the CLI (`timeline can --id/--pgn/--sa/--da`) and SDK (`can_id`/`can_ids`, `pgn`/`pgns`, `sa`/`sas`, `da`/`das`) perform **exact numeric match** only. In `timeline can`, `--pgn` takes a single value; to filter multiple PGNs or page past empty scan-limited chunks programmatically (stdlib + bundled/built `vehicle_sil_can_log_c`, zero gRPC), use the Python SDK (`pgns=[...]`):
+
+```python
+from vehicle_sil_control import Timeline
+
+with Timeline.load("fail.timeline.json") as tl:
+    after_seq = None
+    matches = []
+    while True:
+        page = tl.can_frames(
+            network="J1939_CAN",
+            pgns=[0xF004, 0xFF10],
+            from_ms=150,
+            to_ms=350,
+            after_seq=after_seq,
+            scan_limit_chunks=16,
+            limit=50,
+        )
+        matches.extend(page["items"])
+        if not page["has_more"] or page["cursor_seq"] is None or len(matches) >= 50:
+            break
+        after_seq = page["cursor_seq"]
+    print(
+        len(matches),
+        page["requested_evicted"],
+        page["scan_limited"],
+        page["retention"]["dropped_frames"],
+    )
+```
+
+In `timeline diff`, inspect `can.requested_evicted_before`, `can.requested_evicted_after`, `can.scan_limited`, `can.source_before`/`can.source_after`, and `limits.dropped` gaps so uncomparable intervals are not mistaken for behavioral differences.
 
 The same operations are available from Python via `with Timeline.load(path) as tl:`, `Timeline.from_dict(data)`, `diff_timelines(before, after, ...)`, and `decode_j1939_id(can_id)` (raising `TimelineError` on malformed inputs).
 
 ## Interactive probing (Code Mode and CLI)
 
-`Launch`, `Serve`, `RunHandle`, `SimTime`, `check_config`, `Timeline`, and `diff_timelines` require only the Python 3.11+ standard library (`python -S`). Live gRPC control (`Control`, `launch.control()`, `run.control()`, and live CLI subcommands) loads `grpcio` and `protobuf` lazily (`<tools>/python/requirements-control.txt`).
+`Launch`, `Serve`, `RunHandle`, `SimTime`, `check_config`, JSON-only/inline `Timeline`, and `diff_timelines` require only the Python 3.11+ standard library (`python -S`, zero gRPC and zero native library); binary `.canlog` operations (`CanLogReader`, `diff_can_logs()`, or `Timeline` on timelines declaring `can_log`) additionally load `vehicle_sil_can_log_c` lazily (bundled in prebuilt `tools`; standalone build from source via `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`). Live gRPC control (`Control`, `launch.control()`, `run.control()`, and live CLI subcommands) loads `grpcio` and `protobuf` lazily (`<tools>/python/requirements-control.txt`).
 
 ### Python SDK (Code Mode)
 

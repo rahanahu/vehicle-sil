@@ -4,6 +4,50 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.9.0] - Unreleased
+
+The first stable release of 0.9.0, following 0.8.0 and 0.9.0-rc.1. Builds on 0.8.0 with **(1) AI-assisted workflows, Code Mode Python SDK, and offline `.canlog` / timeline tooling**, **(2) unified CAN monitoring, single-handle C++ `.canlog` analytics, and fault/bus-gate controls**, and **(3) Precision Workbench GUI redesign and performance improvements**. **Includes breaking changes from 0.8.0 and a Python `.canlog` migration from 0.9.0-rc.1**—see **Breaking changes** and **Upgrading from 0.9.0-rc.1** below. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, user skills, and ECUs built with the C++ libraries together.
+
+### Upgrading from 0.9.0-rc.1
+
+- **Python `.canlog` API (`vehicle_sil_control.can_log`, #624, #626, #627)**: All binary `.canlog` verification and analytics (`summary`, `query`, `buckets`, `latest`, `stats`, `diff_can_logs`) now run in-process over a single pinned C++ OS handle via the private `vehicle_sil_can_log_c` C ABI instead of spawning `vehicle_sil_launch` or falling back to a duplicate pure-Python parser:
+  - **`find_can_log_cli()` removed**: replace subprocess probes with `CanLogReader` / `diff_can_logs()` directly (`reader.native_library_path` reports the loaded shared library; `VEHICLE_SIL_CAN_LOG_LIB` overrides its path), or invoke `vehicle_sil_launch can-log <action>` from the shell.
+  - **`launcher=` keyword argument removed** from `CanLogReader(path)` and `diff_can_logs(before, after, ...)`: drop `launcher=...` from calls.
+  - **`use_cpp=` keyword argument removed** from `CanLogReader.buckets()`, `CanLogReader.stats()`, and `diff_can_logs()`: drop `use_cpp=...` from calls. Binary `.canlog` files always use `vehicle_sil_can_log_c` (bundled under `<tools>/python/vehicle_sil_control/_native/` in prebuilt tools; from a source checkout, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`). JSON-only and legacy inline `Timeline` workflows remain pure Python stdlib with no native library.
+- **Upgrading tools, ECUs, and user-facing skills (#608, #611, #628)**:
+  - Update `get_tools.py` and `GIT_TAG` in `CMakeLists.txt` from the 0.9.0 template, run `python3 get_tools.py`, refresh `PATH` and `PYTHONPATH` from the printed commands (so `vehicle_sil_control` loads the new bundled `vehicle_sil_can_log_c`), and rebuild your ECUs (`cmake --build --preset linux` / `windows`).
+  - `get_tools.py` unpacks updated skills into `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` and updates matching `schema/*.json` files while leaving `.agents/skills/` and `.claude/skills/` untouched. Review local diffs (`diff -ru .agents/skills/$s $T/skills/$s`) and copy `vehicle-sil-scenarios`, `vehicle-sil-debug`, and `vehicle-sil-probe` into `.agents/skills/` (any `.claude/skills/<name>` symlinks to `../../.agents/skills/<name>` follow automatically).
+  - Repository checkouts (#628): canonical user-facing skills moved from `.agents/skills/vehicle-sil-*` to [skills/](skills/).
+
+### Breaking changes
+
+- **From 0.8.0 — Python Control API (`vehicle_sil_control`) requires typed `SimTime`**: virtual-time arguments on `Control` and `Control.sim` now require `SimTime` (`ms()`, `s()`, `ns()`, `SimTime.from_*()`; bare `int`/`float` raises `TypeError`), returned time fields use `SimTime`, and `Operation.target(peer)` raises `KeyError(peer)` instead of `StopIteration` (#559, #606).
+- **Since 0.9.0-rc.1 — Removed legacy Python `.canlog` subprocess/parser hooks**: removed `find_can_log_cli()`, `launcher=` on `CanLogReader()` / `diff_can_logs()`, and `use_cpp=` on `CanLogReader.buckets()` / `stats()` / `diff_can_logs()` (#627; see **Upgrading from 0.9.0-rc.1** above).
+
+### Added
+
+- **Since 0.9.0-rc.1**:
+  - Single-handle C++ C ABI (`vehicle_sil_can_log_c`) powering `CanLogReader` (`summary`, `query`, `query_native`, `buckets`, `latest`, `stats`, `diff_can_logs`, `native_library_path`) and `GetCanLatest` live parity (`prev_dlc`, explicit Latest UI scope) (#616, #617, #618, #624, #626, #627).
+  - Deterministic `.canlog` sidecar ownership contract (`can_log.bytes`, `can_log.sha256`, `open_and_verify_can_log`) and authoritative `scenario.failed_at_ms` across JSON and timeline readers (#620, #621).
+  - `project.schema.json` for `vehicle-sil.yaml` in template and tools archives (#609), `snapshot --var` CLI filtering (#606), `@vehicle-sil/gui-client` `Front.clock` sync / `watchVariables` / `createMomentary` / `bindMomentary` (#613, #614), and CI-enforced repo rules (`scripts/check-repo-rules.py`) with canonical user skills under `skills/` (#628).
+
+### Changed
+
+- **Since 0.9.0-rc.1**:
+  - Aligned `Control.step_until()` strictly to the controller grid with server-settled snapshots (#622), unified GUI server config version caches and run inspection (#619), pinned CAN query session/run state before awaits (#615), and aligned Run/Design config sync and Variables ordering (#612).
+  - Bundled `vehicle_sil_can_bus_simulator` cleanly across packages and clarified `get_tools.py` `PYTHONPATH` guidance (#607, #608).
+  - Audited EN/JA AI guides ([docs/ai-workflow.md](docs/ai-workflow.md)), user skills, API/timeline/GUI docs, and template/tools READMEs for `.canlog` runtime requirements, empty CAN page pagination (`scan_limited` vs `requested_evicted` vs `dropped_frames`), and narrowed AI triage outputs.
+
+### Removed
+
+- **Since 0.9.0-rc.1**: Duplicate pure-Python `.canlog` binary parser, `find_can_log_cli()`, `launcher=` on `CanLogReader` / `diff_can_logs()`, and `use_cpp=` on `CanLogReader.buckets()` / `stats()` / `diff_can_logs()` (#627).
+
+### Fixed
+
+- **Since 0.9.0-rc.1**:
+  - Destroy `sil-kit-system-controller` participant before controller teardown (#605).
+  - Keep local and server CAN replay search results identical (#623), and fix CAN replay auto-scroll, inspector layout, recording CTA, and timeline rail resize (#610).
+
 ## [0.9.0-rc.1] - 2026-12-03
 
 Builds on 0.8.0 with **(1) AI-assisted workflows, Code Mode Python SDK, and offline `.canlog` / timeline tooling** (typed `SimTime`, high-level Python SDK helpers, stdlib offline `Timeline` analyzer and CLI, structured failure diagnostics, and bundled user skills), **(2) unified CAN monitoring, `.canlog` ring buffer, and fault/bus-gate controls** (live passive SIL Kit CAN monitor, chunked `.canlog` ring buffer and server-backed CAN replay, standalone external monitor attach, selective CAN fault injection, per-bus directional ECU connection gates, and dynamic scenario execution during free-run), and **(3) Precision Workbench GUI redesign and performance improvements** (2-tier workbench shell, high-density ECU view, `vehicle-sil.yaml` project config, and lazy-loaded CAN replay). **This release includes breaking Python Control API changes**—see **Breaking changes** below. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, and ECUs built with the C++ libraries together.
