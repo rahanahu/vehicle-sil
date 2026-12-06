@@ -5,8 +5,11 @@ import type { GuiClient } from './client';
 import type { RunTarget } from './session';
 import type {
   AfterScenario,
+  CanExportCreateRequest,
+  CanExportCreateResponse,
   CanMonitorResponse,
   CanMonitorStartRequest,
+  CanRequestOptions,
   CheckResult,
   CheckScenarioParam,
   ConfigList,
@@ -441,6 +444,15 @@ export interface Front {
   startCanMonitor(request: CanMonitorStartRequest): Promise<CanMonitorResponse>;
   /** Disconnects the active standalone external CAN monitor (`POST api/can-monitor/stop`). */
   stopCanMonitor(): Promise<CanMonitorResponse>;
+  /**
+   * Exports a completed run's saved `.canlog` recording to a staged Vector ASC file (`POST api/runs/{run_id}/can/exports`),
+   * returning the sanitized report and download paths. Failures reject with `ActionError` and do not write to `status.problem`.
+   */
+  exportCan(
+    runId: string,
+    request?: CanExportCreateRequest,
+    options?: CanRequestOptions,
+  ): Promise<CanExportCreateResponse>;
   /**
    * Waits until `status.link === 'online'`. Rejects immediately on `rejected`, `incompatible`, `offline`, or `close()`.
    * Defaults `timeoutMs` to `answerTimeoutMs` (or `ANSWER_TIMEOUT_MS`). Failures do not write to `status.problem`.

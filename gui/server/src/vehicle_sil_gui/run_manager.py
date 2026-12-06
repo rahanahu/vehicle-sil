@@ -20,11 +20,19 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
+from vehicle_sil_control.can_export import CanExportError, CanExportFormatError
 from vehicle_sil_control.can_log import CanLogError
 from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
+from .can_export import (
+    CanExportStore,
+    CanExportTooLargeError,
+    StagedCanExport,
+    export_saved_can_log,
+    sanitize_export_filename,
+)
 from .can_trace import (
     CAN_LIMITS,
     CAN_LIVE_FEATURE,
@@ -36,7 +44,7 @@ from .can_trace import (
     parse_can_query_params,
 )
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
-from .contracts import PrepareRequest, RunRequest, StopSessionRequest
+from .contracts import CanExportCreateRequest, PrepareRequest, RunRequest, StopSessionRequest
 from .hub import Hub, encode
 from .launcher import Launcher, hide_request, hide_request_in_event
 from .refusal import Refused
@@ -157,6 +165,7 @@ class RunManager:
         self._command_changes_allowed = command_changes_allowed
         self._auth = auth
         self.timelines = Timelines(kept=keep_runs)
+        self.can_exports = CanExportStore()
         self.current: Run | None = None  # the last run started (the one the screens see)
         self._runs: set[Run] = set()  # every launcher not yet followed to its end
         self._starting = False
@@ -651,6 +660,118 @@ class RunManager:
                 {"run_id": run_id, "seq": first_seq},
             )
         return result
+
+    async def create_can_export(self, run_id: str, req: CanExportCreateRequest) -> dict[str, Any]:
+        """Export a completed run's verified ``.canlog`` sidecar to a staged Vector ASC artifact."""
+        self.not_closing()
+        if not run_id:
+            raise Refused(400, "invalid-field", "run_id must be a non-empty string")
+        run = self._find_run_by_id(run_id)
+        session = run.session if run is not None else None
+        if session is not None and session.state == "running":
+            raise Refused(
+                409,
+                "run-active",
+                f"run {run_id!r} is still running: stop or finish the run before exporting its saved .canlog",
+                {"run_id": run_id},
+            )
+        try:
+            opened = await asyncio.to_thread(self.timelines.open_verified_can_log, run_id)
+        except CanLogError as exc:
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
+        if opened is None:
+            tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
+            if tl_entry is not None:
+                raise Refused(
+                    400,
+                    "unsupported",
+                    f"ASC export is unavailable for run {run_id!r}: "
+                    "inline timeline recordings have no .canlog sidecar",
+                    {"run_id": run_id, "reason": "inline-timeline"},
+                )
+            if session is not None:
+                raise Refused(
+                    400,
+                    "unsupported",
+                    f"ASC export is unavailable for run {run_id!r}: no saved .canlog sidecar is available",
+                    {"run_id": run_id, "reason": "no-can-log"},
+                )
+            raise Refused(
+                404,
+                "not-found",
+                f"no saved CAN recording is available for run {run_id!r}",
+                {"run_id": run_id},
+            )
+
+        reader, stem = opened
+        staged_path: Path | None = None
+        try:
+            try:
+                staged_path = await asyncio.to_thread(self.can_exports.stage_path)
+            except RuntimeError:
+                raise Refused(503, "shutting-down", "the GUI server is stopping: start it again to go on") from None
+            try:
+                scope_dict, report_dict, size_bytes = await asyncio.to_thread(
+                    export_saved_can_log, reader, req, staged_path
+                )
+            except CanExportFormatError as exc:
+                self.can_exports.discard_path(staged_path)
+                raise Refused(
+                    422,
+                    "export-format-error",
+                    str(exc),
+                    {"run_id": run_id, "format": req.format},
+                ) from None
+            except (CanExportError, CanLogError) as exc:
+                self.can_exports.discard_path(staged_path)
+                raise Refused(500, "internal", f"CAN export for run {run_id!r} failed: {exc}") from None
+            except BaseException:
+                self.can_exports.discard_path(staged_path)
+                raise
+        finally:
+            reader.close()
+
+        filename = sanitize_export_filename(stem, run_id=run_id)
+        try:
+            staged = await asyncio.to_thread(
+                self.can_exports.register,
+                run_id=run_id,
+                filename=filename,
+                staged_path=staged_path,
+                size_bytes=size_bytes,
+            )
+        except CanExportTooLargeError as exc:
+            raise Refused(413, "too-large", str(exc), {"run_id": run_id, "size_bytes": size_bytes}) from None
+        except RuntimeError:
+            raise Refused(503, "shutting-down", "the GUI server is stopping: start it again to go on") from None
+
+        return {
+            "instance": self.instance,
+            "run_id": run_id,
+            "export_id": staged.export_id,
+            "filename": staged.filename,
+            "size_bytes": staged.size_bytes,
+            "api_download_path": f"api/runs/{run_id}/can/exports/{staged.export_id}",
+            "download_url": f"can-exports/{staged.ticket}/{staged.filename}",
+            "scope": scope_dict,
+            "report": report_dict,
+        }
+
+    async def get_can_export_by_id(self, run_id: str, export_id: str) -> StagedCanExport:
+        """Look up a staged export artifact by ``(run_id, export_id)`` or raise ``404 not-found``."""
+        staged = await asyncio.to_thread(self.can_exports.get_by_id, run_id, export_id)
+        if staged is None:
+            raise Refused(
+                404,
+                "not-found",
+                f"no CAN export {export_id!r} is available for run {run_id!r} (it may have expired or been evicted)",
+                {"run_id": run_id, "export_id": export_id},
+            )
+        return staged
+
+    async def get_can_export_by_ticket(self, ticket: str, filename: str) -> StagedCanExport | None:
+        """Look up a staged export artifact by capability ``ticket`` and exact ``filename``."""
+        return await asyncio.to_thread(self.can_exports.get_by_ticket, ticket, filename)
 
     # ------------------------------------------------------------ prepare, start, stop, time, write
 
@@ -1250,6 +1371,7 @@ class RunManager:
             log.warning("the launcher (pid %s) could not be stopped: stop it by hand", pid)
 
     async def cleanup_timelines(self) -> None:
+        await asyncio.to_thread(self.can_exports.shutdown)
         await asyncio.to_thread(self.timelines.remove_all)
 
     def kill_all(self) -> None:

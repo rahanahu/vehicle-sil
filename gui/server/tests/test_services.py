@@ -33,20 +33,20 @@ def _simple_root(tmp_path: Path) -> Path:
     return root
 
 
-def test_route_specs_cover_all_30_api_endpoints_and_match_aiohttp_router() -> None:
+def test_route_specs_cover_all_32_api_endpoints_and_match_aiohttp_router() -> None:
     specs = route_specs()
-    assert len(specs) == 30
-    assert len({(s.method, s.path) for s in specs}) == 30
-    assert len({s.operation_id for s in specs}) == 30
+    assert len(specs) == 32
+    assert len({(s.method, s.path) for s in specs}) == 32
+    assert len({s.operation_id for s in specs}) == 32
     for spec in specs:
         assert spec.path.startswith("/api/")
         assert spec.tags
         assert hasattr(GuiServer, spec.handler)
         if spec.method == "POST":
             assert spec.request_model is not None
-            if spec.path != "/api/can-monitor/stop":
+            if spec.path not in ("/api/can-monitor/stop", "/api/runs/{run_id}/can/exports"):
                 assert spec.request_body_required is True
-        if spec.path != "/api/timeline/{run_id}":
+        if spec.path not in ("/api/timeline/{run_id}", "/api/runs/{run_id}/can/exports/{export_id}"):
             assert spec.response_model is not None
     write_spec = next(s for s in specs if s.path == "/api/write")
     assert 502 in write_spec.error_statuses

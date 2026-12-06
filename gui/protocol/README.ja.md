@@ -276,12 +276,14 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `config-busy` | `POST api/config`: ファイルを置き換えられなかった（理由はメッセージに） |
 | 409 | `variables-not-ready` | `api/write`: 変数の機能の状態が `ready` でない（文言に、要約の `variables.reason`） |
 | 409 | `codec-conflict` | `POST api/can-codecs/register`: 同一バス・同一行に一致し得る定義が既存または同一ファイル内の定義と競合した（`detail` に `{conflicts: [{network, existing_id, existing_file, existing_definition, incoming_file, incoming_definition, reason}]}`） |
+| 409 | `run-active` | `POST api/runs/<run_id>/can/exports`: 対象実行がまだ稼働中。保存済み `.canlog` をエクスポートする前に実行を停止または完了させる必要がある（`detail` に `{run_id}`） |
 | 413 | `too-large` | 本文が 64 KiB を超える（`api/check` と `POST api/config` は 6 MiB + 64 KiB、`POST api/can-codecs/register` は本文 8 MiB / 定義テキスト 4 MiB） |
 | 413 | `text-too-large` | `api/check`、`POST api/config`: `text` が UTF-8 で 1 MiB を超える |
 | 413 | `config-too-large` | `api/config`: ファイルが 1 MiB を超える |
 | 415 | `unsupported-media-type` | 本文があるのに `Content-Type: application/json` でない |
 | 422 | `config-unreadable` | `api/config`: ファイルが UTF-8 の文でない（NUL のバイト、UTF-8 でないバイト列）か、読めない（`api/check` の `text` と `api/describe` でも、読めないとき）。`POST api/config`: ランチャーが文を構成として読めない（`detail` は `{result, commands, findings}`）、または文の先頭の 4096 バイトに `vehicle_sil_simulation` がない。例: `error-config-unreadable.json` |
 | 422 | `invalid-codec` | `POST api/can-codecs/register`: YAML・DBC・正準 JSON の構文またはスキーマが不正、読めない、または DBC マルチプレクス等の未対応機能を使用している（`detail` に `reason`、例 `"multiplexing-unsupported"`、`filename`、`message_name`、`signal_name`、`line`） |
+| 422 | `export-format-error` | `POST api/runs/<run_id>/can/exports`: `on_unsupported: "error"` 時に出力形式で表現できないフレーム（負のタイムスタンプや CAN FD RTR 等）を検出した。一時ファイルは即時削除され、途中ファイルはダウンロードできない（`detail` に `{run_id, format}`） |
 | 500 | `internal` | サーバーの不具合（例はない。起きたら標準エラーを見る） |
 | 502 | `launcher-start` | ランチャーを起動できない |
 | 502 | `launcher-output` | `check --json` が照合の結果を、または `connections --json` が一覧を書かなかった |
@@ -757,6 +759,18 @@ WebSocket 接続は認証後にオプトインできます:
 | `GET api/runs/<run_id>/can/frames` | 省略可能: `network`（複数可）、`can_id`（複数可、10 進または `0x` 16 進）、`extended`、`rtr`、`fd`、`pgn`（複数可）、`sa`（複数可）、`da`（複数可）、`da_kind`（`specific`\|`global`\|`none`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_seq`、`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}`（`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`、常に `seq` 昇順） |
 | `GET api/runs/<run_id>/can/buckets` | 同フィルターに加え `bucket_count`（`1..500`、既定 `120`）、`scan_limit_chunks`、`after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}`（`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`） |
 | `GET api/runs/<run_id>/can/latest` | 省略可能: `max_keys`（`1..65536`、既定 `4096`） | `{retention, entries, overflow}`（`entries[]`: 初出 `(network, extended, id)` 順の `{latest, prev_data, prev_dlc, count, last_interval_ms, last_at_ms}`。`overflow` は `max_keys` 到達後に登録済み ID の更新を継続しつつ除外した未登録 ID のフレーム件数） |
+
+### 保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）
+
+所有権検証済みの `.canlog` サイドカーを持つ完了済み実行は、2 フェーズ方式で Vector ASC（`.asc`）へエクスポートできます。先に確定済みの件数・ソース欠落・変換ロスレポートを受け取り、続けて厳密な `Content-Length` 付きでファイル本体をストリーミング取得するため、途中エラーによる無言の切り詰めやブラウザ側での巨大メモリ確保を避けられます。
+
+| エンドポイント | リクエスト | レスポンス |
+|---|---|---|
+| `POST api/runs/<run_id>/can/exports` | 任意の JSON 本文（`CanExportCreateRequest`）: `{format?: "asc", networks?, can_ids?, extended?, rtr?, fd?, pgns?, sas?, das?, da_kind?, from_ns?, to_ns?, from_ms?, to_ms?, on_unsupported?: "error" \| "skip"}` | `{instance, run_id, export_id, filename, size_bytes, api_download_path, download_url, scope, report}`（`report` は `ExportReport.to_dict()` から `source_path` / `output_path` を厳密に除外した形） |
+| `GET api/runs/<run_id>/can/exports/<export_id>` | Bearer 認証付きダウンロード | `text/plain; charset=utf-8`（厳密な `Content-Length`、`Content-Disposition: attachment; filename="<safe>.asc"`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`） |
+| `GET can-exports/<ticket>/<filename>` | ブラウザの `<a download>` 向けケーパビリティ URL（Bearer ヘッダー不要。Host/Origin ガード・定数時間チケット照合・安全な ASCII ファイル名完全一致を検証） | 上記と同じ `FileResponse` 添付ヘッダーで直接ストリーミング |
+
+- **拒否条件と一時領域上限**: 実行中のランは `409 run-active`、`.canlog` を持たないインラインタイムラインや終了済み実行は `400 unsupported`（`detail.reason`: `"inline-timeline"` / `"no-can-log"`）、不明な実行や期限切れ・追い出し済みエクスポートは `404 not-found`、`from_ns`/`from_ms` 同時指定や逆転範囲は `400 invalid-field`、`on_unsupported: "error"` での非対応フレームは `422 export-format-error` を返し、一時ファイルは即時削除します。一時ファイルは最大 8 件・合計 512 MiB・TTL 120 秒の LRU ストアで管理され、サーバー終了時にすべて削除されます。
 
 ### スタンドアロン外部 CAN モニター（`api/can-monitor`）
 

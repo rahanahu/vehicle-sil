@@ -23,7 +23,8 @@ def gui(tmp_path_factory) -> Iterator[Gui]:
 
 API = [("GET", "api/app"), ("GET", "api/configs"), ("GET", "api/session"), ("POST", "api/check"),
        ("POST", "api/run"), ("POST", "api/stop-session"), ("POST", "api/time"), ("GET", "api/dashboard"),
-       ("GET", "api/scenarios"), ("GET", "api/recording"), ("GET", "api/config"), ("POST", "api/describe")]
+       ("GET", "api/scenarios"), ("GET", "api/recording"), ("GET", "api/config"), ("POST", "api/describe"),
+       ("POST", "api/runs/r1/can/exports"), ("GET", "api/runs/r1/can/exports/e1")]
 
 
 async def request(c: Client, method: str, path: str, headers: dict, body: bytes = b"{}") -> aiohttp.ClientResponse:

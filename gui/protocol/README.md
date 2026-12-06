@@ -278,12 +278,14 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 409 | `config-busy` | `POST api/config`: the file could not be replaced (the message says why) |
 | 409 | `variables-not-ready` | `api/write`: the variable feature is not `ready` (the message includes `variables.reason` of the summary) |
 | 409 | `codec-conflict` | `POST api/can-codecs/register`: an incoming definition can match the same bus and row as an existing or intra-file definition (`detail` holds `{conflicts: [{network, existing_id, existing_file, existing_definition, incoming_file, incoming_definition, reason}]}`) |
+| 409 | `run-active` | `POST api/runs/<run_id>/can/exports`: the target run is still active; stop or finish the run before exporting its saved `.canlog` (`detail` holds `{run_id}`) |
 | 413 | `too-large` | The body exceeds 64 KiB (of `api/check` and `POST api/config`: 6 MiB + 64 KiB; of `POST api/can-codecs/register`: 8 MiB body / 4 MiB definition text) |
 | 413 | `text-too-large` | `api/check`, `POST api/config`: `text` exceeds 1 MiB as UTF-8 |
 | 413 | `config-too-large` | `api/config`: the file exceeds 1 MiB |
 | 415 | `unsupported-media-type` | There is a body, but not `Content-Type: application/json` |
 | 422 | `config-unreadable` | `api/config`: the file is not UTF-8 text (a NUL byte, bytes that are not UTF-8) or cannot be read (also `text` of `api/check` and `api/describe`: cannot be read). `POST api/config`: the launcher cannot read the text as a configuration (`detail` holds `{result, commands, findings}`), or the text has no `vehicle_sil_simulation` in its first 4096 bytes. Example: `error-config-unreadable.json` |
 | 422 | `invalid-codec` | `POST api/can-codecs/register`: YAML, DBC, or canonical JSON definition is malformed, unreadable, or uses an unsupported feature such as DBC multiplexing (`detail` includes `reason`, e.g. `"multiplexing-unsupported"`, `filename`, `message_name`, `signal_name`, `line`) |
+| 422 | `export-format-error` | `POST api/runs/<run_id>/can/exports`: a frame cannot be represented in the target export format under `on_unsupported: "error"` (e.g. negative timestamp or CAN FD RTR); any staging file is deleted so no partial export is downloadable (`detail` holds `{run_id, format}`) |
 | 500 | `internal` | A server bug (no example; if it happens, look at stderr) |
 | 502 | `launcher-start` | The launcher cannot be started |
 | 502 | `launcher-output` | `check --json` did not write a check result, or `connections --json` no list |
@@ -763,6 +765,18 @@ The two J1939 reconstruction endpoints (`GET api/runs/<run_id>/can/j1939/message
 | `GET api/runs/<run_id>/can/latest` | Optional `max_keys` (`1..65536`, default `4096`) | `{retention, entries, overflow}` (`entries[]`: `{latest, prev_data, prev_dlc, count, last_interval_ms, last_at_ms}` in first-seen `(network, extended, id)` order; `overflow` counts frames skipped from untracked IDs once `max_keys` is reached while tracked IDs continue updating) |
 | `GET api/runs/<run_id>/can/j1939/messages` | Optional `network`, `pgn`, `pgn_prefix`, `sa`, `da`, `da_kind` (`specific`\|`global`\|`none`), `transport` (`single`\|`bam`\|`rts_cts`), `status` (`complete`\|`in_progress`\|`incomplete`\|`aborted_by_sender`\|`aborted_by_receiver`\|`timed_out`\|`replaced`\|`lost`\|`refused`\|`evicted`\|`orphan`), `from_ns`/`from_ms`, `to_ns`/`to_ms`, `direction` (`forward`\|`backward`), `after_at_ns`/`after_seq`, `before_at_ns`/`before_seq`, `limit` (`0..2000`, default `500`), `scan_limit_chunks` (`1..256`, default `64`) | `{retention, networks, items, has_more, scan_limited, cursor_at_ns, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted, skipped_non_j1939_frames}` (`items[]` in strictly ascending `(at_ns, first_seq)` order; non-complete rows always carry empty `data` and `length: 0`) |
 | `GET api/runs/<run_id>/can/j1939/messages/<seq>` | None (`seq` = 1-based canonical `first_seq`) | `{retention, networks, found, evicted, partial_frames_evicted, message, frames}` (`frames[]`: `{frame, role, tp_seq, retransmit, conflicting, bad_packet, from_responder, direction}` in chronological recorded order) |
+
+### Saved CAN log ASC export (`api/runs/<run_id>/can/exports`)
+
+Completed runs with an ownership-verified `.canlog` sidecar can be exported to Vector ASC (`.asc`) in two phases so clients receive the finalized count, source-gap, and conversion-loss report before streaming the file with exact `Content-Length` (preventing mid-stream silent truncation and large browser memory buffering):
+
+| Endpoint | Request | Response |
+|---|---|---|
+| `POST api/runs/<run_id>/can/exports` | Optional JSON body (`CanExportCreateRequest`): `{format?: "asc", networks?, can_ids?, extended?, rtr?, fd?, pgns?, sas?, das?, da_kind?, from_ns?, to_ns?, from_ms?, to_ms?, on_unsupported?: "error" \| "skip"}` | `{instance, run_id, export_id, filename, size_bytes, api_download_path, download_url, scope, report}` (`report` mirrors `ExportReport.to_dict()` without `source_path` or `output_path`) |
+| `GET api/runs/<run_id>/can/exports/<export_id>` | Bearer-authenticated download | `text/plain; charset=utf-8` streamed via `FileResponse` with exact `Content-Length`, `Content-Disposition: attachment; filename="<safe>.asc"`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff` |
+| `GET can-exports/<ticket>/<filename>` | Capability URL (no bearer header; checked by Host/Origin guard, constant-time ticket match, and exact safe ASCII filename match) | Same `FileResponse` attachment headers for native `<a download>` browser streaming |
+
+- **Refusals and staging bounds**: active runs return `409 run-active`; inline timelines or runs without `.canlog` return `400 unsupported` (`detail.reason`: `"inline-timeline"` or `"no-can-log"`); unknown runs or expired/evicted exports return `404 not-found`; mutually exclusive `from_ns`/`from_ms` or inverted bounds return `400 invalid-field`; unrepresentable frames under `on_unsupported: "error"` return `422 export-format-error` and delete any staging file immediately. Staged exports are held in a bounded temporary store (up to 8 entries, 512 MiB total, 120 s TTL, LRU eviction) and unlinked on server shutdown.
 
 ### Standalone external CAN monitor (`api/can-monitor`)
 

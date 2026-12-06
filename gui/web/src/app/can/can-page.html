@@ -90,6 +90,18 @@
             <span class="pill codec-count-pill" lang="en">{{ codecs().length }}</span>
           }
         </button>
+        <button
+          type="button"
+          class="tool-btn"
+          data-testid="can-export-toggle"
+          [disabled]="exportableRunId() === null"
+          [title]="exportDisabledReason() ?? ''"
+          [attr.aria-pressed]="exportPanelOpen()"
+          (click)="toggleExportPanel()"
+          i18n="@@canExportToggleBtn"
+        >
+          ASC エクスポート
+        </button>
         @if (isReplay()) {
           <button
             type="button"
@@ -218,6 +230,24 @@
       [invalidDetail]="codecInvalidDetail()"
       (register)="registerCodec($event)"
       (unregister)="unregisterCodec($event)"
+    />
+  }
+
+  @if (exportPanelOpen() && exportableRunId(); as exportRunId) {
+    <app-can-export-panel
+      [runId]="exportRunId"
+      [recordingTitle]="exportRecordingTitle()"
+      [availableBuses]="availableBuses()"
+      [currentBusFilter]="busFilter()"
+      [mode]="mode()"
+      [hasActiveJ1939Filters]="hasActiveJ1939Filters()"
+      [hasActiveRawNonBusFilters]="hasActiveRawNonBusFilters()"
+      [visibleTimeSpanMs]="activeTimeSpanMs()"
+      [busy]="exportBusy()"
+      [result]="exportResult()"
+      [error]="exportError()"
+      (exportRequest)="runCanExport($event)"
+      (closePanel)="closeExportPanel()"
     />
   }
 

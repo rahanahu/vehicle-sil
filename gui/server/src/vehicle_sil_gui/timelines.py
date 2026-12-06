@@ -358,6 +358,58 @@ class Timelines:
             spec = self._can_logs.get(str(run_id))
             return spec.path if spec is not None and spec.path.is_file() else None
 
+    def open_verified_can_log(self, run_id: str) -> tuple[CanLogReader, str] | None:
+        """Open a fresh, ownership-verified pinned ``CanLogReader`` and safe filename stem for ``run_id``.
+
+        Intended for long-running streaming exports off the event loop (via ``asyncio.to_thread``) so
+        exports neither hold ``_ReaderEntry.lock`` (which would block interactive ``/can/frames``
+        queries) nor break if ``Timelines`` evicts the run while export is in flight.
+        Caller owns closing the returned ``CanLogReader``.
+        Returns ``None`` when ``run_id`` has no declared ``can_log`` ownership (or was evicted).
+        Raises ``CanLogError`` if a declared sidecar is missing, corrupted, or fails contract verification.
+        """
+        key = str(run_id)
+        with self._lock:
+            if self._closed:
+                return None
+            spec = self._can_logs.get(key)
+            if spec is None:
+                return None
+            ready_entry = self.ready.get(key)
+            served_name = ready_entry[1] if ready_entry is not None else key
+
+        stem = served_name
+        if stem.lower().endswith(".timeline.json"):
+            stem = stem[:-14]
+        elif stem.lower().endswith(".json"):
+            stem = stem[:-5]
+        stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem).strip("._-") or "can-export"
+
+        from vehicle_sil_control.can_log import CanLogError, CanLogReader, verify_can_log_contract
+
+        try:
+            reader = CanLogReader(spec.path)
+        except CanLogError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                with self._lock:
+                    if self._closed or self._can_logs.get(key) is not spec:
+                        return None
+                raise CanLogError(
+                    f"missing sibling CAN log sidecar {spec.path}: "
+                    f"timeline declares can_log metadata but the sidecar file does not exist"
+                ) from exc.__cause__
+            if type(exc.__cause__).__name__ == "NativeCanLogUnavailableError":
+                raise
+            raise CanLogError(
+                f"incomplete or corrupted CAN log sidecar {spec.path}: {exc}"
+            ) from exc
+        try:
+            verify_can_log_contract(reader, spec.contract)
+        except BaseException:
+            reader.close()
+            raise
+        return reader, stem
+
     def query_can_log(
         self,
         run_id: str,

@@ -13,6 +13,7 @@ from .base import (
     ContractModel,
     DEFAULT_WRITES_PER_REQUEST,
     ExactLiteral1,
+    FiniteNumber,
     LatePolicy,
     NonEmptyStr,
     NonEmptyUtf8Str,
@@ -386,3 +387,79 @@ CanCodecDecodeRequest = Annotated[
     Field(discriminator="kind"),
 ]
 CAN_CODEC_DECODE_REQUEST_ADAPTER: TypeAdapter[CanCodecDecodeRequest] = TypeAdapter(CanCodecDecodeRequest)
+
+
+# ------------------------------------------------------------ CAN export requests
+
+
+CanExportFormat = Literal["asc"]
+CanExportOnUnsupported = Literal["error", "skip"]
+CanExportDaKind = Literal["specific", "global", "none"]
+
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_NS_PER_MS = 1_000_000
+
+
+def _resolve_export_bound_ns(
+    *,
+    ns_val: int | None,
+    ms_val: int | float | None,
+    ns_name: str,
+    ms_name: str,
+) -> int | None:
+    if ns_val is not None and ms_val is not None:
+        raise ValueError(f"cannot specify both {ns_name} and {ms_name}")
+    if ns_val is not None:
+        if not (_INT64_MIN <= ns_val <= _INT64_MAX):
+            raise ValueError(f"{ns_name} is out of int64 range")
+        return ns_val
+    if ms_val is not None:
+        if isinstance(ms_val, int):
+            scaled = ms_val * _NS_PER_MS
+        else:
+            raw = ms_val * _NS_PER_MS
+            try:
+                scaled = int(round(raw))
+            except (OverflowError, ValueError) as exc:
+                raise ValueError(f"{ms_name} is out of range") from exc
+        if not (_INT64_MIN <= scaled <= _INT64_MAX):
+            raise ValueError(f"{ms_name} is out of int64 range")
+        return scaled
+    return None
+
+
+class CanExportCreateRequest(ContractModel):
+    format: Annotated[CanExportFormat, OmitOnly] = "asc"
+    networks: Annotated[list[NonEmptyStr] | None, OmitOnly] = None
+    can_ids: Annotated[list[CanId] | None, OmitOnly] = None
+    extended: Annotated[StrictBool | None, OmitOnly] = None
+    rtr: Annotated[StrictBool | None, OmitOnly] = None
+    fd: Annotated[StrictBool | None, OmitOnly] = None
+    pgns: Annotated[list[Annotated[StrictInt, Field(ge=0, le=0x3FFFF)]] | None, OmitOnly] = None
+    sas: Annotated[list[Annotated[StrictInt, Field(ge=0, le=0xFF)]] | None, OmitOnly] = None
+    das: Annotated[list[Annotated[StrictInt, Field(ge=0, le=0xFF)]] | None, OmitOnly] = None
+    da_kind: Annotated[CanExportDaKind | None, OmitOnly] = None
+    from_ns: Annotated[StrictInt | None, OmitOnly] = None
+    to_ns: Annotated[StrictInt | None, OmitOnly] = None
+    from_ms: Annotated[FiniteNumber | None, OmitOnly] = None
+    to_ms: Annotated[FiniteNumber | None, OmitOnly] = None
+    on_unsupported: Annotated[CanExportOnUnsupported, OmitOnly] = "error"
+
+    @model_validator(mode="after")
+    def _check_time_bounds(self) -> CanExportCreateRequest:
+        eff_from = _resolve_export_bound_ns(
+            ns_val=self.from_ns,
+            ms_val=self.from_ms,
+            ns_name="from_ns",
+            ms_name="from_ms",
+        )
+        eff_to = _resolve_export_bound_ns(
+            ns_val=self.to_ns,
+            ms_val=self.to_ms,
+            ns_name="to_ns",
+            ms_name="to_ms",
+        )
+        if eff_from is not None and eff_to is not None and eff_from > eff_to:
+            raise ValueError(f"from_ns ({eff_from}) must be <= to_ns ({eff_to})")
+        return self

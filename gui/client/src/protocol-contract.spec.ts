@@ -7,6 +7,7 @@ import {
   readCanCodecRegisterResponse,
   readCanCodecUnregisterResponse,
   readCanCodecsListResponse,
+  readCanExportCreateResponse,
   readCanFramesQuery,
   readCanJ1939MessageDetail,
   readCanJ1939Messages,
@@ -320,7 +321,7 @@ function validateAgainstSchema(
 }
 
 describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client builders and readers', () => {
-  it('covers all 30 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
+  it('covers all 32 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
     const { openapi } = await protocolSchemas(protocolDir());
     expect(openapi['openapi']).toBe('3.1.0');
     const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
@@ -349,6 +350,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ['get', '/api/runs/{run_id}/can/latest'],
       ['get', '/api/runs/{run_id}/can/j1939/messages'],
       ['get', '/api/runs/{run_id}/can/j1939/messages/{seq}'],
+      ['post', '/api/runs/{run_id}/can/exports'],
+      ['get', '/api/runs/{run_id}/can/exports/{export_id}'],
       ['get', '/api/can-monitor'],
       ['post', '/api/can-monitor'],
       ['post', '/api/can-monitor/stop'],
@@ -600,6 +603,89 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           writes: {},
         }).length,
       ).toBeGreaterThan(0);
+
+      // Validate CAN ASC export request & response against OpenAPI 3.1 + client reader
+      const exportReq = {
+        format: 'asc',
+        networks: ['CAN_A'],
+        from_ms: 1.5,
+        to_ms: 10.0,
+        on_unsupported: 'skip',
+      };
+      expect(
+        validateAgainstSchema(openapi, reqSchemaOf('/api/runs/{run_id}/can/exports'), exportReq),
+      ).toEqual([]);
+      expect(
+        validateAgainstSchema(openapi, reqSchemaOf('/api/runs/{run_id}/can/exports'), {
+          format: 'asc',
+          networks: null,
+        }).length,
+      ).toBeGreaterThan(0);
+
+      const exportRespSchema = (
+        paths['/api/runs/{run_id}/can/exports']['post']['responses'] as Record<
+          string,
+          { content: { 'application/json': { schema: JsonSchema } } }
+        >
+      )['200'].content['application/json'].schema;
+      const exportRespSample = {
+        instance: 'inst-1',
+        run_id: 'inst-1-1',
+        export_id: 'exp-1',
+        filename: 'run-inst-1-1.asc',
+        size_bytes: 128,
+        api_download_path: 'api/runs/inst-1-1/can/exports/exp-1',
+        download_url: 'can-exports/ticket123/run-inst-1-1.asc',
+        scope: {
+          format: 'asc',
+          networks: ['CAN_A'],
+          can_ids: null,
+          extended: null,
+          rtr: null,
+          fd: null,
+          pgns: null,
+          sas: null,
+          das: null,
+          da_kind: null,
+          from_ns: 1_500_000,
+          to_ns: 10_000_000,
+          on_unsupported: 'skip',
+        },
+        report: {
+          format: 'asc',
+          execution: {
+            complete: true,
+            matched_frames: 2,
+            written_frames: 2,
+            skipped_frames: 0,
+            first_seq: 1,
+            last_seq: 2,
+            first_at_ns: 2_000_000,
+            last_at_ns: 5_000_000,
+          },
+          source_gaps: {
+            may_have_gaps: false,
+            clean_close: true,
+            requested_evicted: false,
+            matching_networks_have_untimed_drops: false,
+            matching_networks_untimed_dropped: 0,
+            recording_dropped_frames: 0,
+            recording_untimed_dropped: 0,
+            affected_networks: [],
+          },
+          conversion: {
+            has_value_or_frame_loss: false,
+            value_losses: {},
+            skipped_frames: 0,
+            skipped_reasons: {},
+            omitted_source_fields: ['seq'],
+            assumed_target_defaults: ['header_epoch_date'],
+            format_metadata: { channel_map: { '1': 'CAN_A' } },
+          },
+        },
+      };
+      expect(validateAgainstSchema(openapi, exportRespSchema, exportRespSample)).toEqual([]);
+      expect(readCanExportCreateResponse(exportRespSample)).toEqual(exportRespSample);
 
       client.close();
       idleClient.close();

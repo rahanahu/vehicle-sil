@@ -21,6 +21,8 @@ import {
   CanCodecUnregisterRequest,
   CanCodecUnregisterResponse,
   CanCodecsListResponse,
+  CanExportCreateRequest,
+  CanExportCreateResponse,
   CanFramesQueryParams,
   CanFramesQueryResponse,
   CanJ1939MessageDetailResponse,
@@ -49,6 +51,7 @@ import {
   ScenarioList,
   buildCanBucketsQueryPath,
   buildCanCodecsListPath,
+  buildCanExportsPath,
   buildCanFramesQueryPath,
   buildCanJ1939MessageDetailPath,
   buildCanJ1939MessagesPath,
@@ -60,6 +63,7 @@ import {
   readCanCodecRegisterResponse,
   readCanCodecUnregisterResponse,
   readCanCodecsListResponse,
+  readCanExportCreateResponse,
   readCanFramesQuery,
   readCanJ1939MessageDetail,
   readCanJ1939Messages,
@@ -307,6 +311,12 @@ export interface GuiClient {
     request: CanCodecDecodeRequest,
     options?: CanRequestOptions,
   ): Promise<CanCodecDecodeResponse>;
+  /** `POST api/runs/{run_id}/can/exports`: export a completed run's saved `.canlog` to a staged Vector ASC file with report. */
+  createCanExport(
+    runId: string,
+    request?: CanExportCreateRequest,
+    options?: CanRequestOptions,
+  ): Promise<CanExportCreateResponse>;
 }
 
 /**
@@ -853,6 +863,17 @@ export function buildClient(options: ClientOptions): ClientParts {
           ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
         },
         readCanCodecDecodeResponse,
+      ),
+    createCanExport: (runId, body, reqOptions) =>
+      call(
+        {
+          method: 'POST',
+          path: buildCanExportsPath(runId),
+          body: body ?? {},
+          timeoutMs: reqOptions?.timeoutMs ?? longRequestMs(limits.get()),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+        readCanExportCreateResponse,
       ),
     check: (body) =>
       call(

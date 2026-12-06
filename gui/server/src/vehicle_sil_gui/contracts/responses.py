@@ -686,3 +686,82 @@ class CanCodecDecodeResponse(ContractModel):
     expected_length: NonNegInt | None
     reason: StrictStr | None
     signals: list[CanCodecDecodedSignal]
+
+
+# ------------------------------------------------------------ CAN export responses
+
+
+class CanExportScope(ContractModel):
+    format: Literal["asc"]
+    networks: list[NonEmptyStr] | None
+    can_ids: list[CanId] | None
+    extended: StrictBool | None
+    rtr: StrictBool | None
+    fd: StrictBool | None
+    pgns: list[Annotated[StrictInt, Field(ge=0, le=0x3FFFF)]] | None
+    sas: list[Annotated[StrictInt, Field(ge=0, le=0xFF)]] | None
+    das: list[Annotated[StrictInt, Field(ge=0, le=0xFF)]] | None
+    da_kind: Literal["specific", "global", "none"] | None
+    from_ns: StrictInt | None
+    to_ns: StrictInt | None
+    on_unsupported: Literal["error", "skip"]
+
+
+class CanExportExecutionSummary(ContractModel):
+    complete: StrictBool
+    matched_frames: NonNegInt
+    written_frames: NonNegInt
+    skipped_frames: NonNegInt
+    first_seq: PosInt | None
+    last_seq: PosInt | None
+    first_at_ns: StrictInt | None
+    last_at_ns: StrictInt | None
+
+
+class CanExportNetworkGapInfo(ContractModel):
+    network: StrictStr
+    dropped_frames: NonNegInt
+    dropped_from_ns: StrictInt | None
+    dropped_before_ns: StrictInt | None
+    untimed_dropped: NonNegInt
+    evicted_in_scope: StrictBool
+
+
+class CanExportSourceGapSummary(ContractModel):
+    may_have_gaps: StrictBool
+    clean_close: StrictBool
+    requested_evicted: StrictBool
+    matching_networks_have_untimed_drops: StrictBool
+    matching_networks_untimed_dropped: NonNegInt
+    recording_dropped_frames: NonNegInt
+    recording_untimed_dropped: NonNegInt
+    affected_networks: list[CanExportNetworkGapInfo]
+
+
+class CanExportConversionSummary(ContractModel):
+    has_value_or_frame_loss: StrictBool
+    value_losses: dict[NonEmptyStr, NonNegInt]
+    skipped_frames: NonNegInt
+    skipped_reasons: dict[NonEmptyStr, NonNegInt]
+    omitted_source_fields: list[NonEmptyStr]
+    assumed_target_defaults: list[NonEmptyStr]
+    format_metadata: dict[StrictStr, Any]
+
+
+class CanExportReport(ContractModel):
+    format: NonEmptyStr
+    execution: CanExportExecutionSummary
+    source_gaps: CanExportSourceGapSummary
+    conversion: CanExportConversionSummary
+
+
+class CanExportCreateResponse(ContractModel):
+    instance: NonEmptyStr
+    run_id: NonEmptyStr
+    export_id: NonEmptyStr
+    filename: NonEmptyStr
+    size_bytes: NonNegInt
+    api_download_path: NonEmptyStr
+    download_url: NonEmptyStr
+    scope: CanExportScope
+    report: CanExportReport
