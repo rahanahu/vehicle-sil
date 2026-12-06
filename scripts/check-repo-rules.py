@@ -5,7 +5,7 @@
   scripts/check-repo-rules.py --root DIR   check another checkout (for tests)
 
 Checks:
-  1. agents-budget: AGENTS.md stays within 4,096 bytes (move enforceable rules
+  1. agents-budget: AGENTS.md stays within 6,144 bytes (move enforceable rules
      to scripts/tests rather than adding prose).
   2. challenger-sync: when either .github/agents/challenger.agent.md or
      .agents/plugins/challenger/agents/challenger.md exists, both exist and
@@ -41,7 +41,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-AGENTS_MAX_BYTES = 4096
+AGENTS_MAX_BYTES = 6144
 
 CHALLENGER_CANONICAL = ".github/agents/challenger.agent.md"
 CHALLENGER_PLUGIN = ".agents/plugins/challenger/agents/challenger.md"

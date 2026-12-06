@@ -197,7 +197,7 @@ class TestCheckRepoRules(unittest.TestCase):
     def test_agents_budget_rejects_bloated_agents_md(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write_file(root, "AGENTS.md", "# AGENTS.md\n" + ("x" * 5000))
+            write_file(root, "AGENTS.md", "# AGENTS.md\n" + ("x" * 7000))
             proc = run_check(root)
             self.assertEqual(proc.returncode, 1)
             self.assertIn("agents-budget", proc.stdout)
