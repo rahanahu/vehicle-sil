@@ -162,6 +162,7 @@ if(VEHICLE_SIL_BUILD_EXAMPLES)
           schema/simulation.schema.json
           schema/scenario.schema.json
           schema/scenario-template.schema.json
+          schema/codec.schema.json
           schema/run-request.schema.json
           gui/protocol/dashboard.schema.json)
     configure_file(${_schema} ${CMAKE_CURRENT_BINARY_DIR}/${_schema} COPYONLY)

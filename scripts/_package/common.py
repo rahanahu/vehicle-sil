@@ -59,6 +59,7 @@ PROTOCOL_SPECS = (
 ARCHIVE_SCHEMAS: dict[str, Path] = {
     "schema/dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
     "schema/project.schema.json": ROOT / "schema" / "project.schema.json",
+    "schema/codec.schema.json": ROOT / "schema" / "codec.schema.json",
     "schema/simulation.schema.json": ROOT / "schema" / "simulation.schema.json",
     "schema/scenario.schema.json": ROOT / "schema" / "scenario.schema.json",
     "schema/scenario-template.schema.json": ROOT / "schema" / "scenario-template.schema.json",
@@ -74,6 +75,7 @@ TEMPLATE_SCHEMAS: dict[str, Path] = {
     "run-request.schema.json": ROOT / "schema" / "run-request.schema.json",
     "dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
     "project.schema.json": ROOT / "schema" / "project.schema.json",
+    "codec.schema.json": ROOT / "schema" / "codec.schema.json",
 }
 # Official user-facing agent skills (canonical source: skills/<name>/, kept outside .agents/skills/
 # so agents developing vehicle-sil itself do not auto-load end-user skills).

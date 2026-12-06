@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Generates typed J1939 message types (a C++ header) from a YAML definition.
+"""Generates typed J1939 message types (a C++ header) from a YAML definition (`vehicle_sil_codec: 1`).
 
 Usage: j1939_codegen.py <definition.yaml> -o <header.hpp>
 
@@ -8,19 +8,18 @@ The format is described in docs/j1939-codec.md. The header includes only
 vehicle_sil/j1939/codec.hpp. Needs Python 3.11+ and PyYAML.
 """
 
+from __future__ import annotations
+
 import argparse
+from fractions import Fraction
+import importlib.util
 import math
 import os
+from pathlib import Path
 import re
 import sys
-from fractions import Fraction
 
-try:
-    import yaml
-except ImportError:  # pragma: no cover - reported to the build
-    sys.stderr.write("j1939_codegen: PyYAML is required (pip install pyyaml)\n")
-    sys.exit(2)
-
+FORMAT = 1
 MAX_LENGTH = 1785  # the longest message of the transport protocol
 
 CPP_KEYWORDS = set("""
@@ -52,68 +51,51 @@ class DefinitionError(Exception):
     pass
 
 
-# ---------------------------------------------------------------------------
-# YAML: "on", "off", "yes" and "no" stay strings (YAML 1.1 would make them booleans, which breaks
-# enumerator names); integers are decimal (no leading 0: YAML 1.1 reads 010 as octal 8),
-# hexadecimal (0x) or binary (0b), and 1:10 or 1:30.0 (base 60 in YAML 1.1) is not a number; a key may appear
-# only once in a mapping (a key merged with << may be overridden).
-# ---------------------------------------------------------------------------
-class _Loader(yaml.SafeLoader):
-    pass
+def _load_yaml_contract():
+    """Load `yaml_contract.py` standalone from the repository tree (CMake/FetchContent safe) or installed SDK."""
+    local_path = Path(__file__).resolve().parents[2] / "python" / "vehicle_sil_control" / "yaml_contract.py"
+    if local_path.is_file():
+        mod_name = "_vehicle_sil_codegen_yaml_contract"
+        cached = sys.modules.get(mod_name)
+        if cached is not None:
+            return cached
+        spec = importlib.util.spec_from_file_location(mod_name, local_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+    from vehicle_sil_control import yaml_contract as mod  # type: ignore[import-not-found]
+    return mod
 
 
-_Loader.yaml_implicit_resolvers = {
-    first: [(tag, regexp) for tag, regexp in resolvers
-            if tag not in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:int", "tag:yaml.org,2002:float")]
-    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
-_Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
-                              list("tTfF"))
-_INTEGER = re.compile(r"^(?:[-+]?(?:0|[1-9][0-9_]*)|0x[0-9a-fA-F][0-9a-fA-F_]*|0b[01][01_]*)$")
-_Loader.add_implicit_resolver("tag:yaml.org,2002:int", _INTEGER, list("-+0123456789"))
-# The floats of YAML 1.1 without the base 60 form.
-_FLOAT = re.compile(r"""^(?:[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+][0-9]+)?
-                    |\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?
-                    |[-+]?\.(?:inf|Inf|INF)
-                    |\.(?:nan|NaN|NAN))$""", re.X)
-_Loader.add_implicit_resolver("tag:yaml.org,2002:float", _FLOAT, list("-+0123456789."))
-
-
-def _mapping(loader, node):
-    own = {id(key_node) for key_node, _ in node.value if key_node.tag != "tag:yaml.org,2002:merge"}
-    loader.flatten_mapping(node)
-    result = {}
-    written = set()  # keys written in this mapping itself (not merged)
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=True)
-        mine = id(key_node) in own
-        if key in result and (key in written or not mine):
-            raise DefinitionError("line %d: duplicate key '%s'" % (key_node.start_mark.line + 1, key))
-        result[key] = loader.construct_object(value_node, deep=True)
-        if mine:
-            written.add(key)
-    return result
-
-
-_Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
+_yc = _load_yaml_contract()
 
 
 # ---------------------------------------------------------------------------
-# Checks
+# Checks (operating directly on YamlNode to preserve exact raw lexemes and types)
 # ---------------------------------------------------------------------------
-def fail(where, text):
-    raise DefinitionError("%s: %s" % (where, text))
+def fail(where, text_):
+    raise DefinitionError("%s: %s" % (where, text_))
 
 
-def check_keys(where, mapping, required, optional):
-    if not isinstance(mapping, dict):
+def omit_null(where, node, key, expected):
+    if node.kind == "null":
+        fail(where, "expected %s, found null; omit '%s' instead of setting it to null" % (expected, key))
+
+
+def check_keys(where, node, required, optional):
+    if node.kind != "mapping":
         fail(where, "expected a mapping")
+    mapping = node.value
     for key in required:
         if key not in mapping:
             fail(where, "'%s' is missing" % key)
+    allowed = set(required) | set(optional)
     for key in mapping:
-        if key not in required and key not in optional:
+        if key not in allowed:
             fail(where, "unknown key '%s'" % key)
+    return mapping
 
 
 def identifier(where, value):
@@ -126,12 +108,28 @@ def identifier(where, value):
     return value
 
 
-def integer(where, value, low, high):
-    if isinstance(value, bool) or not isinstance(value, int):
-        fail(where, "expected an integer, got %r" % (value,))
-    if not low <= value <= high:
-        fail(where, "%d is outside %d .. %d" % (value, low, high))
-    return value
+def identifier_node(where, node):
+    if node.kind != "string":
+        fail(where, "'%s' is not a C++ identifier" % (node.to_python(),))
+    return identifier(where, node.value)
+
+
+def integer(where, node, low, high, optional_key=None):
+    if optional_key is not None:
+        omit_null(where, node, optional_key, "an integer")
+    if node.kind != "int":
+        fail(where, "expected an integer, got %r" % (node.to_python(),))
+    if not low <= node.value <= high:
+        fail(where, "%d is outside %d .. %d" % (node.value, low, high))
+    return node.value
+
+
+def boolean(where, node, optional_key=None):
+    if optional_key is not None:
+        omit_null(where, node, optional_key, "true or false")
+    if node.kind != "bool":
+        fail(where, "expected true or false")
+    return node.value
 
 
 def fits_double(where, value, text_):
@@ -144,30 +142,25 @@ def fits_double(where, value, text_):
     return value
 
 
-def number(where, value):
-    """An exact number: an int, a float, or a string such as '1/8' or '1e-3'."""
-    if isinstance(value, bool):
-        fail(where, "expected a number, got %r" % (value,))
-    if isinstance(value, int):
-        return fits_double(where, Fraction(value), value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            fail(where, "expected a finite number")
-        return Fraction(repr(value))
-    if isinstance(value, str):
-        try:
-            result = Fraction(value.strip())
-        except (ValueError, ZeroDivisionError):
-            result = None
-        if result is not None:
-            return fits_double(where, result, value)
-    fail(where, "expected a number, got %r" % (value,))
+def number(where, node, optional_key=None):
+    """An exact finite rational from an int, real (using raw decimal lexeme), or strict decimal/fraction string."""
+    if optional_key is not None:
+        omit_null(where, node, optional_key, "a number")
+    try:
+        result = _yc.parse_exact_rational(node)
+    except _yc.YamlContractError as exc:
+        if exc.code == "yaml-number-range":
+            fail(where, "%s does not fit in a double" % node.raw)
+        fail(where, "expected a number, got %r" % (node.to_python(),))
+    return fits_double(where, result, node.raw)
 
 
-def text(where, value):
-    if not isinstance(value, str):
-        fail(where, "expected a string, got %r" % (value,))
-    return value
+def text(where, node, optional_key=None):
+    if optional_key is not None:
+        omit_null(where, node, optional_key, "a string")
+    if node.kind != "string":
+        fail(where, "expected a string, got %r" % (node.to_python(),))
+    return node.value
 
 
 def positions(layout):
@@ -185,113 +178,127 @@ def positions(layout):
 
 # ---------------------------------------------------------------------------
 # Special values and their profiles
-#
-# A profile is a list of rules; a rule has an optional `when` (length: a number or a list, signed:
-# true/false) and `values` (name: value, [first, last] or {range|value, send}). The first rule
-# that matches the signal gives its special values. Values are raw values: a negative number for a
-# signed signal, or its bit pattern (0xFF is -1 in 8 signed bits).
 # ---------------------------------------------------------------------------
 SPECIAL_NAME = re.compile(r"[a-z_][a-z0-9_]*")
 BUILTIN_NONE = "none"
 
 
+class Rule:
+    def __init__(self, lengths=None, signed=None, values=None):
+        self.lengths = lengths
+        self.signed = signed
+        self.values = values if values is not None else {}
+
+
 def _j1939_bytes_rule(length):
     rest = length - 8
     low = (1 << rest) - 1
-    return {"when": {"length": length, "signed": False},
-            "values": {"parameter_specific": [0xFB << rest, (0xFB << rest) | low],
-                       "reserved": [0xFC << rest, (0xFD << rest) | low],
-                       "error": [0xFE << rest, (0xFE << rest) | low],
-                       "not_available": {"range": [0xFF << rest, (1 << length) - 1], "send": (1 << length) - 1}}}
+    return Rule(
+        lengths={length},
+        signed=False,
+        values={
+            "parameter_specific": (0xFB << rest, (0xFB << rest) | low, None),
+            "reserved": (0xFC << rest, (0xFD << rest) | low, None),
+            "error": (0xFE << rest, (0xFE << rest) | low, None),
+            "not_available": (0xFF << rest, (1 << length) - 1, (1 << length) - 1),
+        },
+    )
 
 
-# The built-in j1939 profile: the widely published values only, not checked against the standard
-# (docs/j1939-codec.md). A definition file may replace it with its own `j1939` profile.
 BUILTIN_PROFILES = {
-    "j1939": [_j1939_bytes_rule(8), _j1939_bytes_rule(16), _j1939_bytes_rule(32),
-              {"when": {"length": 2, "signed": False}, "values": {"error": 2, "not_available": 3}}],
+    "j1939": [
+        _j1939_bytes_rule(8),
+        _j1939_bytes_rule(16),
+        _j1939_bytes_rule(32),
+        Rule(lengths={2}, signed=False, values={"error": (2, 2, None), "not_available": (3, 3, None)}),
+    ],
 }
 
 
-class Rule:
-    pass
-
-
-def parse_special_values(where, values):
+def parse_special_values(where, node, optional_key=None):
     """name -> (first, last, send or None) as written (not yet fitted to a signal)."""
-    if not isinstance(values, dict):
+    if optional_key is not None:
+        omit_null(where, node, optional_key, "a mapping of names to values")
+    if node.kind != "mapping":
         fail(where, "expected a mapping of names to values")
     result = {}
-    for name, value in values.items():
-        if not isinstance(name, str) or not SPECIAL_NAME.fullmatch(name):
+    for name, val_node in node.value.items():
+        if not SPECIAL_NAME.fullmatch(name):
             fail(where, "'%s' is not a special value name (lowercase letters, digits, _)" % (name,))
         w = "%s.%s" % (where, name)
         send = None
-        if isinstance(value, dict):
-            check_keys(w, value, [], ["value", "range", "send"])
-            if ("value" in value) == ("range" in value):
+        if val_node.kind == "mapping":
+            val_map = check_keys(w, val_node, [], ["value", "range", "send"])
+            if ("value" in val_map) == ("range" in val_map):
                 fail(w, "give either 'value' or 'range'")
-            if "send" in value:
-                send = integer(w + ".send", value["send"], -(1 << 64), (1 << 64) - 1)
-            value = value.get("value", value.get("range"))
-        if isinstance(value, list):
-            if len(value) != 2:
+            if "send" in val_map:
+                send = integer(w + ".send", val_map["send"], -(1 << 64), (1 << 64) - 1, optional_key="send")
+            val_node = val_map["value"] if "value" in val_map else val_map["range"]
+        if val_node.kind == "sequence":
+            if len(val_node.value) != 2:
                 fail(w, "expected a value or [first, last]")
-            first = integer(w, value[0], -(1 << 64), (1 << 64) - 1)
-            last = integer(w, value[1], -(1 << 64), (1 << 64) - 1)
+            first = integer(w, val_node.value[0], -(1 << 64), (1 << 64) - 1)
+            last = integer(w, val_node.value[1], -(1 << 64), (1 << 64) - 1)
         else:
-            first = last = integer(w, value, -(1 << 64), (1 << 64) - 1)
+            first = last = integer(w, val_node, -(1 << 64), (1 << 64) - 1)
         result[name] = (first, last, send)
     return result
 
 
-def parse_profile(where, profile):
-    rules_in = profile if isinstance(profile, list) else [profile]
+def parse_profile(where, node):
+    is_seq = node.kind == "sequence"
+    rules_in = node.value if is_seq else [node]
     rules = []
-    for i, r in enumerate(rules_in):
-        w = "%s[%d]" % (where, i) if isinstance(profile, list) else where
-        check_keys(w, r, ["values"], ["when"])
+    for i, r_node in enumerate(rules_in):
+        w = "%s[%d]" % (where, i) if is_seq else where
+        r_map = check_keys(w, r_node, ["values"], ["when"])
         rule = Rule()
-        rule.lengths = None
-        rule.signed = None
-        when = r.get("when") or {}
-        check_keys(w + ".when", when, [], ["length", "signed"])
-        if "length" in when:
-            lengths = when["length"] if isinstance(when["length"], list) else [when["length"]]
-            if not lengths:
-                fail(w + ".when.length", "give at least one length")
-            rule.lengths = {integer(w + ".when.length", n, 1, 64) for n in lengths}
-        if "signed" in when:
-            if not isinstance(when["signed"], bool):
-                fail(w + ".when.signed", "expected true or false")
-            rule.signed = when["signed"]
-        rule.values = parse_special_values(w + ".values", r["values"] or {})
+        if "when" in r_map:
+            omit_null(w + ".when", r_map["when"], "when", "a mapping")
+            when_map = check_keys(w + ".when", r_map["when"], [], ["length", "signed"])
+            if "length" in when_map:
+                ln_node = when_map["length"]
+                omit_null(w + ".when.length", ln_node, "length", "an integer or list of integers")
+                lengths = ln_node.value if ln_node.kind == "sequence" else [ln_node]
+                if not lengths:
+                    fail(w + ".when.length", "give at least one length")
+                rule.lengths = {integer(w + ".when.length", n, 1, 64) for n in lengths}
+            if "signed" in when_map:
+                rule.signed = boolean(w + ".when.signed", when_map["signed"], optional_key="signed")
+        rule.values = parse_special_values(w + ".values", r_map["values"])
         rules.append(rule)
     return rules
 
 
 def parse_profiles(where, document):
     """The profiles (built-in and the file's) and the names the file defines itself."""
-    profiles = {name: parse_profile("built-in profile %s" % name, rules) for name, rules in BUILTIN_PROFILES.items()}
-    defined = document.get("indicator_profiles") or {}
-    if not isinstance(defined, dict):
+    profiles = {name: list(rules) for name, rules in BUILTIN_PROFILES.items()}
+    if "indicator_profiles" not in document:
+        return profiles, set()
+    defined_node = document["indicator_profiles"]
+    omit_null(where + ".indicator_profiles", defined_node, "indicator_profiles", "a mapping of names to profiles")
+    if defined_node.kind != "mapping":
         fail(where + ".indicator_profiles", "expected a mapping of names to profiles")
-    for name, profile in defined.items():
+    defined_names = set()
+    for name, profile_node in defined_node.value.items():
         w = "%s.indicator_profiles.%s" % (where, name)
         identifier(w, name)
         if name == BUILTIN_NONE:
             fail(w, "'none' cannot be redefined")
-        profiles[name] = parse_profile(w, profile)  # a file's own j1939 replaces the built-in one
-    return profiles, set(defined)
+        profiles[name] = parse_profile(w, profile_node)
+        defined_names.add(name)
+    return profiles, defined_names
 
 
-def profile_name(where, value, profiles):
-    if not isinstance(value, str):
-        fail(where, "expected a profile name, got %r" % (value,))
-    if value != BUILTIN_NONE and value not in profiles:
+def profile_name(where, node, profiles, optional_key=None):
+    if optional_key is not None:
+        omit_null(where, node, optional_key, "a profile name")
+    if node.kind != "string":
+        fail(where, "expected a profile name, got %r" % (node.to_python(),))
+    if node.value != BUILTIN_NONE and node.value not in profiles:
         known = ", ".join(sorted(list(profiles) + [BUILTIN_NONE]))
-        fail(where, "unknown profile '%s' (known: %s)" % (value, known))
-    return value
+        fail(where, "unknown profile '%s' (known: %s)" % (node.value, known))
+    return node.value
 
 
 def raw_value(where, value, length, signed):
@@ -301,7 +308,7 @@ def raw_value(where, value, length, signed):
         if low <= value <= high:
             return value
         if high < value <= (1 << length) - 1:
-            return value - (1 << length)  # the bit pattern of a negative value
+            return value - (1 << length)
         fail(where, "%d does not fit in a %d-bit signed signal" % (value, length))
     if not 0 <= value <= (1 << length) - 1:
         fail(where, "%d does not fit in a %d-bit unsigned signal" % (value, length))
@@ -309,8 +316,6 @@ def raw_value(where, value, length, signed):
 
 
 def fit_special_values(where, values, length, signed, source):
-    """[(name, first, last, send)] as raw values of the signal, checked. `source` tells where the
-    values come from (for the messages)."""
     result = []
     for name, (first, last, send) in values.items():
         w = "%s: special value '%s' (%s)" % (where, name, source)
@@ -341,17 +346,13 @@ def matching_rule(rules, length, signed):
 
 
 def hex_raw(value, length):
-    """A raw value for a message: hexadecimal, and a negative one also in decimal (its bit pattern
-    in parentheses), so that a signed range does not look reversed."""
     pattern = "0x%X" % (value & ((1 << length) - 1))
     return "%d (%s)" % (value, pattern) if value < 0 else pattern
 
 
 def without_special_values(where, low, high, specials, source, length):
-    """Narrows the valid range low .. high so that it holds no special value: the special values may
-    sit at its ends, not inside it."""
     changed = True
-    while changed:  # trims from the ends while one of them is special
+    while changed:
         changed = False
         for _, first, last, _ in specials:
             if low > high or last < low or first > high:
@@ -388,7 +389,7 @@ def pascal(name):
 def parse_layout(where, s, message_bits):
     start = integer(where + ".start_bit", s["start_bit"], 0, message_bits - 1)
     length = integer(where + ".length", s["length"], 1, 64)
-    order = s.get("byte_order", "little")
+    order = text(where + ".byte_order", s["byte_order"], optional_key="byte_order") if "byte_order" in s else "little"
     if order not in ("little", "big"):
         fail(where + ".byte_order", "expected 'little' or 'big'")
     layout = (start, length, order == "big")
@@ -399,24 +400,22 @@ def parse_layout(where, s, message_bits):
 
 
 def special_values_of(where, s, inherited, profiles, length, signed):
-    """(special values, where they come from, whether an inherited profile had a rule for the
-    signal): the signal's own (special_values, not_available, error), or the profile it names, or
-    the inherited profile (message, then file). No merging: the nearest choice replaces the others.
-    `inherited` is (profile name, where it was chosen)."""
     own = {key: s[key] for key in ("special_values", "not_available", "error") if key in s}
     if own:
         if "indicators" in s:
             fail(where, "give either 'indicators' or the signal's own special values")
-        values = parse_special_values(where + ".special_values", own.get("special_values") or {})
+        values = parse_special_values(where + ".special_values", own["special_values"], optional_key="special_values") if "special_values" in own else {}
         for key in ("not_available", "error"):
             if key in own:
                 if key in values:
                     fail(where, "'%s' is given twice" % key)
-                values.update(parse_special_values(where, {key: own[key]}))
+                omit_null(f"{where}.{key}", own[key], key, "an integer, range, or mapping")
+                synth = _yc.YamlNode("mapping", {key: own[key]}, "", False, own[key].line, own[key].column, where)
+                values.update(parse_special_values(where, synth))
         source = "the signal's own"
         return fit_special_values(where, values, length, signed, source), source, False
     if "indicators" in s:
-        name = profile_name(where + ".indicators", s["indicators"], profiles)
+        name = profile_name(where + ".indicators", s["indicators"], profiles, optional_key="indicators")
         explicit, source = True, "profile %s of the signal" % name
     else:
         name, chosen_at = inherited
@@ -426,53 +425,47 @@ def special_values_of(where, s, inherited, profiles, length, signed):
     rule = matching_rule(profiles[name], length, signed)
     if rule is None:
         if explicit:
-            fail(where, "profile '%s' has no rule for a %d-bit %s signal" % (name, length,
-                                                                          "signed" if signed else "unsigned"))
-        return [], source, False  # an inherited profile leaves the signals it has no rule for alone
+            fail(where, "profile '%s' has no rule for a %d-bit %s signal" % (name, length, "signed" if signed else "unsigned"))
+        return [], source, False
     return fit_special_values(where, rule.values, length, signed, source), source, not explicit
 
 
-def parse_signal(where, s, inherited, profiles, message_bits):
-    check_keys(where, s, ["name", "start_bit", "length"],
-               ["byte_order", "signed", "scale", "offset", "min", "max", "unit", "indicators",
-                "special_values", "not_available", "error", "spn", "values", "comment"])
+def parse_signal(where, s_node, inherited, profiles, message_bits):
+    s = check_keys(where, s_node, ["name", "start_bit", "length"],
+                   ["byte_order", "signed", "scale", "offset", "min", "max", "unit", "indicators",
+                    "special_values", "not_available", "error", "spn", "values", "comment"])
     sig = Signal()
-    sig.name = identifier(where + ".name", s["name"])
+    sig.name = identifier_node(where + ".name", s["name"])
     where = "%s (%s)" % (where, sig.name)
     sig.layout, sig.bits = parse_layout(where, s, message_bits)
     length = sig.layout[1]
-    sig.signed = s.get("signed", False)
-    if not isinstance(sig.signed, bool):
-        fail(where + ".signed", "expected true or false")
-    sig.scale = number(where + ".scale", s.get("scale", 1))
-    sig.offset = number(where + ".offset", s.get("offset", 0))
+    sig.signed = boolean(where + ".signed", s["signed"], optional_key="signed") if "signed" in s else False
+    sig.scale = number(where + ".scale", s["scale"], optional_key="scale") if "scale" in s else Fraction(1)
+    sig.offset = number(where + ".offset", s["offset"], optional_key="offset") if "offset" in s else Fraction(0)
     if sig.scale == 0:
         fail(where + ".scale", "must not be 0")
-    sig.unit = text(where + ".unit", s.get("unit", ""))
-    sig.comment = text(where + ".comment", s.get("comment", ""))
-    sig.spn = integer(where + ".spn", s["spn"], 0, (1 << 32) - 1) if "spn" in s else None
+    sig.unit = text(where + ".unit", s["unit"], optional_key="unit") if "unit" in s else ""
+    sig.comment = text(where + ".comment", s["comment"], optional_key="comment") if "comment" in s else ""
+    sig.spn = integer(where + ".spn", s["spn"], 0, (1 << 32) - 1, optional_key="spn") if "spn" in s else None
 
     sig.specials, source, sig.inherited_match = special_values_of(where, s, inherited, profiles, length, sig.signed)
     sig.inherits = not any(key in s for key in ("indicators", "special_values", "not_available", "error"))
 
-    # The valid range of the raw value.
     top = (1 << length) - 1
-    if sig.signed:
-        low, high = -(1 << (length - 1)), (1 << (length - 1)) - 1
-    else:
-        low, high = 0, top
+    low, high = (-(1 << (length - 1)), (1 << (length - 1)) - 1) if sig.signed else (0, top)
     sig.enumerators = None
     if "values" in s:
-        values = s["values"]
-        if not isinstance(values, dict) or not values:
+        val_node = s["values"]
+        omit_null(where + ".values", val_node, "values", "a mapping of names to raw values")
+        if val_node.kind != "mapping" or not val_node.value:
             fail(where + ".values", "expected a mapping of names to raw values")
-        if sig.signed or "scale" in s or "offset" in s or "min" in s or "max" in s or "unit" in s:
+        if sig.signed or any(k in s for k in ("scale", "offset", "min", "max", "unit")):
             fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit")
         sig.enumerators = []
         seen = set()
-        for key, raw in values.items():
+        for key, raw_node in val_node.value.items():
             name = identifier(where + ".values", key)
-            raw = integer("%s.values.%s" % (where, name), raw, 0, top)
+            raw = integer("%s.values.%s" % (where, name), raw_node, 0, top)
             if raw in seen:
                 fail(where + ".values", "raw value %d appears twice" % raw)
             for special, first, last, _ in sig.specials:
@@ -484,14 +477,14 @@ def parse_signal(where, s, inherited, profiles, message_bits):
     else:
         if sig.scale > 0:
             if "min" in s:
-                low = max(low, math.ceil((number(where + ".min", s["min"]) - sig.offset) / sig.scale))
+                low = max(low, math.ceil((number(where + ".min", s["min"], optional_key="min") - sig.offset) / sig.scale))
             if "max" in s:
-                high = min(high, math.floor((number(where + ".max", s["max"]) - sig.offset) / sig.scale))
+                high = min(high, math.floor((number(where + ".max", s["max"], optional_key="max") - sig.offset) / sig.scale))
         else:
             if "min" in s:
-                high = min(high, math.floor((number(where + ".min", s["min"]) - sig.offset) / sig.scale))
+                high = min(high, math.floor((number(where + ".min", s["min"], optional_key="min") - sig.offset) / sig.scale))
             if "max" in s:
-                low = max(low, math.ceil((number(where + ".max", s["max"]) - sig.offset) / sig.scale))
+                low = max(low, math.ceil((number(where + ".max", s["max"], optional_key="max") - sig.offset) / sig.scale))
         if low > high:
             fail(where, "the valid range is empty (min, max, special values)")
         low, high = without_special_values(where, low, high, sig.specials, source, length)
@@ -509,52 +502,51 @@ def parse_pgn(where, m):
         if (pgn >> 8) & 0xFF < 0xF0 and pgn & 0xFF:
             fail(where + ".pgn", "0x%X is a PDU1 group: its low byte must be 0" % pgn)
         return pgn
-    value = m[kind]
+    val_node = m[kind]
     if kind == "proprietary_a":
-        # proprietary_a: {} or {data_page: 1}
-        if value is None:
-            value = {}
-        check_keys(where + ".proprietary_a", value, [], ["data_page"])
-        page = integer(where + ".proprietary_a.data_page", value.get("data_page", 0), 0, 1)
+        if val_node.kind == "null":
+            return 0xEF00
+        pa_map = check_keys(where + ".proprietary_a", val_node, [], ["data_page"])
+        page = integer(where + ".proprietary_a.data_page", pa_map["data_page"], 0, 1, optional_key="data_page") if "data_page" in pa_map else 0
         return (page << 16) | 0xEF00
-    # proprietary_b: <group extension> or {group_extension: n, data_page: 1}
-    if isinstance(value, dict):
-        check_keys(where + ".proprietary_b", value, ["group_extension"], ["data_page"])
-        extension = integer(where + ".proprietary_b.group_extension", value["group_extension"], 0, 255)
-        page = integer(where + ".proprietary_b.data_page", value.get("data_page", 0), 0, 1)
+    if val_node.kind == "mapping":
+        pb_map = check_keys(where + ".proprietary_b", val_node, ["group_extension"], ["data_page"])
+        extension = integer(where + ".proprietary_b.group_extension", pb_map["group_extension"], 0, 255)
+        page = integer(where + ".proprietary_b.data_page", pb_map["data_page"], 0, 1, optional_key="data_page") if "data_page" in pb_map else 0
     else:
-        extension = integer(where + ".proprietary_b", value, 0, 255)
+        extension = integer(where + ".proprietary_b", val_node, 0, 255)
         page = 0
     return (page << 16) | 0xFF00 | extension
 
 
-def parse_fill(where, value, length):
-    """One byte for every byte, or the message's bytes: a tuple of `length` bytes."""
-    if isinstance(value, list):
-        if len(value) != length:
-            fail(where, "a list of %d bytes (the message's length), got %d" % (length, len(value)))
-        return tuple(integer(where, b, 0, 255) for b in value)
-    return (integer(where, value, 0, 255),) * length
+def parse_fill(where, node, length):
+    omit_null(where, node, "fill", "a byte integer or list of bytes")
+    if node.kind == "sequence":
+        if len(node.value) != length:
+            fail(where, "a list of %d bytes (the message's length), got %d" % (length, len(node.value)))
+        return tuple(integer(where, b, 0, 255) for b in node.value)
+    return (integer(where, node, 0, 255),) * length
 
 
-def parse_message(where, m, defaults, profiles, defined):
-    check_keys(where, m, ["name"], ["pgn", "proprietary_a", "proprietary_b", "priority", "length", "fill",
-                                    "indicators", "selector", "signals", "comment"])
+def parse_message(where, m_node, defaults, profiles, defined):
+    m = check_keys(where, m_node, ["name"], ["pgn", "proprietary_a", "proprietary_b", "priority", "length", "fill",
+                                             "indicators", "selector", "signals", "comment"])
     msg = Message()
-    msg.name = identifier(where + ".name", m["name"])
+    msg.name = identifier_node(where + ".name", m["name"])
     if msg.name in MESSAGE_MEMBERS:
         fail(where + ".name", "'%s' is used by the generated type" % msg.name)
     where = "%s (%s)" % (where, msg.name)
     msg.pgn = parse_pgn(where, m)
-    msg.priority = integer(where + ".priority", m.get("priority", 6), 0, 7)
-    msg.length = integer(where + ".length", m.get("length", 8), 1, MAX_LENGTH)
-    msg.fill = parse_fill(where + ".fill", m["fill"] if "fill" in m else defaults["fill"], msg.length)
-    if "indicators" in m:
-        indicators = (profile_name(where + ".indicators", m["indicators"], profiles), "the message")
-    else:
-        indicators = defaults["indicators"]
+    msg.priority = integer(where + ".priority", m["priority"], 0, 7, optional_key="priority") if "priority" in m else 6
+    msg.length = integer(where + ".length", m["length"], 1, MAX_LENGTH, optional_key="length") if "length" in m else 8
+    msg.fill = parse_fill(where + ".fill", m["fill"], msg.length) if "fill" in m else (defaults["fill"],) * msg.length
     msg.own_indicators = "indicators" in m
-    msg.comment = text(where + ".comment", m.get("comment", ""))
+    indicators = (
+        (profile_name(where + ".indicators", m["indicators"], profiles, optional_key="indicators"), "the message")
+        if msg.own_indicators
+        else defaults["indicators"]
+    )
+    msg.comment = text(where + ".comment", m["comment"], optional_key="comment") if "comment" in m else ""
     bits = msg.length * 8
     used = {}
 
@@ -567,19 +559,25 @@ def parse_message(where, m, defaults, profiles, defined):
     msg.selector = None
     if "selector" in m:
         sw = where + ".selector"
-        check_keys(sw, m["selector"], ["start_bit", "length", "value"], ["byte_order"])
-        layout, positions_ = parse_layout(sw, m["selector"], bits)
-        value = integer(sw + ".value", m["selector"]["value"], 0, (1 << layout[1]) - 1)
+        omit_null(sw, m["selector"], "selector", "a selector mapping")
+        sel_map = check_keys(sw, m["selector"], ["start_bit", "length", "value"], ["byte_order"])
+        layout, positions_ = parse_layout(sw, sel_map, bits)
+        value = integer(sw + ".value", sel_map["value"], 0, (1 << layout[1]) - 1)
         msg.selector = (layout, value)
         claim("the selector", positions_)
 
-    signals = m.get("signals") or []
-    if not isinstance(signals, list):
-        fail(where + ".signals", "expected a list")
+    signals = []
+    if "signals" in m:
+        sig_list_node = m["signals"]
+        omit_null(where + ".signals", sig_list_node, "signals", "a list")
+        if sig_list_node.kind != "sequence":
+            fail(where + ".signals", "expected a list")
+        signals = sig_list_node.value
+
     msg.signals = []
     names = {}
-    for i, s in enumerate(signals):
-        sig = parse_signal("%s.signals[%d]" % (where, i), s, indicators, profiles, bits)
+    for i, s_node in enumerate(signals):
+        sig = parse_signal("%s.signals[%d]" % (where, i), s_node, indicators, profiles, bits)
         if sig.name in MESSAGE_MEMBERS or sig.name in SPEC_MEMBERS or sig.name == msg.name:
             fail(where, "signal name '%s' is used by the generated type" % sig.name)
         claim("signal '%s'" % sig.name, sig.bits)
@@ -587,8 +585,7 @@ def parse_message(where, m, defaults, profiles, defined):
         if sig.enumerators:
             sig.enum_type = pascal(sig.name)
             if sig.enum_type in MESSAGE_MEMBERS or sig.enum_type == msg.name:
-                fail(where, "the enum type '%s' of signal '%s' clashes with a generated name"
-                     % (sig.enum_type, sig.name))
+                fail(where, "the enum type '%s' of signal '%s' clashes with a generated name" % (sig.enum_type, sig.name))
             names_here.append((sig.enum_type, "enum type"))
         for name, kind in names_here:
             if name in names:
@@ -601,10 +598,6 @@ def parse_message(where, m, defaults, profiles, defined):
 
 
 def check_profile_used(where, chosen, scope, inheriting, defined):
-    """A profile of the file's own, chosen for a whole file or message, that has a rule for none of
-    the signals that inherit it is most likely a mistake in its `when`: say so instead of leaving
-    them all without special values. (The built-in j1939 leaves the lengths it has no rule for
-    alone: a file of flags only is no mistake.)"""
     name = chosen[0]
     if name not in defined or not inheriting or any(sig.inherited_match for sig in inheriting):
         return
@@ -613,28 +606,39 @@ def check_profile_used(where, chosen, scope, inheriting, defined):
          % (name, scope, ", ".join(kinds)))
 
 
-def parse(document, where):
-    if not isinstance(document, dict):
-        fail(where, "expected a mapping with 'namespace' and 'messages'")
-    check_keys(where, document, ["namespace", "messages"], ["indicators", "indicator_profiles", "fill"])
+def parse(root, where):
+    try:
+        _yc.check_format_version(root, "vehicle_sil_codec", FORMAT, source=where)
+    except _yc.YamlContractError as exc:
+        raise DefinitionError(str(exc)) from exc
+    document = check_keys(where, root, ["vehicle_sil_codec", "namespace", "messages"],
+                          ["indicators", "indicator_profiles", "fill"])
     namespace = text(where + ".namespace", document["namespace"])
     for part in namespace.split("::"):
         identifier(where + ".namespace", part)
     profiles, defined = parse_profiles(where, document)
-    # Without a choice, no special values: the J1939 ones are chosen, never assumed.
-    defaults = {"indicators": (profile_name(where + ".indicators", document.get("indicators", BUILTIN_NONE), profiles),
-                               "the file"),
-                "fill": document.get("fill", 0xFF)}
-    if isinstance(defaults["fill"], list):
-        fail(where + ".fill", "the default fill is one byte (a list of bytes belongs to a message)")
-    integer(where + ".fill", defaults["fill"], 0, 255)
-    messages = document["messages"]
-    if not isinstance(messages, list):
+    default_ind = (
+        profile_name(where + ".indicators", document["indicators"], profiles, optional_key="indicators")
+        if "indicators" in document
+        else BUILTIN_NONE
+    )
+    if "fill" in document:
+        fill_node = document["fill"]
+        omit_null(where + ".fill", fill_node, "fill", "a byte integer")
+        if fill_node.kind == "sequence":
+            fail(where + ".fill", "the default fill is one byte (a list of bytes belongs to a message)")
+        default_fill = integer(where + ".fill", fill_node, 0, 255)
+    else:
+        default_fill = 0xFF
+    defaults = {"indicators": (default_ind, "the file"), "fill": default_fill}
+
+    messages_node = document["messages"]
+    if messages_node.kind != "sequence":
         fail(where + ".messages", "expected a list")
     result = []
     seen = set()
-    for i, m in enumerate(messages):
-        msg = parse_message("%s.messages[%d]" % (where, i), m, defaults, profiles, defined)
+    for i, m_node in enumerate(messages_node.value):
+        msg = parse_message("%s.messages[%d]" % (where, i), m_node, defaults, profiles, defined)
         if msg.name in seen:
             fail(where, "message '%s' appears twice" % msg.name)
         seen.add(msg.name)
@@ -646,8 +650,6 @@ def parse(document, where):
 
 
 def check_same_pgn(where, messages):
-    """Messages of one PGN must be told apart: all with a selector in the same place, with
-    different values. Otherwise one frame would decode as several types."""
     by_pgn = {}
     for msg in messages:
         by_pgn.setdefault(msg.pgn, []).append(msg)
@@ -676,7 +678,7 @@ def cpp_string(value):
         elif 0x20 <= byte < 0x7F and c != "?":
             out.append(c)
         else:
-            out.append("\\%03o" % byte)  # octal: never swallows the next character
+            out.append("\\%03o" % byte)
     return '"' + "".join(out) + '"'
 
 
@@ -694,7 +696,7 @@ def cpp_u64(value):
 def comment_lines(value, indent):
     lines = []
     for line in value.strip().splitlines():
-        line = line.rstrip().rstrip("\\").rstrip()  # a trailing backslash would continue the comment
+        line = line.rstrip().rstrip("\\").rstrip()
         lines.append("%s/// %s" % (indent, line) if line else "%s///" % indent)
     return lines
 
@@ -838,11 +840,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     name = os.path.basename(args.definition)
     try:
-        with open(args.definition, encoding="utf-8") as f:
-            document = yaml.load(f, Loader=_Loader)
-        namespace, messages = parse(document, name)
+        raw_bytes = Path(args.definition).read_bytes()
+        root = _yc.parse_yaml(raw_bytes, source=name)
+        namespace, messages = parse(root, name)
         header = generate(name, namespace, messages)
-    except (DefinitionError, yaml.YAMLError) as error:
+    except _yc.YamlContractError as error:
+        if error.code == "yaml-unavailable":
+            sys.stderr.write("j1939_codegen: PyYAML is required (pip install pyyaml)\n")
+            return 2
+        sys.stderr.write("%s: error: %s\n" % (args.definition, error))
+        return 1
+    except DefinitionError as error:
         sys.stderr.write("%s: error: %s\n" % (args.definition, error))
         return 1
     directory = os.path.dirname(args.output)

@@ -1,4 +1,5 @@
 # Messages of the codec tests. All proprietary, with made-up layouts.
+vehicle_sil_codec: 1
 namespace: codec_test
 indicators: j1939          # the J1939 special values for every signal the profile has a rule for
 messages:

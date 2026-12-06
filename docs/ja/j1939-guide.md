@@ -986,6 +986,7 @@ auto& node = ecu.j1939("J1939_CAN", options).add_node({.address = 0x00, .name = 
 <!-- tests/spy/cal_messages.yaml -->
 
 ```yaml
+vehicle_sil_codec: 1
 namespace: cal
 indicators: none
 messages:

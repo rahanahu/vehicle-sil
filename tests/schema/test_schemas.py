@@ -67,6 +67,7 @@ RUN_REQUEST = json.loads((SCHEMA_DIR / "run-request.schema.json").read_text(enco
 CONTROL_METRICS = json.loads((SCHEMA_DIR / "control-metrics.schema.json").read_text(encoding="utf-8"))
 BENCHMARK_REPORT = json.loads((SCHEMA_DIR / "benchmark-report.schema.json").read_text(encoding="utf-8"))
 PROJECT = json.loads((SCHEMA_DIR / "project.schema.json").read_text(encoding="utf-8"))
+CODEC = json.loads((SCHEMA_DIR / "codec.schema.json").read_text(encoding="utf-8"))
 TIMELINE_REFERENCES = ROOT / "tests" / "launch" / "timeline"
 TIMELINE_PAGE_FIXTURES = ROOT / "gui" / "timeline" / "tests" / "fixtures"
 MODELINE = re.compile(r"^# yaml-language-server: \$schema=(\S+)$")
@@ -83,6 +84,7 @@ TEMPLATE_SCHEMA_SOURCES = {
     "run-request.schema.json": "schema/run-request.schema.json",
     "dashboard.schema.json": "gui/protocol/dashboard.schema.json",
     "project.schema.json": "schema/project.schema.json",
+    "codec.schema.json": "schema/codec.schema.json",
 }
 # Definitions in scenario-template.schema.json that intentionally keep template-specific wording/patterns
 # (templates allow relative '..' segments that do not escape the root scenario directory).
@@ -146,6 +148,7 @@ KINDS = {
     "vehicle_sil_scenario_template": "scenario-template.schema.json",
     "vehicle_sil_dashboard": "dashboard.schema.json",
     "vehicle_sil_project": "project.schema.json",
+    "vehicle_sil_codec": "codec.schema.json",
 }
 
 
@@ -1188,7 +1191,7 @@ class SchemaFiles(unittest.TestCase):
     maxDiff = None
 
     def test_the_schemas_are_json_schemas(self):
-        for schema in (SIMULATION, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST, CONTROL_METRICS, BENCHMARK_REPORT, PROJECT):
+        for schema in (SIMULATION, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST, CONTROL_METRICS, BENCHMARK_REPORT, PROJECT, CODEC):
             jsonschema.Draft7Validator.check_schema(schema)
             self.assertEqual(schema["$schema"], "http://json-schema.org/draft-07/schema#")
 
@@ -1271,6 +1274,7 @@ class SchemaFiles(unittest.TestCase):
             "scenario.schema.json": SCENARIO,
             "scenario-template.schema.json": SCENARIO_TEMPLATE,
             "project.schema.json": PROJECT,
+            "codec.schema.json": CODEC,
         }
         seen = {schema: 0 for schema in KINDS.values()}
         for path in yaml_files():
@@ -1287,6 +1291,7 @@ class SchemaFiles(unittest.TestCase):
         self.assertGreater(seen["scenario.schema.json"], 3)
         self.assertGreater(seen["scenario-template.schema.json"], 0)
         self.assertGreater(seen["project.schema.json"], 0)
+        self.assertGreaterEqual(seen["codec.schema.json"], 5)
 
     def test_the_yaml_of_the_documents_is_valid(self):
         seen = {"simulation": 0, "scenario": 0, "scenario-template": 0, "project": 0}

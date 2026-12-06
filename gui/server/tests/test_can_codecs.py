@@ -42,6 +42,7 @@ def _make_root(tmp_path: Path) -> Path:
     codecs_dir.mkdir()
     (codecs_dir / "engine.yaml").write_text(
         """
+vehicle_sil_codec: 1
 indicators: j1939
 messages:
   - name: EngineRaw
@@ -322,7 +323,7 @@ def test_can_codecs_q8_conflict_q4_mux_and_validation_errors(tmp_path: Path) -> 
                 {
                     "network": "CAN1",
                     "filename": "overlap.yaml",
-                    "text": "messages:\n  - name: WildPropA\n    proprietary_a: {}\n    length: 12\n",
+                    "text": "vehicle_sil_codec: 1\nmessages:\n  - name: WildPropA\n    proprietary_a: {}\n    length: 12\n",
                 },
             )
             assert st == 409, err_conf
@@ -1082,5 +1083,107 @@ def test_can_codecs_decode_edge_cases_rtr_short_signed64_and_boundaries(tmp_path
                 },
             )
             assert st == 400 and err_1786["error"]["code"] == "invalid-field"
+
+    asyncio.run(scenario())
+
+
+def test_can_codecs_v1_golden_18byte_raw_11_29_and_atomicity(tmp_path: Path) -> None:
+    """Verify v1 Codec YAML golden 18B J1939 payload, Raw CAN 11/29-bit distinction, and atomic rejection."""
+    root = _make_root(tmp_path)
+    golden_yaml = """\
+vehicle_sil_codec: 1
+namespace: bench
+messages:
+  - name: Golden18
+    proprietary_b: 0x0A
+    length: 18
+    selector: {start_bit: 0, length: 64, value: 18446744073709551615}
+    signals:
+      - {name: wide_enum, start_bit: 64, length: 64, values: {hi_id: 9007199254740993}}
+      - {name: be_scaled, start_bit: 135, length: 16, byte_order: big, scale: 1/8, offset: -1}
+  - name: Raw11
+    can_id: 0x123
+    extended: false
+    length: 8
+    signals:
+      - {name: v11, start_bit: 0, length: 8}
+  - name: Raw29
+    can_id: 0x123
+    extended: true
+    length: 8
+    signals:
+      - {name: v29, start_bit: 0, length: 8, scale: 2}
+"""
+
+    async def scenario() -> None:
+        async with in_process_gui(root) as env:
+            st, reg = await env.client.post(
+                "api/can-codecs/register",
+                {"network": "CAN1", "filename": "golden.yaml", "text": golden_yaml},
+            )
+            assert st == 200, reg
+
+            # Decode golden 18-byte J1939 payload via GUI HTTP.
+            st, dec = await env.client.post(
+                "api/can-codecs/decode",
+                {
+                    "kind": "j1939",
+                    "network": "CAN1",
+                    "pgn": 0xFF0A,
+                    "sa": 0x80,
+                    "transport": "bam",
+                    "status": "complete",
+                    "expected_length": 18,
+                    "data": "FFFFFFFFFFFFFFFF01000000000020000018",
+                },
+            )
+            assert st == 200, dec
+            CanCodecDecodeResponse.model_validate(dec)
+            assert dec["status"] == "decoded"
+            assert dec["definition"]["name"] == "Golden18"
+            sigs = {s["name"]: s for s in dec["signals"]}
+            assert sigs["wide_enum"]["raw"] == "9007199254740993"
+            assert sigs["wide_enum"]["enum_name"] == "hi_id"
+            assert sigs["be_scaled"]["raw"] == "24"
+            assert sigs["be_scaled"]["physical"] == 2.0
+
+            # Same numeric can_id 0x123 resolves distinctly by extended flag (11-bit vs 29-bit).
+            st11, d11 = await env.client.post(
+                "api/can-codecs/decode",
+                {"kind": "raw", "network": "CAN1", "can_id": 0x123, "extended": False, "data": "0A00000000000000"},
+            )
+            st29, d29 = await env.client.post(
+                "api/can-codecs/decode",
+                {"kind": "raw", "network": "CAN1", "can_id": 0x123, "extended": True, "data": "0A00000000000000"},
+            )
+            assert st11 == 200 and d11["definition"]["name"] == "Raw11" and d11["signals"][0]["physical"] == 10.0
+            assert st29 == 200 and d29["definition"]["name"] == "Raw29" and d29["signals"][0]["physical"] == 20.0
+
+            # Rejected legacy/invalid YAML registration leaves existing codecs and decode results intact (atomicity).
+            for bad_text in (
+                "messages:\n  - {name: LegacyNoHeader, can_id: 0x200}\n",
+                "vehicle_sil_codec: 1\nmessages:\n  - {name: BadBin, can_id: 0b1010}\n",
+            ):
+                st_bad, err_bad = await env.client.post(
+                    "api/can-codecs/register",
+                    {"network": "CAN1", "filename": "bad.yaml", "text": bad_text},
+                )
+                assert st_bad == 422 and err_bad["error"]["code"] == "invalid-codec"
+
+            st_after, dec_after = await env.client.post(
+                "api/can-codecs/decode",
+                {
+                    "kind": "j1939",
+                    "network": "CAN1",
+                    "pgn": 0xFF0A,
+                    "sa": 0x80,
+                    "transport": "bam",
+                    "status": "complete",
+                    "expected_length": 18,
+                    "data": "FFFFFFFFFFFFFFFF01000000000020000018",
+                },
+            )
+            assert st_after == 200 and dec_after["status"] == "decoded"
+            assert {s["name"]: s["raw"] for s in dec_after["signals"]}["wide_enum"] == "9007199254740993"
 
     asyncio.run(scenario())

@@ -1,5 +1,7 @@
+# yaml-language-server: $schema=../../schema/codec.schema.json
 # The one message of examples/getting_started: a proprietary parameter group with a layout of
 # this example. vehicle_sil_add_j1939_codec() turns this file into getting_started_messages.hpp.
+vehicle_sil_codec: 1
 namespace: getting_started::messages
 messages:
   - name: EngineStatus
