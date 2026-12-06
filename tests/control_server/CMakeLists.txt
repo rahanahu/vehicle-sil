@@ -111,6 +111,18 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
     set_tests_properties(control_server.serve_unit PROPERTIES
       LABELS "unit;control;control_server;python" TIMEOUT 60
       ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python")
+    set(_cli_live_can_env
+        "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
+        "VEHICLE_SIL_CONTROL_STUBS=${_stubs}")
+    if("${VEHICLE_SIL_SANITIZERS}" STREQUAL "")
+      list(APPEND _cli_live_can_env "VEHICLE_SIL_CAN_LOG_LIB=$<TARGET_FILE:vehicle_sil_can_log_c>")
+    endif()
+    add_test(NAME control_server.cli_live_can_unit
+             COMMAND "${_control_python}" -m unittest -v test_cli_live_can_unit
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(control_server.cli_live_can_unit PROPERTIES
+      LABELS "unit;control;control_server;python" TIMEOUT 60
+      ENVIRONMENT "${_cli_live_can_env}")
     add_test(NAME control_server.serve_client
              COMMAND "${_control_python}" -m unittest -v test_serve_client
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

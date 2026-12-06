@@ -589,23 +589,26 @@ with CanCodecRegistry() as codecs:
 
 補助メソッド `decode_frame(item)` と `decode_j1939_message(item)` には `CanLogReader`、`Control`、`Timeline` が返す行辞書をそのまま渡せます。
 
-### オフライン CLI（`timeline can`・`timeline j1939`）
+### CLI（ライブ `can` / `j1939`・オフライン `timeline can` / `timeline j1939`）
 
-生 CAN フレームを扱う `timeline can` と、`.canlog` または検証済み `.timeline.json` サイドカーから再構成済み J1939 メッセージを扱う `timeline j1939` の双方で、`CanCodecRegistry` による信号デコードを gRPC なしで利用できます（`.dbc`・`.json` は `python -S` 安全、`.yaml`/`.yml` は PyYAML を遅延インポート）。
-
-```sh
-# 生ワイヤーフレーム（--pgn は TP.CM 0xEC00 や TP.DT 0xEB00 などの生 29 ビットヘッダー PGN に一致）:
-python3 -S -m vehicle_sil_control timeline can run.timeline.json --network CAN1 --id 0x100 --codec raw.dbc --json
-
-# 再構成済み J1939 メッセージ（--pgn はシングルフレーム・BAM・RTS/CTS のオリジナルペイロード PGN に一致）:
-python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
-
-# 1 件の完全な再構成ペイロード（1..1785 B）・時系列の構成生フレーム・信号デコード詳細:
-python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json
-```
+実行中の Control Server（`--record-can --control`）へ遅延インポートの gRPC で照会するライブコマンド（`can`・`j1939`）と、`.canlog` または検証済み `.timeline.json` サイドカーを gRPC なしで解析するオフラインコマンド（`timeline can`・`timeline j1939`。`.dbc`/`.json` は `python -S` 安全、`.yaml`/`.yml` は PyYAML 遅延インポート）は、`CanCodecRegistry` を介して同一のフィルター・コンパクト出力・信号デコード仕様を共有します。
 
 - **コーデック指定（`--codec`・`--dbc-mode`）:** `--codec <NETWORK>=<FILE>` を繰り返し指定してバスごとに `.dbc`・`.yaml`・`.yml`・`.json` を登録します（`--network` を 1 つだけ指定した場合に限り `--codec <FILE>` の省略形も使用可）。`.dbc` の Raw／J1939 判定は `--dbc-mode {auto,raw,j1939}`（既定 `auto`）で切り替えます。同一バス上で定義が競合すると、両方のファイル名と定義名を示して終了コード 1 で原子的に失敗します。
-- **一覧のコンパクト出力と `--detail <FIRST_SEQ>`:** `timeline j1939` の一覧モードでは構成フレーム配列 `frames[]` を省略し、16 バイト超のペイロードは先頭 16 バイトの `data_preview` と `data_truncated: true` にコンパクト化します（`--full-data` 指定時を除き完全な `data` は省略）。`--codec` 指定時はコンパクト化前にメモリ上の完全ペイロードをデコードして `decoded` を付与します。`--detail <FIRST_SEQ>`（一覧用の絞り込み・ページング引数とは排他）は完全な再構成ペイロード・時系列の構成生フレーム `frames[]`・GUI と同一仕様の `decoded`（8 バイト超信号、64 ビット厳密 10 進文字列 `raw`/`raw_min`/`raw_max` + `raw_hex`、負スケール、未完了／中断転送での `status: "transfer_incomplete"`・`signals: []`）を返します。
+- **生 `can --pgn` と再構成 `j1939 --pgn` の違い:** `can --pgn`・`timeline can --pgn` は生 29 ビットワイヤーフレームのヘッダー PGN（TP.CM `0xEC00` / TP.DT `0xEB00` など）に一致し、`j1939 --pgn`・`timeline j1939 --pgn` はシングルフレーム・BAM・RTS/CTS を再構成したオリジナルペイロード PGN に一致します。
+- **一覧のコンパクト出力と `--detail <FIRST_SEQ>`:** `j1939` / `timeline j1939` の一覧モードでは構成フレーム配列 `frames[]` を省略し、16 バイト超のペイロードは先頭 16 バイトの `data_preview` と `data_truncated: true` にコンパクト化します（`--full-data` 指定時を除き完全な `data` は省略）。`--codec` 指定時はコンパクト化前にメモリ上の完全ペイロードをデコードして `decoded` を付与します。`--detail <FIRST_SEQ>`（一覧用の絞り込み・ページング引数とは排他）は完全な再構成ペイロード・時系列の構成生フレーム `frames[]`・リング追い出し状態（`evicted` / `partial_frames_evicted`）・GUI と同一仕様の `decoded`（8 バイト超信号、64 ビット厳密 10 進文字列 `raw`/`raw_min`/`raw_max` + `raw_hex`、負スケール、未完了／中断転送での `status: "transfer_incomplete"`・`signals: []`）を返します。
+
+#### GUI と CLI の並列ウォークスルー（20 バイト BAM・中断 TP・保存済み録画・ASC 書き出し）
+
+同じシナリオ（20 バイト BAM `Wide` PGN `0x1FF20` の検索と詳細デコード、中断された RTS/CTS `0xEF00` の確認、保存済み録画のオフライン再検証、Vector ASC 書き出し）をブラウザ `/can`（[gui.md](gui.md)）とコピー可能な CLI で並列に示します（4 データソース別の対応可否と制約は [CAN / J1939・信号デコードの 4 データソース対応表](control-api.md#can--j1939信号デコードの-4-データソース対応表) を参照）。
+
+| 手順 | ブラウザ GUI（`/can`、[gui.md](gui.md)） | コピー可能な CLI（`python -m vehicle_sil_control`） |
+|---|---|---|
+| **1. コーデック登録とライブ 20 B BAM（`0x1FF20`）の検索** | ライブ Run の `/can` を開き、Codec パネルで `CAN1` に `wide20.dbc`（または `codec_test_messages.yaml`）を登録し、**J1939** モードへ切り替えてバス `CAN1`・PGN `0x1FF20` で絞り込む。 | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json` |
+| **2. 1 件の詳細確認（20 B 全ペイロード・構成フレーム・8 B 超／64 ビット信号）** | `0x1FF20` 行をクリックして J1939 インスペクタ（`data-inspector-kind="j1939-message"`）を開き、20 バイト全ペイロード・時系列 4 フレーム（`bam`、`dt#1..3`）・8 B 超／64 ビット信号値を確認する。 | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --detail 3 --codec CAN1=wide20.dbc --json` |
+| **3. 中断 RTS/CTS（`0xEF00`、物理値抑制）の確認** | ステータス `aborted_by_sender`（または PGN `0xEF00`）で絞り込んで行を選択し、`status: aborted_by_sender`・`abort_reason`・構成 `rts`/`cts`/`dt`/`abort` フレームと、`transfer_incomplete`（物理値 0 件）を確認する。 | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --transport rts_cts --status aborted_by_sender --codec wide20.dbc --json` および `... j1939 --detail 9 --codec CAN1=wide20.dbc --json` |
+| **4. 生ワイヤーフレーム・ID 別最新値（ライブ）** | `/can` を **Raw** モード（Trace または Latest テーブル）へ切り替え、`PGN 0xEC00`（TP.CM ヘッダー）や標準 ID `0x100` を `raw.dbc` でデコード確認する。 | `python -m vehicle_sil_control --server 127.0.0.1:8510 can --network CAN1 --pgn 0xEC00 --json` および `... can --latest --network CAN1 --codec raw.dbc --json` |
+| **5. 保存済み録画のオフライン解析（`python -S`・gRPC なし）** | 併設 `.canlog` を持つ保存済み `.timeline.json` を `/can` リプレイで開き、同じ J1939 検索・詳細・デコードを実行する。 | `python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json` および `python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json` |
+| **6. バス・時刻範囲を絞った Vector ASC 書き出し＋件数・欠落レポート** | Run 終了後に確定・保存された `.canlog` 録画から書き出す。 | `python3 -S -m vehicle_sil_control timeline export run.timeline.json --format asc -o can1.asc --network CAN1 --from-ms 0 --to-ms 100 --json` |
 
 ### GUI サーバー REST API（`/api/can-codecs*`）
 
