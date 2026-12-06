@@ -28,6 +28,9 @@ add_library(vehicle_sil_config STATIC
   src/describe_read.cpp
   src/seen_ecu.cpp
   src/time_plan.cpp
+  src/yaml_contract.cpp
+  src/yaml_contract_scalar.cpp
+  src/yaml_contract_text.cpp
 )
 add_library(vehicle_sil::config ALIAS vehicle_sil_config)
 target_include_directories(vehicle_sil_config PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)

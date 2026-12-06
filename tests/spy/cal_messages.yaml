@@ -1,6 +1,7 @@
 # The messages of the example in docs/j1939-guide.md ("Listen-only participants"): a tool writes a
 # value to an ECU and the ECU answers. Made up, Proprietary A. Without its comment lines, this file
 # is the guide's block (j1939_spy.guide_example_is_the_guides).
+vehicle_sil_codec: 1
 namespace: cal
 indicators: none
 messages:

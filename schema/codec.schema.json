@@ -1,0 +1,280 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "vehicle-sil CAN / J1939 Codec YAML definition, format 1",
+  "description": "Authoring schema for CAN and J1939 signal codec definitions (format vehicle_sil_codec: 1) shared by j1939_codegen (C++ header generation, which requires namespace and J1939 PGN messages) and the runtime/offline CAN codec registry (SDK, GUI, Trace CLI, which also accepts decode-only definitions without namespace, Raw CAN can_id messages, and J1939 sa/da filters). Follow the vehicle-sil YAML 1.2 Core input contract: integers must be decimal without leading zeros or lowercase 0x hex (no 010, 0o, 0b, digit separator _, 0X, signed hex, .nan/.inf, anchors/aliases, merge <<, explicit tags, or multiple documents). Exact 64-bit integer precision, bit-overlap checks, and rational scale/min/max bounds are validated by j1939_codegen and vehicle_sil_control.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["vehicle_sil_codec", "messages"],
+  "properties": {
+    "vehicle_sil_codec": {
+      "type": "integer",
+      "const": 1,
+      "description": "Format version identifier. Must be integer 1 (not 1.0 or \"1\")."
+    },
+    "namespace": {
+      "type": "string",
+      "minLength": 1,
+      "description": "C++ namespace for generated J1939 message types (required by j1939_codegen; optional for decode-only SDK/GUI/Trace definitions — omit when unused instead of writing null).",
+      "examples": ["bench", "ecu_pair::messages"]
+    },
+    "indicators": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Default special-value indicator profile for messages in this file ('none', built-in 'j1939', or a profile defined under indicator_profiles).",
+      "examples": ["none", "j1939"]
+    },
+    "indicator_profiles": {
+      "type": "object",
+      "description": "Named custom indicator profiles mapping profile names to a rule or list of rules.",
+      "additionalProperties": {
+        "oneOf": [
+          { "$ref": "#/definitions/profile_rule" },
+          {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/definitions/profile_rule" }
+          }
+        ]
+      }
+    },
+    "fill": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255,
+      "description": "Default unused-byte fill value (0..255, e.g. 0xFF) for generated messages. Omit instead of writing null."
+    },
+    "messages": {
+      "type": "array",
+      "description": "Message definitions (J1939 PGN messages for codegen and decode, or Raw CAN can_id messages for runtime/offline decode).",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/definitions/j1939_message" },
+          { "$ref": "#/definitions/raw_can_message" }
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "exact_number": {
+      "description": "Finite numeric value or exact decimal/fraction string (e.g. 0.125, 1/8, \"1e-3\", \"1.00000000000000001\"). Leading-zero strings like \"010\" and surrounding whitespace are rejected.",
+      "oneOf": [
+        { "type": "number" },
+        {
+          "type": "string",
+          "pattern": "^[+-]?(?:(?:0|[1-9][0-9]*)(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"
+        },
+        {
+          "type": "string",
+          "pattern": "^[+-]?(?:0|[1-9][0-9]*)/[1-9][0-9]*$"
+        }
+      ]
+    },
+    "byte_order": {
+      "type": "string",
+      "enum": ["little", "big"],
+      "description": "Signal bit ordering ('little' Intel or 'big' Motorola)."
+    },
+    "special_value_spec": {
+      "description": "Single raw integer, inclusive [first, last] pair, or object with value/range and optional send value.",
+      "oneOf": [
+        { "type": "integer" },
+        {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "integer" }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "value": { "type": "integer" },
+            "range": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "type": "integer" }
+            },
+            "send": { "type": "integer" }
+          },
+          "oneOf": [
+            { "required": ["value"] },
+            { "required": ["range"] }
+          ]
+        }
+      ]
+    },
+    "special_values_map": {
+      "type": "object",
+      "description": "Mapping of lowercase special value names (e.g. error, not_available) to raw values or ranges.",
+      "propertyNames": {
+        "pattern": "^[a-z_][a-z0-9_]*$"
+      },
+      "additionalProperties": { "$ref": "#/definitions/special_value_spec" }
+    },
+    "profile_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["values"],
+      "properties": {
+        "when": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "length": {
+              "oneOf": [
+                { "type": "integer", "minimum": 1, "maximum": 64 },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": { "type": "integer", "minimum": 1, "maximum": 64 }
+                }
+              ]
+            },
+            "signed": { "type": "boolean" }
+          }
+        },
+        "values": { "$ref": "#/definitions/special_values_map" }
+      }
+    },
+    "selector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_bit", "length", "value"],
+      "description": "Constant discriminator field distinguishing multiple messages sharing the same PGN or CAN ID.",
+      "properties": {
+        "start_bit": { "type": "integer", "minimum": 0 },
+        "length": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "byte_order": { "$ref": "#/definitions/byte_order" },
+        "value": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Expected unsigned raw value of the selector field (up to uint64 max; validated with exact 64-bit arithmetic by codegen/SDK)."
+        }
+      }
+    },
+    "signal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "start_bit", "length"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "start_bit": { "type": "integer", "minimum": 0 },
+        "length": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "byte_order": { "$ref": "#/definitions/byte_order" },
+        "signed": { "type": "boolean" },
+        "scale": { "$ref": "#/definitions/exact_number" },
+        "offset": { "$ref": "#/definitions/exact_number" },
+        "min": { "$ref": "#/definitions/exact_number" },
+        "max": { "$ref": "#/definitions/exact_number" },
+        "unit": { "type": "string" },
+        "spn": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "indicators": { "type": "string", "minLength": 1 },
+        "special_values": { "$ref": "#/definitions/special_values_map" },
+        "not_available": { "$ref": "#/definitions/special_value_spec" },
+        "error": { "$ref": "#/definitions/special_value_spec" },
+        "values": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Enumerated signal mapping names (e.g. off, on) to unsigned raw integers.",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "comment": { "type": "string" }
+      }
+    },
+    "fill_spec": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0, "maximum": 255 },
+        {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+        }
+      ]
+    },
+    "j1939_message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "pgn": { "type": "integer", "minimum": 0, "maximum": 262143 },
+        "proprietary_a": {
+          "description": "Proprietary A PGN (0xEF00 or 0x1EF00). Prefer {} or {data_page: 1}; null is accepted as shorthand for {}.",
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "data_page": { "type": "integer", "enum": [0, 1] }
+              }
+            }
+          ]
+        },
+        "proprietary_b": {
+          "description": "Proprietary B group extension (0..255) or {group_extension, data_page}.",
+          "oneOf": [
+            { "type": "integer", "minimum": 0, "maximum": 255 },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["group_extension"],
+              "properties": {
+                "group_extension": { "type": "integer", "minimum": 0, "maximum": 255 },
+                "data_page": { "type": "integer", "enum": [0, 1] }
+              }
+            }
+          ]
+        },
+        "sa": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "Optional J1939 source address filter (decode-only SDK/GUI/Trace; not used by j1939_codegen)."
+        },
+        "da": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "Optional J1939 destination address filter for PDU1 PGNs (decode-only SDK/GUI/Trace; not used by j1939_codegen)."
+        },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 7 },
+        "length": { "type": "integer", "minimum": 0, "maximum": 1785 },
+        "fill": { "$ref": "#/definitions/fill_spec" },
+        "indicators": { "type": "string", "minLength": 1 },
+        "selector": { "$ref": "#/definitions/selector" },
+        "signals": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/signal" }
+        },
+        "comment": { "type": "string" }
+      },
+      "oneOf": [
+        { "required": ["pgn"] },
+        { "required": ["proprietary_a"] },
+        { "required": ["proprietary_b"] }
+      ]
+    },
+    "raw_can_message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "can_id"],
+      "description": "Raw CAN frame definition (decode-only SDK/GUI/Trace; not supported by j1939_codegen).",
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "can_id": { "type": "integer", "minimum": 0, "maximum": 536870911 },
+        "extended": { "type": "boolean" },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 7 },
+        "length": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "fill": { "$ref": "#/definitions/fill_spec" },
+        "indicators": { "type": "string", "minLength": 1 },
+        "selector": { "$ref": "#/definitions/selector" },
+        "signals": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/signal" }
+        },
+        "comment": { "type": "string" }
+      }
+    }
+  }
+}

@@ -4,6 +4,8 @@ include(${CMAKE_CURRENT_LIST_DIR}/VehicleSilPython.cmake)
 
 set(VEHICLE_SIL_J1939_CODEGEN "${CMAKE_CURRENT_LIST_DIR}/../tools/j1939_codegen/j1939_codegen.py"
     CACHE INTERNAL "The generator of typed J1939 messages")
+set(VEHICLE_SIL_YAML_CONTRACT "${CMAKE_CURRENT_LIST_DIR}/../python/vehicle_sil_control/yaml_contract.py"
+    CACHE INTERNAL "Shared YAML 1.2 Core contract parser for j1939_codegen")
 
 # Finds Python 3.11+ with PyYAML for the generator (vehicle_sil_find_python(): the repository's uv
 # environment first when vehicle-sil is the top-level project, else the Python 3 of
@@ -51,7 +53,7 @@ function(vehicle_sil_add_j1939_codec target)
     add_custom_command(
       OUTPUT "${header}"
       COMMAND "${VEHICLE_SIL_J1939_CODEGEN_PYTHON}" "${VEHICLE_SIL_J1939_CODEGEN}" "${path}" -o "${header}"
-      DEPENDS "${path}" "${VEHICLE_SIL_J1939_CODEGEN}"
+      DEPENDS "${path}" "${VEHICLE_SIL_J1939_CODEGEN}" "${VEHICLE_SIL_YAML_CONTRACT}"
       COMMENT "Generating J1939 message types ${stem}.hpp"
       VERBATIM)
     list(APPEND headers "${header}")

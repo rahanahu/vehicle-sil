@@ -1,7 +1,9 @@
+# yaml-language-server: $schema=../../../schema/codec.schema.json
 # The fixed-length messages of the parameter service of examples/j1939/param_service: one
 # Proprietary A group (PGN 0xEF00) whose first byte tells the operation. The block data
 # (BlockData, WriteBlock) has a variable length and is written as bytes in param_service.cpp.
 # vehicle_sil_add_j1939_codec() turns this file into param_service_messages.hpp.
+vehicle_sil_codec: 1
 namespace: param_service::messages
 # Protocol fields: every bit pattern is a value (no special values).
 indicators: none
