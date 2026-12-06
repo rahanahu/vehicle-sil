@@ -5,8 +5,9 @@ description: >-
   progressive inspection. Use when vehicle_sil_launch run or test fails, times out,
   or aborts, to triage failure and end_detail JSON fields, rerun only the failing
   case with --timeline (--record-events, --record-can producing .canlog sidecars),
-  drill down with python -S -m vehicle_sil_control timeline, and verify fixes with
-  timeline diff.
+  drill down with python -S -m vehicle_sil_control timeline (summary, window, stats,
+  events, can, j1939 --detail, --codec signal decode, Vector ASC export), and verify
+  fixes with timeline diff.
 ---
 
 # Vehicle-SIL Failure Debugging
@@ -72,69 +73,113 @@ Choose recording flags deliberately:
 
 ## 3. Progressive offline timeline drill-down (`python -S`)
 
-Set `PYTHONPATH=<tools>/python` (for prebuilt tools) or `PYTHONPATH=python` (inside a repository checkout). All `timeline` subcommands require **zero gRPC packages** (`python -S` safe). Distinguish **no gRPC** from **no native library**: JSON-only and legacy inline timelines (without `can_log`) run on Python stdlib alone, whereas binary `.canlog` queries (including timelines declaring `can_log`) lazily load `vehicle_sil_can_log_c` (bundled in `<tools>/python/vehicle_sil_control/_native/`; in a source checkout without a build yet, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`).
+Set `PYTHONPATH=<tools>/python` (for prebuilt tools) or `PYTHONPATH=python` (inside a repository checkout). All `timeline` subcommands require **zero gRPC packages** (`python -S` safe). Distinguish **no gRPC** from **no native library** and **PyYAML**:
+- **Stdlib-only**: JSON-only and legacy inline timelines (without `can_log`) run on Python 3.11+ stdlib alone.
+- **Native library (zero gRPC)**: Binary `.canlog` queries (`timeline can`, `timeline j1939`, `timeline export`, `timeline diff` on timelines declaring `can_log`, and `CanCodecRegistry`) lazily load `vehicle_sil_can_log_c` (bundled in `<tools>/python/vehicle_sil_control/_native/`; in a source checkout without a build yet, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`).
+- **Codec files (`--codec`)**: `.dbc` and canonical `.json` codecs work under bare `python -S` with **zero PyYAML**; `.yaml`/`.yml` codecs lazily import PyYAML (unavailable under bare `python -S` unless PyYAML is installed, e.g. via `<tools>/python/requirements.txt` or `--with pyyaml`).
+
+Follow this progressive drill-down (**failure reason → virtual time → bus/PGN → target message → constituent raw frames**) without dumping large recordings:
 
 ```sh
-# 1. Compact overview: scenario status, failures, per-variable min/max/final, faults, event & CAN counts, limits
-python -S -m vehicle_sil_control timeline summary fail.timeline.json --json
+# 1. Compact overview: scenario status, failures (failure.at_ms), per-variable min/max/final, faults, event & CAN counts, limits
+python3 -S -m vehicle_sil_control timeline summary fail.timeline.json --json
 
 # 2. Slice around the first failure, narrowed by --var and per-signal --limit (`limit_per_series`, NOT global across all signals)
-python -S -m vehicle_sil_control timeline window fail.timeline.json \
+python3 -S -m vehicle_sil_control timeline window fail.timeline.json \
   --var Engine.engine.speed --var Dashboard.dashboard.engine_speed \
   --around-failure --before-ms 200 --after-ms 100 --limit 50 --json
 
 # 3. Check whether signals plateaued early or were still changing at failure (inspect last_change_ms)
-python -S -m vehicle_sil_control timeline stats fail.timeline.json --participant Engine --json
+python3 -S -m vehicle_sil_control timeline stats fail.timeline.json --participant Engine --json
 
 # 4. Filter structured ECU events (only present when recorded with --record-events)
-python -S -m vehicle_sil_control timeline events fail.timeline.json --level warning --json
-python -S -m vehicle_sil_control timeline events fail.timeline.json --participant Engine --contains fault --json
+python3 -S -m vehicle_sil_control timeline events fail.timeline.json --level warning --json
+python3 -S -m vehicle_sil_control timeline events fail.timeline.json --participant Engine --contains fault --json
 
-# 5a. Check CAN recording and retention range FIRST (reads sibling .canlog only when can_log is declared, or pass .canlog directly)
-python -S -m vehicle_sil_control timeline can fail.timeline.json --summary --json
+# 5a. Check CAN retention range and per-network drops FIRST (optionally --buckets N [--exact] to locate bursts)
+python3 -S -m vehicle_sil_control timeline can fail.timeline.json --summary --json
+python3 -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --buckets 20 --json
 
-# 5b. Narrow CAN / J1939 frames by network, PGN, time window, and count
-python -S -m vehicle_sil_control timeline can fail.timeline.json \
-  --network J1939_CAN --pgn 0xFF10 --from-ms 150 --to-ms 350 --limit 50 --json
+# 5b. Search reconstructed J1939 messages (1 message = 1 row across single-frame, BAM, and RTS/CTS) around failure time
+python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json \
+  --network J1939_CAN --pgn 0x1FF20 --from-ms 150 --to-ms 350 --limit 50 --codec wide20.dbc --json
+# Filter aborted/incomplete transfers directly:
+python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json \
+  --network J1939_CAN --transport rts_cts --status aborted_by_sender --from-ms 150 --to-ms 350 --json
+
+# 5c. Drill into ONE target J1939 message by its canonical first_seq (full 1-1785 B payload, decoded signals, constituent raw frames[])
+python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json \
+  --detail 3 --codec J1939_CAN=wide20.dbc --json
+
+# 5d. Query raw CAN wire frames directly (classic CAN IDs, FD/RTR, or raw 29-bit headers like TP.CM 0xEC00 / TP.DT 0xEB00)
+python3 -S -m vehicle_sil_control timeline can fail.timeline.json \
+  --network J1939_CAN --pgn 0xEC00 --from-ms 150 --to-ms 350 --limit 50 --json
+python3 -S -m vehicle_sil_control timeline can fail.timeline.json \
+  --network CAN1 --id 0x100 --from-ms 150 --to-ms 350 --limit 50 --codec raw.dbc --json
+
+# 6. Export a narrowed bus/time window to Vector ASC (requires binary .canlog or verified .timeline.json sidecar)
+python3 -S -m vehicle_sil_control timeline export fail.timeline.json \
+  --format asc -o fail_window.asc --network J1939_CAN --from-ms 150 --to-ms 350 --json
 ```
 
 Check `limits` in `summary` and `dropped_gaps` in `window`/`stats`. Note that `--limit` in `timeline window` is a **per-signal (`limit_per_series`) limit**, so always pass `--var` / `--participant` as well when many variables exist. If points, events, or CAN frames were dropped at limits, re-run with a narrower variable list, larger `--can-max-bytes`, or shorter duration before drawing conclusions across a dropped gap.
 
-**Distinguish four CAN query outcomes plus bus-vs-ECU reception** so an empty CAN page (`items: []`) is never misread as "no frames sent":
+### Reconstructed J1939 (`timeline j1939`), `--codec`, and ASC export rules
+
+- **Raw `timeline can --pgn` vs reconstructed `timeline j1939 --pgn`**: `timeline can --pgn` filters raw 29-bit CAN wire headers (so multi-packet BAM / RTS-CTS frames appear under TP.CM `0xEC00` and TP.DT `0xEB00`), whereas `timeline j1939 --pgn` filters **reconstructed original payload PGNs** (single-frame + BAM + RTS/CTS). `timeline j1939` requires a `.canlog` file or a `.timeline.json` with a verified sibling `.canlog` sidecar (inline-only `.timeline.json` files without `can_log` exit with code 1).
+- **Compact list vs `--detail <FIRST_SEQ>`**: In `timeline j1939` list mode, constituent `frames[]` are omitted and payloads longer than 16 bytes are compacted to `data_preview` (first 16 bytes) with `data_truncated: true` (omitting full `data` unless `--full-data` is passed; `--codec` still decodes the full payload in memory before compacting). Pass a row's canonical `first_seq` to `--detail <FIRST_SEQ>` (mutually exclusive with list filter/paging flags) to inspect the full 1–1785 B payload, decoded signals, `evicted` / `partial_frames_evicted`, and **only that message's chronological constituent raw `frames[]`**.
+- **Codec binding (`--codec`, `--dbc-mode`)**: Repeat `--codec <NETWORK>=<FILE>` (`.dbc`, `.yaml`, `.yml`, `.json`); bare `<FILE>` is accepted only when exactly one `--network` is passed (therefore always use `<NETWORK>=<FILE>` with `--detail`). Use `--dbc-mode {auto,raw,j1939}` (default `auto`) for `.dbc` files. Overlapping definitions on the same bus fail atomically with exit code 1. Decoded output uses decimal strings for 64-bit integer fields (`raw`, `raw_min`, `raw_max`) alongside `raw_hex`, supports >8-byte TP payloads and negative `scale`, and suppresses physical values (`decoded.status == "transfer_incomplete"`, `signals: []`) on incomplete/aborted TP transfers.
+- **Vector ASC export (`timeline export`)**: Requires a `.canlog` or verified `.timeline.json` sidecar (not inline-only timelines; not an open live ring). Do not combine `-o -` (stdout) with `--json` (exit code 2); output paths aliasing the input or sidecar `.canlog` are rejected. Use `--on-unsupported error|skip` (default `error`) for unrepresentable frames (negative timestamp or `fd`+`rtr`). Always inspect the 3-axis `--json` report: `execution`, `source_gaps` (`may_have_gaps`, `requested_evicted`, `matching_networks_have_untimed_drops`), and `conversion` (`has_value_or_frame_loss`, `value_losses`, `skipped_reasons`). Exported `.asc` files are verified with `python-can` `ASCReader` (not verified on commercial Vector CANalyzer/CANoe).
+
+**Distinguish four CAN query outcomes plus bus-vs-ECU reception** so an empty CAN/J1939 page (`items: []`) is never misread as "no frames sent":
 1. **Not recorded (`retention.available == false`)**: `--record-can` was off (or legacy timeline had no CAN data).
-2. **Not yet scanned (`scan_limited == true`, `has_more == true`, `cursor_seq != null`)**: chunk scan budget ran out before reaching later chunks. Even if `items` is empty, continue paging with `--after-seq <cursor_seq>` (`--before-seq <cursor_seq>` for `backward`) until `has_more == false`.
+2. **Not yet scanned (`scan_limited == true`, `has_more == true`, `cursor_seq != null`)**: chunk scan budget ran out before reaching later chunks. Even if `items` is empty, continue paging until `has_more == false`:
+   - `timeline can`: pass `--after-seq <cursor_seq>` (`--before-seq <cursor_seq>` for `backward`).
+   - `timeline j1939`: pass the composite cursor `--after-at-ns <cursor_at_ns> --after-seq <cursor_seq>` (`--before-at-ns` + `--before-seq` for `backward`).
 3. **Requested range missing/evicted (`requested_evicted == true` or `retention.untimed_dropped > 0`)**: frames inside the **requested query range** were evicted or untimed (`requested_evicted` is specific to the requested range, whereas `retention.dropped_frames` is a recording-wide eviction total across the whole run). Do **not** claim "no frame was sent": re-run with a larger `--can-max-bytes` (or restore the matching sibling `.canlog` on sidecar verification errors).
 4. **Scan complete, no matching frame**: `retention.available == true`, `requested_evicted == false`, `scan_limited == false`, `has_more == false`, `retention.untimed_dropped == 0`, target time falls inside `[retention.oldest_ms, retention.latest_ms]`, and `items` is empty. Only then did the passive bus observer genuinely see no matching frame (sender never transmitted, or a `tx`/`both` fault / ECU gate canceled it before the bus).
-5. **Frame on bus vs target ECU reception**: `--record-can` taps the simulated bus passively (`vehicle_sil_can_tap_<network>`). Seeing a frame in `timeline can` proves bus transmission only, **not** that the target ECU processed it: an `rx`-only fault (`faults[]` with `direction: "rx"`, `drop_counts.rx_suppressed > 0`), a per-bus gate (`placement: "ecu_gate"`, e.g. `ecu.bus.<net>.rx == false`), an ID/PGN/SA/DA filter mismatch, or ECU logic can still discard it. Always cross-check `faults[]`, receiver `events[]` (`timeline events`), and receiver ECU variables (`timeline window`/`stats`).
+5. **Frame on bus vs target ECU reception**: `--record-can` taps the simulated bus passively (`vehicle_sil_can_tap_<network>`). Seeing a frame in `timeline can` / `timeline j1939` proves bus transmission only, **not** that the target ECU processed it: an `rx`-only fault (`faults[]` with `direction: "rx"`, `drop_counts.rx_suppressed > 0`), a per-bus gate (`placement: "ecu_gate"`, e.g. `ecu.bus.<net>.rx == false`), an ID/PGN/SA/DA filter mismatch, or ECU logic can still discard it. Always cross-check `faults[]`, receiver `events[]` (`timeline events`), and receiver ECU variables (`timeline window`/`stats`).
 
-**Filter matching & multiple PGNs**: GUI `/can` search supports hex prefix matching in addition to numeric match, whereas CLI (`timeline can --id/--pgn/--sa/--da`) and SDK (`can_id`/`can_ids`, `pgn`/`pgns`, `sa`/`sas`, `da`/`das`) perform **exact numeric match** only. In `timeline can`, `--pgn` accepts a single value; for multiple PGNs or programmatic cursor paging across empty scan-limited pages (zero gRPC, uses `vehicle_sil_can_log_c`), use the Python SDK (`pgns=[...]`):
+**Filter matching & Python SDK offline queries**:
+- `timeline can` (`--id`/`--pgn`/`--sa`/`--da`) takes a **single** exact numeric value (plus repeatable `--network`, `--extended`/`--standard`, `--rtr`/`--no-rtr`, `--fd`/`--no-fd`, `--da-kind`).
+- `timeline j1939` accepts **repeatable** `--network`, `--pgn`, `--sa`, `--da`, `--transport`, `--status`, plus `--pgn-prefix` hex prefix matching.
+- For programmatic cursor paging across empty scan-limited pages, multiple raw PGNs (`pgns=[...]`), SDK signal decoding (`CanCodecRegistry`), or custom/ASC export (`export_can_log`, `AscWriter`), use the Python SDK (`python -S`, zero gRPC, uses bundled `vehicle_sil_can_log_c`):
 
 ```python
-from vehicle_sil_control import Timeline
+from vehicle_sil_control import CanCodecRegistry, Timeline
+from vehicle_sil_control.can_export import AscWriter, export_can_log
 
-with Timeline.load("fail.timeline.json") as tl:
-    after_seq = None
-    matches = []
+with Timeline.load("fail.timeline.json") as tl, CanCodecRegistry() as codecs:
+    codecs.register_dbc("J1939_CAN", "wide20.dbc")
+
+    # 1. Reconstructed J1939 list with composite (cursor_at_ns, cursor_seq) paging
+    after_at_ns = after_seq = None
+    msgs = []
     while True:
-        page = tl.can_frames(
+        page = tl.can_j1939_messages(
             network="J1939_CAN",
-            pgns=[0xF004, 0xFF10],
+            pgns=[0xF004, 0x1FF20],
             from_ms=150,
             to_ms=350,
+            after_at_ns=after_at_ns,
             after_seq=after_seq,
             scan_limit_chunks=16,
             limit=50,
         )
-        matches.extend(page["items"])
-        if not page["has_more"] or page["cursor_seq"] is None or len(matches) >= 50:
+        msgs.extend(page["items"])
+        if not page["has_more"] or page["cursor_seq"] is None or len(msgs) >= 50:
             break
-        after_seq = page["cursor_seq"]
-    print(
-        len(matches),
-        page["requested_evicted"],
-        page["scan_limited"],
-        page["retention"]["dropped_frames"],
-    )
+        after_at_ns, after_seq = page["cursor_at_ns"], page["cursor_seq"]
+
+    # 2. Drill into one target message (full payload + constituent raw frames + decoded signals)
+    if msgs:
+        detail = tl.can_j1939_message_detail(msgs[0]["first_seq"])
+        decoded = codecs.decode_j1939_message(detail["message"])
+        print(detail["message"]["status"], len(detail["frames"]), decoded["status"])
+
+    # 3. Export narrowed window to Vector ASC and inspect 3-axis loss report
+    report = export_can_log(tl, AscWriter(), "fail_window.asc", network="J1939_CAN", from_ms=150, to_ms=350)
+    print(report.execution.written_frames, report.source_gaps.may_have_gaps, report.conversion.has_value_or_frame_loss)
 ```
 
 ## 4. Verify the fix with `timeline diff`
@@ -174,5 +219,5 @@ Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`,
 | `end_detail.failed_participant != null` | Required ECU crashed or exited non-zero | Inspect `participants[]` (`exit_code`, `signal`) and `--log-dir` logs. |
 | `failure.writes[].applied == false` | Write rejected (range, read-only, late, disconnected) | Read `failure.writes[].reason`; re-check variable schema via `check --json`. |
 | `failure.conditions[]` shows `actual` still moving at `sample_ms` | Response slower than `timeout_ms` / `within_ms` or step lag | Check `timeline stats` `last_change_ms` and `window --around-failure` with `--record-after-fail-ms`. |
-| `failure.conditions[]` shows `actual` stuck at initial value | Bus frame not delivered, `faults[]`/gate cut, address-claim conflict, or ECU logic | Check `traffic.networks[].delivered`, `control_link.state`, `faults[]` in `timeline summary`, and `timeline can --summary --json` before filtering frames. |
+| `failure.conditions[]` shows `actual` stuck at initial value | Bus frame not delivered, aborted/incomplete J1939 TP, `faults[]`/gate cut, address-claim conflict, or ECU logic | Check `traffic.networks[].delivered`, `control_link.state`, `faults[]` in `timeline summary`, `timeline can --summary --json`, then `timeline j1939` (status/PGN around failure) and `--detail <first_seq>` + `--codec`. |
 | `result == "incomplete"` (exit 5) | `--stop-at-ms` cut off scenario before completion | Increase or omit `--stop-at-ms` when running with `--scenario`. |

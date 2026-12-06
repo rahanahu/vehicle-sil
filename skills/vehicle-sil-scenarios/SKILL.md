@@ -18,7 +18,7 @@ Write and verify deterministic `vehicle-sil` simulations and YAML scenarios usin
 | Task | Preferred surface | Why |
 |---|---|---|
 | Deterministic regression tests, CI suites, multi-variant / multi-case matrices | YAML scenario (`vehicle_sil_launch run --scenario` / `test`) | Checked statically against ECU `--describe`, reproducible, works with `--timeline`. |
-| Quick one-off inspection or manual nudge on a live `--control` run | Control CLI (`python -m vehicle_sil_control ... --json`) | Zero boilerplate for ad-hoc `peers`, `show`, `snapshot`, `set`, `step`. |
+| Quick one-off inspection or manual nudge on a live `--control` run | Control CLI (`python -m vehicle_sil_control ... --json`) | Zero boilerplate for ad-hoc `peers`, `show`, `snapshot`, `set`, `step`, and live `can` / `j1939` (`--codec`) inspection. |
 | Adaptive loops, branching logic, sweeps, or custom assertions across runs | Python SDK Code Mode (`Launch` / `Serve` + `Control`, see `vehicle-sil-probe`) | Full control over `SimTime`, `write_and_apply`, `step_until`, and offline `Timeline`. |
 
 ## 2. Discover schemas before writing YAML
