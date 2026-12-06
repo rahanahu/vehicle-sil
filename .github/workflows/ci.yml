@@ -117,7 +117,7 @@ jobs:
           # Allowlist of scripts/ and script unit tests never executed or imported by gui/gui-server jobs.
           # Scripts shared with GUI jobs (verify-gui.py, verify-web.py, web_i18n.py, busy_machine.py, run-gui.py,
           # verify_common.py, job_summary.py) are intentionally omitted so changes to them still run gui/gui-server.
-          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|doctor|hotspots|mutate|package|trace-report|verify|verify-python)\.py$|^scripts/_package/[^/]+\.py$|^scripts/_benchmark_vtime/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
+          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|check-repo-rules|doctor|hotspots|mutate|package|trace-report|verify|verify-python)\.py$|^scripts/_package/[^/]+\.py$|^scripts/_benchmark_vtime/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
           if [ "$EVENT" = pull_request ]; then
             files=$(git diff --name-only --no-renames HEAD^1 HEAD)
             echo "$files"
@@ -125,7 +125,7 @@ jobs:
               if ! grep -qv '\.md$' <<<"$files" && ! grep -qE '^tools/knowledge/' <<<"$files"; then docs_only=true; fi
               build='(^|/)CMakeLists\.txt$|\.cmake$|^cmake/|(^|/)CMakePresets\.json$|^patches/|^external/|^\.gitmodules$|^\.github/'
               if ! grep -qE "$build" <<<"$files"; then full=false; fi
-              not_gui="^(libs|tests|bridges|tools|cmake|patches|external|template|docs|schema)/|^examples/([^g]|g[^u]|gu[^i]|gui[^_])|(^|/)CMakeLists\\.txt$|^CMakePresets\\.json$|^\\.gitmodules$|$non_gui_scripts"
+              not_gui="^(libs|tests|bridges|tools|cmake|patches|external|template|docs|schema|skills|\.agents)/|^examples/([^g]|g[^u]|gu[^i]|gui[^_])|(^|/)CMakeLists\\.txt$|^CMakePresets\\.json$|^\\.gitmodules$|$non_gui_scripts"
               if [ "$docs_only" = false ] && ! grep -qE "$gui_reads|$gui_doc_reads|$pack_reads" <<<"$files" && ! grep -qvE "$not_gui" <<<"$files"; then
                 gui=false
                 gui_server=false
@@ -1177,6 +1177,8 @@ jobs:
           fi
       - name: Links in the documents
         run: python3 scripts/check-docs.py --require-english
+      - name: Repository rules
+        run: python3 scripts/check-repo-rules.py
       - name: Python checks
         env:
           DOCS_ONLY: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'true' }}

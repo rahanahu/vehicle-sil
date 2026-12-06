@@ -258,6 +258,8 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
                     s.run([python, "tests/scripts/test_job_summary.py"]),
                     s.run([python, "tests/scripts/test_check_docs.py"]),
                     s.run([python, "tests/scripts/test_check_commits.py"]),
+                    s.run([python, "scripts/check-repo-rules.py"]),
+                    s.run([python, "tests/scripts/test_check_repo_rules.py"]),
                     s.run([python, "tests/scripts/test_ci_workflow.py"]),
                     s.run([python, "tests/scripts/test_verify.py"]),
                     s.run([python, "tests/scripts/test_verify_web.py"]),
@@ -273,7 +275,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             return False
         return all([
             s.run([python, "-S", "-c",
-                   "import sys, vehicle_sil_control as c; "
+                   "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, vehicle_sil_control._native_can_log; "
                    "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
                    "Timeline, TimelineError, decode_j1939_id, diff_timelines, "
                    "SimTime, ms, ns, s, check_config, CheckResult; "

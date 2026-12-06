@@ -563,7 +563,7 @@ def test_user_skills(tmp: Path) -> None:
     check(pkg_common.USER_SKILLS == ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"),
           f"USER_SKILLS defines the three official user skills ({pkg_common.USER_SKILLS})")
     for skill in pkg_common.USER_SKILLS:
-        src_dir = ROOT / ".agents" / "skills" / skill
+        src_dir = ROOT / "skills" / skill
         src_md = src_dir / "SKILL.md"
         check(src_dir.is_dir() and not src_dir.is_symlink(), f"canonical skill dir exists and is not symlink: {src_dir}")
         check(src_md.is_file() and not src_md.is_symlink(), f"canonical SKILL.md exists and is not symlink: {src_md}")
@@ -595,7 +595,7 @@ def test_user_skills(tmp: Path) -> None:
         for skill in pkg_common.USER_SKILLS:
             dst_dir = skills_dir / skill
             dst_md = dst_dir / "SKILL.md"
-            src_md = ROOT / ".agents" / "skills" / skill / "SKILL.md"
+            src_md = ROOT / "skills" / skill / "SKILL.md"
             check(not dst_dir.is_symlink() and dst_md.is_file() and not dst_md.is_symlink(),
                   f"copy_template() {skill}/SKILL.md is a real file")
             check(dst_md.read_bytes() == src_md.read_bytes(),

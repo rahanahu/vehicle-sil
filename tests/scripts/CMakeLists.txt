@@ -23,6 +23,9 @@ if(VEHICLE_SIL_J1939_CODEGEN_PYTHON)
   add_test(NAME scripts.check_commits
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_check_commits.py)
   set_tests_properties(scripts.check_commits PROPERTIES LABELS unit TIMEOUT 120)
+  add_test(NAME scripts.check_repo_rules
+           COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_check_repo_rules.py)
+  set_tests_properties(scripts.check_repo_rules PROPERTIES LABELS unit TIMEOUT 120)
   add_test(NAME scripts.ci_workflow
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_ci_workflow.py)
   set_tests_properties(scripts.ci_workflow PROPERTIES LABELS unit TIMEOUT 120)

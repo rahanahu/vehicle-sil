@@ -20,7 +20,7 @@ from .common import Step, StepFailed, Usage
 
 def _copy_user_skills(dst_root: Path) -> None:
     """Copy canonical user-facing skills as real files (never symlinks) under dst_root/<name>/."""
-    skills_src = common.ROOT / ".agents" / "skills"
+    skills_src = common.ROOT / "skills"
     dst_root.mkdir(parents=True, exist_ok=True)
     for skill in common.USER_SKILLS:
         src = skills_src / skill

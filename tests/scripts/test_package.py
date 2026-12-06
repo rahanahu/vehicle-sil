@@ -1287,7 +1287,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"),
         )
         for skill in pkg_common.USER_SKILLS:
-            src_dir = ROOT / ".agents" / "skills" / skill
+            src_dir = ROOT / "skills" / skill
             src_md = src_dir / "SKILL.md"
             self.assertTrue(src_dir.is_dir())
             self.assertFalse(src_dir.is_symlink())
@@ -1319,7 +1319,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                     self.assertEqual([p for p in dst_dir.rglob("*") if p.is_symlink()], [])
                     self.assertEqual(
                         dst_md.read_bytes(),
-                        (ROOT / ".agents" / "skills" / skill / "SKILL.md").read_bytes(),
+                        (ROOT / "skills" / skill / "SKILL.md").read_bytes(),
                     )
                 if windows:
                     top = f"vehicle-sil-tools-{version}-windows-x86_64"
