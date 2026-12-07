@@ -312,7 +312,7 @@ class PackageWindowsExportTest(unittest.TestCase):
         with (
             mock.patch.object(pkg_common, "WINDOWS", False),
             mock.patch.object(pkg_common, "need", lambda tool, why: f"/usr/bin/{tool}"),
-            mock.patch.object(pkg_tools.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "/usr/lib/libstdc++.a\n", "")),
+            mock.patch.object(pkg_tools.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, f"{self.dir / 'libstdc++.a'}\n", "")),
         ):
             args_missing_dir = argparse.Namespace(
                 build_dir=str(self.dir / "b1"),
@@ -420,7 +420,7 @@ class PackageWindowsExportTest(unittest.TestCase):
                         mock.patch.object(pkg_common, "ETHERNET_BRIDGE", f"vehicle_sil_ethernet_bridge{exe}"),
                         mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
                         mock.patch.object(pkg_common, "need", lambda tool, why: str(self.dir / "mingw" / "bin" / f"{tool}{exe}")),
-                        mock.patch.object(pkg_tools.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "/usr/lib/libstdc++.a\n", "")),
+                        mock.patch.object(pkg_tools.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, f"{self.dir / 'libstdc++.a'}\n", "")),
                         mock.patch.object(pkg_common.Step, "run", fake_run),
                         contextlib.redirect_stdout(stdout),
                     ):
