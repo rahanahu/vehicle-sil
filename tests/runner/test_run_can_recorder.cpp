@@ -1321,10 +1321,13 @@ TEST_CASE(run_can_recorder_tp_history_seeds_dynamic_bridge_across_origin)
                                         origin);
         engine.begin_at(SimTime{50ms}, {}, {});
 
-        // Seed pre-origin TP frames (< 60 ms), then feed post-origin frames (60, 70 ms).
-        const auto tp_seed = rec.copy_tp_history_in(std::nullopt, origin);
-        CHECK_EQ(tp_seed.size(), std::size_t{6});
-        bridge.seed_tp(tp_seed, origin);
+        // Seed pre-origin TP session state (< 60 ms), then feed post-origin frames (60, 70 ms).
+        // Transfer #1 (completed at 20 ms) was already retired; only Transfer #2 is active!
+        CHECK_EQ(rec.active_tp_sessions(0), std::size_t{1});
+        const auto tp_seed = rec.snapshot_tp_before(origin);
+        CHECK_EQ(tp_seed.size(), std::size_t{1});
+        CHECK_EQ(tp_seed[0].sniffer.sessions.size(), std::size_t{1});
+        bridge.seed_tp_state(tp_seed, origin);
         CHECK(!engine.tick(origin));
         // Pre-origin completed Transfer #1 must NOT have passed or failed the step.
         CHECK(engine.run().steps[0].status == scenario::StepStatus::NotRun);
@@ -1420,7 +1423,7 @@ TEST_CASE(run_can_recorder_dynamic_seq_parity_and_mid_run_gating)
         scenario::ScenarioEngine engine(sc_tp, 10ms, port, {}, nullptr, std::nullopt, std::chrono::milliseconds(0),
                                         origin);
         engine.begin_at(SimTime{50ms}, {}, {});
-        bridge.seed_tp(rec.copy_tp_history_in(std::nullopt, origin), origin);
+        bridge.seed_tp_state(rec.snapshot_tp_before(origin), origin);
         CHECK(!engine.tick(origin));
 
         // Socket race at 70 ms: Receiver EOMA arrives BEFORE Sender DT#3!
@@ -1486,13 +1489,23 @@ TEST_CASE(run_can_recorder_dynamic_seq_parity_and_mid_run_gating)
 
         // Pre-origin frame at t=50ms arrives while ring_gated=true.
         rec.feed_for_test(0, make_can_event(50, bam_dt_id, true, dt2));
-        // Flushing < origin commits seq 3 into CanRingLog + live + tp_history!
-        rec.flush_ring_before(origin);
-        const auto seeded = rec.copy_tp_history_in(std::nullopt, origin);
-        CHECK_EQ(seeded.size(), std::size_t{3});
-        CHECK_EQ(seeded[0].seq, std::uint64_t{1});
-        CHECK_EQ(seeded[1].seq, std::uint64_t{2});
-        CHECK_EQ(seeded[2].seq, std::uint64_t{3});
+        // snapshot_tp_before(origin) flushes < origin (seq 3) into CanRingLog + live + TP session tracker!
+        const auto seeded = rec.snapshot_tp_before(origin);
+        CHECK_EQ(seeded.size(), std::size_t{1});
+        CHECK_EQ(seeded[0].sniffer.sessions.size(), std::size_t{1});
+        CHECK_EQ(seeded[0].sniffer.sessions[0].seen, std::uint16_t{2});
+        std::uint64_t tracked_first = 0;
+        std::uint64_t tracked_last = 0;
+        for (const auto& slot : seeded[0].session_seqs)
+        {
+            if (slot.session_id == seeded[0].sniffer.sessions[0].id)
+            {
+                tracked_first = slot.first_seq;
+                tracked_last = slot.last_seq;
+            }
+        }
+        CHECK_EQ(tracked_first, std::uint64_t{1});
+        CHECK_EQ(tracked_last, std::uint64_t{3});
 
         // In-scenario same-at_ns burst at 60ms in reverse socket order: SA=0x11 before SA=0x10.
         rec.feed_for_test(0, make_can_event(60, id_sa11, true, p));
@@ -1524,10 +1537,8 @@ TEST_CASE(run_can_recorder_dynamic_seq_parity_and_mid_run_gating)
         CHECK(live.frames[3].seq == 4 && live.frames[3].id == id_sa10);
         CHECK(live.frames[4].seq == 5 && live.frames[4].id == id_sa11);
 
-        // Verify dt3 (seq 6) committed during ring_gated was also recorded in tp_history.
-        const auto all_tp = rec.copy_tp_history_in(std::nullopt, SimTime{100ms});
-        CHECK_EQ(all_tp.size(), std::size_t{4});
-        CHECK_EQ(all_tp[3].seq, std::uint64_t{6});
+        // Verify dt3 (seq 6) committed during ring_gated retired the completed BAM session immediately.
+        CHECK_EQ(rec.active_tp_sessions(0), std::size_t{0});
 
         rec.tp_history_ends();
         rec.ring_ends();
@@ -1580,7 +1591,8 @@ TEST_CASE(run_can_recorder_tp_history_per_bus_isolation_and_window_pruning)
         rec.feed_for_test(0, make_can_event(105, bam_dt_id, true, dt1));    // CAN_MAIN seq 2
 
         const std::uint32_t aux_dt_id = make_j1939_id(7, 0xEB00u, 0x33u, 0xFFu);
-        for (std::size_t i = 0; i < RunCanRecorder::kMaxTpHistoryFrames; ++i)
+        constexpr std::size_t kAuxFloodFrames = 4096;
+        for (std::size_t i = 0; i < kAuxFloodFrames; ++i)
         {
             rec.feed_for_test(1, make_can_event(110, aux_dt_id, true, dt1));
         }
@@ -1593,8 +1605,7 @@ TEST_CASE(run_can_recorder_tp_history_per_bus_isolation_and_window_pruning)
                                         origin);
         engine.begin_at(SimTime{110ms}, {}, {});
 
-        rec.flush_ring_before(origin);
-        bridge.seed_tp(rec.copy_tp_history_in(std::nullopt, origin), origin);
+        bridge.seed_tp_state(rec.snapshot_tp_before(origin), origin);
         CHECK(!engine.tick(origin));
 
         rec.feed_for_test(0, make_can_event(130, bam_dt_id, true, dt2));
@@ -1609,7 +1620,7 @@ TEST_CASE(run_can_recorder_tp_history_per_bus_isolation_and_window_pruning)
         CHECK(step.status == scenario::StepStatus::Passed);
         CHECK(step.can_evidence.has_value());
         CHECK(step.can_evidence->seq == std::optional<std::uint64_t>{1});
-        CHECK(step.can_evidence->last_seq == std::optional<std::uint64_t>{RunCanRecorder::kMaxTpHistoryFrames + 4});
+        CHECK(step.can_evidence->last_seq == std::optional<std::uint64_t>{kAuxFloodFrames + 4});
 
         can_log::CanJ1939MessagesRequest jq;
         jq.filter.can_networks = {"CAN_MAIN"};
@@ -1617,7 +1628,7 @@ TEST_CASE(run_can_recorder_tp_history_per_bus_isolation_and_window_pruning)
         const auto msgs = can_log::query_j1939_messages(*ring, jq);
         CHECK_EQ(msgs.items.size(), std::size_t{1});
         CHECK_EQ(msgs.items[0].first_seq, std::uint64_t{1});
-        CHECK_EQ(msgs.items[0].last_seq, static_cast<std::uint64_t>(RunCanRecorder::kMaxTpHistoryFrames + 4));
+        CHECK_EQ(msgs.items[0].last_seq, static_cast<std::uint64_t>(kAuxFloodFrames + 4));
 
         rec.scenario_ends();
         rec.release_ring_gating(/*flush_staged=*/true);
@@ -1625,23 +1636,494 @@ TEST_CASE(run_can_recorder_tp_history_per_bus_isolation_and_window_pruning)
         rec.ring_ends();
     }
 
-    // 2. Per-bus time-window pruning: frames strictly older than (at - 1500 ms) are pruned on that
-    //    bus without affecting another bus.
+    // 2. Per-bus session lifecycle: a timed-out BAM (> 750 ms silence gap) on CAN_MAIN is retired
+    //    when a later TP frame arrives on CAN_MAIN without disturbing an active BAM on CAN_AUX.
     {
         RunCanRecorder rec;
         rec.initialize_for_test({"CAN_MAIN", "CAN_AUX"}, CanTapOptions{.scenario = true});
         rec.tp_history_begins();
 
-        rec.feed_for_test(0, make_can_event(100, bam_cm_id, true, bam_20));  // pruned when 1700 ms arrives (1600 > 1500)
-        rec.feed_for_test(0, make_can_event(200, bam_dt_id, true, dt1));     // kept when 1700 ms arrives (1500 <= 1500)
-        rec.feed_for_test(1, make_can_event(100, bam_cm_id, true, bam_20));  // untouched on CAN_AUX
-        rec.feed_for_test(0, make_can_event(1700, bam_dt_id, true, dt2));
+        rec.feed_for_test(0, make_can_event(100, bam_cm_id, true, bam_20));
+        rec.feed_for_test(0, make_can_event(200, bam_dt_id, true, dt1));
+        rec.feed_for_test(1, make_can_event(100, bam_cm_id, true, bam_20));
+        CHECK_EQ(rec.active_tp_sessions(0), std::size_t{1});
+        CHECK_EQ(rec.active_tp_sessions(1), std::size_t{1});
 
-        const auto hist = rec.copy_tp_history_in(std::nullopt, SimTime{2000ms});
-        CHECK_EQ(hist.size(), std::size_t{3});
-        CHECK(hist[0].net_idx == 1 && hist[0].at == SimTime{100ms});
-        CHECK(hist[1].net_idx == 0 && hist[1].at == SimTime{200ms});
-        CHECK(hist[2].net_idx == 0 && hist[2].at == SimTime{1700ms});
+        // 1700 - 200 = 1500 ms > 750 ms BAM timeout -> CAN_MAIN session times out & dt2 is orphan,
+        // leaving 0 active sessions on CAN_MAIN while CAN_AUX remains active until advanced.
+        rec.feed_for_test(0, make_can_event(1700, bam_dt_id, true, dt2));
+        CHECK_EQ(rec.active_tp_sessions(0), std::size_t{0});
+        CHECK_EQ(rec.active_tp_sessions(1), std::size_t{1});
+        rec.tp_history_ends();
+    }
+}
+
+TEST_CASE(run_can_recorder_long_bam_cts_hold_and_same_bus_flood_dynamic_parity)
+{
+    scenario::Scenario sc;
+    {
+        scenario::ScenarioStep s1;
+        s1.kind = scenario::StepKind::ExpectCan;
+        s1.at_ms = 0;
+        s1.within_ms = 3500;
+        scenario::ScenarioCanExpect ce;
+        ce.network = "CAN_MAIN";
+        ce.kind = can_codec::MatchKind::J1939;
+        ce.match = scenario::CanMatchMode::First;
+        ce.pgn = 0xFF20u;
+        ce.sa = 0x10u;
+        s1.can_expect = ce;
+        sc.steps.push_back(std::move(s1));
+    }
+
+    struct NullPort final : scenario::ScenarioPort
+    {
+        std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override { return 0; }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+        std::optional<control::OperationResult> wait_done(std::uint64_t) override { return std::nullopt; }
+    } port;
+
+    const std::uint32_t bam_cm_id = make_j1939_id(7, 0xEC00u, 0x10u, 0xFFu);
+    const std::uint32_t bam_dt_id = make_j1939_id(7, 0xEB00u, 0x10u, 0xFFu);
+
+    // 1. K-1: 50 ms BAM across 31, 32, 60, and full 255 packets (> 1500 ms, up to 12,750 ms / 1,785 B),
+    //    both mid-transfer dynamic attach (right before final DT) and early-attach control,
+    //    with --record-can OFF and ON.
+    for (const std::uint8_t total_pkts : {std::uint8_t{31}, std::uint8_t{32}, std::uint8_t{60}, std::uint8_t{255}})
+    {
+        const std::uint16_t byte_len = static_cast<std::uint16_t>(total_pkts) * 7u;
+        const std::array<std::uint8_t, 8> bam_cm{
+            0x20u,
+            static_cast<std::uint8_t>(byte_len & 0xFFu),
+            static_cast<std::uint8_t>((byte_len >> 8) & 0xFFu),
+            total_pkts,
+            0xFFu,
+            0x20u,
+            0xFFu,
+            0x00u,
+        };
+        auto make_pkt = [](std::uint8_t seq) {
+            return std::array<std::uint8_t, 8>{
+                seq,
+                static_cast<std::uint8_t>(seq ^ 0xA5u),
+                1u,
+                2u,
+                3u,
+                4u,
+                5u,
+                6u,
+            };
+        };
+
+        for (const bool early_attach : {false, true})
+        {
+            scenario::Scenario sc_case = sc;
+            sc_case.steps[0].within_ms = early_attach ? 15000 : 200;
+
+            for (const bool with_ring : {false, true})
+            {
+                auto ring =
+                    with_ring ? std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_MAIN"}) : nullptr;
+                RunCanRecorder rec;
+                rec.initialize_for_test({"CAN_MAIN"}, CanTapOptions{.scenario = true, .ring_log = ring});
+                if (with_ring)
+                {
+                    rec.ring_begins(/*gated=*/false);
+                }
+                rec.tp_history_begins();
+
+                const std::int64_t cm_ms = 50;
+                const std::int64_t last_dt_ms = cm_ms + static_cast<std::int64_t>(total_pkts) * 50;
+                const std::int64_t pause_ms = early_attach ? 10 : (last_dt_ms - 40);
+                const std::int64_t origin_ms = pause_ms + 10;
+                const SimTime origin{std::chrono::milliseconds(origin_ms)};
+
+                if (!early_attach)
+                {
+                    rec.feed_for_test(0, make_can_event(cm_ms, bam_cm_id, true, bam_cm));
+                    for (std::uint16_t pkt = 1; pkt < total_pkts; ++pkt)
+                    {
+                        rec.feed_for_test(0, make_can_event(cm_ms + static_cast<std::int64_t>(pkt) * 50, bam_dt_id,
+                                                            true, make_pkt(static_cast<std::uint8_t>(pkt))));
+                    }
+                    CHECK_EQ(rec.active_tp_sessions(0), std::size_t{1});
+                }
+
+                if (with_ring)
+                {
+                    rec.enable_ring_gating();
+                }
+                rec.scenario_begins(/*gated=*/true, /*from=*/origin);
+                RunScenarioCanBridge bridge(sc_case, rec.can_networks(), rec.has_ring_log());
+                scenario::ScenarioEngine engine(sc_case, 10ms, port, {}, nullptr, std::nullopt,
+                                                std::chrono::milliseconds(0), origin);
+                engine.begin_at(SimTime{std::chrono::milliseconds(pause_ms)}, {}, {});
+                bridge.seed_tp_state(rec.snapshot_tp_before(origin), origin);
+                CHECK(!engine.tick(origin));
+
+                if (early_attach)
+                {
+                    rec.feed_for_test(0, make_can_event(cm_ms, bam_cm_id, true, bam_cm));
+                    for (std::uint16_t pkt = 1; pkt <= total_pkts; ++pkt)
+                    {
+                        rec.feed_for_test(0, make_can_event(cm_ms + static_cast<std::int64_t>(pkt) * 50, bam_dt_id,
+                                                            true, make_pkt(static_cast<std::uint8_t>(pkt))));
+                    }
+                }
+                else
+                {
+                    rec.feed_for_test(0, make_can_event(last_dt_ms, bam_dt_id, true, make_pkt(total_pkts)));
+                }
+
+                const SimTime end_tick{std::chrono::milliseconds(last_dt_ms + 10)};
+                const auto post = rec.take_scenario_before(end_tick);
+                bridge.feed(post, engine);
+                bridge.advance(end_tick, engine);
+                CHECK(engine.tick(end_tick));
+                if (with_ring)
+                {
+                    rec.flush_ring_before(end_tick);
+                }
+
+                CHECK(engine.run().status == scenario::ScenarioStatus::Passed);
+                const auto& step = engine.run().steps[0];
+                CHECK(step.at == SimTime{std::chrono::milliseconds(last_dt_ms)});
+                CHECK(step.can_evidence.has_value());
+                CHECK(step.can_evidence->started_at == SimTime{std::chrono::milliseconds(cm_ms)});
+                CHECK(step.can_evidence->at == SimTime{std::chrono::milliseconds(last_dt_ms)});
+                CHECK_EQ(rec.active_tp_sessions(0), std::size_t{0});
+
+                if (with_ring)
+                {
+                    const auto expected_last_seq = static_cast<std::uint64_t>(total_pkts) + 1u;
+                    CHECK(step.can_evidence->seq == std::optional<std::uint64_t>{1});
+                    CHECK(step.can_evidence->last_seq == std::optional<std::uint64_t>{expected_last_seq});
+
+                    can_log::CanJ1939MessagesRequest jq;
+                    jq.allow_unbounded = true;
+                    const auto msgs = can_log::query_j1939_messages(*ring, jq);
+                    CHECK_EQ(msgs.items.size(), std::size_t{1});
+                    CHECK(msgs.items[0].status == can_log::CanJ1939MessageStatus::Complete);
+                    CHECK_EQ(msgs.items[0].first_seq, std::uint64_t{1});
+                    CHECK_EQ(msgs.items[0].last_seq, expected_last_seq);
+                    CHECK_EQ(msgs.items[0].length, static_cast<std::uint32_t>(byte_len));
+                    rec.release_ring_gating(/*flush_staged=*/true);
+                    rec.ring_ends();
+                }
+                else
+                {
+                    CHECK(!step.can_evidence->seq.has_value());
+                    CHECK(!step.can_evidence->last_seq.has_value());
+                }
+                rec.scenario_ends();
+                rec.tp_history_ends();
+            }
+        }
+    }
+
+    // 2. F-1a: RTS/CTS with 4 x 400 ms legal CTS(0) holds exceeding 1500 ms total duration
+    //    (RTS@50ms, CTS(0)@200,600,1000,1400ms, CTS(3,1)@1700ms, DT#1..3@1740..1800ms, EOMA@1850ms),
+    //    mid-transfer attach at origin=1720ms and early-attach control at origin=20ms, record_can OFF/ON.
+    for (const bool early_attach : {false, true})
+    {
+        for (const bool with_ring : {false, true})
+        {
+            auto ring =
+                with_ring ? std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_MAIN"}) : nullptr;
+            RunCanRecorder rec;
+            rec.initialize_for_test({"CAN_MAIN"}, CanTapOptions{.scenario = true, .ring_log = ring});
+            if (with_ring)
+            {
+                rec.ring_begins(/*gated=*/false);
+            }
+            rec.tp_history_begins();
+
+            const std::uint32_t cm_tx_id = make_j1939_id(7, 0xEC00u, 0x10u, 0x20u);
+            const std::uint32_t cm_rx_id = make_j1939_id(7, 0xEC00u, 0x20u, 0x10u);
+            const std::uint32_t dt_tx_id = make_j1939_id(7, 0xEB00u, 0x10u, 0x20u);
+            const std::array<std::uint8_t, 8> rts{0x10, 20, 0, 3, 3, 0x20, 0xFF, 0x00};
+            const std::array<std::uint8_t, 8> cts_hold{0x11, 0, 0xFF, 0xFF, 0xFF, 0x20, 0xFF, 0x00};
+            const std::array<std::uint8_t, 8> cts_go{0x11, 3, 1, 0xFF, 0xFF, 0x20, 0xFF, 0x00};
+            const std::array<std::uint8_t, 8> dt1{1, 1, 2, 3, 4, 5, 6, 7};
+            const std::array<std::uint8_t, 8> dt2{2, 8, 9, 10, 11, 12, 13, 14};
+            const std::array<std::uint8_t, 8> dt3{3, 15, 16, 17, 18, 19, 20, 0xFF};
+            const std::array<std::uint8_t, 8> eoma{0x13, 20, 0, 3, 0xFF, 0x20, 0xFF, 0x00};
+
+            const std::int64_t pause_ms = early_attach ? 10 : 1710;
+            const SimTime origin{std::chrono::milliseconds(pause_ms + 10)};
+
+            auto feed_pre = [&]() {
+                rec.feed_for_test(0, make_can_event(50, cm_tx_id, true, rts));        // seq 1
+                rec.feed_for_test(0, make_can_event(200, cm_rx_id, true, cts_hold));  // seq 2
+                rec.feed_for_test(0, make_can_event(600, cm_rx_id, true, cts_hold));  // seq 3
+                rec.feed_for_test(0, make_can_event(1000, cm_rx_id, true, cts_hold)); // seq 4
+                rec.feed_for_test(0, make_can_event(1400, cm_rx_id, true, cts_hold)); // seq 5
+                rec.feed_for_test(0, make_can_event(1700, cm_rx_id, true, cts_go));   // seq 6 (1700 - 50 = 1650 > 1500!)
+            };
+            auto feed_post = [&]() {
+                rec.feed_for_test(0, make_can_event(1740, dt_tx_id, true, dt1));  // seq 7
+                rec.feed_for_test(0, make_can_event(1770, dt_tx_id, true, dt2));  // seq 8
+                rec.feed_for_test(0, make_can_event(1800, dt_tx_id, true, dt3));  // seq 9
+                rec.feed_for_test(0, make_can_event(1850, cm_rx_id, true, eoma)); // seq 10
+            };
+
+            if (!early_attach)
+            {
+                feed_pre();
+                CHECK_EQ(rec.active_tp_sessions(0), std::size_t{1});
+            }
+            if (with_ring)
+            {
+                rec.enable_ring_gating();
+            }
+            rec.scenario_begins(/*gated=*/true, /*from=*/origin);
+            RunScenarioCanBridge bridge(sc, rec.can_networks(), rec.has_ring_log());
+            scenario::ScenarioEngine engine(sc, 10ms, port, {}, nullptr, std::nullopt, std::chrono::milliseconds(0),
+                                            origin);
+            engine.begin_at(SimTime{std::chrono::milliseconds(pause_ms)}, {}, {});
+            bridge.seed_tp_state(rec.snapshot_tp_before(origin), origin);
+            CHECK(!engine.tick(origin));
+
+            if (early_attach)
+            {
+                feed_pre();
+            }
+            feed_post();
+
+            const SimTime end_tick{1860ms};
+            const auto post = rec.take_scenario_before(end_tick);
+            bridge.feed(post, engine);
+            bridge.advance(end_tick, engine);
+            CHECK(engine.tick(end_tick));
+            if (with_ring)
+            {
+                rec.flush_ring_before(end_tick);
+            }
+
+            CHECK(engine.run().status == scenario::ScenarioStatus::Passed);
+            const auto& step = engine.run().steps[0];
+            CHECK(step.at == SimTime{1850ms});
+            CHECK(step.can_evidence.has_value());
+            CHECK(step.can_evidence->started_at == SimTime{50ms});
+            CHECK(step.can_evidence->at == SimTime{1800ms});
+            CHECK(step.can_evidence->ack_at == SimTime{1850ms});
+            CHECK(step.can_evidence->observable_at == SimTime{1850ms});
+            if (with_ring)
+            {
+                CHECK(step.can_evidence->seq == std::optional<std::uint64_t>{1});
+                CHECK(step.can_evidence->last_seq == std::optional<std::uint64_t>{10});
+                can_log::CanJ1939MessagesRequest jq;
+                jq.allow_unbounded = true;
+                const auto msgs = can_log::query_j1939_messages(*ring, jq);
+                CHECK_EQ(msgs.items.size(), std::size_t{1});
+                CHECK(msgs.items[0].status == can_log::CanJ1939MessageStatus::Complete);
+                CHECK_EQ(msgs.items[0].first_seq, std::uint64_t{1});
+                CHECK_EQ(msgs.items[0].last_seq, std::uint64_t{10});
+                CHECK_EQ(msgs.items[0].at_ns, to_ns(SimTime{1800ms}));
+                CHECK(msgs.items[0].ack_at_ns == std::optional<std::int64_t>{to_ns(SimTime{1850ms})});
+                rec.release_ring_gating(/*flush_staged=*/true);
+                rec.ring_ends();
+            }
+            rec.scenario_ends();
+            rec.tp_history_ends();
+        }
+    }
+
+    // 3. F-1b: Short 3-packet BAM (730 ms < 1500 ms) on CAN_MAIN SA=0x10 concurrent with > 4,096
+    //    other-SA TP frames on the SAME bus (CAN_MAIN SA=0x30: 4,093 boundary & 5,000 frames)
+    //    with record_can OFF and ON.
+    for (const std::size_t noise_tp_frames : {std::size_t{4093}, std::size_t{4094}, std::size_t{5000}})
+    {
+        for (const bool with_ring : {false, true})
+        {
+            auto ring =
+                with_ring ? std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_MAIN"}) : nullptr;
+            RunCanRecorder rec;
+            rec.initialize_for_test({"CAN_MAIN"}, CanTapOptions{.scenario = true, .ring_log = ring});
+            if (with_ring)
+            {
+                rec.ring_begins(/*gated=*/false);
+            }
+            rec.tp_history_begins();
+
+            const std::array<std::uint8_t, 8> bam_20{0x20, 20, 0, 3, 0xFF, 0x20, 0xFF, 0x00};
+            const std::array<std::uint8_t, 8> dt1{1, 1, 2, 3, 4, 5, 6, 7};
+            const std::array<std::uint8_t, 8> dt2{2, 8, 9, 10, 11, 12, 13, 14};
+            const std::array<std::uint8_t, 8> dt3{3, 15, 16, 17, 18, 19, 20, 0xFF};
+            const std::uint32_t noise_cm_id = make_j1939_id(7, 0xEC00u, 0x30u, 0xFFu);
+            const std::uint32_t noise_dt_id = make_j1939_id(7, 0xEB00u, 0x30u, 0xFFu);
+            const std::array<std::uint8_t, 8> noise_bam9{0x20, 9, 0, 2, 0xFF, 0x21, 0xFF, 0x00};
+
+            rec.feed_for_test(0, make_can_event(50, bam_cm_id, true, bam_20)); // seq 1
+            rec.feed_for_test(0, make_can_event(300, bam_dt_id, true, dt1));   // seq 2
+            for (std::size_t i = 0; i < noise_tp_frames; ++i)
+            {
+                const std::int64_t t_ms = 310 + static_cast<std::int64_t>((i * 400) / noise_tp_frames);
+                if (i % 3 == 0)
+                {
+                    rec.feed_for_test(0, make_can_event(t_ms, noise_cm_id, true, noise_bam9));
+                }
+                else
+                {
+                    const auto seq_byte = static_cast<std::uint8_t>(i % 3);
+                    const std::array<std::uint8_t, 8> ndt{seq_byte, 0xAA, 0xBB, 0, 0, 0, 0, 0};
+                    rec.feed_for_test(0, make_can_event(t_ms, noise_dt_id, true, ndt));
+                }
+            }
+            rec.feed_for_test(0, make_can_event(740, bam_dt_id, true, dt2)); // seq noise_tp_frames + 3
+
+            const SimTime origin{760ms};
+            if (with_ring)
+            {
+                rec.enable_ring_gating();
+            }
+            rec.scenario_begins(/*gated=*/true, /*from=*/origin);
+            RunScenarioCanBridge bridge(sc, rec.can_networks(), rec.has_ring_log());
+            scenario::ScenarioEngine engine(sc, 10ms, port, {}, nullptr, std::nullopt, std::chrono::milliseconds(0),
+                                            origin);
+            engine.begin_at(SimTime{750ms}, {}, {});
+            bridge.seed_tp_state(rec.snapshot_tp_before(origin), origin);
+            CHECK(!engine.tick(origin));
+
+            rec.feed_for_test(0, make_can_event(780, bam_dt_id, true, dt3)); // seq noise_tp_frames + 4
+            const auto post = rec.take_scenario_before(SimTime{790ms});
+            bridge.feed(post, engine);
+            bridge.advance(SimTime{790ms}, engine);
+            CHECK(engine.tick(SimTime{790ms}));
+            if (with_ring)
+            {
+                rec.flush_ring_before(SimTime{790ms});
+            }
+
+            CHECK(engine.run().status == scenario::ScenarioStatus::Passed);
+            const auto& step = engine.run().steps[0];
+            CHECK(step.at == SimTime{780ms});
+            CHECK(step.can_evidence.has_value());
+            CHECK(step.can_evidence->started_at == SimTime{50ms});
+            if (with_ring)
+            {
+                const auto expected_last = static_cast<std::uint64_t>(noise_tp_frames + 4);
+                CHECK(step.can_evidence->seq == std::optional<std::uint64_t>{1});
+                CHECK(step.can_evidence->last_seq == std::optional<std::uint64_t>{expected_last});
+
+                can_log::CanJ1939MessagesRequest jq;
+                jq.filter.pgns = {0xFF20u};
+                jq.filter.sas = {0x10u};
+                jq.allow_unbounded = true;
+                const auto msgs = can_log::query_j1939_messages(*ring, jq);
+                CHECK_EQ(msgs.items.size(), std::size_t{1});
+                CHECK_EQ(msgs.items[0].first_seq, std::uint64_t{1});
+                CHECK_EQ(msgs.items[0].last_seq, expected_last);
+                rec.release_ring_gating(/*flush_staged=*/true);
+                rec.ring_ends();
+            }
+            rec.scenario_ends();
+            rec.tp_history_ends();
+        }
+    }
+
+    // 4. Gated p < TP.CM < origin & consecutive Dynamic Scenario #1 -> Dynamic Scenario #2 handoff
+    //    with --record-can OFF (`!with_ring`) and ON (`with_ring`).
+    for (const bool with_ring : {false, true})
+    {
+        auto ring = with_ring ? std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_MAIN"}) : nullptr;
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_MAIN"}, CanTapOptions{.scenario = true, .ring_log = ring});
+        if (with_ring)
+        {
+            rec.ring_begins(/*gated=*/false);
+        }
+        rec.tp_history_begins();
+
+        const std::array<std::uint8_t, 8> bam_20{0x20, 20, 0, 3, 0xFF, 0x20, 0xFF, 0x00};
+        const std::array<std::uint8_t, 8> dt1{1, 1, 2, 3, 4, 5, 6, 7};
+        const std::array<std::uint8_t, 8> dt2{2, 8, 9, 10, 11, 12, 13, 14};
+        const std::array<std::uint8_t, 8> dt3{3, 15, 16, 17, 18, 19, 20, 0xFF};
+
+        // Dynamic #1 starts at p=100ms, origin=150ms (time_step=50ms); TP.CM arrives at 110ms (< origin)
+        // AND post-origin DT#1 arrives at 150ms BEFORE snapshot_tp_before(150ms) runs!
+        const SimTime origin1{150ms};
+        if (with_ring)
+        {
+            rec.enable_ring_gating();
+        }
+        rec.scenario_begins(/*gated=*/true, /*from=*/origin1);
+        rec.feed_for_test(0, make_can_event(110, bam_cm_id, true, bam_20)); // seq 1 (< origin1)
+        rec.feed_for_test(0, make_can_event(150, bam_dt_id, true, dt1));    // seq 2 (== origin1, must stay staged!)
+
+        RunScenarioCanBridge bridge1(sc, rec.can_networks(), rec.has_ring_log());
+        scenario::ScenarioEngine engine1(sc, 50ms, port, {}, nullptr, std::nullopt, std::chrono::milliseconds(0),
+                                         origin1);
+        engine1.begin_at(SimTime{100ms}, {}, {});
+        bridge1.seed_tp_state(rec.snapshot_tp_before(origin1), origin1);
+        CHECK(rec.take_scenario_before(origin1).empty());
+        CHECK(!engine1.tick(origin1));
+
+        rec.feed_for_test(0, make_can_event(160, bam_dt_id, true, dt2)); // seq 3
+        rec.feed_for_test(0, make_can_event(170, bam_dt_id, true, dt3)); // seq 4 (completes BAM #1)
+        // Also start BAM #2 at 190ms while Dynamic #1 is still gated!
+        rec.feed_for_test(0, make_can_event(190, bam_cm_id, true, bam_20)); // seq 5
+
+        const auto post1 = rec.take_scenario_before(SimTime{200ms});
+        bridge1.feed(post1, engine1);
+        bridge1.advance(SimTime{200ms}, engine1);
+        CHECK(engine1.tick(SimTime{200ms}));
+        if (with_ring)
+        {
+            rec.flush_ring_before(SimTime{200ms});
+        }
+        CHECK(engine1.run().status == scenario::ScenarioStatus::Passed);
+        CHECK(engine1.run().steps[0].can_evidence->started_at == SimTime{110ms});
+        if (with_ring)
+        {
+            CHECK(engine1.run().steps[0].can_evidence->seq == std::optional<std::uint64_t>{1});
+            CHECK(engine1.run().steps[0].can_evidence->last_seq == std::optional<std::uint64_t>{4});
+        }
+
+        // Dynamic #1 finishes at 200ms while DT#1 of BAM #2 (at 200ms) is still in ring_staged!
+        rec.feed_for_test(0, make_can_event(200, bam_dt_id, true, dt1)); // seq 6
+        rec.scenario_ends();
+        if (with_ring)
+        {
+            rec.release_ring_gating(/*flush_staged=*/true);
+        }
+        CHECK_EQ(rec.active_tp_sessions(0), std::size_t{1});
+
+        // Dynamic #2 attaches at p=210ms, origin2=220ms and catches BAM #2 completing at 230ms!
+        const SimTime origin2{220ms};
+        if (with_ring)
+        {
+            rec.enable_ring_gating();
+        }
+        rec.scenario_begins(/*gated=*/true, /*from=*/origin2);
+        RunScenarioCanBridge bridge2(sc, rec.can_networks(), rec.has_ring_log());
+        scenario::ScenarioEngine engine2(sc, 10ms, port, {}, nullptr, std::nullopt, std::chrono::milliseconds(0),
+                                         origin2);
+        engine2.begin_at(SimTime{210ms}, {}, {});
+        bridge2.seed_tp_state(rec.snapshot_tp_before(origin2), origin2);
+        CHECK(!engine2.tick(origin2));
+
+        rec.feed_for_test(0, make_can_event(220, bam_dt_id, true, dt2)); // seq 7
+        rec.feed_for_test(0, make_can_event(230, bam_dt_id, true, dt3)); // seq 8
+        const auto post2 = rec.take_scenario_before(SimTime{240ms});
+        bridge2.feed(post2, engine2);
+        bridge2.advance(SimTime{240ms}, engine2);
+        CHECK(engine2.tick(SimTime{240ms}));
+        if (with_ring)
+        {
+            rec.flush_ring_before(SimTime{240ms});
+        }
+        CHECK(engine2.run().status == scenario::ScenarioStatus::Passed);
+        CHECK(engine2.run().steps[0].can_evidence->started_at == SimTime{190ms});
+        if (with_ring)
+        {
+            CHECK(engine2.run().steps[0].can_evidence->seq == std::optional<std::uint64_t>{5});
+            CHECK(engine2.run().steps[0].can_evidence->last_seq == std::optional<std::uint64_t>{8});
+            rec.release_ring_gating(/*flush_staged=*/true);
+            rec.ring_ends();
+        }
+        rec.scenario_ends();
         rec.tp_history_ends();
     }
 }

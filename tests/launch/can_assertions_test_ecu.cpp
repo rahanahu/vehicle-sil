@@ -45,6 +45,12 @@ enum Mode : std::int64_t
     kModeMultiEcuSenderB = 14,
     kModeRtsCtsPostBurst = 15,
     kModePreOriginBam = 16,
+    kModePreOriginLongBam31 = 17,
+    kModePreOriginLongBam32 = 18,
+    kModePreOriginLongBam60 = 19,
+    kModePreOriginCtsHoldRts = 20,
+    kModePreOriginFloodBam = 21,
+    kModeRtsCtsDelayedAck200 = 22,
 };
 
 constexpr std::uint32_t make_j1939_id(std::uint8_t priority, std::uint32_t pgn, std::uint8_t sa,
@@ -212,9 +218,30 @@ public:
     explicit CanAssertionsTestEcu(vehicle_sil::Ecu& ecu)
       : can_main_(&ecu.can("CAN_MAIN")), can_aux_(&ecu.can("CAN_AUX"))
     {
-        if (ecu.describe().name == "PreOriginBam")
+        const auto desc_name = ecu.describe().name;
+        if (desc_name == "PreOriginBam")
         {
             mode_ = kModePreOriginBam;
+        }
+        else if (desc_name == "LongBam31")
+        {
+            mode_ = kModePreOriginLongBam31;
+        }
+        else if (desc_name == "LongBam32")
+        {
+            mode_ = kModePreOriginLongBam32;
+        }
+        else if (desc_name == "LongBam60")
+        {
+            mode_ = kModePreOriginLongBam60;
+        }
+        else if (desc_name == "CtsHoldRts")
+        {
+            mode_ = kModePreOriginCtsHoldRts;
+        }
+        else if (desc_name == "FloodBam")
+        {
+            mode_ = kModePreOriginFloodBam;
         }
         ecu.input("mode", &mode_);
         ecu.input("trigger", &trigger_);
@@ -269,6 +296,100 @@ private:
                 send_bam_packet_slice(can_main_, kSaMain, kDaGlobal, 2, payload);
             }
             else if (now_ms == 70)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaGlobal, 3, payload);
+            }
+        }
+        else if (mode_ == kModePreOriginLongBam31 || mode_ == kModePreOriginLongBam32 ||
+                 mode_ == kModePreOriginLongBam60)
+        {
+            const std::uint8_t total_pkts = (mode_ == kModePreOriginLongBam31)
+                                                ? std::uint8_t{31}
+                                                : ((mode_ == kModePreOriginLongBam32) ? std::uint8_t{32}
+                                                                                      : std::uint8_t{60});
+            const std::uint16_t total_bytes = static_cast<std::uint16_t>(total_pkts) * 7u;
+            const auto head20 = make_long_bam_payload(1800); // 900.0 kPa in bytes 12..13
+            if (now_ms == 50)
+            {
+                send_tp_cm_bam(can_main_, kSaMain, kPgnBam, total_bytes, total_pkts);
+            }
+            else if (now_ms >= 100 && (now_ms - 50) % 50 == 0)
+            {
+                const std::int64_t pkt_idx = (now_ms - 50) / 50;
+                if (pkt_idx >= 1 && pkt_idx <= total_pkts)
+                {
+                    std::array<std::uint8_t, 7> part{};
+                    const std::size_t base = static_cast<std::size_t>(pkt_idx - 1) * 7u;
+                    for (std::size_t i = 0; i < 7u; ++i)
+                    {
+                        part[i] = (base + i < head20.size()) ? head20[base + i]
+                                                             : static_cast<std::uint8_t>((base + i) & 0xFFu);
+                    }
+                    send_tp_dt(can_main_, kSaMain, kDaGlobal, static_cast<std::uint8_t>(pkt_idx), part);
+                }
+            }
+        }
+        else if (mode_ == kModePreOriginCtsHoldRts)
+        {
+            const auto payload = make_long_bam_payload(1800); // 900.0 kPa
+            if (now_ms == 50)
+            {
+                send_tp_cm_rts(can_main_, kSaMain, kDaMain, kPgnBam, 20, 3);
+            }
+            else if (now_ms == 200 || now_ms == 600 || now_ms == 1000 || now_ms == 1400)
+            {
+                // Legal J1939-21 CTS(0) hold (< Th=500 ms, < T4=1050 ms).
+                send_tp_cm_cts(can_main_, kDaMain, kSaMain, kPgnBam, 0, 0xFFu);
+            }
+            else if (now_ms == 1700)
+            {
+                send_tp_cm_cts(can_main_, kDaMain, kSaMain, kPgnBam, 3, 1);
+            }
+            else if (now_ms == 1740)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaMain, 1, payload);
+            }
+            else if (now_ms == 1770)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaMain, 2, payload);
+            }
+            else if (now_ms == 1800)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaMain, 3, payload);
+            }
+            else if (now_ms == 1850)
+            {
+                send_tp_cm_eoma(can_main_, kDaMain, kSaMain, kPgnBam, 20, 3);
+            }
+        }
+        else if (mode_ == kModePreOriginFloodBam)
+        {
+            const auto payload = make_long_bam_payload(1800); // 900.0 kPa
+            if (now_ms == 50)
+            {
+                send_tp_cm_bam(can_main_, kSaMain, kPgnBam, 20, 3);
+            }
+            else if (now_ms == 60)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaGlobal, 1, payload);
+            }
+            else if (now_ms >= 70 && now_ms <= 760)
+            {
+                // 70 steps * 60 TP frames/step = 4,200 (> 4,096) other-SA TP frames on CAN_MAIN (<= 64 send_capacity).
+                constexpr std::uint8_t kNoiseSa = 0x30u;
+                constexpr std::uint32_t kNoisePgn = 0xFF21u;
+                for (int i = 0; i < 20; ++i)
+                {
+                    send_tp_cm_bam(can_main_, kNoiseSa, kNoisePgn, 9, 2);
+                    send_tp_dt(can_main_, kNoiseSa, kDaGlobal, 1, {1, 2, 3, 4, 5, 6, 7});
+                    send_tp_dt(can_main_, kNoiseSa, kDaGlobal, 2, {8, 9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF});
+                }
+            }
+            else if (now_ms == 770)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaGlobal, 2, payload);
+            }
+            else if (now_ms == 780)
             {
                 send_bam_packet_slice(can_main_, kSaMain, kDaGlobal, 3, payload);
             }
@@ -555,6 +676,37 @@ private:
                 {
                     send_temp_resp(can_main_, kSaMain, kDaMain, 85);
                 }
+            }
+            break;
+        }
+
+        case kModeRtsCtsDelayedAck200:
+        {
+            // Exact #12 F-4 schedule (triggered at t=0): RTS@10ms, CTS@20ms, DT#1..3@30,40,50ms, EOM_ACK@200ms.
+            const auto payload = make_long_bam_payload(1800); // 900.0 kPa
+            if (elapsed == 10)
+            {
+                send_tp_cm_rts(can_main_, kSaMain, kDaMain, kPgnBam, 20, 3);
+            }
+            else if (elapsed == 20)
+            {
+                send_tp_cm_cts(can_main_, kDaMain, kSaMain, kPgnBam, 3, 1);
+            }
+            else if (elapsed == 30)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaMain, 1, payload);
+            }
+            else if (elapsed == 40)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaMain, 2, payload);
+            }
+            else if (elapsed == 50)
+            {
+                send_bam_packet_slice(can_main_, kSaMain, kDaMain, 3, payload);
+            }
+            else if (elapsed == 200)
+            {
+                send_tp_cm_eoma(can_main_, kDaMain, kSaMain, kPgnBam, 20, 3);
             }
             break;
         }

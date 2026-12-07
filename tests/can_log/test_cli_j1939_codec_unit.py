@@ -1268,6 +1268,66 @@ messages:
             self.assertEqual(r_cp1252.returncode, 0, r_cp1252.stderr)
             self.assertEqual(json.loads(r_cp1252.stdout)["items"][0]["decoded"]["signals"][0]["unit"], "°C")
 
+    def test_timeline_j1939_rts_cts_delayed_eom_ack_time_window(self) -> None:
+        """`timeline j1939 --from-ms 100 --to-ms 250` returns RTS/CTS with DT#3@50ms, EOM_ACK@200ms."""
+        payload = bytes(range(1, 21))
+        dts = _tp_dt_frames(payload)
+        pgn = 0xEF00
+        sa = 0x10
+        da = 0x20
+        cm_tx_id = 0x1CEC0000 | (da << 8) | sa
+        cm_rx_id = 0x1CEC0000 | (sa << 8) | da
+        dt_tx_id = 0x1CEB0000 | (da << 8) | sa
+        eom_ack = bytes([0x13, 20, 0, 3, 0xFF, pgn & 0xFF, (pgn >> 8) & 0xFF, (pgn >> 16) & 0xFF])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            canlog_path = pathlib.Path(tmp) / "rts_delayed_ack.canlog"
+            # Split across two chunks so chunk 0 has max_at_ns=50ms (< 100ms) while EOM_ACK settles in chunk 1 @200ms.
+            write_test_canlog(
+                canlog_path,
+                ["CAN1"],
+                [
+                    [
+                        _RawFrame(at_ns=10_000_000, net_idx=0, can_id=cm_tx_id, extended=True, dlc=8, data=_tp_cm_rts(pgn, 20, 3)),
+                        _RawFrame(at_ns=20_000_000, net_idx=0, can_id=cm_rx_id, extended=True, dlc=8, data=_tp_cm_cts(pgn, 3, 1)),
+                        _RawFrame(at_ns=30_000_000, net_idx=0, can_id=dt_tx_id, extended=True, dlc=8, data=dts[0]),
+                        _RawFrame(at_ns=40_000_000, net_idx=0, can_id=dt_tx_id, extended=True, dlc=8, data=dts[1]),
+                        _RawFrame(at_ns=50_000_000, net_idx=0, can_id=dt_tx_id, extended=True, dlc=8, data=dts[2]),
+                    ],
+                    [
+                        _RawFrame(at_ns=200_000_000, net_idx=0, can_id=cm_rx_id, extended=True, dlc=8, data=eom_ack),
+                    ],
+                ],
+            )
+
+            for direction_args in ([], ["--direction", "backward"]):
+                r = self._run_cli(
+                    "timeline",
+                    "j1939",
+                    str(canlog_path),
+                    "--from-ms",
+                    "100",
+                    "--to-ms",
+                    "250",
+                    *direction_args,
+                    "--json",
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                items = json.loads(r.stdout)["items"]
+                self.assertEqual(len(items), 1, items)
+                self.assertEqual(items[0]["first_seq"], 1)
+                self.assertEqual(items[0]["last_seq"], 6)
+                self.assertEqual(items[0]["at_ns"], 50_000_000)
+                self.assertEqual(items[0]["ack_at_ns"], 200_000_000)
+
+            r_at = self._run_cli("timeline", "j1939", str(canlog_path), "--from-ms", "50", "--to-ms", "50", "--json")
+            self.assertEqual(r_at.returncode, 0, r_at.stderr)
+            self.assertEqual(len(json.loads(r_at.stdout)["items"]), 1)
+
+            r_gap = self._run_cli("timeline", "j1939", str(canlog_path), "--from-ms", "60", "--to-ms", "199", "--json")
+            self.assertEqual(r_gap.returncode, 0, r_gap.stderr)
+            self.assertEqual(json.loads(r_gap.stdout)["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -327,6 +327,7 @@ struct ChunkJ1939Summary
     bool has_messages = false;
     std::int64_t min_msg_at_ns = 0;
     std::int64_t max_msg_at_ns = 0;
+    std::int64_t max_msg_obs_at_ns = 0;
     std::uint32_t single_frame_count = 0;
     std::uint64_t skipped_non_j1939_frames = 0;
 
@@ -356,16 +357,21 @@ struct ChunkJ1939Summary
         {
             has_high_net_idx = true;
         }
+        const std::int64_t obs_at_ns = msg.ack_at_ns.value_or(msg.at_ns);
+        const std::int64_t lo_at_ns = std::min(msg.at_ns, obs_at_ns);
+        const std::int64_t hi_at_ns = std::max(msg.at_ns, obs_at_ns);
         if (!has_messages)
         {
-            min_msg_at_ns = msg.at_ns;
+            min_msg_at_ns = lo_at_ns;
             max_msg_at_ns = msg.at_ns;
+            max_msg_obs_at_ns = hi_at_ns;
             has_messages = true;
         }
         else
         {
-            min_msg_at_ns = std::min(min_msg_at_ns, msg.at_ns);
+            min_msg_at_ns = std::min(min_msg_at_ns, lo_at_ns);
             max_msg_at_ns = std::max(max_msg_at_ns, msg.at_ns);
+            max_msg_obs_at_ns = std::max(max_msg_obs_at_ns, hi_at_ns);
         }
         if (msg.transport == CanJ1939Transport::Single)
         {
@@ -558,7 +564,7 @@ struct CompiledJ1939Filter
         {
             return false;
         }
-        if (from_ns && s.max_msg_at_ns < *from_ns)
+        if (from_ns && s.max_msg_obs_at_ns < *from_ns)
         {
             return false;
         }
@@ -649,13 +655,15 @@ struct CompiledJ1939Filter
         {
             return false;
         }
-        if (from_ns && m.at_ns < *from_ns)
+        if (from_ns || to_ns)
         {
-            return false;
-        }
-        if (to_ns && m.at_ns > *to_ns)
-        {
-            return false;
+            const std::int64_t obs_at_ns = m.ack_at_ns.value_or(m.at_ns);
+            const bool at_in_window = (!from_ns || m.at_ns >= *from_ns) && (!to_ns || m.at_ns <= *to_ns);
+            const bool obs_in_window = (!from_ns || obs_at_ns >= *from_ns) && (!to_ns || obs_at_ns <= *to_ns);
+            if (!at_in_window && !obs_in_window)
+            {
+                return false;
+            }
         }
         if (has_net_filter)
         {
@@ -2346,28 +2354,41 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
         cache->prune_evicted(retention.oldest_seq, retention.oldest_at_ns);
     }
 
-    // Effective time bounds for chunk range narrowing.
-    std::optional<std::int64_t> min_at_bound = cf.from_ns;
+    // Effective time bounds for chunk range narrowing:
+    // - `min_settle_bound`: earliest `hdr.max_at_ns` where a matching message can settle (every
+    //   message settled in chunk `ci` satisfies `m.at_ns <= m.ack_at_ns.value_or(m.at_ns) <= hdr.max_at_ns`).
+    // - `max_at_bound`: latest `m.at_ns` (and `m.started_at_ns`) of any matching message (matching
+    //   `to_ns` on either `at_ns` or `ack_at_ns` implies `m.at_ns <= to_ns`, and `before_at_ns`
+    //   bounds the `(at_ns, first_seq)` cursor directly).
+    // Note: `cf.from_ns > req.before_at_ns` is valid during backward pagination across RTS/CTS
+    // transfers whose `at_ns <= before_at_ns < from_ns <= ack_at_ns`.
+    std::optional<std::int64_t> min_settle_bound = cf.from_ns;
     if (req.after_at_ns)
     {
-        min_at_bound = min_at_bound ? std::max(*min_at_bound, *req.after_at_ns) : *req.after_at_ns;
+        min_settle_bound = min_settle_bound ? std::max(*min_settle_bound, *req.after_at_ns) : *req.after_at_ns;
     }
     std::optional<std::int64_t> max_at_bound = cf.to_ns;
     if (req.before_at_ns)
     {
         max_at_bound = max_at_bound ? std::min(*max_at_bound, *req.before_at_ns) : *req.before_at_ns;
     }
-    if (min_at_bound && max_at_bound && *min_at_bound > *max_at_bound)
+    if (req.after_at_ns && max_at_bound && *req.after_at_ns > *max_at_bound)
+    {
+        return res;
+    }
+    if (req.after_at_ns && req.before_at_ns && *req.after_at_ns == *req.before_at_ns && req.after_seq &&
+        req.before_seq && *req.after_seq >= *req.before_seq)
     {
         return res;
     }
 
-    // Earliest chunk that can settle a message passing `min_at_bound` and `(after_at_ns, after_seq)`.
-    // Every message settled inside chunk `ci` satisfies `(m.at_ns, m.first_seq) <= (hdr.max_at_ns, hdr.last_seq())`.
+    // Earliest chunk that can settle a message passing `min_settle_bound` and `(after_at_ns, after_seq)`.
+    // Every message settled inside chunk `ci` satisfies `(m.at_ns, m.first_seq) <= (hdr.max_at_ns, hdr.last_seq())`
+    // and `m.ack_at_ns.value_or(m.at_ns) <= hdr.max_at_ns`.
     const bool use_after_seq = req.after_at_ns.has_value() && req.after_seq.has_value() &&
                                (!cf.from_ns.has_value() || *req.after_at_ns >= *cf.from_ns);
     std::size_t first_ci = 0;
-    if (min_at_bound)
+    if (min_settle_bound)
     {
         std::size_t lo = 0;
         std::size_t hi = chunk_count;
@@ -2376,8 +2397,8 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
             const std::size_t mid = lo + (hi - lo) / 2;
             const CanChunkHeader& mhdr = get_header(mid);
             const bool strictly_before =
-                (mhdr.max_at_ns < *min_at_bound) ||
-                (use_after_seq && mhdr.max_at_ns == *min_at_bound && mhdr.last_seq() <= *req.after_seq);
+                (mhdr.max_at_ns < *min_settle_bound) ||
+                (use_after_seq && mhdr.max_at_ns == *min_settle_bound && mhdr.last_seq() <= *req.after_seq);
             if (strictly_before)
             {
                 lo = mid + 1;
@@ -2503,7 +2524,7 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
             const bool cached_skip =
                 cached && cached->has_full_summary &&
                 (!cf.summary_may_match(cached->summary) ||
-                 (min_at_bound && cached->summary.max_msg_at_ns < *min_at_bound) ||
+                 (req.after_at_ns && cached->summary.max_msg_at_ns < *req.after_at_ns) ||
                  (max_at_bound && cached->summary.min_msg_at_ns > *max_at_bound));
             if (cached_skip)
             {
@@ -2738,7 +2759,7 @@ CanJ1939MessagesResult run_j1939_messages_engine(const CanRetention& retention,
             const bool cached_skip =
                 cached && cached->has_full_summary &&
                 (!cf.summary_may_match(cached->summary) ||
-                 (min_at_bound && cached->summary.max_msg_at_ns < *min_at_bound) ||
+                 (req.after_at_ns && cached->summary.max_msg_at_ns < *req.after_at_ns) ||
                  (max_at_bound && cached->summary.min_msg_at_ns > *max_at_bound));
             if (cached_skip)
             {

@@ -337,13 +337,8 @@ void RunScenario::drain(std::optional<SimTime> before)
             const SimTime seed_end = std::min(*before, *dynamic_origin_);
             if (!dynamic_tp_seeded_to_ || *dynamic_tp_seeded_to_ < seed_end)
             {
-                if (can_recorder_.ring_log() != nullptr)
-                {
-                    can_recorder_.flush_ring_before(seed_end);
-                }
-                const std::vector<CapturedCanFrame> tp_seed =
-                    can_recorder_.copy_tp_history_in(dynamic_tp_seeded_to_, seed_end);
-                can_bridge_->seed_tp(tp_seed, seed_end);
+                const std::vector<TpBusSnapshot> tp_seed = can_recorder_.snapshot_tp_before(seed_end);
+                can_bridge_->seed_tp_state(tp_seed, seed_end);
                 dynamic_tp_seeded_to_ = seed_end;
             }
         }

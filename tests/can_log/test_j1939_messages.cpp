@@ -1290,3 +1290,226 @@ TEST_CASE(j1939_live_ring_eviction_frontier_warm_vs_cold_canlog_parity_and_orpha
     CHECK_EQ(vsl_can_log_reader_j1939_messages(cr, &creq, &cres), VSL_CAN_LOG_ERR_INVALID_ARG);
     vsl_can_log_reader_destroy(cr);
 }
+
+// 12. Regression for F-4: RTS/CTS `[from_ns, to_ns]` alignment with `expect_can` `observable_at`
+//     (`ack_at_ns.value_or(at_ns)`), chunk summary `max_msg_obs_at_ns` pruning, and multi-RTS/CTS
+//     forward/backward `limit=1` & `scan_limit_chunks=1` pagination when `at_ns < from_ns <= ack_at_ns`.
+TEST_CASE(j1939_rts_cts_observable_time_window_filtering_and_pagination)
+{
+    TempDir tmp("rts_obs_window");
+    CanRingOptions opts;
+    opts.max_bytes = 2 * 1024 * 1024;
+    opts.chunk_target_bytes = kMinCanChunkTargetBytes; // 256 B -> multi-chunk transitions
+    CanRingLog ring({"CAN0"}, opts);
+
+    std::vector<std::uint8_t> p_m0(20, 0x41u);
+    std::vector<std::uint8_t> p_m1(20, 0x42u);
+    const std::array<std::uint8_t, 8> sf{1, 2, 3, 4, 5, 6, 7, 8};
+
+    // RTS/CTS M0 (SA=0x11 -> DA=0x20, PGN 0xFF20): RTS@5ms, CTS@8ms, DT#1..3@15,25,40ms (at_ns=40ms), EOMA@180ms.
+    // RTS/CTS M1 (SA=0x10 -> DA=0x20, PGN 0xFF20, exact #12 F-4 schedule):
+    //   RTS@10ms, CTS@20ms, DT#1..3@30,40,50ms (at_ns=50ms), EOMA@200ms (ack_at_ns=200ms).
+    const auto s_m0 = ring.append(ms(5), 0, j1939_id(7, 0xEC00, 0x20, 0x11), true, false, false, 8,
+                                  make_rts_cm(20, 3, 3, 0xFF20));
+    ring.append(ms(8), 0, j1939_id(7, 0xEC00, 0x11, 0x20), true, false, false, 8, make_cts_cm(3, 1, 0xFF20));
+    const auto s_m1 = ring.append(ms(10), 0, j1939_id(7, 0xEC00, 0x20, 0x10), true, false, false, 8,
+                                  make_rts_cm(20, 3, 3, 0xFF20));
+    ring.append(ms(15), 0, j1939_id(7, 0xEB00, 0x20, 0x11), true, false, false, 8, make_dt(1, p_m0));
+    ring.append(ms(20), 0, j1939_id(7, 0xEC00, 0x10, 0x20), true, false, false, 8, make_cts_cm(3, 1, 0xFF20));
+    ring.append(ms(25), 0, j1939_id(7, 0xEB00, 0x20, 0x11), true, false, false, 8, make_dt(2, p_m0));
+    ring.append(ms(30), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(1, p_m1));
+    ring.append(ms(40), 0, j1939_id(7, 0xEB00, 0x20, 0x11), true, false, false, 8, make_dt(3, p_m0));
+    ring.append(ms(40), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(2, p_m1));
+    ring.append(ms(50), 0, j1939_id(7, 0xEB00, 0x20, 0x10), true, false, false, 8, make_dt(3, p_m1));
+
+    // Filler non-target single frames at 70..85ms to seal early chunks before [100ms, 250ms].
+    for (int i = 0; i < 16; ++i)
+    {
+        ring.append(ms(70 + i), 0, j1939_id(6, 0xF004, 0x00, 0x50), true, false, false, 8, sf);
+    }
+    // Single frame inside [100, 250ms] at 130ms, plus non-J1939 11-bit frames to seal chunk cleanly so
+    // the EOMA chunk has ONLY RTS/CTS completions (`max_msg_at_ns == 50ms < 100ms < max_msg_obs_at_ns == 200ms`!).
+    const auto s_sf130 = ring.append(ms(130), 0, j1939_id(6, 0xF004, 0x00, 0x51), true, false, false, 8, sf);
+    for (int i = 0; i < 16; ++i)
+    {
+        ring.append(ms(140), 0, 0x123u, false, false, false, 8, sf);
+    }
+
+    // Chunk containing ONLY EOM_ACKs at 180ms (M0) and 200ms (M1) + 11-bit non-J1939 padding to seal it!
+    ring.append(ms(180), 0, j1939_id(7, 0xEC00, 0x11, 0x20), true, false, false, 8, make_eoma_cm(20, 3, 0xFF20));
+    ring.append(ms(200), 0, j1939_id(7, 0xEC00, 0x10, 0x20), true, false, false, 8, make_eoma_cm(20, 3, 0xFF20));
+    for (int i = 0; i < 16; ++i)
+    {
+        ring.append(ms(205), 0, 0x124u, false, false, false, 8, sf);
+    }
+
+    // Later single frame at 230ms (inside [100, 250ms]) and 280ms (outside [100, 250ms]).
+    const auto s_sf230 = ring.append(ms(230), 0, j1939_id(6, 0xF004, 0x00, 0x52), true, false, false, 8, sf);
+    ring.append(ms(280), 0, j1939_id(6, 0xF004, 0x00, 0x53), true, false, false, 8, sf);
+    ring.close();
+    CHECK(ring.summary().retention.chunk_count >= 5u);
+
+    const auto file_path = tmp.path / "rts_obs_window.canlog";
+    CHECK(ring.write_file(file_path).empty());
+    CanLogFileReader reader;
+    CHECK(reader.open(file_path).empty());
+
+    // Prime a shared cache with an unfiltered scan first so `has_full_summary == true` is exercised!
+    J1939IndexCache primed_cache;
+    {
+        CanJ1939MessagesRequest prime_req;
+        prime_req.allow_unbounded = true;
+        prime_req.scan_limit_chunks = 0;
+        const auto all = query_j1939_messages(ring, prime_req, &primed_cache);
+        CHECK(!all.items.empty());
+    }
+
+    // 1. Exact F-4 query: PGN 0xFF20 SA 0x10 in [100ms, 250ms] MUST return M1 (at=50ms, ack_at=200ms)
+    //    across Forward & Backward, cold & warm cache, live CanRingLog & saved .canlog + C ABI!
+    for (const auto dir : {CanScanDirection::Forward, CanScanDirection::Backward})
+    {
+        CanJ1939MessagesRequest q;
+        q.direction = dir;
+        q.filter.pgns = {0xFF20u};
+        q.filter.sas = {0x10u};
+        q.filter.from_ns = 100'000'000LL;
+        q.filter.to_ns = 250'000'000LL;
+
+        const auto r_cold_live = query_j1939_messages(ring, q, nullptr);
+        const auto r_warm_live = query_j1939_messages(ring, q, &primed_cache);
+        const auto r_cold_file = query_j1939_messages(reader, q, nullptr);
+        CHECK_EQ(r_cold_live.items.size(), 1u);
+        CHECK_EQ(r_warm_live.items.size(), 1u);
+        CHECK_EQ(r_cold_file.items.size(), 1u);
+        check_messages_equal(r_cold_live.items[0], r_warm_live.items[0]);
+        check_messages_equal(r_cold_live.items[0], r_cold_file.items[0]);
+        CHECK_EQ(r_cold_live.items[0].first_seq, s_m1);
+        CHECK_EQ(r_cold_live.items[0].at_ns, 50'000'000LL);
+        CHECK(r_cold_live.items[0].ack_at_ns == std::optional<std::int64_t>{200'000'000LL});
+        CHECK(r_cold_live.items[0].status == CanJ1939MessageStatus::Complete);
+        CHECK(r_cold_live.items[0].data == p_m1);
+    }
+
+    // C ABI vsl_can_log_reader_j1939_messages parity for [100ms, 250ms] ( underpins offline `timeline j1939` ).
+    {
+        vsl_can_log_reader* cr = nullptr;
+        CHECK_EQ(vsl_can_log_reader_create(&cr), VSL_CAN_LOG_OK);
+        CHECK_EQ(vsl_can_log_reader_open(cr, file_path.string().c_str()), VSL_CAN_LOG_OK);
+        const std::uint32_t target_pgn = 0xFF20u;
+        const std::uint8_t target_sa = 0x10u;
+        vsl_can_j1939_messages_request creq{};
+        creq.pgns = &target_pgn;
+        creq.pgn_count = 1;
+        creq.sas = &target_sa;
+        creq.sa_count = 1;
+        creq.has_from_ns = 1;
+        creq.from_ns = 100'000'000LL;
+        creq.has_to_ns = 1;
+        creq.to_ns = 250'000'000LL;
+        creq.direction = VSL_CAN_DIRECTION_FORWARD;
+        creq.limit = 50;
+        vsl_can_j1939_messages_result cres{};
+        CHECK_EQ(vsl_can_log_reader_j1939_messages(cr, &creq, &cres), VSL_CAN_LOG_OK);
+        CHECK_EQ(cres.item_count, 1u);
+        CHECK_EQ(cres.items[0].first_seq, s_m1);
+        CHECK_EQ(cres.items[0].at_ns, 50'000'000LL);
+        CHECK_EQ(cres.items[0].has_ack_at_ns, 1u);
+        CHECK_EQ(cres.items[0].ack_at_ns, 200'000'000LL);
+        vsl_can_log_j1939_messages_result_free(&cres);
+        vsl_can_log_reader_destroy(cr);
+    }
+
+    // 2. Exact boundary windows on M1 (at=50ms, ack_at=200ms):
+    //    - [50ms, 50ms] (at_ms) -> 1 item
+    //    - [200ms, 200ms] (ack_at_ms / observable_at_ms) -> 1 item
+    //    - [0ms, 49ms] (before DT#3) -> 0 items
+    //    - [60ms, 199ms] (strictly between DT#3 and EOM_ACK, where neither at_ns nor ack_at_ns falls) -> 0 items
+    //    - [201ms, 300ms] (after EOM_ACK) -> 0 items
+    auto count_m1_in = [&](std::int64_t from_ms_v, std::int64_t to_ms_v) {
+        CanJ1939MessagesRequest q;
+        q.filter.pgns = {0xFF20u};
+        q.filter.sas = {0x10u};
+        q.filter.from_ns = from_ms_v * 1'000'000LL;
+        q.filter.to_ns = to_ms_v * 1'000'000LL;
+        return query_j1939_messages(ring, q, &primed_cache).items.size();
+    };
+    CHECK_EQ(count_m1_in(50, 50), 1u);
+    CHECK_EQ(count_m1_in(200, 200), 1u);
+    CHECK_EQ(count_m1_in(0, 49), 0u);
+    CHECK_EQ(count_m1_in(60, 199), 0u);
+    CHECK_EQ(count_m1_in(201, 300), 0u);
+
+    // 3. Multi-item forward & backward pagination (`limit=1` and `scan_limit_chunks=1`) inside
+    //    `[from_ns=100ms, to_ns=250ms]` across M0 (at=40ms, ack=180ms), M1 (at=50ms, ack=200ms),
+    //    SF@130ms, and SF@230ms: must return [M0, M1, SF130, SF230] in ascending `(at_ns, first_seq)`!
+    const std::vector<std::uint64_t> expected_order{s_m0, s_m1, s_sf130, s_sf230};
+    for (const auto dir : {CanScanDirection::Forward, CanScanDirection::Backward})
+    {
+        for (const std::uint32_t page_limit : {1u, 2u, 50u})
+        {
+            for (const std::uint32_t scan_lim : {1u, kDefaultCanScanLimitChunks})
+            {
+                J1939IndexCache page_cache;
+                std::vector<CanJ1939Message> paged;
+                std::optional<std::int64_t> cur_at;
+                std::optional<std::uint64_t> cur_seq;
+                int hops = 0;
+                while (true)
+                {
+                    ++hops;
+                    CHECK(hops <= 64);
+                    CanJ1939MessagesRequest q;
+                    q.direction = dir;
+                    q.limit = page_limit;
+                    q.scan_limit_chunks = scan_lim;
+                    q.filter.from_ns = 100'000'000LL;
+                    q.filter.to_ns = 250'000'000LL;
+                    if (dir == CanScanDirection::Forward)
+                    {
+                        q.after_at_ns = cur_at;
+                        q.after_seq = cur_seq;
+                    }
+                    else
+                    {
+                        q.before_at_ns = cur_at;
+                        q.before_seq = cur_seq;
+                    }
+                    const auto pg = query_j1939_messages(reader, q, &page_cache);
+                    if (dir == CanScanDirection::Forward)
+                    {
+                        paged.insert(paged.end(), pg.items.begin(), pg.items.end());
+                    }
+                    else
+                    {
+                        paged.insert(paged.begin(), pg.items.begin(), pg.items.end());
+                    }
+                    if (!pg.has_more)
+                    {
+                        break;
+                    }
+                    CHECK(pg.cursor_at_ns.has_value() && pg.cursor_seq.has_value());
+                    if (cur_at && cur_seq)
+                    {
+                        if (dir == CanScanDirection::Forward)
+                        {
+                            CHECK((*pg.cursor_at_ns > *cur_at) ||
+                                  (*pg.cursor_at_ns == *cur_at && *pg.cursor_seq > *cur_seq));
+                        }
+                        else
+                        {
+                            CHECK((*pg.cursor_at_ns < *cur_at) ||
+                                  (*pg.cursor_at_ns == *cur_at && *pg.cursor_seq < *cur_seq));
+                        }
+                    }
+                    cur_at = pg.cursor_at_ns;
+                    cur_seq = pg.cursor_seq;
+                }
+                CHECK_EQ(paged.size(), expected_order.size());
+                for (std::size_t i = 0; i < expected_order.size(); ++i)
+                {
+                    CHECK_EQ(paged[i].first_seq, expected_order[i]);
+                }
+            }
+        }
+    }
+}

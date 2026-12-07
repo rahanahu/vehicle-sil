@@ -1394,6 +1394,317 @@ steps:
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// Part 7: Mid-transfer dynamic expect_can for >1500ms BAM (31/32/60 pkts, K-1), CTS(0) hold RTS/CTS
+//         (F-1a), >4096 same-bus other-SA TP flood (F-1b), and RTS/CTS [from_ns, to_ns] parity (F-4)
+// -------------------------------------------------------------------------------------------------
+void part_dynamic_long_tp_and_rts_window(const fs::path& ecu, const fs::path& root)
+{
+    const auto run_dynamic_tp_case = [&](const std::string& case_tag, const std::string& participant_name,
+                                         std::int64_t pause_at_ms, std::int64_t within_ms, std::int64_t stop_at_ms,
+                                         bool record_can) -> launch::RunReport {
+        const fs::path dir = root / case_tag;
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+        write_text(dir / "codecs" / "bus.yaml", kCodecYaml);
+
+        std::string sim = "vehicle_sil_simulation: 3\nnetworks:\n";
+        sim += "  - name: CAN_MAIN\n    kind: can\n    codecs:\n      - file: codecs/bus.yaml\n";
+        sim += "  - name: CAN_AUX\n    kind: can\n";
+        sim += "participants:\n";
+        sim += "  - name: " + participant_name + "\n";
+        sim += "    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n";
+        write_text(dir / "sim.yaml", sim);
+
+        std::string dyn_yaml = "vehicle_sil_scenario: 2\nname: " + case_tag + "\nsteps:\n";
+        dyn_yaml += "  - at_ms: 0\n";
+        dyn_yaml += "    expect_can:\n";
+        dyn_yaml += "      network: CAN_MAIN\n";
+        dyn_yaml += "      match: first\n";
+        dyn_yaml += "      j1939:\n";
+        dyn_yaml += "        message: LongBamMsg\n";
+        dyn_yaml += "        pgn: 0xFF20\n";
+        dyn_yaml += "        sa: 0x10\n";
+        dyn_yaml += "      expect:\n";
+        dyn_yaml += "        HighWord: 900\n";
+        dyn_yaml += "    within_ms: " + std::to_string(within_ms) + "\n";
+
+        runner::StopRequests stops;
+        std::mutex mu;
+        std::condition_variable cv;
+        runner::RunControls::Observers ctrl_obs;
+        ctrl_obs.on_state = [&](const runner::RunState&) { cv.notify_all(); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(ctrl_obs),
+                                     /*scenario=*/false, /*allow_scenarios=*/true);
+        DummyControlEndpoint endpoint;
+        if (record_can)
+        {
+            controls.set_control_server(true);
+        }
+
+        std::string driver_err;
+        std::thread driver([&] {
+            const auto wait_for_state = [&](auto pred) {
+                const auto deadline = std::chrono::steady_clock::now() + 60s;
+                while (std::chrono::steady_clock::now() < deadline)
+                {
+                    const runner::RunState st = controls.state();
+                    if (pred(st))
+                    {
+                        return true;
+                    }
+                    if (st.phase == runner::Phase::Ended)
+                    {
+                        return false;
+                    }
+                    std::unique_lock lock(mu);
+                    cv.wait_for(lock, 5ms);
+                }
+                return false;
+            };
+
+            if (!wait_for_state([](const runner::RunState& s) {
+                    return s.holding || (s.phase == runner::Phase::Running && s.paused);
+                }))
+            {
+                driver_err = "timed out waiting for initial pause";
+                stops.request(runner::stop_source::kStopCommand);
+                return;
+            }
+
+            runner::Command ru = runner::Command::make("run_until", 1);
+            ru.at_ms = pause_at_ms;
+            const runner::Command ru_res = controls.time().apply(ru, "stdin");
+            if (!ru_res.accepted)
+            {
+                driver_err = "run_until refused: " + ru_res.reason + " " + ru_res.message;
+                stops.request(runner::stop_source::kStopCommand);
+                return;
+            }
+
+            if (!wait_for_state([pause_at_ms](const runner::RunState& s) {
+                    return s.phase == runner::Phase::Running && s.paused && s.paused_at_ms.has_value() &&
+                           *s.paused_at_ms >= pause_at_ms;
+                }))
+            {
+                driver_err = "timed out waiting for pause >= " + std::to_string(pause_at_ms) + " ms";
+                stops.request(runner::stop_source::kStopCommand);
+                return;
+            }
+
+            runner::DynamicScenarioRequest dyn_req;
+            dyn_req.command_id = 2;
+            dyn_req.yaml = dyn_yaml;
+            const runner::Command sub = controls.submit_dynamic_scenario(dyn_req, "stdin");
+            if (!sub.accepted)
+            {
+                driver_err = "submit_dynamic_scenario refused: " + sub.reason + " " + sub.message;
+                stops.request(runner::stop_source::kStopCommand);
+                return;
+            }
+
+            static_cast<void>(controls.time().apply(runner::Command::make("resume", 3), "stdin"));
+        });
+
+        launch::RunRequest req;
+        req.host.config = process::utf8_from_path(dir / "sim.yaml");
+        req.intent.start_paused = true;
+        req.intent.allow_scenarios = true;
+        req.intent.record_can = record_can;
+        req.intent.stop_at_ms = stop_at_ms;
+        runner::RunObservers obs;
+        obs.write_line = [](std::string_view) {};
+        launch::RunLent lent;
+        lent.controls = &controls;
+        if (record_can)
+        {
+            lent.control_endpoint = &endpoint;
+        }
+
+        launch::RunReport rep = launch::run_file(req, obs, lent);
+        driver.join();
+        require(driver_err.empty(), case_tag + " driver failed: " + driver_err);
+        return rep;
+    };
+
+    // 7a. K-1: 50 ms BAM across 31, 32 (> 1500 ms boundary), and 60 packets (3000 ms),
+    //     mid-transfer dynamic attach + early-attach control, with --record-can OFF and ON.
+    struct LongBamCase
+    {
+        const char* participant;
+        std::uint8_t pkts;
+        bool early;
+    };
+    for (const LongBamCase tc : {
+             LongBamCase{"LongBam31", 31, false},
+             LongBamCase{"LongBam32", 32, false},
+             LongBamCase{"LongBam60", 60, false},
+             LongBamCase{"LongBam60", 60, true},
+         })
+    {
+        const std::int64_t last_dt_ms = 50 + static_cast<std::int64_t>(tc.pkts) * 50;
+        const std::int64_t pause_ms = tc.early ? 10 : (last_dt_ms - 40);
+        const std::int64_t within_ms = tc.early ? (last_dt_ms + 200) : 200;
+        const std::int64_t stop_ms = last_dt_ms + 150;
+
+        for (const bool record_can : {false, true})
+        {
+            const std::string tag = std::string("k1_") + tc.participant + (tc.early ? "_early" : "_mid") +
+                                    (record_can ? "_on" : "_off");
+            const launch::RunReport rep =
+                run_dynamic_tp_case(tag, tc.participant, pause_ms, within_ms, stop_ms, record_can);
+            require(rep.result() == launch::RunResult::Passed,
+                    tag + " run failed:\n" + launch::format_run_text(rep));
+            require(rep.run.has_value() && rep.run->scenario.dynamic_results.size() == 1,
+                    tag + " missing dynamic result");
+            const auto& dyn = rep.run->scenario.dynamic_results[0].result;
+            require(dyn.status == scenario::ScenarioStatus::Passed, tag + " dynamic scenario must PASS");
+            require(dyn.steps.size() == 1 && dyn.steps[0].at == SimTime{std::chrono::milliseconds(last_dt_ms)},
+                    tag + " unexpected completion timestamp");
+            const auto& ev = *dyn.steps[0].can_evidence;
+            require(ev.started_at == SimTime{50ms} && ev.at == SimTime{std::chrono::milliseconds(last_dt_ms)},
+                    tag + " evidence timestamps mismatch");
+            if (record_can)
+            {
+                const auto exp_last = static_cast<std::uint64_t>(tc.pkts) + 1u;
+                require(ev.seq == std::optional<std::uint64_t>{1} &&
+                            ev.last_seq == std::optional<std::uint64_t>{exp_last},
+                        tag + " seq/last_seq mismatch");
+                can_log::CanJ1939MessagesRequest jq;
+                jq.allow_unbounded = true;
+                const auto msgs = can_log::query_j1939_messages(*rep.run->scenario.can_log, jq);
+                require(msgs.items.size() == 1 && msgs.items[0].status == can_log::CanJ1939MessageStatus::Complete &&
+                            msgs.items[0].first_seq == 1 && msgs.items[0].last_seq == exp_last,
+                        tag + " CanRingLog parity mismatch");
+            }
+            else
+            {
+                require(!ev.seq.has_value() && !ev.last_seq.has_value(), tag + " OFF must omit seq/last_seq");
+            }
+        }
+    }
+
+    // 7b. F-1a: RTS/CTS with 4 x 400ms legal CTS(0) holds (EOM_ACK @ 1850 ms > 1500 ms),
+    //     mid-transfer attach at p=1710ms (origin=1720ms) and early-attach control at p=10ms (origin=20ms),
+    //     with --record-can OFF and ON.
+    for (const bool early : {false, true})
+    {
+        for (const bool record_can : {false, true})
+        {
+            const std::string tag =
+                std::string("f1a_cts_hold_") + (early ? "early" : "mid") + (record_can ? "_on" : "_off");
+            const std::int64_t pause_ms = early ? 10 : 1710;
+            const std::int64_t within_ms = early ? 2000 : 300;
+            const launch::RunReport rep =
+                run_dynamic_tp_case(tag, "CtsHoldRts", pause_ms, within_ms, 2000, record_can);
+            require(rep.result() == launch::RunResult::Passed,
+                    tag + " run failed:\n" + launch::format_run_text(rep));
+            const auto& dyn = rep.run->scenario.dynamic_results[0].result;
+            require(dyn.status == scenario::ScenarioStatus::Passed, tag + " dynamic scenario must PASS");
+            require(dyn.steps[0].at == SimTime{1850ms}, tag + " must pass at EOM_ACK 1850 ms");
+            const auto& ev = *dyn.steps[0].can_evidence;
+            require(ev.started_at == SimTime{50ms} && ev.at == SimTime{1800ms} && ev.ack_at == SimTime{1850ms} &&
+                        ev.observable_at == SimTime{1850ms},
+                    tag + " RTS/CTS timestamps mismatch");
+            if (record_can)
+            {
+                require(ev.seq == std::optional<std::uint64_t>{1} && ev.last_seq == std::optional<std::uint64_t>{10},
+                        tag + " RTS/CTS seq=1..10 mismatch");
+                can_log::CanJ1939MessagesRequest jq;
+                jq.filter.from_ns = to_ns(SimTime{1810ms});
+                jq.filter.to_ns = to_ns(SimTime{1900ms});
+                const auto msgs = can_log::query_j1939_messages(*rep.run->scenario.can_log, jq);
+                require(msgs.items.size() == 1 && msgs.items[0].first_seq == 1 && msgs.items[0].last_seq == 10,
+                        tag + " CanRingLog F-4 observable window query mismatch");
+            }
+        }
+    }
+
+    // 7c. F-1b: Short 3-packet BAM (50..780 ms) concurrent with 4,200 (> 4,096) same-bus other-SA TP frames,
+    //     mid-transfer attach at p=760ms (origin=770ms), with --record-can OFF and ON.
+    for (const bool record_can : {false, true})
+    {
+        const std::string tag = std::string("f1b_flood_") + (record_can ? "on" : "off");
+        const launch::RunReport rep = run_dynamic_tp_case(tag, "FloodBam", 760, 100, 900, record_can);
+        require(rep.result() == launch::RunResult::Passed,
+                tag + " run failed:\n" + launch::format_run_text(rep));
+        const auto& dyn = rep.run->scenario.dynamic_results[0].result;
+        require(dyn.status == scenario::ScenarioStatus::Passed, tag + " dynamic scenario must PASS");
+        require(dyn.steps[0].at == SimTime{780ms}, tag + " must pass at 780 ms");
+        const auto& ev = *dyn.steps[0].can_evidence;
+        require(ev.started_at == SimTime{50ms} && ev.at == SimTime{780ms}, tag + " timestamps mismatch");
+        if (record_can)
+        {
+            require(ev.seq == std::optional<std::uint64_t>{1} && ev.last_seq == std::optional<std::uint64_t>{4204},
+                    tag + " expected seq=1..4204");
+            can_log::CanJ1939MessagesRequest jq;
+            jq.filter.pgns = {0xFF20u};
+            jq.filter.sas = {0x10u};
+            jq.allow_unbounded = true;
+            const auto msgs = can_log::query_j1939_messages(*rep.run->scenario.can_log, jq);
+            require(msgs.items.size() == 1 && msgs.items[0].first_seq == 1 && msgs.items[0].last_seq == 4204,
+                    tag + " CanRingLog parity mismatch");
+        }
+    }
+
+    // 7d. F-4 end-to-end: RTS/CTS with DT#3@50ms, EOM_ACK@200ms matched by expect_can in [100, 250 ms],
+    //     queried via [from_ns=100ms, to_ns=250ms] (Forward & Backward) on both live CanRingLog and saved .canlog!
+    {
+        const fs::path dir = setup_workspace(ecu, root / "f4_rts_cts_window_e2e");
+        const fs::path scen = dir / "scenarios" / "f4_rts_window.yaml";
+        write_text(scen, R"(
+vehicle_sil_scenario: 2
+name: F-4 RTS/CTS delayed EOM_ACK window parity
+steps:
+  - at_ms: 0
+    set: { Tester.mode: 22, Tester.trigger: 1 }
+  - at_ms: 100
+    expect_can:
+      network: CAN_MAIN
+      match: first
+      j1939:
+        message: LongBamMsg
+        pgn: 0xFF20
+        sa: 0x10
+      expect:
+        HighWord: 900
+    within_ms: 150
+)");
+        const fs::path tl_path = dir / "f4.timeline.json";
+        const launch::RunReport rep = run_scenario(dir, scen, /*record_can=*/true, tl_path, /*stop_at_ms=*/300);
+        require(rep.result() == launch::RunResult::Passed, "F-4 E2E run failed:\n" + launch::format_run_text(rep));
+        const auto& step = find_expect_can_step(rep);
+        require(step.at == SimTime{200ms}, "F-4 expect_can must pass at observable_at 200 ms");
+        require(step.can_evidence.has_value(), "F-4 missing can_evidence");
+        const auto& ev = *step.can_evidence;
+        require(ev.started_at == SimTime{10ms} && ev.at == SimTime{50ms} && ev.ack_at == SimTime{200ms} &&
+                    ev.observable_at == SimTime{200ms} && ev.seq == std::optional<std::uint64_t>{1} &&
+                    ev.last_seq == std::optional<std::uint64_t>{6},
+                "F-4 can_evidence mismatch");
+
+        can_log::CanLogFileReader reader;
+        require(reader.open(can_log::can_log_path_for(tl_path)).empty(), "F-4 open .canlog failed");
+        for (const auto dir_scan : {can_log::CanScanDirection::Forward, can_log::CanScanDirection::Backward})
+        {
+            can_log::CanJ1939MessagesRequest jq;
+            jq.direction = dir_scan;
+            jq.filter.pgns = {0xFF20u};
+            jq.filter.from_ns = to_ns(SimTime{100ms});
+            jq.filter.to_ns = to_ns(SimTime{250ms});
+
+            const auto live_msgs = can_log::query_j1939_messages(*rep.run->scenario.can_log, jq);
+            const auto file_msgs = can_log::query_j1939_messages(reader, jq);
+            require(live_msgs.items.size() == 1 && file_msgs.items.size() == 1,
+                    "F-4 query_j1939_messages(from=100ms, to=250ms) must return 1 RTS/CTS message");
+            require(live_msgs.items[0].first_seq == 1 && file_msgs.items[0].first_seq == 1 &&
+                        file_msgs.items[0].at_ns == to_ns(SimTime{50ms}) &&
+                        file_msgs.items[0].ack_at_ns == std::optional<std::int64_t>{to_ns(SimTime{200ms})},
+                    "F-4 returned RTS/CTS timestamps/seq mismatch");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1432,6 +1743,10 @@ int main(int argc, char** argv)
         else if (part == "determinism_dynamic_tp_and_live_cutoff")
         {
             part_determinism_dynamic_tp_and_live_cutoff(ecu, scratch);
+        }
+        else if (part == "dynamic_long_tp_and_rts_window")
+        {
+            part_dynamic_long_tp_and_rts_window(ecu, scratch);
         }
         else
         {
