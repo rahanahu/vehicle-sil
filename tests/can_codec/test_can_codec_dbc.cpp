@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: MIT
+//
+// Unit tests for pure C++ Vector DBC parser (parse_dbc_to_document) and parity with
+// python/vehicle_sil_control/dbc_convert.py.
+#include "test_harness.hpp"
+#include "vehicle_sil/can_codec/can_codec.hpp"
+#include "vehicle_sil/can_codec/dbc_parser.hpp"
+
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace vehicle_sil::can_codec;
+using vehicle_sil::j1939::codec::ByteOrder;
+using vehicle_sil::j1939::codec::SignalState;
+
+TEST_CASE(dbc_standard_and_extended_raw_messages_parity)
+{
+    const std::uint32_t ext_raw_id = 0x80000000u | 0x18F00400u;
+    const std::string dbc =
+        "\nVERSION \"\"\n\n"
+        "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n"
+        " SG_ OrphanSig : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n\n"
+        "BO_ 256 EngineRaw: 8 Engine\n"
+        " SG_ Speed : 0|16@1+ (0.125,0) [0|8000] \"rpm\" Cab\n"
+        " SG_ InvTemp : 16|8@1+ (-0.5,100) [-25|100] \"C\" Cab\n"
+        " SG_ BigSigned : 31|16@0- (1,0) [0|0] \"\" Cab\n"
+        " SG_ Gear : 48|4@1+ (1,0) [0|0] \"\" Cab\n\n"
+        "BO_ " +
+        std::to_string(ext_raw_id) +
+        " ExtFrame: 8 Engine\n"
+        " SG_ Counter : 0|64@1+ (1,0) [0|0] \"\" Cab\n\n"
+        "VAL_ 256 Gear 0 \"Park\" 1 \"Reverse\" 2 \"Neutral\" 3 \"Drive\" ;\n"
+        "CM_ BO_ 256 \"Primary engine frame\n"
+        "multiline comment\";\n"
+        "CM_ SG_ 256 Speed \"Crankshaft speed\";\n";
+
+    const auto parsed = parse_dbc_to_document(dbc, "vehicle.dbc");
+    CHECK(parsed.ok());
+    CHECK(parsed.document->source_name == "vehicle.dbc");
+    CHECK_EQ(parsed.document->messages.size(), std::size_t{2});
+
+    const auto& m0 = parsed.document->messages[0];
+    CHECK(m0.name == "EngineRaw");
+    CHECK(m0.kind == MatchKind::Raw);
+    CHECK_EQ(m0.can_id, std::uint32_t{256});
+    CHECK(!m0.extended);
+    CHECK_EQ(m0.length, std::uint32_t{8});
+    CHECK(m0.comment.find("multiline comment") != std::string::npos);
+    CHECK_EQ(m0.signals.size(), std::size_t{4});
+
+    const auto& s_speed = m0.signals[0];
+    CHECK(s_speed.name == "Speed");
+    CHECK(s_speed.layout.byte_order == ByteOrder::LittleEndian);
+    CHECK(!s_speed.layout.is_signed);
+    CHECK_EQ(s_speed.layout.scale, 0.125);
+    CHECK_EQ(s_speed.layout.raw_min, std::uint64_t{0});
+    CHECK_EQ(s_speed.layout.raw_max, std::uint64_t{64000});
+    CHECK(s_speed.unit == "rpm");
+    CHECK(s_speed.comment == "Crankshaft speed");
+
+    // Negative scale [-25|100] with scale=-0.5, offset=100 -> raw_min=0, raw_max=250.
+    const auto& s_inv = m0.signals[1];
+    CHECK_EQ(s_inv.layout.scale, -0.5);
+    CHECK_EQ(s_inv.layout.offset, 100.0);
+    CHECK_EQ(s_inv.layout.raw_min, std::uint64_t{0});
+    CHECK_EQ(s_inv.layout.raw_max, std::uint64_t{250});
+
+    // [0|0] unconstrained 16-bit signed Motorola.
+    const auto& s_big = m0.signals[2];
+    CHECK(s_big.layout.byte_order == ByteOrder::BigEndian);
+    CHECK(s_big.layout.is_signed);
+    CHECK_EQ(static_cast<std::int64_t>(s_big.layout.raw_min), std::int64_t{-32768});
+    CHECK_EQ(static_cast<std::int64_t>(s_big.layout.raw_max), std::int64_t{32767});
+
+    // Pure enum from VAL_ with [0|0], unsigned, scale=1, offset=0, no unit.
+    const auto& s_gear = m0.signals[3];
+    CHECK(s_gear.kind == SignalKind::Enum);
+    CHECK_EQ(s_gear.layout.raw_min, std::uint64_t{0});
+    CHECK_EQ(s_gear.layout.raw_max, std::uint64_t{3});
+    CHECK_EQ(s_gear.enumerators.size(), std::size_t{4});
+    CHECK(s_gear.enumerators[0].name == "Park" && s_gear.enumerators[0].value == 0);
+    CHECK(s_gear.enumerators[1].name == "Reverse" && s_gear.enumerators[1].value == 1);
+    CHECK(s_gear.enumerators[2].name == "Neutral" && s_gear.enumerators[2].value == 2);
+    CHECK(s_gear.enumerators[3].name == "Drive" && s_gear.enumerators[3].value == 3);
+
+    // 64-bit unsigned raw_max must be exact UINT64_MAX.
+    const auto& m1 = parsed.document->messages[1];
+    CHECK(m1.kind == MatchKind::Raw);
+    CHECK(m1.extended);
+    CHECK_EQ(m1.can_id, std::uint32_t{0x18F00400u});
+    CHECK_EQ(m1.signals[0].layout.raw_max, (std::numeric_limits<std::uint64_t>::max)());
+}
+
+TEST_CASE(dbc_j1939_auto_forced_raw_and_spn_parity)
+{
+    const std::uint32_t eec1_id = 0x80000000u | 0x18F004FEu;
+    const std::uint32_t propa_id = 0x80000000u | 0x18EF2180u;
+    const std::uint32_t pdu1_wild_da = 0x80000000u | 0x18EFFF80u;
+    const std::uint32_t str_vframe_id = 0x80000000u | 0x18FEF1FFu;
+    const std::string dbc =
+        "VERSION \"\"\n"
+        "BO_ " + std::to_string(eec1_id) + " EEC1: 8 Engine\n"
+        " SG_ EngineSpeed : 24|16@1+ (0.125,0) [0|8031.875] \"rpm\" Vector__XXX\n\n"
+        "BO_ " + std::to_string(propa_id) + " PropA: 12 Controller\n"
+        " SG_ LongSignal : 80|16@1+ (1,0) [0|0] \"\" Vector__XXX\n\n"
+        "BO_ " + std::to_string(pdu1_wild_da) + " PropAAll: 8 Controller\n"
+        " SG_ Cmd : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n\n"
+        "BO_ " + std::to_string(str_vframe_id) + " CCVS: 8 Engine\n"
+        " SG_ VehSpeed : 8|16@1+ (0.00390625,0) [0|250.99609375] \"km/h\" Vector__XXX\n\n"
+        "BA_DEF_DEF_ \"ProtocolType\" \"J1939\";\n"
+        "BA_ \"VFrameFormat\" BO_ " + std::to_string(eec1_id) + " 3;\n"
+        "BA_ \"VFrameFormat\" BO_ " + std::to_string(propa_id) + " 3;\n"
+        "BA_ \"VFrameFormat\" BO_ " + std::to_string(str_vframe_id) + " \"J1939PG\";\n"
+        "BA_ \"SPN\" SG_ " + std::to_string(eec1_id) + " EngineSpeed 190;\n";
+
+    const auto parsed = parse_dbc_to_document(dbc, "j1939.dbc", DbcMode::Auto);
+    CHECK(parsed.ok());
+    CHECK_EQ(parsed.document->messages.size(), std::size_t{4});
+
+    // EEC1: PDU2, SA=0xFE -> wildcard, SPN=190.
+    const auto& m0 = parsed.document->messages[0];
+    CHECK(m0.kind == MatchKind::J1939);
+    CHECK_EQ(m0.pgn, std::uint32_t{0xF004u});
+    CHECK(!m0.sa.has_value());
+    CHECK(!m0.da.has_value());
+    CHECK(m0.signals[0].spn == std::optional<std::uint32_t>{190u});
+    CHECK_EQ(m0.signals[0].layout.raw_max, std::uint64_t{64255});
+
+    // PropA: PDU1 0xEF21 -> PGN 0xEF00, SA=0x80, DA=0x21, length=12.
+    const auto& m1 = parsed.document->messages[1];
+    CHECK(m1.kind == MatchKind::J1939);
+    CHECK_EQ(m1.pgn, std::uint32_t{0xEF00u});
+    CHECK(m1.sa == std::optional<std::uint8_t>{0x80u});
+    CHECK(m1.da == std::optional<std::uint8_t>{0x21u});
+    CHECK_EQ(m1.length, std::uint32_t{12});
+
+    // PropAAll: PDU1 DA=0xFF -> wildcard DA, SA=0x80 kept (inherits BA_DEF_DEF_ ProtocolType=J1939).
+    const auto& m2 = parsed.document->messages[2];
+    CHECK(m2.kind == MatchKind::J1939);
+    CHECK_EQ(m2.pgn, std::uint32_t{0xEF00u});
+    CHECK(m2.sa == std::optional<std::uint8_t>{0x80u});
+    CHECK(!m2.da.has_value());
+
+    // CCVS: VFrameFormat="J1939PG", SA=0xFF -> wildcard.
+    const auto& m3 = parsed.document->messages[3];
+    CHECK(m3.kind == MatchKind::J1939);
+    CHECK_EQ(m3.pgn, std::uint32_t{0xFEF1u});
+    CHECK(!m3.sa.has_value());
+    CHECK(!m3.da.has_value());
+
+    // DbcMode::Raw forces raw output even when ProtocolType is J1939.
+    const auto raw_parsed = parse_dbc_to_document(dbc, "j1939.dbc", DbcMode::Raw);
+    CHECK(raw_parsed.ok());
+    CHECK(raw_parsed.document->messages[0].kind == MatchKind::Raw);
+    CHECK(raw_parsed.document->messages[0].extended);
+    CHECK_EQ(raw_parsed.document->messages[0].can_id, std::uint32_t{0x18F004FEu});
+
+    // DbcMode::J1939 converts 29-bit messages without J1939 attributes, and rejects 11-bit standard IDs.
+    const std::string ext_no_attr =
+        "BO_ " + std::to_string(0x80000000u | 0x18F00400u) + " NoAttr: 8 ECU\n"
+        " SG_ S : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
+    const auto forced_j1939 = parse_dbc_to_document(ext_no_attr, "noattr.dbc", DbcMode::J1939);
+    CHECK(forced_j1939.ok());
+    CHECK(forced_j1939.document->messages[0].kind == MatchKind::J1939);
+    CHECK_EQ(forced_j1939.document->messages[0].pgn, std::uint32_t{0xF004u});
+    CHECK(forced_j1939.document->messages[0].sa == std::optional<std::uint8_t>{0x00u});
+
+    const auto std_rejected = parse_dbc_to_document(
+        "BO_ 256 StdMsg: 8 ECU\n SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n", "std.dbc", DbcMode::J1939);
+    CHECK(!std_rejected.ok());
+    CHECK(std_rejected.error.find("std.dbc:1:") != std::string::npos);
+    CHECK(std_rejected.error.find("mode='j1939'") != std::string::npos);
+}
+
+TEST_CASE(dbc_numeric_val_entries_and_exact_decimal_bounds)
+{
+    const std::string dbc =
+        "BO_ 256 Precision: 8 ECU\n"
+        " SG_ DecThird : 0|8@1+ (0.1,0) [0|0.3] \"V\" ECU\n"
+        " SG_ ScaledVal : 8|8@1+ (0.5,-40) [-40|87.5] \"C\" ECU\n"
+        " SG_ SignedVal : 16|8@1- (1,0) [0|0] \"\" ECU\n"
+        " SG_ EmptyDesc : 24|4@1+ (1,0) [0|0] \"\" ECU\n"
+        "VAL_ 256 ScaledVal 0 \"Cold\" 80 \"ZeroC\" ;\n"
+        "VAL_ 256 SignedVal -128 \"MinSigned\" 0 \"Zero\" 127 \"MaxSigned\" ;\n"
+        "VAL_ 256 EmptyDesc 0 \"\" 2 \"Two\" ;\n";
+
+    const auto parsed = parse_dbc_to_document(dbc, "prec.dbc");
+    CHECK(parsed.ok());
+    const auto& sigs = parsed.document->messages[0].signals;
+
+    // Exact decimal arithmetic: 0.3 / 0.1 == 3 (NOT 2 from IEEE-754 floor(2.9999999999999996)).
+    CHECK_EQ(sigs[0].layout.raw_min, std::uint64_t{0});
+    CHECK_EQ(sigs[0].layout.raw_max, std::uint64_t{3});
+
+    // VAL_ on a scaled numeric signal keeps SignalKind::Numeric while attaching enumerators.
+    CHECK(sigs[1].kind == SignalKind::Numeric);
+    CHECK_EQ(sigs[1].layout.raw_min, std::uint64_t{0});
+    CHECK_EQ(sigs[1].layout.raw_max, std::uint64_t{255});
+    CHECK_EQ(sigs[1].enumerators.size(), std::size_t{2});
+    CHECK(sigs[1].enumerators[0].name == "Cold" && sigs[1].enumerators[0].value == 0);
+    CHECK(sigs[1].enumerators[1].name == "ZeroC" && sigs[1].enumerators[1].value == 80);
+
+    // VAL_ on a signed signal stays SignalKind::Numeric and sorts by signed value.
+    CHECK(sigs[2].kind == SignalKind::Numeric);
+    CHECK_EQ(sigs[2].enumerators.size(), std::size_t{3});
+    CHECK(sigs[2].enumerators[0].name == "MinSigned");
+    CHECK_EQ(static_cast<std::int64_t>(sigs[2].enumerators[0].value), std::int64_t{-128});
+    CHECK(sigs[2].enumerators[1].name == "Zero" && sigs[2].enumerators[1].value == 0);
+    CHECK(sigs[2].enumerators[2].name == "MaxSigned" && sigs[2].enumerators[2].value == 127);
+
+    // Empty VAL_ description gets fallback "value_<raw>".
+    CHECK(sigs[3].kind == SignalKind::Enum);
+    CHECK_EQ(sigs[3].enumerators.size(), std::size_t{2});
+    CHECK(sigs[3].enumerators[0].name == "value_0" && sigs[3].enumerators[0].value == 0);
+    CHECK(sigs[3].enumerators[1].name == "Two" && sigs[3].enumerators[1].value == 2);
+}
+
+TEST_CASE(dbc_rejects_multiplexing_and_float_with_line_numbers)
+{
+    // Standard multiplexing (M / m0).
+    {
+        const std::string dbc_mux =
+            "\nBO_ 512 MuxMsg: 8 ECU\n"
+            " SG_ MuxSwitch M : 0|8@1+ (1,0) [0|0] \"\" ECU\n"
+            " SG_ SigA m0 : 8|8@1+ (1,0) [0|0] \"\" ECU\n";
+        const auto r = parse_dbc_to_document(dbc_mux, "mux.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("mux.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("MuxMsg") != std::string::npos);
+        CHECK(r.error.find("MuxSwitch") != std::string::npos);
+        CHECK(r.error.find("multiplexing") != std::string::npos);
+        CHECK(r.error.find("selector") != std::string::npos);
+    }
+
+    // Nested multiplexing (m0M).
+    {
+        const std::string dbc_m0m =
+            "BO_ 512 NestedMux: 8 ECU\r\n"
+            " SG_ SubMux m0M : 0|8@1+ (1,0) [0|0] \"\" ECU\r\n";
+        const auto r = parse_dbc_to_document(dbc_m0m, "m0m.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("m0m.dbc:2:") != std::string::npos);
+        CHECK(r.error.find("NestedMux") != std::string::npos);
+        CHECK(r.error.find("SubMux") != std::string::npos);
+    }
+
+    // Extended multiplexing (SG_MUL_VAL_).
+    {
+        const std::string dbc_ext_mux =
+            "BO_ 512 ExtMuxMsg: 8 ECU\n"
+            " SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\n"
+            "SG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n";
+        const auto r = parse_dbc_to_document(dbc_ext_mux, "ext_mux.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("ext_mux.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("ExtMuxMsg") != std::string::npos);
+        CHECK(r.error.find("SigA") != std::string::npos);
+        CHECK(r.error.find("SG_MUL_VAL_") != std::string::npos);
+    }
+
+    // SIG_VALTYPE_ 1 (float) and 2 (double) rejected; 0 (integer) accepted.
+    {
+        const std::string dbc_float =
+            "BO_ 512 FloatMsg: 8 ECU\n"
+            " SG_ FloatSig : 0|32@1- (1,0) [0|0] \"\" ECU\n"
+            "SIG_VALTYPE_ 512 FloatSig : 1;\n";
+        const auto r = parse_dbc_to_document(dbc_float, "float.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("float.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("FloatMsg") != std::string::npos);
+        CHECK(r.error.find("FloatSig") != std::string::npos);
+        CHECK(r.error.find("float") != std::string::npos);
+    }
+    {
+        const std::string dbc_double =
+            "BO_ 512 DoubleMsg: 8 ECU\n"
+            " SG_ D : 0|64@1- (1,0) [0|0] \"\" ECU\n"
+            "SIG_VALTYPE_ 512 D : 2;\n";
+        const auto r = parse_dbc_to_document(dbc_double, "double.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("double.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("DoubleMsg") != std::string::npos);
+        CHECK(r.error.find("double") != std::string::npos);
+    }
+    {
+        const std::string dbc_int_vt =
+            "BO_ 512 IntMsg: 8 ECU\n"
+            " SG_ I : 0|16@1- (1,0) [0|0] \"\" ECU\n"
+            "SIG_VALTYPE_ 512 I : 0;\n";
+        CHECK(parse_dbc_to_document(dbc_int_vt, "int.dbc").ok());
+    }
+}
+
+TEST_CASE(dbc_rejects_reserved_ids_syntax_bounds_and_overlaps)
+{
+    // Reserved bits 29/30 rejected.
+    for (const std::uint32_t bad_id : {0x20000001u, 0x40000000u, 0x60000123u, 0xA0000123u})
+    {
+        const std::string dbc = "BO_ " + std::to_string(bad_id) + " BadIdMsg: 8 ECU\n"
+                                " SG_ Sig : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
+        const auto r = parse_dbc_to_document(dbc, "bad_id.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("bad_id.dbc:1:") != std::string::npos);
+        CHECK(r.error.find("BadIdMsg") != std::string::npos);
+    }
+
+    // Standard ID > 0x7FF rejected.
+    CHECK(!parse_dbc_to_document("BO_ 2048 BadStd: 8 ECU\n", "bad.dbc").ok());
+
+    // Zero scale rejected with line number.
+    {
+        const auto r = parse_dbc_to_document("BO_ 256 Bad: 8 ECU\n SG_ S : 0|8@1+ (0,0) [0|0] \"\" ECU\n", "z.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("z.dbc:2:") != std::string::npos);
+        CHECK(r.error.find("scale") != std::string::npos);
+    }
+
+    // Overlapping signals rejected with line number.
+    {
+        const auto r = parse_dbc_to_document(
+            "BO_ 256 Bad: 8 ECU\n SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n SG_ B : 4|8@1+ (1,0) [0|0] \"\" ECU\n",
+            "ov.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("ov.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("overlaps") != std::string::npos);
+    }
+
+    // Empty raw range rejected.
+    {
+        const auto r = parse_dbc_to_document(
+            "BO_ 256 Bad: 8 ECU\n SG_ S : 0|8@1+ (1,0) [0.2|0.8] \"\" ECU\n", "empty.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("empty.dbc:2:") != std::string::npos);
+    }
+
+    // Out-of-range VAL_ entry rejected.
+    {
+        const auto r = parse_dbc_to_document(
+            "BO_ 256 Bad: 8 ECU\n SG_ S : 0|4@1+ (1,0) [0|0] \"\" ECU\nVAL_ 256 S 16 \"TooBig\" ;\n", "val.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("val.dbc:3:") != std::string::npos);
+    }
+
+    // SG_ outside BO_ rejected.
+    {
+        const auto r = parse_dbc_to_document("SG_ Orphan : 0|8@1+ (1,0) [0|0] \"\" ECU\n", "orphan.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("orphan.dbc:1:") != std::string::npos);
+    }
+
+    // Overflowing / underflowing numbers rejected.
+    CHECK(!parse_dbc_to_document("BO_ 256 B: 8 E\n SG_ S : 0|8@1+ (1e400,0) [0|0] \"\" E\n", "num.dbc").ok());
+    CHECK(!parse_dbc_to_document("BO_ 256 B: 8 E\n SG_ S : 0|8@1+ (1e-400,0) [0|0] \"\" E\n", "num.dbc").ok());
+
+    // Duplicate BO_ raw_id (different message names) rejected with line number rather than overwriting by_raw_id.
+    {
+        const std::string dup_std =
+            "BO_ 256 FirstMsg: 8 ECU\n"
+            " SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n"
+            "BO_ 256 SecondMsg: 8 ECU\n"
+            " SG_ B : 0|8@1+ (1,0) [0|0] \"\" ECU\n"
+            "CM_ BO_ 256 \"Ambiguous comment\";\n";
+        const auto r = parse_dbc_to_document(dup_std, "dup_id.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("dup_id.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("SecondMsg") != std::string::npos);
+        CHECK(r.error.find("FirstMsg") != std::string::npos);
+        CHECK(r.error.find("duplicate CAN ID") != std::string::npos);
+    }
+    {
+        const std::string ext_id = std::to_string(0x80000000u | 0x18F00400u);
+        const std::string dup_ext =
+            "BO_ " + ext_id + " ExtA: 8 ECU\n"
+            "BO_ " + ext_id + " ExtB: 8 ECU\n";
+        const auto r = parse_dbc_to_document(dup_ext, "dup_ext.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("dup_ext.dbc:2:") != std::string::npos);
+        CHECK(r.error.find("ExtB") != std::string::npos);
+        CHECK(r.error.find("ExtA") != std::string::npos);
+    }
+    // Standard 0x100 (raw_id 256) and Extended 0x100 (raw_id 0x80000100) have distinct raw_ids and coexist.
+    {
+        const std::string std_and_ext =
+            "BO_ 256 Std100: 8 ECU\n"
+            " SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n"
+            "BO_ " + std::to_string(0x80000000u | 256u) + " Ext100: 8 ECU\n"
+            " SG_ B : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
+        const auto r = parse_dbc_to_document(std_and_ext, "coexist.dbc");
+        CHECK(r.ok());
+        CHECK_EQ(r.document->messages.size(), std::size_t{2});
+    }
+}
+
+TEST_CASE(dbc_tabs_utf8_bom_crlf_escapes_and_cp1252_fallback)
+{
+    // Tab-delimited DBC.
+    {
+        const std::string tab_dbc =
+            "VERSION \"\"\n"
+            "BO_\t256\tTabMsg:\t8\tECU\n"
+            "\tSG_\tSpeed\t:\t0|16@1+\t(0.125,0)\t[0|8000]\t\"rpm\"\tCab\n"
+            "VAL_\t256\tSpeed\t0\t\"Idle\"\t;\n"
+            "CM_\tBO_\t256\t\"Tab comment\";\n"
+            "BA_\t\"SPN\"\tSG_\t256\tSpeed\t190;\n";
+        const auto r = parse_dbc_to_document(tab_dbc, "tab.dbc");
+        CHECK(r.ok());
+        CHECK_EQ(r.document->messages.size(), std::size_t{1});
+        CHECK(r.document->messages[0].name == "TabMsg");
+        CHECK(r.document->messages[0].comment == "Tab comment");
+        CHECK(r.document->messages[0].signals[0].spn == std::optional<std::uint32_t>{190u});
+    }
+
+    // UTF-8 BOM + CRLF + escaped quotes & backslashes.
+    {
+        const std::string bom_crlf_dbc =
+            "\xEF\xBB\xBF"
+            "BO_ 256 BomMsg: 8 ECU\r\n"
+            " SG_ Mode : 0|8@1+ (1,0) [0|0] \"\" ECU\r\n"
+            "VAL_ 256 Mode 0 \"Say \\\"Hi\\\"\" 1 \"Back\\\\slash\" ;\r\n"
+            "CM_ BO_ 256 \"Msg \\\"quoted\\\" comment\";\r\n"
+            "CM_ SG_ 256 Mode \"Sig \\\"quoted\\\"\";\r\n";
+        const auto r = parse_dbc_to_document(bom_crlf_dbc, "bom.dbc");
+        CHECK(r.ok());
+        const auto& m = r.document->messages[0];
+        CHECK(m.name == "BomMsg");
+        CHECK(m.comment == "Msg \"quoted\" comment");
+        CHECK(m.signals[0].comment == "Sig \"quoted\"");
+        CHECK_EQ(m.signals[0].enumerators.size(), std::size_t{2});
+        CHECK(m.signals[0].enumerators[0].name == "Say \"Hi\"");
+        CHECK(m.signals[0].enumerators[1].name == "Back\\slash");
+    }
+
+    // Windows-1252 fallback (0xB0 'C' -> UTF-8 "°C").
+    {
+        const std::string cp1252_dbc =
+            "BO_ 256 TempMsg: 8 ECU\n"
+            " SG_ Temp : 0|8@1+ (1,-40) [-40|215] \"\xB0"
+            "C\" ECU\n";
+        const auto r = parse_dbc_to_document(cp1252_dbc, "latin.dbc");
+        CHECK(r.ok());
+        CHECK(r.document->messages[0].signals[0].unit == "\xC2\xB0" "C");
+    }
+}
+
+TEST_CASE(dbc_end_to_end_register_introspect_and_decode)
+{
+    const std::uint32_t eec1_id = 0x80000000u | 0x18F00400u;
+    const std::string dbc =
+        "VERSION \"\"\n"
+        "BO_ 256 RawMotor: 8 ECU\n"
+        " SG_ BigSigned : 7|16@0- (0.5,0) [-1000|1000] \"Nm\" ECU\n"
+        " SG_ State : 16|2@1+ (1,0) [0|0] \"\" ECU\n"
+        "BO_ " + std::to_string(eec1_id) + " EEC1: 8 Engine\n"
+        " SG_ EngineSpeed : 24|16@1+ (0.125,0) [0|8031.875] \"rpm\" Vector__XXX\n"
+        "VAL_ 256 State 0 \"Idle\" 1 \"Active\" ;\n"
+        "BA_ \"VFrameFormat\" BO_ " + std::to_string(eec1_id) + " 3;\n"
+        "BA_ \"SPN\" SG_ " + std::to_string(eec1_id) + " EngineSpeed 190;\n";
+
+    auto parsed = parse_dbc_to_document(dbc, "powertrain.dbc");
+    CHECK(parsed.ok());
+
+    CodecRegistry reg;
+    const auto reg_res = reg.register_document("CAN1", "pt-dbc", "powertrain.dbc", std::move(*parsed.document));
+    CHECK(reg_res.ok);
+    CHECK_EQ(reg_res.source->raw_count, std::size_t{1});
+    CHECK_EQ(reg_res.source->j1939_count, std::size_t{1});
+
+    // Introspection finds both messages cleanly.
+    CHECK_EQ(reg.list_messages("CAN1").size(), std::size_t{2});
+    const auto eec1_matches = reg.find_messages_by_name("CAN1", "EEC1");
+    CHECK_EQ(eec1_matches.size(), std::size_t{1});
+    CHECK(eec1_matches[0].filename == "powertrain.dbc");
+    CHECK_EQ(eec1_matches[0].definition.pgn, std::uint32_t{0xF004u});
+    CHECK(eec1_matches[0].definition.sa == std::optional<std::uint8_t>{0x00u});
+
+    // Decode Raw Motorola signed -20 (0xFFEC -> bytes 0xFF, 0xEC) * 0.5 = -10.0 Nm, State = 1 ("Active").
+    const std::array<std::uint8_t, 8> raw_bytes{0xFF, 0xEC, 0x01, 0, 0, 0, 0, 0};
+    const auto dec_raw = reg.decode_raw(RawFrameInput{.network = "CAN1", .can_id = 256, .extended = false, .data = raw_bytes});
+    CHECK(dec_raw.status == DecodeStatus::Decoded);
+    CHECK_EQ(dec_raw.signals.size(), std::size_t{2});
+    CHECK(dec_raw.signals[0].state == SignalState::Valid);
+    CHECK(dec_raw.signals[0].physical.has_value());
+    CHECK_EQ(*dec_raw.signals[0].physical, -10.0);
+    CHECK(dec_raw.signals[1].state == SignalState::Valid);
+    CHECK(dec_raw.signals[1].enum_name == std::optional<std::string>{"Active"});
+
+    // Decode J1939 EEC1 speed: 0x1F40 = 8000 -> 1000.0 rpm.
+    const std::array<std::uint8_t, 8> j1939_bytes{0, 0, 0, 0x40, 0x1F, 0, 0, 0};
+    const auto dec_j1939 = reg.decode_j1939(J1939MessageInput{.network = "CAN1", .pgn = 0xF004u, .sa = 0x00u, .data = j1939_bytes});
+    CHECK(dec_j1939.status == DecodeStatus::Decoded);
+    CHECK(dec_j1939.signals[0].physical.has_value());
+    CHECK_EQ(*dec_j1939.signals[0].physical, 1000.0);
+}
+
+TEST_CASE(dbc_edge_cases_vframe_override_64bit_val_semicolons_and_length_limits)
+{
+    // 1. VFrameFormat != 3 overrides ProtocolType "J1939" -> stays Raw; explicit ProtocolType overrides BA_DEF_DEF_.
+    {
+        const std::uint32_t ext_id = 0x80000000u | 0x18F00400u;
+        const std::string dbc =
+            "BO_ " + std::to_string(ext_id) + " OverrideRaw: 8 ECU\n"
+            " SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n"
+            "BA_DEF_DEF_ \"ProtocolType\" \"J1939\";\n"
+            "BA_ \"ProtocolType\" \"J1939\";\n"
+            "BA_ \"VFrameFormat\" BO_ " + std::to_string(ext_id) + " 1;\n";
+        const auto r = parse_dbc_to_document(dbc, "override.dbc", DbcMode::Auto);
+        CHECK(r.ok());
+        CHECK(r.document->messages[0].kind == MatchKind::Raw);
+        CHECK(r.document->messages[0].extended);
+        CHECK_EQ(r.document->messages[0].can_id, std::uint32_t{0x18F00400u});
+    }
+    {
+        const std::uint32_t ext_id = 0x80000000u | 0x18F00400u;
+        const std::string dbc =
+            "BO_ " + std::to_string(ext_id) + " ExplicitCan: 8 ECU\n"
+            " SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n"
+            "BA_DEF_DEF_ \"ProtocolType\" \"J1939\";\n"
+            "BA_ \"ProtocolType\" \"CAN\";\n";
+        const auto r = parse_dbc_to_document(dbc, "explicit_can.dbc", DbcMode::Auto);
+        CHECK(r.ok());
+        CHECK(r.document->messages[0].kind == MatchKind::Raw);
+    }
+
+    // 2. Scientific notation, fractional non-exact bounds (positive & negative scale),
+    //    64-bit signed/unsigned VAL_ extremes, and semicolons inside quoted VAL_/CM_ strings.
+    {
+        const std::string dbc =
+            "BO_ 300 EdgeMath: 24 ECU\n"
+            " SG_ Sci : 0|16@1- (1e-2,-1.5e1) [-1.5e1|3e1] \"m/s\" ECU\n"
+            " SG_ PosTight : 16|8@1+ (0.3,0) [0.1|0.7] \"\" ECU\n"
+            " SG_ NegTight : 24|8@1+ (-0.3,10) [9.2|9.8] \"\" ECU\n"
+            " SG_ SemiMode : 32|4@1+ (1,0) [0|0] \"\" ECU\n"
+            " SG_ S64 : 64|64@1- (1,0) [-9223372036854775808|9223372036854775807] \"\" ECU\n"
+            " SG_ U64 : 128|64@1+ (1,0) [0|18446744073709551615] \"\" ECU\n"
+            "VAL_ 300 SemiMode 0 \"A;B\" 1 \"C;D\" ;\n"
+            "VAL_ 300 S64 -9223372036854775808 \"Min64\" 9223372036854775807 \"Max64\" ;\n"
+            "VAL_ 300 U64 0 \"Zero\" 18446744073709551615 \"MaxU64\" ;\n"
+            "CM_ BO_ 300 \"Semi; inside; comment\";\n";
+        const auto r = parse_dbc_to_document(dbc, "edge_math.dbc");
+        CHECK(r.ok());
+        const auto& m = r.document->messages[0];
+        CHECK(m.comment == "Semi; inside; comment");
+        CHECK_EQ(static_cast<std::int64_t>(m.signals[0].layout.raw_min), std::int64_t{0});
+        CHECK_EQ(static_cast<std::int64_t>(m.signals[0].layout.raw_max), std::int64_t{4500});
+        CHECK_EQ(m.signals[1].layout.raw_min, std::uint64_t{1});
+        CHECK_EQ(m.signals[1].layout.raw_max, std::uint64_t{2});
+        CHECK_EQ(m.signals[2].layout.raw_min, std::uint64_t{1});
+        CHECK_EQ(m.signals[2].layout.raw_max, std::uint64_t{2});
+        CHECK(m.signals[3].kind == SignalKind::Enum);
+        CHECK(m.signals[3].enumerators[0].name == "A;B");
+        CHECK(m.signals[3].enumerators[1].name == "C;D");
+        CHECK_EQ(static_cast<std::int64_t>(m.signals[4].layout.raw_min), (std::numeric_limits<std::int64_t>::min)());
+        CHECK_EQ(static_cast<std::int64_t>(m.signals[4].layout.raw_max), (std::numeric_limits<std::int64_t>::max)());
+        CHECK_EQ(m.signals[4].enumerators.size(), std::size_t{2});
+        CHECK_EQ(m.signals[5].layout.raw_max, (std::numeric_limits<std::uint64_t>::max)());
+        CHECK_EQ(m.signals[5].enumerators[1].value, (std::numeric_limits<std::uint64_t>::max)());
+    }
+
+    // 3. Length limits: 0-byte empty message OK; Raw > 64 rejected; J1939 1785 OK, 1786 rejected.
+    CHECK(parse_dbc_to_document("BO_ 256 Empty: 0 ECU\n", "empty0.dbc").ok());
+    CHECK(!parse_dbc_to_document("BO_ 256 EmptyWithSig: 0 ECU\n SG_ A : 0|1@1+ (1,0) [0|0] \"\" ECU\n", "empty1.dbc").ok());
+    CHECK(!parse_dbc_to_document("BO_ 256 TooLongRaw: 65 ECU\n", "raw65.dbc", DbcMode::Raw).ok());
+    const std::string j_id = std::to_string(0x80000000u | 0x18F00400u);
+    CHECK(parse_dbc_to_document("BO_ " + j_id + " MaxTp: 1785 ECU\n", "tp1785.dbc", DbcMode::J1939).ok());
+    CHECK(!parse_dbc_to_document("BO_ " + j_id + " OverTp: 1786 ECU\n", "tp1786.dbc", DbcMode::J1939).ok());
+
+    // 4. Invalid SPN rejected with line number; independent-message SIG_VALTYPE_/SG_MUL_VAL_ skipped.
+    {
+        const auto bad_spn = parse_dbc_to_document(
+            "BO_ 256 M: 8 ECU\n SG_ S : 0|8@1+ (1,0) [0|0] \"\" ECU\nBA_ \"SPN\" SG_ 256 S -5;\n", "spn.dbc");
+        CHECK(!bad_spn.ok());
+        CHECK(bad_spn.error.find("spn.dbc:3:") != std::string::npos);
+    }
+    {
+        const std::string indep_only =
+            "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n"
+            " SG_ OrphanFloat : 0|32@1- (1,0) [0|0] \"\" Vector__XXX\n"
+            "SIG_VALTYPE_ 3221225472 OrphanFloat : 1;\n"
+            "SG_MUL_VAL_ 3221225472 OrphanFloat Mux 0-1;\n";
+        const auto r = parse_dbc_to_document(indep_only, "indep.dbc");
+        CHECK(r.ok());
+        CHECK(r.document->messages.empty());
+    }
+}

@@ -138,6 +138,12 @@ struct ParseDocumentResult
 [[nodiscard]] ParseDocumentResult parse_definition_json(std::string_view json_text,
                                                         std::string_view fallback_filename = {});
 
+/// Validates an in-memory `DefinitionDocument` against the exact same semantic rules enforced by
+/// `parse_definition_json()` (bounds, CAN ID / PGN / DA rules, bit overlaps, signal ranges,
+/// special values, enumerators, and name uniqueness). Returns true on success; on failure sets
+/// `error` and returns false.
+[[nodiscard]] bool validate_document(const DefinitionDocument& document, std::string& error);
+
 /// Summary metadata for one registered definition source on a network (bus).
 struct SourceSummary
 {
@@ -147,6 +153,15 @@ struct SourceSummary
     std::size_t message_count = 0;
     std::size_t raw_count = 0;
     std::size_t j1939_count = 0;
+};
+
+/// Read-only snapshot of a registered message definition and its owning source metadata.
+struct RegisteredMessageInfo
+{
+    std::string source_id{};
+    std::string network{};
+    std::string filename{};
+    MessageDef definition{};
 };
 
 /// Detailed Q8 overlap conflict between two definitions that could match the same bus and row.
@@ -268,6 +283,15 @@ public:
     [[nodiscard]] RegisterResult register_json(std::string_view network, std::string_view source_id,
                                                std::string_view filename, std::string_view json_text);
 
+    /// Validates an already-parsed `DefinitionDocument` and registers all messages on `network`
+    /// atomically using the exact same validation and Q8 conflict detection path as `register_json()`.
+    /// - `network` must be non-empty.
+    /// - `filename` must be non-empty (falls back to `document.source_name` when empty).
+    /// - If `source_id` is empty, a unique ID is auto-generated.
+    /// - On validation error or Q8 conflict, leaves the registry completely unchanged.
+    [[nodiscard]] RegisterResult register_document(std::string_view network, std::string_view source_id,
+                                                   std::string_view filename, DefinitionDocument document);
+
     /// Removes the registered source `source_id`. Returns true if found and removed.
     bool unregister(std::string_view source_id);
 
@@ -280,6 +304,16 @@ public:
     /// Lists registered sources (all networks if `network` is nullopt, else only `network`).
     [[nodiscard]] std::vector<SourceSummary> list_sources(
         std::optional<std::string_view> network = std::nullopt) const;
+
+    /// Lists registered message definitions (all networks if `network` is nullopt, else only `network`),
+    /// in deterministic registration order.
+    [[nodiscard]] std::vector<RegisteredMessageInfo> list_messages(
+        std::optional<std::string_view> network = std::nullopt) const;
+
+    /// Finds all registered message definitions named `message_name` on `network`, in registration order.
+    /// Returns multiple entries when multiple sources define the same message name on `network`.
+    [[nodiscard]] std::vector<RegisteredMessageInfo> find_messages_by_name(
+        std::string_view network, std::string_view message_name) const;
 
     /// Decodes a Raw CAN frame row using `MatchKind::Raw` definitions registered on `input.network`.
     [[nodiscard]] DecodeResult decode_raw(const RawFrameInput& input) const;

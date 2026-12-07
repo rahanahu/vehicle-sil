@@ -317,6 +317,42 @@ SIG_VALTYPE_ 512 FloatSig : 1;
         self.assertEqual(ctx.exception.signal_name, "D")
         self.assertIn("double", str(ctx.exception).lower())
 
+    def test_duplicate_bo_raw_id_rejected(self) -> None:
+        dup_dbc = (
+            'BO_ 256 FirstMsg: 8 ECU\n'
+            ' SG_ A : 0|8@1+ (1,0) [0|0] "" ECU\n'
+            'BO_ 256 SecondMsg: 8 ECU\n'
+            ' SG_ B : 0|8@1+ (1,0) [0|0] "" ECU\n'
+        )
+        with self.assertRaises(CanCodecDbcError) as ctx:
+            dbc_to_codec_json(dup_dbc, filename="dup_id.dbc")
+        self.assertEqual(ctx.exception.reason, "duplicate-id")
+        self.assertEqual(ctx.exception.line, 3)
+        self.assertIn("FirstMsg", str(ctx.exception))
+        self.assertIn("SecondMsg", str(ctx.exception))
+
+    def test_extreme_scientific_exponents_rejected_fast(self) -> None:
+        import time
+
+        for bad_num in ("1e999999999", "1e-999999999", "-2.5e+999999999", "1e400", "1e-400"):
+            with self.subTest(bad_num=bad_num):
+                dbc = f'BO_ 256 HugeExpMsg: 8 ECU\n SG_ HugeExp : 0|8@1+ ({bad_num},0) [0|10] "" ECU\n'
+                t0 = time.monotonic()
+                with self.assertRaises(CanCodecDbcError) as ctx:
+                    dbc_to_codec_json(dbc, filename="huge_exp.dbc")
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5, f"{bad_num} took {elapsed:.3f}s")
+                self.assertEqual(ctx.exception.reason, "invalid-number")
+
+        # Zero mantissa with huge exponent resolves to 0 instantaneously (scale=0 -> invalid-scale, offset=0 -> ok).
+        t0 = time.monotonic()
+        doc = dbc_to_codec_json(
+            'BO_ 256 ZeroExpMsg: 8 ECU\n SG_ S : 0|8@1+ (1,0e999999999) [0|0e-999999999] "" ECU\n',
+            filename="zero_exp.dbc",
+        )
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(doc["messages"][0]["signals"][0]["offset"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

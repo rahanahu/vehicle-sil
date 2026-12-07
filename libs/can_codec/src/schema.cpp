@@ -281,4 +281,125 @@ ParseDocumentResult parse_definition_json(std::string_view json_text, std::strin
     return ParseDocumentResult{std::move(doc), {}};
 }
 
+bool validate_document(const DefinitionDocument& document, std::string& error)
+{
+    error.clear();
+    std::unordered_set<std::string> msg_names;
+    for (std::size_t i = 0; i < document.messages.size(); ++i)
+    {
+        const auto& msg = document.messages[i];
+        const std::string where = "messages[" + std::to_string(i) + "]";
+        if (msg.name.empty())
+        {
+            error = where + ".name: required non-empty string";
+            return false;
+        }
+        const std::string msg_where = where + " (" + msg.name + ")";
+        if (!msg_names.insert(msg.name).second)
+        {
+            error = "definition.messages: duplicate message name '" + msg.name + "'";
+            return false;
+        }
+        if (msg.kind != MatchKind::Raw && msg.kind != MatchKind::J1939)
+        {
+            error = msg_where + ".kind: required 'raw' or 'j1939'";
+            return false;
+        }
+
+        const std::uint32_t max_len =
+            (msg.kind == MatchKind::Raw) ? 64u : static_cast<std::uint32_t>(j1939::kMaxTransportLength);
+        if (msg.length > max_len)
+        {
+            error = msg_where + ".length: value " + std::to_string(msg.length) + " outside 0 .. " +
+                    std::to_string(max_len);
+            return false;
+        }
+
+        if (msg.kind == MatchKind::Raw)
+        {
+            if (msg.pgn != 0u || msg.sa.has_value() || msg.da.has_value())
+            {
+                error = msg_where + ": 'pgn', 'sa', and 'da' are not valid for kind='raw'";
+                return false;
+            }
+            const std::uint32_t max_id = msg.extended ? can::kMaxExtendedId : can::kMaxStandardId;
+            if (msg.can_id > max_id)
+            {
+                error = msg_where + ".can_id: value " + std::to_string(msg.can_id) + " outside 0 .. " +
+                        std::to_string(max_id);
+                return false;
+            }
+        }
+        else
+        {
+            if (msg.can_id != 0u || msg.extended)
+            {
+                error = msg_where + ": 'can_id' and 'extended' are not valid for kind='j1939'";
+                return false;
+            }
+            if (msg.pgn > 0x3FFFFu)
+            {
+                error = msg_where + ".pgn: value " + std::to_string(msg.pgn) + " outside 0 .. 262143";
+                return false;
+            }
+            const j1939::Pgn pgn{msg.pgn};
+            if (!pgn.is_valid())
+            {
+                error = msg_where + ".pgn: " + detail::format_hex(pgn.value(), 5) +
+                        " is a PDU1 PGN and its low byte (PS) must be 0";
+                return false;
+            }
+            if (msg.da && pgn.is_pdu2())
+            {
+                error = msg_where + ".da: destination address filter is only valid for PDU1 PGNs (PF < 0xF0), " +
+                        "not PDU2 PGN " + detail::format_hex(pgn.value(), 5);
+                return false;
+            }
+        }
+
+        std::unordered_map<std::uint32_t, std::string> used_bits;
+        auto claim_bits = [&](const std::string& owner, const j1939::codec::SignalLayout& layout) -> bool {
+            for (const std::uint32_t pos : detail::bit_positions_msb_first(layout))
+            {
+                const auto [it, inserted] = used_bits.emplace(pos, owner);
+                if (!inserted)
+                {
+                    error = msg_where + ": " + owner + " overlaps " + it->second + " at bit " + std::to_string(pos);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (msg.selector)
+        {
+            if (!detail::validate_selector(*msg.selector, msg_where + ".selector", msg.length, error) ||
+                !claim_bits("selector", msg.selector->layout))
+            {
+                return false;
+            }
+        }
+
+        std::unordered_set<std::string> sig_names;
+        for (std::size_t s = 0; s < msg.signals.size(); ++s)
+        {
+            const auto& sig = msg.signals[s];
+            if (!detail::validate_signal(sig, msg_where + ".signals[" + std::to_string(s) + "]", msg.length, error))
+            {
+                return false;
+            }
+            if (!sig_names.insert(sig.name).second)
+            {
+                error = msg_where + ": duplicate signal name '" + sig.name + "'";
+                return false;
+            }
+            if (!claim_bits("signal '" + sig.name + "'", sig.layout))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace vehicle_sil::can_codec

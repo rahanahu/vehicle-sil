@@ -8,6 +8,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_can_codec_tests
     test_can_codec_schema.cpp
     test_can_codec_registry.cpp
     test_can_codec_decode.cpp
+    test_can_codec_dbc.cpp
   LINK vehicle_sil::can_codec)
 
 # vehicle_sil::can_codec includes no SIL Kit header and of core's headers only vehicle_sil::sim_base.

@@ -590,4 +590,248 @@ bool parse_signal(const JsonValue& val, std::string_view where, std::uint32_t ms
     return true;
 }
 
+namespace {
+
+bool fits_in_signal_width(std::uint64_t val, bool is_signed, std::uint8_t length) noexcept
+{
+    if (is_signed)
+    {
+        const auto s = static_cast<std::int64_t>(val);
+        return s >= lowest_signed_raw(length) && s <= highest_signed_raw(length);
+    }
+    return val <= highest_unsigned_raw(length);
+}
+
+bool is_valid_byte_order(j1939::codec::ByteOrder order) noexcept
+{
+    return order == j1939::codec::ByteOrder::LittleEndian || order == j1939::codec::ByteOrder::BigEndian;
+}
+
+} // namespace
+
+bool validate_selector(const SelectorDef& sel, std::string_view where, std::uint32_t msg_length, std::string& error)
+{
+    constexpr std::uint32_t kMaxStartBit = static_cast<std::uint32_t>(j1939::kMaxTransportLength) * 8u - 1u;
+    if (sel.layout.start_bit > kMaxStartBit)
+    {
+        error = std::string(where) + ".start_bit: value " + std::to_string(sel.layout.start_bit) + " outside 0 .. " +
+                std::to_string(kMaxStartBit);
+        return false;
+    }
+    if (sel.layout.length < 1u || sel.layout.length > 64u)
+    {
+        error = std::string(where) + ".length: value " + std::to_string(sel.layout.length) + " outside 1 .. 64";
+        return false;
+    }
+    if (!is_valid_byte_order(sel.layout.byte_order))
+    {
+        error = std::string(where) + ".byte_order: expected 'little' or 'big'";
+        return false;
+    }
+    if (sel.layout.is_signed)
+    {
+        error = std::string(where) + ": selector must be unsigned";
+        return false;
+    }
+    if (msg_length == 0u || j1939::codec::end_byte(sel.layout) > msg_length)
+    {
+        error = std::string(where) + ": selector does not fit in message length (" + std::to_string(msg_length) +
+                " bytes)";
+        return false;
+    }
+    if (sel.value > highest_unsigned_raw(sel.layout.length))
+    {
+        error = std::string(where) + ".value: value " + std::to_string(sel.value) + " does not fit in " +
+                std::to_string(sel.layout.length) + "-bit unsigned signal";
+        return false;
+    }
+    return true;
+}
+
+bool validate_signal(const SignalDef& sig, std::string_view where, std::uint32_t msg_length, std::string& error)
+{
+    if (sig.name.empty())
+    {
+        error = std::string(where) + ".name: required non-empty string";
+        return false;
+    }
+    const std::string sig_where = std::string(where) + " (" + sig.name + ")";
+
+    constexpr std::uint32_t kMaxStartBit = static_cast<std::uint32_t>(j1939::kMaxTransportLength) * 8u - 1u;
+    if (sig.layout.start_bit > kMaxStartBit)
+    {
+        error = sig_where + ".start_bit: value " + std::to_string(sig.layout.start_bit) + " outside 0 .. " +
+                std::to_string(kMaxStartBit);
+        return false;
+    }
+    if (sig.layout.length < 1u || sig.layout.length > 64u)
+    {
+        error = sig_where + ".length: value " + std::to_string(sig.layout.length) + " outside 1 .. 64";
+        return false;
+    }
+    if (!is_valid_byte_order(sig.layout.byte_order))
+    {
+        error = sig_where + ".byte_order: expected 'little' or 'big'";
+        return false;
+    }
+    if (sig.kind != SignalKind::Numeric && sig.kind != SignalKind::Enum)
+    {
+        error = sig_where + ".kind: expected 'numeric' or 'enum'";
+        return false;
+    }
+    if (!std::isfinite(sig.layout.scale) || sig.layout.scale == 0.0)
+    {
+        error = sig_where + ".scale: expected finite non-zero number";
+        return false;
+    }
+    if (!std::isfinite(sig.layout.offset))
+    {
+        error = sig_where + ".offset: expected finite number";
+        return false;
+    }
+    const bool is_signed = sig.layout.is_signed;
+    const std::uint8_t len_u8 = sig.layout.length;
+    if (sig.kind == SignalKind::Enum && (is_signed || sig.layout.scale != 1.0 || sig.layout.offset != 0.0))
+    {
+        error = sig_where + ": enum signal must be unsigned with scale=1 and offset=0";
+        return false;
+    }
+    if (msg_length == 0u || j1939::codec::end_byte(sig.layout) > msg_length)
+    {
+        error = sig_where + ": does not fit in message length (" + std::to_string(msg_length) + " bytes)";
+        return false;
+    }
+
+    // Special values validation.
+    std::unordered_set<std::string> sv_names;
+    for (std::size_t i = 0; i < sig.special_values.size(); ++i)
+    {
+        const auto& sv = sig.special_values[i];
+        const std::string sv_where = sig_where + ".special_values[" + std::to_string(i) + "]";
+        if (sv.name.empty())
+        {
+            error = sv_where + ": requires non-empty 'name'";
+            return false;
+        }
+        if (!sv_names.insert(sv.name).second)
+        {
+            error = sv_where + ": duplicate special value name '" + sv.name + "'";
+            return false;
+        }
+        if (!fits_in_signal_width(sv.first, is_signed, len_u8))
+        {
+            error = sv_where + ".first: value " + format_raw_decimal(sv.first, is_signed) + " does not fit in " +
+                    std::to_string(len_u8) + "-bit " + (is_signed ? "signed" : "unsigned") + " signal";
+            return false;
+        }
+        if (!fits_in_signal_width(sv.last, is_signed, len_u8))
+        {
+            error = sv_where + ".last: value " + format_raw_decimal(sv.last, is_signed) + " does not fit in " +
+                    std::to_string(len_u8) + "-bit " + (is_signed ? "signed" : "unsigned") + " signal";
+            return false;
+        }
+        if (raw_lt(sv.last, sv.first, is_signed))
+        {
+            error = sv_where + ": 'first' must be <= 'last'";
+            return false;
+        }
+        if (!fits_in_signal_width(sv.send, is_signed, len_u8) || raw_lt(sv.send, sv.first, is_signed) ||
+            raw_lt(sv.last, sv.send, is_signed))
+        {
+            error = sv_where + ".send: must lie within [first, last]";
+            return false;
+        }
+    }
+    if (sig.special_values.size() > 1)
+    {
+        std::vector<const SpecialValueDef*> sorted;
+        sorted.reserve(sig.special_values.size());
+        for (const auto& sv : sig.special_values)
+        {
+            sorted.push_back(&sv);
+        }
+        std::sort(sorted.begin(), sorted.end(),
+                  [&](const SpecialValueDef* a, const SpecialValueDef* b) { return raw_lt(a->first, b->first, is_signed); });
+        for (std::size_t i = 1; i < sorted.size(); ++i)
+        {
+            if (raw_le(sorted[i]->first, sorted[i - 1]->last, is_signed))
+            {
+                error = sig_where + ": special values '" + sorted[i - 1]->name + "' and '" + sorted[i]->name +
+                        "' overlap";
+                return false;
+            }
+        }
+    }
+
+    // Enumerators validation.
+    std::unordered_set<std::uint64_t> seen_raw;
+    for (std::size_t i = 0; i < sig.enumerators.size(); ++i)
+    {
+        const auto& ev = sig.enumerators[i];
+        const std::string ev_where = sig_where + ".enumerators[" + std::to_string(i) + "]";
+        if (ev.name.empty())
+        {
+            error = ev_where + ": requires non-empty 'name'";
+            return false;
+        }
+        if (!fits_in_signal_width(ev.value, is_signed, len_u8))
+        {
+            error = ev_where + ".value: value " + format_raw_decimal(ev.value, is_signed) + " does not fit in " +
+                    std::to_string(len_u8) + "-bit " + (is_signed ? "signed" : "unsigned") + " signal";
+            return false;
+        }
+        if (!seen_raw.insert(ev.value).second)
+        {
+            error = ev_where + ": duplicate enumerator raw value";
+            return false;
+        }
+        for (const auto& sv : sig.special_values)
+        {
+            if (raw_le(sv.first, ev.value, is_signed) && raw_le(ev.value, sv.last, is_signed))
+            {
+                error = ev_where + ": enumerator '" + ev.name + "' overlaps special value '" + sv.name + "'";
+                return false;
+            }
+        }
+    }
+    if (sig.kind == SignalKind::Enum && sig.enumerators.empty())
+    {
+        error = sig_where + ": enum signal must define at least one enumerator";
+        return false;
+    }
+
+    // Raw range validation.
+    if (!fits_in_signal_width(sig.layout.raw_min, is_signed, len_u8))
+    {
+        error = sig_where + ".raw_min: value " + format_raw_decimal(sig.layout.raw_min, is_signed) +
+                " does not fit in " + std::to_string(len_u8) + "-bit " + (is_signed ? "signed" : "unsigned") +
+                " signal";
+        return false;
+    }
+    if (!fits_in_signal_width(sig.layout.raw_max, is_signed, len_u8))
+    {
+        error = sig_where + ".raw_max: value " + format_raw_decimal(sig.layout.raw_max, is_signed) +
+                " does not fit in " + std::to_string(len_u8) + "-bit " + (is_signed ? "signed" : "unsigned") +
+                " signal";
+        return false;
+    }
+    if (raw_lt(sig.layout.raw_max, sig.layout.raw_min, is_signed))
+    {
+        error = sig_where + ": raw_min must be <= raw_max";
+        return false;
+    }
+    if (sig.kind == SignalKind::Numeric)
+    {
+        for (const auto& sv : sig.special_values)
+        {
+            if (raw_le(sv.first, sig.layout.raw_max, is_signed) && raw_le(sig.layout.raw_min, sv.last, is_signed))
+            {
+                error = sig_where + ": special value '" + sv.name + "' overlaps valid range [raw_min, raw_max]";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace vehicle_sil::can_codec::detail

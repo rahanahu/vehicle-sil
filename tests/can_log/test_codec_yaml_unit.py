@@ -325,6 +325,30 @@ messages:
         self.assertEqual(m_g["signals"][1]["scale"], 0.125)
         self.assertEqual(m_g["signals"][1]["offset"], -1.0)
 
+    def test_extreme_scientific_exponents_rejected_fast(self) -> None:
+        import time
+
+        for bad_val in ("1e999999999", "1e-999999999", '"1.5e+999999999"', '"1e400"', '"1e-400"'):
+            with self.subTest(bad_val=bad_val):
+                doc_text = (
+                    "vehicle_sil_codec: 1\n"
+                    "messages:\n"
+                    "  - name: HugeExp\n"
+                    "    can_id: 1\n"
+                    "    signals:\n"
+                    f"      - {{name: s, start_bit: 0, length: 8, scale: {bad_val}}}\n"
+                )
+                t0 = time.monotonic()
+                with self.assertRaises(CanCodecYamlError) as ctx:
+                    yaml_to_codec_json(doc_text, filename="huge_exp.yaml")
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5, f"{bad_val} took {elapsed:.3f}s")
+                msg = str(ctx.exception)
+                self.assertTrue(
+                    "does not fit in a double" in msg or "yaml-number-range" in msg,
+                    f"unexpected error for {bad_val}: {msg}",
+                )
+
     def test_csafeloader_invariance(self) -> None:
         from unittest import mock
         import yaml  # type: ignore[import-untyped]

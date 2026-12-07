@@ -37,6 +37,10 @@ _MAX_RAW_LENGTH = 64
 _MAX_J1939_LENGTH = 1785
 
 _NUM_PAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_DEC_SCI_RE = re.compile(
+    r"^[+-]?(?:(?P<int>\d+)(?:\.(?P<frac>\d*))?|\.(?P<frac2>\d+))(?:[eE](?P<exp>[+-]?\d+))?$"
+)
+_MAX_SAFE_DECIMAL_EXP = 400
 
 _BO_RE = re.compile(
     r"^BO_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\d+)\s+(\S+)\s*$"
@@ -143,8 +147,49 @@ def _unescape_dbc_string(raw: str) -> str:
 
 
 def _parse_fraction(text: str, *, filename: str, line: int, label: str, msg_name: str, sig_name: str) -> Fraction:
+    s = text.strip()
+    m = _DEC_SCI_RE.match(s)
+    if m is None:
+        raise CanCodecDbcError(
+            f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': invalid {label} {text!r}",
+            filename=filename,
+            line=line,
+            message_name=msg_name,
+            signal_name=sig_name,
+            reason="invalid-number",
+        )
+    int_part = m.group("int") or ""
+    frac_part = m.group("frac") or m.group("frac2") or ""
+    if int_part.strip("0") == "" and frac_part.strip("0") == "":
+        return Fraction(0)
+
+    # Validate float range and exponent magnitude BEFORE Fraction(s) so extreme exponents
+    # such as `1e999999999` or `1e-999999999` fail instantaneously instead of computing 10**exp.
+    as_float = float(s)
+    if not math.isfinite(as_float) or as_float == 0.0:
+        raise CanCodecDbcError(
+            f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': {label} {text!r} does not fit in double",
+            filename=filename,
+            line=line,
+            message_name=msg_name,
+            signal_name=sig_name,
+            reason="invalid-number",
+        )
+    exp_str = m.group("exp")
+    if exp_str is not None:
+        exp_digits = exp_str.lstrip("+-0")
+        if len(exp_digits) > 4 or abs(int(exp_str)) > _MAX_SAFE_DECIMAL_EXP:
+            raise CanCodecDbcError(
+                f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': {label} {text!r} does not fit in double",
+                filename=filename,
+                line=line,
+                message_name=msg_name,
+                signal_name=sig_name,
+                reason="invalid-number",
+            )
+
     try:
-        frac = Fraction(text)
+        frac = Fraction(s)
     except (ValueError, ZeroDivisionError) as exc:
         raise CanCodecDbcError(
             f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': invalid {label} {text!r}",
@@ -154,19 +199,6 @@ def _parse_fraction(text: str, *, filename: str, line: int, label: str, msg_name
             signal_name=sig_name,
             reason="invalid-number",
         ) from exc
-    try:
-        as_float = float(frac)
-    except OverflowError:
-        as_float = math.inf
-    if not math.isfinite(as_float) or (frac != 0 and as_float == 0.0):
-        raise CanCodecDbcError(
-            f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': {label} {text!r} does not fit in double",
-            filename=filename,
-            line=line,
-            message_name=msg_name,
-            signal_name=sig_name,
-            reason="invalid-number",
-        )
     return frac
 
 
@@ -336,6 +368,16 @@ def dbc_to_codec_json(
                     line=line_no,
                     message_name=msg_name,
                     reason="duplicate-message",
+                )
+            if raw_id in by_raw_id:
+                prev = by_raw_id[raw_id]
+                raise CanCodecDbcError(
+                    f"{filename}:{line_no}: message '{msg_name}': duplicate CAN ID {raw_id} (0x{can_id:X}), "
+                    f"already defined by message '{prev.name}' at line {prev.line}",
+                    filename=filename,
+                    line=line_no,
+                    message_name=msg_name,
+                    reason="duplicate-id",
                 )
             seen_names.add(msg_name)
             msg = _DbcMessage(
