@@ -297,9 +297,11 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.equal(m.canFrames[4].rtr, true);
     assert.equal(modelMetadata(m, 'can_frames.timeline.json').canFrameCount, 5);
 
-    // Raw mode (default): filters by network, raw CAN ID, data, flags, visible range — never implicitly decodes J1939
+    // Raw mode (default): filters by network, 3-rule raw CAN ID prefix, data, flags, visible range — never implicitly decodes J1939
     assert.equal(filterCanFrames(m.canFrames, { network: 'AUX_CAN' }).length, 2);
-    assert.equal(filterCanFrames(m.canFrames, { query: 'F004' }).length, 1);
+    assert.equal(filterCanFrames(m.canFrames, { query: 'F004' }).length, 0);
+    assert.equal(filterCanFrames(m.canFrames, { query: '0CF004' }).length, 1);
+    assert.equal(filterCanFrames(m.canFrames, { query: 'CF004' }).length, 1);
     assert.equal(filterCanFrames(m.canFrames, { query: '0x00→0x17' }).length, 0);
     assert.equal(filterCanFrames(m.canFrames, { query: '0xEA00' }).length, 0);
     assert.equal(filterCanFrames(m.canFrames, { query: '18EA1700' }).length, 1);
@@ -1181,4 +1183,132 @@ test('page.js loads static non-/api/ ?src= synchronously without waiting on Broa
   assert.equal(channelConstructed, 0);
   assert.equal(timeline.src, 'tests/fixtures/dropped_ramp.timeline.json');
   assert.equal(timeline.token, null);
+});
+
+test('filterCanFrames Raw mode enforces 3-rule CAN ID prefix matching while preserving network, flags, payload, and J1939 search', async () => {
+  const mkFrame = (index, opts) => ({
+    index,
+    atMs: index * 10,
+    network: opts.network ?? 'CAN1',
+    id: opts.id,
+    idHex: formatCanIdHex(opts.id, opts.extended),
+    extended: opts.extended,
+    dlc: opts.dlc ?? 8,
+    data: opts.data ?? 'AABBCCDDEEFF0011',
+    dataSpaced: formatCanDataHex(opts.data ?? 'AABBCCDDEEFF0011'),
+    rtr: opts.rtr ?? false,
+    fd: opts.fd ?? false,
+    j1939: opts.extended ? decodeJ1939Id(opts.id) : null,
+  });
+
+  const frames = [
+    mkFrame(0, { id: 0x123, extended: false, network: 'BUS_A', data: 'DEADBEEF', fd: true }),
+    mkFrame(1, { id: 0x5123, extended: true, network: 'BUS_A', data: 'AABBCCDD' }),
+    mkFrame(2, { id: 0x01234567, extended: true, network: 'BUS_B', data: '44556677' }),
+    mkFrame(3, { id: 0x00123456, extended: true, network: 'BUS_B', data: '44556677' }),
+    mkFrame(4, { id: 0x012, extended: false, network: 'BUS_C', data: '8899AABB', rtr: true }),
+    mkFrame(5, { id: 0x00000012, extended: true, network: 'BUS_C', data: 'CCDDEEFF' }),
+    mkFrame(6, { id: 0x500, extended: false, network: 'AUX_NET', data: '99123456' }),
+    mkFrame(7, { id: 0x0cf00400, extended: true, network: 'J1939_CAN', data: '0000008025000000' }),
+  ];
+
+  const ids = (opts) => filterCanFrames(frames, opts).map((f) => f.idHex);
+
+  // Empty / whitespace query matches all frames
+  assert.equal(filterCanFrames(frames, { query: '' }).length, frames.length);
+  assert.equal(filterCanFrames(frames, { query: '   \t ' }).length, frames.length);
+
+  // Rule 1 & 3: unpadded hex prefix ("123") matches 0x123, 0x01234567, 0x00123456, NOT 0x5123;
+  // also matches frame 6 (0x500) ONLY because its payload contains "123456"
+  assert.deepEqual(ids({ query: '123' }), ['0x123', '0x01234567', '0x00123456', '0x500']);
+  assert.deepEqual(ids({ network: 'BUS_A', query: '123' }), ['0x123']);
+  assert.deepEqual(ids({ network: 'BUS_A', query: '0x123' }), ['0x123']);
+  assert.deepEqual(ids({ query: '0X123' }), ['0x123', '0x01234567', '0x00123456']);
+
+  // Non-prefix CAN ID substrings are rejected when not in payload/network/flags
+  assert.deepEqual(ids({ query: '23' }), ['0x500']);
+  assert.deepEqual(ids({ query: '5123' }), ['0x00005123']);
+  assert.deepEqual(ids({ query: 'F004' }), []);
+  assert.deepEqual(ids({ query: '0CF004' }), ['0x0CF00400']);
+  assert.deepEqual(ids({ query: 'CF004' }), ['0x0CF00400']);
+
+  // Rule 1 & 2: zero-padded prefixes and exact numeric match with leading zeros
+  assert.deepEqual(ids({ query: '00000123' }), ['0x123']);
+  assert.deepEqual(ids({ query: '0x0123' }), ['0x123', '0x01234567']);
+  assert.deepEqual(ids({ query: '0x00123' }), ['0x123', '0x00123456']);
+  assert.deepEqual(ids({ query: '01' }), ['0x01234567', '0x012']);
+  assert.deepEqual(ids({ network: 'BUS_C', query: '01' }), ['0x012']);
+  assert.deepEqual(ids({ query: '0000001' }), ['0x00000012']);
+
+  // Edge cases: bare 0x, >8 hex digits, out-of-range ID queries
+  assert.deepEqual(ids({ query: '0x' }), []);
+  assert.deepEqual(ids({ query: '0X' }), []);
+  assert.deepEqual(ids({ query: '000000123' }), []);
+  assert.deepEqual(ids({ query: '20000000' }), []);
+  assert.deepEqual(ids({ network: 'BUS_A', query: '800' }), []);
+
+  // Non-ID Raw searches: payload (compact & spaced, including hex-like "1234"), network, flags
+  assert.deepEqual(ids({ query: '1234' }), ['0x01234567', '0x00123456', '0x500']);
+  assert.deepEqual(ids({ network: 'AUX_NET', query: '1234' }), ['0x500']);
+  assert.deepEqual(ids({ query: '991234' }), ['0x500']);
+  assert.deepEqual(ids({ query: '12 34' }), ['0x500']);
+  assert.deepEqual(ids({ query: 'deadbeef' }), ['0x123']);
+  assert.deepEqual(ids({ query: 'DE AD' }), ['0x123']);
+  assert.deepEqual(ids({ query: 'aux_net' }), ['0x500']);
+  assert.deepEqual(ids({ query: 'rtr' }), ['0x012']);
+  assert.deepEqual(ids({ query: 'fd' }), ['0x123']);
+  assert.deepEqual(ids({ query: 'std' }), ['0x123', '0x012', '0x500']);
+  assert.deepEqual(ids({ query: 'ext' }), [
+    '0x00005123',
+    '0x01234567',
+    '0x00123456',
+    '0x00000012',
+    '0x0CF00400',
+  ]);
+
+  // J1939 mode search behavior remains intact (PGN, SA/DA, idHex substring, payload, flags)
+  assert.deepEqual(ids({ mode: 'j1939', query: 'F004' }), ['0x0CF00400']);
+  assert.deepEqual(ids({ mode: 'j1939', query: '0x00→—' }), ['0x0CF00400']);
+  assert.deepEqual(ids({ mode: 'j1939', query: '80 25' }), ['0x0CF00400']);
+  assert.deepEqual(ids({ mode: 'j1939', query: '5123' }), ['0x00005123']);
+
+  // Drawer DOM integration: #can-frames-search applies 3-rule Raw CAN ID prefix search
+  await withMockDom(async ({ Element: MockElement }) => {
+    const tl = JSON.parse(JSON.stringify(fixture('can_frames')));
+    tl.can_frames = [
+      { at_ms: 10, network: 'CAN1', id: 0x123, extended: false, dlc: 4, data: 'DEADBEEF' },
+      { at_ms: 20, network: 'CAN1', id: 0x5123, extended: true, dlc: 4, data: 'AABBCCDD' },
+      { at_ms: 30, network: 'CAN1', id: 0x00123456, extended: true, dlc: 4, data: '11223344' },
+    ];
+    const el = new MockElement();
+    el.data = tl;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+
+    const searchInput = el._shadow.getElementById('can-frames-search');
+    const visibleIds = () =>
+      el._shadow
+        .querySelectorAll('[data-testid=can-frame-row]')
+        .map((r) => r.querySelectorAll('.can-id-cell')[0].querySelectorAll('code')[0].textContent);
+
+    searchInput.value = '123';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    assert.deepEqual(visibleIds(), ['0x123', '0x00123456']);
+
+    searchInput.value = '0x00123';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    assert.deepEqual(visibleIds(), ['0x123', '0x00123456']);
+
+    searchInput.value = '0x001234';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    assert.deepEqual(visibleIds(), ['0x00123456']);
+
+    searchInput.value = '0x';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    assert.deepEqual(visibleIds(), []);
+
+    searchInput.value = 'DE AD';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    assert.deepEqual(visibleIds(), ['0x123']);
+  });
 });

@@ -3,6 +3,7 @@ import {
   formatCanDataHex as clientFormatCanDataHex,
   formatCanIdHex,
   matchesJ1939Pgn,
+  matchesRawCanId,
   parseCanHexId,
 } from '../../client/src/can-j1939.ts';
 import type {
@@ -140,16 +141,21 @@ export function filterCanFrames(
       if (!matchesJ1939Pgn(j.pgn, j.pgnHex, pgnQuery)) return false;
     }
     if (query) {
-      const j = mode === 'j1939' ? fr.j1939 : null;
-      const daText = j ? (j.daHex ?? '—') : '';
-      const jStr = j
-        ? `p${j.priority} pgn ${j.pgnHex} ${j.pgnHex.slice(2)} ${j.saHex} ${daText} ${j.saHex}->${daText} ${j.saHex}→${daText}`
-        : '';
       const fmt = fr.extended ? 'ext' : 'std';
       const flags = `${fmt} ${fr.rtr ? 'rtr ' : ''}${fr.fd ? 'fd ' : ''}`;
-      const hay =
-        `${fr.network} ${fr.idHex} ${fr.idHex.slice(2)} ${flags}${jStr} ${fr.data} ${fr.dataSpaced}`.toLowerCase();
-      if (!hay.includes(query)) return false;
+      if (mode === 'j1939') {
+        const j = fr.j1939;
+        const daText = j ? (j.daHex ?? '—') : '';
+        const jStr = j
+          ? `p${j.priority} pgn ${j.pgnHex} ${j.pgnHex.slice(2)} ${j.saHex} ${daText} ${j.saHex}->${daText} ${j.saHex}→${daText}`
+          : '';
+        const hay =
+          `${fr.network} ${fr.idHex} ${fr.idHex.slice(2)} ${flags}${jStr} ${fr.data} ${fr.dataSpaced}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      } else {
+        const nonIdHay = `${fr.network} ${flags}${fr.data} ${fr.dataSpaced}`.toLowerCase();
+        if (!matchesRawCanId(fr.id, fr.extended, query) && !nonIdHay.includes(query)) return false;
+      }
     }
     return true;
   });
