@@ -31,7 +31,7 @@ pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake min
 
 `PATH` の先頭にある GCC を確かめるには、`gcc -dumpmachine` を実行します。64 ビットの MinGW-w64 GCC なら `x86_64-w64-mingw32` と表示します。UCRT 版と古い MSVCRT 版の表示は同じです。`echo '#include <stdio.h>' | gcc -E -dM -x c - | grep -w _UCRT` が `#define _UCRT` を表示するのは、UCRT 版のツールチェーンだけです。
 
-ビルド済みツール（`get_tools.py` の `VERSION`、`0.10.0-rc.1`）と `CMakeLists.txt` の `GIT_TAG`（`v0.10.0-rc.1`）は必ず同じリリースに合わせてください（異なると `check` が `version-mismatch` で失敗します）。Windows の GUI は、uv がダウンロードする Python（ビルド済み wheel 対応）で動きます。MSYS2 の Python には、GUI のパッケージをインストールできません。なお、ほかのコンパイラ（MSVC を含む）で作った外部の実行ファイルやツールも、SIL Kit や gRPC を介してプロセス境界越しに接続できます。
+ビルド済みツール（`get_tools.py` の `VERSION`、`0.10.0-rc.2`）と `CMakeLists.txt` の `GIT_TAG`（`v0.10.0-rc.2`）は必ず同じリリースに合わせてください（異なると `check` が `version-mismatch` で失敗します）。Windows の GUI は、uv がダウンロードする Python（ビルド済み wheel 対応）で動きます。MSYS2 の Python には、GUI のパッケージをインストールできません。なお、ほかのコンパイラ（MSVC を含む）で作った外部の実行ファイルやツールも、SIL Kit や gRPC を介してプロセス境界越しに接続できます。
 
 WSL では、`/mnt/<drive>` ではなく WSL の Linux ファイルシステム（`~/` 配下など）に置いてください（9p 上のビルドは遅くなります）。また、Windows と WSL で同じ作業ツリーや `node_modules` を共有しないでください。
 
@@ -48,7 +48,7 @@ WSL では、`/mnt/<drive>` ではなく WSL の Linux ファイルシステム�
 
 ## 手順 1: テンプレートを展開する
 
-vehicle-sil の[リリースのページ](https://github.com/rahanahu/vehicle-sil/releases)から `vehicle-sil-template-0.10.0-rc.1.zip` をダウンロードして展開し、ディレクトリの名前を自分のプロジェクトの名前にします。Git で管理するなら、そこで `git init` を実行します（`.gitignore` が `build/`、`bin/`、`tools/` を除外します）。
+vehicle-sil の[リリースのページ](https://github.com/rahanahu/vehicle-sil/releases)から `vehicle-sil-template-0.10.0-rc.2.zip` をダウンロードして展開し、ディレクトリの名前を自分のプロジェクトの名前にします。Git で管理するなら、そこで `git init` を実行します（`.gitignore` が `build/`、`bin/`、`tools/` を除外します）。
 
 テンプレートとツールは、リリースしたバージョンにだけあります。vehicle-sil のリポジトリの `template/` をコピーしても同じものですが、そのコピーの `get_tools.py` には、ツールの SHA-256 が入っていません（手順 2 で `--sha256` を渡します）。
 
@@ -58,7 +58,7 @@ vehicle-sil の[リリースのページ](https://github.com/rahanahu/vehicle-si
 python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 # MSYS2 Python なしで uv を使う場合: uv run --no-project python get_tools.py
 # Windows の Git Bash の場合（get_tools.py が表示したパスに合わせる）:
-#   export PATH="$(cygpath -u '...\tools\vehicle-sil-tools-0.10.0-rc.1-windows-x86_64\bin'):$PATH"
+#   export PATH="$(cygpath -u '...\tools\vehicle-sil-tools-0.10.0-rc.2-windows-x86_64\bin'):$PATH"
 # 続けて、表示された PATH の行を実行する（コマンド プロンプトか PowerShell から実行したときは、自分のシェルの名前の行）
 ```
 
@@ -68,7 +68,7 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 |---|---|
 | 1 | リリースのページから、自分の OS のツールのアーカイブをダウンロードします。 |
 | 2 | アーカイブの SHA-256 を確認します。 |
-| 3 | `tools/vehicle-sil-tools-0.10.0-rc.1-<OS>/` に展開します。 |
+| 3 | `tools/vehicle-sil-tools-0.10.0-rc.2-<OS>/` に展開します。 |
 | 4 | ツールに入っている JSON Schema を `schema/` にコピーします。 |
 | 5 | `bin` を `PATH` に、`python` を `PYTHONPATH` に追加するコマンドを表示します。 |
 
@@ -76,7 +76,7 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 
 `put their bin directory on PATH` の後に表示された行を実行します。この行は、シェルを開くたびに実行します。Linux と MSYS2 のシェルでは、`export PATH=...` の 1 行が表示されます。Windows でコマンド プロンプトか PowerShell から実行したときは、その 2 つの行が表示されるので、自分のシェルの名前の行を実行します。
 
-オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`。`summary`・`window`・`can`・`j1939`・`export --format asc` および `.dbc`・正準 `.json` の `--codec` が gRPC パッケージ不要で動作。JSON のみなら Python 標準ライブラリだけ、バイナリ `.canlog` サイドカーと `--codec` は `python/vehicle_sil_control/_native/` 同梱の `vehicle_sil_can_log_c` を使用。`.yaml`・`.yml` コーデックは PyYAML が必要なため `-S` を外して `python3 -m vehicle_sil_control ...` で実行）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.10.0-rc.1-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。コピーや共有の際は、必ず `*.timeline.json` と `*.canlog` をペアで扱ってください。
+オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`。`summary`・`window`・`can`・`j1939`・`export --format asc` および `.dbc`・正準 `.json` の `--codec` が gRPC パッケージ不要で動作。JSON のみなら Python 標準ライブラリだけ、バイナリ `.canlog` サイドカーと `--codec` は `python/vehicle_sil_control/_native/` 同梱の `vehicle_sil_can_log_c` を使用。`.yaml`・`.yml` コーデックは PyYAML が必要なため `-S` を外して `python3 -m vehicle_sil_control ...` で実行）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.10.0-rc.2-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。コピーや共有の際は、必ず `*.timeline.json` と `*.canlog` をペアで扱ってください。
 
 ### 確認
 
@@ -87,7 +87,7 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 | 症状 | 原因 | 直し方 |
 |---|---|---|
 | `may not be published yet` と表示して止まる | この README のバージョンが、まだリリースされていません。 | そのバージョンのツールのアーカイブがファイルで手元にあれば（同僚からもらったものなど）、`python3 get_tools.py --archive <ファイル>` を実行します。なければ、vehicle-sil のリポジトリをクローンしてビルドし（vehicle-sil の README の「リポジトリからビルドする」）、そのビルドの `vehicle_sil_launch` を使います。 |
-| ネットワークからダウンロードできない | PC からリリースのページに接続できません。 | ブラウザで `vehicle-sil-tools-0.10.0-rc.1-linux-x86_64.tar.gz`（Windows は `-windows-x86_64.zip`）をダウンロードし、`python3 get_tools.py --archive <ダウンロードしたファイル>` を実行します（SHA-256 の確認は同じです）。 |
+| ネットワークからダウンロードできない | PC からリリースのページに接続できません。 | ブラウザで `vehicle-sil-tools-0.10.0-rc.2-linux-x86_64.tar.gz`（Windows は `-windows-x86_64.zip`）をダウンロードし、`python3 get_tools.py --archive <ダウンロードしたファイル>` を実行します（SHA-256 の確認は同じです）。 |
 | `this copy of the template has no SHA-256` と表示して止まる | リポジトリの `template/` をコピーしたので、SHA-256 が入っていません。 | リリースのページの `SHA256SUMS` にある値を `--sha256` で渡します。 |
 
 `get_tools.py` を使わずに手で展開するときは、リリースのページの `SHA256SUMS` と照合してから展開し、その中の `bin` を `PATH` に追加します。
@@ -118,7 +118,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 | `run` | `ended` の列が、2 つの ECU とも `exit code 0` です。 |
 | `run --scenario` | `result` の列がすべて `ok` で、終了コードが 0 です。 |
 
-`check` と `run` の出力の全体は、ガイド「[最初の ECU を作る](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/howto/first-ecu.md)」の手順 1 にあります。
+`check` と `run` の出力の全体は、ガイド「[最初の ECU を作る](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/howto/first-ecu.md)」の手順 1 にあります。
 
 ### うまくいかないとき
 
@@ -147,19 +147,19 @@ WSL では、GUI サーバーは WSL の中の 127.0.0.1 で待ち受けます�
 ビルド済みツールの `python/` に、Python のクライアント `vehicle_sil_control` が gRPC のスタブ付きで入っています。インストールするパッケージはありません。このディレクトリを `PYTHONPATH` に入れ、`python/requirements-control.txt` で固定したパッケージを uv にインストールさせます。
 
 ```sh
-T=tools/vehicle-sil-tools-0.10.0-rc.1-linux-x86_64
+T=tools/vehicle-sil-tools-0.10.0-rc.2-linux-x86_64
 PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python your_script.py
 ```
 
-Windows では `tools/vehicle-sil-tools-0.10.0-rc.1-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`Launch`、`Serve`、およびオフラインの `Timeline` / `timeline` CLI（`summary`・`can`・`j1939`・`export` および `.dbc`/`.json` の `--codec`）には `requirements-control.txt` のパッケージは不要で、`PYTHONPATH=$T/python python3 -S your_script.py` のように gRPC なしで動きます（バイナリ `.canlog` の照会と信号デコードには `$T/python/vehicle_sil_control/_native/` 同梱のネイティブライブラリ `vehicle_sil_can_log_c` が自動で使われ、`.yaml`/`.yml` コーデックのみ PyYAML を遅延読込します。ライブ `Control` およびライブ `can`/`j1939` CLI には `requirements-control.txt` を使います）。
+Windows では `tools/vehicle-sil-tools-0.10.0-rc.2-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`Launch`、`Serve`、およびオフラインの `Timeline` / `timeline` CLI（`summary`・`can`・`j1939`・`export` および `.dbc`/`.json` の `--codec`）には `requirements-control.txt` のパッケージは不要で、`PYTHONPATH=$T/python python3 -S your_script.py` のように gRPC なしで動きます（バイナリ `.canlog` の照会と信号デコードには `$T/python/vehicle_sil_control/_native/` 同梱のネイティブライブラリ `vehicle_sil_can_log_c` が自動で使われ、`.yaml`/`.yml` コーデックのみ PyYAML を遅延読込します。ライブ `Control` およびライブ `can`/`j1939` CLI には `requirements-control.txt` を使います）。
 
 自分のモジュールも `PYTHONPATH` に入れるときは、Python が動く OS の区切り文字でディレクトリを区切ります。
 
 | Python | 区切り | 例 |
 |---|---|---|
 | Linux（WSL を含む） | `:` | `PYTHONPATH="$T/python:lib"` |
-| Windows（コマンド プロンプト、PowerShell、MSYS2 の bash、Git Bash のどれでも） | `;` | コマンド プロンプト: `set "PYTHONPATH=tools\vehicle-sil-tools-0.10.0-rc.1-windows-x86_64\python;lib"`、bash: `PYTHONPATH="$T/python;lib"`（引用符で囲み、パスは `/c/...` ではなく相対パスか `C:/...` で書く） |
+| Windows（コマンド プロンプト、PowerShell、MSYS2 の bash、Git Bash のどれでも） | `;` | コマンド プロンプト: `set "PYTHONPATH=tools\vehicle-sil-tools-0.10.0-rc.2-windows-x86_64\python;lib"`、bash: `PYTHONPATH="$T/python;lib"`（引用符で囲み、パスは `/c/...` ではなく相対パスか `C:/...` で書く） |
 
 パッケージをプロジェクトの仮想環境に入れておくこともできます（任意）。
 
@@ -169,7 +169,7 @@ uv pip install --python .venv --no-build --require-hashes -r $T/python/requireme
 PYTHONPATH=$T/python .venv/bin/python your_script.py    # Windows: .venv\Scripts\python
 ```
 
-Windows では `uv venv` にも `--managed-python` を付けます。run の起動、最初のステップより前の書き込み、一時停止とステップ実行をするスクリプトの例は、vehicle-sil の [examples/launch_control](https://github.com/rahanahu/vehicle-sil/tree/v0.10.0-rc.1/examples/launch_control) にあります。API は「[Control API](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/control-api.md#python)」にあります。
+Windows では `uv venv` にも `--managed-python` を付けます。run の起動、最初のステップより前の書き込み、一時停止とステップ実行をするスクリプトの例は、vehicle-sil の [examples/launch_control](https://github.com/rahanahu/vehicle-sil/tree/v0.10.0-rc.2/examples/launch_control) にあります。API は「[Control API](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/control-api.md#python)」にあります。
 
 ## 入っているファイル
 
@@ -192,7 +192,7 @@ Windows では `uv venv` にも `--managed-python` を付けます。run の起�
 
 `schema/` のファイルは手で編集しません。`get_tools.py` が、ツールに入っているスキーマで上書きするためです。上書きするのは同じ名前のファイルだけで、自分で追加したファイルはそのまま残ります。
 
-`.agents/skills/` に対応する AI コーディングエージェントは、同梱の `vehicle-sil-*` スキルを自動で読み込みます（Claude Code では `.claude/skills/<name>` からリンクします: `ln -s ../../.agents/skills/<name> .claude/skills/<name>`）。詳しくは「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/ai-workflow.md)」を参照してください。
+`.agents/skills/` に対応する AI コーディングエージェントは、同梱の `vehicle-sil-*` スキルを自動で読み込みます（Claude Code では `.claude/skills/<name>` からリンクします: `ln -s ../../.agents/skills/<name> .claude/skills/<name>`）。詳しくは「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/ai-workflow.md)」を参照してください。
 
 ## 自分の ECU にする
 
@@ -203,9 +203,9 @@ Windows では `uv venv` にも `--managed-python` を付けます。run の起�
 | ECU を追加する | `CMakeLists.txt` に `add_executable` から `vehicle_sil_copy_runtime_dlls` までの 4 行を追加し、`simulation.yaml` の `participants` に追加します。 |
 | ネットワークの名前（`J1939_CAN`）を変える | ECU のコードと `simulation.yaml` の `networks` で、同じ名前にします。 |
 
-Manufacturer Code の 0x7F0 は仮の値です。`CMakeLists.txt` では `vehicle_sil::simulation` とあわせて任意の補助ターゲット（`vehicle_sil::j1939_periodic_sender`、`vehicle_sil::j1939_monitor`、`vehicle_sil::spy` など）もリンクできます（[docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/build.md#外部プロジェクトから使うfetchcontent)）。
+Manufacturer Code の 0x7F0 は仮の値です。`CMakeLists.txt` では `vehicle_sil::simulation` とあわせて任意の補助ターゲット（`vehicle_sil::j1939_periodic_sender`、`vehicle_sil::j1939_monitor`、`vehicle_sil::spy` など）もリンクできます（[docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/build.md#外部プロジェクトから使うfetchcontent)）。
 
-ECU を 1 つ追加する手順の全体は、ガイド「[最初の ECU を作る](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/howto/first-ecu.md)」にあります。
+ECU を 1 つ追加する手順の全体は、ガイド「[最初の ECU を作る](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/howto/first-ecu.md)」にあります。
 
 ## 1 つの実行ファイルで配布する
 
@@ -218,7 +218,7 @@ cmake --build --preset linux-release                    # Windows: cmake --build
 
 SIL Kit と C++ のランタイムを、実行ファイルに静的にリンクします（Linux の glibc は共有ライブラリのままです）。Linux では、静的な libstdc++ が必要です（Fedora は `libstdc++-static`）。元に戻すときは、`-DVEHICLE_SIL_STATIC=OFF` で configure し直します。
 
-人に渡すときは、実行ファイルの中に入ったもののライセンスの表示を添えます。添えるものの一覧は、vehicle-sil の [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/build.md) の「配布するときに添えるライセンスの表示」にあります。ツールの `licenses/sil-kit/`（Windows は `licenses/msys2/` も）に、そのまま添えられるファイルがあります。
+人に渡すときは、実行ファイルの中に入ったもののライセンスの表示を添えます。添えるものの一覧は、vehicle-sil の [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/build.md) の「配布するときに添えるライセンスの表示」にあります。ツールの `licenses/sil-kit/`（Windows は `licenses/msys2/` も）に、そのまま添えられるファイルがあります。
 
 ## vehicle-sil のバージョンを上げる
 
@@ -231,13 +231,13 @@ ECU とツールは、同じバージョンの vehicle-sil にそろえます。
 | 3 | `cmake --build --preset linux` でビルドし直します（Windows は `windows`）。 |
 | 4 | 旧版の YAML ファイルは `python3 -m vehicle_sil_control migrate-check <path>`（`<tools>/python` に同梱。PyYAML が必要なため、未導入環境では `PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt python -P -m vehicle_sil_control migrate-check <path>` または `--with pyyaml` で実行）で確認したうえで、YAML 1.2 Core 契約に合わせて形式ヘッダー（`vehicle_sil_simulation: 3`、`vehicle_sil_scenario: 2`、`vehicle_sil_scenario_template: 2`、`vehicle_sil_project: 2`、`vehicle_sil_dashboard: 2`、`vehicle_sil_codec: 1`）を更新します。形式 1 のシミュレーション構成から移行する場合はあわせて、`stop_at_ms`・`speed`・`late_tolerance_ms` を実行時の引数か要求ファイルへ移し、`start_timeout_ms` と `stop_timeout_ms` を `--participant-start-timeout-ms` と `--participant-stop-timeout-ms` へ移し、刻みを固定する場合は `time_step_ms` を設定ファイルに残します。 |
 
-`get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、コピーしたファイルを 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。`get_tools.py` が表示したコマンドで `PATH` と `PYTHONPATH` も新しいツールディレクトリへ更新してください（同梱の `vehicle_sil_can_log_c` もそこから読み込まれます）。更新された公式スキルは `tools/vehicle-sil-tools-<version>-<platform>/skills/` へ展開されますが、`.agents/skills/` と `.claude/skills/` は利用者の編集やリンクを黙って上書きしないため変更されません。公式スキルを使う場合は差分を確認したうえで `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` を `.agents/skills/` へコピーしてください（手順は「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/ai-workflow.md#既存プロジェクトでのスキル更新)」を参照してください）。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
+`get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、コピーしたファイルを 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。`get_tools.py` が表示したコマンドで `PATH` と `PYTHONPATH` も新しいツールディレクトリへ更新してください（同梱の `vehicle_sil_can_log_c` もそこから読み込まれます）。更新された公式スキルは `tools/vehicle-sil-tools-<version>-<platform>/skills/` へ展開されますが、`.agents/skills/` と `.claude/skills/` は利用者の編集やリンクを黙って上書きしないため変更されません。公式スキルを使う場合は差分を確認したうえで `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` を `.agents/skills/` へコピーしてください（手順は「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/ai-workflow.md#既存プロジェクトでのスキル更新)」を参照してください）。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
 
 ## 次に読むもの
 
-- ECU を 1 つ追加して、Python から変数を読み書きする → [最初の ECU を作る](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/howto/first-ecu.md)（J1939 での通信と、デバッガーからの起動も）
-- J1939 のノードを書く → [J1939 のノードの作り方](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/j1939-guide.md)、[型付きメッセージ](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/j1939-codec.md)
-- 設定ファイルとコマンドを調べる → [設定ファイル](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/simulation-config.md)、[照合](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/simulation-check.md)、[実行](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/simulation-run.md)、[シナリオ](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/scenario.md)、[ブラウザの GUI](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ja/gui.md)
+- ECU を 1 つ追加して、Python から変数を読み書きする → [最初の ECU を作る](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/howto/first-ecu.md)（J1939 での通信と、デバッガーからの起動も）
+- J1939 のノードを書く → [J1939 のノードの作り方](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/j1939-guide.md)、[型付きメッセージ](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/j1939-codec.md)
+- 設定ファイルとコマンドを調べる → [設定ファイル](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/simulation-config.md)、[照合](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/simulation-check.md)、[実行](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/simulation-run.md)、[シナリオ](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/scenario.md)、[ブラウザの GUI](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/gui.md)
 
 ## ライセンス
 

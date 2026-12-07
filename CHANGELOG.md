@@ -4,6 +4,45 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.10.0-rc.2] - 2026-12-08
+
+The second release candidate for 0.10.0, hardening `0.10.0-rc.1` across YAML 1.2 / DBC input-contract parity, bundled YAML migration checks, J1939 TP session retention and query alignment, `/can` trace/replay UI stability, and release packaging. For the full 0.10.0 feature set and breaking changes from 0.9.0, see the [0.10.0-rc.1](#0100-rc1---2026-12-07) section below. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, bundled user skills, and ECUs built with the C++ libraries together.
+
+### Upgrading from 0.10.0-rc.1
+
+- Update `get_tools.py` and `GIT_TAG` in `CMakeLists.txt` from the `0.10.0-rc.2` template, run `python3 get_tools.py`, refresh `PATH` and `PYTHONPATH` from the printed commands, and rebuild your ECUs (`cmake --build --preset linux` / `windows`).
+- **Bundled YAML migration inspector**: `python3 -m vehicle_sil_control migrate-check <files-or-dirs...>` is now bundled directly in `vehicle_sil_control` (prebuilt tools archives and source checkouts alike; requires PyYAML). If upgrading from 0.9.0, run this command before bumping format headers.
+- **Codec YAML strictness**: undocumented `raw_min`/`raw_max` signal keys in Codec YAML are now rejected consistently across C++, Python, and JSON Schema (matching [docs/j1939-codec.md](docs/j1939-codec.md) and `schema/codec.schema.json`).
+
+### Added
+
+- **Bundled `migrate-check` CLI in `vehicle_sil_control`**: moved the read-only YAML 1.1 → 1.2 migration inspector into `python/vehicle_sil_control/yaml_migrate_check.py` (stdlib-only at import time, lazy PyYAML) and exposed `python3 -m vehicle_sil_control migrate-check` so prebuilt-tools archive users can run the documented upgrade check out of the box (#670).
+- **Centralized CAN prefix matchers and J1939 query mode in `@vehicle-sil/gui-client`**: exported `matchesRawCanId()` and `matchesJ1939Pgn()`, and added symmetric `j1939Mode` / `j1939Refreshing` state on `CanQueryState` (#675).
+
+### Changed
+
+- **Unified codec loading, J1939 TP tracking, and cross-language golden corpora**:
+  - Moved unified CAN/J1939 codec document loading and `networks[].codecs` validation into `libs/config` (`vehicle_sil/config/codec_loader.hpp`) (#674).
+  - Consolidated J1939 TP session tracking into `vehicle_sil::can_log_j1939`, removing duplicated trackers between `RunCanRecorder` and `RunScenarioCanBridge` (#676).
+  - Consolidated `/can` page selection, decode, and query target state in Angular GUI (`CanPage`) (#677), added cross-language golden corpora for Codec YAML / DBC / CAN matching, and unified Python J1939 query validation (#678).
+- **Release packaging & verification**:
+  - Prebuild static gRPC to GHCR OCI artifacts for release builds and harden gRPC prefix / OCI tarball checks (#683).
+  - Expanded `scripts/_package/verify.py` to smoke-test 0.10.0 features (`expect_can` with YAML/DBC codecs, `timeline j1939 --detail`, `timeline export --format asc`, `CanCodecRegistry`), enabled C ABI Python unit tests in CI (`--require-can-log`), rewrote repo-relative release-note links to tag-pinned GitHub URLs, and aligned EN/JA build/scenario/YAML-contract docs and `THIRD_PARTY_NOTICES.md` (#668).
+
+### Fixed
+
+- **Dynamic scenario startup race**: guarded step 0 until `control_link`, dynamic scenario handler registration, and `Phase::Running` are published, eliminating a `--start-paused` race when submitting dynamic scenarios (#667).
+- **J1939 TP session retention & RTS/CTS query window**: replaced `RunCanRecorder`'s fixed raw TP FIFO with per-bus `TransferSniffer` checkpoints and 32-slot active-session tables so dynamic `expect_can` scenarios retain in-progress multi-second BAM and CTS(0)-held RTS/CTS transfers, and aligned `query_j1939_messages` `[from_ns, to_ns]` filtering with `observable_at` (`ack_at_ns`) (#672); guarded out-of-range `net_idx` early in `RunCanRecorder::on_frame()` (#680).
+- **YAML 1.2 Core & DBC parity across C++, Python, and GUI**:
+  - Replaced C++ Codec YAML `Int128`-capped `Rational` with arbitrary-precision `BigUint`/`Rational` and exact IEEE-754 ties-to-even double conversion, aligned Python DBC decimal parsing with C++ exponent/range checks, and matched C++/Python YAML diagnostic path quoting and cursor fallbacks (#682).
+  - Aligned reserved/indicator plain-scalar rejection, indented `...` / same-line `---` / same-line block-mapping rejection, quoted-scalar `#` comments, raw-byte CR and double-BOM handling, Windows-1252 undefined byte rejection in DBC lexers, and removal of undocumented `raw_min`/`raw_max` keys (#669, #673).
+  - Fixed `migrate-check` reliability gaps: retain `unverified_legacy` findings when `compose_all` fails, model v0.9.0 C++ scalar parsing in `params`, check unquoted non-string values in string-required fields (including `only[]`), track dashboard `options` safe-integer bounds structurally, cross-check Codec rational evaluation, and follow `networks[].codecs` / `codecs[].file` (#670, #673).
+- **GUI `/can` Trace, Replay, Latest, and Timeline search**:
+  - Fixed `/can` live stream gaps, query error/focus handling, J1939 decode, density-bar refresh, ID prefix pushdown, and off-window replay focus/Inspector predicates (#671, #673).
+  - Fixed `CanPage` deep-history filter transitions (>4,000 frames and deep-run switching), same-timeline server-replay `?mode=&at=` deduplication, Raw ↔ J1939 inline replay `?at=` focus re-application and manual-focus retirement, Latest-tab deep-transition deferral, and stale STD selection clearing when switching to J1939 (#681).
+  - Updated `<vehicle-sil-timeline>` Raw CAN ID search (`filterCanFrames()`) to use `@vehicle-sil/gui-client`'s 3-rule prefix matching (`matchesRawCanId`) (#679).
+- **CLI & Python input validation**: matched Python 3.14 negative scientific-notation flag parsing (`--to-ms -1e20`, `--from-ms -1e-5`) across Python 3.11–3.13 (#668) and rejected NUL bytes in `can_id_prefix` and `pgn_prefix` (#673).
+
 ## [0.10.0-rc.1] - 2026-12-07
 
 The first release candidate for 0.10.0, building on 0.9.0 with **(1) CAN and J1939 scenario assertions (`expect_can`, `codecs`, `can_evidence`) backed by a native C++ DBC/YAML runtime decoder**, **(2) J1939 1-message = 1-row trace reconstruction, runtime signal decoding (DBC/YAML/JSON), live & offline CAN/J1939 CLIs, and Vector ASC export across GUI, CLI, and Python SDK**, and **(3) a unified YAML 1.2 Core input contract across all six owned YAML formats**. **Includes breaking YAML format version bumps and stricter YAML 1.2 Core parsing**—see **Breaking changes** and **Upgrading from 0.9.0** below. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, bundled user skills, and ECUs built with the C++ libraries together.
