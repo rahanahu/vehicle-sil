@@ -18,6 +18,16 @@ from . import common, deps, templates, verify, version as pkg_version
 from .common import Step, StepFailed, Usage
 
 
+def _rewrite_gui_starter_readmes(gui_starter_dir: Path, version: str) -> None:
+    """Rewrite repo-relative `../../` links in packaged gui_starter READMEs to tag-pinned GitHub URLs."""
+    blob_prefix = f"https://github.com/rahanahu/vehicle-sil/blob/v{version}/"
+    for readme in sorted(gui_starter_dir.glob("README*.md")):
+        text = readme.read_text(encoding="utf-8")
+        updated = text.replace("](../../", f"]({blob_prefix}")
+        if updated != text:
+            readme.write_text(updated, encoding="utf-8")
+
+
 def _copy_user_skills(dst_root: Path) -> None:
     """Copy canonical user-facing skills as real files (never symlinks) under dst_root/<name>/."""
     skills_src = common.ROOT / "skills"
@@ -257,6 +267,7 @@ def tools_command(args: argparse.Namespace) -> int:
             shutil.copy2(src, stage / "client" / name)
         shutil.copytree(common.ROOT / "examples" / "gui_starter", stage / "gui_starter",
                         ignore=shutil.ignore_patterns(".*"))
+        _rewrite_gui_starter_readmes(stage / "gui_starter", version)
         (stage / "schema").mkdir()
         for dst_rel, src in common.ARCHIVE_SCHEMAS.items():
             shutil.copy2(src, stage / dst_rel)

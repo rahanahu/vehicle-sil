@@ -76,7 +76,7 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 
 `put their bin directory on PATH` の後に表示された行を実行します。この行は、シェルを開くたびに実行します。Linux と MSYS2 のシェルでは、`export PATH=...` の 1 行が表示されます。Windows でコマンド プロンプトか PowerShell から実行したときは、その 2 つの行が表示されるので、自分のシェルの名前の行を実行します。
 
-オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`。`summary`・`window`・`can`・`j1939`・`export --format asc` および `.dbc`/`.json` の `--codec` が gRPC パッケージ不要で動作。JSON のみなら Python 標準ライブラリだけ、バイナリ `.canlog` サイドカーと `--codec` は `python/vehicle_sil_control/_native/` 同梱の `vehicle_sil_can_log_c` を使用、`.yaml`/`.yml` コーデックは PyYAML を遅延読込）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.9.0-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。コピーや共有の際は、必ず `*.timeline.json` と `*.canlog` をペアで扱ってください。
+オフラインのタイムライン CLI（`python3 -S -m vehicle_sil_control timeline ...`。`summary`・`window`・`can`・`j1939`・`export --format asc` および `.dbc`・正準 `.json` の `--codec` が gRPC パッケージ不要で動作。JSON のみなら Python 標準ライブラリだけ、バイナリ `.canlog` サイドカーと `--codec` は `python/vehicle_sil_control/_native/` 同梱の `vehicle_sil_can_log_c` を使用。`.yaml`・`.yml` コーデックは PyYAML が必要なため `-S` を外して `python3 -m vehicle_sil_control ...` で実行）や Python クライアントを使う場合は、`get_tools.py` が表示する `PYTHONPATH` の行（`tools/vehicle-sil-tools-0.9.0-<OS>/python` を `PYTHONPATH` に追加するコマンド）もあわせて実行します。コピーや共有の際は、必ず `*.timeline.json` と `*.canlog` をペアで扱ってください。
 
 ### 確認
 
@@ -184,7 +184,7 @@ Windows では `uv venv` にも `--managed-python` を付けます。run の起�
 | `simulation.dashboard.yaml` | GUI の「変数」の画面の配置です。 |
 | `simulation.live.yaml`、`simulation.live.dashboard.yaml` | ECU を見ながら操作するための設定ファイルと、その画面の配置です。 |
 | `vehicle-sil.yaml` | プロジェクト単位の GUI 既定設定（プロジェクトルート相対の `simulation` と `paths.*`、任意）です。 |
-| `schema/` | シミュレーション・シナリオ・シナリオテンプレート・ダッシュボード・実行要求・プロジェクト・CAN/J1939 コーデック定義ファイル用の JSON Schema です。 |
+| `schema/` | シミュレーション・シナリオ・シナリオテンプレート・ダッシュボード・実行要求・プロジェクト・CAN/J1939 コーデック YAML（`vehicle_sil_codec: 1`。正準 JSON コーデックは `schema_version: 1`）ファイル用の JSON Schema です。 |
 | `.agents/skills/` | AI コーディングエージェント向けの利用者公式スキル（`vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`）です。 |
 | `get_tools.py` | ツール（`vehicle_sil_launch` と GUI）を、バージョンと SHA-256 を確認して `tools/` にダウンロードします。 |
 
@@ -229,7 +229,7 @@ ECU とツールは、同じバージョンの vehicle-sil にそろえます。
 | 1 | 新しいバージョンのテンプレートから、`get_tools.py` と、`CMakeLists.txt` の `GIT_TAG` の行をコピーします。 |
 | 2 | `python3 get_tools.py` をもう一度実行します。 |
 | 3 | `cmake --build --preset linux` でビルドし直します（Windows は `windows`）。 |
-| 4 | 旧版の YAML ファイルは `python3 tools/yaml_migrate_check.py`（vehicle-sil 同梱）で確認したうえで、YAML 1.2 Core 契約に合わせて形式ヘッダー（`vehicle_sil_simulation: 3`、`vehicle_sil_scenario: 2`、`vehicle_sil_scenario_template: 2`、`vehicle_sil_project: 2`、`vehicle_sil_dashboard: 2`、`vehicle_sil_codec: 1`）を更新します。形式 1 のシミュレーション構成から移行する場合はあわせて、`stop_at_ms`・`speed`・`late_tolerance_ms` を実行時の引数か要求ファイルへ移し、`start_timeout_ms` と `stop_timeout_ms` を `--participant-start-timeout-ms` と `--participant-stop-timeout-ms` へ移し、刻みを固定する場合は `time_step_ms` を設定ファイルに残します。 |
+| 4 | 旧版の YAML ファイルは `python3 tools/yaml_migrate_check.py`（`vehicle-sil` のソースリポジトリにあり、テンプレートやビルド済みツールアーカイブには含まれません）で確認したうえで、YAML 1.2 Core 契約に合わせて形式ヘッダー（`vehicle_sil_simulation: 3`、`vehicle_sil_scenario: 2`、`vehicle_sil_scenario_template: 2`、`vehicle_sil_project: 2`、`vehicle_sil_dashboard: 2`、`vehicle_sil_codec: 1`）を更新します。形式 1 のシミュレーション構成から移行する場合はあわせて、`stop_at_ms`・`speed`・`late_tolerance_ms` を実行時の引数か要求ファイルへ移し、`start_timeout_ms` と `stop_timeout_ms` を `--participant-start-timeout-ms` と `--participant-stop-timeout-ms` へ移し、刻みを固定する場合は `time_step_ms` を設定ファイルに残します。 |
 
 `get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、コピーしたファイルを 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。`get_tools.py` が表示したコマンドで `PATH` と `PYTHONPATH` も新しいツールディレクトリへ更新してください（同梱の `vehicle_sil_can_log_c` もそこから読み込まれます）。更新された公式スキルは `tools/vehicle-sil-tools-<version>-<platform>/skills/` へ展開されますが、`.agents/skills/` と `.claude/skills/` は利用者の編集やリンクを黙って上書きしないため変更されません。公式スキルを使う場合は差分を確認したうえで `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` を `.agents/skills/` へコピーしてください（手順は「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/ja/ai-workflow.md#既存プロジェクトでのスキル更新)」を参照してください）。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
 
