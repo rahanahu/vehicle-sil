@@ -2,7 +2,7 @@
 name: vehicle-sil-scenarios
 description: >-
   Author, validate, and run vehicle-sil simulation configurations (vehicle_sil_simulation: 3)
-  and YAML test scenarios (vehicle_sil_scenario: 1), including Raw CAN and J1939
+  and YAML test scenarios (vehicle_sil_scenario: 2), including Raw CAN and J1939
   assertions (expect_can, codecs / vehicle_sil_codec: 1, can_evidence), selective CAN
   faults, and per-bus ECU gates (ecu.bus.<net>.{connected,tx,rx}). Use when creating or
   editing scenarios, discovering ECU and built-in variables via check --json,
@@ -78,11 +78,11 @@ participants:
     step_ms: 5
 ```
 
-### Scenario structure (`vehicle_sil_scenario: 1`)
+### Scenario structure (`vehicle_sil_scenario: 2`)
 
 ```yaml
 # yaml-language-server: $schema=../schema/scenario.schema.json
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle step
 params: { target_throttle: 50, min_rpm: 1700 }
 steps:
@@ -115,7 +115,7 @@ steps:
 | `wait_until` | `wait_until: { P.v: cond }`, `timeout_ms: ms` | Advances as soon as all conditions hold; fails on timeout. |
 | `expect` | `expect: { P.v: cond }`, optional `within_ms` or `hold_for_ms` | Bare `expect` checks one instant; `within_ms` passes on first match; `hold_for_ms` requires every sample in `[T, T + hold_for_ms]` to hold. |
 | `expect_can` | `expect_can: { network, j1939\|raw, match: first\|any, expect? }`, required `within_ms` | Watches a CAN bus over `[T, T + within_ms]` for a matching J1939 or raw CAN message and optional decoded signal expectations. |
-| `template` | `template: path.yaml`, `params: { ... }` | Expands a `vehicle_sil_scenario_template: 1` file. |
+| `template` | `template: path.yaml`, `params: { ... }` | Expands a `vehicle_sil_scenario_template: 2` file. |
 
 Condition operators: bare value (equality), `eq`, `ne`, `ge`, `le`, `gt`, `lt`, and `near` with `tolerance`. Any operator can compare against another runtime signal via `{ variable: P.other }`.
 
@@ -156,7 +156,7 @@ Use `expect_can` to assert directly on CAN / J1939 bus messages and decoded sign
 
 ```yaml
 # yaml-language-server: $schema=../schema/scenario.schema.json
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: can and j1939 assertions
 codecs:
   - { network: J1939_CAN, file: codecs/j1939.yaml }        # YAML codec (vehicle_sil_codec: 1)
@@ -251,8 +251,9 @@ When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect 
 
 ## 5. Common pitfalls
 
+- **YAML 1.2 Core scalar & syntax rules**: Owned YAML files require `vehicle_sil_simulation: 3`, `vehicle_sil_scenario: 2`, `vehicle_sil_scenario_template: 2`, and `vehicle_sil_codec: 1`. Quote strings that look like numbers, booleans, or null (`"010"`, `"true"`, `"null"`). `on`/`off`/`yes`/`no` are always strings (`true`/`false` are booleans). Integers accept decimal without leading zeros (`10`, `+5`) and lowercase `0x` hex (`0x1F`) only—quoting `"0x1F"` makes it a string error, and `010`, `0o10`, `0b1010`, `1_000`, `0X1F`, signed hex (`-0x10`), `.nan`/`.inf`, anchors/aliases/`<<` merge, explicit tags, duplicate keys, raw tabs, and multi-document YAML are rejected (`yaml-number-spelling`, `yaml-duplicate-key`, `yaml-syntax`). Real values, times, and tolerances must be decimal (`1.0`/`1e3` are rejected in integer fields).
+- **Nullable fields & template parameter forwarding**: Use `variants.<name>: null` (or `{}`) for an empty variant override and `variables.<k>.unit: null` to clear an inherited ECU unit; omit other unused optional keys instead of writing `null`. Template `"${name}"` arguments preserve their resolved type without re-parsing expanded text as YAML. When upgrading legacy YAML files, inspect them first with `python3 tools/yaml_migrate_check.py <path>`.
 - **Serial chaining of `within_ms` / `after_ms` and wait steps**: A step with neither `at_ms` nor `after_ms` starts at `after_ms: 0` (the end of the previous step), not at `t = 0`. `at_ms` cannot follow a wait step (`wait_until`, `expect` with `within_ms`, or `expect_can`)—use `after_ms` instead (`scenario-time`).
-- **YAML 1.2 Core and number syntax**: `simulation.yaml` (`vehicle_sil_simulation: 3`) and YAML codecs (`vehicle_sil_codec: 1`) follow the strict YAML 1.2 Core contract: write decimal integers without leading zeros or lowercase `0x` hex (`0x1F`); quoting `"0x1F"` makes it a string error, and `010`, `0o`, `0b`, `1_0`, `0X1F`, signed hex, `.nan`/`.inf`, anchors/aliases, merge `<<`, and multi-document YAML are rejected (`yaml-number-spelling` / `yaml-syntax`). Real values, times, and tolerances must be decimal.
 - **Variants and cases**: Configs with `variants:` require `--variant` on `check`/`run`; scenarios with `cases:` require `--case` on `check`/`run`. `test` runs every variant × case automatically unless filtered with `--variant` / `--case`.
 - **Manual participants in `test`**: `test` rejects enabled `manual: true` participants (exit code 4). Pass `--disable <name>` or run scenarios individually with `run --scenario`.
 - **External bridges lock time**: Runs with `--connect` or an enabled `role: bridge` participant default to `--time-policy realtime` (`speed: 1`) and reject `--speed max`, `--start-paused`, or `--after-scenario pause` unless `--time-policy free` is passed explicitly.

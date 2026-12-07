@@ -248,7 +248,7 @@ What `launch_docs.integrate_ecus` (`tests/launch/integrate_ecus.cmake`) compares
 |---|---|
 | `schema/simulation.schema.json` | Configuration file |
 | `schema/scenario.schema.json` | Scenario |
-| `schema/scenario-template.schema.json` | Scenario template (`vehicle_sil_scenario_template: 1`) |
+| `schema/scenario-template.schema.json` | Scenario template (`vehicle_sil_scenario_template: 2`) |
 | `schema/run-request.schema.json` | Request file of `check --request` and `run --request` (the code that reads it: `libs/launch/src/request/request_read.cpp`) |
 | `schema/timeline.schema.json` | The file that `run --timeline` writes. It describes launcher output, for the tools that read it. It is in `schema/` of the tools archive, not staged into the template archive's `schema/` |
 | `schema/control-metrics.schema.json` | The file that `run --control-metrics` writes. It describes launcher output, for the tools that read it. It is in `schema/` of the tools archive, not staged into the template archive's `schema/` |

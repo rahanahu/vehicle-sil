@@ -265,7 +265,7 @@ try {
 
 ### 4. 手動操作の記録を再生して手動へ引き継ぐ（`recording()` + `end_ms` + `after_scenario: 'pause'`）
 
-書き込みが反映された実行を終了した後に `client.recording()` を呼ぶと、終了仮想時刻のトップレベル `end_ms` が確定したシナリオ YAML（`vehicle_sil_scenario: 1`）が得られます（実行中に呼ぶと `end_ms` は省かれ、最後の `set` 手順で終了します）。その YAML を設定ファイルの隣の `scenarios/` に置いて `after_scenario: 'pause'` で再生すると、ECU を再起動せず同じ実行のまま手動操作へ引き継げます。
+書き込みが反映された実行を終了した後に `client.recording()` を呼ぶと、終了仮想時刻のトップレベル `end_ms` が確定したシナリオ YAML（`vehicle_sil_scenario: 2`）が得られます（実行中に呼ぶと `end_ms` は省かれ、最後の `set` 手順で終了します）。その YAML を設定ファイルの隣の `scenarios/` に置いて `after_scenario: 'pause'` で再生すると、ECU を再起動せず同じ実行のまま手動操作へ引き継げます。
 
 ```ts
 import { writeFileSync } from 'node:fs';

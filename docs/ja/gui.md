@@ -313,7 +313,7 @@ paths:
 - **パスの規則**: `vehicle-sil.yaml` 内のパスはすべて `/` 区切りの `--root` 相対パスとして解決されます。先頭・末尾の `/`、空セグメント（`//`）、`.` や `..`、バックスラッシュ（`\`）、`:` やドライブ文字、`.` で始まる隠しファイル・ディレクトリ、`--root` の外へ出るパスは拒否されます。
 - **シンボリックリンク**: ディレクトリパス（`paths.scenarios` と `paths.recordings`）は、`--root` 下に存在する途中のディレクトリ連鎖のどこにシンボリックリンクがあっても拒否されます。ファイルパス（`simulation`、`paths.dashboard`）および `vehicle-sil.yaml` 自身は、壊れたリンクや、`--root` の外・隠しパス・非 YAML / 非通常ファイル・`vehicle-sil.yaml` 自身を指すリンクが拒否されます。
 - **保存からの保護**: `vehicle-sil.yaml`、指定した `paths.dashboard` ファイル、`paths.scenarios` ディレクトリ内のファイルは、`--allow-command-changes` を付けた場合でも `POST api/config` で上書き・新規作成できません（「[セキュリティ](#セキュリティ)」）。
-- **読み込みの上限とエラー**: NUL バイトを含まない UTF-8、最大 64 KiB、単一の YAML 文書（`---` による複数文書は不可）、YAML の別名（`&name` / `*name`）やカスタムタグ不可、入れ子 8 段まで、値 1000 個まで、スカラー長 1024 文字まで、重複キー・未知のキー不可です。`vehicle-sil.yaml` に誤りがある場合や、`simulation` に指定したファイルが存在しない・シミュレーション構成でない場合、`vehicle-sil-gui` は起動時に終了コード `2` で終了します。
+- **読み込みの上限とエラー**: 共通の YAML 1.2 Core 入力契約に従います（[yaml-input-contract.md](yaml-input-contract.md)。旧版 `vehicle_sil_project: 1` は拒否されるため、更新前に `python3 tools/yaml_migrate_check.py vehicle-sil.yaml` で確認します）。NUL バイトを含まない UTF-8、最大 64 KiB、単一の YAML 文書（`---` による 2 つ目の文書は不可）、YAML のアンカー／別名／マージ（`&name`、`*name`、`<<`）や明示タグ不可、入れ子 8 段まで、値 1000 個まで、スカラー長 1024 文字まで、重複キー・未知のキー・非文字列パス（`null` 等）不可です（`on`/`off`/`yes`/`no` は文字列として有効）。`vehicle-sil.yaml` に誤りがある場合や、`simulation` に指定したファイルが存在しない・シミュレーション構成でない場合、`vehicle-sil-gui` は起動時に終了コード `2` で終了します。
 - **エディターの補完**: JSON Schema は [schema/project.schema.json](../../schema/project.schema.json) です（プロジェクトテンプレートとビルド済みツールアーカイブの双方に `schema/project.schema.json` として同梱）。`vehicle-sil.yaml` の先頭行に `# yaml-language-server: $schema=schema/project.schema.json` と書くと、エディターで補完と検査が効きます。
 
 ### Hot 起動と Cold 起動
@@ -693,7 +693,7 @@ steps:
 - 保存したファイルを `scenarios/`（または `vehicle-sil.yaml` の `paths.scenarios` で指定したディレクトリ）に置けば、そのまま照合を通り、「シナリオ」で実行できます（ECU ごとにステップの時刻が違うので、同じ書き込みでも ECU ごとに手順が分かれることがあります）。
 - 確認する手順（`expect`、`wait_until`。ファイルの先頭のコメントに例があります）はエディターで追加できます。また、再生完了後に同じ実行のまま手動操作を続けたいときは「一時停止して手動操作へ引き継ぐ」を選んで実行します。
 - 名前に `.` がある participant の変数は、シナリオで指定できない（最初の `.` までが participant の名前）ので入れません。入らなかった数はカードに、理由はファイルの先頭のコメントに表示されます。
-- 保存される YAML は、手書きシナリオやテンプレート＋ケースのシナリオとまったく同じ `vehicle_sil_scenario: 1` の手順構文と `<participant>.<変数>` の信号表記を使います（[scenario.md](scenario.md#シナリオの-3-つの書き方を比べる) の「シナリオの 3 つの書き方を比べる」）。別の方言を覚えることなく、`expect`/`wait_until` の追記や `vehicle_sil_scenario_template: 1` と `cases:` への切り出しが行えます。
+- 保存される YAML は、手書きシナリオやテンプレート＋ケースのシナリオとまったく同じ `vehicle_sil_scenario: 2` の手順構文と `<participant>.<変数>` の信号表記を使います（[scenario.md](scenario.md#シナリオの-3-つの書き方を比べる) の「シナリオの 3 つの書き方を比べる」）。別の方言を覚えることなく、`expect`/`wait_until` の追記や `vehicle_sil_scenario_template: 2` と `cases:` への切り出しが行えます。
 - サーバーの API は `GET api/recording`（`run_id`、`end_ms` とともに記録したシナリオの YAML を返します。[gui/protocol/README.md](../../gui/protocol/README.ja.md#操作の記録apirecording) の「操作の記録」）、ライブラリでは `client.recording()` です。
 
 ## ECU の変数
@@ -1161,7 +1161,7 @@ sections:
 - **変数との照合**: 変数があるか、コンポーネントが変数に合うかは、画面がいまの変数の一覧で確認し、合わないコンポーネントの場所に理由を表示します（ほかは描きます）。いまの実行にない変数は「この実行にない変数です」と表示します。実行を開始する前でも、ファイルのとおりに並んだコンポーネントを見られます。
 - **読み直す**: 画面は、実行が替わるたびにファイルを読み直します。直した後すぐに見るには、画面の「読み直す」を押します。パネルのモジュールを直したときは、ページを読み込み直します（ブラウザは一度定義した custom element を差し替えられないため）。
 - **エディターの補完**: JSON Schema は [gui/protocol/dashboard.schema.json](../../gui/protocol/dashboard.schema.json) です。YAML の言語サーバーを使うエディターでは、ファイルの先頭に `# yaml-language-server: $schema=<path to that file>` と書くと補完と検査が効きます。
-- **上限**: 256 KiB、入れ子 16 段、値 50000 個、セクション 200 個、項目は全部で 2000 個（多いときは `auto` を使います）、1 つの値は 1024 文字。YAML の別名（`&name` と `*name`）とタグ（`!!python/...` など）、2 つ目の文書（`---`）は使えません。
+- **上限と YAML 規則**: 共通の YAML 1.2 Core 入力契約に従います（[yaml-input-contract.md](yaml-input-contract.md)。`vehicle_sil_dashboard` は整数 `2` のみで `2.0` は不可、旧版 `1` は `python3 tools/yaml_migrate_check.py` を案内して拒否）。`collapsed` は真偽値のみ（`on` や `null` は型エラー）、自由形式の `items[].options` 内では `null` を JSON `null` として保持し、整数値は JavaScript の安全整数範囲 `±(2^53 - 1)` に制限されます（より広い識別子は文字列で渡してください）。上限は 256 KiB、入れ子 16 段、値 50000 個、セクション 200 個、項目は全部で 2000 個（多いときは `auto` を使います）、1 つの値は 1024 文字です。YAML の別名（`&name`、`*name`）、マージ（`<<`）、タグ（`!!python/...` など）、2 つ目の文書（`---`）は使えません。
 - **保存**: 画面で並べ替えて保存することはできません（ファイルを書き換えます）。
 - サーバーの API は `GET api/dashboard?file=<configuration file>`（[gui/protocol/README.md](../../gui/protocol/README.ja.md) の「ダッシュボードのファイル」）、ライブラリでは `client.dashboard(file)` です。
 - **CI で確かめる**: `GET api/dashboard` は 200 で、`found`（ファイルがあるか）、`path`（ルートの下の名前）、`errors`（YAML と形の誤り。それぞれ `line`、`column`、`at`、`message`）を返します。そのため、ブラウザなしでジョブがダッシュボードのファイルを確かめられます。API のほかの要求と同じく、`Authorization: Bearer <token>` が要ります。トークンは、サーバーが表示した URL の `#token=` の後の部分です（`--no-auth` のときは要りません）。変数を実行と照らし合わせることはしません（それは画面がします）。たとえば、`vehicle-sil-gui --no-browser --json simulation.yaml > gui.json &` で起動したサーバーに対して、次のようにします。

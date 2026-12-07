@@ -145,11 +145,11 @@ To suppress CAN traffic over fixed virtual-time windows `[from_ms, until_ms)` at
 
 ## File format
 
-A scenario is written in YAML (or in JSON, if the file starts with `{`). Keep it in a file of its own, separate from the configuration file.
+A scenario is written in YAML following the shared YAML 1.2 Core input contract ([yaml-input-contract.md](yaml-input-contract.md)), or in JSON for `.json` files. Keep it in a file of its own, separate from the configuration file. Use `python3 tools/yaml_migrate_check.py <file>` to inspect legacy scenario files before upgrading their format version.
 
 How the format grows:
 
-- New words (keys, steps, conditions) are added without raising the version (`vehicle_sil_scenario: 1`). `vehicle_sil_launch version --json` shows them in `features` (see [Launcher feature names (`features`)](#launcher-feature-names-features)).
+- New words (keys, steps, conditions) are added without raising the version (`vehicle_sil_scenario: 2`). `vehicle_sil_launch version --json` shows them in `features` (see [Launcher feature names (`features`)](#launcher-feature-names-features)).
 - The file is closed: a key that the launcher does not know is an error (`unknown-key`). An older launcher refuses a new word; it does not skip it silently.
 - The version goes up when a word changes its meaning, is removed, or gets another default value. A file of an older version is refused with `format-version`.
 
@@ -157,7 +157,7 @@ How the format grows:
 
 | Key | Required | Meaning |
 |---|---|---|
-| `vehicle_sil_scenario` | Yes | The format version: `1`. |
+| `vehicle_sil_scenario` | Yes | The format version: `2` (legacy JSON format `1` is still accepted for `.json`). |
 | `name` | No | The name of the scenario. The output shows it. |
 | `samples` | No | How often the ECUs whose values the scenario reads send them: `every_step` (the default) or `as_sent`. See [How often the ECUs send their values](#how-often-the-ecus-send-their-values-samples). |
 | `only` | No | The list of variants on which this scenario runs (`only: [small, medium]`). Without it, the scenario runs on every variant. See [Limiting a scenario to variants](#limiting-a-scenario-to-variants-only). |
@@ -182,7 +182,7 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `wait_until` | `wait_until: { <variable>: <condition>, ... }` | Waits until the condition holds. |
 | `expect` | `expect: { <variable>: <condition>, ... }` | Checks that the condition holds at the step's time. |
 | `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | Watches a CAN network for a matching J1939 or raw CAN message (and optional decoded signal expectations) within `within_ms`. See [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can). |
-| `template` | `template: <path>` | Expands the steps of a scenario template file (`vehicle_sil_scenario_template: 1`). See [Step templates](#step-templates-template-vehicle_sil_scenario_template). |
+| `template` | `template: <path>` | Expands the steps of a scenario template file (`vehicle_sil_scenario_template: 2`). See [Step templates](#step-templates-template-vehicle_sil_scenario_template). |
 
 | Key that goes with an action | Actions | Meaning |
 |---|---|---|
@@ -225,14 +225,15 @@ Write each value to match the variable's type.
 | real | A number (decimal only) |
 | enum | The name or the value of an item (the value may be hexadecimal) |
 
-Rules for hexadecimal (`0x1F`, `0X1F`):
+Rules for hexadecimal (`0x1F`):
 
 | Topic | Rule |
 |---|---|
 | Where it is allowed | Integer and enum values: the value of `set`, `from` and `to` of `ramp`, the values of `wave`, the value of a condition, and parameters (`params`, `--param`) used in those places. |
 | Where it is not allowed | Real values, times, `amplitude` and `tolerance` are decimal only. |
-| Quotes | Do not quote it. `"0x1F"` is a string and gives the same error as a quoted number. |
-| Sign | Do not add a sign. Write negative values in decimal. |
+| Prefix and case | Use lowercase `0x` only (`0x1F`). Uppercase `0X1F` is rejected with `yaml-number-spelling` (quote `"0X1F"` if specifying an enum item with that exact name). |
+| Quotes | Do not quote it. `"0x1F"` is a string and gives the same error as a quoted number (unless matching an enum item named `"0X1F"`). |
+| Sign | Do not add a sign (`-0x10` and `+0x10` are rejected). Write negative values in decimal. |
 | Output | Step texts and results show decimal: a step that sets `0x1F` shows `= 31`. |
 | Out-of-range errors | Show both hexadecimal and decimal (`is 0x65 (101), outside its range`). |
 
@@ -907,8 +908,8 @@ steps:
 | Use another variable name or unit per implementation | `variables` in the configuration file | "Matching variable names and values (`variables`)" in [simulation-config.md](simulation-config.md#matching-variable-names-and-values-variables) |
 | Use another network name per implementation | `network_names` in the configuration file (scenarios use the simulation's network names in `expect_can` and `faults`) | "Matching network names (`network_names`)" in [simulation-config.md](simulation-config.md#matching-network-names-network_names) |
 | Share the scenario and the choices (variant, parameters, participants, speed) as a file | A request file: `--request` of `check`, `run`, and `test` (`test` accepts shared execution settings and rejects single-run keys such as `scenario`/`case`). The file does not name the configuration file; a relative scenario path is read from the directory of the configuration file | "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request); [examples/ecu_main/requests/throttle_step.json](../examples/ecu_main/requests/throttle_step.json) |
-| Share a sequence of steps across scenarios | `template: <path>` and a template file (`vehicle_sil_scenario_template: 1`) | [Step templates](#step-templates-template-vehicle_sil_scenario_template); [examples/ecu_main/scenarios/templates/throttle_check.yaml](../examples/ecu_main/scenarios/templates/throttle_check.yaml) |
-| Compare direct hand-written, template + named-case, and GUI-recorded scenarios | Same `vehicle_sil_scenario: 1` step grammar and `<participant>.<variable>` vs `${name}` | [Comparing the 3 ways to write a scenario](#comparing-the-3-ways-to-write-a-scenario); [gui.md](gui.md#save-your-actions-as-a-scenario) |
+| Share a sequence of steps across scenarios | `template: <path>` and a template file (`vehicle_sil_scenario_template: 2`) | [Step templates](#step-templates-template-vehicle_sil_scenario_template); [examples/ecu_main/scenarios/templates/throttle_check.yaml](../examples/ecu_main/scenarios/templates/throttle_check.yaml) |
+| Compare direct hand-written, template + named-case, and GUI-recorded scenarios | Same `vehicle_sil_scenario: 2` step grammar and `<participant>.<variable>` vs `${name}` | [Comparing the 3 ways to write a scenario](#comparing-the-3-ways-to-write-a-scenario); [gui.md](gui.md#save-your-actions-as-a-scenario) |
 | Run the same scenario on another configuration file | Give that file in the arguments. A participant that it lacks is the error `scenario-variable` | [Check (`check --scenario`, start of `run --scenario`)](#check-check---scenario-start-of-run---scenario) |
 
 What a scenario cannot do now:
@@ -1048,13 +1049,13 @@ Relative paths in `template:` and `points: { file: ... }` start from the directo
 
 ### Comparing the 3 ways to write a scenario
 
-Direct hand-written scenarios, template + named-case scenarios, and GUI-recorded scenarios all share the exact same `vehicle_sil_scenario: 1` format, timing rules, and step grammar (`set`, `ramp`, `wave`, `dither`, `wait_until`, `expect`, `at_ms`, `after_ms`). There is no separate template dialect or GUI dialect.
+Direct hand-written scenarios, template + named-case scenarios, and GUI-recorded scenarios all share the exact same `vehicle_sil_scenario: 2` format, timing rules, and step grammar (`set`, `ramp`, `wave`, `dither`, `wait_until`, `expect`, `at_ms`, `after_ms`). There is no separate template dialect or GUI dialect.
 
 | Approach | Example | Step grammar | Pre-run condition vs. ECU signal | Typical workflow |
 |---|---|---|---|---|
-| Direct hand-written | [examples/ecu_main/scenarios/throttle_step.yaml](../examples/ecu_main/scenarios/throttle_step.yaml) | Standard `vehicle_sil_scenario: 1` steps | Literal values or `${name}`; `<participant>.<variable>` signals | Self-contained single-purpose test |
-| Template + named cases | [examples/ecu_main/scenarios/throttle_cases.yaml](../examples/ecu_main/scenarios/throttle_cases.yaml), [templates/throttle_check.yaml](../examples/ecu_main/scenarios/templates/throttle_check.yaml), [throttle_template.yaml](../examples/ecu_main/scenarios/throttle_template.yaml) | Identical steps inside `vehicle_sil_scenario_template: 1` + `- template:` calls | `cases.<name>.params` + `${name}` args; `<participant>.<variable>` signals | Shared procedures run across named conditions (`--case`) |
-| GUI-recorded | Saved via `GET api/recording` ([gui.md](gui.md#save-your-actions-as-a-scenario)) | Identical `at_ms` / `after_ms` + `set:` steps in `vehicle_sil_scenario: 1` | `<participant>.<variable>` keys; quoted enum strings | Capture manual writes, then add `expect`/`wait_until` or extract templates |
+| Direct hand-written | [examples/ecu_main/scenarios/throttle_step.yaml](../examples/ecu_main/scenarios/throttle_step.yaml) | Standard `vehicle_sil_scenario: 2` steps | Literal values or `${name}`; `<participant>.<variable>` signals | Self-contained single-purpose test |
+| Template + named cases | [examples/ecu_main/scenarios/throttle_cases.yaml](../examples/ecu_main/scenarios/throttle_cases.yaml), [templates/throttle_check.yaml](../examples/ecu_main/scenarios/templates/throttle_check.yaml), [throttle_template.yaml](../examples/ecu_main/scenarios/throttle_template.yaml) | Identical steps inside `vehicle_sil_scenario_template: 2` + `- template:` calls | `cases.<name>.params` + `${name}` args; `<participant>.<variable>` signals | Shared procedures run across named conditions (`--case`) |
+| GUI-recorded | Saved via `GET api/recording` ([gui.md](gui.md#save-your-actions-as-a-scenario)) | Identical `at_ms` / `after_ms` + `set:` steps in `vehicle_sil_scenario: 2` | `<participant>.<variable>` keys; quoted enum strings | Capture manual writes, then add `expect`/`wait_until` or extract templates |
 
 Side-by-side examples of all three forms:
 
@@ -1090,7 +1091,7 @@ steps:
       timeout_ms: "${wait_timeout_ms}"
 ```
 
-3. **GUI-recorded** (written by the GUI server with the same `vehicle_sil_scenario: 1` header and `<participant>.<variable>` `set` steps, using `at_ms` for the first step and relative `after_ms` for later steps):
+3. **GUI-recorded** (written by the GUI server with the same `vehicle_sil_scenario: 2` header and `<participant>.<variable>` `set` steps, using `at_ms` for the first step and relative `after_ms` for later steps):
 
 ```yaml
 vehicle_sil_scenario: 2
@@ -1104,9 +1105,9 @@ steps:
 ```
 
 - **Visual and semantic distinction**: Pre-run parameters are always written `${name}` (never containing `.`, resolved before execution from `params`, `cases.<name>.params`, `--param`, or template `parameters`), whereas runtime ECU signals are always `<participant>.<variable>` (containing `.`, never wrapped in `${...}`).
-- **Compatibility and migration**: Existing `vehicle_sil_scenario: 1` files retain identical timing and pass/fail semantics because `name:`, `template:`, and `cases:` are additive. Because GUI-recorded files use relative `after_ms` from step 2 onward (and include a commented `expect`/`wait_until` example in the header), you can insert `expect`/`wait_until` steps between any two steps without triggering `scenario-time`, or move repeated steps into a `vehicle_sil_scenario_template: 1` file and `cases:`, without changing step syntax.
+- **Compatibility and migration**: Format `1` YAML scenarios and templates are rejected with guidance to inspect them via `python3 tools/yaml_migrate_check.py <file>` before bumping to `vehicle_sil_scenario: 2` / `vehicle_sil_scenario_template: 2`. Because GUI-recorded files use relative `after_ms` from step 2 onward (and include a commented `expect`/`wait_until` example in the header), you can insert `expect`/`wait_until` steps between any two steps without triggering `scenario-time`, or move repeated steps into a `vehicle_sil_scenario_template: 2` file and `cases:`, without changing step syntax.
 - **Silent-misinterpretation guards**:
-  - Passing a `vehicle_sil_scenario_template: 1` file directly to `--scenario` fails with `not-a-scenario` instead of running as an empty or partial scenario.
+  - Passing a `vehicle_sil_scenario_template: 2` file directly to `--scenario` fails with `not-a-scenario` instead of running as an empty or partial scenario.
   - Calling `check` or `run` on a scenario with `cases:` without `--case <name>` fails with exit code `4` (`usage`) listing available cases rather than silently picking a default case (`test` expands all `(variant, scenario, case)` combinations unless filtered by `--case`).
   - Unknown keys (`unknown-key`), unquoted numeric/boolean values for `type: string` template parameters (`scenario-param`), undeclared parameter names inside lexically isolated templates (`scenario-param`), and unused `--param` names (exit code `4`) are rejected before execution.
 - **Provenance diagnostics**: Step `name:`, template `file:line`, and `called from:` `call_stack` frames are preserved across `check`, `run`, `run --json`, `test` (`file:line` in `failure_reason()` and `--case` in `run_alone()`), `--timeline`, and the GUI **Scenario** card.

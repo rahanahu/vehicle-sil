@@ -905,14 +905,14 @@ For each run, the GUI server keeps the writes made through it (`api/write`) that
 
 - The comments at the top of the YAML give the reasons for values left out: either the limit of 2000 values was exceeded, or the participant name contains `.`. In a scenario, everything up to the first `.` is the participant name, so a participant whose name contains `.` cannot be addressed.
 - When `end_ms` is `null` (mid-run, or when no finalized `result.timing.sim_ms` is available), `end_ms` is omitted from the YAML and the top comments note that the scenario ends at its last step (`<last> ms`). Once finalized after the run ends, the YAML includes top-level `end_ms: <end_ms>`, so replaying it runs up to the recorded run's end time without dummy writes or always-true `expect` steps.
-- The YAML has `vehicle_sil_scenario: 1`, `name`, optional `end_ms`, and `steps`; the first step has `at_ms` (the virtual time of the step it was applied in), each subsequent step has relative `after_ms` (the delta from the previous step, so `expect` / `wait_until` steps can be inserted between steps without triggering `scenario-time`), and each step has `set`. The header comments also include a commented-out example of `expect` (`within_ms`) and `wait_until` (`timeout_ms`). Values applied at the same time go into one `set`; for a second write of the same variable, the last value at that time is kept.
+- The YAML has `vehicle_sil_scenario: 2`, `name`, optional `end_ms`, and `steps`; the first step has `at_ms` (the virtual time of the step it was applied in), each subsequent step has relative `after_ms` (the delta from the previous step, so `expect` / `wait_until` steps can be inserted between steps without triggering `scenario-time`), and each step has `set`. The header comments also include a commented-out example of `expect` (`within_ms`) and `wait_until` (`timeout_ms`). Values applied at the same time go into one `set`; for a second write of the same variable, the last value at that time is kept.
 - Variables are written `<participant>.<variable name>`; enums as the item name (always quoted; the value if the name is ambiguous).
 
-How the YAML is written:
+How the YAML is written (following [docs/yaml-input-contract.md](../../docs/yaml-input-contract.md)):
 
 - A variable name is unquoted only if it starts with a letter or `_`, contains only letters, digits, `_`, `-` and `.`, and contains a `.`; otherwise it is in double quotes.
-- Characters other than printable ASCII (newline, tab, BOM, control characters, non-ASCII characters) are escaped as `\uXXXX` (and `\UXXXXXXXX`). `\xNN` is not used, because the launcher's YAML reader reads `\xNN` as one byte, not as the character U+00NN.
-- Reals always contain `.` (`1.0`, `1.0e+20`; read as numbers by both YAML 1.1 and 1.2). Non-finite numbers are not written.
+- Characters other than printable ASCII (newline, tab, BOM, control characters, non-ASCII characters) are escaped as `\uXXXX` (and `\UXXXXXXXX`). `\xNN` is not used, because `\x80`..`\xFF` escapes are rejected by the YAML input contract.
+- Reals always contain `.` (`1.0`, `1.0e+20`; read as numbers under YAML 1.2 Core and JSON). Non-finite numbers are not written.
 
 Not in the YAML. Add what you need in an editor after saving:
 
@@ -942,7 +942,7 @@ Not in the YAML. Add what you need in an editor after saving:
   - `{auto}`
 - The server does not check whether a variable exists or whether a widget fits it (the screen checks against the current variable list).
 - For `widget`, the server checks only the form of the name (starts with a lower-case letter); the screen checks which widgets exist.
-- YAML aliases (`*name`), a second document and YAML type tags (`!!python/...` and others) are errors. A file that is a symbolic link out of the root is not read.
+- Dashboard YAML (`vehicle_sil_dashboard: 2`) follows the unified YAML 1.2 Core input contract ([docs/yaml-input-contract.md](../../docs/yaml-input-contract.md)): YAML anchors/aliases/merge (`&name`, `*name`, `<<`), a second document, explicit YAML type tags (`!!python/...`, etc.), duplicate keys, and forbidden numeric spellings (`010`, `0b`, `0o`, `1_000`) are errors. In `items[].options`, nested `null` values are preserved as JSON `null` and integers must stay within the JavaScript safe integer range `±(2^53 - 1)`. A file that is a symbolic link out of the root is not read.
 
 | What is read | Limit |
 |---|---|
