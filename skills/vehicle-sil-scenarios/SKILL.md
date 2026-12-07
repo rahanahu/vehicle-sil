@@ -1,9 +1,10 @@
 ---
 name: vehicle-sil-scenarios
 description: >-
-  Author, validate, and run vehicle-sil simulation configurations (simulation.yaml)
-  and YAML test scenarios (vehicle_sil_scenario: 1), including selective CAN faults
-  and per-bus ECU gates (ecu.bus.<net>.{connected,tx,rx}). Use when creating or
+  Author, validate, and run vehicle-sil simulation configurations (vehicle_sil_simulation: 3)
+  and YAML test scenarios (vehicle_sil_scenario: 1), including Raw CAN and J1939
+  assertions (expect_can, codecs / vehicle_sil_codec: 1, can_evidence), selective CAN
+  faults, and per-bus ECU gates (ecu.bus.<net>.{connected,tx,rx}). Use when creating or
   editing scenarios, discovering ECU and built-in variables via check --json,
   running single scenarios or batch test suites, or choosing between YAML scenarios,
   Control CLI, and Python Code Mode.
@@ -64,6 +65,10 @@ vehicle_sil_simulation: 3
 networks:
   - name: J1939_CAN
     kind: can
+    # Optional: attach CAN/J1939 codec files shared by all scenarios (kind: can only)
+    # codecs:
+    #   - codecs/j1939.yaml
+    #   - { file: codecs/vehicle.dbc, dbc_mode: auto }
 participants:
   - name: Engine
     command: [bin/engine_ecu]
@@ -109,11 +114,78 @@ steps:
 | `dither` | `dither: { P.v: { <shape>: {...} } \| none }` | Overlays or removes dither (or declare globally under top-level `inputs:`). |
 | `wait_until` | `wait_until: { P.v: cond }`, `timeout_ms: ms` | Advances as soon as all conditions hold; fails on timeout. |
 | `expect` | `expect: { P.v: cond }`, optional `within_ms` or `hold_for_ms` | Bare `expect` checks one instant; `within_ms` passes on first match; `hold_for_ms` requires every sample in `[T, T + hold_for_ms]` to hold. |
+| `expect_can` | `expect_can: { network, j1939\|raw, match: first\|any, expect? }`, required `within_ms` | Watches a CAN bus over `[T, T + within_ms]` for a matching J1939 or raw CAN message and optional decoded signal expectations. |
 | `template` | `template: path.yaml`, `params: { ... }` | Expands a `vehicle_sil_scenario_template: 1` file. |
 
 Condition operators: bare value (equality), `eq`, `ne`, `ge`, `le`, `gt`, `lt`, and `near` with `tolerance`. Any operator can compare against another runtime signal via `{ variable: P.other }`.
 
 Top-level reuse keys: `only: [variantA, ...]` restricts variants; `cases: { low: { params: {...} }, high: { params: {...} } }` defines named cases; `end_ms` holds until a fixed virtual time after all steps pass.
+
+### CAN and J1939 assertions (`codecs`, `expect_can`)
+
+Use `expect_can` to assert directly on CAN / J1939 bus messages and decoded signals using the same C++ runtime codec engine as `timeline j1939` / GUI `/can`.
+
+**Attaching codecs** (only needed when using `message:` or `expect:`; header-only `j1939: { pgn: ... }` or `raw: { id: ... }` assertions need no codec):
+- In `simulation.yaml` under `networks[].codecs` (shared across scenarios; string path or `{ file, dbc_mode? }`, relative to `simulation.yaml`, `kind: can` only).
+- At scenario top level under `codecs:` (`- { network: <net>, file: <rel_path>, dbc_mode?: auto|raw|j1939 }`, relative to the scenario file's directory without escaping it; no `${name}` placeholders in `file`).
+- Supported formats: `.yaml`/`.yml` (must start with `vehicle_sil_codec: 1` under YAML 1.2 Core; optional `# yaml-language-server: $schema=schema/codec.schema.json`), `.dbc` (`dbc_mode`: `auto` default, `raw`, or `j1939`), and canonical `.json`. Conflicting definitions on the same bus fail `check --scenario` (`scenario-codec-conflict`).
+
+**Target selectors and signal expectations**:
+- Required step keys: `expect_can` and `within_ms` (positive integer ms; `hold_for_ms` and `timeout_ms` are rejected).
+- `network`: CAN network name (`kind: can`) from `simulation.yaml`.
+- Exactly one of:
+  - `j1939`: `message` and/or `pgn` (`0..0x3FFFF`; PDU1 `PF < 0xF0` must have low byte `0`), plus optional `sa` (`0..0xFF`) and `da` (`0..0xFF`, PDU1 only).
+  - `raw`: `message` and/or `id` (`0..0x1FFFFFFF`; `id > 0x7FF` contradicts `extended: false`), plus optional `extended` (`true`|`false`). RTR frames never match.
+- Optional `expect:` (requires `message:`): all listed signals must hold on the same message. Each signal uses one mutually exclusive form:
+  - Scalar shorthand: `<number>` or `<enum_name>` (equals `{ eq: ... }`, requires state `valid`).
+  - Operators: `{ eq, ne, ge, le, gt, lt, near, tolerance }` (`tolerance >= 0` required with `near` and disallowed without it; requires state `valid`).
+  - State: `{ state: valid | not_available | error | out_of_range | undefined | special }`.
+  - Named special value: `{ special: "<name>" }`.
+
+**Target selection vs expectations — `match: first` vs `match: any`**:
+- Evaluation separates **target selection** (bus, `j1939`/`raw` kind, header filters, complete transfer status, and codec `message`/selector match) from **expectation checking** (`expect:`). Unrelated frames, incomplete/timed-out/aborted J1939 TP transfers, and unreadable-selector fragments are **not** target messages—they are ignored and never trigger `match: first` or increment `matched_count`.
+- Suppose the same bus, PGN (`0xF004`), and SA (`0x00`) send `EngineSpeed = 1000 rpm` at `100 ms` and then `1800 rpm` at `200 ms`, while the step checks `EngineSpeed: { near: 1800, tolerance: 50 }` with `within_ms: 500`:
+  - **`match: first`** decides on the very first target message (`1000 rpm` at `100 ms`) and **fails immediately** (`scenario-failed`, `matched_count: 1`) without waiting for `200 ms`. Use `first` for command replies or one-shot events where a wrong initial reply is a defect.
+  - **`match: any`** skips the mismatch at `100 ms` and keeps watching; it **passes** at `200 ms` (`matched_count: 2`). If the window expires with no satisfying message, it fails at `T + within_ms` keeping only the **most recent** mismatch in `can_evidence`. Use `any` for periodic broadcasts ramping toward a target value.
+- If no complete target message arrives in `[T, T + within_ms]`, both `first` and `any` fail at `T + within_ms` with `matched_count: 0`.
+
+**Deadline, TP completion, and `--record-can` independence**:
+- Closed inclusive window `[T, T + within_ms]`: watches starting at `t` open before CAN observations at `t`, and watches expiring at `t` close after CAN observations at `t`. Same-timestamp messages are evaluated individually in arrival order.
+- Multi-frame J1939 TP (BAM and RTS/CTS) is judged at completion (`observable_at`: last `TP.DT` for BAM; `TP.CM_EndOfMsgACK` for RTS/CTS), so a TP transfer that started before `T` (`started_at < T`) and finishes inside `[T, T + within_ms]` matches; incomplete or aborted TP transfers never produce a physical signal match.
+- **`--record-can` is NOT required**: `expect_can` enables a passive RX-only bus observer automatically, so verdicts, timestamps, `matched_count`, and decoded `signals[]` are identical with `--record-can` ON or OFF. Adding `--timeline <file> --record-can` additionally populates `.canlog` frame sequence links (`first_seq` for `j1939`, `seq` for `raw`, plus `last_seq`) inside `can_evidence`.
+
+```yaml
+# yaml-language-server: $schema=../schema/scenario.schema.json
+vehicle_sil_scenario: 1
+name: can and j1939 assertions
+codecs:
+  - { network: J1939_CAN, file: codecs/j1939.yaml }        # YAML codec (vehicle_sil_codec: 1)
+  - { network: J1939_CAN, file: codecs/vehicle.dbc, dbc_mode: auto }
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - expect_can:
+      network: J1939_CAN
+      j1939: { message: EEC1, pgn: 0xF004, sa: 0x00 }
+      match: any                                           # tolerates intermediate values until target reached
+      expect:
+        EngineSpeed: { near: 1800, tolerance: 50 }
+        DriverDemandTorque: { state: not_available }
+    within_ms: 500
+  - expect_can:
+      network: J1939_CAN
+      j1939: { message: CmdReply, pgn: 0xEF00, sa: 0x00, da: 0x28 }
+      match: first                                         # first reply must already match
+      expect:
+        AckCode: Accepted
+        FaultStatus: { special: FaultActive }
+    within_ms: 200
+  - expect_can:
+      network: J1939_CAN
+      raw: { id: 0x18FF5001, extended: true }              # header-only existence check (no codec needed)
+      match: any
+    within_ms: 100
+```
 
 ### Communication cuts: `faults:` vs `ecu.bus.<net>.*`
 
@@ -169,18 +241,18 @@ python3 -S -c 'import json; d=json.load(open("test.json")); print({"result": d["
 
 Inspect only the compact summary and command-specific JSON keys first before opening any raw stderr log:
 
-- `check --json`: `result`, `errors`, `warnings`, `findings[]` (no top-level `ok`).
-- `run --json`: `result`, `ok`, `end`, `findings[]`, `scenario.steps[].failure`, `end_detail`.
+- `check --json`: `result`, `errors`, `warnings`, `findings[]` (no top-level `ok`). For `expect_can` / `codecs`, `check --scenario` statically validates codec files/conflicts (`scenario-codec-file`, `scenario-codec`, `scenario-codec-conflict`), CAN targets (`scenario-can-network`, `scenario-can-message`, `scenario-can-target`), and signal expectations (`scenario-can-expect`, `scenario-can-signal`, `scenario-can-value`).
+- `run --json`: `result`, `ok`, `end`, `findings[]`, `scenario.steps[].failure`, `scenario.steps[].can_evidence` (on every decided `expect_can` step: `network`, `kind`, `message`, header fields, `at_ms`, `observable_at_ms`, optional `started_at_ms`/`ack_at_ms`, `matched_count`, `signals[]`, plus `first_seq`/`seq` and `last_seq` when `--record-can` is on), `end_detail`.
 - `test --json`: `result`, `passed`, `failed`, `skipped`, `runs[]` (each entry's `run` holds `run --json` fields), `findings[]`.
 
 Each entry in `findings[]` includes `severity`, `code`, `file`, `line`, and a fix hint in `message` (close variable/network names are suggested automatically). Pass `--strict` to treat warnings as errors.
 
-When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect `failure` / `end_detail` / `rerun_args` and slice a targeted `--timeline` instead of guessing or dumping raw files.
+When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect `failure` / `can_evidence` / `end_detail` / `rerun_args` and jump to the exact `timeline j1939` / `timeline can` rows instead of guessing or dumping raw files.
 
 ## 5. Common pitfalls
 
-- **Serial chaining of `within_ms` / `after_ms`**: A step with neither `at_ms` nor `after_ms` starts at `after_ms: 0` (the end of the previous step), not at `t = 0`.
-- **Hexadecimal syntax**: Unquoted unsigned hex (`0x1F`) is allowed for integer/enum values and parameters; quoting `"0x1F"` makes it a string error. Real values, times, and tolerances must be decimal.
+- **Serial chaining of `within_ms` / `after_ms` and wait steps**: A step with neither `at_ms` nor `after_ms` starts at `after_ms: 0` (the end of the previous step), not at `t = 0`. `at_ms` cannot follow a wait step (`wait_until`, `expect` with `within_ms`, or `expect_can`)—use `after_ms` instead (`scenario-time`).
+- **YAML 1.2 Core and number syntax**: `simulation.yaml` (`vehicle_sil_simulation: 3`) and YAML codecs (`vehicle_sil_codec: 1`) follow the strict YAML 1.2 Core contract: write decimal integers without leading zeros or lowercase `0x` hex (`0x1F`); quoting `"0x1F"` makes it a string error, and `010`, `0o`, `0b`, `1_0`, `0X1F`, signed hex, `.nan`/`.inf`, anchors/aliases, merge `<<`, and multi-document YAML are rejected (`yaml-number-spelling` / `yaml-syntax`). Real values, times, and tolerances must be decimal.
 - **Variants and cases**: Configs with `variants:` require `--variant` on `check`/`run`; scenarios with `cases:` require `--case` on `check`/`run`. `test` runs every variant × case automatically unless filtered with `--variant` / `--case`.
 - **Manual participants in `test`**: `test` rejects enabled `manual: true` participants (exit code 4). Pass `--disable <name>` or run scenarios individually with `run --scenario`.
 - **External bridges lock time**: Runs with `--connect` or an enabled `role: bridge` participant default to `--time-policy realtime` (`speed: 1`) and reject `--speed max`, `--start-paused`, or `--after-scenario pause` unless `--time-policy free` is passed explicitly.
