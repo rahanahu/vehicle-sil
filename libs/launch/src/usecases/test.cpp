@@ -242,6 +242,7 @@ std::vector<InspectedScenario> inspect_scenarios(const std::vector<TestScenario>
                     context.scenario_file = scenario.shown;
                     context.read_file = files_beside(path);
                     context.read_template = files_beside(path, "the template file");
+                    context.read_codec = files_beside(path, "the codec file");
                     item.inspection = scenario::inspect_scenario(text, context);
                     item.has_cases = item.inspection.has_cases;
                     item.cases_incomplete = item.inspection.cases_incomplete;

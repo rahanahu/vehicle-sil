@@ -10,7 +10,12 @@ endif()
 add_library(vehicle_sil_scenario STATIC
   src/can_log.cpp
   src/scenario.cpp
+  src/scenario_can.cpp
+  src/scenario_can_codecs.cpp
   src/scenario_check.cpp
+  src/scenario_codec_loader.cpp
+  src/scenario_codec_yaml.cpp
+  src/scenario_codec_yaml_math.cpp
   src/scenario_compare.cpp
   src/scenario_conditions.cpp
   src/scenario_csv.cpp
@@ -20,6 +25,7 @@ add_library(vehicle_sil_scenario STATIC
   src/scenario_line.cpp
   src/scenario_param_constraints.cpp
   src/scenario_run.cpp
+  src/scenario_run_can.cpp
   src/scenario_run_observe.cpp
   src/scenario_run_record.cpp
   src/scenario_run_steps.cpp
@@ -33,7 +39,7 @@ add_library(vehicle_sil_scenario STATIC
 add_library(vehicle_sil::scenario ALIAS vehicle_sil_scenario)
 target_include_directories(vehicle_sil_scenario PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 # Standalone binary CAN ring buffer and .canlog v1 codec (timeline preview reflection).
-target_link_libraries(vehicle_sil_scenario PUBLIC vehicle_sil::can_log)
+target_link_libraries(vehicle_sil_scenario PUBLIC vehicle_sil::can_log vehicle_sil::can_codec)
 # The configuration (the scenario is read against it) and the check that scenario_check.hpp extends.
 target_link_libraries(vehicle_sil_scenario PUBLIC vehicle_sil::config)
 # The public headers include control's (hub.hpp, agent.hpp, variable_map.hpp); no SIL Kit.

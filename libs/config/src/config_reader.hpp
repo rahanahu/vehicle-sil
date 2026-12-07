@@ -153,6 +153,8 @@ private:
                                          const std::string& network);
     std::optional<NetworkExternal> read_external(const detail::YamlNode& node, const std::string& prefix,
                                                  NetworkKind kind, const std::string& network);
+    void read_network_codecs(const detail::YamlMapEntry& entry, const std::string& prefix, NetworkKind kind,
+                             const std::string& network, std::vector<NetworkCodecConfig>& out);
     void connect_in_file(const detail::YamlMapEntry& entry, const std::string& what,
                          const std::vector<std::string>& keys, const std::string& network);
     static bool is_external_key(const std::string& key);

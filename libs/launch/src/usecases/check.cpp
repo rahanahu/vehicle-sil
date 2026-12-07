@@ -274,8 +274,11 @@ namespace {
 /// `report` has no scenario.
 [[nodiscard]] std::vector<config::Finding> check_scenario_file(Checked& report, const RunIntent& intent, const std::string& named,
                                                        bool params_for_many,
-                                                       const config::RequestOrigin& origin)
+                                                       const config::RequestOrigin& origin,
+                                                       const std::filesystem::path& config_dir,
+                                                       bool& network_codecs_checked)
 {
+    network_codecs_checked = false;
     scenario::ScenarioCheck check;
     check.file = named;
     const auto add = [&](config::Finding finding) {
@@ -307,12 +310,16 @@ namespace {
         context.scenario_file = check.file;
         context.read_file = files_beside(path);
         context.read_template = files_beside(path, "the template file");
+        context.read_codec = files_beside(path, "the codec file");
+        scenario::populate_scenario_can_context(
+            report, context, files_in_directory(config_dir, "the codec file", "the configuration file's directory"));
         context.case_name = intent.scenario_case;
         if (origin.has("case"))
         {
             context.case_request_file = origin.file;
         }
         scenario::ScenarioRead read = scenario::read_scenario(text, scenario::scenario_catalog(report), context);
+        network_codecs_checked = read.network_codecs_checked;
         check.name = std::move(read.name);
         check.case_name = std::move(read.case_name);
         check.cases = std::move(read.cases);
@@ -608,6 +615,11 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
                 config::check_faults(*report.config, {}, std::nullopt, fault_entries, nullptr);
             report.findings.insert(report.findings.end(), fault_findings.begin(), fault_findings.end());
         }
+        for (config::Finding& f : scenario::check_network_codecs(
+                 report, files_in_directory(path.parent_path(), "the codec file", "the configuration file's directory")))
+        {
+            report.findings.push_back(std::move(f));
+        }
     }
     if (!report.config || options.file_only)
     {
@@ -801,6 +813,14 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     {
         report.findings.push_back(std::move(*f));
     }
+    const auto append_network_codec_findings = [&]() {
+        for (config::Finding& f : scenario::check_network_codecs(
+                 report, files_in_directory(path.parent_path(), "the codec file", "the configuration file's directory")))
+        {
+            report.findings.push_back(std::move(f));
+        }
+    };
+    bool network_codecs_checked = false;
     if (intent.scenario && !intent.scenario->empty())
     {
         // A request file's scenario is beside the configuration, as the file's own paths are.
@@ -809,10 +829,16 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             named = process::shown_path(path.parent_path() / process::path_from_utf8(named));
         }
-        if (auto wrong = check_scenario_file(report, intent, named, options.params_for_many, request.origin); !wrong.empty())
+        if (auto wrong = check_scenario_file(report, intent, named, options.params_for_many, request.origin,
+                                             path.parent_path(), network_codecs_checked);
+            !wrong.empty())
         {
             if (report.scenario)
             {
+                if (!network_codecs_checked)
+                {
+                    append_network_codec_findings();
+                }
                 // Multi-case scenario with unselected or unknown case: evaluate hot_eligibility
                 // before marking usage=true and preserve the checked configuration, participants,
                 // networks, prior findings, and scenario metadata (cases, case_details, params,
@@ -837,20 +863,28 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             finalize(usage);
             return usage;
         }
-    }
-    else if (!intent.allow_scenarios)
-    {
-        std::vector<std::string> unused;
-        for (const config::ParamValue& param : intent.params)
+        if (!network_codecs_checked)
         {
-            if (param.source == config::ParamSource::RequestFile)
-            {
-                unused.push_back(param.name);
-            }
+            append_network_codec_findings();
         }
-        if (!unused.empty())
+    }
+    else
+    {
+        append_network_codec_findings();
+        if (!intent.allow_scenarios)
         {
-            report.findings.push_back(unused_request_params(request.origin.file, unused, "this run has no scenario"));
+            std::vector<std::string> unused;
+            for (const config::ParamValue& param : intent.params)
+            {
+                if (param.source == config::ParamSource::RequestFile)
+                {
+                    unused.push_back(param.name);
+                }
+            }
+            if (!unused.empty())
+            {
+                report.findings.push_back(unused_request_params(request.origin.file, unused, "this run has no scenario"));
+            }
         }
     }
     if (!intent.record.empty())

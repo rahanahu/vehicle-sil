@@ -10,6 +10,7 @@
 
 #include "vehicle_sil/launch/error_result.hpp"
 #include "vehicle_sil/launch/run.hpp"
+#include "vehicle_sil/launch/timeline_format.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 
 #include "vehicle_sil/config/detail/check_words.hpp"
@@ -2334,4 +2335,381 @@ TEST_CASE(run_json_emits_structured_step_failure_only_on_failed_steps_and_end_de
               "    \"timed_out\": true,\n"
               "    \"timeout_ms\": 3000\n"
               "  }\n") != std::string::npos);
+}
+
+TEST_CASE(run_and_timeline_format_can_evidence_on_pass_and_fail)
+{
+    RunOutcome o = passed_run();
+    scenario::ScenarioRun sr;
+    sr.file = "can.yaml";
+    sr.name = "can evidence formatting";
+    sr.status = scenario::ScenarioStatus::Failed;
+    sr.over_at = SimTime{std::chrono::milliseconds(60)};
+    sr.failed_at = SimTime{std::chrono::milliseconds(60)};
+
+    scenario::ScenarioStepRun passedCan;
+    passedCan.index = 1;
+    passedCan.line = 5;
+    passedCan.kind = scenario::StepKind::ExpectCan;
+    passedCan.text = "expect_can CAN1 j1939 SpeedResp [any]: Speed near 3469 ± 5 (within 50 ms)";
+    passedCan.status = scenario::StepStatus::Passed;
+    passedCan.start = SimTime{std::chrono::milliseconds(10)};
+    passedCan.at = SimTime{std::chrono::milliseconds(40)};
+    passedCan.end = SimTime{std::chrono::milliseconds(50)};
+    scenario::CanEvidence passEv;
+    passEv.network = "CAN1";
+    passEv.kind = can_codec::MatchKind::J1939;
+    passEv.message = "SpeedResp";
+    passEv.pgn = 0xFF10;
+    passEv.sa = 0x10;
+    passEv.at = SimTime{std::chrono::milliseconds(35)};
+    passEv.started_at = SimTime{std::chrono::milliseconds(20)};
+    passEv.ack_at = SimTime{std::chrono::milliseconds(40)};
+    passEv.observable_at = SimTime{std::chrono::milliseconds(40)};
+    passEv.seq = 12;
+    passEv.last_seq = 15;
+    passEv.matched_count = 2;
+    passEv.signals.push_back(scenario::CanSignalEvidence{"Speed", "near 3469 ± 5", "3469 rpm", "valid", true});
+    passedCan.can_evidence = passEv;
+
+    scenario::ScenarioStepRun failedCan;
+    failedCan.index = 2;
+    failedCan.line = 12;
+    failedCan.kind = scenario::StepKind::ExpectCan;
+    failedCan.text = "expect_can CAN1 raw RawStd11 [first]: Counter eq 42 (within 10 ms)";
+    failedCan.status = scenario::StepStatus::Failed;
+    failedCan.start = SimTime{std::chrono::milliseconds(50)};
+    failedCan.at = SimTime{std::chrono::milliseconds(60)};
+    failedCan.code = "scenario-failed";
+    failedCan.message = "first matching CAN1 raw 'RawStd11' at 60 ms did not match";
+    scenario::CanEvidence failEv;
+    failEv.network = "CAN1";
+    failEv.kind = can_codec::MatchKind::Raw;
+    failEv.message = "RawStd11";
+    failEv.can_id = 0x123;
+    failEv.extended = false;
+    failEv.at = SimTime{std::chrono::milliseconds(60)};
+    failEv.observable_at = SimTime{std::chrono::milliseconds(60)};
+    failEv.seq = 99;
+    failEv.matched_count = 1;
+    failEv.signals.push_back(scenario::CanSignalEvidence{"Counter", "eq 42", "7", "valid", false});
+    failedCan.can_evidence = failEv;
+
+    sr.steps = {passedCan, failedCan};
+    o.scenario.result = sr;
+
+    const std::string text = format_run_text(report_of(o));
+    CHECK(text.find("line 5 can evidence: CAN1 j1939 SpeedResp (PGN 0x0FF10, SA 0x10) at 35 ms (started 20 ms) (ack 40 ms) first_seq=12 [matched=2]: Speed=3469 rpm (ok)") != std::string::npos);
+    CHECK(text.find("line 12 can evidence: CAN1 raw RawStd11 (ID 0x123 std) at 60 ms seq=99 [matched=1]: Counter=7 (expected eq 42)") != std::string::npos);
+
+    const std::string json = format_run_json(report_of(o));
+    CHECK(json.find("\"can_evidence\": {") != std::string::npos);
+    CHECK(json.find("\"first_seq\": 12,") != std::string::npos);
+    CHECK(json.find("\"last_seq\": 15,") != std::string::npos);
+    CHECK(json.find("\"started_at_ms\": 20,") != std::string::npos);
+    CHECK(json.find("\"ack_at_ms\": 40,") != std::string::npos);
+    CHECK(json.find("\"seq\": 99,") != std::string::npos);
+    CHECK(json.find("\"matched_count\": 2,") != std::string::npos);
+    CHECK(json.find("\"matched\": true") != std::string::npos);
+    CHECK(json.find("\"matched\": false") != std::string::npos);
+
+    // Timeline JSON also carries additive `can_evidence` on steps.
+    scenario::Scenario sc;
+    sc.steps.resize(2);
+    sc.steps[0].kind = scenario::StepKind::ExpectCan;
+    sc.steps[1].kind = scenario::StepKind::ExpectCan;
+    TimelineInput tlIn;
+    tlIn.file = "sim.yaml";
+    tlIn.time_step_ms = 10;
+    tlIn.scenario = &sc;
+    tlIn.run = &sr;
+    const std::string tlJson = format_timeline_json(tlIn);
+    CHECK(tlJson.find("\"can_evidence\": {") != std::string::npos);
+    CHECK(tlJson.find("\"first_seq\": 12,") != std::string::npos);
+    CHECK(tlJson.find("\"seq\": 99,") != std::string::npos);
+    CHECK(tlJson.find("\"matched_count\": 2,") != std::string::npos);
+}
+
+TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "vehicle_sil_test_check_can_codecs";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "codecs", ec);
+    fs::create_directories(dir / "scenarios", ec);
+    const auto cleanup = [&]() { fs::remove_all(dir, ec); };
+    try
+    {
+        {
+            std::ofstream f(dir / "codecs/bus.yaml");
+            f << "indicators: j1939\n"
+                 "messages:\n"
+                 "  - name: SpeedResp\n"
+                 "    pgn: 0xFF10\n"
+                 "    length: 8\n"
+                 "    signals:\n"
+                 "      - name: Speed\n"
+                 "        start_bit: 0\n"
+                 "        length: 16\n"
+                 "        unit: rpm\n";
+        }
+        {
+            std::ofstream f(dir / "simulation.yaml");
+            f << "vehicle_sil_simulation: 3\n"
+                 "networks:\n"
+                 "  - name: CAN1\n"
+                 "    kind: can\n"
+                 "    codecs:\n"
+                 "      - codecs/bus.yaml\n"
+                 "participants:\n"
+                 "  - name: Logger\n"
+                 "    command: [logger]\n"
+                 "    describe: false\n";
+        }
+        {
+            std::ofstream f(dir / "scenarios/check_speed.yaml");
+            f << "vehicle_sil_scenario: 1\n"
+                 "steps:\n"
+                 "  - at_ms: 0\n"
+                 "    within_ms: 50\n"
+                 "    expect_can:\n"
+                 "      network: CAN1\n"
+                 "      j1939: { message: SpeedResp }\n"
+                 "      match: any\n"
+                 "      expect:\n"
+                 "        Speed: { near: 3469, tolerance: 5 }\n";
+        }
+        RunRequest req;
+        req.host.config = (dir / "simulation.yaml").string();
+        req.intent.scenario = (dir / "scenarios/check_speed.yaml").string();
+        CheckOptions opts;
+        opts.file_only = false;
+        const Checked checked = check_file(req, opts);
+        CHECK(checked.scenario.has_value());
+        CHECK(checked.scenario->scenario.has_value());
+        CHECK(checked.scenario->scenario->uses_can_assertions());
+        CHECK(checked.scenario->scenario->uses_can_j1939("CAN1"));
+        CHECK(checked.scenario->scenario->codecs != nullptr);
+
+        // check_file WITHOUT --scenario must still validate missing, broken, and Q8-conflicting
+        // networks[].codecs with accurate configuration-directory wording and no duplicated filename.
+        {
+            std::ofstream f(dir / "codecs/broken.yaml");
+            f << "not_a_codec: 123\n";
+        }
+        {
+            std::ofstream f(dir / "codecs/dup1.yaml");
+            f << "messages:\n"
+                 "  - name: DupMsg\n"
+                 "    pgn: 0xFF40\n"
+                 "    length: 8\n"
+                 "    signals:\n"
+                 "      - { name: A, start_bit: 0, length: 8 }\n";
+        }
+        {
+            std::ofstream f(dir / "codecs/dup2.yaml");
+            f << "messages:\n"
+                 "  - name: DupMsgOther\n"
+                 "    pgn: 0xFF40\n"
+                 "    length: 8\n"
+                 "    signals:\n"
+                 "      - { name: B, start_bit: 0, length: 8 }\n";
+        }
+        {
+            std::ofstream f(dir / "sim_bad_codecs.yaml");
+            f << "vehicle_sil_simulation: 3\n"
+                 "networks:\n"
+                 "  - name: CAN1\n"
+                 "    kind: can\n"
+                 "    codecs:\n"
+                 "      - codecs/missing.yaml\n"
+                 "      - codecs/broken.yaml\n"
+                 "      - codecs/dup1.yaml\n"
+                 "      - codecs/dup2.yaml\n"
+                 "participants:\n"
+                 "  - name: Logger\n"
+                 "    command: [logger]\n"
+                 "    describe: false\n";
+        }
+        RunRequest noScenReq;
+        noScenReq.host.config = (dir / "sim_bad_codecs.yaml").string();
+        const Checked badChecked = check_file(noScenReq, opts);
+        CHECK(badChecked.errors() > 0);
+        bool sawMissing = false;
+        bool sawBroken = false;
+        bool sawConflict = false;
+        for (const config::Finding& f : badChecked.findings)
+        {
+            if (f.code == "scenario-codec-file")
+            {
+                sawMissing = true;
+                CHECK(f.message.find("the configuration file's directory") != std::string::npos);
+                CHECK(f.message.find("scenario file's directory") == std::string::npos);
+                // Filename must not be duplicated ("codec 'codecs/missing.yaml': codecs/missing.yaml").
+                CHECK(f.message.find("codec 'codecs/missing.yaml' does not exist") != std::string::npos);
+            }
+            if (f.code == "scenario-codec")
+            {
+                sawBroken = true;
+                CHECK(f.message.find("codecs/broken.yaml: ") != std::string::npos);
+                CHECK(f.message.find("codec 'codecs/broken.yaml': codecs/broken.yaml") == std::string::npos);
+            }
+            if (f.code == "scenario-codec-conflict")
+            {
+                sawConflict = true;
+            }
+        }
+        CHECK(sawMissing);
+        CHECK(sawBroken);
+        CHECK(sawConflict);
+
+        // Variants + early scenario exits (`only:` not_for_variant, unselected `cases:`, missing
+        // `--param`) and `file_only` must ALL validate `networks[].codecs` (never bypass them).
+        {
+            std::ofstream f(dir / "sim_variants_bad_codecs.yaml");
+            f << "vehicle_sil_simulation: 3\n"
+                 "variants:\n"
+                 "  fast: {}\n"
+                 "  full: {}\n"
+                 "networks:\n"
+                 "  - name: CAN1\n"
+                 "    kind: can\n"
+                 "    codecs:\n"
+                 "      - codecs/missing.yaml\n"
+                 "      - codecs/broken.yaml\n"
+                 "      - codecs/dup1.yaml\n"
+                 "      - codecs/dup2.yaml\n"
+                 "participants:\n"
+                 "  - name: Logger\n"
+                 "    command: [logger]\n"
+                 "    describe: false\n";
+        }
+        {
+            std::ofstream f(dir / "scenarios/only_full.yaml");
+            f << "vehicle_sil_scenario: 1\n"
+                 "only: [full]\n"
+                 "steps:\n"
+                 "  - at_ms: 0\n"
+                 "    within_ms: 50\n"
+                 "    expect_can:\n"
+                 "      network: CAN1\n"
+                 "      j1939: { pgn: 0xFF10 }\n"
+                 "      match: first\n";
+        }
+        {
+            std::ofstream f(dir / "scenarios/multicase.yaml");
+            f << "vehicle_sil_scenario: 1\n"
+                 "cases:\n"
+                 "  c1:\n"
+                 "    params: { target: 1 }\n"
+                 "  c2:\n"
+                 "    params: { target: 2 }\n"
+                 "steps:\n"
+                 "  - at_ms: 0\n"
+                 "    within_ms: 50\n"
+                 "    expect_can:\n"
+                 "      network: CAN1\n"
+                 "      j1939: { pgn: 0xFF10 }\n"
+                 "      match: first\n";
+        }
+        {
+            std::ofstream f(dir / "scenarios/req_param.yaml");
+            f << "vehicle_sil_scenario: 1\n"
+                 "steps:\n"
+                 "  - at_ms: 0\n"
+                 "    within_ms: \"${must_give}\"\n"
+                 "    expect_can:\n"
+                 "      network: CAN1\n"
+                 "      j1939: { pgn: 0xFF10 }\n"
+                 "      match: first\n";
+        }
+        {
+            std::ofstream f(dir / "scenarios/plain_can.yaml");
+            f << "vehicle_sil_scenario: 1\n"
+                 "steps:\n"
+                 "  - at_ms: 0\n"
+                 "    within_ms: 50\n"
+                 "    expect_can:\n"
+                 "      network: CAN1\n"
+                 "      j1939: { pgn: 0xFF10 }\n"
+                 "      match: first\n";
+        }
+
+        const auto count_code = [](const Checked& c, std::string_view code) {
+            std::size_t n = 0;
+            for (const config::Finding& f : c.findings)
+            {
+                if (f.code == code)
+                {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        const auto check_all_three_once = [&](const Checked& c) {
+            CHECK_EQ(count_code(c, "scenario-codec-file"), std::size_t{1});
+            CHECK_EQ(count_code(c, "scenario-codec"), std::size_t{1});
+            CHECK_EQ(count_code(c, "scenario-codec-conflict"), std::size_t{1});
+        };
+
+        // 1. file_only = true with variant
+        {
+            RunRequest r;
+            r.host.config = (dir / "sim_variants_bad_codecs.yaml").string();
+            r.intent.variant = "fast";
+            CheckOptions fo;
+            fo.file_only = true;
+            const Checked c = check_file(r, fo);
+            check_all_three_once(c);
+        }
+        // 2. --scenario only_full.yaml (not_for_variant)
+        {
+            RunRequest r;
+            r.host.config = (dir / "sim_variants_bad_codecs.yaml").string();
+            r.intent.variant = "fast";
+            r.intent.scenario = (dir / "scenarios/only_full.yaml").string();
+            const Checked c = check_file(r, opts);
+            CHECK(c.scenario.has_value() && c.scenario->not_for_variant);
+            CHECK_EQ(count_code(c, "scenario-variant"), std::size_t{1});
+            check_all_three_once(c);
+        }
+        // 3. --scenario multicase.yaml (unselected case -> usage + preserved config findings)
+        {
+            RunRequest r;
+            r.host.config = (dir / "sim_variants_bad_codecs.yaml").string();
+            r.intent.variant = "fast";
+            r.intent.scenario = (dir / "scenarios/multicase.yaml").string();
+            const Checked c = check_file(r, opts);
+            CHECK(c.usage);
+            CHECK(c.scenario.has_value());
+            CHECK_EQ(count_code(c, "usage"), std::size_t{1});
+            check_all_three_once(c);
+        }
+        // 4. --scenario req_param.yaml (missing required param)
+        {
+            RunRequest r;
+            r.host.config = (dir / "sim_variants_bad_codecs.yaml").string();
+            r.intent.variant = "fast";
+            r.intent.scenario = (dir / "scenarios/req_param.yaml").string();
+            const Checked c = check_file(r, opts);
+            CHECK_EQ(count_code(c, "scenario-param"), std::size_t{1});
+            check_all_three_once(c);
+        }
+        // 5. Normal scenario (load_codecs runs -> must NOT duplicate network codec findings)
+        {
+            RunRequest r;
+            r.host.config = (dir / "sim_variants_bad_codecs.yaml").string();
+            r.intent.variant = "fast";
+            r.intent.scenario = (dir / "scenarios/plain_can.yaml").string();
+            const Checked c = check_file(r, opts);
+            check_all_three_once(c);
+        }
+    }
+    catch (...)
+    {
+        cleanup();
+        throw;
+    }
+    cleanup();
 }

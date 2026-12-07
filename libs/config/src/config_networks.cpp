@@ -20,7 +20,8 @@ namespace vehicle_sil::config::reader {
 
 namespace {
 
-const std::vector<std::string> kNetworkKeys = {"name", "kind", "external"};
+const std::vector<std::string> kNetworkKeys = {"name", "kind", "external", "codecs"};
+const std::vector<std::string> kNetworkCodecKeys = {"file", "dbc_mode"};
 /// The keys of a network's "external", for each kind of network that can be connected outside.
 const std::vector<std::string> kExternalCanKeys = {"bitrate"};
 const std::vector<std::string> kExternalEthernetKeys = {"ethertypes", "all_frames"};
@@ -67,6 +68,7 @@ void Reader::read_networks(const detail::YamlNode& node, SimulationConfig& confi
         bool kindRead = false;
         bool hasKind = false;
         const detail::YamlNode* externalNode = nullptr;
+        const detail::YamlMapEntry* codecsEntry = nullptr;
         std::set<std::string> seen;
         for (const detail::YamlMapEntry& entry : item.mapping_entries)
         {
@@ -89,6 +91,10 @@ void Reader::read_networks(const detail::YamlNode& node, SimulationConfig& confi
             {
                 externalNode = &child; // read below: its keys depend on the kind, which may come after it
             }
+            else if (key == "codecs")
+            {
+                codecsEntry = &entry; // read below: only allowed on kind: can
+            }
             else if (key == "connect")
             {
                 connect_in_file(entry, prefix + "unknown key 'connect'", kNetworkKeys, name.value_or(""));
@@ -109,6 +115,10 @@ void Reader::read_networks(const detail::YamlNode& node, SimulationConfig& confi
         if (externalNode != nullptr && kindRead)
         {
             network.external = read_external(*externalNode, prefix, network.kind, name.value_or(""));
+        }
+        if (codecsEntry != nullptr && kindRead)
+        {
+            read_network_codecs(*codecsEntry, prefix, network.kind, name.value_or(""), network.codecs);
         }
         if (nameNode == nullptr)
         {
@@ -351,6 +361,184 @@ std::optional<std::uint16_t> Reader::ethertype(const detail::YamlNode& node)
     }
     const auto value = whole_number(node, 0xFFFF);
     return value ? std::optional(static_cast<std::uint16_t>(*value)) : std::nullopt;
+}
+
+void Reader::read_network_codecs(const detail::YamlMapEntry& codecsEntry, const std::string& prefix, NetworkKind kind,
+                                 const std::string& network, std::vector<NetworkCodecConfig>& out)
+{
+    const detail::YamlNode& node = *codecsEntry.value;
+    if (kind != NetworkKind::Can)
+    {
+        error_at("value", codecsEntry,
+                 prefix + "codecs is only supported on CAN networks (kind: can), not on a " + to_string(kind) +
+                     " network: remove codecs",
+                 "", network);
+        return;
+    }
+    if (!node.is_sequence())
+    {
+        error_at("value", node,
+                 prefix + "codecs must be a list of codec file paths or { file: <path>, dbc_mode: auto|raw|j1939 } "
+                          "mappings, not " +
+                     shown_value(node),
+                 "", network);
+        return;
+    }
+    const auto read_file_path = [&](const detail::YamlNode& scalar, const std::string& at,
+                                    std::string& fileOut) -> bool {
+        if (!scalar.is_string() || scalar.string_value.empty())
+        {
+            error_at("value", scalar,
+                     at + " must be a non-empty codec file path string, not " + shown_value(scalar), "", network);
+            return false;
+        }
+        const std::string& text = scalar.string_value;
+        const auto control = std::find_if(text.begin(), text.end(), [](char c) {
+            return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
+        });
+        if (control != text.end() || !vehicle_sil::detail::is_utf8(text))
+        {
+            error_at("value", scalar,
+                     at + " must be UTF-8 text on one line without control characters", "", network);
+            return false;
+        }
+        if (text.find('\\') != std::string::npos)
+        {
+            error_at("value", scalar,
+                     at + " has '\\': write '/' between directories (e.g. codecs/j1939.yaml)", "", network);
+            return false;
+        }
+        if (text.front() == '/' ||
+            (text.size() >= 2 && text[1] == ':' && std::isalpha(static_cast<unsigned char>(text[0])) != 0))
+        {
+            error_at("value", scalar,
+                     at + " is an absolute path: give a relative path from the configuration file's directory "
+                          "(e.g. codecs/j1939.yaml)",
+                     "", network);
+            return false;
+        }
+        bool lastWasDir = false;
+        bool hasSegment = false;
+        for (std::size_t pos = 0; pos <= text.size();)
+        {
+            const std::size_t end = std::min(text.find('/', pos), text.size());
+            const std::string_view seg(text.data() + pos, end - pos);
+            if (seg.empty())
+            {
+                error_at("value", scalar,
+                         at + " is not a valid file path: write '/' between directory names without '//' or trailing '/'",
+                         "", network);
+                return false;
+            }
+            if (seg == "..")
+            {
+                error_at("value", scalar,
+                         at + " goes up a directory (..): a configuration reads only codec files in its own directory "
+                              "and below it",
+                         "", network);
+                return false;
+            }
+            if (seg == ".")
+            {
+                lastWasDir = true;
+            }
+            else
+            {
+                hasSegment = true;
+                lastWasDir = false;
+            }
+            pos = end + 1;
+        }
+        if (!hasSegment || lastWasDir)
+        {
+            error_at("value", scalar,
+                     at + " must name a file, not a directory (e.g. codecs/j1939.yaml)", "", network);
+            return false;
+        }
+        fileOut = text;
+        return true;
+    };
+
+    for (std::size_t index = 0; index < node.sequence_items.size(); ++index)
+    {
+        const detail::YamlNode& item = *node.sequence_items[index];
+        const std::string at = prefix + "codecs[" + std::to_string(index) + "]";
+        const std::size_t itemLine = item.location.line;
+        if (!item.is_mapping() && !item.is_sequence())
+        {
+            NetworkCodecConfig entry;
+            entry.line = itemLine;
+            if (read_file_path(item, at, entry.file))
+            {
+                out.push_back(std::move(entry));
+            }
+            continue;
+        }
+        if (!item.is_mapping())
+        {
+            error_at("value", item,
+                     at + " must be a codec file path string or mapping ({ file: <path>, dbc_mode: auto|raw|j1939 }), not " +
+                         shown_value(item),
+                     "", network);
+            continue;
+        }
+        NetworkCodecConfig entry;
+        entry.line = itemLine;
+        bool ok = true;
+        bool hasFile = false;
+        std::set<std::string> seen;
+        for (const detail::YamlMapEntry& mapEntry : item.mapping_entries)
+        {
+            const std::string& key = mapEntry.key;
+            if (!seen.insert(key).second)
+            {
+                ok = false; // yaml-duplicate-key already emitted
+                continue;
+            }
+            const detail::YamlNode& child = *mapEntry.value;
+            if (key == "file")
+            {
+                hasFile = true;
+                ok = read_file_path(child, at + ".file", entry.file) && ok;
+            }
+            else if (key == "dbc_mode")
+            {
+                const std::string modeText = child.is_string() ? child.string_value : std::string{};
+                if (modeText == "auto")
+                {
+                    entry.dbc_mode = can_codec::DbcMode::Auto;
+                }
+                else if (modeText == "raw")
+                {
+                    entry.dbc_mode = can_codec::DbcMode::Raw;
+                }
+                else if (modeText == "j1939")
+                {
+                    entry.dbc_mode = can_codec::DbcMode::J1939;
+                }
+                else
+                {
+                    error_at("value", child,
+                             at + ".dbc_mode must be auto, raw, or j1939, not " + shown_value(child), "", network);
+                    ok = false;
+                }
+            }
+            else
+            {
+                unknown_key(mapEntry, at + ": ", kNetworkCodecKeys, "", network);
+                ok = false;
+            }
+        }
+        if (!hasFile)
+        {
+            error("missing-key", itemLine, at + " has no file: add file: <codec file path>", "", network);
+            ok = false;
+        }
+        if (ok)
+        {
+            out.push_back(std::move(entry));
+        }
+    }
 }
 
 } // namespace vehicle_sil::config::reader

@@ -7,6 +7,8 @@
 // docs/scenario.md.
 #pragma once
 
+#include "vehicle_sil/can_codec/can_codec.hpp"
+#include "vehicle_sil/can_codec/dbc_parser.hpp"
 #include "vehicle_sil/control/variable_map.hpp"
 #include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
@@ -224,9 +226,68 @@ enum class StepKind
     Expect,
     WaitUntil,
     Dither,
+    ExpectCan,
 };
-/// "set", "ramp", "wave", "expect", "wait_until", "dither".
+/// "set", "ramp", "wave", "expect", "wait_until", "dither", "expect_can".
 [[nodiscard]] const char* step_kind_name(StepKind kind);
+
+/// How an `expect_can` step decides when matching CAN/J1939 messages arrive within `within_ms`.
+enum class CanMatchMode
+{
+    First, ///< first matching target message decides immediately (pass or fail)
+    Any,   ///< passes on first matching target message that satisfies all signal expectations
+};
+/// "first", "any".
+[[nodiscard]] const char* can_match_mode_name(CanMatchMode mode);
+
+/// One comparison operator on a decoded CAN/J1939 signal inside `expect_can.expect`.
+struct CanSignalComparison
+{
+    Compare op = Compare::Eq;
+    double number = 0.0;
+    std::string enum_name{};
+    bool is_enum = false;
+    double tolerance = 0.0; ///< Compare::Near only
+};
+
+/// Expectation on one decoded signal of a target codec message inside `expect_can.expect`.
+struct CanSignalExpectation
+{
+    enum class Kind
+    {
+        Compare, ///< numeric or enum comparisons (requires decoded SignalState::Valid)
+        State,   ///< exact SignalState match
+        Special, ///< specific special_name match
+    };
+    std::string signal{};
+    Kind kind = Kind::Compare;
+    std::vector<CanSignalComparison> comparisons{};
+    j1939::codec::SignalState state = j1939::codec::SignalState::Valid;
+    std::string special_name{};
+    std::string text{};
+    std::size_t line = 0;
+};
+
+/// Parsed and validated `expect_can:` step payload.
+struct ScenarioCanExpect
+{
+    std::string network{};
+    can_codec::MatchKind kind = can_codec::MatchKind::J1939;
+    CanMatchMode match = CanMatchMode::First;
+    std::optional<std::string> message{};
+
+    // J1939 target fields (when kind == MatchKind::J1939).
+    std::optional<std::uint32_t> pgn{};
+    std::optional<std::uint8_t> sa{};
+    std::optional<std::uint8_t> da{};
+
+    // Raw CAN target fields (when kind == MatchKind::Raw).
+    std::optional<std::uint32_t> can_id{};
+    std::optional<bool> extended{};
+
+    // Signal expectations (requires `message` to be set).
+    std::vector<CanSignalExpectation> signals{};
+};
 
 struct ScenarioStep
 {
@@ -242,6 +303,8 @@ struct ScenarioStep
     /// Expect, WaitUntil: all of them. Ramp, Wave: the expect beside it (empty without one), which
     /// must be true from the step's time to its end, both included.
     std::vector<ScenarioCondition> conditions{};
+    /// ExpectCan: validated CAN/J1939 target selector and signal expectations.
+    std::optional<ScenarioCanExpect> can_expect{};
     /// Expect with within_ms, WaitUntil (its timeout_ms): true at some sample of this long.
     std::optional<std::int64_t> within_ms{};
     /// Expect with hold_for_ms: true at every sample of this long.
@@ -341,6 +404,16 @@ struct Scenario
     /// that has a dither at some time (a declared one, or a dither step's, also none), in the
     /// order of the file (the declared dithers first). Not the writes of the other inputs.
     std::vector<ScenarioLineText> lines{};
+    /// Validated CAN/J1939 codec registry loaded from `simulation.yaml` `networks[].codecs` and
+    /// scenario top-level `codecs:`, or null when no codecs were loaded.
+    std::shared_ptr<const can_codec::CodecRegistry> codecs{};
+
+    /// True if any non-skipped step is an `expect_can` assertion.
+    [[nodiscard]] bool uses_can_assertions() const noexcept;
+    /// True if any non-skipped `expect_can` step targets Raw CAN on `network`.
+    [[nodiscard]] bool uses_can_raw(std::string_view network) const noexcept;
+    /// True if any non-skipped `expect_can` step targets J1939 on `network`.
+    [[nodiscard]] bool uses_can_j1939(std::string_view network) const noexcept;
 };
 
 /// What a scenario may use of one participant of the configuration.
@@ -365,6 +438,19 @@ struct CatalogParticipant
     std::shared_ptr<const control::MappedSchema> map{};
 };
 using ScenarioCatalog = std::vector<CatalogParticipant>;
+
+/// A codec file attached to a CAN network in `simulation.yaml` (`networks[].codecs`),
+/// pre-loaded from the configuration file's directory for scenario checking.
+struct PreloadedNetworkCodec
+{
+    std::string network{};
+    std::string file{};        ///< shown path as written in simulation.yaml
+    std::string config_file{}; ///< simulation.yaml path for diagnostics (empty when unknown)
+    can_codec::DbcMode dbc_mode = can_codec::DbcMode::Auto;
+    std::size_t line = 0; ///< 1-based line in simulation.yaml (0 if unset)
+    std::string text{};   ///< file contents when `read_error` is empty
+    std::string read_error{};
+};
 
 /// What a scenario is read for, besides the participants: the variant and the parameters.
 struct ScenarioContext
@@ -407,6 +493,15 @@ struct ScenarioContext
     /// True when reading a dynamic scenario submitted mid-run (`run_scenario`): step 0 has already
     /// passed, so writes to `Causality::Parameter` variables are rejected.
     bool dynamic = false;
+    /// Configured CAN network names (`kind: can` in simulation.yaml).
+    std::vector<std::string> can_networks{};
+    /// Configured non-CAN networks (`lin`, `ethernet`) for clear diagnostics on `expect_can` / `codecs`.
+    std::vector<std::pair<std::string, NetworkKind>> non_can_networks{};
+    /// Pre-loaded codec files declared on CAN networks in `simulation.yaml` (`networks[].codecs`).
+    std::vector<PreloadedNetworkCodec> network_codecs{};
+    /// Optional callback to read a codec file relative to the scenario's directory.
+    /// When empty, `read_file` is used.
+    std::function<std::optional<std::string>(const std::string& path, std::string& problem)> read_codec{};
 };
 
 struct ScenarioRead
@@ -457,6 +552,10 @@ struct ScenarioRead
     /// call or template file), so unused-parameter checks cannot tell whether an external parameter
     /// is used.
     bool params_incomplete = false;
+    /// True when `Reader::load_codecs()` validated `ScenarioContext::network_codecs` against the
+    /// catalog. When false (e.g. early abort, `not_for_variant`, unselected `cases`, or missing
+    /// parameter), callers validating the simulation configuration must run `check_network_codecs()`.
+    bool network_codecs_checked = false;
 };
 
 /// Reads a scenario (YAML, or JSON if it starts with '{') and checks all of it: the form, unknown

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "run_scenario.hpp"
 
+#include "run_scenario_can.hpp"
 #include "time_commands_internal.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/trace/trace.hpp"
@@ -38,6 +39,51 @@ std::string scenario_step_text(const scenario::ScenarioStepRun& step)
     return where + ": " + what + ": " + scenario::step_result_text(step.status) +
            (step.at ? " at " + config::detail::millis_text(to_ns(*step.at)) + " ms" : std::string{}) +
            (step.status == scenario::StepStatus::Failed || step.status == scenario::StepStatus::Skipped ? " (" + step.message + ")" : std::string{});
+}
+
+/// Derives the scenario's deterministic terminal timestamp (matching `ScenarioEngine::close_record()`
+/// and `finish_failing_tail()`) when `TimelineRecord` is not enabled (`--record-can` without `--timeline`),
+/// so live `CanRingLog` applies the same `(terminal_to, p)` cutoff and never leaks post-scenario frames.
+std::optional<SimTime> scenario_terminal_time(const scenario::Scenario& sc, const scenario::ScenarioRun& run, SimTime p,
+                                              bool had_failing_tail,
+                                              std::optional<std::chrono::milliseconds> record_after_fail) noexcept
+{
+    if (run.status == scenario::ScenarioStatus::Incomplete)
+    {
+        return std::nullopt;
+    }
+    SimTime to{};
+    bool has_step_failure = false;
+    for (const scenario::ScenarioStepRun& step : run.steps)
+    {
+        if (step.at && step.status == scenario::StepStatus::Failed)
+        {
+            to = *step.at;
+            has_step_failure = true;
+            break;
+        }
+        if (step.at && step.status == scenario::StepStatus::Passed)
+        {
+            to = std::max(to, *step.at);
+        }
+    }
+    if (!has_step_failure && run.status == scenario::ScenarioStatus::Failed && run.failed_at)
+    {
+        to = std::max(to, *run.failed_at);
+    }
+    if (had_failing_tail && record_after_fail)
+    {
+        constexpr std::int64_t kMaxNs = std::numeric_limits<std::int64_t>::max();
+        const std::int64_t tail_ns = record_after_fail->count() * 1'000'000LL;
+        const std::int64_t at_ns = to_ns(to);
+        return (at_ns > kMaxNs - tail_ns) ? SimTime{SimDuration{kMaxNs}} : (to + *record_after_fail);
+    }
+    if (run.status == scenario::ScenarioStatus::Passed && sc.end_ms)
+    {
+        const SimTime end_time = SimTime{} + std::chrono::milliseconds(*sc.end_ms);
+        to = std::max(to, std::min(end_time, p));
+    }
+    return to;
 }
 
 } // namespace
@@ -284,6 +330,27 @@ void RunScenario::drain(std::optional<SimTime> before)
     }
     drain_disconnects(before);
     drain_events(before);
+    if (can_bridge_ && before && !engine_->in_failing_tail())
+    {
+        if (dynamic_origin_ && (!dynamic_tp_seeded_to_ || *dynamic_tp_seeded_to_ < *dynamic_origin_))
+        {
+            const SimTime seed_end = std::min(*before, *dynamic_origin_);
+            if (!dynamic_tp_seeded_to_ || *dynamic_tp_seeded_to_ < seed_end)
+            {
+                if (can_recorder_.ring_log() != nullptr)
+                {
+                    can_recorder_.flush_ring_before(seed_end);
+                }
+                const std::vector<CapturedCanFrame> tp_seed =
+                    can_recorder_.copy_tp_history_in(dynamic_tp_seeded_to_, seed_end);
+                can_bridge_->seed_tp(tp_seed, seed_end);
+                dynamic_tp_seeded_to_ = seed_end;
+            }
+        }
+        const std::vector<CapturedCanFrame> can_frames = can_recorder_.take_scenario_before(*before);
+        can_bridge_->feed(can_frames, *engine_);
+        can_bridge_->advance(*before, *engine_);
+    }
     // CanRingLog flushing is deferred via flush_ring_before(...) after engine_->tick(p) /
     // stopped_at(now) / cut_short() so (recorded_to, p) frames cannot evict valid chunks when
     // time_step_ms > ecu_step_ms.
@@ -410,6 +477,12 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
     // From here on the scenario gets the samples and disconnects of these agents, and none that came before.
     pending_disconnects_.clear();
     samples_.scenario_begins(incarnations);
+    if (ctx_.scenario->uses_can_assertions())
+    {
+        can_recorder_.scenario_begins(/*gated=*/true);
+        can_bridge_ = std::make_unique<RunScenarioCanBridge>(*ctx_.scenario, can_recorder_.can_networks(),
+                                                             can_recorder_.has_ring_log());
+    }
     // Close the window between the initial peers snapshot and scenario_begins(): if a peer
     // disconnected in between, bind it as disconnected from the start.
     {
@@ -722,6 +795,18 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         pending_disconnects_.clear();
         std::vector<std::shared_ptr<const control::Snapshot>> raw_seeds =
             samples_.dynamic_scenario_begins(incarnations, p);
+        if (sc.uses_can_assertions())
+        {
+            if (can_recorder_.ring_recording())
+            {
+                can_recorder_.enable_ring_gating();
+            }
+            can_recorder_.scenario_begins(/*gated=*/true, /*from=*/origin);
+            can_bridge_ = std::make_unique<RunScenarioCanBridge>(sc, can_recorder_.can_networks(),
+                                                                 can_recorder_.has_ring_log());
+            dynamic_origin_ = origin;
+            dynamic_tp_seeded_to_.reset();
+        }
         std::vector<std::shared_ptr<const control::Snapshot>> seed_samples(sc.participants.size());
         for (std::size_t place = 0; place < places_.size(); ++place)
         {
@@ -793,10 +878,18 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             drain(cur_p);
             if (engine_->tick(cur_p))
             {
+                if (can_recorder_.ring_log() != nullptr)
+                {
+                    can_recorder_.flush_ring_before(cur_p);
+                }
                 scenario::ScenarioRun run = engine_->run();
                 run.file = file;
                 finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
                 return;
+            }
+            if (can_recorder_.ring_log() != nullptr)
+            {
+                can_recorder_.flush_ring_before(cur_p);
             }
             controller.guard_from(cur_p + SimDuration(1));
         }
@@ -817,6 +910,11 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
 void RunScenario::finish_dynamic_job(SimulationController& controller, DynamicScenarioResult res)
 {
     samples_.scenario_ends();
+    can_recorder_.scenario_ends();
+    can_recorder_.release_ring_gating(/*flush_staged=*/true);
+    can_bridge_.reset();
+    dynamic_origin_.reset();
+    dynamic_tp_seeded_to_.reset();
     pending_disconnects_.clear();
     controller.guard_from(std::nullopt);
     engine_.reset();
@@ -918,22 +1016,35 @@ void RunScenario::loop(SimulationController& controller)
             {
                 SimTime effective_before = p;
                 pending_disconnects_.clear();
+                std::optional<SimTime> terminal_to;
                 if (record_ != nullptr)
                 {
+                    terminal_to = record_->recorded_to();
+                    samples_.events_ends();
+                    pending_events_.clear();
+                }
+                else if (ctx_.scenario != nullptr)
+                {
+                    terminal_to = scenario_terminal_time(*ctx_.scenario, engine_->run(), p, engine_->had_failing_tail(),
+                                                         ctx_.plan.record_after_fail);
+                }
+                if (record_ != nullptr || can_recorder_.ring_log() != nullptr)
+                {
                     scenario::CanCutoff cutoff;
-                    if (record_->recorded_to())
+                    if (terminal_to)
                     {
-                        cutoff.max_at_ns = to_ns(*record_->recorded_to());
-                        const SimTime rec_before = *record_->recorded_to() + SimDuration(1);
-                        if (rec_before < effective_before)
+                        cutoff.max_at_ns = to_ns(*terminal_to);
+                        if (to_ns(*terminal_to) < std::numeric_limits<std::int64_t>::max())
                         {
-                            effective_before = rec_before;
+                            const SimTime rec_before = *terminal_to + SimDuration(1);
+                            if (rec_before < effective_before)
+                            {
+                                effective_before = rec_before;
+                            }
                         }
                     }
                     cutoff.strict_before_ns = to_ns(p);
                     can_cutoff_ = cutoff;
-                    samples_.events_ends();
-                    pending_events_.clear();
                 }
                 if (can_recorder_.ring_log() != nullptr)
                 {
@@ -948,12 +1059,16 @@ void RunScenario::loop(SimulationController& controller)
                     if (TimeCommandsAccess::handover_from_scenario(ctx_.commands, controller, ctx_.controls.stops(), p,
                                                                    quit_, samples_))
                     {
+                        can_recorder_.scenario_ends();
+                        can_bridge_.reset();
                         can_recorder_.release_ring_gating(/*flush_staged=*/true);
                         can_handover_ = true;
                         return;
                     }
                     // Handover was declined (e.g. stop requested): stop recording into CanRingLog
                     // and resync preview before marking the scenario over.
+                    can_recorder_.scenario_ends();
+                    can_bridge_.reset();
                     can_recorder_.ring_ends();
                     can_preview_populated_ = false;
                     populate_can_preview(can_cutoff_);
@@ -963,6 +1078,8 @@ void RunScenario::loop(SimulationController& controller)
                 // Not handing over: stop recording into CanRingLog before snapshotting timeline.json
                 // and signaling mark_over(), so post-scenario shutdown frames at t >= effective_before
                 // cannot enter CanRingLog or evict in-scenario chunks before can_log_->close(can_cutoff_).
+                can_recorder_.scenario_ends();
+                can_bridge_.reset();
                 can_recorder_.ring_ends();
                 populate_can_preview(can_cutoff_);
                 // Over: the guard stays, so that the simulation stands at this step until the
@@ -979,6 +1096,8 @@ void RunScenario::loop(SimulationController& controller)
     }
     catch (const std::exception& e)
     {
+        can_recorder_.scenario_ends();
+        can_bridge_.reset();
         can_recorder_.ring_ends();
         const std::lock_guard lock(error_mutex_);
         thread_error_ = *e.what() != '\0' ? e.what() : "exception without message";
@@ -1053,16 +1172,20 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
     const struct Ends
     {
         RunSamples& samples;
+        RunCanRecorder& can_recorder;
+        std::unique_ptr<RunScenarioCanBridge>& can_bridge;
         bool has_record;
         ~Ends()
         {
             samples.scenario_ends();
+            can_recorder.scenario_ends();
+            can_bridge.reset();
             if (has_record)
             {
                 samples.events_ends();
             }
         }
-    } ends{samples_, record_ != nullptr};
+    } ends{samples_, can_recorder_, can_bridge_, record_ != nullptr};
     const bool was_in_failing_tail = engine_->in_failing_tail();
     const bool had_failing_tail = engine_->had_failing_tail();
     if (!engine_->over())
@@ -1078,13 +1201,26 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             engine_->stopped_at(now);
             scenario::CanCutoff cutoff{.max_at_ns = to_ns(now), .strict_before_ns = to_ns(now)};
             SimTime effective_before = now;
-            if (record_ != nullptr && record_->recorded_to())
+            std::optional<SimTime> terminal_to;
+            if (record_ != nullptr)
             {
-                cutoff.max_at_ns = std::min(to_ns(now), to_ns(*record_->recorded_to()));
-                const SimTime rec_before = *record_->recorded_to() + SimDuration(1);
-                if (rec_before < effective_before)
+                terminal_to = record_->recorded_to();
+            }
+            else if (ctx_.scenario != nullptr)
+            {
+                terminal_to = scenario_terminal_time(*ctx_.scenario, engine_->run(), now, engine_->had_failing_tail(),
+                                                     ctx_.plan.record_after_fail);
+            }
+            if (terminal_to)
+            {
+                cutoff.max_at_ns = std::min(to_ns(now), to_ns(*terminal_to));
+                if (to_ns(*terminal_to) < std::numeric_limits<std::int64_t>::max())
                 {
-                    effective_before = rec_before;
+                    const SimTime rec_before = *terminal_to + SimDuration(1);
+                    if (rec_before < effective_before)
+                    {
+                        effective_before = rec_before;
+                    }
                 }
             }
             can_cutoff_ = cutoff;
@@ -1092,6 +1228,8 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             {
                 can_recorder_.flush_ring_before(effective_before);
             }
+            can_recorder_.scenario_ends();
+            can_bridge_.reset();
             can_recorder_.ring_ends();
             populate_can_preview(can_cutoff_);
         }
@@ -1128,6 +1266,8 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             {
                 can_recorder_.flush_ring_before(std::nullopt);
             }
+            can_recorder_.scenario_ends();
+            can_bridge_.reset();
             can_recorder_.ring_ends();
             populate_can_preview(can_cutoff_);
         }
@@ -1162,6 +1302,8 @@ void RunScenario::end()
         thread_.join();
     }
     samples_.scenario_ends();
+    can_recorder_.scenario_ends();
+    can_bridge_.reset();
     if (record_ != nullptr)
     {
         samples_.events_ends();

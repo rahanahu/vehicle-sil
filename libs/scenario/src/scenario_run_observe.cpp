@@ -247,29 +247,85 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         }
     }
     std::stable_sort(batch.begin(), batch.end(), taken_event_before);
+
+    // Extract eligible CAN/J1939 observations (< p, or <= p on final_boundary) preserving exact
+    // arrival order within each timestamp (NEVER coalesce by timestamp).
+    std::vector<QueuedCanObservation> can_batch;
+    if (!can_observations_.empty())
+    {
+        std::deque<QueuedCanObservation> remaining;
+        for (QueuedCanObservation& q : can_observations_)
+        {
+            if (q.obs.observable_at < p || (final_boundary && q.obs.observable_at == p))
+            {
+                can_batch.push_back(std::move(q));
+            }
+            else
+            {
+                remaining.push_back(std::move(q));
+            }
+        }
+        can_observations_ = std::move(remaining);
+        std::stable_sort(can_batch.begin(), can_batch.end(),
+                         [](const QueuedCanObservation& a, const QueuedCanObservation& b) noexcept {
+                             if (a.obs.observable_at != b.obs.observable_at)
+                             {
+                                 return a.obs.observable_at < b.obs.observable_at;
+                             }
+                             return a.arrival_seq < b.arrival_seq;
+                         });
+    }
+
     const auto decided = [this](const Watch& w) { return w.step >= run_.steps.size(); };
+    const auto can_decided = [](const CanWatch& w) { return w.decided; };
     std::size_t next = 0;
+    std::size_t can_next = 0;
     while (phase_ == Phase::Running)
     {
         watches_.erase(std::remove_if(watches_.begin(), watches_.end(), decided), watches_.end());
-        // The next moment a watch begins or ends, if the events up to it are all there.
-        std::optional<SimTime> boundary;
+        can_watches_.erase(std::remove_if(can_watches_.begin(), can_watches_.end(), can_decided), can_watches_.end());
+
+        // Find earliest timestamp across variable events, CAN observations, and watch boundaries.
+        std::optional<SimTime> nextTime;
+        const auto consider = [&nextTime](SimTime candidate) {
+            if (!nextTime || candidate < *nextTime)
+            {
+                nextTime = candidate;
+            }
+        };
+        if (next < batch.size())
+        {
+            consider(batch[next].time);
+        }
+        if (can_next < can_batch.size())
+        {
+            consider(can_batch[can_next].obs.observable_at);
+        }
         for (const Watch& w : watches_)
         {
             const std::optional<SimTime> at = !w.opened ? std::optional<SimTime>(w.from) : w.until;
-            if (at && (*at < p || (final_boundary && w.opened && *at == p)) && (!boundary || *at < *boundary))
+            if (at && (*at < p || (final_boundary && w.opened && *at == p)))
             {
-                boundary = at;
+                consider(*at);
             }
         }
-        const bool haveEvent = next < batch.size();
-        if (!haveEvent && !boundary)
+        for (const CanWatch& cw : can_watches_)
+        {
+            const SimTime at = !cw.opened ? cw.from : cw.until;
+            if (at < p || (final_boundary && cw.opened && at == p))
+            {
+                consider(at);
+            }
+        }
+        if (!nextTime)
         {
             break;
         }
-        if (haveEvent && (!boundary || batch[next].time <= *boundary))
+        const SimTime t = *nextTime;
+
+        // 1. Variable samples/disconnects or variable watch boundaries at timestamp t.
+        if (next < batch.size() && batch[next].time == t)
         {
-            const SimTime t = batch[next].time;
             for (; next < batch.size() && batch[next].time == t; ++next)
             {
                 const TakenEvent& taken = batch[next];
@@ -348,7 +404,6 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         }
         else
         {
-            const SimTime t = *boundary;
             for (std::size_t i = 0; i < watches_.size() && phase_ == Phase::Running; ++i)
             {
                 if (decided(watches_[i]))
@@ -365,6 +420,49 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                 else if (watches_[i].opened && watches_[i].until == t)
                 {
                     close(watches_[i], t);
+                    issue();
+                }
+            }
+        }
+
+        // 2. Open CAN watches at `from == t` BEFORE feeding CAN observations at `t`.
+        for (std::size_t i = 0; i < can_watches_.size() && phase_ == Phase::Running; ++i)
+        {
+            if (!can_watches_[i].decided && !can_watches_[i].opened && can_watches_[i].from == t &&
+                (!final_boundary || t < p))
+            {
+                can_watches_[i].opened = true;
+                started(can_watches_[i].step);
+            }
+        }
+
+        // 3. Feed CAN observations at `t` individually in exact arrival order (never coalesced).
+        while (phase_ == Phase::Running && can_next < can_batch.size() &&
+               can_batch[can_next].obs.observable_at == t)
+        {
+            const CanObservation& obs = can_batch[can_next++].obs;
+            last_seen_ = last_seen_ ? std::max(*last_seen_, t) : t;
+            for (std::size_t i = 0; i < can_watches_.size() && phase_ == Phase::Running; ++i)
+            {
+                if (!can_watches_[i].decided && can_watches_[i].opened)
+                {
+                    evaluate_can_observation(can_watches_[i], obs);
+                    if (phase_ == Phase::Running)
+                    {
+                        issue();
+                    }
+                }
+            }
+        }
+
+        // 4. Close CAN watches at `until == t` AFTER feeding all CAN observations at `t`.
+        for (std::size_t i = 0; i < can_watches_.size() && phase_ == Phase::Running; ++i)
+        {
+            if (!can_watches_[i].decided && can_watches_[i].opened && can_watches_[i].until == t)
+            {
+                close_can_watch(can_watches_[i], t);
+                if (phase_ == Phase::Running)
+                {
                     issue();
                 }
             }

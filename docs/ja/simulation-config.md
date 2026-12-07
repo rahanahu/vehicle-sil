@@ -22,6 +22,7 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 | 実行ファイルごとに違うネットワークの名前をそろえる | [ネットワークの名前を合わせる](#ネットワークの名前を合わせるnetwork_names) |
 | 同じ ECU を 1 つのネットワークに 2 つ載せる（J1939 のアドレスと NAME を替える） | [J1939 のアドレスと NAME を合わせる](#j1939-のアドレスと-name-を合わせるj1939_nodes) |
 | 機種ごとに実行ファイルや値を変える | [機種](#機種variants--variant)、[シナリオのパラメーター](#シナリオのパラメーターparams--param) |
+| CAN ネットワークに CAN・J1939 コーデック定義を紐付ける | [CAN・J1939 コーデック定義（`networks[].codecs`）](#canj1939-コーデック定義networkscodecs) |
 | 引数と終了コード | [引数と終了コード](#引数と終了コード) |
 
 ## `check` と `run` が起動するもの
@@ -99,6 +100,7 @@ participants:
 | `networks[].name` | はい | ネットワークの名前（ECU の `j1939()`、`can()`、`lin_master()`、`lin_slave()`、`ethernet()` に渡す名前。実行ファイルが別の名前で呼んでいるときは、その participant の `network_names` に書きます） |
 | `networks[].kind` | はい | `can`、`lin`、`ethernet` のどれか |
 | `networks[].external` | | ネットワークを外の実機のバスにつないだときのふるまい（`can` は `bitrate`、`ethernet` は `ethertypes`、`all_frames`）。[ネットワークを外につなぐ](#ネットワークを外につなぐexternal--connect) |
+| `networks[].codecs` | | この CAN ネットワークに紐付ける CAN・J1939 信号コーデック定義ファイル（`kind: can` のみ）。パス文字列または `{ file, dbc_mode }` マッピングの配列（`dbc_mode` は `auto`・`raw`・`j1939`）。[CAN・J1939 コーデック定義](#canj1939-コーデック定義networkscodecs) |
 
 `participants` の要素のキーは次のとおりです。
 
@@ -911,6 +913,33 @@ faults:
 - **Run 単位の自動管理**: 障害ルールが 1 件以上指定されている Run（`simulation.yaml`、シナリオファイル、要求ファイルのいずれか）では、ランチャーが Run ごとにシミュレーター設定を生成し、`vehicle_sil_can_bus_simulator` を協調 participant として自動的に起動・終了管理します。障害ルールが 0 件の Run では起動しません。
 - **`time_step_ms` 自動決定の維持**: `vehicle_sil_can_bus_simulator` を `describe: false` の participant として `participants` に手動追加しないでください。ランチャーが `participants` の外で Run 単位に自動管理するため、`plan_time_step()` の自動ステップ決定は全 ECU の周期情報を維持したまま行われ、1 ms へのフォールバック劣化や粗いステップ幅の警告抑止を起こしません。
 - **検証と実行時の詳細**: 障害ルールの検証コードは [simulation-check.md](simulation-check.md#指摘のコード) を、実行時の挙動・送信バッファの注意点・制約事項は [simulation-run.md](simulation-run.md) を参照してください。
+
+### CAN・J1939 コーデック定義（`networks[].codecs`）
+
+`networks[].codecs` は、CAN ネットワークに 1 つ以上の CAN・J1939 信号コーデックファイル（`.yaml`、`.yml`、`.json`、`.dbc`）を紐付けます。ここに書いておくと、この設定ファイルで実行する各シナリオで同じコーデックのパスを繰り返さずに `expect_can` を使えます（[scenario.md](scenario.md#canj1939-のアサーションcodecsexpect_can) の「CAN・J1939 のアサーション（`codecs`、`expect_can`）」）。
+
+```yaml
+networks:
+  - name: J1939_CAN
+    kind: can
+    codecs:
+      - codecs/j1939.yaml
+      - { file: codecs/vehicle.dbc, dbc_mode: auto }
+```
+
+`codecs` の各要素には、パス文字列の省略形（`{ file: <パス>, dbc_mode: auto }` と同じ）または次のキーを持つマッピングを書きます。
+
+| キー | 必須 | 値 | 書かないとき |
+|---|---|---|---|
+| `file` | はい | 設定ファイルのあるディレクトリを基準にした、`.yaml`・`.yml`・`.json`・`.dbc` コーデックファイルへの 1 行の UTF-8 パス | |
+| `dbc_mode` | | `.dbc` ファイルの分類方法。`auto`（DBC メタデータから J1939 と Raw CAN を自動判別）、`raw`（全メッセージを Raw CAN ID として扱う）、`j1939`（拡張 ID を J1939 PGN として扱う）。DBC 以外のファイルでは無視されます | `auto` |
+
+そのほかのルールは次のとおりです。
+
+- `codecs` を書けるのは CAN ネットワーク（`kind: can`）だけです。`ethernet` や `lin` のネットワークに書くと `value` エラーになります。
+- 空のリスト（`codecs: []`）も有効で、コーデックは紐付きません。
+- ここで指定したコーデックファイルはシナリオの照合・実行時に読み込まれ、シナリオ側の最上位 `codecs:` と統合されます。同じネットワーク上でメッセージ定義が衝突すると、`check --scenario` が `scenario-codec-conflict` で失敗します。
+- `networks` のほかのキーと同じく、機種（`variants`）からは `networks[].codecs` を変更できません。
 
 ## 引数と終了コード
 

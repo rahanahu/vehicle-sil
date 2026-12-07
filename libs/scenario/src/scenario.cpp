@@ -155,6 +155,7 @@ void Reader::read()
     if (decl.has_steps && !selection.skip_reading && !out_.not_for_variant && resolve_step_params(decl.steps_node) &&
         inputsOk)
     {
+        load_codecs(decl.codecs_node);
         if (decl.inputs_node != ryml::NONE)
         {
             input_flow_.inputs_written = true;
@@ -212,6 +213,10 @@ void Reader::read()
                      [](const config::Finding& f) { return f.severity == config::Severity::Error; }))
     {
         scenario_.params = out_.params;
+        if (codec_registry_)
+        {
+            scenario_.codecs = codec_registry_;
+        }
         out_.scenario = std::move(scenario_);
     }
 }
@@ -754,12 +759,13 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     if (!isTemplate)
     {
         ++out_.steps;
-        step.kind = action == "set"      ? StepKind::Set
-                    : action == "ramp"   ? StepKind::Ramp
-                    : action == "wave"   ? StepKind::Wave
-                    : action == "dither" ? StepKind::Dither
-                    : action == "expect" ? StepKind::Expect
-                                         : StepKind::WaitUntil;
+        step.kind = action == "set"          ? StepKind::Set
+                    : action == "ramp"       ? StepKind::Ramp
+                    : action == "wave"       ? StepKind::Wave
+                    : action == "dither"     ? StepKind::Dither
+                    : action == "expect"     ? StepKind::Expect
+                    : action == "expect_can" ? StepKind::ExpectCan
+                                             : StepKind::WaitUntil;
     }
 
     if (nodes.count("name") > 0)
@@ -821,7 +827,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         }
     }
     only_with("timeout_ms", !isTemplate && step.kind == StepKind::WaitUntil, "wait_until");
-    only_with("within_ms", !isTemplate && step.kind == StepKind::Expect, "expect");
+    only_with("within_ms", !isTemplate && (step.kind == StepKind::Expect || step.kind == StepKind::ExpectCan), "expect and expect_can");
     only_with("hold_for_ms", !isTemplate && step.kind == StepKind::Expect, "expect");
     only_with("undersampled", !isTemplate && (step.kind == StepKind::Wave || step.kind == StepKind::Dither), "wave and dither");
     if (!isTemplate && nodes.count("params") > 0)
@@ -981,6 +987,20 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
             length = step.hold_for_ms.value_or(0);
         }
         break;
+    case StepKind::ExpectCan:
+        if (nodes.count("within_ms") == 0)
+        {
+            error("missing-key", line,
+                  "expect_can needs within_ms: how long to wait at most for a matching CAN/J1939 message, in "
+                  "milliseconds of virtual time");
+        }
+        else
+        {
+            step.within_ms =
+                millis(nodes.at("within_ms"), "within_ms", 1, "milliseconds of virtual time to wait for a matching CAN/J1939 message");
+        }
+        read_expect_can(nodes.at("expect_can"), step);
+        break;
     }
     // The absent variables of the ramp or the wave, before those of the expect beside it.
     state.motion_absent = state.absent.size();
@@ -991,7 +1011,8 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     // Only the expect uses what is absent: the ramp or wave runs, unchecked.
     state.unchecked = beside && state.motion_absent == 0 && !state.absent.empty();
     step.text = step_text(step, state);
-    const bool checks = beside || step.kind == StepKind::Expect || step.kind == StepKind::WaitUntil;
+    const bool checks =
+        beside || step.kind == StepKind::Expect || step.kind == StepKind::WaitUntil || step.kind == StepKind::ExpectCan;
     if (checks)
     {
         timeline_.checks.push_back(CheckRef{step.file, line});
@@ -1029,7 +1050,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
               "time (" + std::to_string(config::kMaxMillis) + " ms): shorten the times (after_ms, over_ms, for_ms, hold_for_ms, the "
               "timeouts) of the steps up to here");
     }
-    if (step.waits() || step.kind == StepKind::WaitUntil)
+    if (step.waits() || step.kind == StepKind::WaitUntil || step.kind == StepKind::ExpectCan)
     {
         if (timeline_.end_known)
         {
@@ -1138,7 +1159,7 @@ void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::
     }
 
     const std::int64_t stepDuration = !step.skipped.empty() ? step.skipped_ms : length;
-    if (stepDuration > 0 || step.waits() || step.kind == StepKind::WaitUntil)
+    if (stepDuration > 0 || step.waits() || step.kind == StepKind::WaitUntil || step.kind == StepKind::ExpectCan)
     {
         timeline_.same_time_reads.clear();
         timeline_.same_time_warned.clear();
@@ -1382,6 +1403,10 @@ std::int64_t Reader::read_ramp(ryml::id_type node, ScenarioStep& step, StepReadS
 
 std::string Reader::step_text(const ScenarioStep& step, const StepReadState& state) const
 {
+    if (step.kind == StepKind::ExpectCan)
+    {
+        return expect_can_step_text(step);
+    }
     std::string out = step_kind_name(step.kind);
     bool first = true;
     const auto sep = [&] { return std::exchange(first, false) ? " " : "; "; };
@@ -1461,6 +1486,7 @@ const char* step_kind_name(StepKind kind)
     case StepKind::Expect: return "expect";
     case StepKind::WaitUntil: return "wait_until";
     case StepKind::Dither: return "dither";
+    case StepKind::ExpectCan: return "expect_can";
     }
     return "set";
 }

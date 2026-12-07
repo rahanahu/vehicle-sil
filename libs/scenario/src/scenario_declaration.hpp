@@ -24,7 +24,7 @@ inline constexpr const char* kDocs = "docs/scenario.md";
 // branch of its own. A key with a new branch must be added here too, or the JSON Schema (schema/)
 // and its test (tests/schema), which compare with the list in the message, pass without the key.
 inline const std::vector<std::string> kTopKeys = {
-    "vehicle_sil_scenario", "name", "samples", "only", "params", "cases", "inputs", "end_ms", "faults", "steps"};
+    "vehicle_sil_scenario", "name", "samples", "only", "params", "cases", "codecs", "inputs", "end_ms", "faults", "steps"};
 inline const std::vector<std::string> kCaseKeys = {"params", "only"};
 
 struct CaseDef
@@ -53,6 +53,7 @@ struct ParsedDeclaration
     ryml::id_type params_node = ryml::NONE;
     ryml::id_type only_node = ryml::NONE;
     ryml::id_type cases_node = ryml::NONE;
+    ryml::id_type codecs_node = ryml::NONE;
     ryml::id_type steps_node = ryml::NONE;
     ryml::id_type inputs_node = ryml::NONE;
     ryml::id_type end_ms_node = ryml::NONE;

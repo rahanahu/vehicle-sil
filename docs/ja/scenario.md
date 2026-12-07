@@ -13,6 +13,7 @@
 | 波形の種類とキー | [波形で動かす（`wave`）](#波形で動かすwave) |
 | 細かい揺れを重ねる（`dither`） | [細かい揺れを重ねる（`dither`）](#細かい揺れを重ねるdither) |
 | `ramp` と `wave` の横の `expect` | [動かしている間ずっと確認する](#動かしている間ずっと確認する) |
+| CAN・J1939 メッセージとデコード済み信号のアサーション（`codecs`、`expect_can`） | [CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can) |
 | 1 つのシナリオを複数の機種、要求、設定ファイルで使う | [シナリオを使い回す](#シナリオを使い回す) |
 | パラメーター、機種、手順のスキップ | [機種とパラメーター](#機種とパラメーター) |
 | 手書き・テンプレート＋ケース・GUI 記録の 3 つの書き方の比較 | [シナリオの 3 つの書き方を比べる](#シナリオの-3-つの書き方を比べる) |
@@ -165,6 +166,7 @@ YAML です（`{` で始まれば JSON）。設定ファイルとは別のファ
 | `inputs` | いいえ | 入力ごとの宣言（変数 → `{ dither: <波形> }`）です。シナリオの始めから、その入力に細かい揺れを重ねます（[細かい揺れを重ねる](#細かい揺れを重ねるdither)）。 |
 | `end_ms` | いいえ | シナリオが終わる仮想時刻（ミリ秒、`0` ～ `10^12`、省略可）。すべての手順が成功したとき、`end_ms` まで進んでから終了します。手順の静的な終了時刻より前にはできません。 |
 | `faults` | いいえ | CAN の選択的な通信障害ルール（`network`、`participant`、任意の `controller`、`direction`: `tx`/`rx`/`both`、`from_ms`、`until_ms`）。`simulation.yaml` を書き換えずにシナリオファイル単体で `check`・`run`・`test` に使えます。[CAN 選択通信障害注入](simulation-config.md#can-選択通信障害注入faults)を参照。 |
+| `codecs` | いいえ | `expect_can` 手順のために CAN ネットワークへ紐付ける CAN・J1939 信号コーデック定義ファイル（`{ network, file, dbc_mode? }`）の配列です。`simulation.yaml` の `networks[].codecs` と統合されます。[CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can)を参照。 |
 | `steps` | はい | 手順の並び（1 つ以上）で、上から順に進みます。 |
 
 ### 手順のキー
@@ -179,6 +181,7 @@ YAML です（`{` で始まれば JSON）。設定ファイルとは別のファ
 | `dither` | `dither: { <変数>: { <波形>: { ... } }, ... }`、`dither: { <変数>: none }` | その時刻から、入力に重ねる揺れを替えます。`none` は外します（[細かい揺れを重ねる](#細かい揺れを重ねるdither)）。 |
 | `wait_until` | `wait_until: { <変数>: <条件>, ... }` | 条件が成り立つまで待ちます。 |
 | `expect` | `expect: { <変数>: <条件>, ... }` | 手順の時刻に、条件が成り立つことを確認します。 |
+| `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | CAN ネットワークを監視し、`within_ms` の間に一致する J1939 または Raw CAN メッセージ（および任意のデコード済み信号の期待値）を確認します。[CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can)を参照。 |
 | `template` | `template: <パス>` | シナリオテンプレートファイル（`vehicle_sil_scenario_template: 1`）の手順を展開します。[手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)にあります。 |
 
 | 動作と一緒に書くキー | 書ける動作 | 意味 |
@@ -188,12 +191,12 @@ YAML です（`{` で始まれば JSON）。設定ファイルとは別のファ
 | `after_ms` | どれでも | 手順の時刻を、前の手順が終わった時刻からのミリ秒（0 以上）で書きます。 |
 | `params` | `template` | テンプレートが宣言した `parameters` へ渡す引数（`名前: 値`）です。 |
 | `timeout_ms: <ms>` | `wait_until`（必須） | この間に条件が成り立たなければ、失敗です。 |
-| `within_ms: <ms>` | `expect` | 手順の時刻 `T` から `[T, T + within_ms]` の間に 1 度でも成り立てば成功で、成り立った時点で次の手順へ進みます。 |
+| `within_ms: <ms>` | `expect`、`expect_can`（必須） | `expect` では `[T, T + within_ms]` の間に 1 度でも成り立てば成功です。`expect_can` では一致する CAN・J1939 メッセージを待つ両端含む仮想時刻区間 `[T, T + within_ms]` を指定します。どちらも成功した時点で次の手順へ進みます。 |
 | `hold_for_ms: <ms>` | `expect` | `[T, T + hold_for_ms]`（両端を含む）のすべてのサンプルで成り立つことを確認します（[値の見え方](#値の見え方)）。 |
 | `expect: { <変数>: <条件>, ... }` | `ramp`、`wave` | 動かしている間ずっと（手順の時刻から終わりまで）、条件が成り立つことを確認します。 |
 | `undersampled: ok` | `wave`、`dither` | その手順の波形が ECU のステップより細かくても、照合で指摘しません。 |
 
-`at_ms` も `after_ms` もない手順は、`after_ms: 0` と同じです。待つ手順（`wait_until` または `within_ms` つきの `expect`）より後ろには `at_ms` を書けません（`check` が `[scenario-time]` で拒否するため、`after_ms` を使ってください。[時刻](#時刻) を参照）。
+`at_ms` も `after_ms` もない手順は、`after_ms: 0` と同じです。待つ手順（`wait_until`、`within_ms` つきの `expect`、`expect_can`）より後ろには `at_ms` を書けません（`check` が `[scenario-time]` で拒否するため、`after_ms` を使ってください。[時刻](#時刻) を参照）。
 
 `within_ms` の区間は、その手順の時刻 `T` を起点とする `[T, T + within_ms]` です。`at_ms` のない連続した手順は前の手順の終了時刻（`after_ms: 0`）から始まるため、待ち区間は同じ `T` を起点にせず直列に積み上がります。
 
@@ -285,16 +288,16 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 
 ### ほかのファイルのパス
 
-`template: <パス>` と `points` の `file` は、ほかのファイルを相対パスで指します。規則はどちらも同じです。ルートは、`--scenario` に渡したシナリオのファイルがあるディレクトリです。
+`template: <パス>`、`points` の `file`、および最上位 `codecs` の `file` は、ほかのファイルを相対パスで指します。規則は 3 つとも同じです。ルートは、`--scenario` に渡したシナリオのファイルがあるディレクトリです。
 
 | 項目 | 規則 |
 |---|---|
-| 起点 | その手順を書いたファイルのディレクトリです。シナリオのファイル、テンプレートの中の手順ならそのテンプレートのファイルです。 |
+| 起点 | その手順を書いたファイルのディレクトリです。シナリオのファイル、テンプレートの中の手順ならそのテンプレートのファイルです（最上位 `codecs` は常にシナリオファイルのディレクトリが起点です）。 |
 | 区切り | どの OS でも、ディレクトリの区切りは `/` です。`\` を含むパスはエラーです。 |
 | `..` | パスがルートの中に留まる限り使えます。`templates/check.yaml` の手順は `../traces/drive.csv` を指せます。ルートそのものにあるファイル（シナリオのファイルや、その隣のテンプレート）では、`..` は必ずルートの外に出るので、エラーです。 |
 | ほかのエラー | 絶対パス（`/...`、`C:...`）、空のパス、`//`、最後の `/`、ディレクトリを指すパス、制御文字です。 |
-| パラメーター | `points` の `file` には `${name}` を書けます。`template` のパスには書けません。 |
-| 指摘のコード | `template` は `scenario-template-file`、`points` は `scenario-points-file` です。 |
+| パラメーター | `points` の `file` には `${name}` を書けます。`template` と `codecs[].file` のパスには書けません。 |
+| 指摘のコード | `template` は `scenario-template-file`、`points` は `scenario-points-file`、`codecs` は `scenario-codec-file` です。 |
 
 ## 時刻
 
@@ -306,7 +309,7 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 | `ramp` | T + 最も長い `over_ms` | わかります。 |
 | `wave` | T + 最も長い波形の長さ | わかります。 |
 | `expect` と `hold_for_ms` | T + `hold_for_ms` | わかります。 |
-| `wait_until`、`expect` と `within_ms`（待つ手順） | 成り立ったサンプルの時刻 t の、次の controller のステップ P の、さらに 1 タイムステップ後（P + タイムステップ） | 実行するまで決まりません。 |
+| `wait_until`、`expect` と `within_ms`、`expect_can`（待つ手順） | 成り立ったサンプルまたは CAN・J1939 メッセージ（`observable_at`）の時刻 t の、次の controller のステップ P の、さらに 1 タイムステップ後（P + タイムステップ） | 実行するまで決まりません。 |
 
 波形の長さは、`for_ms` です。`pulse` は `width_ms`、`points` は最後の点の時刻、`bounces` を書いた `chatter` は 2 × `bounces` × `interval_ms` です。
 
@@ -340,8 +343,8 @@ controller のタイムステップは、設定ファイルに `time_step_ms` �
 
 `end_ms` を書いたときは、次のルールで動きます。
 
-- **静的な下限の確認**: `end_ms` は、手順が終わりうる最も早い時刻より前にはできません（待つ手順 `wait_until` と `within_ms` つきの `expect` は最小の長さ 0 として数え、その後ろの `after_ms` や時間を持つ手順はそれに足し上げます）。それより早い `end_ms` は照合で `scenario-time` のエラーになります。
-- **全手順の成功後に進める時間**: すべての手順が成功（またはスキップ）しても `end_ms` に達していなければ、controller のステップ `P >= end_ms` までシミュレーションを進めます。`wait_until` や `within_ms` つきの `expect` が `end_ms` より後に終わったときは、その手順（および続く手順）が完了した時点でシナリオが終わります。
+- **静的な下限の確認**: `end_ms` は、手順が終わりうる最も早い時刻より前にはできません（待つ手順 `wait_until`、`within_ms` つきの `expect`、`expect_can` は最小の長さ 0 として数え、その後ろの `after_ms` や時間を持つ手順はそれに足し上げます）。それより早い `end_ms` は照合で `scenario-time` のエラーになります。
+- **全手順の成功後に進める時間**: すべての手順が成功（またはスキップ）しても `end_ms` に達していなければ、controller のステップ `P >= end_ms` までシミュレーションを進めます。`wait_until`、`within_ms` つきの `expect`、`expect_can` が `end_ms` より後に終わったときは、その手順（および続く手順）が完了した時点でシナリオが終わります。
 - **`end_ms == last.at_ms` での確定**: 最後の手順が `end_ms` の時刻への書き込みであるときは、対象の ECU ステップが `end_ms` 以前である未確定の書き込みを `P = end_ms` で確定させ、余分な 1 タイムステップを進めずに終了します。ECU のステップ幅が合わず `end_ms` より後のステップで反映される場合は、その書き込みが確定するまで待つためデッドロックしません。
 - **`dither` との関係**: `end_ms` まで進める間も各 ECU ステップで `dither` の書き込みを続け、`end_ms` より前で止めます（`t >= end_ms` には未判定の `dither` 書き込みを出しません）。全手順の成功後、`end_ms` までの間に手順に属さない `dither` の書き込みが失敗した場合は、決定済みの手順の `passed` / `skipped` を書き換えずにシナリオ全体の失敗（`scenario-write`、`over_at_ms` を記録）になります。
 - **`stop_at_ms` との関係**: `stop_at_ms < end_ms` のときは、手順がすべて成功していても `end_ms` に達する前に `stop_at_ms` で止まるため、シナリオは `incomplete`（終了コード 5）になります。`stop_at_ms >= end_ms`（`stop_at_ms == end_ms` で全手順完了時を含む）のときは成功します。
@@ -373,7 +376,7 @@ ECU は、ステップの終わりの全変数の値を 1 組（サンプル）�
 - 条件が 2 つの変数を比較するとき（`{ variable: ... }`）は、左辺と右辺の両方の ECU をシナリオが読むものとして扱います（`samples: every_step` での `--sample-every-step` 付与、および `--timeline` での `watched: true` と `sampled` 系列の記録）。同じ仮想時刻のサンプルは全 participant 分を一括反映してから条件を評価するため、`simulation.yaml` の定義順で合否は変わりません。右辺がシナリオで駆動する入力（`dither` を含む）のときも、予約した `written` 値ではなく ECU が適用して返した `sampled` 値で比較します。
 - 時刻 0 の `expect` は、サンプルがないことでは失敗しません。0 ms に始まるステップのサンプルを見ます（`its sample of 0 ms`）。このサンプルには、時刻 0 の書き込みがもう反映されています。
 - サンプルがなくて失敗するのは、時刻 0 に、シナリオがまだ書いていない変数を、`from` のない `ramp` か `around` のない `wave` で動かすときです（`scenario-write`）。時刻 0 の書き込みは最初のステップの前に渡すので、始まりの値にするサンプルがまだありません（[書き込み](#書き込み)）。
-- シナリオが判定するのは participant の変数であり、生のバスフレームそのものではありません。バスに送信せずに CAN/J1939 フレームをシナリオから検査したいときは、受信専用の `Spy` participant（`vehicle_sil::spy::Spy`、[受信だけをする participant](j1939-guide.md#受信だけをする-participant)）を追加します。
+- 変数の条件（`expect`、`wait_until`）は participant の変数を判定します。CAN・J1939 のバス通信やデコード済み信号を直接検査したいときは `expect_can` を使います（[CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can)）。独自の C++ 状態機械によるバス検査が必要な場合は、受信専用の `Spy` participant（`vehicle_sil::spy::Spy`、[受信だけをする participant](j1939-guide.md#受信だけをする-participant)）も引き続き利用できます。
 
 ### ECU が値を送る頻度（`samples`）
 
@@ -719,6 +722,120 @@ U は、E が ECU のステップの上なら E、間なら次のステップで
 | 照合の注記 `scenario-step-skipped` | `the ramp runs; its expect is not checked (...)` の形です。 |
 | 数 | 照合と実行の合否の行（`1 expect not checked`）、JSON の `unchecked_expects`、`vehicle_sil_launch test` の表（`1 expect was not checked`）です。 |
 | 理由 | 人向けの出力は表の下の `line <行> expect not checked: <理由>`、JSON は手順の `expect_skipped` です。 |
+
+## CAN・J1939 のアサーション（`codecs`、`expect_can`）
+
+`expect_can` は、設定済みの CAN ネットワーク（`kind: can`）を監視し、`within_ms` の間に届く J1939 または Raw CAN メッセージを確認します。オフライン CLI や GUI `/can` と共通の C++ ランタイムデコーダ（`vehicle_sil::can_codec`、[j1939-codec.md](j1939-codec.md)）を使い、デコード済み信号の値・状態・名前付き特殊値までシナリオ内で直接アサートできます。
+
+### コーデックの紐付け（`codecs`）
+
+コーデックの `message:` 名でメッセージを選択したり、`expect:` でデコード済み信号を検査したりするには、`.yaml`・`.yml`・`.json`・`.dbc` のコーデックファイルを次のどちらかで紐付けます。
+
+- `simulation.yaml` の `networks[].codecs`（その設定ファイルで動かす全シナリオで共有。[CAN・J1939 コーデック定義](simulation-config.md#canj1939-コーデック定義networkscodecs)）
+- シナリオ最上位の `codecs:`（そのシナリオ専用。シナリオファイルのディレクトリを基準にルート内で解決）
+
+最上位 `codecs:` の各要素は次のキーを持つマッピングです。
+
+| キー | 必須 | 値 |
+|---|---|---|
+| `network` | はい | `simulation.yaml` に宣言された CAN ネットワーク名（`kind: can`） |
+| `file` | はい | シナリオディレクトリ内の `.yaml`・`.yml`・`.json`・`.dbc` コーデックファイルへの相対パス（`${name}` は不可） |
+| `dbc_mode` | いいえ | `.dbc` ファイルの分類モード: `auto`（既定）、`raw`、`j1939` |
+
+`simulation.yaml` の `networks[].codecs` とシナリオの `codecs:` はネットワークごとに統合されます。同じネットワークでメッセージ定義が衝突すると `check --scenario` が `scenario-codec-conflict` で失敗します。`message:` も `expect:` も使わないヘッダーのみの確認（`j1939` の `pgn` や `raw` の `id`）ではコーデックファイルは不要です。
+
+### `expect_can` のキーとセレクター
+
+`expect_can` 手順には `expect_can` と `within_ms`（仮想時間の正の整数ミリ秒）の両方が必須です（`hold_for_ms` と `timeout_ms` は併用できません）。
+
+| `expect_can` のキー | 必須 | 値 |
+|---|---|---|
+| `network` | はい | `simulation.yaml` に宣言された CAN ネットワーク名 |
+| `j1939` | `j1939` と `raw` のどちらか 1 つ | J1939 対象セレクター: `message`（コーデックメッセージ名）または `pgn`（`0..0x3FFFF`。`PF < 0xF0` の PDU1 PGN は下位バイトが `0`）の少なくとも一方と、任意の `sa`（`0..0xFF`）、`da`（`0..0xFF`、PDU1 のみ有効） |
+| `raw` | `j1939` と `raw` のどちらか 1 つ | Raw CAN 対象セレクター: `message`（コーデックメッセージ名）または `id`（`0..0x1FFFFFFF`。`id > 0x7FF` と `extended: false` の組み合わせは不可）の少なくとも一方と、任意の `extended`（`true` または `false`）。RTR フレームは常に対象外 |
+| `match` | はい | `within_ms` 内に届いた対象メッセージの評価方式: `first` または `any` |
+| `expect` | いいえ | `<信号名>: <期待値>` の空でないマッピング（`j1939.message` または `raw.message` の指定が必須） |
+
+`message` と明示ヘッダー項目（`pgn`、`sa`、`da`、`id`、`extended`）を併記したとき、コーデック定義と矛盾すると `check` が `scenario-can-target` を報告します。`expect_can` 内のスカラー値（`network`、`match`、`message`、`pgn`、`sa`、`da`、`id`、`extended`、比較オペランド、`tolerance`、`state`、`special`、および `within_ms`）では `"${name}"` パラメーター展開を使えます。
+
+`expect:` の各信号には、互いに排他的な次の 4 形式のいずれかを書きます。
+
+| 形式 | 書き方 | 確認する内容 |
+|---|---|---|
+| スカラー省略形 | `<数値>` または `<列挙名>` | `{ eq: <値> }` と同じ。デコード状態 `valid` を要求 |
+| 比較演算子 | `{ eq, ne, ge, le, gt, lt, near, tolerance }` | 並べた演算子がすべて成り立つこと（`near` には `tolerance >= 0` が必須、`near` なしの `tolerance` は不可）。デコード状態 `valid` を要求。純粋な列挙信号は `eq`/`ne` と列挙名のみ可。`VAL_` 付き数値信号は `eq`/`ne` で数値・列挙名のどちらも可、大小比較と `near` は数値のみ |
+| 信号状態 | `{ state: valid \| not_available \| error \| out_of_range \| undefined \| special }` | デコードされた `SignalState` そのものが一致すること |
+| 名前付き特殊値 | `{ special: "<名前>" }` | コーデック上でその信号に定義された特殊値名に一致すること |
+
+`expect:` に複数の信号を書いたときは、同じ 1 件の対象メッセージですべての信号が同時に成り立つ必要があります。
+
+### 対象選択と期待値評価の違い：`match: first`（A）対 `match: any`（B）
+
+評価は**対象選択**と**期待値評価**の 2 段階に分かれます。
+
+1. **対象選択**は、観測したバスメッセージがこの手順の候補かどうかを決めます（`network`、`j1939`/`raw` の種別、ヘッダー条件 `pgn`/`sa`/`da` または `id`/`extended`、転送完了状態、さらに `message:` 指定時は多重化セレクターを含めてそのコーデック定義に一致すること）。無関係なフレーム、未完了・中断された J1939 トランスポート転送、セレクターを読めない断片は対象メッセージにならず、無視されます（`match: first` を確定させず、`matched_count` も増やしません）。
+2. **期待値評価**は、対象として選ばれたメッセージにだけ適用されます（定義に対するペイロード長と `expect:` 内の全信号を検証）。
+
+最初の対象メッセージで即座に成否を決めたいかに応じて `match` を選びます。
+
+- **A — `match: first`**: 区間 `[from, until]` 内で観測された**最初の対象メッセージ**だけで直ちに成否を決めます。ペイロードのデコードと `expect:` の全信号が一致すれば（または `expect:` を省略していれば）即成功、一致しなければ後続を待たずに即失敗（`scenario-failed`）します。コマンド応答や単発イベントで、初回の応答自体が期待値どおりであることを求める場面に向きます。
+- **B — `match: any`**: 区間 `[from, until]` 内の対象メッセージを順に評価し、`expect:` を満たすものが 1 件でも届いた時点で成功します。途中の不一致では即失敗せず、直近 1 件の不一致証拠だけを保持し（メモリ `O(1)`）、期限 `until` まで一致がなければその証拠とともに失敗します。J1939 `EEC1` のような周期送信メッセージが目標値へ到達するのを待つ場面に向きます。
+- 区間 `[from, until]` に対象メッセージが 1 件も届かなかったときは、`first`・`any` ともに `until` で失敗（`scenario-failed`、`matched_count: 0`）します。
+
+```yaml
+vehicle_sil_scenario: 1
+name: j1939 engine speed and response
+codecs:
+  - network: J1939_CAN
+    file: codecs/j1939.yaml
+  - network: J1939_CAN
+    file: codecs/vehicle.dbc
+    dbc_mode: auto
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - expect_can:
+      network: J1939_CAN
+      j1939: { message: EEC1, pgn: 0xF004, sa: 0x00 }
+      match: any
+      expect:
+        EngineSpeed: { near: 1800, tolerance: 50 }
+        DriverDemandTorque: { state: not_available }
+    within_ms: 500
+  - expect_can:
+      network: J1939_CAN
+      j1939: { message: CmdReply, pgn: 0xEF00, sa: 0x00, da: 0x28 }
+      match: first
+      expect:
+        AckCode: Accepted
+        FaultStatus: { special: FaultActive }
+    within_ms: 200
+```
+
+Raw CAN のアサーションも同じ規則で書けます（`message:` と `expect:` を省いた到達確認も可能です）。
+
+```yaml
+steps:
+  - expect_can:
+      network: BodyCAN
+      raw: { message: DoorStatus, id: 0x210, extended: false }
+      match: first
+      expect:
+        DoorOpen: 1
+        BatteryVolt: { ge: 11.5, le: 14.5 }
+    within_ms: 100
+  - expect_can:
+      network: BodyCAN
+      raw: { id: 0x18FF5001, extended: true }
+      match: any
+    within_ms: 200
+```
+
+### 仮想時刻区間、J1939 TP 完了規則、`--record-can` 有無の同等性
+
+- **両端含む `[from, until]` 区間と同一時刻の到着順評価**: 仮想時刻 `T` に始まる `expect_can` は閉区間 `[from, until]`（`from = T`、`until = T + within_ms`）を監視します。任意の時刻 `t` では、`from == t` の監視開始が時刻 `t` の CAN 観測評価より先に実行され、`until == t` の期限終了は時刻 `t` の全 CAN 観測を評価した後に実行されます。同じ仮想時刻を持つ複数のメッセージはまとめずに到着順どおり 1 件ずつ評価するため、`match: first` は先着の 1 件で判定し、`match: any` は順に全件を評価します。
+- **J1939 TP の `started_at` と `observable_at`**: シングルフレーム J1939 メッセージと Raw CAN フレームはフレーム時刻で観測可能になります（`started_at == at == observable_at`）。マルチフレームの J1939 トランスポート（BAM、RTS/CTS）は、転送開始時刻 `started_at`（`TP.CM` 通知時刻）と観測可能時刻 `observable_at`（BAM は最終 `TP.DT`、RTS/CTS は `TP.CM_EndOfMsgACK` の `ack_at`）を分けて扱います。区間判定は `observable_at` で行うため、`from` より前に開始して `[from, until]` 内で完了した TP メッセージは完了時点で観測されます。未完了・タイムアウト・中断の TP 転送や、セレクターを読めない断片から物理値をデコードすることはありません。
+- **`--record-can` の有無による同等性と Trace 行への紐付け**: `expect_can` を含むシナリオでは受動的な受信専用 CAN オブザーバーが自動で有効になるため、`--record-can` は不要です。合否、時刻、`matched_count`、デコード済み信号値は `--record-can` の有無で変わりません。`--timeline` と一緒に `--record-can` を有効にすると、`steps[].can_evidence` に `.canlog` のフレーム連番（`raw` は `seq`、`j1939` は `first_seq`、加えて `last_seq`）が記録され、`vehicle_sil_control timeline j1939`・`timeline can` や GUI `/can` の時系列 Trace 行と直接対応付けられます（[CAN・J1939 アサーションの証拠（`steps[].can_evidence`）](timeline.md#canj1939-アサーションの証拠stepscan_evidence)）。
 
 ## シナリオを使い回す
 
@@ -1104,7 +1221,7 @@ error: s.yaml:4: wait_until Body.ticks ge 10; Body.level eq 6 (timeout 100 ms): 
 
 | `code` | 意味 |
 |---|---|
-| `scenario-failed` | `expect`（`ramp` と `wave` の横の `expect` も）が成り立たなかった。または、読む変数の participant がこの実行で接続していない。 |
+| `scenario-failed` | `expect`（`ramp` と `wave` の横の `expect` も）または `expect_can` が成り立たなかった。または、読む変数の participant がこの実行で接続していない。 |
 | `scenario-timeout` | `wait_until` が `timeout_ms` の間に成り立たなかった。 |
 | `scenario-write` | `set`、`ramp`、`wave`、`dither` の書き込みが反映されなかった（`wave` が範囲の外の値を書こうとした、全手順の成功後 `end_ms` までの間に `dither` の書き込みが失敗した、など）。または、`ramp` の始まりの値や `wave` の中心の値がない。 |
 | `scenario-incomplete` | シナリオが終わる前に、ほかの理由でシミュレーションが終わった。 |
@@ -1174,9 +1291,18 @@ failed: 5 errors, 0 warnings, 0 notes
 | `scenario-points-file` | エラー | `points` の CSV ファイル（[点を CSV ファイルから読む](#点を-csv-ファイルから読む)）のパスが、シナリオのディレクトリの下を指していない。ファイルがない、読めない、空、UTF-8 でない、行のセルの数が列の数と違う、行が多すぎる。`value` や `time` の列がない、名前が 2 つある。 |
 | `scenario-samples-unsupported` | 警告 | シナリオが値を読む participant の実行ファイルが、`--sample-every-step` を受け取ると言っていない（`--describe` の `features` に `sample-every-step` がない）。実行は、ステップごとのサンプルを頼めない。説明（`--describe` の結果）のない participant には出さない。[ECU が値を送る頻度](#ecu-が値を送る頻度samples)にあります。 |
 | `scenario-samples-as-sent` | 注記 | シナリオに `samples: as_sent` があり、値を読む。それぞれの ECU が送信するままのサンプルで判定する。 |
-| `scenario-nothing-checked` | 警告 | 確認する手順（`expect`、`wait_until`、`ramp` と `wave` の横の `expect`）を全部スキップするので、シナリオが何も確認しない。 |
+| `scenario-nothing-checked` | 警告 | 確認する手順（`expect`、`expect_can`、`wait_until`、`ramp` と `wave` の横の `expect`）を全部スキップするので、シナリオが何も確認しない。 |
 | `scenario-same-time-order` | 警告 | 同じ仮想時刻・同じ変数に対し、値を変える書き込み（`set`・`ramp`・`wave`・`dither`）よりファイル上で前に `expect` や `wait_until` が書かれている。書き込みが先に反映されるので、条件は書き込み前の値ではなく、書き込んだ値を見る（[`set` と同じ時刻の `expect`](#set-と同じ時刻の-expect)）。 |
 | `scenario-step-skipped` | 注記 | 手順が `absent: true` の変数か、機種が無効にした participant の変数を使うので、実行でスキップする。`ramp` と `wave` の横の `expect` だけが使うときは、その `expect` だけをスキップする。 |
+| `scenario-can-network` | エラー | `codecs[].network` または `expect_can.network` が CAN 以外のネットワーク（`lin`、`ethernet`）か、`simulation.yaml` にないネットワークを指している。 |
+| `scenario-codec-file` | エラー | `networks[].codecs` またはシナリオの `codecs:` が指すコーデックファイルを読めない、パスが不正、または（シナリオ `codecs:` で）シナリオのルートディレクトリ外へ出ている。 |
+| `scenario-codec` | エラー | コーデックファイルの拡張子が非対応（`.json`・`.yaml`・`.yml`・`.dbc` 以外）、構文解析に失敗、またはコーデック定義の検証に失敗した。 |
+| `scenario-codec-conflict` | エラー | 同じ CAN ネットワークに登録された複数のコーデックファイルでメッセージ定義が衝突している。 |
+| `scenario-can-message` | エラー | `expect_can.j1939.message` または `expect_can.raw.message` がそのネットワークに未登録、または複数ファイルにまたがり一意に決まらない。 |
+| `scenario-can-target` | エラー | `expect_can` の対象セレクターが不正または矛盾している（下位バイトが 0 でない PDU1 PGN、PDU2 PGN への `da`、`extended: false` で `raw.id > 0x7FF`、コーデック定義の種別不一致 `j1939` 対 `raw`、または `pgn`/`sa`/`da`/`id`/`extended` が指定メッセージ定義と矛盾）。 |
+| `scenario-can-expect` | エラー | コーデックのメッセージ名（`j1939.message` または `raw.message`）を指定せずに `expect_can.expect` を書いている。 |
+| `scenario-can-signal` | エラー | `expect_can.expect` に書いた信号名が、指定したコーデックメッセージに存在しない。 |
+| `scenario-can-value` | エラー | `expect_can.expect` の期待値が不正（純粋な列挙信号への大小比較・`near`、未知の列挙名・`special` 名、非数値オペランドや負の `tolerance`、不正な `state`、または互いに排他的な `state`・`special`・比較演算子の併用）。 |
 
 照合が `dither` をどう見るか:
 
@@ -1217,6 +1343,7 @@ JSON や timeline ファイルを読む側は、次の値で合否を決めま�
 | 実行 | 合否の 1 行と、手順の表（行（別ファイルの手順があるときは `<file>:<line>` の `where` 列）、いずれかの手順に名前があれば `name` 列、手順、結果、結果が決まった仮想時間）。 |
 | 実行（スキップした手順ごと） | `line <行> skipped: <理由>`。 |
 | 実行（横の `expect` をスキップした手順ごと） | `line <行> expect not checked: <理由>`。 |
+| 実行（結果が決まった `expect_can` 手順ごと） | `line <行> can evidence: <network> <kind> ...`（ヘッダー・時刻・`--record-can` 有効時の `seq`/`first_seq`・`matched` 件数・信号ごとの判定結果を要約）。 |
 | 実行中（標準エラー） | 手順の結果が決まるたびに 1 行。 |
 
 - 照合の行には、スキップする手順があれば ` (<n> skipped)`、確認しない横の `expect` があれば ` (<n> expect not checked)` が付きます（両方なら `, ` でつなぎます）。
@@ -1286,7 +1413,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `index` | 手順の番号です（1 から）。 |
 | `file` | 別ファイル（テンプレートなど）で定義された手順にある、そのファイルのパスです。 |
 | `line` | シナリオ（または元の）ファイルの行です。 |
-| `kind` | `set`、`ramp`、`wave`、`dither`、`expect`、`wait_until` のどれかです。 |
+| `kind` | `set`、`ramp`、`wave`、`dither`、`expect`、`expect_can`、`wait_until` のどれかです。 |
 | `name` | 手順に `name:` があるときだけ入ります。 |
 | `text` | 手順の文です。 |
 | `status` | 手順の結果です（次の表）。 |
@@ -1295,6 +1422,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `end_ms` | 終わる時刻です。 |
 | `code`、`message` | 失敗したときと、スキップしたときにあります（ほかは null）。 |
 | `expect_skipped` | 横の `expect` をスキップして動かした `ramp` と `wave` にだけあり、スキップした理由です。 |
+| `can_evidence` | 結果が決まった `expect_can` 手順（`passed` または `failed`）にだけあり、CAN・J1939 の観測情報と信号ごとのデコード証拠を持ちます（[timeline.md](timeline.md#canj1939-アサーションの証拠stepscan_evidence) の `steps[].can_evidence` と同じ構造）。 |
 | `call_stack` | テンプレートから展開された手順にだけあり、呼び出し元から直近の呼び出しまでのフレーム（`file`、`line`、`name`、`params`）の配列です。 |
 | `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ちます。 |
 
@@ -1441,7 +1569,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 - `--scenario` は `--start-paused` と一緒に使えません（引数のエラー。`--control` があっても同じです）。シナリオは、時刻 0 の書き込みを最初のステップの前に済ませて、自分で進みます。
 - `--stdin-commands` は使えます（`stop`、一時停止、再開、ステップ実行、`run_until`、速度）。止めて進めても、シナリオの結果は変わりません（上の「実行中に変数を見る」）。
 - シナリオが使えるのは、設定ファイルにあって無効にしていない、`ecu_main` で作った、仮想時間で動く ECU の変数だけです。
-- フレームを直接待つ条件、式、機種ごとの切り替え、変数の対応表は、シナリオにはありません。
+- 式、機種ごとの切り替え、変数の対応表はシナリオにはありません（CAN・J1939 メッセージには `expect_can` を使います。LIN・Ethernet フレームの直接アサーションには対応していません）。
 
 ## ランチャーの機能の名前（`features`）
 

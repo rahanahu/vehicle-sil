@@ -10,6 +10,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
   NO_TSAN_BATCH_SOURCES
     test_control_rules.cpp
     test_run.cpp
+    test_run_can_recorder.cpp
     test_run_controls.cpp
     test_run_participants_parallel.cpp
     test_stop_requests.cpp
@@ -17,6 +18,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
   SOURCES
     test_control_rules.cpp
     test_run.cpp
+    test_run_can_recorder.cpp
     test_run_controls.cpp
     test_run_outside.cpp
     test_run_participants_parallel.cpp
@@ -24,6 +26,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_stop_requests.cpp
     test_traffic.cpp
   LINK vehicle_sil::runner vehicle_sil::core # core: the time commands with a controller (test_control_rules.cpp)
+       vehicle_sil::can_log_j1939 # J1939 message reconstruction parity checks (test_run_can_recorder.cpp)
        vehicle_sil::control # the hub that the run's samples come from (test_traffic.cpp)
        vehicle_sil::control_silkit # the hub's transport of a real connection (test_run.cpp)
        vehicle_sil::process # the participants' processes that a run ends (test_run.cpp)

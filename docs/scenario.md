@@ -13,6 +13,7 @@ This is the reference for the scenario file format and for the rules that apply 
 | Waveform types and keys | [Waveforms (`wave`)](#waveforms-wave) |
 | Overlaying a dither (`dither`) | [Overlaying a dither (`dither`)](#overlaying-a-dither-dither) |
 | `expect` beside `ramp` and `wave` | [Checking values during a ramp or wave](#checking-values-during-a-ramp-or-wave) |
+| Asserting on CAN/J1939 messages and decoded signals (`codecs`, `expect_can`) | [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can) |
 | Using one scenario for several variants, requests or configurations | [Reusing a scenario](#reusing-a-scenario) |
 | Parameters, variants and skipped steps | [Variants and parameters](#variants-and-parameters) |
 | Comparing direct, template + case, and GUI-recorded scenarios | [Comparing the 3 ways to write a scenario](#comparing-the-3-ways-to-write-a-scenario) |
@@ -165,6 +166,7 @@ How the format grows:
 | `inputs` | No | Declarations per input (variable → `{ dither: <waveform> }`). Overlays a fine dither on the input from the start of the scenario. See [Overlaying a dither](#overlaying-a-dither-dither). |
 | `end_ms` | No | Optional virtual end time in milliseconds (`0` to `10^12`). When all steps pass, the scenario holds until `end_ms` before finishing. Must not be earlier than the static end of the steps. |
 | `faults` | No | Selective CAN communication fault rules (`network`, `participant`, optional `controller`, `direction`: `tx`/`rx`/`both`, `from_ms`, `until_ms`). Declaring `faults` in a scenario lets `check`, `run`, and `test` run fault injection without editing `simulation.yaml`. See [Selective CAN fault injection](simulation-config.md#selective-can-fault-injection-faults). |
+| `codecs` | No | List of CAN/J1939 signal codec files (`{ network, file, dbc_mode? }`) attached to configured CAN networks for `expect_can` steps. Combined with `networks[].codecs` from `simulation.yaml`. See [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can). |
 | `steps` | Yes | The list of steps (at least 1). They run in order from the top. |
 
 ### Step keys
@@ -179,6 +181,7 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `dither` | `dither: { <variable>: { <waveform>: { ... } }, ... }`, `dither: { <variable>: none }` | Changes the dither overlaid on the input from the step's time. `none` removes it. See [Overlaying a dither](#overlaying-a-dither-dither). |
 | `wait_until` | `wait_until: { <variable>: <condition>, ... }` | Waits until the condition holds. |
 | `expect` | `expect: { <variable>: <condition>, ... }` | Checks that the condition holds at the step's time. |
+| `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | Watches a CAN network for a matching J1939 or raw CAN message (and optional decoded signal expectations) within `within_ms`. See [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can). |
 | `template` | `template: <path>` | Expands the steps of a scenario template file (`vehicle_sil_scenario_template: 1`). See [Step templates](#step-templates-template-vehicle_sil_scenario_template). |
 
 | Key that goes with an action | Actions | Meaning |
@@ -188,12 +191,12 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `after_ms` | Any | The time of the step, in milliseconds (0 or more) after the end of the previous step. |
 | `params` | `template` | Arguments (`name: value`) passed to the template's declared `parameters`. |
 | `timeout_ms: <ms>` | `wait_until` (required) | If the condition does not hold within this time, the step fails. |
-| `within_ms: <ms>` | `expect` | The step passes if the condition holds at least once in `[T, T + within_ms]` (where `T` is this step's time). The scenario moves to the next step as soon as it holds. |
+| `within_ms: <ms>` | `expect`, `expect_can` (required) | For `expect`: passes if the condition holds at least once in `[T, T + within_ms]`. For `expect_can`: inclusive virtual-time window `[T, T + within_ms]` to wait for a matching CAN/J1939 message. The scenario moves to the next step as soon as the step passes. |
 | `hold_for_ms: <ms>` | `expect` | Checks that the condition holds in every sample of `[T, T + hold_for_ms]`, both ends included (see [Values that conditions see](#values-that-conditions-see)). |
 | `expect: { <variable>: <condition>, ... }` | `ramp`, `wave` | Checks that the condition holds all the time the value moves (from the step's time to its end). |
 | `undersampled: ok` | `wave`, `dither` | The check does not report the step's waveform even if it is finer than the ECU step. |
 
-A step with neither `at_ms` nor `after_ms` is the same as `after_ms: 0`. `at_ms` cannot follow a wait step (`wait_until`, or `expect` with `within_ms`) — `check` rejects it with `[scenario-time]`, so use `after_ms` instead (see [Timing](#timing)).
+A step with neither `at_ms` nor `after_ms` is the same as `after_ms: 0`. `at_ms` cannot follow a wait step (`wait_until`, `expect` with `within_ms`, or `expect_can`) — `check` rejects it with `[scenario-time]`, so use `after_ms` instead (see [Timing](#timing)).
 
 `within_ms` is measured from that step's start time `T`, checking `[T, T + within_ms]`. Consecutive steps without `at_ms` start at the end of the previous step (`after_ms: 0`), so their windows chain serially rather than starting from the same `T`:
 
@@ -285,16 +288,16 @@ The JSON Schema is [schema/scenario.schema.json](../schema/scenario.schema.json)
 
 ### Paths to other files
 
-`template: <path>` and `file` of `points` name another file with a relative path. The same rules apply to both. The root is the directory of the scenario file given to `--scenario`.
+`template: <path>`, `file` of `points`, and `file` of top-level `codecs` name another file with a relative path. The same rules apply to all three. The root is the directory of the scenario file given to `--scenario`.
 
 | Topic | Rule |
 |---|---|
-| Starting point | The directory of the file that has the step: the scenario file, or the template file for a step inside a template. |
+| Starting point | The directory of the file that has the step: the scenario file, or the template file for a step inside a template (top-level `codecs` always starts from the scenario file's directory). |
 | Separator | `/` between directories, on every OS. A path with `\` is an error. |
 | `..` | Allowed while the path stays inside the root. A step in `templates/check.yaml` can name `../traces/drive.csv`. In a file that is in the root itself (the scenario file, or a template next to it), every `..` leaves the root and is an error. |
 | Other errors | An absolute path (`/...`, `C:...`), an empty path, `//`, a trailing `/`, a path that names a directory, and a control character. |
-| Parameters | `file` of `points` can contain `${name}`; a `template` path cannot. |
-| Finding code | `scenario-template-file` for `template`, `scenario-points-file` for `points`. |
+| Parameters | `file` of `points` can contain `${name}`; `template` and `codecs[].file` paths cannot. |
+| Finding code | `scenario-template-file` for `template`, `scenario-points-file` for `points`, `scenario-codec-file` for `codecs`. |
 
 ## Timing
 
@@ -306,7 +309,7 @@ The time T of a step is `at_ms`, or the end of the previous step plus `after_ms`
 | `ramp` | T + the longest `over_ms` | Yes. |
 | `wave` | T + the duration of the longest waveform | Yes. |
 | `expect` with `hold_for_ms` | T + `hold_for_ms` | Yes. |
-| `wait_until`, `expect` with `within_ms` (wait steps) | P + time step, where P is the first controller step after the time t of the sample in which the condition held | Not until the run. |
+| `wait_until`, `expect` with `within_ms`, `expect_can` (wait steps) | P + time step, where P is the first controller step after the time t of the deciding sample or CAN/J1939 message (`observable_at`) | Not until the run. |
 
 The duration of a waveform is `for_ms`. For `pulse` it is `width_ms`, for `points` the time of the last point, and for `chatter` with `bounces` it is 2 × `bounces` × `interval_ms`.
 
@@ -340,8 +343,8 @@ When the top-level `end_ms` (an integer from `0` to `1000000000000`, `10^12`; `$
 
 When `end_ms` is present:
 
-- **Static lower-bound check**: `end_ms` must not be earlier than the earliest possible end of `steps` (wait steps `wait_until` and `expect` with `within_ms` contribute minimum length 0, and subsequent `after_ms` and timed steps accumulate over them). An earlier `end_ms` fails the check with `scenario-time`.
-- **Advancing after all steps pass**: once every step has passed (or been skipped), if `end_ms` has not been reached yet, the scenario keeps the simulation running until the controller step `P >= end_ms`. If a `wait_until` or `expect` with `within_ms` finishes later than `end_ms`, the scenario ends when that step (and any following steps) completes.
+- **Static lower-bound check**: `end_ms` must not be earlier than the earliest possible end of `steps` (wait steps `wait_until`, `expect` with `within_ms`, and `expect_can` contribute minimum length 0, and subsequent `after_ms` and timed steps accumulate over them). An earlier `end_ms` fails the check with `scenario-time`.
+- **Advancing after all steps pass**: once every step has passed (or been skipped), if `end_ms` has not been reached yet, the scenario keeps the simulation running until the controller step `P >= end_ms`. If a `wait_until`, `expect` with `within_ms`, or `expect_can` finishes later than `end_ms`, the scenario ends when that step (and any following steps) completes.
 - **Exact settlement at `end_ms == last.at_ms`**: when the last step is a write at `end_ms`, the launcher drains and settles pending writes whose target ECU step is at or before `end_ms` at `P = end_ms` without advancing an extra controller step. If a misaligned ECU applies the write at a step after `end_ms`, the scenario waits until that write is settled so it never deadlocks.
 - **Interaction with `dither`**: `dither` writes continue on each ECU step while holding up to `end_ms`, and stop strictly before `end_ms` (no unjudged `dither` write is emitted at `t >= end_ms`). If a `dither` write that belongs to no step fails after all steps have already passed (between the last step and `end_ms`), the scenario fails at the scenario level with `scenario-write` (`over_at_ms` is recorded, while the already-decided steps keep their `passed` or `skipped` status).
 - **Interaction with `stop_at_ms`**: if `stop_at_ms < end_ms`, the simulation stops at `stop_at_ms` and the scenario becomes `incomplete` (exit code 5) even if all steps already passed, because `end_ms` was not reached. If `stop_at_ms >= end_ms` (including `stop_at_ms == end_ms` when all steps completed), the scenario passes.
@@ -373,7 +376,7 @@ In a run with a scenario, every ECU whose values the scenario reads sends a samp
 - When a condition compares two variables (`{ variable: ... }`), both the left-hand and right-hand ECUs are read by the scenario (`--sample-every-step` under `samples: every_step`, and `watched: true` with a `sampled` series in `--timeline`). At each virtual timestamp, all samples arriving for that timestamp across all participants are latched together before conditions are evaluated, so the result does not depend on participant order in `simulation.yaml`. When the right-hand variable is an input driven by the scenario (including with `dither`), the comparison uses the `sampled` value reported by the ECU rather than the scheduled `written` value.
 - An `expect` at time 0 does not fail for lack of a sample: it looks at the sample of the ECU step that starts at 0 ms (`its sample of 0 ms`), which already shows the writes at time 0.
 - A missing sample fails a step at time 0 when a `ramp` without `from` or a `wave` without `around` moves a variable that the scenario has not written yet (`scenario-write`). Writes at time 0 are handed over before the first simulation step, so there is no sample yet to take the start value from (see [Writes](#writes)).
-- Scenarios judge participant variables rather than raw bus frames directly; to check CAN/J1939 frames from a scenario without sending on the bus, add a listen-only `Spy` participant (`vehicle_sil::spy::Spy`, see [Listen-only participants](j1939-guide.md#listen-only-participants)).
+- Variable conditions (`expect`, `wait_until`) judge participant variables; to assert directly on CAN/J1939 bus traffic and decoded signals, use `expect_can` (see [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can)). A listen-only `Spy` participant (`vehicle_sil::spy::Spy`, see [Listen-only participants](j1939-guide.md#listen-only-participants)) remains useful when custom stateful C++ bus logic is needed.
 
 ### How often the ECUs send their values (`samples`)
 
@@ -719,6 +722,120 @@ If a variable of the `expect` is absent in the configuration file (`absent: true
 | The check's note `scenario-step-skipped` | Has the form `the ramp runs; its expect is not checked (...)`. |
 | Counts | In the result lines of the check and the run (`1 expect not checked`), in `unchecked_expects` in JSON, and in the table of `vehicle_sil_launch test` (`1 expect was not checked`). |
 | Reason | In the human-readable output, `line <line> expect not checked: <reason>` below the table. In JSON, `expect_skipped` of the step. |
+
+## CAN and J1939 assertions (`codecs`, `expect_can`)
+
+`expect_can` watches a configured CAN network (`kind: can`) for a target J1939 or raw CAN message within `within_ms` and optionally asserts decoded signal values, states, or named special values using the same C++ runtime decoder (`vehicle_sil::can_codec`) used by the offline CLI and GUI `/can` view (see [j1939-codec.md](j1939-codec.md)).
+
+### Attaching codecs (`codecs`)
+
+To select messages by codec `message:` name or assert decoded signals in `expect:`, attach `.yaml` / `.yml`, `.json`, or `.dbc` codec files either:
+
+- on the CAN network in `simulation.yaml` via `networks[].codecs` (shared across all scenarios; see [CAN and J1939 codec definitions](simulation-config.md#can-and-j1939-codec-definitions-networkscodecs)), or
+- at the top level of the scenario file via `codecs:` (scenario-specific, resolved relative to the scenario file's directory without escaping it).
+
+Each entry of top-level `codecs:` is a mapping:
+
+| Key | Required | Value |
+|---|---|---|
+| `network` | Yes | Name of a CAN network (`kind: can`) declared in `simulation.yaml` |
+| `file` | Yes | Relative path to a `.yaml`, `.yml`, `.json`, or `.dbc` codec file inside the scenario directory (`${name}` is not allowed here) |
+| `dbc_mode` | No | For `.dbc` files: `auto` (default), `raw`, or `j1939` |
+
+Codecs from `simulation.yaml` (`networks[].codecs`) and scenario `codecs:` are registered together per network; conflicting message definitions on the same network fail `check --scenario` with `scenario-codec-conflict`. Header-only assertions (`j1939` with `pgn` or `raw` with `id`, without `message:` or `expect:`) need no codec file.
+
+### `expect_can` keys and selectors
+
+An `expect_can` step requires both `expect_can` and `within_ms` (positive integer ms of virtual time; `hold_for_ms` and `timeout_ms` are not allowed).
+
+| Key of `expect_can` | Required | Value |
+|---|---|---|
+| `network` | Yes | CAN network name declared in `simulation.yaml` |
+| `j1939` | Exactly one of `j1939` or `raw` | J1939 target selector: `message` (codec message name) and/or `pgn` (`0..0x3FFFF`; PDU1 PGNs with `PF < 0xF0` must have low byte `0`), plus optional `sa` (`0..0xFF`) and `da` (`0..0xFF`, valid only on PDU1 PGNs) |
+| `raw` | Exactly one of `j1939` or `raw` | Raw CAN target selector: `message` (codec message name) and/or `id` (`0..0x1FFFFFFF`; `id > 0x7FF` contradicts `extended: false`), plus optional `extended` (`true` or `false`). RTR frames never match |
+| `match` | Yes | Evaluation policy for matching target messages within `within_ms`: `first` or `any` |
+| `expect` | No | Non-empty mapping `<signal>: <expectation>` of decoded signal assertions (requires `j1939.message` or `raw.message`) |
+
+When both `message` and explicit header fields (`pgn`, `sa`, `da`, `id`, `extended`) are written, `check` verifies that they do not contradict the codec definition (`scenario-can-target`). Scalar fields of `expect_can` (including `network`, `match`, `message`, `pgn`, `sa`, `da`, `id`, `extended`, signal comparison operands, `tolerance`, `state`, `special`, and `within_ms`) accept `"${name}"` parameters.
+
+Each signal entry inside `expect:` takes one of four mutually exclusive forms:
+
+| Form | Syntax | What it checks |
+|---|---|---|
+| Scalar shorthand | `<number>` or `<enum_name>` | Same as `{ eq: <value> }`; requires decoded state `valid` |
+| Comparison operators | `{ eq, ne, ge, le, gt, lt, near, tolerance }` | All listed operators must hold on the decoded value (`tolerance >= 0` is required with `near` and disallowed without it); requires state `valid`. Pure enum signals allow `eq`/`ne` with valid enumerator names; numeric signals with `VAL_` enumerators allow numbers or enumerator names for `eq`/`ne`, and numbers for ordering/`near` |
+| Signal state | `{ state: valid \| not_available \| error \| out_of_range \| undefined \| special }` | Matches the decoded `SignalState` directly |
+| Named special value | `{ special: "<name>" }` | Matches a named special value declared on that signal in the codec |
+
+All signals listed in `expect:` must hold on the same candidate message.
+
+### Target selection vs. expectations: `match: first` (A) vs. `match: any` (B)
+
+Evaluation separates **target selection** from **expectation checking**:
+
+1. **Target selection** decides whether an observed bus message is a candidate for this step: matching `network`, `j1939`/`raw` kind, header filters (`pgn`/`sa`/`da` or `id`/`extended`), complete transfer status, and — when `message:` is given — matching the named codec definition (including any multiplex selector). Unrelated frames, incomplete or aborted J1939 transport transfers, and fragments whose multiplex selector cannot be read are **not** target messages: they are ignored and never trigger `match: first` or increment `matched_count`.
+2. **Expectation checking** runs only on selected target messages (checking payload length for the matched definition and every signal in `expect:`).
+
+Choose `match` based on whether the very first target message must already satisfy `expect:`:
+
+- **A — `match: first`**: the first target-matching message observed in `[from, until]` immediately decides the step. If its payload decodes and every signal in `expect:` holds (or `expect:` is omitted), the step passes; otherwise it fails immediately (`scenario-failed`) without waiting for later messages. Use `first` for command replies or one-shot events where a wrong initial response is itself a defect.
+- **B — `match: any`**: evaluates each target-matching message in `[from, until]` and passes as soon as any one satisfies `expect:`. Mismatching target messages do not immediately fail the step; only the most recent mismatch is kept (`O(1)` memory) and reported in `can_evidence` if the window expires at `until` without a satisfying message. Use `any` for periodic broadcasts (such as J1939 `EEC1`) transitioning toward a target value.
+- If no target-matching message arrives in `[from, until]`, both `first` and `any` fail at `until` with `scenario-failed` and `matched_count: 0`.
+
+```yaml
+vehicle_sil_scenario: 1
+name: j1939 engine speed and response
+codecs:
+  - network: J1939_CAN
+    file: codecs/j1939.yaml
+  - network: J1939_CAN
+    file: codecs/vehicle.dbc
+    dbc_mode: auto
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - expect_can:
+      network: J1939_CAN
+      j1939: { message: EEC1, pgn: 0xF004, sa: 0x00 }
+      match: any
+      expect:
+        EngineSpeed: { near: 1800, tolerance: 50 }
+        DriverDemandTorque: { state: not_available }
+    within_ms: 500
+  - expect_can:
+      network: J1939_CAN
+      j1939: { message: CmdReply, pgn: 0xEF00, sa: 0x00, da: 0x28 }
+      match: first
+      expect:
+        AckCode: Accepted
+        FaultStatus: { special: FaultActive }
+    within_ms: 200
+```
+
+Raw CAN assertions follow the same rules (including header-only existence checks without `message:` or `expect:`):
+
+```yaml
+steps:
+  - expect_can:
+      network: BodyCAN
+      raw: { message: DoorStatus, id: 0x210, extended: false }
+      match: first
+      expect:
+        DoorOpen: 1
+        BatteryVolt: { ge: 11.5, le: 14.5 }
+    within_ms: 100
+  - expect_can:
+      network: BodyCAN
+      raw: { id: 0x18FF5001, extended: true }
+      match: any
+    within_ms: 200
+```
+
+### Virtual-time window, J1939 TP completion, and `--record-can` parity
+
+- **Inclusive `[from, until]` window and arrival order**: an `expect_can` step starting at virtual time `T` watches the closed interval `[from, until]` (`from = T`, `until = T + within_ms`). At any timestamp `t`, watches starting at `from == t` open *before* CAN observations at `t` are evaluated, and watches expiring at `until == t` close *after* all CAN observations at `t` are evaluated. Multiple messages sharing the exact same virtual timestamp are evaluated individually in exact arrival order (never coalesced), so `match: first` sees the first one and `match: any` evaluates each in order.
+- **J1939 TP `started_at` vs. `observable_at`**: single-frame J1939 messages and raw CAN frames become observable at their frame timestamp (`started_at == at == observable_at`). Multi-frame J1939 Transport Protocol transfers (BAM and RTS/CTS) track both `started_at` (the `TP.CM` announcement time) and `observable_at` (the completion time: last `TP.DT` for BAM, or `TP.CM_EndOfMsgACK` `ack_at` for RTS/CTS). Window membership is tested against `observable_at`, so a TP transfer that starts before `from` (`started_at < from`) and completes inside `[from, until]` is observed at completion; incomplete, timed-out, or aborted transfers and unreadable-selector fragments are never decoded as physical values.
+- **`--record-can` ON/OFF parity and Trace row linking**: scenarios with `expect_can` activate the passive RX-only CAN observer automatically, so `--record-can` is **not** required. Verdicts, timestamps, `matched_count`, and decoded signal values are identical with `--record-can` ON or OFF. When `--record-can` is enabled alongside `--timeline`, `steps[].can_evidence` also populates `.canlog` frame sequence links (`seq` for `raw`, `first_seq` for `j1939`, plus `last_seq`) so you can jump straight to the deciding row in `vehicle_sil_control timeline j1939` / `timeline can` and the GUI `/can` Trace view (see [CAN and J1939 assertion evidence (`steps[].can_evidence`)](timeline.md#can-and-j1939-assertion-evidence-stepscan_evidence)).
 
 ## Reusing a scenario
 
@@ -1104,7 +1221,7 @@ All of them are errors.
 
 | `code` | Meaning |
 |---|---|
-| `scenario-failed` | An `expect` (including one beside `ramp` or `wave`) did not hold, or the participant of a variable it reads is not connected in this run. |
+| `scenario-failed` | An `expect` (including one beside `ramp` or `wave`) or `expect_can` did not hold, or the participant of a variable it reads is not connected in this run. |
 | `scenario-timeout` | A `wait_until` did not hold within `timeout_ms`. |
 | `scenario-write` | A write of `set`, `ramp`, `wave`, or `dither` was not applied (a `wave` tried to write a value out of range, or a `dither` write failed after all steps passed before `end_ms`, for example), or there is no start value for a `ramp` or no center value for a `wave`. |
 | `scenario-incomplete` | The simulation ended for another reason before the scenario was over. |
@@ -1174,9 +1291,18 @@ The check lists every error; it does not stop at the first one. The exit code is
 | `scenario-points-file` | Error | The CSV file of `points` (see [Reading points from a CSV file](#reading-points-from-a-csv-file)) is not under the scenario's directory, does not exist, cannot be read, is empty or is not UTF-8, a row has a different number of cells than there are columns, or there are too many rows. The `value` or `time` column does not exist or its name appears twice. |
 | `scenario-samples-unsupported` | Warning | The scenario reads the values of a participant whose executable does not say that it accepts `--sample-every-step` (no `sample-every-step` in the `features` of its `--describe`), so the run cannot ask it for a sample of every step. Not given for a participant without a description. See [How often the ECUs send their values](#how-often-the-ecus-send-their-values-samples). |
 | `scenario-samples-as-sent` | Note | The scenario has `samples: as_sent` and reads a value: it judges with the samples as each ECU sends them. |
-| `scenario-nothing-checked` | Warning | Every checking step (`expect`, `wait_until`, and `expect` beside `ramp` and `wave`) is skipped, so the scenario checks nothing. |
+| `scenario-nothing-checked` | Warning | Every checking step (`expect`, `expect_can`, `wait_until`, and `expect` beside `ramp` and `wave`) is skipped, so the scenario checks nothing. |
 | `scenario-same-time-order` | Warning | An `expect` or `wait_until` appears earlier in the file than a value-changing write (`set`, `ramp`, `wave`, `dither`) to the same variable at the same virtual time. The write is applied first, so the condition sees the written value, not the value before it (see [`expect` at the same time as `set`](#expect-at-the-same-time-as-set)). |
 | `scenario-step-skipped` | Note | The step uses a variable with `absent: true` or a variable of a participant that the variant disables, so it is skipped in the run. If only the `expect` beside a `ramp` or `wave` uses it, only that `expect` is skipped. |
+| `scenario-can-network` | Error | `codecs[].network` or `expect_can.network` names a non-CAN network (`lin` or `ethernet`) or a network not declared in `simulation.yaml`. |
+| `scenario-codec-file` | Error | A codec file referenced by `networks[].codecs` or scenario `codecs:` cannot be read, has an invalid path, or (in scenario `codecs:`) escapes the scenario root directory. |
+| `scenario-codec` | Error | A codec file has an unsupported extension (expected `.json`, `.yaml`, `.yml`, or `.dbc`), fails parsing, or fails codec document validation. |
+| `scenario-codec-conflict` | Error | Two codec files registered on the same CAN network define conflicting messages. |
+| `scenario-can-message` | Error | `expect_can.j1939.message` or `expect_can.raw.message` is not registered on that network, or is defined ambiguously across multiple codec files. |
+| `scenario-can-target` | Error | Invalid or contradictory `expect_can` target selector: a PDU1 PGN with a non-zero low byte, `da` on a PDU2 PGN, `raw.id > 0x7FF` with `extended: false`, a codec message kind mismatch (`j1939` vs. `raw`), or `pgn`/`sa`/`da`/`id`/`extended` contradicting the named codec message. |
+| `scenario-can-expect` | Error | `expect_can.expect` is written without naming a codec message (`j1939.message` or `raw.message`). |
+| `scenario-can-signal` | Error | A signal name in `expect_can.expect` does not exist in the named codec message. |
+| `scenario-can-value` | Error | Invalid signal expectation in `expect_can.expect`: ordering/`near` on a pure enum signal, unknown enumerator or `special` name, non-numeric operand or negative `tolerance`, invalid `state`, or combining mutually exclusive `state`, `special`, and comparison operators. |
 
 How the check judges a `dither`:
 
@@ -1217,6 +1343,7 @@ How to read them:
 | Run | One result line and the table of steps (line, optional `name` column when any step has one, step, result, and the virtual time at which the result was decided; `where` as `<file>:<line>` instead of `line` when any step comes from another file). |
 | Run (for each skipped step) | `line <line> skipped: <reason>`. |
 | Run (for each step whose `expect` beside it was skipped) | `line <line> expect not checked: <reason>`. |
+| Run (for each decided `expect_can` step) | `line <line> can evidence: <network> <kind> ...` (summarizing header, timestamps, `seq`/`first_seq` when `--record-can` is active, `matched`, and per-signal results). |
 | During the run (stderr) | One line each time the result of a step is decided. |
 
 - If steps are skipped, the check line gets ` (<n> skipped)`. If `expect`s beside steps are not checked, it gets ` (<n> expect not checked)`. When both apply, they are joined with `, `.
@@ -1286,7 +1413,7 @@ Static `inputs[]` and `lines[]` are in `check.scenario` (not duplicated here), a
 | `index` | The number of the step, from 1. |
 | `file` | Present only when the step is defined in another file (for example, a template): that file's path. |
 | `line` | The line in the scenario (or source) file. |
-| `kind` | One of `set`, `ramp`, `wave`, `dither`, `expect` and `wait_until`. |
+| `kind` | One of `set`, `ramp`, `wave`, `dither`, `expect`, `expect_can` and `wait_until`. |
 | `name` | Present only when the step has a `name:`. |
 | `text` | The text of the step. |
 | `status` | The result of the step (next table). |
@@ -1295,6 +1422,7 @@ Static `inputs[]` and `lines[]` are in `check.scenario` (not duplicated here), a
 | `end_ms` | The end time. |
 | `code`, `message` | Present when the step failed or was skipped (null otherwise). |
 | `expect_skipped` | Present only on a `ramp` or `wave` that ran with the `expect` beside it skipped: the reason it was skipped. |
+| `can_evidence` | Present only on a decided `expect_can` step (`passed` or `failed`): structured CAN/J1939 observation and decoded signal evidence (same object as `steps[].can_evidence` in [timeline.md](timeline.md#can-and-j1939-assertion-evidence-stepscan_evidence)). |
 | `call_stack` | Present only for steps expanded from templates: list of caller frames (`file`, `line`, `name`, `params`) from outermost to immediate caller. |
 | `failure` | Present only on a `failed` step in `run --json` (omitted on other statuses, not emitted in `scenario_step` events, and separate from `steps[].failed` in a `--timeline` file): self-contained structured failure detail `{ "at_ms", "code", "conditions", "writes" }`, populated even without `--timeline`. Each entry of `conditions[]` holds `variable`, `expected[]` (`{ "op", "value", "tolerance" }`, with `"value": null` and `"variable"` for variable-to-variable comparisons), `actual`, `sample_ms`, and optional `compared[]` (`{ "variable", "value", "sample_ms" }`). Each entry of `writes[]` holds `variable`, `at_ms`, `value`, `applied` (`true`, `false`, or `null`), and `reason` (string or `null`). |
 
@@ -1441,7 +1569,7 @@ The stdin commands (`--stdin-commands`: `stop`, pause, resume, step, `run_until`
 - `--scenario` cannot be combined with `--start-paused` (a usage error, also with `--control`). A scenario completes its writes for time 0 before the first simulation step, and then advances on its own.
 - `--stdin-commands` can be used (`stop`, pause, resume, step, `run_until`, speed). Pausing and stepping do not change the result of the scenario (see "Watching variables during a run (`--control`)" above).
 - A scenario can use only variables of ECUs that are in the configuration file, are not disabled, are built with `ecu_main` and run in virtual time.
-- Scenarios have no conditions that wait for frames directly, no expressions, no per-variant branching and no variable maps.
+- Scenarios have no expressions, no per-variant branching and no variable maps (for CAN/J1939 bus messages, use `expect_can`; LIN and Ethernet frames are not asserted directly in scenarios).
 
 ## Launcher feature names (`features`)
 

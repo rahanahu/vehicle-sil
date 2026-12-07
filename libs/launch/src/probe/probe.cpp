@@ -366,16 +366,16 @@ DescribeSource describe_by_running(std::chrono::milliseconds timeout, const std:
 }
 
 std::function<std::optional<std::string>(const std::string&, std::string&)>
-files_in_directory(const std::filesystem::path& directory, std::string_view file_kind)
+files_in_directory(const std::filesystem::path& directory, std::string_view file_kind, std::string_view base_label)
 {
-    return [directory,
-            kind = std::string(file_kind)](const std::string& name, std::string& problem) -> std::optional<std::string> {
+    return [directory, kind = std::string(file_kind),
+            base = std::string(base_label)](const std::string& name, std::string& problem) -> std::optional<std::string> {
         const std::filesystem::path path = directory / process::path_from_utf8(name);
         std::error_code ec;
         if (!std::filesystem::exists(path, ec))
         {
-            problem = "does not exist (looked for " + process::shown_path(path) +
-                      "): the path is from the scenario file's directory; check it";
+            problem = "does not exist (looked for " + process::shown_path(path) + "): the path is from " + base +
+                      "; check it";
             return std::nullopt;
         }
         if (!std::filesystem::is_regular_file(path, ec))

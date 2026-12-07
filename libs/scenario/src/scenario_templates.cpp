@@ -1071,6 +1071,10 @@ void Reader::walk_steps_ast(ryml::id_type steps_node, const StepAstVisitor& visi
                             : std::function<void(ryml::id_type)>{});
                 }
             }
+            else if (fieldKey == "expect_can" && tree().is_map(field))
+            {
+                walk_expect_can_ast(field, visitor);
+            }
             else if (visitor.on_value_node)
             {
                 visitor.on_value_node(field, /*allow_interpolation=*/false);

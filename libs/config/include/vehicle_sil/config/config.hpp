@@ -6,6 +6,7 @@
 // Internal; the file format is in docs/simulation-config.md.
 #pragma once
 
+#include "vehicle_sil/can_codec/dbc_parser.hpp"
 #include "vehicle_sil/control/variable_map.hpp"
 #include "vehicle_sil/ecu/describe.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
@@ -166,6 +167,16 @@ struct NetworkExternal
     friend bool operator==(const NetworkExternal&, const NetworkExternal&) = default;
 };
 
+/// One codec file attached to a CAN network in `simulation.yaml` (`networks[].codecs`).
+struct NetworkCodecConfig
+{
+    std::string file{};
+    can_codec::DbcMode dbc_mode = can_codec::DbcMode::Auto;
+    std::size_t line = 0;
+
+    friend bool operator==(const NetworkCodecConfig&, const NetworkCodecConfig&) = default;
+};
+
 struct NetworkConfig
 {
     std::string name;
@@ -175,6 +186,8 @@ struct NetworkConfig
     bool valid = true;
     /// Its "external" key; empty if it has none, or if the key is wrong (reported when reading).
     std::optional<NetworkExternal> external{};
+    /// Optional CAN/J1939 codec files attached to this CAN network (`codecs:`).
+    std::vector<NetworkCodecConfig> codecs{};
 };
 
 /// What a participant is for (its "role" key). The check reads it; running does not: a participant

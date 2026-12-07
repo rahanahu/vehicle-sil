@@ -1715,3 +1715,195 @@ TEST_CASE(test_json_emits_rerun_command_and_rerun_args_only_for_failed_runs)
               "        \"--dash 'cfg'=1.yaml\"\n"
               "      ]") != std::string::npos);
 }
+
+TEST_CASE(can_scenarios_support_case_filtering_and_unused_param_detection)
+{
+    const auto dir = fresh_dir("batch-can-case-param");
+    write(dir / "sim.yaml",
+          "vehicle_sil_simulation: 3\n"
+          "networks:\n"
+          "  - { name: CAN1, kind: can }\n"
+          "participants:\n"
+          "  - name: Engine\n"
+          "    command: [missing/engine]\n");
+    write(dir / "can_caseless.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "steps:\n"
+          "  - at_ms: 0\n"
+          "    within_ms: 50\n"
+          "    expect_can:\n"
+          "      network: CAN1\n"
+          "      j1939: { message: SpeedResp }\n"
+          "      match: first\n"
+          "      expect: { Speed: 1000 }\n");
+    write(dir / "var_cases.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "cases:\n"
+          "  nominal:\n"
+          "    params: { target: 100 }\n"
+          "steps:\n"
+          "  - set: { Engine.level: \"${target}\" }\n");
+    write(dir / "can_cases.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "cases:\n"
+          "  nominal:\n"
+          "    params: { target: 1000 }\n"
+          "  high:\n"
+          "    params: { target: 3000 }\n"
+          "steps:\n"
+          "  - at_ms: 0\n"
+          "    within_ms: 50\n"
+          "    expect_can:\n"
+          "      network: CAN1\n"
+          "      j1939: { message: SpeedResp }\n"
+          "      match: any\n"
+          "      expect: { Speed: { near: \"${target}\", tolerance: 5 } }\n");
+
+    // 1. --case nonexistent on a caseless CAN scenario must fail with usage error (rc=4).
+    {
+        TestOptions opts;
+        opts.scenarios = {{"can_caseless.yaml"}};
+        opts.cases = {"nonexistent"};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK(rep.usage);
+        CHECK(rep.runs.empty());
+        CHECK(!rep.findings.empty());
+        CHECK(rep.findings[0].message.find("the scenario has no cases") != std::string::npos);
+    }
+
+    // 2. --case nominal in a mixed suite (var_cases + can_caseless) must NOT falsely schedule can_caseless.
+    {
+        TestOptions opts;
+        opts.scenarios = {{"var_cases.yaml"}, {"can_caseless.yaml"}};
+        opts.cases = {"nominal"};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK(!rep.usage);
+        CHECK_EQ(rep.runs.size(), std::size_t{1});
+        CHECK(rep.runs[0].scenario == "var_cases.yaml");
+        CHECK(rep.runs[0].case_name == "nominal");
+    }
+
+    // 3. --param typo_unused=999 on a multi-case CAN scenario must fail with usage error (rc=4).
+    {
+        TestOptions opts;
+        opts.scenarios = {{"can_cases.yaml"}};
+        ParamValue bad;
+        bad.name = "typo_unused";
+        bad.text = "999";
+        bad.from_cli = true;
+        bad.source = ParamSource::CommandLine;
+        opts.request.intent.params.push_back(bad);
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK(rep.usage);
+        CHECK(rep.runs.empty());
+        CHECK(!rep.findings.empty());
+        CHECK(rep.findings[0].message.find("typo_unused") != std::string::npos);
+    }
+}
+
+TEST_CASE(test_file_reports_broken_network_codecs_even_when_scenario_is_not_for_variant)
+{
+    const auto dir = fresh_dir("batch-bad-network-codecs");
+    std::filesystem::create_directories(dir / "codecs");
+    write(dir / "codecs/broken.yaml", "not_a_codec: 123\n");
+    write(dir / "codecs/dup1.yaml",
+          "messages:\n"
+          "  - name: DupMsg\n"
+          "    pgn: 0xFF40\n"
+          "    length: 8\n"
+          "    signals:\n"
+          "      - { name: A, start_bit: 0, length: 8 }\n");
+    write(dir / "codecs/dup2.yaml",
+          "messages:\n"
+          "  - name: DupMsgOther\n"
+          "    pgn: 0xFF40\n"
+          "    length: 8\n"
+          "    signals:\n"
+          "      - { name: B, start_bit: 0, length: 8 }\n");
+    write(dir / "sim_variants_bad_codecs.yaml",
+          "vehicle_sil_simulation: 3\n"
+          "variants:\n"
+          "  fast: {}\n"
+          "  full: {}\n"
+          "networks:\n"
+          "  - name: CAN_MAIN\n"
+          "    kind: can\n"
+          "    codecs:\n"
+          "      - codecs/missing.yaml\n"
+          "      - codecs/broken.yaml\n"
+          "      - codecs/dup1.yaml\n"
+          "      - codecs/dup2.yaml\n"
+          "participants:\n"
+          "  - name: Logger\n"
+          "    command: [logger]\n"
+          "    describe: false\n");
+    write(dir / "sim_bad_codecs.yaml",
+          "vehicle_sil_simulation: 3\n"
+          "networks:\n"
+          "  - name: CAN_MAIN\n"
+          "    kind: can\n"
+          "    codecs:\n"
+          "      - codecs/missing.yaml\n"
+          "      - codecs/broken.yaml\n"
+          "      - codecs/dup1.yaml\n"
+          "      - codecs/dup2.yaml\n"
+          "participants:\n"
+          "  - name: Logger\n"
+          "    command: [logger]\n"
+          "    describe: false\n");
+    write(dir / "only_full.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "only: [full]\n"
+          "steps:\n"
+          "  - at_ms: 0\n"
+          "    within_ms: 50\n"
+          "    expect_can:\n"
+          "      network: CAN_MAIN\n"
+          "      j1939: { pgn: 0xFF10 }\n"
+          "      match: first\n");
+    write(dir / "plain.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "steps:\n"
+          "  - at_ms: 0\n"
+          "    within_ms: 50\n"
+          "    expect_can:\n"
+          "      network: CAN_MAIN\n"
+          "      j1939: { pgn: 0xFF10 }\n"
+          "      match: first\n");
+
+    const auto has_code = [](const std::vector<Finding>& findings, std::string_view code) {
+        return std::any_of(findings.begin(), findings.end(),
+                           [code](const Finding& f) { return f.code == code; });
+    };
+
+    // 1. Variants config + scenario excluded by `only: [full]` under `--variant fast`:
+    //    must FAIL (exit 1, NOT skipped / exit 0) and surface all 3 network codec errors.
+    {
+        TestOptions opts;
+        opts.variants = {"fast"};
+        opts.scenarios = {{"only_full.yaml"}};
+        const TestReport rep = test_in(dir, "sim_variants_bad_codecs.yaml", opts);
+        CHECK(rep.result() == TestResult::Failed);
+        CHECK_EQ(rep.exit_code(), 1);
+        CHECK_EQ(rep.runs.size(), std::size_t{1});
+        CHECK(rep.runs[0].result == TestRunResult::Failed);
+        CHECK(rep.runs[0].run.has_value());
+        const auto& findings = rep.runs[0].run->check.findings;
+        CHECK(has_code(findings, "scenario-codec-file"));
+        CHECK(has_code(findings, "scenario-codec"));
+        CHECK(has_code(findings, "scenario-codec-conflict"));
+    }
+
+    // 2. Non-variant config with broken networks[].codecs fails early via file_only (exit 4).
+    {
+        TestOptions opts;
+        opts.scenarios = {{"plain.yaml"}};
+        const TestReport rep = test_in(dir, "sim_bad_codecs.yaml", opts);
+        CHECK(rep.result() == TestResult::Usage);
+        CHECK_EQ(rep.exit_code(), 4);
+        CHECK(rep.runs.empty());
+        CHECK(has_code(rep.findings, "scenario-codec-file"));
+        CHECK(has_code(rep.findings, "scenario-codec"));
+        CHECK(has_code(rep.findings, "scenario-codec-conflict"));
+    }
+}

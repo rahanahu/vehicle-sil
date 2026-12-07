@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <utility>
 
 namespace vehicle_sil::launch {
@@ -232,6 +233,151 @@ std::string sim_millis_text(SimTime t)
     return config::detail::millis_text(to_ns(t));
 }
 
+std::string hex_u32(std::uint32_t value, int width)
+{
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%0*X", width, static_cast<unsigned>(value));
+    return buf;
+}
+
+std::string format_can_evidence_text(const scenario::CanEvidence& ev)
+{
+    std::string out = ev.network + " " + std::string(can_codec::to_string(ev.kind));
+    if (!ev.message.empty())
+    {
+        out += " " + ev.message;
+    }
+    if (ev.kind == can_codec::MatchKind::Raw && ev.can_id)
+    {
+        out += " (ID " + hex_u32(*ev.can_id, ev.extended.value_or(false) ? 8 : 3) +
+               (ev.extended.value_or(false) ? " ext" : " std") + ")";
+    }
+    else if (ev.kind == can_codec::MatchKind::J1939 && ev.pgn)
+    {
+        out += " (PGN " + hex_u32(*ev.pgn, 5);
+        if (ev.sa)
+        {
+            out += ", SA " + hex_u32(*ev.sa, 2);
+        }
+        if (ev.da)
+        {
+            out += ", DA " + hex_u32(*ev.da, 2);
+        }
+        out += ")";
+    }
+    if (ev.at)
+    {
+        out += " at " + sim_millis_text(*ev.at) + " ms";
+    }
+    if (ev.started_at && (!ev.at || *ev.started_at != *ev.at))
+    {
+        out += " (started " + sim_millis_text(*ev.started_at) + " ms)";
+    }
+    if (ev.ack_at)
+    {
+        out += " (ack " + sim_millis_text(*ev.ack_at) + " ms)";
+    }
+    if (ev.seq)
+    {
+        out += (ev.kind == can_codec::MatchKind::Raw ? " seq=" : " first_seq=") + std::to_string(*ev.seq);
+    }
+    out += " [matched=" + std::to_string(ev.matched_count) + "]";
+    if (!ev.signals.empty())
+    {
+        out += ": ";
+        for (std::size_t i = 0; i < ev.signals.size(); ++i)
+        {
+            const auto& s = ev.signals[i];
+            if (i > 0)
+            {
+                out += "; ";
+            }
+            out += s.name + "=" + s.actual + (s.matched ? " (ok)" : " (expected " + s.expected + ")");
+        }
+    }
+    return out;
+}
+
+void write_can_evidence_json(vehicle_sil::json::JsonWriter& w, const scenario::CanEvidence& ev)
+{
+    const auto time = [&w](std::string_view key, const std::optional<SimTime>& t) {
+        w.real(key, t ? std::optional<double>(static_cast<double>(to_ns(*t)) /
+                                              static_cast<double>(config::detail::kNanosPerMilli))
+                      : std::nullopt);
+    };
+    w.begin_object("can_evidence");
+    w.string("network", ev.network);
+    w.string("kind", can_codec::to_string(ev.kind));
+    if (!ev.message.empty())
+    {
+        w.string("message", ev.message);
+    }
+    if (ev.kind == can_codec::MatchKind::Raw)
+    {
+        if (ev.can_id)
+        {
+            w.integer("can_id", static_cast<std::int64_t>(*ev.can_id));
+        }
+        if (ev.extended)
+        {
+            w.boolean("extended", *ev.extended);
+        }
+    }
+    else
+    {
+        if (ev.pgn)
+        {
+            w.integer("pgn", static_cast<std::int64_t>(*ev.pgn));
+        }
+        if (ev.sa)
+        {
+            w.integer("sa", static_cast<std::int64_t>(*ev.sa));
+        }
+        if (ev.da)
+        {
+            w.integer("da", static_cast<std::int64_t>(*ev.da));
+        }
+    }
+    if (ev.at)
+    {
+        time("at_ms", ev.at);
+    }
+    if (ev.started_at)
+    {
+        time("started_at_ms", ev.started_at);
+    }
+    if (ev.observable_at)
+    {
+        time("observable_at_ms", ev.observable_at);
+    }
+    if (ev.ack_at)
+    {
+        time("ack_at_ms", ev.ack_at);
+    }
+    if (ev.seq)
+    {
+        w.unsigned_integer(ev.kind == can_codec::MatchKind::Raw ? "seq" : "first_seq", *ev.seq);
+    }
+    if (ev.last_seq && ev.kind != can_codec::MatchKind::Raw)
+    {
+        w.unsigned_integer("last_seq", *ev.last_seq);
+    }
+    w.unsigned_integer("matched_count", ev.matched_count);
+    w.begin_array("signals");
+    for (const scenario::CanSignalEvidence& sig : ev.signals)
+    {
+        w.begin_object();
+        w.string("name", sig.name);
+        w.string("expected", sig.expected);
+        w.string("actual", sig.actual);
+        w.string("state", sig.state);
+        w.boolean("matched", sig.matched);
+        w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+}
+
 } // namespace
 
 std::string detail::traffic_text(const runner::RunTraffic& traffic)
@@ -405,6 +551,10 @@ std::string detail::scenario_text(const scenario::ScenarioRun& scenario)
         {
             out += where + " expect not checked: " + step.expect_skipped + "\n";
             add_call_stack(step.call_stack);
+        }
+        if (step.can_evidence)
+        {
+            out += where + " can evidence: " + format_can_evidence_text(*step.can_evidence) + "\n";
         }
     }
     return out;
@@ -843,6 +993,10 @@ void detail::write_scenario_step_members(vehicle_sil::json::JsonWriter& w, const
     {
         // Only when there is one: the steps of a scenario without it are as they were.
         w.string("expect_skipped", step.expect_skipped);
+    }
+    if (step.can_evidence)
+    {
+        write_can_evidence_json(w, *step.can_evidence);
     }
     detail::write_call_stack_json(w, "call_stack", step.call_stack);
 }
