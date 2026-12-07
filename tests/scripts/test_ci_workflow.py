@@ -559,6 +559,13 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
         )
         self.assertIn(".python-version", py_step["run"])
         self.assertIn("--skip-lowest --only schema,template", py_step["run"])
+        self.assertIn("--require-can-log", py_step["run"])
+        c_abi_step = next(s for s in python_job["steps"] if s.get("name") == "Build standalone CAN log C ABI")
+        self.assertIn("cmake -S libs/can_log -B build/can-log-c", c_abi_step["run"])
+
+        draft_step = next(s for s in RELEASE_WORKFLOW["jobs"]["draft"]["steps"] if s.get("name") == "Draft release")
+        self.assertIn("GITHUB_REPOSITORY", draft_step["run"])
+        self.assertIn("https://github.com/{repo}/{kind}/{tag}/{target}", draft_step["run"])
 
         for job_name in ("linux", "windows"):
             step = next(s for s in JOBS[job_name]["steps"] if s.get("name") == "Configure, build and test")

@@ -191,12 +191,13 @@ MSYS2 を入れずにスタンドアロン UCRT64 MinGW-w64 GCC・CMake・Ninja�
 | `vehicle_sil_ethernet_bridge` | Ethernet のブリッジです（[ethernet-bridge.md](ethernet-bridge.md)）。`vehicle_sil_launch` の隣にあり、`vehicle_sil_launch run --connect` がそこで見つけます。`npcap`（Windows）と `pcap`（Linux）のバックエンドには Npcap か libpcap が要ります。アーカイブには入っていないので、自分でインストールします。 |
 | `vehicle_sil_socketcan_bridge`（Linux のアーカイブだけ） | SocketCAN のブリッジです（[socketcan-bridge.md](socketcan-bridge.md)）。この PC の CAN アダプターか `vcan0` につなぎます。特権は要りません。`vehicle_sil_launch run --connect CAN=can0` で起動します。 |
 | GUI サーバーと画面 | — |
-| Control API の Python クライアント | gRPC のスタブつきです。 |
+| Control API の Python クライアント | gRPC のスタブと、オフラインの `.canlog` クエリや `--codec` デコード用の `python/vehicle_sil_control/_native/`（Linux は `libvehicle_sil_can_log_c.so`、Windows は `vehicle_sil_can_log_c.dll`）を含みます。 |
 | GUI のクライアントのライブラリ | 1 つの ES モジュールと、型つきの npm のパッケージです。 |
 | 自分の画面のテンプレート（`gui_starter/`） | `vehicle-sil-gui --web gui_starter simulation.yaml` で使います。 |
-| ダッシュボードの JSON Schema | — |
+| JSON Schema（`schema/`、9 ファイル） | `simulation.schema.json`、`scenario.schema.json`、`scenario-template.schema.json`、`codec.schema.json`、`run-request.schema.json`、`dashboard.schema.json`、`project.schema.json`、`timeline.schema.json`、`control-metrics.schema.json`。 |
+| GUI サーバー API 契約（`protocol/`） | オフラインの `openapi.yaml` と `protocol/schemas/` 配下の Draft 2020-12 JSON Schema（`ws-server`、`ws-client`、`ws-command-event`、`cli-json`）。 |
 | 利用者向け公式エージェントスキル（`skills/`） | AI コーディングエージェント向けの `vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`（[ai-workflow.md](ai-workflow.md)）。 |
-| ライセンスの表示 | — |
+| ライセンスの表示 | `LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/`。 |
 
 Vector XL の CAN のブリッジはアーカイブに入っていません。Vector の XL Driver Library がないとビルドできないためです（[bridges.md](bridges.md) の「ビルド」）。
 

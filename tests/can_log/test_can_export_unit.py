@@ -969,7 +969,12 @@ class CliStdlibAndExampleTest(unittest.TestCase):
                 self.assertEqual(buf.getvalue(), "", f"stream must stay empty for {bad_kwargs}")
 
             # CLI: -o - emits 0 stdout bytes; impossible filter + invalid bound fails with rc=1 and no file created
-            for extra in (["--before-seq", "0"], ["--from-ms", "1e20"], ["--to-ms", "-1e20"]):
+            for idx, extra in enumerate((
+                ["--before-seq", "0"],
+                ["--from-ms", "1e20"],
+                ["--to-ms", "-1e20"],
+                ["--to-ms=-1e20"],
+            )):
                 proc_std = _run_python_s(
                     "-m", "vehicle_sil_control", "timeline", "export", str(p),
                     "--format", "asc", "-o", "-", *extra,
@@ -977,7 +982,7 @@ class CliStdlibAndExampleTest(unittest.TestCase):
                 self.assertEqual(proc_std.returncode, 1, (extra, proc_std.stderr))
                 self.assertEqual(proc_std.stdout, "", f"stdout must be empty for {extra}: {proc_std.stdout!r}")
 
-                out_file = tmp_dir / f"no_file_{extra[0].lstrip('-')}.asc"
+                out_file = tmp_dir / f"no_file_{idx}.asc"
                 proc_imp = _run_python_s(
                     "-m", "vehicle_sil_control", "timeline", "export", str(p),
                     "--format", "asc", "-o", str(out_file), "--network", "NOPE", *extra,
@@ -1110,6 +1115,52 @@ class CliStdlibAndExampleTest(unittest.TestCase):
             self.assertEqual(lines[2], "time_us\tbus\tseq\tcan_id\textended\trtr\tdlc\tpayload_hex")
             self.assertEqual(lines[3], "20000\tCAN1\t2\t0x200\t0\t0\t2\tAABB")
             self.assertEqual(lines[4], "30000\tCAN1\t4\t0x202\t0\t0\t2\tCCDD")
+
+    def test_cli_negative_scientific_notation_across_subcommands(self) -> None:
+        from vehicle_sil_control.__main__ import _build_parser
+
+        parser = _build_parser()
+        for argv in (
+            ["timeline", "export", "run.canlog", "--format", "asc", "-o", "-", "--from-ms", "-1e-5"],
+            ["timeline", "export", "run.canlog", "--format", "asc", "-o", "-", "--from-ms=-1e-5"],
+            ["timeline", "export", "run.canlog", "--format", "asc", "-o", "-", "--to-ms", "-1e20"],
+            ["timeline", "export", "run.canlog", "--format", "asc", "-o", "-", "--to-ms=-1e20"],
+            ["timeline", "can", "run.canlog", "--from-ms", "-1e-5", "--to-ms", "-1e-6"],
+            ["timeline", "j1939", "run.canlog", "--from-ms", "-1e-5", "--to-ms", "-1e-6"],
+            ["timeline", "window", "run.timeline.json", "--from-ms", "-1e-5", "--to-ms", "-1e-6"],
+            ["timeline", "stats", "run.timeline.json", "--from-ms", "-1e-5", "--to-ms", "-1e-6"],
+            ["timeline", "events", "run.timeline.json", "--from-ms", "-1e-5", "--to-ms", "-1e-6"],
+            ["can", "--from-ms", "-1e-5", "--to-ms", "-1e-6"],
+            ["j1939", "--from-ms", "-1e-5", "--to-ms", "-1e-6"],
+        ):
+            ns = parser.parse_args(argv)
+            self.assertTrue((ns.from_ms is not None and ns.from_ms < 0.0) or (ns.to_ms is not None and ns.to_ms < 0.0), argv)
+
+        chunks = [[_RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x0CF00400, extended=True, data=b"\x11" * 8)]]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            canlog_path = tmp_dir / "sci.timeline.canlog"
+            tl_path = tmp_dir / "sci.timeline.json"
+            write_test_canlog(canlog_path, ["J1939_CAN"], chunks)
+            tl_path.write_text(
+                json.dumps(_minimal_timeline(can_log=_can_log_contract_for(canlog_path))),
+                encoding="utf-8",
+            )
+            for idx, extra in enumerate((["--from-ms", "-1e-5"], ["--from-ms=-1e-5"])):
+                out_asc = tmp_dir / f"sci_{idx}.asc"
+                proc = _run_python_s(
+                    "-m", "vehicle_sil_control", "timeline", "export", str(tl_path),
+                    "--format", "asc", "-o", str(out_asc), *extra, "--json",
+                )
+                self.assertEqual(proc.returncode, 0, (extra, proc.stderr))
+                rep = json.loads(proc.stdout)
+                self.assertEqual(rep["execution"]["written_frames"], 1)
+            for subcmd in ("can", "j1939", "window", "stats", "events"):
+                proc = _run_python_s(
+                    "-m", "vehicle_sil_control", "timeline", subcmd, str(tl_path),
+                    "--from-ms", "-1e-5", "--json",
+                )
+                self.assertEqual(proc.returncode, 0, (subcmd, proc.stderr))
 
     def test_in_memory_stream_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

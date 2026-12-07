@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from typing import Any, Sequence
 
@@ -533,8 +534,22 @@ def _add_json_flag(parser: argparse.ArgumentParser) -> None:
     )
 
 
+class _CompatArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser matching Python 3.14's negative-number matching on Python 3.11-3.13.
+
+    Python 3.11-3.13's default ``_negative_number_matcher`` only matches plain decimal
+    numbers and rejects negative scientific notation (e.g. ``--to-ms -1e20`` or
+    ``--from-ms -1e-5``) as an expected argument error.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if sys.version_info < (3, 14):
+            self._negative_number_matcher = re.compile(r"-\.?\d")
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _CompatArgumentParser(
         prog="python -m vehicle_sil_control",
         description="vehicle-sil Control API and timeline command line",
     )

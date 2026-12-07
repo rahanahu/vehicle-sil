@@ -15,7 +15,7 @@
 
 ## 形式の識別子とバージョン
 
-所有するすべての YAML ファイルは、ルートに形式バージョンを引用符なしの厳密な整数で記述する必要があります（`1.0`、`"1"`、`true` は `yaml-format-version` で拒否されます）。旧版ヘッダーや無印の Codec YAML は、`tools/yaml_migrate_check.py` による確認を案内してエラーになります。
+所有するすべての YAML ファイルは、ルートに形式バージョンを引用符なしの厳密な整数で記述する必要があります（`1.0`、`"1"`、`true` は、`simulation` / `scenario` / `scenario_template` では `format-version`、`dashboard` / `project` / `codec` では `yaml-format-version` で拒否されます）。旧版ヘッダーや無印の Codec YAML は、`tools/yaml_migrate_check.py` による確認を案内してエラーになります。
 
 | 所有 YAML ファイル | 必須ルートヘッダー | スキーマ | リファレンス |
 |---|---|---|---|
@@ -102,7 +102,7 @@ messages:
 - **キーの重複**: 同一マッピング内の重複キーは、引用やエスケープを復号した文字列で比較し、`yaml-duplicate-key` として初出位置と重複位置の両方を報告して拒否します。
 - **禁止される YAML 構文**: アンカー（`&name`）、エイリアス（`*name`）、マージキー（`<<`）、明示タグ（`!tag`、`!!str`、`!!int`）、および複雑キー（フローコレクション内の無引用の先頭 `?`・`:`・単独 `-`）は拒否されます。
 - **文字コードと文字制限**: UTF-8（先頭 BOM は最大 1 つ、改行は `LF` または `CRLF`、単独 `CR` と `NUL` バイトは拒否）。インデント・区切りに生タブは使わずスペースを使います（文字列データのタブは二重引用内の `\t`）。生の `NEL`（`U+0085`）、`LS`（`U+2028`）、`PS`（`U+2029`）、単独の UTF-16 サロゲート、二重引用内のアクティブな `\x80`..`\xFF` エスケープは拒否されるため、直接 UTF-8 文字を書くか `\uXXXX` / `\UXXXXXXXX` を使ってください。
-- **診断**: エラーはファイル名、1 始まりの行と Unicode スカラー列、フィールドパス、原文トークン、エラーコード（`yaml-syntax`、`yaml-version`、`yaml-limit`、`yaml-number-spelling`、`yaml-number-range`、`yaml-duplicate-key`、`yaml-type`、`yaml-format-version`）を返します。JSON Schema と `yaml-language-server` は構造・キー・JSON Schema の型と範囲を検査し、`010` や整数欄の `1.0`、64 bit 厳密範囲、`yaml-duplicate-key` などの原文規則は `vehicle-sil` の各ツールが検査します。
+- **診断**: エラーはファイル名、1 始まりの行と Unicode スカラー列、フィールドパス、原文トークン、エラーコード（`yaml-syntax`、`yaml-version`、`yaml-limit`、`yaml-number-spelling`、`yaml-number-range`、`yaml-duplicate-key`、`yaml-type`、`simulation` / `scenario` / `scenario_template` の `format-version`、または `dashboard` / `project` / `codec` の `yaml-format-version`）を返します。JSON Schema と `yaml-language-server` は構造・キー・JSON Schema の型と範囲を検査し、`010` や整数欄の `1.0`、64 bit 厳密範囲、`yaml-duplicate-key` などの原文規則は `vehicle-sil` の各ツールが検査します。
 
 ## 既存 YAML ファイルの移行手順
 

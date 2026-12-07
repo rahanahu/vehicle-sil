@@ -425,6 +425,91 @@ def verify_command(args: argparse.Namespace) -> int:
                 )
         finally:
             shutil.rmtree(fault_dir, ignore_errors=True)
+        # 0.10.0 expect_can scenarios with YAML and DBC codecs on the template's J1939_CAN (PGN 0xFF10).
+        can_expect_dir = project / "scenarios_can_expect"
+        can_expect_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            codecs_dir = can_expect_dir / "codecs"
+            codecs_dir.mkdir(parents=True, exist_ok=True)
+            (codecs_dir / "engine.yaml").write_text(
+                "vehicle_sil_codec: 1\n"
+                "namespace: verify\n"
+                "messages:\n"
+                "  - name: EngineSpeed\n"
+                "    proprietary_b: 0x10\n"
+                "    length: 2\n"
+                "    signals:\n"
+                "      - { name: speed, start_bit: 0, length: 16, unit: rpm }\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            # 29-bit extended CAN ID in DBC: 0x80000000 | 0x18FF1000 = 2566852608 (PGN 0xFF10, SA 0x00).
+            (codecs_dir / "engine.dbc").write_text(
+                'VERSION ""\n'
+                "BO_ 2566852608 EngineSpeedDbc: 2 Engine\n"
+                ' SG_ rpm : 0|16@1+ (1,0) [0|65535] "rpm" Dashboard\n'
+                'BA_ "VFrameFormat" BO_ 2566852608 3;\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            for label, codec_entry, msg_name, sig_name in (
+                ("yaml", {"network": "J1939_CAN", "file": "codecs/engine.yaml"}, "EngineSpeed", "speed"),
+                ("dbc", {"network": "J1939_CAN", "file": "codecs/engine.dbc", "dbc_mode": "j1939"}, "EngineSpeedDbc", "rpm"),
+            ):
+                scen_path = can_expect_dir / f"expect_{label}.yaml"
+                tl_path = can_expect_dir / f"expect_{label}.timeline.json"
+                codec_lines = "\n".join(f"    {k}: {v}" if k != "network" else f"  - {k}: {v}" for k, v in codec_entry.items())
+                scen_path.write_text(
+                    "vehicle_sil_scenario: 2\n"
+                    f"name: expect_can {label} codec check\n"
+                    "codecs:\n"
+                    f"{codec_lines}\n"
+                    "steps:\n"
+                    "  - at_ms: 0\n"
+                    "    set: { Engine.engine.throttle: 50 }\n"
+                    "  - expect_can:\n"
+                    "      network: J1939_CAN\n"
+                    f"      j1939: {{ message: {msg_name}, pgn: 0xFF10, sa: 0x00 }}\n"
+                    "      match: any\n"
+                    f"      expect: {{ {sig_name}: {{ ge: 1700 }} }}\n"
+                    "    within_ms: 500\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                p_check = s.run(
+                    [launch, "check", "--json", "simulation.yaml", "--scenario", str(scen_path)],
+                    cwd=project, check=False, capture=True, timeout=300,
+                )
+                try:
+                    checked = json.loads(p_check.stdout)
+                except json.JSONDecodeError:
+                    raise StepFailed(
+                        f"check --scenario expect_{label}.yaml wrote no JSON (exit code {p_check.returncode}): "
+                        f"{p_check.stdout[:300]!r}"
+                    ) from None
+                check_errors = [
+                    f"{f.get('code')}: {f.get('message')}"
+                    for f in checked.get("findings", [])
+                    if f.get("severity") == "error"
+                ]
+                if p_check.returncode != 0 or check_errors:
+                    raise StepFailed(
+                        f"check --scenario expect_{label}.yaml failed (exit {p_check.returncode}): "
+                        + "; ".join(check_errors)[:600]
+                    )
+                s.run(
+                    [launch, "run", "--speed", "max", "simulation.yaml", "--scenario", str(scen_path),
+                     "--timeline", str(tl_path), "--record-can"],
+                    cwd=project, timeout=300,
+                )
+                tl = json.loads(tl_path.read_text(encoding="utf-8"))
+                ev = (tl.get("steps") or [{}])[-1].get("can_evidence") or {}
+                if ev.get("matched_count", 0) < 1 or ev.get("first_seq", 0) < 1:
+                    raise StepFailed(
+                        f"expect_can {label} timeline missing can_evidence seq/matched_count: {ev!r}"
+                    )
+        finally:
+            shutil.rmtree(can_expect_dir, ignore_errors=True)
 
     def connect(s: Step) -> None:
         # check --connect on the template with an Ethernet network added: the launcher finds the bridge next to it
@@ -485,13 +570,58 @@ def verify_command(args: argparse.Namespace) -> int:
             minimal_env = dict(os.environ, PATH=common.minimal_path(), PYTHONPATH=str(tools / "python"))
             minimal_env.pop("VEHICLE_SIL_CAN_LOG_LIB", None)
             expected_native = tools / "python" / "vehicle_sil_control" / "_native" / common.can_log_c_lib()
+            dbc_path = native_dir / "engine.dbc"
+            dbc_path.write_text(
+                'VERSION ""\n'
+                "BO_ 2566852608 EngineSpeedDbc: 2 Engine\n"
+                ' SG_ rpm : 0|16@1+ (1,0) [0|65535] "rpm" Dashboard\n'
+                'BA_ "VFrameFormat" BO_ 2566852608 3;\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            p_j1939 = s.run(
+                [sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "j1939",
+                 str(native_tl), "--pgn", "0xFF10", "--json"],
+                cwd=project, env=minimal_env, capture=True, timeout=60,
+            )
+            j1939_items = json.loads(p_j1939.stdout).get("items") or []
+            if not j1939_items:
+                raise StepFailed(f"timeline j1939 returned no PGN 0xFF10 items: {p_j1939.stdout[:300]!r}")
+            first_seq = int(j1939_items[0]["first_seq"])
+            p_detail = s.run(
+                [sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "j1939",
+                 str(native_tl), "--detail", str(first_seq), "--codec", f"J1939_CAN={dbc_path}",
+                 "--dbc-mode", "j1939", "--json"],
+                cwd=project, env=minimal_env, capture=True, timeout=60,
+            )
+            detail_json = json.loads(p_detail.stdout)
+            if (detail_json.get("message") or {}).get("first_seq") != first_seq or not detail_json.get("frames"):
+                raise StepFailed(f"timeline j1939 --detail {first_seq} missing message/frames: {detail_json!r}")
+            decoded_sigs = (detail_json.get("decoded") or {}).get("signals") or []
+            if (detail_json.get("decoded") or {}).get("status") != "decoded" or not any(
+                sig.get("name") == "rpm" for sig in decoded_sigs
+            ):
+                raise StepFailed(f"timeline j1939 --detail --codec did not decode rpm: {detail_json!r}")
+            export_asc = native_dir / "throttle.asc"
+            p_export = s.run(
+                [sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "export",
+                 str(native_tl), "--format", "asc", "-o", str(export_asc), "--json"],
+                cwd=project, env=minimal_env, capture=True, timeout=60,
+            )
+            export_json = json.loads(p_export.stdout)
+            if (export_json.get("execution") or {}).get("written_frames", 0) < 1 or not export_asc.is_file():
+                raise StepFailed(f"timeline export --format asc failed: {export_json!r}")
+            asc_text = export_asc.read_text(encoding="utf-8")
+            if not asc_text.startswith("date ") or "End TriggerBlock" not in asc_text:
+                raise StepFailed(f"timeline export --format asc wrote invalid ASC content: {asc_text[:200]!r}")
             s.run(
                 [sys.executable, "-S", "-P", "-c",
                  "import pathlib, sys; "
-                 "from vehicle_sil_control import Timeline; "
+                 "from vehicle_sil_control import Timeline, CanCodecRegistry; "
                  "from vehicle_sil_control.can_log import CanLogReader, can_log_path_for, diff_can_logs; "
                  "tl_path = pathlib.Path(sys.argv[1]); "
                  "exp_lib = pathlib.Path(sys.argv[2]).resolve(); "
+                 "dbc_path = pathlib.Path(sys.argv[3]); "
                  "cl_path = can_log_path_for(tl_path); "
                  "assert cl_path.is_file(), f'missing {cl_path}'; "
                  "r = CanLogReader(cl_path); "
@@ -519,12 +649,20 @@ def verify_command(args: argparse.Namespace) -> int:
                  "assert sum(b['count'] for b in tl.can_buckets(bucket_count=4)['buckets']) == retained; "
                  "assert len(tl.can_latest()['entries']) == len(lat['entries']); "
                  "assert tl.diff(tl)['identical'] is True; "
+                 "reg = CanCodecRegistry(); "
+                 "reg.register_dbc('J1939_CAN', dbc_path, mode='j1939'); "
+                 "j_msgs = tl.can_j1939_messages(pgn=0xFF10); "
+                 "assert len(j_msgs['items']) >= 1, j_msgs; "
+                 "j_det = tl.can_j1939_message_detail(j_msgs['items'][0]['first_seq']); "
+                 "dec = reg.decode_j1939_message(j_det['message']); "
+                 "assert dec['status'] == 'decoded' and dec['signals'][0]['name'] == 'rpm', dec; "
+                 "reg.close(); "
                  "tl.close(); "
                  "r.close(); "
                  "cl_path.unlink(); "
                  "assert not cl_path.exists(), f'failed to unlink {cl_path} after close'; "
                  "print('native ctypes can_log ok', retained, 'frames', len(lat['entries']), 'keys')",
-                 native_tl, expected_native],
+                 native_tl, expected_native, dbc_path],
                 cwd=project, env=minimal_env, timeout=60,
             )
         finally:

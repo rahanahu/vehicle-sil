@@ -127,11 +127,11 @@ class Step:
         self.env = env
         self.file = open(log, "w", encoding="utf-8", errors="replace")
 
-    def run(self, cmd: list[str], cwd: Path = ROOT) -> bool:
+    def run(self, cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> bool:
         self.file.write("$ " + " ".join(cmd) + "\n")
         self.file.flush()
-        code = subprocess.run(cmd, cwd=cwd, env=self.env, stdout=self.file, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL).returncode
+        code = subprocess.run(cmd, cwd=cwd, env=self.env if env is None else env, stdout=self.file,
+                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
         if code != 0:
             self.file.write(f"(exit code {code})\n")
         self.file.flush()
@@ -184,6 +184,17 @@ def installed_versions(python: str, env: dict[str, str]) -> dict[str, str]:
     return {normalize(n): v for n, v in (ln.split() for ln in proc.stdout.splitlines() if len(ln.split()) == 2)}
 
 
+def resolve_can_log_lib() -> Path | None:
+    """Locate the native vehicle_sil_can_log_c shared library from env or standalone build/can-log-c."""
+    env_lib = os.environ.get("VEHICLE_SIL_CAN_LOG_LIB", "").strip()
+    if env_lib:
+        candidate = Path(env_lib)
+        return candidate if candidate.is_file() else None
+    lib_name = "vehicle_sil_can_log_c.dll" if os.name == "nt" else "libvehicle_sil_can_log_c.so"
+    standalone = ROOT / "build" / "can-log-c" / lib_name
+    return standalone if standalone.is_file() else None
+
+
 def check_version(uv: str, version: str, tag: str, files: list[str],
                   lowest: bool = False,
                   selected: list[str] | None = None) -> tuple[bool, str, list[str], Path | None]:
@@ -203,6 +214,8 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
         "PYTHONPATH": str(ROOT / "python"),
         "VEHICLE_SIL_CONTROL_STUBS": str(stubs),
     })
+    can_log_lib = resolve_can_log_lib()
+    env.pop("VEHICLE_SIL_CAN_LOG_LIB", None)  # only pass to C ABI control tests; scripts tests assert clean env
     env.pop("VIRTUAL_ENV", None)  # uv would warn that it does not match UV_PROJECT_ENVIRONMENT
     resolved: list[str] = []
 
@@ -274,6 +287,23 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
     def control(s: Step) -> bool:
         if not s.run([python, "-m", "vehicle_sil_control.generate", "--out", str(stubs)]):
             return False
+        can_log_tests: list[bool] = []
+        if can_log_lib is not None:
+            can_log_env = {**env, "VEHICLE_SIL_CAN_LOG_LIB": str(can_log_lib)}
+            can_log_tests = [
+                s.run([python, "-S", "-m", "unittest", "-v", "test_can_log_unit"],
+                      cwd=ROOT / "tests" / "control_server", env=can_log_env),
+                s.run([python, "-S", "-m", "unittest", "-v", "test_timeline_canlog_unit"],
+                      cwd=ROOT / "tests" / "can_log", env=can_log_env),
+                s.run([python, "-S", "-m", "unittest", "-v", "test_can_export_unit"],
+                      cwd=ROOT / "tests" / "can_log", env=can_log_env),
+                s.run([python, "-m", "unittest", "-v", "test_can_codec_unit"],
+                      cwd=ROOT / "tests" / "can_log", env=can_log_env),
+                s.run([python, "-m", "unittest", "-v", "test_cli_j1939_codec_unit"],
+                      cwd=ROOT / "tests" / "can_log", env=can_log_env),
+            ]
+        else:
+            s.note("skipping C ABI Python tests: VEHICLE_SIL_CAN_LOG_LIB not set and build/can-log-c missing")
         return all([
             s.run([python, "-S", "-c",
                    "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, "
@@ -312,6 +342,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             s.run([python, "examples/launch_control/write_before_start.py", "--help"]),
             s.run([python, "examples/launch_control/pause_and_step.py", "--help"]),
             s.run([python, "examples/launch_control/serve_runs.py", "--help"]),
+            *can_log_tests,
         ])
 
     def gui(s: Step) -> bool:
@@ -390,10 +421,21 @@ def main() -> int:
                         help="run only these comma-separated steps after sync (repeatable; valid: "
                         + ", ".join(ALL_STEPS) + ")")
     parser.add_argument("--tag", default="verify", help="prefix of the log names (default: verify)")
+    parser.add_argument(
+        "--require-can-log",
+        action="store_true",
+        help="require VEHICLE_SIL_CAN_LOG_LIB or build/can-log-c so C ABI Python unit tests run (exit 2 if missing)",
+    )
     args = parser.parse_args()
 
     verify_common.validate_tag("verify-python", args.tag)
     selected = verify_common.parse_steps("verify-python", args.only, ALL_STEPS) if args.only else None
+    can_log_lib = resolve_can_log_lib()
+    if args.require_can_log and can_log_lib is None:
+        die_usage(
+            "C ABI library not found (build standalone with: "
+            "cmake -S libs/can_log -B build/can-log-c -DCMAKE_BUILD_TYPE=Release && cmake --build build/can-log-c)"
+        )
     versions = list(dict.fromkeys(args.python or [LOWEST] + ([pinned] if pinned else [])))
     for v in versions:
         if not re.fullmatch(r"3\.\d+(\.\d+)?", v):
