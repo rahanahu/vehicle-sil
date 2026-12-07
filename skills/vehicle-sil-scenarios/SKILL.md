@@ -126,9 +126,30 @@ Top-level reuse keys: `only: [variantA, ...]` restricts variants; `cases: { low:
 Use `expect_can` to assert directly on CAN / J1939 bus messages and decoded signals using the same C++ runtime codec engine as `timeline j1939` / GUI `/can`.
 
 **Attaching codecs** (only needed when using `message:` or `expect:`; header-only `j1939: { pgn: ... }` or `raw: { id: ... }` assertions need no codec):
-- In `simulation.yaml` under `networks[].codecs` (shared across scenarios; string path or `{ file, dbc_mode? }`, relative to `simulation.yaml`, `kind: can` only).
-- At scenario top level under `codecs:` (`- { network: <net>, file: <rel_path>, dbc_mode?: auto|raw|j1939 }`, relative to the scenario file's directory without escaping it; no `${name}` placeholders in `file`).
-- Supported formats: `.yaml`/`.yml` (must start with `vehicle_sil_codec: 1` under YAML 1.2 Core; optional `# yaml-language-server: $schema=schema/codec.schema.json`), `.dbc` (`dbc_mode`: `auto` default, `raw`, or `j1939`), and canonical `.json`. Conflicting definitions on the same bus fail `check --scenario` (`scenario-codec-conflict`).
+- In `simulation.yaml` under `networks[].codecs` (shared across scenarios; string path or `{ file, dbc_mode? }`, relative to `simulation.yaml` at project root, e.g. `codecs/j1939.yaml`; `kind: can` only).
+- At scenario top level under `codecs:` (`- { network: <net>, file: <rel_path>, dbc_mode?: auto|raw|j1939 }`, resolved relative to the scenario file's directory with `..` escaping forbidden and no `${name}` placeholders in `file`). For a scenario in `scenarios/my_test.yaml`, put scenario-local codecs under `scenarios/codecs/...` (referenced as `file: codecs/...`), or attach project-root `codecs/...` files in `simulation.yaml` `networks[].codecs` instead.
+- Supported formats:
+  - `.yaml`/`.yml`: authoring format declaring `vehicle_sil_codec: 1` (`schema/codec.schema.json`, YAML 1.2 Core).
+  - `.dbc`: Vector DBC (`dbc_mode`: `auto` default, `raw`, or `j1939`).
+  - Canonical `.json`: runtime JSON format declaring `schema_version: 1` (produced by `dbc_to_codec_json()` / `dbc_file_to_codec_json()` or `yaml_to_codec_json()` / `yaml_file_to_codec_json()`). Do **not** save a `vehicle_sil_codec: 1` document as `.json`—`schema/codec.schema.json` describes YAML codecs only.
+- Conflicting definitions on the same bus fail `check --scenario` (`scenario-codec-conflict`).
+
+Minimal YAML codec example (`vehicle_sil_codec: 1`; add optional `selector: { start_bit, length, value }` when multiple messages share one PGN, or use `can_id` + `extended` for raw CAN):
+
+```yaml
+# yaml-language-server: $schema=../../schema/codec.schema.json
+vehicle_sil_codec: 1
+messages:
+  - name: EngineStatus
+    pgn: 0xFF10             # or proprietary_b: 0x10; optional sa / da (PDU1 only)
+    length: 8               # bytes (1..1785 for J1939; 1..64 for raw can_id)
+    signals:
+      - name: speed
+        start_bit: 0        # bit offset = byte*8 + bit (byte_order: little default | big)
+        length: 16
+        scale: 0.125        # or exact fraction string "1/8"; optional offset, min, max
+        unit: rpm
+```
 
 **Target selectors and signal expectations**:
 - Required step keys: `expect_can` and `within_ms` (positive integer ms; `hold_for_ms` and `timeout_ms` are rejected).
@@ -152,14 +173,14 @@ Use `expect_can` to assert directly on CAN / J1939 bus messages and decoded sign
 **Deadline, TP completion, and `--record-can` independence**:
 - Closed inclusive window `[T, T + within_ms]`: watches starting at `t` open before CAN observations at `t`, and watches expiring at `t` close after CAN observations at `t`. Same-timestamp messages are evaluated individually in arrival order.
 - Multi-frame J1939 TP (BAM and RTS/CTS) is judged at completion (`observable_at`: last `TP.DT` for BAM; `TP.CM_EndOfMsgACK` for RTS/CTS), so a TP transfer that started before `T` (`started_at < T`) and finishes inside `[T, T + within_ms]` matches; incomplete or aborted TP transfers never produce a physical signal match.
-- **`--record-can` is NOT required**: `expect_can` enables a passive RX-only bus observer automatically, so verdicts, timestamps, `matched_count`, and decoded `signals[]` are identical with `--record-can` ON or OFF. Adding `--timeline <file> --record-can` additionally populates `.canlog` frame sequence links (`first_seq` for `j1939`, `seq` for `raw`, plus `last_seq`) inside `can_evidence`.
+- **`--record-can` is NOT required**: `expect_can` enables a passive RX-only bus observer automatically, so verdicts, timestamps, `matched_count`, and decoded `signals[]` are identical with `--record-can` ON or OFF. Adding `--timeline <file> --record-can` additionally populates `.canlog` frame sequence links inside `can_evidence` (`first_seq` and `last_seq` for `j1939`; `seq` for `raw`, where `last_seq` is omitted).
 
 ```yaml
 # yaml-language-server: $schema=../schema/scenario.schema.json
 vehicle_sil_scenario: 2
 name: can and j1939 assertions
 codecs:
-  - { network: J1939_CAN, file: codecs/j1939.yaml }        # YAML codec (vehicle_sil_codec: 1)
+  - { network: J1939_CAN, file: codecs/j1939.yaml }        # scenarios/codecs/j1939.yaml (vehicle_sil_codec: 1)
   - { network: J1939_CAN, file: codecs/vehicle.dbc, dbc_mode: auto }
 steps:
   - at_ms: 0
@@ -242,7 +263,7 @@ python3 -S -c 'import json; d=json.load(open("test.json")); print({"result": d["
 Inspect only the compact summary and command-specific JSON keys first before opening any raw stderr log:
 
 - `check --json`: `result`, `errors`, `warnings`, `findings[]` (no top-level `ok`). For `expect_can` / `codecs`, `check --scenario` statically validates codec files/conflicts (`scenario-codec-file`, `scenario-codec`, `scenario-codec-conflict`), CAN targets (`scenario-can-network`, `scenario-can-message`, `scenario-can-target`), and signal expectations (`scenario-can-expect`, `scenario-can-signal`, `scenario-can-value`).
-- `run --json`: `result`, `ok`, `end`, `findings[]`, `scenario.steps[].failure`, `scenario.steps[].can_evidence` (on every decided `expect_can` step: `network`, `kind`, `message`, header fields, `at_ms`, `observable_at_ms`, optional `started_at_ms`/`ack_at_ms`, `matched_count`, `signals[]`, plus `first_seq`/`seq` and `last_seq` when `--record-can` is on), `end_detail`.
+- `run --json`: `result`, `ok`, `end`, `findings[]`, `scenario.steps[].failure`, `scenario.steps[].can_evidence` (on every decided `expect_can` step: `network`, `kind`, `message`, header fields, `matched_count`, `signals[]`, plus `at_ms`/`observable_at_ms` and optional `started_at_ms`/`ack_at_ms` when `matched_count > 0`, and `first_seq`/`last_seq` for `j1939` or `seq` for `raw` when `--record-can` is on), `end_detail`.
 - `test --json`: `result`, `passed`, `failed`, `skipped`, `runs[]` (each entry's `run` holds `run --json` fields), `findings[]`.
 
 Each entry in `findings[]` includes `severity`, `code`, `file`, `line`, and a fix hint in `message` (close variable/network names are suggested automatically). Pass `--strict` to treat warnings as errors.
@@ -252,7 +273,7 @@ When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect 
 ## 5. Common pitfalls
 
 - **YAML 1.2 Core scalar & syntax rules**: Owned YAML files require `vehicle_sil_simulation: 3`, `vehicle_sil_scenario: 2`, `vehicle_sil_scenario_template: 2`, and `vehicle_sil_codec: 1`. Quote strings that look like numbers, booleans, or null (`"010"`, `"true"`, `"null"`). `on`/`off`/`yes`/`no` are always strings (`true`/`false` are booleans). Integers accept decimal without leading zeros (`10`, `+5`) and lowercase `0x` hex (`0x1F`) only—quoting `"0x1F"` makes it a string error, and `010`, `0o10`, `0b1010`, `1_000`, `0X1F`, signed hex (`-0x10`), `.nan`/`.inf`, anchors/aliases/`<<` merge, explicit tags, duplicate keys, raw tabs, and multi-document YAML are rejected (`yaml-number-spelling`, `yaml-duplicate-key`, `yaml-syntax`). Real values, times, and tolerances must be decimal (`1.0`/`1e3` are rejected in integer fields).
-- **Nullable fields & template parameter forwarding**: Use `variants.<name>: null` (or `{}`) for an empty variant override and `variables.<k>.unit: null` to clear an inherited ECU unit; omit other unused optional keys instead of writing `null`. Template `"${name}"` arguments preserve their resolved type without re-parsing expanded text as YAML. When upgrading legacy YAML files, inspect them first with `python3 tools/yaml_migrate_check.py <path>`.
+- **Nullable fields & template parameter forwarding**: Use `variants.<name>: null` (or `{}`) for an empty variant override and `variables.<k>.unit: null` to clear an inherited ECU unit; omit other unused optional keys instead of writing `null`. Template `"${name}"` arguments preserve their resolved type without re-parsing expanded text as YAML. When upgrading legacy YAML files from a `vehicle-sil` source checkout, inspect them first with `python3 tools/yaml_migrate_check.py <path>` (that script lives in the `vehicle-sil` source repository and is not bundled in the template or prebuilt tools archives).
 - **Serial chaining of `within_ms` / `after_ms` and wait steps**: A step with neither `at_ms` nor `after_ms` starts at `after_ms: 0` (the end of the previous step), not at `t = 0`. `at_ms` cannot follow a wait step (`wait_until`, `expect` with `within_ms`, or `expect_can`)—use `after_ms` instead (`scenario-time`).
 - **Variants and cases**: Configs with `variants:` require `--variant` on `check`/`run`; scenarios with `cases:` require `--case` on `check`/`run`. `test` runs every variant × case automatically unless filtered with `--variant` / `--case`.
 - **Manual participants in `test`**: `test` rejects enabled `manual: true` participants (exit code 4). Pass `--disable <name>` or run scenarios individually with `run --scenario`.
