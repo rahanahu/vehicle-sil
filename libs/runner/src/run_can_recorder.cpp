@@ -907,7 +907,11 @@ void RunCanRecorder::feed_for_test(std::uint16_t net_idx, const sk::CanFrameEven
 void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::CanFrameEvent& event) noexcept
 {
     const std::lock_guard lock(state.mutex);
-    if (state.closed ||
+    // Reject out-of-range net_idx before any state mutation so invalid frames cannot enter
+    // ring_staged (desyncing next_gated_seq vs CanRingLog::append()), touch per-network drop/TP
+    // arrays, or leak into live / scenario_ungated.
+    if (state.closed || net_idx >= state.net_count ||
+        (state.ring_log != nullptr && net_idx >= state.ring_log->networks().size()) ||
         (!state.live.active && !state.ring_active && !state.scenario_active && !state.tp_history_active))
     {
         return;
