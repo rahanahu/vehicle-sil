@@ -3,7 +3,7 @@
 // Contract tests for YAML 1.2 Core enforcement across scenario v2, template v2, and C++ codec YAML v1.
 #include "scenario_test_support.hpp"
 
-#include "vehicle_sil/scenario/codec_loader.hpp"
+#include "vehicle_sil/config/codec_loader.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +21,7 @@ using vehicle_sil::config::Finding;
 using vehicle_sil::config::ParamSource;
 using vehicle_sil::config::ParamValue;
 using vehicle_sil::config::ParamValueKind;
+using vehicle_sil::config::parse_codec_yaml_to_document;
 using vehicle_sil::config::Severity;
 using vehicle_sil::config::test::lines;
 using vehicle_sil::scenario::test::scenario_model::catalog;

@@ -55,12 +55,6 @@ void populate_scenario_can_context(
     const config::CheckReport& check, ScenarioContext& context,
     const std::function<std::optional<std::string>(const std::string& path, std::string& problem)>& read_config_file = {});
 
-/// Validates, parses, and Q8-conflict-checks CAN network codecs declared in `check.config->networks`
-/// even when no `--scenario` is passed.
-[[nodiscard]] std::vector<config::Finding> check_network_codecs(
-    const config::CheckReport& check,
-    const std::function<std::optional<std::string>(const std::string& path, std::string& problem)>& read_config_file = {});
-
 /// Result of validating and resolving extra recorded variables (RunIntent::record) against a
 /// ScenarioCatalog.
 struct RecordedVariablesCheck

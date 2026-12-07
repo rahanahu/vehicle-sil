@@ -3,6 +3,8 @@
 // The "networks" section of a simulation configuration (name, kind, external CAN/Ethernet settings).
 #include "config_reader.hpp"
 
+#include "vehicle_sil/config/codec_loader.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -503,18 +505,10 @@ void Reader::read_network_codecs(const detail::YamlMapEntry& codecsEntry, const 
             }
             else if (key == "dbc_mode")
             {
-                const std::string modeText = child.is_string() ? child.string_value : std::string{};
-                if (modeText == "auto")
+                const auto parsedMode = child.is_string() ? parse_dbc_mode(child.string_value) : std::nullopt;
+                if (parsedMode)
                 {
-                    entry.dbc_mode = can_codec::DbcMode::Auto;
-                }
-                else if (modeText == "raw")
-                {
-                    entry.dbc_mode = can_codec::DbcMode::Raw;
-                }
-                else if (modeText == "j1939")
-                {
-                    entry.dbc_mode = can_codec::DbcMode::J1939;
+                    entry.dbc_mode = *parsedMode;
                 }
                 else
                 {

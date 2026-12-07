@@ -12,6 +12,7 @@
 #include "usecases/sha256.hpp"
 
 #include "vehicle_sil/config/check.hpp"
+#include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/request.hpp"
@@ -616,8 +617,9 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
                 config::check_faults(*report.config, {}, std::nullopt, fault_entries, nullptr);
             report.findings.insert(report.findings.end(), fault_findings.begin(), fault_findings.end());
         }
-        for (config::Finding& f : scenario::check_network_codecs(
-                 report, files_in_directory(path.parent_path(), "the codec file", "the configuration file's directory")))
+        for (config::Finding& f : config::check_network_codecs(
+                 *report.config, report.file,
+                 files_in_directory(path.parent_path(), "the codec file", "the configuration file's directory")))
         {
             report.findings.push_back(std::move(f));
         }
@@ -815,8 +817,9 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         report.findings.push_back(std::move(*f));
     }
     const auto append_network_codec_findings = [&]() {
-        for (config::Finding& f : scenario::check_network_codecs(
-                 report, files_in_directory(path.parent_path(), "the codec file", "the configuration file's directory")))
+        for (config::Finding& f : config::check_network_codecs(
+                 *report.config, report.file,
+                 files_in_directory(path.parent_path(), "the codec file", "the configuration file's directory")))
         {
             report.findings.push_back(std::move(f));
         }

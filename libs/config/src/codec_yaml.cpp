@@ -2,9 +2,9 @@
 //
 // Unified CAN/J1939 codec definition loader and Codec YAML -> can_codec::DefinitionDocument parser.
 // Matches python/vehicle_sil_control/codec_yaml.py under the shared YAML 1.2 Core contract.
-#include "vehicle_sil/scenario/codec_loader.hpp"
+#include "vehicle_sil/config/codec_loader.hpp"
 
-#include "scenario_codec_yaml_math.hpp"
+#include "codec_yaml_math.hpp"
 #include "vehicle_sil/config/detail/yaml_contract.hpp"
 
 #include <algorithm>
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace vehicle_sil::scenario {
+namespace vehicle_sil::config {
 namespace {
 
 using namespace codec_yaml_detail;
@@ -32,12 +32,12 @@ using can_codec::SelectorDef;
 using can_codec::SignalDef;
 using can_codec::SignalKind;
 using can_codec::SpecialValueDef;
-using config::detail::YamlContractError;
-using config::detail::YamlContractMode;
-using config::detail::YamlContractOptions;
-using config::detail::YamlContractResult;
-using config::detail::YamlMapEntry;
-using config::detail::YamlNode;
+using detail::YamlContractError;
+using detail::YamlContractMode;
+using detail::YamlContractOptions;
+using detail::YamlContractResult;
+using detail::YamlMapEntry;
+using detail::YamlNode;
 using j1939::codec::ByteOrder;
 
 constexpr std::uint32_t kMaxRawLength = 64u;
@@ -1059,7 +1059,7 @@ ParseDocumentResult parse_codec_yaml_to_document(std::string_view yaml_text, std
         return ParseDocumentResult{std::nullopt, fname + ": file is not UTF-8 text (UTF-16 BOM or NUL byte)"};
     }
     const YamlContractResult contract =
-        config::detail::parse_yaml_contract(yaml_text, YamlContractOptions{YamlContractMode::Yaml});
+        detail::parse_yaml_contract(yaml_text, YamlContractOptions{YamlContractMode::Yaml});
     if (!contract.ok())
     {
         return ParseDocumentResult{std::nullopt, format_contract_error(fname, contract.errors.front())};
@@ -1084,4 +1084,4 @@ ParseDocumentResult parse_codec_yaml_to_document(std::string_view yaml_text, std
     }
 }
 
-} // namespace vehicle_sil::scenario
+} // namespace vehicle_sil::config

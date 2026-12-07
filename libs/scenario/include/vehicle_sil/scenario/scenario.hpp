@@ -12,6 +12,7 @@
 #include "vehicle_sil/control/variable_map.hpp"
 #include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
+#include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/config/config.hpp"
 
 #include <cstddef>
@@ -443,22 +444,12 @@ struct CatalogParticipant
 };
 using ScenarioCatalog = std::vector<CatalogParticipant>;
 
-/// A codec file attached to a CAN network in `simulation.yaml` (`networks[].codecs`),
-/// pre-loaded from the configuration file's directory for scenario checking.
-struct PreloadedNetworkCodec
-{
-    std::string network{};
-    std::string file{};        ///< shown path as written in simulation.yaml
-    std::string config_file{}; ///< simulation.yaml path for diagnostics (empty when unknown)
-    can_codec::DbcMode dbc_mode = can_codec::DbcMode::Auto;
-    std::size_t line = 0; ///< 1-based line in simulation.yaml (0 if unset)
-    std::string text{};   ///< file contents when `read_error` is empty
-    std::string read_error{};
-};
+using PreloadedNetworkCodec = config::PreloadedNetworkCodec;
 
 /// What a scenario is read for, besides the participants: the variant and the parameters.
 struct ScenarioContext
 {
+    using PreloadedNetworkCodec = config::PreloadedNetworkCodec;
     /// The variant of the configuration that was chosen, or "".
     std::string variant{};
     /// The variants the configuration defines (what a scenario's "only" may name).
@@ -560,7 +551,7 @@ struct ScenarioRead
     bool params_incomplete = false;
     /// True when `Reader::load_codecs()` validated `ScenarioContext::network_codecs` against the
     /// catalog. When false (e.g. early abort, `not_for_variant`, unselected `cases`, or missing
-    /// parameter), callers validating the simulation configuration must run `check_network_codecs()`.
+    /// parameter), callers validating the simulation configuration must run `config::check_network_codecs()`.
     bool network_codecs_checked = false;
 };
 

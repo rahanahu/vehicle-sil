@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Numeric, rational, bit-layout, and indicator-profile helpers for Codec YAML parsing.
-#include "scenario_codec_yaml_math.hpp"
+#include "codec_yaml_math.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,7 +10,7 @@
 #include <limits>
 #include <utility>
 
-namespace vehicle_sil::scenario::codec_yaml_detail {
+namespace vehicle_sil::config::codec_yaml_detail {
 namespace {
 
 UInt128 gcd_u128(UInt128 a, UInt128 b) noexcept
@@ -747,4 +747,4 @@ void check_profile_used(const std::string& where, const std::string& name, const
                     "): check its 'when'");
 }
 
-} // namespace vehicle_sil::scenario::codec_yaml_detail
+} // namespace vehicle_sil::config::codec_yaml_detail
