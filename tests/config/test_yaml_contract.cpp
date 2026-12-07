@@ -837,3 +837,99 @@ TEST_CASE(yaml_contract_optional_resource_budgets)
     opts.max_scalar_length = 4;
     CHECK(has_error_code(parse_yaml_contract("a: hello\n", opts), "yaml-limit"));
 }
+
+TEST_CASE(yaml_contract_parity_reserved_indicators_adjacent_comment_and_markers)
+{
+    // 1. Plain scalars starting with YAML 1.2 reserved/indicator chars (%, @, `, ,, ], })
+    //    must be rejected in both block and flow contexts.
+    for (std::string_view bad : {
+             std::string_view("unit: %\n"),
+             std::string_view("{unit: %}\n"),
+             std::string_view("v: %foo\n"),
+             std::string_view("v: @todo\n"),
+             std::string_view("{v: @todo}\n"),
+             std::string_view("v: `code\n"),
+             std::string_view("{v: `code}\n"),
+             std::string_view("v: ,foo\n"),
+             std::string_view("v: ]foo\n"),
+             std::string_view("v: }foo\n"),
+             std::string_view("@key: 1\n"),
+         })
+    {
+        const auto r = parse_yaml_contract_yaml(bad);
+        CHECK(!r.ok());
+        CHECK(has_error_code(r, "yaml-syntax"));
+    }
+
+    // Valid controls: quoted indicator and non-leading '%'.
+    {
+        const auto quoted_pct = parse_yaml_contract_yaml("unit: \"%\"\n");
+        CHECK(quoted_pct.ok());
+        CHECK(quoted_pct.root->find("unit")->as_string() == "%");
+
+        const auto flow_quoted_pct = parse_yaml_contract_yaml("{unit: \"%\"}\n");
+        CHECK(flow_quoted_pct.ok());
+        CHECK(flow_quoted_pct.root->find("unit")->as_string() == "%");
+
+        const auto mid_pct = parse_yaml_contract_yaml("unit: 100%\n");
+        CHECK(mid_pct.ok());
+        CHECK(mid_pct.root->find("unit")->as_string() == "100%");
+    }
+
+    // 2. Quoted scalar immediately followed by '#' comment without whitespace is rejected;
+    //    spaced '#' comment is accepted.
+    CHECK(has_error_code(parse_yaml_contract_yaml("unit: \"rpm\"#speed\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("unit: 'rpm'#speed\n"), "yaml-syntax"));
+    {
+        const auto ok_comment = parse_yaml_contract_yaml("unit: \"rpm\" #speed\n");
+        CHECK(ok_comment.ok());
+        CHECK(ok_comment.root->find("unit")->as_string() == "rpm");
+    }
+
+    // 3. Indented '...' document-end marker is rejected; column-1 '...', indented '...' continuing
+    //    a plain scalar ("1 ..."), and indented '...' inside a block scalar match YAML 1.2 / PyYAML.
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: \"hello\"\n  ...\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: \"hello\"\n  ... # trailing\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: [1]\n  ...\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a:\n  - 1\n  ...\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("a: 1\n...\n  ...\n"), "yaml-syntax"));
+    CHECK(has_error_code(
+        parse_yaml_contract_yaml("vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n  ...\n"),
+        "yaml-syntax"));
+    {
+        const auto ok_plain_cont = parse_yaml_contract_yaml("a: 1\n  ...\n");
+        CHECK(ok_plain_cont.ok());
+        CHECK(ok_plain_cont.root->find("a")->as_string() == "1 ...");
+
+        const auto ok_doc_end = parse_yaml_contract_yaml("a: 1\n...\n");
+        CHECK(ok_doc_end.ok());
+        CHECK(ok_doc_end.root->find("a")->as_int64() == std::int64_t{1});
+
+        const auto ok_block_dots = parse_yaml_contract_yaml("a: |\n  hello\n  ...\n");
+        CHECK(ok_block_dots.ok());
+        CHECK(ok_block_dots.root->find("a")->as_string() == "hello\n...\n");
+    }
+
+    // 4. '---' same-line block mapping / sequence is rejected; next-line block mapping,
+    //    same-line comment, same-line flow mapping, and same-line scalar remain valid.
+    CHECK(has_error_code(parse_yaml_contract_yaml("--- vehicle_sil_codec: 1\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.2\n--- vehicle_sil_codec: 1\n"), "yaml-syntax"));
+    CHECK(has_error_code(parse_yaml_contract_yaml("--- - item\n"), "yaml-syntax"));
+    {
+        const auto ok_next = parse_yaml_contract_yaml("---\nvehicle_sil_codec: 1\n");
+        CHECK(ok_next.ok());
+        CHECK(ok_next.root->find("vehicle_sil_codec")->as_int64() == std::int64_t{1});
+
+        const auto ok_comment = parse_yaml_contract_yaml("--- # header\nvehicle_sil_codec: 1\n");
+        CHECK(ok_comment.ok());
+        CHECK(ok_comment.root->find("vehicle_sil_codec")->as_int64() == std::int64_t{1});
+
+        const auto ok_flow = parse_yaml_contract_yaml("--- {vehicle_sil_codec: 1}\n");
+        CHECK(ok_flow.ok());
+        CHECK(ok_flow.root->find("vehicle_sil_codec")->as_int64() == std::int64_t{1});
+
+        const auto ok_scalar = parse_yaml_contract_yaml("--- \"a: b\"\n");
+        CHECK(ok_scalar.ok());
+        CHECK(ok_scalar.root->as_string() == "a: b");
+    }
+}

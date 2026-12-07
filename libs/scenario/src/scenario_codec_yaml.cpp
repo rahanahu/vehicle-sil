@@ -565,7 +565,7 @@ private:
     {
         const auto m = read_map_keys(
             node, raw_where, {"name", "start_bit", "length"},
-            {"byte_order", "signed", "scale", "offset", "min", "max", "raw_min", "raw_max", "unit", "indicators",
+            {"byte_order", "signed", "scale", "offset", "min", "max", "unit", "indicators",
              "special_values", "not_available", "error", "spn", "values", "comment"});
 
         const std::string sig_name = read_non_empty_string(*m.at("name"), raw_where + ".name");
@@ -729,9 +729,9 @@ private:
                 fail(where + ".values", "expected a mapping of names to raw values");
             }
             if (is_signed || m.contains("scale") || m.contains("offset") || m.contains("min") || m.contains("max") ||
-                m.contains("raw_min") || m.contains("raw_max") || m.contains("unit"))
+                m.contains("unit"))
             {
-                fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max, raw_min, raw_max or unit");
+                fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit");
             }
             sig.kind = SignalKind::Enum;
             std::set<std::string> seen_enum_names;
@@ -798,29 +798,9 @@ private:
                     low = std::max(low, rational_ceil_clamped(bound, bit_low, bit_high));
                 }
             }
-            if (const auto it = m.find("raw_min"); it != m.end())
-            {
-                reject_null(*it->second, where + ".raw_min", "raw_min", "an integer");
-                constexpr Int128 kRawLow = -Int128::pow2(64u);
-                constexpr Int128 kRawHigh = Int128::pow2(64u) - Int128{1};
-                const Int128 rmin = fit_raw_value(where + ".raw_min",
-                                                  read_int(*it->second, where + ".raw_min", kRawLow, kRawHigh),
-                                                  length, is_signed);
-                low = std::max(low, rmin);
-            }
-            if (const auto it = m.find("raw_max"); it != m.end())
-            {
-                reject_null(*it->second, where + ".raw_max", "raw_max", "an integer");
-                constexpr Int128 kRawLow = -Int128::pow2(64u);
-                constexpr Int128 kRawHigh = Int128::pow2(64u) - Int128{1};
-                const Int128 rmax = fit_raw_value(where + ".raw_max",
-                                                  read_int(*it->second, where + ".raw_max", kRawLow, kRawHigh),
-                                                  length, is_signed);
-                high = std::min(high, rmax);
-            }
             if (low > high)
             {
-                fail(where, "the valid range is empty (min, max, raw_min, raw_max, special values)");
+                fail(where, "the valid range is empty (min, max, special values)");
             }
             narrow_without_specials(where, low, high, specials, source, length);
         }

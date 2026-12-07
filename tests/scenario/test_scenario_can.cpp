@@ -257,11 +257,11 @@ messages:
         offset: 100
         min: 50
         max: 90
-      - name: NarrowRaw
+      - name: NarrowBounds
         start_bit: 8
         length: 8
-        raw_min: 10
-        raw_max: 200
+        min: 10
+        max: 200
 )";
     const auto parsed = load_codec_document("prop.yml", yaml);
     CHECK(parsed.ok());
@@ -1082,8 +1082,8 @@ messages:
       - name: FullU64
         start_bit: 0
         length: 64
-        raw_min: 0
-        raw_max: 0xFFFFFFFFFFFFFFFF
+        min: 0
+        max: 0xFFFFFFFFFFFFFFFF
         not_available: 0xFFFFFFFFFFFFFFFF
   - name: WideSigned
     can_id: 0x101
@@ -1094,15 +1094,15 @@ messages:
         start_bit: 0
         length: 64
         signed: true
-        raw_min: -9223372036854775808
-        raw_max: 9223372036854775807
+        min: -9223372036854775808
+        max: 9223372036854775807
         not_available: 0x7FFFFFFFFFFFFFFF
       - name: Signed63
         start_bit: 64
         length: 63
         signed: true
-        raw_min: -4611686018427387904
-        raw_max: 4611686018427387903
+        min: -4611686018427387904
+        max: 4611686018427387903
 )";
     const auto parsed64 = load_codec_document("wide64.yaml", yaml64);
     CHECK(parsed64.ok());

@@ -812,7 +812,12 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
         return ParseDocumentResult{std::nullopt, std::string(filename) + ": invalid DbcMode"};
     }
 
-    const std::string normalized = normalize_encoding_and_bom(dbc_text);
+    std::string normalized;
+    std::string enc_error;
+    if (!normalize_encoding_and_bom(dbc_text, normalized, enc_error))
+    {
+        return ParseDocumentResult{std::nullopt, std::string(filename) + ": " + enc_error};
+    }
     const auto statements = iter_dbc_statements(normalized);
 
     ParsedDbcState st{};

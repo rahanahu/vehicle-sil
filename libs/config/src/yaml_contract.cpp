@@ -299,6 +299,16 @@ public:
     }
 
 private:
+    static bool is_forbidden_plain_first(std::string_view raw) noexcept
+    {
+        if (raw.empty())
+        {
+            return false;
+        }
+        const char c = raw[0];
+        return c == '%' || c == '@' || c == '`' || c == ',' || c == ']' || c == '}';
+    }
+
     static bool is_forbidden_flow_plain(std::string_view raw) noexcept
     {
         return !raw.empty() && (raw[0] == '?' || raw[0] == ':' || raw == "-" ||
@@ -330,7 +340,15 @@ private:
                     errors_.push_back(YamlContractError{
                         "yaml-syntax", "explicit '?' mapping key syntax is not supported", path, raw_key, kloc});
                 }
-                if (child_in_flow && kstyle == YamlScalarStyle::Plain && is_forbidden_flow_plain(raw_key))
+                if (kstyle == YamlScalarStyle::Plain && is_forbidden_plain_first(raw_key))
+                {
+                    errors_.push_back(YamlContractError{
+                        "yaml-syntax",
+                        std::string("unquoted plain scalar '") + raw_key + "' cannot start with reserved indicator '" +
+                            raw_key[0] + "'; quote it",
+                        path, raw_key, kloc});
+                }
+                else if (child_in_flow && kstyle == YamlScalarStyle::Plain && is_forbidden_flow_plain(raw_key))
                 {
                     errors_.push_back(YamlContractError{
                         "yaml-syntax",
@@ -463,7 +481,15 @@ private:
 
         if (!json_mode_ && vstyle == YamlScalarStyle::Plain)
         {
-            if (in_flow && is_forbidden_flow_plain(node.raw))
+            if (is_forbidden_plain_first(node.raw))
+            {
+                errors_.push_back(YamlContractError{
+                    "yaml-syntax",
+                    std::string("unquoted plain scalar '") + node.raw + "' cannot start with reserved indicator '" +
+                        node.raw[0] + "'; quote it",
+                    path, node.raw, node.location});
+            }
+            else if (in_flow && is_forbidden_flow_plain(node.raw))
             {
                 errors_.push_back(YamlContractError{
                     "yaml-syntax",
@@ -888,6 +914,13 @@ YamlContractResult parse_yaml_contract(std::string_view text, YamlContractOption
 
     if (!json_mode)
     {
+        const bool root_is_block_container =
+            raw_session.tree.is_container(root_id) && !raw_session.tree.type(root_id).is_flow();
+        validate_doc_start_line(idx, doc_start_line, root_is_block_container, result.errors);
+        if (!result.errors.empty())
+        {
+            return result;
+        }
         const std::size_t after_line =
             pre.max_end_offset > 0 ? idx.location_at(pre.max_end_offset - 1).line : doc_start_line;
         validate_post_document_lines(idx, after_line, result.errors);

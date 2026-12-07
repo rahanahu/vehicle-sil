@@ -353,6 +353,70 @@ SIG_VALTYPE_ 512 FloatSig : 1;
         self.assertLess(time.monotonic() - t0, 0.5)
         self.assertEqual(doc["messages"][0]["signals"][0]["offset"], 0.0)
 
+    def test_cp1252_undefined_bytes_and_cp932_rejected_as_can_codec_error(self) -> None:
+        # All 5 Windows-1252 undefined bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) and CP932/Shift-JIS DBCs
+        # must raise CanCodecDbcError (a CanCodecError subclass), never a raw UnicodeDecodeError.
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_byte in (0x81, 0x8D, 0x8F, 0x90, 0x9D):
+                with self.subTest(bad_byte=hex(bad_byte)):
+                    p = pathlib.Path(tmp) / f"bad_{bad_byte:02x}.dbc"
+                    p.write_bytes(
+                        b'VERSION ""\n'
+                        b"BO_ 256 Engine: 8 ECU\n"
+                        b' SG_ Rpm : 0|16@1+ (1,0) [0|8000] "rpm" Vector__XXX\n'
+                        + b'CM_ BO_ 256 "bad '
+                        + bytes([bad_byte])
+                        + b' byte";\n'
+                    )
+                    with self.assertRaises(CanCodecError) as ctx:
+                        dbc_file_to_codec_json(p)
+                    self.assertIsInstance(ctx.exception, CanCodecDbcError)
+                    self.assertEqual(ctx.exception.reason, "invalid-encoding")
+                    self.assertEqual(ctx.exception.filename, p.name)
+
+            # Realistic Japanese CP932 / Shift-JIS DBC ("エンジン回転数・制御信号" + "℃").
+            cp932_path = pathlib.Path(tmp) / "japanese_cp932.dbc"
+            cp932_bytes = (
+                'VERSION ""\n'
+                "BO_ 256 Engine: 8 ECU\n"
+                ' SG_ Temp : 0|16@1+ (1,0) [0|200] "℃" Vector__XXX\n'
+                'CM_ BO_ 256 "エンジン回転数・制御信号";\n'
+            ).encode("cp932")
+            cp932_path.write_bytes(cp932_bytes)
+            with self.assertRaises(CanCodecError) as ctx_sjis:
+                dbc_file_to_codec_json(cp932_path)
+            self.assertIsInstance(ctx_sjis.exception, CanCodecDbcError)
+            self.assertEqual(ctx_sjis.exception.reason, "invalid-encoding")
+
+            # Valid UTF-8 Japanese DBC (with BOM and U+FF01 whose UTF-8 includes byte 0x81) -> accepted.
+            utf8_path = pathlib.Path(tmp) / "japanese_utf8.dbc"
+            utf8_path.write_bytes(
+                b"\xef\xbb\xbf"
+                + (
+                    'VERSION ""\n'
+                    "BO_ 256 Engine: 8 ECU\n"
+                    ' SG_ Temp : 0|16@1+ (1,0) [0|200] "℃" Vector__XXX\n'
+                    'CM_ BO_ 256 "エンジン回転数・制御信号！";\n'
+                ).encode("utf-8")
+            )
+            doc_utf8 = dbc_file_to_codec_json(utf8_path)
+            self.assertEqual(doc_utf8["messages"][0]["comment"], "エンジン回転数・制御信号！")
+            self.assertEqual(doc_utf8["messages"][0]["signals"][0]["unit"], "℃")
+
+            # Valid Windows-1252 DBC (degree sign, euro, umlaut, en-dash) -> accepted.
+            cp1252_path = pathlib.Path(tmp) / "valid_cp1252.dbc"
+            cp1252_path.write_bytes(
+                (
+                    'VERSION ""\n'
+                    "BO_ 256 Climate: 8 ECU\n"
+                    ' SG_ Temp : 0|16@1+ (0.1,-40) [-40|120] "°C" Vector__XXX\n'
+                    'CM_ BO_ 256 "Temperatur € ä – OK";\n'
+                ).encode("cp1252")
+            )
+            doc_cp1252 = dbc_file_to_codec_json(cp1252_path)
+            self.assertEqual(doc_cp1252["messages"][0]["signals"][0]["unit"], "°C")
+            self.assertEqual(doc_cp1252["messages"][0]["comment"], "Temperatur € ä – OK")
+
 
 if __name__ == "__main__":
     unittest.main()

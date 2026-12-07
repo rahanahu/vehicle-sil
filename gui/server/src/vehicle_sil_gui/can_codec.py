@@ -280,6 +280,16 @@ class CanCodecService:
                             f"{cfg_file.relative!r} is not valid UTF-8 or Windows-1252 text: {exc}",
                             {"reason": "invalid-encoding", "filename": cfg_file.relative},
                         ) from None
+            elif fmt == "yaml":
+                try:
+                    text = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise Refused(
+                        422,
+                        "invalid-codec",
+                        f"{cfg_file.relative!r} is not valid UTF-8 text: {exc}",
+                        {"reason": "invalid-encoding", "filename": cfg_file.relative},
+                    ) from None
             else:
                 try:
                     text = raw_bytes.decode("utf-8-sig")
@@ -318,7 +328,8 @@ class CanCodecService:
                     "too-large",
                     f"text exceeds the {MAX_CODEC_TEXT // (1024 * 1024)} MiB codec text limit",
                 )
-            text = text.removeprefix("\ufeff")
+            if fmt != "yaml":
+                text = text.removeprefix("\ufeff")
             source_kind = "text"
             rel_file = None
 

@@ -748,5 +748,9 @@ def yaml_to_codec_json(text: str, *, filename: str = "<yaml>") -> dict[str, Any]
 def yaml_file_to_codec_json(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Read a UTF-8 extended Codec YAML file and convert it to canonical Codec JSON."""
     p = pathlib.Path(path)
-    text = p.read_text(encoding="utf-8")
+    raw = p.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CanCodecYamlError(f"{p.name}: [yaml-syntax] input is not valid UTF-8 (byte {exc.start})") from None
     return yaml_to_codec_json(text, filename=p.name)

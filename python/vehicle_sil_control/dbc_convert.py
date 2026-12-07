@@ -817,5 +817,12 @@ def dbc_file_to_codec_json(
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        text = raw.decode("cp1252")
+        try:
+            text = raw.decode("cp1252")
+        except UnicodeDecodeError as exc:
+            raise CanCodecDbcError(
+                f"{p.name}: file is not valid UTF-8 or Windows-1252 text: {exc}",
+                filename=p.name,
+                reason="invalid-encoding",
+            ) from None
     return dbc_to_codec_json(text, filename=p.name, mode=mode)

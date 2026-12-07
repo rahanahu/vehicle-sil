@@ -105,8 +105,10 @@ bool is_valid_utf8(std::string_view text) noexcept
     return true;
 }
 
-std::string normalize_encoding_and_bom(std::string_view raw)
+bool normalize_encoding_and_bom(std::string_view raw, std::string& out, std::string& error_out)
 {
+    out.clear();
+    error_out.clear();
     if (is_valid_utf8(raw))
     {
         if (raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEFu &&
@@ -114,34 +116,48 @@ std::string normalize_encoding_and_bom(std::string_view raw)
         {
             raw.remove_prefix(3);
         }
-        return std::string(raw);
+        out.assign(raw);
+        return true;
     }
 
-    // Fallback to Windows-1252 (matching dbc_file_to_codec_json cp1252 fallback).
+    // Fallback to strict Windows-1252 (matching Python cp1252 fallback):
+    // bytes 0x81, 0x8D, 0x8F, 0x90, 0x9D are undefined in Windows-1252 (encoded as 0x0000 here)
+    // and must be rejected as invalid encoding.
     static constexpr std::array<std::uint16_t, 32> kCp1252High = {
-        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
-        0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
-        0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+        0x20AC, 0x0000, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x0000, 0x017D, 0x0000, 0x0000, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
+        0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x0000, 0x017E, 0x0178,
     };
-    std::string out;
     out.reserve(raw.size() + raw.size() / 8);
-    for (const char ch : raw)
+    for (std::size_t i = 0; i < raw.size(); ++i)
     {
-        const auto b = static_cast<unsigned char>(ch);
+        const auto b = static_cast<unsigned char>(raw[i]);
         if (b < 0x80u)
         {
-            out.push_back(ch);
+            out.push_back(static_cast<char>(b));
         }
         else if (b < 0xA0u)
         {
-            append_utf8_codepoint(out, kCp1252High[b - 0x80u]);
+            const std::uint16_t cp = kCp1252High[b - 0x80u];
+            if (cp == 0u)
+            {
+                static constexpr char kHex[] = "0123456789ABCDEF";
+                std::string hex = "0x";
+                hex.push_back(kHex[(b >> 4u) & 0xFu]);
+                hex.push_back(kHex[b & 0xFu]);
+                error_out = "invalid encoding: input is not valid UTF-8 or Windows-1252 (undefined byte " + hex +
+                            " at offset " + std::to_string(i) + ")";
+                out.clear();
+                return false;
+            }
+            append_utf8_codepoint(out, cp);
         }
         else
         {
             append_utf8_codepoint(out, b);
         }
     }
-    return out;
+    return true;
 }
 
 std::string_view trim_ascii(std::string_view sv) noexcept

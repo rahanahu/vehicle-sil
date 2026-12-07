@@ -376,6 +376,101 @@ messages:
             if had_c:
                 setattr(yaml, "CSafeLoader", orig_c)
 
+    def test_yaml_parity_bare_cr_reserved_indicators_comment_and_raw_bounds(self) -> None:
+        base = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "messages:\n"
+            "  - name: Status\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - name: load\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            '        unit: "%"\n'
+        )
+        # File reader must preserve raw bytes so bare CR (\r) is rejected, while LF and CRLF pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            p_cr = pathlib.Path(tmp) / "bare_cr.yaml"
+            p_cr.write_bytes(base.replace("\n", "\r").encode("utf-8"))
+            with self.assertRaises(CanCodecYamlError) as ctx_cr:
+                yaml_file_to_codec_json(p_cr)
+            self.assertIn("yaml-syntax", str(ctx_cr.exception))
+
+            p_crlf = pathlib.Path(tmp) / "crlf.yaml"
+            p_crlf.write_bytes(base.replace("\n", "\r\n").encode("utf-8"))
+            doc_crlf = yaml_file_to_codec_json(p_crlf)
+            self.assertEqual(doc_crlf["messages"][0]["signals"][0]["unit"], "%")
+
+            p_bad_utf8 = pathlib.Path(tmp) / "bad_utf8.yaml"
+            p_bad_utf8.write_bytes(b"vehicle_sil_codec: 1\n# \xff\nmessages: []\n")
+            with self.assertRaises(CanCodecError):
+                yaml_file_to_codec_json(p_bad_utf8)
+
+        # Unquoted '%', adjacent quoted-scalar '#' comment, '---' same-line block map, and raw_min/raw_max rejected.
+        for label, bad_yaml, expected_substr in (
+            (
+                "block_percent",
+                "vehicle_sil_codec: 1\nmessages:\n  - name: S\n    can_id: 1\n"
+                "    signals:\n      - name: load\n        start_bit: 0\n        length: 8\n        unit: %\n",
+                "yaml-syntax",
+            ),
+            (
+                "flow_percent",
+                "vehicle_sil_codec: 1\nmessages:\n  - name: S\n    can_id: 1\n"
+                "    signals:\n      - {name: load, start_bit: 0, length: 8, unit: %}\n",
+                "yaml-syntax",
+            ),
+            (
+                "adjacent_comment",
+                "vehicle_sil_codec: 1\nmessages:\n  - name: S\n    can_id: 1\n"
+                '    signals:\n      - name: spd\n        start_bit: 0\n        length: 8\n        unit: "rpm"#speed\n',
+                "yaml-syntax",
+            ),
+            (
+                "doc_start_same_line_map",
+                "--- vehicle_sil_codec: 1\nmessages: []\n",
+                "yaml-syntax",
+            ),
+            (
+                "raw_min",
+                "vehicle_sil_codec: 1\nmessages:\n  - name: S\n    can_id: 1\n"
+                "    signals:\n      - {name: spd, start_bit: 0, length: 8, raw_min: 10}\n",
+                "unknown key 'raw_min'",
+            ),
+            (
+                "raw_max",
+                "vehicle_sil_codec: 1\nmessages:\n  - name: S\n    can_id: 1\n"
+                "    signals:\n      - {name: spd, start_bit: 0, length: 8, raw_max: 200}\n",
+                "unknown key 'raw_max'",
+            ),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(CanCodecYamlError) as ctx:
+                    yaml_to_codec_json(bad_yaml, filename=f"{label}.yaml")
+                self.assertIn(expected_substr, str(ctx.exception))
+
+        # Valid controls: quoted '%', spaced comment, next-line '---', and min/max.
+        ctrl = yaml_to_codec_json(
+            "---\n"
+            "vehicle_sil_codec: 1\n"
+            "messages:\n"
+            "  - name: S\n"
+            "    can_id: 1\n"
+            "    signals:\n"
+            "      - name: spd\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            "        min: 10\n"
+            "        max: 200\n"
+            '        unit: "rpm" #speed\n',
+            filename="ctrl.yaml",
+        )
+        sig = ctrl["messages"][0]["signals"][0]
+        self.assertEqual(sig["unit"], "rpm")
+        self.assertEqual(sig["raw_min"], "10")
+        self.assertEqual(sig["raw_max"], "200")
+
 
 if __name__ == "__main__":
     unittest.main()
