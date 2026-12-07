@@ -340,15 +340,34 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
       assert.equal(pdu1Global.daKind, 'global');
       assert.equal(pdu1Global.pdu1, true);
 
-      // CAN frame and ECU event filters.
+      // CAN frame and ECU event filters (3-rule CAN ID prefix in raw mode, PGN/ID in j1939 mode).
       const filteredCan = filterCanFrames(model.canFrames, {
         network: 'can0',
-        query: 'fef1',
+        query: '18fef1',
         visibleOnly: true,
         view: [0, 50],
       });
       assert.equal(filteredCan.length, 1);
       assert.equal(filteredCan[0].id, 0x18fef100);
+      assert.equal(
+        filterCanFrames(model.canFrames, {
+          network: 'can0',
+          query: 'fef1',
+          visibleOnly: true,
+          view: [0, 50],
+        }).length,
+        0,
+      );
+      assert.equal(
+        filterCanFrames(model.canFrames, {
+          mode: 'j1939',
+          network: 'can0',
+          query: 'fef1',
+          visibleOnly: true,
+          view: [0, 50],
+        }).length,
+        1,
+      );
 
       const filteredEvents = filterEcuEvents(model.events, {
         participant: 'Engine',
