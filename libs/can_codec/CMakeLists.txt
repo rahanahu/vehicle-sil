@@ -53,6 +53,9 @@ endif()
 
 add_library(vehicle_sil_can_codec STATIC
   src/conflict.cpp
+  src/dbc_decimal.cpp
+  src/dbc_lexer.cpp
+  src/dbc_parser.cpp
   src/decoder.cpp
   src/json_format.cpp
   src/registry.cpp

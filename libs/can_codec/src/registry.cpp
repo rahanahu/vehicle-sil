@@ -29,15 +29,28 @@ constexpr std::uint64_t make_raw_key(bool extended, std::uint32_t can_id) noexce
 struct RegisteredEntry
 {
     std::string source_id{};
+    std::string network{};
     std::string filename{};
     MessageDef def{};
     detail::SelectorConstraints selector_bits{};
 };
 
+RegisteredMessageInfo to_message_info(const RegisteredEntry& entry)
+{
+    return RegisteredMessageInfo{
+        .source_id = entry.source_id,
+        .network = entry.network,
+        .filename = entry.filename,
+        .definition = entry.def,
+    };
+}
+
 struct NetworkIndex
 {
     std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<const RegisteredEntry>>> raw_by_key{};
     std::unordered_map<std::uint32_t, std::vector<std::shared_ptr<const RegisteredEntry>>> j1939_by_pgn{};
+    std::unordered_map<std::string, std::vector<std::shared_ptr<const RegisteredEntry>>> by_name{};
+    std::vector<std::shared_ptr<const RegisteredEntry>> entries{};
 };
 
 void decode_from_candidates(const std::vector<std::shared_ptr<const RegisteredEntry>>& candidates,
@@ -142,6 +155,7 @@ struct CodecRegistry::Impl
     std::vector<SourceSummary> sources{};
     std::unordered_set<std::string> source_ids{};
     std::unordered_map<std::string, NetworkIndex> by_network{};
+    std::vector<std::shared_ptr<const RegisteredEntry>> all_entries{};
     std::uint64_t next_auto_id = 1;
 
     std::string allocate_source_id()
@@ -158,24 +172,32 @@ struct CodecRegistry::Impl
 
     void remove_entries_for_source(const std::string& network, std::string_view source_id)
     {
+        all_entries.erase(std::remove_if(all_entries.begin(), all_entries.end(),
+                                         [source_id](const auto& e) { return e->source_id == source_id; }),
+                          all_entries.end());
         const auto net_it = by_network.find(network);
         if (net_it == by_network.end())
         {
             return;
         }
-        auto prune_map = [source_id](auto& map) {
+        auto prune_vec = [source_id](auto& vec) {
+            vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                     [source_id](const auto& e) { return e->source_id == source_id; }),
+                      vec.end());
+        };
+        auto prune_map = [&prune_vec](auto& map) {
             for (auto it = map.begin(); it != map.end();)
             {
-                auto& vec = it->second;
-                vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                         [source_id](const auto& e) { return e->source_id == source_id; }),
-                          vec.end());
-                it = vec.empty() ? map.erase(it) : std::next(it);
+                prune_vec(it->second);
+                it = it->second.empty() ? map.erase(it) : std::next(it);
             }
         };
         prune_map(net_it->second.raw_by_key);
         prune_map(net_it->second.j1939_by_pgn);
-        if (net_it->second.raw_by_key.empty() && net_it->second.j1939_by_pgn.empty())
+        prune_map(net_it->second.by_name);
+        prune_vec(net_it->second.entries);
+        if (net_it->second.entries.empty() && net_it->second.raw_by_key.empty() &&
+            net_it->second.j1939_by_pgn.empty())
         {
             by_network.erase(net_it);
         }
@@ -202,8 +224,29 @@ RegisterResult CodecRegistry::register_json(std::string_view network, std::strin
     {
         return RegisterResult{.ok = false, .error = std::move(parsed.error)};
     }
+    return register_document(network, source_id, filename, std::move(*parsed.document));
+}
 
-    auto& messages = parsed.document->messages;
+RegisterResult CodecRegistry::register_document(std::string_view network, std::string_view source_id,
+                                                std::string_view filename, DefinitionDocument document)
+{
+    if (network.empty())
+    {
+        return RegisterResult{.ok = false, .error = "network name must not be empty"};
+    }
+    const std::string effective_filename = !filename.empty() ? std::string(filename) : document.source_name;
+    if (effective_filename.empty())
+    {
+        return RegisterResult{.ok = false, .error = "filename must not be empty"};
+    }
+
+    std::string validation_error;
+    if (!validate_document(document, validation_error))
+    {
+        return RegisterResult{.ok = false, .error = std::move(validation_error)};
+    }
+
+    auto& messages = document.messages;
     std::vector<detail::SelectorConstraints> incoming_sels;
     incoming_sels.reserve(messages.size());
     for (const auto& msg : messages)
@@ -213,25 +256,17 @@ RegisterResult CodecRegistry::register_json(std::string_view network, std::strin
 
     std::unique_lock lock(mutex_);
 
-    std::string resolved_id;
-    if (source_id.empty())
+    if (!source_id.empty() && impl_->source_ids.contains(std::string(source_id)))
     {
-        resolved_id = impl_->allocate_source_id();
-    }
-    else
-    {
-        resolved_id = std::string(source_id);
-        if (impl_->source_ids.contains(resolved_id))
-        {
-            return RegisterResult{.ok = false,
-                                  .error = "source_id '" + resolved_id + "' is already registered"};
-        }
+        return RegisterResult{.ok = false,
+                              .error = "source_id '" + std::string(source_id) + "' is already registered"};
     }
 
     std::vector<ConflictInfo> conflicts;
     const std::string net_str(network);
 
     // 1. Intra-file conflict check.
+    const std::string intra_existing_id(source_id);
     for (std::size_t i = 0; i < messages.size(); ++i)
     {
         for (std::size_t j = i + 1; j < messages.size(); ++j)
@@ -241,10 +276,10 @@ RegisterResult CodecRegistry::register_json(std::string_view network, std::strin
             {
                 conflicts.push_back(ConflictInfo{
                     .network = net_str,
-                    .existing_id = resolved_id,
-                    .existing_file = std::string(filename),
+                    .existing_id = intra_existing_id,
+                    .existing_file = effective_filename,
                     .existing_definition = messages[i].name,
-                    .incoming_file = std::string(filename),
+                    .incoming_file = effective_filename,
                     .incoming_definition = messages[j].name,
                     .reason = std::move(reason),
                 });
@@ -264,14 +299,14 @@ RegisterResult CodecRegistry::register_json(std::string_view network, std::strin
                 if (const auto b = idx.raw_by_key.find(make_raw_key(msg.extended, msg.can_id));
                     b != idx.raw_by_key.end())
                 {
-                    collect_bucket_conflicts(b->second, net_str, filename, msg, incoming_sels[i], conflicts);
+                    collect_bucket_conflicts(b->second, net_str, effective_filename, msg, incoming_sels[i], conflicts);
                 }
             }
             else
             {
                 if (const auto b = idx.j1939_by_pgn.find(msg.pgn); b != idx.j1939_by_pgn.end())
                 {
-                    collect_bucket_conflicts(b->second, net_str, filename, msg, incoming_sels[i], conflicts);
+                    collect_bucket_conflicts(b->second, net_str, effective_filename, msg, incoming_sels[i], conflicts);
                 }
             }
         }
@@ -283,11 +318,12 @@ RegisterResult CodecRegistry::register_json(std::string_view network, std::strin
         return RegisterResult{.ok = false, .source = std::nullopt, .error = std::move(err), .conflicts = std::move(conflicts)};
     }
 
-    // 3. Transactional commit.
+    // 3. Transactional commit: allocate auto source_id only after validation & conflict checks pass.
+    const std::string resolved_id = source_id.empty() ? impl_->allocate_source_id() : std::string(source_id);
     SourceSummary summary{
         .id = resolved_id,
         .network = net_str,
-        .filename = std::string(filename),
+        .filename = effective_filename,
         .message_count = messages.size(),
         .raw_count = 0,
         .j1939_count = 0,
@@ -297,10 +333,14 @@ RegisterResult CodecRegistry::register_json(std::string_view network, std::strin
     {
         auto entry = std::make_shared<RegisteredEntry>(RegisteredEntry{
             .source_id = resolved_id,
-            .filename = std::string(filename),
+            .network = net_str,
+            .filename = effective_filename,
             .def = std::move(messages[i]),
             .selector_bits = incoming_sels[i],
         });
+        net_idx.entries.push_back(entry);
+        net_idx.by_name[entry->def.name].push_back(entry);
+        impl_->all_entries.push_back(entry);
         if (entry->def.kind == MatchKind::Raw)
         {
             ++summary.raw_count;
@@ -353,6 +393,10 @@ std::vector<std::string> CodecRegistry::clear_network(std::string_view network)
         }
     }
     impl_->by_network.erase(std::string(network));
+    impl_->all_entries.erase(
+        std::remove_if(impl_->all_entries.begin(), impl_->all_entries.end(),
+                       [network](const auto& e) { return e->network == network; }),
+        impl_->all_entries.end());
     return removed;
 }
 
@@ -368,6 +412,7 @@ std::vector<std::string> CodecRegistry::clear_all()
     impl_->sources.clear();
     impl_->source_ids.clear();
     impl_->by_network.clear();
+    impl_->all_entries.clear();
     return removed;
 }
 
@@ -385,6 +430,55 @@ std::vector<SourceSummary> CodecRegistry::list_sources(std::optional<std::string
         {
             out.push_back(s);
         }
+    }
+    return out;
+}
+
+std::vector<RegisteredMessageInfo> CodecRegistry::list_messages(std::optional<std::string_view> network) const
+{
+    std::shared_lock lock(mutex_);
+    std::vector<RegisteredMessageInfo> out;
+    if (!network)
+    {
+        out.reserve(impl_->all_entries.size());
+        for (const auto& entry : impl_->all_entries)
+        {
+            out.push_back(to_message_info(*entry));
+        }
+        return out;
+    }
+    const auto net_it = impl_->by_network.find(std::string(*network));
+    if (net_it == impl_->by_network.end())
+    {
+        return out;
+    }
+    out.reserve(net_it->second.entries.size());
+    for (const auto& entry : net_it->second.entries)
+    {
+        out.push_back(to_message_info(*entry));
+    }
+    return out;
+}
+
+std::vector<RegisteredMessageInfo> CodecRegistry::find_messages_by_name(std::string_view network,
+                                                                        std::string_view message_name) const
+{
+    std::shared_lock lock(mutex_);
+    std::vector<RegisteredMessageInfo> out;
+    const auto net_it = impl_->by_network.find(std::string(network));
+    if (net_it == impl_->by_network.end())
+    {
+        return out;
+    }
+    const auto name_it = net_it->second.by_name.find(std::string(message_name));
+    if (name_it == net_it->second.by_name.end())
+    {
+        return out;
+    }
+    out.reserve(name_it->second.size());
+    for (const auto& entry : name_it->second)
+    {
+        out.push_back(to_message_info(*entry));
     }
     return out;
 }

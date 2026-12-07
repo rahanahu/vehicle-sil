@@ -25,4 +25,10 @@ namespace vehicle_sil::can_codec::detail {
 [[nodiscard]] bool parse_signal(const json::JsonValue& val, std::string_view where, std::uint32_t msg_length,
                                 SignalDef& out, std::string& error);
 
+[[nodiscard]] bool validate_selector(const SelectorDef& sel, std::string_view where, std::uint32_t msg_length,
+                                     std::string& error);
+
+[[nodiscard]] bool validate_signal(const SignalDef& sig, std::string_view where, std::uint32_t msg_length,
+                                   std::string& error);
+
 } // namespace vehicle_sil::can_codec::detail
