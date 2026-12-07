@@ -10,8 +10,8 @@ This guide explains how to use AI coding agents with `vehicle-sil` to author con
 
 | Skill | File | Purpose |
 |---|---|---|
-| `vehicle-sil-scenarios` | [SKILL.md](../skills/vehicle-sil-scenarios/SKILL.md) | Discover ECU and built-in variables with `check --json` / `check_config()`, author `simulation.yaml` and YAML scenarios (including `faults:` and `ecu.bus.<net>.*`), and run `run --json` / `test --json`. |
-| `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline` (`summary`, `window`, `can`, `j1939`, `--codec`, `export`). |
+| `vehicle-sil-scenarios` | [SKILL.md](../skills/vehicle-sil-scenarios/SKILL.md) | Discover ECU and built-in variables with `check --json` / `check_config()`, author `simulation.yaml` and YAML scenarios (including `expect_can`, `codecs`, `faults:`, and `ecu.bus.<net>.*`), and run `run --json` / `test --json`. |
+| `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `can_evidence`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline` (`summary`, `window`, `can`, `j1939`, `--codec`, `export`). |
 | `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`, `CanCodecRegistry`) or the `--json` Control CLI (including live `can` and `j1939`). |
 
 ### Installing skills in a project
@@ -103,6 +103,7 @@ Do not read raw `*.timeline.json` or binary `*.canlog` files in full—timeline 
 Save stdout JSON and raw stderr to separate files (`> run.json 2> run.stderr.log` or `> test.json 2> test.stderr.log`). Pass only a compact summary (counts, failed cases, `failure`, `end_detail`, and `rerun_args`) to the AI agent first before reading any raw stderr log (see [simulation-run.md](simulation-run.md#json-run---json)):
 
 - **`scenario.steps[].failure`**: Present on failed scenario steps even without `--timeline`. Contains `at_ms`, `code`, `conditions[]` (`variable`, `expected`, `actual`, `sample_ms`, optional `compared`), and `writes[]` (`variable`, `at_ms`, `value`, `applied`, `reason`).
+- **`scenario.steps[].can_evidence`**: Present on decided `expect_can` steps (`passed` and `failed`) even without `--timeline` (on a failed `expect_can` step, `failure.conditions` is empty and CAN diagnostics live in `can_evidence` and `message`). Check `matched_count` (`0` = no target message arrived vs. `> 0` = target arrived but signal values did not match) and `signals[]`. When `--record-can` is enabled, jump straight to the deciding `.canlog` row using `first_seq` (`timeline j1939 <file> --detail <first_seq>`) or `seq` (`timeline can <file> --after-seq <seq-1> --limit 1`); see [CAN and J1939 assertions](scenario.md#can-and-j1939-assertions-codecs-expect_can) and [CAN and J1939 assertion evidence](timeline.md#can-and-j1939-assertion-evidence-stepscan_evidence).
 - **`end_detail`**: Present only on abnormal termination (`failed_participant`, `failure_reason`, `timed_out`, `timeout_ms`; `timeout_ms` is non-null only when `timed_out` is `true`).
 - **`runs[].rerun_args` and `runs[].rerun_command`** (`test --json`): Present on failed runs to reproduce the exact single case.
 

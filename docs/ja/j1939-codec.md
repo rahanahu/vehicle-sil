@@ -68,9 +68,10 @@ tools/j1939_codegen/j1939_codegen.py <definition.yaml> -o <header>
 
 ## 定義の書き方
 
-`vehicle_sil_add_j1939_codec()` に渡せる、1 つの定義ファイルの全体です。
+`vehicle_sil_add_j1939_codec()` に渡せる、1 つの定義ファイルの全体です（先頭行に `# yaml-language-server: $schema=<schema/codec.schema.json へのパス>` を書くと [schema/codec.schema.json](../../schema/codec.schema.json) でエディター補完と検証が効きます）。
 
 ```yaml
+vehicle_sil_codec: 1
 namespace: engine::messages        # 生成する型の名前空間
 indicators: j1939                  # 特別な値のプロファイル（全体の既定。書かなければ none）
 messages:
@@ -94,6 +95,7 @@ messages:
 
 | キー | 意味 |
 |---|---|
+| `vehicle_sil_codec` | 形式バージョンヘッダー: 整数 `1`（`j1939_codegen.py`、`vehicle_sil_control`、GUI `/api/can-codecs`、[schema/codec.schema.json](../../schema/codec.schema.json) で必須） |
 | `namespace` | 生成する型の名前空間 |
 | `messages` | メッセージの並び |
 | `indicators` | 全体の既定の、特別な値のプロファイル |
@@ -148,8 +150,6 @@ messages:
 | キー | 知らないキーと重複したキーがない。 |
 | 特別な値 | 信号のビットに収まり、互いに重ならず、有効範囲の内側にない（下の「特別な値」）。 |
 
-マージキー（`<<: *base`）で取り込んだキーは上書きできます。
-
 ### 使えない名前
 
 生成する型が使う名前は、信号の名前とメッセージの名前に使えません。
@@ -166,12 +166,16 @@ messages:
 
 ### YAML の値の読み方
 
+Codec YAML ファイルは、vehicle-sil 共通の YAML 1.2 Core 入力契約（`vehicle_sil_codec: 1`、[schema/codec.schema.json](../../schema/codec.schema.json) で検証）に従います。
+
 | 書いたもの | 読み方 |
 |---|---|
-| `on`、`off`、`yes`、`no` | 文字列です（列挙の名前に使えます）。 |
-| 整数 | 10 進（先頭に 0 を付けない）、16 進（`0x`）、2 進（`0b`）だけです。 |
-| `010`、`1:10`、`1:30.0` | エラーです（YAML 1.1 では 8 進と 60 進になるため）。 |
-| `double` に収まらない数 | エラーです。 |
+| `on`、`off`、`yes`、`no` | 文字列です（列挙の名前に使えます）。真偽値は `true`/`false`（`True`/`False`/`TRUE`/`FALSE`）のみです。 |
+| 整数 | 10 進（先頭に `0` を付けない）と小文字の 16 進（`0x`）だけです。 |
+| `010`、`0o10`、`0b100`、`1_0`、`0X1F`、`-0x10`、`1:10`、`.nan`、`.inf` | エラーです（8 進、2 進、桁区切り `_`、大文字・符号付き 16 進、YAML 1.1 の 60 進、非有限浮動小数点数は拒否されます）。 |
+| アンカー／エイリアス（`&`/`*`）、マージキー（`<<`）、明示タグ、`%YAML 1.1`、複数ドキュメント（`---`） | エラーです。 |
+| 省略可能フィールドの `null` | エラーです。使わないキーは省略してください（PGN `0xEF00` を表す `proprietary_a:` 省略形を除く）。 |
+| `scale`、`offset`、`min`、`max` | 元の 10 進・分数表記から厳密な有理数として解釈します（有限の `double` に収まらない数はエラーです）。 |
 
 ### ビットの位置
 
@@ -503,11 +507,11 @@ if (const auto v = m.speed.value()) {
 
 ## ランタイム信号デコード（YAML・DBC・Python SDK・GUI REST API）
 
-コンパイル時の C++ コード生成に加え、`vehicle-sil` は `vehicle_sil_can_log_c` C ABI（v5 以降）、Python SDK（`vehicle_sil_control`）、GUI サーバー REST API（`/api/can-codecs*`）から利用できる C++ ランタイム CAN／J1939 信号デコーダ（`vehicle_sil::can_codec`）を備えています。
+コンパイル時の C++ コード生成に加え、`vehicle-sil` はシナリオの `expect_can` アサーション（[CAN・J1939 のアサーション（`codecs`、`expect_can`）](scenario.md#canj1939-のアサーションcodecsexpect_can)）で使われ、`vehicle_sil_can_log_c` C ABI（v5 以降）、Python SDK（`vehicle_sil_control`）、GUI サーバー REST API（`/api/can-codecs*`）からも利用できる C++ ランタイム CAN／J1939 信号デコーダ（`vehicle_sil::can_codec`）を備えています。
 
 ### ランタイムデコード向け拡張 Codec YAML
 
-既存の C++ コード生成用 YAML をそのまま読み込めるほか、次の拡張キーを利用できます。
+`vehicle_sil_codec: 1` の C++ コード生成用 YAML をそのまま読み込めるほか（`j1939_codegen.py`・Python SDK／CLI／GUI・[schema/codec.schema.json](../../schema/codec.schema.json)・`vehicle_sil_launch` シナリオで共通利用できるよう、常に `vehicle_sil_codec: 1` を記述してください）、次の拡張キーを利用できます。
 
 | キー | 対象 | 意味 |
 |---|---|---|
@@ -523,7 +527,7 @@ if (const auto v = m.speed.value()) {
 
 ### DBC 変換と制限
 
-Vector `.dbc` ファイルは入口（`dbc_to_codec_json()`／`dbc_file_to_codec_json()` または `POST /api/can-codecs/register`）で正準 JSON 形式へ変換してから C++ ランタイムへ渡します。
+Vector `.dbc` ファイルは、`vehicle_sil_launch` がシナリオの `expect_can` アサーション向けに読み込む際は C++（`vehicle_sil::can_codec`）で直接パースされ（Python 不要）、Python 入口（`dbc_to_codec_json()`／`dbc_file_to_codec_json()` または `POST /api/can-codecs/register`）では同じ分類・エラー規則で正準 JSON 形式へ変換します。
 
 - **標準ライブラリのみ**: DBC 変換は Python 3.11 以上の標準ライブラリだけで動作します（`python -S` 対応）。
 - **文字コード**: `.dbc` ファイルは UTF-8（BOM 付き可）を読み取り、UTF-8 でない場合は Windows-1252（`cp1252`）へフォールバックします。

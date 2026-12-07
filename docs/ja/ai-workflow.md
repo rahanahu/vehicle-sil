@@ -10,8 +10,8 @@
 
 | スキル | ファイル | 用途 |
 |---|---|---|
-| `vehicle-sil-scenarios` | [SKILL.md](../../skills/vehicle-sil-scenarios/SKILL.md) | `check --json` / `check_config()` による ECU・組み込み変数スキーマの発見、`simulation.yaml` と YAML シナリオ（`faults:` や `ecu.bus.<net>.*` を含む）の作成、`run --json` / `test --json` の実行。 |
-| `vehicle-sil-debug` | [SKILL.md](../../skills/vehicle-sil-debug/SKILL.md) | `failure`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline`（`summary`、`window`、`can`、`j1939`、`--codec`、`export`）での段階調査。 |
+| `vehicle-sil-scenarios` | [SKILL.md](../../skills/vehicle-sil-scenarios/SKILL.md) | `check --json` / `check_config()` による ECU・組み込み変数スキーマの発見、`simulation.yaml` と YAML シナリオ（`expect_can`、`codecs`、`faults:`、`ecu.bus.<net>.*` を含む）の作成、`run --json` / `test --json` の実行。 |
+| `vehicle-sil-debug` | [SKILL.md](../../skills/vehicle-sil-debug/SKILL.md) | `failure`・`can_evidence`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline`（`summary`、`window`、`can`、`j1939`、`--codec`、`export`）での段階調査。 |
 | `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`write_and_apply`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`、`CanCodecRegistry`）または `--json` Control CLI（ライブ `can` / `j1939` を含む）による対話プローブ。 |
 
 ### プロジェクトへの導入
@@ -103,6 +103,7 @@ bus_vars = [v for v in res.variables(include_builtin=True) if v.get("builtin")]
 まず `run --json` / `test --json` の標準出力 JSON と生 stderr ログを別ファイル（`> run.json 2> run.stderr.log`、または `> test.json 2> test.stderr.log`）に保存し、生の stderr を開く前に件数・失敗ケース・`failure`・`end_detail`・`rerun_args` の要約だけを AI に渡して切り分けます（[simulation-run.md](simulation-run.md#jsonrun---json)）。
 
 - **`scenario.steps[].failure`**: `--timeline` なしでも失敗ステップに付与されます。`at_ms`、`code`、`conditions[]`（`variable`、`expected`、`actual`、`sample_ms`、任意の `compared`）、`writes[]`（`variable`、`at_ms`、`value`、`applied`、`reason`）を含みます。
+- **`scenario.steps[].can_evidence`**: `--timeline` なしでも結果が決まった `expect_can` 手順（`passed` と `failed`）に付与されます（失敗した `expect_can` 手順では `failure.conditions` が空で、CAN の詳細は `can_evidence` と `message` に入ります）。`matched_count`（`0` = 対象未到着、`> 0` = 到着したが信号値不一致）と `signals[]` を確認し、`--record-can` 有効時は `first_seq`（`timeline j1939 <file> --detail <first_seq>`）または `seq`（`timeline can <file> --after-seq <seq-1> --limit 1`）から該当 `.canlog` 行へ直接進めます（[CAN・J1939 のアサーション](scenario.md#canj1939-のアサーションcodecsexpect_can)、[CAN・J1939 アサーションの証拠](timeline.md#canj1939-アサーションの証拠stepscan_evidence)）。
 - **`end_detail`**: 異常終了時のみ付与されます（`failed_participant`、`failure_reason`、`timed_out`、`timeout_ms`。`timeout_ms` は `timed_out` が `true` のときのみ非 null）。
 - **`runs[].rerun_args` と `runs[].rerun_command`**（`test --json`）: 失敗した run にだけ付与され、その 1 件を単独再現できます。
 

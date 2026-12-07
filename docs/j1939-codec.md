@@ -68,9 +68,10 @@ tools/j1939_codegen/j1939_codegen.py <definition.yaml> -o <header>
 
 ## Writing definitions
 
-A complete definition file that you can pass to `vehicle_sil_add_j1939_codec()`:
+A complete definition file that you can pass to `vehicle_sil_add_j1939_codec()` (put `# yaml-language-server: $schema=<path to schema/codec.schema.json>` on line 1 for editor completion and validation with [schema/codec.schema.json](../schema/codec.schema.json)):
 
 ```yaml
+vehicle_sil_codec: 1
 namespace: engine::messages        # namespace of the generated types
 indicators: j1939                  # special value profile (default for the whole file; none if omitted)
 messages:
@@ -94,6 +95,7 @@ messages:
 
 | Key | Meaning |
 |---|---|
+| `vehicle_sil_codec` | Format version header: integer `1` (required by `j1939_codegen.py`, `vehicle_sil_control`, GUI `/api/can-codecs`, and [schema/codec.schema.json](../schema/codec.schema.json)) |
 | `namespace` | Namespace of the generated types |
 | `messages` | List of messages |
 | `indicators` | Special value profile, the default for the whole file |
@@ -148,8 +150,6 @@ The generator checks the following. On a violation, it fails and shows the line 
 | Keys | There are no unknown keys and no duplicate keys. |
 | Special values | They fit in the signal's bits, do not overlap each other and are not inside the valid range (see "Special values" below). |
 
-Keys brought in with a merge key (`<<: *base`) can be overridden.
-
 ### Reserved names
 
 Signals and messages cannot use the names that the generated types use.
@@ -166,12 +166,16 @@ A message that `vehicle_sil::spy::Spy::watch<M>()` watches also cannot have a si
 
 ### How YAML values are read
 
+Codec YAML files follow the shared vehicle-sil YAML 1.2 Core input contract (`vehicle_sil_codec: 1`, validated by [schema/codec.schema.json](../schema/codec.schema.json)):
+
 | You write | Read as |
 |---|---|
-| `on`, `off`, `yes`, `no` | Strings (you can use them as enumerator names). |
-| Integers | Decimal (no leading 0), hexadecimal (`0x`) and binary (`0b`) only. |
-| `010`, `1:10`, `1:30.0` | Errors (YAML 1.1 reads them as octal and base 60). |
-| A number that does not fit in a `double` | An error. |
+| `on`, `off`, `yes`, `no` | Strings (you can use them as enumerator names). Booleans are `true`/`false` (`True`/`False`/`TRUE`/`FALSE`). |
+| Integers | Decimal (no leading `0`) and lowercase hexadecimal (`0x`) only. |
+| `010`, `0o10`, `0b100`, `1_0`, `0X1F`, `-0x10`, `1:10`, `.nan`, `.inf` | Errors (octal, binary, digit separators, uppercase/signed hex, YAML 1.1 base 60, and non-finite floats are rejected). |
+| Anchors/aliases (`&`/`*`), merge keys (`<<`), explicit tags, `%YAML 1.1`, multiple documents (`---`) | Errors. |
+| `null` on optional fields | An error — omit the key instead (except `proprietary_a:` shorthand for PGN `0xEF00`). |
+| `scale`, `offset`, `min`, `max` | Parsed as exact rationals from the original decimal or fraction text (a value that does not fit in a finite `double` is an error). |
 
 ### Bit positions
 
@@ -503,11 +507,11 @@ You can write a type of the same form in C++ without the generator. The type mus
 
 ## Runtime signal decoding (YAML, DBC, Python SDK, and GUI REST API)
 
-In addition to compile-time C++ code generation, `vehicle-sil` includes a C++ runtime CAN/J1939 signal decoder (`vehicle_sil::can_codec`) exposed via the `vehicle_sil_can_log_c` C ABI (v5+), the Python SDK (`vehicle_sil_control`), and the GUI server REST API (`/api/can-codecs*`).
+In addition to compile-time C++ code generation, `vehicle-sil` includes a C++ runtime CAN/J1939 signal decoder (`vehicle_sil::can_codec`) used by scenario `expect_can` assertions (see [CAN and J1939 assertions (`codecs`, `expect_can`)](scenario.md#can-and-j1939-assertions-codecs-expect_can)) and exposed via the `vehicle_sil_can_log_c` C ABI (v5+), the Python SDK (`vehicle_sil_control`), and the GUI server REST API (`/api/can-codecs*`).
 
 ### Extended Codec YAML for runtime decoding
 
-Runtime decoding accepts any existing C++ codegen YAML file as-is and adds the following extensions:
+Runtime decoding accepts any `vehicle_sil_codec: 1` C++ codegen YAML file as-is (always include `vehicle_sil_codec: 1` so the same file works across `j1939_codegen.py`, Python SDK / CLI / GUI, [schema/codec.schema.json](../schema/codec.schema.json), and `vehicle_sil_launch` scenarios) and adds the following extensions:
 
 | Key | Scope | Meaning |
 |---|---|---|
@@ -523,7 +527,7 @@ Runtime decoding accepts any existing C++ codegen YAML file as-is and adds the f
 
 ### DBC conversion and limitations
 
-Vector `.dbc` files are converted at the entry point (`dbc_to_codec_json()` / `dbc_file_to_codec_json()` or `POST /api/can-codecs/register`) into the canonical JSON format before entering the C++ runtime:
+Vector `.dbc` files are parsed directly in C++ (`vehicle_sil::can_codec`) when loaded by `vehicle_sil_launch` for scenario `expect_can` assertions (no Python required), and converted at the Python entry point (`dbc_to_codec_json()` / `dbc_file_to_codec_json()` or `POST /api/can-codecs/register`) into the canonical JSON format with identical classification and error rules:
 
 - **Stdlib-only**: DBC conversion requires only the Python 3.11+ standard library (`python -S` safe).
 - **Encoding**: `.dbc` files accept UTF-8 (with optional BOM) and fall back to Windows-1252 (`cp1252`).
