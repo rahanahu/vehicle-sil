@@ -317,6 +317,7 @@ export class CanPage {
   private lastScrollTop = 0;
   private fileLoadSeq = 0;
   private focusAppliedKey: string | null = null;
+  private focusRetiredRequestKey: string | null = null;
   private scrollIntent: TraceScrollIntent = { kind: 'none' };
   private scrollRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private liveThrottleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1673,6 +1674,7 @@ export class CanPage {
       this.queryTarget();
       const deep = this.hasDeepServerHistory();
       const queryBacked = this.isQueryBacked();
+      const isTraceView = this.viewKind() === 'trace';
       const reconstructedJ1939 = this.traceStreamMode() === 'j1939-reconstructed';
       const bucketFilter = this.bucketFilterParams();
       const searchKey = this.searchCriteriaKey();
@@ -1687,6 +1689,34 @@ export class CanPage {
         this.lastSearchCriteriaKey = searchKey;
         this.lastReconstructedJ1939 = reconstructedJ1939;
         this.lastDeepServerHistory = false;
+        this.clearServerFilterTimer();
+        if (
+          queryBacked &&
+          shouldRefresh &&
+          untracked(() => this.queryController.state().runId !== null)
+        ) {
+          this.pendingBucketsRefresh = true;
+          if (!unsatisfiable) {
+            this.serverFilterTimer = setTimeout(() => {
+              this.serverFilterTimer = null;
+              this.pendingBucketsRefresh = false;
+              void this.queryController.loadBuckets(this.bucketFilterParams());
+            }, SERVER_FILTER_DEBOUNCE_MS);
+          }
+        }
+        return;
+      }
+      if (!isTraceView && !isServerRep) {
+        // ライブ Latest タブ表示中は `!deep -> deep` 遷移やフィルター編集で追従停止・裏の `/can/frames` 発火をしない。
+        // 密度バーのみ必要時に更新し、非スクロールバック時は `lastDeepServerHistory` を false に保って Trace 復帰時に検索を発行する。
+        const filterChanged = filterKey !== this.lastServerFilterKey;
+        const shouldRefresh = this.pendingBucketsRefresh || filterChanged;
+        this.lastServerFilterKey = filterKey;
+        if (!untracked(() => this.isScrollback())) {
+          this.lastSearchCriteriaKey = searchKey;
+          this.lastDeepServerHistory = false;
+        }
+        this.lastReconstructedJ1939 = reconstructedJ1939;
         this.clearServerFilterTimer();
         if (
           queryBacked &&
@@ -2209,7 +2239,10 @@ export class CanPage {
           const viewParam = parseCanViewParam(params.get('view'));
           if (viewParam) this.viewKind.set(viewParam);
           const modeParam = parseCanModeParam(params.get('mode'));
-          if (modeParam) this.mode.set(modeParam);
+          if (modeParam) {
+            this.mode.set(modeParam);
+            this.clearIncompatibleSelectionForMode(modeParam);
+          }
           const nextAt = parseFiniteNonNegativeMs(params.get('at'));
           this.focusAtMs.set(nextAt);
           if (nextAt !== null) this.focusRequestSeq.update((v) => v + 1);
@@ -2232,6 +2265,7 @@ export class CanPage {
             this.replayError() === null
           ) {
             this.focusAppliedKey = null;
+            this.focusRetiredRequestKey = null;
             if (nextAt !== null) this.requestFocusTimeScroll();
             else this.clearScrollIntent();
             if (this.isServerReplay()) {
@@ -2297,6 +2331,7 @@ export class CanPage {
           const version = this.replayVersion() + 1;
           this.replayVersion.set(version);
           this.focusAppliedKey = null;
+          this.focusRetiredRequestKey = null;
           if (nextAt !== null) this.requestFocusTimeScroll();
           else this.clearScrollIntent();
           return this.replayLoader.fetchRawFromUrl(rawTimeline).pipe(
@@ -2319,15 +2354,27 @@ export class CanPage {
       if (atMs === null || !model) return;
       const currentMode = this.mode();
       const serverBacked = this.isServerReplay();
+      const focusRetired = this.focusRetiredRequestKey === this.buildFocusRequestKey(atMs, reqSeq);
       if (this.useReconstructedJ1939()) {
         if (this.queryState().j1939Loading) return;
         const msgs = this.renderedJ1939Messages();
         const match = this.focusJ1939Match();
-        if (!match) return;
+        if (!match) {
+          const sel = untracked(() => this.selection());
+          if (sel?.kind === 'trace-frame') {
+            this.selection.set(null);
+            this.queryController.clearJ1939Detail();
+            if (!focusRetired) {
+              this.focusAppliedKey = null;
+            }
+          }
+          return;
+        }
+        if (focusRetired) return;
         const key = this.buildFocusKey('j1939', currentMode, atMs, reqSeq);
         if (this.focusAppliedKey !== key) {
           this.focusAppliedKey = key;
-          untracked(() => this.selectJ1939Message(msgs[match.primaryIndex]));
+          untracked(() => this.selectJ1939Message(msgs[match.primaryIndex], { fromFocus: true }));
           this.requestFocusTimeScroll();
         }
         return;
@@ -2335,7 +2382,20 @@ export class CanPage {
       if (serverBacked && this.queryState().loading) return;
       const filtered = this.filteredFrames();
       const match = this.focusMatch();
-      if (!match) return;
+      if (!match) {
+        if (currentMode === 'j1939') {
+          const sel = untracked(() => this.selection());
+          if (sel?.kind === 'trace-frame' && !sel.frame.extended) {
+            this.selection.set(null);
+            this.queryController.clearJ1939Detail();
+            if (!focusRetired) {
+              this.focusAppliedKey = null;
+            }
+          }
+        }
+        return;
+      }
+      if (focusRetired) return;
 
       const key = this.buildFocusKey(serverBacked ? 'server' : 'inline', currentMode, atMs, reqSeq);
       if (this.focusAppliedKey !== key) {
@@ -2410,6 +2470,7 @@ export class CanPage {
       this.clearScrollIntent();
     }
     this.mode.set(next);
+    this.clearIncompatibleSelectionForMode(next);
   }
 
   protected setFormatFilter(value: string): void {
@@ -2444,6 +2505,7 @@ export class CanPage {
     this.focusAtMs.set(null);
     this.replayVersion.update((v) => v + 1);
     this.focusAppliedKey = null;
+    this.focusRetiredRequestKey = null;
     this.clearScrollIntent();
 
     if (this.route?.snapshot.queryParamMap.has('timeline')) {
@@ -2483,6 +2545,7 @@ export class CanPage {
     if (!Number.isFinite(atMs) || atMs < 0) return;
     this.viewKind.set('trace');
     this.focusAppliedKey = null;
+    this.focusRetiredRequestKey = null;
     this.requestFocusTimeScroll();
     this.focusAtMs.set(atMs);
     this.focusRequestSeq.update((v) => v + 1);
@@ -2935,6 +2998,7 @@ export class CanPage {
     this.queryController.clearJ1939Detail();
     this.selection.set({ kind: 'trace-frame', frame });
     if (this.isReplay()) {
+      this.retireCurrentReplayFocus();
       this.replayCursorAtMs.set(
         frame.atMs !== null && Number.isFinite(frame.atMs) ? frame.atMs : null,
       );
@@ -2957,15 +3021,22 @@ export class CanPage {
       },
     });
     if (this.isReplay()) {
+      this.retireCurrentReplayFocus();
       const at = row.entry.latestFrame.atMs;
       this.replayCursorAtMs.set(at !== null && Number.isFinite(at) ? at : null);
     }
   }
 
-  protected selectJ1939Message(msg: CanJ1939MessageItem): void {
+  protected selectJ1939Message(
+    msg: CanJ1939MessageItem,
+    options: { fromFocus?: boolean } = {},
+  ): void {
     this.lastJ1939DetailSyncSig = j1939DetailSyncSig(msg);
     this.selection.set({ kind: 'j1939-message', message: msg });
     if (this.isReplay()) {
+      if (!options.fromFocus) {
+        this.retireCurrentReplayFocus();
+      }
       this.replayCursorAtMs.set(Number.isFinite(msg.at_ms) ? msg.at_ms : null);
     }
     void this.queryController.loadJ1939Detail(msg.seq);
@@ -3028,6 +3099,9 @@ export class CanPage {
   }
 
   protected closeInspector(): void {
+    if (this.isReplay()) {
+      this.retireCurrentReplayFocus();
+    }
     this.selection.set(null);
     this.queryController.clearJ1939Detail();
   }
@@ -3111,13 +3185,45 @@ export class CanPage {
     }
   }
 
+  private buildFocusRequestKey(atMs: number, reqSeq: number): string {
+    return `${untracked(() => this.replayVersion())}:${atMs}:${reqSeq}`;
+  }
+
   private buildFocusKey(
     kind: 'j1939' | 'server' | 'inline',
     mode: CanTraceMode,
     atMs: number,
     reqSeq: number,
   ): string {
-    return `${untracked(() => this.replayVersion())}:${kind}:${mode}:${atMs}:${reqSeq}`;
+    return `${this.buildFocusRequestKey(atMs, reqSeq)}:${kind}:${mode}`;
+  }
+
+  private retireCurrentReplayFocus(): void {
+    const focusAt = untracked(() => this.focusAtMs());
+    if (focusAt === null) return;
+    const reqSeq = untracked(() => this.focusRequestSeq());
+    this.focusRetiredRequestKey = this.buildFocusRequestKey(focusAt, reqSeq);
+  }
+
+  private clearIncompatibleSelectionForMode(nextMode: CanTraceMode): void {
+    if (nextMode !== 'j1939') return;
+    const sel = untracked(() => this.selection());
+    if (
+      sel !== null &&
+      (sel.kind === 'trace-frame' || sel.kind === 'latest-row') &&
+      !sel.frame.extended
+    ) {
+      this.selection.set(null);
+      this.queryController.clearJ1939Detail();
+      const focusAt = untracked(() => this.focusAtMs());
+      const reqSeq = untracked(() => this.focusRequestSeq());
+      if (
+        focusAt !== null &&
+        this.focusRetiredRequestKey !== this.buildFocusRequestKey(focusAt, reqSeq)
+      ) {
+        this.focusAppliedKey = null;
+      }
+    }
   }
 
   private markCurrentReplayFocusApplied(): void {
@@ -3613,6 +3719,7 @@ export class CanPage {
     this.replayLoading.set(false);
     this.focusAtMs.set(null);
     this.focusAppliedKey = null;
+    this.focusRetiredRequestKey = null;
     this.clearScrollIntent();
   }
 }
