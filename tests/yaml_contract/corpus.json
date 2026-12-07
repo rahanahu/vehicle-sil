@@ -1515,6 +1515,50 @@
       "expect": "ok",
       "kind": "int",
       "value": "1"
+    },
+    {
+      "id": "block-map-same-line-question-rejected",
+      "category": "block_mapping_syntax",
+      "yaml": "a: ? foo\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1,
+      "column": 4
+    },
+    {
+      "id": "block-map-same-line-nested-question-rejected",
+      "category": "block_mapping_syntax",
+      "yaml": "a:\n  b: ? foo\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 2,
+      "column": 6
+    },
+    {
+      "id": "block-map-same-line-implicit-value-rejected",
+      "category": "block_mapping_syntax",
+      "yaml": "a: foo: bar\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "block-map-same-line-empty-value-rejected",
+      "category": "block_mapping_syntax",
+      "yaml": "a: foo:\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "block-map-quoted-question-value-ok",
+      "category": "block_mapping_syntax",
+      "yaml": "a: \"? foo\"\n",
+      "target_path": "a",
+      "expect": "ok",
+      "kind": "string",
+      "value": "? foo",
+      "quoted": true
     }
   ]
 }

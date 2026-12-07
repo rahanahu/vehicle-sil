@@ -322,6 +322,28 @@ private:
         node.location = container_location(id);
         const bool child_in_flow = in_flow || raw_tree_.type(id).is_flow();
 
+        if (!json_mode_ && !raw_tree_.type(id).is_flow() && raw_tree_.has_key(id) &&
+            !raw_tree_.has_val_anchor(id) && !raw_tree_.has_val_tag(id))
+        {
+            if (const auto after_colon = offset_after_key_colon(id); after_colon.has_value())
+            {
+                const std::string_view src = idx_.text();
+                std::size_t p = *after_colon;
+                while (p < src.size() && src[p] == ' ')
+                {
+                    ++p;
+                }
+                if (p < src.size() && src[p] != '\n' && src[p] != '\r' && src[p] != '#')
+                {
+                    errors_.push_back(YamlContractError{
+                        "yaml-syntax",
+                        "block mapping entry is not allowed on the same line as mapping key; place it on the next line",
+                        path, std::string(1, src[p]), idx_.location_at(p)});
+                    return;
+                }
+            }
+        }
+
         std::map<std::string, YamlLocation> seen_keys;
         std::size_t prev_sibling_end = 0;
         for (ryml::id_type child = raw_tree_.first_child(id); child != ryml::NONE;

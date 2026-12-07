@@ -932,4 +932,50 @@ TEST_CASE(yaml_contract_parity_reserved_indicators_adjacent_comment_and_markers)
         CHECK(ok_scalar.ok());
         CHECK(ok_scalar.root->as_string() == "a: b");
     }
+
+    // 5. Block mapping entry on the same line as an outer mapping key (`a: ? foo`, `a: foo: bar`, etc.)
+    //    is invalid YAML 1.2 (and explicit '?' keys are forbidden); must fail with yaml-syntax.
+    for (std::string_view bad_same_line_map : {
+             std::string_view("a: ? foo\n"),
+             std::string_view("a: ?\n"),
+             std::string_view("a: ? 1\n"),
+             std::string_view("a: : foo\n"),
+             std::string_view("a: :\n"),
+             std::string_view("a: foo: bar\n"),
+             std::string_view("a: foo:\n"),
+             std::string_view("a:\n  b: ? foo\n"),
+             std::string_view("a:\n  - b: ? foo\n"),
+         })
+    {
+        const auto r = parse_yaml_contract_yaml(bad_same_line_map);
+        CHECK(!r.ok());
+        CHECK(has_error_code(r, "yaml-syntax"));
+    }
+    // Valid controls: next-line block mapping, comment after colon, flow mapping, compact sequence mapping,
+    // quoted "? foo", and non-indicator plain "?foo".
+    {
+        const auto ok_next_map = parse_yaml_contract_yaml("a:\n  b: 1\n");
+        CHECK(ok_next_map.ok());
+        CHECK(ok_next_map.root->find("a")->find("b")->as_int64() == std::int64_t{1});
+
+        const auto ok_comment_map = parse_yaml_contract_yaml("a: # comment\n  b: 1\n");
+        CHECK(ok_comment_map.ok());
+        CHECK(ok_comment_map.root->find("a")->find("b")->as_int64() == std::int64_t{1});
+
+        const auto ok_flow_map = parse_yaml_contract_yaml("a: {b: 1}\n");
+        CHECK(ok_flow_map.ok());
+        CHECK(ok_flow_map.root->find("a")->find("b")->as_int64() == std::int64_t{1});
+
+        const auto ok_seq_map = parse_yaml_contract_yaml("a:\n  - b: 1\n");
+        CHECK(ok_seq_map.ok());
+        CHECK(ok_seq_map.root->find("a")->sequence_items[0]->find("b")->as_int64() == std::int64_t{1});
+
+        const auto ok_quoted_q = parse_yaml_contract_yaml("a: \"? foo\"\n");
+        CHECK(ok_quoted_q.ok());
+        CHECK(ok_quoted_q.root->find("a")->as_string() == "? foo");
+
+        const auto ok_plain_q = parse_yaml_contract_yaml("a: ?foo\n");
+        CHECK(ok_plain_q.ok());
+        CHECK(ok_plain_q.root->find("a")->as_string() == "?foo");
+    }
 }

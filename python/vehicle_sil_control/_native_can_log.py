@@ -107,6 +107,17 @@ class NativeCanLogCallError(RuntimeError):
         self.status = status
 
 
+def _encode_optional_c_str(value: str, name: str) -> bytes | None:
+    """Encode an optional C string, rejecting embedded NUL bytes before passing to ctypes."""
+    if not value:
+        return None
+    if "\x00" in value:
+        raise NativeCanLogCallError(
+            VSL_CAN_LOG_ERR_INVALID_ARG, f"{name} must not contain NUL bytes"
+        )
+    return value.encode("utf-8")
+
+
 class NativeCanCodecCallError(RuntimeError):
     """Raised when a ``vsl_can_codec_*`` C ABI function returns a non-OK status."""
 
@@ -1554,7 +1565,7 @@ class NativeCanLogReader:
         net_encoded = [s.encode("utf-8") for s in networks]
         net_arr = (ctypes.c_char_p * len(net_encoded))(*net_encoded) if net_encoded else None
         id_arr = (ctypes.c_uint32 * len(can_ids))(*can_ids) if can_ids else None
-        id_prefix_bytes = can_id_prefix.encode("utf-8") if can_id_prefix else None
+        id_prefix_bytes = _encode_optional_c_str(can_id_prefix, "can_id_prefix")
         pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
         sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
         da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
@@ -1754,7 +1765,7 @@ class NativeCanLogReader:
         net_encoded = [s.encode("utf-8") for s in networks]
         net_arr = (ctypes.c_char_p * len(net_encoded))(*net_encoded) if net_encoded else None
         id_arr = (ctypes.c_uint32 * len(can_ids))(*can_ids) if can_ids else None
-        id_prefix_bytes = can_id_prefix.encode("utf-8") if can_id_prefix else None
+        id_prefix_bytes = _encode_optional_c_str(can_id_prefix, "can_id_prefix")
         pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
         sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
         da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
@@ -2104,7 +2115,7 @@ class NativeCanLogReader:
         net_encoded = [s.encode("utf-8") for s in networks]
         net_arr = (ctypes.c_char_p * len(net_encoded))(*net_encoded) if net_encoded else None
         pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
-        prefix_bytes = pgn_prefix.encode("utf-8") if pgn_prefix else None
+        prefix_bytes = _encode_optional_c_str(pgn_prefix, "pgn_prefix")
         sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
         da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
         tr_arr = (ctypes.c_uint8 * len(transports))(*transports) if transports else None

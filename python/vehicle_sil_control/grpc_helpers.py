@@ -281,6 +281,8 @@ def build_can_filter_proto(
         da_kind=da_kind or "",
     )
     if can_id_prefix:
+        if "\x00" in can_id_prefix:
+            raise ValueError("can_id_prefix must not contain NUL bytes")
         flt.can_id_prefix = can_id_prefix
     if extended is not None:
         flt.extended = extended

@@ -14,7 +14,7 @@ import grpc
 
 from . import __version__
 from ._stubs import pb, rpc
-from .can_log import normalize_can_filter_args
+from .can_log import _normalize_prefix_arg, normalize_can_filter_args
 from .grpc_helpers import (
     REASON_KEY,
     RUN_KEY,
@@ -1571,8 +1571,7 @@ def _build_can_j1939_messages_request(
         or scan_limit_chunks > 256
     ):
         raise ValueError(f"scan_limit_chunks must be an integer in 0..256, got {scan_limit_chunks!r}")
-    if pgn_prefix is not None and not isinstance(pgn_prefix, str):
-        raise ValueError(f"pgn_prefix must be a string, got {pgn_prefix!r}")
+    norm_pgn_prefix = _normalize_prefix_arg(pgn_prefix, "pgn_prefix", error_cls=ValueError)
     for nm, val in (("after_at_ns", after_at_ns), ("before_at_ns", before_at_ns)):
         if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
             raise ValueError(f"{nm} must be an integer, got {val!r}")
@@ -1627,8 +1626,8 @@ def _build_can_j1939_messages_request(
         flt.networks.extend(sorted(norm.networks))
     if norm.pgns is not None:
         flt.pgns.extend(sorted(norm.pgns))
-    if pgn_prefix:
-        flt.pgn_prefix = pgn_prefix
+    if norm_pgn_prefix:
+        flt.pgn_prefix = norm_pgn_prefix
     if norm.sas is not None:
         flt.sas.extend(sorted(norm.sas))
     if norm.das is not None:

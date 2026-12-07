@@ -409,6 +409,23 @@ def _normalize_int_set(
     return frozenset(out)
 
 
+def _normalize_prefix_arg(
+    value: str | None,
+    name: str,
+    *,
+    error_cls: type[Exception] = CanLogError,
+) -> str | None:
+    """Validate and normalize an optional hex prefix string, rejecting embedded NUL bytes."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise error_cls(f"{name} must be a string, got {value!r}")
+    if "\x00" in value:
+        raise error_cls(f"{name} must not contain NUL bytes")
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
 def match_can_id_prefix(can_id: int, extended: bool, prefix: str) -> bool:
     """3-rule Raw CAN ID hex prefix matcher (exact numeric, zero-padded display prefix, unpadded prefix)."""
     trimmed = prefix.strip()
@@ -492,10 +509,7 @@ def normalize_can_filter_args(
     ):
         raise error_cls(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
 
-    if can_id_prefix is not None and not isinstance(can_id_prefix, str):
-        raise error_cls(f"can_id_prefix must be a string, got {can_id_prefix!r}")
-    eff_can_id_prefix = can_id_prefix.strip() if can_id_prefix is not None else ""
-    norm_can_id_prefix = eff_can_id_prefix if eff_can_id_prefix else None
+    norm_can_id_prefix = _normalize_prefix_arg(can_id_prefix, "can_id_prefix", error_cls=error_cls)
 
     net_set = _normalize_str_set(network, networks, "network", "networks", error_cls=error_cls)
     id_set = _normalize_int_set(can_id, can_ids, "can_id", "can_ids", 0x1FFFFFFF, error_cls=error_cls)
@@ -1461,8 +1475,7 @@ class CanLogReader:
             raise CanLogError(f"after_seq out of uint64 range: {after_seq!r}")
         if before_seq is not None and (not _is_strict_int(before_seq) or before_seq < 0 or before_seq > _UINT64_MAX):
             raise CanLogError(f"before_seq out of uint64 range: {before_seq!r}")
-        if pgn_prefix is not None and not isinstance(pgn_prefix, str):
-            raise CanLogError(f"pgn_prefix must be a string, got {pgn_prefix!r}")
+        norm_pgn_prefix = _normalize_prefix_arg(pgn_prefix, "pgn_prefix", error_cls=CanLogError)
 
         norm = normalize_can_filter_args(
             network=network,
@@ -1528,7 +1541,7 @@ class CanLogReader:
             ) = native.j1939_messages_raw(
                 networks=tuple(sorted(norm.networks)) if norm.networks is not None else (),
                 pgns=tuple(sorted(norm.pgns)) if norm.pgns is not None else (),
-                pgn_prefix=pgn_prefix or "",
+                pgn_prefix=norm_pgn_prefix or "",
                 sas=tuple(sorted(norm.sas)) if norm.sas is not None else (),
                 das=tuple(sorted(norm.das)) if norm.das is not None else (),
                 da_kind=norm.da_kind,

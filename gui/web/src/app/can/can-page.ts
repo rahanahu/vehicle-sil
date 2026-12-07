@@ -2267,7 +2267,7 @@ export class CanPage {
       if (this.useReconstructedJ1939()) {
         if (this.queryState().j1939Loading) return;
         const msgs = this.renderedJ1939Messages();
-        const match = findNearestJ1939MessageMatch(msgs, atMs);
+        const match = this.focusJ1939Match();
         if (!match) return;
         const key = this.buildFocusKey('j1939', atMs, reqSeq);
         if (this.focusAppliedKey !== key) {
@@ -2279,7 +2279,7 @@ export class CanPage {
       }
       if (serverBacked && this.queryState().loading) return;
       const filtered = this.filteredFrames();
-      const match = findNearestFrameMatch(filtered, atMs);
+      const match = this.focusMatch();
       if (!match) return;
 
       const key = this.buildFocusKey(serverBacked ? 'server' : 'inline', atMs, reqSeq);
