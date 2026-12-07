@@ -6,7 +6,7 @@
 // - ScenarioEngine deterministic CAN/J1939 evaluation & CanEvidence (Acceptance A/B, same-ts bursts, boundaries, TP, Raw)
 #include "scenario_test_support.hpp"
 
-#include "vehicle_sil/scenario/codec_loader.hpp"
+#include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
 

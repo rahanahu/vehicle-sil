@@ -16,6 +16,9 @@ add_library(vehicle_sil_config STATIC
   src/check_rules_j1939.cpp
   src/check_rules_network.cpp
   src/check_rules_participant.cpp
+  src/codec_loader.cpp
+  src/codec_yaml.cpp
+  src/codec_yaml_math.cpp
   src/compare_commands.cpp
   src/config.cpp
   src/config_j1939.cpp

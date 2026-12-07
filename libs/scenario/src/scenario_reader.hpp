@@ -92,11 +92,6 @@ inline std::string short_loc(const std::string& file, std::size_t line)
 std::optional<std::string> resolve_scoped_path(const std::string& dir_rel, const std::string& raw,
                                                std::string& normalized_out, bool is_template = false);
 
-void register_preloaded_network_codecs(
-    const std::vector<PreloadedNetworkCodec>& codecs, can_codec::CodecRegistry& registry,
-    const std::function<void(config::Severity, std::string, std::string, std::size_t, std::string, std::string,
-                             std::string)>& emit);
-
 std::string span_text(SimDuration d);
 
 /// With one decimal at most: "33.3".

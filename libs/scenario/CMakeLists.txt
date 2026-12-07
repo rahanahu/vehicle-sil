@@ -13,9 +13,6 @@ add_library(vehicle_sil_scenario STATIC
   src/scenario_can.cpp
   src/scenario_can_codecs.cpp
   src/scenario_check.cpp
-  src/scenario_codec_loader.cpp
-  src/scenario_codec_yaml.cpp
-  src/scenario_codec_yaml_math.cpp
   src/scenario_compare.cpp
   src/scenario_conditions.cpp
   src/scenario_csv.cpp

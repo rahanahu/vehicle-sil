@@ -4,7 +4,7 @@
 // `codecs:` loading/registration, and `expect_can:` AST traversal.
 #include "scenario_reader.hpp"
 
-#include "vehicle_sil/scenario/codec_loader.hpp"
+#include "vehicle_sil/config/codec_loader.hpp"
 
 #include <algorithm>
 #include <map>
@@ -56,72 +56,7 @@ namespace {
 
 const std::vector<std::string> kCodecEntryKeys = {"network", "file", "dbc_mode"};
 
-std::string format_conflicts(const std::vector<can_codec::ConflictInfo>& conflicts)
-{
-    std::string out;
-    for (std::size_t i = 0; i < conflicts.size(); ++i)
-    {
-        if (i > 0)
-        {
-            out += "; ";
-        }
-        const auto& c = conflicts[i];
-        out += "'" + c.incoming_definition + "' (" + c.incoming_file + ") conflicts with '" + c.existing_definition +
-               "' (" + c.existing_file + "): " + c.reason;
-    }
-    return out;
-}
-
-bool starts_with_file_prefix(std::string_view message, std::string_view file) noexcept
-{
-    return !file.empty() && message.size() > file.size() && message.compare(0, file.size(), file) == 0 &&
-           message[file.size()] == ':';
-}
-
 } // namespace
-
-void register_preloaded_network_codecs(const std::vector<PreloadedNetworkCodec>& codecs,
-                                       can_codec::CodecRegistry& registry,
-                                       const std::function<void(config::Severity, std::string, std::string,
-                                                                std::size_t, std::string, std::string,
-                                                                std::string)>& emit)
-{
-    for (const PreloadedNetworkCodec& nc : codecs)
-    {
-        if (!nc.read_error.empty())
-        {
-            emit(config::Severity::Error, "scenario-codec-file", nc.config_file, nc.line,
-                 "network '" + nc.network + "': codec '" + nc.file + "' " + nc.read_error, "", nc.network);
-            continue;
-        }
-        can_codec::ParseDocumentResult parsed = load_codec_document(nc.file, nc.text, nc.dbc_mode);
-        if (!parsed.ok())
-        {
-            const std::string detail = starts_with_file_prefix(parsed.error, nc.file)
-                                           ? parsed.error
-                                           : ("codec '" + nc.file + "': " + parsed.error);
-            emit(config::Severity::Error, "scenario-codec", nc.config_file, nc.line,
-                 "network '" + nc.network + "': " + detail, "", nc.network);
-            continue;
-        }
-        can_codec::RegisterResult reg =
-            registry.register_document(nc.network, "", nc.file, std::move(*parsed.document));
-        if (!reg.ok)
-        {
-            if (reg.is_conflict())
-            {
-                emit(config::Severity::Error, "scenario-codec-conflict", nc.config_file, nc.line,
-                     "network '" + nc.network + "': codec conflict: " + format_conflicts(reg.conflicts), "",
-                     nc.network);
-            }
-            else
-            {
-                emit(config::Severity::Error, "scenario-codec", nc.config_file, nc.line,
-                     "network '" + nc.network + "': codec '" + nc.file + "': " + reg.error, "", nc.network);
-            }
-        }
-    }
-}
 
 bool Reader::check_can_network_name(const std::string& net, std::size_t line, const std::string& prefix)
 {
@@ -173,13 +108,7 @@ void Reader::load_codecs(const YamlNode* codecs_node)
     {
         codec_registry_ = std::make_shared<can_codec::CodecRegistry>();
 
-        register_preloaded_network_codecs(
-            context_.network_codecs, *codec_registry_,
-            [this](config::Severity sev, std::string code, std::string file, std::size_t line, std::string msg,
-                   std::string participant, std::string network) {
-                add_at(sev, std::move(code), std::move(file), line, std::move(msg), std::move(participant),
-                       std::move(network));
-            });
+        config::register_preloaded_network_codecs(context_.network_codecs, *codec_registry_, findings_);
         out_.network_codecs_checked = true;
     }
 
@@ -272,7 +201,7 @@ void Reader::load_codecs(const YamlNode* codecs_node)
                 }
                 else if (child.is_string())
                 {
-                    if (const auto parsedMode = parse_dbc_mode(child.string_value))
+                    if (const auto parsedMode = config::parse_dbc_mode(child.string_value))
                     {
                         dbcMode = *parsedMode;
                     }
@@ -334,7 +263,7 @@ void Reader::load_codecs(const YamlNode* codecs_node)
             continue;
         }
         const std::string shown = shown_path_for(normalizedRel);
-        can_codec::ParseDocumentResult parsed = load_codec_document(shown, *content, dbcMode);
+        can_codec::ParseDocumentResult parsed = config::load_codec_document(shown, *content, dbcMode);
         if (!parsed.ok())
         {
             error("scenario-codec", fileLine, at + ": " + parsed.error, "", network);
@@ -347,8 +276,9 @@ void Reader::load_codecs(const YamlNode* codecs_node)
             if (reg.is_conflict())
             {
                 error("scenario-codec-conflict", itemLine,
-                      at + " (network '" + network + "'): codec conflict: " + format_conflicts(reg.conflicts), "",
-                      network);
+                      at + " (network '" + network + "'): codec conflict: " +
+                          config::format_codec_conflicts(reg.conflicts),
+                      "", network);
             }
             else
             {

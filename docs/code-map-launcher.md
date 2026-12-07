@@ -75,6 +75,7 @@ Public headers:
 |---|---|
 | `read_config()` | `config/config.hpp` |
 | The check of the configuration (`CheckReport`, the rules) | `config/check.hpp` |
+| Unified CAN/J1939 codec definition loader (`load_codec_document()`, `parse_codec_yaml_to_document()`, `parse_dbc_mode()`, `format_codec_conflicts()`) and `simulation.yaml` `networks[].codecs` preloading and validation (`PreloadedNetworkCodec`, `preload_network_codecs()`, `register_preloaded_network_codecs()`, `check_network_codecs()`) | `config/codec_loader.hpp` |
 | `--connect`: `parse_connect()` and the grammar of a target (`read_connect_target()`, `backend_problem()`, `target_problem()`), `bridge_tool()` of a backend, `bridge_arguments()`, `connect_device_key()` (the device without the backend), `no_bridge_here()` (LIN; the Vector XL bridge elsewhere than on Windows), and `bridge_working_directory()`, the bridge's own directory, where the check, `connections` and `run` start it | `config/connect.hpp` |
 | The time lock and the speed a run starts at (`TimeLock`, `time_lock()`, `planned_speed()`, `time_lock_findings()`) | `config/time_plan.hpp` |
 
@@ -82,7 +83,8 @@ Implementation:
 
 | What | Location |
 |---|---|
-| Reading the configuration file (`read_config()`, YAML validation, edit-distance suggestions, variants, and overrides) | `src/config_reader.hpp`, split by subject into `src/config.cpp` (top-level orchestration, primitives, `executable_finding()`, `inherited_listen_variable()`), `src/config_match.cpp` (fuzzy-match suggestions), `src/config_networks.cpp` (networks and external bus settings), `src/config_participants.cpp` (participants, commands, `network_names`), `src/config_variables.cpp` (variable mappings), `src/config_variants.cpp` (variants, `detail::apply_variant()`, overrides) and `src/config_j1939.cpp` (`j1939_nodes`) |
+| Reading the configuration file (`read_config()`, YAML validation, edit-distance suggestions, variants, and overrides) | `src/config_reader.hpp`, split by subject into `src/config.cpp` (top-level orchestration, primitives, `executable_finding()`, `inherited_listen_variable()`), `src/config_match.cpp` (fuzzy-match suggestions), `src/config_networks.cpp` (networks, external bus settings, and `networks[].codecs`), `src/config_participants.cpp` (participants, commands, `network_names`), `src/config_variables.cpp` (variable mappings), `src/config_variants.cpp` (variants, `detail::apply_variant()`, overrides) and `src/config_j1939.cpp` (`j1939_nodes`) |
+| Unified JSON/DBC/Codec YAML loading into `can_codec::DefinitionDocument`, Codec YAML 1.2 parsing and math/indicator-profile helpers, and `networks[].codecs` preloading/validation | `src/codec_loader.cpp`, `src/codec_yaml.cpp`, `src/codec_yaml_math.{hpp,cpp}` |
 | The counts of a `CheckReport`, `sort_findings()`, `connect_for_config()` | `src/check_report.cpp` |
 | Reading the `--describe` JSON | `src/describe_read.cpp` |
 | An ECU as the simulation sees it (`SeenEcu`): what its executable described, with the participant's entry applied. The check, `run` and the scenario read a description only through it (its name, step, networks, variables, control offer, features) | `config/detail/seen_ecu.hpp`, `src/seen_ecu.cpp` (with `seen_variables()`) |

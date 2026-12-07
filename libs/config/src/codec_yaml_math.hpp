@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Internal numeric, rational, bit-layout, and indicator-profile helpers for Codec YAML parsing
-// (scenario_codec_yaml.cpp).
+// (codec_yaml.cpp).
 #pragma once
 
 #include <bit>
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace vehicle_sil::scenario::codec_yaml_detail {
+namespace vehicle_sil::config::codec_yaml_detail {
 
 /// Portable unsigned 128-bit integer (no __int128 / compiler extension dependency; MSVC-safe).
 struct UInt128
@@ -350,4 +350,4 @@ void narrow_without_specials(const std::string& where, Int128& low, Int128& high
 void check_profile_used(const std::string& where, const std::string& name, const std::string& scope,
                         const std::vector<InheritingSig>& inheriting, const std::set<std::string>& defined);
 
-} // namespace vehicle_sil::scenario::codec_yaml_detail
+} // namespace vehicle_sil::config::codec_yaml_detail
