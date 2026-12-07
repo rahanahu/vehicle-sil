@@ -280,19 +280,52 @@ struct CodecYamlError : std::runtime_error
 
 [[noreturn]] void fail(const std::string& where, const std::string& msg);
 
+/// Portable arbitrary-precision unsigned integer (base 2^32, little-endian limbs; empty = 0).
+class BigUint
+{
+public:
+    BigUint() = default;
+    explicit BigUint(std::uint64_t v);
+
+    [[nodiscard]] static BigUint from_u128(UInt128 u);
+    [[nodiscard]] static BigUint from_decimal_digits(std::string_view digits);
+
+    [[nodiscard]] bool is_zero() const noexcept { return limbs_.empty(); }
+    [[nodiscard]] std::size_t bit_length() const noexcept;
+    [[nodiscard]] std::uint64_t to_u64_unchecked() const noexcept;
+    [[nodiscard]] UInt128 to_u128_clamped(UInt128 max_val) const noexcept;
+
+    void mul_u32(std::uint32_t factor);
+    void add_u32(std::uint32_t addend);
+    void mul_pow10(std::size_t count);
+
+    [[nodiscard]] static int compare(const BigUint& a, const BigUint& b) noexcept;
+    [[nodiscard]] static BigUint add(const BigUint& a, const BigUint& b);
+    /// Requires a >= b.
+    [[nodiscard]] static BigUint sub(const BigUint& a, const BigUint& b);
+    [[nodiscard]] static BigUint mul(const BigUint& a, const BigUint& b);
+    [[nodiscard]] static BigUint shift_left(const BigUint& a, std::size_t bits);
+    /// Returns {quotient, remainder}. Requires !divisor.is_zero().
+    [[nodiscard]] static std::pair<BigUint, BigUint> divmod(const BigUint& dividend, const BigUint& divisor);
+
+private:
+    void normalize() noexcept;
+    void shift_left_1(std::uint32_t carry_in);
+
+    std::vector<std::uint32_t> limbs_{};
+};
+
 struct Rational
 {
-    bool exact = true;
-    Int128 num = 0;
-    Int128 den = 1;
+    bool negative = false;
+    BigUint num{};
+    BigUint den{1u};
     double approx = 0.0;
 
-    static Rational from_int(Int128 n) noexcept;
-    static Rational from_double(double d) noexcept;
-    void normalize() noexcept;
+    [[nodiscard]] static Rational from_int(Int128 n);
 
-    [[nodiscard]] bool is_zero() const noexcept { return exact ? num.is_zero() : approx == 0.0; }
-    [[nodiscard]] bool is_positive() const noexcept { return exact ? num > Int128{0} : approx > 0.0; }
+    [[nodiscard]] bool is_zero() const noexcept { return num.is_zero(); }
+    [[nodiscard]] bool is_positive() const noexcept { return !num.is_zero() && !negative; }
     [[nodiscard]] double to_double() const noexcept { return approx; }
 };
 
@@ -327,13 +360,14 @@ struct InheritingSig
 
 [[nodiscard]] std::string int128_to_string(Int128 v);
 [[nodiscard]] std::string hex_raw(Int128 value, std::uint8_t length);
-[[nodiscard]] Rational rational_sub(const Rational& a, const Rational& b) noexcept;
-[[nodiscard]] Rational rational_div(const Rational& a, const Rational& b) noexcept;
-[[nodiscard]] Int128 rational_floor_clamped(const Rational& r, Int128 clamp_lo, Int128 clamp_hi) noexcept;
-[[nodiscard]] Int128 rational_ceil_clamped(const Rational& r, Int128 clamp_lo, Int128 clamp_hi) noexcept;
+[[nodiscard]] Rational rational_sub(const Rational& a, const Rational& b);
+[[nodiscard]] Rational rational_div(const Rational& a, const Rational& b);
+[[nodiscard]] Int128 rational_floor_clamped(const Rational& r, Int128 clamp_lo, Int128 clamp_hi);
+[[nodiscard]] Int128 rational_ceil_clamped(const Rational& r, Int128 clamp_lo, Int128 clamp_hi);
 [[nodiscard]] bool parse_strict_bool(std::string_view text, bool quoted, bool& out) noexcept;
 [[nodiscard]] bool parse_strict_int128(std::string_view text, Int128& out) noexcept;
-[[nodiscard]] bool parse_decimal_rational(std::string_view raw, bool allow_fraction, Rational& out) noexcept;
+[[nodiscard]] bool parse_integer_rational(std::string_view canonical_decimal, Rational& out);
+[[nodiscard]] bool parse_decimal_rational(std::string_view raw, bool allow_fraction, Rational& out);
 [[nodiscard]] bool is_special_name(std::string_view name) noexcept;
 [[nodiscard]] std::vector<std::uint32_t> bit_positions(std::uint32_t start, std::uint8_t length, bool big_endian);
 [[nodiscard]] std::map<std::string, std::vector<ProfileRule>> builtin_profiles();

@@ -246,6 +246,148 @@
       "expect": "error"
     },
     {
+      "id": "extreme-unnormalized-sci-zero-mantissa-and-subnormal",
+      "filename": "extreme_num.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"\"\nBO_ 512 ExtremeNum: 8 ECU\n SG_ UnnormNegExp : 0|8@1+ (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e-401,0e999999999) [0|10] \"\" ECU\n SG_ UnnormPosExp : 8|8@1+ (0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001e401,-0.0e-999999999) [0e999999|-0e-999999] \"\" ECU\n SG_ ExactHiPrecBound : 16|8@1+ (1,0) [10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001e-400|254.9999999999999999999999999999999999999] \"\" ECU\n SG_ SubnormalScale : 24|8@1+ (5e-324,0) [1e-323|2.5e-323] \"\" ECU\n SG_ WideBoundsRatio : 32|8@1+ (1e-300,0) [-1e308|1e308] \"\" ECU\n SG_ NegUnnormScale : 40|8@1+ (-10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e-401,10) [0|10] \"\" ECU\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "extreme_num.dbc",
+        "messages": [
+          {
+            "name": "ExtremeNum",
+            "kind": "raw",
+            "can_id": 512,
+            "extended": false,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "UnnormNegExp",
+                "start_bit": 0,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 0.1,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "100",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "UnnormPosExp",
+                "start_bit": 8,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "255",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "ExactHiPrecBound",
+                "start_bit": 16,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "2",
+                "raw_max": "254",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "SubnormalScale",
+                "start_bit": 24,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 5e-324,
+                "offset": 0.0,
+                "raw_min": "2",
+                "raw_max": "5",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "WideBoundsRatio",
+                "start_bit": 32,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1e-300,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "255",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "NegUnnormScale",
+                "start_bit": 40,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": -0.1,
+                "offset": 10.0,
+                "raw_min": "0",
+                "raw_max": "100",
+                "unit": "",
+                "comment": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "err-scale-overflow-double",
+      "filename": "scale_overflow.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 Bad: 8 ECU\n SG_ S : 0|8@1+ (1e400,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-scale-underflow-double",
+      "filename": "scale_underflow.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 Bad: 8 ECU\n SG_ S : 0|8@1+ (1e-400,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-scale-subnormal-underflow",
+      "filename": "scale_subnormal_underflow.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 Bad: 8 ECU\n SG_ S : 0|8@1+ (2e-324,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-scale-huge-exp",
+      "filename": "scale_huge_exp.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 Bad: 8 ECU\n SG_ S : 0|8@1+ (1e999999999,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-zero-mantissa-huge-exp-as-scale",
+      "filename": "zero_huge_exp_scale.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 Bad: 8 ECU\n SG_ S : 0|8@1+ (0e999999999,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    },
+    {
       "id": "err-overlapping-signals-rejected",
       "filename": "overlap.dbc",
       "mode": "auto",

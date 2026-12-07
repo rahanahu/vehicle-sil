@@ -46,8 +46,8 @@ void check_signal_matches_json(const SignalDef& sig, const JsonObject& exp)
     CHECK_EQ(sig.layout.is_signed, *exp.find("signed")->as_bool());
     CHECK((sig.kind == SignalKind::Enum ? std::string_view("enum") : std::string_view("numeric")) ==
           *exp.find("kind")->as_string());
-    CHECK(std::fabs(sig.layout.scale - *exp.find("scale")->as_double()) <= 1e-12);
-    CHECK(std::fabs(sig.layout.offset - *exp.find("offset")->as_double()) <= 1e-12);
+    CHECK_EQ(sig.layout.scale, *exp.find("scale")->as_double());
+    CHECK_EQ(sig.layout.offset, *exp.find("offset")->as_double());
     CHECK(format_raw_bits(sig.layout.raw_min, sig.layout.is_signed) == *exp.find("raw_min")->as_string());
     CHECK(format_raw_bits(sig.layout.raw_max, sig.layout.is_signed) == *exp.find("raw_max")->as_string());
     CHECK(sig.unit == *exp.find("unit")->as_string());

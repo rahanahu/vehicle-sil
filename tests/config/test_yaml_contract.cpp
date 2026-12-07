@@ -1070,7 +1070,7 @@ std::string_view yaml_kind_name(YamlNodeKind kind) noexcept
 
 void assert_yaml_corpus_case(const vehicle_sil::json::JsonObject& c, std::string_view text, std::size_t line_offset)
 {
-    const std::string& id = *c.find("id")->as_string();
+    CHECK(!c.find("id")->as_string()->empty());
     const std::string& expect = *c.find("expect")->as_string();
     const auto res = parse_yaml_contract_yaml(text);
 
@@ -1142,12 +1142,7 @@ void assert_yaml_corpus_case(const vehicle_sil::json::JsonObject& c, std::string
         if (const auto* line_v = c.find("line"))
         {
             const std::size_t exp_line = static_cast<std::size_t>(*line_v->as_uint64()) + line_offset;
-            // Pre-existing rapidyaml callback limitation: adjacent '#' after quoted scalar reports line 0 in C++.
-            const bool known_ryml_zero_line =
-                (id == "quoted-scalar-adjacent-hash-double-rejected" ||
-                 id == "quoted-scalar-adjacent-hash-single-rejected") &&
-                err->location.line == 0;
-            CHECK(err->location.line == exp_line || known_ryml_zero_line);
+            CHECK_EQ(err->location.line, exp_line);
         }
         if (const auto* col_v = c.find("column"))
         {
@@ -1166,10 +1161,7 @@ void assert_yaml_corpus_case(const vehicle_sil::json::JsonObject& c, std::string
         if (const auto* path_v = c.find("path"))
         {
             const std::string& exp_path = *path_v->as_string();
-            // Python yaml_contract bracket-quotes non-identifier root keys (`["<<"]`), whereas C++
-            // `join_field_path` emits the bare key (`<<`).
-            const bool known_bare_merge_key = (id == "merge-key-plain-rejected" && err->path == "<<");
-            CHECK(err->path == exp_path || known_bare_merge_key);
+            CHECK(err->path == exp_path);
         }
         if (const auto* raw_v = c.find("raw"))
         {
@@ -1208,5 +1200,77 @@ TEST_CASE(yaml_contract_shared_corpus)
         const auto& c = *entry.as_object();
         const std::string& yaml_text = *c.find("yaml")->as_string();
         assert_yaml_corpus_case(c, yaml_text, 0);
+    }
+}
+
+TEST_CASE(yaml_contract_diagnostic_metadata_alignment)
+{
+    // Non-identifier keys (such as merge key '<<') use bracket-quoted paths matching Python format_path().
+    {
+        const auto root_merge = parse_yaml_contract_yaml("<<: {a: 1}\n");
+        CHECK(!root_merge.ok());
+        const YamlContractError* err = find_error_code(root_merge, "yaml-syntax");
+        CHECK(err != nullptr);
+        CHECK(err->path == "[\"<<\"]");
+        CHECK_EQ(err->location.line, std::size_t{1});
+        CHECK_EQ(err->location.column, std::size_t{1});
+    }
+    {
+        const auto nested_merge = parse_yaml_contract_yaml("outer:\n  <<: {a: 1}\n");
+        CHECK(!nested_merge.ok());
+        const YamlContractError* err = find_error_code(nested_merge, "yaml-syntax");
+        CHECK(err != nullptr);
+        CHECK(err->path == "outer[\"<<\"]");
+        CHECK_EQ(err->location.line, std::size_t{2});
+        CHECK_EQ(err->location.column, std::size_t{3});
+    }
+    {
+        const auto spaced_key = parse_yaml_contract_yaml("outer:\n  \"a b\": 010\n");
+        CHECK(!spaced_key.ok());
+        const YamlContractError* err = find_error_code(spaced_key, "yaml-number-spelling");
+        CHECK(err != nullptr);
+        CHECK(err->path == "outer[\"a b\"]");
+    }
+    {
+        // Dotted Participant.variable keys keep their dot-joined diagnostic path.
+        const auto dotted_key = parse_yaml_contract_yaml("inputs:\n  Door.level: 010\n");
+        CHECK(!dotted_key.ok());
+        const YamlContractError* err = find_error_code(dotted_key, "yaml-number-spelling");
+        CHECK(err != nullptr);
+        CHECK(err->path == "inputs.Door.level");
+    }
+
+    // Unspaced '#' after quoted scalars reports the actual 1-based YAML line and column (including line > 1).
+    {
+        const auto dbl_line1 = parse_yaml_contract_yaml("unit: \"rpm\"#speed\n");
+        CHECK(!dbl_line1.ok());
+        const YamlContractError* err = find_error_code(dbl_line1, "yaml-syntax");
+        CHECK(err != nullptr);
+        CHECK_EQ(err->location.line, std::size_t{1});
+        CHECK_EQ(err->location.column, std::size_t{12});
+    }
+    {
+        const auto sgl_line1 = parse_yaml_contract_yaml("unit: 'rpm'#speed\n");
+        CHECK(!sgl_line1.ok());
+        const YamlContractError* err = find_error_code(sgl_line1, "yaml-syntax");
+        CHECK(err != nullptr);
+        CHECK_EQ(err->location.line, std::size_t{1});
+        CHECK_EQ(err->location.column, std::size_t{12});
+    }
+    {
+        const auto dbl_line3 = parse_yaml_contract_yaml("a: 1\nb: 2\nunit: \"rpm\"#speed\n");
+        CHECK(!dbl_line3.ok());
+        const YamlContractError* err = find_error_code(dbl_line3, "yaml-syntax");
+        CHECK(err != nullptr);
+        CHECK_EQ(err->location.line, std::size_t{3});
+        CHECK_EQ(err->location.column, std::size_t{12});
+    }
+    {
+        const auto sgl_line4 = parse_yaml_contract_yaml("%YAML 1.2\n---\na: 1\nunit: 'rpm'#speed\n");
+        CHECK(!sgl_line4.ok());
+        const YamlContractError* err = find_error_code(sgl_line4, "yaml-syntax");
+        CHECK(err != nullptr);
+        CHECK_EQ(err->location.line, std::size_t{4});
+        CHECK_EQ(err->location.column, std::size_t{12});
     }
 }

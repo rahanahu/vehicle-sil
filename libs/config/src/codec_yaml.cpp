@@ -273,17 +273,12 @@ private:
     {
         if (node.is_int())
         {
-            Int128 iv = 0;
-            if (!parse_strict_int128(node.int_value.canonical_decimal, iv))
+            Rational r;
+            if (!parse_integer_rational(node.int_value.canonical_decimal, r))
             {
                 fail(where, node.raw + " does not fit in a double");
             }
-            const double d = iv.to_double();
-            if (!std::isfinite(d) || (!iv.is_zero() && d == 0.0))
-            {
-                fail(where, node.raw + " does not fit in a double");
-            }
-            return Rational::from_int(iv);
+            return r;
         }
         if (node.is_real() || node.is_string())
         {
