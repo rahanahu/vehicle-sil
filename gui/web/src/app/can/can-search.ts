@@ -6,6 +6,8 @@ import {
   CanJ1939MessageItem,
   CanJ1939MessagePredicate,
   formatCanDataHex,
+  matchesJ1939Pgn as clientMatchesJ1939Pgn,
+  matchesRawCanId as clientMatchesRawCanId,
   parseCanHexId,
 } from '@vehicle-sil/gui-client';
 
@@ -79,46 +81,16 @@ function parseHexByte(input: string, max = 0xff): number | null {
 }
 
 /**
- * Raw CAN ID 検索の判定。
- *
- * 16 進文字列（先頭 `0x` 任意）について、次のいずれかに一致するフレームを採用する:
- * 1. 数値としての完全一致（先頭ゼロを無視、8 桁・`0x1FFFFFFF` 以下）
- * 2. ゼロ埋め表示（11-bit STD は 3 桁、29-bit EXT は 8 桁）の前方一致
- * 3. 先頭ゼロなし 16 進表記の前方一致
+ * Raw CAN ID 検索の判定（`@vehicle-sil/gui-client` の 3 規則マッチャーへ委譲）。
  */
 export function matchesRawCanId(frame: CanFrame, query: string): boolean {
-  const trimmed = query.trim();
-  if (!trimmed) return true;
-  const hex = normalizeHexQuery(trimmed);
-  if (hex === '') return false;
-  if (hex === null) return true;
-  const parsed = parseCanHexId(trimmed);
-  if (parsed !== null && frame.id === parsed) return true;
-  const padded = frame.idHex.slice(2);
-  const unpadded = frame.id.toString(16).toUpperCase();
-  return padded.startsWith(hex) || unpadded.startsWith(hex);
+  return clientMatchesRawCanId(frame.id, frame.extended, query);
 }
 
 /**
- * J1939 PGN 検索の判定。
- *
- * 16 進文字列（先頭 `0x` 任意）について、次のいずれかに一致する PGN（18-bit: `0x0000`〜`0x3FFFF`）を採用する:
- * 1. 数値としての完全一致（先頭ゼロを無視）
- * 2. 表示表記（`0x0000`〜`0xFFFF` は 4 桁、`0x10000`〜`0x3FFFF` は 5 桁）の前方一致
- * 3. 先頭ゼロなし 16 進表記の前方一致
+ * J1939 PGN 検索の判定（`@vehicle-sil/gui-client` の 3 規則マッチャーを再エクスポート）。
  */
-export function matchesJ1939Pgn(pgn: number, pgnHex: string, query: string): boolean {
-  const trimmed = query.trim();
-  if (!trimmed) return true;
-  const hex = normalizeHexQuery(trimmed);
-  if (hex === '') return false;
-  if (hex === null) return true;
-  const parsed = parseCanHexId(trimmed);
-  if (parsed !== null && pgn === parsed) return true;
-  const padded = pgnHex.slice(2);
-  const unpadded = pgn.toString(16).toUpperCase();
-  return padded.startsWith(hex) || unpadded.startsWith(hex);
-}
+export const matchesJ1939Pgn = clientMatchesJ1939Pgn;
 
 /** Raw / J1939 フレームに対するデータ・フリーテキスト検索判定。 */
 export function matchesDataOrText(frame: CanFrame, query: string, mode: CanTraceMode): boolean {
