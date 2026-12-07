@@ -9132,4 +9132,579 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     expect(byId('can-banner-local-sidecar')).toBeNull();
     expect(byId('can-banner-empty-recorded')).not.toBeNull();
   });
+
+  it('does not auto-select an off-window Raw row when focusAtMs is outside the loaded page, and selects the target once its page loads', async () => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 1_048_576,
+      retained_bytes: 16_384,
+      chunk_count: 2,
+      total_frames: 4602,
+      retained_frames: 4602,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 4602,
+      oldest_at_ns: 0,
+      latest_at_ns: 460_000_000_000,
+      oldest_ms: 0,
+      latest_ms: 460_000,
+    };
+    const doc = {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 460_000,
+      scenario: null,
+      variables: [],
+      steps: [],
+      series: [],
+      limits: { dropped: [] },
+      can_log: { format: 1, ...retention },
+      can_frames: [],
+    };
+    const mkRaw = (seq: number, atMs: number) => ({
+      seq,
+      at_ns: atMs * 1_000_000,
+      at_ms: atMs,
+      network: 'J1939_CAN',
+      id: 0x18ff1000,
+      id_hex: '0x18FF1000',
+      extended: true,
+      dlc: 2,
+      data: '2602',
+      rtr: false,
+      fd: false,
+      j1939: null,
+    });
+
+    // 1. Focus at=250 while initial loaded page is [410_000..410_200] with hasOlder=true
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-offwin-raw', at: '250' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-offwin-raw').flush(JSON.stringify(doc));
+    await settle();
+    httpMock.expectOne('api/runs/run-offwin-raw/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 4602,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-offwin-raw/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush({
+          retention,
+          from_ns: 0,
+          to_ns: 460_000_000_000,
+          from_ms: 0,
+          to_ms: 460_000,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      } else {
+        req.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          items: [mkRaw(4103, 410_100), mkRaw(4104, 410_200)],
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 2,
+          requested_evicted: false,
+        });
+      }
+    }
+    await settle();
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-offwin-raw/can/frames'),
+    )) {
+      req.flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [mkRaw(4102, 410_000)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 4102,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+      });
+    }
+    await settle();
+
+    // Off-window: neither row highlight NOR Inspector auto-selection may fire!
+    expect(rows().some((r) => r.getAttribute('data-focus-nearest') === 'true')).toBe(false);
+    expect(byId('can-inspector')).toBeNull();
+
+    // Load older page containing target at=250 (seq 4)
+    byId('can-load-earlier')!.click();
+    await settle();
+    const olderReq = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-offwin-raw/can/frames') &&
+        r.url.includes('direction=backward'),
+    );
+    olderReq.flush({
+      retention,
+      networks: ['J1939_CAN'],
+      items: [mkRaw(3, 200), mkRaw(4, 250), mkRaw(5, 300)],
+      has_more: true,
+      scan_limited: false,
+      cursor_seq: 3,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 2,
+      requested_evicted: false,
+    });
+    await settle();
+
+    // Now at=250 is inside the loaded range: seq 4 MUST be both highlighted AND auto-selected!
+    const highlighted = rows().filter((r) => r.getAttribute('data-focus-nearest') === 'true');
+    expect(highlighted.map((r) => r.getAttribute('data-seq'))).toEqual(['4']);
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(byId('can-inspector')!.textContent).toContain('#4');
+    expect(byId('inspector-time')!.textContent?.trim()).toBe('250.000');
+
+    // 2. Symmetric hasNewer=true case: focus at=410_100 while initial page is [100..200] with hasNewer=true
+    queryParams$.next(
+      convertToParamMap({ timeline: 'api/timeline/run-offwin-raw-newer', at: '410100' }),
+    );
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-offwin-raw-newer').flush(JSON.stringify(doc));
+    await settle();
+    httpMock.expectOne('api/runs/run-offwin-raw-newer/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 4602,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-offwin-raw-newer/can/'),
+    )) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush({
+          retention,
+          from_ns: 0,
+          to_ns: 460_000_000_000,
+          from_ms: 0,
+          to_ms: 460_000,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      } else {
+        req.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          items: [mkRaw(1, 100), mkRaw(2, 200)],
+          has_more: true,
+          scan_limited: false,
+          cursor_seq: 2,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 2,
+          requested_evicted: false,
+        });
+      }
+    }
+    await settle();
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-offwin-raw-newer/can/frames'),
+    )) {
+      req.flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+      });
+    }
+    await settle();
+
+    expect(rows().some((r) => r.getAttribute('data-focus-nearest') === 'true')).toBe(false);
+    expect(byId('can-inspector')).toBeNull();
+
+    byId('can-load-newer')!.click();
+    await settle();
+    const newerReq = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-offwin-raw-newer/can/frames') &&
+        r.url.includes('direction=forward'),
+    );
+    newerReq.flush({
+      retention,
+      networks: ['J1939_CAN'],
+      items: [mkRaw(4102, 410_000), mkRaw(4103, 410_100), mkRaw(4104, 410_200)],
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 2,
+      requested_evicted: false,
+    });
+    await settle();
+
+    expect(
+      rows()
+        .filter((r) => r.getAttribute('data-focus-nearest') === 'true')
+        .map((r) => r.getAttribute('data-seq')),
+    ).toEqual(['4103']);
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(byId('can-inspector')!.textContent).toContain('#4103');
+    expect(byId('inspector-time')!.textContent?.trim()).toBe('410100.000');
+  });
+
+  it('does not auto-select an off-window J1939 message when focusAtMs is outside the loaded page, and selects the target once its page loads', async () => {
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 1_048_576,
+      retained_bytes: 16_384,
+      chunk_count: 2,
+      total_frames: 4602,
+      retained_frames: 4602,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 4602,
+      oldest_at_ns: 0,
+      latest_at_ns: 460_000_000_000,
+      oldest_ms: 0,
+      latest_ms: 460_000,
+    };
+    const doc = {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 460_000,
+      scenario: null,
+      variables: [],
+      steps: [],
+      series: [],
+      limits: { dropped: [] },
+      can_log: { format: 1, ...retention },
+      can_frames: [],
+    };
+    const mkJ1939 = (seq: number, atMs: number) => ({
+      seq,
+      first_seq: seq,
+      last_seq: seq,
+      at_ns: atMs * 1_000_000,
+      at_ms: atMs,
+      started_at_ns: atMs * 1_000_000,
+      started_at_ms: atMs,
+      ack_at_ns: null,
+      ack_at_ms: null,
+      network: 'J1939_CAN',
+      transport: 'single' as const,
+      status: 'complete' as const,
+      abort_reason: 0,
+      priority: 6,
+      pgn: 0xff10,
+      pgn_hex: '0xFF10',
+      pdu1: false,
+      sa: 0,
+      sa_hex: '0x00',
+      da: null,
+      da_hex: null,
+      da_kind: 'none' as const,
+      length: 2,
+      expected_length: 2,
+      data: '2602',
+      frame_count: 1,
+      packets_expected: 1,
+      packets_received: 1,
+      retransmit_count: 0,
+      conflicting_packets: 0,
+    });
+
+    // 1. Focus at=250 in J1939 mode while initial loaded page is [410_000..410_200] with hasOlder=true
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-offwin-j1939',
+        at: '250',
+        mode: 'j1939',
+      }),
+    );
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-offwin-j1939').flush(JSON.stringify(doc));
+    await settle();
+    httpMock.expectOne('api/runs/run-offwin-j1939/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 4602,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-offwin-j1939/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush({
+          retention,
+          from_ns: 0,
+          to_ns: 460_000_000_000,
+          from_ms: 0,
+          to_ms: 460_000,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      } else {
+        req.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          items: [mkJ1939(4103, 410_100), mkJ1939(4104, 410_200)],
+          has_more: false,
+          scan_limited: false,
+          cursor_at_ns: null,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 2,
+          requested_evicted: false,
+          skipped_non_j1939_frames: 0,
+        });
+      }
+    }
+    await settle();
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-offwin-j1939/can/j1939/messages'),
+    )) {
+      req.flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [mkJ1939(4102, 410_000)],
+        has_more: true,
+        scan_limited: false,
+        cursor_at_ns: 410_000_000_000,
+        cursor_seq: 4102,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+
+    // Off-window: NO highlight, NO Inspector auto-selection, and NO detail fetch for off-window row #4102!
+    expect(rows().some((r) => r.getAttribute('data-focus-nearest') === 'true')).toBe(false);
+    expect(byId('can-inspector')).toBeNull();
+    httpMock.expectNone('api/runs/run-offwin-j1939/can/j1939/messages/4102');
+
+    // Load older page containing target at=250 (seq 4)
+    byId('can-load-earlier')!.click();
+    await settle();
+    const olderReq = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-offwin-j1939/can/j1939/messages') &&
+        r.url.includes('direction=backward'),
+    );
+    olderReq.flush({
+      retention,
+      networks: ['J1939_CAN'],
+      items: [mkJ1939(3, 200), mkJ1939(4, 250), mkJ1939(5, 300)],
+      has_more: true,
+      scan_limited: false,
+      cursor_at_ns: 200_000_000,
+      cursor_seq: 3,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 2,
+      requested_evicted: false,
+      skipped_non_j1939_frames: 0,
+    });
+    await settle();
+    const detailReq = httpMock.expectOne('api/runs/run-offwin-j1939/can/j1939/messages/4');
+    detailReq.flush({
+      retention,
+      message: mkJ1939(4, 250),
+      frames: [],
+      evicted: false,
+      partial_frames_evicted: false,
+    });
+    await settle();
+
+    // Target J1939 message seq 4 MUST be both highlighted AND auto-selected!
+    const highlighted = rows().filter((r) => r.getAttribute('data-focus-nearest') === 'true');
+    expect(highlighted.map((r) => r.getAttribute('data-seq'))).toEqual(['4']);
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(byId('can-inspector')!.getAttribute('data-inspector-kind')).toBe('j1939-message');
+    expect(byId('can-inspector')!.textContent).toContain('#4');
+    expect(byId('inspector-j1939-time')!.textContent?.trim()).toBe('250.000');
+
+    // 2. Symmetric hasNewer=true case: focus at=410_100 while initial page is [100..200] with hasNewer=true
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-offwin-j1939-newer',
+        at: '410100',
+        mode: 'j1939',
+      }),
+    );
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-offwin-j1939-newer').flush(JSON.stringify(doc));
+    await settle();
+    httpMock.expectOne('api/runs/run-offwin-j1939-newer/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 4602,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-offwin-j1939-newer/can/'),
+    )) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush({
+          retention,
+          from_ns: 0,
+          to_ns: 460_000_000_000,
+          from_ms: 0,
+          to_ms: 460_000,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      } else {
+        req.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          items: [mkJ1939(1, 100), mkJ1939(2, 200)],
+          has_more: true,
+          scan_limited: false,
+          cursor_at_ns: 200_000_000,
+          cursor_seq: 2,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 2,
+          requested_evicted: false,
+          skipped_non_j1939_frames: 0,
+        });
+      }
+    }
+    await settle();
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-offwin-j1939-newer/can/j1939/messages'),
+    )) {
+      req.flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [],
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+
+    expect(rows().some((r) => r.getAttribute('data-focus-nearest') === 'true')).toBe(false);
+    expect(byId('can-inspector')).toBeNull();
+    httpMock.expectNone('api/runs/run-offwin-j1939-newer/can/j1939/messages/2');
+
+    byId('can-load-newer')!.click();
+    await settle();
+    const newerReq = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-offwin-j1939-newer/can/j1939/messages') &&
+        r.url.includes('direction=forward'),
+    );
+    newerReq.flush({
+      retention,
+      networks: ['J1939_CAN'],
+      items: [mkJ1939(4102, 410_000), mkJ1939(4103, 410_100), mkJ1939(4104, 410_200)],
+      has_more: false,
+      scan_limited: false,
+      cursor_at_ns: null,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 2,
+      requested_evicted: false,
+      skipped_non_j1939_frames: 0,
+    });
+    await settle();
+    const detailNewerReq = httpMock.expectOne(
+      'api/runs/run-offwin-j1939-newer/can/j1939/messages/4103',
+    );
+    detailNewerReq.flush({
+      retention,
+      message: mkJ1939(4103, 410_100),
+      frames: [],
+      evicted: false,
+      partial_frames_evicted: false,
+    });
+    await settle();
+
+    expect(
+      rows()
+        .filter((r) => r.getAttribute('data-focus-nearest') === 'true')
+        .map((r) => r.getAttribute('data-seq')),
+    ).toEqual(['4103']);
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(byId('can-inspector')!.textContent).toContain('#4103');
+    expect(byId('inspector-j1939-time')!.textContent?.trim()).toBe('410100.000');
+  });
 });
