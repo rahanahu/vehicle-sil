@@ -3128,6 +3128,79 @@ class CanLogUnitTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_prefix_nul_bytes_rejected_across_can_log_and_native(self) -> None:
+        from vehicle_sil_control import grpc_helpers
+        from vehicle_sil_control._native_can_log import NativeCanLogCallError
+        from vehicle_sil_control.can_log import CanLogError, CanLogReader, normalize_can_filter_args
+
+        nul_can_prefixes = ("\x00", "18F\x00XYZ", " \x00 ", "0x18F\x001")
+        nul_pgn_prefixes = ("\x00", "F00\x00XYZ", " \x00 ", "0xF00\x001")
+
+        for bad in nul_can_prefixes:
+            with self.assertRaises(CanLogError, msg=f"normalize_can_filter_args({bad!r})"):
+                normalize_can_filter_args(can_id_prefix=bad)
+            with self.assertRaises(ValueError, msg=f"normalize_can_filter_args ValueError ({bad!r})"):
+                normalize_can_filter_args(can_id_prefix=bad, error_cls=ValueError)
+
+        class _FakeFilter:
+            def __init__(self, **kw: Any) -> None:
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+        class _FakePb:
+            CanFilter = _FakeFilter
+
+        for bad in nul_can_prefixes:
+            with self.assertRaises(ValueError, msg=f"build_can_filter_proto({bad!r})"):
+                grpc_helpers.build_can_filter_proto(_FakePb, can_id_prefix=bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            canlog_path = write_test_canlog(
+                pathlib.Path(tmp) / "nul_prefix.canlog",
+                ["CAN0"],
+                [[
+                    _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x18F00400, extended=True, dlc=8, data=b"\x01" * 8),
+                    _RawFrame(at_ns=2_000_000, net_idx=0, can_id=0x0CF00400, extended=True, dlc=8, data=b"\x02" * 8),
+                    _RawFrame(at_ns=3_000_000, net_idx=0, can_id=0x123, extended=False, dlc=2, data=b"\x03\x04"),
+                ]],
+            )
+            with CanLogReader(canlog_path) as r:
+                # Normal valid prefix queries remain intact.
+                for pfx in ("18F", " 18F ", "0x18F"):
+                    self.assertEqual([it["id"] for it in r.query(can_id_prefix=pfx)["items"]], [0x18F00400])
+                    self.assertEqual([it["id"] for it in r.query_native(can_id_prefix=pfx)["items"]], [0x18F00400])
+                    self.assertEqual(sum(b["count"] for b in r.buckets(can_id_prefix=pfx, bucket_count=1)["buckets"]), 1)
+                for empty_pfx in ("", "   ", None):
+                    self.assertEqual(len(r.query(can_id_prefix=empty_pfx)["items"]), 3)
+                self.assertEqual(r.query(can_id_prefix="18FXYZ")["items"], [])
+
+                for pfx in ("F004", " F00 ", "0xF00"):
+                    self.assertEqual([it["pgn"] for it in r.j1939_messages(pgn_prefix=pfx)["items"]], [0xF004, 0xF004])
+                for empty_pfx in ("", "   ", None):
+                    self.assertEqual(len(r.j1939_messages(pgn_prefix=empty_pfx)["items"]), 2)
+                self.assertEqual(r.j1939_messages(pgn_prefix="F00XYZ")["items"], [])
+
+                # Embedded/leading NUL bytes must be rejected rather than truncated by C const char*.
+                for bad in nul_can_prefixes:
+                    with self.assertRaises(CanLogError, msg=f"query({bad!r})"):
+                        r.query(can_id_prefix=bad)
+                    with self.assertRaises(CanLogError, msg=f"query_native({bad!r})"):
+                        r.query_native(can_id_prefix=bad)
+                    with self.assertRaises(CanLogError, msg=f"buckets({bad!r})"):
+                        r.buckets(can_id_prefix=bad, bucket_count=1)
+                    assert r._native is not None
+                    with self.assertRaises(NativeCanLogCallError, msg=f"query_raw({bad!r})"):
+                        r._native.query_raw(can_id_prefix=bad, allow_unbounded=True)
+                    with self.assertRaises(NativeCanLogCallError, msg=f"buckets_raw({bad!r})"):
+                        r._native.buckets_raw(can_id_prefix=bad, bucket_count=1, allow_unbounded=True)
+
+                for bad in nul_pgn_prefixes:
+                    with self.assertRaises(CanLogError, msg=f"j1939_messages({bad!r})"):
+                        r.j1939_messages(pgn_prefix=bad)
+                    assert r._native is not None
+                    with self.assertRaises(NativeCanLogCallError, msg=f"j1939_messages_raw({bad!r})"):
+                        r._native.j1939_messages_raw(pgn_prefix=bad, allow_unbounded=True)
+
 
 if __name__ == "__main__":
     unittest.main()

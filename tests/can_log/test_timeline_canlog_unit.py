@@ -612,6 +612,64 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
                     self.assertEqual(sum(b["count"] for b in b_log["buckets"]), len(expected_seqs), kwargs)
                     self.assertEqual(sum(b["count"] for b in b_inl["buckets"]), len(expected_seqs), kwargs)
 
+    def test_can_id_prefix_and_pgn_prefix_reject_nul_bytes(self) -> None:
+        raw_frames = [
+            _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x18F00400, extended=True, dlc=8, data=b"\x01" * 8),
+            _RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x123, extended=False, dlc=2, data=b"\x02\x03"),
+        ]
+        inline_frames = [
+            {
+                "at_ms": fr.at_ns / 1_000_000.0,
+                "network": "CAN0",
+                "id": fr.can_id,
+                "extended": fr.extended,
+                "dlc": fr.dlc,
+                "data": fr.data.hex().upper(),
+            }
+            for fr in raw_frames
+        ]
+        tl_inline = Timeline.from_dict(_minimal_timeline(recorded_to_ms=30, can_frames=inline_frames))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tl_path = pathlib.Path(tmp) / "nul.timeline.json"
+            canlog_path = pathlib.Path(tmp) / "nul.timeline.canlog"
+            write_test_canlog(canlog_path, ["CAN0"], [raw_frames])
+            tl_doc = _minimal_timeline(
+                recorded_to_ms=30,
+                can_frames=[],
+                can_log={
+                    "format": 1,
+                    "max_bytes": 67108864,
+                    "total_frames": len(raw_frames),
+                    "retained_frames": len(raw_frames),
+                    "dropped_frames": 0,
+                    "untimed_dropped": 0,
+                    "oldest_seq": 1,
+                    "latest_seq": len(raw_frames),
+                    "oldest_ms": 10.0,
+                    "latest_ms": 20.0,
+                },
+            )
+            tl_path.write_text(json.dumps(tl_doc), encoding="utf-8")
+
+            with Timeline.load(tl_path) as tl_canlog:
+                self.assertEqual([it["id"] for it in tl_canlog.can_frames(can_id_prefix="18F")["items"]], [0x18F00400])
+                self.assertEqual([it["pgn"] for it in tl_canlog.can_j1939_messages(pgn_prefix="F00")["items"]], [0xF004])
+
+                for bad_can in ("\x00", "18F\x00XYZ", " \x00 "):
+                    with self.assertRaises(TimelineError, msg=f"canlog can_frames({bad_can!r})"):
+                        tl_canlog.can_frames(can_id_prefix=bad_can)
+                    with self.assertRaises(TimelineError, msg=f"canlog can_buckets({bad_can!r})"):
+                        tl_canlog.can_buckets(can_id_prefix=bad_can, bucket_count=3)
+                    with self.assertRaises(TimelineError, msg=f"inline can_frames({bad_can!r})"):
+                        tl_inline.can_frames(can_id_prefix=bad_can)
+                    with self.assertRaises(TimelineError, msg=f"inline can_buckets({bad_can!r})"):
+                        tl_inline.can_buckets(can_id_prefix=bad_can, bucket_count=3)
+
+                for bad_pgn in ("\x00", "F00\x00XYZ", " \x00 "):
+                    with self.assertRaises(TimelineError, msg=f"canlog can_j1939_messages({bad_pgn!r})"):
+                        tl_canlog.can_j1939_messages(pgn_prefix=bad_pgn)
+
 
 if __name__ == "__main__":
     unittest.main()

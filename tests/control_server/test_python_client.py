@@ -1698,9 +1698,22 @@ class ClientSdkUnitTest(unittest.TestCase):
             lambda: client._build_can_latest_request(pb, max_keys=0),
             lambda: client._build_can_latest_request(pb, max_keys=65537),
             lambda: client._build_can_latest_request(pb, max_keys=True),
+            lambda: client._build_can_query_request(pb, can_id_prefix="\x00"),
+            lambda: client._build_can_query_request(pb, can_id_prefix="18F\x00XYZ"),
+            lambda: client._build_can_buckets_request(pb, can_id_prefix="\x00"),
+            lambda: client._build_can_buckets_request(pb, can_id_prefix="18F\x00XYZ"),
+            lambda: client._build_can_j1939_messages_request(pb, pgn_prefix="\x00"),
+            lambda: client._build_can_j1939_messages_request(pb, pgn_prefix="F00\x00XYZ"),
         ):
             with self.assertRaises(ValueError):
                 bad()
+
+        q_pfx, _ = client._build_can_query_request(pb, can_id_prefix=" 18F ")
+        self.assertEqual(q_pfx.filter.can_id_prefix, "18F")
+        j_pfx, _ = client._build_can_j1939_messages_request(pb, pgn_prefix=" F00 ")
+        self.assertEqual(j_pfx.filter.pgn_prefix, "F00")
+        j_empty, _ = client._build_can_j1939_messages_request(pb, pgn_prefix="   ")
+        self.assertEqual(j_empty.filter.pgn_prefix, "")
 
     def test_snapshot_docstring_reflects_peer_disconnected_omission(self):
         from vehicle_sil_control import client
