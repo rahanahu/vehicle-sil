@@ -9,6 +9,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_config_tests
   PREFIX launch LABELS unit launch config TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   SOURCES
     test_check.cpp
+    test_codec_yaml.cpp
     test_compare_commands.cpp
     test_config.cpp
     test_connect.cpp
@@ -20,6 +21,9 @@ vehicle_sil_add_harness_tests(vehicle_sil_config_tests
        vehicle_sil::j1939 # the network that applies j1939_nodes too (test_j1939_nodes_match.cpp)
        vehicle_sil::can) # the bus that the network is on (test_j1939_nodes_match.cpp)
 target_include_directories(vehicle_sil_config_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(vehicle_sil_config_tests PRIVATE
+  VEHICLE_SIL_CODEC_YAML_CORPUS_PATH="${PROJECT_SOURCE_DIR}/tests/can_codec/corpus_codec_yaml.json"
+  VEHICLE_SIL_YAML_CONTRACT_CORPUS_PATH="${PROJECT_SOURCE_DIR}/tests/yaml_contract/corpus.json")
 
 # The configuration and its check are pure: they include no SIL Kit header and, of the core headers,
 # only those of vehicle_sil::sim_base, directly or through the headers they include. The library

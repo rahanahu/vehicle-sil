@@ -2,6 +2,7 @@
 """Stdlib-only (`python -S` safe) unit tests for `vehicle_sil_control.dbc_convert`."""
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
@@ -416,6 +417,19 @@ SIG_VALTYPE_ 512 FloatSig : 1;
             doc_cp1252 = dbc_file_to_codec_json(cp1252_path)
             self.assertEqual(doc_cp1252["messages"][0]["signals"][0]["unit"], "°C")
             self.assertEqual(doc_cp1252["messages"][0]["comment"], "Temperatur € ä – OK")
+
+    def test_shared_dbc_corpus(self) -> None:
+        corpus_path = pathlib.Path(__file__).resolve().parents[1] / "can_codec" / "corpus_dbc.json"
+        corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
+        self.assertGreater(len(corpus["cases"]), 0)
+        for case in corpus["cases"]:
+            with self.subTest(case=case["id"]):
+                if case["expect"] == "ok":
+                    doc = dbc_to_codec_json(case["dbc"], filename=case["filename"], mode=case["mode"])
+                    self.assertEqual(doc, case["expected"])
+                else:
+                    with self.assertRaises(CanCodecDbcError):
+                        dbc_to_codec_json(case["dbc"], filename=case["filename"], mode=case["mode"])
 
 
 if __name__ == "__main__":

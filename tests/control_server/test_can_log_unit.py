@@ -3201,6 +3201,71 @@ class CanLogUnitTest(unittest.TestCase):
                     with self.assertRaises(NativeCanLogCallError, msg=f"j1939_messages_raw({bad!r})"):
                         r._native.j1939_messages_raw(pgn_prefix=bad, allow_unbounded=True)
 
+    def test_prefix_match_shared_corpus_and_j1939_query_normalization(self) -> None:
+        from vehicle_sil_control.can_log import (
+            J1939_STATUSES,
+            J1939_TRANSPORTS,
+            match_can_id_prefix,
+            match_j1939_pgn_prefix,
+            normalize_can_j1939_query_args,
+        )
+
+        corpus_path = pathlib.Path(__file__).resolve().parents[1] / "can_log" / "corpus_prefix_match.json"
+        corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
+        self.assertGreater(len(corpus["raw_can_id_cases"]), 0)
+        self.assertGreater(len(corpus["j1939_pgn_cases"]), 0)
+
+        for case in corpus["raw_can_id_cases"]:
+            with self.subTest(case=case["id"]):
+                self.assertEqual(
+                    match_can_id_prefix(case["can_id"], case["extended"], case["query"]),
+                    case["expect"],
+                )
+
+        for case in corpus["j1939_pgn_cases"]:
+            with self.subTest(case=case["id"]):
+                self.assertEqual(
+                    match_j1939_pgn_prefix(case["pgn"], case["query"]),
+                    case["expect"],
+                )
+
+        self.assertEqual(J1939_TRANSPORTS, ("single", "bam", "rts_cts"))
+        self.assertEqual(len(J1939_STATUSES), 11)
+
+        q = normalize_can_j1939_query_args(
+            network="CAN0",
+            pgn_prefix=" 0xF00 ",
+            transport="BAM",
+            transports=["single", "bam"],
+            status="Complete",
+            statuses=["timed_out", "complete"],
+            limit=2500,
+            scan_limit_chunks=0,
+            before_seq=0,
+        )
+        self.assertEqual(q.pgn_prefix, "0xF00")
+        self.assertEqual(q.transports, ("bam", "single"))
+        self.assertEqual(q.transport_codes, (1, 0))
+        self.assertEqual(q.statuses, ("complete", "timed_out"))
+        self.assertEqual(q.status_codes, (0, 5))
+        self.assertEqual(q.limit, 2500)
+        self.assertEqual(q.scan_limit_chunks, 0)
+        self.assertEqual(q.before_seq, 0)
+
+        # Strict REST-style bounds parameterized through the same helper.
+        for bad_kwargs in (
+            {"limit": 2001, "max_limit": 2000},
+            {"scan_limit_chunks": 0, "min_scan_limit_chunks": 1, "max_scan_limit_chunks": 256},
+            {"scan_limit_chunks": 257, "min_scan_limit_chunks": 1, "max_scan_limit_chunks": 256},
+            {"before_seq": 0, "min_before_seq": 1},
+            {"after_seq": 1 << 63, "max_seq": (1 << 63) - 1},
+            {"before_at_ns": (1 << 62) + 1, "min_ts_ns": -(1 << 62), "max_ts_ns": 1 << 62},
+            {"pgn_prefix": "A" * 65, "pgn_prefix_max_len": 64, "pgn_prefix_printable_only": True},
+            {"pgn_prefix": "F0\n04", "pgn_prefix_max_len": 64, "pgn_prefix_printable_only": True},
+        ):
+            with self.assertRaises(CanLogError, msg=repr(bad_kwargs)):
+                normalize_can_j1939_query_args(**bad_kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

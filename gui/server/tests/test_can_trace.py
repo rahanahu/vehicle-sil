@@ -2890,6 +2890,47 @@ def test_can_id_prefix_query_params_store_and_http_endpoints() -> None:
     asyncio.run(scenario())
 
 
+def test_parse_can_j1939_messages_params_preserves_strict_rest_bounds() -> None:
+    from vehicle_sil_gui.can_trace import parse_can_j1939_messages_params
+
+    ok = parse_can_j1939_messages_params({
+        "pgn_prefix": " 0xF00 ",
+        "transport": ["BAM", "single", "bam"],
+        "status": ["Complete", "timed_out"],
+        "limit": "2000",
+        "scan_limit_chunks": "256",
+        "before_seq": "1",
+        "after_seq": str((1 << 63) - 1),
+        "after_at_ns": str(-(1 << 62)),
+        "before_at_ns": str(1 << 62),
+    })
+    assert ok["pgn_prefix"] == "0xF00"
+    assert ok["transports"] == ["bam", "single"]
+    assert ok["statuses"] == ["complete", "timed_out"]
+    assert ok["limit"] == 2000
+    assert ok["scan_limit_chunks"] == 256
+    assert ok["before_seq"] == 1
+    assert ok["after_seq"] == (1 << 63) - 1
+
+    for bad_query in (
+        {"limit": "2001"},
+        {"scan_limit_chunks": "0"},
+        {"scan_limit_chunks": "257"},
+        {"before_seq": "0"},
+        {"after_seq": str(1 << 63)},
+        {"before_seq": str(1 << 63)},
+        {"after_at_ns": str(-(1 << 62) - 1)},
+        {"before_at_ns": str((1 << 62) + 1)},
+        {"pgn_prefix": "A" * 65},
+        {"pgn_prefix": "F0\t04"},
+        {"transport": "bogus"},
+        {"status": "bogus"},
+    ):
+        with pytest.raises(ValueError):
+            parse_can_j1939_messages_params(bad_query)
+
+
+
 
 
 

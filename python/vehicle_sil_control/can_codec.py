@@ -17,6 +17,7 @@ import pathlib
 import re
 from typing import Any, Literal, Mapping
 
+from .can_log import J1939_STATUS_TO_INT, J1939_TRANSPORT_TO_INT
 from .codec_yaml import CanCodecYamlError, yaml_file_to_codec_json, yaml_to_codec_json
 from .dbc_convert import CanCodecDbcError, CanCodecError, dbc_file_to_codec_json, dbc_to_codec_json
 
@@ -32,26 +33,6 @@ __all__ = [
     "yaml_file_to_codec_json",
     "yaml_to_codec_json",
 ]
-
-_J1939_TRANSPORT_TO_INT: dict[str, int] = {
-    "single": 0,
-    "bam": 1,
-    "rts_cts": 2,
-}
-
-_J1939_STATUS_TO_INT: dict[str, int] = {
-    "complete": 0,
-    "in_progress": 1,
-    "incomplete": 2,
-    "aborted_by_sender": 3,
-    "aborted_by_receiver": 4,
-    "timed_out": 5,
-    "replaced": 6,
-    "lost": 7,
-    "refused": 8,
-    "evicted": 9,
-    "orphan": 10,
-}
 
 
 class CanCodecConflictError(CanCodecError):
@@ -338,15 +319,15 @@ class CanCodecRegistry:
             raise CanCodecError(f"sa must be an integer in 0..0xFF, got {sa!r}")
         if da is not None and (not _is_strict_int(da) or not (0 <= da <= 0xFF)):
             raise CanCodecError(f"da must be None or an integer in 0..0xFF, got {da!r}")
-        tr_code = _J1939_TRANSPORT_TO_INT.get(transport)
+        tr_code = J1939_TRANSPORT_TO_INT.get(transport) if isinstance(transport, str) else None
         if tr_code is None:
             raise CanCodecError(
-                f"transport must be one of {sorted(_J1939_TRANSPORT_TO_INT)}, got {transport!r}"
+                f"transport must be one of {sorted(J1939_TRANSPORT_TO_INT)}, got {transport!r}"
             )
-        st_code = _J1939_STATUS_TO_INT.get(status)
+        st_code = J1939_STATUS_TO_INT.get(status) if isinstance(status, str) else None
         if st_code is None:
             raise CanCodecError(
-                f"status must be one of {sorted(_J1939_STATUS_TO_INT)}, got {status!r}"
+                f"status must be one of {sorted(J1939_STATUS_TO_INT)}, got {status!r}"
             )
         if expected_length is not None and (
             not _is_strict_int(expected_length) or not (0 <= expected_length <= 0xFFFFFFFF)

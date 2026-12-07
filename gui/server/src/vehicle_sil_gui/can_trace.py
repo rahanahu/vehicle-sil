@@ -15,7 +15,7 @@ from itertools import islice
 from typing import Any, Literal
 
 from pydantic import ValidationError
-from vehicle_sil_control.can_log import match_can_id_prefix
+from vehicle_sil_control.can_log import match_can_id_prefix, normalize_can_j1939_query_args
 from vehicle_sil_control.timeline import decode_j1939_id
 
 from .contracts import WatchCanPayload, format_validation_error
@@ -969,12 +969,16 @@ class CanTraceStore:
         }
 
 
-def _parse_int_param(raw: str, name: str, *, min_val: int, max_val: int, allow_hex: bool = False) -> int:
+def _parse_int_str(raw: str, name: str, *, allow_hex: bool = False) -> int:
     try:
-        val = int(raw, 0) if allow_hex else int(raw, 10)
+        return int(raw, 0) if allow_hex else int(raw, 10)
     except ValueError:
         kind = "integer (decimal or 0x hex)" if allow_hex else "integer"
         raise ValueError(f"{name} must be an {kind}, got {raw!r}") from None
+
+
+def _parse_int_param(raw: str, name: str, *, min_val: int, max_val: int, allow_hex: bool = False) -> int:
+    val = _parse_int_str(raw, name, allow_hex=allow_hex)
     if val < min_val or val > max_val:
         raise ValueError(f"{name} must be between {min_val} and {max_val}, got {val}")
     return val
@@ -1084,7 +1088,7 @@ def _parse_time_range(query: Any) -> tuple[int | None, int | None]:
     return from_ns, to_ns
 
 
-def _parse_paging_params(query: Any, *, include_composite_ts: bool = False) -> dict[str, Any]:
+def _parse_paging_params(query: Any) -> dict[str, Any]:
     direction_raw = _query_getone(query, "direction")
     direction = "forward" if direction_raw is None else direction_raw
     if direction not in ("forward", "backward"):
@@ -1111,27 +1115,13 @@ def _parse_paging_params(query: Any, *, include_composite_ts: bool = False) -> d
         else 64
     )
 
-    out: dict[str, Any] = {
+    return {
         "direction": direction,
         "after_seq": after_seq,
         "before_seq": before_seq,
         "limit": limit,
         "scan_limit_chunks": scan_limit_chunks,
     }
-    if include_composite_ts:
-        after_at_ns_s = _query_getone(query, "after_at_ns")
-        out["after_at_ns"] = (
-            _parse_int_param(after_at_ns_s, "after_at_ns", min_val=-(1 << 62), max_val=(1 << 62))
-            if after_at_ns_s is not None
-            else None
-        )
-        before_at_ns_s = _query_getone(query, "before_at_ns")
-        out["before_at_ns"] = (
-            _parse_int_param(before_at_ns_s, "before_at_ns", min_val=-(1 << 62), max_val=(1 << 62))
-            if before_at_ns_s is not None
-            else None
-        )
-    return out
 
 
 def parse_can_query_params(
@@ -1193,7 +1183,7 @@ def parse_can_query_params(
             else 120
         )
     else:
-        paging = _parse_paging_params(query, include_composite_ts=False)
+        paging = _parse_paging_params(query)
         params["after_seq"] = paging["after_seq"]
         params["scan_limit_chunks"] = paging["scan_limit_chunks"]
         params["direction"] = paging["direction"]
@@ -1210,75 +1200,77 @@ def parse_can_latest_params(query: Any) -> dict[str, Any]:
     return {"max_keys": _parse_int_param(raw_val, "max_keys", min_val=1, max_val=65536)}
 
 
-_J1939_TRANSPORTS = frozenset(("single", "bam", "rts_cts"))
-_J1939_STATUSES = frozenset((
-    "complete",
-    "in_progress",
-    "incomplete",
-    "aborted_by_sender",
-    "aborted_by_receiver",
-    "timed_out",
-    "replaced",
-    "lost",
-    "refused",
-    "evicted",
-    "orphan",
-))
-
-
 def parse_can_j1939_messages_params(query: Any) -> dict[str, Any]:
     """Parses and validates query parameters for `GET /api/runs/{run_id}/can/j1939/messages`."""
     common = _parse_common_can_filters(query)
-
     pgn_prefix_raw = _query_getone(query, "pgn_prefix")
-    pgn_prefix: str | None = None
-    if pgn_prefix_raw is not None:
-        if len(pgn_prefix_raw) > 64 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in pgn_prefix_raw):
-            raise ValueError("pgn_prefix must be a printable string of at most 64 characters")
-        stripped = pgn_prefix_raw.strip()
-        pgn_prefix = stripped if stripped else None
-
     transports_raw = _query_getall(query, "transport")
-    transports: list[str] | None = None
-    if transports_raw:
-        transports = []
-        for raw_t in transports_raw:
-            norm_t = raw_t.strip().lower()
-            if norm_t not in _J1939_TRANSPORTS:
-                raise ValueError(f"transport must be one of {sorted(_J1939_TRANSPORTS)}, got {raw_t!r}")
-            transports.append(norm_t)
-
     statuses_raw = _query_getall(query, "status")
-    statuses: list[str] | None = None
-    if statuses_raw:
-        statuses = []
-        for raw_s in statuses_raw:
-            norm_s = raw_s.strip().lower()
-            if norm_s not in _J1939_STATUSES:
-                raise ValueError(f"status must be one of {sorted(_J1939_STATUSES)}, got {raw_s!r}")
-            statuses.append(norm_s)
-
     from_ns, to_ns = _parse_time_range(query)
-    paging = _parse_paging_params(query, include_composite_ts=True)
+
+    direction_raw = _query_getone(query, "direction")
+    direction = "forward" if direction_raw is None else direction_raw
+    after_at_ns_s = _query_getone(query, "after_at_ns")
+    after_at_ns = _parse_int_str(after_at_ns_s, "after_at_ns") if after_at_ns_s is not None else None
+    after_seq_s = _query_getone(query, "after_seq")
+    after_seq = _parse_int_str(after_seq_s, "after_seq") if after_seq_s is not None else None
+    before_at_ns_s = _query_getone(query, "before_at_ns")
+    before_at_ns = _parse_int_str(before_at_ns_s, "before_at_ns") if before_at_ns_s is not None else None
+    before_seq_s = _query_getone(query, "before_seq")
+    before_seq = _parse_int_str(before_seq_s, "before_seq") if before_seq_s is not None else None
+    limit_s = _query_getone(query, "limit")
+    limit = _parse_int_str(limit_s, "limit") if limit_s is not None else 500
+    scan_s = _query_getone(query, "scan_limit_chunks")
+    scan_limit_chunks = _parse_int_str(scan_s, "scan_limit_chunks") if scan_s is not None else 64
+
+    q = normalize_can_j1939_query_args(
+        networks=common["networks"],
+        pgns=common["pgns"],
+        pgn_prefix=pgn_prefix_raw,
+        sas=common["sas"],
+        das=common["das"],
+        da_kind=common["da_kind"],
+        transports=transports_raw or None,
+        statuses=statuses_raw or None,
+        from_ns=from_ns,
+        to_ns=to_ns,
+        direction=direction,
+        after_at_ns=after_at_ns,
+        after_seq=after_seq,
+        before_at_ns=before_at_ns,
+        before_seq=before_seq,
+        limit=limit,
+        scan_limit_chunks=scan_limit_chunks,
+        max_limit=2000,
+        min_scan_limit_chunks=1,
+        max_scan_limit_chunks=256,
+        min_before_seq=1,
+        max_seq=(1 << 63) - 1,
+        min_ts_ns=-(1 << 62),
+        max_ts_ns=(1 << 62),
+        pgn_prefix_max_len=64,
+        pgn_prefix_printable_only=True,
+        error_cls=ValueError,
+    )
 
     return {
         "networks": common["networks"],
         "pgns": common["pgns"],
-        "pgn_prefix": pgn_prefix,
+        "pgn_prefix": q.pgn_prefix,
         "sas": common["sas"],
         "das": common["das"],
-        "da_kind": common["da_kind"],
-        "transports": transports,
-        "statuses": statuses,
-        "from_ns": from_ns,
-        "to_ns": to_ns,
-        "direction": paging["direction"],
-        "after_at_ns": paging["after_at_ns"],
-        "after_seq": paging["after_seq"],
-        "before_at_ns": paging["before_at_ns"],
-        "before_seq": paging["before_seq"],
-        "limit": paging["limit"],
-        "scan_limit_chunks": paging["scan_limit_chunks"],
+        "da_kind": q.filter.da_kind,
+        "transports": list(q.transports) if q.transports is not None else None,
+        "statuses": list(q.statuses) if q.statuses is not None else None,
+        "from_ns": q.filter.from_ns,
+        "to_ns": q.filter.to_ns,
+        "direction": q.direction,
+        "after_at_ns": q.after_at_ns,
+        "after_seq": q.after_seq,
+        "before_at_ns": q.before_at_ns,
+        "before_seq": q.before_seq,
+        "limit": q.limit,
+        "scan_limit_chunks": q.scan_limit_chunks,
     }
 
 
