@@ -5,8 +5,8 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -135,63 +135,65 @@ void lay_j1939_nodes(std::vector<J1939NodeEntry>& entries, const std::vector<J19
     }
 }
 
-void Reader::read_variants(ryml::id_type node, SimulationConfig& config)
+void Reader::read_variants(const detail::YamlNode& node, SimulationConfig& config)
 {
-    if (!tree().is_map(node) || tree().num_children(node) == 0)
+    if (!node.is_mapping() || node.mapping_entries.empty())
     {
-        error("value", doc().line(node),
-              std::string("variants must be a mapping of variant names to what each changes of the common part (") +
-                  kVariantsForm + "), not " + (tree().is_map(node) ? std::string("an empty mapping") : shown_value(node)) +
-                  "; for a simulation without variants, remove variants");
+        error_at("value", node,
+                 std::string("variants must be a mapping of variant names to what each changes of the common part (") +
+                     kVariantsForm + "), not " +
+                     (node.is_mapping() ? std::string("an empty mapping") : shown_value(node)) +
+                     "; for a simulation without variants, remove variants");
         return;
     }
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const detail::YamlMapEntry& entry : node.mapping_entries)
     {
         VariantConfig variant;
-        variant.name = detail::to_string(tree().key(child));
-        variant.line = doc().line(child);
-        if (!first_occurrence(seen, variant.name, child, "variants: "))
+        variant.name = entry.key;
+        variant.line = entry.key_location.line;
+        if (!seen.insert(variant.name).second)
         {
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         const bool plain = std::none_of(variant.name.begin(), variant.name.end(), [](char c) {
             return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
         });
         if (variant.name.empty() || variant.name.front() == '-' || !plain)
         {
-            error("value", variant.line,
-                  "variants: a variant's name must be a text on one line that does not start with '-' (it is given "
-                  "with --variant), not '" + variant.name + "'");
+            error_at("value", entry,
+                     "variants: a variant's name must be a text on one line that does not start with '-' (it is given "
+                     "with --variant), not '" + variant.name + "'");
             continue;
         }
-        read_variant(child, "variant '" + variant.name + "': ", config, variant);
+        read_variant(*entry.value, "variant '" + variant.name + "': ", config, variant);
         config.variants.push_back(std::move(variant));
     }
 }
 
-void Reader::read_variant(ryml::id_type node, const std::string& prefix, const SimulationConfig& config,
+void Reader::read_variant(const detail::YamlNode& node, const std::string& prefix, const SimulationConfig& config,
                           VariantConfig& variant)
 {
-    if (is_null(node))
+    if (node.is_null())
     {
-        return; // "small:" is the common part as it is, as "small: {}"
+        return; // "small:" or "small: null" is the common part as it is, as "small: {}"
     }
-    if (!tree().is_map(node))
+    if (!node.is_mapping())
     {
-        error("value", doc().line(node),
-              prefix + "must be a mapping of what the variant changes (" + join(kVariantKeys) +
-                  "), or {} for the common part as it is, not " + shown_value(node));
+        error_at("value", node,
+                 prefix + "must be a mapping of what the variant changes (" + join(kVariantKeys) +
+                     "), or {} for the common part as it is, not " + shown_value(node));
         return;
     }
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const detail::YamlMapEntry& entry : node.mapping_entries)
     {
-        const std::string key = detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, key, child, prefix))
+        const std::string& key = entry.key;
+        if (!seen.insert(key).second)
         {
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
+        const detail::YamlNode& child = *entry.value;
         if (key == "participants")
         {
             read_variant_participants(child, prefix, config, variant);
@@ -202,19 +204,20 @@ void Reader::read_variant(ryml::id_type node, const std::string& prefix, const S
         }
         else
         {
-            unknown_key(child, key, prefix, kVariantKeys);
+            unknown_key(entry, prefix, kVariantKeys);
         }
     }
 }
 
-void Reader::read_variant_participants(ryml::id_type node, const std::string& prefix, const SimulationConfig& config,
-                                       VariantConfig& variant)
+void Reader::read_variant_participants(const detail::YamlNode& node, const std::string& prefix,
+                                       const SimulationConfig& config, VariantConfig& variant)
 {
-    if (!tree().is_map(node))
+    if (!node.is_mapping())
     {
-        error("value", doc().line(node),
-              prefix + "participants must be a mapping of the participants' names to what the variant changes of each "
-                       "(participants: { Engine: { command: [./engine_medium] } }), not " + shown_value(node));
+        error_at("value", node,
+                 prefix + "participants must be a mapping of the participants' names to what the variant changes of "
+                          "each (participants: { Engine: { command: [./engine_medium] } }), not " +
+                     shown_value(node));
         return;
     }
     std::vector<std::string> names;
@@ -225,54 +228,56 @@ void Reader::read_variant_participants(ryml::id_type node, const std::string& pr
             names.push_back(p.name);
         }
     }
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const detail::YamlMapEntry& entry : node.mapping_entries)
     {
         VariantParticipant change;
-        change.name = detail::to_string(tree().key(child));
-        change.line = doc().line(child);
-        if (!first_occurrence(seen, change.name, child, prefix + "participants: "))
+        change.name = entry.key;
+        change.line = entry.key_location.line;
+        if (!seen.insert(change.name).second)
         {
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
+        const detail::YamlNode& child = *entry.value;
         const auto base = std::find_if(config.participants.begin(), config.participants.end(),
                                        [&change](const ParticipantConfig& p) { return !p.name.empty() && p.name == change.name; });
         if (base == config.participants.end())
         {
             const std::string guess = detail::closest(change.name, names);
-            error("variant-participant", change.line,
-                  prefix + "participants has '" + change.name + "', but the file's participants has no participant with "
-                           "this name" + (guess.empty() ? "" : " (did you mean '" + guess + "'?)") +
-                      ": a variant changes the participants of the common part (for a participant of this variant "
-                      "only, list it there with enabled: false and write enabled: true here)" +
-                      (names.empty() ? std::string{} : "; the participants are " + join(names)));
+            error_at("variant-participant", entry,
+                     prefix + "participants has '" + change.name + "', but the file's participants has no participant with "
+                              "this name" + (guess.empty() ? "" : " (did you mean '" + guess + "'?)") +
+                         ": a variant changes the participants of the common part (for a participant of this variant "
+                         "only, list it there with enabled: false and write enabled: true here)" +
+                         (names.empty() ? std::string{} : "; the participants are " + join(names)));
             continue;
         }
         const std::string who = change.name;
         const std::string at = prefix + "participant '" + who + "': ";
-        if (!tree().is_map(child))
+        if (!child.is_mapping())
         {
-            error("value", change.line,
-                  at + "must be a mapping of what the variant changes of it (" + join(kVariantParticipantKeys) + "), not " +
-                      shown_value(child),
-                  who);
+            error_at("value", child,
+                     at + "must be a mapping of what the variant changes of it (" + join(kVariantParticipantKeys) +
+                         "), not " + shown_value(child),
+                     who);
             continue;
         }
-        std::map<std::string, std::size_t> keys;
-        for (auto part = tree().first_child(child); part != ryml::NONE; part = tree().next_sibling(part))
+        std::set<std::string> keys;
+        for (const detail::YamlMapEntry& partEntry : child.mapping_entries)
         {
-            const std::string key = detail::to_string(tree().key(part));
-            if (!first_occurrence(keys, key, part, at))
+            const std::string& key = partEntry.key;
+            if (!keys.insert(key).second)
             {
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
+            const detail::YamlNode& part = *partEntry.value;
             if (key == "command")
             {
                 // Read and checked as the common one, for the participant's describe.
                 ParticipantConfig with;
                 with.name = who;
                 with.describe = base->describe;
-                with.command_line = doc().line(part);
+                with.command_line = partEntry.key_location.line;
                 read_command(part, at, who, with);
                 change.command_line = with.command_line;
                 change.valid = !with.command.empty() && check_arguments(at, who, with) && change.valid;
@@ -302,7 +307,7 @@ void Reader::read_variant_participants(ryml::id_type node, const std::string& pr
             }
             else
             {
-                unknown_key(part, key, at, kVariantParticipantKeys);
+                unknown_key(partEntry, at, kVariantParticipantKeys, who);
             }
         }
         variant.participants.push_back(std::move(change));

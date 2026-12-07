@@ -331,12 +331,12 @@ TEST_CASE(same_file_path_detects_equivalent_existing_nonexistent_and_symlink_pat
     const std::filesystem::path existing = dir / "sim.yaml";
     {
         std::ofstream out(existing, std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n";
+        out << "vehicle_sil_simulation: 3\n";
     }
     const std::filesystem::path other = dir / "other.yaml";
     {
         std::ofstream out(other, std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n";
+        out << "vehicle_sil_simulation: 3\n";
     }
 
     CHECK(!same_file_path({}, existing));

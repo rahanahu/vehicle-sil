@@ -364,16 +364,19 @@ namespace {
 /// check --compare-commands: compares what runs of `text` with what runs of the configuration file
 /// `other` (read as the configuration file is, from the working directory): CheckReport::commands
 /// and its note.
-void compare_commands_with(Checked& report, std::string_view text, const std::string& other)
+void compare_commands_with(Checked& report, std::string_view text, config::ConfigInputFormat format,
+                           const std::string& other)
 {
+    const std::filesystem::path otherPath = process::path_from_utf8(other);
     std::string other_text;
-    if (const std::string problem = read_config_file(process::path_from_utf8(other), other_text); !problem.empty())
+    if (const std::string problem = read_config_file(otherPath, other_text); !problem.empty())
     {
         report.commands = config::CommandsCompared::NotCompared;
         report.findings.push_back(config::commands_not_compared(other, problem));
         return;
     }
-    config::CommandsComparison compared = config::compare_commands(text, other_text, other);
+    config::CommandsComparison compared =
+        config::compare_commands(text, other_text, other, format, config::config_input_format_for_path(otherPath));
     report.commands = compared.result;
     if (compared.note)
     {
@@ -500,7 +503,8 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         return report;
     }
     report.file_sha256 = detail::sha256_hex(text);
-    config::ConfigRead read = config::read_config(text, overrides);
+    const config::ConfigInputFormat inputFormat = config::config_input_format_for_path(path);
+    config::ConfigRead read = config::read_config(text, overrides, inputFormat);
     if (read.config)
     {
         for (const config::VariantConfig& variant : read.config->variants)
@@ -520,7 +524,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     // It only reads: also for file_only, and whatever the rest of the check finds.
     if (!host.compare_commands.empty())
     {
-        compare_commands_with(report, text, host.compare_commands);
+        compare_commands_with(report, text, inputFormat, host.compare_commands);
     }
     if (report.config)
     {

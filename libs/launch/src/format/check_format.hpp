@@ -51,6 +51,9 @@ void write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view key, co
 void write_reported_networks(vehicle_sil::json::JsonWriter& w, const EcuDescription& ecu);
 /// Writes a single parameter value (`key`: boolean, integer (decimal or hex), real, or string) into the object `w` is in.
 void write_param_scalar(vehicle_sil::json::JsonWriter& w, std::string_view key, const std::string& text, bool quoted);
+/// Writes a resolved parameter value using its authoritative kind when resolved, falling back to
+/// legacy text/quoted inference only for Unresolved values.
+void write_param_scalar(vehicle_sil::json::JsonWriter& w, std::string_view key, const config::ParamValue& param);
 /// Writes one value of ScenarioShapeText into the object `w` is in.
 void write_shape_value(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioShapeText::Value& value);
 /// Writes a non-empty `call_stack` array (`key`) into the object `w` is in; does nothing if `stack` is empty.

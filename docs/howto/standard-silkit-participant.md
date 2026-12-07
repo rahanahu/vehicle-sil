@@ -37,7 +37,7 @@ When you build the vehicle-sil repository itself (`VEHICLE_SIL_BUILD_EXAMPLES=ON
 List the standard participant in `simulation.yaml` with `describe: false`, and pass the participant name and registry URI through the `{name}` and `{registry_uri}` placeholders:
 
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 time_step_ms: 5
 networks:

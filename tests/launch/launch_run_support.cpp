@@ -1018,7 +1018,7 @@ std::string scenario_json(const std::string& json)
 fs::path scenario_ecus(const Options& o, const std::string& keys, const std::string& scenario, const std::string& body)
 {
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n" + keys +
+                                      "vehicle_sil_simulation: 3\n" + keys +
                                           "networks: []\n"
                                           "participants:\n"
                                           "  - name: Body\n"

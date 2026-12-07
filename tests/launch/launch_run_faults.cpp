@@ -319,7 +319,7 @@ BenchSetup make_bench(const Options& o, const std::string& subname, bool include
     fs::create_directories(b.sim_dir);
 
     std::string sim_yaml =
-        "vehicle_sil_simulation: 2\n";
+        "vehicle_sil_simulation: 3\n";
     if (include_standard_peer)
     {
         sim_yaml += "time_step_ms: 5\n";
@@ -548,7 +548,7 @@ void scenario_acceptance(const Options& o)
 
     // Verify plan_time_step() invariance (auto time_step_ms stays 5 ms with described participants + scenario faults).
     write_file(b.sim_dir / "sim_auto_step.yaml",
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n"
                "  - name: J1939_CAN\n"
                "    kind: can\n"
@@ -1126,7 +1126,7 @@ void scenario_serve_isolation(const Options& o)
         const BenchSetup mb = make_bench(o, "prestart_stop_and_manual", /*include_standard_peer=*/false);
 #ifndef _WIN32
         write_file(mb.sim_dir / "simulation_slow_join.yaml",
-                   "vehicle_sil_simulation: 2\n"
+                   "vehicle_sil_simulation: 3\n"
                    "networks:\n"
                    "  - name: J1939_CAN\n"
                    "    kind: can\n"
@@ -1174,7 +1174,7 @@ void scenario_serve_isolation(const Options& o)
 #endif
 
         write_file(mb.sim_dir / "simulation_manual.yaml",
-                   "vehicle_sil_simulation: 2\n"
+                   "vehicle_sil_simulation: 3\n"
                    "networks:\n"
                    "  - name: J1939_CAN\n"
                    "    kind: can\n"

@@ -101,7 +101,7 @@ Put the executables you received under one directory and write `simulation.yaml`
 ```yaml
 # yaml-language-server: $schema=../../schema/simulation.schema.json
 # Two ECUs received from their authors, in one simulation (the guide docs/howto/integrate-ecus.md).
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN
@@ -118,7 +118,7 @@ participants:
 | Line | What to write |
 |---|---|
 | The comment on line 1 | The location of the JSON Schema that editors use for completion and checking. The file works without it. |
-| `vehicle_sil_simulation` | The format version of the configuration file. Write `2`. |
+| `vehicle_sil_simulation` | The format version of the configuration file. Write `3`. |
 | `networks` | The network names and kinds agreed in step 1, one entry each. |
 | `participants[].name` | The participant name. It must be unique within the simulation and must not start with `-` or contain `.` (scenarios split `<participant>.<variable>` at the first `.`). |
 | `participants[].command` | The path of the executable. A relative path is relative to the directory of the configuration file. |

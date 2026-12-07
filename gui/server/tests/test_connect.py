@@ -352,7 +352,7 @@ def test_non_list_networks_yaml_fails_closed_on_connect(tmp_path: Path) -> None:
 
     root = tmp_path / "root"
     root.mkdir()
-    (root / "weird.yaml").write_text("vehicle_sil_simulation: 2\nnetworks: not-a-list\nparticipants: []\n",
+    (root / "weird.yaml").write_text("vehicle_sil_simulation: 3\nnetworks: not-a-list\nparticipants: []\n",
                                       encoding="utf-8")
     with gui_server(tmp_path, root=root) as gui:
         async def refuse(c: Client) -> None:
@@ -375,10 +375,10 @@ def test_file_only_metadata_fail_closed_and_sha256_toctou(tmp_path: Path) -> Non
     root = tmp_path / "root"
     root.mkdir()
     cfg = root / "sim.yaml"
-    original_text = "vehicle_sil_simulation: 2\nnetworks:\n  - name: ETH_EXT\n    kind: ethernet\nparticipants: []\n"
+    original_text = "vehicle_sil_simulation: 3\nnetworks:\n  - name: ETH_EXT\n    kind: ethernet\nparticipants: []\n"
     cfg.write_text(original_text, encoding="utf-8")
     weird = root / "weird.yaml"
-    weird.write_text("vehicle_sil_simulation: 2\nnetworks: not-a-list\nparticipants: []\n", encoding="utf-8")
+    weird.write_text("vehicle_sil_simulation: 3\nnetworks: not-a-list\nparticipants: []\n", encoding="utf-8")
 
     launcher_script = tmp_path / "file_only_launcher.py"
     launcher_script.write_text(

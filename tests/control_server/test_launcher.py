@@ -68,7 +68,7 @@ def config(name: str) -> pathlib.Path:
     engine = (EXAMPLE / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
     dashboard = (EXAMPLE / "dashboard" / f"vehicle_sil_dashboard_ecu{EXE}").as_posix()
     path = SCRATCH / f"{name}.yaml"
-    path.write_text(f"vehicle_sil_simulation: 2\nnetworks:\n  - name: J1939_CAN\n    kind: can\n"
+    path.write_text(f"vehicle_sil_simulation: 3\nnetworks:\n  - name: J1939_CAN\n    kind: can\n"
                     f"participants:\n  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
                     f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n")
     return path

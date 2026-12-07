@@ -1003,7 +1003,7 @@ TEST_CASE(serve_refuses_fixed_registry_uri_and_manual_before_describe)
     const std::filesystem::path fixed_uri = dir / "fixed_uri.yaml";
     // Executable does not exist: if --describe ran, it would report an executable error instead of usage.
     write_text(fixed_uri,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "registry_uri: silkit://127.0.0.1:8500\n"
                "networks:\n  - name: BUS\n    kind: can\n"
                "participants:\n  - name: A\n    command: [\"./does_not_exist_ecu\"]\n");
@@ -1019,7 +1019,7 @@ TEST_CASE(serve_refuses_fixed_registry_uri_and_manual_before_describe)
 
     const std::filesystem::path manual_cfg = dir / "manual.yaml";
     write_text(manual_cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n  - name: BUS\n    kind: can\n"
                "participants:\n  - name: A\n    command: [\"./does_not_exist_ecu\"]\n    manual: true\n");
     RunRequest req2;
@@ -1183,7 +1183,7 @@ TEST_CASE(serve_executes_prepare_status_stop_force_and_inline_intent)
     const std::filesystem::path dir = scratch_dir("serve_ext");
     const std::filesystem::path cfg = dir / "sim.yaml";
     write_text(cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n");
 
@@ -1376,7 +1376,7 @@ TEST_CASE(serve_rejects_multi_case_scenario_intent_without_case)
     const std::filesystem::path dir = scratch_dir("serve_multicase_no_case");
     {
         std::ofstream out(dir / "sim.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "networks: []\n"
                "participants:\n"
                "  - name: Engine\n"
@@ -1429,7 +1429,7 @@ TEST_CASE(serve_intent_supports_case_cli_params_and_keeps_ready_across_case_swit
     std::filesystem::create_directories(dir / "templates");
     {
         std::ofstream out(dir / "sim.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "networks: []\n"
                "participants:\n"
                "  - name: Engine\n"

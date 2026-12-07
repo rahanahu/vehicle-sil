@@ -22,6 +22,7 @@ add_library(vehicle_sil_config STATIC
   src/config_match.cpp
   src/config_networks.cpp
   src/config_participants.cpp
+  src/config_values.cpp
   src/config_variables.cpp
   src/config_variants.cpp
   src/connect.cpp

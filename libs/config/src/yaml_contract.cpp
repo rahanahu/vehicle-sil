@@ -27,9 +27,34 @@ constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
 struct RymlParseError : public std::runtime_error
 {
     ryml::Location location{};
+    std::string detail{};
 
-    RymlParseError(std::string msg, ryml::Location loc) : std::runtime_error(std::move(msg)), location(loc) {}
+    RymlParseError(std::string msg, ryml::Location loc, std::string ctx = {}) :
+      std::runtime_error(std::move(msg)), location(loc), detail(std::move(ctx))
+    {
+    }
 };
+
+std::string extract_uncorrupted_line(const YamlSourceIndex& idx, std::size_t line_no, std::size_t col_no)
+{
+    if (line_no == 0 || line_no > idx.line_count())
+    {
+        return {};
+    }
+    const std::string_view line = idx.line_content(line_no);
+    const std::size_t safe_col = std::min(col_no, line.size());
+    const std::size_t max_len = std::max<std::size_t>(256, safe_col + 80);
+    if (line.size() > max_len)
+    {
+        std::size_t cut = max_len;
+        while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0U) == 0x80U)
+        {
+            --cut;
+        }
+        return std::string(line.substr(0, cut)) + "...";
+    }
+    return std::string(line);
+}
 
 /// Computes the byte offset of `ptr` within the source prefix of `arena` without ever invoking
 /// rapidyaml's `val_location()` (which asserts on EOF pointers such as empty block scalars).
@@ -54,24 +79,22 @@ struct RymlSession
     std::unique_ptr<ryml::Parser> parser;
     ryml::Tree tree;
 
-    [[noreturn]] static void on_error(const char* msg, std::size_t len, ryml::Location loc, void*)
+    [[noreturn]] static void on_error(const char* msg, std::size_t len, ryml::Location loc, void* user_data)
     {
-        std::string first(msg, len);
-        if (const auto nl = first.find('\n'); nl != std::string::npos)
+        std::string source_line;
+        if (const auto* idx = static_cast<const YamlSourceIndex*>(user_data); idx != nullptr)
         {
-            first.erase(nl);
+            source_line = extract_uncorrupted_line(*idx, loc.line, loc.col);
         }
-        if (first.rfind("ERROR: ", 0) == 0)
-        {
-            first.erase(0, 7);
-        }
-        throw RymlParseError(std::move(first), loc);
+        const YamlSyntaxError formatted(std::string(msg, len), loc.line, std::move(source_line));
+        throw RymlParseError(formatted.message(), loc, formatted.context());
     }
 
     bool parse(std::string_view text, bool json_mode, bool scalar_filtering, const YamlSourceIndex& idx,
                std::vector<YamlContractError>& errors)
     {
-        handler = std::make_unique<ryml::EventHandlerTree>(ryml::Callbacks(nullptr, nullptr, nullptr, &on_error));
+        handler = std::make_unique<ryml::EventHandlerTree>(
+            ryml::Callbacks(const_cast<YamlSourceIndex*>(&idx), nullptr, nullptr, &on_error));
         parser = std::make_unique<ryml::Parser>(
             handler.get(), ryml::ParserOptions().locations(true).scalar_filtering(scalar_filtering));
         try
@@ -85,7 +108,8 @@ struct RymlSession
         {
             errors.push_back(YamlContractError{
                 "yaml-syntax", e.what(), {}, {},
-                idx.location_from_line_col_offset(e.location.offset, e.location.line, e.location.col)});
+                idx.location_from_line_col_offset(e.location.offset, e.location.line, e.location.col), std::nullopt,
+                e.detail});
             return false;
         }
     }

@@ -22,7 +22,7 @@ from vehicle_sil_gui.session import Limits, Session
 def _simple_config(tmp_path: Path) -> Path:
     root = tmp_path / "root"
     root.mkdir()
-    (root / "simple.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+    (root / "simple.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
     return root
 
 

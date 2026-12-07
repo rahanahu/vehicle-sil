@@ -502,7 +502,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
             "files": [{"path": "simulation.yaml", "modified": "2026-01-01T00:00:00Z", "size": 320, "simulation": True}],
             "truncated": False,
         },
-        ("GET", "/api/config"): {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 2\n", "stamp": stamp},
+        ("GET", "/api/config"): {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "stamp": stamp},
         ("POST", "/api/config"): {"file": "simulation.yaml", "stamp": stamp},
         ("POST", "/api/check"): {"file": "simulation.yaml", "disable": [], "manual": [], "scenario": None, "exit_code": 0, "check": check_payload},
         ("POST", "/api/describe"): {"file": "simulation.yaml", "variant": None, "exit_code": 0, "check": check_payload},
@@ -1027,10 +1027,10 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
     # All HTTP request models (both file and text forms of POST /api/check + TimeCommandRequest)
     http_requests: dict[tuple[str, str], list[dict]] = {
-        ("POST", "/api/config"): [{"file": "simulation.yaml", "text": "vehicle_sil_simulation: 2\n", "stamp": stamp}],
+        ("POST", "/api/config"): [{"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "stamp": stamp}],
         ("POST", "/api/check"): [
             {"file": "simulation.yaml", "disable": ["Logger"]},
-            {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 2\n"},
+            {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n"},
         ],
         ("POST", "/api/describe"): [{"file": "simulation.yaml"}],
         ("POST", "/api/connections"): [{"file": "connect.yaml", "network": "ETH_EXT"}],

@@ -285,7 +285,7 @@ TEST_CASE(check_parallel_live_mixed_outcomes_match_sequential_byte_for_byte)
     // missing executable, non-zero exit, disabled, invalid JSON, describe: false, timeout, and
     // unsupported format version.
     write_file(config_path,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n"
                "  - name: BusA\n"
                "    kind: can\n"
@@ -428,7 +428,7 @@ TEST_CASE(check_parallel_live_processes_run_faster_than_serial)
 
     constexpr int kCount = 6;
     constexpr int kSleepMs = 200;
-    std::string yaml = "vehicle_sil_simulation: 2\nnetworks:\n  - name: BusA\n    kind: can\nparticipants:\n";
+    std::string yaml = "vehicle_sil_simulation: 3\nnetworks:\n  - name: BusA\n    kind: can\nparticipants:\n";
     for (int i = 0; i < kCount; ++i)
     {
         const std::string name = "Ecu" + std::to_string(i);

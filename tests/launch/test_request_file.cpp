@@ -416,7 +416,7 @@ TEST_CASE(the_way_out_of_the_time_lock_names_the_request_file_for_the_networks_i
 
 TEST_CASE(a_participant_of_the_request_file_that_the_configuration_lacks_is_an_error_that_names_the_file)
 {
-    const char* const sim = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: A\n    command: [missing/a]\n";
+    const char* const sim = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: A\n    command: [missing/a]\n";
     const RequestFile bench = *read_request_file(with("\"manual\": [\"Engine\"], \"disable\": [\"A\"]"), "bench.json").file;
     RunRequest given;
     given.intent.enable = {"Motor"};
@@ -500,7 +500,7 @@ TEST_CASE(the_findings_about_the_time_name_the_request_file_for_what_it_gave)
 
 namespace {
 
-const char* const kSim = "vehicle_sil_simulation: 2\nnetworks:\n  - name: ETH1\n    kind: ethernet\nparticipants:\n"
+const char* const kSim = "vehicle_sil_simulation: 3\nnetworks:\n  - name: ETH1\n    kind: ethernet\nparticipants:\n"
                          "  - name: A\n    command: [missing/a]\n    describe: false\n";
 const char* const kDrive = "vehicle_sil_scenario: 1\nsteps:\n  - at_ms: 0\n    set: { A.level: 1 }\n";
 
@@ -707,7 +707,7 @@ TEST_CASE(request_file_parameter_precedence_with_variant_case_cli_and_template)
     const std::filesystem::path dir = project("param_precedence");
     std::filesystem::create_directories(dir / "project" / "scenarios" / "templates");
     std::ofstream(dir / "project" / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\n"
+        << "vehicle_sil_simulation: 3\n"
         << "networks: []\n"
         << "params: { p_cfg: 10, p_var: 10, p_case: 10, p_req: 10, p_cli: 10 }\n"
         << "participants:\n"
@@ -1246,7 +1246,7 @@ TEST_CASE(allow_scenarios_request_file_validation_and_run_wide_params)
     {
         const std::filesystem::path dir = project("allow_scenarios_params");
         std::ofstream(dir / "sim.yaml", std::ios::binary)
-            << "vehicle_sil_simulation: 2\nparticipants:\n  - name: A\n    command: [a]\n    describe: false\n";
+            << "vehicle_sil_simulation: 3\nparticipants:\n  - name: A\n    command: [a]\n    describe: false\n";
         const RequestFile withParams = file_of(with("\"allow_scenarios\": true, \"params\": { \"target\": 50 }"));
         RunRequest r;
         r.host.config = (dir / "sim.yaml").string();

@@ -37,7 +37,7 @@ TEXT_LAUNCHER = Path(__file__).resolve().parent / "text_launcher.py"
 def _write_two_ecu_config(path: Path, *, first: str = "Engine", fixed_registry: bool = False) -> None:
     reg = "registry_uri: silkit://127.0.0.1:8500\n" if fixed_registry else ""
     path.write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         f"{reg}"
         "networks:\n"
         "  - name: J1939_CAN\n"

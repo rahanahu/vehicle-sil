@@ -65,10 +65,10 @@ struct Wording
     std::string see_errors; ///< how to see and correct its errors
 };
 
-Side read_side(std::string_view text, const Wording& wording)
+Side read_side(std::string_view text, const Wording& wording, ConfigInputFormat format)
 {
     Side side;
-    ConfigRead read = read_config(text);
+    ConfigRead read = read_config(text, {}, format);
     if (!read.config)
     {
         side.problem = wording.unreadable;
@@ -217,11 +217,13 @@ Finding commands_not_compared(std::string_view other_file, std::string_view why)
     return Finding{Severity::Note, "commands-not-compared", not_compared_message(other_file, why), 0, "", ""};
 }
 
-CommandsComparison compare_commands(std::string_view text, std::string_view other_text, std::string_view other_file)
+CommandsComparison compare_commands(std::string_view text, std::string_view other_text, std::string_view other_file,
+                                    ConfigInputFormat format, ConfigInputFormat other_format)
 {
     CommandsComparison out;
     const Side ours = read_side(text, Wording{"the configuration being checked", std::string(kCheckedTextUnreadable),
-                                              "see the errors, and correct them"});
+                                              "see the errors, and correct them"},
+                                format);
     if (!ours.problem.empty())
     {
         set_note(out.note, "commands-not-compared", not_compared_message(other_file, ours.problem));
@@ -229,7 +231,8 @@ CommandsComparison compare_commands(std::string_view text, std::string_view othe
     }
     const Side theirs =
         read_side(other_text, Wording{"it", "it cannot be read as a configuration: check it with vehicle_sil_launch check to see why",
-                                      "check it with vehicle_sil_launch check to see them, and correct them"});
+                                      "check it with vehicle_sil_launch check to see them, and correct them"},
+                  other_format);
     if (!theirs.problem.empty())
     {
         set_note(out.note, "commands-not-compared", not_compared_message(other_file, theirs.problem));

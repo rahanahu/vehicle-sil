@@ -233,7 +233,7 @@ def write_case_files(
 
     # Format 2 YAML is a superset of JSON; writing JSON syntax keeps stdlib-only YAML emission exact.
     sim_doc = {
-        "vehicle_sil_simulation": 2,
+        "vehicle_sil_simulation": 3,
         "networks": [{"name": CAN_NETWORK_NAME, "kind": "can"}],
         "participants": participants,
     }

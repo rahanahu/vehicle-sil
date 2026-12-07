@@ -15,7 +15,7 @@ from vehicle_sil_gui.source import PeerInfo, Sink, SnapshotInfo, TimeInfo
 def _simple_config(tmp_path: Path) -> Path:
     root = tmp_path / "root"
     root.mkdir()
-    (root / "simple.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+    (root / "simple.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
     return root
 
 

@@ -210,7 +210,7 @@ def _make_root(tmp_path: Path) -> Path:
     root = tmp_path / "root"
     root.mkdir()
     (root / "simulation.yaml").write_text(
-        "vehicle_sil_simulation: 2\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+        "vehicle_sil_simulation: 3\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
         encoding="utf-8",
     )
     return root

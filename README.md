@@ -46,7 +46,7 @@ Each ECU is a separate executable. Different people can build ECUs separately, a
 The example has 2 ECUs. The engine ECU sets the engine speed from the throttle position and sends it over J1939. The dashboard ECU receives the speed and displays it. This configuration file puts both into one simulation ([examples/ecu_main/simulation.yaml](examples/ecu_main/simulation.yaml), comments removed). Each entry in `participants` is one ECU executable.
 
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 networks:
   - name: J1939_CAN
     kind: can

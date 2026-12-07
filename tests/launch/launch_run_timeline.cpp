@@ -203,7 +203,7 @@ void timeline(const Options& o)
     }
     {
         // A participant ends before the start: the scenario did not run, and the file says so.
-        const fs::path unstarted = scenario_dir(o, "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+        const fs::path unstarted = scenario_dir(o, "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                                    "  - name: Body\n    command: [" + ecu(o) + "]\n"
                                                    "  - name: Door\n    command: [" + ecu(o) + "]\n"
                                                    "  - name: Ghost\n    command: [" + yaml_quote(shown_path(o.launch)) + ", version]\n"
@@ -344,7 +344,7 @@ void timeline_record(const Options& o)
     // emit control-link-no-hello, or alter scenario pass/fail or exit code (even under --strict).
     {
         const std::string cfg =
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "networks: []\n"
             "participants:\n"
             "  - name: Body\n"
@@ -1403,7 +1403,7 @@ void timeline_can(const Options& o)
                     write_file(evictDir / "Burst.behaviour",
                                "scenario-variables talk CAN0 talk CAN1 talk CAN2 talk CAN3\n");
                     write_file(evictDir / "sim_evict.yaml",
-                               "vehicle_sil_simulation: 2\n"
+                               "vehicle_sil_simulation: 3\n"
                                "networks:\n"
                                "  - name: CAN0\n"
                                "    kind: can\n"

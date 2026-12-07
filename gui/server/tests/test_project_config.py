@@ -557,7 +557,7 @@ def test_symlinks_escaping_root_or_in_directory_chains_are_rejected(tmp_path: Pa
     outside.mkdir()
     (outside / "secret.yaml").write_text("vehicle_sil_project: 2\n", encoding="utf-8")
     (outside / "dash.yaml").write_text("vehicle_sil_dashboard: 2\nsections: []\n", encoding="utf-8")
-    (outside / "sim.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+    (outside / "sim.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
     (outside / "sc").mkdir()
     _write_scenario(outside / "sc" / "evil.yaml", "outside")
 
@@ -781,7 +781,7 @@ def test_config_save_blocks_symlink_bypasses_for_project_and_dashboard(tmp_path:
     # Backing file for symlinked vehicle-sil.yaml (includes marker comment so ConfigRoot.configuration() would read it)
     real_project = root / "real_project.yaml"
     real_project_text = (
-        "# vehicle_sil_simulation: 2\n"
+        "# vehicle_sil_simulation: 3\n"
         "vehicle_sil_project: 2\n"
         "paths:\n"
         "  dashboard: dash_link.yaml\n"
@@ -792,7 +792,7 @@ def test_config_save_blocks_symlink_bypasses_for_project_and_dashboard(tmp_path:
 
     # Existing symlinked dashboard target (does not end in .dashboard.yaml, has marker comment)
     real_dash = root / "real_dash.yaml"
-    real_dash_text = "# vehicle_sil_simulation: 2\nvehicle_sil_dashboard: 2\nsections: []\n"
+    real_dash_text = "# vehicle_sil_simulation: 3\nvehicle_sil_dashboard: 2\nsections: []\n"
     real_dash.write_text(real_dash_text, encoding="utf-8")
     os.symlink(real_dash, root / "dash_link.yaml")
     os.symlink(real_dash, root / "alias_dash.yaml")
@@ -816,7 +816,7 @@ def test_config_save_blocks_symlink_bypasses_for_project_and_dashboard(tmp_path:
                 stamp = config_save.stamp_of(orig_text.encode("utf-8"))
                 st, err = await c.post("api/config", {
                     "file": target_name,
-                    "text": "vehicle_sil_simulation: 2\nparticipants: []\n",
+                    "text": "vehicle_sil_simulation: 3\nparticipants: []\n",
                     "stamp": stamp,
                 })
                 assert (st, err["error"]["code"]) == (400, "not-a-configuration"), (target_name, st, err)
@@ -828,7 +828,7 @@ def test_config_save_blocks_symlink_bypasses_for_project_and_dashboard(tmp_path:
     (root / "real_dash_dir").mkdir()
     os.symlink(root / "real_dash_dir", root / "linked_dash_dir")
     real_project.write_text(
-        "# vehicle_sil_simulation: 2\n"
+        "# vehicle_sil_simulation: 3\n"
         "vehicle_sil_project: 2\n"
         "paths:\n"
         "  dashboard: linked_dash_dir/future_dash.yaml\n",
@@ -844,7 +844,7 @@ def test_config_save_blocks_symlink_bypasses_for_project_and_dashboard(tmp_path:
         async def talk_create(c: Client) -> None:
             st, err = await c.post("api/config", {
                 "file": "real_dash_dir/future_dash.yaml",
-                "text": "vehicle_sil_simulation: 2\nparticipants: []\n",
+                "text": "vehicle_sil_simulation: 3\nparticipants: []\n",
                 "stamp": None,
             })
             assert (st, err["error"]["code"]) == (400, "not-a-configuration"), (st, err)

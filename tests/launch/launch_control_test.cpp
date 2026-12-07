@@ -110,7 +110,7 @@ std::string status_text(const control::OperationResult& operation)
 void one_run(const fs::path& ecu, const fs::path& dir, int round)
 {
     const std::vector<std::string> names{"Engine", "Brake", "Body"};
-    std::string config = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n";
+    std::string config = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n";
     for (const auto& name : names)
     {
         config += "  - name: " + name + "\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n";
@@ -193,7 +193,7 @@ void one_run(const fs::path& ecu, const fs::path& dir, int round)
 void failing_start(const fs::path& ecu, const fs::path& dir)
 {
     std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
                yaml_quote(process::shown_path(ecu)) + "]\n";
     std::ofstream(dir / "Engine.behaviour") << "variables\n";
     launch::RunRequest asked = sim_of(dir);
@@ -233,7 +233,7 @@ void failing_start(const fs::path& ecu, const fs::path& dir)
 void failing_start_with_a_stop(const fs::path& ecu, const fs::path& dir)
 {
     std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
                yaml_quote(process::shown_path(ecu)) + "]\n";
     std::ofstream(dir / "Engine.behaviour") << "variables\n";
     vehicle_sil::runner::StopRequests stops;
@@ -262,7 +262,7 @@ void failing_start_with_a_stop(const fs::path& ecu, const fs::path& dir)
 void hello_without_an_answer(const fs::path& ecu, const fs::path& dir)
 {
     std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
                yaml_quote(process::shown_path(ecu)) + "]\n";
     std::ofstream(dir / "Engine.behaviour") << "variables\n";
     // The ECU itself runs with --no-control behind the launcher's back; the hello under its name
@@ -329,7 +329,7 @@ void hello_without_an_answer(const fs::path& ecu, const fs::path& dir)
 void an_ecu_without_variables_is_waited_for(const fs::path& ecu, const fs::path& dir)
 {
     std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
                yaml_quote(process::shown_path(ecu)) + "]\n";
     fs::remove(dir / "Engine.behaviour");
     std::ofstream(dir / "test-ecu-no-control") << "\n";
@@ -368,7 +368,7 @@ void an_ecu_without_variables_is_waited_for(const fs::path& ecu, const fs::path&
 void a_late_hello(const fs::path& ecu, const fs::path& dir, bool in_window)
 {
     std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Body\n    command: [" +
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Body\n    command: [" +
                yaml_quote(process::shown_path(ecu)) +
                ", --registry-uri, \"{registry_uri}\", --name, \"{name}\"]\n    describe: false\n"
                "    variables:\n      body.fill: { from: levle }\n      body.gain: gain\n";
@@ -518,7 +518,7 @@ HoldRun hold_run(const fs::path& ecu, const fs::path& helper, const fs::path& di
                  std::int64_t start_timeout_ms = 2000, std::chrono::milliseconds ecu_start_margin = 10000ms)
 {
     vehicle_sil::runner::TimeCommands& commands = controls.time();
-    std::string config = std::string("vehicle_sil_simulation: 2\n") +
+    std::string config = std::string("vehicle_sil_simulation: 3\n") +
                          "networks: []\nparticipants:\n"
                          "  - name: Engine\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n";
     if (stuck)
@@ -724,7 +724,7 @@ void an_interrupt_ends_the_hold(const fs::path& ecu, const fs::path& helper, con
 void a_refused_scenario_does_not_hold(const fs::path& ecu, const fs::path& dir)
 {
     std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: ["
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: ["
         << yaml_quote(process::shown_path(ecu)) << "]\n";
     std::ofstream(dir / "Engine.behaviour", std::ios::binary) << "sample-ms 10 scenario-variables\n";
     std::ofstream(dir / "test-ecu-step-ms", std::ios::binary) << "1\n";
@@ -820,7 +820,7 @@ struct CountingEndpoint final : launch::ControlEndpoint
 void the_control_server_is_started_after_the_runs_files_and_before_the_registry(const fs::path& ecu, const fs::path& dir)
 {
     std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
                yaml_quote(process::shown_path(ecu)) + "]\n";
     fs::remove(dir / "Engine.behaviour");
     const auto run = [](const launch::RunRequest& asked, const launch::RunLent& lent, std::string& lines) {
@@ -919,7 +919,7 @@ void the_control_server_is_started_after_the_runs_files_and_before_the_registry(
 void what_leaves_run_file_between_the_stages_ends_the_time_commands(const fs::path& ecu, const fs::path& dir)
 {
     std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [" +
                yaml_quote(process::shown_path(ecu)) + "]\n";
     fs::remove(dir / "Engine.behaviour");
     vehicle_sil::runner::StopRequests stops;

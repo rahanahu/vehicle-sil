@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -42,53 +43,59 @@ std::string roles_text()
 
 } // namespace
 
-std::optional<ParticipantRole> Reader::read_role(ryml::id_type node, const std::string& prefix,
+std::optional<ParticipantRole> Reader::read_role(const detail::YamlNode& node, const std::string& prefix,
                                                  const std::string& participant)
 {
-    const std::string text = is_scalar(node) && !is_null(node) ? detail::to_string(tree().val(node)) : std::string{};
-    if (const auto role = participant_role_named(text))
+    if (has_contract_error_at(node))
     {
-        return role;
+        return std::nullopt;
     }
-    const std::string low = lower(text);
-    error("value", doc().line(node),
-          prefix + "role is " + shown_value(node) + ": write " +
-              (participant_role_named(low) ? low + " (lower case)" : roles_text() + " (" + kRoleMeanings + ")"),
-          participant);
+    if (node.is_string())
+    {
+        if (const auto role = participant_role_named(node.string_value))
+        {
+            return role;
+        }
+    }
+    const std::string low = node.is_string() ? lower(node.string_value) : std::string{};
+    error_at("value", node,
+             prefix + "role is " + shown_value(node) + ": write " +
+                 (participant_role_named(low) ? low + " (lower case)" : roles_text() + " (" + kRoleMeanings + ")"),
+             participant);
     return std::nullopt;
 }
 
-void Reader::read_participants(ryml::id_type node, SimulationConfig& config)
+void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& config)
 {
-    if (!tree().is_seq(node))
+    if (!node.is_sequence())
     {
-        error("value", doc().line(node),
-              "participants must be a list of participants (\"- name: <name>\" and \"command: [<executable>]\"), not " +
-                  shown_value(node));
+        error_at("value", node,
+                 "participants must be a list of participants (\"- name: <name>\" and \"command: [<executable>]\"), "
+                 "not " + shown_value(node));
         return;
     }
-    if (tree().num_children(node) == 0)
+    if (node.sequence_items.empty())
     {
-        error("value", doc().line(node), "participants is empty: list the participants of the simulation");
+        error_at("value", node, "participants is empty: list the participants of the simulation");
         return;
     }
     std::map<std::string, std::size_t> names;
-    std::size_t index = 0;
-    for (auto item = tree().first_child(node); item != ryml::NONE; item = tree().next_sibling(item), ++index)
+    for (std::size_t index = 0; index < node.sequence_items.size(); ++index)
     {
+        const detail::YamlNode& item = *node.sequence_items[index];
         const std::string at = "participants[" + std::to_string(index) + "]";
-        if (!tree().is_map(item))
+        if (!item.is_mapping())
         {
-            error("value", doc().line(item),
-                  at + " must be a participant with name and command, not " + shown_value(item));
+            error_at("value", item,
+                     at + " must be a participant with name and command, not " + shown_value(item));
             continue;
         }
         ParticipantConfig participant;
-        participant.line = doc().line(item);
+        participant.line = item.location.line;
         participant.command_line = participant.line;
         participant.step_line = participant.line;
-        const auto nameNode = tree().find_child(item, "name");
-        const auto name = nameNode == ryml::NONE ? std::nullopt : this->name(nameNode, at + ": ", "participant");
+        const detail::YamlNode* nameNode = item.find("name");
+        const auto name = nameNode == nullptr ? std::nullopt : this->name(*nameNode, at + ": ", "participant");
         const std::string who = name.value_or("");
         const std::string prefix = name ? "participant '" + *name + "': " : at + ": ";
         // Whether the entry can be described and compared: a name, a command (unless manual
@@ -99,24 +106,25 @@ void Reader::read_participants(ryml::id_type node, SimulationConfig& config)
         bool describeRead = true;
         bool manualRead = true;
         std::size_t requiredLine = 0;
-        std::map<std::string, std::size_t> seen;
-        for (auto child = tree().first_child(item); child != ryml::NONE; child = tree().next_sibling(child))
+        std::set<std::string> seen;
+        for (const detail::YamlMapEntry& entry : item.mapping_entries)
         {
-            const std::string key = detail::to_string(tree().key(child));
-            if (!first_occurrence(seen, key, child, prefix))
+            const std::string& key = entry.key;
+            if (!seen.insert(key).second)
             {
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
+            const detail::YamlNode& child = *entry.value;
             if (key == "command")
             {
                 hasCommand = true;
-                participant.command_line = doc().line(child);
+                participant.command_line = entry.key_location.line;
                 read_command(child, prefix, who, participant);
                 usable = usable && !participant.command.empty();
             }
             else if (key == "step_ms")
             {
-                participant.step_line = doc().line(child);
+                participant.step_line = entry.key_location.line;
                 participant.step_ms = millis(child, prefix, key, "the step the executable reports", who);
             }
             else if (key == "describe")
@@ -128,7 +136,7 @@ void Reader::read_participants(ryml::id_type node, SimulationConfig& config)
             }
             else if (key == "required")
             {
-                requiredLine = doc().line(child);
+                requiredLine = entry.key_location.line;
                 participant.required = boolean(child, prefix, key, who).value_or(true);
             }
             else if (key == "enabled")
@@ -163,35 +171,35 @@ void Reader::read_participants(ryml::id_type node, SimulationConfig& config)
             }
             else if (key != "name")
             {
-                unknown_key(child, key, prefix, kParticipantKeys);
+                unknown_key(entry, prefix, kParticipantKeys, who);
             }
         }
-        if (nameNode == ryml::NONE)
+        if (nameNode == nullptr)
         {
             error("missing-key", participant.line,
                   at + " has no name: add name: <the participant's name> (an ecu_main executable gets it with --name)");
         }
         else if (name && name->front() == '-')
         {
-            error("value", doc().line(nameNode),
-                  prefix + "a participant's name must not start with '-' (the executable would read it as an option)",
-                  who);
+            error_at("value", *nameNode,
+                     prefix + "a participant's name must not start with '-' (the executable would read it as an option)",
+                     who);
             usable = false;
         }
         else if (name && name->find('.') != std::string::npos)
         {
-            error("value", doc().line(nameNode),
-                  prefix + "a participant's name must not contain '.' (scenarios and tools split '<participant>.<variable>' "
-                           "at the first '.'; replace '.' with '_' or '-')",
-                  who);
+            error_at("value", *nameNode,
+                     prefix + "a participant's name must not contain '.' (scenarios and tools split '<participant>.<variable>' "
+                              "at the first '.'; replace '.' with '_' or '-')",
+                     who);
             usable = false;
         }
         else if (name && *name == kControllerName)
         {
-            error("reserved-name", doc().line(nameNode),
-                  prefix + "the name " + std::string(kControllerName) +
-                      " is the controller's, which vehicle_sil_launch runs: choose another name",
-                  who);
+            error_at("reserved-name", *nameNode,
+                     prefix + "the name " + std::string(kControllerName) +
+                         " is the controller's, which vehicle_sil_launch runs: choose another name",
+                     who);
             usable = false;
         }
         const bool commandOptional = manualRead && describeRead && participant.manual && !participant.describe;
@@ -252,49 +260,55 @@ void Reader::read_participants(ryml::id_type node, SimulationConfig& config)
     }
 }
 
-bool Reader::read_network_names(ryml::id_type node, const std::string& prefix, const std::string& who,
+bool Reader::read_network_names(const detail::YamlNode& node, const std::string& prefix, const std::string& who,
                                 std::vector<NetworkName>& names)
 {
-    if (!tree().is_map(node))
+    if (!node.is_mapping())
     {
-        error("value", doc().line(node),
-              prefix + "network_names must be a mapping of the simulation's network names (the names in networks) "
-                       "to the names the executable's code gives them (network_names: { VehicleCAN: J1939_CAN }), "
-                       "not " + shown_value(node),
-              who);
+        error_at("value", node,
+                 prefix + "network_names must be a mapping of the simulation's network names (the names in networks) "
+                          "to the names the executable's code gives them (network_names: { VehicleCAN: J1939_CAN }), "
+                          "not " + shown_value(node),
+                 who);
         return false;
     }
     bool ok = true;
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const detail::YamlMapEntry& entryNode : node.mapping_entries)
     {
         NetworkName entry;
-        entry.name = detail::to_string(tree().key(child));
-        entry.line = doc().line(child);
-        if (!first_occurrence(seen, entry.name, child, prefix + "network_names: "))
+        entry.name = entryNode.key;
+        entry.line = entryNode.key_location.line;
+        if (!seen.insert(entry.name).second)
+        {
+            ok = false;
+            continue; // yaml-duplicate-key already emitted
+        }
+        const detail::YamlNode& child = *entryNode.value;
+        if (has_contract_error_at(child))
         {
             ok = false;
             continue;
         }
-        if (!is_scalar(child) || is_null(child) || tree().val(child).empty())
+        if (!child.is_string() || child.string_value.empty())
         {
-            error("value", entry.line,
-                  prefix + "network_names: '" + entry.name + "' must have the name the executable's code gives this "
-                           "network (a text, as in VehicleCAN: J1939_CAN), not " + shown_value(child),
-                  who, entry.name);
+            error_at("value", child,
+                     prefix + "network_names: '" + entry.name + "' must have the name the executable's code gives this "
+                              "network (a text, as in VehicleCAN: J1939_CAN), not " + shown_value(child),
+                     who, entry.name);
             ok = false;
             continue;
         }
-        entry.from = detail::to_string(tree().val(child));
+        entry.from = child.string_value;
         // run gives "--map-network <key>=<value>", which the executable splits at the first '='.
         if (entry.name.empty() || entry.name.front() == '-' || entry.name.find('=') != std::string::npos)
         {
-            error("value", entry.line,
-                  prefix + "network_names: the key '" + entry.name + "' cannot be given to the executable (run "
-                           "passes --map-network <key>=<value>, which is split at the first '='): a network that "
-                           "is named here needs a name that is not empty, has no '=' and does not start with '-'; "
-                           "change the name in networks",
-                  who, entry.name);
+            error_at("value", entryNode,
+                     prefix + "network_names: the key '" + entry.name + "' cannot be given to the executable (run "
+                              "passes --map-network <key>=<value>, which is split at the first '='): a network that "
+                              "is named here needs a name that is not empty, has no '=' and does not start with '-'; "
+                              "change the name in networks",
+                     who, entry.name);
             ok = false;
             continue;
         }
@@ -467,33 +481,43 @@ void Reader::check_network_name_set(const std::string& prefix, const Participant
     }
 }
 
-void Reader::read_command(ryml::id_type node, const std::string& prefix, const std::string& who,
+void Reader::read_command(const detail::YamlNode& node, const std::string& prefix, const std::string& who,
                           ParticipantConfig& participant)
 {
-    const std::size_t line = doc().line(node);
-    if (is_scalar(node) && !is_null(node))
+    if (has_contract_error_at(node))
     {
-        participant.command.push_back(detail::to_string(tree().val(node)));
+        participant.command.clear();
+        return;
     }
-    else if (tree().is_seq(node))
+    if (node.is_string() && !node.string_value.empty())
     {
-        std::size_t index = 0;
-        for (auto item = tree().first_child(node); item != ryml::NONE; item = tree().next_sibling(item), ++index)
+        participant.command.push_back(node.string_value);
+    }
+    else if (node.is_sequence())
+    {
+        for (std::size_t index = 0; index < node.sequence_items.size(); ++index)
         {
-            if (is_scalar(item) && !is_null(item))
+            const detail::YamlNode& item = *node.sequence_items[index];
+            if (has_contract_error_at(item))
             {
-                participant.command.push_back(detail::to_string(tree().val(item)));
+                participant.command.clear();
+                return;
+            }
+            if (item.is_string())
+            {
+                participant.command.push_back(item.string_value);
                 continue;
             }
             // "- {name}" or "[..., {name}]" without quotes is a YAML mapping.
             std::string hint;
-            if (tree().is_map(item) && tree().num_children(item) == 1)
+            if (item.is_mapping() && item.mapping_entries.size() == 1)
             {
-                const std::string word = "{" + detail::to_string(tree().key(tree().first_child(item))) + "}";
+                const std::string word = "{" + item.mapping_entries.front().key + "}";
                 hint = ": write \"" + word + "\" in quotes (without them, YAML reads {...} as a mapping)";
             }
-            error("value", doc().line(item),
-                  prefix + "command[" + std::to_string(index) + "] must be a text, not " + shown_value(item) + hint, who);
+            error_at("value", item,
+                     prefix + "command[" + std::to_string(index) + "] must be a text, not " + shown_value(item) + hint,
+                     who);
             participant.command.clear();
             return;
         }
@@ -501,10 +525,10 @@ void Reader::read_command(ryml::id_type node, const std::string& prefix, const s
     if (participant.command.empty() || participant.command.front().empty())
     {
         participant.command.clear();
-        error("value", line,
-              prefix + "command must be the executable and its arguments, e.g. command: [engine/engine_ecu], not " +
-                  shown_value(node),
-              who);
+        error_at("value", node,
+                 prefix + "command must be the executable and its arguments, e.g. command: [engine/engine_ecu], not " +
+                     shown_value(node),
+                 who);
     }
 }
 

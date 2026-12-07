@@ -7,8 +7,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,26 +29,27 @@ constexpr const char* kJ1939NodeForm = "{ network: VehicleCAN, from: 0x00, addre
 
 } // namespace
 
-bool Reader::read_j1939_nodes(ryml::id_type node, const std::string& prefix, const std::string& who,
+bool Reader::read_j1939_nodes(const detail::YamlNode& node, const std::string& prefix, const std::string& who,
                               std::vector<J1939NodeEntry>& entries)
 {
-    if (!tree().is_seq(node))
+    if (!node.is_sequence())
     {
-        error("value", doc().line(node),
-              prefix + "j1939_nodes must be a list of the J1939 nodes to change, each with its network and the "
-                       "settings to change (j1939_nodes: [" + kJ1939NodeForm + "]), not " + shown_value(node),
-              who);
+        error_at("value", node,
+                 prefix + "j1939_nodes must be a list of the J1939 nodes to change, each with its network and the "
+                          "settings to change (j1939_nodes: [" + kJ1939NodeForm + "]), not " + shown_value(node),
+                 who);
         return false;
     }
     bool ok = true;
-    for (auto item = tree().first_child(node); item != ryml::NONE; item = tree().next_sibling(item))
+    for (const auto& itemPtr : node.sequence_items)
     {
-        if (!tree().is_map(item))
+        const detail::YamlNode& item = *itemPtr;
+        if (!item.is_mapping())
         {
-            error("value", doc().line(item),
-                  prefix + "j1939_nodes: an entry must be a mapping with network and the settings to change (" +
-                      kJ1939NodeForm + "), not " + shown_value(item),
-                  who);
+            error_at("value", item,
+                     prefix + "j1939_nodes: an entry must be a mapping with network and the settings to change (" +
+                         kJ1939NodeForm + "), not " + shown_value(item),
+                     who);
             ok = false;
             continue;
         }
@@ -64,44 +65,50 @@ bool Reader::read_j1939_nodes(ryml::id_type node, const std::string& prefix, con
     return ok;
 }
 
-std::optional<J1939NodeEntry> Reader::read_j1939_node(ryml::id_type node, const std::string& prefix,
+std::optional<J1939NodeEntry> Reader::read_j1939_node(const detail::YamlNode& node, const std::string& prefix,
                                                       const std::string& who)
 {
     J1939NodeEntry entry;
-    entry.line = doc().line(node);
+    entry.line = node.location.line;
     bool ok = true;
     bool hasNetwork = false;
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const detail::YamlMapEntry& childEntry : node.mapping_entries)
     {
-        const std::string key = detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, key, child, prefix))
+        const std::string& key = childEntry.key;
+        if (!seen.insert(key).second)
         {
             ok = false;
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
+        const detail::YamlNode& child = *childEntry.value;
         if (key == "network")
         {
             hasNetwork = true;
-            if (!is_scalar(child) || is_null(child) || tree().val(child).empty())
+            if (has_contract_error_at(child))
             {
-                error("value", doc().line(child),
-                      prefix + "network must be the simulation's name of the node's CAN network (a name in "
-                               "networks), not " + shown_value(child),
-                      who);
                 ok = false;
                 continue;
             }
-            entry.network = detail::to_string(tree().val(child));
+            if (!child.is_string() || child.string_value.empty())
+            {
+                error_at("value", child,
+                         prefix + "network must be the simulation's name of the node's CAN network (a name in "
+                                  "networks), not " + shown_value(child),
+                         who);
+                ok = false;
+                continue;
+            }
+            entry.network = child.string_value;
             // run gives "--j1939-node <network>=<settings>", which the executable splits at the first '='.
             if (entry.network.front() == '-' || entry.network.find('=') != std::string::npos)
             {
-                error("value", doc().line(child),
-                      prefix + "the network '" + entry.network + "' cannot be given to the executable (run passes "
-                               "--j1939-node <network>=<settings>, which is split at the first '='): a network with "
-                               "j1939_nodes needs a name that has no '=' and does not start with '-'; change the "
-                               "name in networks",
-                      who, entry.network);
+                error_at("value", child,
+                         prefix + "the network '" + entry.network + "' cannot be given to the executable (run passes "
+                                  "--j1939-node <network>=<settings>, which is split at the first '='): a network with "
+                                  "j1939_nodes needs a name that has no '=' and does not start with '-'; change the "
+                                  "name in networks",
+                         who, entry.network);
                 ok = false;
             }
             continue;
@@ -109,7 +116,12 @@ std::optional<J1939NodeEntry> Reader::read_j1939_node(ryml::id_type node, const 
         const auto setting = std::find(kJ1939NodeKeys.begin(), kJ1939NodeKeys.end(), key);
         if (setting == kJ1939NodeKeys.end())
         {
-            unknown_key(child, key, prefix, kJ1939NodeKeys);
+            unknown_key(childEntry, prefix, kJ1939NodeKeys, who);
+            ok = false;
+            continue;
+        }
+        if (has_contract_error_at(child))
+        {
             ok = false;
             continue;
         }
@@ -128,10 +140,10 @@ std::optional<J1939NodeEntry> Reader::read_j1939_node(ryml::id_type node, const 
             const std::string any = key == "from"      ? "; 254: a node that takes any free address"
                                     : key == "address" ? "; 254: any free address"
                                                        : std::string{};
-            error("value", doc().line(child),
-                  prefix + key + " must be " + meaning + "a number from 0 to " + std::to_string(max) +
-                      " (decimal, or 0x.. in hexadecimal" + any + "), not " + shown_value(child),
-                  who, entry.network);
+            error_at("value", child,
+                     prefix + key + " must be " + meaning + "a number from 0 to " + std::to_string(max) +
+                         " (decimal, or 0x.. in hexadecimal" + any + "), not " + shown_value(child),
+                     who, entry.network);
             ok = false;
             continue;
         }

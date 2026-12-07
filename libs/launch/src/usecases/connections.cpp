@@ -910,7 +910,7 @@ ConnectionsReport list_connections(const std::filesystem::path& path, const std:
         return report;
     }
     // No variant: every variant has the networks of the common part.
-    config::ConfigRead read = config::read_config(text, {});
+    config::ConfigRead read = config::read_config(text, {}, config::config_input_format_for_path(path));
     if (!read.config)
     {
         report.findings = std::move(read.findings);

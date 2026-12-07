@@ -137,7 +137,7 @@ def sh(*argv: str) -> None:
 
 
 def config(example_dir: str) -> str:
-    return ("vehicle_sil_simulation: 2\n"
+    return ("vehicle_sil_simulation: 3\n"
             f"registry_uri: silkit://0.0.0.0:{REGISTRY_PORT}\n"
             "networks:\n"
             "  - name: J1939_CAN\n"

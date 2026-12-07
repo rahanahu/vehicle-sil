@@ -2,7 +2,7 @@
 # (recordings/, made by record_launcher.py: record again after changing this file).
 # The registry on all addresses (not a loopback address): the launcher notes it, and Dashboard, started by the
 # user, is to be started with VEHICLE_SIL_LISTEN_ON_NETWORK=1 in its environment.
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 registry_uri: silkit://0.0.0.0:8501
 networks:

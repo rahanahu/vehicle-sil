@@ -194,9 +194,9 @@ def test_your_own_screen_is_served_from_its_directory_only(tmp_path: Path) -> No
 def test_paths_outside_the_root_are_refused(tmp_path: Path) -> None:
     root = tmp_path / "root"
     shutil.copytree(CONFIGS, root)
-    (tmp_path / "secret.yaml").write_text("vehicle_sil_simulation: 2\nparticipants:\n  - name: Secret\n")
+    (tmp_path / "secret.yaml").write_text("vehicle_sil_simulation: 3\nparticipants:\n  - name: Secret\n")
     (tmp_path / "secretdir").mkdir()
-    (tmp_path / "secretdir" / "s.yaml").write_text("vehicle_sil_simulation: 2\n")
+    (tmp_path / "secretdir" / "s.yaml").write_text("vehicle_sil_simulation: 3\n")
     (root / "notes.txt").write_text("x")
     symlinks = sys.platform != "win32"
     if symlinks:
@@ -424,7 +424,7 @@ def test_no_auth_allows_http_and_websocket_without_token(tmp_path: Path) -> None
 def test_no_auth_preserves_all_other_security_boundaries(tmp_path: Path) -> None:
     root = tmp_path / "root"
     shutil.copytree(CONFIGS, root)
-    (tmp_path / "secret.yaml").write_text("vehicle_sil_simulation: 2\nparticipants:\n  - name: Secret\n")
+    (tmp_path / "secret.yaml").write_text("vehicle_sil_simulation: 3\nparticipants:\n  - name: Secret\n")
     web = tmp_path / "screen"
     web.mkdir()
     (web / "index.html").write_text("<!doctype html><title>screen</title>")
@@ -523,7 +523,7 @@ def test_no_auth_preserves_all_other_security_boundaries(tmp_path: Path) -> None
     # 11. --no-auth without --allow-command-changes still refuses new files (stamp: null).
     with gui_server(tmp_path, root=root, args=("--no-auth",)) as gui:
         async def check_new_file_refused(c: Client) -> None:
-            status, body = await c.post("api/config", {"file": "new.yaml", "text": "vehicle_sil_simulation: 2\n",
+            status, body = await c.post("api/config", {"file": "new.yaml", "text": "vehicle_sil_simulation: 3\n",
                                                        "stamp": None}, token=None)
             assert status == 403 and body["error"]["code"] == "commands-changed"
         run_async(check_new_file_refused, gui)

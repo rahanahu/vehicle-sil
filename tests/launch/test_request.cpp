@@ -235,11 +235,11 @@ namespace {
 
 /// A file with two participants whose executables are missing (nothing is run) and a bridge, which
 /// sets the time lock; B is switched off.
-const char* const kSim = "vehicle_sil_simulation: 2\nnetworks:\n  - name: ETH1\n    kind: ethernet\nparticipants:\n"
+const char* const kSim = "vehicle_sil_simulation: 3\nnetworks:\n  - name: ETH1\n    kind: ethernet\nparticipants:\n"
                          "  - name: A\n    command: [missing/a]\n"
                          "  - name: B\n    command: [missing/b]\n    enabled: false\n"
                          "  - name: Gateway\n    command: [missing/gateway]\n    role: bridge\n    describe: false\n";
-const char* const kVariants = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+const char* const kVariants = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                               "  - name: A\n    command: [missing/a]\nvariants:\n  winter: {}\n  summer: {}\n";
 const char* const kDrive = "vehicle_sil_scenario: 1\nparams: { x: 0 }\nsteps:\n  - set: { A.level: \"${x}\" }\n";
 
@@ -676,7 +676,7 @@ TEST_CASE(external_registry_validation_and_config_conflict)
     const std::filesystem::path dir = scratch("ext-reg-conflict");
     {
         std::ofstream out(dir / "fixed.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "registry_uri: silkit://127.0.0.1:8500\n"
                "networks: []\n"
                "participants:\n"
@@ -685,7 +685,7 @@ TEST_CASE(external_registry_validation_and_config_conflict)
     }
     {
         std::ofstream out(dir / "plain.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "networks: []\n"
                "participants:\n"
                "  - name: Engine\n"

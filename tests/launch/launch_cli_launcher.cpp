@@ -396,7 +396,7 @@ void describe(const Options& o)
     const std::string helper = yaml_quote(shown_path(o.helper));
     // The default time limit for these: they end at once, also on a slow machine.
     const fs::path config = o.work_dir / "failing.yaml";
-    write_file(config, "vehicle_sil_simulation: 2\n"
+    write_file(config, "vehicle_sil_simulation: 3\n"
                        "networks: []\n"
                        "participants:\n"
                        "  - name: Usage\n"
@@ -491,7 +491,7 @@ void describe(const Options& o)
 
     // A short time limit only for the one that does not end; also one that writes without end.
     const fs::path slow = o.work_dir / "slow.yaml";
-    write_file(slow, "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    write_file(slow, "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                      "  - name: Slow\n"
                      "    command: [" + helper + ", --err, \"waiting for the bus\\n\", --sleep-ms, \"60000\"]\n"
                      "  - name: Flood\n"
@@ -518,7 +518,7 @@ void describe(const Options& o)
 void strict(const Options& o)
 {
     const fs::path config = o.work_dir / "alone.yaml";
-    write_file(config, "vehicle_sil_simulation: 2\nnetworks:\n  - name: J1939_CAN\n    kind: can\nparticipants:\n"
+    write_file(config, "vehicle_sil_simulation: 3\nnetworks:\n  - name: J1939_CAN\n    kind: can\nparticipants:\n"
                        "  - name: Engine\n    command: " + yaml_quote(shown_path(o.engine)) + "\n    step_ms: 10\n");
     const Captured passed = launch(o, {"check", shown_path(config)});
     expect_code(passed, 0, "check alone.yaml");
@@ -534,7 +534,7 @@ void strict(const Options& o)
             "check alone.yaml --json --strict wrote:\n" + json.standard_output);
     // With a participant that is not checked, the network with one participant is a note:
     // --strict passes.
-    write_file(config, "vehicle_sil_simulation: 2\nnetworks:\n  - name: J1939_CAN\n    kind: can\nparticipants:\n"
+    write_file(config, "vehicle_sil_simulation: 3\nnetworks:\n  - name: J1939_CAN\n    kind: can\nparticipants:\n"
                        "  - name: Engine\n    command: " + yaml_quote(shown_path(o.engine)) + "\n    step_ms: 10\n"
                        "  - name: Logger\n    command: [" + yaml_quote(shown_path(o.helper)) +
                        ", \"{registry_uri}\"]\n    describe: false\n");
@@ -544,7 +544,7 @@ void strict(const Options& o)
             "check --strict alone.yaml with a participant not checked wrote:\n" + noted.standard_output);
     // coarse-sample-period is a note, so --strict still passes with exit code 0.
     const fs::path coarse = o.work_dir / "coarse.yaml";
-    write_file(coarse, "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    write_file(coarse, "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                        "  - name: Fast\n    command: [" + yaml_quote(shown_path(o.helper)) +
                        ", --out, '{\"vehicle_sil_ecu\": 1, \"name\": \"Fast\", \"step_ns\": 1000000, \"networks\": [], "
                        "\"variables\": [{\"name\": \"fast.x\", \"type\": \"integer\", \"causality\": \"output\", "
@@ -595,7 +595,7 @@ void unreadable(const Options& o)
             "check big.yaml wrote:\n" + huge.standard_output);
 
     const fs::path syntax = o.work_dir / "syntax.yaml";
-    write_file(syntax, "vehicle_sil_simulation: 2\nnetworks: [a\nparticipants: []\n");
+    write_file(syntax, "vehicle_sil_simulation: 3\nnetworks: [a\nparticipants: []\n");
     const Captured bad = launch(o, {"check", shown_path(syntax)});
     expect_code(bad, 3, "check syntax.yaml");
     require(bad.standard_output.rfind("error: " + shown_path(syntax) + ":", 0) == 0 &&
@@ -603,10 +603,10 @@ void unreadable(const Options& o)
             "check syntax.yaml wrote:\n" + bad.standard_output);
 
     const fs::path future = o.work_dir / "future.yaml";
-    write_file(future, "vehicle_sil_simulation: 3\nsomething: new\n");
+    write_file(future, "vehicle_sil_simulation: 99\nsomething: new\n");
     const Captured later = launch(o, {"check", shown_path(future)});
     expect_code(later, 3, "check future.yaml");
-    require(contains(later.standard_output, ":1: vehicle_sil_simulation is 3, but this vehicle_sil_launch reads format 2"),
+    require(contains(later.standard_output, ":1:25: vehicle_sil_simulation is 99, but this vehicle_sil_launch reads format 3"),
             "check future.yaml wrote:\n" + later.standard_output);
     // A file that cannot be read comes before the names of --disable (exit 3); a name given to
     // both is a usage error all the same (exit 4).
@@ -890,7 +890,7 @@ void usage(const Options& o)
         const fs::path brokenScn = caseDir / "cases_broken.yaml";
         const fs::path healthyScn = caseDir / "cases_healthy.yaml";
         write_file(brokenCfg,
-                   "vehicle_sil_simulation: 2\n"
+                   "vehicle_sil_simulation: 3\n"
                    "networks: []\n"
                    "participants:\n"
                    "  - name: Engine\n"
@@ -904,13 +904,13 @@ void usage(const Options& o)
                        "\"items\":[],\"builtin\":false}],"
                        "\"control\":{\"transport\":\"silkit\",\"wire_version\":1,\"wire_revision\":0},\"features\":[]}']\n");
         write_file(otherCfg,
-                   "vehicle_sil_simulation: 2\n"
+                   "vehicle_sil_simulation: 3\n"
                    "networks: []\n"
                    "participants:\n"
                    "  - name: Brake\n"
                    "    command: [missing/brake]\n");
         write_file(healthyCfg,
-                   "vehicle_sil_simulation: 2\n"
+                   "vehicle_sil_simulation: 3\n"
                    "networks: []\n"
                    "participants:\n"
                    "  - name: Brake\n"
@@ -1222,7 +1222,7 @@ void enabled(const Options& o)
 {
     // Ghost's executable does not exist: disabled, it is not looked for (and not run).
     const fs::path config = o.work_dir / "ghost.yaml";
-    write_file(config, "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    write_file(config, "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                        "  - name: Logger\n    command: [" + yaml_quote(shown_path(o.helper)) +
                        ", \"{registry_uri}\"]\n    describe: false\n"
                        "  - name: Ghost\n    command: [missing/ghost]\n    enabled: false\n");
@@ -1287,7 +1287,7 @@ void enabled(const Options& o)
 
     // A file with an error: its findings first (exit 1); a name it does not have is not said yet.
     const fs::path broken = o.work_dir / "broken.yaml";
-    write_file(broken, "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    write_file(broken, "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                        "  - name: [Logger]\n    command: [" + yaml_quote(shown_path(o.helper)) +
                        ", \"{registry_uri}\"]\n    describe: false\n"
                        "  - name: Ghost\n    command: [missing/ghost]\n    enabled: false\n");
@@ -1300,7 +1300,7 @@ void enabled(const Options& o)
     // A disabled entry with an error: the error fails the check, the status is disabled, and the
     // network rules still hold (Engine alone on J1939_CAN).
     const fs::path partly = o.work_dir / "partly.yaml";
-    write_file(partly, "vehicle_sil_simulation: 2\nnetworks:\n  - name: J1939_CAN\n    kind: can\nparticipants:\n"
+    write_file(partly, "vehicle_sil_simulation: 3\nnetworks:\n  - name: J1939_CAN\n    kind: can\nparticipants:\n"
                        "  - name: Engine\n    command: " + yaml_quote(shown_path(o.engine)) + "\n    step_ms: 10\n"
                        "  - name: Ghost\n    enabled: false\n");
     const Captured partial = launch(o, {"check", "--json", shown_path(partly)});
@@ -1457,7 +1457,7 @@ void connect(const Options& o)
                "\", \"step_ns\": 1000000, \"networks\": [" + network + "]}']";
     };
     const std::string text =
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks:\n"
         "  - name: ETH_EXT\n"
         "    kind: ethernet\n"
@@ -1721,7 +1721,7 @@ void connections(const Options& o)
     };
     const fs::path config = o.work_dir / "connections.yaml";
     write_file(config,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                       "networks:\n"
                "  - name: ETH_EXT\n"
                "    kind: ethernet\n"
@@ -2136,7 +2136,7 @@ void descriptions(const Options& o)
     write_file(dir / "dashboard.json", description("Dashboard", eth("02:00:00:00:00:02") + ", " + can));
     write_file(dir / "gateway.json", description("Gateway", can));
     const std::string helper = yaml_quote(shown_path(o.helper));
-    const std::string text = "vehicle_sil_simulation: 2\n"
+    const std::string text = "vehicle_sil_simulation: 3\n"
                              "networks:\n"
                              "  - name: ETH\n"
                              "    kind: ethernet\n"
@@ -2299,7 +2299,7 @@ void descriptions(const Options& o)
     expect_code(large, 3, "check --text-from-stdin with more than 16 MiB");
     require(contains(large.standard_output, "the text on standard input (--text-from-stdin) is larger than 16 MiB"),
             "check --text-from-stdin with more than 16 MiB:\n" + large.standard_output);
-    static constexpr char kWithNul[] = "vehicle_sil_simulation: 2\n\0networks: []\n";
+    static constexpr char kWithNul[] = "vehicle_sil_simulation: 3\n\0networks: []\n";
     const Captured nul = launch_with_input(o, {"check", "--json", "--text-from-stdin", file},
                                            std::string(kWithNul, sizeof kWithNul - 1));
     expect_code(nul, 3, "check --text-from-stdin with NUL");
@@ -2347,7 +2347,7 @@ void compare(const Options& o)
                    "{\"vehicle_sil_ecu\": 1, \"name\": \"" + name + "\", \"step_ns\": 1000000, \"networks\": [" + can + "]}");
     }
     const std::string helper = yaml_quote(shown_path(o.helper));
-    const std::string text = "vehicle_sil_simulation: 2\n"
+    const std::string text = "vehicle_sil_simulation: 3\n"
                              "networks:\n"
                              "  - name: CAN1\n"
                              "    kind: can\n"
@@ -2444,7 +2444,7 @@ void file_only(const Options& o)
     const fs::path dir = o.work_dir / "file_only";
     fs::create_directories(dir);
     const std::string lf_text =
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks:\n"
         "  - name: CAN1\n"
         "    kind: can\n"
@@ -2454,7 +2454,7 @@ void file_only(const Options& o)
         "variants:\n"
         "  fast: {}\n";
     const std::string crlf_text =
-        "vehicle_sil_simulation: 2\r\n"
+        "vehicle_sil_simulation: 3\r\n"
         "networks:\n"
         "  - name: CAN1\r\n"
         "    kind: can\r\n"
@@ -2488,7 +2488,7 @@ void file_only(const Options& o)
     // 3. check --file-only --json with fixed registry_uri and manual participant reports ineligible.
     const fs::path fixed = dir / "fixed.yaml";
     write_file(fixed,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "registry_uri: silkit://127.0.0.1:8500\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./does_not_exist_ecu\"]\n");
@@ -2498,7 +2498,7 @@ void file_only(const Options& o)
 
     const fs::path manual = dir / "manual.yaml";
     write_file(manual,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./does_not_exist_ecu\"]\n    manual: true\n");
     const Captured manual_res = launch(o, {"check", "--file-only", "--json", shown_path(manual)});

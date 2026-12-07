@@ -556,7 +556,7 @@ def _assert_config(example: dict) -> None:
     assert example["status"] == 200
     resp = example["response"]
     assert resp["file"] == "simulation.yaml"
-    assert "vehicle_sil_simulation: 2" in resp["text"]
+    assert "vehicle_sil_simulation: 3" in resp["text"]
     assert re.fullmatch(r"[0-9a-f]{64}", resp["stamp"])
 
 
@@ -1167,8 +1167,8 @@ def test_config_text_examples(tmp_path: Path) -> None:
     launcher is text_launcher.py (the check of the saved file, played; the options of saved descriptions)."""
     root = tmp_path / "root"
     shutil.copytree(CONFIGS, root)
-    (root / "latin1.yaml").write_bytes("vehicle_sil_simulation: 2\n# caf\u00e9\n".encode("latin-1"))
-    (root / "large.yaml").write_bytes(b"vehicle_sil_simulation: 2\n" + b"#" * (1024 * 1024))
+    (root / "latin1.yaml").write_bytes("vehicle_sil_simulation: 3\n# caf\u00e9\n".encode("latin-1"))
+    (root / "large.yaml").write_bytes(b"vehicle_sil_simulation: 3\n" + b"#" * (1024 * 1024))
     paths = {str(root): "/path/to/root"}
     with gui_server(tmp_path, root=root, launcher=REPLAY.parent / "text_launcher.py") as gui:
         async def talk(c: Client) -> None:
@@ -1221,7 +1221,7 @@ def test_config_text_examples(tmp_path: Path) -> None:
         run_async(talk, gui)
     with gui_server(tmp_path, root=root, launcher=REPLAY.parent / "text_launcher.py", args=("--no-save",)) as gui:
         async def talk_no_save(c: Client) -> None:
-            req = {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 2\n", "stamp": "0" * 64}
+            req = {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "stamp": "0" * 64}
             status, body = await c.post("api/config", req)
             check_example("error-save-disabled", http("A server started with --no-save.", "POST", "api/config",
                                                       req, status, body), gui, paths)

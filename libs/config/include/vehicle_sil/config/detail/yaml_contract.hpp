@@ -82,6 +82,7 @@ struct YamlContractError
     std::string raw;                              ///< Offending raw source token when available.
     YamlLocation location{};                      ///< 1-based line and Unicode scalar column.
     std::optional<YamlLocation> first_location{}; ///< First occurrence for "yaml-duplicate-key".
+    std::string detail{};                         ///< Optional source snippet for syntax errors.
 
     friend bool operator==(const YamlContractError&, const YamlContractError&) = default;
 };

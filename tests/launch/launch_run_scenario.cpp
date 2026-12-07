@@ -674,7 +674,7 @@ void scenario_expect_beside(const Options& o)
             "the failure of the expect beside the ramp:\n" + why);
 
     // Where the variable of the expect is absent, the ramp runs and its expect is not checked.
-    write_file(dir / "sim.yaml", "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    write_file(dir / "sim.yaml", "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                  "  - name: Body\n    command: [" + ecu(o) + "]\n"
                                  "    variables:\n      body.heater: { absent: true }\n"
                                  "  - name: Door\n    command: [" + ecu(o) + "]\n");
@@ -995,7 +995,7 @@ void scenario_failures(const Options& o)
         // with time_policy: "free" it emits outside-not-real-time note.
         const fs::path dir = scenario_dir(
             o,
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "networks: []\n"
             "participants:\n"
             "  - name: Body\n"
