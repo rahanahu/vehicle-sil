@@ -18,15 +18,6 @@ namespace {
 inline constexpr std::uint32_t kPgnTpCm = 0xEC00u;
 inline constexpr std::uint32_t kPgnTpDt = 0xEB00u;
 
-[[nodiscard]] j1939::SnifferOptions trace_matching_sniffer_options() noexcept
-{
-    j1939::SnifferOptions opts;
-    opts.broadcasts = true;
-    opts.delivery = j1939::SniffDelivery::WhenAcknowledged;
-    opts.other_group = j1939::SniffSecondAnnouncement::KeepRunning;
-    return opts;
-}
-
 [[nodiscard]] constexpr bool is_classic_j1939_frame(const CapturedCanFrame& f) noexcept
 {
     return f.extended() && !f.rtr() && !f.fd() && f.dlc <= 8u && f.data_len <= 8u;
@@ -133,51 +124,41 @@ void RunScenarioCanBridge::on_transfer_end(BusState& bus, const j1939::SniffedTr
     current_engine_->can_observation(std::move(obs));
 }
 
-void RunScenarioCanBridge::seed_tp(std::span<const CapturedCanFrame> frames, SimTime advance_to)
+void RunScenarioCanBridge::seed_tp_state(std::span<const TpBusSnapshot> snapshots, SimTime advance_to)
 {
     if (!active_)
     {
         return;
     }
-    // `current_engine_` stays nullptr while seeding so transfers that completed before `origin`
-    // are cleanly closed (and their `session_seqs` cleared) without emitting pre-origin
-    // observations into `ScenarioEngine`.
+    // `current_engine_` stays nullptr while seeding so transfers that resolved at or before
+    // `advance_to` are retired cleanly (and their `session_seqs` cleared) without emitting
+    // pre-origin observations into `ScenarioEngine`.
     current_engine_ = nullptr;
-    for (const CapturedCanFrame& f : frames)
+    for (std::size_t i = 0; i < buses_.size(); ++i)
     {
-        if (f.net_idx >= buses_.size())
+        BusState& bus = buses_[i];
+        if (!bus.wants_j1939 || !bus.sniffer)
         {
             continue;
         }
-        BusState& bus = buses_[f.net_idx];
-        if (!bus.wants_j1939 || !bus.sniffer || !is_classic_j1939_frame(f))
+        bus.session_seqs.clear();
+        if (i < snapshots.size())
         {
-            continue;
+            const TpBusSnapshot& snap = snapshots[i];
+            bus.sniffer->restore(snap.sniffer);
+            for (const TpSessionSeqSlot& slot : snap.session_seqs)
+            {
+                if (slot.session_id != 0)
+                {
+                    bus.session_seqs.emplace(slot.session_id, std::make_pair(slot.first_seq, slot.last_seq));
+                }
+            }
         }
-        const std::uint32_t pgn = can_log::can_j1939_pgn(f.id);
-        if (pgn != kPgnTpCm && pgn != kPgnTpDt)
+        else
         {
-            continue;
+            bus.sniffer->restore(j1939::TransferSniffer::Checkpoint{});
         }
-        const std::uint8_t ps = static_cast<std::uint8_t>((f.id >> 8) & 0xFFu);
-        const std::uint8_t sa = static_cast<std::uint8_t>(f.id & 0xFFu);
-        const std::uint8_t priority = static_cast<std::uint8_t>((f.id >> 26) & 0x7u);
-        j1939::SniffFrame sf;
-        sf.time = f.at;
-        sf.pgn = j1939::Pgn{pgn};
-        sf.priority = priority;
-        sf.source = sa;
-        sf.destination = ps;
-        sf.data = std::span<const std::uint8_t>(f.data.data(), f.data_len);
-        sf.tag = f.seq;
-        bus.sniffer->feed(sf);
-    }
-    for (BusState& bus : buses_)
-    {
-        if (bus.sniffer)
-        {
-            bus.sniffer->advance(advance_to);
-        }
+        bus.sniffer->advance(advance_to);
     }
 }
 

@@ -8,13 +8,13 @@
 #include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
+#include "vehicle_sil/j1939/transfer_sniffer.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 
 #include <silkit/services/can/CanDatatypes.hpp>
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -25,6 +25,28 @@
 namespace vehicle_sil::runner::detail {
 
 using runner::CapturedCanFrame;
+
+[[nodiscard]] inline j1939::SnifferOptions trace_matching_sniffer_options() noexcept
+{
+    j1939::SnifferOptions opts;
+    opts.broadcasts = true;
+    opts.delivery = j1939::SniffDelivery::WhenAcknowledged;
+    opts.other_group = j1939::SniffSecondAnnouncement::KeepRunning;
+    return opts;
+}
+
+struct TpSessionSeqSlot
+{
+    std::uint64_t session_id = 0; ///< 0 when slot is unoccupied.
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+};
+
+struct TpBusSnapshot
+{
+    j1939::TransferSniffer::Checkpoint sniffer{};
+    std::vector<TpSessionSeqSlot> session_seqs{};
+};
 
 struct CanTapOptions
 {
@@ -68,8 +90,6 @@ class RunCanRecorder
 public:
     static constexpr std::size_t kLiveRingCapacity = 4096;
     static constexpr std::size_t kDefaultLiveBatchFrames = 512;
-    static constexpr std::size_t kMaxTpHistoryFrames = 4096;
-    static constexpr std::int64_t kMaxTpWindowNs = 1'500'000'000LL; // 1500 ms (J1939 TP timeout + grace)
 
     using TapOptions = CanTapOptions;
 
@@ -174,18 +194,20 @@ public:
     /// `after_scenario: pause` handover, preserving `pending_commit` while `ring_gated` is active).
     void scenario_ends() noexcept;
 
-    // --- Bounded J1939 TP history for dynamic scenarios (`allow_scenarios`) ---
-    /// Begins retaining bounded classic J1939 TP.CM / TP.DT frame history across the run so
-    /// dynamically started scenarios can seed `RunScenarioCanBridge` with pre-`origin` in-progress
-    /// transfers (works identically with `--record-can` ON and OFF).
+    // --- Bounded per-session J1939 TP state for dynamic scenarios (`allow_scenarios`) ---
+    /// Begins tracking active in-progress classic J1939 TP sessions per bus across the run so
+    /// dynamically started scenarios can seed `RunScenarioCanBridge` with pre-`origin` transfers of
+    /// any legal J1939 duration or bus traffic volume while immediately retiring completed, aborted,
+    /// replaced, and timed-out sessions (works identically with `--record-can` ON and OFF).
     void tp_history_begins() noexcept;
-    /// Stops retaining J1939 TP history and clears buffered history frames.
+    /// Stops tracking J1939 TP sessions and releases per-bus sniffer state.
     void tp_history_ends() noexcept;
-    /// Copies retained J1939 TP.CM / TP.DT frames with `(!from_inclusive || at >= *from_inclusive)
-    /// && at < to_exclusive` in deterministic `(at, net_idx, arbitration_key)` order without
-    /// consuming them.
-    [[nodiscard]] std::vector<CapturedCanFrame> copy_tp_history_in(std::optional<SimTime> from_inclusive,
-                                                                   SimTime to_exclusive) const;
+    /// Flushes any staged pre-`to_exclusive` frames into `CanRingLog` (when active) and per-bus TP
+    /// sniffers in deterministic `(at, net_idx, arbitration_key)` order, then returns per-bus
+    /// active TP session snapshots as of `< to_exclusive`.
+    [[nodiscard]] std::vector<TpBusSnapshot> snapshot_tp_before(SimTime to_exclusive);
+    /// Introspection for tests: count of currently active in-progress J1939 TP sessions on `net_idx`.
+    [[nodiscard]] std::size_t active_tp_sessions(std::uint16_t net_idx) const noexcept;
 
     // --- Live consumer ---
     void live_begins() noexcept;
@@ -211,6 +233,8 @@ private:
         std::vector<std::uint64_t> untimed_dropped{};
     };
 
+    struct TpBusTracker;
+
     struct State
     {
         std::mutex mutex;
@@ -227,7 +251,7 @@ private:
         std::vector<CapturedCanFrame> pending_commit{};
         std::vector<CapturedCanFrame> scenario_ungated{};
         bool tp_history_active = false;
-        std::vector<std::deque<CapturedCanFrame>> tp_history{};
+        std::vector<std::unique_ptr<TpBusTracker>> tp_buses{};
         bool accept_untimed = false;
     };
 
@@ -235,8 +259,9 @@ private:
     static void reset_ring(ConsumerRing& ring, bool active) noexcept;
     static void push_ring(ConsumerRing& ring, const CapturedCanFrame& frame) noexcept;
     static Taken drain_ring(ConsumerRing& ring, std::size_t max_frames, bool end_after);
+    static void flush_ring_before_locked(State& state, std::optional<SimTime> before) noexcept;
     static void commit_ring_frame_locked(State& state, CapturedCanFrame& frame) noexcept;
-    static void record_tp_history_locked(State& state, const CapturedCanFrame& frame) noexcept;
+    static void feed_tp_tracker_locked(State& state, const CapturedCanFrame& frame) noexcept;
     static void on_frame(State& state, std::uint16_t net_idx,
                          const SilKit::Services::Can::CanFrameEvent& event) noexcept;
 

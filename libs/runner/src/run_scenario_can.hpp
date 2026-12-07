@@ -6,6 +6,7 @@
 // messages and Raw CAN frames as deterministic `scenario::CanObservation`s. Internal.
 #pragma once
 
+#include "run_can_recorder.hpp"
 #include "vehicle_sil/j1939/transfer_sniffer.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
@@ -38,11 +39,12 @@ public:
     /// Introspection for tests: true if a J1939 TransferSniffer was instantiated for `network`.
     [[nodiscard]] bool has_j1939_sniffer(std::string_view network) const noexcept;
 
-    /// Seeds per-bus J1939 `TransferSniffer`s with pre-`origin` TP.CM / TP.DT frames for a dynamic
-    /// scenario (`allow_scenarios`) and advances sniffers to `advance_to` without emitting
-    /// observations to `ScenarioEngine` (transfers already completed before `origin` are ignored,
-    /// while in-progress transfers retain full reassembly and `(first_seq, last_seq)` state).
-    void seed_tp(std::span<const CapturedCanFrame> frames, SimTime advance_to);
+    /// Seeds per-bus J1939 `TransferSniffer`s with pre-`origin` active TP session snapshots from
+    /// `RunCanRecorder::snapshot_tp_before(advance_to)` and advances sniffers to `advance_to`
+    /// without emitting pre-`origin` observations to `ScenarioEngine` (transfers already completed
+    /// or timed out before `origin` are retired quietly while in-progress transfers retain full
+    /// reassembly and `(first_seq, last_seq)` state).
+    void seed_tp_state(std::span<const TpBusSnapshot> snapshots, SimTime advance_to);
 
     /// Feeds frames from `RunCanRecorder::take_scenario_before(p)` into Raw CAN / J1939
     /// observation dispatch, synchronously calling `engine.can_observation(...)`.

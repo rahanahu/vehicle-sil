@@ -693,7 +693,8 @@ if(TARGET vehicle_sil::simulation)
                         record_can_parity_and_trace_seq
                         raw_can_and_bus_sa_filtering
                         tp_bam_aborted_deadline_and_consecutive
-                        determinism_dynamic_tp_and_live_cutoff)
+                        determinism_dynamic_tp_and_live_cutoff
+                        dynamic_long_tp_and_rts_window)
     add_test(NAME launch_can_assertions.${part}
              COMMAND vehicle_sil_launch_can_assertions_test $<TARGET_FILE:vehicle_sil_can_assertions_test_ecu>
                      ${CMAKE_CURRENT_BINARY_DIR}/can_assertions ${part})
