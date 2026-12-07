@@ -554,6 +554,7 @@ export type CanScanDirection = 'forward' | 'backward';
 export interface CanFilterParams {
   networks?: readonly string[];
   can_ids?: readonly number[];
+  can_id_prefix?: string;
   extended?: boolean;
   rtr?: boolean;
   fd?: boolean;
@@ -1241,6 +1242,9 @@ function appendCanFilterParams(query: URLSearchParams, params: CanFilterParams):
     for (const id of params.can_ids) {
       query.append('can_id', String(id));
     }
+  }
+  if (params.can_id_prefix !== undefined && params.can_id_prefix.trim().length > 0) {
+    query.set('can_id_prefix', params.can_id_prefix.trim());
   }
   if (params.extended !== undefined) query.set('extended', params.extended ? 'true' : 'false');
   if (params.rtr !== undefined) query.set('rtr', params.rtr ? 'true' : 'false');

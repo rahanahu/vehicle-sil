@@ -81,6 +81,7 @@ struct CanFilter
 {
     std::vector<std::string> can_networks{};
     std::vector<std::uint32_t> can_ids{};
+    std::string can_id_prefix{};
     std::optional<bool> extended{};
     std::optional<bool> rtr{};
     std::optional<bool> fd{};

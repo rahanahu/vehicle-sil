@@ -4536,7 +4536,8 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       });
     await settle();
 
-    // 1. Raw mode, Format=All, search "123": must NOT pass can_id=291, scans page 1 -> page 2, returns both STD & EXT!
+    // 1. Raw mode, Format=All, search "123": pushes down can_id_prefix=123 (never can_id=291),
+    // returning both STD 0x123 & EXT 0x01234567 / 0x00123456 in a single server query!
     const idInput = byId('filter-can-id') as HTMLInputElement;
     idInput.value = '123';
     idInput.dispatchEvent(new Event('input'));
@@ -4550,34 +4551,14 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
 
     const p1 = httpMock.expectOne((r) => r.url.startsWith('api/runs/run-search-parity/can/frames'));
     expect(p1.request.url).not.toContain('can_id=');
+    expect(p1.request.url).toContain('can_id_prefix=123');
     p1.flush({
-      retention,
-      networks: ['CAN0'],
-      items: [mkItem(4_999, 0x200, false), mkItem(5_000, 0x18fef100, true)],
-      has_more: true,
-      scan_limited: false,
-      cursor_seq: 4_501,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 2,
-      requested_evicted: false,
-    });
-    await settle();
-
-    const p2 = httpMock.expectOne(
-      (r) =>
-        r.url.startsWith('api/runs/run-search-parity/can/frames') &&
-        r.url.includes('before_seq=4501'),
-    );
-    expect(p2.request.url).not.toContain('can_id=');
-    p2.flush({
       retention,
       networks: ['CAN0'],
       items: [
         mkItem(100, 0x123, false),
         mkItem(101, 0x01234567, true),
         mkItem(102, 0x00123456, true),
-        mkItem(103, 0x456, false),
       ],
       has_more: false,
       scan_limited: false,
@@ -4587,6 +4568,24 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       total_chunks_in_range: 2,
       requested_evicted: false,
     });
+    for (const bReq of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-search-parity/can/buckets'),
+    )) {
+      if (!bReq.cancelled) {
+        expect(bReq.request.url).toContain('can_id_prefix=123');
+        bReq.flush({
+          retention,
+          from_ns: 1_000_000,
+          to_ns: 5_000_000_000,
+          from_ms: 1.0,
+          to_ms: 5000.0,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      }
+    }
     await settle();
     expect(rows().map((r) => r.querySelector('td.id')?.textContent?.trim())).toEqual([
       '0x123',
@@ -4594,7 +4593,7 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       '0x00123456',
     ]);
 
-    // 2. Leading zeros "0123" (Format=All): matches STD 0x123 & EXT 0x01234567, NOT EXT 0x00123456.
+    // 2. Leading zeros "0123" (Format=All): pushes down can_id_prefix=0123, matches STD 0x123 & EXT 0x01234567, NOT EXT 0x00123456.
     idInput.value = '0123';
     idInput.dispatchEvent(new Event('input'));
     await vi.advanceTimersByTimeAsync(200);
@@ -4603,6 +4602,7 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       r.url.startsWith('api/runs/run-search-parity/can/frames'),
     );
     expect(lzReq.request.url).not.toContain('can_id=');
+    expect(lzReq.request.url).toContain('can_id_prefix=0123');
     lzReq.flush({
       retention,
       networks: ['CAN0'],
@@ -4619,6 +4619,23 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       total_chunks_in_range: 1,
       requested_evicted: false,
     });
+    for (const bReq of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-search-parity/can/buckets'),
+    )) {
+      if (!bReq.cancelled) {
+        bReq.flush({
+          retention,
+          from_ns: 1_000_000,
+          to_ns: 5_000_000_000,
+          from_ms: 1.0,
+          to_ms: 5000.0,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      }
+    }
     await settle();
     expect(rows().map((r) => r.querySelector('td.id')?.textContent?.trim())).toEqual([
       '0x123',
@@ -4657,6 +4674,23 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       total_chunks_in_range: 1,
       requested_evicted: false,
     });
+    for (const bReq of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-search-parity/can/buckets'),
+    )) {
+      if (!bReq.cancelled) {
+        bReq.flush({
+          retention,
+          from_ns: 1_000_000,
+          to_ns: 5_000_000_000,
+          from_ms: 1.0,
+          to_ms: 5000.0,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      }
+    }
     await settle();
     expect(rows().map((r) => r.querySelector('td.id')?.textContent?.trim())).toEqual(['0x456']);
 
@@ -4930,7 +4964,9 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     httpMock
       .expectOne(
         (r) =>
-          r.url.startsWith('api/runs/run-unsat/can/frames') && r.url.includes('can_id=19088743'),
+          r.url.startsWith('api/runs/run-unsat/can/frames') &&
+          r.url.includes('can_id=19088743') &&
+          r.url.includes('from_ms=600'),
       )
       .flush({
         retention,
@@ -4959,6 +4995,27 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         approximate: false,
         complete: true,
         cursor_seq: null,
+      });
+    await settle();
+    // F-3: jumpToTime(600) also fetches contextBefore frames before seq=600
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-unsat/can/frames') &&
+          r.url.includes('can_id=19088743') &&
+          r.url.includes('direction=backward'),
+      )
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [mkItem(599, 0x01234567, true)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 599,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 3,
+        requested_evicted: false,
       });
     await settle();
 
@@ -5047,25 +5104,25 @@ describe('buildCanServerQueryPlan & CAN search semantics', () => {
     );
 
   it('never passes excluding server can_ids for mixed STD/EXT or leading-zero Raw queries', () => {
-    // Raw Format=All "123" matches both STD 0x123 and EXT 0x01234567 -> must omit can_ids
+    // Raw Format=All "123" matches both STD 0x123 and EXT 0x01234567 -> pushes down can_id_prefix
     expect(buildCanServerQueryPlan(baseCriteria({ canId: '123' }))).toEqual({
-      params: {},
-      hasClientOnlyFilter: true,
+      params: { can_id_prefix: '123' },
+      hasClientOnlyFilter: false,
       unsatisfiable: false,
     });
     expect(matchesRawCanId(makeFrame(0x123, false), '123')).toBe(true);
     expect(matchesRawCanId(makeFrame(0x01234567, true), '123')).toBe(true);
 
-    // Leading zeros in Format=All / EXT must omit can_ids while matching padded prefixes + exact numeric value
+    // Leading zeros in Format=All / EXT push down can_id_prefix (never exact can_ids)
     for (const q of ['0123', '00123', '0x0123']) {
       expect(buildCanServerQueryPlan(baseCriteria({ canId: q }))).toEqual({
-        params: {},
-        hasClientOnlyFilter: true,
+        params: { can_id_prefix: q },
+        hasClientOnlyFilter: false,
         unsatisfiable: false,
       });
       expect(buildCanServerQueryPlan(baseCriteria({ format: 'ext', canId: q }))).toEqual({
-        params: { extended: true },
-        hasClientOnlyFilter: true,
+        params: { extended: true, can_id_prefix: q },
+        hasClientOnlyFilter: false,
         unsatisfiable: false,
       });
     }
@@ -5083,10 +5140,10 @@ describe('buildCanServerQueryPlan & CAN search semantics', () => {
         unsatisfiable: false,
       });
     }
-    // Format=STD with 2-digit prefix must omit can_ids
+    // Format=STD with 2-digit prefix pushes down can_id_prefix (never exact can_ids)
     expect(buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: '12' }))).toEqual({
-      params: { extended: false },
-      hasClientOnlyFilter: true,
+      params: { extended: false, can_id_prefix: '12' },
+      hasClientOnlyFilter: false,
       unsatisfiable: false,
     });
 
@@ -5932,6 +5989,21 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
       total_chunks_in_range: 1,
       requested_evicted: false,
     });
+    // F-5: jumpToRawConstituentFrame refreshes /can/buckets to unfiltered {} (no extended=true)
+    const rawJumpBuckets = httpMock.expectOne(
+      (r) => r.url.startsWith('api/runs/run-bf34/can/buckets') && !r.url.includes('extended=true'),
+    );
+    rawJumpBuckets.flush({
+      retention,
+      from_ns: 1_000_000,
+      to_ns: 50_000_000,
+      from_ms: 1,
+      to_ms: 50,
+      buckets: [],
+      approximate: false,
+      complete: true,
+      cursor_seq: null,
+    });
     await settle();
     // ?at=10 focusEffect must NOT hijack selectedFrame to seq=480!
     expect(byId('inspector-raw-id')?.textContent).toContain('0x1CEC1021');
@@ -6583,6 +6655,7 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     byId('mode-j1939')!.click();
     await settle();
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-empty-jump/can/'))) {
+      if (req.cancelled) continue;
       req.flush({
         retention,
         networks: ['CAN1'],
@@ -8179,5 +8252,884 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     }
     await settle();
     expect(toggleBtn.disabled).toBe(true);
+  });
+
+  it('renders raw query error banner instead of 0 matching frames on HTTP 404/503 and recovers on retry (F-2)', async () => {
+    const text = (id: string) => byId(id)?.textContent?.trim() ?? '';
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-raw-err' }));
+    TestBed.tick();
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 1_048_576,
+      retained_bytes: 4096,
+      chunk_count: 1,
+      total_frames: 6,
+      retained_frames: 6,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 6,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 6_000_000,
+      oldest_ms: 1.0,
+      latest_ms: 6.0,
+    };
+    const doc = {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 6,
+      scenario: null,
+      variables: [],
+      steps: [],
+      series: [],
+      limits: { dropped: [] },
+      can_log: { format: 1, ...retention },
+      can_frames: [],
+    };
+    httpMock.expectOne('api/timeline/run-raw-err').flush(JSON.stringify(doc));
+    await settle();
+    httpMock.expectOne('api/runs/run-raw-err/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'CAN0',
+          total_frames: 6,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+
+    // Flush initial buckets + initial frames HTTP 503 failure (unfiltered) -> must render can-query-error, never blank or 0 matching
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-raw-err/can/buckets'))
+      .flush({
+        retention,
+        from_ns: 1_000_000,
+        to_ns: 6_000_000,
+        from_ms: 1,
+        to_ms: 6,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-raw-err/can/frames'))
+      .flush(
+        { error: { code: 'unavailable', message: 'storage temporarily unavailable' } },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+    await settle();
+
+    expect(byId('can-query-error')).not.toBeNull();
+    expect(text('can-query-error')).toContain('storage temporarily unavailable');
+    expect(byId('can-filtered-empty')).toBeNull();
+
+    // Filter with HTTP 404 (keep-runs eviction) -> must STILL render can-query-error, NEVER can-filtered-empty ("Showing 0 of 6")
+    const idInput = byId('filter-can-id') as HTMLInputElement;
+    idInput.value = '0x18FF1000';
+    idInput.dispatchEvent(new Event('input'));
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-raw-err/can/buckets'))) {
+      if (!req.cancelled) {
+        req.flush(
+          { error: { code: 'not-found', message: 'evicted' } },
+          { status: 404, statusText: 'Not Found' },
+        );
+      }
+    }
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-raw-err/can/frames'))
+      .flush(
+        { error: { code: 'not-found', message: 'no CAN trace is available for run' } },
+        { status: 404, statusText: 'Not Found' },
+      );
+    await settle();
+
+    expect(byId('can-query-error')).not.toBeNull();
+    expect(text('can-query-error')).toContain('no CAN trace is available');
+    expect(byId('can-filtered-empty')).toBeNull();
+
+    // Clicking Retry re-queries and clears error banner on success
+    byId('can-query-retry')!.click();
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-raw-err/can/frames'))
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [
+          {
+            seq: 1,
+            at_ns: 1_000_000,
+            at_ms: 1,
+            network: 'CAN0',
+            id: 0x18ff1000,
+            id_hex: '0x18FF1000',
+            extended: true,
+            dlc: 2,
+            data: '0807',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+      });
+    await settle();
+    expect(byId('can-query-error')).toBeNull();
+    expect(queryParams$).toBeTruthy();
+  });
+
+  it('preserves ?at= focus on Raw & J1939 filter changes and hides off-window nearest highlight (F-3)', async () => {
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-f3', at: '250' }));
+    TestBed.tick();
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 1_048_576,
+      retained_bytes: 16_384,
+      chunk_count: 2,
+      total_frames: 4602,
+      retained_frames: 4602,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 4602,
+      oldest_at_ns: 0,
+      latest_at_ns: 460_000_000_000,
+      oldest_ms: 0,
+      latest_ms: 460_000,
+    };
+    const doc = {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 460_000,
+      scenario: null,
+      variables: [],
+      steps: [],
+      series: [],
+      limits: { dropped: [] },
+      can_log: { format: 1, ...retention },
+      can_frames: [],
+    };
+    const mkRaw = (seq: number, atMs: number) => ({
+      seq,
+      at_ns: atMs * 1_000_000,
+      at_ms: atMs,
+      network: 'J1939_CAN',
+      id: 0x18ff1000,
+      id_hex: '0x18FF1000',
+      extended: true,
+      dlc: 2,
+      data: '0807',
+      rtr: false,
+      fd: false,
+      j1939: null,
+    });
+    const mkJ1939 = (seq: number, atMs: number) => ({
+      seq,
+      first_seq: seq,
+      last_seq: seq,
+      at_ns: atMs * 1_000_000,
+      at_ms: atMs,
+      started_at_ns: atMs * 1_000_000,
+      started_at_ms: atMs,
+      ack_at_ns: null,
+      ack_at_ms: null,
+      network: 'J1939_CAN',
+      transport: 'single' as const,
+      status: 'complete' as const,
+      abort_reason: 0,
+      priority: 6,
+      pgn: 0xff10,
+      pgn_hex: '0xFF10',
+      pdu1: false,
+      sa: 0,
+      sa_hex: '0x00',
+      da: null,
+      da_hex: null,
+      da_kind: 'none' as const,
+      length: 2,
+      expected_length: 2,
+      data: '0807',
+      frame_count: 1,
+      packets_expected: 1,
+      packets_received: 1,
+      retransmit_count: 0,
+      conflicting_packets: 0,
+    });
+
+    httpMock.expectOne('api/timeline/run-f3').flush(JSON.stringify(doc));
+    await settle();
+    httpMock.expectOne('api/runs/run-f3/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 4602,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-f3/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush({
+          retention,
+          from_ns: 0,
+          to_ns: 460_000_000_000,
+          from_ms: 0,
+          to_ms: 460_000,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      } else {
+        req.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          items: [mkRaw(4, 200), mkRaw(5, 300)],
+          has_more: true,
+          scan_limited: false,
+          cursor_seq: 5,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 2,
+          requested_evicted: false,
+        });
+      }
+    }
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-f3/can/frames'))) {
+      req.flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [mkRaw(3, 100)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 3,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+      });
+    }
+    await settle();
+
+    // 1. Raw filter change (Format=EXT) MUST call jumpToTime(250) with from_ms=250 (NEVER tail queryLatest!)
+    const fmt = byId('filter-format') as HTMLSelectElement;
+    fmt.value = 'ext';
+    fmt.dispatchEvent(new Event('change'));
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+
+    const rawFilterFrames = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-f3/can/frames') &&
+        r.url.includes('extended=true') &&
+        r.url.includes('from_ms=250'),
+    );
+    // Simulate a server window far away (410_100..460_000 ms) with hasOlder=true to also verify off-window highlight guard
+    rawFilterFrames.flush({
+      retention,
+      networks: ['J1939_CAN'],
+      items: [mkRaw(4103, 410_100), mkRaw(4104, 410_200)],
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 2,
+      requested_evicted: false,
+    });
+    for (const bReq of httpMock.match((r) => r.url.startsWith('api/runs/run-f3/can/buckets'))) {
+      if (!bReq.cancelled) {
+        bReq.flush({
+          retention,
+          from_ns: 0,
+          to_ns: 460_000_000_000,
+          from_ms: 0,
+          to_ms: 460_000,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      }
+    }
+    await settle();
+    for (const ctxReq of httpMock.match((r) => r.url.startsWith('api/runs/run-f3/can/frames'))) {
+      if (!ctxReq.cancelled) {
+        ctxReq.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          items: [mkRaw(4102, 410_000)],
+          has_more: true,
+          scan_limited: false,
+          cursor_seq: 4102,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 2,
+          requested_evicted: false,
+        });
+      }
+    }
+    await settle();
+    // Because focusAtMs=250 < first row 410_000 AND hasServerOlder=true, NO row gets data-focus-nearest!
+    expect(rows().some((r) => r.getAttribute('data-focus-nearest') === 'true')).toBe(false);
+
+    // 2. Switch to J1939 mode, flush initial jumpJ1939ToTime(250), then apply PGN filter -> MUST stay at from_ms=250!
+    byId('mode-j1939')!.click();
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-f3/can/'))) {
+      if (req.cancelled) continue;
+      if (req.request.url.includes('/buckets')) {
+        req.flush({
+          retention,
+          from_ns: 0,
+          to_ns: 460_000_000_000,
+          from_ms: 0,
+          to_ms: 460_000,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+      } else {
+        req.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          items: [mkJ1939(5, 300)],
+          has_more: true,
+          scan_limited: false,
+          cursor_at_ns: 300_000_000,
+          cursor_seq: 5,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 2,
+          requested_evicted: false,
+          skipped_non_j1939_frames: 0,
+        });
+      }
+    }
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-f3/can/j1939/'))) {
+      if (req.cancelled) continue;
+      req.flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [mkJ1939(4, 200)],
+        has_more: true,
+        scan_limited: false,
+        cursor_at_ns: 200_000_000,
+        cursor_seq: 4,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+
+    // Filter J1939 PGN while on same run -> MUST call jumpJ1939ToTime with from_ms=250 (NOT tail queryJ1939Latest!)
+    const pgnInput = byId('filter-j1939-pgn') as HTMLInputElement;
+    pgnInput.value = '0xFF10';
+    pgnInput.dispatchEvent(new Event('input'));
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+
+    const j1939FilterReq = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-f3/can/j1939/messages') &&
+        r.url.includes('pgn_prefix=0xFF10') &&
+        r.url.includes('from_ms=250'),
+    );
+    j1939FilterReq.flush({
+      retention,
+      networks: ['J1939_CAN'],
+      items: [mkJ1939(5, 300)],
+      has_more: true,
+      scan_limited: false,
+      cursor_at_ns: 300_000_000,
+      cursor_seq: 5,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 2,
+      requested_evicted: false,
+      skipped_non_j1939_frames: 0,
+    });
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-f3/can/j1939/'))) {
+      if (req.cancelled) continue;
+      req.flush({
+        retention,
+        networks: ['J1939_CAN'],
+        items: [mkJ1939(4, 200)],
+        has_more: true,
+        scan_limited: false,
+        cursor_at_ns: 200_000_000,
+        cursor_seq: 4,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 2,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+    }
+    await settle();
+    // Control: focusAtMs=250 IS inside [200..300] -> nearest J1939 row IS highlighted!
+    expect(el().querySelectorAll('[data-focus-nearest="true"]').length).toBeGreaterThan(0);
+  });
+
+  it('decodes single-frame J1939 rows with kind=j1939 in degraded trace & J1939 Latest while keeping TP/RTR/Raw as kind=raw (F-4)', async () => {
+    // Register a J1939 codec on J1939_CAN
+    for (const req of httpMock.match('api/can-codecs')) {
+      req.flush(
+        codecListPayload([
+          {
+            id: 'src-1',
+            network: 'J1939_CAN',
+            filename: 'engine_j1939.yaml',
+            format: 'yaml',
+            source_kind: 'file',
+            file: 'engine_j1939.yaml',
+            message_count: 1,
+            raw_count: 0,
+            j1939_count: 1,
+          },
+        ]),
+      );
+    }
+    await settle();
+
+    // Load a local inline .timeline.json with:
+    //  - Single-frame J1939 PGN 0xFF10 (0x18FF1000)
+    //  - TP.CM control frame PGN 0xEC00 (0x1CECFF00) -> control: must stay kind='raw'
+    //  - RTR J1939 frame (0x18FF1100, rtr=true) -> control: must stay kind='raw'
+    const localDoc = {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 30,
+      scenario: null,
+      variables: [],
+      steps: [],
+      series: [],
+      limits: { dropped: [] },
+      can_frames: [
+        { at_ms: 10, network: 'J1939_CAN', id: 0x18ff1000, extended: true, dlc: 2, data: '0807' },
+        {
+          at_ms: 20,
+          network: 'J1939_CAN',
+          id: 0x1cecff00,
+          extended: true,
+          dlc: 8,
+          data: '20090002FF10FF00',
+        },
+        {
+          at_ms: 30,
+          network: 'J1939_CAN',
+          id: 0x18ff1100,
+          extended: true,
+          rtr: true,
+          dlc: 0,
+          data: '',
+        },
+      ],
+    };
+    const fileInput = byId('can-file-input') as HTMLInputElement;
+    const file = new File([JSON.stringify(localDoc)], 'local.timeline.json', {
+      type: 'application/json',
+    });
+    Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });
+    const comp = fixture.componentInstance as unknown as {
+      onFileSelected(ev: Event): Promise<void>;
+    };
+    await comp.onFileSelected({ target: fileInput } as unknown as Event);
+    await settle();
+
+    // Switch to J1939 mode (degraded inline trace) and click PGN 0xFF10 row -> MUST send kind: 'j1939'
+    byId('mode-j1939')!.click();
+    await settle();
+    rows()[0].click();
+    await settle();
+
+    const decodeJ1939Trace = httpMock.expectOne('api/can-codecs/decode');
+    expect(decodeJ1939Trace.request.body).toEqual({
+      kind: 'j1939',
+      network: 'J1939_CAN',
+      pgn: 0xff10,
+      sa: 0x00,
+      da: null,
+      transport: 'single',
+      status: 'complete',
+      expected_length: 2,
+      data: '0807',
+    });
+    decodeJ1939Trace.flush({
+      kind: 'j1939',
+      network: 'J1939_CAN',
+      matched: true,
+      status: 'decoded',
+      transfer_status: 'complete',
+      source_id: 'src-1',
+      filename: 'engine_j1939.yaml',
+      definition: { name: 'EngineSpeed', pgn: 0xff10, length: 2 },
+      payload_length: 2,
+      expected_length: 2,
+      reason: null,
+      signals: [],
+    });
+    await settle();
+
+    // Control 1: TP.CM (0xEC00) in J1939 mode stays kind: 'raw'
+    rows()[1].click();
+    await settle();
+    const decodeTpCm = httpMock.expectOne('api/can-codecs/decode');
+    expect(decodeTpCm.request.body.kind).toBe('raw');
+    decodeTpCm.flush({
+      kind: 'raw',
+      network: 'J1939_CAN',
+      matched: false,
+      status: 'unmatched',
+      transfer_status: null,
+      source_id: null,
+      filename: null,
+      definition: null,
+      payload_length: 8,
+      expected_length: null,
+      reason: null,
+      signals: [],
+    });
+    await settle();
+
+    // Control 2: RTR frame in J1939 mode stays kind: 'raw'
+    rows()[2].click();
+    await settle();
+    const decodeRtr = httpMock.expectOne('api/can-codecs/decode');
+    expect(decodeRtr.request.body.kind).toBe('raw');
+    decodeRtr.flush({
+      kind: 'raw',
+      network: 'J1939_CAN',
+      matched: false,
+      status: 'unmatched',
+      transfer_status: null,
+      source_id: null,
+      filename: null,
+      definition: null,
+      payload_length: 0,
+      expected_length: null,
+      reason: null,
+      signals: [],
+    });
+    await settle();
+
+    // J1939 Latest Values view -> selecting PGN 0xFF10 MUST send kind: 'j1939'
+    byId('view-latest')!.click();
+    await settle();
+    const latestRows = [
+      ...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-latest-row"]'),
+    ];
+    latestRows[0].click();
+    await settle();
+    const decodeJ1939Latest = httpMock.expectOne('api/can-codecs/decode');
+    expect(decodeJ1939Latest.request.body).toMatchObject({
+      kind: 'j1939',
+      network: 'J1939_CAN',
+      pgn: 0xff10,
+      transport: 'single',
+      status: 'complete',
+      expected_length: 2,
+    });
+    decodeJ1939Latest.flush({
+      kind: 'j1939',
+      network: 'J1939_CAN',
+      matched: true,
+      status: 'decoded',
+      transfer_status: 'complete',
+      source_id: 'src-1',
+      filename: 'engine_j1939.yaml',
+      definition: { name: 'EngineSpeed', pgn: 0xff10, length: 2 },
+      payload_length: 2,
+      expected_length: 2,
+      reason: null,
+      signals: [],
+    });
+    await settle();
+
+    // Control 3: Switching back to Raw mode re-decodes the selected frame as kind: 'raw'
+    byId('mode-raw')!.click();
+    await settle();
+    const decodeRawMode = httpMock.expectOne('api/can-codecs/decode');
+    expect(decodeRawMode.request.body.kind).toBe('raw');
+    decodeRawMode.flush({
+      kind: 'raw',
+      network: 'J1939_CAN',
+      matched: false,
+      status: 'unmatched',
+      transfer_status: null,
+      source_id: null,
+      filename: null,
+      definition: null,
+      payload_length: 2,
+      expected_length: null,
+      reason: null,
+      signals: [],
+    });
+    await settle();
+  });
+
+  it('refreshes density bar /can/buckets on filter and mode changes for <=4000 frame managed runs (F-5)', async () => {
+    const ok = { ok: true, reason: null, message: null };
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.10.0',
+      instance: 'inst-f5',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      replay: null,
+      session: {
+        ...makeSession('run-small-f5', true),
+        can: {
+          ...makeSession('run-small-f5', true).can,
+          state: 'ended',
+          total_frames: 9,
+          kept_frames: 9,
+          ring_log_backed: true,
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 1_048_576,
+      retained_bytes: 512,
+      chunk_count: 1,
+      total_frames: 9,
+      retained_frames: 9,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 9,
+      oldest_at_ns: 0,
+      latest_at_ns: 800_000_000,
+      oldest_ms: 0,
+      latest_ms: 800,
+    };
+    const flushBuckets = (req: { flush: (v: Record<string, unknown>) => void }) =>
+      req.flush({
+        retention,
+        from_ns: 0,
+        to_ns: 800_000_000,
+        from_ms: 0,
+        to_ms: 800,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-small-f5/can/'))) {
+      if (req.request.url.includes('/summary')) {
+        req.flush({
+          format: 1,
+          retention,
+          networks: [
+            {
+              name: 'J1939_CAN',
+              total_frames: 9,
+              dropped_frames: 0,
+              untimed_dropped: 0,
+              dropped_from_ns: null,
+              dropped_before_ns: null,
+              dropped_from_ms: null,
+              dropped_before_ms: null,
+            },
+          ],
+        });
+      } else if (req.request.url.includes('/buckets')) {
+        flushBuckets(req);
+      }
+    }
+    await settle();
+
+    // Filter Format=STD on <=4,000-frame run (!deep) MUST re-fetch /can/buckets?extended=false
+    const fmt = byId('filter-format') as HTMLSelectElement;
+    fmt.value = 'std';
+    fmt.dispatchEvent(new Event('change'));
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+
+    const stdBuckets = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-small-f5/can/buckets') && r.url.includes('extended=false'),
+    );
+    flushBuckets(stdBuckets);
+    await settle();
+
+    // Switch mode raw -> j1939 on <=4,000-frame run MUST re-fetch /can/buckets?extended=true
+    byId('mode-j1939')!.click();
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+
+    const j1939Buckets = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-small-f5/can/buckets') && r.url.includes('extended=true'),
+    );
+    flushBuckets(j1939Buckets);
+    for (const jReq of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-small-f5/can/j1939/'),
+    )) {
+      if (!jReq.cancelled) {
+        jReq.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          items: [],
+          has_more: false,
+          scan_limited: false,
+          cursor_at_ns: null,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+          skipped_non_j1939_frames: 0,
+        });
+      }
+    }
+    await settle();
+  });
+
+  it('shows explicit sidecar warning banner citing totalFrames for local .timeline.json with unread .canlog sidecar (F-6)', async () => {
+    const text = (id: string) => byId(id)?.textContent?.trim() ?? '';
+    const fileInput = byId('can-file-input') as HTMLInputElement;
+
+    const comp = fixture.componentInstance as unknown as {
+      onFileSelected(ev: Event): Promise<void>;
+    };
+    const loadLocalFile = async (doc: unknown, name: string) => {
+      const file = new File([JSON.stringify(doc)], name, { type: 'application/json' });
+      Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });
+      await comp.onFileSelected({ target: fileInput } as unknown as Event);
+      await settle();
+    };
+
+    // 1. Local .timeline.json with can_log sidecar (total_frames=656, retained_frames=656) and empty inline can_frames: []
+    await loadLocalFile(
+      {
+        vehicle_sil_timeline: 2,
+        file: 'simulation.yaml',
+        recorded_to_ms: 65_440,
+        scenario: null,
+        variables: [],
+        steps: [],
+        series: [],
+        limits: { dropped: [] },
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: 656,
+          retained_frames: 656,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 656,
+          oldest_ms: 0,
+          latest_ms: 65_400,
+        },
+        can_frames: [],
+      },
+      'sidecar_only.timeline.json',
+    );
+    expect(byId('can-banner-local-sidecar')).not.toBeNull();
+    expect(text('can-banner-local-sidecar')).toContain('656');
+    expect(text('can-banner-local-sidecar')).toContain('.canlog');
+    expect(byId('can-banner-empty-recorded')).toBeNull();
+    expect(byId('can-banner-not-recorded')).toBeNull();
+
+    // 2. Partial inline preview (1 inline frame < 656 retained) also warns citing both 656 and 1
+    await loadLocalFile(
+      {
+        vehicle_sil_timeline: 2,
+        file: 'simulation.yaml',
+        recorded_to_ms: 65_440,
+        scenario: null,
+        variables: [],
+        steps: [],
+        series: [],
+        limits: { dropped: [] },
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: 656,
+          retained_frames: 656,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 656,
+          oldest_ms: 0,
+          latest_ms: 65_400,
+        },
+        can_frames: [{ at_ms: 10, network: 'CAN0', id: 0x100, dlc: 1, data: 'AA' }],
+      },
+      'sidecar_partial.timeline.json',
+    );
+    expect(byId('can-banner-local-sidecar')).not.toBeNull();
+    expect(text('can-banner-local-sidecar')).toContain('656');
+    expect(text('can-banner-local-sidecar')).toContain('1');
+
+    // 3. Control: inline timeline with NO can_log and empty can_frames: [] shows can-banner-empty-recorded, NOT sidecar banner
+    await loadLocalFile(
+      {
+        vehicle_sil_timeline: 2,
+        file: 'simulation.yaml',
+        recorded_to_ms: 100,
+        scenario: null,
+        variables: [],
+        steps: [],
+        series: [],
+        limits: { dropped: [] },
+        can_frames: [],
+      },
+      'empty_inline.timeline.json',
+    );
+    expect(byId('can-banner-local-sidecar')).toBeNull();
+    expect(byId('can-banner-empty-recorded')).not.toBeNull();
   });
 });

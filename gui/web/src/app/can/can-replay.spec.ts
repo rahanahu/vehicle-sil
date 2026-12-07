@@ -619,5 +619,36 @@ describe('can-replay', () => {
       expect(negZero.ok).toBe(true);
       if (negZero.ok) expect(Object.is(negZero.model.failureAtMs, 0)).toBe(true);
     });
+
+    it('suppresses false off-window nearest highlight when server window has older/newer pages (F-3)', () => {
+      const parsed = parseCanReplayTimeline(
+        baseTimeline({
+          can_frames: [
+            { at_ms: 100, network: 'CAN0', id: 0x100, dlc: 1, data: '01' },
+            { at_ms: 200, network: 'CAN0', id: 0x100, dlc: 1, data: '02' },
+            { at_ms: 300, network: 'CAN0', id: 0x100, dlc: 1, data: '03' },
+          ],
+        }),
+      );
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      const frames = parsed.model.frames;
+
+      // Focus before loaded window with hasOlder=true -> null (no false highlight on first row)
+      expect(findNearestFrameMatch(frames, 50, { hasOlder: true, hasNewer: false })).toBeNull();
+      // Focus after loaded window with hasNewer=true -> null (no false highlight on last row)
+      expect(findNearestFrameMatch(frames, 500, { hasOlder: false, hasNewer: true })).toBeNull();
+      // Control: no older page -> first row genuinely nearest; no newer page -> last row genuinely nearest
+      expect(
+        findNearestFrameMatch(frames, 50, { hasOlder: false, hasNewer: true })?.primaryIndex,
+      ).toBe(0);
+      expect(
+        findNearestFrameMatch(frames, 500, { hasOlder: true, hasNewer: false })?.primaryIndex,
+      ).toBe(2);
+      // Control: inside loaded window -> matches even when both hasOlder & hasNewer are true
+      expect(
+        findNearestFrameMatch(frames, 190, { hasOlder: true, hasNewer: true })?.primaryIndex,
+      ).toBe(1);
+    });
   });
 });

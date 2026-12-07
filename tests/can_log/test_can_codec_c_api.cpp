@@ -120,10 +120,10 @@ constexpr std::string_view kWildcardConflictJson = R"json({
 
 } // namespace
 
-TEST_CASE(codec_c_api_version_is_v5)
+TEST_CASE(codec_c_api_version_is_v5_or_newer)
 {
-    CHECK_EQ(vsl_can_log_c_abi_version(), 5u);
-    CHECK_EQ(VSL_CAN_LOG_C_ABI_VERSION, 5u);
+    CHECK(vsl_can_log_c_abi_version() >= 5u);
+    CHECK_EQ(vsl_can_log_c_abi_version(), VSL_CAN_LOG_C_ABI_VERSION);
 }
 
 TEST_CASE(codec_c_api_lifecycle_and_invalid_args)

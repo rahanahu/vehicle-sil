@@ -220,7 +220,7 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               "Query filtered, cursor-paged CAN frames for a live or completed run",
               tags=("artifacts",), path_params=("run_id",),
               optional_query_params=(
-                  "network", "can_id", "extended", "rtr", "fd", "pgn", "sa", "da", "da_kind",
+                  "network", "can_id", "can_id_prefix", "extended", "rtr", "fd", "pgn", "sa", "da", "da_kind",
                   "from_ns", "from_ms", "to_ns", "to_ms", "direction", "after_seq", "before_seq",
                   "limit", "scan_limit_chunks",
               ),
@@ -230,7 +230,7 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               "Aggregate CAN frame counts into time buckets for a live or completed run",
               tags=("artifacts",), path_params=("run_id",),
               optional_query_params=(
-                  "network", "can_id", "extended", "rtr", "fd", "pgn", "sa", "da", "da_kind",
+                  "network", "can_id", "can_id_prefix", "extended", "rtr", "fd", "pgn", "sa", "da", "da_kind",
                   "from_ns", "from_ms", "to_ns", "to_ms", "bucket_count", "scan_limit_chunks", "after_seq",
               ),
               response_model=CanBucketsResponse,

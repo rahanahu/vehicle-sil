@@ -655,6 +655,7 @@ private:
         can_log::CanFilter out;
         out.can_networks = in.can_networks;
         out.can_ids = in.can_ids;
+        out.can_id_prefix = in.can_id_prefix;
         out.extended = in.extended;
         out.rtr = in.rtr;
         out.fd = in.fd;

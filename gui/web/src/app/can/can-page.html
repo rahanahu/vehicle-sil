@@ -394,6 +394,25 @@
         <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-empty-recorded" i18n>
           CAN 記録は有効でしたが、記録された CAN フレームは 0 件です。
         </p>
+      } @else if (localSidecarUnread(); as sidecar) {
+        <p class="pad mb2 banner t-err" role="alert" data-testid="can-banner-local-sidecar">
+          @if (sidecar.inlineFrames === 0) {
+            <ng-container i18n="@@canBannerLocalSidecarEmpty">
+              このタイムラインには隣接する <code>.canlog</code> ファイルに
+              {{ sidecar.totalFrames }}
+              件の CAN フレームが記録されていますが、ブラウザの単体ファイル選択では
+              <code>.canlog</code> サイドカーを読み込めません。サーバー上の録画リプレイ、または CLI
+              （<code>vehicle_sil_control timeline can</code>）を使用してください。
+            </ng-container>
+          } @else {
+            <ng-container i18n="@@canBannerLocalSidecarPartial">
+              このタイムラインの全 {{ sidecar.totalFrames }} 件の CAN フレームは隣接する
+              <code>.canlog</code> ファイルに保存されています。ブラウザの単体ファイル選択では
+              <code>.canlog</code> サイドカーを読み込めないため、インライン収録分の
+              {{ sidecar.inlineFrames }} 件のみを表示しています。
+            </ng-container>
+          }
+        </p>
       }
 
       @if (replayRecordingState() === 'recorded' || replayRecordingState() === 'empty') {
@@ -1060,6 +1079,20 @@
     [class.has-j1939-inspector]="selectedJ1939Message() !== null"
   >
     <div class="min0">
+      @if (viewKind() === 'trace' && !useReconstructedJ1939() && rawQueryError(); as rawErr) {
+        <div class="row between pad mb2 banner t-err" role="alert" data-testid="can-query-error">
+          <span i18n="@@canRawQueryError">CAN フレームの取得に失敗しました: {{ rawErr }}</span>
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="can-query-retry"
+            (click)="retryRawQuery()"
+            i18n
+          >
+            再試行
+          </button>
+        </div>
+      }
       @if (viewKind() === 'latest' && isLatestLoading()) {
         <p class="pad mb2 banner t-sec" role="status" data-testid="can-latest-loading" i18n>
           記録全体の ID 別最新値を集計しています…
@@ -1097,7 +1130,7 @@
         viewKind() === 'trace' &&
         (useReconstructedJ1939()
           ? renderedJ1939Messages().length === 0
-          : filteredFrames().length === 0) &&
+          : filteredFrames().length === 0 && !rawQueryError()) &&
         isTraceQueryLoading()
       ) {
         @if (!activeScanProgress()?.active) {
@@ -1115,7 +1148,7 @@
         viewKind() === 'trace' &&
         (useReconstructedJ1939()
           ? renderedJ1939Messages().length === 0
-          : filteredFrames().length === 0) &&
+          : filteredFrames().length === 0 && !rawQueryError()) &&
         hasUnscannedTraceRange()
       ) {
         <div class="empty-filtered" data-testid="can-unscanned-empty">
@@ -1189,6 +1222,7 @@
               (queryState().j1939Loaded || isJ1939FilterUnsatisfiable()) &&
               traceEmptyTotalCount() > 0
             : filteredFrames().length === 0 &&
+              !rawQueryError() &&
               traceEmptyTotalCount() > 0 &&
               (displayFrames().length > 0 || hasActiveFilters() || mode() === 'j1939')
           : allLatestEntries().length > 0 && latestRows().length === 0

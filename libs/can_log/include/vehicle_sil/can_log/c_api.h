@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define VSL_CAN_LOG_C_ABI_VERSION 5u
+#define VSL_CAN_LOG_C_ABI_VERSION 6u
 
 typedef enum vsl_can_log_status {
     VSL_CAN_LOG_OK = 0,
@@ -194,6 +194,7 @@ typedef struct vsl_can_query_request {
     size_t network_count;
     const uint32_t* can_ids;
     size_t can_id_count;
+    const char* can_id_prefix;
     const uint32_t* pgns;
     size_t pgn_count;
     const uint8_t* sas;
@@ -242,6 +243,7 @@ typedef struct vsl_can_buckets_request {
     size_t network_count;
     const uint32_t* can_ids;
     size_t can_id_count;
+    const char* can_id_prefix;
     const uint32_t* pgns;
     size_t pgn_count;
     const uint8_t* sas;

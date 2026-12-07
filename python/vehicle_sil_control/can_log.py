@@ -409,12 +409,32 @@ def _normalize_int_set(
     return frozenset(out)
 
 
+def match_can_id_prefix(can_id: int, extended: bool, prefix: str) -> bool:
+    """3-rule Raw CAN ID hex prefix matcher (exact numeric, zero-padded display prefix, unpadded prefix)."""
+    trimmed = prefix.strip()
+    if not trimmed:
+        return True
+    hex_str = trimmed[2:] if trimmed.startswith(("0x", "0X")) else trimmed
+    if not hex_str or len(hex_str) > 8:
+        return False
+    if not all(c in "0123456789abcdefABCDEF" for c in hex_str):
+        return False
+    parsed = int(hex_str, 16)
+    if parsed <= 0x1FFFFFFF and can_id == parsed:
+        return True
+    hex_upper = hex_str.upper()
+    padded = f"{can_id:08X}" if extended else f"{can_id:03X}"
+    unpadded = f"{can_id:X}"
+    return padded.startswith(hex_upper) or unpadded.startswith(hex_upper)
+
+
 @dataclasses.dataclass(frozen=True)
 class NormalizedCanFilter:
     """Validated, canonical CAN filter shared across ``CanLogReader``, ``Timeline``, and ``Control``."""
 
     networks: frozenset[str] | None
     can_ids: frozenset[int] | None
+    can_id_prefix: str | None
     extended: bool | None
     rtr: bool | None
     fd: bool | None
@@ -434,6 +454,7 @@ def normalize_can_filter_args(
     networks: Union[str, Sequence[str], None] = None,
     can_id: int | None = None,
     can_ids: Sequence[int] | None = None,
+    can_id_prefix: str | None = None,
     extended: bool | None = None,
     rtr: bool | None = None,
     fd: bool | None = None,
@@ -470,6 +491,11 @@ def normalize_can_filter_args(
         not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")
     ):
         raise error_cls(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
+
+    if can_id_prefix is not None and not isinstance(can_id_prefix, str):
+        raise error_cls(f"can_id_prefix must be a string, got {can_id_prefix!r}")
+    eff_can_id_prefix = can_id_prefix.strip() if can_id_prefix is not None else ""
+    norm_can_id_prefix = eff_can_id_prefix if eff_can_id_prefix else None
 
     net_set = _normalize_str_set(network, networks, "network", "networks", error_cls=error_cls)
     id_set = _normalize_int_set(can_id, can_ids, "can_id", "can_ids", 0x1FFFFFFF, error_cls=error_cls)
@@ -510,6 +536,7 @@ def normalize_can_filter_args(
     return NormalizedCanFilter(
         networks=net_set,
         can_ids=id_set,
+        can_id_prefix=norm_can_id_prefix,
         extended=extended,
         rtr=rtr,
         fd=fd,
@@ -751,6 +778,7 @@ class CanLogReader:
         networks: Union[str, Sequence[str], None],
         can_id: int | None,
         can_ids: Sequence[int] | None,
+        can_id_prefix: str | None,
         extended: bool | None,
         rtr: bool | None,
         fd: bool | None,
@@ -800,6 +828,7 @@ class CanLogReader:
                 networks=networks,
                 can_id=can_id,
                 can_ids=can_ids,
+                can_id_prefix=can_id_prefix,
                 extended=extended,
                 rtr=rtr,
                 fd=fd,
@@ -854,6 +883,7 @@ class CanLogReader:
             ) = native.query_raw(
                 networks=tuple(sorted(norm.networks)) if norm.networks is not None else (),
                 can_ids=tuple(sorted(norm.can_ids)) if norm.can_ids is not None else (),
+                can_id_prefix=norm.can_id_prefix or "",
                 pgns=tuple(sorted(norm.pgns)) if norm.pgns is not None else (),
                 sas=tuple(sorted(norm.sas)) if norm.sas is not None else (),
                 das=tuple(sorted(norm.das)) if norm.das is not None else (),
@@ -933,6 +963,7 @@ class CanLogReader:
         networks: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
         can_ids: Sequence[int] | None = None,
+        can_id_prefix: str | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
@@ -971,6 +1002,7 @@ class CanLogReader:
             networks=networks,
             can_id=can_id,
             can_ids=can_ids,
+            can_id_prefix=can_id_prefix,
             extended=extended,
             rtr=rtr,
             fd=fd,
@@ -1000,6 +1032,7 @@ class CanLogReader:
         networks: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
         can_ids: Sequence[int] | None = None,
+        can_id_prefix: str | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
@@ -1045,6 +1078,7 @@ class CanLogReader:
                 networks=networks,
                 can_id=can_id,
                 can_ids=can_ids,
+                can_id_prefix=can_id_prefix,
                 extended=extended,
                 rtr=rtr,
                 fd=fd,
@@ -1081,6 +1115,7 @@ class CanLogReader:
             ) = native.buckets_raw(
                 networks=tuple(sorted(norm.networks)) if (not norm.impossible and norm.networks is not None) else (),
                 can_ids=tuple(sorted(norm.can_ids)) if (not norm.impossible and norm.can_ids is not None) else (),
+                can_id_prefix="" if norm.impossible else (norm.can_id_prefix or ""),
                 pgns=tuple(sorted(norm.pgns)) if (not norm.impossible and norm.pgns is not None) else (),
                 sas=tuple(sorted(norm.sas)) if (not norm.impossible and norm.sas is not None) else (),
                 das=tuple(sorted(norm.das)) if (not norm.impossible and norm.das is not None) else (),
@@ -1195,6 +1230,7 @@ class CanLogReader:
         networks: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
         can_ids: Sequence[int] | None = None,
+        can_id_prefix: str | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
@@ -1232,6 +1268,7 @@ class CanLogReader:
             networks=networks,
             can_id=can_id,
             can_ids=can_ids,
+            can_id_prefix=can_id_prefix,
             extended=extended,
             rtr=rtr,
             fd=fd,

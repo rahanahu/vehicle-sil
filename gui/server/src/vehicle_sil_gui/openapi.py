@@ -149,6 +149,7 @@ QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "file": "Root-relative configuration path using `/` separators (must stay inside `--root`).",
     "network": "CAN network name filter (repeatable).",
     "can_id": "CAN arbitration ID filter in decimal or `0x` hex (repeatable).",
+    "can_id_prefix": "Raw CAN arbitration ID hex prefix filter matching numeric exact, zero-padded display prefix (3-digit STD / 8-digit EXT), or unpadded hex prefix.",
     "extended": "Filter to 29-bit extended (`true`) or 11-bit standard (`false`) frames.",
     "rtr": "Filter by RTR flag (`true` or `false`).",
     "fd": "Filter by CAN FD flag (`true` or `false`).",

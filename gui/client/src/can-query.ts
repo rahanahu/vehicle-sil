@@ -401,6 +401,9 @@ function cloneFilter(filter?: CanFilterParams): Readonly<CanFilterParams> {
   const out: CanFilterParams = {};
   if (filter.networks && filter.networks.length > 0) out.networks = [...filter.networks];
   if (filter.can_ids && filter.can_ids.length > 0) out.can_ids = [...filter.can_ids];
+  if (filter.can_id_prefix !== undefined && filter.can_id_prefix.trim().length > 0) {
+    out.can_id_prefix = filter.can_id_prefix.trim();
+  }
   if (filter.extended !== undefined) out.extended = filter.extended;
   if (filter.rtr !== undefined) out.rtr = filter.rtr;
   if (filter.fd !== undefined) out.fd = filter.fd;

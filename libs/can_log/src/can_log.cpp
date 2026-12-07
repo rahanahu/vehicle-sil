@@ -355,6 +355,236 @@ bool decode_record_at(std::span<const std::uint8_t> payload, std::size_t offset,
     return decode_can_record_at(payload, offset, seq, out, next_offset);
 }
 
+struct CanIdRange
+{
+    std::uint32_t lo = 0;
+    std::uint32_t hi = 0;
+};
+
+struct CompiledCanIdPrefix
+{
+    static constexpr std::size_t kMaxRanges = 16;
+    static constexpr std::uint32_t kBloomProbeCap = 32u;
+
+    bool active = false;
+    bool impossible = false;
+    std::array<CanIdRange, kMaxRanges> std_ranges{};
+    std::size_t std_range_count = 0;
+    std::uint32_t std_id_count = 0; // saturated at kBloomProbeCap + 1
+    std::array<CanIdRange, kMaxRanges> ext_ranges{};
+    std::size_t ext_range_count = 0;
+    std::uint32_t ext_id_count = 0; // saturated at kBloomProbeCap + 1
+
+    static void push_range(std::array<CanIdRange, kMaxRanges>& ranges, std::size_t& count, CanIdRange r) noexcept
+    {
+        if (count < kMaxRanges)
+        {
+            ranges[count++] = r;
+        }
+    }
+
+    static std::uint32_t finalize_ranges(std::array<CanIdRange, kMaxRanges>& ranges, std::size_t& count) noexcept
+    {
+        if (count == 0)
+        {
+            return 0;
+        }
+        std::sort(ranges.begin(), ranges.begin() + static_cast<std::ptrdiff_t>(count),
+                  [](const CanIdRange& a, const CanIdRange& b) {
+                      return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+                  });
+        std::size_t out_n = 0;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (out_n == 0 || ranges[i].lo > ranges[out_n - 1].hi + 1u)
+            {
+                ranges[out_n++] = ranges[i];
+            }
+            else if (ranges[i].hi > ranges[out_n - 1].hi)
+            {
+                ranges[out_n - 1].hi = ranges[i].hi;
+            }
+        }
+        count = out_n;
+        std::uint64_t total = 0;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            total += static_cast<std::uint64_t>(ranges[i].hi - ranges[i].lo) + 1u;
+            if (total > kBloomProbeCap)
+            {
+                return kBloomProbeCap + 1u;
+            }
+        }
+        return static_cast<std::uint32_t>(total);
+    }
+
+    static void compile_band(std::string_view sv, std::uint64_t val, std::uint64_t max_id, std::size_t pad_width,
+                             std::array<CanIdRange, kMaxRanges>& ranges, std::size_t& count) noexcept
+    {
+        const std::size_t len = sv.size();
+        auto add_clamped = [&](std::uint64_t lo, std::uint64_t hi) noexcept {
+            if (lo <= max_id)
+            {
+                const std::uint64_t b = std::min(hi, max_id);
+                if (lo <= b)
+                {
+                    push_range(ranges, count, CanIdRange{static_cast<std::uint32_t>(lo), static_cast<std::uint32_t>(b)});
+                }
+            }
+        };
+
+        // Rule 1: exact numeric match (ignoring leading zeros; parseCanHexId bounds <= 0x1FFFFFFF,
+        // and max_id <= 0x1FFFFFFF so val <= max_id is exact for both STD and EXT).
+        if (val <= max_id)
+        {
+            push_range(ranges, count, CanIdRange{static_cast<std::uint32_t>(val), static_cast<std::uint32_t>(val)});
+        }
+
+        // Rule 2: zero-padded display prefix (3 digits for STD, 8 digits for EXT).
+        if (len <= pad_width)
+        {
+            const unsigned shift = static_cast<unsigned>(4u * (pad_width - len));
+            const std::uint64_t lo = val << shift;
+            const std::uint64_t hi = lo | ((std::uint64_t{1} << shift) - 1u);
+            add_clamped(lo, hi);
+        }
+
+        // Rule 3: unpadded minimal hex prefix.
+        if (sv[0] == '0')
+        {
+            if (len == 1)
+            {
+                push_range(ranges, count, CanIdRange{0u, 0u});
+            }
+        }
+        else if (len <= pad_width)
+        {
+            for (std::size_t total_len = len; total_len <= pad_width; ++total_len)
+            {
+                const unsigned shift = static_cast<unsigned>(4u * (total_len - len));
+                const std::uint64_t lo = val << shift;
+                const std::uint64_t hi = lo | ((std::uint64_t{1} << shift) - 1u);
+                add_clamped(lo, hi);
+            }
+        }
+    }
+
+    [[nodiscard]] static CompiledCanIdPrefix compile(std::string_view raw) noexcept
+    {
+        CompiledCanIdPrefix out;
+        std::size_t begin = 0;
+        std::size_t end = raw.size();
+        while (begin < end && std::isspace(static_cast<unsigned char>(raw[begin])) != 0)
+        {
+            ++begin;
+        }
+        while (end > begin && std::isspace(static_cast<unsigned char>(raw[end - 1])) != 0)
+        {
+            --end;
+        }
+        if (begin == end)
+        {
+            return out;
+        }
+        std::string_view sv = raw.substr(begin, end - begin);
+        if (sv.size() >= 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X'))
+        {
+            sv.remove_prefix(2);
+        }
+        out.active = true;
+        if (sv.empty() || sv.size() > 8)
+        {
+            out.impossible = true;
+            return out;
+        }
+        std::uint64_t val = 0;
+        for (const char ch : sv)
+        {
+            std::uint64_t d = 0;
+            if (ch >= '0' && ch <= '9')
+            {
+                d = static_cast<std::uint64_t>(ch - '0');
+            }
+            else if (ch >= 'a' && ch <= 'f')
+            {
+                d = static_cast<std::uint64_t>(10 + (ch - 'a'));
+            }
+            else if (ch >= 'A' && ch <= 'F')
+            {
+                d = static_cast<std::uint64_t>(10 + (ch - 'A'));
+            }
+            else
+            {
+                out.impossible = true;
+                return out;
+            }
+            val = (val << 4) | d;
+        }
+
+        compile_band(sv, val, 0x7FFULL, 3u, out.std_ranges, out.std_range_count);
+        compile_band(sv, val, 0x1FFFFFFFULL, 8u, out.ext_ranges, out.ext_range_count);
+        out.std_id_count = finalize_ranges(out.std_ranges, out.std_range_count);
+        out.ext_id_count = finalize_ranges(out.ext_ranges, out.ext_range_count);
+        if (out.std_range_count == 0 && out.ext_range_count == 0)
+        {
+            out.impossible = true;
+        }
+        return out;
+    }
+
+    [[nodiscard]] bool matches(std::uint32_t id, bool extended) const noexcept
+    {
+        if (!active)
+        {
+            return true;
+        }
+        if (impossible)
+        {
+            return false;
+        }
+        const auto& ranges = extended ? ext_ranges : std_ranges;
+        const std::size_t count = extended ? ext_range_count : std_range_count;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (id >= ranges[i].lo && id <= ranges[i].hi)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool bloom_allows_band(const std::array<std::uint64_t, 8>& bloom, bool extended) const noexcept
+    {
+        const auto& ranges = extended ? ext_ranges : std_ranges;
+        const std::size_t count = extended ? ext_range_count : std_range_count;
+        const std::uint32_t id_count = extended ? ext_id_count : std_id_count;
+        if (count == 0)
+        {
+            return false;
+        }
+        if (id_count > kBloomProbeCap)
+        {
+            return true;
+        }
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            for (std::uint32_t cid = ranges[i].lo; cid <= ranges[i].hi; ++cid)
+            {
+                if (test_bloom_512(bloom, id_bloom_key(cid, extended)))
+                {
+                    return true;
+                }
+                if (cid == ranges[i].hi)
+                {
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+};
+
 struct CompiledFilter
 {
     bool impossible = false;
@@ -366,6 +596,7 @@ struct CompiledFilter
     std::optional<bool> rtr{};
     std::optional<bool> fd{};
     std::vector<std::uint32_t> can_ids{};
+    CompiledCanIdPrefix can_id_prefix{};
     std::vector<std::uint32_t> pgns{};
     std::vector<std::uint8_t> sas{};
     std::vector<std::uint8_t> das{};
@@ -381,6 +612,7 @@ struct CompiledFilter
         cf.rtr = f.rtr;
         cf.fd = f.fd;
         cf.can_ids = f.can_ids;
+        cf.can_id_prefix = CompiledCanIdPrefix::compile(f.can_id_prefix);
         cf.pgns = f.pgns;
         cf.sas = f.sas;
         cf.das = f.das;
@@ -388,6 +620,24 @@ struct CompiledFilter
         cf.from_ns = f.from_ns;
         cf.to_ns = f.to_ns;
         cf.needs_extended = !f.pgns.empty() || !f.sas.empty() || !f.das.empty() || f.da_kind.has_value();
+
+        if (cf.can_id_prefix.impossible)
+        {
+            cf.impossible = true;
+            return cf;
+        }
+        if (cf.can_id_prefix.active)
+        {
+            const bool allow_std = !cf.needs_extended && (!cf.extended.has_value() || !*cf.extended);
+            const bool allow_ext = !cf.extended.has_value() || *cf.extended;
+            const bool can_match_any =
+                (allow_std && cf.can_id_prefix.std_range_count > 0) || (allow_ext && cf.can_id_prefix.ext_range_count > 0);
+            if (!can_match_any)
+            {
+                cf.impossible = true;
+                return cf;
+            }
+        }
 
         if (cf.from_ns && cf.to_ns && *cf.from_ns > *cf.to_ns)
         {
@@ -538,6 +788,18 @@ struct CompiledFilter
                 return false;
             }
         }
+        if (can_id_prefix.active)
+        {
+            const bool check_std = (!needs_extended && (!extended.has_value() || !*extended)) &&
+                                   ((hdr.chunk_flags & kCanChunkFlagHasStd) != 0);
+            const bool check_ext = (!extended.has_value() || *extended) && ((hdr.chunk_flags & kCanChunkFlagHasExt) != 0);
+            const bool std_possible = check_std && can_id_prefix.bloom_allows_band(hdr.id_bloom, false);
+            const bool ext_possible = check_ext && can_id_prefix.bloom_allows_band(hdr.id_bloom, true);
+            if (!std_possible && !ext_possible)
+            {
+                return false;
+            }
+        }
         if (!pgns.empty())
         {
             bool any = false;
@@ -612,6 +874,10 @@ struct CompiledFilter
             return false;
         }
         if (!can_ids.empty() && std::find(can_ids.begin(), can_ids.end(), f.id) == can_ids.end())
+        {
+            return false;
+        }
+        if (can_id_prefix.active && !can_id_prefix.matches(f.id, is_ext))
         {
             return false;
         }
@@ -3989,6 +4255,11 @@ CanDiffResult diff_can_logs(const CanLogFileReader& before, const CanLogFileRead
     res.identical =
         (res.total_before == 0 && res.total_after == 0 && !res.requested_evicted_before && !res.requested_evicted_after);
     return res;
+}
+
+bool match_can_id_prefix(std::uint32_t id, bool extended, std::string_view prefix) noexcept
+{
+    return CompiledCanIdPrefix::compile(prefix).matches(id, extended);
 }
 
 } // namespace vehicle_sil::can_log

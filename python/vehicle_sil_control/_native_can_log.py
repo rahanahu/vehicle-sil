@@ -26,8 +26,8 @@ elif sys.platform == "darwin":
 else:
     NATIVE_LIB_FILENAME = "libvehicle_sil_can_log_c.so"
 
-VSL_CAN_LOG_C_ABI_VERSION = 5
-VSL_CAN_LOG_C_ABI_MIN_VERSION = 4
+VSL_CAN_LOG_C_ABI_VERSION = 6
+VSL_CAN_LOG_C_ABI_MIN_VERSION = 6
 
 VSL_CAN_LOG_OK = 0
 VSL_CAN_LOG_ERR_INVALID_ARG = 1
@@ -232,6 +232,7 @@ class _VslCanQueryRequest(ctypes.Structure):
         ("network_count", ctypes.c_size_t),
         ("can_ids", ctypes.POINTER(ctypes.c_uint32)),
         ("can_id_count", ctypes.c_size_t),
+        ("can_id_prefix", ctypes.c_char_p),
         ("pgns", ctypes.POINTER(ctypes.c_uint32)),
         ("pgn_count", ctypes.c_size_t),
         ("sas", ctypes.POINTER(ctypes.c_uint8)),
@@ -284,6 +285,7 @@ class _VslCanBucketsRequest(ctypes.Structure):
         ("network_count", ctypes.c_size_t),
         ("can_ids", ctypes.POINTER(ctypes.c_uint32)),
         ("can_id_count", ctypes.c_size_t),
+        ("can_id_prefix", ctypes.c_char_p),
         ("pgns", ctypes.POINTER(ctypes.c_uint32)),
         ("pgn_count", ctypes.c_size_t),
         ("sas", ctypes.POINTER(ctypes.c_uint8)),
@@ -573,9 +575,17 @@ if (
     raise AssertionError("_VslCanFrameRecord field offset mismatch")
 if ctypes.sizeof(_VslCanLatestEntry) != 192:  # pragma: no cover
     raise AssertionError(f"_VslCanLatestEntry size mismatch: {ctypes.sizeof(_VslCanLatestEntry)}")
-if ctypes.sizeof(_VslCanQueryRequest) != 10 * ctypes.sizeof(ctypes.c_void_p) + 64:  # pragma: no cover
+def _aligned_struct_size(raw_size: int, align: int) -> int:
+    return ((raw_size + align - 1) // align) * align
+
+
+if ctypes.sizeof(_VslCanQueryRequest) != _aligned_struct_size(
+    11 * ctypes.sizeof(ctypes.c_void_p), ctypes.alignment(ctypes.c_int64)
+) + 64:  # pragma: no cover
     raise AssertionError(f"_VslCanQueryRequest size mismatch: {ctypes.sizeof(_VslCanQueryRequest)}")
-if ctypes.sizeof(_VslCanBucketsRequest) != 10 * ctypes.sizeof(ctypes.c_void_p) + 48:  # pragma: no cover
+if ctypes.sizeof(_VslCanBucketsRequest) != _aligned_struct_size(
+    11 * ctypes.sizeof(ctypes.c_void_p), ctypes.alignment(ctypes.c_int64)
+) + 48:  # pragma: no cover
     raise AssertionError(f"_VslCanBucketsRequest size mismatch: {ctypes.sizeof(_VslCanBucketsRequest)}")
 if ctypes.sizeof(_VslCanBucket) != 40 or _BUCKET_SIZE != 40:  # pragma: no cover
     raise AssertionError(
@@ -589,8 +599,6 @@ if (
     or _VslCanBucket.last_seq.offset != 32
 ):  # pragma: no cover
     raise AssertionError("_VslCanBucket field offset mismatch")
-def _aligned_struct_size(raw_size: int, align: int) -> int:
-    return ((raw_size + align - 1) // align) * align
 
 
 if ctypes.sizeof(_VslCanIdStats) != _aligned_struct_size(
@@ -1445,6 +1453,7 @@ class NativeCanLogReader:
         *,
         networks: Sequence[str] = (),
         can_ids: Sequence[int] = (),
+        can_id_prefix: str = "",
         pgns: Sequence[int] = (),
         sas: Sequence[int] = (),
         das: Sequence[int] = (),
@@ -1545,6 +1554,7 @@ class NativeCanLogReader:
         net_encoded = [s.encode("utf-8") for s in networks]
         net_arr = (ctypes.c_char_p * len(net_encoded))(*net_encoded) if net_encoded else None
         id_arr = (ctypes.c_uint32 * len(can_ids))(*can_ids) if can_ids else None
+        id_prefix_bytes = can_id_prefix.encode("utf-8") if can_id_prefix else None
         pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
         sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
         da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
@@ -1553,6 +1563,7 @@ class NativeCanLogReader:
         req.network_count = len(net_encoded)
         req.can_ids = id_arr if id_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
         req.can_id_count = len(can_ids)
+        req.can_id_prefix = id_prefix_bytes
         req.pgns = pgn_arr if pgn_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
         req.pgn_count = len(pgns)
         req.sas = sa_arr if sa_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
@@ -1653,6 +1664,7 @@ class NativeCanLogReader:
         *,
         networks: Sequence[str] = (),
         can_ids: Sequence[int] = (),
+        can_id_prefix: str = "",
         pgns: Sequence[int] = (),
         sas: Sequence[int] = (),
         das: Sequence[int] = (),
@@ -1742,6 +1754,7 @@ class NativeCanLogReader:
         net_encoded = [s.encode("utf-8") for s in networks]
         net_arr = (ctypes.c_char_p * len(net_encoded))(*net_encoded) if net_encoded else None
         id_arr = (ctypes.c_uint32 * len(can_ids))(*can_ids) if can_ids else None
+        id_prefix_bytes = can_id_prefix.encode("utf-8") if can_id_prefix else None
         pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
         sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
         da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
@@ -1750,6 +1763,7 @@ class NativeCanLogReader:
         req.network_count = len(net_encoded)
         req.can_ids = id_arr if id_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
         req.can_id_count = len(can_ids)
+        req.can_id_prefix = id_prefix_bytes
         req.pgns = pgn_arr if pgn_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
         req.pgn_count = len(pgns)
         req.sas = sa_arr if sa_arr is not None else ctypes.POINTER(ctypes.c_uint8)()

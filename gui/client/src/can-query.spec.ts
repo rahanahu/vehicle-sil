@@ -3474,4 +3474,72 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
 
     ctrl.dispose();
   });
+
+  it('serializes and preserves can_id_prefix across frames and buckets queries (Arch F6)', async () => {
+    expect(
+      buildCanFramesQueryPath('run-1', {
+        can_id_prefix: '  0x123 ',
+        extended: true,
+        direction: 'backward',
+        limit: 500,
+      }),
+    ).toBe(
+      'api/runs/run-1/can/frames?can_id_prefix=0x123&extended=true&direction=backward&limit=500',
+    );
+    expect(
+      buildCanBucketsQueryPath('run-1', {
+        can_id_prefix: '123',
+        bucket_count: 120,
+      }),
+    ).toBe('api/runs/run-1/can/buckets?can_id_prefix=123&bucket_count=120');
+    // Blank/whitespace can_id_prefix is omitted
+    expect(buildCanFramesQueryPath('run-1', { can_id_prefix: '   ' })).toBe(
+      'api/runs/run-1/can/frames',
+    );
+
+    const seenFrameFilters: (string | undefined)[] = [];
+    const seenBucketFilters: (string | undefined)[] = [];
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params) {
+        seenFrameFilters.push(params?.can_id_prefix);
+        return {
+          retention: makeRetention({ retained_frames: 2, total_frames: 2, latest_seq: 2 }),
+          networks: ['CAN0'],
+          items: [makeQueryItem(1, 10.0), makeQueryItem(2, 20.0)],
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+        };
+      },
+      async getCanBuckets(_runId, params) {
+        seenBucketFilters.push(params?.can_id_prefix);
+        return {
+          retention: makeRetention({ retained_frames: 2, total_frames: 2, latest_seq: 2 }),
+          from_ns: 0,
+          to_ns: 20_000_000,
+          from_ms: 0,
+          to_ms: 20,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        };
+      },
+    };
+    const ctrl = createCanQueryController(mockClient);
+    ctrl.setRun('run-prefix');
+    await ctrl.queryLatest({ can_id_prefix: '  123 ' });
+    await ctrl.loadBuckets({ can_id_prefix: ' 0123 ' });
+    expect(seenFrameFilters).toEqual(['123']);
+    expect(seenBucketFilters).toEqual(['0123']);
+    expect(ctrl.state().filter.can_id_prefix).toBe('123');
+    ctrl.dispose();
+  });
 });

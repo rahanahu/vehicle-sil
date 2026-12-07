@@ -381,6 +381,7 @@ inline bool from_proto(const v1::CanFilter& in, control_grpc::CanFilter& out, st
 {
     out.can_networks.assign(in.networks().begin(), in.networks().end());
     out.can_ids.assign(in.can_ids().begin(), in.can_ids().end());
+    out.can_id_prefix = in.can_id_prefix();
     if (in.has_extended())
     {
         out.extended = in.extended();

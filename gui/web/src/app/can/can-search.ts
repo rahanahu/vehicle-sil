@@ -253,7 +253,7 @@ export function buildCanServerQueryPlan(criteria: CanSearchCriteria): CanServerQ
             unsatisfiable = true;
           }
         } else {
-          hasClientOnlyFilter = true;
+          params.can_id_prefix = idRaw;
         }
       } else if (idHex !== null && idHex.length === 8) {
         if (idParsed !== null) {
@@ -262,9 +262,9 @@ export function buildCanServerQueryPlan(criteria: CanSearchCriteria): CanServerQ
           unsatisfiable = true;
         }
       } else {
-        // Format = all / ext で 8 桁未満の入力（例: "123", "0123", "00123"）は
-        // 数値一致と 29-bit 前方一致の両方に当たり得るため、サーバー can_ids は渡さない。
-        hasClientOnlyFilter = true;
+        // Format = all / ext で 8 桁未満の入力（例: "123", "0123", "18FF"）も
+        // C++ バックエンドの can_id_prefix（matchesRawCanId と同一 3 規則）へプッシュダウンする。
+        params.can_id_prefix = idRaw;
       }
     }
 
@@ -410,8 +410,33 @@ export function filterReconstructedJ1939Messages(
 export function findNearestJ1939MessageMatch(
   messages: readonly CanJ1939MessageItem[],
   targetMs: number | null,
+  bounds?: { readonly hasOlder?: boolean; readonly hasNewer?: boolean },
 ): CanJ1939FocusMatch | null {
   if (targetMs === null || !Number.isFinite(targetMs) || messages.length === 0) return null;
+  if (bounds?.hasOlder || bounds?.hasNewer) {
+    let firstAtMs: number | null = null;
+    let lastAtMs: number | null = null;
+    for (const msg of messages) {
+      const at = msg.at_ms;
+      if (Number.isFinite(at)) {
+        firstAtMs = at;
+        break;
+      }
+    }
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const at = messages[i].at_ms;
+      if (Number.isFinite(at)) {
+        lastAtMs = at;
+        break;
+      }
+    }
+    if (bounds.hasOlder && firstAtMs !== null && targetMs < firstAtMs - 1e-9) {
+      return null;
+    }
+    if (bounds.hasNewer && lastAtMs !== null && targetMs > lastAtMs + 1e-9) {
+      return null;
+    }
+  }
   let bestDiff = Number.POSITIVE_INFINITY;
   let primaryIndex = -1;
   const nearestSeqs = new Set<number>();

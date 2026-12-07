@@ -38,8 +38,10 @@ static_assert(sizeof(vsl_can_chunk_meta) == 32, "unexpected vsl_can_chunk_meta l
 static_assert(sizeof(vsl_can_retention) == 96, "unexpected vsl_can_retention layout");
 static_assert(sizeof(vsl_can_frame_record) == 96, "unexpected vsl_can_frame_record layout");
 static_assert(sizeof(vsl_can_latest_entry) == 192, "unexpected vsl_can_latest_entry layout");
-static_assert(sizeof(vsl_can_query_request) == 10 * sizeof(void*) + 64, "unexpected vsl_can_query_request layout");
-static_assert(sizeof(vsl_can_buckets_request) == 10 * sizeof(void*) + 48, "unexpected vsl_can_buckets_request layout");
+static_assert(sizeof(vsl_can_query_request) == aligned_struct_size(11 * sizeof(void*), alignof(int64_t)) + 64,
+              "unexpected vsl_can_query_request layout");
+static_assert(sizeof(vsl_can_buckets_request) == aligned_struct_size(11 * sizeof(void*), alignof(int64_t)) + 48,
+              "unexpected vsl_can_buckets_request layout");
 static_assert(sizeof(vsl_can_bucket) == 40, "unexpected vsl_can_bucket layout");
 static_assert(sizeof(vsl_can_id_stats) == aligned_struct_size(sizeof(void*) + 32, alignof(vsl_can_id_stats)),
               "unexpected vsl_can_id_stats layout");
@@ -266,10 +268,10 @@ void fill_diff_frames(const std::vector<CanDiffFrame>& src, std::vector<std::str
 }
 
 int32_t populate_filter_from_c(const char* const* networks, size_t network_count, const uint32_t* can_ids,
-                               size_t can_id_count, const uint32_t* pgns, size_t pgn_count, const uint8_t* sas,
-                               size_t sa_count, const uint8_t* das, size_t da_count, int32_t da_kind, int8_t extended,
-                               int8_t rtr, int8_t fd, uint8_t has_from_ns, int64_t from_ns, uint8_t has_to_ns,
-                               int64_t to_ns, CanFilter& out_filter)
+                               size_t can_id_count, const char* can_id_prefix, const uint32_t* pgns, size_t pgn_count,
+                               const uint8_t* sas, size_t sa_count, const uint8_t* das, size_t da_count,
+                               int32_t da_kind, int8_t extended, int8_t rtr, int8_t fd, uint8_t has_from_ns,
+                               int64_t from_ns, uint8_t has_to_ns, int64_t to_ns, CanFilter& out_filter)
 {
     if (da_kind != VSL_CAN_DA_KIND_ANY && da_kind != VSL_CAN_DA_KIND_SPECIFIC && da_kind != VSL_CAN_DA_KIND_GLOBAL &&
         da_kind != VSL_CAN_DA_KIND_NONE)
@@ -296,6 +298,10 @@ int32_t populate_filter_from_c(const char* const* networks, size_t network_count
         out_filter.can_networks.emplace_back(networks[i]);
     }
     out_filter.can_ids.assign(can_ids, can_ids + can_id_count);
+    if (can_id_prefix != nullptr)
+    {
+        out_filter.can_id_prefix.assign(can_id_prefix);
+    }
     out_filter.pgns.assign(pgns, pgns + pgn_count);
     out_filter.sas.assign(sas, sas + sa_count);
     out_filter.das.assign(das, das + da_count);
@@ -1104,10 +1110,10 @@ int32_t vsl_can_log_reader_query(const vsl_can_log_reader* reader, const vsl_can
         cpp_req.direction =
             request->direction == VSL_CAN_DIRECTION_BACKWARD ? CanScanDirection::Backward : CanScanDirection::Forward;
         const int32_t flt_status = populate_filter_from_c(
-            request->networks, request->network_count, request->can_ids, request->can_id_count, request->pgns,
-            request->pgn_count, request->sas, request->sa_count, request->das, request->da_count, request->da_kind,
-            request->extended, request->rtr, request->fd, request->has_from_ns, request->from_ns, request->has_to_ns,
-            request->to_ns, cpp_req.filter);
+            request->networks, request->network_count, request->can_ids, request->can_id_count, request->can_id_prefix,
+            request->pgns, request->pgn_count, request->sas, request->sa_count, request->das, request->da_count,
+            request->da_kind, request->extended, request->rtr, request->fd, request->has_from_ns, request->from_ns,
+            request->has_to_ns, request->to_ns, cpp_req.filter);
         if (flt_status != VSL_CAN_LOG_OK)
         {
             return flt_status;
@@ -1213,10 +1219,10 @@ int32_t vsl_can_log_reader_buckets(const vsl_can_log_reader* reader, const vsl_c
     {
         CanBucketsRequest cpp_req{};
         const int32_t flt_status = populate_filter_from_c(
-            request->networks, request->network_count, request->can_ids, request->can_id_count, request->pgns,
-            request->pgn_count, request->sas, request->sa_count, request->das, request->da_count, request->da_kind,
-            request->extended, request->rtr, request->fd, request->has_from_ns, request->from_ns, request->has_to_ns,
-            request->to_ns, cpp_req.filter);
+            request->networks, request->network_count, request->can_ids, request->can_id_count, request->can_id_prefix,
+            request->pgns, request->pgn_count, request->sas, request->sa_count, request->das, request->da_count,
+            request->da_kind, request->extended, request->rtr, request->fd, request->has_from_ns, request->from_ns,
+            request->has_to_ns, request->to_ns, cpp_req.filter);
         if (flt_status != VSL_CAN_LOG_OK)
         {
             return flt_status;

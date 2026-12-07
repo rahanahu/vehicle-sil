@@ -158,6 +158,186 @@
       "source": "時刻へジャンプ",
       "target": "Jump to timestamp"
     },
+    "canExportPanelAria": {
+      "source": "Vector ASC エクスポート",
+      "target": "Vector ASC export"
+    },
+    "canExportTitle": {
+      "source": "ASC エクスポート",
+      "target": "Export ASC"
+    },
+    "canExportScopeFormat": {
+      "source": " Vector ASC (.asc) — Raw CAN ワイヤーフレーム ",
+      "target": " Vector ASC (.asc) — raw CAN wire frames "
+    },
+    "canExportScopeRunLabel": {
+      "source": "実行:",
+      "target": "Run:"
+    },
+    "canExportCloseBtn": {
+      "source": " 閉じる ",
+      "target": " Close "
+    },
+    "canExportJ1939Note": {
+      "source": " ASC エクスポートは Raw CAN ワイヤーフレーム（TP.CM / TP.DT を含む）を出力します。複数フレーム転送（BAM / RTS/CTS）が壊れないよう、J1939 の PGN / Src / Dest / データ検索条件は適用されません（バスと時刻範囲のみ反映されます）。 ",
+      "target": " ASC exports raw CAN wire frames (including TP.CM / TP.DT). J1939 PGN / Src / Dest / data filters are not applied so multi-frame transfers (BAM / RTS/CTS) remain intact; only Bus and Time range filters apply. "
+    },
+    "canExportRawNote": {
+      "source": " エクスポートにはこのパネルで指定したバスと時刻範囲のみが適用されます（CAN ID・形式・データ検索フィルターは反映されません）。 ",
+      "target": " Export uses only the Bus and Time range selected in this panel (CAN ID, format, and data search filters are not applied). "
+    },
+    "canExportBusLabel": {
+      "source": "バス",
+      "target": "Bus"
+    },
+    "canExportAllBuses": {
+      "source": " すべてのバス ",
+      "target": " All buses "
+    },
+    "canExportFromMsLabel": {
+      "source": "開始 (ms)",
+      "target": "From (ms)"
+    },
+    "canExportFromMsPlaceholder": {
+      "source": "先頭から",
+      "target": "Start"
+    },
+    "canExportToMsLabel": {
+      "source": "終了 (ms)",
+      "target": "To (ms)"
+    },
+    "canExportToMsPlaceholder": {
+      "source": "末尾まで",
+      "target": "End"
+    },
+    "canExportUseVisibleBtn": {
+      "source": " 表示範囲を使用 ",
+      "target": " Use visible window "
+    },
+    "canExportResetRangeBtn": {
+      "source": " 全範囲にリセット ",
+      "target": " Reset to full "
+    },
+    "canExportSyncBusBtn": {
+      "source": " 現在のバスを反映 ",
+      "target": " Sync current bus "
+    },
+    "canExportOnUnsupportedLabel": {
+      "source": "非対応フレーム",
+      "target": "Unsupported frames"
+    },
+    "canExportOnUnsupportedError": {
+      "source": " エラーで中止 (error) ",
+      "target": " Fail with error (error) "
+    },
+    "canExportOnUnsupportedSkip": {
+      "source": " スキップして集計 (skip) ",
+      "target": " Skip and count (skip) "
+    },
+    "canExportRunningBtn": {
+      "source": "エクスポート中…",
+      "target": "Exporting…"
+    },
+    "canExportSubmitBtn": {
+      "source": "ASC をダウンロード",
+      "target": "Export .asc"
+    },
+    "canExportDownloadAgain": {
+      "source": " .asc を再ダウンロード ",
+      "target": " Download .asc again "
+    },
+    "canExportExecTitle": {
+      "source": "実行サマリー",
+      "target": "Execution"
+    },
+    "canExportWrittenLabel": {
+      "source": "出力フレーム",
+      "target": "Written frames"
+    },
+    "canExportMatchedLabel": {
+      "source": "一致フレーム",
+      "target": "Matched frames"
+    },
+    "canExportSkippedLabel": {
+      "source": "スキップ",
+      "target": "Skipped"
+    },
+    "canExportTimeSpanLabel": {
+      "source": "時刻範囲",
+      "target": "Time span"
+    },
+    "canExportChannelMapLabel": {
+      "source": "チャネル対応:",
+      "target": "Channel map:"
+    },
+    "canExportGapsTitle": {
+      "source": "ソース記録の欠落",
+      "target": "Source gaps"
+    },
+    "canExportGapsOk": {
+      "source": " 欠落なし ",
+      "target": " No gaps "
+    },
+    "canExportGapsWarn": {
+      "source": " 欠落の可能性あり ",
+      "target": " May have gaps "
+    },
+    "canExportGapEvicted": {
+      "source": " 指定範囲の一部はリングバッファから押し出されています（記録全体の押し出し: {$INTERPOLATION} 件）。 ",
+      "target": " Part of the requested range was evicted from the ring buffer (recording total dropped: {$INTERPOLATION}). "
+    },
+    "canExportGapUncleanClose": {
+      "source": " .canlog が正常終了フッターなしで閉じられたため、末尾フレームが欠落している可能性があります。 ",
+      "target": " The .canlog closed without a clean footer; trailing frames may be missing. "
+    },
+    "canExportGapUntimed": {
+      "source": " 対象バスで仮想時刻なしのフレーム {$INTERPOLATION} 件が除外されています。 ",
+      "target": " {$INTERPOLATION} untimed frame(s) were dropped on the selected bus(es). "
+    },
+    "canExportGapsCleanNote": {
+      "source": " 指定範囲にリング押し出しや未計測欠落は検出されませんでした。 ",
+      "target": " No ring eviction or untimed drops were detected for this scope. "
+    },
+    "canExportConvTitle": {
+      "source": "形式変換の忠実度",
+      "target": "Conversion fidelity"
+    },
+    "canExportConvOk": {
+      "source": " 値・フレーム損失なし ",
+      "target": " No value/frame loss "
+    },
+    "canExportConvWarn": {
+      "source": " 変換ロスあり ",
+      "target": " Conversion loss "
+    },
+    "canExportSkippedReasonPrefix": {
+      "source": "スキップ",
+      "target": "Skipped"
+    },
+    "canExportConvCleanNote": {
+      "source": " フレームのスキップや値の丸め・切り捨てはありません。 ",
+      "target": " No frames were skipped and no values were rounded or truncated. "
+    },
+    "canExportOmittedFieldsLabel": {
+      "source": "ASC 未保持項目:",
+      "target": "Omitted source fields:"
+    },
+    "canExportAssumedDefaultsLabel": {
+      "source": "ASC 既定補完:",
+      "target": "Assumed target defaults:"
+    },
+    "canExportInvalidFromMs": {
+      "source": "開始時刻 (ms) には有限な数値を入力してください。",
+      "target": "Enter a finite number for From (ms)."
+    },
+    "canExportInvalidToMs": {
+      "source": "終了時刻 (ms) には有限な数値を入力してください。",
+      "target": "Enter a finite number for To (ms)."
+    },
+    "canExportRangeInverted": {
+      "source": "開始時刻 (ms) は終了時刻 (ms) 以下にしてください。",
+      "target": "From (ms) must be less than or equal to To (ms)."
+    },
     "canFaultChipsAria": {
       "source": "注入された通信障害へ移動",
       "target": "Jump to injected communication faults"
@@ -670,6 +850,10 @@
       "source": "シグナル定義",
       "target": "Signal definitions"
     },
+    "canExportToggleBtn": {
+      "source": " ASC エクスポート ",
+      "target": " Export ASC "
+    },
     "1237130941256030675": {
       "source": " ライブへ戻る ",
       "target": " Back to live "
@@ -769,6 +953,14 @@
     "2739200716869913821": {
       "source": " CAN 記録は有効でしたが、記録された CAN フレームは 0 件です。 ",
       "target": " CAN recording was enabled, but 0 CAN frames were recorded. "
+    },
+    "canBannerLocalSidecarEmpty": {
+      "source": " このタイムラインには隣接する {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} ファイルに {$INTERPOLATION} 件の CAN フレームが記録されていますが、ブラウザの単体ファイル選択では {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} サイドカーを読み込めません。サーバー上の録画リプレイ、または CLI （{$START_TAG_CODE}vehicle_sil_control timeline can{$CLOSE_TAG_CODE}）を使用してください。 ",
+      "target": " This timeline records {$INTERPOLATION} CAN frames in its sibling {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} file, but single-file browser open cannot read the {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} sidecar. Open a server-hosted replay or use the CLI ({$START_TAG_CODE}vehicle_sil_control timeline can{$CLOSE_TAG_CODE}). "
+    },
+    "canBannerLocalSidecarPartial": {
+      "source": " このタイムラインの全 {$INTERPOLATION} 件の CAN フレームは隣接する {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} ファイルに保存されています。ブラウザの単体ファイル選択では {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} サイドカーを読み込めないため、インライン収録分の {$INTERPOLATION_1} 件のみを表示しています。 ",
+      "target": " All {$INTERPOLATION} CAN frames for this timeline are stored in its sibling {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} file. Because single-file browser open cannot read the {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} sidecar, only {$INTERPOLATION_1} inline preview frames are shown. "
     },
     "5552030229163557295": {
       "source": " 表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU が受信・処理したことを示すものではありません。 ",
@@ -1006,6 +1198,14 @@
       "source": " 最新 {$INTERPOLATION} 件に戻す ",
       "target": " Back to latest {$INTERPOLATION} "
     },
+    "canRawQueryError": {
+      "source": "CAN フレームの取得に失敗しました: {$INTERPOLATION}",
+      "target": "Failed to load CAN frames: {$INTERPOLATION}"
+    },
+    "5105602906877803279": {
+      "source": " 再試行 ",
+      "target": " Retry "
+    },
     "33301631651539757": {
       "source": " 記録全体の ID 別最新値を集計しています… ",
       "target": " Aggregating latest values by ID across the recording… "
@@ -1013,10 +1213,6 @@
     "7819029878575043230": {
       "source": "ID 別最新値の取得に失敗しました: {$INTERPOLATION}",
       "target": "Failed to load latest values by ID: {$INTERPOLATION}"
-    },
-    "5105602906877803279": {
-      "source": " 再試行 ",
-      "target": " Retry "
     },
     "canJ1939Error": {
       "source": "J1939 メッセージの取得に失敗しました: {$INTERPOLATION}",
@@ -1105,6 +1301,22 @@
     "3736179730542200223": {
       "source": "タイムラインファイルの構造が不正です（{$field}）。",
       "target": "Invalid timeline file structure ({$field})."
+    },
+    "canExportDisabledExternal": {
+      "source": "外部 CAN モニター接続には .canlog 記録がないためエクスポートできません。",
+      "target": "External CAN monitor sessions have no .canlog recording to export."
+    },
+    "canExportDisabledInline": {
+      "source": "インラインまたはローカルのタイムラインには .canlog サイドカーがないためエクスポートできません。",
+      "target": "Inline or local timelines have no server .canlog sidecar to export."
+    },
+    "canExportDisabledLive": {
+      "source": "実行を停止すると保存済み .canlog から ASC エクスポートできます。",
+      "target": "Stop the run to export ASC from the saved .canlog recording."
+    },
+    "canExportDisabledNoCanLog": {
+      "source": "保存済み .canlog 記録がある終了済み実行またはサーバーリプレイでのみエクスポートできます。",
+      "target": "ASC export requires a completed run or server replay with a saved .canlog recording."
     },
     "1774519206660698041": {
       "source": "外部 SIL Kit レジストリへの接続に失敗しました。",
@@ -3753,206 +3965,6 @@
     "7912602377845951306": {
       "source": "未使用",
       "target": "Not in use"
-    },
-    "canExportToggleBtn": {
-      "source": " ASC エクスポート ",
-      "target": " Export ASC "
-    },
-    "canExportDisabledExternal": {
-      "source": "外部 CAN モニター接続には .canlog 記録がないためエクスポートできません。",
-      "target": "External CAN monitor sessions have no .canlog recording to export."
-    },
-    "canExportDisabledInline": {
-      "source": "インラインまたはローカルのタイムラインには .canlog サイドカーがないためエクスポートできません。",
-      "target": "Inline or local timelines have no server .canlog sidecar to export."
-    },
-    "canExportDisabledLive": {
-      "source": "実行を停止すると保存済み .canlog から ASC エクスポートできます。",
-      "target": "Stop the run to export ASC from the saved .canlog recording."
-    },
-    "canExportDisabledNoCanLog": {
-      "source": "保存済み .canlog 記録がある終了済み実行またはサーバーリプレイでのみエクスポートできます。",
-      "target": "ASC export requires a completed run or server replay with a saved .canlog recording."
-    },
-    "canExportPanelAria": {
-      "source": "Vector ASC エクスポート",
-      "target": "Vector ASC export"
-    },
-    "canExportTitle": {
-      "source": "ASC エクスポート",
-      "target": "Export ASC"
-    },
-    "canExportScopeFormat": {
-      "source": " Vector ASC (.asc) — Raw CAN ワイヤーフレーム ",
-      "target": " Vector ASC (.asc) — raw CAN wire frames "
-    },
-    "canExportScopeRunLabel": {
-      "source": "実行:",
-      "target": "Run:"
-    },
-    "canExportCloseBtn": {
-      "source": " 閉じる ",
-      "target": " Close "
-    },
-    "canExportJ1939Note": {
-      "source": " ASC エクスポートは Raw CAN ワイヤーフレーム（TP.CM / TP.DT を含む）を出力します。複数フレーム転送（BAM / RTS/CTS）が壊れないよう、J1939 の PGN / Src / Dest / データ検索条件は適用されません（バスと時刻範囲のみ反映されます）。 ",
-      "target": " ASC exports raw CAN wire frames (including TP.CM / TP.DT). J1939 PGN / Src / Dest / data filters are not applied so multi-frame transfers (BAM / RTS/CTS) remain intact; only Bus and Time range filters apply. "
-    },
-    "canExportRawNote": {
-      "source": " エクスポートにはこのパネルで指定したバスと時刻範囲のみが適用されます（CAN ID・形式・データ検索フィルターは反映されません）。 ",
-      "target": " Export uses only the Bus and Time range selected in this panel (CAN ID, format, and data search filters are not applied). "
-    },
-    "canExportBusLabel": {
-      "source": "バス",
-      "target": "Bus"
-    },
-    "canExportAllBuses": {
-      "source": " すべてのバス ",
-      "target": " All buses "
-    },
-    "canExportFromMsLabel": {
-      "source": "開始 (ms)",
-      "target": "From (ms)"
-    },
-    "canExportFromMsPlaceholder": {
-      "source": "先頭から",
-      "target": "Start"
-    },
-    "canExportToMsLabel": {
-      "source": "終了 (ms)",
-      "target": "To (ms)"
-    },
-    "canExportToMsPlaceholder": {
-      "source": "末尾まで",
-      "target": "End"
-    },
-    "canExportUseVisibleBtn": {
-      "source": " 表示範囲を使用 ",
-      "target": " Use visible window "
-    },
-    "canExportResetRangeBtn": {
-      "source": " 全範囲にリセット ",
-      "target": " Reset to full "
-    },
-    "canExportSyncBusBtn": {
-      "source": " 現在のバスを反映 ",
-      "target": " Sync current bus "
-    },
-    "canExportOnUnsupportedLabel": {
-      "source": "非対応フレーム",
-      "target": "Unsupported frames"
-    },
-    "canExportOnUnsupportedError": {
-      "source": " エラーで中止 (error) ",
-      "target": " Fail with error (error) "
-    },
-    "canExportOnUnsupportedSkip": {
-      "source": " スキップして集計 (skip) ",
-      "target": " Skip and count (skip) "
-    },
-    "canExportRunningBtn": {
-      "source": "エクスポート中…",
-      "target": "Exporting…"
-    },
-    "canExportSubmitBtn": {
-      "source": "ASC をダウンロード",
-      "target": "Export .asc"
-    },
-    "canExportDownloadAgain": {
-      "source": " .asc を再ダウンロード ",
-      "target": " Download .asc again "
-    },
-    "canExportExecTitle": {
-      "source": "実行サマリー",
-      "target": "Execution"
-    },
-    "canExportWrittenLabel": {
-      "source": "出力フレーム",
-      "target": "Written frames"
-    },
-    "canExportMatchedLabel": {
-      "source": "一致フレーム",
-      "target": "Matched frames"
-    },
-    "canExportSkippedLabel": {
-      "source": "スキップ",
-      "target": "Skipped"
-    },
-    "canExportTimeSpanLabel": {
-      "source": "時刻範囲",
-      "target": "Time span"
-    },
-    "canExportChannelMapLabel": {
-      "source": "チャネル対応:",
-      "target": "Channel map:"
-    },
-    "canExportGapsTitle": {
-      "source": "ソース記録の欠落",
-      "target": "Source gaps"
-    },
-    "canExportGapsOk": {
-      "source": " 欠落なし ",
-      "target": " No gaps "
-    },
-    "canExportGapsWarn": {
-      "source": " 欠落の可能性あり ",
-      "target": " May have gaps "
-    },
-    "canExportGapEvicted": {
-      "source": " 指定範囲の一部はリングバッファから押し出されています（記録全体の押し出し: {$INTERPOLATION} 件）。 ",
-      "target": " Part of the requested range was evicted from the ring buffer (recording total dropped: {$INTERPOLATION}). "
-    },
-    "canExportGapUncleanClose": {
-      "source": " .canlog が正常終了フッターなしで閉じられたため、末尾フレームが欠落している可能性があります。 ",
-      "target": " The .canlog closed without a clean footer; trailing frames may be missing. "
-    },
-    "canExportGapUntimed": {
-      "source": " 対象バスで仮想時刻なしのフレーム {$INTERPOLATION} 件が除外されています。 ",
-      "target": " {$INTERPOLATION} untimed frame(s) were dropped on the selected bus(es). "
-    },
-    "canExportGapsCleanNote": {
-      "source": " 指定範囲にリング押し出しや未計測欠落は検出されませんでした。 ",
-      "target": " No ring eviction or untimed drops were detected for this scope. "
-    },
-    "canExportConvTitle": {
-      "source": "形式変換の忠実度",
-      "target": "Conversion fidelity"
-    },
-    "canExportConvOk": {
-      "source": " 値・フレーム損失なし ",
-      "target": " No value/frame loss "
-    },
-    "canExportConvWarn": {
-      "source": " 変換ロスあり ",
-      "target": " Conversion loss "
-    },
-    "canExportSkippedReasonPrefix": {
-      "source": "スキップ",
-      "target": "Skipped"
-    },
-    "canExportConvCleanNote": {
-      "source": " フレームのスキップや値の丸め・切り捨てはありません。 ",
-      "target": " No frames were skipped and no values were rounded or truncated. "
-    },
-    "canExportOmittedFieldsLabel": {
-      "source": "ASC 未保持項目:",
-      "target": "Omitted source fields:"
-    },
-    "canExportAssumedDefaultsLabel": {
-      "source": "ASC 既定補完:",
-      "target": "Assumed target defaults:"
-    },
-    "canExportInvalidFromMs": {
-      "source": "開始時刻 (ms) には有限な数値を入力してください。",
-      "target": "Enter a finite number for From (ms)."
-    },
-    "canExportInvalidToMs": {
-      "source": "終了時刻 (ms) には有限な数値を入力してください。",
-      "target": "Enter a finite number for To (ms)."
-    },
-    "canExportRangeInverted": {
-      "source": "開始時刻 (ms) は終了時刻 (ms) 以下にしてください。",
-      "target": "From (ms) must be less than or equal to To (ms)."
     }
   }
 }

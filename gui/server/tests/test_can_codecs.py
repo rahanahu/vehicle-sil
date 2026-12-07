@@ -511,6 +511,7 @@ def test_can_trace_deduplicated_query_parsers_preserve_semantics(tmp_path: Path)
     assert parsed == {
         "networks": ["CAN1", "CAN2"],
         "can_ids": [0x100, 257],
+        "can_id_prefix": None,
         "extended": True,
         "rtr": False,
         "fd": False,

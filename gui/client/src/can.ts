@@ -792,6 +792,15 @@ export class CanFeed implements ClientCan {
     for (const tuple of message.frames) {
       const [seq, atMs, batchNetIdx, id, flags, dlc, dataHex] = tuple;
       if (seq <= this.latestSeq) continue;
+      if (this.latestSeq > 0 && seq > this.latestSeq + 1) {
+        // Never stitch across a sequence gap with a fabricated deltaMs or retain pre-gap
+        // frames that would pin `Load earlier` (`before_seq`) before the missing range.
+        if (this.ring.length > 0) {
+          this.clientEvicted += this.ring.length;
+          this.ring.clear();
+        }
+        this.lastTimedAtMs = null;
+      }
       this.latestSeq = seq;
       const finiteAtMs = atMs !== null && Number.isFinite(atMs) ? atMs : null;
       const deltaMs =
@@ -820,6 +829,12 @@ export class CanFeed implements ClientCan {
     }
 
     if (message.frames.length === 0 && !message.has_more && message.latest_seq > this.latestSeq) {
+      if (this.latestSeq > 0 && this.ring.length > 0) {
+        this.clientEvicted += this.ring.length;
+        this.ring.clear();
+        this.ringSnapshot = EMPTY_FRAMES_GETTER;
+      }
+      this.lastTimedAtMs = null;
       this.latestSeq = message.latest_seq;
       changed = true;
     }

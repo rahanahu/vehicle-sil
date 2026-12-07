@@ -15,6 +15,7 @@ from itertools import islice
 from typing import Any, Literal
 
 from pydantic import ValidationError
+from vehicle_sil_control.can_log import match_can_id_prefix
 from vehicle_sil_control.timeline import decode_j1939_id
 
 from .contracts import WatchCanPayload, format_validation_error
@@ -412,11 +413,16 @@ class CanTraceStore:
                 has_more=False,
             )
         if not self._frames:
+            evicted_gap = (
+                self._latest_seq - after_seq
+                if (after_seq > 0 and after_seq < self._latest_seq)
+                else 0
+            )
             return CanReadResult(
                 networks=list(self._networks),
                 frames=[],
                 dropped=dropped,
-                client_dropped=0,
+                client_dropped=evicted_gap,
                 cursor=self._latest_seq,
                 kept_frames=0,
                 oldest_seq=None,
@@ -431,11 +437,12 @@ class CanTraceStore:
 
         if effective_start < oldest:
             kept_count = kept_frames
+            evicted_gap = (oldest - 1 - after_seq) if (after_seq > 0 and after_seq + 1 < oldest) else 0
             skip_count = (kept_count - backlog_cap) if (backlog_cap > 0 and kept_count > backlog_cap) else 0
             frames = [pair[0] for pair in islice(self._frames.values(), skip_count, skip_count + limit)]
             has_more = (skip_count + len(frames)) < kept_count
             cursor = frames[-1][0] if (has_more and frames) else self._latest_seq
-            client_dropped = skip_count
+            client_dropped = evicted_gap + skip_count
         elif (backlog_cap <= 0 or span <= backlog_cap) and span <= kept_frames:
             frames = []
             cursor = effective_start
@@ -578,6 +585,7 @@ class CanTraceStore:
         *,
         net_set: set[str] | None,
         id_set: set[int] | None,
+        can_id_prefix: str | None,
         extended: bool | None,
         rtr: bool | None,
         fd: bool | None,
@@ -612,6 +620,8 @@ class CanTraceStore:
             return False
         if id_set is not None and can_id not in id_set:
             return False
+        if can_id_prefix is not None and not match_can_id_prefix(can_id, is_ext, can_id_prefix):
+            return False
         if pgn_set is not None or sa_set is not None or da_set is not None or da_kind is not None:
             if not is_ext:
                 return False
@@ -631,6 +641,7 @@ class CanTraceStore:
         *,
         networks: Sequence[str] | None = None,
         can_ids: Sequence[int] | None = None,
+        can_id_prefix: str | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
@@ -732,6 +743,7 @@ class CanTraceStore:
                     entry,
                     net_set=net_set,
                     id_set=id_set,
+                    can_id_prefix=can_id_prefix,
                     extended=extended,
                     rtr=rtr,
                     fd=fd,
@@ -760,6 +772,7 @@ class CanTraceStore:
                     entry,
                     net_set=net_set,
                     id_set=id_set,
+                    can_id_prefix=can_id_prefix,
                     extended=extended,
                     rtr=rtr,
                     fd=fd,
@@ -796,6 +809,7 @@ class CanTraceStore:
         *,
         networks: Sequence[str] | None = None,
         can_ids: Sequence[int] | None = None,
+        can_id_prefix: str | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
@@ -856,6 +870,7 @@ class CanTraceStore:
                 entry,
                 net_set=net_set,
                 id_set=id_set,
+                can_id_prefix=can_id_prefix,
                 extended=extended,
                 rtr=rtr,
                 fd=fd,
@@ -1127,6 +1142,13 @@ def parse_can_query_params(
     """Parses and validates query parameters for `GET /api/runs/{run_id}/can/{frames,buckets}`."""
     common = _parse_common_can_filters(query)
     can_ids = _parse_optional_int_list(query, "can_id", min_val=0, max_val=0x1FFFFFFF, allow_hex=True)
+    can_id_prefix_raw = _query_getone(query, "can_id_prefix")
+    can_id_prefix: str | None = None
+    if can_id_prefix_raw is not None:
+        if len(can_id_prefix_raw) > 64 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in can_id_prefix_raw):
+            raise ValueError("can_id_prefix must be a printable string of at most 64 characters")
+        stripped_prefix = can_id_prefix_raw.strip()
+        can_id_prefix = stripped_prefix if stripped_prefix else None
 
     ext_s = _query_getone(query, "extended")
     extended = _parse_bool_param(ext_s, "extended") if ext_s is not None else None
@@ -1140,6 +1162,7 @@ def parse_can_query_params(
     params: dict[str, Any] = {
         "networks": common["networks"],
         "can_ids": can_ids,
+        "can_id_prefix": can_id_prefix,
         "extended": extended,
         "rtr": rtr,
         "fd": fd,

@@ -181,12 +181,22 @@ describe('can-search', () => {
         unsatisfiable: false,
       });
       expect(buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: '12' }))).toEqual({
-        params: { extended: false },
-        hasClientOnlyFilter: true,
+        params: { extended: false, can_id_prefix: '12' },
+        hasClientOnlyFilter: false,
         unsatisfiable: false,
       });
       expect(buildCanServerQueryPlan(baseCriteria({ canId: '0123' }))).toEqual({
-        params: {},
+        params: { can_id_prefix: '0123' },
+        hasClientOnlyFilter: false,
+        unsatisfiable: false,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ format: 'ext', canId: '18FF' }))).toEqual({
+        params: { extended: true, can_id_prefix: '18FF' },
+        hasClientOnlyFilter: false,
+        unsatisfiable: false,
+      });
+      expect(buildCanServerQueryPlan(baseCriteria({ canId: '123', data: 'AA' }))).toEqual({
+        params: { can_id_prefix: '123' },
         hasClientOnlyFilter: true,
         unsatisfiable: false,
       });
@@ -394,6 +404,28 @@ describe('can-search', () => {
       const match = findNearestJ1939MessageMatch(messages, 11.5);
       expect(match?.primaryIndex).toBe(1);
       expect([...(match?.nearestSeqs ?? [])]).toEqual([11, 12]);
+
+      // Off-window bounds guard (F-3): suppress false nearest highlight when focusAtMs is outside loaded window
+      expect(
+        findNearestJ1939MessageMatch(messages, 1, { hasOlder: true, hasNewer: false }),
+      ).toBeNull();
+      expect(
+        findNearestJ1939MessageMatch(messages, 50, { hasOlder: false, hasNewer: true }),
+      ).toBeNull();
+      // Control: when no older/newer page exists beyond that edge, edge row IS genuinely nearest
+      expect(
+        findNearestJ1939MessageMatch(messages, 1, { hasOlder: false, hasNewer: true })
+          ?.primaryIndex,
+      ).toBe(0);
+      expect(
+        findNearestJ1939MessageMatch(messages, 50, { hasOlder: true, hasNewer: false })
+          ?.primaryIndex,
+      ).toBe(3);
+      // Inside window: always matches regardless of hasOlder/hasNewer
+      expect(
+        findNearestJ1939MessageMatch(messages, 11.5, { hasOlder: true, hasNewer: true })
+          ?.primaryIndex,
+      ).toBe(1);
     });
   });
 });
