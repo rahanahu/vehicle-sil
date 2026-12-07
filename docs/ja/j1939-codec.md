@@ -95,7 +95,7 @@ messages:
 
 | キー | 意味 |
 |---|---|
-| `vehicle_sil_codec` | 必須の形式バージョンヘッダー: 整数 `1`（`j1939_codegen.py`、`vehicle_sil_control`、GUI `/api/can-codecs`、[schema/codec.schema.json](../../schema/codec.schema.json) で必須）。無印の旧ファイルは `python3 tools/yaml_migrate_check.py` を案内して拒否 |
+| `vehicle_sil_codec` | 必須の形式バージョンヘッダー: 整数 `1`（`j1939_codegen.py`、`vehicle_sil_control`、GUI `/api/can-codecs`、[schema/codec.schema.json](../../schema/codec.schema.json) で必須）。無印の旧ファイルは `python3 -m vehicle_sil_control migrate-check` を案内して拒否 |
 | `namespace` | 生成する型の名前空間（`vehicle_sil_add_j1939_codec()` / `j1939_codegen.py` では必須。デコード専用ファイルでは省略可 — `null` ではなくキーごと省略） |
 | `messages` | メッセージの並び |
 | `indicators` | 全体の既定の、特別な値のプロファイル |

@@ -267,7 +267,7 @@ class Errors(Checks):
 
     def test_format_version_nulls_and_exact_decimal_min(self):
         # Missing, float, string, or unsupported vehicle_sil_codec header is rejected with migration hint.
-        self.assertError("namespace: n\nmessages: []\n", "yaml-format-version", "yaml_migrate_check.py")
+        self.assertError("namespace: n\nmessages: []\n", "yaml-format-version", "vehicle_sil_control migrate-check")
         self.assertError("vehicle_sil_codec: 1.0\nnamespace: n\nmessages: []\n", "yaml-format-version")
         self.assertError('vehicle_sil_codec: "1"\nnamespace: n\nmessages: []\n', "yaml-format-version")
         self.assertError("vehicle_sil_codec: 2\nnamespace: n\nmessages: []\n", "yaml-format-version")

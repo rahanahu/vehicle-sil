@@ -15,7 +15,7 @@
 
 ## 形式の識別子とバージョン
 
-所有するすべての YAML ファイルは、ルートに形式バージョンを引用符なしの厳密な整数で記述する必要があります（`1.0`、`"1"`、`true` は、`simulation` / `scenario` / `scenario_template` では `format-version`、`dashboard` / `project` / `codec` では `yaml-format-version` で拒否されます）。旧版ヘッダーや無印の Codec YAML は、`tools/yaml_migrate_check.py` による確認を案内してエラーになります。
+所有するすべての YAML ファイルは、ルートに形式バージョンを引用符なしの厳密な整数で記述する必要があります（`1.0`、`"1"`、`true` は、`simulation` / `scenario` / `scenario_template` では `format-version`、`dashboard` / `project` / `codec` では `yaml-format-version` で拒否されます）。旧版ヘッダーや無印の Codec YAML は、`python3 -m vehicle_sil_control migrate-check` による確認を案内してエラーになります。
 
 | 所有 YAML ファイル | 必須ルートヘッダー | スキーマ | リファレンス |
 |---|---|---|---|
@@ -109,8 +109,17 @@ messages:
 旧版 YAML の形式バージョンを上げる前に、読み取り専用の移行検査ツールを実行してください。
 
 ```sh
-python3 tools/yaml_migrate_check.py <file-or-dir>...
-python3 tools/yaml_migrate_check.py --json <file-or-dir>...
+python3 -m vehicle_sil_control migrate-check <file-or-dir>...
+python3 -m vehicle_sil_control migrate-check --json <file-or-dir>...
 ```
 
-このツールは参照先のテンプレートや `vehicle-sil.yaml` のリンク先もたどり、旧ツールごとの解釈と共通 YAML 1.2 Core 契約を比較して、優先順（旧新両方で成功するが意味が変わる `both_ok_diff`、新契約エラー `new_error`、版ヘッダー更新 `version_header`、未検証 `unverified_legacy`）に報告します。ファイルを自動で書き換えることはありません。
+この検査ツールは `vehicle_sil_control`（ビルド済みツールアーカイブの `<tools>/python` を含む）に同梱されており、実行には PyYAML が必要です（`-S` は不可）。PyYAML が入っていない環境でビルド済みツールアーカイブから実行する場合は、`uv` と同梱の `requirements.txt`（または `--with pyyaml`）を使って実行してください。
+
+```sh
+PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt \
+  python -P -m vehicle_sil_control migrate-check <file-or-dir>...
+```
+
+`vehicle-sil` のソースリポジトリではラッパーの `python3 tools/yaml_migrate_check.py <file-or-dir>...` も利用できます。
+
+このツールは参照先のテンプレート・Codec（`networks[].codecs`、`codecs[].file`）・`vehicle-sil.yaml` のリンク先もたどり、旧ツールごとの解釈と共通 YAML 1.2 Core 契約を比較して、優先順（旧新両方で成功するが意味が変わる `both_ok_diff`、新契約エラー `new_error`、版ヘッダー更新 `version_header`、未検証 `unverified_legacy`）に報告します。ファイルを自動で書き換えることはありません。

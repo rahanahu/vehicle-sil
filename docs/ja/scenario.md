@@ -145,7 +145,7 @@ steps:
 
 ## ファイルの形式
 
-共通の YAML 1.2 Core 入力契約（[yaml-input-contract.md](yaml-input-contract.md)）に従う YAML（または `.json` ファイルでは JSON）です。設定ファイルとは別のファイルにします。旧版シナリオの形式バージョンを上げる前に、`python3 tools/yaml_migrate_check.py <file>` で差分を確認してください。
+共通の YAML 1.2 Core 入力契約（[yaml-input-contract.md](yaml-input-contract.md)）に従う YAML（または `.json` ファイルでは JSON）です。設定ファイルとは別のファイルにします。旧版シナリオの形式バージョンを上げる前に、`python3 -m vehicle_sil_control migrate-check <file>` で差分を確認してください。
 
 形式の広げ方は次のとおりです。
 
@@ -1106,7 +1106,7 @@ steps:
 ```
 
 - **見た目と意味の区別**: 実行前のパラメーターは常に `${name}` と書きます（`.` は含まず、実行前に `params`、`cases.<名前>.params`、`--param`、またはテンプレートの `parameters` から解決します）。一方、実行中に変わる ECU 信号は常に `<participant>.<変数>` と書きます（`.` で participant と変数名を区切り、`${...}` では囲みません）。
-- **互換性と移行**: 形式 `1` の YAML シナリオとテンプレートは拒否されるため、`python3 tools/yaml_migrate_check.py <file>` で確認してから `vehicle_sil_scenario: 2` / `vehicle_sil_scenario_template: 2` へ更新してください。GUI で保存したファイルは 2 番目以降の手順が相対時間の `after_ms` で出力される（先頭コメントに `expect`/`wait_until` の例もある）ため、どの手順の間にも `scenario-time` を起こさずに `expect`/`wait_until` を差し込め、繰り返す手順を `vehicle_sil_scenario_template: 2` と `cases:` へ切り出すときも手順の構文を変える必要はありません。
+- **互換性と移行**: 形式 `1` の YAML シナリオとテンプレートは拒否されるため、`python3 -m vehicle_sil_control migrate-check <file>` で確認してから `vehicle_sil_scenario: 2` / `vehicle_sil_scenario_template: 2` へ更新してください。GUI で保存したファイルは 2 番目以降の手順が相対時間の `after_ms` で出力される（先頭コメントに `expect`/`wait_until` の例もある）ため、どの手順の間にも `scenario-time` を起こさずに `expect`/`wait_until` を差し込め、繰り返す手順を `vehicle_sil_scenario_template: 2` と `cases:` へ切り出すときも手順の構文を変える必要はありません。
 - **黙って別解釈しないための保護**:
   - `vehicle_sil_scenario_template: 2` のファイルを直接 `--scenario` に渡すと、空または部分的なシナリオとして実行せず `not-a-scenario` でエラーになります。
   - `cases:` を持つシナリオで `--case <名前>` を付けずに `check` や `run` を呼ぶと、既定ケースを黙って選ばず利用可能なケース一覧を出して終了コード `4`（`usage`）で止まります（`test` は全 `(variant, scenario, case)` の組合せを展開し、`--case` で絞り込めます）。

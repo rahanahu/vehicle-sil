@@ -355,6 +355,413 @@ class TestYamlMigrateCheck(unittest.TestCase):
                 # Legacy fits_double also rejected non-finite / underflowing scales; no crash or false diff.
                 self.assertFalse(any(f.path == "messages[0].signals[0].scale" for f in findings), findings)
 
+    def test_n2_compose_all_failure_retains_unverified_legacy_and_exits_nonzero(self) -> None:
+        same_line_doc = (
+            "--- vehicle_sil_simulation: 2\n"
+            "networks:\n"
+            "  - name: CAN1\n"
+            "    kind: can\n"
+            "participants:\n"
+            "  - name: ECU\n"
+            "    command: [/usr/bin/true]\n"
+            "    describe: false\n"
+        )
+        codec_pct = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "messages:\n"
+            "  - name: Status\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - name: load\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            "        unit: %\n"
+        )
+        legacy_codec_pct = codec_pct.replace("vehicle_sil_codec: 1\n", "")
+        broken_unowned = "@foo: bar\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_sim = root / "sim.yaml"
+            p_sim.write_text(same_line_doc, encoding="utf-8")
+            p_codec = root / "bus.yaml"
+            p_codec.write_text(codec_pct, encoding="utf-8")
+            p_legacy_codec = root / "legacy_bus.yaml"
+            p_legacy_codec.write_text(legacy_codec_pct, encoding="utf-8")
+            p_broken = root / "broken.yaml"
+            p_broken.write_text(broken_unowned, encoding="utf-8")
+
+            # Explicit files must never be dropped and must exit 1.
+            for p, exp_kind in (
+                (p_sim, "simulation"),
+                (p_codec, "codec"),
+                (p_legacy_codec, "codec"),
+                (p_broken, "unknown"),
+            ):
+                with self.subTest(explicit=p.name):
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf):
+                        rc = ymc.main([str(p), "--json"])
+                    self.assertEqual(rc, 1, buf.getvalue())
+                    payload = json.loads(buf.getvalue())
+                    self.assertEqual(len(payload["checked_files"]), 1)
+                    self.assertTrue(
+                        any(f["category"] == "unverified_legacy" and f["file_kind"] == exp_kind for f in payload["findings"]),
+                        payload,
+                    )
+
+            # Directory scan keeps owned unparseable files and skips unrelated broken non-owned YAML.
+            checked, findings = ymc.inspect_paths([root], base_dir=root)
+            self.assertEqual(set(checked), {"sim.yaml", "bus.yaml", "legacy_bus.yaml"})
+            self.assertEqual(len(findings), 3)
+            self.assertTrue(all(f.category == "unverified_legacy" for f in findings), findings)
+
+            # Control: valid newline after `---` parses normally and reports version_header.
+            p_ok = root / "sim_newline.yaml"
+            p_ok.write_text(same_line_doc.replace("--- vehicle_sil_simulation: 2", "---\nvehicle_sil_simulation: 2"), encoding="utf-8")
+            ok_checked, ok_findings = ymc.inspect_paths([p_ok], base_dir=root)
+            self.assertEqual(ok_checked, ["sim_newline.yaml"])
+            self.assertEqual([f.category for f in ok_findings], ["version_header"])
+
+    def test_n1_params_plus_leading_dot_and_capitalized_booleans_reported_as_both_ok_diff(self) -> None:
+        sim_text = (
+            "vehicle_sil_simulation: 2\n"
+            "params:\n"
+            "  a: +5\n"
+            "  b: .5\n"
+            "  c: 1.\n"
+            "  d: True\n"
+            "  e: FALSE\n"
+            "  f: true\n"
+            "networks:\n"
+            "  - name: CAN1\n"
+            "    kind: can\n"
+            "participants:\n"
+            "  - name: ECU\n"
+            "    command: [/usr/bin/true]\n"
+            "    describe: True\n"
+            "variants:\n"
+            "  v1:\n"
+            "    params:\n"
+            "      va: +10\n"
+            "      vb: .25\n"
+            "      vc: False\n"
+        )
+        kind, findings, _ = ymc.inspect_yaml_text(sim_text, file_display="sim.yaml")
+        self.assertEqual(kind, "simulation")
+        diffs = {f.path: f for f in findings if f.category == "both_ok_diff"}
+        for p in ("params.a", "params.b", "params.d", "params.e", "variants.v1.params.va", "variants.v1.params.vb", "variants.v1.params.vc"):
+            self.assertIn(p, diffs, findings)
+        # Controls: `1.` stayed real, `true` stayed bool, non-params `describe: True` stayed bool.
+        self.assertNotIn("params.c", diffs)
+        self.assertNotIn("params.f", diffs)
+        self.assertNotIn("participants[0].describe", diffs)
+
+        scen_text = (
+            "vehicle_sil_scenario: 1\n"
+            "name: \"run\"\n"
+            "params:\n"
+            "  flag: True\n"
+            "  flag2: FALSE\n"
+            "  a: +5\n"
+            "  b: .5\n"
+            "  ok_bool: false\n"
+            "  ok_real: 1.\n"
+            "cases:\n"
+            "  fast:\n"
+            "    params:\n"
+            "      cf: False\n"
+            "      ca: +9\n"
+            "      cb: .75\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.rpm: 1000 }\n"
+        )
+        skind, sfindings, _ = ymc.inspect_yaml_text(scen_text, file_display="scen.yaml")
+        self.assertEqual(skind, "scenario")
+        sdiffs = {f.path: f for f in sfindings if f.category == "both_ok_diff"}
+        for p in ("params.flag", "params.flag2", "params.a", "params.b", "cases.fast.params.cf", "cases.fast.params.ca", "cases.fast.params.cb"):
+            self.assertIn(p, sdiffs, sfindings)
+        self.assertNotIn("params.ok_bool", sdiffs)
+        self.assertNotIn("params.ok_real", sdiffs)
+
+    def test_k1_and_n6_string_fields_64bit_params_enum_and_codec_nulls(self) -> None:
+        sim_text = (
+            "vehicle_sil_simulation: 2\n"
+            "params:\n"
+            "  big: 99999999999999999999999\n"
+            "  ok_i64: 9223372036854775807\n"
+            "  ok_u64: 18446744073709551615\n"
+            "  ok_str: \"99999999999999999999999\"\n"
+            "networks:\n"
+            "  - name: 100\n"
+            "    kind: can\n"
+            "participants:\n"
+            "  - name: ECU\n"
+            "    command: [/usr/bin/true, --port, 8080, --debug, true, 1.5, 0x10, \"8080\"]\n"
+            "    describe: false\n"
+            "    network_names:\n"
+            "      CAN1: 100\n"
+            "      CAN2: \"200\"\n"
+            "    variables:\n"
+            "      spd:\n"
+            "        unit: 100\n"
+            "      cleared:\n"
+            "        unit: null\n"
+            "      mode:\n"
+            "        from: raw_mode\n"
+            "        map:\n"
+            "          \"true\": 1\n"
+            "variants:\n"
+            "  empty: null\n"
+            "  v1:\n"
+            "    participants:\n"
+            "      ECU:\n"
+            "        command: [/usr/bin/true, 9000]\n"
+        )
+        scen_text = (
+            "vehicle_sil_scenario: 1\n"
+            "name: 100\n"
+            "params:\n"
+            "  big: 99999999999999999999999\n"
+            "parameters:\n"
+            "  label:\n"
+            "    type: string\n"
+            "    default: true\n"
+            "    values: [false, \"ok\"]\n"
+            "steps:\n"
+            "  - name: 100\n"
+            "    set:\n"
+            "      ECU.mode: true\n"
+            "      ECU.ecu.connected: true\n"
+            "  - expect_can:\n"
+            "      network: CAN1\n"
+            "      within_ms: 100\n"
+            "      j1939: { pgn: 0xFF10 }\n"
+            "      expect:\n"
+            "        sig_mode: true\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_sim = root / "sim.yaml"
+            p_scen = root / "scen.yaml"
+            p_sim.write_text(sim_text, encoding="utf-8")
+            p_scen.write_text(scen_text, encoding="utf-8")
+
+            # Pass scenario BEFORE simulation to confirm order-independent enum detection.
+            checked, findings = ymc.inspect_paths([p_scen, p_sim], base_dir=root)
+            self.assertEqual(set(checked), {"sim.yaml", "scen.yaml"})
+            errs = {(f.file, f.path): f for f in findings if f.category == "new_error"}
+
+            for key in (
+                ("sim.yaml", "params.big"),
+                ("sim.yaml", "networks[0].name"),
+                ("sim.yaml", "participants[0].command[2]"),
+                ("sim.yaml", "participants[0].command[4]"),
+                ("sim.yaml", "participants[0].command[5]"),
+                ("sim.yaml", "participants[0].command[6]"),
+                ("sim.yaml", "participants[0].network_names.CAN1"),
+                ("sim.yaml", "participants[0].variables.spd.unit"),
+                ("sim.yaml", "variants.v1.participants.ECU.command[1]"),
+                ("scen.yaml", "name"),
+                ("scen.yaml", "params.big"),
+                ("scen.yaml", "parameters.label.default"),
+                ("scen.yaml", "parameters.label.values[0]"),
+                ("scen.yaml", "steps[0].name"),
+                ("scen.yaml", "steps[0].set[\"ECU.mode\"]"),
+                ("scen.yaml", "steps[1].expect_can.expect.sig_mode"),
+            ):
+                self.assertIn(key, errs, f"missing expected new_error for {key}: {sorted(errs)}")
+
+            # Controls: valid quoted values, nullable unit/variant, valid 64-bit params, valid bool var.
+            for ok_key in (
+                ("sim.yaml", "params.ok_i64"),
+                ("sim.yaml", "params.ok_u64"),
+                ("sim.yaml", "params.ok_str"),
+                ("sim.yaml", "participants[0].command[7]"),
+                ("sim.yaml", "participants[0].network_names.CAN2"),
+                ("sim.yaml", "participants[0].variables.cleared.unit"),
+                ("sim.yaml", "variants.empty"),
+                ("scen.yaml", "parameters.label.values[1]"),
+                ("scen.yaml", "steps[0].set[\"ECU.ecu.connected\"]"),
+            ):
+                self.assertNotIn(ok_key, errs, f"unexpected false positive for {ok_key}")
+
+        # Codec explicit nulls (5 legacy cases) vs allowed `proprietary_a: null`.
+        codec_text = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "indicator_profiles: null\n"
+            "messages:\n"
+            "  - name: PropA\n"
+            "    proprietary_a: null\n"
+            "    signals: null\n"
+            "  - name: Status\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - name: s\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            "        values: null\n"
+            "        special_values: null\n"
+        )
+        ckind, cfindings, _ = ymc.inspect_yaml_text(codec_text, file_display="codec.yaml")
+        self.assertEqual(ckind, "codec")
+        cerrs = {f.path for f in cfindings if f.category == "new_error"}
+        self.assertIn("indicator_profiles", cerrs)
+        self.assertIn("messages[0].signals", cerrs)
+        self.assertIn("messages[1].signals[0].values", cerrs)
+        self.assertIn("messages[1].signals[0].special_values", cerrs)
+        self.assertNotIn("messages[0].proprietary_a", cerrs)
+
+        codec_when_null = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "indicator_profiles:\n"
+            "  custom:\n"
+            "    when: null\n"
+            "    values: { error: 0xFE }\n"
+            "messages: []\n"
+        )
+        _, wfindings, _ = ymc.inspect_yaml_text(codec_when_null, file_display="codec_when.yaml")
+        self.assertTrue(any(f.path == "indicator_profiles.custom.when" and f.category == "new_error" for f in wfindings), wfindings)
+
+    def test_k2_dashboard_options_unsafe_int_under_non_simple_and_nested_keys(self) -> None:
+        dash_text = (
+            "vehicle_sil_dashboard: 1\n"
+            "sections:\n"
+            "  - title: Main\n"
+            "    items:\n"
+            "      - variable: Engine.speed\n"
+            "        options:\n"
+            "          \"a.b\": 9007199254740993\n"
+            "          \"c.d\":\n"
+            "            nested: 9007199254740995\n"
+            "            arr: [9007199254740997]\n"
+            "          \"設定\": -9007199254740993\n"
+            "          \"safe.ok\": 9007199254740991\n"
+            "          \"quoted.ok\": \"9007199254740993\"\n"
+        )
+        kind, findings, _ = ymc.inspect_yaml_text(dash_text, file_display="sim.dashboard.yaml")
+        self.assertEqual(kind, "dashboard")
+        errs = {f.path: f for f in findings if f.category == "new_error"}
+        for p in (
+            'sections[0].items[0].options["a.b"]',
+            'sections[0].items[0].options["c.d"].nested',
+            'sections[0].items[0].options["c.d"].arr[0]',
+            'sections[0].items[0].options["設定"]',
+        ):
+            self.assertIn(p, errs, sorted(errs))
+            self.assertIn("yaml-number-range", errs[p].proposed)
+        self.assertNotIn('sections[0].items[0].options["safe.ok"]', errs)
+        self.assertNotIn('sections[0].items[0].options["quoted.ok"]', errs)
+
+    def test_n7_empty_codec_with_fill_indicators_and_codec_reference_following(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # (a) Empty-messages legacy codec with fill & indicators and generic filename `bus.yaml`.
+            (root / "bus.yaml").write_text(
+                "namespace: bench\nfill: 0xFF\nindicators: none\nmessages: []\n",
+                encoding="utf-8",
+            )
+            (root / "bus2.yaml").write_text(
+                "namespace: bench\nmessages:\n  - name: M\n    proprietary_b: 0x0A\n"
+                "    signals: [{name: s, start_bit: 0, length: 8, scale: 010}]\n",
+                encoding="utf-8",
+            )
+            (root / "sc_bus.yaml").write_text(
+                "namespace: bench\nmessages:\n  - name: S\n    proprietary_b: 0x0B\n"
+                "    signals: [{name: s, start_bit: 0, length: 8, scale: 010}]\n",
+                encoding="utf-8",
+            )
+            (root / "ignore.dbc").write_text("VERSION \"\"\n", encoding="utf-8")
+            (root / "sim.yaml").write_text(
+                "vehicle_sil_simulation: 2\n"
+                "networks:\n"
+                "  - name: CAN1\n"
+                "    kind: can\n"
+                "    codecs:\n"
+                "      - bus.yaml\n"
+                "      - { file: bus2.yaml, dbc_mode: j1939 }\n"
+                "      - ignore.dbc\n"
+                "participants:\n"
+                "  - name: ECU\n"
+                "    command: [/usr/bin/true]\n"
+                "    describe: false\n",
+                encoding="utf-8",
+            )
+            (root / "scen.yaml").write_text(
+                "vehicle_sil_scenario: 1\n"
+                "codecs:\n"
+                "  - { network: CAN1, file: sc_bus.yaml }\n"
+                "steps:\n"
+                "  - set: { ECU.x: 1 }\n",
+                encoding="utf-8",
+            )
+
+            # Direct check on bus.yaml detects codec and reports version_header.
+            c_bus, f_bus = ymc.inspect_paths([root / "bus.yaml"], base_dir=root)
+            self.assertEqual(c_bus, ["bus.yaml"])
+            self.assertEqual([f.category for f in f_bus], ["version_header"])
+
+            # Following references from sim.yaml follows networks[].codecs (string and {file: ...}), skips .dbc.
+            c_sim, f_sim = ymc.inspect_paths([root / "sim.yaml"], base_dir=root)
+            self.assertEqual(set(c_sim), {"sim.yaml", "bus.yaml", "bus2.yaml"})
+            self.assertTrue(any(f.file == "bus2.yaml" and f.raw == "010" and f.category == "new_error" for f in f_sim), f_sim)
+
+            # Following references from scen.yaml follows codecs[].file.
+            c_scen, f_scen = ymc.inspect_paths([root / "scen.yaml"], base_dir=root)
+            self.assertEqual(set(c_scen), {"scen.yaml", "sc_bus.yaml"})
+            self.assertTrue(any(f.file == "sc_bus.yaml" and f.raw == "010" and f.category == "new_error" for f in f_scen), f_scen)
+
+            # Control: --no-follow skips referenced codecs.
+            c_nf, _ = ymc.inspect_paths([root / "sim.yaml"], base_dir=root, follow_references=False)
+            self.assertEqual(c_nf, ["sim.yaml"])
+
+    def test_vehicle_sil_control_migrate_check_cli_and_stdlib_help(self) -> None:
+        import os
+        import subprocess
+
+        py_root = TOOLS_DIR.parent / "python"
+        env = dict(os.environ, PYTHONPATH=str(py_root))
+        # -S stdlib-only --help works without PyYAML or gRPC.
+        r_help = subprocess.run(
+            [sys.executable, "-S", "-m", "vehicle_sil_control", "migrate-check", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        self.assertIn("migrate-check", r_help.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "old_sim.yaml"
+            p.write_text(
+                "vehicle_sil_simulation: 2\nnetworks: []\nparticipants: [{name: A, command: [/usr/bin/true], describe: false}]\n",
+                encoding="utf-8",
+            )
+            r_run = subprocess.run(
+                [sys.executable, "-m", "vehicle_sil_control", "migrate-check", "--json", str(p)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_run.returncode, 1, r_run.stderr)
+            payload = json.loads(r_run.stdout)
+            self.assertEqual(len(payload["checked_files"]), 1)
+            self.assertEqual(payload["findings"][0]["category"], "version_header")
+
+            # --json before subcommand also works.
+            r_pre = subprocess.run(
+                [sys.executable, "-m", "vehicle_sil_control", "--json", "migrate-check", str(p)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_pre.returncode, 1, r_pre.stderr)
+            self.assertEqual(json.loads(r_pre.stdout)["findings"][0]["category"], "version_header")
+
 
 if __name__ == "__main__":
     unittest.main()

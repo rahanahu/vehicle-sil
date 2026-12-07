@@ -95,7 +95,7 @@ messages:
 
 | Key | Meaning |
 |---|---|
-| `vehicle_sil_codec` | Required format version header: integer `1` (required by `j1939_codegen.py`, `vehicle_sil_control`, GUI `/api/can-codecs`, and [schema/codec.schema.json](../schema/codec.schema.json)). Legacy unlabeled files are rejected with guidance to run `python3 tools/yaml_migrate_check.py`. |
+| `vehicle_sil_codec` | Required format version header: integer `1` (required by `j1939_codegen.py`, `vehicle_sil_control`, GUI `/api/can-codecs`, and [schema/codec.schema.json](../schema/codec.schema.json)). Legacy unlabeled files are rejected with guidance to run `python3 -m vehicle_sil_control migrate-check`. |
 | `namespace` | Namespace of the generated types (required by `vehicle_sil_add_j1939_codec()` / `j1939_codegen.py`; optional for decode-only files — omit instead of writing `null`) |
 | `messages` | List of messages |
 | `indicators` | Special value profile, the default for the whole file |

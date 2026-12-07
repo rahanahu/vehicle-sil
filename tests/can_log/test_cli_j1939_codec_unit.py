@@ -1214,7 +1214,7 @@ messages:
             # 3. Legacy unheadered YAML is rejected with migration hint.
             r_old = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={legacy_path}", "--json", isolated=False)
             self.assertEqual(r_old.returncode, 1)
-            self.assertIn("yaml_migrate_check.py", r_old.stderr)
+            self.assertIn("vehicle_sil_control migrate-check", r_old.stderr)
 
     def test_cp932_dbc_exits_with_rc1_and_utf8_cp1252_controls_succeed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -145,7 +145,7 @@ For the steps to let participants join from other computers, see the guide [Run 
 
 **`time_step_ms`** sets the controller’s virtual-time step. If omitted, the launcher resolves it from the greatest common divisor of 10 ms, the active ECU periods and the requested stop time, when supplied. When the step is fixed, `check` and `run` report `stop-not-on-step` if the requested stop time is off that grid.
 
-To migrate from format 1 or 2, run `python3 tools/yaml_migrate_check.py <file>` and set `vehicle_sil_simulation: 3` (YAML 1.2 Core). When migrating from format 1, also move `stop_at_ms` and `speed` to run arguments or the request file, move `late_tolerance_ms` to the request file, and move `start_timeout_ms` and `stop_timeout_ms` to the host options `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`.
+To migrate from format 1 or 2, run `python3 -m vehicle_sil_control migrate-check <file>` and set `vehicle_sil_simulation: 3` (YAML 1.2 Core). When migrating from format 1, also move `stop_at_ms` and `speed` to run arguments or the request file, move `late_tolerance_ms` to the request file, and move `start_timeout_ms` and `stop_timeout_ms` to the host options `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`.
 
 **`participants[].name`**: The name must not be empty, must fit on one line (no control characters), must not start with `-`, and must not contain `.` (scenarios and tools split `<participant>.<variable>` at the first `.`; use `_` or `-` instead). `SimulationController` (the participant name of vehicle-sil's controller) is not allowed. For the check, the name is passed to ecu_main executables with `--name`.
 

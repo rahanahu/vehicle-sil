@@ -264,6 +264,7 @@ def verify_command(args: argparse.Namespace) -> int:
                      *(f"python/vehicle_sil_gui/timeline/{name}" for name in common.TIMELINE_PAGE),
                      *(f"python/vehicle_sil_gui/client/{name}" for name in common.CLIENT_BUNDLES),
                      "python/vehicle_sil_control/py.typed",
+                     "python/vehicle_sil_control/yaml_migrate_check.py",
                      f"python/vehicle_sil_control/_native/{common.can_log_c_lib()}",
                      "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py",
                      *(f"client/{name}" for name in common.CLIENT_BUNDLES), f"client/{common.client_package_path(version).name}",
@@ -556,6 +557,8 @@ def verify_command(args: argparse.Namespace) -> int:
                tools / "python", version],
               cwd=project, env=env, timeout=60)
         s.run([sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "--help"],
+              cwd=project, env=env, timeout=60)
+        s.run([sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "migrate-check", "--help"],
               cwd=project, env=env, timeout=60)
         # Native C ABI CanLogReader + Timeline end-to-end smoke test under minimal PATH and python -S -P.
         native_dir = project / "scenarios_native_canlog"

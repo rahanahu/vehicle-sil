@@ -145,7 +145,7 @@ participants:
 
 **`time_step_ms`** は、コントローラーの仮想時間の刻みです。省略すると、ランチャーが稼働する ECU の周期、10 ms、Run の停止時刻（指定時）の最大公約数から求めます。固定値を使う場合は、Run の停止時刻がその倍数でなければ `check` と `run` が `stop-not-on-step` を報告します。
 
-形式 1 または 2 から移行する場合は、`python3 tools/yaml_migrate_check.py <file>` で確認し、`vehicle_sil_simulation: 3`（YAML 1.2 Core）に変更します。形式 1 から移行する場合はあわせて `stop_at_ms` と `speed` を Run の引数か要求ファイルに、`late_tolerance_ms` を要求ファイルに移し、`start_timeout_ms` と `stop_timeout_ms` をホストの起動引数 `--participant-start-timeout-ms`、`--participant-stop-timeout-ms` に移します。
+形式 1 または 2 から移行する場合は、`python3 -m vehicle_sil_control migrate-check <file>` で確認し、`vehicle_sil_simulation: 3`（YAML 1.2 Core）に変更します。形式 1 から移行する場合はあわせて `stop_at_ms` と `speed` を Run の引数か要求ファイルに、`late_tolerance_ms` を要求ファイルに移し、`start_timeout_ms` と `stop_timeout_ms` をホストの起動引数 `--participant-start-timeout-ms`、`--participant-stop-timeout-ms` に移します。
 
 **`participants[].name`**: 空でなく、1 行で（制御文字なし）、`-` で始まらず、`.` を含まない名前にします（シナリオやツールは `<participant>.<variable>` を最初の `.` で分けるため、代わりに `_` や `-` を使います）。`SimulationController`（vehicle-sil の controller の participant 名）は使えません。照合では、ecu_main の実行ファイルに `--name` で渡します。
 

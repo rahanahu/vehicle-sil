@@ -234,13 +234,13 @@ class TestYamlContractModuleIsolationAndHelpers(unittest.TestCase):
         with self.assertRaises(YamlContractError) as ctx:
             check_format_version(legacy_doc, "vehicle_sil_dashboard", 2, legacy_versions=(1,))
         self.assertEqual(ctx.exception.code, "yaml-format-version")
-        self.assertIn("yaml_migrate_check.py", ctx.exception.message)
+        self.assertIn("vehicle_sil_control migrate-check", ctx.exception.message)
 
         missing_doc = parse_yaml("messages: []\n")
         with self.assertRaises(YamlContractError) as ctx:
             check_format_version(missing_doc, "vehicle_sil_codec", 1)
         self.assertEqual(ctx.exception.code, "yaml-format-version")
-        self.assertIn("yaml_migrate_check.py", ctx.exception.message)
+        self.assertIn("vehicle_sil_control migrate-check", ctx.exception.message)
 
     def test_diagnostic_format(self) -> None:
         with self.assertRaises(YamlContractError) as ctx:
