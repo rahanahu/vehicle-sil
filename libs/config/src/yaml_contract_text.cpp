@@ -627,7 +627,7 @@ bool is_structural_question_pos(std::string_view text, std::size_t q_pos) noexce
         return true;
     }
     const char prev = text[before - 1];
-    if (prev == '\n' || prev == '\r' || prev == '{' || prev == ',' || prev == '[')
+    if (prev == '\n' || prev == '\r' || prev == '{' || prev == ',' || prev == '[' || prev == ':')
     {
         return true;
     }

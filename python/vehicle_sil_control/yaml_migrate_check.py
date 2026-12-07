@@ -28,6 +28,7 @@ import re
 import sys
 from typing import Any
 
+from . import codec_yaml as cy
 from . import yaml_contract as yc
 
 OWNED_SUFFIXES = (".yaml", ".yml")
@@ -366,9 +367,15 @@ def _string_field_rule(
         if n == 3 and key_stack[0] == "faults" and isinstance(key_stack[1], int) and key_stack[2] in ("network", "participant", "controller", "direction"):
             return "required"
     elif file_kind in ("scenario", "template"):
-        if key_stack == ("name",):
+        if key_stack in (("name",), ("samples",)):
+            return "required"
+        if n == 2 and key_stack[0] == "only" and isinstance(key_stack[1], int):
             return "required"
         if n == 3 and key_stack[0] == "cases" and key_stack[2] == "name":
+            return "required"
+        if n == 4 and key_stack[0] == "cases" and key_stack[2] == "only" and isinstance(key_stack[3], int):
+            return "required"
+        if n == 5 and key_stack[0] == "inputs" and key_stack[2] == "dither" and key_stack[3] == "noise" and key_stack[4] == "distribution":
             return "required"
         if n == 3 and key_stack[0] == "steps" and isinstance(key_stack[1], int) and key_stack[2] in ("name", "template"):
             return "required"
@@ -378,6 +385,11 @@ def _string_field_rule(
             return "required"
         if n == 3 and key_stack[0] == "faults" and isinstance(key_stack[1], int) and key_stack[2] in ("network", "participant", "controller", "direction"):
             return "required"
+        if n >= 5 and key_stack[0] == "steps" and isinstance(key_stack[1], int) and key_stack[2] in ("expect", "wait_until"):
+            if n == 5 and key_stack[4] == "variable":
+                return "required"
+            if n == 6 and key_stack[4] in ("eq", "ne", "ge", "le", "gt", "lt", "near") and key_stack[5] == "variable":
+                return "required"
         if n >= 4 and key_stack[0] == "steps" and isinstance(key_stack[1], int) and key_stack[2] == "expect_can":
             tail = key_stack[3:]
             if tail in (("network",), ("match",)):
@@ -390,7 +402,11 @@ def _string_field_rule(
             tail = key_stack[4:]
             if tail in (("distribution",), ("sweep",), ("interpolation",), ("unit",)):
                 return "required"
-            if len(tail) == 2 and tail[0] == "points" and tail[1] in ("file", "value"):
+            if len(tail) == 2 and (
+                (tail[0] == "noise" and tail[1] == "distribution")
+                or (tail[0] == "chirp" and tail[1] == "sweep")
+                or (tail[0] == "points" and tail[1] in ("file", "value", "interpolation"))
+            ):
                 return "required"
         if n == 3 and key_stack[0] == "parameters" and key_stack[2] == "type":
             return "required"
@@ -403,25 +419,29 @@ def _string_field_rule(
     elif file_kind == "codec":
         if key_stack in (("namespace",), ("indicators",)):
             return "required"
-        if n == 3 and key_stack[0] == "messages" and isinstance(key_stack[1], int) and key_stack[2] in ("name", "indicators"):
+        if n == 3 and key_stack[0] == "messages" and isinstance(key_stack[1], int) and key_stack[2] in ("name", "indicators", "comment"):
             return "required"
-        if n == 4 and key_stack[0] == "messages" and isinstance(key_stack[1], int) and key_stack[2] == "selector" and key_stack[3] == "signal":
+        if n == 4 and key_stack[0] == "messages" and isinstance(key_stack[1], int) and key_stack[2] == "selector" and key_stack[3] in ("signal", "byte_order"):
             return "required"
-        if n == 5 and key_stack[0] == "messages" and isinstance(key_stack[1], int) and key_stack[2] == "signals" and isinstance(key_stack[3], int) and key_stack[4] in ("name", "unit", "byte_order", "indicators"):
+        if n == 5 and key_stack[0] == "messages" and isinstance(key_stack[1], int) and key_stack[2] == "signals" and isinstance(key_stack[3], int) and key_stack[4] in ("name", "unit", "byte_order", "indicators", "comment"):
             return "required"
     elif file_kind == "project":
         if key_stack == ("simulation",):
             return "required"
-        if key_stack in (("paths", "dashboard"), ("paths", "scenarios")):
+        if key_stack in (("paths", "dashboard"), ("paths", "scenarios"), ("paths", "recordings")):
             return "required"
         if n == 3 and key_stack[0] == "paths" and key_stack[1] == "scenarios" and isinstance(key_stack[2], int):
             return "required"
     elif file_kind == "dashboard":
         if key_stack == ("title",):
             return "required"
+        if n == 2 and key_stack[0] == "panels" and isinstance(key_stack[1], int):
+            return "required"
         if n == 3 and key_stack[0] == "sections" and isinstance(key_stack[1], int) and key_stack[2] == "title":
             return "required"
-        if n == 5 and key_stack[0] == "sections" and isinstance(key_stack[1], int) and key_stack[2] == "items" and isinstance(key_stack[3], int) and key_stack[4] in ("variable", "widget", "label", "panel"):
+        if n == 5 and key_stack[0] == "sections" and isinstance(key_stack[1], int) and key_stack[2] == "items" and isinstance(key_stack[3], int) and key_stack[4] in ("variable", "widget", "label", "panel", "auto"):
+            return "required"
+        if n == 6 and key_stack[0] == "sections" and isinstance(key_stack[1], int) and key_stack[2] == "items" and isinstance(key_stack[3], int) and key_stack[4] == "variables" and isinstance(key_stack[5], int):
             return "required"
     return None
 
@@ -519,40 +539,82 @@ def _has_explicit_container_tag(node: Any, raw: str, yaml_mod: Any) -> bool:
     return True
 
 
-def _inspect_codec_rational(add: Any, path: str, node: yc.YamlNode) -> None:
-    if node.kind == "real":
-        try:
-            exact_new, legacy_flt = yc.parse_exact_rational(node), Fraction(repr(float(node.raw)))
-        except (yc.YamlContractError, ValueError, OverflowError):
-            return
-        if exact_new != legacy_flt:
-            add(
-                node.line, node.column, path, node.raw, "both_ok_diff",
-                f"float-rounded Fraction({legacy_flt}) from float({float(node.raw)!r})",
-                f"exact decimal Fraction({exact_new})",
-                f"Write {legacy_flt} if the legacy rounded boundary was intended, or quote \"{node.raw}\" to use the exact decimal value consistently.",
-            )
-    elif node.kind == "string" and len(node.value) <= 256:
-        stripped = node.value.strip()
+def _legacy_codec_rational(legacy_val: Any) -> Fraction | None:
+    """Evaluate a legacy codec rational value exactly as legacy `codec_yaml._number()` did."""
+    if isinstance(legacy_val, bool) or legacy_val is None:
+        return None
+    if isinstance(legacy_val, int):
+        frac = Fraction(legacy_val)
+    elif isinstance(legacy_val, float):
+        if not math.isfinite(legacy_val):
+            return None
+        return Fraction(repr(legacy_val))
+    elif isinstance(legacy_val, str):
+        if len(legacy_val) > 256:
+            return None
+        stripped = legacy_val.strip()
         exp_m = re.search(r"[eE]([+-]?[0-9]+)", stripped)
         if exp_m is not None and abs(int(exp_m.group(1))) > 1000:
-            return
+            return None
         try:
-            legacy_frac = Fraction(stripped)
-            as_double = float(legacy_frac)
-        except (ValueError, ZeroDivisionError, OverflowError):
-            return
-        if not math.isfinite(as_double) or (legacy_frac != 0 and as_double == 0.0):
-            return
+            frac = Fraction(stripped)
+        except (ValueError, ZeroDivisionError):
+            return None
+    else:
+        return None
+    try:
+        as_double = float(frac)
+    except OverflowError:
+        return None
+    if not math.isfinite(as_double) or (frac != 0 and as_double == 0.0):
+        return None
+    return frac
+
+
+def _inspect_codec_rational(add: Any, path: str, legacy_val: Any, node: yc.YamlNode) -> bool:
+    """Compare legacy codec rational evaluation against actual `codec_yaml._number(node)`.
+
+    Returns True when the field is semantically evaluated as a codec rational so the caller
+    skips raw YAML scalar-type diffs (e.g. `1.00000000000000001e0` or `1e3`, where legacy
+    parsed a string and new YAML 1.2 parses a real, yet both evaluate to the identical Fraction).
+    """
+    legacy_frac = _legacy_codec_rational(legacy_val)
+    if legacy_frac is None:
+        return False
+    try:
+        exact_new = cy._number(path or "<root>", node)
+    except cy.CanCodecYamlError:
         try:
             yc.parse_exact_rational(node)
         except yc.YamlContractError as err:
-            add(
-                node.line, node.column, path, node.raw, "new_error",
-                f"Fraction({legacy_frac}) via legacy Fraction(str.strip())",
-                f"error [{err.code}] {err.message}",
-                f"Write a strict decimal or fraction without surrounding spaces or leading zeros (e.g. {legacy_frac.numerator}/{legacy_frac.denominator} or {legacy_frac}).",
-            )
+            err_desc = f"error [{err.code}] {err.message}"
+        else:
+            err_desc = f"error [yaml-number-range] {node.raw} does not fit in a double"
+        legacy_src = (
+            f"Fraction({legacy_frac}) via legacy Fraction(str.strip())"
+            if isinstance(legacy_val, str)
+            else f"Fraction({legacy_frac})"
+        )
+        add(
+            node.line, node.column, path, node.raw, "new_error",
+            legacy_src,
+            err_desc,
+            f"Write a strict decimal or fraction without surrounding spaces or leading zeros (e.g. {legacy_frac.numerator}/{legacy_frac.denominator} or {legacy_frac}).",
+        )
+        return True
+    if exact_new != legacy_frac:
+        legacy_desc = (
+            f"float-rounded Fraction({legacy_frac}) from float({legacy_val!r})"
+            if isinstance(legacy_val, float)
+            else f"Fraction({legacy_frac})"
+        )
+        add(
+            node.line, node.column, path, node.raw, "both_ok_diff",
+            legacy_desc,
+            f"exact decimal Fraction({exact_new})",
+            f"Write {legacy_frac} if the legacy rounded boundary was intended, or quote \"{node.raw}\" to use the exact decimal value consistently.",
+        )
+    return True
 
 
 def _check_version_header(
@@ -771,7 +833,8 @@ def _walk_legacy_nodes(
                         return
 
                 if file_kind == "codec" and leaf_key in _CODEC_RATIONAL_KEYS:
-                    _inspect_codec_rational(add, path, new_node)
+                    if _inspect_codec_rational(add, path, legacy_val, new_node):
+                        return
 
                 if file_kind == "dashboard" and "options" in key_stack and new_node.kind == "int":
                     if not yc.is_safe_js_int(new_node.value):

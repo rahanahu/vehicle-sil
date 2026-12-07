@@ -123,10 +123,9 @@ class TestYamlMigrateCheck(unittest.TestCase):
         self.assertIn("1.00000000000000001", min_findings[0].raw)
         self.assertIn("exact decimal", min_findings[0].proposed)
 
-        # 2. scale: 1e3 (legacy codec string '1e3' vs new real 1000.0 -> both_ok_diff)
+        # 2. scale: 1e3 (both legacy Fraction("1e3") and new parse_exact_rational produce Fraction(1000) -> no diff)
         sci_findings = [f for f in findings if f.path == "messages[0].signals[1].scale"]
-        self.assertEqual(len(sci_findings), 1)
-        self.assertEqual(sci_findings[0].category, "both_ok_diff")
+        self.assertEqual(sci_findings, [], sci_findings)
 
         # 3. scale: " 1/8 " (legacy Fraction.strip() accepted, strict new grammar rejects)
         ws_scale = [f for f in findings if f.path == "messages[0].signals[0].scale"]
@@ -761,6 +760,88 @@ class TestYamlMigrateCheck(unittest.TestCase):
             )
             self.assertEqual(r_pre.returncode, 1, r_pre.stderr)
             self.assertEqual(json.loads(r_pre.stdout)["findings"][0]["category"], "version_header")
+
+    def test_case_a_codec_exact_rational_exponent_no_false_diff(self) -> None:
+        py_root = TOOLS_DIR.parent / "python"
+        if str(py_root) not in sys.path:
+            sys.path.insert(0, str(py_root))
+        from vehicle_sil_control import codec_yaml
+
+        # Both legacy codec_yaml (via str -> Fraction) and new codec_yaml (via parse_exact_rational)
+        # evaluate `1.00000000000000001e0` exactly -> raw_min == "2".
+        codec_no_diff = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "messages:\n"
+            "  - name: M\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - name: s\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            "        min: 1.00000000000000001e0\n"
+        )
+        converted = codec_yaml.yaml_to_codec_json(codec_no_diff)
+        self.assertEqual(converted["messages"][0]["signals"][0]["raw_min"], "2")
+
+        kind, findings, _ = ymc.inspect_yaml_text(codec_no_diff, file_display="codec_e0.yaml")
+        self.assertEqual(kind, "codec")
+        self.assertEqual(findings, [], findings)
+
+        # Unversioned legacy file with `min: 1.00000000000000001e0` must only report version_header,
+        # never advise changing `min` to 1 or 1.0.
+        legacy_text = codec_no_diff.replace("vehicle_sil_codec: 1\n", "")
+        _, legacy_findings, _ = ymc.inspect_yaml_text(legacy_text, file_display="legacy_e0.yaml")
+        self.assertEqual([f.category for f in legacy_findings], ["version_header"], legacy_findings)
+
+        # Contrast: `min: 1.00000000000000001` and `min: 1.00000000000000001e+0` WERE parsed as
+        # rounded float 1.0 in legacy (raw_min=1) vs exact Fraction in new (raw_min=2) -> both_ok_diff.
+        for lit in ("1.00000000000000001", "1.00000000000000001e+0"):
+            with self.subTest(min_literal=lit):
+                text = codec_no_diff.replace("1.00000000000000001e0", lit)
+                self.assertEqual(
+                    codec_yaml.yaml_to_codec_json(text)["messages"][0]["signals"][0]["raw_min"],
+                    "2",
+                )
+                _, fs, _ = ymc.inspect_yaml_text(text, file_display="diff.yaml")
+                min_fs = [f for f in fs if f.path == "messages[0].signals[0].min"]
+                self.assertEqual(len(min_fs), 1, fs)
+                self.assertEqual(min_fs[0].category, "both_ok_diff")
+                self.assertIn("Fraction(1)", min_fs[0].legacy)
+
+    def test_case_b_scenario_only_variant_names_require_strings(self) -> None:
+        # Unquoted numeric-looking variant names in `only` and `cases.<c>.only` must fail as new_error.
+        bad_scen = (
+            "vehicle_sil_scenario: 2\n"
+            "only: [123, true]\n"
+            "cases:\n"
+            "  c1:\n"
+            "    only: [123]\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Ecu.x: 1 }\n"
+        )
+        kind, findings, _ = ymc.inspect_yaml_text(bad_scen, file_display="only_bad.yaml")
+        self.assertEqual(kind, "scenario")
+        errs = {f.path: f for f in findings if f.category == "new_error"}
+        for expected_path in ("only[0]", "only[1]", "cases.c1.only[0]"):
+            self.assertIn(expected_path, errs, findings)
+            self.assertIn("yaml-type", errs[expected_path].proposed)
+
+        # Contrast: quoted variant names `only: ["123"]` must produce zero findings.
+        ok_scen = (
+            "vehicle_sil_scenario: 2\n"
+            'only: ["123"]\n'
+            "cases:\n"
+            "  c1:\n"
+            '    only: ["123"]\n'
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Ecu.x: 1 }\n"
+        )
+        ok_kind, ok_findings, _ = ymc.inspect_yaml_text(ok_scen, file_display="only_ok.yaml")
+        self.assertEqual(ok_kind, "scenario")
+        self.assertEqual(ok_findings, [], ok_findings)
 
 
 if __name__ == "__main__":
