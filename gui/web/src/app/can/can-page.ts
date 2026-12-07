@@ -337,6 +337,7 @@ export class CanPage {
   private lastServerFilterKey = '';
   private lastSearchCriteriaKey = '';
   private lastReconstructedJ1939 = false;
+  private lastDeepServerHistory = false;
   private lastJ1939DetailSyncSig: string | null = null;
   private pendingBucketsRefresh = false;
   private pendingLiveSlice: LiveDisplaySlice | null = null;
@@ -1669,6 +1670,7 @@ export class CanPage {
 
     // クライアント保持上限を超える長期記録（およびサーバーリプレイ）でフィルターが変わったらサーバー側クエリと密度バーを更新する
     effect(() => {
+      this.queryTarget();
       const deep = this.hasDeepServerHistory();
       const queryBacked = this.isQueryBacked();
       const reconstructedJ1939 = this.traceStreamMode() === 'j1939-reconstructed';
@@ -1684,6 +1686,7 @@ export class CanPage {
         this.lastServerFilterKey = filterKey;
         this.lastSearchCriteriaKey = searchKey;
         this.lastReconstructedJ1939 = reconstructedJ1939;
+        this.lastDeepServerHistory = false;
         this.clearServerFilterTimer();
         if (
           queryBacked &&
@@ -1701,8 +1704,12 @@ export class CanPage {
         }
         return;
       }
+      const enteredDeep =
+        !this.lastDeepServerHistory && !isServerRep && !untracked(() => this.isScrollback());
+      this.lastDeepServerHistory = true;
       const exitedReconstructedJ1939 = this.lastReconstructedJ1939 && !reconstructedJ1939;
       if (
+        !enteredDeep &&
         searchKey === this.lastSearchCriteriaKey &&
         filterKey === this.lastServerFilterKey &&
         reconstructedJ1939 === this.lastReconstructedJ1939
@@ -1841,7 +1848,13 @@ export class CanPage {
         : !qs.j1939Loaded && qs.j1939Error !== null && (vis === 'ended' || timelineReady)
           ? `err-retry:${vis}:${timelineReady ? 'tl' : 'no-tl'}`
           : 'ok';
-      const queryKey = JSON.stringify([runId, params, dataQuery, unsatisfiable, retryStage]);
+      const queryKey = this.formatJ1939QueryKey(
+        runId,
+        params,
+        dataQuery,
+        unsatisfiable,
+        retryStage,
+      );
       if (queryKey === this.lastJ1939QueryKey) return;
       const wasSameRun =
         this.lastJ1939QueryKey !== null &&
@@ -2227,26 +2240,49 @@ export class CanPage {
               }
               if (this.traceStreamMode() === 'j1939-reconstructed') {
                 if (this.viewKind() === 'trace') {
+                  const runId = untracked(() => this.serverReplayRunId());
                   if (nextAt !== null) {
                     this.jumpJ1939ServerReplayTo(nextAt);
                   } else {
                     this.clearJ1939FilterTimer();
-                    if (!this.isJ1939FilterUnsatisfiable()) {
+                    if (this.isJ1939FilterUnsatisfiable()) {
+                      this.queryController.cancelJ1939();
+                    } else {
                       void this.queryController.queryJ1939Latest(this.j1939FilterParams(), {
                         predicate: this.clientJ1939Predicate(),
                       });
                     }
+                    if (runId !== null) {
+                      this.syncLastJ1939QueryKey(runId);
+                    }
                   }
                 }
-              } else if (nextAt !== null) {
-                this.jumpServerReplayTo(nextAt);
               } else {
+                const prevFilterKey = this.lastServerFilterKey;
+                const hadPendingBuckets = this.pendingBucketsRefresh;
                 this.clearServerFilterTimer();
-                this.renderWindow.set(MAX_WINDOW_ROWS);
-                if (!this.isFilterUnsatisfiable()) {
-                  void this.queryController.queryLatest(this.serverFilterParams(), {
-                    predicate: this.clientFramePredicate(),
-                  });
+                const nextBucketFilter = untracked(() => this.bucketFilterParams());
+                const nextFilterKey = JSON.stringify(nextBucketFilter);
+                const bucketsDirty = nextFilterKey !== prevFilterKey || hadPendingBuckets;
+                this.lastServerFilterKey = nextFilterKey;
+                this.lastSearchCriteriaKey = untracked(() => this.searchCriteriaKey());
+                this.lastReconstructedJ1939 = false;
+                this.lastDeepServerHistory = true;
+                if (this.isFilterUnsatisfiable()) {
+                  this.queryController.cancel();
+                  this.pendingBucketsRefresh = bucketsDirty;
+                } else {
+                  if (nextAt !== null) {
+                    this.jumpServerReplayTo(nextAt);
+                  } else {
+                    this.renderWindow.set(MAX_WINDOW_ROWS);
+                    void this.queryController.queryLatest(this.serverFilterParams(), {
+                      predicate: this.clientFramePredicate(),
+                    });
+                  }
+                  if (bucketsDirty) {
+                    void this.queryController.loadBuckets(nextBucketFilter);
+                  }
                 }
               }
             }
@@ -2281,13 +2317,14 @@ export class CanPage {
       const model = this.replayModel();
       const reqSeq = this.focusRequestSeq();
       if (atMs === null || !model) return;
+      const currentMode = this.mode();
       const serverBacked = this.isServerReplay();
       if (this.useReconstructedJ1939()) {
         if (this.queryState().j1939Loading) return;
         const msgs = this.renderedJ1939Messages();
         const match = this.focusJ1939Match();
         if (!match) return;
-        const key = this.buildFocusKey('j1939', atMs, reqSeq);
+        const key = this.buildFocusKey('j1939', currentMode, atMs, reqSeq);
         if (this.focusAppliedKey !== key) {
           this.focusAppliedKey = key;
           untracked(() => this.selectJ1939Message(msgs[match.primaryIndex]));
@@ -2300,7 +2337,7 @@ export class CanPage {
       const match = this.focusMatch();
       if (!match) return;
 
-      const key = this.buildFocusKey(serverBacked ? 'server' : 'inline', atMs, reqSeq);
+      const key = this.buildFocusKey(serverBacked ? 'server' : 'inline', currentMode, atMs, reqSeq);
       if (this.focusAppliedKey !== key) {
         const needed = filtered.length - match.primaryIndex;
         if (untracked(() => this.renderWindow()) < needed) {
@@ -2828,11 +2865,15 @@ export class CanPage {
     this.viewKind.set('trace');
     if (this.useReconstructedJ1939()) {
       if (this.isJ1939FilterUnsatisfiable()) return;
+      const target = untracked(() => this.queryTarget());
       void this.queryController.jumpJ1939ToTime(targetMs, {
         filter: this.j1939FilterParams(),
         predicate: this.clientJ1939Predicate(),
         contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
       });
+      if (target.kind !== 'none') {
+        this.syncLastJ1939QueryKey(target.runId);
+      }
       return;
     }
     this.renderWindow.set(MAX_WINDOW_ROWS);
@@ -3070,8 +3111,13 @@ export class CanPage {
     }
   }
 
-  private buildFocusKey(kind: 'j1939' | 'server' | 'inline', atMs: number, reqSeq: number): string {
-    return `${untracked(() => this.replayVersion())}:${kind}:${atMs}:${reqSeq}`;
+  private buildFocusKey(
+    kind: 'j1939' | 'server' | 'inline',
+    mode: CanTraceMode,
+    atMs: number,
+    reqSeq: number,
+  ): string {
+    return `${untracked(() => this.replayVersion())}:${kind}:${mode}:${atMs}:${reqSeq}`;
   }
 
   private markCurrentReplayFocusApplied(): void {
@@ -3079,7 +3125,8 @@ export class CanPage {
     if (focusAt === null) return;
     const reqSeq = untracked(() => this.focusRequestSeq());
     const kind = untracked(() => this.isServerReplay()) ? 'server' : 'inline';
-    this.focusAppliedKey = this.buildFocusKey(kind, focusAt, reqSeq);
+    const mode = untracked(() => this.mode());
+    this.focusAppliedKey = this.buildFocusKey(kind, mode, focusAt, reqSeq);
   }
 
   private hasPendingRawJump(): boolean {
@@ -3319,14 +3366,44 @@ export class CanPage {
     });
   }
 
+  private formatJ1939QueryKey(
+    runId: string,
+    params: CanJ1939MessageFilterParams,
+    dataQuery: string,
+    unsatisfiable: boolean,
+    retryStage: string,
+  ): string {
+    return JSON.stringify([runId, params, dataQuery, unsatisfiable, retryStage]);
+  }
+
+  private syncLastJ1939QueryKey(runId: string): void {
+    this.lastJ1939QueryKey = this.formatJ1939QueryKey(
+      runId,
+      untracked(() => this.j1939FilterParams()),
+      untracked(() => this.dataFilter().trim()),
+      untracked(() => this.isJ1939FilterUnsatisfiable()),
+      'ok',
+    );
+  }
+
   private jumpJ1939ServerReplayTo(atMs: number): void {
     this.clearJ1939FilterTimer();
-    if (this.isJ1939FilterUnsatisfiable()) return;
+    const runId = untracked(() => this.serverReplayRunId());
+    if (this.isJ1939FilterUnsatisfiable()) {
+      this.queryController.cancelJ1939();
+      if (runId !== null && untracked(() => this.viewKind() === 'trace')) {
+        this.syncLastJ1939QueryKey(runId);
+      }
+      return;
+    }
     void this.queryController.jumpJ1939ToTime(atMs, {
       filter: this.j1939FilterParams(),
       predicate: this.clientJ1939Predicate(),
       contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
     });
+    if (runId !== null && untracked(() => this.viewKind() === 'trace')) {
+      this.syncLastJ1939QueryKey(runId);
+    }
   }
 
   private handleRawUrlReplay(raw: CanReplayRawFetchResult, version: number): void {
@@ -3421,6 +3498,7 @@ export class CanPage {
         this.lastReconstructedJ1939 = untracked(
           () => this.traceStreamMode() === 'j1939-reconstructed',
         );
+        this.lastDeepServerHistory = true;
         if (resp.retention.retained_frames > 0) {
           this.renderWindow.set(MAX_WINDOW_ROWS);
           void this.queryController.loadBuckets(bucketFilter);
@@ -3502,6 +3580,7 @@ export class CanPage {
     this.lastServerFilterKey = JSON.stringify(untracked(() => this.bucketFilterParams()));
     this.lastSearchCriteriaKey = untracked(() => this.searchCriteriaKey());
     this.lastReconstructedJ1939 = untracked(() => this.traceStreamMode() === 'j1939-reconstructed');
+    this.lastDeepServerHistory = false;
     this.clearScrollIntent();
   }
 
