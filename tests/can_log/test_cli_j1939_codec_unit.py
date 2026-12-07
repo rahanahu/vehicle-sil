@@ -1216,6 +1216,58 @@ messages:
             self.assertEqual(r_old.returncode, 1)
             self.assertIn("yaml_migrate_check.py", r_old.stderr)
 
+    def test_cp932_dbc_exits_with_rc1_and_utf8_cp1252_controls_succeed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            canlog_path = tmp_dir / "enc.canlog"
+            write_test_canlog(
+                canlog_path,
+                ["CAN1"],
+                [[
+                    _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x100, extended=False, dlc=8, data=bytes([50]) + bytes(7)),
+                ]],
+            )
+
+            cp932_dbc = tmp_dir / "japanese_cp932.dbc"
+            cp932_dbc.write_bytes(
+                (
+                    'VERSION ""\n'
+                    "BO_ 256 Engine: 8 ECU\n"
+                    ' SG_ Temp : 0|16@1+ (1,0) [0|200] "℃" Vector__XXX\n'
+                    'CM_ BO_ 256 "エンジン回転数・制御信号";\n'
+                ).encode("cp932")
+            )
+            r_bad = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={cp932_dbc}", "--json")
+            self.assertEqual(r_bad.returncode, 1, r_bad.stderr)
+            self.assertIn("UTF-8 or Windows-1252", r_bad.stderr)
+
+            utf8_dbc = tmp_dir / "japanese_utf8.dbc"
+            utf8_dbc.write_bytes(
+                b"\xef\xbb\xbf"
+                + (
+                    'VERSION ""\n'
+                    "BO_ 256 Engine: 8 ECU\n"
+                    ' SG_ Temp : 0|16@1+ (1,0) [0|200] "℃" Vector__XXX\n'
+                    'CM_ BO_ 256 "エンジン回転数・制御信号！";\n'
+                ).encode("utf-8")
+            )
+            r_utf8 = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={utf8_dbc}", "--json")
+            self.assertEqual(r_utf8.returncode, 0, r_utf8.stderr)
+            self.assertEqual(json.loads(r_utf8.stdout)["items"][0]["decoded"]["signals"][0]["unit"], "℃")
+
+            cp1252_dbc = tmp_dir / "valid_cp1252.dbc"
+            cp1252_dbc.write_bytes(
+                (
+                    'VERSION ""\n'
+                    "BO_ 256 Climate: 8 ECU\n"
+                    ' SG_ Temp : 0|16@1+ (1,0) [0|200] "°C" Vector__XXX\n'
+                    'CM_ BO_ 256 "Temperatur € ä – OK";\n'
+                ).encode("cp1252")
+            )
+            r_cp1252 = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={cp1252_dbc}", "--json")
+            self.assertEqual(r_cp1252.returncode, 0, r_cp1252.stderr)
+            self.assertEqual(json.loads(r_cp1252.stdout)["items"][0]["decoded"]["signals"][0]["unit"], "°C")
+
 
 if __name__ == "__main__":
     unittest.main()

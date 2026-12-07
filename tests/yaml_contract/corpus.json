@@ -1390,6 +1390,131 @@
       "line": 1,
       "column": 17,
       "raw": "0b101"
+    },
+    {
+      "id": "plain-leading-percent-block-rejected",
+      "category": "plain_indicators",
+      "yaml": "unit: %\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "plain-leading-percent-flow-rejected",
+      "category": "plain_indicators",
+      "yaml": "{unit: %}\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "plain-leading-at-rejected",
+      "category": "plain_indicators",
+      "yaml": "v: @todo\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "plain-leading-backtick-rejected",
+      "category": "plain_indicators",
+      "yaml": "v: `code\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "plain-leading-comma-block-rejected",
+      "category": "plain_indicators",
+      "yaml": "v: ,foo\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "plain-leading-rbracket-block-rejected",
+      "category": "plain_indicators",
+      "yaml": "v: ]foo\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "plain-leading-rbrace-block-rejected",
+      "category": "plain_indicators",
+      "yaml": "v: }foo\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "quoted-percent-ok",
+      "category": "plain_indicators",
+      "yaml": "unit: \"%\"\n",
+      "target_path": "unit",
+      "expect": "ok",
+      "kind": "string",
+      "value": "%",
+      "quoted": true
+    },
+    {
+      "id": "quoted-scalar-adjacent-hash-double-rejected",
+      "category": "comments",
+      "yaml": "unit: \"rpm\"#speed\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "quoted-scalar-adjacent-hash-single-rejected",
+      "category": "comments",
+      "yaml": "unit: 'rpm'#speed\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "quoted-scalar-spaced-hash-ok",
+      "category": "comments",
+      "yaml": "unit: \"rpm\" #speed\n",
+      "target_path": "unit",
+      "expect": "ok",
+      "kind": "string",
+      "value": "rpm",
+      "quoted": true
+    },
+    {
+      "id": "indented-doc-end-marker-rejected",
+      "category": "directives_and_docs",
+      "yaml": "a: \"hello\"\n  ...\n",
+      "expect": "error",
+      "error_code": "yaml-syntax"
+    },
+    {
+      "id": "doc-start-same-line-block-map-rejected",
+      "category": "directives_and_docs",
+      "yaml": "--- vehicle_sil_codec: 1\n",
+      "expect": "error",
+      "error_code": "yaml-syntax",
+      "line": 1
+    },
+    {
+      "id": "doc-start-next-line-block-map-ok",
+      "category": "directives_and_docs",
+      "yaml": "---\nvehicle_sil_codec: 1\n",
+      "target_path": "vehicle_sil_codec",
+      "expect": "ok",
+      "kind": "int",
+      "value": "1"
+    },
+    {
+      "id": "doc-start-same-line-flow-map-ok",
+      "category": "directives_and_docs",
+      "yaml": "--- {vehicle_sil_codec: 1}\n",
+      "target_path": "vehicle_sil_codec",
+      "expect": "ok",
+      "kind": "int",
+      "value": "1"
     }
   ]
 }

@@ -585,3 +585,62 @@ TEST_CASE(dbc_edge_cases_vframe_override_64bit_val_semicolons_and_length_limits)
         CHECK(r.document->messages.empty());
     }
 }
+
+TEST_CASE(dbc_encoding_rejects_cp1252_undefined_bytes_and_accepts_utf8_and_cp1252)
+{
+    // All 5 Windows-1252 undefined bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) must be rejected as invalid encoding.
+    for (const unsigned char bad_byte : {0x81u, 0x8Du, 0x8Fu, 0x90u, 0x9Du})
+    {
+        std::string dbc =
+            "VERSION \"\"\n"
+            "BO_ 256 Engine: 8 ECU\n"
+            " SG_ Rpm : 0|16@1+ (1,0) [0|8000] \"rpm\" Vector__XXX\n"
+            "CM_ BO_ 256 \"bad ";
+        dbc.push_back(static_cast<char>(bad_byte));
+        dbc += " byte\";\n";
+        const auto r = parse_dbc_to_document(dbc, "bad_cp1252.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("invalid encoding") != std::string::npos);
+    }
+
+    // Realistic Japanese CP932 / Shift-JIS DBC ("エンジン回転数・制御信号" + "℃") contains 0x81 and 0x90 -> rejected.
+    {
+        std::string cp932_dbc =
+            "VERSION \"\"\n"
+            "BO_ 256 Engine: 8 ECU\n"
+            " SG_ Temp : 0|16@1+ (1,0) [0|200] \"\x81\x8E\" Vector__XXX\n"
+            "CM_ BO_ 256 \"\x83\x47\x83\x93\x83\x57\x83\x93\x89\xF1\x93\x5D\x90\x94\x81\x45\x90\xA7\x8C\xE4\x90\x4D\x8D\x86\";\n";
+        const auto r = parse_dbc_to_document(cp932_dbc, "japanese_cp932.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("invalid encoding") != std::string::npos);
+    }
+
+    // Valid UTF-8 Japanese DBC (including continuation byte 0x81 in U+FF01 '！' and UTF-8 BOM) -> accepted.
+    {
+        const std::string utf8_dbc =
+            "\xEF\xBB\xBF"
+            "VERSION \"\"\n"
+            "BO_ 256 Engine: 8 ECU\n"
+            " SG_ Temp : 0|16@1+ (1,0) [0|200] \"℃\" Vector__XXX\n"
+            "CM_ BO_ 256 \"エンジン回転数・制御信号！\";\n";
+        const auto r = parse_dbc_to_document(utf8_dbc, "japanese_utf8.dbc");
+        CHECK(r.ok());
+        CHECK_EQ(r.document->messages.size(), std::size_t{1});
+        CHECK(r.document->messages[0].comment == "エンジン回転数・制御信号！");
+        CHECK(r.document->messages[0].signals[0].unit == "℃");
+    }
+
+    // Valid Windows-1252 DBC (degree 0xB0, Euro 0x80, umlaut 0xE4, en-dash 0x96) -> accepted.
+    {
+        const std::string cp1252_dbc =
+            "VERSION \"\"\n"
+            "BO_ 256 Climate: 8 ECU\n"
+            " SG_ Temp : 0|16@1+ (0.1,-40) [-40|120] \"\xB0" "C\" Vector__XXX\n"
+            "CM_ BO_ 256 \"Temperatur \x80 \xE4 \x96 OK\";\n";
+        const auto r = parse_dbc_to_document(cp1252_dbc, "valid_cp1252.dbc");
+        CHECK(r.ok());
+        CHECK_EQ(r.document->messages.size(), std::size_t{1});
+        CHECK(r.document->messages[0].signals[0].unit == "°C");
+        CHECK(r.document->messages[0].comment == "Temperatur € ä – OK");
+    }
+}

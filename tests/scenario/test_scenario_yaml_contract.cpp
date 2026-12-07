@@ -513,6 +513,28 @@ TEST_CASE(codec_yaml_v1_contract_headers_nullability_and_exact_rationals)
             "bad_scale.yaml");
         CHECK(!res.document.has_value());
     }
+
+    // Undocumented raw_min/raw_max keys are rejected as unknown keys (matching Python/GUI/codegen/schema),
+    // while min/max remain accepted as the documented physical-bounds control.
+    for (const char* badKey : {"raw_min", "raw_max"})
+    {
+        const auto res = parse_codec_yaml_to_document(
+            std::string("vehicle_sil_codec: 1\nmessages:\n  - name: M\n    pgn: 0xFF10\n    length: 8\n"
+                        "    signals: [{ name: s, start_bit: 0, length: 8, ") +
+                badKey + ": 10 }]\n",
+            "raw_bounds.yaml");
+        CHECK(!res.document.has_value());
+        CHECK(res.error.find(std::string("unknown key '") + badKey + "'") != std::string::npos);
+    }
+    {
+        const auto ctrl = parse_codec_yaml_to_document(
+            "vehicle_sil_codec: 1\nmessages:\n  - name: M\n    pgn: 0xFF10\n    length: 8\n"
+            "    signals: [{ name: s, start_bit: 0, length: 8, min: 10, max: 100 }]\n",
+            "phys_bounds.yaml");
+        CHECK(ctrl.document.has_value());
+        CHECK_EQ(ctrl.document->messages[0].signals[0].layout.raw_min, std::uint64_t{10});
+        CHECK_EQ(ctrl.document->messages[0].signals[0].layout.raw_max, std::uint64_t{100});
+    }
 }
 
 } // namespace

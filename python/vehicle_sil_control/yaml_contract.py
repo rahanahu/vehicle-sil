@@ -472,6 +472,9 @@ def _make_single_pass_loader(
                     raw_tok = clean_text[sm.index : em.index]
                     if raw_tok.startswith(("?", ":")) or raw_tok == "-":
                         raise YamlContractError("yaml-syntax", f"unquoted scalar {raw_tok!r} in flow collection must be quoted", line=line, column=col, raw=raw_tok, source=source)
+                if tok.style in ('"', "'") and em.index < len(clean_text) and clean_text[em.index] == "#":
+                    end_line, end_col = _mark_pos(em)
+                    raise YamlContractError("yaml-syntax", "comment '#' after quoted scalar must be preceded by whitespace", line=end_line, column=end_col, raw="#", source=source)
 
     return _ContractLoader(clean_text)
 

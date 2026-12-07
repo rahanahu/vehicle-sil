@@ -810,6 +810,34 @@ bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key
     return false;
 }
 
+void validate_doc_start_line(const YamlSourceIndex& idx, std::size_t doc_start_line, bool root_is_block_container,
+                             std::vector<YamlContractError>& errors)
+{
+    if (doc_start_line == 0 || !root_is_block_container || doc_start_line > idx.line_count())
+    {
+        return;
+    }
+    const std::string_view line = idx.line_content(doc_start_line);
+    if (!is_marker_line(line, "---"))
+    {
+        return;
+    }
+    std::size_t col = 3;
+    while (col < line.size() && line[col] == ' ')
+    {
+        ++col;
+    }
+    if (col < line.size() && line[col] != '#')
+    {
+        errors.push_back(YamlContractError{
+            "yaml-syntax",
+            "block collection is not allowed on the same line as document start marker '---'; place it on the next line",
+            {},
+            std::string(line.substr(col)),
+            YamlLocation{doc_start_line, col + 1}});
+    }
+}
+
 void validate_post_document_lines(const YamlSourceIndex& idx, std::size_t after_line_1based,
                                   std::vector<YamlContractError>& errors)
 {
@@ -821,6 +849,18 @@ void validate_post_document_lines(const YamlSourceIndex& idx, std::size_t after_
         if (is_blank_or_comment_line(line))
         {
             continue;
+        }
+        std::size_t indent = 0;
+        while (indent < line.size() && line[indent] == ' ')
+        {
+            ++indent;
+        }
+        if (indent > 0 && is_marker_line(line.substr(indent), "..."))
+        {
+            errors.push_back(YamlContractError{
+                "yaml-syntax", "document end marker '...' must not be indented", {}, "...",
+                YamlLocation{line_no, indent + 1}});
+            return;
         }
         if (is_marker_line(line, "..."))
         {

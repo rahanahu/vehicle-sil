@@ -65,6 +65,8 @@ bool decode_double_quoted_scalar(std::string_view raw_inner, std::size_t inner_s
 [[nodiscard]] std::string_view strip_yaml_inline_comment(std::string_view line) noexcept;
 void scan_yaml_prolog(const YamlSourceIndex& idx, bool& has_yaml_directive, std::size_t& doc_start_line,
                       std::vector<YamlContractError>& errors);
+void validate_doc_start_line(const YamlSourceIndex& idx, std::size_t doc_start_line, bool root_is_block_container,
+                             std::vector<YamlContractError>& errors);
 [[nodiscard]] bool has_explicit_question_indicator(const YamlSourceIndex& idx, std::size_t key_token_offset,
                                                    std::size_t min_offset) noexcept;
 void validate_post_document_lines(const YamlSourceIndex& idx, std::size_t after_line_1based,

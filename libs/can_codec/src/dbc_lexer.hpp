@@ -13,7 +13,7 @@
 namespace vehicle_sil::can_codec::detail {
 
 [[nodiscard]] bool is_valid_utf8(std::string_view text) noexcept;
-[[nodiscard]] std::string normalize_encoding_and_bom(std::string_view raw);
+[[nodiscard]] bool normalize_encoding_and_bom(std::string_view raw, std::string& out, std::string& error_out);
 
 [[nodiscard]] constexpr bool is_ascii_space(char ch) noexcept
 {

@@ -1187,3 +1187,120 @@ messages:
             assert {s["name"]: s["raw"] for s in dec_after["signals"]}["wide_enum"] == "9007199254740993"
 
     asyncio.run(scenario())
+
+
+def test_can_codecs_yaml_and_dbc_contract_parity(tmp_path: Path) -> None:
+    root = _make_root(tmp_path)
+    base_yaml = (
+        "vehicle_sil_codec: 1\n"
+        "namespace: bench\n"
+        "messages:\n"
+        "  - name: ParityMsg\n"
+        "    proprietary_b: 0x0B\n"
+        "    signals:\n"
+        "      - name: load\n"
+        "        start_bit: 0\n"
+        "        length: 8\n"
+        "        min: 10\n"
+        "        max: 200\n"
+        '        unit: "%" #percent\n'
+    )
+    (root / "codecs" / "single_bom.yaml").write_bytes(b"\xef\xbb\xbf" + base_yaml.encode("utf-8"))
+    (root / "codecs" / "double_bom.yaml").write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf" + base_yaml.encode("utf-8"))
+    (root / "codecs" / "bare_cr.yaml").write_bytes(base_yaml.replace("\n", "\r").encode("utf-8"))
+    (root / "codecs" / "cp932.dbc").write_bytes(
+        (
+            'VERSION ""\n'
+            "BO_ 256 Engine: 8 ECU\n"
+            ' SG_ Temp : 0|16@1+ (1,0) [0|200] "℃" Vector__XXX\n'
+            'CM_ BO_ 256 "エンジン回転数・制御信号";\n'
+        ).encode("cp932")
+    )
+    (root / "codecs" / "utf8_jp.dbc").write_bytes(
+        b"\xef\xbb\xbf"
+        + (
+            'VERSION ""\n'
+            "BO_ 257 EngineUtf8: 8 ECU\n"
+            ' SG_ Temp : 0|16@1+ (1,0) [0|200] "℃" Vector__XXX\n'
+            'CM_ BO_ 257 "エンジン回転数・制御信号！";\n'
+        ).encode("utf-8")
+    )
+    (root / "codecs" / "valid_cp1252.dbc").write_bytes(
+        (
+            'VERSION ""\n'
+            "BO_ 258 Climate: 8 ECU\n"
+            ' SG_ Temp : 0|16@1+ (0.1,-40) [-40|120] "°C" Vector__XXX\n'
+            'CM_ BO_ 258 "Temperatur € ä – OK";\n'
+        ).encode("cp1252")
+    )
+
+    async def scenario() -> None:
+        async with in_process_gui(root) as env:
+            # 1. Double BOM rejected on BOTH file and text endpoints; single BOM accepted on BOTH.
+            st, err = await env.client.post(
+                "api/can-codecs/register", {"network": "CAN1", "file": "codecs/double_bom.yaml"}
+            )
+            assert st == 422 and err["error"]["code"] == "invalid-codec", (st, err)
+            assert "BOM" in err["error"]["message"]
+
+            st, err = await env.client.post(
+                "api/can-codecs/register",
+                {"network": "CAN1", "filename": "double_bom.yaml", "text": "\ufeff\ufeff" + base_yaml},
+            )
+            assert st == 422 and err["error"]["code"] == "invalid-codec", (st, err)
+            assert "BOM" in err["error"]["message"]
+
+            st, reg = await env.client.post(
+                "api/can-codecs/register", {"network": "CAN1", "file": "codecs/single_bom.yaml"}
+            )
+            assert st == 200, reg
+            await env.client.post("api/can-codecs/unregister", {"all": True})
+
+            st, reg = await env.client.post(
+                "api/can-codecs/register",
+                {"network": "CAN1", "filename": "single_bom.yaml", "text": "\ufeff" + base_yaml},
+            )
+            assert st == 200, reg
+            await env.client.post("api/can-codecs/unregister", {"all": True})
+
+            # 2. Bare CR file, unquoted '%', adjacent quoted '#' comment, '---' same-line map, raw_min -> 422.
+            st, err = await env.client.post(
+                "api/can-codecs/register", {"network": "CAN1", "file": "codecs/bare_cr.yaml"}
+            )
+            assert st == 422 and err["error"]["code"] == "invalid-codec", (st, err)
+
+            for bad_text in (
+                "vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n"
+                "    signals:\n      - name: s\n        start_bit: 0\n        length: 8\n        unit: %\n",
+                "vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n"
+                '    signals:\n      - name: s\n        start_bit: 0\n        length: 8\n        unit: "rpm"#speed\n',
+                "--- vehicle_sil_codec: 1\nmessages: []\n",
+                "vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n"
+                "    signals:\n      - {name: s, start_bit: 0, length: 8, raw_min: 10}\n",
+            ):
+                st, err = await env.client.post(
+                    "api/can-codecs/register",
+                    {"network": "CAN1", "filename": "bad.yaml", "text": bad_text},
+                )
+                assert st == 422 and err["error"]["code"] == "invalid-codec", (bad_text, st, err)
+
+            # 3. CP932/Shift-JIS DBC returns structured 422 invalid-codec (invalid-encoding);
+            #    valid UTF-8 Japanese DBC and valid CP1252 DBC succeed.
+            st, err = await env.client.post(
+                "api/can-codecs/register", {"network": "CAN1", "file": "codecs/cp932.dbc"}
+            )
+            assert st == 422, (st, err)
+            assert err["error"]["code"] == "invalid-codec", err
+            assert err["error"]["detail"]["reason"] == "invalid-encoding", err
+
+            st, reg_utf8 = await env.client.post(
+                "api/can-codecs/register", {"network": "CAN1", "file": "codecs/utf8_jp.dbc"}
+            )
+            assert st == 200, reg_utf8
+
+            st, reg_cp1252 = await env.client.post(
+                "api/can-codecs/register", {"network": "CAN1", "file": "codecs/valid_cp1252.dbc"}
+            )
+            assert st == 200, reg_cp1252
+
+    asyncio.run(scenario())
