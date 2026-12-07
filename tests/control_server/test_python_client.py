@@ -1714,6 +1714,33 @@ class ClientSdkUnitTest(unittest.TestCase):
         self.assertEqual(j_pfx.filter.pgn_prefix, "F00")
         j_empty, _ = client._build_can_j1939_messages_request(pb, pgn_prefix="   ")
         self.assertEqual(j_empty.filter.pgn_prefix, "")
+        j_enums, j_lim = client._build_can_j1939_messages_request(
+            pb,
+            transport="BAM",
+            transports=["rts_cts", "bam"],
+            status="Complete",
+            statuses=["timed_out", "complete"],
+            limit=0,
+            scan_limit_chunks=256,
+        )
+        self.assertEqual(j_lim, 0)
+        self.assertEqual(j_enums.limit, 1)
+        self.assertEqual(
+            list(j_enums.filter.transports),
+            [pb.CAN_J1939_TRANSPORT_BAM, pb.CAN_J1939_TRANSPORT_RTS_CTS],
+        )
+        self.assertEqual(
+            list(j_enums.filter.statuses),
+            [pb.CAN_J1939_MESSAGE_STATUS_COMPLETE, pb.CAN_J1939_MESSAGE_STATUS_TIMED_OUT],
+        )
+        for bad_j in (
+            lambda: client._build_can_j1939_messages_request(pb, transport="invalid"),
+            lambda: client._build_can_j1939_messages_request(pb, status="invalid"),
+            lambda: client._build_can_j1939_messages_request(pb, limit=2001),
+            lambda: client._build_can_j1939_messages_request(pb, scan_limit_chunks=257),
+        ):
+            with self.assertRaises(ValueError):
+                bad_j()
 
     def test_snapshot_docstring_reflects_peer_disconnected_omission(self):
         from vehicle_sil_control import client

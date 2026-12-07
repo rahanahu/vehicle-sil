@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "description": "Shared Codec YAML 1.2 -> canonical DefinitionDocument golden corpus for C++ (libs/config/src/codec_yaml.cpp) and Python (vehicle_sil_control.codec_yaml).",
+  "cases": [
+    {
+      "id": "raw-std-ext-rational-scale-and-yaml12-enum-keys",
+      "filename": "raw_basic.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: RawBrake\n    can_id: 0x123\n    length: 8\n    comment: \"Primary brake frame\"\n    signals:\n      - name: inv_pressure\n        start_bit: 0\n        length: 16\n        scale: \"-1/2\"\n        offset: 500\n        min: 0\n        max: 500\n        unit: kPa\n        comment: \"Inverted scale\"\n      - name: big_u48\n        start_bit: 16\n        length: 48\n  - name: RawExt\n    can_id: 0x18FF1234\n    extended: true\n    length: 8\n    signals:\n      - name: mode\n        start_bit: 0\n        length: 2\n        values: {off: 0, on: 1, yes: 2, no: 3}\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "raw_basic.yaml",
+        "messages": [
+          {
+            "name": "RawBrake",
+            "kind": "raw",
+            "can_id": 291,
+            "extended": false,
+            "length": 8,
+            "comment": "Primary brake frame",
+            "signals": [
+              {
+                "name": "inv_pressure",
+                "start_bit": 0,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": -0.5,
+                "offset": 500.0,
+                "raw_min": "0",
+                "raw_max": "1000",
+                "unit": "kPa",
+                "comment": "Inverted scale"
+              },
+              {
+                "name": "big_u48",
+                "start_bit": 16,
+                "length": 48,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "281474976710655",
+                "unit": "",
+                "comment": ""
+              }
+            ]
+          },
+          {
+            "name": "RawExt",
+            "kind": "raw",
+            "can_id": 419369524,
+            "extended": true,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "mode",
+                "start_bit": 0,
+                "length": 2,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "enum",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "3",
+                "unit": "",
+                "comment": "",
+                "enumerators": [
+                  { "name": "off", "value": "0" },
+                  { "name": "on", "value": "1" },
+                  { "name": "yes", "value": "2" },
+                  { "name": "no", "value": "3" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "j1939-propa-propb-selector-and-builtin-indicators",
+      "filename": "j1939_props.yaml",
+      "yaml": "%YAML 1.2\n---\nvehicle_sil_codec: 1\nindicators: j1939\nmessages:\n  - name: PropAMsg\n    proprietary_a: {}\n    sa: 0x80\n    da: 0x21\n    length: 12\n    selector: {start_bit: 0, length: 8, value: 0xA5}\n    signals:\n      - name: speed\n        start_bit: 8\n        length: 16\n        scale: 0.125\n        unit: rpm\n        spn: 190\n      - name: tail_u16\n        start_bit: 80\n        length: 16\n        indicators: none\n  - name: PropBMsg\n    proprietary_b: {group_extension: 0x10, data_page: 1}\n    signals:\n      - name: state\n        start_bit: 0\n        length: 2\n        values: {stopped: 0, running: 1}\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "j1939_props.yaml",
+        "messages": [
+          {
+            "name": "PropAMsg",
+            "kind": "j1939",
+            "pgn": 61184,
+            "sa": 128,
+            "da": 33,
+            "length": 12,
+            "comment": "",
+            "selector": {
+              "start_bit": 0,
+              "length": 8,
+              "byte_order": "little",
+              "value": "165"
+            },
+            "signals": [
+              {
+                "name": "speed",
+                "start_bit": 8,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 0.125,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "64255",
+                "unit": "rpm",
+                "spn": 190,
+                "comment": "",
+                "special_values": [
+                  { "name": "parameter_specific", "first": "64256", "last": "64511", "send": "64256" },
+                  { "name": "reserved", "first": "64512", "last": "65023", "send": "64512" },
+                  { "name": "error", "first": "65024", "last": "65279", "send": "65024" },
+                  { "name": "not_available", "first": "65280", "last": "65535", "send": "65535" }
+                ]
+              },
+              {
+                "name": "tail_u16",
+                "start_bit": 80,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "65535",
+                "unit": "",
+                "comment": ""
+              }
+            ]
+          },
+          {
+            "name": "PropBMsg",
+            "kind": "j1939",
+            "pgn": 130832,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "state",
+                "start_bit": 0,
+                "length": 2,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "enum",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "1",
+                "unit": "",
+                "comment": "",
+                "enumerators": [
+                  { "name": "stopped", "value": "0" },
+                  { "name": "running", "value": "1" }
+                ],
+                "special_values": [
+                  { "name": "error", "first": "2", "last": "2", "send": "2" },
+                  { "name": "not_available", "first": "3", "last": "3", "send": "3" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "signed-big-endian-and-custom-indicator-profile",
+      "filename": "custom_ind.yaml",
+      "yaml": "vehicle_sil_codec: 1\nindicator_profiles:\n  custom_u8:\n    - when: {length: 8, signed: false}\n      values:\n        fault: 254\n        not_available: 255\nmessages:\n  - name: SensorFrame\n    pgn: 0xF004\n    length: 8\n    signals:\n      - name: temp\n        start_bit: 7\n        length: 16\n        byte_order: big\n        signed: true\n        scale: 0.5\n        offset: -40\n        unit: C\n      - name: level\n        start_bit: 16\n        length: 8\n        indicators: custom_u8\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "custom_ind.yaml",
+        "messages": [
+          {
+            "name": "SensorFrame",
+            "kind": "j1939",
+            "pgn": 61444,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "temp",
+                "start_bit": 7,
+                "length": 16,
+                "byte_order": "big",
+                "signed": true,
+                "kind": "numeric",
+                "scale": 0.5,
+                "offset": -40.0,
+                "raw_min": "-32768",
+                "raw_max": "32767",
+                "unit": "C",
+                "comment": ""
+              },
+              {
+                "name": "level",
+                "start_bit": 16,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "253",
+                "unit": "",
+                "comment": "",
+                "special_values": [
+                  { "name": "fault", "first": "254", "last": "254", "send": "254" },
+                  { "name": "not_available", "first": "255", "last": "255", "send": "255" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "err-missing-format-version",
+      "filename": "bad_ver.yaml",
+      "yaml": "messages:\n  - name: A\n    can_id: 1\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-float-format-version",
+      "filename": "bad_ver_float.yaml",
+      "yaml": "vehicle_sil_codec: 1.0\nmessages: []\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-duplicate-key",
+      "filename": "dup.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    can_id: 2\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-yaml11-octal-can-id",
+      "filename": "octal.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 010\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-yaml11-directive",
+      "filename": "yaml11.yaml",
+      "yaml": "%YAML 1.1\n---\nvehicle_sil_codec: 1\nmessages: []\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-std-can-id-over-7ff",
+      "filename": "std_over.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 0x800\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-da-on-pdu2-pgn",
+      "filename": "pdu2_da.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    pgn: 0xF004\n    da: 0x20\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-mix-can-id-and-pgn",
+      "filename": "mix.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    pgn: 0xF004\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-zero-scale",
+      "filename": "zero_scale.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, scale: 0}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-overlapping-signals",
+      "filename": "overlap.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s1, start_bit: 0, length: 8}\n      - {name: s2, start_bit: 4, length: 8}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-falsy-indicator-profiles-list",
+      "filename": "bad_profiles.yaml",
+      "yaml": "vehicle_sil_codec: 1\nindicator_profiles: []\nmessages: []\n",
+      "expect": "error"
+    }
+  ]
+}

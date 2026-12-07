@@ -5,11 +5,16 @@
 #include "test_harness.hpp"
 #include "vehicle_sil/can_codec/can_codec.hpp"
 #include "vehicle_sil/can_codec/dbc_parser.hpp"
+#include "vehicle_sil/json/json_reader.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace vehicle_sil::can_codec;
@@ -642,5 +647,156 @@ TEST_CASE(dbc_encoding_rejects_cp1252_undefined_bytes_and_accepts_utf8_and_cp125
         CHECK_EQ(r.document->messages.size(), std::size_t{1});
         CHECK(r.document->messages[0].signals[0].unit == "°C");
         CHECK(r.document->messages[0].comment == "Temperatur € ä – OK");
+    }
+}
+
+namespace {
+
+std::string format_dbc_raw_bits(std::uint64_t raw_bits, bool is_signed)
+{
+    if (is_signed)
+    {
+        return std::to_string(static_cast<std::int64_t>(raw_bits));
+    }
+    return std::to_string(raw_bits);
+}
+
+DbcMode parse_corpus_dbc_mode(std::string_view mode_str)
+{
+    if (mode_str == "raw")
+    {
+        return DbcMode::Raw;
+    }
+    if (mode_str == "j1939")
+    {
+        return DbcMode::J1939;
+    }
+    CHECK(mode_str == "auto");
+    return DbcMode::Auto;
+}
+
+void check_dbc_document_matches_json(const DefinitionDocument& doc, const vehicle_sil::json::JsonObject& exp)
+{
+    CHECK(doc.source_name == *exp.find("source_name")->as_string());
+    const auto& exp_msgs = *exp.find("messages")->as_array();
+    CHECK_EQ(doc.messages.size(), exp_msgs.size());
+    for (std::size_t i = 0; i < exp_msgs.size(); ++i)
+    {
+        const auto& m = doc.messages[i];
+        const auto& em = *exp_msgs[i].as_object();
+        CHECK(m.name == *em.find("name")->as_string());
+        CHECK(to_string(m.kind) == *em.find("kind")->as_string());
+        CHECK_EQ(m.length, static_cast<std::uint32_t>(*em.find("length")->as_uint64()));
+        CHECK(m.comment == *em.find("comment")->as_string());
+
+        if (m.kind == MatchKind::Raw)
+        {
+            CHECK_EQ(m.can_id, static_cast<std::uint32_t>(*em.find("can_id")->as_uint64()));
+            CHECK_EQ(m.extended, *em.find("extended")->as_bool());
+        }
+        else
+        {
+            CHECK_EQ(m.pgn, static_cast<std::uint32_t>(*em.find("pgn")->as_uint64()));
+            if (const auto* sa_v = em.find("sa"))
+            {
+                CHECK(m.sa.has_value());
+                CHECK_EQ(*m.sa, static_cast<std::uint8_t>(*sa_v->as_uint64()));
+            }
+            else
+            {
+                CHECK(!m.sa.has_value());
+            }
+            if (const auto* da_v = em.find("da"))
+            {
+                CHECK(m.da.has_value());
+                CHECK_EQ(*m.da, static_cast<std::uint8_t>(*da_v->as_uint64()));
+            }
+            else
+            {
+                CHECK(!m.da.has_value());
+            }
+        }
+
+        const auto& exp_sigs = *em.find("signals")->as_array();
+        CHECK_EQ(m.signals.size(), exp_sigs.size());
+        for (std::size_t j = 0; j < exp_sigs.size(); ++j)
+        {
+            const auto& sig = m.signals[j];
+            const auto& es = *exp_sigs[j].as_object();
+            CHECK(sig.name == *es.find("name")->as_string());
+            CHECK_EQ(sig.layout.start_bit, static_cast<std::uint32_t>(*es.find("start_bit")->as_uint64()));
+            CHECK_EQ(sig.layout.length, static_cast<std::uint8_t>(*es.find("length")->as_uint64()));
+            CHECK(to_string(sig.layout.byte_order) == *es.find("byte_order")->as_string());
+            CHECK_EQ(sig.layout.is_signed, *es.find("signed")->as_bool());
+            CHECK((sig.kind == SignalKind::Enum ? std::string_view("enum") : std::string_view("numeric")) ==
+                  *es.find("kind")->as_string());
+            CHECK(std::fabs(sig.layout.scale - *es.find("scale")->as_double()) <= 1e-12);
+            CHECK(std::fabs(sig.layout.offset - *es.find("offset")->as_double()) <= 1e-12);
+            CHECK(format_dbc_raw_bits(sig.layout.raw_min, sig.layout.is_signed) == *es.find("raw_min")->as_string());
+            CHECK(format_dbc_raw_bits(sig.layout.raw_max, sig.layout.is_signed) == *es.find("raw_max")->as_string());
+            CHECK(sig.unit == *es.find("unit")->as_string());
+            CHECK(sig.comment == *es.find("comment")->as_string());
+            if (const auto* spn_v = es.find("spn"))
+            {
+                CHECK(sig.spn.has_value());
+                CHECK_EQ(*sig.spn, static_cast<std::uint32_t>(*spn_v->as_uint64()));
+            }
+            else
+            {
+                CHECK(!sig.spn.has_value());
+            }
+            if (const auto* en_v = es.find("enumerators"))
+            {
+                const auto& arr = *en_v->as_array();
+                CHECK_EQ(sig.enumerators.size(), arr.size());
+                for (std::size_t k = 0; k < arr.size(); ++k)
+                {
+                    const auto& eo = *arr[k].as_object();
+                    CHECK(sig.enumerators[k].name == *eo.find("name")->as_string());
+                    CHECK(format_dbc_raw_bits(sig.enumerators[k].value, sig.layout.is_signed) ==
+                          *eo.find("value")->as_string());
+                }
+            }
+            else
+            {
+                CHECK(sig.enumerators.empty());
+            }
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE(dbc_shared_corpus)
+{
+    std::ifstream in(VEHICLE_SIL_DBC_CORPUS_PATH, std::ios::binary);
+    CHECK(in.is_open());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const auto parsed = vehicle_sil::json::parse_json(ss.str());
+    CHECK(parsed.ok());
+    const auto& root = *parsed.value->as_object();
+    const auto& cases = *root.find("cases")->as_array();
+    CHECK(!cases.empty());
+
+    for (const auto& entry : cases)
+    {
+        const auto& c = *entry.as_object();
+        const std::string& filename = *c.find("filename")->as_string();
+        const DbcMode mode = parse_corpus_dbc_mode(*c.find("mode")->as_string());
+        const std::string& dbc_text = *c.find("dbc")->as_string();
+        const std::string& expect = *c.find("expect")->as_string();
+
+        const auto res = parse_dbc_to_document(dbc_text, filename, mode);
+        if (expect == "ok")
+        {
+            CHECK(res.ok());
+            CHECK(res.document.has_value());
+            check_dbc_document_matches_json(*res.document, *c.find("expected")->as_object());
+        }
+        else
+        {
+            CHECK(!res.ok());
+        }
     }
 }

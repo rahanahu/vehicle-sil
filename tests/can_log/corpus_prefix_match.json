@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "description": "Shared 3-rule hex prefix matching golden corpus for C++ (libs/can_log), Python (vehicle_sil_control.can_log), and TypeScript (@vehicle-sil/gui-client).",
+  "raw_can_id_cases": [
+    { "id": "raw-empty-std", "can_id": 291, "extended": false, "query": "", "expect": true },
+    { "id": "raw-spaces-std", "can_id": 291, "extended": false, "query": "   ", "expect": true },
+    { "id": "raw-tabs-ext", "can_id": 217056256, "extended": true, "query": "\t\n ", "expect": true },
+
+    { "id": "raw-std-exact-bare", "can_id": 291, "extended": false, "query": "123", "expect": true },
+    { "id": "raw-std-exact-0x-lower", "can_id": 291, "extended": false, "query": "0x123", "expect": true },
+    { "id": "raw-std-exact-0X-upper", "can_id": 291, "extended": false, "query": "0X123", "expect": true },
+    { "id": "raw-std-exact-trimmed", "can_id": 291, "extended": false, "query": " 0x0123 ", "expect": true },
+    { "id": "raw-std-exact-leading-zero-4", "can_id": 291, "extended": false, "query": "0123", "expect": true },
+    { "id": "raw-std-exact-leading-zero-8", "can_id": 291, "extended": false, "query": "00000123", "expect": true },
+    { "id": "raw-std-exact-0x1-leading-zeros", "can_id": 1, "extended": false, "query": "0000001", "expect": true },
+
+    { "id": "raw-std-padded-prefix-01", "can_id": 18, "extended": false, "query": "01", "expect": true },
+    { "id": "raw-ext-padded-prefix-01-mismatch", "can_id": 18, "extended": true, "query": "01", "expect": false },
+    { "id": "raw-ext-padded-prefix-0000001", "can_id": 18, "extended": true, "query": "0000001", "expect": true },
+    { "id": "raw-std-padded-prefix-0000001-mismatch", "can_id": 18, "extended": false, "query": "0000001", "expect": false },
+
+    { "id": "raw-ext-unpadded-prefix-123-7dig", "can_id": 19088743, "extended": true, "query": "123", "expect": true },
+    { "id": "raw-ext-unpadded-prefix-123-6dig", "can_id": 1193046, "extended": true, "query": "123", "expect": true },
+    { "id": "raw-ext-padded-0123-match", "can_id": 19088743, "extended": true, "query": "0123", "expect": true },
+    { "id": "raw-ext-padded-0123-mismatch", "can_id": 1193046, "extended": true, "query": "0123", "expect": false },
+    { "id": "raw-ext-padded-00123-match", "can_id": 1193046, "extended": true, "query": "00123", "expect": true },
+    { "id": "raw-ext-padded-00123-mismatch", "can_id": 19088743, "extended": true, "query": "00123", "expect": false },
+
+    { "id": "raw-std-unpadded-prefix-1", "can_id": 18, "extended": false, "query": "1", "expect": true },
+    { "id": "raw-std-unpadded-prefix-12", "can_id": 291, "extended": false, "query": "12", "expect": true },
+    { "id": "raw-std-substring-not-prefix", "can_id": 291, "extended": false, "query": "23", "expect": false },
+    { "id": "raw-ext-lowercase-prefix", "can_id": 418382848, "extended": true, "query": "18f0", "expect": true },
+    { "id": "raw-ext-j1939-substring-not-prefix", "can_id": 418382848, "extended": true, "query": "F004", "expect": false },
+
+    { "id": "raw-zero-std-0", "can_id": 0, "extended": false, "query": "0", "expect": true },
+    { "id": "raw-zero-std-000", "can_id": 0, "extended": false, "query": "000", "expect": true },
+    { "id": "raw-zero-std-8zeros", "can_id": 0, "extended": false, "query": "00000000", "expect": true },
+    { "id": "raw-zero-ext-0", "can_id": 0, "extended": true, "query": "0", "expect": true },
+    { "id": "raw-zero-ext-8zeros", "can_id": 0, "extended": true, "query": "00000000", "expect": true },
+    { "id": "raw-std-055-prefix-0", "can_id": 85, "extended": false, "query": "0", "expect": true },
+    { "id": "raw-std-055-unpadded-5", "can_id": 85, "extended": false, "query": "5", "expect": true },
+    { "id": "raw-std-100-prefix-0-false", "can_id": 256, "extended": false, "query": "0", "expect": false },
+
+    { "id": "raw-std-max-exact", "can_id": 2047, "extended": false, "query": "7ff", "expect": true },
+    { "id": "raw-std-max-prefix", "can_id": 2047, "extended": false, "query": "7F", "expect": true },
+    { "id": "raw-std-over-max-query", "can_id": 291, "extended": false, "query": "800", "expect": false },
+    { "id": "raw-ext-max-exact", "can_id": 536870911, "extended": true, "query": "0x1FFFFFFF", "expect": true },
+    { "id": "raw-ext-max-prefix", "can_id": 536870911, "extended": true, "query": "1FFF", "expect": true },
+    { "id": "raw-ext-over-max-query", "can_id": 291, "extended": true, "query": "20000000", "expect": false },
+
+    { "id": "raw-invalid-bare-0x", "can_id": 291, "extended": false, "query": "0x", "expect": false },
+    { "id": "raw-invalid-nonhex", "can_id": 291, "extended": false, "query": "ZZZ", "expect": false },
+    { "id": "raw-invalid-negative", "can_id": 291, "extended": false, "query": "-123", "expect": false },
+    { "id": "raw-invalid-space-inside", "can_id": 291, "extended": false, "query": "12 3", "expect": false },
+    { "id": "raw-invalid-9-digits", "can_id": 291, "extended": false, "query": "123456789", "expect": false },
+    { "id": "raw-invalid-9-digits-leading-zeros", "can_id": 291, "extended": false, "query": "000000123", "expect": false }
+  ],
+  "j1939_pgn_cases": [
+    { "id": "pgn-empty", "pgn": 61444, "pgn_hex": "0xF004", "query": "", "expect": true },
+    { "id": "pgn-whitespace", "pgn": 61444, "pgn_hex": "0xF004", "query": "  \t ", "expect": true },
+
+    { "id": "pgn-exact-bare", "pgn": 61444, "pgn_hex": "0xF004", "query": "F004", "expect": true },
+    { "id": "pgn-exact-0x-lower", "pgn": 61444, "pgn_hex": "0xF004", "query": "0xf004", "expect": true },
+    { "id": "pgn-exact-0X-upper", "pgn": 61444, "pgn_hex": "0xF004", "query": "0XF004", "expect": true },
+    { "id": "pgn-exact-leading-zeros-8", "pgn": 61444, "pgn_hex": "0xF004", "query": "0000F004", "expect": true },
+    { "id": "pgn-exact-trimmed", "pgn": 61444, "pgn_hex": "0xF004", "query": " 0xF004 ", "expect": true },
+
+    { "id": "pgn-zero-0", "pgn": 0, "pgn_hex": "0x0000", "query": "0", "expect": true },
+    { "id": "pgn-zero-0000", "pgn": 0, "pgn_hex": "0x0000", "query": "0000", "expect": true },
+    { "id": "pgn-zero-8zeros", "pgn": 0, "pgn_hex": "0x0000", "query": "00000000", "expect": true },
+
+    { "id": "pgn-small-0004-exact-4", "pgn": 4, "pgn_hex": "0x0004", "query": "4", "expect": true },
+    { "id": "pgn-small-0004-exact-04", "pgn": 4, "pgn_hex": "0x0004", "query": "04", "expect": true },
+    { "id": "pgn-small-0004-exact-0004", "pgn": 4, "pgn_hex": "0x0004", "query": "0004", "expect": true },
+    { "id": "pgn-small-0004-exact-8dig", "pgn": 4, "pgn_hex": "0x0004", "query": "00000004", "expect": true },
+
+    { "id": "pgn-4dig-padded-00F-match", "pgn": 254, "pgn_hex": "0x00FE", "query": "00F", "expect": true },
+    { "id": "pgn-4dig-padded-00FE-match", "pgn": 254, "pgn_hex": "0x00FE", "query": "00FE", "expect": true },
+    { "id": "pgn-4dig-padded-0F-mismatch-00FE", "pgn": 254, "pgn_hex": "0x00FE", "query": "0F", "expect": false },
+    { "id": "pgn-4dig-padded-0F-match-0F00", "pgn": 3840, "pgn_hex": "0x0F00", "query": "0F", "expect": true },
+    { "id": "pgn-4dig-padded-00F-mismatch-0F00", "pgn": 3840, "pgn_hex": "0x0F00", "query": "00F", "expect": false },
+
+    { "id": "pgn-4dig-unpadded-F-match-00FE", "pgn": 254, "pgn_hex": "0x00FE", "query": "F", "expect": true },
+    { "id": "pgn-4dig-unpadded-FE-match-00FE", "pgn": 254, "pgn_hex": "0x00FE", "query": "FE", "expect": true },
+    { "id": "pgn-4dig-substring-E-false-00FE", "pgn": 254, "pgn_hex": "0x00FE", "query": "E", "expect": false },
+    { "id": "pgn-4dig-prefix-F00-match", "pgn": 61444, "pgn_hex": "0xF004", "query": "F00", "expect": true },
+    { "id": "pgn-4dig-substring-004-false", "pgn": 61444, "pgn_hex": "0xF004", "query": "004", "expect": false },
+
+    { "id": "pgn-5dig-1FF20-prefix-1F", "pgn": 130848, "pgn_hex": "0x1FF20", "query": "1F", "expect": true },
+    { "id": "pgn-5dig-1FF20-prefix-1FF", "pgn": 130848, "pgn_hex": "0x1FF20", "query": "1FF", "expect": true },
+    { "id": "pgn-5dig-1FF20-prefix-1FF2", "pgn": 130848, "pgn_hex": "0x1FF20", "query": "1FF2", "expect": true },
+    { "id": "pgn-5dig-1FF20-exact-0x1FF20", "pgn": 130848, "pgn_hex": "0x1FF20", "query": "0x1FF20", "expect": true },
+    { "id": "pgn-5dig-1FF20-leading-zero-01FF-false", "pgn": 130848, "pgn_hex": "0x1FF20", "query": "01FF", "expect": false },
+    { "id": "pgn-5dig-1FF20-substring-FF20-false", "pgn": 130848, "pgn_hex": "0x1FF20", "query": "FF20", "expect": false },
+    { "id": "pgn-5dig-max-3FFFF-prefix", "pgn": 262143, "pgn_hex": "0x3FFFF", "query": "3FFF", "expect": true },
+    { "id": "pgn-5dig-max-3FFFF-exact", "pgn": 262143, "pgn_hex": "0x3FFFF", "query": "3FFFF", "expect": true },
+
+    { "id": "pgn-0055-prefix-0-match", "pgn": 85, "pgn_hex": "0x0055", "query": "0", "expect": true },
+    { "id": "pgn-F004-prefix-0-false", "pgn": 61444, "pgn_hex": "0xF004", "query": "0", "expect": false },
+    { "id": "pgn-10000-prefix-0-false", "pgn": 65536, "pgn_hex": "0x10000", "query": "0", "expect": false },
+
+    { "id": "pgn-invalid-bare-0x", "pgn": 61444, "pgn_hex": "0xF004", "query": "0x", "expect": false },
+    { "id": "pgn-invalid-nonhex", "pgn": 61444, "pgn_hex": "0xF004", "query": "G004", "expect": false },
+    { "id": "pgn-invalid-negative", "pgn": 61444, "pgn_hex": "0xF004", "query": "-F004", "expect": false },
+    { "id": "pgn-invalid-space-inside", "pgn": 61444, "pgn_hex": "0xF004", "query": "F0 04", "expect": false },
+    { "id": "pgn-invalid-9-digits", "pgn": 61444, "pgn_hex": "0xF004", "query": "00000F004", "expect": false },
+    { "id": "pgn-over-max-40000", "pgn": 61444, "pgn_hex": "0xF004", "query": "40000", "expect": false },
+    { "id": "pgn-over-max-6-digits", "pgn": 61444, "pgn_hex": "0xF004", "query": "123456", "expect": false }
+  ]
+}

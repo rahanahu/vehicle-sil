@@ -9,7 +9,9 @@ vehicle_sil_add_harness_tests(vehicle_sil_can_log_tests
     test_can_log_c_api.cpp
     test_can_log_lifetime.cpp
     test_j1939_messages.cpp
-  LINK vehicle_sil::can_log vehicle_sil::can_log_j1939 vehicle_sil::can_log_c)
+  LINK vehicle_sil::can_log vehicle_sil::can_log_j1939 vehicle_sil::can_log_c vehicle_sil::json)
+target_compile_definitions(vehicle_sil_can_log_tests PRIVATE
+  VEHICLE_SIL_PREFIX_CORPUS_PATH="${PROJECT_SOURCE_DIR}/tests/can_log/corpus_prefix_match.json")
 
 # Python ctypes CanLogReader + C ABI integration unit tests (skipped in sanitizer presets because
 # plain Python does not preload ASan/TSan runtimes; C++ test_can_log_c_api covers ASan/UBSan/TSan).

@@ -23,10 +23,32 @@ import pathlib
 import stat
 import sys
 import threading
+import types
 from typing import Any, Literal, Mapping, NamedTuple, Sequence, Union
 
 CAN_LOG_FORMAT_VERSION: int = 1
 MAX_SCAN_LIMIT_CHUNKS: int = 256
+
+J1939_TRANSPORTS: tuple[str, ...] = ("single", "bam", "rts_cts")
+J1939_TRANSPORT_TO_INT: Mapping[str, int] = types.MappingProxyType(
+    {name: i for i, name in enumerate(J1939_TRANSPORTS)}
+)
+J1939_STATUSES: tuple[str, ...] = (
+    "complete",
+    "in_progress",
+    "incomplete",
+    "aborted_by_sender",
+    "aborted_by_receiver",
+    "timed_out",
+    "replaced",
+    "lost",
+    "refused",
+    "evicted",
+    "orphan",
+)
+J1939_STATUS_TO_INT: Mapping[str, int] = types.MappingProxyType(
+    {name: i for i, name in enumerate(J1939_STATUSES)}
+)
 
 _INT64_MIN: int = -(1 << 63)
 _INT64_MAX: int = (1 << 63) - 1
@@ -413,6 +435,8 @@ def _normalize_prefix_arg(
     value: str | None,
     name: str,
     *,
+    max_len: int | None = None,
+    printable_only: bool = False,
     error_cls: type[Exception] = CanLogError,
 ) -> str | None:
     """Validate and normalize an optional hex prefix string, rejecting embedded NUL bytes."""
@@ -420,28 +444,66 @@ def _normalize_prefix_arg(
         return None
     if not isinstance(value, str):
         raise error_cls(f"{name} must be a string, got {value!r}")
-    if "\x00" in value:
-        raise error_cls(f"{name} must not contain NUL bytes")
+    if printable_only:
+        if (max_len is not None and len(value) > max_len) or any(
+            ord(c) < 0x20 or ord(c) == 0x7F for c in value
+        ):
+            if max_len is not None:
+                raise error_cls(f"{name} must be a printable string of at most {max_len} characters")
+            raise error_cls(f"{name} must be a printable string")
+    else:
+        if "\x00" in value:
+            raise error_cls(f"{name} must not contain NUL bytes")
+        if max_len is not None and len(value) > max_len:
+            raise error_cls(f"{name} must be at most {max_len} characters")
     stripped = value.strip()
     return stripped if stripped else None
 
 
 def match_can_id_prefix(can_id: int, extended: bool, prefix: str) -> bool:
     """3-rule Raw CAN ID hex prefix matcher (exact numeric, zero-padded display prefix, unpadded prefix)."""
+    if not isinstance(prefix, str):
+        return False
     trimmed = prefix.strip()
     if not trimmed:
         return True
+    max_id = 0x1FFFFFFF if extended else 0x7FF
+    if not _is_strict_int(can_id) or can_id < 0 or can_id > max_id:
+        return False
     hex_str = trimmed[2:] if trimmed.startswith(("0x", "0X")) else trimmed
     if not hex_str or len(hex_str) > 8:
         return False
     if not all(c in "0123456789abcdefABCDEF" for c in hex_str):
         return False
     parsed = int(hex_str, 16)
-    if parsed <= 0x1FFFFFFF and can_id == parsed:
+    if parsed <= max_id and can_id == parsed:
         return True
     hex_upper = hex_str.upper()
     padded = f"{can_id:08X}" if extended else f"{can_id:03X}"
     unpadded = f"{can_id:X}"
+    return padded.startswith(hex_upper) or unpadded.startswith(hex_upper)
+
+
+def match_j1939_pgn_prefix(pgn: int, prefix: str) -> bool:
+    """3-rule J1939 18-bit PGN hex prefix matcher (exact numeric, 4/5-digit display prefix, unpadded prefix)."""
+    if not isinstance(prefix, str):
+        return False
+    trimmed = prefix.strip()
+    if not trimmed:
+        return True
+    if not _is_strict_int(pgn) or pgn < 0 or pgn > 0x3FFFF:
+        return False
+    hex_str = trimmed[2:] if trimmed.startswith(("0x", "0X")) else trimmed
+    if not hex_str or len(hex_str) > 8:
+        return False
+    if not all(c in "0123456789abcdefABCDEF" for c in hex_str):
+        return False
+    parsed = int(hex_str, 16)
+    if parsed <= 0x3FFFF and pgn == parsed:
+        return True
+    hex_upper = hex_str.upper()
+    padded = f"{pgn:04X}"
+    unpadded = f"{pgn:X}"
     return padded.startswith(hex_upper) or unpadded.startswith(hex_upper)
 
 
@@ -562,6 +624,193 @@ def normalize_can_filter_args(
         to_ns=eff_to_ns,
         need_j1939=need_j1939,
         impossible=impossible,
+    )
+
+
+def _normalize_j1939_enum_values(
+    single: str | None,
+    plural: Sequence[str] | None,
+    mapping: Mapping[str, int],
+    singular_name: str,
+    plural_name: str,
+    error_cls: type[Exception],
+) -> tuple[tuple[str, ...] | None, tuple[int, ...]]:
+    vals: list[str] = []
+    if single is not None:
+        if not isinstance(single, str):
+            raise error_cls(f"{singular_name} must be a string, got {single!r}")
+        vals.append(single)
+    if plural is not None:
+        if isinstance(plural, (str, bytes)) or not isinstance(plural, Sequence):
+            raise error_cls(f"{plural_name} must be a sequence of strings, got {plural!r}")
+        for item in plural:
+            if not isinstance(item, str):
+                raise error_cls(f"{plural_name} entries must be strings, got {item!r}")
+            vals.append(item)
+    if not vals:
+        return None, ()
+    names: list[str] = []
+    codes: list[int] = []
+    seen: set[int] = set()
+    for v in vals:
+        key = v.strip().lower()
+        if key not in mapping:
+            raise error_cls(
+                f"invalid {singular_name} {v!r}; expected one of {sorted(mapping.keys())}"
+            )
+        code = mapping[key]
+        if code not in seen:
+            seen.add(code)
+            names.append(key)
+            codes.append(code)
+    return tuple(names), tuple(codes)
+
+
+@dataclasses.dataclass(frozen=True)
+class NormalizedCanJ1939Query:
+    """Validated, canonical reconstructed-J1939 query shared across SDK, CLI, Control client, and GUI server."""
+
+    filter: NormalizedCanFilter
+    pgn_prefix: str | None
+    transports: tuple[str, ...] | None
+    transport_codes: tuple[int, ...]
+    statuses: tuple[str, ...] | None
+    status_codes: tuple[int, ...]
+    direction: Literal["forward", "backward"]
+    after_at_ns: int | None
+    after_seq: int | None
+    before_at_ns: int | None
+    before_seq: int | None
+    limit: int
+    scan_limit_chunks: int | None
+
+
+def normalize_can_j1939_query_args(
+    *,
+    network: Union[str, Sequence[str], None] = None,
+    networks: Union[str, Sequence[str], None] = None,
+    pgn: int | None = None,
+    pgns: Sequence[int] | None = None,
+    pgn_prefix: str | None = None,
+    sa: int | None = None,
+    sas: Sequence[int] | None = None,
+    da: int | None = None,
+    das: Sequence[int] | None = None,
+    da_kind: Literal["specific", "global", "none"] | None = None,
+    transport: str | None = None,
+    transports: Sequence[str] | None = None,
+    status: str | None = None,
+    statuses: Sequence[str] | None = None,
+    from_ns: int | None = None,
+    to_ns: int | None = None,
+    from_ms: float | None = None,
+    to_ms: float | None = None,
+    direction: str = "forward",
+    after_at_ns: int | None = None,
+    after_seq: int | None = None,
+    before_at_ns: int | None = None,
+    before_seq: int | None = None,
+    limit: int = 500,
+    scan_limit_chunks: int | None = None,
+    max_limit: int | None = None,
+    min_scan_limit_chunks: int = 0,
+    max_scan_limit_chunks: int | None = None,
+    min_before_seq: int = 0,
+    max_seq: int = _UINT64_MAX,
+    min_ts_ns: int | None = _INT64_MIN,
+    max_ts_ns: int | None = _INT64_MAX,
+    pgn_prefix_max_len: int | None = None,
+    pgn_prefix_printable_only: bool = False,
+    error_cls: type[Exception] = CanLogError,
+) -> NormalizedCanJ1939Query:
+    """Validate and normalize reconstructed-J1939 filter, enum, cursor, and paging arguments once."""
+    if direction not in ("forward", "backward"):
+        raise error_cls(f"direction must be 'forward' or 'backward', got {direction!r}")
+    if not _is_strict_int(limit) or limit < 0 or (max_limit is not None and limit > max_limit):
+        if max_limit is not None:
+            raise error_cls(f"limit must be an integer in 0..{max_limit}, got {limit!r}")
+        raise error_cls(f"limit must be a non-negative integer, got {limit!r}")
+    if scan_limit_chunks is not None:
+        if (
+            not _is_strict_int(scan_limit_chunks)
+            or scan_limit_chunks < min_scan_limit_chunks
+            or (max_scan_limit_chunks is not None and scan_limit_chunks > max_scan_limit_chunks)
+        ):
+            if max_scan_limit_chunks is not None:
+                raise error_cls(
+                    f"scan_limit_chunks must be an integer in "
+                    f"{min_scan_limit_chunks}..{max_scan_limit_chunks}, got {scan_limit_chunks!r}"
+                )
+            raise error_cls(
+                f"scan_limit_chunks must be an integer >= {min_scan_limit_chunks}, got {scan_limit_chunks!r}"
+            )
+
+    for nm, val in (("after_at_ns", after_at_ns), ("before_at_ns", before_at_ns)):
+        if val is not None:
+            if not _is_strict_int(val):
+                raise error_cls(f"{nm} must be an integer, got {val!r}")
+            if (min_ts_ns is not None and val < min_ts_ns) or (max_ts_ns is not None and val > max_ts_ns):
+                raise error_cls(f"{nm} out of range: {val!r}")
+
+    if after_seq is not None:
+        if not _is_strict_int(after_seq) or after_seq < 0 or after_seq > max_seq:
+            raise error_cls(f"after_seq must be an integer in 0..{max_seq}, got {after_seq!r}")
+    if before_seq is not None:
+        if not _is_strict_int(before_seq) or before_seq < min_before_seq or before_seq > max_seq:
+            raise error_cls(
+                f"before_seq must be an integer in {min_before_seq}..{max_seq}, got {before_seq!r}"
+            )
+
+    norm_pgn_prefix = _normalize_prefix_arg(
+        pgn_prefix,
+        "pgn_prefix",
+        max_len=pgn_prefix_max_len,
+        printable_only=pgn_prefix_printable_only,
+        error_cls=error_cls,
+    )
+    flt = normalize_can_filter_args(
+        network=network,
+        networks=networks,
+        pgn=pgn,
+        pgns=pgns,
+        sa=sa,
+        sas=sas,
+        da=da,
+        das=das,
+        da_kind=da_kind,
+        from_ns=from_ns,
+        to_ns=to_ns,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        error_cls=error_cls,
+    )
+    for nm, val in (("from_ns", flt.from_ns), ("to_ns", flt.to_ns)):
+        if val is not None and (
+            (min_ts_ns is not None and val < min_ts_ns) or (max_ts_ns is not None and val > max_ts_ns)
+        ):
+            raise error_cls(f"{nm} out of range: {val!r}")
+
+    tr_names, tr_codes = _normalize_j1939_enum_values(
+        transport, transports, J1939_TRANSPORT_TO_INT, "transport", "transports", error_cls
+    )
+    st_names, st_codes = _normalize_j1939_enum_values(
+        status, statuses, J1939_STATUS_TO_INT, "status", "statuses", error_cls
+    )
+
+    return NormalizedCanJ1939Query(
+        filter=flt,
+        pgn_prefix=norm_pgn_prefix,
+        transports=tr_names,
+        transport_codes=tr_codes,
+        statuses=st_names,
+        status_codes=st_codes,
+        direction=direction,  # type: ignore[arg-type]
+        after_at_ns=after_at_ns,
+        after_seq=after_seq,
+        before_at_ns=before_at_ns,
+        before_seq=before_seq,
+        limit=limit,
+        scan_limit_chunks=scan_limit_chunks,
     )
 
 
@@ -1458,52 +1707,38 @@ class CanLogReader:
         checkpoint caching and post-reconstruction filtering (including ``pgn_prefix``).
         """
         native = self._require_native()
-        if direction not in ("forward", "backward"):
-            raise CanLogError(f"direction must be 'forward' or 'backward', got {direction!r}")
-        if not _is_strict_int(limit) or limit < 0:
-            raise CanLogError(f"limit must be a non-negative integer, got {limit!r}")
-        if scan_limit_chunks is not None and (
-            not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0
-        ):
-            raise CanLogError(
-                f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}"
-            )
-        for nm, val in (("after_at_ns", after_at_ns), ("before_at_ns", before_at_ns)):
-            if val is not None and (not _is_strict_int(val) or not (_INT64_MIN <= val <= _INT64_MAX)):
-                raise CanLogError(f"{nm} out of int64 range: {val!r}")
-        if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0 or after_seq > _UINT64_MAX):
-            raise CanLogError(f"after_seq out of uint64 range: {after_seq!r}")
-        if before_seq is not None and (not _is_strict_int(before_seq) or before_seq < 0 or before_seq > _UINT64_MAX):
-            raise CanLogError(f"before_seq out of uint64 range: {before_seq!r}")
-        norm_pgn_prefix = _normalize_prefix_arg(pgn_prefix, "pgn_prefix", error_cls=CanLogError)
-
-        norm = normalize_can_filter_args(
+        q = normalize_can_j1939_query_args(
             network=network,
             networks=networks,
             pgn=pgn,
             pgns=pgns,
+            pgn_prefix=pgn_prefix,
             sa=sa,
             sas=sas,
             da=da,
             das=das,
             da_kind=da_kind,
+            transport=transport,
+            transports=transports,
+            status=status,
+            statuses=statuses,
             from_ns=from_ns,
             to_ns=to_ns,
             from_ms=from_ms,
             to_ms=to_ms,
+            direction=direction,
+            after_at_ns=after_at_ns,
+            after_seq=after_seq,
+            before_at_ns=before_at_ns,
+            before_seq=before_seq,
+            limit=limit,
+            scan_limit_chunks=scan_limit_chunks,
             error_cls=CanLogError,
         )
-        if norm.from_ns is not None and not (_INT64_MIN <= norm.from_ns <= _INT64_MAX):
-            raise CanLogError(f"from_ns out of int64 range: {norm.from_ns!r}")
-        if norm.to_ns is not None and not (_INT64_MIN <= norm.to_ns <= _INT64_MAX):
-            raise CanLogError(f"to_ns out of int64 range: {norm.to_ns!r}")
-
-        tr_codes = _normalize_j1939_enum_list(
-            transport, transports, _J1939_TRANSPORT_TO_INT, "transport", "transports", CanLogError
-        )
-        st_codes = _normalize_j1939_enum_list(
-            status, statuses, _J1939_STATUS_TO_INT, "status", "statuses", CanLogError
-        )
+        norm = q.filter
+        norm_pgn_prefix = q.pgn_prefix
+        tr_codes = q.transport_codes
+        st_codes = q.status_codes
 
         impossible = norm.impossible or (
             norm.networks is not None and not any(n in self._net_name_set for n in norm.networks)
@@ -1653,23 +1888,11 @@ class CanLogReader:
         }
 
 
-_J1939_TRANSPORT_NAMES: tuple[str, ...] = ("single", "bam", "rts_cts")
-_J1939_TRANSPORT_TO_INT: dict[str, int] = {name: i for i, name in enumerate(_J1939_TRANSPORT_NAMES)}
+_J1939_TRANSPORT_NAMES: tuple[str, ...] = J1939_TRANSPORTS
+_J1939_TRANSPORT_TO_INT: Mapping[str, int] = J1939_TRANSPORT_TO_INT
 
-_J1939_STATUS_NAMES: tuple[str, ...] = (
-    "complete",
-    "in_progress",
-    "incomplete",
-    "aborted_by_sender",
-    "aborted_by_receiver",
-    "timed_out",
-    "replaced",
-    "lost",
-    "refused",
-    "evicted",
-    "orphan",
-)
-_J1939_STATUS_TO_INT: dict[str, int] = {name: i for i, name in enumerate(_J1939_STATUS_NAMES)}
+_J1939_STATUS_NAMES: tuple[str, ...] = J1939_STATUSES
+_J1939_STATUS_TO_INT: Mapping[str, int] = J1939_STATUS_TO_INT
 
 _J1939_ROLE_NAMES: tuple[str, ...] = (
     "single",
@@ -1776,31 +1999,8 @@ def _normalize_j1939_enum_list(
     plural_name: str,
     error_cls: type[Exception],
 ) -> tuple[int, ...]:
-    vals: list[str] = []
-    if single is not None:
-        if not isinstance(single, str):
-            raise error_cls(f"{singular_name} must be a string, got {single!r}")
-        vals.append(single)
-    if plural is not None:
-        if isinstance(plural, (str, bytes)):
-            raise error_cls(f"{plural_name} must be a sequence of strings, got {plural!r}")
-        for item in plural:
-            if not isinstance(item, str):
-                raise error_cls(f"{plural_name} entries must be strings, got {item!r}")
-            vals.append(item)
-    out: list[int] = []
-    seen: set[int] = set()
-    for v in vals:
-        key = v.strip().lower()
-        if key not in mapping:
-            raise error_cls(
-                f"invalid {singular_name} {v!r}; expected one of {sorted(mapping.keys())}"
-            )
-        code = mapping[key]
-        if code not in seen:
-            seen.add(code)
-            out.append(code)
-    return tuple(out)
+    _, codes = _normalize_j1939_enum_values(single, plural, mapping, singular_name, plural_name, error_cls)
+    return codes
 
 
 def _reader_evicted_in_range(

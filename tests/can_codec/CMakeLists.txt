@@ -10,6 +10,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_can_codec_tests
     test_can_codec_decode.cpp
     test_can_codec_dbc.cpp
   LINK vehicle_sil::can_codec)
+target_compile_definitions(vehicle_sil_can_codec_tests PRIVATE
+  VEHICLE_SIL_DBC_CORPUS_PATH="${PROJECT_SOURCE_DIR}/tests/can_codec/corpus_dbc.json")
 
 # vehicle_sil::can_codec includes no SIL Kit header and of core's headers only vehicle_sil::sim_base.
 add_test(NAME can_codec.no_silkit_boundary

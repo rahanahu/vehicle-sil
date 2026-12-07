@@ -6,6 +6,8 @@
 #include "test_harness.hpp"
 #include "vehicle_sil/can_log/c_api.h"
 #include "vehicle_sil/can_log/can_log.hpp"
+#include "vehicle_sil/can_log/j1939_messages.hpp"
+#include "vehicle_sil/json/json_reader.hpp"
 
 #include <array>
 #include <atomic>
@@ -17,6 +19,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2002,4 +2005,40 @@ TEST_CASE(can_id_prefix_three_rule_matching_and_c_api_query_buckets)
     vsl_can_log_buckets_result_free(&bres);
 
     vsl_can_log_reader_destroy(reader);
+}
+
+TEST_CASE(can_prefix_match_shared_corpus)
+{
+    using namespace vehicle_sil::can_log;
+
+    std::ifstream in(VEHICLE_SIL_PREFIX_CORPUS_PATH, std::ios::binary);
+    CHECK(in.is_open());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const auto parsed = vehicle_sil::json::parse_json(ss.str());
+    CHECK(parsed.ok());
+    const auto& root = *parsed.value->as_object();
+
+    const auto& raw_cases = *root.find("raw_can_id_cases")->as_array();
+    CHECK(!raw_cases.empty());
+    for (const auto& entry : raw_cases)
+    {
+        const auto& c = *entry.as_object();
+        const auto can_id = static_cast<std::uint32_t>(*c.find("can_id")->as_uint64());
+        const bool extended = *c.find("extended")->as_bool();
+        const std::string& query = *c.find("query")->as_string();
+        const bool expect = *c.find("expect")->as_bool();
+        CHECK_EQ(match_can_id_prefix(can_id, extended, query), expect);
+    }
+
+    const auto& pgn_cases = *root.find("j1939_pgn_cases")->as_array();
+    CHECK(!pgn_cases.empty());
+    for (const auto& entry : pgn_cases)
+    {
+        const auto& c = *entry.as_object();
+        const auto pgn = static_cast<std::uint32_t>(*c.find("pgn")->as_uint64());
+        const std::string& query = *c.find("query")->as_string();
+        const bool expect = *c.find("expect")->as_bool();
+        CHECK_EQ(match_j1939_pgn_prefix(pgn, query), expect);
+    }
 }

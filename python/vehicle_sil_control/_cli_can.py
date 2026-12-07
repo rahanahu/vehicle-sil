@@ -11,20 +11,8 @@ import math
 import sys
 from typing import Any, Callable, Literal, Mapping, Sequence
 
-J1939_TRANSPORTS: tuple[str, ...] = ("single", "bam", "rts_cts")
-J1939_STATUSES: tuple[str, ...] = (
-    "complete",
-    "in_progress",
-    "incomplete",
-    "aborted_by_sender",
-    "aborted_by_receiver",
-    "timed_out",
-    "replaced",
-    "lost",
-    "refused",
-    "evicted",
-    "orphan",
-)
+from .can_log import J1939_STATUSES, J1939_TRANSPORTS, normalize_can_j1939_query_args
+
 DBC_MODES: tuple[str, ...] = ("auto", "raw", "j1939")
 LIST_DATA_PREVIEW_MAX_BYTES: int = 16
 
@@ -640,39 +628,50 @@ def parse_j1939_args(args: argparse.Namespace, *, is_live: bool = False) -> dict
     validate_time_bounds(args.from_ms, args.to_ms)
 
     limit = 100 if args.limit is None else args.limit
-    if limit < 0 or (is_live and limit > 2000):
-        hi_msg = "0..2000" if is_live else "a non-negative integer"
-        raise ValueError(f"--limit must be {hi_msg}, got {limit!r}")
-    if args.scan_limit_chunks is not None and (args.scan_limit_chunks < 0 or (is_live and args.scan_limit_chunks > 256)):
-        hi_msg = "0..256" if is_live else "a non-negative integer"
-        raise ValueError(f"--scan-limit-chunks must be {hi_msg}, got {args.scan_limit_chunks!r}")
-    for nm, val in (("--after-at-ns", args.after_at_ns), ("--before-at-ns", args.before_at_ns)):
-        if val is not None and not (_INT64_MIN <= val <= _INT64_MAX):
-            raise ValueError(f"{nm} out of int64 range, got {val!r}")
-    for nm, val in (("--after-seq", args.after_seq), ("--before-seq", args.before_seq)):
-        if val is not None and not (0 <= val <= _UINT64_MAX):
-            raise ValueError(f"{nm} must be a non-negative uint64 integer, got {val!r}")
+    q = normalize_can_j1939_query_args(
+        networks=args.network,
+        pgns=pgns,
+        pgn_prefix=args.pgn_prefix,
+        sas=sas,
+        das=das,
+        da_kind=args.da_kind,
+        transports=args.transport,
+        statuses=args.status,
+        from_ms=args.from_ms,
+        to_ms=args.to_ms,
+        direction=args.direction or "forward",
+        after_at_ns=args.after_at_ns,
+        after_seq=args.after_seq,
+        before_at_ns=args.before_at_ns,
+        before_seq=args.before_seq,
+        limit=limit,
+        scan_limit_chunks=args.scan_limit_chunks,
+        max_limit=2000 if is_live else None,
+        min_scan_limit_chunks=0,
+        max_scan_limit_chunks=256 if is_live else None,
+        error_cls=ValueError,
+    )
 
     codec_specs = parse_codec_specs(args.codec, args.network)
     return {
         "mode": "list",
         "networks": args.network,
         "pgns": pgns,
-        "pgn_prefix": args.pgn_prefix,
+        "pgn_prefix": q.pgn_prefix,
         "sas": sas,
         "das": das,
-        "da_kind": args.da_kind,
-        "transports": args.transport,
-        "statuses": args.status,
+        "da_kind": q.filter.da_kind,
+        "transports": list(q.transports) if q.transports is not None else None,
+        "statuses": list(q.statuses) if q.statuses is not None else None,
         "from_ms": args.from_ms,
         "to_ms": args.to_ms,
-        "after_at_ns": args.after_at_ns,
-        "after_seq": args.after_seq,
-        "before_at_ns": args.before_at_ns,
-        "before_seq": args.before_seq,
-        "direction": args.direction or "forward",
-        "scan_limit_chunks": args.scan_limit_chunks,
-        "limit": limit,
+        "after_at_ns": q.after_at_ns,
+        "after_seq": q.after_seq,
+        "before_at_ns": q.before_at_ns,
+        "before_seq": q.before_seq,
+        "direction": q.direction,
+        "scan_limit_chunks": q.scan_limit_chunks,
+        "limit": q.limit,
         "full_data": bool(args.full_data),
         "codec_specs": codec_specs,
         "dbc_mode": args.dbc_mode,

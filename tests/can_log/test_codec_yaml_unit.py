@@ -2,6 +2,7 @@
 """Unit tests for `vehicle_sil_control.codec_yaml` (lazy PyYAML extended Codec YAML -> canonical JSON)."""
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import tempfile
@@ -470,6 +471,19 @@ messages:
         self.assertEqual(sig["unit"], "rpm")
         self.assertEqual(sig["raw_min"], "10")
         self.assertEqual(sig["raw_max"], "200")
+
+    def test_shared_codec_yaml_corpus(self) -> None:
+        corpus_path = pathlib.Path(__file__).resolve().parents[1] / "can_codec" / "corpus_codec_yaml.json"
+        corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
+        self.assertGreater(len(corpus["cases"]), 0)
+        for case in corpus["cases"]:
+            with self.subTest(case=case["id"]):
+                if case["expect"] == "ok":
+                    doc = yaml_to_codec_json(case["yaml"], filename=case["filename"])
+                    self.assertEqual(doc, case["expected"])
+                else:
+                    with self.assertRaises(CanCodecYamlError):
+                        yaml_to_codec_json(case["yaml"], filename=case["filename"])
 
 
 if __name__ == "__main__":

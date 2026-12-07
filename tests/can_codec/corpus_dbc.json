@@ -1,0 +1,256 @@
+{
+  "schema_version": 1,
+  "description": "Shared Vector DBC -> canonical DefinitionDocument golden corpus for C++ (libs/can_codec/src/dbc_parser.cpp) and Python (vehicle_sil_control.dbc_convert).",
+  "cases": [
+    {
+      "id": "raw-std-and-ext-comments-enums-64bit",
+      "filename": "vehicle.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"\"\n\nBO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n SG_ OrphanSig : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n\nBO_ 256 EngineRaw: 8 Engine\n SG_ Speed : 0|16@1+ (0.125,0) [0|8000] \"rpm\" Cab\n SG_ InvTemp : 16|8@1+ (-0.5,100) [-25|100] \"C\" Cab\n SG_ BigSigned : 31|16@0- (1,0) [0|0] \"\" Cab\n SG_ Gear : 48|4@1+ (1,0) [0|0] \"\" Cab\n\nBO_ 2565866496 ExtFrame: 8 Engine\n SG_ Counter : 0|64@1+ (1,0) [0|0] \"\" Cab\n\nVAL_ 256 Gear 0 \"Park\" 1 \"Reverse\" 2 \"Neutral\" 3 \"Drive\" ;\nCM_ BO_ 256 \"Primary engine frame\nmultiline comment\";\nCM_ SG_ 256 Speed \"Crankshaft speed\";\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "vehicle.dbc",
+        "messages": [
+          {
+            "name": "EngineRaw",
+            "kind": "raw",
+            "can_id": 256,
+            "extended": false,
+            "length": 8,
+            "comment": "Primary engine frame\nmultiline comment",
+            "signals": [
+              {
+                "name": "Speed",
+                "start_bit": 0,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 0.125,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "64000",
+                "unit": "rpm",
+                "comment": "Crankshaft speed"
+              },
+              {
+                "name": "InvTemp",
+                "start_bit": 16,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": -0.5,
+                "offset": 100.0,
+                "raw_min": "0",
+                "raw_max": "250",
+                "unit": "C",
+                "comment": ""
+              },
+              {
+                "name": "BigSigned",
+                "start_bit": 31,
+                "length": 16,
+                "byte_order": "big",
+                "signed": true,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "-32768",
+                "raw_max": "32767",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "Gear",
+                "start_bit": 48,
+                "length": 4,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "enum",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "3",
+                "unit": "",
+                "comment": "",
+                "enumerators": [
+                  { "name": "Park", "value": "0" },
+                  { "name": "Reverse", "value": "1" },
+                  { "name": "Neutral", "value": "2" },
+                  { "name": "Drive", "value": "3" }
+                ]
+              }
+            ]
+          },
+          {
+            "name": "ExtFrame",
+            "kind": "raw",
+            "can_id": 418382848,
+            "extended": true,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "Counter",
+                "start_bit": 0,
+                "length": 64,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "18446744073709551615",
+                "unit": "",
+                "comment": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "j1939-auto-mode-spn-pdu1-and-tp",
+      "filename": "j1939.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"\"\nBO_ 2565866750 EEC1: 8 Engine\n SG_ EngineSpeed : 24|16@1+ (0.125,0) [0|8031.875] \"rpm\" Vector__XXX\n\nBO_ 2565808512 PropA: 12 Controller\n SG_ LongSignal : 80|16@1+ (1,0) [0|0] \"\" Vector__XXX\n\nBA_ \"ProtocolType\" \"J1939\";\nBA_ \"VFrameFormat\" BO_ 2565866750 3;\nBA_ \"VFrameFormat\" BO_ 2565808512 3;\nBA_ \"SPN\" SG_ 2565866750 EngineSpeed 190;\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "j1939.dbc",
+        "messages": [
+          {
+            "name": "EEC1",
+            "kind": "j1939",
+            "pgn": 61444,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "EngineSpeed",
+                "start_bit": 24,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 0.125,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "64255",
+                "unit": "rpm",
+                "spn": 190,
+                "comment": ""
+              }
+            ]
+          },
+          {
+            "name": "PropA",
+            "kind": "j1939",
+            "pgn": 61184,
+            "sa": 128,
+            "da": 33,
+            "length": 12,
+            "comment": "",
+            "signals": [
+              {
+                "name": "LongSignal",
+                "start_bit": 80,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "65535",
+                "unit": "",
+                "comment": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "j1939-forced-raw-mode",
+      "filename": "j1939_raw.dbc",
+      "mode": "raw",
+      "dbc": "VERSION \"\"\nBO_ 2565866750 EEC1: 8 Engine\n SG_ EngineSpeed : 24|16@1+ (0.125,0) [0|8031.875] \"rpm\" Vector__XXX\nBA_ \"ProtocolType\" \"J1939\";\nBA_ \"VFrameFormat\" BO_ 2565866750 3;\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "j1939_raw.dbc",
+        "messages": [
+          {
+            "name": "EEC1",
+            "kind": "raw",
+            "can_id": 418383102,
+            "extended": true,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "EngineSpeed",
+                "start_bit": 24,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 0.125,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "64255",
+                "unit": "rpm",
+                "comment": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "err-j1939-mode-rejects-std-11bit",
+      "filename": "std_in_j1939.dbc",
+      "mode": "j1939",
+      "dbc": "BO_ 256 StdMsg: 8 ECU\n SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-multiplexing-rejected",
+      "filename": "mux.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 512 MuxMsg: 8 ECU\n SG_ MuxSwitch M : 0|8@1+ (1,0) [0|0] \"\" ECU\n SG_ SigA m0 : 8|8@1+ (1,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-extended-multiplexing-sg-mul-val",
+      "filename": "ext_mux.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 512 ExtMuxMsg: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\nSG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-float-sig-valtype-rejected",
+      "filename": "float.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 512 FloatMsg: 8 ECU\n SG_ FloatSig : 0|32@1- (1,0) [0|0] \"\" ECU\nSIG_VALTYPE_ 512 FloatSig : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-zero-scale-rejected",
+      "filename": "zero_scale.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 Bad: 8 ECU\n SG_ S : 0|8@1+ (0,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-overlapping-signals-rejected",
+      "filename": "overlap.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 Bad: 8 ECU\n SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n SG_ B : 4|8@1+ (1,0) [0|0] \"\" ECU\n",
+      "expect": "error"
+    }
+  ]
+}
