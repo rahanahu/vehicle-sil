@@ -286,7 +286,7 @@ TEST_CASE(run_can_recorder_scenario_same_time_burst_preserves_fifo_order)
             vehicle_sil::unit::coordinated_options("BurstEcu", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
         auto* can = ecu.participant().CreateCanController("CAN", "J1939_CAN");
         ecu.add_communication_ready_handler([can] { can->Start(); });
-        ecu.set_step_handler([can, eec1_id, p1000, p3469](SimTime now, SimDuration) {
+        ecu.set_step_handler([can, p1000, p3469](SimTime now, SimDuration) {
             if (now == SimTime{20ms})
             {
                 sk::CanFrame f1{};
@@ -560,7 +560,7 @@ TEST_CASE(run_can_recorder_scenario_cross_bus_deterministic_order_and_cutoff_j19
                 vehicle_sil::unit::coordinated_options("EcuA", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
             auto* can_a = ecu_a.participant().CreateCanController("CAN_A", "CAN_A");
             ecu_a.add_communication_ready_handler([can_a] { can_a->Start(); });
-            ecu_a.set_step_handler([can_a, tp_cm_id, tp_dt_id, single_a_id, bam_cm, bam_dt1, bam_dt2, bam_dt3,
+            ecu_a.set_step_handler([can_a, bam_cm, bam_dt1, bam_dt2, bam_dt3,
                                     data_a1](SimTime now, SimDuration) {
                 const auto send = [can_a](std::uint32_t id, const std::array<std::uint8_t, 8>& bytes) {
                     sk::CanFrame f{};
@@ -603,7 +603,7 @@ TEST_CASE(run_can_recorder_scenario_cross_bus_deterministic_order_and_cutoff_j19
                 vehicle_sil::unit::coordinated_options("EcuB", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
             auto* can_b = ecu_b.participant().CreateCanController("CAN_B", "CAN_B");
             ecu_b.add_communication_ready_handler([can_b] { can_b->Start(); });
-            ecu_b.set_step_handler([can_b, single_b_id, data_b](SimTime now, SimDuration) {
+            ecu_b.set_step_handler([can_b, data_b](SimTime now, SimDuration) {
                 if (now <= SimTime{160ms})
                 {
                     sk::CanFrame f{};
