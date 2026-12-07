@@ -50,6 +50,30 @@ _UINT64_MAX = (1 << 64) - 1
 _CODEC_RATIONAL_KEYS = frozenset({"scale", "offset", "min", "max"})
 _CODEC_MSG_KEYS = frozenset({"pgn", "proprietary_a", "proprietary_b", "can_id", "signals", "name", "<<"})
 _CODEC_ROOT_KEYS = frozenset({"namespace", "messages", "indicator_profiles", "defaults", "pgn_defaults", "fill", "indicators"})
+_CODEC_VALID_ROOT_KEYS = frozenset({"vehicle_sil_codec", "messages", "namespace", "indicators", "indicator_profiles", "fill"})
+_CODEC_VALID_MSG_KEYS = frozenset({
+    "name", "can_id", "extended", "pgn", "proprietary_a", "proprietary_b",
+    "sa", "da", "priority", "length", "fill", "indicators", "selector", "signals", "comment",
+})
+_CODEC_VALID_SIG_KEYS = frozenset({
+    "name", "start_bit", "length", "byte_order", "signed", "scale", "offset", "min", "max",
+    "unit", "indicators", "special_values", "not_available", "error", "spn", "values", "comment",
+})
+_CODEC_VALID_SELECTOR_KEYS = frozenset({"start_bit", "length", "value", "byte_order"})
+_CODEC_VALID_SPECIAL_ENTRY_KEYS = frozenset({"value", "range", "send"})
+_CODEC_VALID_PROFILE_RULE_KEYS = frozenset({"values", "when"})
+_CODEC_VALID_PROFILE_WHEN_KEYS = frozenset({"length", "signed"})
+_CODEC_ENUM_FORBIDDEN_KEYS = ("scale", "offset", "min", "max", "unit")
+_CODEC_JSON_ONLY_SIG_KEYS = frozenset({"raw_min", "raw_max", "enumerators", "kind"})
+_YAML_11_BOOL_WORDS: dict[str, bool] = {
+    "yes": True,
+    "on": True,
+    "y": True,
+    "no": False,
+    "off": False,
+    "n": False,
+}
+_CODEC_TRUTHY_SCALARS = frozenset({"true", "yes", "on", "y"})
 _CODEC_HINT_KEYS = _CODEC_ROOT_KEYS | _CODEC_MSG_KEYS - {"messages", "name", "<<"}
 _NON_CODEC_ROOT_KEYS = frozenset({"SchemaVersion", "openapi", "swagger", "asyncapi", "jobs"})
 _LEGACY_CODEC_INT_RE = re.compile(r"^(?:[-+]?(?:0|[1-9][0-9_]*)|0x[0-9a-fA-F][0-9a-fA-F_]*|0b[01][01_]*)$")
@@ -96,8 +120,9 @@ def _get_yaml() -> Any:
     except ImportError as exc:
         raise RuntimeError(
             "migrate-check requires PyYAML "
-            "(run with `uv run --no-project --with pyyaml python -m vehicle_sil_control migrate-check ...`, "
-            "`uv run --no-project --with-requirements <tools>/python/requirements.txt python -P -m vehicle_sil_control migrate-check ...`, "
+            "(prebuilt tools: `PYTHONPATH=<tools>/python uv run --no-project "
+            "--with-requirements <tools>/python/requirements.txt python -P -m vehicle_sil_control migrate-check <file>`; "
+            "source checkout or installed: `uv run --no-project --with pyyaml python -m vehicle_sil_control migrate-check <file>`, "
             "`pip install pyyaml`, or `uv sync`)"
         ) from exc
     return yaml
@@ -446,6 +471,53 @@ def _string_field_rule(
     return None
 
 
+def _is_boolean_field(
+    file_kind: str, key_stack: tuple[_KeySeg, ...], param_decl_types: dict[str, str]
+) -> bool:
+    """Return True when `key_stack` points to a known boolean-only field of an owned YAML format."""
+    n = len(key_stack)
+    if n == 0:
+        return False
+    if file_kind == "simulation":
+        if n == 4 and key_stack[0] == "networks" and isinstance(key_stack[1], int) and key_stack[2] == "external" and key_stack[3] == "all_frames":
+            return True
+        if n == 3 and key_stack[0] == "participants" and isinstance(key_stack[1], int) and key_stack[2] in ("describe", "required", "enabled", "manual"):
+            return True
+        if n == 5 and key_stack[0] == "participants" and isinstance(key_stack[1], int) and key_stack[2] == "variables" and key_stack[4] == "absent":
+            return True
+        if n == 5 and key_stack[0] == "variants" and key_stack[2] == "participants" and key_stack[4] == "enabled":
+            return True
+        if n == 7 and key_stack[0] == "variants" and key_stack[2] == "participants" and key_stack[4] == "variables" and key_stack[6] == "absent":
+            return True
+    elif file_kind in ("scenario", "template"):
+        if n == 5 and key_stack[0] == "inputs" and key_stack[2] == "dither" and key_stack[3] == "sawtooth" and key_stack[4] == "falling":
+            return True
+        if n == 6 and key_stack[0] == "steps" and isinstance(key_stack[1], int) and key_stack[2] == "dither" and key_stack[4] == "sawtooth" and key_stack[5] == "falling":
+            return True
+        if n == 6 and key_stack[0] == "steps" and isinstance(key_stack[1], int) and key_stack[2] == "wave":
+            if (key_stack[4] == "sawtooth" and key_stack[5] == "falling") or (key_stack[4] == "lag" and key_stack[5] == "settle"):
+                return True
+        if n == 5 and key_stack[0] == "steps" and isinstance(key_stack[1], int) and key_stack[2] == "expect_can" and key_stack[3] == "raw" and key_stack[4] == "extended":
+            return True
+        if n == 3 and key_stack[0] == "parameters" and isinstance(key_stack[1], str) and key_stack[2] == "default":
+            return param_decl_types.get(key_stack[1]) == "boolean"
+        if n == 4 and key_stack[0] == "parameters" and isinstance(key_stack[1], str) and key_stack[2] == "values" and isinstance(key_stack[3], int):
+            return param_decl_types.get(key_stack[1]) == "boolean"
+    elif file_kind == "codec":
+        if n == 3 and key_stack[0] == "messages" and isinstance(key_stack[1], int) and key_stack[2] == "extended":
+            return True
+        if n == 5 and key_stack[0] == "messages" and isinstance(key_stack[1], int) and key_stack[2] == "signals" and isinstance(key_stack[3], int) and key_stack[4] == "signed":
+            return True
+        if n == 4 and key_stack[0] == "indicator_profiles" and key_stack[2] == "when" and key_stack[3] == "signed":
+            return True
+        if n == 5 and key_stack[0] == "indicator_profiles" and isinstance(key_stack[2], int) and key_stack[3] == "when" and key_stack[4] == "signed":
+            return True
+    elif file_kind == "dashboard":
+        if n == 3 and key_stack[0] == "sections" and isinstance(key_stack[1], int) and key_stack[2] == "collapsed":
+            return True
+    return False
+
+
 def _scenario_var_value_target(file_kind: str, key_stack: tuple[_KeySeg, ...]) -> str | None:
     """Return `<Participant>.<var>` if `key_stack` is a variable value in `set`/`expect`/`wait_until`."""
     if file_kind not in ("scenario", "template") or len(key_stack) < 4:
@@ -478,8 +550,12 @@ def _legacy_scalar_value(
     file_kind: str, node: Any, safe_loader: Any, codec_loader: Any, *, in_params: bool = False
 ) -> tuple[str, Any, bool]:
     if node.style in ("'", '"', "|", ">") or file_kind in ("dashboard", "project", "codec"):
-        loader = codec_loader if (file_kind == "codec" and node.style is None) else safe_loader
-        ok, val = _safe_construct(loader, node)
+        if file_kind == "codec" and node.style is None:
+            resolved_tag = codec_loader.resolve(type(node), node.value, (True, False))
+            node_for_construct = type(node)(resolved_tag, node.value, node.start_mark, node.end_mark, node.style)
+            ok, val = _safe_construct(codec_loader, node_for_construct)
+        else:
+            ok, val = _safe_construct(safe_loader, node)
         return (_describe_val(val), val, True) if ok else (str(val), None, False)
 
     text = node.value
@@ -513,9 +589,14 @@ def _legacy_scalar_value(
     return f"string {text!r}", text, True
 
 
-def _suggest_fix_for_diff(file_kind: str, path: str, raw: str, legacy_val: Any, new_node: yc.YamlNode) -> str:
+def _suggest_fix_for_diff(
+    file_kind: str, path: str, raw: str, legacy_val: Any, new_node: yc.YamlNode, *, is_bool_field: bool = False
+) -> str:
     if isinstance(legacy_val, bool) and new_node.kind == "string":
-        return f"Write {'true' if legacy_val else 'false'} for boolean, or \"{raw}\" if string '{raw}' is intended."
+        target = "true" if legacy_val else "false"
+        if is_bool_field:
+            return f"Write {target} instead of {raw!r} (boolean field; YAML 1.2 Core treats {raw!r} as a string)."
+        return f"Write {target} for boolean, or \"{raw}\" if string '{raw}' is intended."
     if isinstance(legacy_val, str) and new_node.kind == "int":
         return f"Write \"{raw}\" to preserve string '{raw}', or {new_node.value} for an integer."
     if isinstance(legacy_val, str) and new_node.kind == "real":
@@ -894,6 +975,7 @@ def _walk_legacy_nodes(
                         if bool_var_candidates is not None:
                             bool_var_candidates.append((file_display, file_kind, line, col, path, raw, var_target))
 
+                is_bool_field = _is_boolean_field(file_kind, key_stack, param_decl_types)
                 if comparable and (
                     type(legacy_val) is not type(new_node.value)
                     or (isinstance(legacy_val, float) and isinstance(new_node.value, float)
@@ -901,12 +983,307 @@ def _walk_legacy_nodes(
                     or (not isinstance(legacy_val, float) and legacy_val != new_node.value)
                 ):
                     add(line, col, path, raw, "both_ok_diff", legacy_desc, _describe_val(new_node.value),
-                        _suggest_fix_for_diff(file_kind, path, raw, legacy_val, new_node))
+                        _suggest_fix_for_diff(file_kind, path, raw, legacy_val, new_node, is_bool_field=is_bool_field))
+                elif is_bool_field and not new_node.quoted and new_node.kind == "string":
+                    bool_word = _YAML_11_BOOL_WORDS.get(new_node.value.lower())
+                    if bool_word is not None:
+                        target = "true" if bool_word else "false"
+                        add(
+                            line,
+                            col,
+                            path,
+                            raw,
+                            "new_error",
+                            legacy_desc,
+                            f"error [yaml-type] boolean field requires true or false, found string {raw!r} (YAML 1.1 boolean word)",
+                            f"Write {target} instead of {raw!r} (YAML 1.2 Core treats {raw!r} as a string, not a boolean).",
+                        )
         finally:
             active_ids.discard(nid)
             visited_shared.add(nid)
 
     _walk(root_node, "", ())
+
+
+def _codec_node_is_null(yaml_mod: Any, node: Any) -> bool:
+    return isinstance(node, yaml_mod.ScalarNode) and node.style is None and node.value in yc._NULL_TOKENS
+
+
+def _codec_node_is_truthy(yaml_mod: Any, node: Any) -> bool:
+    return isinstance(node, yaml_mod.ScalarNode) and node.style is None and node.value.lower() in _CODEC_TRUTHY_SCALARS
+
+
+def _codec_map_entries(yaml_mod: Any, node: Any) -> tuple[dict[str, tuple[Any, Any]], bool]:
+    entries: dict[str, tuple[Any, Any]] = {}
+    has_merge = False
+    for k_node, v_node in node.value:
+        if not isinstance(k_node, yaml_mod.ScalarNode):
+            continue
+        k_str = str(k_node.value)
+        if k_str == "<<":
+            has_merge = True
+            continue
+        if k_str not in entries:
+            entries[k_str] = (k_node, v_node)
+    return entries, has_merge
+
+
+def _validate_codec_structure(yaml_mod: Any, clean_text: str, root_node: Any, add: Any) -> None:
+    """Validate Codec YAML keys and structural constraints matching `codec_yaml` rules."""
+
+    def _raw(n: Any) -> str:
+        return clean_text[n.start_mark.index : n.end_mark.index]
+
+    def _pos(n: Any) -> tuple[int, int]:
+        return n.start_mark.line + 1, n.start_mark.column + 1
+
+    def _check_map_keys(
+        node: Any,
+        path: str,
+        required: tuple[str, ...],
+        allowed: frozenset[str],
+        *,
+        is_signal: bool = False,
+    ) -> dict[str, tuple[Any, Any]] | None:
+        if not isinstance(node, yaml_mod.MappingNode):
+            if not _codec_node_is_null(yaml_mod, node):
+                ln, cl = _pos(node)
+                add(ln, cl, path, _raw(node)[:64], "new_error", "non-mapping value",
+                    "error [codec-schema] expected a mapping", f"Write a YAML mapping at {path or '<root>'}.")
+            return None
+        entries, has_merge = _codec_map_entries(yaml_mod, node)
+        allowed_list = ", ".join(sorted(allowed))
+        for k, (kn, _) in entries.items():
+            if k not in allowed:
+                kl, kc = _pos(kn)
+                cpath = yc.format_path(path, k)
+                if is_signal and k in ("raw_min", "raw_max"):
+                    add(kl, kc, cpath, _raw(kn), "new_error", f"signal key {k!r}",
+                        f"error [codec-schema] unknown key {k!r} (canonical Codec JSON field, not accepted in Codec YAML)",
+                        f"Remove {k!r}; Codec YAML computes raw bounds from physical 'min'/'max', 'scale', and 'offset'.")
+                elif is_signal and k in _CODEC_JSON_ONLY_SIG_KEYS:
+                    add(kl, kc, cpath, _raw(kn), "new_error", f"signal key {k!r}",
+                        f"error [codec-schema] unknown key {k!r} (canonical Codec JSON field, not accepted in Codec YAML)",
+                        f"Remove {k!r}; use 'values' for enumerated signals in Codec YAML.")
+                else:
+                    add(kl, kc, cpath, _raw(kn), "new_error", f"key {k!r}",
+                        f"error [codec-schema] unknown key {k!r}",
+                        f"Remove or rename unknown key {k!r} (allowed: {allowed_list}).")
+        if not has_merge:
+            ml, mc = _pos(node)
+            for req in required:
+                if req not in entries:
+                    add(ml, mc, yc.format_path(path, req), "", "new_error", f"missing required key {req!r}",
+                        f"error [codec-schema] '{req}' is missing", f"Add required key '{req}' to {path or '<root>'}.")
+        return entries
+
+    def _check_special_values_map(sv_node: Any, sv_path: str) -> dict[str, tuple[Any, Any]] | None:
+        if not isinstance(sv_node, yaml_mod.MappingNode):
+            if not _codec_node_is_null(yaml_mod, sv_node):
+                ln, cl = _pos(sv_node)
+                add(ln, cl, sv_path, _raw(sv_node)[:64], "new_error", "non-mapping special_values",
+                    "error [codec-schema] expected a mapping of names to values",
+                    f"Write a mapping of special value names to raw values at {sv_path}.")
+            return None
+        sv_entries, _ = _codec_map_entries(yaml_mod, sv_node)
+        for sp_name, (sp_kn, sp_vn) in sv_entries.items():
+            sp_path = yc.format_path(sv_path, sp_name)
+            if isinstance(sp_vn, yaml_mod.MappingNode):
+                inner = _check_map_keys(sp_vn, sp_path, (), _CODEC_VALID_SPECIAL_ENTRY_KEYS)
+                if inner is not None and ("value" in inner) == ("range" in inner):
+                    ln, cl = _pos(sp_vn)
+                    add(ln, cl, sp_path, _raw(sp_kn), "new_error", f"special value {sp_name!r}",
+                        "error [codec-schema] give either 'value' or 'range'",
+                        f"Specify exactly one of 'value' or 'range' under {sp_path}.")
+        return sv_entries
+
+    root_entries = _check_map_keys(root_node, "", ("messages",), _CODEC_VALID_ROOT_KEYS)
+    if root_entries is None:
+        return
+
+    if "indicator_profiles" in root_entries:
+        _, prof_node = root_entries["indicator_profiles"]
+        if isinstance(prof_node, yaml_mod.MappingNode):
+            prof_entries, _ = _codec_map_entries(yaml_mod, prof_node)
+            for pname, (pkn, pvn) in prof_entries.items():
+                ppath = yc.format_path("indicator_profiles", pname)
+                if not pname or pname == "none":
+                    pl, pc = _pos(pkn)
+                    msg = "'none' cannot be redefined" if pname == "none" else "expected a non-empty profile name"
+                    add(pl, pc, ppath, _raw(pkn), "new_error", f"indicator profile {pname!r}",
+                        f"error [codec-schema] {msg}", f"Rename indicator profile {pname!r}.")
+                    continue
+                is_seq = isinstance(pvn, yaml_mod.SequenceNode)
+                rules = list(pvn.value) if is_seq else [pvn]
+                for ri, rnode in enumerate(rules):
+                    rpath = yc.format_path(ppath, ri) if is_seq else ppath
+                    rentries = _check_map_keys(rnode, rpath, ("values",), _CODEC_VALID_PROFILE_RULE_KEYS)
+                    if rentries is None:
+                        continue
+                    if "when" in rentries:
+                        _check_map_keys(rentries["when"][1], yc.format_path(rpath, "when"), (), _CODEC_VALID_PROFILE_WHEN_KEYS)
+                    if "values" in rentries:
+                        _check_special_values_map(rentries["values"][1], yc.format_path(rpath, "values"))
+        elif not _codec_node_is_null(yaml_mod, prof_node):
+            ln, cl = _pos(prof_node)
+            add(ln, cl, "indicator_profiles", _raw(prof_node)[:64], "new_error", "non-mapping indicator_profiles",
+                "error [codec-schema] expected a mapping of names to profiles",
+                "Write a mapping of indicator profile names to rules under 'indicator_profiles'.")
+
+    if "messages" not in root_entries:
+        return
+    _, msgs_node = root_entries["messages"]
+    if not isinstance(msgs_node, yaml_mod.SequenceNode):
+        if not _codec_node_is_null(yaml_mod, msgs_node):
+            ln, cl = _pos(msgs_node)
+            add(ln, cl, "messages", _raw(msgs_node)[:64], "new_error", "non-sequence messages",
+                "error [codec-schema] expected a list", "Write 'messages' as a YAML sequence of message definitions.")
+        return
+
+    for mi, mnode in enumerate(msgs_node.value):
+        mpath = yc.format_path("messages", mi)
+        mentries = _check_map_keys(mnode, mpath, ("name",), _CODEC_VALID_MSG_KEYS)
+        if mentries is None:
+            continue
+        _, m_has_merge = _codec_map_entries(yaml_mod, mnode)
+        has_can_id = "can_id" in mentries
+        j1939_keys = [k for k in ("pgn", "proprietary_a", "proprietary_b") if k in mentries]
+        ml, mc = _pos(mnode)
+        if has_can_id and j1939_keys:
+            add(ml, mc, mpath, _raw(mentries["can_id"][0]), "new_error",
+                f"both 'can_id' and {j1939_keys[0]!r}",
+                "error [codec-schema] cannot specify both 'can_id' and J1939 keys ('pgn', 'proprietary_a', 'proprietary_b')",
+                f"Keep either 'can_id' (raw CAN) or one J1939 key on {mpath}.")
+        elif not has_can_id and not j1939_keys and not m_has_merge:
+            add(ml, mc, mpath, "", "new_error", "missing message identifier",
+                "error [codec-schema] give one of 'can_id', 'pgn', 'proprietary_a', or 'proprietary_b'",
+                f"Add one of 'can_id', 'pgn', 'proprietary_a', or 'proprietary_b' to {mpath}.")
+        elif len(j1939_keys) > 1:
+            add(ml, mc, mpath, _raw(mentries[j1939_keys[1]][0]), "new_error",
+                f"multiple J1939 keys ({', '.join(j1939_keys)})",
+                "error [codec-schema] give exactly one of 'can_id', 'pgn', 'proprietary_a', or 'proprietary_b'",
+                f"Keep only one J1939 identifier key on {mpath}.")
+
+        if has_can_id:
+            for forbidden in ("sa", "da"):
+                if forbidden in mentries:
+                    fl, fc = _pos(mentries[forbidden][0])
+                    add(fl, fc, yc.format_path(mpath, forbidden), _raw(mentries[forbidden][0]), "new_error",
+                        f"{forbidden!r} on can_id message",
+                        f"error [codec-schema] '{forbidden}' is only valid for J1939 messages, not 'can_id' messages",
+                        f"Remove '{forbidden}' from raw CAN message {mpath}.")
+        elif j1939_keys and "extended" in mentries:
+            el, ec = _pos(mentries["extended"][0])
+            add(el, ec, yc.format_path(mpath, "extended"), _raw(mentries["extended"][0]), "new_error",
+                "'extended' on J1939 message",
+                "error [codec-schema] 'extended' is only valid for 'can_id' messages, not J1939 messages",
+                f"Remove 'extended' from J1939 message {mpath}.")
+
+        if "proprietary_a" in mentries:
+            pa_vn = mentries["proprietary_a"][1]
+            if not _codec_node_is_null(yaml_mod, pa_vn):
+                _check_map_keys(pa_vn, yc.format_path(mpath, "proprietary_a"), (), frozenset({"data_page"}))
+        if "proprietary_b" in mentries:
+            pb_vn = mentries["proprietary_b"][1]
+            if isinstance(pb_vn, yaml_mod.MappingNode):
+                _check_map_keys(pb_vn, yc.format_path(mpath, "proprietary_b"), ("group_extension",), frozenset({"group_extension", "data_page"}))
+        if "selector" in mentries:
+            _check_map_keys(mentries["selector"][1], yc.format_path(mpath, "selector"), ("start_bit", "length", "value"), _CODEC_VALID_SELECTOR_KEYS)
+
+        if "signals" not in mentries:
+            continue
+        sigs_node = mentries["signals"][1]
+        sigs_path = yc.format_path(mpath, "signals")
+        if not isinstance(sigs_node, yaml_mod.SequenceNode):
+            if not _codec_node_is_null(yaml_mod, sigs_node):
+                ln, cl = _pos(sigs_node)
+                add(ln, cl, sigs_path, _raw(sigs_node)[:64], "new_error", "non-sequence signals",
+                    "error [codec-schema] expected a list", f"Write {sigs_path} as a YAML sequence.")
+            continue
+
+        for si, snode in enumerate(sigs_node.value):
+            spath = yc.format_path(sigs_path, si)
+            sentries = _check_map_keys(snode, spath, ("name", "start_bit", "length"), _CODEC_VALID_SIG_KEYS, is_signal=True)
+            if sentries is None:
+                continue
+            own_specials = [k for k in ("special_values", "not_available", "error") if k in sentries]
+            if own_specials and "indicators" in sentries:
+                il, ic = _pos(sentries["indicators"][0])
+                add(il, ic, yc.format_path(spath, "indicators"), _raw(sentries["indicators"][0]), "new_error",
+                    "'indicators' combined with signal special values",
+                    "error [codec-schema] give either 'indicators' or the signal's own special values",
+                    f"Remove either 'indicators' or {', '.join(repr(k) for k in own_specials)} on {spath}.")
+            sv_entries: dict[str, tuple[Any, Any]] | None = None
+            if "special_values" in sentries:
+                sv_entries = _check_special_values_map(sentries["special_values"][1], yc.format_path(spath, "special_values"))
+            if sv_entries is not None:
+                for dup_k in ("not_available", "error"):
+                    if dup_k in sentries and dup_k in sv_entries:
+                        dl, dc = _pos(sentries[dup_k][0])
+                        add(dl, dc, yc.format_path(spath, dup_k), _raw(sentries[dup_k][0]), "new_error",
+                            f"duplicate {dup_k!r}", f"error [codec-schema] '{dup_k}' is given twice",
+                            f"Define '{dup_k}' in only one place on {spath}.")
+            for single_k in ("not_available", "error"):
+                if single_k in sentries and isinstance(sentries[single_k][1], yaml_mod.MappingNode):
+                    sk_path = yc.format_path(spath, single_k)
+                    sk_vn = sentries[single_k][1]
+                    inner = _check_map_keys(sk_vn, sk_path, (), _CODEC_VALID_SPECIAL_ENTRY_KEYS)
+                    if inner is not None and ("value" in inner) == ("range" in inner):
+                        ln, cl = _pos(sk_vn)
+                        add(ln, cl, sk_path, _raw(sentries[single_k][0]), "new_error", f"special value {single_k!r}",
+                            "error [codec-schema] give either 'value' or 'range'",
+                            f"Specify exactly one of 'value' or 'range' under {sk_path}.")
+            if "values" in sentries and not _codec_node_is_null(yaml_mod, sentries["values"][1]):
+                val_vn = sentries["values"][1]
+                if not isinstance(val_vn, yaml_mod.MappingNode) or not val_vn.value:
+                    vl, vc = _pos(val_vn)
+                    add(vl, vc, yc.format_path(spath, "values"), _raw(val_vn)[:64], "new_error", "invalid 'values'",
+                        "error [codec-schema] expected a mapping of names to raw values",
+                        f"Write a non-empty mapping of enumerator names to raw integers at {yc.format_path(spath, 'values')}.")
+                for fk in _CODEC_ENUM_FORBIDDEN_KEYS:
+                    if fk in sentries:
+                        fl, fc = _pos(sentries[fk][0])
+                        add(fl, fc, yc.format_path(spath, fk), _raw(sentries[fk][0]), "new_error",
+                            f"{fk!r} on enumerated signal",
+                            f"error [codec-schema] an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit",
+                            f"Remove '{fk}' from enumerated signal {spath} (or remove 'values' if this is a numeric signal).")
+                if "signed" in sentries and _codec_node_is_truthy(yaml_mod, sentries["signed"][1]):
+                    sl, sc = _pos(sentries["signed"][1])
+                    add(sl, sc, yc.format_path(spath, "signed"), _raw(sentries["signed"][1]), "new_error",
+                        "signed enumerated signal",
+                        "error [codec-schema] an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit",
+                        f"Remove 'signed' (or set 'signed: false') on enumerated signal {spath}.")
+
+
+def _resolve_codec_error_location(
+    parsed_root: yc.YamlNode, file_display: str, err_text: str
+) -> tuple[int, int, str, str, str]:
+    """Map a `codec_yaml` error string back to `(line, column, path, raw, message)` in `parsed_root`."""
+    rest = err_text[len(file_display) :] if err_text.startswith(file_display) else err_text
+    if rest.startswith(": "):
+        return parsed_root.line, parsed_root.column, "", "", rest[2:]
+    if rest.startswith(".") and ": " in rest:
+        where_raw, msg = rest[1:].split(": ", 1)
+    elif ": " in rest:
+        where_raw, msg = rest.split(": ", 1)
+    else:
+        return parsed_root.line, parsed_root.column, "", "", err_text
+    cleaned = re.sub(r" \([^)]*\)", "", where_raw)
+    node = parsed_root
+    for token in re.finditer(r"([^.\[\]]+)|\[(\d+)\]", cleaned):
+        key_seg, idx_seg = token.group(1), token.group(2)
+        if key_seg is not None and node.kind == "mapping" and key_seg in node.value:
+            node = node.value[key_seg]
+        elif idx_seg is not None and node.kind == "sequence":
+            idx = int(idx_seg)
+            if 0 <= idx < len(node.value):
+                node = node.value[idx]
+            else:
+                break
+        else:
+            break
+    raw_val = node.raw[:64] if node.kind not in ("mapping", "sequence") else ""
+    return node.line, node.column, node.path, raw_val, msg
 
 
 def inspect_yaml_text(
@@ -923,8 +1300,9 @@ def inspect_yaml_text(
     yaml_mod = _get_yaml()
     findings: list[MigrationFinding] = []
     contract_error: yc.YamlContractError | None = None
+    parsed_root: yc.YamlNode | None = None
     try:
-        yc.parse_yaml(text, source=file_display)
+        parsed_root = yc.parse_yaml(text, source=file_display)
     except yc.YamlContractError as err:
         contract_error = err
 
@@ -986,6 +1364,14 @@ def inspect_yaml_text(
         bool_var_candidates=_bool_var_candidates,
     )
     _scan_document_tokens(yaml_mod, clean_text, safe_loader_cls, add)
+    if file_kind == "codec":
+        _validate_codec_structure(yaml_mod, clean_text, legacy_root_node, add)
+        if parsed_root is not None and not any(f.category == "new_error" for f in findings):
+            try:
+                cy._convert_codec_root(parsed_root, filename=file_display, check_version=False)
+            except cy.CanCodecYamlError as err:
+                el, ec, ep, er, em = _resolve_codec_error_location(parsed_root, file_display, str(err))
+                add(el, ec, ep, er, "new_error", "invalid codec definition", f"error [codec-schema] {em}", f"Fix codec schema error: {em}")
 
     # Construct legacy_doc AFTER walking nodes because PyYAML's flatten_mapping mutates MappingNode.value in-place.
     ok_doc, legacy_doc_val = _safe_construct(codec_loader if file_kind == "codec" else safe_loader, legacy_root_node)

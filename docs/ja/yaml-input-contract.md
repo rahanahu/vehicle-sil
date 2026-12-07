@@ -106,20 +106,31 @@ messages:
 
 ## 既存 YAML ファイルの移行手順
 
-旧版 YAML の形式バージョンを上げる前に、読み取り専用の移行検査ツールを実行してください。
+旧版 YAML の形式バージョンを上げる前に、読み取り専用の移行検査ツールを実行してください。ファイルを自動で書き換えることはないため、報告された指摘を手動で修正してからルート形式ヘッダーを更新します。
+
+**ビルド済みツールアーカイブから実行する場合**（`vehicle_sil_control` は `<tools>/python` に同梱されており、`migrate-check` には PyYAML が必要なため `-S` は使えません）:
+
+```sh
+# PyYAML が導入済みの Python を使う場合:
+PYTHONPATH=<tools>/python python3 -m vehicle_sil_control migrate-check <file-or-dir>...
+
+# システムに PyYAML が入っていない場合（uv と同梱の requirements.txt を使用）:
+PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt \
+  python -P -m vehicle_sil_control migrate-check <file-or-dir>...
+```
+
+Windows のコマンドプロンプトでは、先に `set "PYTHONPATH=<tools>\python"` を設定してから `uv run --no-project --with-requirements <tools>\python\requirements.txt python -P -m vehicle_sil_control migrate-check <file-or-dir>...` を実行してください。
+
+**`vehicle_sil_control` と PyYAML が導入済みの環境（またはソースチェックアウト）で実行する場合:**
 
 ```sh
 python3 -m vehicle_sil_control migrate-check <file-or-dir>...
 python3 -m vehicle_sil_control migrate-check --json <file-or-dir>...
 ```
 
-この検査ツールは `vehicle_sil_control`（ビルド済みツールアーカイブの `<tools>/python` を含む）に同梱されており、実行には PyYAML が必要です（`-S` は不可）。PyYAML が入っていない環境でビルド済みツールアーカイブから実行する場合は、`uv` と同梱の `requirements.txt`（または `--with pyyaml`）を使って実行してください。
-
-```sh
-PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt \
-  python -P -m vehicle_sil_control migrate-check <file-or-dir>...
-```
-
 `vehicle-sil` のソースリポジトリではラッパーの `python3 tools/yaml_migrate_check.py <file-or-dir>...` も利用できます。
 
-このツールは参照先のテンプレート・Codec（`networks[].codecs`、`codecs[].file`）・`vehicle-sil.yaml` のリンク先もたどり、旧ツールごとの解釈と共通 YAML 1.2 Core 契約を比較して、優先順（旧新両方で成功するが意味が変わる `both_ok_diff`、新契約エラー `new_error`、版ヘッダー更新 `version_header`、未検証 `unverified_legacy`）に報告します。ファイルを自動で書き換えることはありません。
+このツールは参照先のテンプレート・Codec（`networks[].codecs`、`codecs[].file`）・`vehicle-sil.yaml` のリンク先もたどり、優先順（旧新両方で成功するが意味が変わる `both_ok_diff`、新契約エラー `new_error`、版ヘッダー更新 `version_header`、未検証 `unverified_legacy`）に報告します。旧ツールごとの解釈と共通 YAML 1.2 Core 契約の比較に加えて、次も検査します。
+
+- 所有する YAML 形式の既知の真偽値専用フィールド（`required`、`manual`、`enabled`、`describe`、`all_frames`、`absent`、`falling`、`settle`、`extended`、`signed`、`collapsed`、`boolean` 型のテンプレートパラメーターなど）に書かれた無引用の YAML 1.1 真偽語（`yes`/`no`/`on`/`off`/`y`/`n`、大文字・小文字を問わず）を検出し、`true` または `false` への修正を案内します。
+- CAN/J1939 Codec YAML のキー・構造・意味規則（正準 JSON 専用の `raw_min`/`raw_max` などの未知キー、列挙信号 `values` の排他規則、`codec_yaml` のビット配置や範囲規則を含む）も検査し、`migrate-check` を通過したファイルが直後の Codec スキーマ検査で失敗するのを防ぎます。

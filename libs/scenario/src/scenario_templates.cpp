@@ -567,7 +567,8 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
                              "vehicle_sil_scenario_template is " + std::to_string(*version) +
                                  ", but YAML scenario templates require format " +
                                  std::to_string(kScenarioTemplateFormat) +
-                                 ": inspect with python3 -m vehicle_sil_control migrate-check before updating the format "
+                                 ": inspect with python3 -m vehicle_sil_control migrate-check <file> "
+                                 "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before updating the format "
                                  "version (legacy JSON format 1 remains supported for .json files)");
                 }
                 else

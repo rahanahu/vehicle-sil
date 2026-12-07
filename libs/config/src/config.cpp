@@ -262,8 +262,10 @@ std::optional<SimulationConfig> Reader::read()
                            "vehicle_sil_simulation is " + written +
                                ", but this vehicle_sil_launch reads YAML format " +
                                std::to_string(kSimulationFormat) +
-                               " only (YAML 1.2 Core): migrate with python3 -m vehicle_sil_control migrate-check <file>, or use "
-                               "the vehicle-sil that the file was written for");
+                               " only (YAML 1.2 Core): inspect with python3 -m vehicle_sil_control migrate-check <file> "
+                               "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before updating to format " +
+                               std::to_string(kSimulationFormat) +
+                               ", or use the vehicle-sil that the file was written for");
             }
             else
             {
