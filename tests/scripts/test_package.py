@@ -1105,6 +1105,10 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             stage / "client" / "vehicle-sil-timeline.js",
         ):
             self.assertEqual(staged_tl.read_text(encoding="utf-8"), "// fake timeline bundle\n")
+        for starter_readme in ("README.md", "README.ja.md"):
+            starter_text = (stage / "gui_starter" / starter_readme).read_text(encoding="utf-8")
+            self.assertNotIn("](../../", starter_text, f"{starter_readme} still contains broken repo-relative links")
+            self.assertIn("https://github.com/rahanahu/vehicle-sil/blob/v", starter_text)
 
         # copy_template() stages all canonical schemas without tracked template/schema/ copies.
         staged_tpl = self.dir / "copied-template"

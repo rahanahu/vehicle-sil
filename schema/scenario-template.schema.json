@@ -1648,7 +1648,7 @@
       }
     },
     "at_ms": {
-      "description": "The virtual time of the step, in milliseconds. Not before the end of the step before it, and not after a step that waits (wait_until, expect with within_ms).",
+      "description": "The virtual time of the step, in milliseconds. Not before the end of the step before it, and not after a step that waits (wait_until, expect with within_ms, expect_can).",
       "anyOf": [
         {
           "type": "integer",

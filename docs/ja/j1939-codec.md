@@ -598,7 +598,7 @@ with CanCodecRegistry() as codecs:
 
 ### CLI（ライブ `can` / `j1939`・オフライン `timeline can` / `timeline j1939`）
 
-実行中の Control Server（`--record-can --control`）へ遅延インポートの gRPC で照会するライブコマンド（`can`・`j1939`）と、`.canlog` または検証済み `.timeline.json` サイドカーを gRPC なしで解析するオフラインコマンド（`timeline can`・`timeline j1939`。`.dbc`/`.json` は `python -S` 安全、`.yaml`/`.yml` は PyYAML 遅延インポート）は、`CanCodecRegistry` を介して同一のフィルター・コンパクト出力・信号デコード仕様を共有します。
+実行中の Control Server（`--record-can --control`）へ遅延インポートの gRPC で照会するライブコマンド（`can`・`j1939`）と、`.canlog` または検証済み `.timeline.json` サイドカーを gRPC なしで解析するオフラインコマンド（`timeline can`・`timeline j1939`。`.dbc`・正準 `.json` は `python3 -S` で動作し、`.yaml`・`.yml` コーデックは `-S` を外して PyYAML 付きの `python3 -m vehicle_sil_control ...` または `uv run --no-project --with pyyaml python -m vehicle_sil_control ...` を使用）は、`CanCodecRegistry` を介して同一のフィルター・コンパクト出力・信号デコード仕様を共有します。
 
 - **コーデック指定（`--codec`・`--dbc-mode`）:** `--codec <NETWORK>=<FILE>` を繰り返し指定してバスごとに `.dbc`・`.yaml`・`.yml`・`.json` を登録します（`--network` を 1 つだけ指定した場合に限り `--codec <FILE>` の省略形も使用可）。`.dbc` の Raw／J1939 判定は `--dbc-mode {auto,raw,j1939}`（既定 `auto`）で切り替えます。同一バス上で定義が競合すると、両方のファイル名と定義名を示して終了コード 1 で原子的に失敗します。
 - **生 `can --pgn` と再構成 `j1939 --pgn` の違い:** `can --pgn`・`timeline can --pgn` は生 29 ビットワイヤーフレームのヘッダー PGN（TP.CM `0xEC00` / TP.DT `0xEB00` など）に一致し、`j1939 --pgn`・`timeline j1939 --pgn` はシングルフレーム・BAM・RTS/CTS を再構成したオリジナルペイロード PGN に一致します。

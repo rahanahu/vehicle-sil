@@ -123,7 +123,7 @@ vehicle_sil_launch run --timeline fail.timeline.json --record-events --record-ca
 
 ### 3. オフラインでの段階解析と差分比較
 
-`timeline` サブコマンドはすべて **gRPC 不要**（JSON／旧インラインタイムライン、バイナリ `.canlog`、`timeline export`、および `.dbc`/`.json` の `--codec` は `python -S` 対応。`.yaml`/`.yml` コーデックは PyYAML を遅延読込）です。ここで「gRPC 不要」と「ネイティブライブラリ不要」を区別してください。JSON のみのタイムラインや旧インラインタイムライン（`can_log` なし）は Python 3.11+ 標準ライブラリだけで読めますが、バイナリ `.canlog`（`can_log` を宣言したタイムラインを含む）や `--codec` デコードでは `ctypes` 経由でネイティブ共有ライブラリ `vehicle_sil_can_log_c` を遅延読込します。ビルド済みの `tools` 配布物には `<tools>/python/vehicle_sil_control/_native/` に同梱済みで、ソースチェックアウトから使う場合は `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`（または通常の CMake ビルド）でビルドします（[control-api.md](control-api.md#python)）。`PYTHONPATH=<tools>/python`（リポジトリ直下では `PYTHONPATH=python`）を指定し、波形は `--var` と失敗前後の時間窓（`--limit` は全信号合計ではなく **1 信号あたりの上限** `limit_per_series`）、CAN／J1939 はバス・PGN・時刻範囲・件数で絞って照会します。
+`timeline` サブコマンドはすべて **gRPC 不要**（JSON／旧インラインタイムライン、バイナリ `.canlog`、`timeline export`、および `.dbc`・正準 `.json` の `--codec` は `python3 -S` で動作します。`.yaml`・`.yml` コーデックは PyYAML が必要で `-S` が `site-packages` を無効化するため、`-S` を外して `python3 -m vehicle_sil_control ...` または `uv run --no-project --with pyyaml python -m vehicle_sil_control ...` で実行します）です。ここで「gRPC 不要」と「ネイティブライブラリ不要」を区別してください。JSON のみのタイムラインや旧インラインタイムライン（`can_log` なし）は Python 3.11+ 標準ライブラリだけで読めますが、バイナリ `.canlog`（`can_log` を宣言したタイムラインを含む）や `--codec` デコードでは `ctypes` 経由でネイティブ共有ライブラリ `vehicle_sil_can_log_c` を遅延読込します。ビルド済みの `tools` 配布物には `<tools>/python/vehicle_sil_control/_native/` に同梱済みで、ソースチェックアウトから使う場合は `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`（または通常の CMake ビルド）でビルドします（[control-api.md](control-api.md#python)）。`PYTHONPATH=<tools>/python`（リポジトリ直下では `PYTHONPATH=python`）を指定し、波形は `--var` と失敗前後の時間窓（`--limit` は全信号合計ではなく **1 信号あたりの上限** `limit_per_series`）、CAN／J1939 はバス・PGN・時刻範囲・件数で絞って照会します。
 
 ```sh
 python -S -m vehicle_sil_control timeline summary fail.timeline.json --json
@@ -144,7 +144,7 @@ python -S -m vehicle_sil_control timeline diff fail.timeline.json fixed.timeline
 
 - **未走査（`scan_limited == true`、`has_more == true`、`cursor_seq != null`）**: チャンク走査上限に達して途中で止まっています。空ページでも継続カーソルがあれば `--after-seq <cursor_seq>`（逆順は `--before-seq <cursor_seq>`）で `has_more == false` まで読み進めます。
 - **要求範囲の欠落（`requested_evicted == true` または `retention.untimed_dropped > 0`）**: **要求した時刻・範囲**がリング追い出しや時刻なし破棄の影響を受けています（`requested_evicted` は要求範囲の欠落を示し、`retention.dropped_frames` は録画全体の破棄統計です）。
-- **走査完了して該当なし**: `retention.available == true`、`requested_evicted == false`、`scan_limited == false`、`has_more == false`、`retention.untimed_dropped == 0`、対象時刻が `[oldest_ms, latest_ms]` 内で、かつ `items == []` の場合です。
+- **走査完了して該当なし**: `retention.available == true`、`requested_evicted == false`、`scan_limited == false`、`has_more == false`、`retention.untimed_dropped == 0`、`items == []` で、かつ `retention.dropped_frames == 0`（録画全体で押し出しがなく、`total_frames == 0` や対象時刻が `oldest_ms` より前／`latest_ms` より後の場合も含む）または対象時刻が `[oldest_ms, latest_ms]` 内の場合です。
 - **CAN 上での観測と受信 ECU の処理の区別**: `--record-can` は仮想バス上の受動観測であり、CAN 上でフレームを観測しても受信 ECU が処理したとは限りません。受信側 `events[]`（`timeline events`）、受信側 ECU 変数（`timeline window` / `stats`）、および `faults[]` と照合してください。
 - **一致方式と複数 PGN の指定**: GUI `/can` 検索は数値一致に加えて 16 進前方一致にも対応しますが、CLI（`timeline can --id/--pgn/--sa/--da`）と SDK（`can_id`/`can_ids`、`pgn`/`pgns`、`sa`/`sas`、`da`/`das`）は**数値による完全一致**のみです。また `timeline can` の `--pgn` は単一値のみ受け付けるため、複数 PGN の絞り込みや空ページの継続走査は Python SDK の `pgns=[...]`（gRPC 不要、標準ライブラリ + 同梱/ビルド済み `vehicle_sil_can_log_c`）を使ってください。
 
