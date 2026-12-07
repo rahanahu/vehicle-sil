@@ -95,8 +95,9 @@ public:
     /// The simulation runs: the static scenario's thread takes the steps from here. Main thread.
     void start(SimulationController& controller, RunOutcome& outcome);
 
-    /// Starts the persistent dynamic scenario worker and registers the RunControls handler right
-    /// before entering Phase::Running (does nothing unless `ctx_.plan.allow_scenarios`). Main thread.
+    /// Starts the persistent dynamic scenario worker, registers the RunControls handler, enters
+    /// Phase::Running, and releases the startup step-0 guard atomically under `dynamic_mutex_`
+    /// (does nothing unless `ctx_.plan.allow_scenarios`). Main thread.
     void start_dynamic(SimulationController& controller, control_silkit::HubTransport& transport);
 
     /// The scenario's thread has found the scenario over (or has failed): stop the simulation.
