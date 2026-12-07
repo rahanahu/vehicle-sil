@@ -15,7 +15,7 @@ vehicle-sil は、車の ECU（電子制御ユニット）をソフトウェア�
 | ECU に通信させる | J1939（CAN）、LIN、生のイーサネットのフレームを送受信できます。 | [j1939-guide.md](docs/ja/j1939-guide.md)、[lin-guide.md](docs/ja/lin-guide.md)、[examples/ethernet](examples/ethernet) |
 | 作り始める前に、ECU の分け方や名前を決める | 何をバスに送り何を変数にするか、ネットワークの名前、アドレスなどの選び方をまとめてあります。 | [作り始める前に決めること](docs/ja/howto/design-choices.md) |
 | 複数の ECU をつないで 1 つのシミュレーションとして動かす | `vehicle_sil_launch` が、YAML の設定ファイルと各 ECU の不整合を検出し（`check`）、すべてを起動して実行します（`run`）。 | [複数の ECU をつないで動かす](docs/ja/howto/integrate-ecus.md) |
-| テストを書いて自動で実行する | YAML のシナリオに、値の設定、待機、確認の手順を書きます。 | [シナリオでテストを書く](docs/ja/howto/scenario-tests.md) |
+| テストを書いて自動で実行する | YAML のシナリオに、値の設定、待機、ECU 変数や CAN・J1939 バスメッセージ（`expect_can`）の確認手順を書きます。 | [シナリオでテストを書く](docs/ja/howto/scenario-tests.md)、[CAN・J1939 のアサーション](docs/ja/scenario.md#canj1939-のアサーションcodecsexpect_can) |
 | 動いているシミュレーションの値を Python から読み書きする | Control API（gRPC）と、その Python のクライアントを使います。 | [信号を外から操作する](docs/ja/howto/operate-signals.md) |
 | ブラウザで値を見て操作する | `vehicle-sil-gui` が、変数をスライダーやグラフで表示します。 | [gui.md](docs/ja/gui.md) |
 | CAN / J1939 通信を観測・デコード・書き出しする | ライブ／実行後の `/can` トレース（J1939 BAM・RTS/CTS の 1 メッセージ = 1 行再構成）、DBC/YAML ランタイム信号デコード、オフライン `timeline` CLI、Vector ASC エクスポート。 | [CAN モニター画面（`/can`）](docs/ja/gui.md#can-モニター画面can)、[ランタイム信号デコード](docs/ja/j1939-codec.md#ランタイム信号デコードyamldbcpython-sdkgui-rest-api)、[4 データソース対応表](docs/ja/control-api.md#can--j1939信号デコードの-4-データソース対応表) |
