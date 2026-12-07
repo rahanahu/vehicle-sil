@@ -190,13 +190,16 @@ jobs:
           fi
           archive="grpc-${grpc_ver}-linux-x86_64.tar.gz"
           if oras pull -o "$pull_dir" "$ref" && [ -f "$pull_dir/$archive" ]; then
-            tar -xzf "$pull_dir/$archive" -C "$prefix_dir"
-            if [ -f "$prefix_dir/lib/cmake/grpc/gRPCConfig.cmake" ] && [ -f "$prefix_dir/licenses/grpc/LICENSE" ]; then
-              echo "Using prebuilt static gRPC ${grpc_ver} from ${ref}"
-              echo "prefix=$prefix_dir" >> "$GITHUB_OUTPUT"
-              exit 0
+            if tar -xzf "$pull_dir/$archive" -C "$prefix_dir"; then
+              if [ -f "$prefix_dir/lib/cmake/grpc/gRPCConfig.cmake" ] && [ -f "$prefix_dir/licenses/grpc/LICENSE" ]; then
+                echo "Using prebuilt static gRPC ${grpc_ver} from ${ref}"
+                echo "prefix=$prefix_dir" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "::warning::Pulled ${ref}, but expected prefix files are missing; falling back to FetchContent."
+            else
+              echo "::warning::Failed to extract ${ref}; falling back to FetchContent."
             fi
-            echo "::warning::Pulled ${ref}, but expected prefix files are missing; falling back to FetchContent."
           else
             echo "::warning::Prebuilt gRPC OCI artifact ${ref} is unavailable; falling back to FetchContent (run build-deps-grpc.yml to publish it)."
           fi
@@ -379,13 +382,16 @@ jobs:
           fi
           archive="grpc-${grpc_ver}-windows-x86_64.tar.gz"
           if oras pull -o "$pull_dir" "$ref" && [ -f "$pull_dir/$archive" ]; then
-            tar -xzf "$pull_dir/$archive" -C "$prefix_dir"
-            if [ -f "$prefix_dir/lib/cmake/grpc/gRPCConfig.cmake" ] && [ -f "$prefix_dir/licenses/grpc/LICENSE" ]; then
-              echo "Using prebuilt static gRPC ${grpc_ver} from ${ref}"
-              echo "prefix=$(cygpath -m "$prefix_dir")" >> "$GITHUB_OUTPUT"
-              exit 0
+            if tar -xzf "$pull_dir/$archive" -C "$prefix_dir"; then
+              if [ -f "$prefix_dir/lib/cmake/grpc/gRPCConfig.cmake" ] && [ -f "$prefix_dir/licenses/grpc/LICENSE" ]; then
+                echo "Using prebuilt static gRPC ${grpc_ver} from ${ref}"
+                echo "prefix=$(cygpath -m "$prefix_dir")" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "::warning::Pulled ${ref}, but expected prefix files are missing; falling back to FetchContent."
+            else
+              echo "::warning::Failed to extract ${ref}; falling back to FetchContent."
             fi
-            echo "::warning::Pulled ${ref}, but expected prefix files are missing; falling back to FetchContent."
           else
             echo "::warning::Prebuilt gRPC OCI artifact ${ref} is unavailable; falling back to FetchContent (run build-deps-grpc.yml to publish it)."
           fi

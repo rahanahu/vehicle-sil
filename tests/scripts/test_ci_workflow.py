@@ -131,6 +131,7 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
         for name, text, wf in (
             ("ci.yml", CI_TEXT, WORKFLOW),
             ("release.yml", RELEASE_TEXT, RELEASE_WORKFLOW),
+            ("build-deps-grpc.yml", BUILD_DEPS_GRPC_TEXT, BUILD_DEPS_GRPC_WORKFLOW),
         ):
             self.assertNotIn("env.ImageVersion", text, f"{name} must read ImageVersion via a runner-img step output")
             for job_name, job in wf["jobs"].items():
@@ -225,7 +226,11 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
 
     def test_apt_and_msys2_caches_keep_runner_image_version_key(self):
         checked_keys: list[str] = []
-        for wf_name, wf in (("ci.yml", WORKFLOW), ("release.yml", RELEASE_WORKFLOW)):
+        for wf_name, wf in (
+            ("ci.yml", WORKFLOW),
+            ("release.yml", RELEASE_WORKFLOW),
+            ("build-deps-grpc.yml", BUILD_DEPS_GRPC_WORKFLOW),
+        ):
             for job_name, job in wf["jobs"].items():
                 for step in job.get("steps", []):
                     uses = str(step.get("uses", ""))
@@ -406,6 +411,7 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
             (RELEASE_WORKFLOW["jobs"]["web"], "Install the browser of the unit tests of the GUI parts", "playwright install-deps --dry-run"),
             (RELEASE_WORKFLOW["jobs"]["build-linux"], "Install GCC 12, Ninja and ccache", "dpkg -s g++-12"),
             (RELEASE_WORKFLOW["jobs"]["package-linux"], "Install GCC 12, Ninja and ccache", "dpkg -s g++-12"),
+            (BUILD_DEPS_GRPC_WORKFLOW["jobs"]["build-linux"], "Install GCC 12 and Ninja", "dpkg -s g++-12"),
         ]
         for job, step_name, verify_marker in checked:
             step = next(s for s in job["steps"] if s.get("name") == step_name)
@@ -656,13 +662,17 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
         self.assertNotIn("permissions", deps_jobs["build-linux"])
         self.assertNotIn("permissions", deps_jobs["build-windows"])
 
-        for line in BUILD_DEPS_GRPC_TEXT.splitlines():
-            m = re.search(r"^\s*-?\s*uses:\s*(\S+)(?:\s+#\s*(\S+))?", line)
-            if m:
-                ref, comment = m.group(1), m.group(2)
-                self.assertRegex(ref, r"@[0-9a-f]{40}$", f"unpinned action in build-deps-grpc.yml: {line}")
-                self.assertIsNotNone(comment, f"missing version comment on action in build-deps-grpc.yml: {line}")
-                self.assertRegex(comment, r"^v\d+\.\d+\.\d+$", line)
+        for wf_name, wf_text in (
+            ("build-deps-grpc.yml", BUILD_DEPS_GRPC_TEXT),
+            ("release.yml", RELEASE_TEXT),
+        ):
+            for line in wf_text.splitlines():
+                m = re.search(r"^\s*-?\s*uses:\s*(\S+)(?:\s+#\s*(\S+))?", line)
+                if m:
+                    ref, comment = m.group(1), m.group(2)
+                    self.assertRegex(ref, r"@[0-9a-f]{40}$", f"unpinned action in {wf_name}: {line}")
+                    self.assertIsNotNone(comment, f"missing version comment on action in {wf_name}: {line}")
+                    self.assertRegex(comment, r"^v\d+\.\d+\.\d+$", f"{wf_name}: {line}")
 
         for plat_job, expected_flag in (
             ("build-linux", "-DgRPC_USE_SYSTEMD=OFF"),
@@ -682,6 +692,10 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
                 expected_flag,
             ):
                 self.assertIn(required, script, f"{plat_job}: missing {required}")
+            if plat_job == "build-linux":
+                self.assertIn("LINUX_SYSTEM_LIBRARIES", script)
+            else:
+                self.assertIn("cygpath -w", script)
 
         push_step = next(s for s in deps_jobs["publish"]["steps"] if s.get("name") == "Push OCI artifacts to GHCR")
         self.assertIn("ghcr.io/${owner}/vehicle-sil-deps:grpc-${GRPC_VERSION}-${plat}", push_step["run"])
@@ -699,6 +713,7 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
                 self.assertIn("cygpath -m", pull_step["run"])
             self.assertIn(f"vehicle-sil-deps:grpc-${{grpc_ver}}-{plat}", pull_step["run"])
             self.assertIn("oras pull", pull_step["run"])
+            self.assertIn("if tar -xzf", pull_step["run"])
             self.assertIn("falling back to FetchContent", pull_step["run"])
             build_step = next(s for s in steps if s.get("name") == "Build tools binaries")
             self.assertEqual(build_step["env"]["GRPC_PREFIX"], "${{ steps.grpc-prebuild.outputs.prefix }}")

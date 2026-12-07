@@ -51,10 +51,12 @@ def tools_command(args: argparse.Namespace) -> int:
     if args.no_build and (args.build_only or args.prebuilt):
         raise Usage("--no-build cannot be combined with --build-only or --prebuilt")
     grpc_prefix_raw = getattr(args, "grpc_prefix", None)
-    grpc_prefix = Path(grpc_prefix_raw).resolve() if grpc_prefix_raw else None
-    if grpc_prefix is not None and args.prebuilt:
-        raise Usage("--grpc-prefix and --prebuilt cannot be used together")
-    if grpc_prefix is not None:
+    if grpc_prefix_raw is not None:
+        if args.prebuilt:
+            raise Usage("--grpc-prefix and --prebuilt cannot be used together")
+        if not str(grpc_prefix_raw).strip():
+            raise Usage("--grpc-prefix must not be empty")
+        grpc_prefix = Path(grpc_prefix_raw).resolve()
         if not grpc_prefix.is_dir():
             raise Usage(f"--grpc-prefix {grpc_prefix}: directory does not exist")
         missing_grpc_licenses = [
@@ -65,6 +67,8 @@ def tools_command(args: argparse.Namespace) -> int:
                 f"--grpc-prefix {grpc_prefix}: missing license files in {grpc_prefix / 'licenses' / 'grpc'}: "
                 f"{', '.join(missing_grpc_licenses)}"
             )
+    else:
+        grpc_prefix = None
     version = pkg_version.project_version()
     top, archive_name = common.names(version)
     build = Path(args.build_dir).resolve() if args.build_dir else common.ROOT / "build" / f"package-{common.PLATFORM}"

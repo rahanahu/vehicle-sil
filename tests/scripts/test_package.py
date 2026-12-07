@@ -351,6 +351,29 @@ class PackageWindowsExportTest(unittest.TestCase):
                 pkg_tools.tools_command(args_conflict)
             self.assertIn("cannot be used together", str(ctx_conflict.exception))
 
+            # Empty --grpc-prefix "" (standalone and with --prebuilt) raises Usage rather than falling back.
+            for empty_val in ("", "   "):
+                args_empty = argparse.Namespace(**{**vars(args_missing_dir), "grpc_prefix": empty_val})
+                with self.assertRaises(pkg_common.Usage) as ctx_empty:
+                    pkg_tools.tools_command(args_empty)
+                self.assertIn("must not be empty", str(ctx_empty.exception))
+
+                args_empty_conflict = argparse.Namespace(
+                    **{**vars(args_missing_dir), "build_only": None, "prebuilt": str(self.dir / "p"), "grpc_prefix": empty_val}
+                )
+                with self.assertRaises(pkg_common.Usage) as ctx_empty_conflict:
+                    pkg_tools.tools_command(args_empty_conflict)
+                self.assertIn("cannot be used together", str(ctx_empty_conflict.exception))
+
+        # CLI regression: --grpc-prefix "" exits with usage code 2 (not fallback).
+        p_empty = subprocess.run(
+            [sys.executable, str(PACKAGE), "tools", "--grpc-prefix", ""],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_empty.returncode, 2, (p_empty.stdout, p_empty.stderr))
+        self.assertIn("must not be empty", p_empty.stderr)
+
         # Check configure args and license staging with and without --grpc-prefix on Linux & Windows.
         for windows in (False, True):
             for use_prefix in (True, False):
