@@ -183,8 +183,12 @@ Documentation and files to update:
 - [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md): the part that describes the same contents (what is bundled, and where the license texts are)
 - "[Prebuilt tools](build.md#prebuilt-tools)" in [build.md](build.md)
 - `.github/workflows/release.yml`
+- `.github/workflows/build-deps-grpc.yml`
 
-If you change the gRPC version, update `GRPC_LICENSES` in `scripts/_package/deps.py` (re-exported by `scripts/package.py`) and the license names in the table of THIRD_PARTY_NOTICES.md, because the licenses of what gRPC pulls in change with the version.
+If you change `VEHICLE_SIL_GRPC_VERSION` in `cmake/VehicleSilGrpc.cmake`:
+
+1. Update `GRPC_LICENSES` in `scripts/_package/deps.py` (re-exported by `scripts/package.py`) and the license names in the table of [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), because the licenses of what gRPC pulls in change with the version.
+2. After merging to `main`, run `.github/workflows/build-deps-grpc.yml` (`workflow_dispatch`) once to publish `ghcr.io/<owner>/vehicle-sil-deps:grpc-<version>-linux-x86_64` and `grpc-<version>-windows-x86_64`. On first publication of `vehicle-sil-deps`, change the GHCR package visibility to Public in GitHub Packages settings (until then, or if an artifact for a new version is missing, `.github/workflows/release.yml` emits a warning and falls back to `FetchContent`).
 
 ### Assumptions about SIL Kit APIs and upstream behavior
 

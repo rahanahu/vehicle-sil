@@ -277,6 +277,218 @@ class PackageWindowsExportTest(unittest.TestCase):
         self.assertEqual(rc_bad, 1)
         self.assertIn("libstdc++-6.dll", bad_out.getvalue())
 
+    def _make_fake_grpc_prefix(self, name: str = "grpc-prefix", *, skip_rel: str | None = None) -> Path:
+        prefix = self.dir / name
+        (prefix / "lib" / "cmake" / "grpc").mkdir(parents=True)
+        for rel in pkg_deps.GRPC_LICENSES:
+            if rel == skip_rel:
+                continue
+            target = prefix / "licenses" / "grpc" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"prebuilt license for {rel}\n", encoding="utf-8")
+        return prefix
+
+    def _make_minimal_build_tree(self, build: Path, *, windows: bool) -> None:
+        exe = ".exe" if windows else ""
+        (build / "CMakeFiles" / "3.30.0").mkdir(parents=True, exist_ok=True)
+        (build / "CMakeFiles" / "3.30.0" / "CMakeCXXCompiler.cmake").write_text(
+            'set(CMAKE_CXX_COMPILER_ID "GNU")\n',
+            encoding="utf-8",
+        )
+        (build / "CMakeCache.txt").write_text("", encoding="utf-8")
+        for rel in (
+            f"tools/launch/vehicle_sil_launch{exe}",
+            f"tools/can_bus_simulator/vehicle_sil_can_bus_simulator{exe}",
+            f"bridges/ethernet/vehicle_sil_ethernet_bridge{exe}",
+            *([] if windows else ["bridges/socketcan/vehicle_sil_socketcan_bridge"]),
+            f"libs/can_log/{'vehicle_sil_can_log_c.dll' if windows else 'libvehicle_sil_can_log_c.so'}",
+        ):
+            p = build / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"MZ" if windows else b"ELF")
+
+    def test_tools_grpc_prefix_validation_and_configure_flags(self) -> None:
+        # Missing directory raises Usage.
+        with (
+            mock.patch.object(pkg_common, "WINDOWS", False),
+            mock.patch.object(pkg_common, "need", lambda tool, why: f"/usr/bin/{tool}"),
+            mock.patch.object(pkg_tools.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, f"{self.dir / 'libstdc++.a'}\n", "")),
+        ):
+            args_missing_dir = argparse.Namespace(
+                build_dir=str(self.dir / "b1"),
+                no_build=False,
+                build_only=str(self.dir / "out1"),
+                prebuilt=None,
+                grpc_prefix=str(self.dir / "does-not-exist"),
+                web=str(self.dir / "w"),
+                client=str(self.dir / "c.mjs"),
+                client_package=None,
+                timeline=str(self.dir / "t.js"),
+                out=str(self.dir / "d"),
+                jobs=1,
+                cmake_arg=None,
+                allow_missing_licenses=False,
+                shared_runtime=False,
+                tag="t-missing-dir",
+            )
+            with self.assertRaises(pkg_common.Usage) as ctx_dir:
+                pkg_tools.tools_command(args_missing_dir)
+            self.assertIn("--grpc-prefix", str(ctx_dir.exception))
+
+            # Missing license inside prefix/licenses/grpc raises Usage.
+            incomplete_prefix = self._make_fake_grpc_prefix("incomplete-prefix", skip_rel=pkg_deps.GRPC_LICENSES[-1])
+            args_missing_lic = argparse.Namespace(**{**vars(args_missing_dir), "grpc_prefix": str(incomplete_prefix)})
+            with self.assertRaises(pkg_common.Usage) as ctx_lic:
+                pkg_tools.tools_command(args_missing_lic)
+            self.assertIn(pkg_deps.GRPC_LICENSES[-1], str(ctx_lic.exception))
+
+            # Combining --grpc-prefix with --prebuilt raises Usage.
+            valid_prefix = self._make_fake_grpc_prefix("valid-prefix-conflict")
+            args_conflict = argparse.Namespace(
+                **{**vars(args_missing_dir), "build_only": None, "prebuilt": str(self.dir / "p"), "grpc_prefix": str(valid_prefix)}
+            )
+            with self.assertRaises(pkg_common.Usage) as ctx_conflict:
+                pkg_tools.tools_command(args_conflict)
+            self.assertIn("cannot be used together", str(ctx_conflict.exception))
+
+            # Empty --grpc-prefix "" (standalone and with --prebuilt) raises Usage rather than falling back.
+            for empty_val in ("", "   "):
+                args_empty = argparse.Namespace(**{**vars(args_missing_dir), "grpc_prefix": empty_val})
+                with self.assertRaises(pkg_common.Usage) as ctx_empty:
+                    pkg_tools.tools_command(args_empty)
+                self.assertIn("must not be empty", str(ctx_empty.exception))
+
+                args_empty_conflict = argparse.Namespace(
+                    **{**vars(args_missing_dir), "build_only": None, "prebuilt": str(self.dir / "p"), "grpc_prefix": empty_val}
+                )
+                with self.assertRaises(pkg_common.Usage) as ctx_empty_conflict:
+                    pkg_tools.tools_command(args_empty_conflict)
+                self.assertIn("cannot be used together", str(ctx_empty_conflict.exception))
+
+        # CLI regression: --grpc-prefix "" exits with usage code 2 (not fallback).
+        p_empty = subprocess.run(
+            [sys.executable, str(PACKAGE), "tools", "--grpc-prefix", ""],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_empty.returncode, 2, (p_empty.stdout, p_empty.stderr))
+        self.assertIn("must not be empty", p_empty.stderr)
+
+        # Check configure args and license staging with and without --grpc-prefix on Linux & Windows.
+        for windows in (False, True):
+            for use_prefix in (True, False):
+                with self.subTest(windows=windows, use_prefix=use_prefix):
+                    exe = ".exe" if windows else ""
+                    suffix = f"{'win' if windows else 'lin'}-{'pfx' if use_prefix else 'fc'}"
+                    build = self.dir / f"build-{suffix}"
+                    self._make_minimal_build_tree(build, windows=windows)
+                    grpc_prefix = self._make_fake_grpc_prefix(f"pfx-{suffix}") if use_prefix else None
+                    if not use_prefix:
+                        fc_src = build / "_deps" / "grpc-src"
+                        for rel in pkg_deps.GRPC_LICENSES:
+                            t = fc_src / rel
+                            t.parent.mkdir(parents=True, exist_ok=True)
+                            t.write_text(f"fc license {rel}\n", encoding="utf-8")
+
+                    recorded_cmds: list[list[str]] = []
+
+                    def fake_run(step_self, command, cwd=None, env=None, check=True, capture=False, timeout=None):
+                        cmd = [str(c) for c in command]
+                        recorded_cmds.append(cmd)
+                        prog = Path(cmd[0]).name
+                        if prog == "gcc" and len(cmd) >= 2 and cmd[1].startswith("-print-file-name="):
+                            return subprocess.CompletedProcess(cmd, 0, stdout=f"{self.dir / 'mingw' / 'lib' / cmd[1].split('=', 1)[1]}\n", stderr="")
+                        if prog == "cygpath" and len(cmd) >= 3 and cmd[1] == "-u":
+                            return subprocess.CompletedProcess(cmd, 0, stdout=f"/ucrt64/lib/{Path(cmd[2]).name}\n", stderr="")
+                        if prog == "cygpath" and len(cmd) >= 3 and cmd[1] == "-w":
+                            return subprocess.CompletedProcess(cmd, 0, stdout=f"{self.dir / 'msys-lic'}\n", stderr="")
+                        if prog == "pacman" and len(cmd) >= 3 and cmd[1] == "-Qqo":
+                            return subprocess.CompletedProcess(cmd, 0, stdout="mingw-w64-ucrt-x86_64-gcc-libs\n", stderr="")
+                        if prog == "pacman" and len(cmd) >= 3 and cmd[1] == "-Qlq":
+                            return subprocess.CompletedProcess(cmd, 0, stdout="/ucrt64/share/licenses/gcc-libs/COPYING\n", stderr="")
+                        if prog == "objdump":
+                            return subprocess.CompletedProcess(cmd, 0, stdout="        DLL Name: api-ms-win-crt-runtime-l1-1-0.dll\n", stderr="")
+                        if prog == "readelf":
+                            return subprocess.CompletedProcess(cmd, 0, stdout=" 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n", stderr="")
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                    msys_lic = self.dir / "msys-lic"
+                    msys_lic.write_text("MinGW\n", encoding="utf-8")
+                    (self.dir / "mingw" / "bin").mkdir(parents=True, exist_ok=True)
+                    export_dir = self.dir / f"export-{suffix}"
+                    args = argparse.Namespace(
+                        build_dir=str(build),
+                        no_build=False,
+                        build_only=str(export_dir),
+                        prebuilt=None,
+                        grpc_prefix=str(grpc_prefix) if grpc_prefix else None,
+                        web=str(self.dir / "unused-web"),
+                        client=str(self.dir / "unused-client.mjs"),
+                        client_package=None,
+                        timeline=str(self.dir / "unused-timeline.js"),
+                        out=str(self.dir / "unused-dist"),
+                        jobs=2,
+                        cmake_arg=None,
+                        allow_missing_licenses=False,
+                        shared_runtime=False,
+                        tag=f"test-{suffix}",
+                    )
+                    stdout = io.StringIO()
+                    with (
+                        mock.patch.object(pkg_common, "WINDOWS", windows),
+                        mock.patch.object(pkg_common, "PLATFORM", "windows-x86_64" if windows else "linux-x86_64"),
+                        mock.patch.object(pkg_common, "EXE", exe),
+                        mock.patch.object(pkg_common, "LAUNCHER", f"vehicle_sil_launch{exe}"),
+                        mock.patch.object(pkg_common, "CAN_BUS_SIMULATOR", f"vehicle_sil_can_bus_simulator{exe}"),
+                        mock.patch.object(pkg_common, "ETHERNET_BRIDGE", f"vehicle_sil_ethernet_bridge{exe}"),
+                        mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+                        mock.patch.object(pkg_common, "need", lambda tool, why: str(self.dir / "mingw" / "bin" / f"{tool}{exe}")),
+                        mock.patch.object(pkg_tools.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, f"{self.dir / 'libstdc++.a'}\n", "")),
+                        mock.patch.object(pkg_common.Step, "run", fake_run),
+                        contextlib.redirect_stdout(stdout),
+                    ):
+                        rc = pkg_tools.tools_command(args)
+
+                    self.assertEqual(rc, 0, stdout.getvalue())
+                    cfg = next(cmd for cmd in recorded_cmds if cmd[:2] == ["cmake", "-S"])
+                    if use_prefix:
+                        assert grpc_prefix is not None
+                        self.assertIn("-DCMAKE_DISABLE_FIND_PACKAGE_gRPC=OFF", cfg)
+                        self.assertIn(f"-DVEHICLE_SIL_GRPC_PREFIX={grpc_prefix.as_posix()}", cfg)
+                        self.assertNotIn("-DgRPC_USE_SYSTEMD=OFF", cfg)
+                        self.assertNotIn("-DOPENSSL_NO_ASM=ON", cfg)
+                        expected_text = f"prebuilt license for {pkg_deps.GRPC_LICENSES[0]}\n"
+                    else:
+                        self.assertIn("-DCMAKE_DISABLE_FIND_PACKAGE_gRPC=ON", cfg)
+                        self.assertIn("-DVEHICLE_SIL_GRPC_PREFIX=", cfg)
+                        if windows:
+                            self.assertIn("-DOPENSSL_NO_ASM=ON", cfg)
+                        else:
+                            self.assertIn("-DgRPC_USE_SYSTEMD=OFF", cfg)
+                        expected_text = f"fc license {pkg_deps.GRPC_LICENSES[0]}\n"
+                    self.assertEqual(
+                        (export_dir / "licenses" / "grpc" / pkg_deps.GRPC_LICENSES[0]).read_text(encoding="utf-8"),
+                        expected_text,
+                    )
+
+    def test_stage_grpc_licenses_reads_cmake_cache_prefix_and_rejects_missing_file(self) -> None:
+        prefix = self._make_fake_grpc_prefix("cached-prefix")
+        build = self.dir / "cached-build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(
+            f"VEHICLE_SIL_GRPC_PREFIX:PATH={prefix.as_posix()}\n",
+            encoding="utf-8",
+        )
+        out = self.dir / "staged-grpc-licenses"
+        pkg_deps.stage_grpc_licenses(build, out)
+        for rel in pkg_deps.GRPC_LICENSES:
+            self.assertTrue((out / rel).is_file(), f"missing {rel}")
+
+        broken_source = self._make_fake_grpc_prefix("broken-source", skip_rel=pkg_deps.GRPC_LICENSES[0])
+        with self.assertRaises(pkg_common.StepFailed) as ctx:
+            pkg_deps.stage_grpc_licenses_from_source(broken_source / "licenses" / "grpc", self.dir / "unused-out")
+        self.assertIn(pkg_deps.GRPC_LICENSES[0], str(ctx.exception))
+
 
 class PackageVersionSyncTest(unittest.TestCase):
     VERSION_FILES = (

@@ -136,20 +136,32 @@ def stage_windows_dlls(s: Step, executables: list[Path], bin_dir: Path) -> list[
     return from_mingw
 
 
-def stage_grpc_licenses(build: Path, into: Path) -> None:
-    grpc = build / "_deps" / "grpc-src"
-    cache = (build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
-    given = re.search(r"(?m)^FETCHCONTENT_SOURCE_DIR_GRPC:[A-Z]+=(.+)$", cache)
-    if given:  # a gRPC source tree given to the configure
-        grpc = Path(given.group(1).strip())
-    missing = [rel for rel in GRPC_LICENSES if not (grpc / rel).is_file()]
+def stage_grpc_licenses_from_source(source: Path, into: Path) -> None:
+    """Validate and copy all gRPC third-party license files from `source` into `into`."""
+    missing = [rel for rel in GRPC_LICENSES if not (source / rel).is_file()]
     if missing:
-        raise StepFailed(f"license files missing in {grpc}: {', '.join(missing)} (the gRPC version changed: update "
+        raise StepFailed(f"license files missing in {source}: {', '.join(missing)} (the gRPC version changed: update "
                          "GRPC_LICENSES in scripts/_package/deps.py and THIRD_PARTY_NOTICES.md)")
     for rel in GRPC_LICENSES:
         target = into / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(grpc / rel, target)
+        shutil.copy2(source / rel, target)
+
+
+def stage_grpc_licenses(build: Path, into: Path, grpc_prefix: Path | None = None) -> None:
+    if grpc_prefix is not None:
+        grpc = grpc_prefix / "licenses" / "grpc"
+    else:
+        grpc = build / "_deps" / "grpc-src"
+        cache = (build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
+        given_prefix = re.search(r"(?m)^VEHICLE_SIL_GRPC_PREFIX:[A-Z]+=(.+)$", cache)
+        if given_prefix and given_prefix.group(1).strip():
+            grpc = Path(given_prefix.group(1).strip()) / "licenses" / "grpc"
+        else:
+            given = re.search(r"(?m)^FETCHCONTENT_SOURCE_DIR_GRPC:[A-Z]+=(.+)$", cache)
+            if given and given.group(1).strip():  # a gRPC source tree given to the configure
+                grpc = Path(given.group(1).strip())
+    stage_grpc_licenses_from_source(grpc, into)
 
 
 def stage_msys2_licenses(s: Step, into: Path, dlls: list[Path], allow_missing: bool) -> None:
@@ -194,7 +206,8 @@ def stage_msys2_licenses(s: Step, into: Path, dlls: list[Path], allow_missing: b
 
 
 def stage_licenses(s: Step, build: Path, licenses: Path, web_licenses: Path, bundled: list,
-                   allow_missing: bool, prebuilt: Path | None = None) -> None:
+                   allow_missing: bool, prebuilt: Path | None = None,
+                   grpc_prefix: Path | None = None) -> None:
     licenses.mkdir()
     silkit = common.ROOT / "external" / "sil-kit"
     for rel in SILKIT_LICENSES:
@@ -215,7 +228,7 @@ def stage_licenses(s: Step, build: Path, licenses: Path, web_licenses: Path, bun
         return
     if common.WINDOWS:
         stage_msys2_licenses(s, licenses / "msys2", bundled, allow_missing)
-    stage_grpc_licenses(build, licenses / "grpc")
+    stage_grpc_licenses(build, licenses / "grpc", grpc_prefix=grpc_prefix)
 
 
 __all__ = [
@@ -228,6 +241,7 @@ __all__ = [
     "license_comments",
     "pe_imports",
     "stage_grpc_licenses",
+    "stage_grpc_licenses_from_source",
     "stage_licenses",
     "stage_linux_libraries",
     "stage_msys2_licenses",

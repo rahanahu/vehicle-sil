@@ -211,7 +211,7 @@ To build your own screen for the browser GUI, install the client library of the 
 | `verify` | Checks an archive by following the steps a user takes. |
 | `template` | Creates the template archive. |
 
-`scripts/package.py --help` prints the arguments. When you push a tag `v<version>`, GitHub Actions creates and checks the archives on both OSes and attaches them to a draft release. When the draft is published, GitHub Actions puts its client library package on the npm registry (see "[Publish the client library to npm](code-map-build.md#publish-the-client-library-to-npm)" in code-map-build.md).
+`scripts/package.py --help` prints the arguments (for example, `--grpc-prefix <dir>` reuses a prebuilt static gRPC install prefix that includes `licenses/grpc/` instead of rebuilding gRPC with FetchContent). When you push a tag `v<version>`, GitHub Actions creates and checks the archives on both OSes and attaches them to a draft release. When the draft is published, GitHub Actions puts its client library package on the npm registry (see "[Publish the client library to npm](code-map-build.md#publish-the-client-library-to-npm)" in code-map-build.md).
 
 ## Use from another project (FetchContent)
 
