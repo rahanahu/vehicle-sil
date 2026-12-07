@@ -1026,7 +1026,8 @@ steps:
                 }
 
                 if (!wait_for_state([](const runner::RunState& s) {
-                        return s.paused && s.paused_at_ms.has_value() && *s.paused_at_ms >= 50;
+                        return s.phase == runner::Phase::Running && s.paused && s.paused_at_ms.has_value() &&
+                               *s.paused_at_ms >= 50;
                     }))
                 {
                     const std::lock_guard lock(mu);
@@ -1293,7 +1294,8 @@ steps:
                     return;
                 }
                 if (!wait_for_state([](const runner::RunState& s) {
-                        return s.paused && s.paused_at_ms.has_value() && *s.paused_at_ms >= 10;
+                        return s.phase == runner::Phase::Running && s.paused && s.paused_at_ms.has_value() &&
+                               *s.paused_at_ms >= 10;
                     }))
                 {
                     driver_err = "timed out waiting for pause >= 10ms";
