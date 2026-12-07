@@ -31,7 +31,7 @@ pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake min
 
 To see which GCC comes first on `PATH`, run `gcc -dumpmachine`: a 64-bit MinGW-w64 GCC prints `x86_64-w64-mingw32`. It prints the same for the UCRT and the older MSVCRT runtime; `echo '#include <stdio.h>' | gcc -E -dM -x c - | grep -w _UCRT` prints `#define _UCRT` only with a UCRT toolchain.
 
-Keep the prebuilt tools version (`VERSION` in `get_tools.py`, `0.9.0`) and `GIT_TAG` in `CMakeLists.txt` (`v0.9.0`) on the same release, or `check` will fail with `version-mismatch`. On Windows, the GUI runs on a Python that uv downloads (with prebuilt wheels). The GUI packages cannot be installed into the Python of MSYS2. External executables or tools built with other compilers (including MSVC) can still connect across process boundaries via SIL Kit or gRPC.
+Keep the prebuilt tools version (`VERSION` in `get_tools.py`, `0.10.0-rc.1`) and `GIT_TAG` in `CMakeLists.txt` (`v0.10.0-rc.1`) on the same release, or `check` will fail with `version-mismatch`. On Windows, the GUI runs on a Python that uv downloads (with prebuilt wheels). The GUI packages cannot be installed into the Python of MSYS2. External executables or tools built with other compilers (including MSVC) can still connect across process boundaries via SIL Kit or gRPC.
 
 On WSL, place the project on the WSL Linux filesystem (such as under `~/`) rather than `/mnt/<drive>` (9p builds are much slower), and do not share one working tree or `node_modules` between Windows and WSL.
 
@@ -48,7 +48,7 @@ Run every command in the directory where you extracted the template (the one tha
 
 ## Step 1: Extract the template
 
-Download `vehicle-sil-template-0.9.0.zip` from the [releases page](https://github.com/rahanahu/vehicle-sil/releases) of vehicle-sil, extract it, and rename the directory to the name of your project. To manage it with Git, run `git init` there (`.gitignore` excludes `build/`, `bin/` and `tools/`).
+Download `vehicle-sil-template-0.10.0-rc.1.zip` from the [releases page](https://github.com/rahanahu/vehicle-sil/releases) of vehicle-sil, extract it, and rename the directory to the name of your project. To manage it with Git, run `git init` there (`.gitignore` excludes `build/`, `bin/` and `tools/`).
 
 The template and the tools exist only for released versions. A copy of `template/` from the vehicle-sil repository is the same, but its `get_tools.py` does not contain the SHA-256 of the tools (pass it with `--sha256` in step 2).
 
@@ -58,7 +58,7 @@ The template and the tools exist only for released versions. A copy of `template
 python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
 # Or with uv without MSYS2 Python: uv run --no-project python get_tools.py
 # Git Bash on Windows (adjust path printed by get_tools.py):
-#   export PATH="$(cygpath -u '...\tools\vehicle-sil-tools-0.9.0-windows-x86_64\bin'):$PATH"
+#   export PATH="$(cygpath -u '...\tools\vehicle-sil-tools-0.10.0-rc.1-windows-x86_64\bin'):$PATH"
 # then run the PATH line that it prints (from Command Prompt or PowerShell, the line named after your shell)
 ```
 
@@ -68,7 +68,7 @@ python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
 |---|---|
 | 1 | Downloads the tools archive for your OS from the releases page. |
 | 2 | Checks the SHA-256 of the archive. |
-| 3 | Extracts it to `tools/vehicle-sil-tools-0.9.0-<OS>/`. |
+| 3 | Extracts it to `tools/vehicle-sil-tools-0.10.0-rc.1-<OS>/`. |
 | 4 | Copies the JSON Schemas in the tools to `schema/`. |
 | 5 | Prints the commands that add `bin` to `PATH` and `python` to `PYTHONPATH`. |
 
@@ -76,7 +76,7 @@ python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
 
 Run the line that it prints after `put their bin directory on PATH`, and run it again in every new shell. On Linux and in an MSYS2 shell, it prints one `export PATH=...` line. Run from Command Prompt or PowerShell on Windows, it prints a line for each of the two: run the one named after your shell.
 
-To use the offline timeline CLI (`python3 -S -m vehicle_sil_control timeline ...` for `summary`, `window`, `can`, `j1939`, `export --format asc`, and `.dbc`/canonical `.json` `--codec`; no gRPC packages required — JSON-only timelines use Python's standard library alone, binary `.canlog` sidecars and `--codec` load `vehicle_sil_can_log_c` bundled in `python/vehicle_sil_control/_native/`, and `.yaml`/`.yml` codecs require PyYAML without `-S`, e.g. `python3 -m vehicle_sil_control ...`) or the Python client, also run the `PYTHONPATH` line that `get_tools.py` prints (which adds `tools/vehicle-sil-tools-0.9.0-<OS>/python` to `PYTHONPATH`). Always keep `*.timeline.json` and `*.canlog` together as a pair when copying or sharing them.
+To use the offline timeline CLI (`python3 -S -m vehicle_sil_control timeline ...` for `summary`, `window`, `can`, `j1939`, `export --format asc`, and `.dbc`/canonical `.json` `--codec`; no gRPC packages required — JSON-only timelines use Python's standard library alone, binary `.canlog` sidecars and `--codec` load `vehicle_sil_can_log_c` bundled in `python/vehicle_sil_control/_native/`, and `.yaml`/`.yml` codecs require PyYAML without `-S`, e.g. `python3 -m vehicle_sil_control ...`) or the Python client, also run the `PYTHONPATH` line that `get_tools.py` prints (which adds `tools/vehicle-sil-tools-0.10.0-rc.1-<OS>/python` to `PYTHONPATH`). Always keep `*.timeline.json` and `*.canlog` together as a pair when copying or sharing them.
 
 ### Verify the tools
 
@@ -87,7 +87,7 @@ If `vehicle_sil_launch version` prints the version, the tools are in `PATH`. The
 | Symptom | Cause | Fix |
 |---|---|---|
 | Prints `may not be published yet` and stops | The version of this README is not released yet. | If you have the tools archive of that version as a file (for example from a colleague), run `python3 get_tools.py --archive <file>`. Otherwise clone and build the vehicle-sil repository ("Build from the repository" in the vehicle-sil README) and use the `vehicle_sil_launch` of that build. |
-| The download fails | Your computer cannot reach the releases page. | Download `vehicle-sil-tools-0.9.0-linux-x86_64.tar.gz` (on Windows, `-windows-x86_64.zip`) in a browser, then run `python3 get_tools.py --archive <downloaded file>`. It still checks the SHA-256. |
+| The download fails | Your computer cannot reach the releases page. | Download `vehicle-sil-tools-0.10.0-rc.1-linux-x86_64.tar.gz` (on Windows, `-windows-x86_64.zip`) in a browser, then run `python3 get_tools.py --archive <downloaded file>`. It still checks the SHA-256. |
 | Prints `this copy of the template has no SHA-256` and stops | You copied `template/` from the repository, so it has no SHA-256. | Pass the value from `SHA256SUMS` on the releases page with `--sha256`. |
 
 To extract the tools by hand instead of with `get_tools.py`, check the archive against `SHA256SUMS` on the releases page before you extract it, then add its `bin` to `PATH`.
@@ -118,7 +118,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 | `run` | The `ended` column is `exit code 0` for both ECUs. |
 | `run --scenario` | Every entry in the `result` column is `ok`, and the exit code is 0. |
 
-Step 1 of the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/howto/first-ecu.md)" shows the full output of `check` and `run`.
+Step 1 of the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/howto/first-ecu.md)" shows the full output of `check` and `run`.
 
 ### Troubleshoot the build and run
 
@@ -147,19 +147,19 @@ On WSL, the GUI server listens on 127.0.0.1 inside WSL, and a browser on Windows
 The prebuilt tools contain the Python client `vehicle_sil_control`, with its gRPC stubs, in `python/`; there is no package to install. Put that directory on `PYTHONPATH`, and let uv install the packages pinned in `python/requirements-control.txt`:
 
 ```sh
-T=tools/vehicle-sil-tools-0.9.0-linux-x86_64
+T=tools/vehicle-sil-tools-0.10.0-rc.1-linux-x86_64
 PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python your_script.py
 ```
 
-On Windows, use `tools/vehicle-sil-tools-0.9.0-windows-x86_64` and add `--managed-python` after `--no-build`, so that uv uses its own Python (MSYS2's Python cannot install these packages). The `README.md` of the tools shows the same for the Command Prompt. `Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export`, and `.dbc`/`.json` `--codec`) require no packages from `requirements-control.txt`: `PYTHONPATH=$T/python python3 -S your_script.py` runs with zero gRPC dependencies (binary `.canlog` queries and signal decoding automatically use the bundled `vehicle_sil_can_log_c` native library under `$T/python/vehicle_sil_control/_native/`; `.yaml`/`.yml` codecs additionally import PyYAML lazily, while live `Control` and live `can`/`j1939` CLI commands use `requirements-control.txt`).
+On Windows, use `tools/vehicle-sil-tools-0.10.0-rc.1-windows-x86_64` and add `--managed-python` after `--no-build`, so that uv uses its own Python (MSYS2's Python cannot install these packages). The `README.md` of the tools shows the same for the Command Prompt. `Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export`, and `.dbc`/`.json` `--codec`) require no packages from `requirements-control.txt`: `PYTHONPATH=$T/python python3 -S your_script.py` runs with zero gRPC dependencies (binary `.canlog` queries and signal decoding automatically use the bundled `vehicle_sil_can_log_c` native library under `$T/python/vehicle_sil_control/_native/`; `.yaml`/`.yml` codecs additionally import PyYAML lazily, while live `Control` and live `can`/`j1939` CLI commands use `requirements-control.txt`).
 
 To put your own modules on `PYTHONPATH` too, separate the directories as the Python's OS does:
 
 | Python | Separator | Example |
 |---|---|---|
 | Linux (WSL included) | `:` | `PYTHONPATH="$T/python:lib"` |
-| Windows (Command Prompt, PowerShell, MSYS2 bash and Git Bash alike) | `;` | Command Prompt: `set "PYTHONPATH=tools\vehicle-sil-tools-0.9.0-windows-x86_64\python;lib"`; bash: `PYTHONPATH="$T/python;lib"` (quoted, with relative or `C:/...` paths rather than `/c/...`) |
+| Windows (Command Prompt, PowerShell, MSYS2 bash and Git Bash alike) | `;` | Command Prompt: `set "PYTHONPATH=tools\vehicle-sil-tools-0.10.0-rc.1-windows-x86_64\python;lib"`; bash: `PYTHONPATH="$T/python;lib"` (quoted, with relative or `C:/...` paths rather than `/c/...`) |
 
 To keep the packages in a virtual environment of the project instead (optional):
 
@@ -169,7 +169,7 @@ uv pip install --python .venv --no-build --require-hashes -r $T/python/requireme
 PYTHONPATH=$T/python .venv/bin/python your_script.py    # Windows: .venv\Scripts\python
 ```
 
-On Windows, add `--managed-python` to `uv venv` as well. For scripts that start a run, write values before the first step, pause and step, see [examples/launch_control](https://github.com/rahanahu/vehicle-sil/tree/v0.9.0/examples/launch_control) of vehicle-sil; the API is in [Control API](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/control-api.md#python).
+On Windows, add `--managed-python` to `uv venv` as well. For scripts that start a run, write values before the first step, pause and step, see [examples/launch_control](https://github.com/rahanahu/vehicle-sil/tree/v0.10.0-rc.1/examples/launch_control) of vehicle-sil; the API is in [Control API](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/control-api.md#python).
 
 ## What the template contains
 
@@ -192,7 +192,7 @@ Because `schema/` is there, editors that use a YAML language server offer comple
 
 Do not edit the files in `schema/` by hand: `get_tools.py` overwrites them with the schemas in the tools. It overwrites only files with the same names; files you added stay as they are.
 
-AI coding agents that read `.agents/skills/` discover the bundled `vehicle-sil-*` skills automatically (for Claude Code, link each skill under `.claude/skills/<name>` with `ln -s ../../.agents/skills/<name> .claude/skills/<name>`). See [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/ai-workflow.md).
+AI coding agents that read `.agents/skills/` discover the bundled `vehicle-sil-*` skills automatically (for Claude Code, link each skill under `.claude/skills/<name>` with `ln -s ../../.agents/skills/<name> .claude/skills/<name>`). See [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ai-workflow.md).
 
 ## Make it your own ECU
 
@@ -203,9 +203,9 @@ AI coding agents that read `.agents/skills/` discover the bundled `vehicle-sil-*
 | Add an ECU | Add the 4 lines from `add_executable` to `vehicle_sil_copy_runtime_dlls` to `CMakeLists.txt`, and add the ECU to `participants` in `simulation.yaml`. |
 | Rename the network (`J1939_CAN`) | Use the same name in the ECU code and in `networks` of `simulation.yaml`. |
 
-The Manufacturer Code 0x7F0 is a placeholder. You can link optional helper targets alongside `vehicle_sil::simulation` in `CMakeLists.txt` (such as `vehicle_sil::j1939_periodic_sender`, `vehicle_sil::j1939_monitor`, or `vehicle_sil::spy`; see [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/build.md#use-from-another-project-fetchcontent)).
+The Manufacturer Code 0x7F0 is a placeholder. You can link optional helper targets alongside `vehicle_sil::simulation` in `CMakeLists.txt` (such as `vehicle_sil::j1939_periodic_sender`, `vehicle_sil::j1939_monitor`, or `vehicle_sil::spy`; see [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/build.md#use-from-another-project-fetchcontent)).
 
-For the complete procedure to add an ECU, see the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/howto/first-ecu.md)".
+For the complete procedure to add an ECU, see the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/howto/first-ecu.md)".
 
 ## Distribute a single executable
 
@@ -218,7 +218,7 @@ cmake --build --preset linux-release                    # Windows: cmake --build
 
 SIL Kit and the C++ runtime are then linked statically into the executable (glibc on Linux stays a shared library). On Linux, this needs a static libstdc++ (`libstdc++-static` on Fedora). To switch back, reconfigure with `-DVEHICLE_SIL_STATIC=OFF`.
 
-When you give the executable to someone, ship the license notices of what it contains with it. For the list, see "License notices to ship with the executable" in [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/build.md) of vehicle-sil. The tools contain files ready to ship in `licenses/sil-kit/` (and, on Windows, `licenses/msys2/`).
+When you give the executable to someone, ship the license notices of what it contains with it. For the list, see "License notices to ship with the executable" in [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/build.md) of vehicle-sil. The tools contain files ready to ship in `licenses/sil-kit/` (and, on Windows, `licenses/msys2/`).
 
 ## Upgrade vehicle-sil
 
@@ -231,13 +231,13 @@ Keep the ECUs and the tools on the same version of vehicle-sil. If the versions 
 | 3 | Rebuild with `cmake --build --preset linux` (`windows` on Windows). |
 | 4 | Inspect legacy YAML files with `python3 tools/yaml_migrate_check.py` (in the `vehicle-sil` source repository; not bundled in the template or prebuilt tools archives) and update format headers under the YAML 1.2 Core contract (`vehicle_sil_simulation: 3`, `vehicle_sil_scenario: 2`, `vehicle_sil_scenario_template: 2`, `vehicle_sil_project: 2`, `vehicle_sil_dashboard: 2`, `vehicle_sil_codec: 1`). When upgrading from format 1 simulation configurations, also move `stop_at_ms` and `speed` to run options or a run request, move `late_tolerance_ms` to the request file, move `start_timeout_ms` and `stop_timeout_ms` to `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`, and keep `time_step_ms` in the configuration if you need a fixed step. |
 
-`get_tools.py` copies the JSON Schemas in the tools to `schema/` again and prints the copied files on one line. Editor completion and checks then know the keys of the new version. Refresh `PATH` and `PYTHONPATH` from the lines printed by `get_tools.py` so commands and `vehicle_sil_control` (including its bundled `vehicle_sil_can_log_c` native library) come from the new tools directory. It unpacks the updated official agent skills into `tools/vehicle-sil-tools-<version>-<platform>/skills/`, but leaves `.agents/skills/` and `.claude/skills/` untouched so your edits and links are never silently overwritten; if you use the official skills, review local changes and copy `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` into `.agents/skills/` (see [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/ai-workflow.md#updating-skills-in-an-existing-project)). The `CHANGELOG.md` of vehicle-sil lists the changes and what to do about them.
+`get_tools.py` copies the JSON Schemas in the tools to `schema/` again and prints the copied files on one line. Editor completion and checks then know the keys of the new version. Refresh `PATH` and `PYTHONPATH` from the lines printed by `get_tools.py` so commands and `vehicle_sil_control` (including its bundled `vehicle_sil_can_log_c` native library) come from the new tools directory. It unpacks the updated official agent skills into `tools/vehicle-sil-tools-<version>-<platform>/skills/`, but leaves `.agents/skills/` and `.claude/skills/` untouched so your edits and links are never silently overwritten; if you use the official skills, review local changes and copy `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` into `.agents/skills/` (see [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/ai-workflow.md#updating-skills-in-an-existing-project)). The `CHANGELOG.md` of vehicle-sil lists the changes and what to do about them.
 
 ## What to read next
 
-- Add an ECU and read and write its variables from Python: [Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/howto/first-ecu.md) (also covers J1939 communication and starting an ECU from a debugger)
-- Write J1939 nodes: [Writing J1939 nodes](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/j1939-guide.md), [J1939 typed messages](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/j1939-codec.md)
-- Look up the configuration file and the commands: [Configuration file](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/simulation-config.md), [Checks](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/simulation-check.md), [Running](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/simulation-run.md), [Scenarios](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/scenario.md), [Browser GUI](https://github.com/rahanahu/vehicle-sil/blob/v0.9.0/docs/gui.md)
+- Add an ECU and read and write its variables from Python: [Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/howto/first-ecu.md) (also covers J1939 communication and starting an ECU from a debugger)
+- Write J1939 nodes: [Writing J1939 nodes](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/j1939-guide.md), [J1939 typed messages](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/j1939-codec.md)
+- Look up the configuration file and the commands: [Configuration file](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/simulation-config.md), [Checks](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/simulation-check.md), [Running](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/simulation-run.md), [Scenarios](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/scenario.md), [Browser GUI](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.1/docs/gui.md)
 
 ## License
 

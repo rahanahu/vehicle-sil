@@ -77,7 +77,7 @@ README_PYTHON_POSIX = """The Control API client (`Control`, gRPC) from Python: p
     PYTHONPATH=<tools>/python uv run --no-project --no-build --python '{python_versions}' \\
       --with-requirements <tools>/python/requirements-control.txt python -P your_script.py
 
-`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export --format asc`, and `.dbc`/`.json` `--codec`) need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, while binary `.canlog` sidecars and `--codec` lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/` and `.yaml`/`.yml` codecs import PyYAML lazily — always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
+`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export --format asc`, and `.dbc`/canonical `.json` `--codec`) need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, binary `.canlog` sidecars and `--codec` lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/`, and `.yaml`/`.yml` codecs require PyYAML without `-S` — e.g. `python3 -m vehicle_sil_control ...` or `uv run --no-project --with pyyaml python -m ...`; always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
 
     PYTHONPATH=<tools>/python python3 -S your_launcher_script.py"""
 
@@ -87,7 +87,7 @@ and `/` paths, keeping `--managed-python`):
     set "PYTHONPATH=<tools>\\python"
     uv run --no-project --no-build --managed-python --python "{python_versions}" --with-requirements <tools>\\python\\requirements-control.txt python -P your_script.py
 
-`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export --format asc`, and `.dbc`/`.json` `--codec`) need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, while binary `.canlog` sidecars and `--codec` lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/` and `.yaml`/`.yml` codecs import PyYAML lazily — always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
+`Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export --format asc`, and `.dbc`/canonical `.json` `--codec`) need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, binary `.canlog` sidecars and `--codec` lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/`, and `.yaml`/`.yml` codecs require PyYAML without `-S` — e.g. `python3 -m vehicle_sil_control ...` or `uv run --no-project --with pyyaml python -m ...`; always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
 
     set "PYTHONPATH=<tools>\\python"
     python -S your_launcher_script.py"""
