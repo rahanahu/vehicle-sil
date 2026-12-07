@@ -6,13 +6,14 @@
 #pragma once
 
 #include "vehicle_sil/can_log/can_log.hpp"
+#include "vehicle_sil/can_log/j1939_messages.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
-#include "vehicle_sil/j1939/transfer_sniffer.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 
 #include <silkit/services/can/CanDatatypes.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,28 +26,7 @@
 namespace vehicle_sil::runner::detail {
 
 using runner::CapturedCanFrame;
-
-[[nodiscard]] inline j1939::SnifferOptions trace_matching_sniffer_options() noexcept
-{
-    j1939::SnifferOptions opts;
-    opts.broadcasts = true;
-    opts.delivery = j1939::SniffDelivery::WhenAcknowledged;
-    opts.other_group = j1939::SniffSecondAnnouncement::KeepRunning;
-    return opts;
-}
-
-struct TpSessionSeqSlot
-{
-    std::uint64_t session_id = 0; ///< 0 when slot is unoccupied.
-    std::uint64_t first_seq = 0;
-    std::uint64_t last_seq = 0;
-};
-
-struct TpBusSnapshot
-{
-    j1939::TransferSniffer::Checkpoint sniffer{};
-    std::vector<TpSessionSeqSlot> session_seqs{};
-};
+using TpBusSnapshot = can_log::J1939SessionSnapshot;
 
 struct CanTapOptions
 {
@@ -140,15 +120,15 @@ public:
     /// was never called or called already. Main thread, before close_connection().
     void untap() noexcept;
 
-    [[nodiscard]] bool tapped() const noexcept { return tapped_; }
+    [[nodiscard]] bool tapped() const noexcept { return tapped_.load(std::memory_order_acquire); }
     [[nodiscard]] bool live_recording() const noexcept;
     [[nodiscard]] bool ring_recording() const noexcept;
     [[nodiscard]] bool scenario_recording() const noexcept;
     [[nodiscard]] bool recording() const noexcept;
 
     /// Authoritative binary chunked CAN ring buffer passed to tap() (null if not attached).
-    [[nodiscard]] std::shared_ptr<can_log::CanRingLog> ring_log() const noexcept { return ring_log_; }
-    [[nodiscard]] bool has_ring_log() const noexcept { return ring_log_ != nullptr; }
+    [[nodiscard]] std::shared_ptr<can_log::CanRingLog> ring_log() const noexcept;
+    [[nodiscard]] bool has_ring_log() const noexcept;
 
     /// Networks registered by tap(), indexed by CapturedCanFrame::net_idx.
     [[nodiscard]] const std::vector<std::string>& can_networks() const noexcept { return networks_; }
@@ -233,12 +213,11 @@ private:
         std::vector<std::uint64_t> untimed_dropped{};
     };
 
-    struct TpBusTracker;
-
     struct State
     {
         std::mutex mutex;
         bool closed = false;
+        std::size_t net_count = 0;
         ConsumerRing live{};
         std::shared_ptr<can_log::CanRingLog> ring_log{};
         bool ring_active = false;
@@ -251,10 +230,11 @@ private:
         std::vector<CapturedCanFrame> pending_commit{};
         std::vector<CapturedCanFrame> scenario_ungated{};
         bool tp_history_active = false;
-        std::vector<std::unique_ptr<TpBusTracker>> tp_buses{};
+        std::vector<std::unique_ptr<can_log::J1939SessionTracker>> tp_buses{};
         bool accept_untimed = false;
     };
 
+    [[nodiscard]] std::shared_ptr<State> acquire_state() const noexcept;
     static void init_ring(ConsumerRing& ring, bool enabled, std::size_t capacity, std::size_t net_count);
     static void reset_ring(ConsumerRing& ring, bool active) noexcept;
     static void push_ring(ConsumerRing& ring, const CapturedCanFrame& frame) noexcept;
@@ -265,10 +245,11 @@ private:
     static void on_frame(State& state, std::uint16_t net_idx,
                          const SilKit::Services::Can::CanFrameEvent& event) noexcept;
 
+    mutable std::mutex lifecycle_mutex_{};
     std::vector<std::string> networks_{};
     std::shared_ptr<can_log::CanRingLog> ring_log_{};
     std::shared_ptr<State> state_{};
-    bool tapped_ = false;
+    std::atomic<bool> tapped_{false};
 };
 
 } // namespace vehicle_sil::runner::detail

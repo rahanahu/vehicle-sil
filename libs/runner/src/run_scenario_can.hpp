@@ -7,7 +7,7 @@
 #pragma once
 
 #include "run_can_recorder.hpp"
-#include "vehicle_sil/j1939/transfer_sniffer.hpp"
+#include "vehicle_sil/can_log/j1939_messages.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
@@ -16,8 +16,7 @@
 #include <memory>
 #include <span>
 #include <string>
-#include <unordered_map>
-#include <utility>
+#include <string_view>
 #include <vector>
 
 namespace vehicle_sil::runner::detail {
@@ -32,6 +31,11 @@ class RunScenarioCanBridge
 public:
     RunScenarioCanBridge(const scenario::Scenario& scenario, const std::vector<std::string>& can_networks,
                          bool has_ring_log);
+
+    RunScenarioCanBridge(const RunScenarioCanBridge&) = delete;
+    RunScenarioCanBridge& operator=(const RunScenarioCanBridge&) = delete;
+    RunScenarioCanBridge(RunScenarioCanBridge&&) = delete;
+    RunScenarioCanBridge& operator=(RunScenarioCanBridge&&) = delete;
 
     /// True if at least one CAN network is watched for Raw CAN or J1939 assertions.
     [[nodiscard]] bool active() const noexcept { return active_; }
@@ -61,13 +65,11 @@ private:
         std::string network{};
         bool wants_raw = false;
         bool wants_j1939 = false;
-        std::unique_ptr<j1939::TransferSniffer> sniffer{};
-        /// Active TP session_id -> {first_seq, last_seq} (matching BusReconstructor in can_log).
-        std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> session_seqs{};
+        std::unique_ptr<can_log::J1939SessionTracker> tracker{};
     };
 
-    void on_frame_event(BusState& bus, const j1939::SniffFrameEvent& ev);
-    void on_transfer_end(BusState& bus, const j1939::SniffedTransfer& transfer);
+    void on_transfer_end(const BusState& bus, const j1939::SniffedTransfer& transfer, std::uint64_t first_seq,
+                         std::uint64_t last_seq);
 
     bool has_ring_log_ = false;
     bool active_ = false;
