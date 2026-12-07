@@ -72,7 +72,7 @@ describe('RecordingPanel', () => {
         omitted: 0,
         steps: 1,
         end_ms: null,
-        yaml: 'vehicle_sil_scenario: 1\nsteps:\n  - at_ms: 100\n    set:\n      Engine.engine.demand: 50\n',
+        yaml: 'vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 100\n    set:\n      Engine.engine.demand: 50\n',
         ...extra,
       },
     };
@@ -93,7 +93,7 @@ describe('RecordingPanel', () => {
       recording({
         state: 'ended',
         end_ms: 1500,
-        yaml: 'vehicle_sil_scenario: 1\nend_ms: 1500\nsteps: []\n',
+        yaml: 'vehicle_sil_scenario: 2\nend_ms: 1500\nsteps: []\n',
       }),
     );
     await settle();

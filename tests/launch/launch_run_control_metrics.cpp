@@ -140,7 +140,7 @@ void control_metrics(const Options& o)
 
         // Orthogonality & determinism with --scenario + --timeline.
         const fs::path sc = scenario_ecus(o, "",
-                                          "vehicle_sil_scenario: 1\n"
+                                          "vehicle_sil_scenario: 2\n"
                                           "name: metrics check\n"
                                           "steps:\n"
                                           "  - set: { Body.level: 20, Door.mode: off }\n"
@@ -361,7 +361,7 @@ void control_metrics(const Options& o)
     //    overwriting a standalone pre-existing metrics file still succeeds.
     {
         const fs::path sc = scenario_ecus(o, "",
-                                          "vehicle_sil_scenario: 1\n"
+                                          "vehicle_sil_scenario: 2\n"
                                           "name: collision check\n"
                                           "steps:\n"
                                           "  - set: { Body.level: 10 }\n"

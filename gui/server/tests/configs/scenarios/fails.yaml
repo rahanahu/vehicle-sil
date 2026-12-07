@@ -1,5 +1,5 @@
 # A scenario whose second step fails: the example engine does not reach 5000 rpm.
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: speed too high
 steps:
   - at_ms: 0

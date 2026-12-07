@@ -668,7 +668,7 @@ TEST_CASE(run_controls_dynamic_scenario_submission_locking_completion_and_refusa
         RunControls controls(stops, false, std::move(obs), false, /*allow_scenarios=*/false);
         DynamicScenarioRequest req;
         req.command_id = 1;
-        req.yaml = "vehicle_sil_scenario: 1\nsteps: []\n";
+        req.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
         const Command r = controls.submit_dynamic_scenario(req, "stdin");
         CHECK(!r.accepted);
         CHECK(r.reason == reason::kScenariosNotAllowed);
@@ -695,7 +695,7 @@ TEST_CASE(run_controls_dynamic_scenario_submission_locking_completion_and_refusa
 
         DynamicScenarioRequest req;
         req.command_id = 10;
-        req.yaml = "vehicle_sil_scenario: 1\nsteps: []\n";
+        req.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
 
         // Before handler is registered: not-set-up.
         const Command early = controls.submit_dynamic_scenario(req, "api");

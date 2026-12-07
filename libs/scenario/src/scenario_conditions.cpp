@@ -8,88 +8,80 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace vehicle_sil::scenario::reader {
 
-bool Reader::parse_unbound_variable_ref_map(ryml::id_type map_node, Compare op, const std::string& lhs_name,
+bool Reader::parse_unbound_variable_ref_map(const YamlNode& map_node, Compare op, const std::string& lhs_name,
                                             const std::string& key, bool emit_errors, const ScenarioVariable* lhs_var,
-                                            UnboundConditionEntry& entry, ryml::id_type& var_node_out)
+                                            UnboundConditionEntry& entry, const YamlNode*& var_node_out)
 {
-    var_node_out = ryml::NONE;
-    entry.key_nodes.push_back(map_node);
-    if (!tree().has_children(map_node))
+    var_node_out = nullptr;
+    if (map_node.mapping_entries.empty())
     {
         if (emit_errors)
         {
             const std::string lhsDesc =
                 lhs_var != nullptr ? lhs_var->text + " (" + type_name(lhs_var->type) + ")" : lhs_name;
-            error("value", doc().line(map_node),
-                  key + " of " + lhsDesc +
-                      " must be a value or { variable: <participant>.<variable> }, not an empty mapping");
+            error_at("value", map_node,
+                     key + " of " + lhsDesc +
+                         " must be a value or { variable: <participant>.<variable> }, not an empty mapping");
         }
         return false;
     }
-    ryml::id_type varNode = ryml::NONE;
-    ryml::id_type nestedTolNode = ryml::NONE;
+    const YamlNode* varNode = nullptr;
+    const YamlNode* nestedTolNode = nullptr;
     bool ok = true;
-    std::map<std::string, std::size_t> refKeys;
+    std::set<std::string> refKeys;
     const std::string prefix = lhs_name + ": " + key + ": ";
-    for (auto refChild = tree().first_child(map_node); refChild != ryml::NONE; refChild = tree().next_sibling(refChild))
+    for (const YamlMapEntry& refEntry : map_node.mapping_entries)
     {
-        const std::string refKey = tree().has_key(refChild) ? config::detail::to_string(tree().key(refChild)) : std::string{};
+        const std::string& refKey = refEntry.key;
+        entry.key_entries.push_back(&refEntry);
         if (refKey == "variable")
         {
-            entry.variable_ref_nodes.push_back(refChild);
+            entry.variable_ref_entries.push_back(&refEntry);
         }
         else
         {
-            entry.value_nodes.push_back(refChild);
+            entry.value_nodes.push_back(refEntry.value.get());
         }
-        if (emit_errors)
-        {
-            if (!first_occurrence(refKeys, refKey, refChild, prefix))
-            {
-                ok = false;
-                continue;
-            }
-        }
-        else if (!refKeys.emplace(refKey, doc().line(refChild)).second)
+        if (!refKeys.insert(refKey).second)
         {
             ok = false;
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         if (refKey == "variable")
         {
-            varNode = refChild;
+            varNode = refEntry.value.get();
         }
         else if (refKey == "tolerance" && op == Compare::Near)
         {
-            nestedTolNode = refChild;
+            nestedTolNode = refEntry.value.get();
             ok = false;
         }
         else
         {
             if (emit_errors)
             {
-                unknown_key(refChild, refKey, prefix, kVariableRefKeys);
+                unknown_key(refEntry, prefix, kVariableRefKeys);
             }
             ok = false;
         }
     }
-    if (nestedTolNode != ryml::NONE && emit_errors)
+    if (nestedTolNode != nullptr && emit_errors)
     {
-        const std::string shownVar = varNode != ryml::NONE && is_scalar(varNode) && !is_null(varNode)
-                                         ? config::detail::to_string(tree().val(varNode))
-                                         : "<participant>.<variable>";
-        const std::string shownTol = is_scalar(nestedTolNode) && !is_null(nestedTolNode) ? text_of(nestedTolNode) : "<number>";
-        error("unknown-key", doc().line(nestedTolNode),
-              prefix + "tolerance goes beside near, not inside { variable: ... }: write { near: { variable: " + shownVar +
-                  " }, tolerance: " + shownTol + " }");
+        const std::string shownVar =
+            varNode != nullptr && varNode->is_string() ? varNode->string_value : "<participant>.<variable>";
+        const std::string shownTol = is_scalar_value(*nestedTolNode) ? text_of(*nestedTolNode) : "<number>";
+        error_at("unknown-key", *nestedTolNode,
+                 prefix + "tolerance goes beside near, not inside { variable: ... }: write { near: { variable: " +
+                     shownVar + " }, tolerance: " + shownTol + " }");
     }
-    if (varNode == ryml::NONE)
+    if (varNode == nullptr)
     {
         return false;
     }
@@ -97,27 +89,27 @@ bool Reader::parse_unbound_variable_ref_map(ryml::id_type map_node, Compare op, 
     return ok;
 }
 
-Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(ryml::id_type entry_node, const std::string& lhs_name,
-                                                                    bool emit_errors, const ScenarioVariable* lhs_var)
+Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNode& entry_node,
+                                                                    const std::string& lhs_name, bool emit_errors,
+                                                                    const ScenarioVariable* lhs_var)
 {
     UnboundConditionEntry entry;
     entry.lhs_name = lhs_name;
-    entry.entry_node = entry_node;
-    entry.line = doc().line(entry_node);
+    entry.entry_node = &entry_node;
+    entry.line = entry_node.location.line;
 
-    if (!tree().is_map(entry_node))
+    if (!entry_node.is_mapping())
     {
-        entry.value_nodes.push_back(entry_node);
-        entry.comparisons.push_back(UnboundComparison{
-            Compare::Eq, {}, entry_node, UnboundRhsKind::Value, entry_node, entry.line});
+        entry.value_nodes.push_back(&entry_node);
+        entry.comparisons.push_back(
+            UnboundComparison{Compare::Eq, {}, &entry_node, UnboundRhsKind::Value, &entry_node, entry.line});
         return entry;
     }
 
-    entry.key_nodes.push_back(entry_node);
     bool hasDirectVariable = false;
-    for (auto part = tree().first_child(entry_node); part != ryml::NONE; part = tree().next_sibling(part))
+    for (const YamlMapEntry& partEntry : entry_node.mapping_entries)
     {
-        if (tree().has_key(part) && config::detail::to_string(tree().key(part)) == "variable")
+        if (partEntry.key == "variable")
         {
             hasDirectVariable = true;
             break;
@@ -126,58 +118,51 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(ryml::id_typ
 
     if (hasDirectVariable)
     {
-        ryml::id_type varPart = ryml::NONE;
-        ryml::id_type tolPart = ryml::NONE;
+        const YamlNode* varPart = nullptr;
+        const YamlNode* tolPart = nullptr;
         std::vector<std::string> opKeys;
-        std::map<std::string, std::size_t> keys;
-        for (auto part = tree().first_child(entry_node); part != ryml::NONE; part = tree().next_sibling(part))
+        std::set<std::string> keys;
+        for (const YamlMapEntry& partEntry : entry_node.mapping_entries)
         {
-            const std::string key = tree().has_key(part) ? config::detail::to_string(tree().key(part)) : std::string{};
+            const std::string& key = partEntry.key;
+            const YamlNode& part = *partEntry.value;
+            entry.key_entries.push_back(&partEntry);
             if (key == "variable")
             {
-                entry.variable_ref_nodes.push_back(part);
+                entry.variable_ref_entries.push_back(&partEntry);
             }
-            else if (compare_of(key).has_value() && tree().is_map(part))
+            else if (compare_of(key).has_value() && part.is_mapping())
             {
-                entry.key_nodes.push_back(part);
-                for (auto sub = tree().first_child(part); sub != ryml::NONE; sub = tree().next_sibling(sub))
+                for (const YamlMapEntry& subEntry : part.mapping_entries)
                 {
-                    const std::string subKey = tree().has_key(sub) ? config::detail::to_string(tree().key(sub)) : std::string{};
-                    if (subKey == "variable")
+                    entry.key_entries.push_back(&subEntry);
+                    if (subEntry.key == "variable")
                     {
-                        entry.variable_ref_nodes.push_back(sub);
+                        entry.variable_ref_entries.push_back(&subEntry);
                     }
                     else
                     {
-                        entry.value_nodes.push_back(sub);
+                        entry.value_nodes.push_back(subEntry.value.get());
                     }
                 }
             }
             else
             {
-                entry.value_nodes.push_back(part);
+                entry.value_nodes.push_back(&part);
             }
 
-            if (emit_errors)
-            {
-                if (!first_occurrence(keys, key, part, lhs_name + ": "))
-                {
-                    entry.valid = false;
-                    continue;
-                }
-            }
-            else if (!keys.emplace(key, doc().line(part)).second)
+            if (!keys.insert(key).second)
             {
                 entry.valid = false;
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
             if (key == "variable")
             {
-                varPart = part;
+                varPart = &part;
             }
             else if (key == "tolerance")
             {
-                tolPart = part;
+                tolPart = &part;
             }
             else if (compare_of(key).has_value())
             {
@@ -187,22 +172,21 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(ryml::id_typ
             {
                 if (emit_errors)
                 {
-                    unknown_key(part, key, lhs_name + ": ", kVariableRefKeys);
+                    unknown_key(partEntry, lhs_name + ": ", kVariableRefKeys);
                 }
                 entry.valid = false;
             }
         }
-        const std::string shownVar = varPart != ryml::NONE && is_scalar(varPart) && !is_null(varPart)
-                                         ? config::detail::to_string(tree().val(varPart))
-                                         : "<participant>.<variable>";
-        if (tolPart != ryml::NONE && opKeys.empty())
+        const std::string shownVar =
+            varPart != nullptr && varPart->is_string() ? varPart->string_value : "<participant>.<variable>";
+        if (tolPart != nullptr && opKeys.empty())
         {
             if (emit_errors)
             {
-                const std::string shownTol = is_scalar(tolPart) && !is_null(tolPart) ? text_of(tolPart) : "<number>";
-                error("value", doc().line(tolPart),
-                      lhs_name + ": variable and tolerance cannot be combined directly: write { near: { variable: " +
-                          shownVar + " }, tolerance: " + shownTol + " }");
+                const std::string shownTol = is_scalar_value(*tolPart) ? text_of(*tolPart) : "<number>";
+                error_at("value", *tolPart,
+                         lhs_name + ": variable and tolerance cannot be combined directly: write { near: { variable: " +
+                             shownVar + " }, tolerance: " + shownTol + " }");
             }
             entry.valid = false;
         }
@@ -210,108 +194,105 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(ryml::id_typ
         {
             if (emit_errors)
             {
-                error("value", entry.line,
-                      lhs_name + ": variable cannot be combined with " + config::detail::join(opKeys) +
-                          " in the same mapping: write { eq: { variable: " + shownVar + " }, ... }");
+                error_at("value", entry_node,
+                         lhs_name + ": variable cannot be combined with " + config::detail::join(opKeys) +
+                             " in the same mapping: write { eq: { variable: " + shownVar + " }, ... }");
             }
             entry.valid = false;
         }
-        else if (entry.valid && varPart != ryml::NONE)
+        else if (entry.valid && varPart != nullptr)
         {
-            entry.comparisons.push_back(UnboundComparison{
-                Compare::Eq, "variable", varPart, UnboundRhsKind::VariableRef, varPart, doc().line(varPart)});
+            entry.comparisons.push_back(UnboundComparison{Compare::Eq, "variable", varPart, UnboundRhsKind::VariableRef,
+                                                          varPart, varPart->location.line});
         }
         return entry;
     }
 
-    std::map<std::string, std::size_t> keys;
-    for (auto part = tree().first_child(entry_node); part != ryml::NONE; part = tree().next_sibling(part))
+    std::set<std::string> keys;
+    for (const YamlMapEntry& partEntry : entry_node.mapping_entries)
     {
-        const std::string key = tree().has_key(part) ? config::detail::to_string(tree().key(part)) : std::string{};
+        const std::string& key = partEntry.key;
+        const YamlNode& part = *partEntry.value;
+        entry.key_entries.push_back(&partEntry);
         const auto op = compare_of(key);
-        const bool isDuplicate = emit_errors ? !first_occurrence(keys, key, part, lhs_name + ": ")
-                                             : !keys.emplace(key, doc().line(part)).second;
-        if (isDuplicate)
+        if (!keys.insert(key).second)
         {
-            if (op && tree().is_map(part))
+            if (op && part.is_mapping())
             {
-                entry.key_nodes.push_back(part);
-                for (auto sub = tree().first_child(part); sub != ryml::NONE; sub = tree().next_sibling(sub))
+                for (const YamlMapEntry& subEntry : part.mapping_entries)
                 {
-                    const std::string subKey = tree().has_key(sub) ? config::detail::to_string(tree().key(sub)) : std::string{};
-                    if (subKey == "variable")
+                    entry.key_entries.push_back(&subEntry);
+                    if (subEntry.key == "variable")
                     {
-                        entry.variable_ref_nodes.push_back(sub);
+                        entry.variable_ref_entries.push_back(&subEntry);
                     }
                     else
                     {
-                        entry.value_nodes.push_back(sub);
+                        entry.value_nodes.push_back(subEntry.value.get());
                     }
                 }
             }
             else
             {
-                entry.value_nodes.push_back(part);
+                entry.value_nodes.push_back(&part);
             }
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         if (key == "tolerance")
         {
-            entry.value_nodes.push_back(part);
-            entry.tolerance_node = part;
-            entry.tolerance_line = doc().line(part);
+            entry.value_nodes.push_back(&part);
+            entry.tolerance_node = &part;
+            entry.tolerance_line = part.location.line;
             continue;
         }
         if (!op)
         {
-            entry.value_nodes.push_back(part);
+            entry.value_nodes.push_back(&part);
             if (emit_errors)
             {
                 if (config::detail::closest(key, kConditionKeys) == "variable")
                 {
-                    error("unknown-key", doc().line(part),
-                          lhs_name + ": unknown key '" + key +
-                              "': did you mean 'variable'? (write { variable: <participant>.<variable> }, or use one "
-                              "of the keys here: " +
-                              config::detail::join(kCompareKeys) + ")");
+                    error_at("unknown-key", partEntry,
+                             lhs_name + ": unknown key '" + key +
+                                 "': did you mean 'variable'? (write { variable: <participant>.<variable> }, or use "
+                                 "one of the keys here: " +
+                                 config::detail::join(kCompareKeys) + ")");
                 }
                 else
                 {
-                    unknown_key(part, key, lhs_name + ": ", kCompareKeys);
+                    unknown_key(partEntry, lhs_name + ": ", kCompareKeys);
                 }
             }
             entry.valid = false;
             continue;
         }
         entry.has_near = entry.has_near || *op == Compare::Near;
-        if (tree().is_map(part))
+        if (part.is_mapping())
         {
-            // For ordered operators on bool/enum LHS, skip ref-map syntax errors here so catalog binding
-            // emits the clearer "compares numbers, and ... is a bool/enum: use eq or ne" error.
             const bool orderedOnNonNumeric =
                 lhs_var != nullptr && *op != Compare::Eq && *op != Compare::Ne &&
                 (lhs_var->type == control::ValueType::Bool || lhs_var->type == control::ValueType::Enum);
-            ryml::id_type varNode = ryml::NONE;
-            const bool refOk =
-                parse_unbound_variable_ref_map(part, *op, lhs_name, key, emit_errors && !orderedOnNonNumeric, lhs_var,
-                                               entry, varNode);
+            const YamlNode* varNode = nullptr;
+            const bool refOk = parse_unbound_variable_ref_map(part, *op, lhs_name, key,
+                                                              emit_errors && !orderedOnNonNumeric, lhs_var, entry,
+                                                              varNode);
             if (!refOk && !orderedOnNonNumeric)
             {
                 entry.valid = false;
                 continue;
             }
-            entry.comparisons.push_back(UnboundComparison{
-                *op, key, part, UnboundRhsKind::VariableRef, varNode, doc().line(part)});
+            entry.comparisons.push_back(
+                UnboundComparison{*op, key, &part, UnboundRhsKind::VariableRef, varNode, part.location.line});
         }
         else
         {
-            entry.value_nodes.push_back(part);
-            entry.comparisons.push_back(UnboundComparison{
-                *op, key, part, UnboundRhsKind::Value, part, doc().line(part)});
+            entry.value_nodes.push_back(&part);
+            entry.comparisons.push_back(
+                UnboundComparison{*op, key, &part, UnboundRhsKind::Value, &part, part.location.line});
         }
     }
 
-    const bool hasTolerance = entry.tolerance_node != ryml::NONE;
+    const bool hasTolerance = entry.tolerance_node != nullptr;
     if (entry.has_near != hasTolerance)
     {
         if (emit_errors)
@@ -327,78 +308,76 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(ryml::id_typ
     {
         if (emit_errors)
         {
-            error("value", entry.line,
-                  lhs_name + ": nothing to compare with: give one of " + config::detail::join(kCompareKeys) +
-                      ", or the value itself");
+            error_at("value", entry_node,
+                     lhs_name + ": nothing to compare with: give one of " + config::detail::join(kCompareKeys) +
+                         ", or the value itself");
         }
         entry.valid = false;
     }
     return entry;
 }
 
-void Reader::walk_condition_param_nodes(ryml::id_type map_node, const std::function<void(ryml::id_type)>& on_key_node,
-                                        const std::function<void(ryml::id_type)>& on_variable_ref_node,
-                                        const std::function<void(ryml::id_type)>& on_value_node)
+void Reader::walk_condition_param_nodes(const YamlNode& map_node,
+                                        const std::function<void(const YamlMapEntry&)>& on_key_entry,
+                                        const std::function<void(const YamlMapEntry&)>& on_variable_ref_entry,
+                                        const std::function<void(const YamlNode&)>& on_value_node)
 {
-    if (on_key_node)
+    for (const YamlMapEntry& condEntry : map_node.mapping_entries)
     {
-        on_key_node(map_node);
-    }
-    for (auto cond = tree().first_child(map_node); cond != ryml::NONE; cond = tree().next_sibling(cond))
-    {
-        const std::string lhsName = tree().has_key(cond) ? config::detail::to_string(tree().key(cond)) : std::string{};
-        const UnboundConditionEntry entry = parse_unbound_condition_entry(cond, lhsName, /*emit_errors=*/false);
-        if (on_key_node)
+        if (on_key_entry)
         {
-            for (const ryml::id_type keyNode : entry.key_nodes)
+            on_key_entry(condEntry);
+        }
+        const UnboundConditionEntry entry =
+            parse_unbound_condition_entry(*condEntry.value, condEntry.key, /*emit_errors=*/false);
+        if (on_key_entry)
+        {
+            for (const YamlMapEntry* keyEntry : entry.key_entries)
             {
-                on_key_node(keyNode);
+                on_key_entry(*keyEntry);
             }
         }
-        if (on_variable_ref_node)
+        if (on_variable_ref_entry)
         {
-            for (const ryml::id_type varNode : entry.variable_ref_nodes)
+            for (const YamlMapEntry* varEntry : entry.variable_ref_entries)
             {
-                on_variable_ref_node(varNode);
+                on_variable_ref_entry(*varEntry);
             }
         }
         if (on_value_node)
         {
-            for (const ryml::id_type valNode : entry.value_nodes)
+            for (const YamlNode* valNode : entry.value_nodes)
             {
-                on_value_node(valNode);
+                on_value_node(*valNode);
             }
         }
     }
 }
 
-bool Reader::read_rhs_variable(ryml::id_type var_node, std::size_t lhs_variable, const std::string& what,
+bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variable, const std::string& what,
                                const std::string& prefix, StepReadState& state, std::optional<std::size_t>& rhs_out,
                                std::string& rhs_text_out)
 {
     rhs_out.reset();
     rhs_text_out.clear();
-    const std::size_t varLine = doc().line(var_node);
-    if (!is_scalar(var_node) || is_null(var_node))
+    const std::size_t varLine = var_node.location.line;
+    if (has_contract_error_at(var_node))
     {
-        error("value", varLine,
-              prefix + "variable must be <participant>.<variable> (e.g. " + example_variable() + "), not " +
-                  shown_value(var_node));
         return false;
     }
-    const std::string rawText = config::detail::to_string(tree().val(var_node));
-    const bool isQuoted = tree().is_val_quoted(var_node);
+    if (!var_node.is_string())
+    {
+        error_at("value", var_node,
+                 prefix + "variable must be <participant>.<variable> (e.g. " + example_variable() + "), not " +
+                     shown_value(var_node));
+        return false;
+    }
+    const std::string& rawText = var_node.string_value;
     if (param_at(var_node) != nullptr || rawText.find("${") != std::string::npos)
     {
-        error("scenario-param", varLine,
-              "'" + rawText + "': a parameter (${...}) stands for a value, not for a variable's name: write the name out");
-        return false;
-    }
-    if (!isQuoted && is_yaml12_non_string_literal(rawText))
-    {
-        error("value", varLine,
-              prefix + "variable must be <participant>.<variable> (e.g. " + example_variable() + "), not " +
-                  shown_value(var_node));
+        error_at("scenario-param", var_node,
+                 "'" + rawText +
+                     "': a parameter (${...}) stands for a value, not for a variable's name: write the name out");
         return false;
     }
     const std::size_t absentBefore = state.absent.size();
@@ -417,28 +396,29 @@ bool Reader::read_rhs_variable(ryml::id_type var_node, std::size_t lhs_variable,
     const std::string pre = what + " of " + lhsVar.text + " (" + type_name(lhsVar.type) + ")";
     if (*rhs == lhs_variable)
     {
-        error("scenario-value", varLine,
-              pre + " compares " + lhsVar.text + " with itself: name another variable, or write a constant value");
+        error_at("scenario-value", var_node,
+                 pre + " compares " + lhsVar.text + " with itself: name another variable, or write a constant value");
         return false;
     }
     const bool lhsNumeric = lhsVar.type == control::ValueType::Integer || lhsVar.type == control::ValueType::Real;
     const bool rhsNumeric = rhsVar.type == control::ValueType::Integer || rhsVar.type == control::ValueType::Real;
     if (lhsNumeric != rhsNumeric || (!lhsNumeric && lhsVar.type != rhsVar.type))
     {
-        error("scenario-value", varLine,
-              pre + " cannot compare with " + rhsVar.text + " (" + type_name(rhsVar.type) + "): " +
-                  (lhsNumeric ? "an integer or real variable can be compared only with another integer or real variable"
-                              : lhsVar.type == control::ValueType::Bool
-                                    ? "a bool variable can be compared only with another bool variable"
-                                    : "an enum variable can be compared only with another enum variable with the same items"));
+        error_at("scenario-value", var_node,
+                 pre + " cannot compare with " + rhsVar.text + " (" + type_name(rhsVar.type) + "): " +
+                     (lhsNumeric ? "an integer or real variable can be compared only with another integer or real variable"
+                                 : lhsVar.type == control::ValueType::Bool
+                                       ? "a bool variable can be compared only with another bool variable"
+                                       : "an enum variable can be compared only with another enum variable with the same items"));
         return false;
     }
     if (lhsVar.type == control::ValueType::Enum && !enum_items_match(lhsVar.items, rhsVar.items))
     {
-        error("scenario-value", varLine,
-              pre + " cannot compare with " + rhsVar.text + ": their enum items do not match (" + lhsVar.text + " has " +
-                  items_text(lhsVar.items) + "; " + rhsVar.text + " has " + items_text(rhsVar.items) +
-                  "): if their item values match, align item names or shared subsets with variables.<name>.map in the configuration file (docs/simulation-config.md)");
+        error_at("scenario-value", var_node,
+                 pre + " cannot compare with " + rhsVar.text + ": their enum items do not match (" + lhsVar.text +
+                     " has " + items_text(lhsVar.items) + "; " + rhsVar.text + " has " + items_text(rhsVar.items) +
+                     "): if their item values match, align item names or shared subsets with variables.<name>.map in "
+                     "the configuration file (docs/simulation-config.md)");
         return false;
     }
     rhs_out = *rhs;
@@ -446,25 +426,25 @@ bool Reader::read_rhs_variable(ryml::id_type var_node, std::size_t lhs_variable,
     return true;
 }
 
-void Reader::read_conditions(ryml::id_type node, ScenarioStep& step, StepReadState& state, const std::string& action)
+void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action)
 {
-    if (!tree().is_map(node) || !tree().has_children(node))
+    if (!node.is_mapping() || node.mapping_entries.empty())
     {
-        error("value", doc().line(node),
-              action + " must be a mapping of variables to what they must be ({ " + example_variable() +
-                  ": { ge: 1 } }), not " + shown_value(node));
+        error_at("value", node,
+                 action + " must be a mapping of variables to what they must be ({ " + example_variable() +
+                     ": { ge: 1 } }), not " + shown_value(node));
         return;
     }
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const YamlMapEntry& condEntry : node.mapping_entries)
     {
-        const std::string name = config::detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, name, child, action + ": "))
+        const std::string& name = condEntry.key;
+        if (!seen.insert(name).second)
         {
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         const std::size_t absentBeforeLhs = state.absent.size();
-        const auto v = variable(child, state.absent);
+        const auto v = variable(condEntry, state.absent);
         if (!v)
         {
             for (std::size_t i = absentBeforeLhs; i < state.absent.size(); ++i)
@@ -477,23 +457,27 @@ void Reader::read_conditions(ryml::id_type node, ScenarioStep& step, StepReadSta
         const std::string lhsText = scenario_.variables[*v].text;
 
         const UnboundConditionEntry parsed =
-            parse_unbound_condition_entry(child, name, /*emit_errors=*/true, &scenario_.variables[*v]);
+            parse_unbound_condition_entry(*condEntry.value, name, /*emit_errors=*/true, &scenario_.variables[*v]);
 
         ScenarioCondition condition;
         condition.variable = *v;
-        condition.line = parsed.line;
+        condition.line = condEntry.key_location.line;
         std::vector<std::string> rhsTexts;
         std::vector<std::string> condAbsent;
         bool good = parsed.valid;
 
         double tolerance = 0.0;
-        if (parsed.tolerance_node != ryml::NONE)
+        if (parsed.tolerance_node != nullptr)
         {
-            record_direct_param_usage(parsed.tolerance_node, ParamType::Number);
-            if (!plain_number(parsed.tolerance_node, tolerance) || tolerance < 0)
+            record_direct_param_usage(*parsed.tolerance_node, ParamType::Number);
+            if (has_contract_error_at(*parsed.tolerance_node))
             {
-                error("value", parsed.tolerance_line,
-                      "tolerance must be a number that is not negative, not " + shown_value(parsed.tolerance_node));
+                good = false;
+            }
+            else if (!plain_number(*parsed.tolerance_node, tolerance) || tolerance < 0)
+            {
+                error_at("value", *parsed.tolerance_node,
+                         "tolerance must be a number that is not negative, not " + shown_value(*parsed.tolerance_node));
                 good = false;
             }
         }
@@ -517,7 +501,7 @@ void Reader::read_conditions(ryml::id_type node, ScenarioStep& step, StepReadSta
                 std::optional<std::size_t> rhsIdx;
                 std::string rhsText;
                 const std::size_t absentBefore = state.absent.size();
-                if (!read_rhs_variable(cmp.rhs_node, *v, what, prefix, state, rhsIdx, rhsText))
+                if (cmp.rhs_node == nullptr || !read_rhs_variable(*cmp.rhs_node, *v, what, prefix, state, rhsIdx, rhsText))
                 {
                     good = false;
                     continue;
@@ -533,7 +517,7 @@ void Reader::read_conditions(ryml::id_type node, ScenarioStep& step, StepReadSta
             else
             {
                 const std::string what = cmp.key.empty() ? std::string("the value") : cmp.key;
-                const auto value = value_of(cmp.rhs_node, *v, what, false);
+                const auto value = value_of(*cmp.rhs_node, *v, what, false);
                 if (!value)
                 {
                     good = false;

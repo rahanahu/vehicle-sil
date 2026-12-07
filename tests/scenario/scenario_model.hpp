@@ -88,7 +88,7 @@ inline Scenario read(const std::string& text, const ScenarioCatalog& c = catalog
     return *r.scenario;
 }
 
-const std::string kHead = "vehicle_sil_scenario: 1\nsteps:\n";
+const std::string kHead = "vehicle_sil_scenario: 2\nsteps:\n";
 
 /// One ECU of the model: it steps every `step`, samples every 10 ms, applies the commands whose
 /// time has come at the start of a step as control::Agent does (a command that arrives after a
@@ -685,7 +685,7 @@ inline ScenarioContext with_files(std::map<std::string, std::string> files, std:
 }
 
 
-const std::string kDitherHead = "vehicle_sil_scenario: 1\n";
+const std::string kDitherHead = "vehicle_sil_scenario: 2\n";
 
 /// The writes that were applied to one variable, "value@time of the write>step that applied it"
 /// each, up to the writes for `until`.

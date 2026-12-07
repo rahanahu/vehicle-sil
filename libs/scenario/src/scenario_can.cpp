@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -76,86 +77,66 @@ std::string format_signal_expectation(const CanSignalExpectation& exp)
 
 } // namespace
 
-void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
+void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
 {
-    const std::size_t line = doc().line(node);
-    if (!tree().is_map(node) || !tree().has_children(node))
+    const std::size_t line = node.location.line;
+    if (!node.is_mapping() || node.mapping_entries.empty())
     {
-        error("value", line,
-              "expect_can must be a mapping with network, match (first or any), and either j1939 or raw, not " +
-                  shown_value(node));
+        error_at("value", node,
+                 "expect_can must be a mapping with network, match (first or any), and either j1939 or raw, not " +
+                     shown_value(node));
         return;
     }
 
-    const auto read_u32_field = [&](ryml::id_type n, const std::string& label, std::uint32_t max_val)
+    const auto read_u32_field = [&](const YamlNode& n, const std::string& label, std::uint32_t max_val)
         -> std::optional<std::uint32_t> {
         record_direct_param_usage(n, ParamType::Integer);
+        if (has_contract_error_at(n))
+        {
+            return std::nullopt;
+        }
         std::int64_t val = 0;
         if (whole_number(n, val))
         {
             if (val < 0 || static_cast<std::uint64_t>(val) > max_val)
             {
-                error("value", doc().line(n),
-                      label + " is " + std::to_string(val) + ", outside 0 .. " + hex_u32(max_val, 0));
+                error_at("value", n,
+                         label + " is " + std::to_string(val) + ", outside 0 .. " + hex_u32(max_val, 0));
                 return std::nullopt;
             }
             return static_cast<std::uint32_t>(val);
         }
-        error("value", doc().line(n),
-              label + " must be a non-negative integer (decimal or 0x hex), not " + shown_value(n));
+        error_at("value", n,
+                 label + " must be a non-negative integer (decimal or 0x hex), not " + shown_value(n));
         return std::nullopt;
     };
 
-    const auto read_bool_field = [&](ryml::id_type n, const std::string& label) -> std::optional<bool> {
+    const auto read_bool_field = [&](const YamlNode& n, const std::string& label) -> std::optional<bool> {
         record_direct_param_usage(n, ParamType::Boolean);
-        if (!is_scalar(n) || is_null(n) || quoted(n))
+        if (has_contract_error_at(n))
         {
-            error("value", doc().line(n), label + " must be true or false, not " + shown_value(n));
             return std::nullopt;
         }
-        const std::string t = text_of(n);
-        if (t == "true") return true;
-        if (t == "false") return false;
-        error("value", doc().line(n), label + " must be true or false, not " + shown_value(n));
+        bool b = false;
+        if (plain_bool(n, b))
+        {
+            return b;
+        }
+        error_at("value", n, label + " must be true or false, not " + shown_value(n));
         return std::nullopt;
     };
 
-    const auto read_double_field = [&](ryml::id_type n, double& out_val) -> bool {
-        if (plain_number(n, out_val))
-        {
-            return true;
-        }
-        std::int64_t iv = 0;
-        if (whole_number(n, iv))
-        {
-            out_val = static_cast<double>(iv);
-            return std::isfinite(out_val);
-        }
-        return false;
+    const auto read_double_field = [&](const YamlNode& n, double& out_val) -> bool {
+        return plain_number(n, out_val);
     };
 
-    const auto is_non_empty_string_val = [&](ryml::id_type n, std::string& out_str) -> bool {
-        if (!is_scalar(n) || is_null(n))
+    const auto is_non_empty_string_val = [&](const YamlNode& n, std::string& out_str) -> bool {
+        std::string s;
+        if (!plain_string(n, s) || s.empty())
         {
             return false;
         }
-        const std::string t = text_of(n);
-        if (t.empty())
-        {
-            return false;
-        }
-        const config::ParamValue* param = param_at(n);
-        const bool fromCli = param != nullptr && param->from_cli;
-        if (!quoted(n) && !fromCli && !is_cli_string_param(n))
-        {
-            double d = 0.0;
-            std::int64_t iv = 0;
-            if (plain_number(n, d) || whole_number(n, iv) || is_yaml12_non_string_literal(t))
-            {
-                return false;
-            }
-        }
-        out_str = t;
+        out_str = std::move(s);
         return true;
     };
 
@@ -163,68 +144,75 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
     bool hasNetwork = false;
     bool networkOk = false;
     bool hasMatch = false;
-    ryml::id_type j1939Node = ryml::NONE;
-    ryml::id_type rawNode = ryml::NONE;
-    ryml::id_type expectNode = ryml::NONE;
+    const YamlNode* j1939Node = nullptr;
+    const YamlNode* rawNode = nullptr;
+    const YamlNode* expectNode = nullptr;
 
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const YamlMapEntry& entry : node.mapping_entries)
     {
-        const std::string key = config::detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, key, child, "expect_can: "))
+        const std::string& key = entry.key;
+        if (!seen.insert(key).second)
         {
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
+        const YamlNode& child = *entry.value;
         if (key == "network")
         {
             hasNetwork = true;
             record_direct_param_usage(child, ParamType::String);
-            std::string net;
-            if (!is_non_empty_string_val(child, net))
+            if (!has_contract_error_at(child))
             {
-                error("value", doc().line(child),
-                      "expect_can.network must be a non-empty CAN network name, not " + shown_value(child));
-            }
-            else
-            {
-                target.network = net;
-                networkOk = check_can_network_name(net, doc().line(child), "expect_can: ");
+                std::string net;
+                if (!is_non_empty_string_val(child, net))
+                {
+                    error_at("value", child,
+                             "expect_can.network must be a non-empty CAN network name, not " + shown_value(child));
+                }
+                else
+                {
+                    target.network = net;
+                    networkOk = check_can_network_name(net, child.location.line, "expect_can: ");
+                }
             }
         }
         else if (key == "match")
         {
             hasMatch = true;
             record_direct_param_usage(child, ParamType::String);
-            const std::string m = is_scalar(child) && !is_null(child) ? text_of(child) : std::string{};
-            if (m == "first")
+            if (!has_contract_error_at(child))
             {
-                target.match = CanMatchMode::First;
-            }
-            else if (m == "any")
-            {
-                target.match = CanMatchMode::Any;
-            }
-            else
-            {
-                error("value", doc().line(child),
-                      "expect_can.match must be 'first' or 'any', not " + shown_value(child));
+                std::string m;
+                if (plain_string(child, m) && m == "first")
+                {
+                    target.match = CanMatchMode::First;
+                }
+                else if (plain_string(child, m) && m == "any")
+                {
+                    target.match = CanMatchMode::Any;
+                }
+                else
+                {
+                    error_at("value", child,
+                             "expect_can.match must be 'first' or 'any', not " + shown_value(child));
+                }
             }
         }
         else if (key == "j1939")
         {
-            j1939Node = child;
+            j1939Node = &child;
         }
         else if (key == "raw")
         {
-            rawNode = child;
+            rawNode = &child;
         }
         else if (key == "expect")
         {
-            expectNode = child;
+            expectNode = &child;
         }
         else
         {
-            unknown_key(child, key, "expect_can: ", kExpectCanKeys);
+            unknown_key(entry, "expect_can: ", kExpectCanKeys);
         }
     }
 
@@ -236,13 +224,13 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
     {
         error("missing-key", line, "expect_can needs match: 'first' or 'any'");
     }
-    if (j1939Node != ryml::NONE && rawNode != ryml::NONE)
+    if (j1939Node != nullptr && rawNode != nullptr)
     {
-        error("value", doc().line(rawNode),
-              "expect_can cannot have both 'j1939' and 'raw': give exactly one target selector");
+        error_at("value", *rawNode,
+                 "expect_can cannot have both 'j1939' and 'raw': give exactly one target selector");
         return;
     }
-    if (j1939Node == ryml::NONE && rawNode == ryml::NONE)
+    if (j1939Node == nullptr && rawNode == nullptr)
     {
         error("missing-key", line,
               "expect_can needs either 'j1939' or 'raw' to select the target CAN/J1939 message");
@@ -256,51 +244,56 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
     std::size_t idLine = line;
     std::size_t extLine = line;
 
-    if (j1939Node != ryml::NONE)
+    if (j1939Node != nullptr)
     {
         target.kind = can_codec::MatchKind::J1939;
-        const std::size_t jLine = doc().line(j1939Node);
-        if (!tree().is_map(j1939Node) || !tree().has_children(j1939Node))
+        const std::size_t jLine = j1939Node->location.line;
+        if (!j1939Node->is_mapping() || j1939Node->mapping_entries.empty())
         {
-            error("value", jLine,
-                  "expect_can.j1939 must be a mapping with message and/or pgn (and optional sa, da), not " +
-                      shown_value(j1939Node));
+            error_at("value", *j1939Node,
+                     "expect_can.j1939 must be a mapping with message and/or pgn (and optional sa, da), not " +
+                         shown_value(*j1939Node));
             return;
         }
-        std::map<std::string, std::size_t> jSeen;
-        for (auto sub = tree().first_child(j1939Node); sub != ryml::NONE; sub = tree().next_sibling(sub))
+        std::set<std::string> jSeen;
+        for (const YamlMapEntry& subEntry : j1939Node->mapping_entries)
         {
-            const std::string key = config::detail::to_string(tree().key(sub));
-            if (!first_occurrence(jSeen, key, sub, "expect_can.j1939: "))
+            const std::string& key = subEntry.key;
+            if (!jSeen.insert(key).second)
             {
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
+            const YamlNode& sub = *subEntry.value;
             if (key == "message")
             {
-                msgLine = doc().line(sub);
+                msgLine = sub.location.line;
                 record_direct_param_usage(sub, ParamType::String);
-                std::string mname;
-                if (!is_non_empty_string_val(sub, mname))
+                if (!has_contract_error_at(sub))
                 {
-                    error("value", msgLine,
-                          "expect_can.j1939.message must be a non-empty codec message name, not " + shown_value(sub));
-                }
-                else
-                {
-                    target.message = std::move(mname);
+                    std::string mname;
+                    if (!is_non_empty_string_val(sub, mname))
+                    {
+                        error_at("value", sub,
+                                 "expect_can.j1939.message must be a non-empty codec message name, not " +
+                                     shown_value(sub));
+                    }
+                    else
+                    {
+                        target.message = std::move(mname);
+                    }
                 }
             }
             else if (key == "pgn")
             {
-                pgnLine = doc().line(sub);
+                pgnLine = sub.location.line;
                 if (const auto v = read_u32_field(sub, "expect_can.j1939.pgn", 0x3FFFFu))
                 {
                     const j1939::Pgn pgn{*v};
                     if (!pgn.is_valid())
                     {
-                        error("scenario-can-target", pgnLine,
-                              "expect_can.j1939.pgn " + hex_u32(*v, 5) +
-                                  " is a PDU1 PGN (PF < 0xF0), so its low byte must be 0");
+                        error_at("scenario-can-target", sub,
+                                 "expect_can.j1939.pgn " + hex_u32(*v, 5) +
+                                     " is a PDU1 PGN (PF < 0xF0), so its low byte must be 0");
                     }
                     else
                     {
@@ -310,7 +303,7 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
             }
             else if (key == "sa")
             {
-                saLine = doc().line(sub);
+                saLine = sub.location.line;
                 if (const auto v = read_u32_field(sub, "expect_can.j1939.sa", 0xFFu))
                 {
                     target.sa = static_cast<std::uint8_t>(*v);
@@ -318,7 +311,7 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
             }
             else if (key == "da")
             {
-                daLine = doc().line(sub);
+                daLine = sub.location.line;
                 if (const auto v = read_u32_field(sub, "expect_can.j1939.da", 0xFFu))
                 {
                     target.da = static_cast<std::uint8_t>(*v);
@@ -326,62 +319,66 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
             }
             else
             {
-                unknown_key(sub, key, "expect_can.j1939: ", kExpectCanJ1939Keys);
+                unknown_key(subEntry, "expect_can.j1939: ", kExpectCanJ1939Keys);
             }
         }
         if (!target.message && !target.pgn && jSeen.count("message") == 0 && jSeen.count("pgn") == 0)
         {
-            error("missing-key", jLine,
-                  "expect_can.j1939 needs at least one of 'message' or 'pgn'");
+            error("missing-key", jLine, "expect_can.j1939 needs at least one of 'message' or 'pgn'");
         }
     }
     else
     {
         target.kind = can_codec::MatchKind::Raw;
-        const std::size_t rLine = doc().line(rawNode);
-        if (!tree().is_map(rawNode) || !tree().has_children(rawNode))
+        const std::size_t rLine = rawNode->location.line;
+        if (!rawNode->is_mapping() || rawNode->mapping_entries.empty())
         {
-            error("value", rLine,
-                  "expect_can.raw must be a mapping with message and/or id (and optional extended), not " +
-                      shown_value(rawNode));
+            error_at("value", *rawNode,
+                     "expect_can.raw must be a mapping with message and/or id (and optional extended), not " +
+                         shown_value(*rawNode));
             return;
         }
-        std::map<std::string, std::size_t> rSeen;
-        for (auto sub = tree().first_child(rawNode); sub != ryml::NONE; sub = tree().next_sibling(sub))
+        std::set<std::string> rSeen;
+        for (const YamlMapEntry& subEntry : rawNode->mapping_entries)
         {
-            const std::string key = config::detail::to_string(tree().key(sub));
-            if (!first_occurrence(rSeen, key, sub, "expect_can.raw: "))
+            const std::string& key = subEntry.key;
+            if (!rSeen.insert(key).second)
             {
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
+            const YamlNode& sub = *subEntry.value;
             if (key == "message")
             {
-                msgLine = doc().line(sub);
+                msgLine = sub.location.line;
                 record_direct_param_usage(sub, ParamType::String);
-                std::string mname;
-                if (!is_non_empty_string_val(sub, mname))
+                if (!has_contract_error_at(sub))
                 {
-                    error("value", msgLine,
-                          "expect_can.raw.message must be a non-empty codec message name, not " + shown_value(sub));
-                }
-                else
-                {
-                    target.message = std::move(mname);
+                    std::string mname;
+                    if (!is_non_empty_string_val(sub, mname))
+                    {
+                        error_at("value", sub,
+                                 "expect_can.raw.message must be a non-empty codec message name, not " +
+                                     shown_value(sub));
+                    }
+                    else
+                    {
+                        target.message = std::move(mname);
+                    }
                 }
             }
             else if (key == "id")
             {
-                idLine = doc().line(sub);
+                idLine = sub.location.line;
                 target.can_id = read_u32_field(sub, "expect_can.raw.id", 0x1FFFFFFFu);
             }
             else if (key == "extended")
             {
-                extLine = doc().line(sub);
+                extLine = sub.location.line;
                 target.extended = read_bool_field(sub, "expect_can.raw.extended");
             }
             else
             {
-                unknown_key(sub, key, "expect_can.raw: ", kExpectCanRawKeys);
+                unknown_key(subEntry, "expect_can.raw: ", kExpectCanRawKeys);
             }
         }
         if (!target.message && !target.can_id && rSeen.count("message") == 0 && rSeen.count("id") == 0)
@@ -508,7 +505,6 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
         }
     }
 
-    // Check `da` on PDU2 PGN (whether PGN came from step or codec definition).
     if (target.kind == can_codec::MatchKind::J1939 && target.da && target.pgn)
     {
         if (j1939::Pgn{*target.pgn}.is_pdu2())
@@ -520,20 +516,18 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
         }
     }
 
-    // Parse signal expectations (`expect:`).
-    if (expectNode != ryml::NONE)
+    if (expectNode != nullptr)
     {
-        const std::size_t expLine = doc().line(expectNode);
         if (!target.message)
         {
-            error("scenario-can-expect", expLine,
-                  "expect_can.expect requires a codec message name (set j1939.message or raw.message)");
+            error_at("scenario-can-expect", *expectNode,
+                     "expect_can.expect requires a codec message name (set j1939.message or raw.message)");
         }
-        else if (!tree().is_map(expectNode) || !tree().has_children(expectNode))
+        else if (!expectNode->is_mapping() || expectNode->mapping_entries.empty())
         {
-            error("value", expLine,
-                  "expect_can.expect must be a non-empty mapping of signal names to expectations, not " +
-                      shown_value(expectNode));
+            error_at("value", *expectNode,
+                     "expect_can.expect must be a non-empty mapping of signal names to expectations, not " +
+                         shown_value(*expectNode));
         }
         else if (resolvedDef)
         {
@@ -544,15 +538,14 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                 allSignalNames.push_back(s.name);
             }
 
-            std::map<std::string, std::size_t> sigSeen;
-            for (auto sigNode = tree().first_child(expectNode); sigNode != ryml::NONE;
-                 sigNode = tree().next_sibling(sigNode))
+            std::set<std::string> sigSeen;
+            for (const YamlMapEntry& sigEntry : expectNode->mapping_entries)
             {
-                const std::string sigName = config::detail::to_string(tree().key(sigNode));
-                const std::size_t sLine = doc().line(sigNode);
-                if (!first_occurrence(sigSeen, sigName, sigNode, "expect_can.expect: "))
+                const std::string& sigName = sigEntry.key;
+                const std::size_t sLine = sigEntry.key_location.line;
+                if (!sigSeen.insert(sigName).second)
                 {
-                    continue;
+                    continue; // yaml-duplicate-key already emitted
                 }
                 const auto sigIt = std::find_if(
                     resolvedDef->signals.begin(), resolvedDef->signals.end(),
@@ -560,14 +553,14 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                 if (sigIt == resolvedDef->signals.end())
                 {
                     const std::string guess = config::detail::closest(sigName, allSignalNames);
-                    error("scenario-can-signal", sLine,
-                          "message '" + resolvedDef->name + "' has no signal '" + sigName + "'" +
-                              (guess.empty()
-                                   ? (allSignalNames.empty()
-                                          ? std::string(": it defines no signals")
-                                          : ": its signals are " + config::detail::join(allSignalNames))
-                                   : ": did you mean '" + guess + "'?"),
-                          "", target.network);
+                    error_at("scenario-can-signal", sigEntry,
+                             "message '" + resolvedDef->name + "' has no signal '" + sigName + "'" +
+                                 (guess.empty()
+                                      ? (allSignalNames.empty()
+                                             ? std::string(": it defines no signals")
+                                             : ": its signals are " + config::detail::join(allSignalNames))
+                                      : ": did you mean '" + guess + "'?"),
+                             "", target.network);
                     continue;
                 }
 
@@ -587,36 +580,39 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                     specialNames.push_back(sv.name);
                 }
 
-                const auto parse_compare_rhs = [&](ryml::id_type valNode, Compare op, const std::string& label,
+                const auto parse_compare_rhs = [&](const YamlNode& valNode, Compare op, const std::string& label,
                                                    CanSignalComparison& outCmp) -> bool {
-                    const std::size_t vLine = doc().line(valNode);
+                    if (has_contract_error_at(valNode))
+                    {
+                        return false;
+                    }
                     const bool orderingOrNear =
                         op == Compare::Ge || op == Compare::Le || op == Compare::Gt || op == Compare::Lt || op == Compare::Near;
                     if (isPureEnum)
                     {
                         if (orderingOrNear)
                         {
-                            error("scenario-can-value", vLine,
-                                  label + ": '" + std::string(compare_name(op)) +
-                                      "' cannot be used on enum signal '" + sigDef.name + "': use eq or ne");
+                            error_at("scenario-can-value", valNode,
+                                     label + ": '" + std::string(compare_name(op)) +
+                                         "' cannot be used on enum signal '" + sigDef.name + "': use eq or ne");
                             return false;
                         }
                         record_direct_param_usage(valNode, ParamType::String);
                         std::string ename;
                         if (!is_non_empty_string_val(valNode, ename))
                         {
-                            error("scenario-can-value", vLine,
-                                  label + ": enum signal '" + sigDef.name + "' expects an enumerator name (" +
-                                      config::detail::join(enumNames) + "), not " + shown_value(valNode));
+                            error_at("scenario-can-value", valNode,
+                                     label + ": enum signal '" + sigDef.name + "' expects an enumerator name (" +
+                                         config::detail::join(enumNames) + "), not " + shown_value(valNode));
                             return false;
                         }
                         if (std::find(enumNames.begin(), enumNames.end(), ename) == enumNames.end())
                         {
                             const std::string guess = config::detail::closest(ename, enumNames);
-                            error("scenario-can-value", vLine,
-                                  label + ": unknown enumerator '" + ename + "' for signal '" + sigDef.name + "'" +
-                                      (guess.empty() ? " (valid: " + config::detail::join(enumNames) + ")"
-                                                     : ": did you mean '" + guess + "'?"));
+                            error_at("scenario-can-value", valNode,
+                                     label + ": unknown enumerator '" + ename + "' for signal '" + sigDef.name + "'" +
+                                         (guess.empty() ? " (valid: " + config::detail::join(enumNames) + ")"
+                                                        : ": did you mean '" + guess + "'?"));
                             return false;
                         }
                         outCmp.op = op;
@@ -625,7 +621,6 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                         return true;
                     }
 
-                    // Numeric signal (possibly with VAL_ enumerators).
                     double num = 0.0;
                     if (read_double_field(valNode, num))
                     {
@@ -644,10 +639,11 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                             if (std::find(enumNames.begin(), enumNames.end(), ename) == enumNames.end())
                             {
                                 const std::string guess = config::detail::closest(ename, enumNames);
-                                error("scenario-can-value", vLine,
-                                      label + ": unknown enumerator '" + ename + "' for signal '" + sigDef.name + "'" +
-                                          (guess.empty() ? " (valid: " + config::detail::join(enumNames) + ")"
-                                                         : ": did you mean '" + guess + "'?"));
+                                error_at("scenario-can-value", valNode,
+                                         label + ": unknown enumerator '" + ename + "' for signal '" + sigDef.name +
+                                             "'" +
+                                             (guess.empty() ? " (valid: " + config::detail::join(enumNames) + ")"
+                                                            : ": did you mean '" + guess + "'?"));
                                 return false;
                             }
                             outCmp.op = op;
@@ -656,20 +652,21 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                             return true;
                         }
                     }
-                    error("scenario-can-value", vLine,
-                          label + ": signal '" + sigDef.name + "' expects a number" +
-                              (!orderingOrNear && hasEnums
-                                   ? " or enumerator name (" + config::detail::join(enumNames) + ")"
-                                   : "") +
-                              ", not " + shown_value(valNode));
+                    error_at("scenario-can-value", valNode,
+                             label + ": signal '" + sigDef.name + "' expects a number" +
+                                 (!orderingOrNear && hasEnums
+                                      ? " or enumerator name (" + config::detail::join(enumNames) + ")"
+                                      : "") +
+                                 ", not " + shown_value(valNode));
                     return false;
                 };
 
                 CanSignalExpectation sigExp;
                 sigExp.signal = sigDef.name;
                 sigExp.line = sLine;
+                const YamlNode& sigNode = *sigEntry.value;
 
-                if (!tree().is_map(sigNode))
+                if (!sigNode.is_mapping())
                 {
                     CanSignalComparison cmp;
                     if (parse_compare_rhs(sigNode, Compare::Eq, "expect_can.expect." + sigDef.name, cmp))
@@ -682,42 +679,42 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                     continue;
                 }
 
-                if (!tree().has_children(sigNode))
+                if (sigNode.mapping_entries.empty())
                 {
-                    error("value", sLine,
-                          "expect_can.expect." + sigDef.name +
-                              " must not be an empty mapping: give comparison operators, state, or special");
+                    error_at("value", sigNode,
+                             "expect_can.expect." + sigDef.name +
+                                 " must not be an empty mapping: give comparison operators, state, or special");
                     continue;
                 }
 
-                std::map<std::string, std::size_t> opSeen;
-                ryml::id_type stateNode = ryml::NONE;
-                ryml::id_type specialNode = ryml::NONE;
-                ryml::id_type tolNode = ryml::NONE;
+                std::set<std::string> opSeen;
+                const YamlNode* stateNode = nullptr;
+                const YamlNode* specialNode = nullptr;
+                const YamlNode* tolNode = nullptr;
                 std::size_t nearIndex = static_cast<std::size_t>(-1);
                 bool hasCompare = false;
                 bool sigOk = true;
 
-                for (auto opNode = tree().first_child(sigNode); opNode != ryml::NONE;
-                     opNode = tree().next_sibling(opNode))
+                for (const YamlMapEntry& opEntry : sigNode.mapping_entries)
                 {
-                    const std::string opKey = config::detail::to_string(tree().key(opNode));
-                    if (!first_occurrence(opSeen, opKey, opNode, "expect_can.expect." + sigDef.name + ": "))
+                    const std::string& opKey = opEntry.key;
+                    if (!opSeen.insert(opKey).second)
                     {
                         sigOk = false;
-                        continue;
+                        continue; // yaml-duplicate-key already emitted
                     }
+                    const YamlNode& opNode = *opEntry.value;
                     if (opKey == "state")
                     {
-                        stateNode = opNode;
+                        stateNode = &opNode;
                     }
                     else if (opKey == "special")
                     {
-                        specialNode = opNode;
+                        specialNode = &opNode;
                     }
                     else if (opKey == "tolerance")
                     {
-                        tolNode = opNode;
+                        tolNode = &opNode;
                     }
                     else if (const auto op = compare_of(opKey))
                     {
@@ -738,14 +735,13 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                     }
                     else
                     {
-                        unknown_key(opNode, opKey, "expect_can.expect." + sigDef.name + ": ", kCanSignalOpKeys);
+                        unknown_key(opEntry, "expect_can.expect." + sigDef.name + ": ", kCanSignalOpKeys);
                         sigOk = false;
                     }
                 }
 
-                const int modes =
-                    (stateNode != ryml::NONE ? 1 : 0) + (specialNode != ryml::NONE ? 1 : 0) +
-                    ((hasCompare || tolNode != ryml::NONE) ? 1 : 0);
+                const int modes = (stateNode != nullptr ? 1 : 0) + (specialNode != nullptr ? 1 : 0) +
+                                  ((hasCompare || tolNode != nullptr) ? 1 : 0);
                 if (modes > 1)
                 {
                     error("scenario-can-value", sLine,
@@ -754,79 +750,107 @@ void Reader::read_expect_can(ryml::id_type node, ScenarioStep& step)
                     continue;
                 }
 
-                if (stateNode != ryml::NONE)
+                if (stateNode != nullptr)
                 {
-                    record_direct_param_usage(stateNode, ParamType::String);
-                    const std::string stStr =
-                        is_scalar(stateNode) && !is_null(stateNode) ? text_of(stateNode) : std::string{};
-                    if (const auto st = parse_signal_state(stStr))
+                    record_direct_param_usage(*stateNode, ParamType::String);
+                    if (has_contract_error_at(*stateNode))
                     {
-                        sigExp.kind = CanSignalExpectation::Kind::State;
-                        sigExp.state = *st;
+                        sigOk = false;
                     }
                     else
                     {
-                        error("scenario-can-value", doc().line(stateNode),
-                              "expect_can.expect." + sigDef.name +
-                                  ".state must be one of valid, not_available, error, out_of_range, undefined, or "
-                                  "special, not " +
-                                  shown_value(stateNode));
-                        sigOk = false;
+                        std::string stStr;
+                        if (plain_string(*stateNode, stStr))
+                        {
+                            if (const auto st = parse_signal_state(stStr))
+                            {
+                                sigExp.kind = CanSignalExpectation::Kind::State;
+                                sigExp.state = *st;
+                            }
+                            else
+                            {
+                                error_at("scenario-can-value", *stateNode,
+                                         "expect_can.expect." + sigDef.name +
+                                             ".state must be one of valid, not_available, error, out_of_range, "
+                                             "undefined, or special, not " +
+                                             shown_value(*stateNode));
+                                sigOk = false;
+                            }
+                        }
+                        else
+                        {
+                            error_at("scenario-can-value", *stateNode,
+                                     "expect_can.expect." + sigDef.name +
+                                         ".state must be one of valid, not_available, error, out_of_range, undefined, "
+                                         "or special, not " +
+                                         shown_value(*stateNode));
+                            sigOk = false;
+                        }
                     }
                 }
-                else if (specialNode != ryml::NONE)
+                else if (specialNode != nullptr)
                 {
-                    record_direct_param_usage(specialNode, ParamType::String);
-                    std::string spName;
-                    if (!is_non_empty_string_val(specialNode, spName))
+                    record_direct_param_usage(*specialNode, ParamType::String);
+                    if (has_contract_error_at(*specialNode))
                     {
-                        error("scenario-can-value", doc().line(specialNode),
-                              "expect_can.expect." + sigDef.name + ".special must be a special value name, not " +
-                                  shown_value(specialNode));
-                        sigOk = false;
-                    }
-                    else if (std::find(specialNames.begin(), specialNames.end(), spName) == specialNames.end())
-                    {
-                        const std::string guess = config::detail::closest(spName, specialNames);
-                        error("scenario-can-value", doc().line(specialNode),
-                              "expect_can.expect." + sigDef.name + ": unknown special value '" + spName + "'" +
-                                  (guess.empty()
-                                       ? (specialNames.empty()
-                                              ? std::string(" (signal has no special values)")
-                                              : " (valid: " + config::detail::join(specialNames) + ")")
-                                       : ": did you mean '" + guess + "'?"));
                         sigOk = false;
                     }
                     else
                     {
-                        sigExp.kind = CanSignalExpectation::Kind::Special;
-                        sigExp.special_name = std::move(spName);
+                        std::string spName;
+                        if (!is_non_empty_string_val(*specialNode, spName))
+                        {
+                            error_at("scenario-can-value", *specialNode,
+                                     "expect_can.expect." + sigDef.name + ".special must be a special value name, not " +
+                                         shown_value(*specialNode));
+                            sigOk = false;
+                        }
+                        else if (std::find(specialNames.begin(), specialNames.end(), spName) == specialNames.end())
+                        {
+                            const std::string guess = config::detail::closest(spName, specialNames);
+                            error_at("scenario-can-value", *specialNode,
+                                     "expect_can.expect." + sigDef.name + ": unknown special value '" + spName + "'" +
+                                         (guess.empty()
+                                              ? (specialNames.empty()
+                                                     ? std::string(" (signal has no special values)")
+                                                     : " (valid: " + config::detail::join(specialNames) + ")")
+                                              : ": did you mean '" + guess + "'?"));
+                            sigOk = false;
+                        }
+                        else
+                        {
+                            sigExp.kind = CanSignalExpectation::Kind::Special;
+                            sigExp.special_name = std::move(spName);
+                        }
                     }
                 }
                 else
                 {
-                    if (nearIndex != static_cast<std::size_t>(-1) && tolNode == ryml::NONE)
+                    if (nearIndex != static_cast<std::size_t>(-1) && tolNode == nullptr)
                     {
                         error("missing-key", sLine,
-                              "expect_can.expect." + sigDef.name +
-                                  ": 'near' requires 'tolerance' (>= 0)");
+                              "expect_can.expect." + sigDef.name + ": 'near' requires 'tolerance' (>= 0)");
                         sigOk = false;
                     }
-                    else if (tolNode != ryml::NONE && nearIndex == static_cast<std::size_t>(-1))
+                    else if (tolNode != nullptr && nearIndex == static_cast<std::size_t>(-1))
                     {
-                        error("value", doc().line(tolNode),
-                              "expect_can.expect." + sigDef.name + ": 'tolerance' requires 'near'");
+                        error_at("value", *tolNode,
+                                 "expect_can.expect." + sigDef.name + ": 'tolerance' requires 'near'");
                         sigOk = false;
                     }
-                    else if (tolNode != ryml::NONE)
+                    else if (tolNode != nullptr)
                     {
-                        record_direct_param_usage(tolNode, ParamType::Number);
+                        record_direct_param_usage(*tolNode, ParamType::Number);
                         double tol = 0.0;
-                        if (!read_double_field(tolNode, tol) || tol < 0.0)
+                        if (has_contract_error_at(*tolNode))
                         {
-                            error("scenario-can-value", doc().line(tolNode),
-                                  "expect_can.expect." + sigDef.name +
-                                      ".tolerance must be a non-negative number, not " + shown_value(tolNode));
+                            sigOk = false;
+                        }
+                        else if (!read_double_field(*tolNode, tol) || tol < 0.0)
+                        {
+                            error_at("scenario-can-value", *tolNode,
+                                     "expect_can.expect." + sigDef.name +
+                                         ".tolerance must be a non-negative number, not " + shown_value(*tolNode));
                             sigOk = false;
                         }
                         else if (nearIndex < sigExp.comparisons.size())

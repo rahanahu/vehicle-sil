@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=../../../../schema/scenario-template.schema.json
 # Reusable step sequence: apply a throttle value, wait for engine speed, and verify the dashboard.
-vehicle_sil_scenario_template: 1
+vehicle_sil_scenario_template: 2
 name: throttle and speed check
 parameters:
   throttle:

@@ -20,7 +20,7 @@ def _config_with_scenario(tmp_path: Path) -> Path:
     (root / "scenarios").mkdir(parents=True)
     (root / "simple.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
     (root / "scenarios" / "smoke.yaml").write_text(
-        "vehicle_sil_scenario: 1\nname: smoke\nsteps: []\n",
+        "vehicle_sil_scenario: 2\nname: smoke\nsteps: []\n",
         encoding="utf-8",
     )
     return root

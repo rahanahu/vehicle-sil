@@ -1926,7 +1926,7 @@ TEST_CASE(real_template_expansion_surfaces_call_stack_in_check_and_run_outputs)
 {
     const auto files = std::map<std::string, std::string>{
         {"templates/outer.yaml",
-         "vehicle_sil_scenario_template: 1\n"
+         "vehicle_sil_scenario_template: 2\n"
          "parameters:\n"
          "  target: { type: integer }\n"
          "steps:\n"
@@ -1934,7 +1934,7 @@ TEST_CASE(real_template_expansion_surfaces_call_stack_in_check_and_run_outputs)
          "    template: inner.yaml\n"
          "    params: { expected: \"${target}\" }\n"},
         {"templates/inner.yaml",
-         "vehicle_sil_scenario_template: 1\n"
+         "vehicle_sil_scenario_template: 2\n"
          "parameters:\n"
          "  expected: { type: integer }\n"
          "steps:\n"
@@ -1965,7 +1965,7 @@ TEST_CASE(real_template_expansion_surfaces_call_stack_in_check_and_run_outputs)
         return std::nullopt;
     };
     const std::string yaml =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - name: set initial\n"
         "    set: { Body.level: 10 }\n"
@@ -2443,7 +2443,8 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
     {
         {
             std::ofstream f(dir / "codecs/bus.yaml");
-            f << "indicators: j1939\n"
+            f << "vehicle_sil_codec: 1\n"
+                 "indicators: j1939\n"
                  "messages:\n"
                  "  - name: SpeedResp\n"
                  "    pgn: 0xFF10\n"
@@ -2469,7 +2470,7 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
         }
         {
             std::ofstream f(dir / "scenarios/check_speed.yaml");
-            f << "vehicle_sil_scenario: 1\n"
+            f << "vehicle_sil_scenario: 2\n"
                  "steps:\n"
                  "  - at_ms: 0\n"
                  "    within_ms: 50\n"
@@ -2500,7 +2501,8 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
         }
         {
             std::ofstream f(dir / "codecs/dup1.yaml");
-            f << "messages:\n"
+            f << "vehicle_sil_codec: 1\n"
+                 "messages:\n"
                  "  - name: DupMsg\n"
                  "    pgn: 0xFF40\n"
                  "    length: 8\n"
@@ -2509,7 +2511,8 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
         }
         {
             std::ofstream f(dir / "codecs/dup2.yaml");
-            f << "messages:\n"
+            f << "vehicle_sil_codec: 1\n"
+                 "messages:\n"
                  "  - name: DupMsgOther\n"
                  "    pgn: 0xFF40\n"
                  "    length: 8\n"
@@ -2552,7 +2555,7 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
             if (f.code == "scenario-codec")
             {
                 sawBroken = true;
-                CHECK(f.message.find("codecs/broken.yaml: ") != std::string::npos);
+                CHECK(f.message.find("codecs/broken.yaml:") != std::string::npos);
                 CHECK(f.message.find("codec 'codecs/broken.yaml': codecs/broken.yaml") == std::string::npos);
             }
             if (f.code == "scenario-codec-conflict")
@@ -2587,7 +2590,7 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
         }
         {
             std::ofstream f(dir / "scenarios/only_full.yaml");
-            f << "vehicle_sil_scenario: 1\n"
+            f << "vehicle_sil_scenario: 2\n"
                  "only: [full]\n"
                  "steps:\n"
                  "  - at_ms: 0\n"
@@ -2599,7 +2602,7 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
         }
         {
             std::ofstream f(dir / "scenarios/multicase.yaml");
-            f << "vehicle_sil_scenario: 1\n"
+            f << "vehicle_sil_scenario: 2\n"
                  "cases:\n"
                  "  c1:\n"
                  "    params: { target: 1 }\n"
@@ -2615,7 +2618,7 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
         }
         {
             std::ofstream f(dir / "scenarios/req_param.yaml");
-            f << "vehicle_sil_scenario: 1\n"
+            f << "vehicle_sil_scenario: 2\n"
                  "steps:\n"
                  "  - at_ms: 0\n"
                  "    within_ms: \"${must_give}\"\n"
@@ -2626,7 +2629,7 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
         }
         {
             std::ofstream f(dir / "scenarios/plain_can.yaml");
-            f << "vehicle_sil_scenario: 1\n"
+            f << "vehicle_sil_scenario: 2\n"
                  "steps:\n"
                  "  - at_ms: 0\n"
                  "    within_ms: 50\n"

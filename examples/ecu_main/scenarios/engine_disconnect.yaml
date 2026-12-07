@@ -3,7 +3,7 @@
 # notices that the engine speed stops coming, put the engine back and see the speed come again
 # (the format: docs/scenario.md). The exit code is 0 if every step passed:
 #   vehicle_sil_launch run simulation.yaml --scenario scenarios/engine_disconnect.yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: engine disconnect
 steps:
   - at_ms: 300

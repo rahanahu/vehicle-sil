@@ -19,7 +19,7 @@
 /// and the table and the JSON have every run.
 void timeline(const Options& o)
 {
-    const std::string passing = "vehicle_sil_scenario: 1\n"
+    const std::string passing = "vehicle_sil_scenario: 2\n"
                                 "name: square wave\n"
                                 "steps:\n"
                                 "  - set: { Body.level: 20, Door.mode: off }\n"
@@ -108,7 +108,7 @@ void timeline(const Options& o)
     require(!contains(lf(closed.standard_error), "registry at"), "nothing was started:\n" + lf(closed.standard_error));
 
     // A scenario that fails: the file is written all the same, with what failed as numbers.
-    write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\n"
+    write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\n"
                                "steps:\n"
                                "  - set: { Body.level: 20 }\n"
                                "  - at_ms: 50\n"
@@ -133,7 +133,7 @@ void timeline(const Options& o)
         // write that was rejected, not on the one that was applied, and the samples of the same
         // file agree (mode_now has the mode that was written).
         const fs::path partly = scenario_ecus(o, "",
-                                              "vehicle_sil_scenario: 1\nsteps:\n"
+                                              "vehicle_sil_scenario: 2\nsteps:\n"
                                               "  - set: { Body.level: 5 }\n"
                                               "  - at_ms: 20\n"
                                               "    set: { Body.mode: auto, Body.level: 13, Door.level: 4 }\n"
@@ -175,7 +175,7 @@ void timeline(const Options& o)
         require(from != std::string::npos && to != std::string::npos, name + " has no scenario:\n" + text);
         return text.substr(from, to - from);
     };
-    const std::string steps = "vehicle_sil_scenario: 1\nsteps:\n";
+    const std::string steps = "vehicle_sil_scenario: 2\nsteps:\n";
     {
         const fs::path stopped = scenario_ecus(o, "# run-option --stop-at-ms 100\n",
                                                steps + "  - at_ms: 50\n    set: { Body.level: 5 }\n"
@@ -261,7 +261,7 @@ void timeline_record(const Options& o)
     //    timestamps, and writes (verdict invariance).
     // 3. check/run with --record Body.nonexistent fails pre-run before starting any ECU.
     {
-        const std::string bodyOnly = "vehicle_sil_scenario: 1\n"
+        const std::string bodyOnly = "vehicle_sil_scenario: 2\n"
                                      "name: body only\n"
                                      "steps:\n"
                                      "  - set: { Body.level: 20 }\n"
@@ -357,7 +357,7 @@ void timeline_record(const Options& o)
         const fs::path optDir =
             scenario_dir(o, cfg, {{"Body", "scenario-variables"}, {"OptBridge", "scenario-variables"}});
         write_file(optDir / "s.yaml",
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "name: body only with optional bridge\n"
                    "steps:\n"
                    "  - set: { Body.level: 20 }\n"
@@ -412,7 +412,7 @@ void timeline_record(const Options& o)
     {
         const fs::path exDir = example_copy(o);
         write_file(exDir / "fail_slow.yaml",
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "name: slow engine climb\n"
                    "steps:\n"
                    "  - set: { Engine.engine.throttle: 50 }\n"
@@ -545,7 +545,7 @@ void timeline_record(const Options& o)
         // applied_step=110ms > 105ms) must NOT be submitted at tick(100) or applied during the tail!
         {
             write_file(exDir / "phys_leak.yaml",
-                       "vehicle_sil_scenario: 1\n"
+                       "vehicle_sil_scenario: 2\n"
                        "name: phys_leak\n"
                        "steps:\n"
                        "  - at_ms: 0\n"
@@ -704,7 +704,7 @@ void timeline_record(const Options& o)
             // --after-scenario pause handover on scenario pass -> paused -> resume -> stop via stdin-commands,
             // plus CLI --after-scenario stop overriding request "after_scenario": "pause".
             write_file(exDir / "handover_cli.yaml",
-                       "vehicle_sil_scenario: 1\n"
+                       "vehicle_sil_scenario: 2\n"
                        "name: cli handover\n"
                        "end_ms: 500\n"
                        "steps:\n"
@@ -971,7 +971,7 @@ void timeline_events(const Options& o)
             // Fails at t=100ms (before J1939 address claim completes at 250ms). With --record-after-fail-ms 300,
             // recorded_to_ms extends to 400ms and captures the J1939 address-claimed events emitted at 250ms during FailingTail!
             write_file(exDir / "fail_before_claim.yaml",
-                       "vehicle_sil_scenario: 1\n"
+                       "vehicle_sil_scenario: 2\n"
                        "name: fail before j1939 claim\n"
                        "steps:\n"
                        "  - at_ms: 100\n"
@@ -1007,7 +1007,7 @@ void timeline_events(const Options& o)
             // guaranteed to have completed. The t == 250 ms event must NEVER leak into events[],
             // regardless of arrival timing or --speed.
             write_file(exDir / "end_at_claim.yaml",
-                       "vehicle_sil_scenario: 1\n"
+                       "vehicle_sil_scenario: 2\n"
                        "name: end at j1939 claim boundary\n"
                        "end_ms: 250\n"
                        "steps:\n"
@@ -1080,13 +1080,13 @@ void timeline_can(const Options& o)
     write_file(exDir / "scenarios" / "engine_disconnect.yaml",
                lf(read_text(o.example_dir / "scenarios" / "engine_disconnect.yaml")));
     write_file(exDir / "fail_before_claim.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: fail before j1939 claim\n"
                "steps:\n"
                "  - at_ms: 100\n"
                "    expect: { Engine.engine.speed: { ge: 9999 } }\n");
     write_file(exDir / "end_at_claim.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: end at j1939 claim boundary\n"
                "end_ms: 250\n"
                "steps:\n"
@@ -1418,7 +1418,7 @@ void timeline_can(const Options& o)
                                "    command: [\"" +
                                    vehicle_sil::process::utf8_from_path(o.test_ecu) + "\"]\n");
                     write_file(evictDir / "evict.yaml",
-                               "vehicle_sil_scenario: 1\n"
+                               "vehicle_sil_scenario: 2\n"
                                "name: can ring eviction parity\n"
                                "end_ms: 12000\n"
                                "steps:\n"

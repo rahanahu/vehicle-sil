@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../../../schema/scenario.schema.json
 # Of the guide docs/howto/scenario-tests.md: a ramp and a wave, each with an expect beside it that
 # must hold for the whole motion; the second one's value is written in hexadecimal (0xA28 is 2600).
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle motion
 steps:
   - set: { Engine.engine.throttle: 50 }

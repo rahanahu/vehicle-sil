@@ -43,7 +43,7 @@ void scenario_samples(const Options& o)
     {
         // As the file is: the launcher asks the ECU for every step, whatever its code says, and
         // the scenario sees the step.
-        write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\nsteps:\n" + form.step);
+        write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\nsteps:\n" + form.step);
         const Captured seen = launch(o, run, dir);
         expect_code(seen, 1, form.what);
         const std::string failed = scenario_json(lf(seen.standard_output));
@@ -61,7 +61,7 @@ void scenario_samples(const Options& o)
 
         // samples: as_sent: the ECU is started as without a scenario, the step passes on the
         // samples of its code, and the check notes what that means.
-        write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\nsamples: as_sent\nsteps:\n" + form.step);
+        write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n" + form.step);
         const Captured coarse = launch(o, run, dir);
         expect_code(coarse, 0, form.what + " with samples: as_sent");
         const std::string out = lf(coarse.standard_output);
@@ -77,7 +77,7 @@ void scenario_samples(const Options& o)
     // An ECU that does not follow the argument (its --describe says that it takes it): the
     // scenario is not begun, before any step, and that is a failure with its own code.
     write_file(dir / "test-ecu-own-sample-period", "\n");
-    write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 5 }\n" + forms[0].step);
+    write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.level: 5 }\n" + forms[0].step);
     const Captured refused = launch(o, run, dir);
     expect_code(refused, 1, "an ECU that sends its values less often than its step");
     const std::string out = lf(refused.standard_output);
@@ -109,7 +109,7 @@ void scenario_samples(const Options& o)
                 contains(lf(told.standard_output), "\nscenario s.yaml: FAILED, 0 of 2 steps passed\n"),
             "the run's line:\n" + lf(told.standard_output));
     // The same ECU with samples: as_sent runs, and judges as its samples allow.
-    write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\nsamples: as_sent\nsteps:\n  - set: { Body.level: 5 }\n" + forms[0].step);
+    write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n  - set: { Body.level: 5 }\n" + forms[0].step);
     const Captured allowed = launch(o, run, dir);
     expect_code(allowed, 0, "the same ECU with samples: as_sent");
     require(contains(scenario_json(lf(allowed.standard_output)), "    \"status\": \"passed\",\n"), lf(allowed.standard_output));
@@ -117,7 +117,7 @@ void scenario_samples(const Options& o)
     // The limit: an ECU that does not follow the argument and whose code sends its values every
     // 10 ms, with a step of 10 ms, sends one for every step by itself. It is not refused.
     write_file(dir / "test-ecu-step-ms", "10\n");
-    write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 5 }\n"
+    write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.level: 5 }\n"
                                "  - at_ms: 100\n    expect: { Body.healthy: true, Body.level: 5 }\n    hold_for_ms: 50\n");
     const Captured enough = launch(o, run, dir);
     expect_code(enough, 0, "an ECU whose own samples are as far apart as its steps");

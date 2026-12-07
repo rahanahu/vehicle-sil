@@ -1497,7 +1497,7 @@ void events_can_live(const Options& o)
     {
         const fs::path& hoDir = exDir;
         write_file(hoDir / "ho_50.yaml",
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "end_ms: 50\n"
                    "steps:\n"
                    "  - at_ms: 0\n"

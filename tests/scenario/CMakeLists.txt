@@ -20,6 +20,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
     test_scenario_params_variants.cpp
     test_scenario_templates.cpp
     test_scenario_waves.cpp
+    test_scenario_yaml_contract.cpp
   LINK vehicle_sil::scenario vehicle_sil::config
        vehicle_sil::process # transitive test utilities
        vehicle_sil::signal) # the shapes of a scenario (test_scenario_line.cpp: scenario_shapes.hpp)

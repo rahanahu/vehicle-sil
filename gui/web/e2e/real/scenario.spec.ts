@@ -330,7 +330,7 @@ test('real multi-case scenario: variant/case selection, typed parameter override
   writeFileSync(
     templatePath,
     [
-      'vehicle_sil_scenario_template: 1',
+      'vehicle_sil_scenario_template: 2',
       'parameters:',
       '  throttle:',
       '    type: integer',
@@ -360,7 +360,7 @@ test('real multi-case scenario: variant/case selection, typed parameter override
   writeFileSync(
     scenarioPath,
     [
-      'vehicle_sil_scenario: 1',
+      'vehicle_sil_scenario: 2',
       'name: real cases comparison',
       'params:',
       '  throttle: 40',
@@ -581,7 +581,7 @@ test('real extra recorded signal: select unused ECU signal in Run setup, run sce
   writeFileSync(
     scenarioPath,
     [
-      'vehicle_sil_scenario: 1',
+      'vehicle_sil_scenario: 2',
       'name: engine only throttle response',
       'steps:',
       '  - name: apply throttle',
@@ -726,7 +726,7 @@ test('representative failing run: extra non-judgment signal plus post-failure ta
   writeFileSync(
     scenarioPath,
     [
-      'vehicle_sil_scenario: 1',
+      'vehicle_sil_scenario: 2',
       'name: representative post-failure tail recording',
       'steps:',
       '  - name: apply throttle',

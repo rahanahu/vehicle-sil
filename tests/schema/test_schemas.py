@@ -637,14 +637,14 @@ SCENARIO_CONFIG = (
     "    variables: { engine.turbo: { absent: true } }\n"
     "  - name: Dashboard\n    command: ['@DIR@/dashboard/vehicle_sil_dashboard_ecu']\n"
     "variants: { small: {}, \"7\": {} }\nparams: { from_configuration: 20 }\n")
-S = "vehicle_sil_scenario: 1\nsteps:\n"
+S = "vehicle_sil_scenario: 2\nsteps:\n"
 SET = "  - set: { Engine.engine.throttle: 50 }\n"
 
 SCENARIO_SAMPLES = [
     ("the least", S + SET, "valid"),
-    ("JSON", '{"vehicle_sil_scenario": 1, "steps": [{"set": {"Engine.engine.throttle": 50}}]}', "valid"),
+    ("JSON", '{"vehicle_sil_scenario": 2, "steps": [{"set": {"Engine.engine.throttle": 50}}]}', "valid"),
     ("every kind of step",
-     "vehicle_sil_scenario: 1\nname: every kind\nsteps:\n  - at_ms: 0\n" + SET.replace("  - ", "    ") +
+     "vehicle_sil_scenario: 2\nname: every kind\nsteps:\n  - at_ms: 0\n" + SET.replace("  - ", "    ") +
      "  - after_ms: 10\n    ramp: { Engine.engine.throttle: { to: 80, over_ms: 100, from: 20.5 } }\n"
      "  - expect: { Engine.engine.speed: { ge: 0, le: 100000, ne: -1 } }\n"
      "  - expect: { Engine.engine.speed: { gt: -1, lt: 1e6 } }\n    hold_for_ms: 20\n"
@@ -682,7 +682,7 @@ SCENARIO_SAMPLES = [
      "  - wave: { Engine.engine.throttle: { points: { file: \"${trace}\", value: \"${column}\", time_unit: \"${unit}\" } } }\n"
      "params: { trace: points.csv, column: throttle, unit: ms }\n", "valid"),
     ("a dither in the inputs and in a step",
-     "vehicle_sil_scenario: 1\ninputs:\n"
+     "vehicle_sil_scenario: 2\ninputs:\n"
      "  Engine.engine.throttle: { dither: { triangle: { amplitude: 2, period_ms: 40, phase_deg: 90 } }, undersampled: ok }\n"
      "steps:\n" + SET +
      "  - after_ms: 10\n    dither: { Engine.engine.throttle: none }\n"
@@ -693,11 +693,11 @@ SCENARIO_SAMPLES = [
      "    undersampled: ok\n"
      "params: { a: 1 }\n", "valid"),
     ("JSON with a dither",
-     '{"vehicle_sil_scenario": 1, "inputs": {"Engine.engine.throttle": {"dither": {"triangle": {"amplitude": 2, "period_ms": 40}}}}, '
+     '{"vehicle_sil_scenario": 2, "inputs": {"Engine.engine.throttle": {"dither": {"triangle": {"amplitude": 2, "period_ms": 40}}}}, '
      '"steps": [{"set": {"Engine.engine.throttle": 50}}, {"dither": {"Engine.engine.throttle": "none"}}]}', "valid"),
-    ("end_ms 0 and positive", "vehicle_sil_scenario: 1\nend_ms: 500\nsteps:\n" + SET, "valid"),
-    ("end_ms negative", "vehicle_sil_scenario: 1\nend_ms: -1\nsteps: []\n", "invalid"),
-    ("end_ms as a float", "vehicle_sil_scenario: 1\nend_ms: 1.5\nsteps: []\n", "invalid"),
+    ("end_ms 0 and positive", "vehicle_sil_scenario: 2\nend_ms: 500\nsteps:\n" + SET, "valid"),
+    ("end_ms negative", "vehicle_sil_scenario: 2\nend_ms: -1\nsteps: []\n", "invalid"),
+    ("end_ms as a float", "vehicle_sil_scenario: 2\nend_ms: 1.5\nsteps: []\n", "invalid"),
     ("a dither with a length", S + "  - dither: { Engine.engine.throttle: { triangle: { amplitude: 1, period_ms: 100 }, for_ms: 500 } }\n",
      "invalid"),
     ("a dither with a middle", S + "  - dither: { Engine.engine.throttle: { sine: { amplitude: 1, period_ms: 100 }, around: 50 } }\n",
@@ -711,11 +711,11 @@ SCENARIO_SAMPLES = [
      "invalid"),
     ("a dither that is off", S + "  - dither: { Engine.engine.throttle: off }\n", "invalid"),
     ("a dither step with a hold", S + "  - dither: { Engine.engine.throttle: none }\n    hold_for_ms: 10\n", "invalid"),
-    ("an input with a clip", "vehicle_sil_scenario: 1\ninputs: { Engine.engine.throttle: { dither: { triangle: { amplitude: 1, "
+    ("an input with a clip", "vehicle_sil_scenario: 2\ninputs: { Engine.engine.throttle: { dither: { triangle: { amplitude: 1, "
                              "period_ms: 100 } }, clip: true } }\nsteps:\n" + SET, "invalid"),
-    ("an input without a dither", "vehicle_sil_scenario: 1\ninputs: { Engine.engine.throttle: { undersampled: ok } }\nsteps:\n" + SET,
+    ("an input without a dither", "vehicle_sil_scenario: 2\ninputs: { Engine.engine.throttle: { undersampled: ok } }\nsteps:\n" + SET,
      "invalid"),
-    ("an input whose dither is none", "vehicle_sil_scenario: 1\ninputs: { Engine.engine.throttle: { dither: none } }\nsteps:\n" + SET,
+    ("an input whose dither is none", "vehicle_sil_scenario: 2\ninputs: { Engine.engine.throttle: { dither: none } }\nsteps:\n" + SET,
      "invalid"),
     ("a dither of a bool", S + "  - dither: { Engine.ecu.connected: { square: { amplitude: 1, period_ms: 100 } } }\n", "check only"),
     ("points from a file by an absolute path",
@@ -767,7 +767,7 @@ SCENARIO_SAMPLES = [
      S + "  - wave: { Engine.engine.throttle: { pulse: { value: 1, width_ms: 50 } } }\n    undersampled: true\n", "invalid"),
     ("undersampled with set", S + SET + "    undersampled: ok\n", "invalid"),
     ("parameters where values stand",
-     "vehicle_sil_scenario: 1\nname: 7\nparams: { pedal: 50, ms: 10, rpm: 900, far: 5000.5, on: true, empty: \"\" }\n"
+     "vehicle_sil_scenario: 2\nname: \"7\"\nparams: { pedal: 50, ms: 10, rpm: 900, far: 5000.5, on: true, empty: \"\" }\n"
      "steps:\n  - at_ms: ${ms}\n    set: { Engine.engine.throttle: \"${pedal}\", Engine.ecu.connected: \"${on}\" }\n"
      "  - after_ms: ${ms}\n    ramp: { Engine.engine.throttle: { to: \"${pedal}\", over_ms: \"${ms}\", from: \"${pedal}\" } }\n"
      "  - expect: { Engine.engine.speed: { near: \"${rpm}\", tolerance: \"${far}\" } }\n    within_ms: ${ms}\n"
@@ -778,7 +778,7 @@ SCENARIO_SAMPLES = [
      "  - wait_until: { Engine.engine.speed: { near: \"${rpm}\", tolerance: 16 } }\n    timeout_ms: 5\n"
      "params: { rpm: 0x384 }\n", "valid"),
     ("only, and a parameter of the configuration",
-     S + "  - after_ms: ${from_configuration}\n" + SET.replace("  - ", "    ") + "only: [small, 7]\nparams: {}\n", "valid"),
+     S + "  - after_ms: ${from_configuration}\n" + SET.replace("  - ", "    ") + "only: [small, \"7\"]\nparams: {}\n", "valid"),
     ("a step with a variable that is absent", S + SET + "  - expect: { Engine.engine.turbo: { le: 0.1 } }\n", "valid"),
     ("an expect beside a ramp and beside a wave",
      S + SET + "  - ramp: { Engine.engine.throttle: { to: 80, over_ms: 100 } }\n    expect: { Engine.engine.speed: { ge: 0 } }\n"
@@ -789,9 +789,10 @@ SCENARIO_SAMPLES = [
     ("an unknown comparison", S + "  - expect: { Engine.engine.speed: { min: 5 } }\n", "invalid"),
     ("an unknown key of a ramp", S + "  - ramp: { Engine.engine.throttle: { to: 5, over_ms: 10, step: 1 } }\n", "invalid"),
     ("no format version", "steps:\n" + SET, "invalid"),
-    ("another format version", S.replace(": 1", ": 2") + SET, "invalid"),
-    ("no steps", "vehicle_sil_scenario: 1\n", "invalid"),
-    ("an empty steps", "vehicle_sil_scenario: 1\nsteps: []\n", "invalid"),
+    ("another format version", S.replace(": 2", ": 1") + SET, "invalid"),
+    ("future format version", S.replace(": 2", ": 3") + SET, "invalid"),
+    ("no steps", "vehicle_sil_scenario: 2\n", "invalid"),
+    ("an empty steps", "vehicle_sil_scenario: 2\nsteps: []\n", "invalid"),
     ("a step that does nothing", S + "  - at_ms: 5\n", "invalid"),
     ("a step that does two things", S + SET + "    expect: { Engine.engine.speed: 0 }\n", "invalid"),
     ("at_ms and after_ms", S + "  - at_ms: 5\n    after_ms: 5\n" + SET.replace("  - ", "    "), "invalid"),
@@ -837,9 +838,9 @@ SCENARIO_SAMPLES = [
     ("a parameter that uses a parameter", S + SET + "params: { a: \"${b}\" }\n", "invalid"),
     ("a parameter's name with a digit first", S + SET + "params: { 1st: 5 }\n", "invalid"),
     ("step name on every kind of step with interpolation",
-     "vehicle_sil_scenario: 1\nparams: { p: 50, phase: 'init' }\nsteps:\n"
+     "vehicle_sil_scenario: 2\nparams: { p: 50, phase: 'init' }\nsteps:\n"
      "  - name: \"apply ${p}%\"\n    set: { Engine.engine.throttle: 50 }\n"
-     "  - name: 1\n    ramp: { Engine.engine.throttle: { to: 80, over_ms: 100 } }\n"
+     "  - name: \"1\"\n    ramp: { Engine.engine.throttle: { to: 80, over_ms: 100 } }\n"
      "  - name: \"${phase} wave\"\n    wave: { Engine.engine.throttle: { sine: { amplitude: 5, period_ms: 100 }, for_ms: 200 } }\n"
      "  - name: \"dither step\"\n    dither: { Engine.engine.throttle: { triangle: { amplitude: 1, period_ms: 100 } } }\n"
      "  - name: \"wait speed\"\n    wait_until: { Engine.engine.speed: { ge: 0 } }\n    timeout_ms: 100\n"
@@ -891,8 +892,8 @@ SCENARIO_SAMPLES = [
      S + "  - wave: { Engine.engine.throttle: { points: { file: none.csv, value: throttle } } }\n", "check only"),
     ("points from a column that is not there",
      S + "  - wave: { Engine.engine.throttle: { points: { file: points.csv, value: speed } } }\n", "check only"),
-    ("hexadecimal of a real", S + "  - set: { Engine.engine.throttle: 0x10 }\n", "check only"),
-    ("hexadecimal of a real in a ramp", S + "  - ramp: { Engine.engine.throttle: { to: 0X10, over_ms: 10 } }\n", "check only"),
+    ("hexadecimal of a real", S + "  - set: { Engine.engine.throttle: 0x10 }\n", "valid"),
+    ("uppercase hexadecimal of a real in a ramp", S + "  - ramp: { Engine.engine.throttle: { to: 0X10, over_ms: 10 } }\n", "check only"),
     ("a negative hexadecimal", S + "  - expect: { Engine.engine.speed: { ge: -0x1 } }\n", "check only"),
     ("hexadecimal in quotes", S + "  - expect: { Engine.engine.speed: \"0x10\" }\n", "check only"),
     ("only with a variant there is not", S + SET + "only: [large]\n", "check only"),
@@ -905,9 +906,9 @@ SCENARIO_SAMPLES = [
     ("a template call with params on a set step",
      S + SET + "    params: { ms: 20 }\n", "invalid"),
     ("a template file passed as scenario",
-     "vehicle_sil_scenario_template: 1\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario_template: 2\nsteps:\n" + SET, "invalid"),
     ("named cases with params and only",
-     "vehicle_sil_scenario: 1\nparams: { val: 10 }\ncases:\n"
+     "vehicle_sil_scenario: 2\nparams: { val: 10 }\ncases:\n"
      "  無負荷: { params: { val: 20 } }\n"
      "  定格: { only: [small], params: { val: 50 } }\n"
      "  \"-10C\": { params: { val: 30 } }\n"
@@ -923,17 +924,17 @@ SCENARIO_SAMPLES = [
     ("case param referencing another param", S + SET + "cases: { a: { params: { x: \"${y}\" } } }\n", "invalid"),
     ("case only with variant not in config", S + SET + "cases: { a: { only: [large] } }\n", "check only"),
     ("empty intersection of scenario only and case only",
-     S + SET + "only: [small]\ncases: { a: { only: [7] } }\n", "check only"),
+     S + SET + "only: [small]\ncases: { a: { only: [\"7\"] } }\n", "check only"),
     ("points file with double slash",
      S + "  - wave: { Engine.engine.throttle: { points: { file: traces//points.csv, value: throttle } } }\n", "invalid"),
     ("points file with trailing slash",
      S + "  - wave: { Engine.engine.throttle: { points: { file: traces/, value: throttle } } }\n", "invalid"),
-    ("YAML 1.2 leading dot float", S + "  - set: { Engine.engine.throttle: .5 }\n", "check only"),
-    ("YAML 1.2 plus float", S + "  - set: { Engine.engine.throttle: +1.5 }\n", "check only"),
-    ("YAML 1.2 plus int", S + "  - set: { Engine.engine.throttle: +5 }\n", "check only"),
+    ("YAML 1.2 leading dot float", S + "  - set: { Engine.engine.throttle: .5 }\n", "valid"),
+    ("YAML 1.2 plus float", S + "  - set: { Engine.engine.throttle: +1.5 }\n", "valid"),
+    ("YAML 1.2 plus int", S + "  - set: { Engine.engine.throttle: +5 }\n", "valid"),
     ("YAML 1.2 octal int", S + "  - set: { Engine.engine.throttle: 0o7 }\n", "check only"),
     ("comparing variables with all operators and shorthand",
-     "vehicle_sil_scenario: 1\nparams: { tol: 25 }\nsteps:\n" + SET +
+     "vehicle_sil_scenario: 2\nparams: { tol: 25 }\nsteps:\n" + SET +
      "  - expect: { Dashboard.dashboard.engine_speed: { variable: Engine.engine.speed } }\n"
      "  - expect: { Dashboard.dashboard.engine_speed: { eq: { variable: Engine.engine.speed }, ne: -1 } }\n"
      "  - expect: { Dashboard.dashboard.engine_speed: { ge: { variable: Engine.engine.throttle }, le: { variable: Engine.engine.speed } } }\n"
@@ -976,19 +977,19 @@ SCENARIO_SAMPLES = [
     ("ordered comparison of bool variables",
      S + "  - expect: { Dashboard.dashboard.engine_lost: { ge: { variable: Engine.ecu.connected } } }\n", "check only"),
     ("scenario can faults valid",
-     "vehicle_sil_scenario: 1\nfaults:\n"
+     "vehicle_sil_scenario: 2\nfaults:\n"
      "  - { network: J1939_CAN, participant: Engine, direction: tx, from_ms: 0, until_ms: 100 }\n"
      "  - { network: J1939_CAN, participant: Dashboard, controller: J1939_CAN, direction: rx, from_ms: 50, until_ms: 200 }\n"
      "steps:\n" + SET, "valid"),
-    ("scenario can faults empty list", "vehicle_sil_scenario: 1\nfaults: []\nsteps:\n" + SET, "valid"),
+    ("scenario can faults empty list", "vehicle_sil_scenario: 2\nfaults: []\nsteps:\n" + SET, "valid"),
     ("scenario can faults bad direction",
-     "vehicle_sil_scenario: 1\nfaults: [{ network: J1939_CAN, participant: Engine, direction: TX, from_ms: 0, until_ms: 100 }]\nsteps:\n" + SET,
+     "vehicle_sil_scenario: 2\nfaults: [{ network: J1939_CAN, participant: Engine, direction: TX, from_ms: 0, until_ms: 100 }]\nsteps:\n" + SET,
      "invalid"),
     ("scenario can faults inverted interval",
-     "vehicle_sil_scenario: 1\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 100, until_ms: 100 }]\nsteps:\n" + SET,
+     "vehicle_sil_scenario: 2\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 100, until_ms: 100 }]\nsteps:\n" + SET,
      "check only"),
     ("scenario codecs and expect_can J1939 and Raw CAN valid",
-     "vehicle_sil_scenario: 1\n"
+     "vehicle_sil_scenario: 2\n"
      "codecs:\n"
      "  - { network: J1939_CAN, file: codecs/test.yaml }\n"
      "  - { network: J1939_CAN, file: codecs/extra.yaml, dbc_mode: j1939 }\n"
@@ -1040,31 +1041,31 @@ SCENARIO_SAMPLES = [
      "      match: \"${mode}\"\n"
      "      expect: { Speed: { near: \"${rpm}\", tolerance: \"${tol}\" } }\n", "valid"),
     ("scenario codecs empty list",
-     "vehicle_sil_scenario: 1\ncodecs: []\nsteps:\n" + SET, "valid"),
+     "vehicle_sil_scenario: 2\ncodecs: []\nsteps:\n" + SET, "valid"),
     ("scenario codecs not a list",
-     "vehicle_sil_scenario: 1\ncodecs: { network: J1939_CAN, file: codecs/test.yaml }\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: { network: J1939_CAN, file: codecs/test.yaml }\nsteps:\n" + SET, "invalid"),
     ("scenario codecs string shorthand not allowed",
-     "vehicle_sil_scenario: 1\ncodecs: [codecs/test.yaml]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [codecs/test.yaml]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs missing network",
-     "vehicle_sil_scenario: 1\ncodecs: [{ file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs numeric network",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: 7, file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: 7, file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs boolean network",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: true, file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: true, file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs missing file",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs invalid dbc_mode",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, dbc_mode: bad }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, dbc_mode: bad }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs file with ..",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: ../codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: ../codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs absolute file path",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: /tmp/test.yaml }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: /tmp/test.yaml }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs dot directory path",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: \".\" }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: \".\" }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs trailing dot directory path",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: \"sub/.\" }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: \"sub/.\" }]\nsteps:\n" + SET, "invalid"),
     ("scenario codecs unknown key",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, extra: 1 }]\nsteps:\n" + SET, "invalid"),
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, extra: 1 }]\nsteps:\n" + SET, "invalid"),
     ("expect_can missing within_ms",
      S + "  - expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first }\n", "invalid"),
     ("expect_can with zero within_ms",
@@ -1102,37 +1103,37 @@ SCENARIO_SAMPLES = [
     ("expect_can expect without codec message name",
      S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first, expect: { Speed: 100 } }\n", "invalid"),
     ("expect_can expect empty mapping",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: {} }\n", "invalid"),
     ("expect_can signal boolean shorthand",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: true } }\n", "invalid"),
     ("expect_can signal empty mapping",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: {} } }\n", "invalid"),
     ("expect_can signal invalid state",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { state: bogus } } }\n", "invalid"),
     ("expect_can signal state mixed with comparison",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { state: valid, ge: 0 } } }\n", "invalid"),
     ("expect_can signal state mixed with special",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { state: special, special: parameter_specific } } }\n", "invalid"),
     ("expect_can signal special mixed with comparison",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { special: parameter_specific, eq: 0 } } }\n", "invalid"),
     ("expect_can signal near without tolerance",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { near: 1000 } } }\n", "invalid"),
     ("expect_can signal tolerance without near",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { tolerance: 5 } } }\n", "invalid"),
     ("expect_can signal negative tolerance",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { near: 1000, tolerance: -1 } } }\n", "invalid"),
     ("expect_can signal ordering with non-numeric enum",
-     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
      "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Mode: { ge: On } } }\n", "invalid"),
     ("expect_can j1939 da on PDU2 PGN",
      S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xFF10, da: 0x20 }, match: first }\n", "check only"),
@@ -1142,17 +1143,18 @@ SCENARIO_SAMPLES = [
      S + "  - within_ms: 50\n    expect_can: { network: MissingCAN, j1939: { pgn: 0xEF00 }, match: first }\n", "check only"),
 ]
 
-T = "vehicle_sil_scenario_template: 1\n"
+T = "vehicle_sil_scenario_template: 2\n"
 TEMPLATE_SAMPLES = [
     ("the least", T + "steps:\n" + SET, "valid"),
-    ("JSON", '{"vehicle_sil_scenario_template": 1, "steps": [{"set": {"Engine.engine.throttle": 5}}]}', "valid"),
+    ("JSON", '{"vehicle_sil_scenario_template": 2, "steps": [{"set": {"Engine.engine.throttle": 5}}]}', "valid"),
     ("parameters and relative .. inside templates",
      T + "name: reusable\nparameters:\n  ms:\n    type: integer\n    default: 10\n    values: [10, 20]\n"
      "    description: delay\n  label:\n    type: string\n    default: ok\nsteps:\n"
      "  - name: \"${label}\"\n    after_ms: ${ms}\n    template: ../templates/noop.yaml\n"
      "  - wave: { Engine.engine.throttle: { points: { file: ../points.csv, value: throttle } } }\n", "valid"),
     ("no format version", "steps:\n" + SET, "invalid"),
-    ("wrong format version", "vehicle_sil_scenario_template: 2\nsteps:\n" + SET, "invalid"),
+    ("wrong format version", "vehicle_sil_scenario_template: 1\nsteps:\n" + SET, "invalid"),
+    ("future template version", "vehicle_sil_scenario_template: 3\nsteps:\n" + SET, "invalid"),
     ("unknown top key", T + "only: [small]\nsteps:\n" + SET, "invalid"),
     ("empty steps", T + "steps: []\n", "invalid"),
     ("empty parameter definition", T + "parameters:\n  x: {}\nsteps:\n" + SET, "invalid"),
@@ -1182,13 +1184,13 @@ TEMPLATE_SAMPLES = [
      "invalid"),
     ("YAML 1.2 leading dot float in template",
      T + "parameters:\n  x: { type: number, default: .5 }\nsteps:\n  - set: { Engine.engine.throttle: \"${x}\" }\n",
-     "check only"),
+     "valid"),
     ("YAML 1.2 plus float in template",
      T + "parameters:\n  x: { type: number, default: +1.5 }\nsteps:\n  - set: { Engine.engine.throttle: \"${x}\" }\n",
-     "check only"),
+     "valid"),
     ("YAML 1.2 plus int in template",
      T + "parameters:\n  x: { type: integer, default: +5 }\nsteps:\n  - set: { Engine.engine.throttle: \"${x}\" }\n",
-     "check only"),
+     "valid"),
     ("YAML 1.2 octal int in template",
      T + "parameters:\n  x: { type: integer, default: 0o7 }\nsteps:\n  - set: { Engine.engine.throttle: \"${x}\" }\n",
      "check only"),
@@ -1259,7 +1261,7 @@ class Launcher:
         (directory / "points.csv").write_text("time,throttle,connected\n0,0,false\n100,50,true\n", encoding="utf-8", newline="\n")
         (directory / "templates").mkdir(exist_ok=True)
         (directory / "templates" / "noop.yaml").write_text(
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n"
             "  ms: { type: integer, default: 10 }\n"
             "  label: { type: string, default: ok }\n"
@@ -1272,6 +1274,7 @@ class Launcher:
         )
         (directory / "codecs").mkdir(exist_ok=True)
         (directory / "codecs" / "test.yaml").write_text(
+            "vehicle_sil_codec: 1\n"
             "indicators: j1939\n"
             "messages:\n"
             "  - name: SpeedResp\n"
@@ -1315,6 +1318,7 @@ class Launcher:
             newline="\n",
         )
         (directory / "codecs" / "extra.yaml").write_text(
+            "vehicle_sil_codec: 1\n"
             "indicators: j1939\n"
             "messages:\n"
             "  - name: ExtraMsg\n"
@@ -1329,6 +1333,7 @@ class Launcher:
         )
         # Non-conflicting codec files referenced by the valid simulation networks[].codecs sample.
         (directory / "codecs" / "j1939.yaml").write_text(
+            "vehicle_sil_codec: 1\n"
             "indicators: j1939\n"
             "messages:\n"
             "  - name: NetJ1939Msg\n"
@@ -1453,7 +1458,7 @@ class Launcher:
         call = {"template": f"templates/tpl{count}.yaml"}
         if args:
             call["params"] = args
-        wrapper = {"vehicle_sil_scenario": 1, "steps": [call]}
+        wrapper = {"vehicle_sil_scenario": 2, "steps": [call]}
         wrapper_path = self.directory / f"wrap{count}.yaml"
         wrapper_path.write_text(json.dumps(wrapper), encoding="utf-8", newline="\n")
         report = check(str(scenario_configuration), "--variant", "small",
@@ -2490,7 +2495,7 @@ class TimelineOfARun(unittest.TestCase):
             templates = work / "scenarios" / "templates"
             templates.mkdir(parents=True)
             (templates / "inner.yaml").write_text(
-                "vehicle_sil_scenario_template: 1\n"
+                "vehicle_sil_scenario_template: 2\n"
                 "parameters:\n"
                 "  lvl: { type: integer }\n"
                 "steps:\n"
@@ -2509,7 +2514,7 @@ class TimelineOfARun(unittest.TestCase):
                 newline="\n",
             )
             (templates / "outer.yaml").write_text(
-                "vehicle_sil_scenario_template: 1\n"
+                "vehicle_sil_scenario_template: 2\n"
                 "parameters:\n"
                 "  target: { type: integer }\n"
                 "steps:\n"
@@ -2520,7 +2525,7 @@ class TimelineOfARun(unittest.TestCase):
                 newline="\n",
             )
             (work / "scenarios" / "nested_grid.yaml").write_text(
-                "vehicle_sil_scenario: 1\n"
+                "vehicle_sil_scenario: 2\n"
                 "params: { target: 50 }\n"
                 "cases:\n"
                 "  c_grid: { params: { target: 99 } }\n"
@@ -2747,7 +2752,7 @@ class TimelineOfARun(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-faults-") as directory:
             scen = Path(directory) / "fault_disconnect.yaml"
             scen.write_text(
-                "vehicle_sil_scenario: 1\n"
+                "vehicle_sil_scenario: 2\n"
                 "name: live timeline faults schema check\n"
                 "faults:\n"
                 "  - network: J1939_CAN\n"
@@ -3093,7 +3098,7 @@ class SchemaAndLauncher(unittest.TestCase):
         probes = {
             "top": S + SET + "zz_probe: 1\n",
             "case": S + SET + "cases: { a: { zz_probe: 1 } }\n",
-            "codec": "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, zz_probe: 1 }]\nsteps:\n" + SET,
+            "codec": "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, zz_probe: 1 }]\nsteps:\n" + SET,
             "step": S + SET + "    zz_probe: 1\n",
             "comparison": S + "  - expect: { Engine.engine.speed: { ge: 0, zz_probe: 1 } }\n",
             "variable reference": S + "  - expect: { Dashboard.dashboard.engine_speed: { variable: Engine.engine.speed, zz_probe: 1 } }\n",
@@ -3102,16 +3107,16 @@ class SchemaAndLauncher(unittest.TestCase):
             **{f"wave {shape}": S + "  - wave: { Engine.engine.throttle: { " + shape + ": { " + keys + ", zz_probe: 1 }, for_ms: 100 } }\n"
                for shape, keys in WAVE_SHAPES_WITH_KEYS.items()},
             "wave points file": S + "  - wave: { Engine.engine.throttle: { points: { file: points.csv, value: throttle, zz_probe: 1 } } }\n",
-            "input": "vehicle_sil_scenario: 1\ninputs: { Engine.engine.throttle: { dither: { triangle: { amplitude: 1, period_ms: 100 } }, "
+            "input": "vehicle_sil_scenario: 2\ninputs: { Engine.engine.throttle: { dither: { triangle: { amplitude: 1, period_ms: 100 } }, "
                      "zz_probe: 1 } }\nsteps:\n" + SET,
             "dither": S + "  - dither: { Engine.engine.throttle: { triangle: { amplitude: 1, period_ms: 100 }, zz_probe: 1 } }\n",
             "expect_can": S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first, zz_probe: 1 }\n",
             "expect_can j1939": S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00, zz_probe: 1 }, match: first }\n",
             "expect_can raw": S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, raw: { id: 0x123, zz_probe: 1 }, match: first }\n",
-            "expect_can signal": "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+            "expect_can signal": "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
                                  "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, "
                                  "expect: { Speed: { ge: 0, zz_probe: 1 } } }\n",
-            "fault": "vehicle_sil_scenario: 1\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 0, until_ms: 100, zz_probe: 1 }]\nsteps:\n" + SET,
+            "fault": "vehicle_sil_scenario: 2\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 0, until_ms: 100, zz_probe: 1 }]\nsteps:\n" + SET,
         }
         mappings = scenario_mappings()
         self.assertEqual(set(probes), set(mappings))
@@ -3124,8 +3129,8 @@ class SchemaAndLauncher(unittest.TestCase):
 
     def test_the_keys_of_a_template_are_the_launchers(self):
         probes = {
-            "template top": "vehicle_sil_scenario_template: 1\nzz_probe: 1\nsteps:\n" + SET,
-            "template parameter": "vehicle_sil_scenario_template: 1\nparameters:\n  p:\n    type: integer\n    zz_probe: 1\n"
+            "template top": "vehicle_sil_scenario_template: 2\nzz_probe: 1\nsteps:\n" + SET,
+            "template parameter": "vehicle_sil_scenario_template: 2\nparameters:\n  p:\n    type: integer\n    zz_probe: 1\n"
                                   "steps:\n  - set: { Engine.engine.throttle: \"${p}\" }\n",
         }
         mappings = template_mappings()

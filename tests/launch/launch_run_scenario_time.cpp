@@ -157,7 +157,7 @@ void scenario_time_commands_same(const Options& o)
     //   at 210, the next step is at 220); 220 a write; 220..240 an expect within; 240..270 a ramp;
     //   270..300 an expect that holds. Over at 310 ms (the step after the last sample it needs).
     const std::int64_t over_at_ms = 310;
-    const std::string file = "vehicle_sil_scenario: 1\n"
+    const std::string file = "vehicle_sil_scenario: 2\n"
                              "name: time commands\n"
                              "steps:\n"
                              "  - set: { Body.level: 5, Body.gain: 3, Door.mode: auto }\n"
@@ -287,7 +287,7 @@ void scenario_time_commands_same(const Options& o)
 
 void scenario_paused_timeout(const Options& o)
 {
-    const std::string file = "vehicle_sil_scenario: 1\n"
+    const std::string file = "vehicle_sil_scenario: 2\n"
                              "name: left paused\n"
                              "steps:\n"
                              "  - set: { Body.level: 5 }\n"

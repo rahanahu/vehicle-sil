@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,6 +38,28 @@ std::string summarize_template_error(const std::vector<config::Finding>& finding
         }
     }
     return "is invalid";
+}
+
+config::ConfigInputFormat template_input_format(std::string_view normalized_rel)
+{
+    const auto dot = normalized_rel.rfind('.');
+    if (dot != std::string_view::npos)
+    {
+        std::string ext(normalized_rel.substr(dot));
+        for (char& c : ext)
+        {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (ext == ".yaml" || ext == ".yml")
+        {
+            return config::ConfigInputFormat::Yaml;
+        }
+        if (ext == ".json")
+        {
+            return config::ConfigInputFormat::Json;
+        }
+    }
+    return config::ConfigInputFormat::Auto;
 }
 
 } // namespace
@@ -154,39 +177,43 @@ bool Reader::validate_and_report_param(config::ParamValue& val, ParamType type, 
     return true;
 }
 
-bool Reader::parse_template_parameters(ryml::id_type node, std::vector<ParameterDef>& out)
+bool Reader::parse_template_parameters(const YamlNode& node, std::vector<ParameterDef>& out)
 {
-    if (!tree().is_map(node))
+    if (!node.is_mapping())
     {
-        error("value", doc().line(node),
-              "parameters must be a mapping of parameter names to definitions ({ timeout_ms: { type: integer, default: 1000 } }), not " +
-                  shown_value(node));
+        error_at("value", node,
+                 "parameters must be a mapping of parameter names to definitions ({ timeout_ms: { type: integer, "
+                 "default: 1000 } }), not " +
+                     shown_value(node));
         return false;
     }
     bool ok = true;
-    std::map<std::string, std::size_t> seenParams;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seenParams;
+    for (const YamlMapEntry& paramEntry : node.mapping_entries)
     {
-        const std::string paramName = config::detail::to_string(tree().key(child));
-        const std::size_t line = doc().line(child);
-        if (!first_occurrence(seenParams, paramName, child, "parameters: "))
+        const std::string& paramName = paramEntry.key;
+        const std::size_t line = paramEntry.key_location.line;
+        if (!seenParams.insert(paramName).second)
         {
             ok = false;
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         if (!config::is_param_name(paramName))
         {
-            error("value", line,
-                  "parameters: '" + paramName +
-                      "' cannot be a parameter's name: use letters, digits and _ (not a digit first), as a scenario writes it in ${...}");
+            error_at("value", paramEntry,
+                     "parameters: '" + paramName +
+                         "' cannot be a parameter's name: use letters, digits and _ (not a digit first), as a "
+                         "scenario writes it in ${...}");
             ok = false;
             continue;
         }
-        if (!tree().is_map(child) || !tree().has_children(child))
+        const YamlNode& child = *paramEntry.value;
+        if (!child.is_mapping() || child.mapping_entries.empty())
         {
-            error("value", line,
-                  "parameter '" + paramName + "' must be a mapping with type (" + config::detail::join(kParameterTypes) +
-                      "), not " + (tree().is_map(child) ? std::string("an empty mapping") : shown_value(child)));
+            error_at("value", child,
+                     "parameter '" + paramName + "' must be a mapping with type (" +
+                         config::detail::join(kParameterTypes) + "), not " +
+                         (child.is_mapping() ? std::string("an empty mapping") : shown_value(child)));
             ok = false;
             continue;
         }
@@ -195,30 +222,36 @@ bool Reader::parse_template_parameters(ryml::id_type node, std::vector<Parameter
         def.line = line;
         bool hasType = false;
         bool typeOk = false;
-        ryml::id_type defaultNode = ryml::NONE;
-        ryml::id_type valuesNode = ryml::NONE;
-        std::map<std::string, std::size_t> seenKeys;
-        for (auto part = tree().first_child(child); part != ryml::NONE; part = tree().next_sibling(part))
+        const YamlNode* defaultNode = nullptr;
+        const YamlNode* valuesNode = nullptr;
+        std::set<std::string> seenKeys;
+        for (const YamlMapEntry& partEntry : child.mapping_entries)
         {
-            const std::string key = config::detail::to_string(tree().key(part));
-            if (!first_occurrence(seenKeys, key, part, "parameter '" + paramName + "': "))
+            const std::string& key = partEntry.key;
+            if (!seenKeys.insert(key).second)
             {
                 ok = false;
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
+            const YamlNode& part = *partEntry.value;
             if (key == "type")
             {
                 hasType = true;
-                if (!is_scalar(part) || is_null(part))
+                if (has_contract_error_at(part))
                 {
-                    error("value", doc().line(part),
-                          "type of parameter '" + paramName + "' must be one of " + config::detail::join(kParameterTypes) +
-                              ", not " + shown_value(part));
+                    ok = false;
+                    continue;
+                }
+                if (!part.is_string())
+                {
+                    error_at("value", part,
+                             "type of parameter '" + paramName + "' must be one of " +
+                                 config::detail::join(kParameterTypes) + ", not " + shown_value(part));
                     ok = false;
                 }
                 else
                 {
-                    const std::string t = config::detail::to_string(tree().val(part));
+                    const std::string& t = part.string_value;
                     if (t == "integer")
                     {
                         def.type = ParamType::Integer;
@@ -241,43 +274,46 @@ bool Reader::parse_template_parameters(ryml::id_type node, std::vector<Parameter
                     }
                     else
                     {
-                        error("value", doc().line(part),
-                              "type of parameter '" + paramName + "' must be one of " + config::detail::join(kParameterTypes) +
-                                  ", not " + shown_value(part));
+                        error_at("value", part,
+                                 "type of parameter '" + paramName + "' must be one of " +
+                                     config::detail::join(kParameterTypes) + ", not " + shown_value(part));
                         ok = false;
                     }
                 }
             }
             else if (key == "default")
             {
-                defaultNode = part;
+                defaultNode = &part;
             }
             else if (key == "values")
             {
-                valuesNode = part;
+                valuesNode = &part;
             }
             else if (key == "description")
             {
-                if (!is_scalar(part) || is_null(part) ||
-                    (!tree().is_val_quoted(part) &&
-                     is_yaml12_non_string_literal(config::detail::to_string(tree().val(part)))))
+                if (has_contract_error_at(part))
                 {
-                    error("value", doc().line(part),
-                          "description of parameter '" + paramName + "' must be a text, not " + shown_value(part) +
-                              (!is_scalar(part) || is_null(part)
-                                   ? ""
-                                   : ": put numbers, booleans, and null in quotes (\"" +
-                                         config::detail::to_string(tree().val(part)) + "\")"));
+                    ok = false;
+                    continue;
+                }
+                if (!part.is_string())
+                {
+                    const bool scalarNonNull = !part.is_null() && !part.is_sequence() && !part.is_mapping();
+                    error_at("value", part,
+                             "description of parameter '" + paramName + "' must be a text, not " + shown_value(part) +
+                                 (scalarNonNull ? ": put numbers, booleans, and null in quotes (\"" +
+                                                      (part.raw.empty() ? text_of(part) : part.raw) + "\")"
+                                                : ""));
                     ok = false;
                 }
                 else
                 {
-                    def.description = config::detail::to_string(tree().val(part));
+                    def.description = part.string_value;
                 }
             }
             else
             {
-                unknown_key(part, key, "parameter '" + paramName + "': ", kParameterDefKeys);
+                unknown_key(partEntry, "parameter '" + paramName + "': ", kParameterDefKeys);
                 ok = false;
             }
         }
@@ -292,40 +328,60 @@ bool Reader::parse_template_parameters(ryml::id_type node, std::vector<Parameter
             continue;
         }
         bool valuesOk = true;
-        if (valuesNode != ryml::NONE)
+        if (valuesNode != nullptr)
         {
-            if (!tree().is_seq(valuesNode) || !tree().has_children(valuesNode))
+            if (!valuesNode->is_sequence() || valuesNode->sequence_items.empty())
             {
-                error("value", doc().line(valuesNode),
-                      "values of parameter '" + paramName + "' must be a non-empty list, not " +
-                          (tree().is_seq(valuesNode) ? std::string("an empty list") : shown_value(valuesNode)));
+                error_at("value", *valuesNode,
+                         "values of parameter '" + paramName + "' must be a non-empty list, not " +
+                             (valuesNode->is_sequence() ? std::string("an empty list") : shown_value(*valuesNode)));
                 valuesOk = false;
                 ok = false;
             }
             else
             {
-                for (auto item = tree().first_child(valuesNode); item != ryml::NONE; item = tree().next_sibling(item))
+                for (const auto& itemPtr : valuesNode->sequence_items)
                 {
-                    const std::size_t itemLine = doc().line(item);
-                    if (!is_scalar(item) || is_null(item))
+                    const YamlNode& item = *itemPtr;
+                    const std::size_t itemLine = item.location.line;
+                    if (has_contract_error_at(item))
                     {
-                        error("value", itemLine,
-                              "each item in values of parameter '" + paramName + "' must be a scalar, not " + shown_value(item));
                         valuesOk = false;
                         ok = false;
                         continue;
                     }
-                    const std::string text = config::detail::to_string(tree().val(item));
-                    if (text.find("${") != std::string::npos)
+                    if (item.is_null() || item.is_sequence() || item.is_mapping())
                     {
-                        error("scenario-param", itemLine,
-                              "values of parameter '" + paramName + "' cannot use another parameter (${...}): write the value out");
+                        error_at("value", item,
+                                 "each item in values of parameter '" + paramName + "' must be a scalar, not " +
+                                     shown_value(item));
                         valuesOk = false;
                         ok = false;
                         continue;
                     }
-                    config::ParamValue pv{paramName, text, tree().is_val_quoted(item), config::ParamSource::TemplateDefault, itemLine, false};
-                    if (!validate_and_report_param(pv, def.type, itemLine, "item in values of parameter '" + paramName + "'"))
+                    if (item.is_string() && item.string_value.find("${") != std::string::npos)
+                    {
+                        error_at("scenario-param", item,
+                                 "values of parameter '" + paramName +
+                                     "' cannot use another parameter (${...}): write the value out");
+                        valuesOk = false;
+                        ok = false;
+                        continue;
+                    }
+                    config::ParamValue pv;
+                    std::string errCode;
+                    std::string errMsg;
+                    if (!config::detail::param_value_from_yaml(item, paramName, config::ParamSource::TemplateDefault,
+                                                               itemLine, /*forbid_param_refs=*/false, pv, errCode,
+                                                               errMsg, "values of parameter "))
+                    {
+                        error_at(std::move(errCode), item, std::move(errMsg));
+                        valuesOk = false;
+                        ok = false;
+                        continue;
+                    }
+                    if (!validate_and_report_param(pv, def.type, itemLine,
+                                                   "item in values of parameter '" + paramName + "'"))
                     {
                         valuesOk = false;
                         ok = false;
@@ -335,46 +391,55 @@ bool Reader::parse_template_parameters(ryml::id_type node, std::vector<Parameter
                 }
             }
         }
-        if (defaultNode != ryml::NONE)
+        if (defaultNode != nullptr)
         {
-            const std::size_t defLine = doc().line(defaultNode);
-            if (!is_scalar(defaultNode) || is_null(defaultNode))
+            const std::size_t defLine = defaultNode->location.line;
+            if (has_contract_error_at(*defaultNode))
             {
-                error("value", defLine,
-                      "default of parameter '" + paramName + "' must be a scalar, not " + shown_value(defaultNode));
+                ok = false;
+            }
+            else if (defaultNode->is_null() || defaultNode->is_sequence() || defaultNode->is_mapping())
+            {
+                error_at("value", *defaultNode,
+                         "default of parameter '" + paramName + "' must be a scalar, not " + shown_value(*defaultNode));
+                ok = false;
+            }
+            else if (defaultNode->is_string() && defaultNode->string_value.find("${") != std::string::npos)
+            {
+                error_at("scenario-param", *defaultNode,
+                         "default of parameter '" + paramName +
+                             "' cannot use another parameter (${...}): write the value out");
                 ok = false;
             }
             else
             {
-                const std::string text = config::detail::to_string(tree().val(defaultNode));
-                if (text.find("${") != std::string::npos)
+                config::ParamValue pv;
+                std::string errCode;
+                std::string errMsg;
+                if (!config::detail::param_value_from_yaml(*defaultNode, paramName, config::ParamSource::TemplateDefault,
+                                                           defLine, /*forbid_param_refs=*/false, pv, errCode, errMsg,
+                                                           "default of parameter "))
                 {
-                    error("scenario-param", defLine,
-                          "default of parameter '" + paramName + "' cannot use another parameter (${...}): write the value out");
+                    error_at(std::move(errCode), *defaultNode, std::move(errMsg));
+                    ok = false;
+                }
+                else if (!validate_and_report_param(pv, def.type, defLine, "default of parameter '" + paramName + "'"))
+                {
+                    ok = false;
+                }
+                else if (valuesOk && !def.allowed_values.empty() &&
+                         std::none_of(def.allowed_values.begin(), def.allowed_values.end(),
+                                      [&](const config::ParamValue& allowed) {
+                                          return param_values_equal(def.type, pv, allowed);
+                                      }))
+                {
+                    error_at("scenario-param", *defaultNode,
+                             "default of parameter '" + paramName + "' is not one of its allowed values");
                     ok = false;
                 }
                 else
                 {
-                    config::ParamValue pv{paramName, text, tree().is_val_quoted(defaultNode),
-                                          config::ParamSource::TemplateDefault, defLine, false};
-                    if (!validate_and_report_param(pv, def.type, defLine, "default of parameter '" + paramName + "'"))
-                    {
-                        ok = false;
-                    }
-                    else if (valuesOk && !def.allowed_values.empty() &&
-                             std::none_of(def.allowed_values.begin(), def.allowed_values.end(),
-                                          [&](const config::ParamValue& allowed) {
-                                              return param_values_equal(def.type, pv, allowed);
-                                          }))
-                    {
-                        error("scenario-param", defLine,
-                              "default of parameter '" + paramName + "' is not one of its allowed values");
-                        ok = false;
-                    }
-                    else
-                    {
-                        def.default_value = std::move(pv);
-                    }
+                    def.default_value = std::move(pv);
                 }
             }
         }
@@ -395,7 +460,8 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
         }
         if (!it->second.valid)
         {
-            const std::string summary = it->second.invalid_summary.empty() ? std::string("is invalid") : it->second.invalid_summary;
+            const std::string summary =
+                it->second.invalid_summary.empty() ? std::string("is invalid") : it->second.invalid_summary;
             error("scenario-template-file", call_line, "template '" + normalized_rel + "' " + summary);
             return nullptr;
         }
@@ -441,45 +507,9 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
         }
     });
     const std::size_t loadFindingsStart = findings_.size();
-    if (bytes->substr(0, 2) == "\xFF\xFE" || bytes->substr(0, 2) == "\xFE\xFF" ||
-        bytes->find('\0') != std::string::npos)
+    if (!parse_contract_document(*bytes, template_input_format(normalized_rel), /*is_template=*/true, tpl.doc,
+                                 findings_, tpl.shown_file, scopes_.active_templates))
     {
-        add_at(config::Severity::Error, "encoding", tpl.shown_file, 0,
-               "the file is not UTF-8 text (it looks like UTF-16, or has NUL bytes): save it as UTF-8", "", "",
-               format_call_stack_text(scopes_.active_templates), scopes_.active_templates);
-        tpl.invalid_summary = summarize_template_error(findings_, loadFindingsStart);
-        return nullptr;
-    }
-    try
-    {
-        tpl.doc = std::make_unique<config::detail::YamlDocument>(*bytes);
-    }
-    catch (const config::detail::YamlSyntaxError& e)
-    {
-        std::string detail = e.context();
-        const std::string stack = format_call_stack_text(scopes_.active_templates);
-        if (!stack.empty())
-        {
-            if (!detail.empty())
-            {
-                detail += '\n';
-            }
-            detail += stack;
-        }
-        add_at(config::Severity::Error, "syntax", tpl.shown_file, e.line(),
-               "syntax error: " + e.message() +
-                   (e.context().find("${") != std::string::npos
-                        ? ": inside { ... } or [ ... ], write a parameter in quotes (\"${name}\")"
-                        : ""),
-               "", "", std::move(detail), scopes_.active_templates);
-        tpl.invalid_summary = summarize_template_error(findings_, loadFindingsStart);
-        return nullptr;
-    }
-    if (tpl.doc->empty())
-    {
-        add_at(config::Severity::Error, "not-a-template", tpl.shown_file, 0,
-               "the template file is empty: write vehicle_sil_scenario_template: 1 and steps", "", "",
-               format_call_stack_text(scopes_.active_templates), scopes_.active_templates);
         tpl.invalid_summary = summarize_template_error(findings_, loadFindingsStart);
         return nullptr;
     }
@@ -488,120 +518,137 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
     scopes_.frames.push_back(EvalScope{tpl.doc.get(), tpl.shown_file, tpl.dir_rel});
     ScopeGuard popValidationScope([this]() { scopes_.frames.pop_back(); });
 
-    const ryml::id_type root = doc().root();
-    if (root == ryml::NONE || !tree().is_map(root))
+    const YamlNode* root = doc().root();
+    if (root == nullptr || !root->is_mapping())
     {
-        error("not-a-template", root == ryml::NONE ? 0 : doc().line(root),
-              "the file is not a scenario template: it must be a mapping with vehicle_sil_scenario_template: 1 and steps");
-        tpl.invalid_summary = summarize_template_error(findings_, findingsBefore);
-        return nullptr;
-    }
-    std::vector<std::size_t> refs;
-    find_references(root, refs);
-    if (!refs.empty())
-    {
-        for (const std::size_t line : refs)
+        if (root != nullptr)
         {
-            error("unsupported-yaml", line,
-                  "anchors and aliases (&name, *name, <<) are not read: write the values out (a value that starts with * or & must be in quotes)");
+            error_at("not-a-template", *root,
+                     "the file is not a scenario template: it must be a mapping with vehicle_sil_scenario_template: " +
+                         std::to_string(kScenarioTemplateFormat) + " and steps");
+        }
+        else
+        {
+            error("not-a-template", 0,
+                  "the file is not a scenario template: it must be a mapping with vehicle_sil_scenario_template: " +
+                      std::to_string(kScenarioTemplateFormat) + " and steps");
         }
         tpl.invalid_summary = summarize_template_error(findings_, findingsBefore);
         return nullptr;
-    }
-    if (const ryml::id_type second = doc().second_document(); second != ryml::NONE)
-    {
-        error("unsupported-yaml", doc().line(second),
-              "a second document (after ---): a template file has one document; remove the others or put them in files of their own");
     }
 
-    bool hasVersion = false;
-    bool hasScenarioVersion = false;
-    ryml::id_type paramsNode = ryml::NONE;
-    ryml::id_type stepsNode = ryml::NONE;
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(root); child != ryml::NONE; child = tree().next_sibling(child))
+    // Check format version / runnable-scenario mismatch BEFORE emitting non-fatal field contract
+    // errors so a legacy v1 YAML template aborts cleanly with migration guidance.
+    const YamlMapEntry* versionEntry = root->find_entry("vehicle_sil_scenario_template");
+    const YamlMapEntry* scenarioEntry = root->find_entry("vehicle_sil_scenario");
+    if (scenarioEntry != nullptr && versionEntry == nullptr)
     {
-        const std::string key = config::detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, key, child))
+        error_at("not-a-template", *root,
+                 "this file is a runnable scenario (vehicle_sil_scenario), not a scenario template: put shared steps "
+                 "in a file with vehicle_sil_scenario_template: " +
+                     std::to_string(kScenarioTemplateFormat));
+        tpl.invalid_summary = summarize_template_error(findings_, findingsBefore);
+        return nullptr;
+    }
+    bool hasVersion = false;
+    if (versionEntry != nullptr)
+    {
+        hasVersion = true;
+        const YamlNode& verNode = *versionEntry->value;
+        if (const std::optional<std::int64_t> version = verNode.as_int64())
         {
-            continue;
-        }
-        if (key == "vehicle_sil_scenario_template")
-        {
-            hasVersion = true;
-            std::int64_t version = 0;
-            if (!plain_integer(child, version))
+            const bool accepted =
+                *version == kScenarioTemplateFormat || (doc().json_mode && *version == kLegacyJsonScenarioTemplateFormat);
+            if (!accepted)
             {
-                error("format-version", doc().line(child),
-                      "vehicle_sil_scenario_template must be the format version " +
-                          std::to_string(kScenarioTemplateFormat) + ", not " + shown_value(child) +
-                          ": write vehicle_sil_scenario_template: " + std::to_string(kScenarioTemplateFormat));
-            }
-            else if (version != kScenarioTemplateFormat)
-            {
-                findings_.erase(findings_.begin() + static_cast<std::ptrdiff_t>(findingsBefore), findings_.end());
-                error("format-version", doc().line(child),
-                      "vehicle_sil_scenario_template is " + std::to_string(version) +
-                          ", but this vehicle_sil_launch reads format " + std::to_string(kScenarioTemplateFormat) +
-                          " only: use the vehicle-sil that the file was written for");
+                if (!doc().json_mode && *version == kLegacyJsonScenarioTemplateFormat)
+                {
+                    error_at("format-version", verNode,
+                             "vehicle_sil_scenario_template is " + std::to_string(*version) +
+                                 ", but YAML scenario templates require format " +
+                                 std::to_string(kScenarioTemplateFormat) +
+                                 ": inspect with python3 tools/yaml_migrate_check.py before updating the format "
+                                 "version (legacy JSON format 1 remains supported for .json files)");
+                }
+                else
+                {
+                    error_at("format-version", verNode,
+                             "vehicle_sil_scenario_template is " + std::to_string(*version) +
+                                 ", but this vehicle_sil_launch reads format " +
+                                 std::to_string(kScenarioTemplateFormat) +
+                                 " only: use the vehicle-sil that the file was written for");
+                }
                 tpl.invalid_summary = summarize_template_error(findings_, findingsBefore);
                 return nullptr;
             }
         }
-        else if (key == "vehicle_sil_scenario")
+    }
+
+    emit_non_fatal_contract_errors(doc(), findings_, tpl.shown_file, scopes_.active_templates);
+
+    const YamlNode* paramsNode = nullptr;
+    const YamlNode* stepsNode = nullptr;
+    std::set<std::string> seen;
+    for (const YamlMapEntry& entry : root->mapping_entries)
+    {
+        const std::string& key = entry.key;
+        if (!seen.insert(key).second)
         {
-            hasScenarioVersion = true;
+            continue; // yaml-duplicate-key already emitted
+        }
+        const YamlNode& child = *entry.value;
+        if (key == "vehicle_sil_scenario_template")
+        {
+            if (!has_contract_error_at(child) && !child.as_int64())
+            {
+                error_at("format-version", child,
+                         "vehicle_sil_scenario_template must be the format version " +
+                             std::to_string(kScenarioTemplateFormat) + ", not " + shown_value(child) +
+                             ": write vehicle_sil_scenario_template: " + std::to_string(kScenarioTemplateFormat));
+            }
         }
         else if (key == "name")
         {
-            if (!is_scalar(child) || is_null(child))
+            if (!has_contract_error_at(child) && !child.is_string())
             {
-                error("value", doc().line(child),
-                      "name must be a text (what the template is about), not " + shown_value(child));
+                error_at("value", child,
+                         "name must be a text (what the template is about), not " + shown_value(child));
             }
         }
         else if (key == "parameters")
         {
-            paramsNode = child;
+            paramsNode = &child;
         }
         else if (key == "steps")
         {
-            stepsNode = child;
+            stepsNode = &child;
         }
         else
         {
-            unknown_key(child, key, "", kTemplateTopKeys);
+            unknown_key(entry, "", kTemplateTopKeys);
         }
     }
 
-    if (hasScenarioVersion && !hasVersion)
-    {
-        findings_.erase(findings_.begin() + static_cast<std::ptrdiff_t>(findingsBefore), findings_.end());
-        error("not-a-template", doc().line(root),
-              "this file is a runnable scenario (vehicle_sil_scenario: 1), not a scenario template: put shared steps in a file with vehicle_sil_scenario_template: 1");
-        tpl.invalid_summary = summarize_template_error(findings_, findingsBefore);
-        return nullptr;
-    }
     if (!hasVersion)
     {
         error("missing-key", 0,
-              "the template file has no vehicle_sil_scenario_template (the format version): add vehicle_sil_scenario_template: " +
+              "the template file has no vehicle_sil_scenario_template (the format version): add "
+              "vehicle_sil_scenario_template: " +
                   std::to_string(kScenarioTemplateFormat));
     }
-    if (paramsNode != ryml::NONE)
+    if (paramsNode != nullptr)
     {
-        parse_template_parameters(paramsNode, tpl.parameters);
+        parse_template_parameters(*paramsNode, tpl.parameters);
     }
-    if (stepsNode == ryml::NONE)
+    if (stepsNode == nullptr)
     {
-        error("missing-key", 0,
-              "the template file has no steps: add steps, a list of what to do in order");
+        error("missing-key", 0, "the template file has no steps: add steps, a list of what to do in order");
     }
-    else if (!tree().is_seq(stepsNode) || !tree().has_children(stepsNode))
+    else if (!stepsNode->is_sequence() || stepsNode->sequence_items.empty())
     {
-        error("value", doc().line(stepsNode),
-              "steps must be a list with at least one step (- set: ..., - expect: ...), not " +
-                  (tree().is_seq(stepsNode) ? std::string("an empty list") : shown_value(stepsNode)));
+        error_at("value", *stepsNode,
+                 "steps must be a list with at least one step (- set: ..., - expect: ...), not " +
+                     (stepsNode->is_sequence() ? std::string("an empty list") : shown_value(*stepsNode)));
     }
     else
     {
@@ -618,7 +665,7 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
     return tpl.valid ? &tpl : nullptr;
 }
 
-bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTemplate& tpl, std::size_t call_line,
+bool Reader::read_template_call_params(const YamlNode* params_node, const CachedTemplate& tpl, std::size_t call_line,
                                        std::vector<Known>& callee_params, std::vector<SourceParam>& frame_params)
 {
     bool ok = true;
@@ -629,12 +676,12 @@ bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTe
     };
     std::map<std::string, PassedArg> passed;
     std::set<std::string> mentioned;
-    if (params_node != ryml::NONE)
+    if (params_node != nullptr)
     {
-        if (!tree().is_map(params_node))
+        if (!params_node->is_mapping())
         {
-            error("value", doc().line(params_node),
-                  "params must be a mapping of parameter names to values, not " + shown_value(params_node));
+            error_at("value", *params_node,
+                     "params must be a mapping of parameter names to values, not " + shown_value(*params_node));
             return false;
         }
         std::vector<std::string> declaredNames;
@@ -643,21 +690,22 @@ bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTe
         {
             declaredNames.push_back(def.name);
         }
-        std::map<std::string, std::size_t> seen;
-        for (auto child = tree().first_child(params_node); child != ryml::NONE; child = tree().next_sibling(child))
+        std::set<std::string> seen;
+        for (const YamlMapEntry& entry : params_node->mapping_entries)
         {
-            const std::string argName = config::detail::to_string(tree().key(child));
-            const std::size_t line = doc().line(child);
-            if (!first_occurrence(seen, argName, child, "params: "))
+            const std::string& argName = entry.key;
+            const std::size_t line = entry.key_location.line;
+            if (!seen.insert(argName).second)
             {
                 ok = false;
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
             if (!config::is_param_name(argName))
             {
-                error("value", line,
-                      "params: '" + argName +
-                          "' cannot be a parameter's name: use letters, digits and _ (not a digit first), as a scenario writes it in ${...}");
+                error_at("value", entry,
+                         "params: '" + argName +
+                             "' cannot be a parameter's name: use letters, digits and _ (not a digit first), as a "
+                             "scenario writes it in ${...}");
                 ok = false;
                 continue;
             }
@@ -666,33 +714,40 @@ bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTe
             if (defIt == tpl.parameters.end())
             {
                 const std::string guess = config::detail::closest(argName, declaredNames);
-                error("scenario-param", line,
-                      "unknown template parameter '" + argName + "'" +
-                          (guess.empty() ? "" : " (did you mean '" + guess + "'?)") +
-                          (declaredNames.empty() ? ": the template declares no parameters"
-                                                 : ": its parameters are " + config::detail::join(declaredNames)));
+                error_at("scenario-param", entry,
+                         "unknown template parameter '" + argName + "'" +
+                             (guess.empty() ? "" : " (did you mean '" + guess + "'?)") +
+                             (declaredNames.empty() ? ": the template declares no parameters"
+                                                    : ": its parameters are " + config::detail::join(declaredNames)));
                 ok = false;
                 continue;
             }
             mentioned.insert(argName);
-            if (!is_scalar(child) || is_null(child))
+            const YamlNode& child = *entry.value;
+            if (has_contract_error_at(child))
             {
-                error("value", line,
-                      "params: " + argName + " must be one value (a number, true or false, or a text), not " + shown_value(child));
                 ok = false;
                 continue;
             }
-            const std::string rawText = config::detail::to_string(tree().val(child));
-            const bool rawQuoted = tree().is_val_quoted(child);
+            if (child.is_null() || child.is_sequence() || child.is_mapping())
+            {
+                error_at("value", child,
+                         "params: " + argName + " must be one value (a number, true or false, or a text), not " +
+                             shown_value(child));
+                ok = false;
+                continue;
+            }
+
             config::ParamValue val;
             val.name = argName;
             val.source = config::ParamSource::TemplateCall;
             val.line = line;
             std::optional<std::string> forwardedRoot;
 
-            std::string refName;
-            if (rawText.find("${") != std::string::npos)
+            if (child.is_string() && child.string_value.find("${") != std::string::npos)
             {
+                const std::string& rawText = child.string_value;
+                std::string refName;
                 if (is_whole_param_ref(rawText, refName))
                 {
                     const auto known = std::find_if(scope().params.begin(), scope().params.end(),
@@ -713,15 +768,18 @@ bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTe
                     {
                         record_template_param_constraint(*forwardedRoot, *defIt, line, true);
                     }
-                    val.text = known->value.text;
-                    val.quoted = known->value.quoted;
-                    val.from_cli = known->value.from_cli;
+                    // Forward the resolved typed value directly without re-parsing text as YAML.
+                    val = known->value;
+                    val.name = argName;
+                    val.source = config::ParamSource::TemplateCall;
+                    val.line = line;
                 }
                 else if (defIt->type != ParamType::String)
                 {
-                    error("scenario-param", line,
-                          "'" + rawText + "': parameter '" + argName + "' has type " + param_type_name(defIt->type) +
-                              ", so a parameter reference must be the whole value (${name}), not part of a text");
+                    error_at("scenario-param", child,
+                             "'" + rawText + "': parameter '" + argName + "' has type " +
+                                 param_type_name(defIt->type) +
+                                 ", so a parameter reference must be the whole value (${name}), not part of a text");
                     ok = false;
                     continue;
                 }
@@ -733,6 +791,7 @@ bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTe
                         ok = false;
                         continue;
                     }
+                    val.kind = config::ParamValueKind::String;
                     val.text = std::move(interpolated);
                     val.quoted = true;
                     val.from_cli = false;
@@ -740,9 +799,16 @@ bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTe
             }
             else
             {
-                val.text = rawText;
-                val.quoted = rawQuoted;
-                val.from_cli = false;
+                std::string errCode;
+                std::string errMsg;
+                if (!config::detail::param_value_from_yaml(child, argName, config::ParamSource::TemplateCall, line,
+                                                           /*forbid_param_refs=*/false, val, errCode, errMsg,
+                                                           "params: "))
+                {
+                    error_at(std::move(errCode), child, std::move(errMsg));
+                    ok = false;
+                    continue;
+                }
             }
 
             if (!validate_and_report_param(val, defIt->type, line, "parameter '" + argName + "'"))
@@ -762,9 +828,9 @@ bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTe
                 {
                     shownAllowed.push_back(allowed.quoted ? "\"" + allowed.text + "\"" : allowed.text);
                 }
-                error("scenario-param", line,
-                      "parameter '" + argName + "' must be one of " + config::detail::join(shownAllowed) + ", not " +
-                          (val.quoted ? "\"" + val.text + "\"" : val.text));
+                error_at("scenario-param", child,
+                         "parameter '" + argName + "' must be one of " + config::detail::join(shownAllowed) +
+                             ", not " + (val.quoted ? "\"" + val.text + "\"" : val.text));
                 ok = false;
                 continue;
             }
@@ -804,23 +870,30 @@ bool Reader::read_template_call_params(ryml::id_type params_node, const CachedTe
     return ok;
 }
 
-void Reader::read_template_step(const std::map<std::string, ryml::id_type>& nodes, const std::string& step_name,
+void Reader::read_template_step(const std::map<std::string, const YamlNode*>& nodes, const std::string& step_name,
                                 std::optional<InheritedTiming> inherited, bool valid_call_time, std::size_t step_line)
 {
-    const ryml::id_type tplNode = nodes.at("template");
-    const std::size_t tplLine = doc().line(tplNode);
-    if (!is_scalar(tplNode) || is_null(tplNode))
+    const YamlNode& tplNode = *nodes.at("template");
+    const std::size_t tplLine = tplNode.location.line;
+    if (has_contract_error_at(tplNode))
     {
-        error("value", tplLine, "template must be a template file path (templates/power_on.yaml), not " + shown_value(tplNode));
         scopes_.caller_template_params_incomplete = true;
         timeline_.end_known = false;
         return;
     }
-    const std::string rawPath = config::detail::to_string(tree().val(tplNode));
+    if (!tplNode.is_string())
+    {
+        error_at("value", tplNode,
+                 "template must be a template file path (templates/power_on.yaml), not " + shown_value(tplNode));
+        scopes_.caller_template_params_incomplete = true;
+        timeline_.end_known = false;
+        return;
+    }
+    const std::string& rawPath = tplNode.string_value;
     if (rawPath.find("${") != std::string::npos)
     {
-        error("scenario-param", tplLine,
-              "template path '" + rawPath + "' cannot use a parameter (${...}): write the template file path out");
+        error_at("scenario-param", tplNode,
+                 "template path '" + rawPath + "' cannot use a parameter (${...}): write the template file path out");
         scopes_.caller_template_params_incomplete = true;
         timeline_.end_known = false;
         return;
@@ -828,7 +901,7 @@ void Reader::read_template_step(const std::map<std::string, ryml::id_type>& node
     std::string normalizedRel;
     if (const auto wrong = resolve_scoped_path(scope().dir_rel, rawPath, normalizedRel, true))
     {
-        error("scenario-template-file", tplLine, "template '" + rawPath + "' " + *wrong);
+        error_at("scenario-template-file", tplNode, "template '" + rawPath + "' " + *wrong);
         scopes_.caller_template_params_incomplete = true;
         timeline_.end_known = false;
         return;
@@ -851,17 +924,17 @@ void Reader::read_template_step(const std::map<std::string, ryml::id_type>& node
             chain += " -> ";
         }
         chain += loc_text(scope().file, step_line) + " (" + shown_path_for(normalizedRel) + ")";
-        error("scenario-template-cycle", tplLine,
-              "template call forms a cycle: " + chain + ": remove the recursive template call");
+        error_at("scenario-template-cycle", tplNode,
+                 "template call forms a cycle: " + chain + ": remove the recursive template call");
         scopes_.caller_template_params_incomplete = true;
         timeline_.end_known = false;
         return;
     }
     if (scopes_.active_templates.size() >= kMaxTemplateDepth)
     {
-        error("scenario-template-depth", tplLine,
-              "template nesting exceeds the maximum depth of " + std::to_string(kMaxTemplateDepth) +
-                  ": flatten nested template calls");
+        error_at("scenario-template-depth", tplNode,
+                 "template nesting exceeds the maximum depth of " + std::to_string(kMaxTemplateDepth) +
+                     ": flatten nested template calls");
         scopes_.caller_template_params_incomplete = true;
         timeline_.end_known = false;
         return;
@@ -880,7 +953,7 @@ void Reader::read_template_step(const std::map<std::string, ryml::id_type>& node
         return;
     }
 
-    const ryml::id_type paramsNode = nodes.count("params") > 0 ? nodes.at("params") : ryml::NONE;
+    const YamlNode* paramsNode = nodes.count("params") > 0 ? nodes.at("params") : nullptr;
     std::vector<Known> calleeParams;
     std::vector<SourceParam> frameParams;
     if (!read_template_call_params(paramsNode, *tpl, step_line, calleeParams, frameParams))
@@ -911,13 +984,13 @@ void Reader::read_template_step(const std::map<std::string, ryml::id_type>& node
         scopes_.active_templates.pop_back();
     });
 
-    if (!resolve_step_params(tpl->steps_node))
+    if (!resolve_step_params(*tpl->steps_node))
     {
         timeline_.end_known = false;
         return;
     }
     bool aborted = false;
-    read_steps(tpl->steps_node, inherited, &aborted);
+    read_steps(*tpl->steps_node, inherited, &aborted);
     if (aborted)
     {
         timeline_.end_known = false;
@@ -940,9 +1013,9 @@ void Reader::record_template_param_constraint(const std::string& root_name, cons
         [this, line](std::string msg) { error("scenario-param", line, std::move(msg)); });
 }
 
-void Reader::record_direct_param_usage(ryml::id_type node, ParamType usage_type)
+void Reader::record_direct_param_usage(const YamlNode& node, ParamType usage_type)
 {
-    const auto it = scope().substituted.find(node);
+    const auto it = scope().substituted.find(&node);
     if (it == scope().substituted.end())
     {
         return;
@@ -952,21 +1025,22 @@ void Reader::record_direct_param_usage(ryml::id_type node, ParamType usage_type)
     {
         return;
     }
-    const std::size_t line = doc().line(node);
+    const std::size_t line = node.location.line;
     param_constraints_.record_direct_usage(
         *k.root_param, usage_type, loc_text(current_file(), line),
         [this, line](std::string msg) { error("scenario-param", line, std::move(msg)); });
 }
 
-void Reader::walk_steps_ast(ryml::id_type steps_node, const StepAstVisitor& visitor)
+void Reader::walk_steps_ast(const YamlNode& steps_node, const StepAstVisitor& visitor)
 {
-    if (steps_node == ryml::NONE || !tree().is_seq(steps_node))
+    if (!steps_node.is_sequence())
     {
         return;
     }
-    for (auto step = tree().first_child(steps_node); step != ryml::NONE; step = tree().next_sibling(step))
+    for (const auto& stepPtr : steps_node.sequence_items)
     {
-        if (!tree().is_map(step))
+        const YamlNode& step = *stepPtr;
+        if (!step.is_mapping())
         {
             if (visitor.on_non_map_step)
             {
@@ -974,77 +1048,82 @@ void Reader::walk_steps_ast(ryml::id_type steps_node, const StepAstVisitor& visi
             }
             continue;
         }
-        ryml::id_type templateNode = ryml::NONE;
-        ryml::id_type paramsNode = ryml::NONE;
-        for (auto field = tree().first_child(step); field != ryml::NONE; field = tree().next_sibling(field))
+        const YamlNode* templateNode = nullptr;
+        const YamlNode* paramsNode = nullptr;
+        for (const YamlMapEntry& fieldEntry : step.mapping_entries)
         {
-            const std::string fieldKey = tree().has_key(field) ? config::detail::to_string(tree().key(field)) : std::string{};
+            const std::string& fieldKey = fieldEntry.key;
+            const YamlNode& field = *fieldEntry.value;
             if (fieldKey == "template")
             {
-                if (visitor.on_key_node)
+                if (visitor.on_key_entry)
                 {
-                    visitor.on_key_node(field);
+                    visitor.on_key_entry(fieldEntry);
                 }
-                templateNode = field;
+                templateNode = &field;
             }
             else if (fieldKey == "params")
             {
-                if (visitor.on_key_node)
+                if (visitor.on_key_entry)
                 {
-                    visitor.on_key_node(field);
+                    visitor.on_key_entry(fieldEntry);
                 }
-                paramsNode = field;
+                paramsNode = &field;
             }
-            else if (fieldKey == "name" && is_scalar(field))
+            else if (fieldKey == "name" && field.is_string())
             {
                 if (visitor.on_value_node)
                 {
                     visitor.on_value_node(field, /*allow_interpolation=*/true);
                 }
             }
-            else if (fieldKey == "wave" && tree().is_map(field))
+            else if (fieldKey == "wave" && field.is_mapping())
             {
-                if (!visitor.on_key_node && !visitor.on_value_node)
+                if (!visitor.on_key_entry && !visitor.on_value_node)
                 {
                     continue;
                 }
-                if (visitor.on_key_node)
+                if (visitor.on_key_entry)
                 {
-                    visitor.on_key_node(field);
+                    visitor.on_key_entry(fieldEntry);
                 }
-                for (auto varNode = tree().first_child(field); varNode != ryml::NONE; varNode = tree().next_sibling(varNode))
+                for (const YamlMapEntry& varEntry : field.mapping_entries)
                 {
-                    if (!tree().is_map(varNode))
+                    const YamlNode& varNode = *varEntry.value;
+                    if (!varNode.is_mapping())
                     {
+                        if (visitor.on_key_entry)
+                        {
+                            visitor.on_key_entry(varEntry);
+                        }
                         if (visitor.on_value_node)
                         {
                             visitor.on_value_node(varNode, /*allow_interpolation=*/false);
                         }
                         continue;
                     }
-                    if (visitor.on_key_node)
+                    if (visitor.on_key_entry)
                     {
-                        visitor.on_key_node(varNode);
+                        visitor.on_key_entry(varEntry);
                     }
-                    for (auto part = tree().first_child(varNode); part != ryml::NONE; part = tree().next_sibling(part))
+                    for (const YamlMapEntry& partEntry : varNode.mapping_entries)
                     {
-                        const std::string partKey =
-                            tree().has_key(part) ? config::detail::to_string(tree().key(part)) : std::string{};
-                        if (partKey == "points" && tree().is_map(part))
+                        const YamlNode& part = *partEntry.value;
+                        if (partEntry.key == "points" && part.is_mapping())
                         {
-                            if (visitor.on_key_node)
+                            if (visitor.on_key_entry)
                             {
-                                visitor.on_key_node(part);
+                                visitor.on_key_entry(partEntry);
                             }
-                            for (auto pf = tree().first_child(part); pf != ryml::NONE; pf = tree().next_sibling(pf))
+                            for (const YamlMapEntry& pfEntry : part.mapping_entries)
                             {
-                                const std::string pfKey =
-                                    tree().has_key(pf) ? config::detail::to_string(tree().key(pf)) : std::string{};
+                                const YamlNode& pf = *pfEntry.value;
                                 const bool interp =
-                                    (pfKey == "file" || pfKey == "value" || pfKey == "time") && is_scalar(pf);
-                                if (interp && visitor.on_key_node)
+                                    (pfEntry.key == "file" || pfEntry.key == "value" || pfEntry.key == "time") &&
+                                    pf.is_string();
+                                if (visitor.on_key_entry)
                                 {
-                                    visitor.on_key_node(pf);
+                                    visitor.on_key_entry(pfEntry);
                                 }
                                 if (visitor.on_value_node)
                                 {
@@ -1052,35 +1131,57 @@ void Reader::walk_steps_ast(ryml::id_type steps_node, const StepAstVisitor& visi
                                 }
                             }
                         }
-                        else if (visitor.on_value_node)
+                        else
                         {
-                            visitor.on_value_node(part, /*allow_interpolation=*/false);
+                            if (visitor.on_key_entry)
+                            {
+                                visitor.on_key_entry(partEntry);
+                            }
+                            if (visitor.on_value_node)
+                            {
+                                visitor.on_value_node(part, /*allow_interpolation=*/false);
+                            }
                         }
                     }
                 }
             }
-            else if ((fieldKey == "expect" || fieldKey == "wait_until") && tree().is_map(field))
+            else if ((fieldKey == "expect" || fieldKey == "wait_until") && field.is_mapping())
             {
-                if (visitor.on_key_node || visitor.on_variable_ref_node || visitor.on_value_node)
+                if (visitor.on_key_entry)
+                {
+                    visitor.on_key_entry(fieldEntry);
+                }
+                if (visitor.on_key_entry || visitor.on_variable_ref_entry || visitor.on_value_node)
                 {
                     walk_condition_param_nodes(
-                        field, visitor.on_key_node, visitor.on_variable_ref_node,
+                        field, visitor.on_key_entry, visitor.on_variable_ref_entry,
                         visitor.on_value_node
-                            ? std::function<void(ryml::id_type)>(
-                                  [&](ryml::id_type valNode) { visitor.on_value_node(valNode, false); })
-                            : std::function<void(ryml::id_type)>{});
+                            ? std::function<void(const YamlNode&)>(
+                                  [&](const YamlNode& valNode) { visitor.on_value_node(valNode, false); })
+                            : std::function<void(const YamlNode&)>{});
                 }
             }
-            else if (fieldKey == "expect_can" && tree().is_map(field))
+            else if (fieldKey == "expect_can" && field.is_mapping())
             {
+                if (visitor.on_key_entry)
+                {
+                    visitor.on_key_entry(fieldEntry);
+                }
                 walk_expect_can_ast(field, visitor);
             }
-            else if (visitor.on_value_node)
+            else
             {
-                visitor.on_value_node(field, /*allow_interpolation=*/false);
+                if (visitor.on_key_entry)
+                {
+                    visitor.on_key_entry(fieldEntry);
+                }
+                if (visitor.on_value_node)
+                {
+                    visitor.on_value_node(field, /*allow_interpolation=*/false);
+                }
             }
         }
-        if (templateNode != ryml::NONE && visitor.on_template_call)
+        if (templateNode != nullptr && visitor.on_template_call)
         {
             visitor.on_template_call(step, templateNode, paramsNode);
         }
@@ -1104,14 +1205,14 @@ const CachedTemplate* Reader::try_load_template_quiet(const std::string& normali
     return tpl;
 }
 
-void Reader::visit_silent_template_call(ryml::id_type step_node, ryml::id_type template_node, ryml::id_type params_node,
-                                        const TemplateCallScanHooks& hooks)
+void Reader::visit_silent_template_call(const YamlNode& step_node, const YamlNode* template_node,
+                                        const YamlNode* params_node, const TemplateCallScanHooks& hooks)
 {
-    if (template_node == ryml::NONE || !is_scalar(template_node) || is_null(template_node))
+    if (template_node == nullptr || !template_node->is_string())
     {
         return;
     }
-    const std::string rawPath = config::detail::to_string(tree().val(template_node));
+    const std::string& rawPath = template_node->string_value;
     if (rawPath.find("${") != std::string::npos)
     {
         return;
@@ -1127,18 +1228,18 @@ void Reader::visit_silent_template_call(ryml::id_type step_node, ryml::id_type t
     {
         return;
     }
-    const CachedTemplate* tpl = try_load_template_quiet(normalizedRel, doc().line(template_node));
+    const CachedTemplate* tpl = try_load_template_quiet(normalizedRel, template_node->location.line);
     if (tpl == nullptr)
     {
         return;
     }
     std::vector<Known> calleeParams;
     std::set<std::string> passedNames;
-    if (params_node != ryml::NONE && tree().is_map(params_node))
+    if (params_node != nullptr && params_node->is_mapping())
     {
-        for (auto child = tree().first_child(params_node); child != ryml::NONE; child = tree().next_sibling(child))
+        for (const YamlMapEntry& entry : params_node->mapping_entries)
         {
-            const std::string argName = config::detail::to_string(tree().key(child));
+            const std::string& argName = entry.key;
             const auto defIt = std::find_if(tpl->parameters.begin(), tpl->parameters.end(),
                                             [&](const ParameterDef& d) { return d.name == argName; });
             if (defIt == tpl->parameters.end())
@@ -1146,14 +1247,16 @@ void Reader::visit_silent_template_call(ryml::id_type step_node, ryml::id_type t
                 continue;
             }
             passedNames.insert(argName);
-            if (!is_scalar(child) || is_null(child))
+            const YamlNode& child = *entry.value;
+            if (child.is_null() || child.is_sequence() || child.is_mapping())
             {
                 continue;
             }
-            const std::string rawText = config::detail::to_string(tree().val(child));
             std::optional<std::string> forwardedRoot;
-            if (rawText.find("${") != std::string::npos)
+            config::ParamValue pv;
+            if (child.is_string() && child.string_value.find("${") != std::string::npos)
             {
+                const std::string& rawText = child.string_value;
                 std::string refName;
                 if (is_whole_param_ref(rawText, refName))
                 {
@@ -1166,25 +1269,49 @@ void Reader::visit_silent_template_call(ryml::id_type step_node, ryml::id_type t
                             known->used = true;
                         }
                         forwardedRoot = known->root_param;
+                        pv = known->value;
+                        pv.name = argName;
+                        pv.source = config::ParamSource::TemplateCall;
+                        pv.line = entry.key_location.line;
                     }
                     else if (hooks.mark_root_used_and_missing && scopes_.is_root())
                     {
                         add_missing_param(refName);
                         forwardedRoot = refName;
+                        pv = config::ParamValue{argName, rawText, child.is_quoted(), config::ParamSource::TemplateCall,
+                                                entry.key_location.line, false};
+                    }
+                    else
+                    {
+                        pv = config::ParamValue{argName, rawText, child.is_quoted(), config::ParamSource::TemplateCall,
+                                                entry.key_location.line, false};
                     }
                     if (forwardedRoot && hooks.on_forwarded_param)
                     {
                         hooks.on_forwarded_param(*defIt, child, *forwardedRoot);
                     }
                 }
-                else if (defIt->type == ParamType::String && hooks.on_interpolated_string_arg)
+                else
                 {
-                    hooks.on_interpolated_string_arg(rawText);
+                    if (defIt->type == ParamType::String && hooks.on_interpolated_string_arg)
+                    {
+                        hooks.on_interpolated_string_arg(rawText);
+                    }
+                    pv = config::ParamValue{argName, rawText, true, config::ParamSource::TemplateCall,
+                                            entry.key_location.line, false, config::ParamValueKind::String};
                 }
             }
-            calleeParams.push_back(Known{config::ParamValue{argName, rawText, tree().is_val_quoted(child),
-                                                            config::ParamSource::TemplateCall, doc().line(child), false},
-                                         true, false, std::move(forwardedRoot)});
+            else
+            {
+                std::string errCode;
+                std::string errMsg;
+                if (!config::detail::param_value_from_yaml(child, argName, config::ParamSource::TemplateCall,
+                                                           entry.key_location.line, false, pv, errCode, errMsg))
+                {
+                    continue;
+                }
+            }
+            calleeParams.push_back(Known{std::move(pv), true, false, std::move(forwardedRoot)});
         }
     }
     for (const ParameterDef& def : tpl->parameters)
@@ -1203,7 +1330,7 @@ void Reader::visit_silent_template_call(ryml::id_type step_node, ryml::id_type t
     }
     SourceFrame frame;
     frame.file = scope().file;
-    frame.line = doc().line(step_node);
+    frame.line = step_node.location.line;
     scopes_.active_templates.push_back(std::move(frame));
     scopes_.active_rel_paths.push_back(normalizedRel);
     EvalScope calleeScope;
@@ -1217,16 +1344,16 @@ void Reader::visit_silent_template_call(ryml::id_type step_node, ryml::id_type t
         scopes_.active_rel_paths.pop_back();
         scopes_.active_templates.pop_back();
     });
-    if (hooks.on_enter_callee)
+    if (hooks.on_enter_callee && tpl->steps_node != nullptr)
     {
-        hooks.on_enter_callee(tpl->steps_node);
+        hooks.on_enter_callee(*tpl->steps_node);
     }
 }
 
-void Reader::collect_cli_string_params(ryml::id_type steps_node)
+void Reader::collect_cli_string_params(const YamlNode* steps_node)
 {
     param_constraints_.clear_cli_string_params();
-    if (steps_node == ryml::NONE)
+    if (steps_node == nullptr)
     {
         return;
     }
@@ -1238,7 +1365,7 @@ void Reader::collect_cli_string_params(ryml::id_type steps_node)
     }
     std::set<std::string> hasString;
     std::set<std::string> hasNonString;
-    scan_cli_string_bindings(steps_node, hasString, hasNonString);
+    scan_cli_string_bindings(*steps_node, hasString, hasNonString);
     std::set<std::string> cliStringParams;
     for (const std::string& name : hasString)
     {
@@ -1250,14 +1377,14 @@ void Reader::collect_cli_string_params(ryml::id_type steps_node)
     param_constraints_.set_cli_string_params(std::move(cliStringParams));
 }
 
-void Reader::scan_cli_string_bindings(ryml::id_type steps_node, std::set<std::string>& has_string,
+void Reader::scan_cli_string_bindings(const YamlNode& steps_node, std::set<std::string>& has_string,
                                       std::set<std::string>& has_non_string)
 {
     StepAstVisitor visitor;
-    visitor.on_template_call = [&](ryml::id_type stepNode, ryml::id_type templateNode, ryml::id_type paramsNode) {
+    visitor.on_template_call = [&](const YamlNode& stepNode, const YamlNode* templateNode, const YamlNode* paramsNode) {
         TemplateCallScanHooks hooks;
         hooks.mark_root_used_and_missing = false;
-        hooks.on_forwarded_param = [&](const ParameterDef& def, ryml::id_type, const std::string& forwardedRoot) {
+        hooks.on_forwarded_param = [&](const ParameterDef& def, const YamlNode&, const std::string& forwardedRoot) {
             if (def.type == ParamType::String)
             {
                 has_string.insert(forwardedRoot);
@@ -1267,7 +1394,7 @@ void Reader::scan_cli_string_bindings(ryml::id_type steps_node, std::set<std::st
                 has_non_string.insert(forwardedRoot);
             }
         };
-        hooks.on_enter_callee = [&](ryml::id_type calleeSteps) {
+        hooks.on_enter_callee = [&](const YamlNode& calleeSteps) {
             scan_cli_string_bindings(calleeSteps, has_string, has_non_string);
         };
         visit_silent_template_call(stepNode, templateNode, paramsNode, hooks);
@@ -1275,9 +1402,9 @@ void Reader::scan_cli_string_bindings(ryml::id_type steps_node, std::set<std::st
     walk_steps_ast(steps_node, visitor);
 }
 
-bool Reader::is_cli_string_param(ryml::id_type node) const
+bool Reader::is_cli_string_param(const YamlNode& node) const
 {
-    const auto it = scope().substituted.find(node);
+    const auto it = scope().substituted.find(&node);
     if (it == scope().substituted.end())
     {
         return false;
@@ -1324,52 +1451,61 @@ void Reader::scan_interpolated_text_refs(const std::string& text)
     }
 }
 
-void Reader::scan_scalar_param_refs(ryml::id_type node, bool allow_interpolation)
+void Reader::scan_scalar_param_refs(const YamlNode& node, bool allow_interpolation)
 {
-    if (is_scalar(node))
+    if (node.is_mapping())
     {
-        if (is_null(node))
+        for (const YamlMapEntry& entry : node.mapping_entries)
         {
-            return;
-        }
-        const std::string text = config::detail::to_string(tree().val(node));
-        if (text.find("${") == std::string::npos)
-        {
-            return;
-        }
-        if (allow_interpolation)
-        {
-            scan_interpolated_text_refs(text);
-        }
-        else
-        {
-            std::string name;
-            if (is_whole_param_ref(text, name))
-            {
-                note_param_ref_metadata(name);
-            }
+            scan_scalar_param_refs(*entry.value, allow_interpolation);
         }
         return;
     }
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    if (node.is_sequence())
     {
-        scan_scalar_param_refs(child, allow_interpolation);
+        for (const auto& item : node.sequence_items)
+        {
+            scan_scalar_param_refs(*item, allow_interpolation);
+        }
+        return;
+    }
+    if (!node.is_string())
+    {
+        return;
+    }
+    const std::string& text = node.string_value;
+    if (text.find("${") == std::string::npos)
+    {
+        return;
+    }
+    if (allow_interpolation)
+    {
+        scan_interpolated_text_refs(text);
+    }
+    else
+    {
+        std::string name;
+        if (is_whole_param_ref(text, name))
+        {
+            note_param_ref_metadata(name);
+        }
     }
 }
 
-void Reader::scan_steps_metadata(ryml::id_type steps_node)
+void Reader::scan_steps_metadata(const YamlNode& steps_node)
 {
     StepAstVisitor visitor;
-    visitor.on_non_map_step = [this](ryml::id_type step) { scan_scalar_param_refs(step, false); };
-    visitor.on_value_node = [this](ryml::id_type node, bool allowInterpolation) {
+    visitor.on_non_map_step = [this](const YamlNode& step) { scan_scalar_param_refs(step, false); };
+    visitor.on_value_node = [this](const YamlNode& node, bool allowInterpolation) {
         scan_scalar_param_refs(node, allowInterpolation);
     };
-    visitor.on_template_call = [this](ryml::id_type stepNode, ryml::id_type templateNode, ryml::id_type paramsNode) {
+    visitor.on_template_call = [this](const YamlNode& stepNode, const YamlNode* templateNode,
+                                      const YamlNode* paramsNode) {
         TemplateCallScanHooks hooks;
         hooks.mark_root_used_and_missing = true;
-        hooks.on_forwarded_param = [this](const ParameterDef& def, ryml::id_type argNode,
+        hooks.on_forwarded_param = [this](const ParameterDef& def, const YamlNode& argNode,
                                           const std::string& forwardedRoot) {
-            record_template_param_constraint(forwardedRoot, def, doc().line(argNode), false);
+            record_template_param_constraint(forwardedRoot, def, argNode.location.line, false);
         };
         hooks.on_interpolated_string_arg = [this](const std::string& rawText) { scan_interpolated_text_refs(rawText); };
         hooks.on_missing_required = [this](const ParameterDef& def) {
@@ -1378,21 +1514,21 @@ void Reader::scan_steps_metadata(ryml::id_type steps_node)
                 add_missing_param(def.name);
             }
         };
-        hooks.on_enter_callee = [this](ryml::id_type calleeSteps) { scan_steps_metadata(calleeSteps); };
+        hooks.on_enter_callee = [this](const YamlNode& calleeSteps) { scan_steps_metadata(calleeSteps); };
         visit_silent_template_call(stepNode, templateNode, paramsNode, hooks);
     };
     walk_steps_ast(steps_node, visitor);
 }
 
-void Reader::scan_metadata_only(ryml::id_type inputs_node, ryml::id_type steps_node)
+void Reader::scan_metadata_only(const YamlNode* inputs_node, const YamlNode* steps_node)
 {
-    if (inputs_node != ryml::NONE)
+    if (inputs_node != nullptr)
     {
-        scan_scalar_param_refs(inputs_node, false);
+        scan_scalar_param_refs(*inputs_node, false);
     }
-    if (steps_node != ryml::NONE)
+    if (steps_node != nullptr)
     {
-        scan_steps_metadata(steps_node);
+        scan_steps_metadata(*steps_node);
     }
 }
 

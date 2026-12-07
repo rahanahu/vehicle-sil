@@ -17,7 +17,7 @@ namespace vehicle_sil::scenario::reader {
 
 namespace {
 
-/// Exposes YamlReader's static scalar parsers without duplicating them or holding a YAML tree.
+/// Exposes YamlReader's static scalar parsers for unresolved CLI --param text.
 struct ScalarParsers : private config::detail::YamlReader
 {
 public:
@@ -26,6 +26,66 @@ public:
     using YamlReader::read_integer;
     using YamlReader::read_number;
 };
+
+std::optional<double> exact_real_value(const config::ParamValue& pv)
+{
+    switch (pv.kind)
+    {
+    case config::ParamValueKind::Real:
+        return std::isfinite(pv.real_value) ? std::optional<double>{pv.real_value} : std::nullopt;
+    case config::ParamValueKind::Int:
+        return pv.int_is_unsigned ? static_cast<double>(pv.uint_value) : static_cast<double>(pv.int_value);
+    case config::ParamValueKind::Bool:
+    case config::ParamValueKind::String:
+    case config::ParamValueKind::Null:
+        return std::nullopt;
+    case config::ParamValueKind::Unresolved:
+        break;
+    }
+    if (pv.quoted)
+    {
+        return std::nullopt;
+    }
+    double d = 0.0;
+    if (ScalarParsers::read_number(pv.text, d))
+    {
+        return d;
+    }
+    if (const auto parsed = config::detail::parse_int64(pv.text))
+    {
+        return static_cast<double>(*parsed);
+    }
+    return std::nullopt;
+}
+
+std::optional<bool> exact_bool_value(const config::ParamValue& pv)
+{
+    switch (pv.kind)
+    {
+    case config::ParamValueKind::Bool:
+        return pv.bool_value;
+    case config::ParamValueKind::Int:
+    case config::ParamValueKind::Real:
+    case config::ParamValueKind::String:
+    case config::ParamValueKind::Null:
+        return std::nullopt;
+    case config::ParamValueKind::Unresolved:
+        break;
+    }
+    if (pv.quoted)
+    {
+        return std::nullopt;
+    }
+    if (pv.text == "true")
+    {
+        return true;
+    }
+    if (pv.text == "false")
+    {
+        return false;
+    }
+    return std::nullopt;
+}
 
 } // namespace
 
@@ -168,6 +228,18 @@ std::optional<ParamType> join_param_types(ParamType a, ParamType b) noexcept
 
 std::optional<std::int64_t> exact_int64_value(const config::ParamValue& pv)
 {
+    switch (pv.kind)
+    {
+    case config::ParamValueKind::Int:
+        return pv.int_is_unsigned ? std::nullopt : std::optional<std::int64_t>{pv.int_value};
+    case config::ParamValueKind::Real:
+    case config::ParamValueKind::Bool:
+    case config::ParamValueKind::String:
+    case config::ParamValueKind::Null:
+        return std::nullopt;
+    case config::ParamValueKind::Unresolved:
+        break;
+    }
     if (pv.quoted)
     {
         return std::nullopt;
@@ -176,18 +248,7 @@ std::optional<std::int64_t> exact_int64_value(const config::ParamValue& pv)
     {
         return parsed;
     }
-    double d = 0;
-    if (!ScalarParsers::read_number(pv.text, d) || !std::isfinite(d) || std::trunc(d) != d)
-    {
-        return std::nullopt;
-    }
-    constexpr double kMinI64 = static_cast<double>(std::numeric_limits<std::int64_t>::min());
-    constexpr double kUpperBound = -kMinI64; // +2^63, exact in IEEE-754 double
-    if (d < kMinI64 || d >= kUpperBound)
-    {
-        return std::nullopt;
-    }
-    return static_cast<std::int64_t>(d);
+    return std::nullopt;
 }
 
 bool value_fits_type_quiet(const config::ParamValue& pv, ParamType type)
@@ -195,13 +256,18 @@ bool value_fits_type_quiet(const config::ParamValue& pv, ParamType type)
     switch (type)
     {
     case ParamType::Integer: return exact_int64_value(pv).has_value();
-    case ParamType::Number:
-    {
-        double d = 0;
-        return !pv.quoted && ScalarParsers::read_number(pv.text, d);
-    }
-    case ParamType::Boolean: return !pv.quoted && (pv.text == "true" || pv.text == "false");
-    case ParamType::String: return pv.quoted || pv.from_cli || !is_yaml12_non_string_literal(pv.text);
+    case ParamType::Number: return exact_real_value(pv).has_value();
+    case ParamType::Boolean: return exact_bool_value(pv).has_value();
+    case ParamType::String:
+        if (pv.kind == config::ParamValueKind::String)
+        {
+            return true;
+        }
+        if (pv.kind != config::ParamValueKind::Unresolved)
+        {
+            return false;
+        }
+        return pv.quoted || pv.from_cli || !is_yaml12_non_string_literal(pv.text);
     }
     return false;
 }
@@ -210,11 +276,28 @@ std::optional<config::ParamValue> normalize_param_for_type(config::ParamValue pv
 {
     if (type == ParamType::Integer)
     {
-        const auto iv = exact_int64_value(pv);
+        std::optional<std::int64_t> iv = exact_int64_value(pv);
+        if (!iv)
+        {
+            // When narrowing an already-validated `type: number` values list against `type: integer`,
+            // mathematically whole finite doubles (e.g. 16.0, 1e1) narrow to canonical decimal ints.
+            if (const auto dv = exact_real_value(pv); dv && std::isfinite(*dv) && std::trunc(*dv) == *dv)
+            {
+                constexpr double kMinI64 = static_cast<double>(std::numeric_limits<std::int64_t>::min());
+                constexpr double kUpperBound = -kMinI64; // +2^63, exact in IEEE-754 double
+                if (*dv >= kMinI64 && *dv < kUpperBound)
+                {
+                    iv = static_cast<std::int64_t>(*dv);
+                }
+            }
+        }
         if (!iv)
         {
             return std::nullopt;
         }
+        pv.kind = config::ParamValueKind::Int;
+        pv.int_value = *iv;
+        pv.int_is_unsigned = false;
         std::int64_t plain = 0;
         const bool isPlainDecimal = ScalarParsers::read_integer(pv.text, plain);
         if (!isPlainDecimal && (force_decimal || ScalarParsers::read_hex(pv.text).kind != ScalarParsers::Hex::Kind::Read))
@@ -226,6 +309,14 @@ std::optional<config::ParamValue> normalize_param_for_type(config::ParamValue pv
     if (!value_fits_type_quiet(pv, type))
     {
         return std::nullopt;
+    }
+    if (type == ParamType::Boolean)
+    {
+        const auto bv = exact_bool_value(pv);
+        pv.kind = config::ParamValueKind::Bool;
+        pv.bool_value = *bv;
+        pv.text = *bv ? "true" : "false";
+        pv.quoted = false;
     }
     return pv;
 }
@@ -242,11 +333,16 @@ bool param_values_equal(ParamType type, const config::ParamValue& a, const confi
     }
     case ParamType::Number:
     {
-        double da = 0;
-        double db = 0;
-        return ScalarParsers::read_number(a.text, da) && ScalarParsers::read_number(b.text, db) && da == db;
+        const auto da = exact_real_value(a);
+        const auto db = exact_real_value(b);
+        return da && db && *da == *db;
     }
     case ParamType::Boolean:
+    {
+        const auto ba = exact_bool_value(a);
+        const auto bb = exact_bool_value(b);
+        return ba && bb && *ba == *bb;
+    }
     case ParamType::String: return a.text == b.text;
     }
     return false;
@@ -260,10 +356,11 @@ bool validate_param_value(config::ParamValue& val, ParamType type, std::string_v
     {
     case ParamType::Integer:
     {
-        std::int64_t i = 0;
-        const ScalarParsers::Hex hex = val.quoted ? ScalarParsers::Hex{} : ScalarParsers::read_hex(val.text);
-        if (!val.quoted && (ScalarParsers::read_integer(val.text, i) || hex.kind == ScalarParsers::Hex::Kind::Read))
+        if (const auto iv = exact_int64_value(val))
         {
+            val.kind = config::ParamValueKind::Int;
+            val.int_value = *iv;
+            val.int_is_unsigned = false;
             val.from_cli = false;
             return true;
         }
@@ -272,41 +369,61 @@ bool validate_param_value(config::ParamValue& val, ParamType type, std::string_v
         {
             hint = ": write the integer without quotes";
         }
-        else if (hex.kind == ScalarParsers::Hex::Kind::Negative)
-        {
-            hint = ": write a negative number in decimal (-" + std::to_string(hex.magnitude) + ")";
-        }
-        else if (hex.kind == ScalarParsers::Hex::Kind::TooLarge)
+        else if (val.kind == config::ParamValueKind::Int && val.int_is_unsigned)
         {
             hint = ": it is more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)";
+        }
+        else if (val.kind == config::ParamValueKind::Unresolved)
+        {
+            const ScalarParsers::Hex hex = ScalarParsers::read_hex(val.text);
+            if (hex.kind == ScalarParsers::Hex::Kind::Negative)
+            {
+                hint = ": write a negative number in decimal (-" + std::to_string(hex.magnitude) + ")";
+            }
+            else if (hex.kind == ScalarParsers::Hex::Kind::TooLarge)
+            {
+                hint = ": it is more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)";
+            }
         }
         error_message = labelText + " must be a whole number (type: integer), not " + shown + hint;
         return false;
     }
     case ParamType::Number:
     {
-        double d = 0;
-        if (!val.quoted && ScalarParsers::read_number(val.text, d))
+        if (const auto dv = exact_real_value(val))
         {
+            if (val.kind == config::ParamValueKind::Unresolved)
+            {
+                if (const auto iv = exact_int64_value(val))
+                {
+                    val.kind = config::ParamValueKind::Int;
+                    val.int_value = *iv;
+                    val.int_is_unsigned = false;
+                }
+                else
+                {
+                    val.kind = config::ParamValueKind::Real;
+                    val.real_value = *dv;
+                }
+            }
             val.from_cli = false;
             return true;
         }
-        const ScalarParsers::Hex hex = val.quoted ? ScalarParsers::Hex{} : ScalarParsers::read_hex(val.text);
         std::string hint;
         if (val.quoted)
         {
             hint = ": write the number without quotes";
         }
-        else if (hex.kind == ScalarParsers::Hex::Kind::Read)
-        {
-            hint = ": hexadecimal (0x...) is for type: integer only; write " + std::to_string(hex.magnitude);
-        }
         error_message = labelText + " must be a number (type: number), not " + shown + hint;
         return false;
     }
     case ParamType::Boolean:
-        if (!val.quoted && (val.text == "true" || val.text == "false"))
+        if (const auto bv = exact_bool_value(val))
         {
+            val.kind = config::ParamValueKind::Bool;
+            val.bool_value = *bv;
+            val.text = *bv ? "true" : "false";
+            val.quoted = false;
             val.from_cli = false;
             return true;
         }
@@ -314,8 +431,15 @@ bool validate_param_value(config::ParamValue& val, ParamType type, std::string_v
                         (val.quoted ? ": write true or false without quotes" : "");
         return false;
     case ParamType::String:
-        if (val.quoted || val.from_cli || !is_yaml12_non_string_literal(val.text))
+        if (val.kind == config::ParamValueKind::String)
         {
+            val.from_cli = false;
+            return true;
+        }
+        if (val.kind == config::ParamValueKind::Unresolved &&
+            (val.quoted || val.from_cli || !is_yaml12_non_string_literal(val.text)))
+        {
+            val.kind = config::ParamValueKind::String;
             if (val.from_cli)
             {
                 val.quoted = true;

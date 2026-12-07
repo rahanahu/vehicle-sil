@@ -462,6 +462,9 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             context.params = fallback_params;
             context.params.insert(context.params.end(), req.params.begin(), req.params.end());
             context.scenario_file = file_label;
+            context.input_format =
+                req.scenario.empty() ? config::ConfigInputFormat::Yaml
+                                     : config::config_input_format_for_path(process::path_from_utf8(req.scenario));
             context.read_file = files_in_directory(files_dir);
             context.read_template = files_in_directory(files_dir, "the template file");
             context.read_codec = files_in_directory(files_dir, "the codec file");

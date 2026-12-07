@@ -33,7 +33,7 @@ from .launcher import STEP_MS_MAX
 from .paths import ConfigRoot
 from .project import load_project, validate_directory_chain
 
-FORMAT = 1  # vehicle_sil_scenario
+FORMAT = 2  # vehicle_sil_scenario
 MAX_WRITES = 2000  # values kept per run; later ones are counted in `omitted`
 MAX_OPEN = 512  # writes waiting for their result; the oldest are given up beyond it
 

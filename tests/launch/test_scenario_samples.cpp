@@ -36,7 +36,7 @@ using namespace vehicle_sil::runner;
 using vehicle_sil::config::test::check_text;
 using vehicle_sil::config::test::lines;
 
-const std::string kHead = "vehicle_sil_scenario: 1\nsteps:\n";
+const std::string kHead = "vehicle_sil_scenario: 2\nsteps:\n";
 
 std::vector<control::VariableInfo> variables()
 {
@@ -124,18 +124,18 @@ TEST_CASE(scenario_samples_is_every_step_unless_the_file_says_as_sent)
 {
     const Checked check = checked(kTakes, kTakes);
     const std::string steps = "steps:\n  - set: { Body.level: 1 }\n";
-    CHECK(read(check, "vehicle_sil_scenario: 1\n" + steps).samples == ScenarioSamples::EveryStep);
-    CHECK(read(check, "vehicle_sil_scenario: 1\nsamples: every_step\n" + steps).samples == ScenarioSamples::EveryStep);
-    CHECK(read(check, "vehicle_sil_scenario: 1\nsamples: as_sent\n" + steps).samples == ScenarioSamples::AsSent);
+    CHECK(read(check, "vehicle_sil_scenario: 2\n" + steps).samples == ScenarioSamples::EveryStep);
+    CHECK(read(check, "vehicle_sil_scenario: 2\nsamples: every_step\n" + steps).samples == ScenarioSamples::EveryStep);
+    CHECK(read(check, "vehicle_sil_scenario: 2\nsamples: as_sent\n" + steps).samples == ScenarioSamples::AsSent);
     CHECK(std::string(scenario_samples_name(ScenarioSamples::EveryStep)) == "every_step");
     CHECK(std::string(scenario_samples_name(ScenarioSamples::AsSent)) == "as_sent");
     // Another word, or no word, is an error that names the two.
     const std::string wrong = "samples must be every_step or as_sent, not ";
     const std::string how = ": every_step (the default) makes the ECUs whose values the scenario reads send them after every step of "
                             "theirs; as_sent takes the values as often as each ECU sends them\n";
-    check_text(lines(read_scenario("vehicle_sil_scenario: 1\nsamples: often\n" + steps, scenario_catalog(check)).findings),
+    check_text(lines(read_scenario("vehicle_sil_scenario: 2\nsamples: often\n" + steps, scenario_catalog(check)).findings),
                "E 2 value: " + wrong + "'often'" + how);
-    check_text(lines(read_scenario("vehicle_sil_scenario: 1\nsamples: [as_sent]\n" + steps, scenario_catalog(check)).findings),
+    check_text(lines(read_scenario("vehicle_sil_scenario: 2\nsamples: [as_sent]\n" + steps, scenario_catalog(check)).findings),
                "E 2 value: " + wrong + "a list" + how);
 }
 
@@ -203,7 +203,7 @@ TEST_CASE(the_run_asks_the_ecus_a_scenario_reads_for_a_sample_in_every_step)
         // Only those it reads; a scenario that takes the samples as sent asks no one.
         CHECK(flags(sample_every_step_participants(check, read(check, kHead + "  - set: { Body.level: 1 }\n  - expect: { Door.speed: 0 }\n"))) == "01");
         CHECK(flags(sample_every_step_participants(check, read(check, kHead + "  - set: { Body.level: 1 }\n"))) == "00");
-        CHECK(flags(sample_every_step_participants(check, read(check, "vehicle_sil_scenario: 1\nsamples: as_sent\nsteps:\n  - expect: { Body.speed: 0, Door.speed: 0 }\n"))) == "00");
+        CHECK(flags(sample_every_step_participants(check, read(check, "vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n  - expect: { Body.speed: 0, Door.speed: 0 }\n"))) == "00");
         check_text(lines(scenario_samples_findings(check, read(check, reads_both), "0.2.0")), "");
     }
     // An executable that does not say that it takes the argument is not given it.
@@ -259,7 +259,7 @@ TEST_CASE(the_check_warns_of_an_ecu_that_a_scenario_reads_and_that_cannot_be_ask
     }
 
     // samples: as_sent: no warning, and a note that says what the scenario then does not see.
-    const std::string as_sent = "vehicle_sil_scenario: 1\nsamples: as_sent\nsteps:\n";
+    const std::string as_sent = "vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n";
     check_text(lines(scenario_samples_findings(old, read(old, as_sent + "  - set: { Door.level: 1 }\n  - expect: { Body.speed: 0 }\n"), "0.2.0")),
                "N 0 scenario-samples-as-sent: samples: as_sent: the scenario judges with the values as often as each ECU sends them "
                "(its sample_period), not after every step of the ECU. A condition does not see what a variable does between two "
@@ -554,7 +554,7 @@ TEST_CASE(extra_recorded_participants_use_best_effort_sampling_without_triggerin
         CHECK(planWithTl.members.at(0).sample_every_step);
         CHECK(planWithTl.members.at(1).sample_every_step);
         // Under samples: as_sent, Door does NOT get --sample-every-step.
-        const Scenario asSent = read(both, "vehicle_sil_scenario: 1\nsamples: as_sent\nsteps:\n  - expect: { Body.speed: 0 }\n");
+        const Scenario asSent = read(both, "vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n  - expect: { Body.speed: 0 }\n");
         CHECK(flags(sample_every_step_participants(both, asSent, extra)) == "00");
     }
 

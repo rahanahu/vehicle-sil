@@ -1586,14 +1586,14 @@ TEST_CASE(timeline_json_records_real_expanded_template_provenance)
     fs::remove_all(dir);
     fs::create_directories(dir / "templates");
     std::ofstream(dir / "templates" / "ramp.yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "parameters:\n"
         << "  to_val: { type: integer }\n"
         << "steps:\n"
         << "  - name: ramp level\n"
         << "    ramp: { Body.level: { to: \"${to_val}\", over_ms: 20 } }\n";
     const std::string scenarioText =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - name: call ramp\n"
         "    template: templates/ramp.yaml\n"
@@ -1644,7 +1644,7 @@ TEST_CASE(timeline_json_records_nested_template_fail_grid_skipped_and_case)
     fs::remove_all(dir);
     fs::create_directories(dir / "templates");
     std::ofstream(dir / "templates" / "inner.yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "parameters:\n"
         << "  lvl: { type: integer }\n"
         << "steps:\n"
@@ -1657,7 +1657,7 @@ TEST_CASE(timeline_json_records_nested_template_fail_grid_skipped_and_case)
         << "  - at_ms: 10\n"
         << "    expect: { Body.level: { ge: 0 } }\n";
     std::ofstream(dir / "templates" / "outer.yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "parameters:\n"
         << "  target_lvl: { type: integer }\n"
         << "steps:\n"
@@ -1665,7 +1665,7 @@ TEST_CASE(timeline_json_records_nested_template_fail_grid_skipped_and_case)
         << "    template: inner.yaml\n"
         << "    params: { lvl: \"${target_lvl}\" }\n";
     const std::string scenarioText =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "params: { target_lvl: 50 }\n"
         "cases:\n"
         "  c_grid: { params: { target_lvl: 99 } }\n"
@@ -1719,7 +1719,7 @@ TEST_CASE(timeline_json_records_template_dither_cancel_and_nested_every_step_ser
     fs::remove_all(dir);
     fs::create_directories(dir / "templates");
     std::ofstream(dir / "templates" / "cancel_inner.yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "steps:\n"
         << "  - name: turn off dither\n"
         << "    after_ms: 20\n"
@@ -1728,13 +1728,13 @@ TEST_CASE(timeline_json_records_template_dither_cancel_and_nested_every_step_ser
         << "    after_ms: 10\n"
         << "    expect: { Body.body.speed: { ge: 0 } }\n";
     std::ofstream(dir / "templates" / "cancel_outer.yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "steps:\n"
         << "  - name: invoke inner\n"
         << "    template: cancel_inner.yaml\n";
 
     const std::string scenarioText =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "samples: every_step\n"
         "inputs:\n"
         "  Body.level: { dither: { triangle: { amplitude: 2, period_ms: 80 } } }\n"
@@ -1793,7 +1793,7 @@ TEST_CASE(timeline_json_records_variable_to_variable_watches_and_failures)
     // RHS has `"watched": true` and a `"sampled"` series (plus `"written"` when driven),
     // and the timeline is independent of controller tick and delivery policy.
     const std::string text =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "inputs:\n"
         "  Door.level: { dither: { triangle: { amplitude: 2, period_ms: 40 } } }\n"
         "steps:\n"
@@ -1825,7 +1825,7 @@ TEST_CASE(timeline_json_records_variable_to_variable_watches_and_failures)
 
     // 2. During unseen RHS in timeline JSON: LHS has actual value & sample_ms, while compared[] has null value & sample_ms.
     const std::string unseenRhs =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "samples: as_sent\n"
         "steps:\n"
         "  - at_ms: 20\n"
@@ -1843,7 +1843,7 @@ TEST_CASE(timeline_json_records_variable_to_variable_watches_and_failures)
 
     // 3. Non-finite RHS in timeline JSON: both value and sample_ms are null in compared[], matching the "null with value" contract.
     const std::string rhsNan =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - at_ms: 0\n"
         "    expect: { Body.ratio: { ne: { variable: Door.ratio } } }\n";
@@ -1860,7 +1860,7 @@ TEST_CASE(timeline_extra_recorded_signals_preserve_verdict_and_emit_recorded_fla
 {
     // Scenario only uses Body (writes Body.level, watches Body.body.speed). Door is NOT in the scenario at all!
     const std::string text =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - set: { Body.level: 10 }\n"
         "  - at_ms: 20\n"
@@ -1975,7 +1975,7 @@ TEST_CASE(written_only_participant_with_faster_step_does_not_shift_recorded_to_m
     // Adding --record Door.body.speed enables 1 ms sampling on Door; recorded_to_ms and step results must
     // stay identical (recorded_to_ms == 40, not shifted to 49).
     const std::string text =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - at_ms: 0\n"
         "    set: { Door.level: 5, Body.level: 10 }\n"
@@ -2028,7 +2028,7 @@ TEST_CASE(write_only_incomplete_scenario_preserves_recorded_to_ms_and_extra_samp
     // cut short by stop_at = 50 ms must keep recorded_to_ms from observed samples (not drop to 0 ms)
     // both without --record and with --record, preserving all recorded samples up to stop time.
     const std::string text =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - at_ms: 0\n"
         "    set: { Body.level: 10 }\n"
@@ -2099,7 +2099,7 @@ TEST_CASE(failing_tail_records_post_failure_samples_without_writes_or_dithers)
     //    and dither writes stop after p_fail!
     {
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "inputs:\n"
             "  Body.level: { dither: { square: { amplitude: 2, period_ms: 40 } } }\n"
             "steps:\n"
@@ -2169,7 +2169,7 @@ TEST_CASE(failing_tail_records_post_failure_samples_without_writes_or_dithers)
 
         // Tick & delivery-policy independence for post-failure tail samples (no dither so writes don't depend on tick):
         const std::string plainWait =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - set: { Body.level: 30 }\n"
             "  - wait_until: { Body.body.speed: { ge: 290 } }\n"
@@ -2209,7 +2209,7 @@ TEST_CASE(failing_tail_records_post_failure_samples_without_writes_or_dithers)
     // 2. expect, hold_for_ms, and expect-beside-ramp failures all enter FailingTail and stop motions/writes!
     {
         const std::string expectText =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - set: { Body.level: 10 }\n"
             "  - at_ms: 20\n"
@@ -2230,7 +2230,7 @@ TEST_CASE(failing_tail_records_post_failure_samples_without_writes_or_dithers)
     }
     {
         const std::string holdText =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - set: { Body.level: 10 }\n"
             "  - at_ms: 0\n"
@@ -2249,7 +2249,7 @@ TEST_CASE(failing_tail_records_post_failure_samples_without_writes_or_dithers)
     }
     {
         const std::string rampBesideText =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - at_ms: 0\n"
             "    ramp: { Body.level: { from: 0, to: 100, over_ms: 100 } }\n"
@@ -2339,7 +2339,7 @@ TEST_CASE(failing_tail_handles_early_termination_and_p_fail_past_tail_end)
     const std::vector<RecordedVariable> extra = extraCheck.variables;
 
     const std::string failAt20 =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - set: { Body.level: 30 }\n"
         "  - at_ms: 20\n"
@@ -2446,7 +2446,7 @@ TEST_CASE(failing_tail_handles_early_termination_and_p_fail_past_tail_end)
     //    record_after_fail = 15ms -> tail_end = 25ms < p_fail = 30ms -> finishes immediately on tick(30ms)
     //    with recorded_to_ms == 25 and samples 0, 10, 20ms captured for both watched and extra signals!
     {
-        const Scenario s10 = read("vehicle_sil_scenario: 1\n"
+        const Scenario s10 = read("vehicle_sil_scenario: 2\n"
                                   "steps:\n"
                                   "  - set: { Body.level: 30 }\n"
                                   "  - at_ms: 10\n"
@@ -2489,7 +2489,7 @@ TEST_CASE(failing_tail_defers_future_ecu_step_writes_across_pending_failure)
     // during FailingTail!
     const auto desc = catalog(5ms, 10ms);
     {
-        const Scenario s = read("vehicle_sil_scenario: 1\n"
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
                                 "steps:\n"
                                 "  - at_ms: 0\n"
                                 "    set: { Door.level: 0 }\n"
@@ -2521,7 +2521,7 @@ TEST_CASE(failing_tail_defers_future_ecu_step_writes_across_pending_failure)
     // Door (step 10ms -> applied 110ms): Door's strictly-future write (110ms > over_at 105ms)
     // must still be deferred and never applied during FailingTail!
     {
-        const Scenario s = read("vehicle_sil_scenario: 1\n"
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
                                 "steps:\n"
                                 "  - at_ms: 0\n"
                                 "    set: { Body.level: 0, Door.level: 0 }\n"
@@ -2553,7 +2553,7 @@ TEST_CASE(timeline_lines_canonical_order_and_tick_invariance_with_mixed_ecu_step
     // - Within-step ramp: Step 4 at 55ms moves Body (due_at=60ms) then Door (due_at=56ms)
     // lines[] must keep canonical (from, dither, step, part) order regardless of controller tick!
     const auto desc = catalog(10ms, 4ms);
-    const Scenario s = read("vehicle_sil_scenario: 1\n"
+    const Scenario s = read("vehicle_sil_scenario: 2\n"
                             "steps:\n"
                             "  - at_ms: 35\n"
                             "    set: { Body.level: 10 }\n"
@@ -2615,7 +2615,7 @@ TEST_CASE(timeline_marks_not_applied_from_when_abandoned_write_has_at_le_over_at
     // step 10ms > over_at 5ms). Even though Door's point has at == over_at == 5ms, its applied
     // step (10ms) is strictly after over_at (5ms), so not_applied_from must be 0, not null!
     const auto desc = catalog(4ms, 10ms);
-    const Scenario s = read("vehicle_sil_scenario: 1\n"
+    const Scenario s = read("vehicle_sil_scenario: 2\n"
                             "steps:\n"
                             "  - at_ms: 5\n"
                             "    set: { Body.level: 10 }\n"
@@ -3018,7 +3018,7 @@ TEST_CASE(timeline_json_records_nested_template_failed_line_and_finding_call_sta
     fs::remove_all(dir);
     fs::create_directories(dir / "templates");
     std::ofstream(dir / "templates" / "inner.yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "parameters:\n"
         << "  min_speed: { type: integer }\n"
         << "steps:\n"
@@ -3028,7 +3028,7 @@ TEST_CASE(timeline_json_records_nested_template_failed_line_and_finding_call_sta
         << "      Body.level: 5\n"
         << "      Body.body.speed: { ge: \"${min_speed}\" }\n";
     std::ofstream(dir / "templates" / "outer (stage 1).yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "parameters:\n"
         << "  target: { type: integer }\n"
         << "steps:\n"
@@ -3036,7 +3036,7 @@ TEST_CASE(timeline_json_records_nested_template_failed_line_and_finding_call_sta
         << "    template: inner.yaml\n"
         << "    params: { min_speed: \"${target}\" }\n";
     const std::string scenText =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - set: { Body.level: 5 }\n"
         "  - name: call outer\n"
@@ -3816,7 +3816,7 @@ TEST_CASE(timeline_emits_authoritative_scenario_failed_at_ms)
     {
         const ScenarioCatalog cat = catalog();
         const Scenario s = read(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "end_ms: 80\n"
             "inputs:\n"
             "  Body.level: { dither: { square: { amplitude: 5, period_ms: 80, phase_deg: 180 } } }\n"

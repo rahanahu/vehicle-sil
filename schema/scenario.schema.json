@@ -1,18 +1,19 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "vehicle-sil scenario (vehicle_sil_launch run --scenario), format 1",
-  "description": "Steps that write the ECUs' inputs and check their outputs at given virtual times. This schema finds unknown keys, missing keys and values of the wrong form while you write. It cannot see the ECUs: whether a variable exists, may be written, and takes the value is what `vehicle_sil_launch check <configuration> --scenario <file>` says, and so is everything else this schema leaves open (a key written twice, the order of the times, whether a ${parameter} has a value, the variants in only). The manual is docs/scenario.md of vehicle-sil.",
+  "title": "vehicle-sil scenario (vehicle_sil_launch run --scenario), format 2",
+  "description": "Steps that write the ECUs' inputs and check their outputs at given virtual times. This schema finds unknown keys, missing keys and values of the wrong form while you write. It cannot see the ECUs: whether a variable exists, may be written, and takes the value is what `vehicle_sil_launch check <configuration> --scenario <file>` says, and so is everything else this schema leaves open (a key written twice, forbidden YAML 1.2 Core number spellings such as 010/0b/0o/1_000/0X1F, integer-valued reals on integer fields, the order of the times, whether a ${parameter} has a value, the variants in only). The manual is docs/scenario.md of vehicle-sil.",
   "$comment": "A new kind of step is one definition (step_<kind>, with the keys that go with it and the two keys of the time) and one line in the oneOf of definitions.step.",
   "type": "object",
   "additionalProperties": false,
   "required": ["vehicle_sil_scenario", "steps"],
   "properties": {
     "vehicle_sil_scenario": {
-      "const": 1,
-      "description": "The format version. Always 1."
+      "type": "integer",
+      "const": 2,
+      "description": "The format version. Always 2 for YAML scenarios."
     },
     "name": {
-      "type": ["string", "number", "boolean"],
+      "type": "string",
       "description": "What the scenario is about. Shown in the output.",
       "examples": ["throttle step"]
     },
@@ -25,7 +26,7 @@
     "only": {
       "type": "array",
       "minItems": 1,
-      "items": { "type": ["string", "number", "boolean"], "minLength": 1 },
+      "items": { "type": "string", "minLength": 1 },
       "description": "The variants (of the configuration) this scenario is for. Without it, the scenario is for every variant.",
       "examples": [["small", "medium"]]
     },
@@ -164,7 +165,7 @@
       ]
     },
     "step_name": {
-      "type": ["string", "number", "boolean"],
+      "type": "string",
       "minLength": 1,
       "pattern": "^(?=.*\\S)[^\\x00-\\x1f\\x7f]+$(?!\\n)",
       "description": "A name for this step, shown in run output and failure messages. Supports ${name} parameter references."
@@ -544,18 +545,18 @@
       "description": "Points from a CSV file: its first line names the columns, and each line below it is a point (a time and the values). Read with the same rules as points written in the scenario.",
       "properties": {
         "file": {
-          "type": ["string", "number"],
+          "type": "string",
           "minLength": 1,
           "pattern": "^(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!.*//)(?!.*/$)(?!(.*/)?\\.\\.(/|$))",
           "description": "The CSV file, from the directory of the scenario file, with / between directories: not an absolute path, and without .. (a scenario reads only files in its own directory and below it)."
         },
         "value": {
-          "type": ["string", "number"],
+          "type": "string",
           "minLength": 1,
           "description": "The name of the column of the values, as the file's first line names it."
         },
         "time": {
-          "type": ["string", "number"],
+          "type": "string",
           "minLength": 1,
           "description": "The name of the column of the times. Without it, the first column."
         },
@@ -726,26 +727,23 @@
           "description": "Name of a J1939 message defined in a codec attached to the network. Required when expect is present. Supports ${name} parameter references."
         },
         "pgn": {
-          "description": "J1939 Parameter Group Number (0 to 0x3FFFF, decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "description": "J1939 Parameter Group Number (0 to 0x3FFFF, decimal or lowercase 0x hexadecimal). Supports ${name} parameter references.",
           "anyOf": [
             { "type": "integer", "minimum": 0, "maximum": 262143 },
-            { "$ref": "#/definitions/hexadecimal" },
             { "$ref": "#/definitions/parameter" }
           ]
         },
         "sa": {
-          "description": "Optional J1939 Source Address filter (0 to 0xFF, decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "description": "Optional J1939 Source Address filter (0 to 0xFF, decimal or lowercase 0x hexadecimal). Supports ${name} parameter references.",
           "anyOf": [
             { "type": "integer", "minimum": 0, "maximum": 255 },
-            { "$ref": "#/definitions/hexadecimal" },
             { "$ref": "#/definitions/parameter" }
           ]
         },
         "da": {
-          "description": "Optional J1939 Destination Address filter (0 to 0xFF, decimal or 0x hexadecimal; PDU1 PGNs only). Supports ${name} parameter references.",
+          "description": "Optional J1939 Destination Address filter (0 to 0xFF, decimal or lowercase 0x hexadecimal; PDU1 PGNs only). Supports ${name} parameter references.",
           "anyOf": [
             { "type": "integer", "minimum": 0, "maximum": 255 },
-            { "$ref": "#/definitions/hexadecimal" },
             { "$ref": "#/definitions/parameter" }
           ]
         }
@@ -773,10 +771,9 @@
           "description": "Name of a Raw CAN message defined in a codec attached to the network. Required when expect is present. Supports ${name} parameter references."
         },
         "id": {
-          "description": "Raw CAN identifier (0 to 0x7FF for 11-bit standard, 0 to 0x1FFFFFFF for 29-bit extended; decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "description": "Raw CAN identifier (0 to 0x7FF for 11-bit standard, 0 to 0x1FFFFFFF for 29-bit extended; decimal or lowercase 0x hexadecimal). Supports ${name} parameter references.",
           "anyOf": [
             { "type": "integer", "minimum": 0, "maximum": 536870911 },
-            { "$ref": "#/definitions/hexadecimal" },
             { "$ref": "#/definitions/parameter" }
           ]
         },
@@ -820,7 +817,6 @@
               "description": "Maximum allowed absolute difference from near (>= 0). Goes with near.",
               "anyOf": [
                 { "type": "number", "minimum": 0 },
-                { "$ref": "#/definitions/hexadecimal" },
                 { "$ref": "#/definitions/parameter" }
               ]
             },
@@ -856,7 +852,7 @@
         "after_ms": { "$ref": "#/definitions/after_ms" },
         "template": {
           "$ref": "#/definitions/template_path",
-          "description": "The path of a scenario template file (vehicle_sil_scenario_template: 1), relative to this file's directory with / between directories (templates/power_on.yaml). Cannot use ${...} or '..'."
+          "description": "The path of a scenario template file (vehicle_sil_scenario_template: 2), relative to this file's directory with / between directories (templates/power_on.yaml). Cannot use ${...} or '..'."
         },
         "params": {
           "$ref": "#/definitions/template_params",
@@ -912,14 +908,8 @@
     "number": {
       "anyOf": [
         { "type": "number" },
-        { "$ref": "#/definitions/hexadecimal" },
         { "$ref": "#/definitions/parameter" }
       ]
-    },
-    "hexadecimal": {
-      "type": "string",
-      "pattern": "^0[xX][0-9a-fA-F]+$",
-      "description": "A whole number in hexadecimal, 0x1F or 0X1F, without quotes: for a value of an integer or an enum variable only."
     },
     "variable_name": {
       "pattern": "^[^.]+\\..+",

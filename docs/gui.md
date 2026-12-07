@@ -661,7 +661,7 @@ In a run without a scenario that can read and write variables, the **Save as a s
 #    within_ms: 500
 #  - wait_until: { Engine.engine.speed: { ge: 1500 } }
 #    timeout_ms: 500
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: "recorded from simulation.yaml (run 3)"
 end_ms: 1000
 steps:

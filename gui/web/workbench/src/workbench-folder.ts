@@ -1,4 +1,4 @@
-import { parseDocument } from 'yaml';
+import { isMap, parseAllDocuments } from 'yaml';
 
 export type FolderPicker = Window & {
   showDirectoryPicker?(options: { mode: 'readwrite' }): Promise<Folder>;
@@ -23,8 +23,20 @@ export function isYamlFilename(name: string): boolean {
   return YAML_FILE_PATTERN.test(name);
 }
 
+function inspectScenarioYaml(yaml: string): string | null {
+  const docs = parseAllDocuments(yaml);
+  if (docs.length === 0) return 'This YAML file is empty.';
+  if (docs.length > 1) return 'A scenario YAML file must contain exactly one document.';
+  const doc = docs[0];
+  if (doc.errors.length > 0) return `YAML syntax error: ${doc.errors[0].message}`;
+  if (!isMap(doc.contents) || !doc.has('vehicle_sil_scenario')) {
+    return 'A scenario YAML file needs the vehicle_sil_scenario key.';
+  }
+  return null;
+}
+
 export function isScenarioYamlText(yaml: string): boolean {
-  return parseDocument(yaml).has('vehicle_sil_scenario');
+  return inspectScenarioYaml(yaml) === null;
 }
 
 export async function isScenarioFile(file: File): Promise<boolean> {
@@ -79,15 +91,16 @@ export async function readFolderScenarioFile(
 export async function readScenarioYamlFile(file: File): Promise<{ name: string; yaml: string }> {
   if (!isYamlFilename(file.name)) throw new Error('Choose a YAML file.');
   const yaml = await file.text();
-  if (!isScenarioYamlText(yaml)) throw new Error('This YAML file has no vehicle_sil_scenario key.');
+  const problem = inspectScenarioYaml(yaml);
+  if (problem !== null) throw new Error(problem);
   return { name: file.name, yaml };
 }
 
 export function validateScenarioForSave(name: string, yaml: string): void {
   if (!isYamlFilename(name) || /[\\/]/.test(name))
     throw new Error('Enter a filename ending in .yaml or .yml.');
-  if (!isScenarioYamlText(yaml))
-    throw new Error('A scenario YAML file needs the vehicle_sil_scenario key.');
+  const problem = inspectScenarioYaml(yaml);
+  if (problem !== null) throw new Error(problem);
 }
 
 export async function writeScenarioToFolder(

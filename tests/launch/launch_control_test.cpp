@@ -730,7 +730,7 @@ void a_refused_scenario_does_not_hold(const fs::path& ecu, const fs::path& dir)
     std::ofstream(dir / "test-ecu-step-ms", std::ios::binary) << "1\n";
     std::ofstream(dir / "test-ecu-own-sample-period", std::ios::binary) << "\n";
     std::ofstream(dir / "s.yaml", std::ios::binary)
-        << "vehicle_sil_scenario: 1\nsteps:\n  - at_ms: 20\n    expect: { Engine.ticks: { ge: 0 } }\n";
+        << "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    expect: { Engine.ticks: { ge: 0 } }\n";
     runner::StopRequests stops;
     runner::RunControls controls(stops, true, {}, true);
     controls.set_control_server(true); // the endpoint below is the run's control server

@@ -333,7 +333,7 @@ struct InheritingSig
 [[nodiscard]] Int128 rational_ceil_clamped(const Rational& r, Int128 clamp_lo, Int128 clamp_hi) noexcept;
 [[nodiscard]] bool parse_strict_bool(std::string_view text, bool quoted, bool& out) noexcept;
 [[nodiscard]] bool parse_strict_int128(std::string_view text, Int128& out) noexcept;
-[[nodiscard]] bool parse_decimal_rational(std::string_view raw, Rational& out) noexcept;
+[[nodiscard]] bool parse_decimal_rational(std::string_view raw, bool allow_fraction, Rational& out) noexcept;
 [[nodiscard]] bool is_special_name(std::string_view name) noexcept;
 [[nodiscard]] std::vector<std::uint32_t> bit_positions(std::uint32_t start, std::uint8_t length, bool big_endian);
 [[nodiscard]] std::map<std::string, std::vector<ProfileRule>> builtin_profiles();

@@ -240,7 +240,7 @@ def test_run_manager_and_ws_gateway_operate_independently(tmp_path: Path) -> Non
 def test_config_service_validates_and_forwards_after_scenario(tmp_path: Path) -> None:
     root = _simple_root(tmp_path)
     (root / "scenarios").mkdir()
-    (root / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 1\nsteps: []\n", encoding="utf-8")
+    (root / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 2\nsteps: []\n", encoding="utf-8")
 
     async def main() -> None:
         cfg_file = ConfigService(root, FakeLauncher()).resolve("simple.yaml")
@@ -343,7 +343,7 @@ def test_config_service_validates_and_forwards_record_after_fail_ms(tmp_path: Pa
     root = _simple_root(tmp_path)
     sc_dir = root / "scenarios"
     sc_dir.mkdir()
-    (sc_dir / "fails.yaml").write_text("vehicle_sil_scenario: 1\nsteps: []\n", encoding="utf-8")
+    (sc_dir / "fails.yaml").write_text("vehicle_sil_scenario: 2\nsteps: []\n", encoding="utf-8")
 
     async def main() -> None:
         cfg_file = ConfigService(root, FakeLauncher()).resolve("simple.yaml")
@@ -372,7 +372,7 @@ def test_session_intent_preserves_record_after_fail_ms_in_summary(tmp_path: Path
     root = _simple_root(tmp_path)
     sc_dir = root / "scenarios"
     sc_dir.mkdir()
-    (sc_dir / "fails.yaml").write_text("vehicle_sil_scenario: 1\nsteps: []\n", encoding="utf-8")
+    (sc_dir / "fails.yaml").write_text("vehicle_sil_scenario: 2\nsteps: []\n", encoding="utf-8")
 
     async def main() -> None:
         async with in_process_gui(root=root) as gui:
@@ -546,7 +546,7 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
 
     root = _simple_root(tmp_path)
     (root / "scenarios").mkdir()
-    (root / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 1\nsteps: []\n", encoding="utf-8")
+    (root / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 2\nsteps: []\n", encoding="utf-8")
 
     async def fake_check(argv: list[str], request: Path, descriptions: Path | None = None,
                          text: bytes | None = None) -> tuple[int, dict]:
@@ -640,7 +640,7 @@ def test_case_validation_and_root_relative_session_intent(tmp_path: Path) -> Non
         encoding="utf-8",
     )
     (sub / "scenarios" / "cases.yaml").write_text(
-        "vehicle_sil_scenario: 1\ncases:\n  load: {}\nsteps: []\n",
+        "vehicle_sil_scenario: 2\ncases:\n  load: {}\nsteps: []\n",
         encoding="utf-8",
     )
 
@@ -1266,7 +1266,7 @@ def test_resolve_scenario_and_inspection_hashing_offload_off_event_loop(
 
     root = _simple_root(tmp_path)
     (root / "scenarios").mkdir()
-    (root / "scenarios" / "s.yaml").write_text("vehicle_sil_scenario: 1\nname: s\n", encoding="utf-8")
+    (root / "scenarios" / "s.yaml").write_text("vehicle_sil_scenario: 2\nname: s\n", encoding="utf-8")
 
     orig_resolve = cs_mod.resolve_scenario
     orig_sha = cs_mod.file_sha256

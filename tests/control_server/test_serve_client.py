@@ -98,7 +98,7 @@ class ServeClientTest(unittest.TestCase):
         cfg = _config("serve_intent_fallback")
         scenario = SCRATCH / "serve_smoke.yaml"
         scenario.write_text(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "name: serve smoke\n"
             "steps:\n"
             "  - at_ms: 0\n"
@@ -248,7 +248,7 @@ class ServeClientTest(unittest.TestCase):
         tpl_dir = SCRATCH / "case_tpl_templates"
         tpl_dir.mkdir(parents=True, exist_ok=True)
         (tpl_dir / "step.yaml").write_text(
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n"
             "  throttle: { type: number }\n"
             "  min_rpm: { type: integer }\n"
@@ -266,7 +266,7 @@ class ServeClientTest(unittest.TestCase):
         )
         scn = SCRATCH / "serve_cases_roundtrip.yaml"
         scn.write_text(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "name: case roundtrip\n"
             "cases:\n"
             "  low: { params: { throttle: 10, min_rpm: 10, code: \"0001\", tag: \"10\" } }\n"
@@ -356,7 +356,7 @@ class ServeClientTest(unittest.TestCase):
         cfg = _config("serve_dynamic_scenarios")
         scn_file = SCRATCH / "dyn_case_scenario.yaml"
         scn_file.write_text(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "name: dynamic case scenario\n"
             "cases:\n"
             "  mid:\n"
@@ -369,7 +369,7 @@ class ServeClientTest(unittest.TestCase):
             encoding="utf-8",
         )
         ramp_yaml = (
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "name: inline ramp from manual write\n"
             "steps:\n"
             "  - at_ms: 0\n"
@@ -379,14 +379,14 @@ class ServeClientTest(unittest.TestCase):
             "    within_ms: 20\n"
         )
         failing_yaml = (
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "name: expected failure\n"
             "steps:\n"
             "  - at_ms: 0\n"
             "    expect: { Engine.engine.speed: { ge: 99999 } }\n"
         )
         passing_yaml = (
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "name: recovery pass\n"
             "steps:\n"
             "  - at_ms: 0\n"
@@ -522,7 +522,7 @@ class ServeClientTest(unittest.TestCase):
         tpl_dir = SCRATCH / "dyn_spill_templates"
         tpl_dir.mkdir(parents=True, exist_ok=True)
         (tpl_dir / "pulse.yaml").write_text(
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "steps:\n"
             "  - at_ms: 0\n"
             "    set: { Engine.engine.throttle: 55 }\n"
@@ -532,7 +532,7 @@ class ServeClientTest(unittest.TestCase):
         )
         big_comment = "# " + ("p" * 70000) + "\n"
         big_yaml = (
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "name: oversized inline spillover\n"
             + big_comment
             + "steps:\n"

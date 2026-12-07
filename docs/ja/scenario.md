@@ -46,7 +46,7 @@ controller のタイムステップ（`time_step_ms`）、`incomplete` の実行
 [examples/ecu_main/scenarios/throttle_step.yaml](../../examples/ecu_main/scenarios/throttle_step.yaml) は、[examples/ecu_main](../../examples/ecu_main) の Engine と Dashboard のシナリオです。
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle step
 steps:
   - at_ms: 0
@@ -645,7 +645,7 @@ ECU に書く値は、**手順が入力に置いた値（基準）に、その�
 基準は、`set` の値か、`ramp` や `wave` のその時刻の値です。揺れは、基準を動かしても乗ったままです。
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 inputs:
   Engine.engine.throttle:
     dither: { triangle: { amplitude: 2, period_ms: 40 } }   # シナリオの終わりまで乗る
@@ -783,7 +783,7 @@ U は、E が ECU のステップの上なら E、間なら次のステップで
 - 区間 `[from, until]` に対象メッセージが 1 件も届かなかったときは、`first`・`any` ともに `until` で失敗（`scenario-failed`、`matched_count: 0`）します。
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: j1939 engine speed and response
 codecs:
   - network: J1939_CAN
@@ -869,7 +869,7 @@ steps:
 機種の違いは設定ファイルの側に書き、シナリオには、機種の名前で分かれる手順を書きません（設定ファイルの側の書き方は [simulation-config.md](simulation-config.md) の「機種」と「シナリオのパラメーター」）。
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: idle
 params: { idle_rpm: 800, settle_ms: 500 }      # 既定の値
 steps:
@@ -917,7 +917,7 @@ steps:
 シナリオ最上位に `cases` を書くと、シナリオファイルを複製せずに、1 つの手順やテンプレート呼び出しを `無負荷`・`定格`・`上限直前`・`-10C` のような名前付き条件で繰り返し実行できます。
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle load cases
 params: { target_throttle: 50, timeout_ms: 500 }
 cases:
@@ -944,7 +944,7 @@ steps:
 共有したい手順の並びは、テンプレートファイルに書きます（`scenarios/templates/` に置くと、`vehicle_sil_launch test simulation.yaml` や `vehicle_sil_launch test simulation.yaml scenarios/` が通常のシナリオとして拾いません）。
 
 ```yaml
-vehicle_sil_scenario_template: 1
+vehicle_sil_scenario_template: 2
 name: throttle and speed check
 parameters:
   throttle:
@@ -1002,7 +1002,7 @@ steps:
 1. **直接手書き**（即値をそのまま書く単一シナリオ）:
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle step
 steps:
   - at_ms: 0
@@ -1016,7 +1016,7 @@ steps:
 2. **テンプレート＋名前付きケース**（共有の `templates/throttle_check.yaml` もまったく同じ `set`・`wait_until`・`expect` 構文で書き、UTF-8 の `cases:` から呼び出す）:
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle load cases
 cases:
   無負荷: { params: { target_throttle: 0, min_speed: 750, wait_timeout_ms: 300 } }
@@ -1034,7 +1034,7 @@ steps:
 3. **GUI 記録**（GUI サーバーが同じ `vehicle_sil_scenario: 1` ヘッダーと `<participant>.<変数>` の `set` 手順として出力する。最初の手順は `at_ms`、2 番目以降は相対時間の `after_ms`）:
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: "recorded from simulation.yaml (run 3)"
 end_ms: 1000
 steps:
@@ -1161,7 +1161,7 @@ steps:
 
 <!-- throttle_response.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle response
 steps:
   - at_ms: 0
@@ -1235,7 +1235,7 @@ error: s.yaml:4: wait_until Body.ticks ge 10; Body.level eq 6 (timeout 100 ms): 
 
 <!-- throttle_mistakes.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle mistakes
 steps:
   - at_ms: 0
@@ -1263,8 +1263,8 @@ scenario throttle_mistakes.yaml (throttle mistakes): 5 steps
 
 error: throttle_mistakes.yaml:5: 'Engine.engine.throttel': participant 'Engine' has no variable 'engine.throttel': did you mean 'Engine.engine.throttle'? (vehicle_sil_launch check --json lists the variables) [scenario-variable]
 error: throttle_mistakes.yaml:6: Engine.engine.speed is an output of its ECU: it can be read (expect, wait_until), not written; write one of the ECU's inputs instead [scenario-not-writable]
-error: throttle_mistakes.yaml:7: the value of Engine.engine.throttle (real) is 150, outside its range (from 0 to 100 %) [scenario-value]
-error: throttle_mistakes.yaml:10: at_ms after a step that waits (line 8): when that step ends is not known before the run; give this step after_ms (from the end of the step before it) instead [scenario-time]
+error: throttle_mistakes.yaml:7:36: the value of Engine.engine.throttle (real) is 150, outside its range (from 0 to 100 %) [scenario-value]
+error: throttle_mistakes.yaml:10:12: at_ms after a step that waits (line 8): when that step ends is not known before the run; give this step after_ms (from the end of the step before it) instead [scenario-time]
 error: throttle_mistakes.yaml:11: Engine.engine.speed: near needs tolerance (how far from the value it may be): add tolerance: <number> [value]
 
 failed: 5 errors, 0 warnings, 0 notes

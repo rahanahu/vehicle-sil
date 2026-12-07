@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "vehicle-sil scenario template, format 1",
-  "description": "A reusable parameterized sequence of scenario steps (vehicle_sil_scenario_template: 1). Called from a scenario or another template via - template: <path>. The manual is docs/scenario.md of vehicle-sil.",
+  "title": "vehicle-sil scenario template, format 2",
+  "description": "A reusable parameterized sequence of scenario steps (vehicle_sil_scenario_template: 2). Called from a scenario or another template via - template: <path>. The manual is docs/scenario.md of vehicle-sil.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -10,15 +10,12 @@
   ],
   "properties": {
     "vehicle_sil_scenario_template": {
-      "const": 1,
-      "description": "The format version of a scenario template. Always 1."
+      "type": "integer",
+      "const": 2,
+      "description": "The format version of a scenario template. Always 2 for YAML templates."
     },
     "name": {
-      "type": [
-        "string",
-        "number",
-        "boolean"
-      ],
+      "type": "string",
       "description": "What the template procedure is about.",
       "examples": [
         "power on and establish comms"
@@ -90,11 +87,7 @@
       ]
     },
     "step_name": {
-      "type": [
-        "string",
-        "number",
-        "boolean"
-      ],
+      "type": "string",
       "minLength": 1,
       "pattern": "^(?=.*\\S)[^\\x00-\\x1f\\x7f]+$(?!\\n)",
       "description": "A name for this step, shown in run output and failure messages. Supports ${name} parameter references."
@@ -981,27 +974,18 @@
       "description": "Points from a CSV file: its first line names the columns, and each line below it is a point (a time and the values). Read with the same rules as points written in the scenario.",
       "properties": {
         "file": {
-          "type": [
-            "string",
-            "number"
-          ],
+          "type": "string",
           "minLength": 1,
           "pattern": "^(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!.*//)(?!.*/$)",
           "description": "The CSV file, from the directory of this template file, with / between directories: not an absolute path. Relative .. segments may not escape the root scenario's directory."
         },
         "value": {
-          "type": [
-            "string",
-            "number"
-          ],
+          "type": "string",
           "minLength": 1,
           "description": "The name of the column of the values, as the file's first line names it."
         },
         "time": {
-          "type": [
-            "string",
-            "number"
-          ],
+          "type": "string",
           "minLength": 1,
           "description": "The name of the column of the times. Without it, the first column."
         },
@@ -1361,7 +1345,7 @@
           "description": "Name of a J1939 message defined in a codec attached to the network. Required when expect is present. Supports ${name} parameter references."
         },
         "pgn": {
-          "description": "J1939 Parameter Group Number (0 to 0x3FFFF, decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "description": "J1939 Parameter Group Number (0 to 0x3FFFF, decimal or lowercase 0x hexadecimal). Supports ${name} parameter references.",
           "anyOf": [
             {
               "type": "integer",
@@ -1369,23 +1353,17 @@
               "maximum": 262143
             },
             {
-              "$ref": "#/definitions/hexadecimal"
-            },
-            {
               "$ref": "#/definitions/parameter"
             }
           ]
         },
         "sa": {
-          "description": "Optional J1939 Source Address filter (0 to 0xFF, decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "description": "Optional J1939 Source Address filter (0 to 0xFF, decimal or lowercase 0x hexadecimal). Supports ${name} parameter references.",
           "anyOf": [
             {
               "type": "integer",
               "minimum": 0,
               "maximum": 255
-            },
-            {
-              "$ref": "#/definitions/hexadecimal"
             },
             {
               "$ref": "#/definitions/parameter"
@@ -1393,15 +1371,12 @@
           ]
         },
         "da": {
-          "description": "Optional J1939 Destination Address filter (0 to 0xFF, decimal or 0x hexadecimal; PDU1 PGNs only). Supports ${name} parameter references.",
+          "description": "Optional J1939 Destination Address filter (0 to 0xFF, decimal or lowercase 0x hexadecimal; PDU1 PGNs only). Supports ${name} parameter references.",
           "anyOf": [
             {
               "type": "integer",
               "minimum": 0,
               "maximum": 255
-            },
-            {
-              "$ref": "#/definitions/hexadecimal"
             },
             {
               "$ref": "#/definitions/parameter"
@@ -1448,15 +1423,12 @@
           "description": "Name of a Raw CAN message defined in a codec attached to the network. Required when expect is present. Supports ${name} parameter references."
         },
         "id": {
-          "description": "Raw CAN identifier (0 to 0x7FF for 11-bit standard, 0 to 0x1FFFFFFF for 29-bit extended; decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "description": "Raw CAN identifier (0 to 0x7FF for 11-bit standard, 0 to 0x1FFFFFFF for 29-bit extended; decimal or lowercase 0x hexadecimal). Supports ${name} parameter references.",
           "anyOf": [
             {
               "type": "integer",
               "minimum": 0,
               "maximum": 536870911
-            },
-            {
-              "$ref": "#/definitions/hexadecimal"
             },
             {
               "$ref": "#/definitions/parameter"
@@ -1545,9 +1517,6 @@
                 {
                   "type": "number",
                   "minimum": 0
-                },
-                {
-                  "$ref": "#/definitions/hexadecimal"
                 },
                 {
                   "$ref": "#/definitions/parameter"
@@ -1728,17 +1697,9 @@
           "type": "number"
         },
         {
-          "$ref": "#/definitions/hexadecimal"
-        },
-        {
           "$ref": "#/definitions/parameter"
         }
       ]
-    },
-    "hexadecimal": {
-      "type": "string",
-      "pattern": "^0[xX][0-9a-fA-F]+$",
-      "description": "A whole number in hexadecimal, 0x1F or 0X1F, without quotes: for a value of an integer or an enum variable only."
     },
     "variable_name": {
       "pattern": "^[^.]+\\..+",
@@ -1993,25 +1954,11 @@
           "then": {
             "properties": {
               "default": {
-                "anyOf": [
-                  {
-                    "type": "integer"
-                  },
-                  {
-                    "$ref": "#/definitions/hexadecimal"
-                  }
-                ]
+                "type": "integer"
               },
               "values": {
                 "items": {
-                  "anyOf": [
-                    {
-                      "type": "integer"
-                    },
-                    {
-                      "$ref": "#/definitions/hexadecimal"
-                    }
-                  ]
+                  "type": "integer"
                 }
               }
             }

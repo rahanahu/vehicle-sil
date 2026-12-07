@@ -28,10 +28,14 @@
 
 namespace vehicle_sil::scenario {
 
-/// The version of the scenario format (its "vehicle_sil_scenario" key).
-inline constexpr int kScenarioFormat = 1;
-/// The version of the scenario template format (its "vehicle_sil_scenario_template" key).
-inline constexpr int kScenarioTemplateFormat = 1;
+/// The version of the YAML scenario format (its "vehicle_sil_scenario" key).
+inline constexpr int kScenarioFormat = 2;
+/// Legacy format version still accepted when reading explicit JSON scenarios.
+inline constexpr int kLegacyJsonScenarioFormat = 1;
+/// The version of the YAML scenario template format (its "vehicle_sil_scenario_template" key).
+inline constexpr int kScenarioTemplateFormat = 2;
+/// Legacy format version still accepted when reading explicit JSON scenario templates.
+inline constexpr int kLegacyJsonScenarioTemplateFormat = 1;
 
 /// A variable a scenario uses: "<participant>.<name>" (the participant ends at the first '.').
 struct ScenarioVariable
@@ -502,6 +506,8 @@ struct ScenarioContext
     /// Optional callback to read a codec file relative to the scenario's directory.
     /// When empty, `read_file` is used.
     std::function<std::optional<std::string>(const std::string& path, std::string& problem)> read_codec{};
+    /// Explicitly selects YAML vs JSON input mode (Auto resolves from `scenario_file` extension when set).
+    config::ConfigInputFormat input_format = config::ConfigInputFormat::Auto;
 };
 
 struct ScenarioRead
@@ -595,7 +601,8 @@ struct ScenarioDeclaration
     std::vector<config::Finding> findings{};
 };
 
-[[nodiscard]] ScenarioDeclaration read_scenario_declaration(std::string_view text);
+[[nodiscard]] ScenarioDeclaration read_scenario_declaration(
+    std::string_view text, config::ConfigInputFormat format = config::ConfigInputFormat::Auto);
 
 /// Per-case inspection result recorded by inspect_scenario() so callers do not re-parse per case.
 struct CaseInspection

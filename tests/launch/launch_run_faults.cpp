@@ -480,7 +480,7 @@ void scenario_acceptance(const Options& o)
 
     // --- Condition 1: Baseline clean run (0 faults) ---
     write_file(b.sim_dir / "clean.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: clean baseline\n"
                "end_ms: 1100\n"
                "steps:\n"
@@ -525,7 +525,7 @@ void scenario_acceptance(const Options& o)
 
     // --- Conditions 2 & 3: Scenario-standalone faults (simulation.yaml UNTOUCHED!) ---
     write_file(b.sim_dir / "fault_disconnect.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: engine bus fault disconnect\n"
                "faults:\n"
                "  - network: J1939_CAN\n"
@@ -824,7 +824,7 @@ void scenario_acceptance(const Options& o)
     // --- Condition 5: Per-bus directional ECU gate (ecu.bus.<net>.rx) end-to-end via scenario steps ---
     log("verifying per-bus directional ecu_gate scenario (wait_until + set Dashboard.ecu.bus.J1939_CAN.rx)");
     write_file(b.sim_dir / "ecu_gate_rx.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: dashboard rx ecu gate disconnect\n"
                "steps:\n"
                "  - wait_until:\n"
@@ -921,7 +921,7 @@ void scenario_serve_isolation(const Options& o)
     const BenchSetup b = make_bench(o, "serve_isolation", /*include_standard_peer=*/false);
 
     write_file(b.sim_dir / "clean.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: clean serve baseline\n"
                "end_ms: 900\n"
                "steps:\n"
@@ -930,7 +930,7 @@ void scenario_serve_isolation(const Options& o)
                "    hold_for_ms: 650\n");
 
     write_file(b.sim_dir / "fault_done.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: fault completed\n"
                "faults:\n"
                "  - network: J1939_CAN\n"
@@ -1207,7 +1207,7 @@ void scenario_unmatched_and_strict(const Options& o)
     const BenchSetup b = make_bench(o, "unmatched");
 
     write_file(b.sim_dir / "unmatched.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: unmatched fault\n"
                "faults:\n"
                "  - network: J1939_CAN\n"
@@ -1253,7 +1253,7 @@ void scenario_unmatched_and_strict(const Options& o)
                             fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read |
                             fs::perms::others_exec);
         write_file(w.sim_dir / "fault_short.yaml",
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "name: simulator failure regression\n"
                    "faults:\n"
                    "  - network: J1939_CAN\n"

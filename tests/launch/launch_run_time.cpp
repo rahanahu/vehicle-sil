@@ -592,7 +592,7 @@ void own_bridge(const Options& o)
     // test: each run at speed 1 too (it is as fast as possible otherwise), and the command to run
     // one alone is one that run takes.
     fs::create_directories(dir / "scn");
-    write_file(dir / "scn" / "a.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 5 }\n"
+    write_file(dir / "scn" / "a.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.level: 5 }\n"
                                        "  - wait_until: { Body.level: 6 }\n    timeout_ms: 50\n");
     out = ran({"test", "sim.yaml", "scn"}, 1, "test with a role: bridge participant");
     require(contains(out, "run it alone: vehicle_sil_launch run sim.yaml --scenario scn/a.yaml --stop-at-ms 200\n") &&

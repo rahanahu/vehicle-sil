@@ -2631,7 +2631,7 @@ class ServeUnitTest(unittest.TestCase):
         wire = protocol.serve_run_scenario_command(
             run_id="abc-1",
             command_id=8,
-            yaml="vehicle_sil_scenario: 1\nsteps: []\n",
+            yaml="vehicle_sil_scenario: 2\nsteps: []\n",
         )
         self.assertTrue(wire.endswith(b"\n"))
         self.assertEqual(
@@ -2640,7 +2640,7 @@ class ServeUnitTest(unittest.TestCase):
                 "command": "run_scenario",
                 "run": "abc-1",
                 "id": 8,
-                "yaml": "vehicle_sil_scenario: 1\nsteps: []\n",
+                "yaml": "vehicle_sil_scenario: 2\nsteps: []\n",
             },
         )
 
@@ -2693,7 +2693,7 @@ class ServeUnitTest(unittest.TestCase):
             "assert REASON_SCENARIOS_NOT_ALLOWED == 'scenarios-not-allowed'; "
             "assert REASON_SCENARIO_BUSY == 'scenario-busy'; "
             "assert REASON_SCENARIO_CHECK_FAILED == 'scenario-check-failed'; "
-            "b = serve_run_scenario_command(yaml='vehicle_sil_scenario: 1\\nsteps: []\\n'); "
+            "b = serve_run_scenario_command(yaml='vehicle_sil_scenario: 2\\nsteps: []\\n'); "
             "assert b.endswith(b'\\n'); "
             "assert 'grpc' not in sys.modules"
         )
@@ -2797,7 +2797,7 @@ class ServeUnitTest(unittest.TestCase):
 
                     # 2. wait=True returns scenario_result directly and consumes it from FIFO queue.
                     res2 = run.run_scenario(
-                        yaml="vehicle_sil_scenario: 1\nsteps: []\n",
+                        yaml="vehicle_sil_scenario: 2\nsteps: []\n",
                         wait=True,
                         timeout=5.0,
                     )
@@ -2805,7 +2805,7 @@ class ServeUnitTest(unittest.TestCase):
                     self.assertEqual(res2["scenario_id"], 2)
 
                     # 3. Async finish + wait_scenario(None) waits for and returns #3 (not #1 or #2).
-                    started3 = run.run_scenario(yaml="vehicle_sil_scenario: 1\nsteps: []\n", wait=False)
+                    started3 = run.run_scenario(yaml="vehicle_sil_scenario: 2\nsteps: []\n", wait=False)
                     self.assertEqual(started3["scenario_id"], 3)
                     res3 = run.wait_scenario(timeout=5.0)
                     self.assertEqual(res3["scenario_id"], 3)
@@ -2826,7 +2826,7 @@ class ServeUnitTest(unittest.TestCase):
         self.assertEqual(sent_scenarios[0]["params"], {"x": 10})
         self.assertEqual(sent_scenarios[0]["cli_params"], {"tag": "01"})
         self.assertEqual(sent_scenarios[0]["files_beside"], "scenarios")
-        self.assertEqual(sent_scenarios[1]["yaml"], "vehicle_sil_scenario: 1\nsteps: []\n")
+        self.assertEqual(sent_scenarios[1]["yaml"], "vehicle_sil_scenario: 2\nsteps: []\n")
 
     def test_run_scenario_oversized_yaml_temp_file_spillover_and_cleanup(self) -> None:
         seq = [2]
@@ -2886,7 +2886,7 @@ class ServeUnitTest(unittest.TestCase):
                     "result": {"result": "stopped", "ok": True},
                 })
 
-        big_yaml = "vehicle_sil_scenario: 1\nname: \"" + ("a" * (MAX_COMMAND_LINE + 1024)) + "\"\nsteps: []\n"
+        big_yaml = "vehicle_sil_scenario: 2\nname: \"" + ("a" * (MAX_COMMAND_LINE + 1024)) + "\"\nsteps: []\n"
         with tempfile.TemporaryDirectory() as td:
             cfg_dir = pathlib.Path(td) / "proj"
             cfg_dir.mkdir()
@@ -3117,7 +3117,7 @@ class ServeUnitTest(unittest.TestCase):
         fake_proc = _FakeProcess(["/fake/launch", "serve", "--once", "--control", "0", "--", "sim.yaml"], handler)
         with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
             with Launch("/fake/launch", "sim.yaml", allow_scenarios=True) as launch:
-                started = launch.run_scenario(yaml="vehicle_sil_scenario: 1\nsteps: []\n")
+                started = launch.run_scenario(yaml="vehicle_sil_scenario: 2\nsteps: []\n")
                 self.assertEqual(started["scenario_id"], 1)
                 res = launch.wait_scenario(1, timeout=5.0)
                 self.assertEqual(res["scenario"]["status"], "passed")

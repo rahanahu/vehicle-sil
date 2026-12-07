@@ -933,7 +933,7 @@ def launch(world: World, backend: str = "packet") -> None:
                 "  - name: Pinger\n"
                 f"    command: [{json.dumps(world.args.ecu)}]\n")
     with open(os.path.join(world.work, "answers.yaml"), "w", encoding="utf-8") as f:
-        f.write("vehicle_sil_scenario: 1\n"
+        f.write("vehicle_sil_scenario: 2\n"
                 "steps:\n"
                 "  - expect: { Pinger.answers: { ge: 3 } }\n"
                 f"    within_ms: {int(WAIT * 1000)}\n")

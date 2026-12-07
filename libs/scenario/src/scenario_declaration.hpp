@@ -6,14 +6,18 @@
 
 #include "vehicle_sil/scenario/scenario.hpp"
 
-#include "vehicle_sil/config/detail/yaml_reader.hpp"
+#include "vehicle_sil/config/detail/check_words.hpp"
+#include "vehicle_sil/config/detail/yaml_contract.hpp"
+#include "vehicle_sil/config/detail/yaml_contract_config.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace vehicle_sil::scenario::reader {
@@ -27,6 +31,22 @@ inline const std::vector<std::string> kTopKeys = {
     "vehicle_sil_scenario", "name", "samples", "only", "params", "cases", "codecs", "inputs", "end_ms", "faults", "steps"};
 inline const std::vector<std::string> kCaseKeys = {"params", "only"};
 
+/// Parsed YAML 1.2 Core (or JSON) document with indexed value-level contract errors.
+struct ParsedYamlDoc
+{
+    using ValueErrorKey = std::tuple<std::string, std::size_t, std::size_t>;
+
+    config::detail::YamlContractResult contract{};
+    bool json_mode = false;
+    std::set<ValueErrorKey> contract_value_errors{};
+
+    [[nodiscard]] const config::detail::YamlNode* root() const noexcept { return contract.root.get(); }
+    [[nodiscard]] bool has_contract_error_at(const config::detail::YamlNode& node) const
+    {
+        return contract_value_errors.count({node.path, node.location.line, node.location.column}) > 0;
+    }
+};
+
 struct CaseDef
 {
     std::string name;
@@ -38,7 +58,7 @@ struct CaseDef
 
 struct ParsedDeclaration
 {
-    bool aborted = false; ///< root not a mapping, anchors/aliases, wrong version, or template file
+    bool aborted = false; ///< root not a mapping, wrong version, or template file
     bool has_version = false;
     bool has_steps = false;
     bool has_cases = false;
@@ -50,46 +70,72 @@ struct ParsedDeclaration
     ScenarioSamples samples = ScenarioSamples::EveryStep;
     std::optional<std::int64_t> end_ms{};
 
-    ryml::id_type params_node = ryml::NONE;
-    ryml::id_type only_node = ryml::NONE;
-    ryml::id_type cases_node = ryml::NONE;
-    ryml::id_type codecs_node = ryml::NONE;
-    ryml::id_type steps_node = ryml::NONE;
-    ryml::id_type inputs_node = ryml::NONE;
-    ryml::id_type end_ms_node = ryml::NONE;
-    ryml::id_type faults_node = ryml::NONE;
+    const config::detail::YamlNode* params_node = nullptr;
+    const config::detail::YamlNode* only_node = nullptr;
+    const config::detail::YamlNode* cases_node = nullptr;
+    const config::detail::YamlNode* codecs_node = nullptr;
+    const config::detail::YamlNode* steps_node = nullptr;
+    const config::detail::YamlNode* inputs_node = nullptr;
+    const config::detail::YamlNode* end_ms_node = nullptr;
+    const config::detail::YamlNode* faults_node = nullptr;
+    const config::detail::YamlMapEntry* faults_entry = nullptr;
 
     std::vector<CaseDef> cases{};
     std::vector<std::string> case_names{};
 };
 
-/// Shared UTF-16/NUL check, YAML parse, and empty-file check used by read_scenario_declaration(),
-/// inspect_scenario(), and read_scenario().
-[[nodiscard]] bool parse_scenario_document(std::string_view text,
-                                           std::unique_ptr<config::detail::YamlDocument>& doc,
-                                           std::vector<config::Finding>& findings);
+/// Resolves ConfigInputFormat for a ScenarioContext (explicit input_format takes precedence over
+/// scenario_file extension).
+[[nodiscard]] config::ConfigInputFormat scenario_input_format(const ScenarioContext& context);
+
+/// Shared UTF-16/NUL check, YAML 1.2 Core (or JSON) contract parse, and empty-file check used by
+/// read_scenario_declaration(), inspect_scenario(), read_scenario(), and template loading.
+[[nodiscard]] bool parse_contract_document(std::string_view text, config::ConfigInputFormat format, bool is_template,
+                                           std::unique_ptr<ParsedYamlDoc>& doc,
+                                           std::vector<config::Finding>& findings,
+                                           const std::string& file = {},
+                                           const std::vector<SourceFrame>& call_stack = {});
+
+/// Emits non-fatal contract errors (yaml-number-spelling, yaml-number-range, yaml-duplicate-key,
+/// yaml-type) from `doc` into `findings`.
+void emit_non_fatal_contract_errors(const ParsedYamlDoc& doc, std::vector<config::Finding>& findings,
+                                    const std::string& file = {}, const std::vector<SourceFrame>& call_stack = {});
 
 /// Reads the top-level scenario header, `cases:` declarations (with partial recovery), `only:`
 /// lists, and root `params:` without reading steps, templates, CSV files, or the ECU catalog.
-class DeclarationReader : config::detail::YamlReader
+class DeclarationReader
 {
 public:
-    DeclarationReader(const config::detail::YamlDocument& doc, std::vector<config::Finding>& findings) :
-      config::detail::YamlReader(doc, findings)
+    DeclarationReader(const ParsedYamlDoc& doc, std::vector<config::Finding>& findings) :
+      doc_(doc), findings_(findings)
     {
     }
 
     [[nodiscard]] ParsedDeclaration read_header();
 
-    [[nodiscard]] std::optional<std::vector<std::string>> read_only_list(ryml::id_type node,
+    [[nodiscard]] std::optional<std::vector<std::string>> read_only_list(const config::detail::YamlNode& node,
                                                                          const std::string& prefix);
 
-    [[nodiscard]] std::vector<config::ParamValue> read_root_params(ryml::id_type params_node, bool& had_errors);
+    [[nodiscard]] std::vector<config::ParamValue> read_root_params(const config::detail::YamlNode* params_node,
+                                                                   bool& had_errors);
+
+    [[nodiscard]] std::vector<config::ParamValue> read_params_map(const config::detail::YamlNode& node,
+                                                                  const std::string& prefix,
+                                                                  config::ParamSource source);
 
 private:
-    std::optional<std::int64_t> read_header_millis(ryml::id_type node, const std::string& key, std::int64_t least,
-                                                   const std::string& meaning);
-    void read_cases(ryml::id_type node, ParsedDeclaration& out);
+    void error(std::string code, std::size_t line, std::string message);
+    void error_at(std::string code, const config::detail::YamlNode& node, std::string message);
+    void error_at(std::string code, const config::detail::YamlMapEntry& entry, std::string message);
+    void unknown_key(const config::detail::YamlMapEntry& entry, const std::string& prefix,
+                     const std::vector<std::string>& known);
+
+    std::optional<std::int64_t> read_header_millis(const config::detail::YamlNode& node, const std::string& key,
+                                                   std::int64_t least, const std::string& meaning);
+    void read_cases(const config::detail::YamlNode& node, ParsedDeclaration& out);
+
+    const ParsedYamlDoc& doc_;
+    std::vector<config::Finding>& findings_;
 };
 
 struct CaseSelection
@@ -104,7 +150,7 @@ struct CaseSelection
 
 /// Validates scenario-level and case-level `only:` variant lists against `context.variants` and determines
 /// `out.case_details`, `out.only`, and `out.not_for_variant`.
-void resolve_only_and_case(const config::detail::YamlDocument& doc, const ParsedDeclaration& decl,
-                           const CaseDef* chosen_case, const ScenarioContext& context, ScenarioRead& out);
+void resolve_only_and_case(const ParsedYamlDoc& doc, const ParsedDeclaration& decl, const CaseDef* chosen_case,
+                           const ScenarioContext& context, ScenarioRead& out);
 
 } // namespace vehicle_sil::scenario::reader

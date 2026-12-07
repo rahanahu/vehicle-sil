@@ -26,6 +26,13 @@ namespace vehicle_sil::scenario::reader {
 
 namespace {
 
+struct UnresolvedCliParsers : private config::detail::YamlReader
+{
+public:
+    using YamlReader::read_integer;
+    using YamlReader::read_number;
+};
+
 bool is_unicode_whitespace(std::uint32_t cp) noexcept
 {
     // Matches Python 3 re \s (all codepoints rejected by \S).
@@ -114,17 +121,42 @@ void Reader::read()
         out_.params_incomplete = true;
         return;
     }
-    if (decl.faults_node != ryml::NONE)
+    if (decl.faults_node != nullptr)
     {
         if (context_.dynamic)
         {
-            error("scenario-faults-dynamic", doc().line(decl.faults_node),
-                  "faults cannot be declared in a dynamic scenario (run_scenario): declare CAN fault rules before "
-                  "the run starts in simulation.yaml, a static scenario, or the run request");
+            if (decl.faults_entry != nullptr)
+            {
+                error_at("scenario-faults-dynamic", *decl.faults_entry,
+                         "faults cannot be declared in a dynamic scenario (run_scenario): declare CAN fault rules before "
+                         "the run starts in simulation.yaml, a static scenario, or the run request");
+            }
+            else
+            {
+                error_at("scenario-faults-dynamic", *decl.faults_node,
+                         "faults cannot be declared in a dynamic scenario (run_scenario): declare CAN fault rules before "
+                         "the run starts in simulation.yaml, a static scenario, or the run request");
+            }
         }
         else
         {
-            scenario_.faults = read_faults(decl.faults_node, "");
+            scenario_.faults = config::detail::read_faults_from_yaml(
+                *decl.faults_node, "", [this](const YamlNode& n) { return has_contract_error_at(n); },
+                [this](std::string code, const YamlNode* value_node, const YamlMapEntry* key_entry,
+                       std::size_t fallback_line, std::string message) {
+                    if (value_node != nullptr)
+                    {
+                        error_at(std::move(code), *value_node, std::move(message));
+                    }
+                    else if (key_entry != nullptr)
+                    {
+                        error_at(std::move(code), *key_entry, std::move(message));
+                    }
+                    else
+                    {
+                        error(std::move(code), fallback_line, std::move(message));
+                    }
+                });
         }
     }
     out_.cases = decl.case_names;
@@ -150,26 +182,27 @@ void Reader::read()
     resolve_only_and_case(doc(), decl, selection.chosen_case, context_, out_);
     // The inputs before the steps, wherever the file has them: what they declare is there
     // from the start. (Both are looked through for parameters before either is read.)
-    const bool inputsOk =
-        decl.inputs_node == ryml::NONE || out_.not_for_variant || selection.skip_reading || resolve_params(decl.inputs_node);
-    if (decl.has_steps && !selection.skip_reading && !out_.not_for_variant && resolve_step_params(decl.steps_node) &&
+    const bool inputsOk = decl.inputs_node == nullptr || out_.not_for_variant || selection.skip_reading ||
+                          resolve_params(*decl.inputs_node);
+    if (decl.has_steps && !selection.skip_reading && !out_.not_for_variant && resolve_step_params(*decl.steps_node) &&
         inputsOk)
     {
         load_codecs(decl.codecs_node);
-        if (decl.inputs_node != ryml::NONE)
+        if (decl.inputs_node != nullptr)
         {
             input_flow_.inputs_written = true;
-            read_inputs(decl.inputs_node);
+            read_inputs(*decl.inputs_node);
         }
         input_flow_.declared = input_flow_.dithers.size(); // (the steps' dithers come after those of "inputs")
         collect_cli_string_params(decl.steps_node);
-        read_steps(decl.steps_node);
+        read_steps(*decl.steps_node);
         if (scenario_.end_ms && *scenario_.end_ms < timeline_.min_end_ms)
         {
-            error("scenario-time", doc().line(decl.end_ms_node),
-                  "end_ms is " + std::to_string(*scenario_.end_ms) + ", before " +
-                      (timeline_.end_known ? "the end of the last step (" : "the earliest possible end of the steps (") +
-                      std::to_string(timeline_.min_end_ms) + " ms): raise end_ms or shorten the steps");
+            error_at("scenario-time", *decl.end_ms_node,
+                     "end_ms is " + std::to_string(*scenario_.end_ms) + ", before " +
+                         (timeline_.end_known ? "the end of the last step ("
+                                              : "the earliest possible end of the steps (") +
+                         std::to_string(timeline_.min_end_ms) + " ms): raise end_ms or shorten the steps");
         }
         check_dithers();
         if (scopes_.caller_template_params_incomplete || rootParamsIncomplete || decl.cases_incomplete)
@@ -185,9 +218,9 @@ void Reader::read()
     else
     {
         out_.params_incomplete = true;
-        if (decl.has_steps && tree().is_seq(decl.steps_node))
+        if (decl.has_steps && decl.steps_node->is_sequence())
         {
-            out_.steps = static_cast<std::size_t>(tree().num_children(decl.steps_node));
+            out_.steps = decl.steps_node->sequence_items.size();
         }
         if (decl.has_steps && !out_.not_for_variant && (!selection.skip_reading || !decl.cases.empty()))
         {
@@ -202,6 +235,7 @@ void Reader::read()
             if (known.value.from_cli && param_constraints_.is_unconflicted_string_constraint(known.value.name))
             {
                 known.value.quoted = true;
+                known.value.kind = config::ParamValueKind::String;
             }
             paramNames.push_back(known.value.name);
             out_.params.push_back(known.value);
@@ -221,10 +255,10 @@ void Reader::read()
     }
 }
 
-void Reader::take_params(ryml::id_type node, const std::vector<config::ParamValue>* case_params,
+void Reader::take_params(const YamlNode* node, const std::vector<config::ParamValue>* case_params,
                          bool& root_params_incomplete)
 {
-    if (node != ryml::NONE)
+    if (node != nullptr)
     {
         bool hadErrors = false;
         for (config::ParamValue& param : DeclarationReader(doc(), out_.findings).read_root_params(node, hadErrors))
@@ -238,8 +272,8 @@ void Reader::take_params(ryml::id_type node, const std::vector<config::ParamValu
         }
     }
     const auto merge_param = [this](const config::ParamValue& param) {
-        const auto same =
-            std::find_if(scope().params.begin(), scope().params.end(), [&param](const Known& k) { return k.value.name == param.name; });
+        const auto same = std::find_if(scope().params.begin(), scope().params.end(),
+                                       [&param](const Known& k) { return k.value.name == param.name; });
         if (same == scope().params.end())
         {
             scope().params.push_back(Known{param, false, false, param.name});
@@ -287,92 +321,94 @@ void Reader::report_undefined_param(const std::string& name, std::size_t line)
           "${" + name + "} has no value" + (guess.empty() ? "" : " (did you mean ${" + guess + "}?)") + how);
 }
 
-bool Reader::resolve_params(ryml::id_type node)
+bool Reader::check_key_no_param_ref(const YamlMapEntry& entry)
 {
-    bool ok = true;
-    if (tree().has_key(node))
+    if (entry.key.find("${") != std::string::npos)
     {
-        const std::string key = config::detail::to_string(tree().key(node));
-        if (key.find("${") != std::string::npos)
-        {
-            error("scenario-param", doc().line(node),
-                  "'" + key + "': a parameter (${...}) stands for a value, not for a key or for a variable's name: write "
-                              "the name out");
-            ok = false;
-        }
+        error_at("scenario-param", entry,
+                 "'" + entry.key +
+                     "': a parameter (${...}) stands for a value, not for a key or for a variable's name: write the "
+                     "name out");
+        return false;
     }
-    if (is_scalar(node))
-    {
-        const std::string text = is_null(node) ? std::string{} : config::detail::to_string(tree().val(node));
-        if (text.find("${") == std::string::npos)
-        {
-            return ok;
-        }
-        const std::string name = text.size() > 3 && text.rfind("${", 0) == 0 && text.back() == '}' ? text.substr(2, text.size() - 3) : std::string{};
-        if (!config::is_param_name(name))
-        {
-            error("scenario-param", doc().line(node),
-                  "'" + text + "': a parameter is written ${name} (letters, digits and _) and is the whole value: it "
-                               "cannot be a part of a text, and there are no expressions; work the value out and give it "
-                               "as a parameter of its own");
-            return false;
-        }
-        const auto known = std::find_if(scope().params.begin(), scope().params.end(), [&name](const Known& k) { return k.value.name == name; });
-        if (known == scope().params.end())
-        {
-            report_undefined_param(name, doc().line(node));
-            return false;
-        }
-        known->used = true;
-        scope().substituted.emplace(node, static_cast<std::size_t>(known - scope().params.begin()));
-        return ok;
-    }
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
-    {
-        ok = resolve_params(child) && ok;
-    }
-    return ok;
+    return true;
 }
 
-bool Reader::resolve_step_params(ryml::id_type steps_node)
+bool Reader::resolve_params(const YamlNode& node)
 {
-    if (!tree().is_seq(steps_node))
+    if (node.is_mapping())
+    {
+        bool ok = true;
+        for (const YamlMapEntry& entry : node.mapping_entries)
+        {
+            ok = check_key_no_param_ref(entry) && ok;
+            ok = resolve_params(*entry.value) && ok;
+        }
+        return ok;
+    }
+    if (node.is_sequence())
+    {
+        bool ok = true;
+        for (const auto& item : node.sequence_items)
+        {
+            ok = resolve_params(*item) && ok;
+        }
+        return ok;
+    }
+    if (!node.is_string())
+    {
+        return true;
+    }
+    const std::string& text = node.string_value;
+    if (text.find("${") == std::string::npos)
+    {
+        return true;
+    }
+    std::string name;
+    if (!is_whole_param_ref(text, name))
+    {
+        error_at("scenario-param", node,
+                 "'" + text +
+                     "': a parameter is written ${name} (letters, digits and _) and is the whole value: it cannot be "
+                     "a part of a text, and there are no expressions; work the value out and give it as a parameter of "
+                     "its own");
+        return false;
+    }
+    const auto known = std::find_if(scope().params.begin(), scope().params.end(),
+                                    [&name](const Known& k) { return k.value.name == name; });
+    if (known == scope().params.end())
+    {
+        report_undefined_param(name, node.location.line);
+        return false;
+    }
+    known->used = true;
+    scope().substituted.emplace(&node, static_cast<std::size_t>(known - scope().params.begin()));
+    return true;
+}
+
+bool Reader::resolve_step_params(const YamlNode& steps_node)
+{
+    if (!steps_node.is_sequence())
     {
         return resolve_params(steps_node);
     }
     bool ok = true;
-    const auto check_key = [&](ryml::id_type node) {
-        if (tree().has_key(node))
+    const auto check_key = [&](const YamlMapEntry& entry) { ok = check_key_no_param_ref(entry) && ok; };
+    const auto check_var_ref = [&](const YamlMapEntry& entry) {
+        ok = check_key_no_param_ref(entry) && ok;
+        if (entry.value->is_string() && entry.value->string_value.find("${") != std::string::npos)
         {
-            const std::string key = config::detail::to_string(tree().key(node));
-            if (key.find("${") != std::string::npos)
-            {
-                error("scenario-param", doc().line(node),
-                      "'" + key + "': a parameter (${...}) stands for a value, not for a key or for a variable's name: write "
-                                  "the name out");
-                ok = false;
-            }
-        }
-    };
-    const auto check_var_ref = [&](ryml::id_type varNode) {
-        check_key(varNode);
-        if (is_scalar(varNode) && !is_null(varNode))
-        {
-            const std::string raw = config::detail::to_string(tree().val(varNode));
-            if (raw.find("${") != std::string::npos)
-            {
-                error("scenario-param", doc().line(varNode),
-                      "'" + raw + "': a parameter (${...}) stands for a value, not for a variable's name: write "
-                                  "the name out");
-                ok = false;
-            }
+            error_at("scenario-param", *entry.value,
+                     "'" + entry.value->string_value +
+                         "': a parameter (${...}) stands for a value, not for a variable's name: write the name out");
+            ok = false;
         }
     };
     StepAstVisitor visitor;
-    visitor.on_non_map_step = [&](ryml::id_type step) { ok = resolve_params(step) && ok; };
-    visitor.on_key_node = check_key;
-    visitor.on_variable_ref_node = check_var_ref;
-    visitor.on_value_node = [&](ryml::id_type node, bool allowInterpolation) {
+    visitor.on_non_map_step = [&](const YamlNode& step) { ok = resolve_params(step) && ok; };
+    visitor.on_key_entry = check_key;
+    visitor.on_variable_ref_entry = check_var_ref;
+    visitor.on_value_node = [&](const YamlNode& node, bool allowInterpolation) {
         ok = (allowInterpolation ? resolve_interpolated_string(node) : resolve_params(node)) && ok;
     };
     walk_steps_ast(steps_node, visitor);
@@ -412,7 +448,8 @@ bool Reader::resolve_interpolated_string_text(const std::string& text, std::size
                   "'" + text + "': '${" + name + "}' is not a parameter: write ${name} with letters, digits and _ (not a digit first)");
             return false;
         }
-        const auto known = std::find_if(scope().params.begin(), scope().params.end(), [&name](const Known& k) { return k.value.name == name; });
+        const auto known = std::find_if(scope().params.begin(), scope().params.end(),
+                                        [&name](const Known& k) { return k.value.name == name; });
         if (known == scope().params.end())
         {
             report_undefined_param(name, line);
@@ -428,23 +465,23 @@ bool Reader::resolve_interpolated_string_text(const std::string& text, std::size
     return ok;
 }
 
-bool Reader::resolve_interpolated_string(ryml::id_type node)
+bool Reader::resolve_interpolated_string(const YamlNode& node)
 {
-    if (!is_scalar(node) || is_null(node))
+    if (!node.is_string())
     {
         return true;
     }
-    const std::string text = config::detail::to_string(tree().val(node));
+    const std::string& text = node.string_value;
     if (text.find("${") == std::string::npos)
     {
         return true;
     }
     std::string out;
-    if (!resolve_interpolated_string_text(text, doc().line(node), out))
+    if (!resolve_interpolated_string_text(text, node.location.line, out))
     {
         return false;
     }
-    scope().interpolated.emplace(node, std::move(out));
+    scope().interpolated.emplace(&node, std::move(out));
     return true;
 }
 
@@ -493,27 +530,25 @@ void Reader::check_given_params(const std::vector<CaseDef>& cases)
                 continue;
             }
             const std::string guess = config::detail::closest(k.value.name, names);
-            // The file's mistake, and the file is for this scenario: a usage error like --param.
             out_.usage_errors.push_back(config::Finding{
                 config::Severity::Error, "usage",
-                  "params " + k.value.name + " in " + context_.request_file + ": the scenario has no parameter " +
-                      k.value.name + (guess.empty() ? "" : " (did you mean " + guess + "?)") + ": " +
-                      (names.empty() ? std::string("it uses none (a step uses one as ${name})")
-                                     : "its parameters are " + config::detail::join(names)) +
-                      "; remove it from params in " + context_.request_file + " or correct the name",
+                "params " + k.value.name + " in " + context_.request_file + ": the scenario has no parameter " +
+                    k.value.name + (guess.empty() ? "" : " (did you mean " + guess + "?)") + ": " +
+                    (names.empty() ? std::string("it uses none (a step uses one as ${name})")
+                                   : "its parameters are " + config::detail::join(names)) +
+                    "; remove it from params in " + context_.request_file + " or correct the name",
                 0, "", ""});
         }
         if (k.value.source == config::ParamSource::CommandLine && !k.declared && !k.used)
         {
             const std::string guess = config::detail::closest(k.value.name, names);
-            // The command line's mistake, not the file's: a usage error like --disable <no such name>.
             out_.usage_errors.push_back(config::Finding{
                 config::Severity::Error, "usage",
-                  "--param " + k.value.name + "=" + k.value.text + ": the scenario has no parameter " + k.value.name +
-                      (guess.empty() ? "" : " (did you mean " + guess + "?)") + ": " +
-                      (names.empty() ? std::string("it uses none (a step uses one as ${name})")
-                                     : "its parameters are " + config::detail::join(names)) +
-                      "; remove the option or correct the name",
+                "--param " + k.value.name + "=" + k.value.text + ": the scenario has no parameter " + k.value.name +
+                    (guess.empty() ? "" : " (did you mean " + guess + "?)") + ": " +
+                    (names.empty() ? std::string("it uses none (a step uses one as ${name})")
+                                   : "its parameters are " + config::detail::join(names)) +
+                    "; remove the option or correct the name",
                 0, "", ""});
         }
     }
@@ -540,7 +575,6 @@ void Reader::check_something_is_checked()
     }
     const bool one = lines.size() == 1;
     const std::string where = context_.variant.empty() ? "in this configuration" : "in the variant " + context_.variant;
-    // An expect beside a ramp or a wave that is not checked: the step runs, only its check is gone.
     const std::size_t unchecked = timeline_.unchecked_checks;
     const std::string oneLoc =
         one ? loc_text(timeline_.skipped_checks.front().file, timeline_.skipped_checks.front().line) : std::string{};
@@ -563,92 +597,265 @@ void Reader::check_something_is_checked()
                        "docs/simulation-config.md)"));
 }
 
-const config::ParamValue* Reader::param_at(ryml::id_type node) const
+const config::ParamValue* Reader::param_at(const YamlNode& node) const
 {
-    const auto it = scope().substituted.find(node);
+    const auto it = scope().substituted.find(&node);
     return it == scope().substituted.end() ? nullptr : &scope().params[it->second].value;
 }
 
-std::string Reader::text_of(ryml::id_type node) const
+bool Reader::is_scalar_value(const YamlNode& node) const
 {
-    if (const auto it = scope().interpolated.find(node); it != scope().interpolated.end())
-    {
-        return it->second;
-    }
-    const config::ParamValue* param = param_at(node);
-    return param != nullptr ? param->text : config::detail::to_string(tree().val(node));
-}
-
-bool Reader::quoted(ryml::id_type node) const
-{
-    if (scope().interpolated.count(node) > 0)
+    if (scope().interpolated.count(&node) > 0)
     {
         return true;
     }
-    const config::ParamValue* param = param_at(node);
-    return param != nullptr ? param->quoted : is_scalar(node) && tree().is_val_quoted(node);
+    if (const config::ParamValue* param = param_at(node))
+    {
+        return param->kind != config::ParamValueKind::Null;
+    }
+    return !node.is_null() && !node.is_sequence() && !node.is_mapping();
 }
 
-bool Reader::plain_integer(ryml::id_type node, std::int64_t& value) const
+std::string Reader::text_of(const YamlNode& node) const
 {
-    const config::ParamValue* param = param_at(node);
-    return param != nullptr ? !param->quoted && read_integer(param->text, value) : config::detail::YamlReader::plain_integer(node, value);
+    if (const auto it = scope().interpolated.find(&node); it != scope().interpolated.end())
+    {
+        return it->second;
+    }
+    if (const config::ParamValue* param = param_at(node))
+    {
+        return param->text;
+    }
+    switch (node.kind)
+    {
+    case YamlNodeKind::Null: return {};
+    case YamlNodeKind::Bool: return node.bool_value ? "true" : "false";
+    case YamlNodeKind::Int: return node.int_value.canonical_decimal;
+    case YamlNodeKind::Real: return config::detail::canonical_real_text(node);
+    case YamlNodeKind::String: return node.string_value;
+    case YamlNodeKind::Sequence:
+    case YamlNodeKind::Mapping: return {};
+    }
+    return {};
 }
 
-bool Reader::plain_number(ryml::id_type node, double& value) const
+bool Reader::quoted(const YamlNode& node) const
 {
-    const config::ParamValue* param = param_at(node);
-    return param != nullptr ? !param->quoted && read_number(param->text, value) : config::detail::YamlReader::plain_number(node, value);
+    if (scope().interpolated.count(&node) > 0)
+    {
+        return true;
+    }
+    if (const config::ParamValue* param = param_at(node))
+    {
+        return param->quoted;
+    }
+    return node.is_quoted() || node.is_block_scalar();
 }
 
-std::string Reader::shown_value(ryml::id_type node) const
+bool Reader::plain_bool(const YamlNode& node, bool& value) const
 {
-    if (const auto it = scope().interpolated.find(node); it != scope().interpolated.end())
+    if (scope().interpolated.count(&node) > 0)
+    {
+        return false;
+    }
+    if (const config::ParamValue* param = param_at(node))
+    {
+        switch (param->kind)
+        {
+        case config::ParamValueKind::Bool:
+            value = param->bool_value;
+            return true;
+        case config::ParamValueKind::Unresolved:
+            if (!param->quoted && (param->text == "true" || param->text == "false"))
+            {
+                value = (param->text == "true");
+                return true;
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+    if (const auto b = node.as_bool())
+    {
+        value = *b;
+        return true;
+    }
+    return false;
+}
+
+bool Reader::plain_integer(const YamlNode& node, std::int64_t& value) const
+{
+    if (scope().interpolated.count(&node) > 0)
+    {
+        return false;
+    }
+    if (const config::ParamValue* param = param_at(node))
+    {
+        if (const auto iv = exact_int64_value(*param))
+        {
+            value = *iv;
+            return true;
+        }
+        return false;
+    }
+    if (const auto iv = node.as_int64())
+    {
+        value = *iv;
+        return true;
+    }
+    return false;
+}
+
+bool Reader::plain_number(const YamlNode& node, double& value) const
+{
+    if (scope().interpolated.count(&node) > 0)
+    {
+        return false;
+    }
+    if (const config::ParamValue* param = param_at(node))
+    {
+        switch (param->kind)
+        {
+        case config::ParamValueKind::Real:
+            if (std::isfinite(param->real_value))
+            {
+                value = param->real_value;
+                return true;
+            }
+            return false;
+        case config::ParamValueKind::Int:
+            value = param->int_is_unsigned ? static_cast<double>(param->uint_value)
+                                           : static_cast<double>(param->int_value);
+            return std::isfinite(value);
+        case config::ParamValueKind::Unresolved:
+            if (!param->quoted)
+            {
+                if (UnresolvedCliParsers::read_number(param->text, value))
+                {
+                    return true;
+                }
+                if (const auto iv = config::detail::parse_int64(param->text))
+                {
+                    value = static_cast<double>(*iv);
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+    if (const auto rv = node.as_real())
+    {
+        value = *rv;
+        return true;
+    }
+    return false;
+}
+
+bool Reader::plain_string(const YamlNode& node, std::string& value) const
+{
+    if (const auto it = scope().interpolated.find(&node); it != scope().interpolated.end())
+    {
+        value = it->second;
+        return true;
+    }
+    if (const config::ParamValue* param = param_at(node))
+    {
+        if (param->kind == config::ParamValueKind::String)
+        {
+            value = param->text;
+            return true;
+        }
+        if (param->kind == config::ParamValueKind::Unresolved &&
+            (param->quoted || param->from_cli || is_cli_string_param(node) || !is_yaml12_non_string_literal(param->text)))
+        {
+            value = param->text;
+            return true;
+        }
+        return false;
+    }
+    if (node.is_string())
+    {
+        value = node.string_value;
+        return true;
+    }
+    return false;
+}
+
+bool Reader::is_hex_node(const YamlNode& node) const
+{
+    if (const config::ParamValue* param = param_at(node))
+    {
+        return !param->quoted && param->text.size() > 2 && param->text[0] == '0' && param->text[1] == 'x';
+    }
+    return node.is_int() && node.int_value.is_hex;
+}
+
+bool Reader::is_uint64_overflow_i64(const YamlNode& node) const
+{
+    if (const config::ParamValue* param = param_at(node))
+    {
+        return param->kind == config::ParamValueKind::Int && param->int_is_unsigned;
+    }
+    return node.is_int() && !node.int_value.fits_int64() && node.int_value.fits_uint64();
+}
+
+std::string Reader::shown_value(const YamlNode& node) const
+{
+    if (const auto it = scope().interpolated.find(&node); it != scope().interpolated.end())
     {
         return "the text \"" + it->second + "\"";
     }
     const config::ParamValue* param = param_at(node);
     if (param == nullptr)
     {
-        return config::detail::YamlReader::shown_value(node);
+        return config::detail::shown_yaml_value(node);
     }
-    return (param->quoted ? "the text \"" + param->text + "\"" : "'" + param->text + "'") + " (the parameter " + param->name +
-           ", from " + config::param_source_text(param->source) + ")";
+    return (param->quoted ? "the text \"" + param->text + "\"" : "'" + param->text + "'") + " (the parameter " +
+           param->name + ", from " + config::param_source_text(param->source) + ")";
 }
 
-std::optional<std::int64_t> Reader::millis(ryml::id_type node, const std::string& key, std::int64_t least, const std::string& meaning)
+std::optional<std::int64_t> Reader::millis(const YamlNode& node, const std::string& key, std::int64_t least,
+                                           const std::string& meaning)
 {
     record_direct_param_usage(node, ParamType::Integer);
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
     std::int64_t value = 0;
     if (!plain_integer(node, value))
     {
-        error("value", doc().line(node),
-              key + " must be a whole number (" + meaning + "), not " + shown_value(node) +
-                  (quoted(node) ? ": write the number without quotes" : ""));
+        error_at("value", node,
+                 key + " must be a whole number (" + meaning + "), not " + shown_value(node) +
+                     (quoted(node) ? ": write the number without quotes" : ""));
         return std::nullopt;
     }
     if (value < least || value > config::kMaxMillis)
     {
-        error("value", doc().line(node),
-              key + " is " + std::to_string(value) + ", but it must be from " + std::to_string(least) + " to " +
-                  std::to_string(config::kMaxMillis) + " (" + meaning + ")");
+        error_at("value", node,
+                 key + " is " + std::to_string(value) + ", but it must be from " + std::to_string(least) + " to " +
+                     std::to_string(config::kMaxMillis) + " (" + meaning + ")");
         return std::nullopt;
     }
     return value;
 }
 
-void Reader::read_steps(ryml::id_type node, std::optional<InheritedTiming> first_timing, bool* aborted)
+void Reader::read_steps(const YamlNode& node, std::optional<InheritedTiming> first_timing, bool* aborted)
 {
-    if (!tree().is_seq(node) || !tree().has_children(node))
+    if (!node.is_sequence() || node.sequence_items.empty())
     {
-        error("value", doc().line(node),
-              "steps must be a list with at least one step (- set: ..., - expect: ...), not " +
-                  (tree().is_seq(node) ? std::string("an empty list") : shown_value(node)));
+        error_at("value", node,
+                 "steps must be a list with at least one step (- set: ..., - expect: ...), not " +
+                     (node.is_sequence() ? std::string("an empty list") : shown_value(node)));
         return;
     }
     bool first = true;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    for (const auto& childPtr : node.sequence_items)
     {
+        const YamlNode& child = *childPtr;
         if (!scopes_.is_root())
         {
             if (scopes_.expanded_steps >= kMaxExpandedSteps)
@@ -656,9 +863,9 @@ void Reader::read_steps(ryml::id_type node, std::optional<InheritedTiming> first
                 if (!scopes_.too_many_expanded_steps)
                 {
                     scopes_.too_many_expanded_steps = true;
-                    error("scenario-template-steps", doc().line(child),
-                          "template expansion exceeded the maximum of " + std::to_string(kMaxExpandedSteps) +
-                              " steps: reduce template nesting or step counts");
+                    error_at("scenario-template-steps", child,
+                             "template expansion exceeded the maximum of " + std::to_string(kMaxExpandedSteps) +
+                                 " steps: reduce template nesting or step counts");
                 }
                 scopes_.caller_template_params_incomplete = true;
                 timeline_.end_known = false;
@@ -684,13 +891,15 @@ void Reader::read_steps(ryml::id_type node, std::optional<InheritedTiming> first
     }
 }
 
-void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inherited)
+void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inherited)
 {
-    const std::size_t line = doc().line(node);
-    if (!tree().is_map(node))
+    const std::size_t line = node.location.line;
+    if (!node.is_mapping())
     {
         ++out_.steps;
-        error("value", line, "a step must be a mapping with one of " + config::detail::join(kActionKeys) + ", not " + shown_value(node));
+        error_at("value", node,
+                 "a step must be a mapping with one of " + config::detail::join(kActionKeys) + ", not " +
+                     shown_value(node));
         timeline_.end_known = false; // what it would have been is not known
         return;
     }
@@ -699,33 +908,34 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     step.line = line;
     step.call_stack = scopes_.active_templates;
     StepReadState state;
-    std::map<std::string, std::size_t> seen;
-    std::map<std::string, ryml::id_type> nodes;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    std::map<std::string, const YamlNode*> nodes;
+    for (const YamlMapEntry& entry : node.mapping_entries)
     {
-        const std::string key = config::detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, key, child))
+        const std::string& key = entry.key;
+        if (!seen.insert(key).second)
         {
             if (key == "template" || key == "params")
             {
                 scopes_.caller_template_params_incomplete = true;
             }
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         if (std::find(kStepKeys.begin(), kStepKeys.end(), key) == kStepKeys.end())
         {
             if (key == "parameters")
             {
-                error("unknown-key", doc().line(child),
-                      "unknown key 'parameters': pass template arguments with 'params:' (parameters: declares formal parameters inside a template file)");
+                error_at("unknown-key", entry,
+                         "unknown key 'parameters': pass template arguments with 'params:' (parameters: declares "
+                         "formal parameters inside a template file)");
             }
             else
             {
-                unknown_key(child, key, "", kStepKeys);
+                unknown_key(entry, "", kStepKeys);
             }
             continue;
         }
-        nodes.emplace(key, child);
+        nodes.emplace(key, entry.value.get());
     }
     std::vector<std::string> actions;
     for (const auto& action : kActionKeys)
@@ -736,7 +946,8 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         }
     }
     // An expect beside a ramp or a wave: true all through it.
-    const bool beside = actions.size() == 2 && (actions.front() == "ramp" || actions.front() == "wave") && actions.back() == "expect";
+    const bool beside =
+        actions.size() == 2 && (actions.front() == "ramp" || actions.front() == "wave") && actions.back() == "expect";
     if (beside)
     {
         actions.pop_back();
@@ -748,9 +959,10 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         {
             scopes_.caller_template_params_incomplete = true;
         }
-        error("value", line,
-              actions.empty() ? "the step does nothing: give it one of " + config::detail::join(kActionKeys)
-                              : "the step has " + config::detail::join(actions) + ": a step does one thing; make a step of each");
+        error_at("value", node,
+                 actions.empty() ? "the step does nothing: give it one of " + config::detail::join(kActionKeys)
+                                 : "the step has " + config::detail::join(actions) +
+                                       ": a step does one thing; make a step of each");
         timeline_.end_known = false;
         return;
     }
@@ -770,35 +982,39 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
 
     if (nodes.count("name") > 0)
     {
-        const ryml::id_type nameNode = nodes.at("name");
-        if (!is_scalar(nameNode) || is_null(nameNode))
+        const YamlNode& nameNode = *nodes.at("name");
+        if (!has_contract_error_at(nameNode))
         {
-            error("value", doc().line(nameNode), "step name must be a non-empty text, not " + shown_value(nameNode));
-        }
-        else
-        {
-            const auto it = scope().interpolated.find(nameNode);
-            std::string resolved = it != scope().interpolated.end() ? it->second : config::detail::to_string(tree().val(nameNode));
-            const auto control = std::find_if(resolved.begin(), resolved.end(), [](char c) {
-                return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
-            });
-            if (control != resolved.end() || !vehicle_sil::detail::is_utf8(resolved))
+            std::string resolved;
+            if (!plain_string(nameNode, resolved))
             {
-                char code[8];
-                std::snprintf(code, sizeof(code), "%02X", control != resolved.end() ? static_cast<unsigned char>(*control) : 0);
-                error("value", doc().line(nameNode),
-                      std::string("step name must be text on one line") +
-                          (control != resolved.end() ? std::string(" (it has the control character U+00") + code + ")"
-                                                     : std::string(" (it is not UTF-8)")) +
-                          ": write the name without it");
-            }
-            else if (!has_non_whitespace_utf8(resolved))
-            {
-                error("value", doc().line(nameNode), "step name must not be empty or whitespace-only");
+                error_at("value", nameNode, "step name must be a non-empty text, not " + shown_value(nameNode));
             }
             else
             {
-                step.name = std::move(resolved);
+                const auto control = std::find_if(resolved.begin(), resolved.end(), [](char c) {
+                    return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
+                });
+                if (control != resolved.end() || !vehicle_sil::detail::is_utf8(resolved))
+                {
+                    char code[8];
+                    std::snprintf(code, sizeof(code), "%02X",
+                                  control != resolved.end() ? static_cast<unsigned char>(*control) : 0);
+                    error_at("value", nameNode,
+                             std::string("step name must be text on one line") +
+                                 (control != resolved.end()
+                                      ? std::string(" (it has the control character U+00") + code + ")"
+                                      : std::string(" (it is not UTF-8)")) +
+                                 ": write the name without it");
+                }
+                else if (!has_non_whitespace_utf8(resolved))
+                {
+                    error_at("value", nameNode, "step name must not be empty or whitespace-only");
+                }
+                else
+                {
+                    step.name = std::move(resolved);
+                }
             }
         }
     }
@@ -807,7 +1023,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     const auto only_with = [&](const std::string& key, bool allowed, const std::string& with) {
         if (nodes.count(key) > 0 && !allowed)
         {
-            error("value", doc().line(nodes.at(key)), key + " goes with " + with + ", not with " + action + ": remove it");
+            error_at("value", *nodes.at(key), key + " goes with " + with + ", not with " + action + ": remove it");
             nodes.erase(key);
         }
     };
@@ -818,18 +1034,21 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
             const std::string key = name;
             if (nodes.count(key) > 0)
             {
-                error("value", doc().line(nodes.at(key)),
-                      key + " does not go with an expect beside a " + action + ": that expect must be true all through the " +
-                          action + ", from its time to its end; remove " + key + ", or make the expect a step of its own after the " +
-                          action);
+                error_at("value", *nodes.at(key),
+                         key + " does not go with an expect beside a " + action +
+                             ": that expect must be true all through the " + action +
+                             ", from its time to its end; remove " + key +
+                             ", or make the expect a step of its own after the " + action);
                 nodes.erase(key);
             }
         }
     }
     only_with("timeout_ms", !isTemplate && step.kind == StepKind::WaitUntil, "wait_until");
-    only_with("within_ms", !isTemplate && (step.kind == StepKind::Expect || step.kind == StepKind::ExpectCan), "expect and expect_can");
+    only_with("within_ms", !isTemplate && (step.kind == StepKind::Expect || step.kind == StepKind::ExpectCan),
+              "expect and expect_can");
     only_with("hold_for_ms", !isTemplate && step.kind == StepKind::Expect, "expect");
-    only_with("undersampled", !isTemplate && (step.kind == StepKind::Wave || step.kind == StepKind::Dither), "wave and dither");
+    only_with("undersampled", !isTemplate && (step.kind == StepKind::Wave || step.kind == StepKind::Dither),
+              "wave and dither");
     if (!isTemplate && nodes.count("params") > 0)
     {
         scopes_.caller_template_params_incomplete = true;
@@ -838,13 +1057,19 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     bool undersampledOk = false;
     if (nodes.count("undersampled") > 0)
     {
-        const ryml::id_type said = nodes.at("undersampled");
-        undersampledOk = is_scalar(said) && !is_null(said) && text_of(said) == "ok";
-        if (!undersampledOk)
+        const YamlNode& said = *nodes.at("undersampled");
+        if (!has_contract_error_at(said))
         {
-            error("value", doc().line(said),
-                  std::string("undersampled must be ok (run the step's ") + (step.kind == StepKind::Dither ? "dithers" : "waves") +
-                      " as they are, also where they change faster than their ECU steps), not " + shown_value(said) + ": write undersampled: ok, or remove it");
+            std::string word;
+            undersampledOk = plain_string(said, word) && word == "ok";
+            if (!undersampledOk)
+            {
+                error_at("value", said,
+                         std::string("undersampled must be ok (run the step's ") +
+                             (step.kind == StepKind::Dither ? "dithers" : "waves") +
+                             " as they are, also where they change faster than their ECU steps), not " +
+                             shown_value(said) + ": write undersampled: ok, or remove it");
+            }
         }
     }
 
@@ -855,14 +1080,15 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     bool validCallTime = true;
     if (hasAt && hasAfter)
     {
-        error("value", doc().line(nodes.at("after_ms")),
-              "the step has at_ms and after_ms: give it one time, at_ms (the virtual time) or after_ms (from the end of "
-              "the step before it)");
+        error_at("value", *nodes.at("after_ms"),
+                 "the step has at_ms and after_ms: give it one time, at_ms (the virtual time) or after_ms (from the "
+                 "end of the step before it)");
         validCallTime = false;
     }
     else if (hasAt)
     {
-        const auto ownAt = millis(nodes.at("at_ms"), "at_ms", 0, "the virtual time of the step in milliseconds");
+        const YamlNode& atNode = *nodes.at("at_ms");
+        const auto ownAt = millis(atNode, "at_ms", 0, "the virtual time of the step in milliseconds");
         const std::string templateHint =
             !scopes_.is_root()
                 ? " (inside a template, at_ms is still the scenario's absolute time; use after_ms for time from the previous step)"
@@ -873,20 +1099,20 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         }
         else if (inherited && inherited->at_ms && *ownAt < *inherited->at_ms)
         {
-            error("scenario-time", doc().line(nodes.at("at_ms")),
-                  "at_ms is " + std::to_string(*ownAt) + ", before the template call's at_ms (" +
-                      std::to_string(*inherited->at_ms) + " ms)" + templateHint);
+            error_at("scenario-time", atNode,
+                     "at_ms is " + std::to_string(*ownAt) + ", before the template call's at_ms (" +
+                         std::to_string(*inherited->at_ms) + " ms)" + templateHint);
             validCallTime = false;
         }
         else if (!timeline_.end_known)
         {
             if (timeline_.wait_line > 0)
             {
-                error("scenario-time", doc().line(nodes.at("at_ms")),
-                      "at_ms after a step that waits (" + loc_text(timeline_.wait_file, timeline_.wait_line) +
-                          "): when that step ends is not known before the run; give this step after_ms (from the end of "
-                          "the step before it) instead" +
-                          templateHint);
+                error_at("scenario-time", atNode,
+                         "at_ms after a step that waits (" + loc_text(timeline_.wait_file, timeline_.wait_line) +
+                             "): when that step ends is not known before the run; give this step after_ms (from the "
+                             "end of the step before it) instead" +
+                             templateHint);
             }
             validCallTime = false;
         }
@@ -895,11 +1121,12 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
             const std::int64_t prevEnd = timeline_.end_ms + (inherited ? inherited->after_ms : 0);
             if (*ownAt < prevEnd)
             {
-                error("scenario-time", doc().line(nodes.at("at_ms")),
-                      "at_ms is " + std::to_string(*ownAt) + ", before the end of the step before it (" +
-                          std::to_string(prevEnd) + " ms): the steps run in the order of the file, and time does not go "
-                                                    "back; reorder the steps or raise at_ms" +
-                          templateHint);
+                error_at("scenario-time", atNode,
+                         "at_ms is " + std::to_string(*ownAt) + ", before the end of the step before it (" +
+                             std::to_string(prevEnd) +
+                             " ms): the steps run in the order of the file, and time does not go back; reorder the "
+                             "steps or raise at_ms" +
+                             templateHint);
                 validCallTime = false;
             }
             else
@@ -914,7 +1141,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         std::int64_t ownAfter = 0;
         if (hasAfter)
         {
-            ownAfter = millis(nodes.at("after_ms"), "after_ms", 0,
+            ownAfter = millis(*nodes.at("after_ms"), "after_ms", 0,
                               "milliseconds of virtual time from the end of the step before it")
                            .value_or(0);
         }
@@ -951,13 +1178,13 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     state.beside = beside;
     switch (step.kind)
     {
-    case StepKind::Set: read_set(nodes.at("set"), step, state, time); break;
-    case StepKind::Ramp: length = read_ramp(nodes.at("ramp"), step, state, time); break;
-    case StepKind::Wave: length = read_wave(nodes.at("wave"), step, state, time, undersampledOk); break;
-    case StepKind::Dither: read_dither(nodes.at("dither"), step, state, undersampledOk); break;
+    case StepKind::Set: read_set(*nodes.at("set"), step, state, time); break;
+    case StepKind::Ramp: length = read_ramp(*nodes.at("ramp"), step, state, time); break;
+    case StepKind::Wave: length = read_wave(*nodes.at("wave"), step, state, time, undersampledOk); break;
+    case StepKind::Dither: read_dither(*nodes.at("dither"), step, state, undersampledOk); break;
     case StepKind::Expect:
     case StepKind::WaitUntil:
-        read_conditions(nodes.at(action), step, state, action);
+        read_conditions(*nodes.at(action), step, state, action);
         if (step.kind == StepKind::WaitUntil)
         {
             if (nodes.count("timeout_ms") == 0)
@@ -968,22 +1195,25 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
             }
             else
             {
-                step.within_ms = millis(nodes.at("timeout_ms"), "timeout_ms", 1, "milliseconds of virtual time to wait at most");
+                step.within_ms =
+                    millis(*nodes.at("timeout_ms"), "timeout_ms", 1, "milliseconds of virtual time to wait at most");
             }
         }
         else if (nodes.count("within_ms") > 0 && nodes.count("hold_for_ms") > 0)
         {
-            error("value", doc().line(nodes.at("hold_for_ms")),
-                  "the step has within_ms and hold_for_ms: within_ms says \"true at some time within\", hold_for_ms \"true all "
-                  "the time\"; make a step of each");
+            error_at("value", *nodes.at("hold_for_ms"),
+                     "the step has within_ms and hold_for_ms: within_ms says \"true at some time within\", hold_for_ms "
+                     "\"true all the time\"; make a step of each");
         }
         else if (nodes.count("within_ms") > 0)
         {
-            step.within_ms = millis(nodes.at("within_ms"), "within_ms", 1, "milliseconds of virtual time in which it must become true");
+            step.within_ms = millis(*nodes.at("within_ms"), "within_ms", 1,
+                                    "milliseconds of virtual time in which it must become true");
         }
         else if (nodes.count("hold_for_ms") > 0)
         {
-            step.hold_for_ms = millis(nodes.at("hold_for_ms"), "hold_for_ms", 1, "milliseconds of virtual time for which it must stay true");
+            step.hold_for_ms = millis(*nodes.at("hold_for_ms"), "hold_for_ms", 1,
+                                      "milliseconds of virtual time for which it must stay true");
             length = step.hold_for_ms.value_or(0);
         }
         break;
@@ -996,17 +1226,17 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         }
         else
         {
-            step.within_ms =
-                millis(nodes.at("within_ms"), "within_ms", 1, "milliseconds of virtual time to wait for a matching CAN/J1939 message");
+            step.within_ms = millis(*nodes.at("within_ms"), "within_ms", 1,
+                                    "milliseconds of virtual time to wait for a matching CAN/J1939 message");
         }
-        read_expect_can(nodes.at("expect_can"), step);
+        read_expect_can(*nodes.at("expect_can"), step);
         break;
     }
     // The absent variables of the ramp or the wave, before those of the expect beside it.
     state.motion_absent = state.absent.size();
     if (beside)
     {
-        read_conditions(nodes.at("expect"), step, state, "expect");
+        read_conditions(*nodes.at("expect"), step, state, "expect");
     }
     // Only the expect uses what is absent: the ramp or wave runs, unchecked.
     state.unchecked = beside && state.motion_absent == 0 && !state.absent.empty();
@@ -1030,10 +1260,8 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     }
     else if (!state.absent.empty())
     {
-        // It takes the time its text says (length), as in a configuration that has the
-        // variables: the times of the steps after it do not depend on what is skipped.
         skip(step, state);
-        step.skipped_ms = length; // 0 for a step that waits: when it would end is not in the text
+        step.skipped_ms = length;
         if (checks)
         {
             timeline_.skipped_checks.push_back(CheckRef{step.file, line});
@@ -1046,9 +1274,10 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     {
         timeline_.too_long = true;
         error("scenario-time", line,
-              "the scenario can last " + std::to_string(timeline_.latest_ms) + " ms up to the end of this step, more than the longest "
-              "time (" + std::to_string(config::kMaxMillis) + " ms): shorten the times (after_ms, over_ms, for_ms, hold_for_ms, the "
-              "timeouts) of the steps up to here");
+              "the scenario can last " + std::to_string(timeline_.latest_ms) +
+                  " ms up to the end of this step, more than the longest time (" + std::to_string(config::kMaxMillis) +
+                  " ms): shorten the times (after_ms, over_ms, for_ms, hold_for_ms, the timeouts) of the steps up to "
+                  "here");
     }
     if (step.waits() || step.kind == StepKind::WaitUntil || step.kind == StepKind::ExpectCan)
     {
@@ -1099,8 +1328,6 @@ void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::
 
     if (step.skipped.empty())
     {
-        // Check writes against earlier reads in the same virtual-time group before adding this
-        // step's own conditions, so `ramp`/`wave` with an `expect` beside it does not warn on itself.
         const auto check_write = [&](std::size_t var, std::size_t writeLine) {
             const auto it = timeline_.same_time_reads.find(var);
             if (it == timeline_.same_time_reads.end() || !timeline_.same_time_warned.insert(var).second)
@@ -1123,9 +1350,6 @@ void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::
         }
         for (const ScenarioMotion& m : step.motions)
         {
-            // Motions without an explicit base whose value at t=0 equals the base (such as a ramp
-            // without from: or a sine/triangle/sawtooth/lag wave without around:) continue smoothly
-            // from the current value at T, so an earlier expect at T does not observe a jump.
             const bool preservesValueAtStart =
                 m.shape && m.shape->uses_base() && !m.base.has_value() &&
                 m.shape->value(SimDuration{}, 0.0) == 0.0 && m.shape->value(SimDuration{}, 1.0) == 1.0;
@@ -1185,7 +1409,7 @@ std::string Reader::skip_reason(const std::vector<std::string>& absent) const
 {
     std::vector<std::string> names;
     std::vector<std::string> owners;
-    std::vector<std::string> leftOut; // the participants the variant leaves out, once each
+    std::vector<std::string> leftOut;
     for (const std::string& name : absent)
     {
         const std::string& owner = variables_.absent.at(name);
@@ -1207,83 +1431,89 @@ std::string Reader::skip_reason(const std::vector<std::string>& absent) const
     std::string out;
     if (!leftOut.empty())
     {
-        // Not "take it in (--enable)": that would run a simulation that is none of the variants.
-        out = (leftOut.size() == 1 ? "participant " + leftOut.front() + " is" : "the participants " + config::detail::join(leftOut) + " are") +
+        out = (leftOut.size() == 1 ? "participant " + leftOut.front() + " is"
+                                   : "the participants " + config::detail::join(leftOut) + " are") +
               " not in the variant " + context_.variant + " (enabled: false in that variant)";
     }
     if (!names.empty())
     {
-        out += (out.empty() ? "" : "; ") + config::detail::join(names) + (one ? " is absent: participant " : " are absent: ") +
-               (one ? owners.front() + " does not have it" : "the participants " + config::detail::join(owners) + " do not have them") +
+        out += (out.empty() ? "" : "; ") + config::detail::join(names) +
+               (one ? " is absent: participant " : " are absent: ") +
+               (one ? owners.front() + " does not have it"
+                    : "the participants " + config::detail::join(owners) + " do not have them") +
                (context_.variant.empty() ? " in this configuration" : " in the variant " + context_.variant) +
                " (absent: true in " + (one ? "its" : "their") + " variables)";
     }
     return out;
 }
 
-void Reader::read_set(ryml::id_type node, ScenarioStep& step, StepReadState& state, const std::optional<std::int64_t>& time)
+void Reader::read_set(const YamlNode& node, ScenarioStep& step, StepReadState& state,
+                      const std::optional<std::int64_t>& time)
 {
-    if (!tree().is_map(node) || !tree().has_children(node))
+    if (!node.is_mapping() || node.mapping_entries.empty())
     {
-        error("value", doc().line(node),
-              "set must be a mapping of variables to values ({ " + example_variable() + ": 1 }), not " + shown_value(node));
+        error_at("value", node,
+                 "set must be a mapping of variables to values ({ " + example_variable() + ": 1 }), not " +
+                     shown_value(node));
         return;
     }
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const YamlMapEntry& entry : node.mapping_entries)
     {
-        if (!first_occurrence(seen, config::detail::to_string(tree().key(child)), child, "set: "))
+        if (!seen.insert(entry.key).second)
+        {
+            continue; // yaml-duplicate-key already emitted
+        }
+        const auto v = variable(entry, state.absent);
+        if (!v || !writable(*v, entry.key_location.line, time))
         {
             continue;
         }
-        const auto v = variable(child, state.absent);
-        if (!v || !writable(*v, doc().line(child), time))
-        {
-            continue;
-        }
-        if (const auto value = value_of(child, *v, "the value", true, &state))
+        const YamlNode& valNode = *entry.value;
+        if (const auto value = value_of(valNode, *v, "the value", true, &state))
         {
             const ScenarioVariable& var = scenario_.variables[*v];
-            step.writes.push_back(ScenarioWrite{*v, *value, var.text + " = " + value_text(*value, &var), doc().line(child)});
+            step.writes.push_back(
+                ScenarioWrite{*v, *value, var.text + " = " + value_text(*value, &var), entry.key_location.line});
         }
     }
 }
 
-std::int64_t Reader::skipped_over_ms(ryml::id_type node)
+std::int64_t Reader::skipped_over_ms(const YamlNode& node)
 {
-    if (!tree().is_map(node))
+    if (!node.is_mapping())
     {
         return 0;
     }
-    for (auto part = tree().first_child(node); part != ryml::NONE; part = tree().next_sibling(part))
+    if (const YamlNode* overMs = node.find("over_ms"))
     {
-        if (config::detail::to_string(tree().key(part)) == "over_ms")
-        {
-            return millis(part, "over_ms", 1, "milliseconds of virtual time the ramp takes").value_or(0);
-        }
+        return millis(*overMs, "over_ms", 1, "milliseconds of virtual time the ramp takes").value_or(0);
     }
     return 0;
 }
 
-std::int64_t Reader::read_ramp(ryml::id_type node, ScenarioStep& step, StepReadState& state, const std::optional<std::int64_t>& time)
+std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepReadState& state,
+                               const std::optional<std::int64_t>& time)
 {
     std::int64_t longest = 0;
-    if (!tree().is_map(node) || !tree().has_children(node))
+    if (!node.is_mapping() || node.mapping_entries.empty())
     {
-        error("value", doc().line(node),
-              "ramp must be a mapping of variables to { to: <value>, over_ms: <milliseconds> }, not " + shown_value(node));
+        error_at("value", node,
+                 "ramp must be a mapping of variables to { to: <value>, over_ms: <milliseconds> }, not " +
+                     shown_value(node));
         return longest;
     }
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const YamlMapEntry& entry : node.mapping_entries)
     {
-        const std::string name = config::detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, name, child, "ramp: "))
+        const std::string& name = entry.key;
+        if (!seen.insert(name).second)
         {
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         const std::size_t absentBefore = state.absent.size();
-        const auto v = variable(child, state.absent);
+        const auto v = variable(entry, state.absent);
+        const YamlNode& child = *entry.value;
         if (!v)
         {
             if (state.absent.size() > absentBefore)
@@ -1292,19 +1522,21 @@ std::int64_t Reader::read_ramp(ryml::id_type node, ScenarioStep& step, StepReadS
             }
             continue;
         }
-        const std::size_t line = doc().line(child);
+        const std::size_t line = entry.key_location.line;
         bool good = writable(*v, line, time, "ramp");
         const ScenarioVariable& var = scenario_.variables[*v];
         if (good && var.type != control::ValueType::Integer && var.type != control::ValueType::Real)
         {
-            error("scenario-value", line,
-                  "ramp needs a number, and " + var.text + " is " + (var.type == control::ValueType::Bool ? "a bool" : "an enum") +
-                      ": use set");
+            error_at("scenario-value", entry,
+                     "ramp needs a number, and " + var.text + " is " +
+                         (var.type == control::ValueType::Bool ? "a bool" : "an enum") + ": use set");
             good = false;
         }
-        if (!tree().is_map(child))
+        if (!child.is_mapping())
         {
-            error("value", line, "ramp of " + name + " must be { to: <value>, over_ms: <milliseconds> }, not " + shown_value(child));
+            error_at("value", child,
+                     "ramp of " + name + " must be { to: <value>, over_ms: <milliseconds> }, not " +
+                         shown_value(child));
             continue;
         }
         ScenarioMotion ramp;
@@ -1313,14 +1545,15 @@ std::int64_t Reader::read_ramp(ryml::id_type node, ScenarioStep& step, StepReadS
         double to = 0.0;
         bool hasTo = false;
         bool hasOver = false;
-        std::map<std::string, std::size_t> keys;
-        for (auto part = tree().first_child(child); part != ryml::NONE; part = tree().next_sibling(part))
+        std::set<std::string> keys;
+        for (const YamlMapEntry& partEntry : child.mapping_entries)
         {
-            const std::string key = config::detail::to_string(tree().key(part));
-            if (!first_occurrence(keys, key, part, "ramp of " + name + ": "))
+            const std::string& key = partEntry.key;
+            if (!keys.insert(key).second)
             {
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
+            const YamlNode& part = *partEntry.value;
             if (key == "over_ms")
             {
                 if (const auto ms = millis(part, "over_ms", 1, "milliseconds of virtual time the ramp takes"))
@@ -1341,36 +1574,42 @@ std::int64_t Reader::read_ramp(ryml::id_type node, ScenarioStep& step, StepReadS
                     continue;
                 }
                 record_direct_param_usage(part, ParamType::Number);
-                // A ramp writes numbers in between: its ends are numbers of the range, also for an integer.
+                if (has_contract_error_at(part))
+                {
+                    good = false;
+                    hasTo = hasTo || key == "to";
+                    continue;
+                }
                 double d = 0;
                 if (!number_of(part, *v, d))
                 {
-                    error("scenario-value", doc().line(part),
-                          key + " of the ramp of " + var.text + " must be a number, not " + shown_value(part) + hex_hint(part, var.type));
+                    error_at("scenario-value", part,
+                             key + " of the ramp of " + var.text + " must be a number, not " + shown_value(part) +
+                                 overflow_hint(part));
                     good = false;
                 }
                 else if (!in_range(d, *v))
                 {
-                    error("scenario-value", doc().line(part),
-                          key + " of the ramp of " + var.text + " is " + written(part, d) + ", outside its range (" +
-                              range_text(*info_of(*v)) + ")");
+                    error_at("scenario-value", part,
+                             key + " of the ramp of " + var.text + " is " + written(part, d) + ", outside its range (" +
+                                 range_text(*info_of(*v)) + ")");
                     good = false;
                 }
                 else if (key == "to")
                 {
                     to = d;
-                    note_base(state, *v, d, doc().line(part), true);
+                    note_base(state, *v, d, part.location.line, true);
                 }
                 else
                 {
                     ramp.base = d;
-                    note_base(state, *v, d, doc().line(part), false);
+                    note_base(state, *v, d, part.location.line, false);
                 }
                 hasTo = hasTo || key == "to";
             }
             else
             {
-                unknown_key(part, key, "ramp of " + name + ": ", kRampKeys);
+                unknown_key(partEntry, "ramp of " + name + ": ", kRampKeys);
             }
         }
         if (!hasTo)
@@ -1393,8 +1632,8 @@ std::int64_t Reader::read_ramp(ryml::id_type node, ScenarioStep& step, StepReadS
             ramp.hint = "give the ramp from: <value>";
             ramp.described.type = "ramp";
             ramp.described.values = {{"to", to}, {"over_ms", ramp.length_ms}};
-            ramp.text = var.text + (ramp.base ? " from " + number_text(*ramp.base) : "") + " to " + number_text(to) + " over " +
-                        std::to_string(ramp.length_ms) + " ms";
+            ramp.text = var.text + (ramp.base ? " from " + number_text(*ramp.base) : "") + " to " + number_text(to) +
+                        " over " + std::to_string(ramp.length_ms) + " ms";
             step.motions.push_back(std::move(ramp));
         }
     }
@@ -1410,7 +1649,6 @@ std::string Reader::step_text(const ScenarioStep& step, const StepReadState& sta
     std::string out = step_kind_name(step.kind);
     bool first = true;
     const auto sep = [&] { return std::exchange(first, false) ? " " : "; "; };
-    // The variables that are absent, by name alone (what they would be is not read), once each.
     const auto absent = [&](std::size_t from, std::size_t to, bool in_conditions) {
         for (std::size_t i = from; i < to; ++i)
         {
@@ -1446,7 +1684,6 @@ std::string Reader::step_text(const ScenarioStep& step, const StepReadState& sta
     }
     if (state.beside)
     {
-        // "ramp Engine.engine.throttle to 80 over 1000 ms, expecting Engine.engine.speed le 3000"
         out += state.unchecked ? ", expect not checked:" : ", expecting";
         first = true;
         absent(motion, state.absent.size(), true);
@@ -1528,9 +1765,6 @@ const char* scenario_samples_name(ScenarioSamples samples)
 std::vector<bool> participants_read(const Scenario& scenario)
 {
     std::vector<bool> out(scenario.participants.size(), false);
-    // Per variable: an earlier step of the scenario puts a value on it (set, ramp, wave), which is
-    // where a motion without a base starts, so that no sample is read. A step the run skips has
-    // no writes or motions here, so it does not count.
     std::vector<bool> put(scenario.variables.size(), false);
     const auto reads = [&](std::size_t variable) { out[scenario.variables[variable].participant] = true; };
     for (const ScenarioStep& step : scenario.steps)
@@ -1553,7 +1787,6 @@ std::vector<bool> participants_read(const Scenario& scenario)
                 reads(motion.variable);
             }
         }
-        // After the step: the motions of one step begin together, so none starts from another's.
         for (const ScenarioWrite& write : step.writes)
         {
             put[write.variable] = true;
@@ -1569,8 +1802,9 @@ std::vector<bool> participants_read(const Scenario& scenario)
 ScenarioRead read_scenario(std::string_view text, const ScenarioCatalog& catalog, const ScenarioContext& context)
 {
     ScenarioRead out;
-    std::unique_ptr<config::detail::YamlDocument> doc;
-    if (!reader::parse_scenario_document(text, doc, out.findings))
+    std::unique_ptr<reader::ParsedYamlDoc> doc;
+    if (!reader::parse_contract_document(text, reader::scenario_input_format(context), /*is_template=*/false, doc,
+                                         out.findings))
     {
         out.params_incomplete = true;
         return out;
@@ -1582,8 +1816,9 @@ ScenarioRead read_scenario(std::string_view text, const ScenarioCatalog& catalog
 ScenarioInspection inspect_scenario(std::string_view text, const ScenarioContext& context)
 {
     ScenarioInspection out;
-    std::unique_ptr<config::detail::YamlDocument> doc;
-    if (!reader::parse_scenario_document(text, doc, out.findings))
+    std::unique_ptr<reader::ParsedYamlDoc> doc;
+    if (!reader::parse_contract_document(text, reader::scenario_input_format(context), /*is_template=*/false, doc,
+                                         out.findings))
     {
         out.params_incomplete = true;
         return out;

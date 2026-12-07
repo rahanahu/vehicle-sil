@@ -1385,7 +1385,7 @@ TEST_CASE(serve_rejects_multi_case_scenario_intent_without_case)
     }
     {
         std::ofstream out(dir / "cases.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\n"
+        out << "vehicle_sil_scenario: 2\n"
                "cases:\n"
                "  low: { params: { lvl: 10 } }\n"
                "  high: { params: { lvl: 90 } }\n"
@@ -1438,7 +1438,7 @@ TEST_CASE(serve_intent_supports_case_cli_params_and_keeps_ready_across_case_swit
     }
     {
         std::ofstream out(dir / "templates" / "typed.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario_template: 1\n"
+        out << "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  lvl: { type: integer }\n"
                "  code: { type: string }\n"
@@ -1448,7 +1448,7 @@ TEST_CASE(serve_intent_supports_case_cli_params_and_keeps_ready_across_case_swit
     }
     {
         std::ofstream out(dir / "cases.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\n"
+        out << "vehicle_sil_scenario: 2\n"
                "cases:\n"
                "  low: { params: { lvl: 10, code: \"0001\" } }\n"
                "  high: { params: { lvl: 90, code: \"0002\" } }\n"

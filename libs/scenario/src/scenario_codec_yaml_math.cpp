@@ -86,20 +86,6 @@ Int128 integer_double_clamped(double v, Int128 clamp_lo, Int128 clamp_hi) noexce
     return std::clamp(iv, lo_out, hi_out);
 }
 
-std::string strip_underscores(std::string_view s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (const char c : s)
-    {
-        if (c != '_')
-        {
-            out.push_back(c);
-        }
-    }
-    return out;
-}
-
 ProfileRule make_j1939_bytes_rule(std::uint8_t length)
 {
     const unsigned rest = static_cast<unsigned>(length - 8u);
@@ -310,7 +296,7 @@ bool parse_strict_bool(std::string_view text, bool quoted, bool& out) noexcept
     return false;
 }
 
-bool parse_strict_int128(std::string_view text, Int128& out) noexcept
+bool parse_strict_decimal_int128(std::string_view text, bool allow_sign, Int128& out) noexcept
 {
     if (text.empty())
     {
@@ -318,202 +304,232 @@ bool parse_strict_int128(std::string_view text, Int128& out) noexcept
     }
     bool neg = false;
     std::size_t pos = 0;
-    unsigned base = 10u;
-
-    if (text.size() >= 3 && text[0] == '0' && text[1] == 'x')
+    if (allow_sign && (text[pos] == '+' || text[pos] == '-'))
     {
-        base = 16u;
-        pos = 2;
-        if (!std::isxdigit(static_cast<unsigned char>(text[pos])))
-        {
-            return false;
-        }
+        neg = (text[pos] == '-');
+        ++pos;
     }
-    else if (text.size() >= 3 && text[0] == '0' && text[1] == 'b')
+    if (pos >= text.size())
     {
-        base = 2u;
-        pos = 2;
-        if (text[pos] != '0' && text[pos] != '1')
-        {
-            return false;
-        }
+        return false;
     }
-    else
+    if (text[pos] == '0')
     {
-        if (text[pos] == '+' || text[pos] == '-')
-        {
-            neg = (text[pos] == '-');
-            ++pos;
-        }
-        if (pos >= text.size())
+        if (pos + 1 != text.size())
         {
             return false;
         }
-        if (text[pos] == '0')
-        {
-            if (pos + 1 != text.size())
-            {
-                return false;
-            }
-            out = 0;
-            return true;
-        }
-        if (text[pos] < '1' || text[pos] > '9')
-        {
-            return false;
-        }
+        out = 0;
+        return true;
     }
-
+    if (text[pos] < '1' || text[pos] > '9')
+    {
+        return false;
+    }
     UInt128 mag{0u};
-    constexpr UInt128 kMaxMag = UInt128{1u} << 65u;
-    const UInt128 ubase{base};
+    constexpr UInt128 kMaxMag = UInt128{1u} << 120u;
+    const UInt128 ubase{10u};
     for (std::size_t i = pos; i < text.size(); ++i)
     {
         const char c = text[i];
-        if (c == '_')
+        if (c < '0' || c > '9')
         {
-            continue;
+            return false;
         }
-        unsigned digit = 0;
-        if (base == 2u)
-        {
-            if (c != '0' && c != '1') return false;
-            digit = static_cast<unsigned>(c - '0');
-        }
-        else if (base == 10u)
-        {
-            if (c < '0' || c > '9') return false;
-            digit = static_cast<unsigned>(c - '0');
-        }
-        else
-        {
-            if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
-            else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(10 + (c - 'a'));
-            else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(10 + (c - 'A'));
-            else return false;
-        }
-        const UInt128 udigit{digit};
+        const UInt128 udigit{static_cast<std::uint64_t>(c - '0')};
         if (mag > (kMaxMag - udigit) / ubase)
         {
             return false;
         }
         mag = mag * ubase + udigit;
     }
-
     out = neg ? -Int128::from_u128(mag) : Int128::from_u128(mag);
     return true;
 }
 
-bool parse_decimal_rational(std::string_view raw, Rational& out) noexcept
+bool parse_strict_int128(std::string_view text, Int128& out) noexcept
 {
-    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) raw.remove_prefix(1);
-    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.remove_suffix(1);
-    if (raw.empty()) return false;
-
-    if (const auto slash = raw.find('/'); slash != std::string_view::npos)
+    if (text.empty())
     {
-        if (raw.find('/', slash + 1) != std::string_view::npos) return false;
-        Int128 num = 0;
-        Int128 den = 0;
-        std::string_view left = raw.substr(0, slash);
-        std::string_view right = raw.substr(slash + 1);
-        while (!left.empty() && std::isspace(static_cast<unsigned char>(left.back()))) left.remove_suffix(1);
-        while (!right.empty() && std::isspace(static_cast<unsigned char>(right.front()))) right.remove_prefix(1);
-        if (!parse_strict_int128(left, num) || !parse_strict_int128(right, den) || den.is_zero()) return false;
-        Rational r;
-        r.exact = true;
-        r.num = num;
-        r.den = den;
-        r.normalize();
-        if (!std::isfinite(r.approx) || (!num.is_zero() && r.approx == 0.0)) return false;
-        out = r;
+        return false;
+    }
+    if (text.size() >= 3 && text[0] == '0' && text[1] == 'x')
+    {
+        UInt128 mag{0u};
+        constexpr UInt128 kMaxMag = UInt128{1u} << 65u;
+        const UInt128 ubase{16u};
+        for (std::size_t i = 2; i < text.size(); ++i)
+        {
+            const char c = text[i];
+            unsigned digit = 0;
+            if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(10 + (c - 'a'));
+            else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(10 + (c - 'A'));
+            else return false;
+            const UInt128 udigit{digit};
+            if (mag > (kMaxMag - udigit) / ubase)
+            {
+                return false;
+            }
+            mag = mag * ubase + udigit;
+        }
+        out = Int128::from_u128(mag);
         return true;
     }
+    return parse_strict_decimal_int128(text, true, out);
+}
 
-    Int128 iv = 0;
-    if (parse_strict_int128(raw, iv))
+bool parse_decimal_rational(std::string_view raw, bool allow_fraction, Rational& out) noexcept
+{
+    constexpr std::size_t kMaxRationalChars = 256;
+    constexpr int kMaxRationalExponent = 1000;
+    if (raw.empty() || raw.size() > kMaxRationalChars)
     {
-        const double d = iv.to_double();
-        if (!std::isfinite(d) || (!iv.is_zero() && d == 0.0)) return false;
-        out = Rational::from_int(iv);
-        return true;
+        return false;
     }
 
-    const std::string cleaned = strip_underscores(raw);
-    if (cleaned.empty()) return false;
-    std::string_view float_view = cleaned;
+    if (allow_fraction)
+    {
+        if (const auto slash = raw.find('/'); slash != std::string_view::npos)
+        {
+            if (raw.find('/', slash + 1) != std::string_view::npos) return false;
+            Int128 num = 0;
+            Int128 den = 0;
+            const std::string_view left = raw.substr(0, slash);
+            const std::string_view right = raw.substr(slash + 1);
+            // Match Python _EXACT_FRAC_STR_RE: ^([+-]?(?:0|[1-9][0-9]*))/([1-9][0-9]*)$
+            if (!parse_strict_decimal_int128(left, true, num) ||
+                !parse_strict_decimal_int128(right, false, den) || den <= Int128{0})
+            {
+                return false;
+            }
+            Rational r;
+            r.exact = true;
+            r.num = num;
+            r.den = den;
+            r.normalize();
+            if (!std::isfinite(r.approx) || (!num.is_zero() && r.approx == 0.0)) return false;
+            out = r;
+            return true;
+        }
+    }
+
+    // Match Python _EXACT_DEC_STR_RE:
+    // ^[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$
+    std::size_t i = 0;
+    bool neg = false;
+    if (raw[i] == '+' || raw[i] == '-')
+    {
+        neg = (raw[i] == '-');
+        ++i;
+    }
+    if (i >= raw.size()) return false;
+
+    Int128 mantissa = 0;
+    int frac_digits = 0;
+    bool exact_ok = true;
+    bool has_int_digits = false;
+    bool has_frac_digits = false;
+    constexpr Int128 kMantLimit = Int128::pow2(120u);
+
+    const auto push_digit = [&](char c) {
+        if (exact_ok)
+        {
+            const Int128 d{c - '0'};
+            if (mantissa > (kMantLimit - d) / Int128{10})
+            {
+                exact_ok = false;
+            }
+            else
+            {
+                mantissa = mantissa * Int128{10} + d;
+            }
+        }
+    };
+
+    if (raw[i] == '0')
+    {
+        has_int_digits = true;
+        ++i;
+        if (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
+        {
+            return false; // Reject leading-zero decimals such as "010" or "00.5"
+        }
+    }
+    else if (raw[i] >= '1' && raw[i] <= '9')
+    {
+        has_int_digits = true;
+        while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
+        {
+            push_digit(raw[i]);
+            ++i;
+        }
+    }
+
+    if (i < raw.size() && raw[i] == '.')
+    {
+        ++i;
+        while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
+        {
+            has_frac_digits = true;
+            if (exact_ok)
+            {
+                push_digit(raw[i]);
+                if (exact_ok) ++frac_digits;
+            }
+            ++i;
+        }
+        if (!has_int_digits && !has_frac_digits) return false;
+    }
+    else if (!has_int_digits)
+    {
+        return false;
+    }
+
+    int parsed_exp = 0;
+    if (i < raw.size())
+    {
+        if (raw[i] != 'e' && raw[i] != 'E') return false;
+        ++i;
+        if (i >= raw.size()) return false;
+        bool exp_neg = false;
+        if (raw[i] == '+' || raw[i] == '-')
+        {
+            exp_neg = (raw[i] == '-');
+            ++i;
+        }
+        if (i >= raw.size() || raw[i] < '0' || raw[i] > '9') return false;
+        int exp_mag = 0;
+        while (i < raw.size())
+        {
+            if (raw[i] < '0' || raw[i] > '9') return false;
+            if (exp_mag <= kMaxRationalExponent)
+            {
+                exp_mag = exp_mag * 10 + (raw[i] - '0');
+            }
+            ++i;
+        }
+        if (exp_mag > kMaxRationalExponent) return false;
+        parsed_exp = exp_neg ? -exp_mag : exp_mag;
+    }
+
+    std::string_view float_view = raw;
     if (float_view.front() == '+')
     {
         float_view.remove_prefix(1);
-        if (float_view.empty() || float_view.front() == '+' || float_view.front() == '-')
-        {
-            return false;
-        }
     }
     double dval = 0.0;
     const auto [ptr, ec] = std::from_chars(float_view.data(), float_view.data() + float_view.size(), dval);
     if (ec != std::errc{} || ptr != float_view.data() + float_view.size() || !std::isfinite(dval)) return false;
 
-    std::size_t i = 0;
-    bool neg = false;
-    if (cleaned[i] == '+' || cleaned[i] == '-')
-    {
-        neg = (cleaned[i] == '-');
-        ++i;
-    }
-    Int128 mantissa = 0;
-    int frac_digits = 0;
-    bool saw_dot = false;
-    bool exact_ok = true;
-    bool has_digit = false;
-    constexpr Int128 kMantLimit{1'000'000'000'000'000'000LL};
-    while (i < cleaned.size() && cleaned[i] != 'e' && cleaned[i] != 'E')
-    {
-        if (cleaned[i] == '.')
-        {
-            if (saw_dot) return false;
-            saw_dot = true;
-        }
-        else if (cleaned[i] >= '0' && cleaned[i] <= '9')
-        {
-            has_digit = true;
-            if (exact_ok)
-            {
-                const Int128 d{cleaned[i] - '0'};
-                if (mantissa > (kMantLimit - d) / Int128{10}) exact_ok = false;
-                else
-                {
-                    mantissa = mantissa * Int128{10} + d;
-                    if (saw_dot) ++frac_digits;
-                }
-            }
-        }
-        else
-        {
-            return false;
-        }
-        ++i;
-    }
-    if (!has_digit) return false;
-    int exp10 = -frac_digits;
-    if (i < cleaned.size() && (cleaned[i] == 'e' || cleaned[i] == 'E'))
-    {
-        ++i;
-        if (i < cleaned.size() && cleaned[i] == '+')
-        {
-            ++i;
-            if (i < cleaned.size() && (cleaned[i] == '+' || cleaned[i] == '-'))
-            {
-                return false;
-            }
-        }
-        int parsed_exp = 0;
-        const auto [ep, eec] = std::from_chars(cleaned.data() + i, cleaned.data() + cleaned.size(), parsed_exp);
-        if (eec != std::errc{} || ep != cleaned.data() + cleaned.size()) return false;
-        exp10 += parsed_exp;
-    }
-    if (!mantissa.is_zero() && dval == 0.0) return false;
-    if (exact_ok && exp10 >= -18 && exp10 <= 18)
+    const bool any_nonzero = std::any_of(raw.begin(), raw.end(), [exp_pos = raw.find_first_of("eE"), base = raw.data()](const char& c) {
+        const std::size_t idx = static_cast<std::size_t>(&c - base);
+        return (exp_pos == std::string_view::npos || idx < exp_pos) && c >= '1' && c <= '9';
+    });
+    if (any_nonzero && dval == 0.0) return false;
+
+    const int exp10 = parsed_exp - frac_digits;
+    if (exact_ok && exp10 >= -36 && exp10 <= 36)
     {
         Int128 num = neg ? -mantissa : mantissa;
         Int128 den = 1;

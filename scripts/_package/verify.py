@@ -325,7 +325,7 @@ def verify_command(args: argparse.Namespace) -> int:
         tpl_dir.mkdir(parents=True, exist_ok=True)
         try:
             (tpl_dir / "throttle_case.yaml").write_text(
-                "vehicle_sil_scenario_template: 1\n"
+                "vehicle_sil_scenario_template: 2\n"
                 "parameters:\n"
                 "  throttle: { type: integer }\n"
                 "  min_speed: { type: integer }\n"
@@ -339,7 +339,7 @@ def verify_command(args: argparse.Namespace) -> int:
                 newline="\n",
             )
             (cases_dir / "multi_case.yaml").write_text(
-                "vehicle_sil_scenario: 1\n"
+                "vehicle_sil_scenario: 2\n"
                 "params: { throttle: 30, min_speed: 1200 }\n"
                 "cases:\n"
                 "  low: { params: { throttle: 30, min_speed: 1200 } }\n"
@@ -369,7 +369,7 @@ def verify_command(args: argparse.Namespace) -> int:
             fault_scenario = fault_dir / "can_fault.yaml"
             fault_timeline = fault_dir / "can_fault.timeline.json"
             fault_scenario.write_text(
-                "vehicle_sil_scenario: 1\n"
+                "vehicle_sil_scenario: 2\n"
                 "name: can fault check\n"
                 "faults:\n"
                 "  - network: J1939_CAN\n"
