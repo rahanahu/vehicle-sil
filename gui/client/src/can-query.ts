@@ -126,6 +126,8 @@ export interface CanQueryState {
   readonly latestError: string | null;
   /** Active server-side J1939 reconstructed message filter. */
   readonly j1939Filter: Readonly<CanJ1939MessageFilterParams>;
+  /** `'live'` when showing the newest J1939 page (`queryJ1939Latest`); `'scrollback'` when paging older/newer or jumping to a time. */
+  readonly j1939Mode: CanQueryMode;
   /** Bounded sliding window of reconstructed J1939 messages in strictly ascending `(at_ns, first_seq)` order. */
   readonly j1939Messages: readonly CanJ1939MessageItem[];
   /** True when older reconstructed J1939 messages before the current window may exist on the server. */
@@ -134,6 +136,8 @@ export interface CanQueryState {
   readonly j1939HasNewer: boolean;
   /** True while a non-silent J1939 message query or continuation scan is in flight. */
   readonly j1939Loading: boolean;
+  /** True while a `queryJ1939Latest()` request (including `silent: true` live refreshes) is in flight. */
+  readonly j1939Refreshing: boolean;
   /** True after at least one J1939 message query succeeded for the current run. */
   readonly j1939Loaded: boolean;
   /** Non-null while a multi-hop `scan_limited` J1939 scan is advancing across chunks. */
@@ -718,6 +722,7 @@ class CanQueryControllerImpl implements CanQueryController {
   returnToLive(): void {
     this.rawEngine.abort();
     this.rawEngine.resetCursors();
+    this.j1939Engine.abort();
     const prev = this.store.get();
     if (
       prev.mode === 'live' &&
@@ -725,7 +730,11 @@ class CanQueryControllerImpl implements CanQueryController {
       !prev.loading &&
       prev.progress === null &&
       !prev.requestedEvicted &&
-      prev.error === null
+      prev.error === null &&
+      prev.j1939Mode === 'live' &&
+      !prev.j1939Loading &&
+      !prev.j1939Refreshing &&
+      prev.j1939Progress === null
     ) {
       return;
     }
@@ -739,6 +748,10 @@ class CanQueryControllerImpl implements CanQueryController {
       progress: null,
       requestedEvicted: false,
       error: null,
+      j1939Mode: 'live',
+      j1939Loading: false,
+      j1939Refreshing: false,
+      j1939Progress: null,
     });
   }
 
@@ -1312,7 +1325,7 @@ class CanQueryControllerImpl implements CanQueryController {
         hasOlder: s.j1939HasOlder,
         hasNewer: s.j1939HasNewer,
         requestedEvicted: s.j1939RequestedEvicted,
-        active: s.j1939Loading || s.j1939Progress !== null,
+        active: s.j1939Loading || s.j1939Refreshing || s.j1939Progress !== null,
         loaded: s.j1939Loaded,
       }),
       cloneFilter: cloneJ1939Filter,
@@ -1377,12 +1390,24 @@ class CanQueryControllerImpl implements CanQueryController {
       },
       makeStartPatch: (kind, filter, silent) => {
         if (kind === 'older' || kind === 'newer') {
-          return { j1939Error: null, j1939Loading: true, j1939Progress: null };
+          return {
+            j1939Mode: 'scrollback',
+            j1939Error: null,
+            j1939Loading: true,
+            j1939Refreshing: false,
+            j1939Progress: null,
+          };
         }
+        const nextMode: CanQueryMode = kind === 'jump' ? 'scrollback' : 'live';
         if (silent) {
-          return { j1939Filter: filter };
+          return {
+            j1939Mode: nextMode,
+            j1939Filter: filter,
+            j1939Refreshing: true,
+          };
         }
         return {
+          j1939Mode: nextMode,
           j1939Filter: filter,
           j1939Messages: EMPTY_J1939_MESSAGES,
           j1939HasOlder: false,
@@ -1392,6 +1417,7 @@ class CanQueryControllerImpl implements CanQueryController {
           j1939UnsupportedReason: null,
           j1939Error: null,
           j1939Loading: true,
+          j1939Refreshing: kind === 'latest',
           j1939Progress: null,
         };
       },
@@ -1417,6 +1443,7 @@ class CanQueryControllerImpl implements CanQueryController {
         j1939HasOlder: hasOlder,
         j1939HasNewer: hasNewer,
         j1939Loading: false,
+        j1939Refreshing: false,
         j1939Loaded: true,
         j1939Progress: null,
         retention,
@@ -1428,15 +1455,20 @@ class CanQueryControllerImpl implements CanQueryController {
         ...(kind === 'latest' ? { j1939Unsupported: false, j1939UnsupportedReason: null } : {}),
         j1939Error: null,
       }),
-      makeCancelPatch: () => ({ j1939Loading: false, j1939Progress: null }),
+      makeCancelPatch: () => ({
+        j1939Loading: false,
+        j1939Refreshing: false,
+        j1939Progress: null,
+      }),
       makeErrorPatch: (error, silent) => {
         if (isAbortError(error)) {
-          return { j1939Loading: false, j1939Progress: null };
+          return { j1939Loading: false, j1939Refreshing: false, j1939Progress: null };
         }
         const unsupReason = unsupportedReasonOf(error);
         if (unsupReason !== null) {
           return {
             j1939Loading: false,
+            j1939Refreshing: false,
             j1939Progress: null,
             j1939Unsupported: true,
             j1939UnsupportedReason: unsupReason,
@@ -1444,10 +1476,11 @@ class CanQueryControllerImpl implements CanQueryController {
           };
         }
         if (silent && isTransientJ1939Unavailable(error)) {
-          return { j1939Loading: false, j1939Progress: null };
+          return { j1939Loading: false, j1939Refreshing: false, j1939Progress: null };
         }
         return {
           j1939Loading: false,
+          j1939Refreshing: false,
           j1939Progress: null,
           j1939Error: errorMessage(error),
         };
@@ -1498,10 +1531,12 @@ class CanQueryControllerImpl implements CanQueryController {
       latestLoaded: false,
       latestError: null,
       j1939Filter: EMPTY_J1939_FILTER,
+      j1939Mode: 'live',
       j1939Messages: EMPTY_J1939_MESSAGES,
       j1939HasOlder: false,
       j1939HasNewer: false,
       j1939Loading: false,
+      j1939Refreshing: false,
       j1939Loaded: false,
       j1939Progress: null,
       j1939RequestedEvicted: false,

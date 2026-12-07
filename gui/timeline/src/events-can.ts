@@ -1,12 +1,19 @@
+import {
+  decodeJ1939Id,
+  formatCanDataHex as clientFormatCanDataHex,
+  formatCanIdHex,
+  matchesJ1939Pgn,
+  parseCanHexId,
+} from '../../client/src/can-j1939.ts';
 import type {
   CanFrameModel,
   EcuEventGroup,
   EcuEventModel,
   EcuEventSeverity,
-  J1939DaKind,
-  J1939Decoded,
   TimelineView,
 } from './types.ts';
+
+export { decodeJ1939Id, formatCanIdHex };
 
 export function eventSeverityRank(level: string): number {
   if (level === 'error') return 3;
@@ -68,54 +75,8 @@ export function filterEcuEvents(
   });
 }
 
-/**
- * Stateless 29-bit SAE J1939 identifier decode.
- *
- * Distinguishes PDU1 specific (`daKind: 'specific'`), PDU1 global (`daKind: 'global'`, `da: 0xFF`),
- * and PDU2 broadcast where PS is a Group Extension rather than a Destination Address (`da: null`, `daKind: 'none'`).
- */
-export function decodeJ1939Id(id: number): J1939Decoded {
-  const u = (id >>> 0) & 0x1fffffff;
-  const priority = (u >>> 26) & 0x7;
-  const edp = (u >>> 25) & 0x1;
-  const dp = (u >>> 24) & 0x1;
-  const pf = (u >>> 16) & 0xff;
-  const ps = (u >>> 8) & 0xff;
-  const sa = u & 0xff;
-  const pdu1 = pf < 240;
-  const pgn = (edp << 17) | (dp << 16) | (pf << 8) | (pdu1 ? 0 : ps);
-  const da = pdu1 ? ps : null;
-  const daHex = da === null ? null : `0x${da.toString(16).toUpperCase().padStart(2, '0')}`;
-  const daKind: J1939DaKind = !pdu1 ? 'none' : ps === 0xff ? 'global' : 'specific';
-  return {
-    priority,
-    pgn,
-    pgnHex: `0x${pgn.toString(16).toUpperCase().padStart(4, '0')}`,
-    sa,
-    saHex: `0x${sa.toString(16).toUpperCase().padStart(2, '0')}`,
-    da,
-    daHex,
-    daKind,
-    pdu1,
-  };
-}
-
-export function formatCanIdHex(id: number, extended: boolean): string {
-  const u = id >>> 0;
-  return `0x${u
-    .toString(16)
-    .toUpperCase()
-    .padStart(extended ? 8 : 3, '0')}`;
-}
-
 export function formatCanDataHex(data: unknown): string {
-  if (typeof data !== 'string' || data.length === 0) return '';
-  const clean = data.replace(/\s+/g, '').toUpperCase();
-  const bytes: string[] = [];
-  for (let i = 0; i < clean.length; i += 2) {
-    bytes.push(clean.slice(i, i + 2));
-  }
-  return bytes.join(' ');
+  return typeof data === 'string' ? clientFormatCanDataHex(data) : '';
 }
 
 export type CanTraceMode = 'raw' | 'j1939';
@@ -133,31 +94,10 @@ export interface CanFrameFilterOptions {
   view?: TimelineView | null;
 }
 
-const HEX_DIGITS_RE = /^(?:0[xX])?([0-9a-fA-F]+)$/;
-
 function parseHexValue(input: string, max: number): number | null {
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-  const match = HEX_DIGITS_RE.exec(trimmed);
-  if (!match) return null;
-  const digits = match[1];
-  if (digits.length > 8) return null;
-  const parsed = Number.parseInt(digits, 16);
-  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > max) return null;
+  const parsed = parseCanHexId(input);
+  if (parsed === null || parsed > max) return null;
   return parsed;
-}
-
-function matchesJ1939Pgn(pgn: number, pgnHex: string, query: string): boolean {
-  const trimmed = query.trim();
-  if (!trimmed) return true;
-  const match = HEX_DIGITS_RE.exec(trimmed);
-  if (!match) return false;
-  const hex = match[1].toUpperCase();
-  const parsed = parseHexValue(trimmed, 0x3ffff);
-  if (parsed !== null && pgn === parsed) return true;
-  const padded = pgnHex.slice(2);
-  const unpadded = pgn.toString(16).toUpperCase();
-  return padded.startsWith(hex) || unpadded.startsWith(hex);
 }
 
 /** Filters recorded CAN frames by mode (raw or explicit J1939), network, J1939 fields, query, and visible window. */
