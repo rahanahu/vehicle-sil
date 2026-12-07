@@ -529,6 +529,13 @@ class VerifyPythonFilteringTest(unittest.TestCase):
                 self.assertNotIn("codegen", text_low)
                 self.assertNotIn("control", text_low)
 
+    def test_require_can_log_exits_two_when_missing(self) -> None:
+        with mock.patch.object(self.mod, "resolve_can_log_lib", return_value=None):
+            code, _out, err, calls = self._run_main(["--require-can-log"])
+        self.assertEqual(code, 2, err)
+        self.assertEqual(calls, [])
+        self.assertIn("C ABI library not found", err)
+
     def test_env_python_windows_and_posix(self) -> None:
         env = Path("/tmp/fake-env")
         with mock.patch.object(self.mod.os, "name", "nt"):

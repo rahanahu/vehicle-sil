@@ -1288,6 +1288,11 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn("from vehicle_sil_control import Timeline, TimelineError, diff_timelines, decode_j1939_id", source)
         self.assertIn("SimTime, ms, ns, s, check_config, CheckResult", source)
         self.assertIn('for gui_only in ("aiohttp", "pydantic", "pyyaml"):', source)
+        self.assertIn("expect_can", source)
+        self.assertIn('"timeline", "j1939"', source)
+        self.assertIn('"--detail"', source)
+        self.assertIn('"timeline", "export"', source)
+        self.assertIn("CanCodecRegistry", source)
 
     def test_user_skills_frontmatter_and_staging_exclude_developer_skills(self) -> None:
         import re

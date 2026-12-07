@@ -372,6 +372,7 @@ ECU は、ステップの終わりの全変数の値を 1 組（サンプル）�
     - after_ms: 10   # at least one ECU step so T + 100 samples 50 before changing it
       set: { Engine.engine.throttle: 0 }
   ```
+- **`--stop-at-ms` との関係**: 停止時刻を指定した実行では、`stop_at_ms` より厳密に前の時刻（`< stop_at_ms`）のサンプルと書き込み適用時刻だけを使い、すでに開始している判定は期限が `stop_at_ms` と一致する場合にそこで結果を確定します（[simulation-run.md](simulation-run.md#実行中) の「実行中」）。
 - ECU は、`ecu_main` の実行ファイルのように、サンプルをステップの中で送信する必要があります。Control API の通信を自作した実行ファイルが別のスレッドから送信すると、ランチャーがその時刻を判定した後にサンプルが届くことがあります。そのサンプルは判定に入らず、実行に警告 `control-link-late-values` が出ます。
 - サンプルが 1 つもない変数は、どの条件も成り立ちません（指摘の文は `it had no value yet (no sample of its ECU had arrived)`）。変数間比較でも、左辺または右辺のサンプルが未着であるか非有限値（`NaN`・`Inf`）のときは、`ne` を含む全演算子が `false` になります。
 - 条件が 2 つの変数を比較するとき（`{ variable: ... }`）は、左辺と右辺の両方の ECU をシナリオが読むものとして扱います（`samples: every_step` での `--sample-every-step` 付与、および `--timeline` での `watched: true` と `sampled` 系列の記録）。同じ仮想時刻のサンプルは全 participant 分を一括反映してから条件を評価するため、`simulation.yaml` の定義順で合否は変わりません。右辺がシナリオで駆動する入力（`dither` を含む）のときも、予約した `written` 値ではなく ECU が適用して返した `sampled` 値で比較します。
@@ -893,7 +894,7 @@ steps:
 
 ### 仮想時刻区間、J1939 TP 完了規則、`--record-can` 有無の同等性
 
-- **両端含む `[from, until]` 区間と同一時刻の到着順評価**: 仮想時刻 `T` に始まる `expect_can` は閉区間 `[from, until]`（`from = T`、`until = T + within_ms`）を監視します。任意の時刻 `t` では、`from == t` の監視開始が時刻 `t` の CAN 観測評価より先に実行され、`until == t` の期限終了は時刻 `t` の全 CAN 観測を評価した後に実行されます。同じ仮想時刻を持つ複数のメッセージはまとめずに到着順どおり 1 件ずつ評価するため、`match: first` は先着の 1 件で判定し、`match: any` は順に全件を評価します。
+- **両端含む `[from, until]` 区間と同一時刻の到着順評価**: 仮想時刻 `T` に始まる `expect_can` は閉区間 `[from, until]`（`from = T`、`until = T + within_ms`）を監視します。任意の時刻 `t` では、`from == t` の監視開始が時刻 `t` の CAN 観測評価より先に実行され、`until == t` の期限終了は時刻 `t` の全 CAN 観測を評価した後に実行されます。同じ仮想時刻を持つ複数のメッセージはまとめずに到着順どおり 1 件ずつ評価するため、`match: first` は先着の 1 件で判定し、`match: any` は順に全件を評価します。`--stop-at-ms` を指定した実行では `>= stop_at_ms` の観測は使われず、すでに開始している `expect_can` は期限 `until == stop_at_ms` で確定します（[simulation-run.md](simulation-run.md#実行中) の「実行中」）。
 - **J1939 TP の `started_at` と `observable_at`**: シングルフレーム J1939 メッセージと Raw CAN フレームはフレーム時刻で観測可能になります（`started_at == at == observable_at`）。マルチフレームの J1939 トランスポート（BAM、RTS/CTS）は、転送開始時刻 `started_at`（`TP.CM` 通知時刻）と観測可能時刻 `observable_at`（BAM は最終 `TP.DT`、RTS/CTS は `TP.CM_EndOfMsgACK` の `ack_at`）を分けて扱います。区間判定は `observable_at` で行うため、`from` より前に開始して `[from, until]` 内で完了した TP メッセージは完了時点で観測されます。未完了・タイムアウト・中断の TP 転送や、セレクターを読めない断片から物理値をデコードすることはありません。
 - **`--record-can` の有無による同等性と Trace 行への紐付け**: `expect_can` を含むシナリオでは受動的な受信専用 CAN オブザーバーが自動で有効になるため、`--record-can` は不要です。合否、時刻、`matched_count`、デコード済み信号値は `--record-can` の有無で変わりません。`--timeline` と一緒に `--record-can` を有効にすると、`steps[].can_evidence` に `.canlog` のフレーム連番（`raw` は `seq`、`j1939` は `first_seq` と `last_seq`）が記録され、`vehicle_sil_control timeline j1939`・`timeline can` や GUI `/can` の時系列 Trace 行と直接対応付けられます（[CAN・J1939 アサーションの証拠（`steps[].can_evidence`）](timeline.md#canj1939-アサーションの証拠stepscan_evidence)）。
 

@@ -1179,6 +1179,11 @@ jobs:
         run: python3 scripts/check-docs.py --require-english
       - name: Repository rules
         run: python3 scripts/check-repo-rules.py
+      - name: Build standalone CAN log C ABI
+        if: github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          cmake -S libs/can_log -B build/can-log-c -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/can-log-c --parallel
       - name: Python checks
         env:
           DOCS_ONLY: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'true' }}
@@ -1188,7 +1193,7 @@ jobs:
             test -n "$py_ver"
             python3 scripts/verify-python.py --python "$py_ver" --skip-lowest --only schema,template --tag ci
           else
-            python3 scripts/verify-python.py --tag ci
+            python3 scripts/verify-python.py --require-can-log --tag ci
           fi
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

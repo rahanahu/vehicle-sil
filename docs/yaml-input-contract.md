@@ -15,7 +15,7 @@ Every YAML file owned by `vehicle-sil` follows one shared input rule based on YA
 
 ## Format identifiers and versions
 
-Each owned YAML file must declare its root format version as an exact unquoted integer (`1.0`, `"1"`, and `true` are rejected with `yaml-format-version`). Legacy headers or unlabeled Codec files are rejected with guidance to inspect them using `tools/yaml_migrate_check.py`.
+Each owned YAML file must declare its root format version as an exact unquoted integer (`1.0`, `"1"`, and `true` are rejected with `format-version` for `simulation`/`scenario`/`scenario_template` or `yaml-format-version` for `dashboard`/`project`/`codec`). Legacy headers or unlabeled Codec files are rejected with guidance to inspect them using `tools/yaml_migrate_check.py`.
 
 | Owned YAML file | Required root header | Schema | Reference |
 |---|---|---|---|
@@ -102,7 +102,7 @@ These checks match standalone unquoted numeric tokens only—identifiers such as
 - **Duplicate keys**: duplicate keys in any mapping are rejected (`yaml-duplicate-key`) after decoding quoted/escaped key strings, reporting both the first and duplicate locations.
 - **Forbidden YAML constructs**: anchors (`&name`), aliases (`*name`), merge keys (`<<`), explicit tags (`!tag`, `!!str`, `!!int`), and complex mapping keys (unquoted leading `?`, `:`, or `-` in flow collections) are rejected.
 - **Encoding and characters**: UTF-8 with at most one leading BOM (`LF` or `CRLF` line endings; standalone `CR` and `NUL` bytes are rejected). Use spaces instead of raw tabs (write `\t` inside double quotes). Raw `NEL` (`U+0085`), `LS` (`U+2028`), `PS` (`U+2029`), lone UTF-16 surrogates, and active `\x80`..`\xFF` escapes inside double quotes are rejected; use direct UTF-8 characters or `\uXXXX` / `\UXXXXXXXX` instead.
-- **Diagnostics**: errors report the file name, 1-based line and Unicode scalar column, field path, raw token, and error code (`yaml-syntax`, `yaml-version`, `yaml-limit`, `yaml-number-spelling`, `yaml-number-range`, `yaml-duplicate-key`, `yaml-type`, `yaml-format-version`). Note that JSON Schemas and `yaml-language-server` validate structure, keys, and JSON Schema types/ranges, whereas raw-text rules (such as `010`, `1.0` in an integer field, exact 64-bit bounds, and `yaml-duplicate-key`) are enforced by the `vehicle-sil` tools.
+- **Diagnostics**: errors report the file name, 1-based line and Unicode scalar column, field path, raw token, and error code (`yaml-syntax`, `yaml-version`, `yaml-limit`, `yaml-number-spelling`, `yaml-number-range`, `yaml-duplicate-key`, `yaml-type`, `format-version` for `simulation`/`scenario`/`scenario_template`, or `yaml-format-version` for `dashboard`/`project`/`codec`). Note that JSON Schemas and `yaml-language-server` validate structure, keys, and JSON Schema types/ranges, whereas raw-text rules (such as `010`, `1.0` in an integer field, exact 64-bit bounds, and `yaml-duplicate-key`) are enforced by the `vehicle-sil` tools.
 
 ## Migrating existing YAML files
 

@@ -478,6 +478,20 @@ jobs:
             echo "error: CHANGELOG.md has no section \"## [$version] - YYYY-MM-DD\" with changes under it: add it in the commit that is tagged $TAG"
             exit 1
           fi
+          # GitHub Releases do not resolve repository-relative links (e.g. ](docs/...)); pin them to $TAG.
+          python3 -c '
+          import os, pathlib, re
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          p = pathlib.Path("notes.md")
+          def repl(m):
+              target = m.group(1)
+              if re.match(r"^(?:https?://|mailto:|#|/)", target):
+                  return m.group(0)
+              kind = "tree" if target.endswith("/") else "blob"
+              return f"](https://github.com/{repo}/{kind}/{tag}/{target})"
+          p.write_text(re.sub(r"\]\(([^)\s]+)\)", repl, p.read_text(encoding="utf-8")), encoding="utf-8")
+          '
           # A version with a pre-release part (0.2.0-rc.1) is a pre-release on GitHub, not the latest release (and
           # publish-npm.yml puts it on npm as "next", not "latest").
           prerelease=()

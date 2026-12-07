@@ -228,7 +228,7 @@ Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`,
 
 | Symptom in JSON / summary | Likely cause | Next check |
 |---|---|---|
-| `result == "check_failed"` | Config/ECU/scenario mismatch or YAML input contract violation (`yaml-format-version`, `yaml-number-spelling`, `yaml-type`, `yaml-duplicate-key`, `yaml-syntax`) before start | Read `check.findings[]` (`file`, `line`, `column`, `path`); run `vehicle_sil_launch check ... --json` (in a `vehicle-sil` source checkout, `python3 tools/yaml_migrate_check.py <file>` also inspects legacy YAML headers/values; that script is not bundled in template/tools archives). |
+| `result == "check_failed"` | Config/ECU/scenario mismatch or YAML input contract violation (`format-version` for `simulation`/`scenario`/`scenario_template`, `yaml-format-version` for `dashboard`/`project`/`codec`, `yaml-number-spelling`, `yaml-type`, `yaml-duplicate-key`, `yaml-syntax`) before start | Read `check.findings[]` (`file`, `line`, `column`, `path`); run `vehicle_sil_launch check ... --json` (in a `vehicle-sil` source checkout, `python3 tools/yaml_migrate_check.py <file>` also inspects legacy YAML headers/values; that script is not bundled in template/tools archives). |
 | `end_detail.timed_out == true` | ECU hung inside a step or wall-clock budget too tight | Check `timing.sim_ms` vs `wall_ms`; rerun with `--log-dir` to inspect ECU stderr. |
 | `end_detail.failed_participant != null` | Required ECU crashed or exited non-zero | Inspect `participants[]` (`exit_code`, `signal`) and `--log-dir` logs. |
 | `failure.writes[].applied == false` | Write rejected (range, read-only, late, disconnected) | Read `failure.writes[].reason`; re-check variable schema via `check --json`. |
