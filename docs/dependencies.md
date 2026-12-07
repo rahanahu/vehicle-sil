@@ -83,19 +83,19 @@ On Windows, `find_package(Python3)` finds Pythons registered in the Windows regi
 
 The tests and examples of vehicle-sil (`VEHICLE_SIL_BUILD_TESTS`, `VEHICLE_SIL_BUILD_EXAMPLES`; ON by default in a top-level build) use this function, so that build needs Python and PyYAML. A consumer that uses only the libraries (through FetchContent or similar) does not need them unless it calls the function.
 
-PyYAML reads YAML 1.1. How the generator reads it:
+Although PyYAML itself parses YAML 1.1 tokens, `vehicle-sil` enforces the unified YAML 1.2 Core input contract across `j1939_codegen.py`, `vehicle_sil_control`, and `vehicle-sil-gui` via pure `yaml.SafeLoader` in `python/vehicle_sil_control/yaml_contract.py` (see [yaml-input-contract.md](yaml-input-contract.md)):
 
-| What you write | How the generator treats it |
+| What you write | How `vehicle-sil` treats it |
 |---|---|
 | `on`, `off`, `yes`, `no` | Read as strings, not as booleans. |
-| Integers | Only decimal (no leading 0), hexadecimal and binary are accepted. Octal, and sexagesimal integers and floats, are errors. |
-| Duplicate keys | Error. Overriding a key brought in with a merge key is allowed. |
+| Integers | Only decimal (no leading zeros) and lowercase hexadecimal (`0x`) are accepted. Leading-zero integers (`010`), binary (`0b`), octal (`0o`), digit separators (`1_000`), uppercase/signed hex (`0X1F`, `-0x10`), and sexagesimal numbers are errors. |
+| Duplicate keys, anchors/aliases (`&`, `*`, `<<`), tags, multiple documents | All rejected. |
 
 A configure result in which Python or PyYAML was not found is not kept in the cache. After you install them, reconfigure; the configure step then finds them.
 
 ### aiohttp, Pydantic and PyYAML (browser GUI server)
 
-The GUI server (`gui/server`, distribution name `vehicle-sil-gui`, [gui.md](gui.md)) depends on aiohttp, Pydantic (for request, WebSocket, and launcher event contract models), and PyYAML (for reading dashboard files). aiohttp provides an HTTP server, WebSocket and the client that the tests use in one package. It runs on the default asyncio event loop on Windows (ProactorEventLoop, which can run child processes), and both aiohttp and Pydantic (including `pydantic-core`) have prebuilt wheels for Linux and Windows (Python 3.11 and later). Neither needs a C++ build.
+The GUI server (`gui/server`, distribution name `vehicle-sil-gui`, [gui.md](gui.md)) depends on aiohttp, Pydantic (for request, WebSocket, and launcher event contract models), and PyYAML (for reading project `vehicle-sil.yaml`, dashboard files, and optional `.yaml`/`.yml` runtime CAN codecs; `vehicle_sil_control` imports PyYAML lazily only when YAML codecs are used so offline `.dbc`/`.json` paths stay stdlib/native-only). aiohttp provides an HTTP server, WebSocket and the client that the tests use in one package. It runs on the default asyncio event loop on Windows (ProactorEventLoop, which can run child processes), and both aiohttp and Pydantic (including `pydantic-core`) have prebuilt wheels for Linux and Windows (Python 3.11 and later). Neither needs a C++ build.
 
 The GUI server uses grpcio and protobuf only to read and write ECU variables, as a client of the launcher's Control Server (the optional dependency `vehicle-sil-gui[variables]`, which the `gui` group installs). Without them, the GUI server still runs, but variables are unavailable and it says why. The optional dependency alone is not enough: the stubs are needed too. The GUI server assumes that you run it in the repository after `uv sync`, or use the prebuilt tools, which bundle the stubs; the Python package does not contain them. It generates the gRPC stubs from `proto/` with grpcio-tools (the `control` group) at every start, or uses the stubs that `python -m vehicle_sil_control.generate` created, or those in the directory that `VEHICLE_SIL_CONTROL_STUBS` names.
 

@@ -47,12 +47,12 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 
 | Item | Rule |
 |---|---|
-| Format | YAML. |
-| JSON | If the first character that is not white space is `{`, the file is read as JSON (with the same content). |
-| Encoding | UTF-8 (a leading BOM is skipped). |
-| Unreadable encodings | UTF-16 files and files that contain NUL cannot be read. |
-| Configurations per file | One (a second document after `---` is an error). |
-| Anchors and aliases (`&name`, `*name`, `<<`) | Not supported; write the values out in full (the file is reported as unreadable). |
+| Format | YAML (unified YAML 1.2 Core contract; see [yaml-input-contract.md](yaml-input-contract.md)). |
+| JSON | `.json` files (and JSON inputs where explicit JSON is expected) are parsed as JSON and accept both format `3` and legacy JSON format `2`. Owned `.yaml`/`.yml` files and inline YAML are always parsed as YAML, even when starting with `{` (root flow mapping). |
+| Encoding | UTF-8 (a single leading BOM is skipped). |
+| Unreadable encodings | UTF-16 files, duplicate BOMs, standalone CR, NUL bytes, raw tabs, and raw NEL/LS/PS (`U+0085`/`U+2028`/`U+2029`) cannot be read. |
+| Configurations per file | One (a second document after `---` is an error; optional `%YAML 1.2` + `---` and a single trailing `...` are allowed). |
+| Anchors, aliases, merge, and tags (`&name`, `*name`, `<<`, `!tag`) | Not supported; write the values out in full (the file is reported as unreadable). |
 | Size | Files larger than 16 MiB are not read. |
 | File type | Anything that is not a regular file (a device or a pipe) is not read. The exception is `check --text-from-stdin`, which reads the text from stdin under the other rules of this table (see [Arguments](#arguments)). |
 
@@ -168,10 +168,11 @@ To migrate from format 1 or 2, run `python3 tools/yaml_migrate_check.py <file>` 
 | Item | Rule |
 |---|---|
 | Unknown key | An error. If a key with a close name exists, the message suggests it (typos are never silently ignored). |
-| A key written twice | An error. |
-| Integers | Write them without quotes (`"5000"` is a string, so it is an error). |
+| A key written twice | An error (`yaml-duplicate-key`). |
+| Integers | Write decimal without leading zeros (`10`, `+5`) or lowercase hexadecimal (`0x0A`) without quotes (`"5000"` is a string; `010`, `0o10`, `0b1010`, `1_000`, `0X1F`, `1.0`, and `1e3` are errors in integer fields). |
 | Booleans | `true` or `false` without quotes (`True`, `TRUE`, `False` and `FALSE` are also read). |
-| `yes`, `on` and similar | An error where a boolean is expected. |
+| `yes`, `on`, `off`, `no` | Read as strings; an error where a boolean is expected. |
+| Full scalar and syntax rules | See [yaml-input-contract.md](yaml-input-contract.md). |
 
 ### Editor completion
 
@@ -624,7 +625,7 @@ The key is the name used in the simulation. The value takes one of the 4 forms b
 - `scale` is a number other than 0 (1 if omitted). `offset` is a number (0 if omitted).
 - In `map`, one value can have only one name.
 - `absent: true` cannot be combined with other keys.
-- The forms with `from` can also have `unit` (the unit of the visible value).
+- The forms with `from` can also have `unit` (the unit of the visible value; write `unit: null` to explicitly clear an inherited ECU unit, or omit `unit` to inherit it).
 
 #### How variables appear
 
@@ -828,7 +829,7 @@ variants:
 | `…<participant>.enabled` | `true` or `false` (replaces the common `enabled`) |
 | `variants.<variant>.params` | Parameters (merged into the common `params`, name by name) |
 
-- If `variants.<variant>` is `{}` (or has no value), the variant is the common part as is.
+- If `variants.<variant>` is `{}` or `null` (or has no value), the variant is the common part as is.
 - A variant name must not be empty, must fit on one line and must not start with `-`.
 - The keys of `variants.<variant>.participants` are participant names. Only names in `participants` are allowed (the error `variant-participant`).
 - `…<participant>.command` follows the same syntax and rules as `participants[].command`.

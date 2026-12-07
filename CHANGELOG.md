@@ -4,6 +4,25 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.10.0] - Unreleased
+
+### Breaking changes
+
+- **Unified YAML 1.2 Core input contract and format version bumps (`docs/yaml-input-contract.md`)**: all six `vehicle-sil`-owned YAML formats now share one strict YAML 1.2 Core scalar and syntax contract across `vehicle_sil_launch`, `j1939_codegen.py`, `vehicle_sil_control`, and `vehicle-sil-gui`:
+  - **Required format headers**: `vehicle_sil_simulation: 3` (was `2`), `vehicle_sil_scenario: 2` (was `1`), `vehicle_sil_scenario_template: 2` (was `1`), `vehicle_sil_project: 2` (was `1`), `vehicle_sil_dashboard: 2` (was `1`), and `vehicle_sil_codec: 1` (newly required on CAN/J1939 Codec YAML files; canonical JSON `schema_version: 1` is unchanged). Legacy headers and unlabeled Codec files are refused with guidance to run `python3 tools/yaml_migrate_check.py`.
+  - **Scalar and syntax rules**: `on`/`off`/`yes`/`no` always resolve as strings; integers accept decimal without leading zeros and lowercase `0x` hexadecimal only; leading-zero numbers (`010`), binary (`0b`), octal (`0o`), digit separators (`1_000`), uppercase/signed hex (`0X1F`, `-0x10`), non-finite floats (`.nan`, `.inf`), `%YAML 1.1` / unknown directives, multiple documents, duplicate keys, anchors/aliases (`&`, `*`), merge keys (`<<`), explicit tags, raw tabs, raw `NEL`/`LS`/`PS`, standalone CR, NUL bytes, active `\x80`..`\xFF` double-quoted escapes, and complex mapping keys (`?`, `:`, `-`) are rejected with 1-based line and Unicode scalar column diagnostics.
+  - **Legacy JSON compatibility**: `.json` files and JSON-only entrypoints continue to accept valid JSON inputs (including legacy JSON format `2` simulation configurations); owned `.yaml`/`.yml` files and inline YAML are always parsed as YAML (including root flow mappings starting with `{`).
+
+### Added
+
+- **Read-only YAML migration inspector (`tools/yaml_migrate_check.py`)**: compares legacy per-tool interpretation against the unified YAML 1.2 Core contract across owned YAML files and referenced templates/projects, reporting silent semantic differences (`both_ok_diff`) ahead of new errors and header updates.
+- **CAN / J1939 Codec authoring schema (`schema/codec.schema.json`)**: bundled in tools and template `schema/` archives (`# yaml-language-server: $schema=...`).
+- **CAN / J1939 scenario assertions (`expect_can`, `codecs`)**: attach `.yaml`/`.yml`/`.json`/`.dbc` codecs on `networks[].codecs` or scenario `codecs:` and assert on reconstructed J1939 messages, raw CAN frames, and decoded signals in scenarios.
+
+### Changed
+
+- **Preserved typed `params`, explicit `null` semantics, exact Codec rationals, and safe JS/GUI bounds**: `check`/`run` preserve resolved parameter types without string re-inference; `variants.<name>: null` and `variables.<k>.unit: null` explicitly model empty overrides and cleared units; Codec `scale`/`offset`/`min`/`max` evaluate exact rationals before computing raw bounds; `items[].options` in dashboards preserve nested `null` and bound JSON integers to JavaScript safe integers (`±(2^53 - 1)`); and the Angular Designer safely quotes and escapes newly generated strings.
+
 ## [0.9.0] - 2026-12-06
 
 The first stable release of 0.9.0, following 0.8.0 and 0.9.0-rc.1. The changes below describe 0.9.0 as a whole since 0.8.0, covering **(1) AI-assisted workflows, Code Mode Python SDK, and offline `.canlog` / timeline tooling**, **(2) unified CAN monitoring, single-handle C++ `.canlog` analytics, and fault/bus-gate controls**, and **(3) Precision Workbench GUI redesign and performance improvements**. **Includes breaking Python Control API changes from 0.8.0 and a Python `.canlog` migration since 0.9.0-rc.1**—see **Breaking changes** and **Upgrading from 0.9.0-rc.1** below. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, user skills, and ECUs built with the C++ libraries together.

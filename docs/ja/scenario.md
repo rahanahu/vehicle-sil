@@ -145,11 +145,11 @@ steps:
 
 ## ファイルの形式
 
-YAML です（`{` で始まれば JSON）。設定ファイルとは別のファイルにします。
+共通の YAML 1.2 Core 入力契約（[yaml-input-contract.md](yaml-input-contract.md)）に従う YAML（または `.json` ファイルでは JSON）です。設定ファイルとは別のファイルにします。旧版シナリオの形式バージョンを上げる前に、`python3 tools/yaml_migrate_check.py <file>` で差分を確認してください。
 
 形式の広げ方は次のとおりです。
 
-- 新しい言葉（キー、手順、条件）は、バージョン（`vehicle_sil_scenario: 1`）を上げずに足します。足した言葉は、`vehicle_sil_launch version --json` の `features` に出ます（[ランチャーの機能の名前（`features`）](#ランチャーの機能の名前features)）。
+- 新しい言葉（キー、手順、条件）は、バージョン（`vehicle_sil_scenario: 2`）を上げずに足します。足した言葉は、`vehicle_sil_launch version --json` の `features` に出ます（[ランチャーの機能の名前（`features`）](#ランチャーの機能の名前features)）。
 - ファイルは閉じています。ランチャーが知らないキーはエラー（`unknown-key`）です。古いランチャーは、新しい言葉を黙って読み飛ばさずに断ります。
 - 言葉の意味が変わるとき、言葉がなくなるとき、既定値が変わるときは、バージョンを上げます。古いバージョンのファイルは `format-version` で断ります。
 
@@ -157,7 +157,7 @@ YAML です（`{` で始まれば JSON）。設定ファイルとは別のファ
 
 | キー | 必須 | 意味 |
 |---|---|---|
-| `vehicle_sil_scenario` | はい | 形式のバージョンで、`1` です。 |
+| `vehicle_sil_scenario` | はい | 形式のバージョンで、`2` です（`.json` ファイルでは旧 JSON 形式 `1` も引き続き受理）。 |
 | `name` | いいえ | シナリオの名前です（出力に表示されます）。 |
 | `samples` | いいえ | シナリオが値を読む ECU が、値を送る頻度です。`every_step`（既定）か `as_sent`。[ECU が値を送る頻度](#ecu-が値を送る頻度samples)にあります。 |
 | `only` | いいえ | このシナリオを実行する機種の名前の並びです（`only: [small, medium]`。書かなければ、どの機種でも実行します。[機種を限定する](#機種を限定するonly)）。 |
@@ -182,7 +182,7 @@ YAML です（`{` で始まれば JSON）。設定ファイルとは別のファ
 | `wait_until` | `wait_until: { <変数>: <条件>, ... }` | 条件が成り立つまで待ちます。 |
 | `expect` | `expect: { <変数>: <条件>, ... }` | 手順の時刻に、条件が成り立つことを確認します。 |
 | `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | CAN ネットワークを監視し、`within_ms` の間に一致する J1939 または Raw CAN メッセージ（および任意のデコード済み信号の期待値）を確認します。[CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can)を参照。 |
-| `template` | `template: <パス>` | シナリオテンプレートファイル（`vehicle_sil_scenario_template: 1`）の手順を展開します。[手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)にあります。 |
+| `template` | `template: <パス>` | シナリオテンプレートファイル（`vehicle_sil_scenario_template: 2`）の手順を展開します。[手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)にあります。 |
 
 | 動作と一緒に書くキー | 書ける動作 | 意味 |
 |---|---|---|
@@ -225,14 +225,15 @@ steps:
 | real | 数（10 進だけ） |
 | enum | 項目の名前か値（値は 16 進でも書けます） |
 
-16 進（`0x1F`、`0X1F`）のルールは次のとおりです。
+16 進（`0x1F`）のルールは次のとおりです。
 
 | 項目 | ルール |
 |---|---|
 | 書ける位置 | integer と enum の、`set` の値、`ramp` の `from`・`to`、`wave` の値、条件の値と、その位置に入るパラメーター（`params`、`--param`）です。 |
 | 書けない位置 | real の値、時間、`amplitude`、`tolerance` は 10 進だけです。 |
-| 引用符 | 囲みません（`"0x1F"` は文字列で、数を引用符で囲んだときと同じエラーです）。 |
-| 符号 | 付けません（負の値は 10 進で書きます）。 |
+| 接頭辞と大文字小文字 | 小文字の `0x` のみを使います（`0x1F`）。大文字の `0X1F` は `yaml-number-spelling` で拒否されます（同名の enum 項目名を指定する場合は `"0X1F"` と引用します）。 |
+| 引用符 | 囲みません（`"0x1F"` は文字列で、数を引用符で囲んだときと同じエラーです。同名の enum 項目を除く）。 |
+| 符号 | 付けません（`-0x10`・`+0x10` は拒否されます。負の値は 10 進で書きます）。 |
 | 出力 | 手順の文と結果は 10 進で表示します（`0x1F` を `set` した手順は `= 31`）。 |
 | 範囲の外のエラー | 16 進と 10 進の両方を表示します（`is 0x65 (101), outside its range`）。 |
 
@@ -907,8 +908,8 @@ steps:
 | 実装ごとに変数の名前や単位を変える | 設定ファイルの `variables` | [simulation-config.md](simulation-config.md#変数の名前と値を合わせるvariables) の「変数の名前と値を合わせる（`variables`）」 |
 | 実装ごとにネットワークの名前を変える | 設定ファイルの `network_names`（シナリオの `expect_can`・`faults` はシミュレーション側のネットワーク名を書く） | [simulation-config.md](simulation-config.md#ネットワークの名前を合わせるnetwork_names) の「ネットワークの名前を合わせる（`network_names`）」 |
 | シナリオと選択（機種、パラメーター、participant、速さ）を 1 つのファイルで共有する | 要求ファイル: `check`・`run`・`test` の `--request`（`test` は共有できる実行設定を受け、`scenario`/`case` などの単発実行向けキーは拒否します）。ファイルに設定ファイルの名前は書きません。シナリオの相対パスは、設定ファイルのあるディレクトリから読みます | [simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」、[examples/ecu_main/requests/throttle_step.json](../../examples/ecu_main/requests/throttle_step.json) |
-| 複数のシナリオで共通の手順を使い回す | `template: <パス>` とテンプレートファイル（`vehicle_sil_scenario_template: 1`） | [手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)、[examples/ecu_main/scenarios/templates/throttle_check.yaml](../../examples/ecu_main/scenarios/templates/throttle_check.yaml) |
-| 直接手書き・テンプレート＋名前付きケース・GUI 記録を比べる | 同じ `vehicle_sil_scenario: 1` 手順構文と `<participant>.<変数>` 対 `${name}` | [シナリオの 3 つの書き方を比べる](#シナリオの-3-つの書き方を比べる)、[gui.md](gui.md#操作をシナリオとして保存する) |
+| 複数のシナリオで共通の手順を使い回す | `template: <パス>` とテンプレートファイル（`vehicle_sil_scenario_template: 2`） | [手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)、[examples/ecu_main/scenarios/templates/throttle_check.yaml](../../examples/ecu_main/scenarios/templates/throttle_check.yaml) |
+| 直接手書き・テンプレート＋名前付きケース・GUI 記録を比べる | 同じ `vehicle_sil_scenario: 2` 手順構文と `<participant>.<変数>` 対 `${name}` | [シナリオの 3 つの書き方を比べる](#シナリオの-3-つの書き方を比べる)、[gui.md](gui.md#操作をシナリオとして保存する) |
 | 同じシナリオを、別の設定ファイルで実行する | その設定ファイルを引数に渡します。ない participant があれば、エラー `scenario-variable` です | [照合（`check --scenario`、`run --scenario` の最初）](#照合check---scenariorun---scenario-の最初) |
 
 今のシナリオにできないこと:
@@ -1048,13 +1049,13 @@ steps:
 
 ### シナリオの 3 つの書き方を比べる
 
-直接手書きするシナリオ、テンプレート＋名前付きケースを使うシナリオ、GUI で操作を記録したシナリオは、すべてまったく同じ `vehicle_sil_scenario: 1` の形式、時刻ルール、手順構文（`set`、`ramp`、`wave`、`dither`、`wait_until`、`expect`、`at_ms`、`after_ms`）を使います。テンプレート専用や GUI 専用の別方言はありません。
+直接手書きするシナリオ、テンプレート＋名前付きケースを使うシナリオ、GUI で操作を記録したシナリオは、すべてまったく同じ `vehicle_sil_scenario: 2` の形式、時刻ルール、手順構文（`set`、`ramp`、`wave`、`dither`、`wait_until`、`expect`、`at_ms`、`after_ms`）を使います。テンプレート専用や GUI 専用の別方言はありません。
 
 | 書き方 | 例 | 手順の構文 | 実行前条件と ECU 信号 | 主な用途 |
 |---|---|---|---|---|
-| 直接手書き | [examples/ecu_main/scenarios/throttle_step.yaml](../../examples/ecu_main/scenarios/throttle_step.yaml) | 標準の `vehicle_sil_scenario: 1` 手順 | 即値または `${name}`、`<participant>.<変数>` の信号 | 単体の試験をそのまま書く |
-| テンプレート＋名前付きケース | [examples/ecu_main/scenarios/throttle_cases.yaml](../../examples/ecu_main/scenarios/throttle_cases.yaml)、[templates/throttle_check.yaml](../../examples/ecu_main/scenarios/templates/throttle_check.yaml)、[throttle_template.yaml](../../examples/ecu_main/scenarios/throttle_template.yaml) | `vehicle_sil_scenario_template: 1` 内も同じ手順＋ `- template:` 呼び出し | `cases.<名前>.params` と `${name}` 引数、`<participant>.<変数>` の信号 | 共通手順を名前付き条件（`--case`）で回す |
-| GUI 記録 | `GET api/recording` で保存（[gui.md](gui.md#操作をシナリオとして保存する)） | 同じ `vehicle_sil_scenario: 1` の `at_ms` / `after_ms` ＋ `set:` | `<participant>.<変数>` のキー、列挙値名の引用符付け | 手動操作を保存し、`expect`/`wait_until` 追加やテンプレート化へ繋ぐ |
+| 直接手書き | [examples/ecu_main/scenarios/throttle_step.yaml](../../examples/ecu_main/scenarios/throttle_step.yaml) | 標準の `vehicle_sil_scenario: 2` 手順 | 即値または `${name}`、`<participant>.<変数>` の信号 | 単体の試験をそのまま書く |
+| テンプレート＋名前付きケース | [examples/ecu_main/scenarios/throttle_cases.yaml](../../examples/ecu_main/scenarios/throttle_cases.yaml)、[templates/throttle_check.yaml](../../examples/ecu_main/scenarios/templates/throttle_check.yaml)、[throttle_template.yaml](../../examples/ecu_main/scenarios/throttle_template.yaml) | `vehicle_sil_scenario_template: 2` 内も同じ手順＋ `- template:` 呼び出し | `cases.<名前>.params` と `${name}` 引数、`<participant>.<変数>` の信号 | 共通手順を名前付き条件（`--case`）で回す |
+| GUI 記録 | `GET api/recording` で保存（[gui.md](gui.md#操作をシナリオとして保存する)） | 同じ `vehicle_sil_scenario: 2` の `at_ms` / `after_ms` ＋ `set:` | `<participant>.<変数>` のキー、列挙値名の引用符付け | 手動操作を保存し、`expect`/`wait_until` 追加やテンプレート化へ繋ぐ |
 
 3 つの書き方を並べた具体例です。
 
@@ -1090,7 +1091,7 @@ steps:
       timeout_ms: "${wait_timeout_ms}"
 ```
 
-3. **GUI 記録**（GUI サーバーが同じ `vehicle_sil_scenario: 1` ヘッダーと `<participant>.<変数>` の `set` 手順として出力する。最初の手順は `at_ms`、2 番目以降は相対時間の `after_ms`）:
+3. **GUI 記録**（GUI サーバーが同じ `vehicle_sil_scenario: 2` ヘッダーと `<participant>.<変数>` の `set` 手順として出力する。最初の手順は `at_ms`、2 番目以降は相対時間の `after_ms`）:
 
 ```yaml
 vehicle_sil_scenario: 2
@@ -1104,9 +1105,9 @@ steps:
 ```
 
 - **見た目と意味の区別**: 実行前のパラメーターは常に `${name}` と書きます（`.` は含まず、実行前に `params`、`cases.<名前>.params`、`--param`、またはテンプレートの `parameters` から解決します）。一方、実行中に変わる ECU 信号は常に `<participant>.<変数>` と書きます（`.` で participant と変数名を区切り、`${...}` では囲みません）。
-- **互換性と移行**: `name:`、`template:`、`cases:` は追加機能であるため、既存の `vehicle_sil_scenario: 1` ファイルの時刻や合否の意味は変わりません。GUI で保存したファイルは 2 番目以降の手順が相対時間の `after_ms` で出力される（先頭コメントに `expect`/`wait_until` の例もある）ため、どの手順の間にも `scenario-time` を起こさずに `expect`/`wait_until` を差し込め、繰り返す手順を `vehicle_sil_scenario_template: 1` と `cases:` へ切り出すときも手順の構文を変える必要はありません。
+- **互換性と移行**: 形式 `1` の YAML シナリオとテンプレートは拒否されるため、`python3 tools/yaml_migrate_check.py <file>` で確認してから `vehicle_sil_scenario: 2` / `vehicle_sil_scenario_template: 2` へ更新してください。GUI で保存したファイルは 2 番目以降の手順が相対時間の `after_ms` で出力される（先頭コメントに `expect`/`wait_until` の例もある）ため、どの手順の間にも `scenario-time` を起こさずに `expect`/`wait_until` を差し込め、繰り返す手順を `vehicle_sil_scenario_template: 2` と `cases:` へ切り出すときも手順の構文を変える必要はありません。
 - **黙って別解釈しないための保護**:
-  - `vehicle_sil_scenario_template: 1` のファイルを直接 `--scenario` に渡すと、空または部分的なシナリオとして実行せず `not-a-scenario` でエラーになります。
+  - `vehicle_sil_scenario_template: 2` のファイルを直接 `--scenario` に渡すと、空または部分的なシナリオとして実行せず `not-a-scenario` でエラーになります。
   - `cases:` を持つシナリオで `--case <名前>` を付けずに `check` や `run` を呼ぶと、既定ケースを黙って選ばず利用可能なケース一覧を出して終了コード `4`（`usage`）で止まります（`test` は全 `(variant, scenario, case)` の組合せを展開し、`--case` で絞り込めます）。
   - 未知のキー（`unknown-key`）、`type: string` テンプレート引数での無引用の数値・真偽値（`scenario-param`）、レキシカル隔離されたテンプレート内での未宣言パラメーター参照（`scenario-param`）、未使用の `--param` 名（終了コード `4`）はすべて実行前に拒否します。
 - **追跡情報（provenance）**: 手順の `name:`、テンプレートの `file:line`、`called from:` の `call_stack` フレームは、`check`、`run`、`run --json`、`test`（`failure_reason()` の `file:line` と `run_alone()` の `--case`）、`--timeline`、および GUI の「シナリオ」カードまで一貫して保持・表示されます。

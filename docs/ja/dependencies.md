@@ -83,19 +83,19 @@ Windows の `find_package(Python3)` は、レジストリに登録された Pyth
 
 vehicle-sil のテストと例（`VEHICLE_SIL_BUILD_TESTS`、`VEHICLE_SIL_BUILD_EXAMPLES`。トップレベルのビルドでは既定で ON）はこの関数を使うので、そのビルドには Python と PyYAML が必要です。ライブラリだけを使う利用側（FetchContent など）は、関数を呼ばなければ不要です。
 
-PyYAML は YAML 1.1 で読みます。生成器の読み方は次のとおりです。
+PyYAML 自体は YAML 1.1 として構文を読みますが、`vehicle-sil` は `python/vehicle_sil_control/yaml_contract.py` の純 Python `yaml.SafeLoader` を通じて `j1939_codegen.py`、`vehicle_sil_control`、`vehicle-sil-gui` 全体に共通の YAML 1.2 Core 入力契約を適用します（[yaml-input-contract.md](yaml-input-contract.md)）。
 
-| 書いたもの | 生成器の扱い |
+| 書いたもの | `vehicle-sil` の扱い |
 |---|---|
 | `on`、`off`、`yes`、`no` | 真偽値にせず、文字列として読みます。 |
-| 整数 | 10 進（先頭の 0 なし）、16 進、2 進だけを受け付け、8 進と、整数と小数の 60 進をエラーにします。 |
-| 同じキーの重複 | エラーにします（マージキーで取り込んだキーの上書きは可）。 |
+| 整数 | 10 進（先頭に 0 なし）と小文字の 16 進（`0x`）だけを受け付けます。先頭ゼロ付き 10 進（`010`）、2 進（`0b`）、8 進（`0o`）、桁区切り（`1_000`）、大文字・符号付き 16 進（`0X1F`、`-0x10`）、60 進はエラーです。 |
+| 重複キー・アンカー／エイリアス（`&`、`*`、`<<`）・タグ・複数文書 | すべて拒否します。 |
 
 Python や PyYAML が見つからなかった configure の結果はキャッシュに残りません。インストールしたあとで configure し直せば見つけます。
 
 ### aiohttp、Pydantic、PyYAML（ブラウザの GUI のサーバー）
 
-GUI サーバー（`gui/server`、配布名 `vehicle-sil-gui`、[gui.md](gui.md)）は aiohttp、Pydantic（リクエスト、WebSocket、ランチャーイベントの契約モデル）、PyYAML（ダッシュボードのファイルの読み込み）に依存します。aiohttp は、HTTP のサーバー、WebSocket、テストで使うクライアントを 1 つで持ち、asyncio の Windows の既定のイベントループ（子プロセスを動かせる ProactorEventLoop）で動きます。aiohttp と Pydantic（`pydantic-core` を含む）はいずれも Linux と Windows（Python 3.11 以降）のビルド済み wheel があり、C++ のビルドは使いません。
+GUI サーバー（`gui/server`、配布名 `vehicle-sil-gui`、[gui.md](gui.md)）は aiohttp、Pydantic（リクエスト、WebSocket、ランチャーイベントの契約モデル）、PyYAML（`vehicle-sil.yaml`、ダッシュボードのファイル、任意の `.yaml`/`.yml` ランタイム CAN コーデックの読み込み。なお `vehicle_sil_control` は YAML コーデック時のみ PyYAML を遅延 import するため、オフラインの `.dbc`/`.json` 経路は PyYAML 不要）に依存します。aiohttp は、HTTP のサーバー、WebSocket、テストで使うクライアントを 1 つで持ち、asyncio の Windows の既定のイベントループ（子プロセスを動かせる ProactorEventLoop）で動きます。aiohttp と Pydantic（`pydantic-core` を含む）はいずれも Linux と Windows（Python 3.11 以降）のビルド済み wheel があり、C++ のビルドは使いません。
 
 ECU の変数を読み書きするときだけ、ランチャーの Control Server のクライアントとして grpcio と protobuf を使います（任意の依存 `vehicle-sil-gui[variables]`。`gui` のグループがインストールします）。なくても GUI サーバーは動き、変数だけが使えないと理由を表示します。この任意の依存だけでは足りず、スタブが必要です（リポジトリの中で `uv sync` して動かすか、スタブを同梱したビルド済みのツールを使うのが前提。スタブは Python のパッケージには入っていません）。gRPC のスタブは、起動のたびに `proto/` から grpcio-tools（`control` のグループ）で作るか、`python -m vehicle_sil_control.generate` が作ったもの、`VEHICLE_SIL_CONTROL_STUBS` のディレクトリのものを使います。
 

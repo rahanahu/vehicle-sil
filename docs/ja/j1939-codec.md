@@ -95,8 +95,8 @@ messages:
 
 | キー | 意味 |
 |---|---|
-| `vehicle_sil_codec` | 形式バージョンヘッダー: 整数 `1`（`j1939_codegen.py`、`vehicle_sil_control`、GUI `/api/can-codecs`、[schema/codec.schema.json](../../schema/codec.schema.json) で必須） |
-| `namespace` | 生成する型の名前空間 |
+| `vehicle_sil_codec` | 必須の形式バージョンヘッダー: 整数 `1`（`j1939_codegen.py`、`vehicle_sil_control`、GUI `/api/can-codecs`、[schema/codec.schema.json](../../schema/codec.schema.json) で必須）。無印の旧ファイルは `python3 tools/yaml_migrate_check.py` を案内して拒否 |
+| `namespace` | 生成する型の名前空間（`vehicle_sil_add_j1939_codec()` / `j1939_codegen.py` では必須。デコード専用ファイルでは省略可 — `null` ではなくキーごと省略） |
 | `messages` | メッセージの並び |
 | `indicators` | 全体の既定の、特別な値のプロファイル |
 | `indicator_profiles` | プロファイルの定義 |
@@ -108,7 +108,7 @@ messages:
 |---|---|
 | `name` | 型の名前（C++ の識別子） |
 | `pgn` | PGN（18 ビット。PDU1 は下位 8 ビットが 0） |
-| `proprietary_a` | Proprietary A（`{}` で PGN 0xEF00、`{data_page: 1}` で 0x1EF00）。PDU1 なので、送信するときに宛先を指定する |
+| `proprietary_a` | Proprietary A（`{}` で PGN 0xEF00、`{data_page: 1}` で 0x1EF00。`proprietary_a: null` も `{}` の略記として受理）。PDU1 なので、送信するときに宛先を指定する |
 | `proprietary_b` | Proprietary B のグループ拡張（`0x10` で PGN 0xFF10、`{group_extension: 0x10, data_page: 1}` で 0x1FF10） |
 | `priority` | 優先度 0〜7（既定 6）。`codec::send()` と `codec::attach_sender()` はこの優先度で送信する |
 | `length` | バイト数 1〜1785（既定 8）。9 以上はトランスポートプロトコルで送信する |
@@ -128,7 +128,7 @@ messages:
 | `start_bit`、`length` | 位置と長さ（1〜64 ビット。下の「ビットの位置」） |
 | `byte_order` | `little`（既定）か `big` |
 | `signed` | `true` で 2 の補数（既定 `false`） |
-| `scale`、`offset` | 物理値 = raw × `scale` + `offset`（既定 1 と 0、`scale` は 0 以外の有限値で負の数も可）。数のほかに `"1/8"`、`"-1/8"`、`"1e-3"` のような文字列も書ける |
+| `scale`、`offset` | 物理値 = raw × `scale` + `offset`（既定 1 と 0、`scale` は 0 以外の有限値で負の数も可）。有限な数のほかに `"1/8"`、`"-1/8"`、`"1e-3"` のような正確な 10 進／分数文字列も書ける（先頭ゼロ付き `"010"` や前後の空白は不可。境界計算前に正確な有理数として評価する） |
 | `min`、`max` | 物理値の有効範囲。raw の有効範囲は、物理値が `[min, max]` の内側に収まる raw 値に狭まる（`scale < 0` のときは `min` が raw の上限、`max` が raw の下限を狭める） |
 | `unit` | 単位（文字列） |
 | `indicators` | この信号の、特別な値のプロファイル（既定はメッセージの `indicators`）。下の「特別な値」 |
@@ -150,6 +150,8 @@ messages:
 | キー | 知らないキーと重複したキーがない。 |
 | 特別な値 | 信号のビットに収まり、互いに重ならず、有効範囲の内側にない（下の「特別な値」）。 |
 
+アンカー（`&name`）、エイリアス（`*name`）、マージキー（`<<`）、明示タグ（`!!str` 等）は拒否されるため、各項目を書き下してください。オーサリング用の JSON Schema は [schema/codec.schema.json](../../schema/codec.schema.json) です（`# yaml-language-server: $schema=<codec.schema.json へのパス>`）。
+
 ### 使えない名前
 
 生成する型が使う名前は、信号の名前とメッセージの名前に使えません。
@@ -166,16 +168,16 @@ messages:
 
 ### YAML の値の読み方
 
-Codec YAML ファイルは、vehicle-sil 共通の YAML 1.2 Core 入力契約（`vehicle_sil_codec: 1`、[schema/codec.schema.json](../../schema/codec.schema.json) で検証）に従います。
+Codec YAML ファイルは、vehicle-sil 共通の YAML 1.2 Core 入力契約（`vehicle_sil_codec: 1`、[yaml-input-contract.md](yaml-input-contract.md)、[schema/codec.schema.json](../../schema/codec.schema.json) で検証）に従います。
 
 | 書いたもの | 読み方 |
 |---|---|
 | `on`、`off`、`yes`、`no` | 文字列です（列挙の名前に使えます）。真偽値は `true`/`false`（`True`/`False`/`TRUE`/`FALSE`）のみです。 |
 | 整数 | 10 進（先頭に `0` を付けない）と小文字の 16 進（`0x`）だけです。 |
-| `010`、`0o10`、`0b100`、`1_0`、`0X1F`、`-0x10`、`1:10`、`.nan`、`.inf` | エラーです（8 進、2 進、桁区切り `_`、大文字・符号付き 16 進、YAML 1.1 の 60 進、非有限浮動小数点数は拒否されます）。 |
+| `010`、`0o10`、`0b100`、`1_000`、`0X1F`、`-0x10`、`1:10`、`.nan`、`.inf` | エラーです（`yaml-number-spelling` または整数・数値エラー）。 |
 | アンカー／エイリアス（`&`/`*`）、マージキー（`<<`）、明示タグ、`%YAML 1.1`、複数ドキュメント（`---`） | エラーです。 |
-| 省略可能フィールドの `null` | エラーです。使わないキーは省略してください（PGN `0xEF00` を表す `proprietary_a:` 省略形を除く）。 |
-| `scale`、`offset`、`min`、`max` | 元の 10 進・分数表記から厳密な有理数として解釈します（有限の `double` に収まらない数はエラーです）。 |
+| 省略可能フィールドの `null` | エラーです（`namespace`、`selector`、`sa`、`da`、`unit`、`indicator_profiles` はキーごと省略してください）。`proprietary_a: null` のみ `{}` の略記として受理します。 |
+| `scale`、`offset`、`min`、`max` | 元の 10 進・分数表記から厳密な有理数として解釈します（有限の `double` に収まらない数は `yaml-number-range` エラー。64 bit の raw・enum・selector 整数は原文から厳密精度を保ちます）。 |
 
 ### ビットの位置
 
@@ -316,6 +318,7 @@ indicator_profiles:
 
 ```yaml
 # 数百の信号を持つ Proprietary B のファイル
+vehicle_sil_codec: 1
 namespace: vendor::messages
 indicators: vendor                 # 全部の信号に
 fill: 0x00                         # 全部のメッセージの未使用のビット
@@ -511,7 +514,7 @@ if (const auto v = m.speed.value()) {
 
 ### ランタイムデコード向け拡張 Codec YAML
 
-`vehicle_sil_codec: 1` の C++ コード生成用 YAML をそのまま読み込めるほか（`j1939_codegen.py`・Python SDK／CLI／GUI・[schema/codec.schema.json](../../schema/codec.schema.json)・`vehicle_sil_launch` シナリオで共通利用できるよう、常に `vehicle_sil_codec: 1` を記述してください）、次の拡張キーを利用できます。
+[yaml-input-contract.md](yaml-input-contract.md) および [schema/codec.schema.json](../../schema/codec.schema.json) に準拠した `vehicle_sil_codec: 1` の C++ コード生成用 YAML をそのまま読み込めるほか（`j1939_codegen.py`・Python SDK／CLI／GUI・`vehicle_sil_launch` シナリオで共通利用できるよう、常に `vehicle_sil_codec: 1` を記述してください）、次の拡張キーを利用できます。
 
 | キー | 対象 | 意味 |
 |---|---|---|

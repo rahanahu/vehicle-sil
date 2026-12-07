@@ -95,8 +95,8 @@ messages:
 
 | Key | Meaning |
 |---|---|
-| `vehicle_sil_codec` | Format version header: integer `1` (required by `j1939_codegen.py`, `vehicle_sil_control`, GUI `/api/can-codecs`, and [schema/codec.schema.json](../schema/codec.schema.json)) |
-| `namespace` | Namespace of the generated types |
+| `vehicle_sil_codec` | Required format version header: integer `1` (required by `j1939_codegen.py`, `vehicle_sil_control`, GUI `/api/can-codecs`, and [schema/codec.schema.json](../schema/codec.schema.json)). Legacy unlabeled files are rejected with guidance to run `python3 tools/yaml_migrate_check.py`. |
+| `namespace` | Namespace of the generated types (required by `vehicle_sil_add_j1939_codec()` / `j1939_codegen.py`; optional for decode-only files — omit instead of writing `null`) |
 | `messages` | List of messages |
 | `indicators` | Special value profile, the default for the whole file |
 | `indicator_profiles` | Profile definitions |
@@ -108,7 +108,7 @@ messages:
 |---|---|
 | `name` | Name of the type (a C++ identifier) |
 | `pgn` | PGN (18 bits; for PDU1, the low 8 bits are 0) |
-| `proprietary_a` | Proprietary A (`{}` for PGN 0xEF00, `{data_page: 1}` for 0x1EF00). It is PDU1, so you give a destination when you send it |
+| `proprietary_a` | Proprietary A (`{}` for PGN 0xEF00, `{data_page: 1}` for 0x1EF00; `proprietary_a: null` is also accepted as a shorthand for `{}`). It is PDU1, so you give a destination when you send it |
 | `proprietary_b` | Group extension of Proprietary B (`0x10` for PGN 0xFF10, `{group_extension: 0x10, data_page: 1}` for 0x1FF10) |
 | `priority` | Priority 0–7 (default 6). `codec::send()` and `codec::attach_sender()` send with this priority |
 | `length` | Length in bytes, 1–1785 (default 8). A message of 9 bytes or more is sent with the transport protocol |
@@ -128,7 +128,7 @@ Write exactly one of `pgn`, `proprietary_a` and `proprietary_b`.
 | `start_bit`, `length` | Position and length (1–64 bits; see "Bit positions" below) |
 | `byte_order` | `little` (default) or `big` |
 | `signed` | `true` for two's complement (default `false`) |
-| `scale`, `offset` | Physical value = raw × `scale` + `offset` (defaults 1 and 0; `scale` must be finite and non-zero, and may be negative). Besides numbers, you can write strings such as `"1/8"`, `"-1/8"` and `"1e-3"` |
+| `scale`, `offset` | Physical value = raw × `scale` + `offset` (defaults 1 and 0; `scale` must be finite and non-zero, and may be negative). Besides finite numbers, you can write exact decimal/fraction strings such as `"1/8"`, `"-1/8"`, and `"1e-3"` (leading zeros such as `"010"` and surrounding whitespace are rejected; values are evaluated as exact rationals before computing raw bounds) |
 | `min`, `max` | Valid range of the physical value. The valid raw range narrows inward to the raw values whose physical values lie within `[min, max]` (when `scale < 0`, `min` narrows the upper raw end and `max` narrows the lower raw end) |
 | `unit` | Unit (a string) |
 | `indicators` | Special value profile for this signal (default: the message's `indicators`). See "Special values" below |
@@ -150,6 +150,8 @@ The generator checks the following. On a violation, it fails and shows the line 
 | Keys | There are no unknown keys and no duplicate keys. |
 | Special values | They fit in the signal's bits, do not overlap each other and are not inside the valid range (see "Special values" below). |
 
+Anchors (`&name`), aliases (`*name`), merge keys (`<<`), and explicit tags (`!!str`, etc.) are rejected; write each entry out in full. The JSON Schema for authoring is [schema/codec.schema.json](../schema/codec.schema.json) (`# yaml-language-server: $schema=<path to codec.schema.json>`).
+
 ### Reserved names
 
 Signals and messages cannot use the names that the generated types use.
@@ -166,16 +168,16 @@ A message that `vehicle_sil::spy::Spy::watch<M>()` watches also cannot have a si
 
 ### How YAML values are read
 
-Codec YAML files follow the shared vehicle-sil YAML 1.2 Core input contract (`vehicle_sil_codec: 1`, validated by [schema/codec.schema.json](../schema/codec.schema.json)):
+Codec YAML files follow the shared vehicle-sil YAML 1.2 Core input contract (`vehicle_sil_codec: 1`, [yaml-input-contract.md](yaml-input-contract.md), validated by [schema/codec.schema.json](../schema/codec.schema.json)):
 
 | You write | Read as |
 |---|---|
 | `on`, `off`, `yes`, `no` | Strings (you can use them as enumerator names). Booleans are `true`/`false` (`True`/`False`/`TRUE`/`FALSE`). |
-| Integers | Decimal (no leading `0`) and lowercase hexadecimal (`0x`) only. |
-| `010`, `0o10`, `0b100`, `1_0`, `0X1F`, `-0x10`, `1:10`, `.nan`, `.inf` | Errors (octal, binary, digit separators, uppercase/signed hex, YAML 1.1 base 60, and non-finite floats are rejected). |
+| Integers | Decimal without leading zeros (`10`, `-40`) and lowercase hexadecimal (`0x10`) only. |
+| `010`, `0o10`, `0b100`, `1_000`, `0X1F`, `-0x10`, `1:10`, `.nan`, `.inf` | Errors (`yaml-number-spelling` or invalid integer/number). |
 | Anchors/aliases (`&`/`*`), merge keys (`<<`), explicit tags, `%YAML 1.1`, multiple documents (`---`) | Errors. |
-| `null` on optional fields | An error — omit the key instead (except `proprietary_a:` shorthand for PGN `0xEF00`). |
-| `scale`, `offset`, `min`, `max` | Parsed as exact rationals from the original decimal or fraction text (a value that does not fit in a finite `double` is an error). |
+| `null` on optional fields | An error — omit `namespace`, `selector`, `sa`, `da`, `unit`, `indicator_profiles` instead (only `proprietary_a: null` is accepted as shorthand for `{}`). |
+| `scale`, `offset`, `min`, `max` | Parsed as exact rationals from the original decimal or fraction text (a value that does not fit in a finite `double` is `yaml-number-range`; 64-bit raw/enum/selector integers keep exact precision from source). |
 
 ### Bit positions
 
@@ -316,6 +318,7 @@ A complete definition file:
 
 ```yaml
 # a Proprietary B file with hundreds of signals
+vehicle_sil_codec: 1
 namespace: vendor::messages
 indicators: vendor                 # for every signal
 fill: 0x00                         # unused bits of every message
@@ -511,7 +514,7 @@ In addition to compile-time C++ code generation, `vehicle-sil` includes a C++ ru
 
 ### Extended Codec YAML for runtime decoding
 
-Runtime decoding accepts any `vehicle_sil_codec: 1` C++ codegen YAML file as-is (always include `vehicle_sil_codec: 1` so the same file works across `j1939_codegen.py`, Python SDK / CLI / GUI, [schema/codec.schema.json](../schema/codec.schema.json), and `vehicle_sil_launch` scenarios) and adds the following extensions:
+Runtime decoding accepts any `vehicle_sil_codec: 1` C++ codegen YAML file as-is (following [yaml-input-contract.md](yaml-input-contract.md) and [schema/codec.schema.json](../schema/codec.schema.json); always include `vehicle_sil_codec: 1` so the same file works across `j1939_codegen.py`, Python SDK / CLI / GUI, and `vehicle_sil_launch` scenarios) and adds the following extensions:
 
 | Key | Scope | Meaning |
 |---|---|---|

@@ -30,7 +30,8 @@ GUI サーバー API の全スキーマ（`openapi.yaml` と `schemas/*.schema.j
 
 | スキーマ | パス | 検証対象 |
 |---|---|---|
-| シナリオ YAML | [schema/scenario.schema.json](../../schema/scenario.schema.json) | シナリオファイル（`vehicle_sil_scenario: 1`）— 構文検証用。対象構成への照合はランチャーの `check` を併用 |
+| シナリオ YAML | [schema/scenario.schema.json](../../schema/scenario.schema.json) | シナリオファイル（`vehicle_sil_scenario: 2`）— 構文検証用。対象構成への照合はランチャーの `check` を併用 |
+| シナリオテンプレート YAML | [schema/scenario-template.schema.json](../../schema/scenario-template.schema.json) | シナリオテンプレートファイル（`vehicle_sil_scenario_template: 2`） |
 | シミュレーション構成 YAML | [schema/simulation.schema.json](../../schema/simulation.schema.json) | シミュレーション構成ファイル（`vehicle_sil_simulation: 3`） |
 | プロジェクト設定 YAML | [schema/project.schema.json](../../schema/project.schema.json) | 任意の GUI プロジェクト既定設定（`vehicle-sil.yaml`、`vehicle_sil_project: 2`） |
 | CAN・J1939 コーデック YAML | [schema/codec.schema.json](../../schema/codec.schema.json) | `j1939_codegen`・ランタイム Trace デコード・シナリオ `expect_can` 用の CAN／J1939 信号コーデック定義（`vehicle_sil_codec: 1`） |
@@ -42,6 +43,7 @@ GUI サーバー API の全スキーマ（`openapi.yaml` と `schemas/*.schema.j
 
 | 分野 | ドキュメント |
 |---|---|
+| 共通 YAML 1.2 Core 入力契約と移行手順 | [yaml-input-contract.md](yaml-input-contract.md) |
 | ブラウザ GUI ガイド・セキュリティ・独自画面 | [gui.md](gui.md)、[ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | シナリオリファレンス・テストガイド | [scenario.md](scenario.md)、[シナリオでテストを書く](howto/scenario-tests.md) |
 | シミュレーション構成と `check` | [simulation-config.md](simulation-config.md)、[simulation-check.md](simulation-check.md) |

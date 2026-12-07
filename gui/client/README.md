@@ -265,7 +265,7 @@ How far to run: a write with `atMs` is applied in the first step of the ECU that
 
 ### 4. Record manual writes and replay with handover (`recording()` + `end_ms` + `after_scenario: 'pause'`)
 
-After stopping a run that applied variable writes, `client.recording()` returns scenario YAML (`vehicle_sil_scenario: 1`) with a finalized top-level `end_ms` equal to the recorded run's end virtual time (mid-run calls omit `end_ms` so replay ends at the last `set` step). Save that YAML under `scenarios/` next to the configuration file and replay it with `after_scenario: 'pause'` to inspect or continue manually on the same run without restarting ECUs.
+After stopping a run that applied variable writes, `client.recording()` returns scenario YAML (`vehicle_sil_scenario: 2`) with a finalized top-level `end_ms` equal to the recorded run's end virtual time (mid-run calls omit `end_ms` so replay ends at the last `set` step). Save that YAML under `scenarios/` next to the configuration file and replay it with `after_scenario: 'pause'` to inspect or continue manually on the same run without restarting ECUs.
 
 ```ts
 import { writeFileSync } from 'node:fs';

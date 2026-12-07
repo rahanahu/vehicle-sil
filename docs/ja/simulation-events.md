@@ -858,7 +858,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `scenario-end-ms` | シナリオのトップレベル `end_ms` キーとシナリオ JSON 出力の `end_ms`（[scenario.md](scenario.md)） |
 | `scenario-handover` | 実行要求の `after_scenario: "pause"`：シナリオ成功時に一時停止して手動制御へ引き継ぎ、書き込みを動的に許可する（`state` の `handed_over` と `scenario_over_at_ms`） |
 | `scenario-cases` | シナリオの名前付き `cases:`、`--case`・要求ファイルの `"case"`、`cases`（`{ name, only }`）と複数ケース `check --json` の `usage` メタデータ保持、`serve` インライン `intent.cli_params` |
-| `scenario-templates` | 再利用可能なシナリオテンプレート（`vehicle_sil_scenario_template: 1`）、`call_stack` 出典情報、テンプレート由来のパラメーターメタデータ（`param_meta` と `missing_params`） |
+| `scenario-templates` | 再利用可能なシナリオテンプレート（`vehicle_sil_scenario_template: 2`）、`call_stack` 出典情報、テンプレート由来のパラメーターメタデータ（`param_meta` と `missing_params`） |
 | `scenario-variable-compare` | シナリオ条件での実行時の変数間比較（`{ variable: <participant>.<変数> }`、[scenario.md](scenario.md#条件) の「条件」） |
 | `external-registry` | `run`、`serve`、`test` の `--external-registry <uri>`: 起動済みのループバック `sil-kit-registry` に実行ごとの `/vsil-<16hex>` シミュレーションパスで接続する（[simulation-run.md](simulation-run.md#vector-sil-kit-dashboard-で実行を観測する--external-registry) の「Vector SIL Kit Dashboard で実行を観測する（`--external-registry`）」） |
 | `record-signals` | `check` と `run` の `--record <participant>.<variable>`、要求ファイル・`serve` インライン `intent` の `"record"`、および `--timeline` の `variables[]` の省略可能な `"recorded": true`（シナリオ判定に影響せず追加の ECU 信号を記録する） |

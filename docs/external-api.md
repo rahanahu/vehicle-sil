@@ -30,7 +30,8 @@ For scenario files, **validate syntax with JSON Schema, and validate against the
 
 | Schema | Path | Validates |
 |---|---|---|
-| Scenario YAML | [schema/scenario.schema.json](../schema/scenario.schema.json) | Scenario files (`vehicle_sil_scenario: 1`) — syntax only; pair with Launcher `check` |
+| Scenario YAML | [schema/scenario.schema.json](../schema/scenario.schema.json) | Scenario files (`vehicle_sil_scenario: 2`) — syntax only; pair with Launcher `check` |
+| Scenario template YAML | [schema/scenario-template.schema.json](../schema/scenario-template.schema.json) | Scenario template files (`vehicle_sil_scenario_template: 2`) |
 | Simulation configuration YAML | [schema/simulation.schema.json](../schema/simulation.schema.json) | Simulation configuration files (`vehicle_sil_simulation: 3`) |
 | Project configuration YAML | [schema/project.schema.json](../schema/project.schema.json) | Optional GUI project defaults (`vehicle-sil.yaml`, `vehicle_sil_project: 2`) |
 | CAN / J1939 codec YAML | [schema/codec.schema.json](../schema/codec.schema.json) | CAN and J1939 signal codec definitions (`vehicle_sil_codec: 1`) for `j1939_codegen`, runtime Trace decoding, and scenario `expect_can` |
@@ -42,6 +43,7 @@ For scenario files, **validate syntax with JSON Schema, and validate against the
 
 | Area | Document |
 |---|---|
+| Shared YAML 1.2 Core input contract and migration | [yaml-input-contract.md](yaml-input-contract.md) |
 | Browser GUI guide, security, and custom screens | [gui.md](gui.md), [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | Scenarios reference and test guide | [scenario.md](scenario.md), [Write tests with scenarios](howto/scenario-tests.md) |
 | Simulation configuration and `check` | [simulation-config.md](simulation-config.md), [simulation-check.md](simulation-check.md) |
