@@ -208,6 +208,7 @@ void RunCanRecorder::tap(ParticipantRuntime& runtime, std::vector<std::string> n
     }
     auto state = std::make_shared<State>();
     state->net_count = networks.size();
+    state->ring_net_count = options.ring_log ? options.ring_log->summary().can_networks.size() : 0;
     init_ring(state->live, options.live, kLiveRingCapacity, networks.size());
     state->ring_log = options.ring_log;
     state->ring_active = false;
@@ -883,6 +884,7 @@ void RunCanRecorder::initialize_for_test(std::vector<std::string> networks, TapO
     }
     auto state = std::make_shared<State>();
     state->net_count = networks.size();
+    state->ring_net_count = options.ring_log ? options.ring_log->summary().can_networks.size() : 0;
     init_ring(state->live, options.live, kLiveRingCapacity, networks.size());
     state->ring_log = options.ring_log;
     state->ring_active = false;
@@ -911,7 +913,7 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
     // ring_staged (desyncing next_gated_seq vs CanRingLog::append()), touch per-network drop/TP
     // arrays, or leak into live / scenario_ungated.
     if (state.closed || net_idx >= state.net_count ||
-        (state.ring_log != nullptr && net_idx >= state.ring_log->networks().size()) ||
+        (state.ring_log != nullptr && net_idx >= state.ring_net_count) ||
         (!state.live.active && !state.ring_active && !state.scenario_active && !state.tp_history_active))
     {
         return;

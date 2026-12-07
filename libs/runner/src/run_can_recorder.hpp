@@ -49,9 +49,9 @@ struct CanTapOptions
 ///   completely unaffected.
 /// - Lock hierarchy:
 ///   - lifecycle_mutex_ is a standalone leaf mutex guarding state_ and ring_log_ handle
-///     publication/acquisition (tap(), untap(), acquire_state(), ring_log(), has_ring_log()); it is
-///     never nested with State::mutex or CanRingLog::mutex_, and untap() releases lifecycle_mutex_
-///     before dropping the last shared_ptr references.
+///     publication/acquisition (tap(), untap(), initialize_for_test(), acquire_state(),
+///     ring_log(), has_ring_log()); it is never nested with State::mutex or CanRingLog::mutex_,
+///     and untap() releases lifecycle_mutex_ before dropping the last shared_ptr references.
 ///   - Callback state lives in std::shared_ptr<State> guarded by State::mutex. The only other lock
 ///     ever acquired while holding State::mutex is CanRingLog::mutex_ (via CanRingLog::append(),
 ///     note_untimed_dropped(), and summary()), which is strictly a leaf lock, giving the acyclic
@@ -226,6 +226,7 @@ private:
         std::mutex mutex;
         bool closed = false;
         std::size_t net_count = 0;
+        std::size_t ring_net_count = 0;
         ConsumerRing live{};
         std::shared_ptr<can_log::CanRingLog> ring_log{};
         bool ring_active = false;
