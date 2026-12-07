@@ -30,10 +30,11 @@ Used only with `VEHICLE_SIL_BUILD_CONTROL_SERVER=ON` (default OFF). Only `vehicl
 
 | Case | gRPC used |
 |---|---|
+| `VEHICLE_SIL_GRPC_PREFIX` is set | Only the prebuilt static gRPC install prefix at `VEHICLE_SIL_GRPC_PREFIX` (`find_package(absl/utf8_range/Protobuf/gRPC CONFIG ... NO_DEFAULT_PATH)`, never a system package or FetchContent; fails if missing, mismatched in version, or shared). |
 | `find_package(gRPC CONFIG)` finds gRPC | The one found (on MSYS2 UCRT64: `pacman -S mingw-w64-ucrt-x86_64-grpc`). |
 | Not found | gRPC is pulled in with FetchContent (`grpc/grpc` on GitHub, tag `v1.76.0`, which `VEHICLE_SIL_GRPC_VERSION` overrides; of its submodules, only abseil, protobuf, re2, c-ares, BoringSSL and zlib). |
 
-The pulled-in gRPC gets no install rules (only the export settings of abseil are enabled) and is excluded from warnings (`SYSTEM`). Pulling it in with FetchContent needs CMake 3.28 or later. With an older CMake, install gRPC and let `find_package` find it. To reuse downloaded sources, pass `-DFETCHCONTENT_SOURCE_DIR_GRPC=<path>`.
+The pulled-in gRPC gets no install rules (only the export settings of abseil are enabled) and is excluded from warnings (`SYSTEM`). Pulling it in with FetchContent needs CMake 3.28 or later. With an older CMake, install gRPC and let `find_package` find it. To reuse downloaded sources, pass `-DFETCHCONTENT_SOURCE_DIR_GRPC=<path>`. Release builds on CI prebuild this static prefix via `.github/workflows/build-deps-grpc.yml` into GHCR (`vehicle-sil-deps`) and pass it to `scripts/package.py tools --grpc-prefix` (falling back to FetchContent with a warning if the artifact is unavailable).
 
 | Library | License |
 |---|---|

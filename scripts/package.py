@@ -8,8 +8,8 @@ Commands:
               version    the version agrees everywhere (see the command version)
               configure  a Release build of vehicle_sil_launch with its control server (gRPC) in build/package-<platform>,
                          with VEHICLE_SIL_STATIC=ON: SIL Kit, the C++ runtime and gRPC (built here at the pinned
-                         version, never a system one) linked into the launcher; SIL Kit and the C++ runtime into
-                         the CAN bus simulator and the bridges
+                         version or taken from --grpc-prefix, never a system one) linked into the launcher; SIL Kit
+                         and the C++ runtime into the CAN bus simulator and the bridges
               build      cmake --build --target vehicle_sil_launch vehicle_sil_can_bus_simulator
                          vehicle_sil_ethernet_bridge (Linux: and vehicle_sil_socketcan_bridge)
               compiler   the build was made with GCC (MinGW-w64 included): the archive this repository hands out is
@@ -115,6 +115,8 @@ def main() -> int:
                        help="only configure, build, check the compiler and export binaries/licenses to DIR")
     tools.add_argument("--prebuilt", metavar="DIR",
                        help="pack binaries and licenses exported by --build-only in DIR (skip configure and build)")
+    tools.add_argument("--grpc-prefix", metavar="DIR",
+                       help="prebuilt static gRPC install prefix (with licenses/grpc/); skips FetchContent")
     tools.add_argument("--web", default=str(ROOT / "gui" / "web" / "dist" / "browser"),
                        help="the built screen (default: gui/web/dist/browser)")
     tools.add_argument("--client", default=str(ROOT / "build" / "gui-client" / "vehicle-sil-gui-client.mjs"),

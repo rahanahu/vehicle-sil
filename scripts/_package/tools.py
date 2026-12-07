@@ -50,6 +50,21 @@ def tools_command(args: argparse.Namespace) -> int:
         raise Usage("--build-only and --prebuilt cannot be used together")
     if args.no_build and (args.build_only or args.prebuilt):
         raise Usage("--no-build cannot be combined with --build-only or --prebuilt")
+    grpc_prefix_raw = getattr(args, "grpc_prefix", None)
+    grpc_prefix = Path(grpc_prefix_raw).resolve() if grpc_prefix_raw else None
+    if grpc_prefix is not None and args.prebuilt:
+        raise Usage("--grpc-prefix and --prebuilt cannot be used together")
+    if grpc_prefix is not None:
+        if not grpc_prefix.is_dir():
+            raise Usage(f"--grpc-prefix {grpc_prefix}: directory does not exist")
+        missing_grpc_licenses = [
+            rel for rel in deps.GRPC_LICENSES if not (grpc_prefix / "licenses" / "grpc" / rel).is_file()
+        ]
+        if missing_grpc_licenses:
+            raise Usage(
+                f"--grpc-prefix {grpc_prefix}: missing license files in {grpc_prefix / 'licenses' / 'grpc'}: "
+                f"{', '.join(missing_grpc_licenses)}"
+            )
     version = pkg_version.project_version()
     top, archive_name = common.names(version)
     build = Path(args.build_dir).resolve() if args.build_dir else common.ROOT / "build" / f"package-{common.PLATFORM}"
@@ -127,15 +142,22 @@ def tools_command(args: argparse.Namespace) -> int:
         command = ["cmake", "-S", common.ROOT, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                    "-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON", "-DVEHICLE_SIL_BUILD_TESTS=OFF",
                    "-DVEHICLE_SIL_BUILD_EXAMPLES=OFF", "-DVEHICLE_SIL_BUILD_BENCHMARKS=OFF"]
-        # Always the pinned gRPC built here and linked statically, never a system one (MSYS2's is DLLs that
-        # need libstdc++-6.dll: a second C++ runtime next to the static one, and DLLs a user's PATH may mix up).
-        command += ["-DCMAKE_DISABLE_FIND_PACKAGE_gRPC=ON"]
-        if common.WINDOWS:
-            # BoringSSL without its assembly (it would need NASM): the control server's TLS is not a hot path.
-            command += ["-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++", "-DOPENSSL_NO_ASM=ON"]
+        if grpc_prefix is not None:
+            # Strictly resolve static gRPC from the supplied prebuilt prefix, never a system or MSYS2 package.
+            command += ["-DCMAKE_DISABLE_FIND_PACKAGE_gRPC=OFF", f"-DVEHICLE_SIL_GRPC_PREFIX={grpc_prefix.as_posix()}"]
         else:
-            command += ["-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON", "-DCMAKE_INSTALL_RPATH=$ORIGIN",
-                        "-DgRPC_USE_SYSTEMD=OFF"]  # no systemd library
+            # Always the pinned gRPC built here and linked statically, never a system one (MSYS2's is DLLs that
+            # need libstdc++-6.dll: a second C++ runtime next to the static one, and DLLs a user's PATH may mix up).
+            command += ["-DCMAKE_DISABLE_FIND_PACKAGE_gRPC=ON", "-DVEHICLE_SIL_GRPC_PREFIX="]
+        if common.WINDOWS:
+            command += ["-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++"]
+            if grpc_prefix is None:
+                # BoringSSL without its assembly (it would need NASM): the control server's TLS is not a hot path.
+                command += ["-DOPENSSL_NO_ASM=ON"]
+        else:
+            command += ["-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON", "-DCMAKE_INSTALL_RPATH=$ORIGIN"]
+            if grpc_prefix is None:
+                command += ["-DgRPC_USE_SYSTEMD=OFF"]  # no systemd library
         # One executable: SIL Kit and the C++ runtime linked statically (VEHICLE_SIL_STATIC).
         command.append(f"-DVEHICLE_SIL_STATIC={'OFF' if args.shared_runtime else 'ON'}")
         command += args.cmake_arg or []
@@ -268,7 +290,7 @@ def tools_command(args: argparse.Namespace) -> int:
         shutil.copy2(common.ROOT / "LICENSE", stage)
         shutil.copy2(common.ROOT / "THIRD_PARTY_NOTICES.md", stage)
         deps.stage_licenses(s, build, stage / "licenses", web_licenses, bundled, args.allow_missing_licenses,
-                            prebuilt=prebuilt)
+                            prebuilt=prebuilt, grpc_prefix=grpc_prefix)
         socketcan_row = "" if common.WINDOWS else templates.SOCKETCAN_ROW
         python_usage = (templates.README_PYTHON_WINDOWS if common.WINDOWS else templates.README_PYTHON_POSIX).format(
             python_versions=common.python_versions(),
@@ -318,7 +340,7 @@ def tools_command(args: argparse.Namespace) -> int:
         else:
             deps.stage_linux_libraries(s, [launcher, can_bus_simulator, bridge, socketcan_bridge], build, bin_out)
         (build_only / "compiler.txt").write_text((common.built_with(build) or "") + "\n", encoding="ascii")
-        deps.stage_grpc_licenses(build, build_only / "licenses" / "grpc")
+        deps.stage_grpc_licenses(build, build_only / "licenses" / "grpc", grpc_prefix=grpc_prefix)
         s.notes.append(str(build_only))
 
     def portable_step(s: Step) -> None:

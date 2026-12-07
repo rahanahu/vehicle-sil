@@ -30,10 +30,11 @@ SIL Kit 本体は C++17 でビルドされます。C++ API はヘッダーのみ
 
 | 場合 | 使う gRPC |
 |---|---|
+| `VEHICLE_SIL_GRPC_PREFIX` を指定した | `VEHICLE_SIL_GRPC_PREFIX` の静的プリビルド prefix だけを使います（`find_package(absl/utf8_range/Protobuf/gRPC CONFIG ... NO_DEFAULT_PATH)`。システムパッケージや FetchContent は使わず、欠落・バージョン不一致・動的ライブラリ時はエラー）。 |
 | `find_package(gRPC CONFIG)` で見つかる | 見つかったものを使います（MSYS2 UCRT64 は `pacman -S mingw-w64-ucrt-x86_64-grpc`）。 |
 | 見つからない | FetchContent で gRPC を取り込みます（GitHub の `grpc/grpc`、タグ `v1.76.0`、`VEHICLE_SIL_GRPC_VERSION` で変えられる。サブモジュールは abseil、protobuf、re2、c-ares、BoringSSL、zlib だけ）。 |
 
-取り込んだ gRPC はインストールのルールを作らず（abseil の export 用の設定だけ有効）、警告の対象外（`SYSTEM`）にします。FetchContent で取り込むには CMake 3.28 以上が必要です（それより古い CMake では、gRPC をインストールして `find_package` で見つけさせます）。ダウンロード済みのソースは `-DFETCHCONTENT_SOURCE_DIR_GRPC=<path>` で再利用できます。
+取り込んだ gRPC はインストールのルールを作らず（abseil の export 用の設定だけ有効）、警告の対象外（`SYSTEM`）にします。FetchContent で取り込むには CMake 3.28 以上が必要です（それより古い CMake では、gRPC をインストールして `find_package` で見つけさせます）。ダウンロード済みのソースは `-DFETCHCONTENT_SOURCE_DIR_GRPC=<path>` で再利用できます。CI のリリースビルドでは `.github/workflows/build-deps-grpc.yml` でこの静的 prefix を GHCR（`vehicle-sil-deps`）へ事前公開し、`scripts/package.py tools --grpc-prefix` に渡します（対象アーティファクトが無い場合は警告を出して FetchContent にフォールバックします）。
 
 | ライブラリ | ライセンス |
 |---|---|

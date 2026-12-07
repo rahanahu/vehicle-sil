@@ -24,8 +24,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CI_TEXT = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 RELEASE_TEXT = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+BUILD_DEPS_GRPC_TEXT = (ROOT / ".github" / "workflows" / "build-deps-grpc.yml").read_text(encoding="utf-8")
 WORKFLOW = yaml.safe_load(CI_TEXT)
 RELEASE_WORKFLOW = yaml.safe_load(RELEASE_TEXT)
+BUILD_DEPS_GRPC_WORKFLOW = yaml.safe_load(BUILD_DEPS_GRPC_TEXT)
 ON = WORKFLOW.get("on") or WORKFLOW.get(True)
 JOBS = WORKFLOW["jobs"]
 GATE = "all-checks"
@@ -641,6 +643,66 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
                     re.search(rf"^\s*(?:import|from)\s+{re.escape(mod)}\b", text, re.MULTILINE),
                     f"GUI/shared script {name} imports {mod}; remove it from non_gui_scripts",
                 )
+
+    def test_build_deps_grpc_workflow_and_release_ghcr_integration(self):
+        on_cfg = BUILD_DEPS_GRPC_WORKFLOW.get("on") or BUILD_DEPS_GRPC_WORKFLOW.get(True)
+        self.assertEqual(list(on_cfg.keys()), ["workflow_dispatch"])
+        self.assertEqual(BUILD_DEPS_GRPC_WORKFLOW.get("permissions"), {"contents": "read"})
+
+        deps_jobs = BUILD_DEPS_GRPC_WORKFLOW["jobs"]
+        self.assertEqual(sorted(deps_jobs.keys()), ["build-linux", "build-windows", "publish"])
+        self.assertEqual(deps_jobs["publish"].get("permissions"), {"contents": "read", "packages": "write"})
+        self.assertEqual(sorted(deps_jobs["publish"]["needs"]), ["build-linux", "build-windows"])
+        self.assertNotIn("permissions", deps_jobs["build-linux"])
+        self.assertNotIn("permissions", deps_jobs["build-windows"])
+
+        for line in BUILD_DEPS_GRPC_TEXT.splitlines():
+            m = re.search(r"^\s*-?\s*uses:\s*(\S+)(?:\s+#\s*(\S+))?", line)
+            if m:
+                ref, comment = m.group(1), m.group(2)
+                self.assertRegex(ref, r"@[0-9a-f]{40}$", f"unpinned action in build-deps-grpc.yml: {line}")
+                self.assertIsNotNone(comment, f"missing version comment on action in build-deps-grpc.yml: {line}")
+                self.assertRegex(comment, r"^v\d+\.\d+\.\d+$", line)
+
+        for plat_job, expected_flag in (
+            ("build-linux", "-DgRPC_USE_SYSTEMD=OFF"),
+            ("build-windows", "-DOPENSSL_NO_ASM=ON"),
+        ):
+            steps = deps_jobs[plat_job]["steps"]
+            build_step = next(s for s in steps if s.get("name") == "Build, install, verify, and archive static gRPC")
+            script = build_step["run"]
+            for required in (
+                "-DBUILD_SHARED_LIBS=OFF",
+                "-Dprotobuf_BUILD_SHARED_LIBS=OFF",
+                "-DgRPC_INSTALL=ON",
+                "-DABSL_ENABLE_INSTALL=ON",
+                "-DSKIP_INSTALL_ALL=ON",
+                "-DgRPC_ZLIB_PROVIDER=module",
+                "stage_grpc_licenses_from_source",
+                expected_flag,
+            ):
+                self.assertIn(required, script, f"{plat_job}: missing {required}")
+
+        push_step = next(s for s in deps_jobs["publish"]["steps"] if s.get("name") == "Push OCI artifacts to GHCR")
+        self.assertIn("ghcr.io/${owner}/vehicle-sil-deps:grpc-${GRPC_VERSION}-${plat}", push_step["run"])
+
+        rjobs = RELEASE_WORKFLOW["jobs"]
+        for builder, plat, expect_bash in (
+            ("build-linux", "linux-x86_64", False),
+            ("build-windows", "windows-x86_64", True),
+        ):
+            self.assertEqual(rjobs[builder].get("permissions"), {"contents": "read", "packages": "read"}, builder)
+            steps = rjobs[builder]["steps"]
+            pull_step = next(s for s in steps if s.get("id") == "grpc-prebuild")
+            if expect_bash:
+                self.assertEqual(pull_step.get("shell"), "bash")
+                self.assertIn("cygpath -m", pull_step["run"])
+            self.assertIn(f"vehicle-sil-deps:grpc-${{grpc_ver}}-{plat}", pull_step["run"])
+            self.assertIn("oras pull", pull_step["run"])
+            self.assertIn("falling back to FetchContent", pull_step["run"])
+            build_step = next(s for s in steps if s.get("name") == "Build tools binaries")
+            self.assertEqual(build_step["env"]["GRPC_PREFIX"], "${{ steps.grpc-prebuild.outputs.prefix }}")
+            self.assertIn("--grpc-prefix", build_step["run"])
 
 
 @unittest.skipIf(

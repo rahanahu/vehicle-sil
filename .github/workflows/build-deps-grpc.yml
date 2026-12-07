@@ -1,0 +1,469 @@
+# Manual workflow (workflow_dispatch only) to build and publish static gRPC prebuilt prefixes as GHCR OCI
+# artifacts consumed by release.yml (via oras pull). Never runs automatically on PRs or normal pushes.
+#
+# Artifact coordinates:
+#   ghcr.io/<owner>/vehicle-sil-deps:grpc-<VEHICLE_SIL_GRPC_VERSION>-linux-x86_64
+#   ghcr.io/<owner>/vehicle-sil-deps:grpc-<VEHICLE_SIL_GRPC_VERSION>-windows-x86_64
+#
+# Security: top-level permissions are contents: read; only the publish job holds packages: write.
+# All actions are pinned to commit SHA with the tag in a comment.
+name: build-deps-grpc
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-deps-grpc-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CC: gcc-12
+      CXX: g++-12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Runner image version
+        id: runner-img
+        run: echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: apt-deps-grpc
+        with:
+          path: ~/.cache/apt-debs/deps-grpc
+          key: apt-deps-grpc-ubuntu2204-${{ steps.runner-img.outputs.version }}
+      - name: Install GCC 12 and Ninja
+        run: |
+          deb_dir="$HOME/.cache/apt-debs/deps-grpc"
+          mkdir -p "$deb_dir"
+          ok=false
+          if [ "${{ steps.apt-deps-grpc.outputs.cache-hit }}" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
+            if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers "$deb_dir"/*.deb &&
+               sudo ldconfig &&
+               dpkg -s g++-12 ninja-build > /dev/null 2>&1; then
+              ok=true
+            fi
+          fi
+          if [ "$ok" != "true" ]; then
+            rm -f "$deb_dir"/*.deb
+            sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
+            mkdir -p "$deb_dir/partial"
+            sudo apt-get update -q -o Acquire::Languages=none
+            sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -f -y -q \
+              -o Dir::Cache::archives="$deb_dir" \
+              -o APT::Keep-Downloaded-Packages=true \
+              g++-12 ninja-build
+            sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
+            sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
+          fi
+      - name: Read pinned gRPC version
+        id: grpc-ver
+        run: |
+          ver=$(sed -n 's/^set(VEHICLE_SIL_GRPC_VERSION "\([^"]*\)".*/\1/p' cmake/VehicleSilGrpc.cmake)
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Build, install, verify, and archive static gRPC
+        env:
+          GRPC_VERSION: ${{ steps.grpc-ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/grpc-work"
+          src="$work/src"
+          bld="$work/build"
+          pfx="$work/prefix"
+          out_dir="$GITHUB_WORKSPACE/dist"
+          rm -rf "$work" "$out_dir"
+          mkdir -p "$work" "$out_dir"
+
+          git clone --depth 1 --branch "v${GRPC_VERSION}" https://github.com/grpc/grpc.git "$src"
+          git -c submodule.fetchJobs=4 -C "$src" submodule update --init --depth 1 \
+            third_party/abseil-cpp \
+            third_party/protobuf \
+            third_party/re2 \
+            third_party/cares/cares \
+            third_party/boringssl-with-bazel \
+            third_party/zlib
+
+          cmake -S "$src" -B "$bld" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$pfx" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -Dprotobuf_BUILD_SHARED_LIBS=OFF \
+            -DgRPC_INSTALL=ON \
+            -Dprotobuf_INSTALL=ON \
+            -Dutf8_range_ENABLE_INSTALL=ON \
+            -DABSL_ENABLE_INSTALL=ON \
+            -DABSL_PROPAGATE_CXX_STD=ON \
+            -DgRPC_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_EXAMPLES=OFF \
+            -Dprotobuf_BUILD_CONFORMANCE=OFF \
+            -Dprotobuf_WITH_ZLIB=OFF \
+            -DABSL_BUILD_TESTING=OFF \
+            -DRE2_BUILD_TESTING=OFF \
+            -DCARES_BUILD_TESTS=OFF \
+            -DCARES_BUILD_TOOLS=OFF \
+            -DCARES_STATIC=ON \
+            -DCARES_SHARED=OFF \
+            -DCARES_STATIC_PIC=ON \
+            -DCARES_INSTALL=OFF \
+            -DZLIB_BUILD_EXAMPLES=OFF \
+            -DSKIP_INSTALL_ALL=ON \
+            -DgRPC_BUILD_CODEGEN=ON \
+            -DgRPC_BUILD_GRPC_CPP_PLUGIN=ON \
+            -DgRPC_BUILD_GRPC_CSHARP_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_NODE_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_OBJECTIVE_C_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_PHP_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_PYTHON_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_RUBY_PLUGIN=OFF \
+            -DgRPC_ABSL_PROVIDER=module \
+            -DgRPC_PROTOBUF_PROVIDER=module \
+            -DgRPC_RE2_PROVIDER=module \
+            -DgRPC_CARES_PROVIDER=module \
+            -DgRPC_SSL_PROVIDER=module \
+            -DgRPC_ZLIB_PROVIDER=module \
+            -DgRPC_DOWNLOAD_ARCHIVES=OFF \
+            -DgRPC_USE_SYSTEMD=OFF
+
+          cmake --build "$bld" --parallel "$(nproc)"
+          cmake --install "$bld"
+
+          uv run --no-project --python 3.13 python -c '
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from _package.deps import stage_grpc_licenses_from_source
+          stage_grpc_licenses_from_source(Path(sys.argv[1]), Path(sys.argv[2]))
+          ' "$src" "$pfx/licenses/grpc"
+
+          bad=$(find "$pfx" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.dll.a' \))
+          if [ -n "$bad" ]; then
+            echo "error: unexpected shared/import libraries in static gRPC prefix:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+          if grep -rnF -e "$src" -e "$bld" -e "$pfx" "$pfx/lib/cmake"; then
+            echo "error: non-relocatable build/source/prefix path leaked into CMake config files"
+            exit 1
+          fi
+
+          archive="$out_dir/grpc-${GRPC_VERSION}-linux-x86_64.tar.gz"
+          tar -czf "$archive" --owner=0 --group=0 -C "$pfx" .
+
+          # Relocatability and static linkage smoke test from extracted archive
+          reloc="$work/relocated-prefix"
+          mkdir -p "$reloc"
+          tar -xzf "$archive" -C "$reloc"
+          rm -rf "$src" "$bld" "$pfx"
+
+          smoke="$work/smoke"
+          mkdir -p "$smoke"
+          cat > "$smoke/smoke.proto" <<'EOF'
+          syntax = "proto3";
+          package smoke;
+          service Ping {
+            rpc Call (Req) returns (Resp);
+          }
+          message Req { string msg = 1; }
+          message Resp { string msg = 1; }
+          EOF
+          cat > "$smoke/main.cpp" <<'EOF'
+          #include <iostream>
+          #include <grpcpp/grpcpp.h>
+          #include "smoke.grpc.pb.h"
+          int main() {
+            smoke::Req req;
+            req.set_msg("ok");
+            std::cout << grpc::Version() << " " << req.msg() << "\n";
+            return 0;
+          }
+          EOF
+          cat > "$smoke/CMakeLists.txt" <<EOF
+          cmake_minimum_required(VERSION 3.21)
+          project(grpc_smoke LANGUAGES C CXX)
+          list(APPEND CMAKE_MODULE_PATH "$GITHUB_WORKSPACE/cmake")
+          include(VehicleSilGrpc)
+          vehicle_sil_add_grpc_proto(smoke_proto ROOT "\${CMAKE_CURRENT_SOURCE_DIR}" PROTOS smoke.proto)
+          add_executable(smoke_exe main.cpp)
+          target_link_libraries(smoke_exe PRIVATE smoke_proto)
+          target_link_options(smoke_exe PRIVATE -static-libstdc++ -static-libgcc)
+          target_compile_features(smoke_exe PRIVATE cxx_std_20)
+          EOF
+          cmake -S "$smoke" -B "$smoke/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVEHICLE_SIL_GRPC_PREFIX="$reloc"
+          cmake --build "$smoke/build" --parallel "$(nproc)"
+          "$smoke/build/smoke_exe"
+          readelf -d "$smoke/build/smoke_exe"
+          if readelf -d "$smoke/build/smoke_exe" | grep -E 'NEEDED' | grep -qvE '\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|ld-linux-x86-64\.so\.2)\]'; then
+            echo "error: smoke_exe depends on unexpected shared library"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grpc-linux
+          path: dist/grpc-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep LF line ends
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exclude build and MSYS2 directories from Defender
+        shell: pwsh
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, 'C:\msys64')) {
+            if ($p -and (Test-Path $p)) {
+              try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Defender exclusion skipped for ${p}: $_" }
+            }
+          }
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+      - name: Read pinned gRPC version
+        id: grpc-ver
+        run: |
+          ver=$(sed -n 's/^set(VEHICLE_SIL_GRPC_VERSION "\([^"]*\)".*/\1/p' cmake/VehicleSilGrpc.cmake)
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Build, install, verify, and archive static gRPC
+        env:
+          GRPC_VERSION: ${{ steps.grpc-ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          work_posix="$(cygpath -u "$RUNNER_TEMP")/grpc-work"
+          ws_win="$(cygpath -m "$GITHUB_WORKSPACE")"
+          out_posix="$(cygpath -u "$GITHUB_WORKSPACE")/dist"
+          rm -rf "$work_posix" "$out_posix"
+          mkdir -p "$work_posix" "$out_posix"
+
+          work_win="$(cygpath -m "$work_posix")"
+          src_posix="$work_posix/src"
+          bld_posix="$work_posix/build"
+          pfx_posix="$work_posix/prefix"
+          src_win="$work_win/src"
+          bld_win="$work_win/build"
+          pfx_win="$work_win/prefix"
+
+          git clone --depth 1 --branch "v${GRPC_VERSION}" https://github.com/grpc/grpc.git "$src_posix"
+          git -c submodule.fetchJobs=4 -C "$src_posix" submodule update --init --depth 1 \
+            third_party/abseil-cpp \
+            third_party/protobuf \
+            third_party/re2 \
+            third_party/cares/cares \
+            third_party/boringssl-with-bazel \
+            third_party/zlib
+
+          cmake -S "$src_win" -B "$bld_win" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_INSTALL_PREFIX="$pfx_win" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-static" \
+            -DOPENSSL_NO_ASM=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -Dprotobuf_BUILD_SHARED_LIBS=OFF \
+            -DgRPC_INSTALL=ON \
+            -Dprotobuf_INSTALL=ON \
+            -Dutf8_range_ENABLE_INSTALL=ON \
+            -DABSL_ENABLE_INSTALL=ON \
+            -DABSL_PROPAGATE_CXX_STD=ON \
+            -DgRPC_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_EXAMPLES=OFF \
+            -Dprotobuf_BUILD_CONFORMANCE=OFF \
+            -Dprotobuf_WITH_ZLIB=OFF \
+            -DABSL_BUILD_TESTING=OFF \
+            -DRE2_BUILD_TESTING=OFF \
+            -DCARES_BUILD_TESTS=OFF \
+            -DCARES_BUILD_TOOLS=OFF \
+            -DCARES_STATIC=ON \
+            -DCARES_SHARED=OFF \
+            -DCARES_STATIC_PIC=ON \
+            -DCARES_INSTALL=OFF \
+            -DZLIB_BUILD_EXAMPLES=OFF \
+            -DSKIP_INSTALL_ALL=ON \
+            -DgRPC_BUILD_CODEGEN=ON \
+            -DgRPC_BUILD_GRPC_CPP_PLUGIN=ON \
+            -DgRPC_BUILD_GRPC_CSHARP_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_NODE_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_OBJECTIVE_C_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_PHP_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_PYTHON_PLUGIN=OFF \
+            -DgRPC_BUILD_GRPC_RUBY_PLUGIN=OFF \
+            -DgRPC_ABSL_PROVIDER=module \
+            -DgRPC_PROTOBUF_PROVIDER=module \
+            -DgRPC_RE2_PROVIDER=module \
+            -DgRPC_CARES_PROVIDER=module \
+            -DgRPC_SSL_PROVIDER=module \
+            -DgRPC_ZLIB_PROVIDER=module \
+            -DgRPC_DOWNLOAD_ARCHIVES=OFF
+
+          cmake --build "$bld_win" --parallel "$(nproc)"
+          cmake --install "$bld_win"
+
+          python -c '
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from _package.deps import stage_grpc_licenses_from_source
+          stage_grpc_licenses_from_source(Path(sys.argv[1]), Path(sys.argv[2]))
+          ' "$src_win" "$pfx_win/licenses/grpc"
+
+          bad=$(find "$pfx_posix" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.dll.a' \))
+          if [ -n "$bad" ]; then
+            echo "error: unexpected shared/import libraries in static gRPC prefix:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+          if grep -rnFi -e "$src_win" -e "$bld_win" -e "$pfx_win" -e "$src_posix" -e "$bld_posix" -e "$pfx_posix" "$pfx_posix/lib/cmake"; then
+            echo "error: non-relocatable build/source/prefix path leaked into CMake config files"
+            exit 1
+          fi
+
+          archive_posix="$out_posix/grpc-${GRPC_VERSION}-windows-x86_64.tar.gz"
+          tar -czf "$archive_posix" --owner=0 --group=0 -C "$pfx_posix" .
+
+          # Relocatability and static linkage smoke test from extracted archive
+          reloc_posix="$work_posix/relocated-prefix"
+          reloc_win="$work_win/relocated-prefix"
+          mkdir -p "$reloc_posix"
+          tar -xzf "$archive_posix" -C "$reloc_posix"
+          rm -rf "$src_posix" "$bld_posix" "$pfx_posix"
+
+          smoke_posix="$work_posix/smoke"
+          smoke_win="$work_win/smoke"
+          mkdir -p "$smoke_posix"
+          cat > "$smoke_posix/smoke.proto" <<'EOF'
+          syntax = "proto3";
+          package smoke;
+          service Ping {
+            rpc Call (Req) returns (Resp);
+          }
+          message Req { string msg = 1; }
+          message Resp { string msg = 1; }
+          EOF
+          cat > "$smoke_posix/main.cpp" <<'EOF'
+          #include <iostream>
+          #include <grpcpp/grpcpp.h>
+          #include "smoke.grpc.pb.h"
+          int main() {
+            smoke::Req req;
+            req.set_msg("ok");
+            std::cout << grpc::Version() << " " << req.msg() << "\n";
+            return 0;
+          }
+          EOF
+          cat > "$smoke_posix/CMakeLists.txt" <<EOF
+          cmake_minimum_required(VERSION 3.21)
+          project(grpc_smoke LANGUAGES C CXX)
+          list(APPEND CMAKE_MODULE_PATH "$ws_win/cmake")
+          include(VehicleSilGrpc)
+          vehicle_sil_add_grpc_proto(smoke_proto ROOT "\${CMAKE_CURRENT_SOURCE_DIR}" PROTOS smoke.proto)
+          add_executable(smoke_exe main.cpp)
+          target_link_libraries(smoke_exe PRIVATE smoke_proto)
+          target_link_options(smoke_exe PRIVATE -static)
+          target_compile_features(smoke_exe PRIVATE cxx_std_20)
+          EOF
+          cmake -S "$smoke_win" -B "$smoke_win/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DVEHICLE_SIL_GRPC_PREFIX="$reloc_win"
+          cmake --build "$smoke_win/build" --parallel "$(nproc)"
+          "$smoke_posix/build/smoke_exe.exe"
+          objdump -p "$smoke_posix/build/smoke_exe.exe" | grep 'DLL Name:'
+          python -c '
+          import os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from _package.deps import windows_system_dll
+          out = subprocess.check_output(["objdump", "-p", sys.argv[1]], text=True)
+          bad = [line.split()[-1] for line in out.splitlines() if "DLL Name:" in line and not windows_system_dll(line.split()[-1])]
+          if bad:
+              sys.exit(f"unexpected non-system DLLs: {bad}")
+          ' "$smoke_win/build/smoke_exe.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grpc-windows
+          path: dist/grpc-*-windows-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read pinned gRPC version
+        id: grpc-ver
+        run: |
+          ver=$(sed -n 's/^set(VEHICLE_SIL_GRPC_VERSION "\([^"]*\)".*/\1/p' cmake/VehicleSilGrpc.cmake)
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: grpc-*
+          path: dist
+          merge-multiple: true
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+      - name: Push OCI artifacts to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GRPC_VERSION: ${{ steps.grpc-ver.outputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          owner=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          printf '%s\n' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          cd dist
+          for plat in linux-x86_64 windows-x86_64; do
+            archive="grpc-${GRPC_VERSION}-${plat}.tar.gz"
+            test -f "$archive"
+            ref="ghcr.io/${owner}/vehicle-sil-deps:grpc-${GRPC_VERSION}-${plat}"
+            echo "Pushing $archive -> $ref"
+            oras push "$ref" \
+              --artifact-type "application/vnd.vehicle-sil.grpc-prefix.v1" \
+              --annotation "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --annotation "org.opencontainers.image.version=${GRPC_VERSION}" \
+              "${archive}:application/vnd.oci.image.layer.v1.tar+gzip"
+          done

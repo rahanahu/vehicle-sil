@@ -210,7 +210,7 @@ Vector XL の CAN のブリッジはアーカイブに入っていません。Ve
 | `verify` | アーカイブを、利用者の手順で確認します。 |
 | `template` | テンプレートのアーカイブを作ります。 |
 
-引数は `scripts/package.py --help` で表示します。タグ `v<version>` を push すると、GitHub Actions が両方の OS でアーカイブを作って確認し、リリースの下書きに添付します。下書きを公開すると、GitHub Actions がそのクライアントのライブラリのパッケージを npm のレジストリに公開します（[code-map-build.md](../code-map-build.md#publish-the-client-library-to-npm) の「Publish the client library to npm」）。
+引数は `scripts/package.py --help` で表示します（たとえば `--grpc-prefix <dir>` を渡すと、FetchContent で gRPC をビルドし直す代わりに `licenses/grpc/` 同梱済みの静的 gRPC インストール prefix を再利用します）。タグ `v<version>` を push すると、GitHub Actions が両方の OS でアーカイブを作って確認し、リリースの下書きに添付します。下書きを公開すると、GitHub Actions がそのクライアントのライブラリのパッケージを npm のレジストリに公開します（[code-map-build.md](../code-map-build.md#publish-the-client-library-to-npm) の「Publish the client library to npm」）。
 
 ## 外部プロジェクトから使う（FetchContent）
 

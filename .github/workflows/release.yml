@@ -111,6 +111,9 @@ jobs:
   build-linux:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: read
     env:
       CC: gcc-12
       CXX: g++-12
@@ -166,12 +169,52 @@ jobs:
           restore-keys: ccache-package-linux-
       - name: Zero compiler cache statistics
         run: ccache -z
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+      - name: Pull prebuilt static gRPC (GHCR)
+        id: grpc-prebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          grpc_ver=$(sed -n 's/^set(VEHICLE_SIL_GRPC_VERSION "\([^"]*\)".*/\1/p' cmake/VehicleSilGrpc.cmake)
+          test -n "$grpc_ver"
+          owner=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          ref="ghcr.io/${owner}/vehicle-sil-deps:grpc-${grpc_ver}-linux-x86_64"
+          pull_dir="$RUNNER_TEMP/grpc-pull"
+          prefix_dir="$RUNNER_TEMP/grpc-prefix"
+          rm -rf "$pull_dir" "$prefix_dir"
+          mkdir -p "$pull_dir" "$prefix_dir"
+          if [ -n "${GH_TOKEN:-}" ]; then
+            printf '%s\n' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin || true
+          fi
+          archive="grpc-${grpc_ver}-linux-x86_64.tar.gz"
+          if oras pull -o "$pull_dir" "$ref" && [ -f "$pull_dir/$archive" ]; then
+            tar -xzf "$pull_dir/$archive" -C "$prefix_dir"
+            if [ -f "$prefix_dir/lib/cmake/grpc/gRPCConfig.cmake" ] && [ -f "$prefix_dir/licenses/grpc/LICENSE" ]; then
+              echo "Using prebuilt static gRPC ${grpc_ver} from ${ref}"
+              echo "prefix=$prefix_dir" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Pulled ${ref}, but expected prefix files are missing; falling back to FetchContent."
+          else
+            echo "::warning::Prebuilt gRPC OCI artifact ${ref} is unavailable; falling back to FetchContent (run build-deps-grpc.yml to publish it)."
+          fi
+          rm -rf "$prefix_dir"
+          echo "prefix=" >> "$GITHUB_OUTPUT"
       # The scripts need Python 3.11+; this Ubuntu has 3.10, so uv brings one.
       - name: The version and the tag agree
         if: github.event_name == 'push'
         run: uv run --no-project --python 3.13 python scripts/package.py version --expect "$TAG"
       - name: Build tools binaries
-        run: uv run --no-project --python 3.13 python scripts/package.py tools --build-only build/bin-linux --tag release
+        env:
+          GRPC_PREFIX: ${{ steps.grpc-prebuild.outputs.prefix }}
+        run: |
+          extra=()
+          if [ -n "${GRPC_PREFIX:-}" ]; then
+            extra+=(--grpc-prefix "$GRPC_PREFIX")
+          fi
+          uv run --no-project --python 3.13 python scripts/package.py tools --build-only build/bin-linux --tag release "${extra[@]}"
       - name: Compiler cache statistics and cleanup
         if: ${{ !cancelled() }}
         run: |
@@ -264,6 +307,9 @@ jobs:
   build-windows:
     runs-on: windows-2025
     timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: read
     defaults:
       run:
         shell: msys2 {0}
@@ -310,11 +356,53 @@ jobs:
           restore-keys: ccache-package-windows-
       - name: Zero compiler cache statistics
         run: ccache -z
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+      - name: Pull prebuilt static gRPC (GHCR)
+        id: grpc-prebuild
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          grpc_ver=$(sed -n 's/^set(VEHICLE_SIL_GRPC_VERSION "\([^"]*\)".*/\1/p' cmake/VehicleSilGrpc.cmake)
+          test -n "$grpc_ver"
+          owner=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          ref="ghcr.io/${owner}/vehicle-sil-deps:grpc-${grpc_ver}-windows-x86_64"
+          temp_posix="$(cygpath -u "$RUNNER_TEMP")"
+          pull_dir="$temp_posix/grpc-pull"
+          prefix_dir="$temp_posix/grpc-prefix"
+          rm -rf "$pull_dir" "$prefix_dir"
+          mkdir -p "$pull_dir" "$prefix_dir"
+          if [ -n "${GH_TOKEN:-}" ]; then
+            printf '%s\n' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin || true
+          fi
+          archive="grpc-${grpc_ver}-windows-x86_64.tar.gz"
+          if oras pull -o "$pull_dir" "$ref" && [ -f "$pull_dir/$archive" ]; then
+            tar -xzf "$pull_dir/$archive" -C "$prefix_dir"
+            if [ -f "$prefix_dir/lib/cmake/grpc/gRPCConfig.cmake" ] && [ -f "$prefix_dir/licenses/grpc/LICENSE" ]; then
+              echo "Using prebuilt static gRPC ${grpc_ver} from ${ref}"
+              echo "prefix=$(cygpath -m "$prefix_dir")" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Pulled ${ref}, but expected prefix files are missing; falling back to FetchContent."
+          else
+            echo "::warning::Prebuilt gRPC OCI artifact ${ref} is unavailable; falling back to FetchContent (run build-deps-grpc.yml to publish it)."
+          fi
+          rm -rf "$prefix_dir"
+          echo "prefix=" >> "$GITHUB_OUTPUT"
       - name: The version and the tag agree
         if: github.event_name == 'push'
         run: python scripts/package.py version --expect "$TAG"
       - name: Build tools binaries
-        run: python scripts/package.py tools --build-only build/bin-windows --tag release
+        env:
+          GRPC_PREFIX: ${{ steps.grpc-prebuild.outputs.prefix }}
+        run: |
+          extra=()
+          if [ -n "${GRPC_PREFIX:-}" ]; then
+            extra+=(--grpc-prefix "$GRPC_PREFIX")
+          fi
+          python scripts/package.py tools --build-only build/bin-windows --tag release "${extra[@]}"
       - name: Compiler cache statistics and cleanup
         if: ${{ !cancelled() }}
         run: |
