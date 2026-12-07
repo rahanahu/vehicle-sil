@@ -776,4 +776,56 @@ TEST_CASE(run_controls_dynamic_scenario_submission_locking_completion_and_refusa
         CHECK(!late.accepted);
         CHECK(late.reason == reason::kNotRunning);
     }
+
+    // 3. enter_running_with_dynamic_scenario emits phase:running + state and invokes on_running
+    //    before any concurrent submit_dynamic_scenario can be accepted.
+    {
+        StopRequests stops;
+        std::vector<std::string> log;
+        RunControls::Observers obs;
+        obs.on_phase = [&](Phase p) { log.push_back(std::string("phase:") + phase_name(p)); };
+        obs.on_state = [&](const RunState& s) {
+            log.push_back(std::string("state:") + phase_name(s.phase) + ":scenario=" + (s.scenario ? "1" : "0"));
+        };
+        obs.on_command = [&](const Command& c, std::string_view) {
+            log.push_back("cmd:" + c.name.value_or("") + ":" + (c.accepted ? "ok" : c.reason));
+        };
+        RunControls controls(stops, false, std::move(obs), false, /*allow_scenarios=*/true);
+        controls.set_time_lock({});
+
+        RunControls::DynamicScenarioHandler handler;
+        handler.prepare = [](const DynamicScenarioRequest&, std::int64_t, std::optional<std::int64_t>) {
+            PreparedDynamicScenario p;
+            ScenarioCheck check;
+            check.file = "<inline>";
+            check.scenario = Scenario{};
+            p.check = std::move(check);
+            return p;
+        };
+        handler.on_start = [&](std::uint64_t id, std::optional<std::int64_t>, const ScenarioCheck&) {
+            log.push_back("start:#" + std::to_string(id));
+        };
+
+        std::thread concurrent_submit;
+        controls.enter_running_with_dynamic_scenario(std::move(handler), [&] {
+            concurrent_submit = std::thread([&] {
+                DynamicScenarioRequest req;
+                req.command_id = 1;
+                req.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
+                const Command res = controls.submit_dynamic_scenario(req, "stdin");
+                CHECK(res.accepted);
+            });
+            std::this_thread::sleep_for(5ms);
+            log.push_back("on_running");
+        });
+        concurrent_submit.join();
+        CHECK(log.size() == 6);
+        CHECK(log[0] == "phase:running");
+        CHECK(log[1] == "state:running:scenario=0");
+        CHECK(log[2] == "on_running");
+        CHECK(log[3] == "cmd:run_scenario:ok");
+        CHECK(log[4] == "state:running:scenario=1");
+        CHECK(log[5] == "start:#1");
+        controls.complete_dynamic_scenario({});
+    }
 }

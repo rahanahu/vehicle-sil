@@ -568,7 +568,8 @@ void RunScenario::start_dynamic(SimulationController& controller, control_silkit
         }
         queue_cv_.notify_one();
     };
-    ctx_.controls.set_dynamic_scenario_handler(std::move(handler));
+    ctx_.controls.enter_running_with_dynamic_scenario(std::move(handler),
+                                                      [&controller] { controller.guard_from(std::nullopt); });
 }
 
 void RunScenario::dynamic_loop(SimulationController& controller)

@@ -587,6 +587,11 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         }
         else if (ctx_.plan.allow_scenarios)
         {
+            // Hold step 0 until wait_for_start() has emitted control_link, registered the dynamic
+            // scenario handler, and entered Phase::Running. Otherwise a run_until/step command
+            // releasing --start-paused can reach and pause at a later virtual time before
+            // start_dynamic() runs.
+            connection->controller->guard_from(SimTime{});
             scenario_.prepare(std::chrono::milliseconds(ctx_.plan.timing.time_step_ms));
         }
     }

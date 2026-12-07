@@ -296,6 +296,11 @@ public:
         std::function<void(std::uint64_t scenario_id, scenario::ScenarioCheck check)> enqueue{};
     };
     void set_dynamic_scenario_handler(DynamicScenarioHandler handler);
+    /// Registers `handler`, transitions to `Phase::Running`, and invokes `on_running` (if set)
+    /// under `dynamic_mutex_` so no `run_scenario` can be accepted before `phase: "running"` or
+    /// race with releasing the startup step-0 guard.
+    void enter_running_with_dynamic_scenario(DynamicScenarioHandler handler,
+                                             const std::function<void()>& on_running = {});
     void clear_dynamic_scenario_handler();
     /// Synchronously validates, prepares, accepts/refuses, and (if accepted) enqueues a dynamic
     /// scenario. Emits the `"command"` event (and on acceptance `"state"` + `"scenario_start"`).

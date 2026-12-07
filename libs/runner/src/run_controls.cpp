@@ -217,6 +217,18 @@ void RunControls::set_dynamic_scenario_handler(DynamicScenarioHandler handler)
     dynamic_handler_ = std::move(handler);
 }
 
+void RunControls::enter_running_with_dynamic_scenario(DynamicScenarioHandler handler,
+                                                      const std::function<void()>& on_running)
+{
+    const std::lock_guard lock(dynamic_mutex_);
+    dynamic_handler_ = std::move(handler);
+    set_phase(Phase::Running);
+    if (on_running)
+    {
+        on_running();
+    }
+}
+
 void RunControls::clear_dynamic_scenario_handler()
 {
     const std::lock_guard lock(dynamic_mutex_);

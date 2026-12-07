@@ -1015,6 +1015,20 @@ steps:
                     stops.request(runner::stop_source::kStopCommand);
                     return;
                 }
+                if (controls.state().holding)
+                {
+                    runner::DynamicScenarioRequest held_req;
+                    held_req.command_id = 99;
+                    held_req.yaml = dyn_yaml;
+                    const runner::Command held_sub = controls.submit_dynamic_scenario(held_req, "stdin");
+                    if (held_sub.accepted || held_sub.reason != runner::reason::kNotSetUp)
+                    {
+                        driver_err = "expected held submit_dynamic_scenario refusal with not-set-up, got accepted=" +
+                                     std::string(held_sub.accepted ? "true" : "false") + " reason=" + held_sub.reason;
+                        stops.request(runner::stop_source::kStopCommand);
+                        return;
+                    }
+                }
                 runner::Command ru = runner::Command::make("run_until", 1);
                 ru.at_ms = 50;
                 const runner::Command ru_res = controls.time().apply(ru, "stdin");
@@ -1280,6 +1294,20 @@ steps:
                     driver_err = "timed out waiting for initial pause";
                     stops.request(runner::stop_source::kStopCommand);
                     return;
+                }
+                if (controls.state().holding)
+                {
+                    runner::DynamicScenarioRequest held_req;
+                    held_req.command_id = 99;
+                    held_req.yaml = dyn_yaml;
+                    const runner::Command held_sub = controls.submit_dynamic_scenario(held_req, "stdin");
+                    if (held_sub.accepted || held_sub.reason != runner::reason::kNotSetUp)
+                    {
+                        driver_err = "expected held submit_dynamic_scenario refusal with not-set-up, got accepted=" +
+                                     std::string(held_sub.accepted ? "true" : "false") + " reason=" + held_sub.reason;
+                        stops.request(runner::stop_source::kStopCommand);
+                        return;
+                    }
                 }
 
                 // Step past step 0 so dynamic scenario submission is allowed (`paused_at_ms >= 10`).
