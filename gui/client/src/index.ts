@@ -153,6 +153,8 @@ export {
   formatCanDataHex,
   formatCanIdHex,
   formatCanIdHexCached,
+  matchesJ1939Pgn,
+  matchesRawCanId,
   parseCanHexId,
 } from './can-j1939';
 export type { J1939DaKind, J1939Decoded } from './can-j1939';

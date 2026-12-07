@@ -32,7 +32,9 @@ export interface J1939Decoded {
 }
 
 const HEX_ID_PATTERN = /^(?:0[xX])?([0-9a-fA-F]+)$/;
+const MAX_STANDARD_CAN_ID = 0x7ff;
 const MAX_EXTENDED_CAN_ID = 0x1fffffff;
+const MAX_J1939_PGN = 0x3ffff;
 const EXTENDED_CACHE_KEY_FLAG = 0x20000000;
 
 /** Maximum number of entries kept in the memoized J1939 decode LRU cache. */
@@ -104,7 +106,7 @@ export function getJ1939DecodeCacheSize(): number {
 
 /** Formats a CAN identifier as uppercase hex (`0x123` for 11-bit standard, `0x0CF00400` for 29-bit extended). */
 export function formatCanIdHex(id: number, extended: boolean): string {
-  const mask = extended ? MAX_EXTENDED_CAN_ID : 0x7ff;
+  const mask = extended ? MAX_EXTENDED_CAN_ID : MAX_STANDARD_CAN_ID;
   const u = (id >>> 0) & mask;
   return `0x${u
     .toString(16)
@@ -114,7 +116,7 @@ export function formatCanIdHex(id: number, extended: boolean): string {
 
 /** Memoized uppercase hex CAN identifier formatter backed by a bounded LRU cache. */
 export function formatCanIdHexCached(id: number, extended: boolean): string {
-  const mask = extended ? MAX_EXTENDED_CAN_ID : 0x7ff;
+  const mask = extended ? MAX_EXTENDED_CAN_ID : MAX_STANDARD_CAN_ID;
   const masked = (id >>> 0) & mask;
   const key = extended ? masked | EXTENDED_CACHE_KEY_FLAG : masked;
   const cached = canIdHexCache.get(key);
@@ -171,4 +173,55 @@ export function parseCanHexId(input: string): number | null {
     return null;
   }
   return parsed;
+}
+
+/**
+ * 3-rule Raw CAN ID hex prefix matcher (optional `0x`/`0X` prefix, up to 8 hex digits):
+ * 1. Exact numeric match (ignoring leading zeros)
+ * 2. Prefix of zero-padded display hex (3 digits for 11-bit standard, 8 digits for 29-bit extended)
+ * 3. Prefix of unpadded minimal uppercase hex
+ */
+export function matchesRawCanId(id: number, extended: boolean, query: string): boolean {
+  if (typeof query !== 'string') return false;
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return true;
+  const match = HEX_ID_PATTERN.exec(trimmed);
+  if (!match) return false;
+  const hex = match[1].toUpperCase();
+  if (hex.length > 8) return false;
+  const maxId = extended ? MAX_EXTENDED_CAN_ID : MAX_STANDARD_CAN_ID;
+  if (!Number.isInteger(id) || id < 0 || id > maxId) return false;
+  const parsed = parseCanHexId(trimmed);
+  if (parsed !== null && id === parsed) return true;
+  const unpadded = id.toString(16).toUpperCase();
+  const padded = unpadded.padStart(extended ? 8 : 3, '0');
+  return padded.startsWith(hex) || unpadded.startsWith(hex);
+}
+
+/**
+ * 3-rule J1939 18-bit PGN (`0x0000..0x3FFFF`) hex prefix matcher (optional `0x`/`0X` prefix, up to 8 hex digits):
+ * 1. Exact numeric match (ignoring leading zeros)
+ * 2. Prefix of display hex (`0x0000..0xFFFF` as 4 digits, `0x10000..0x3FFFF` as 5 digits)
+ * 3. Prefix of unpadded minimal uppercase hex
+ */
+export function matchesJ1939Pgn(pgn: number, pgnHex: string, query: string): boolean {
+  if (typeof query !== 'string') return false;
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return true;
+  const match = HEX_ID_PATTERN.exec(trimmed);
+  if (!match) return false;
+  const hex = match[1].toUpperCase();
+  if (hex.length > 8) return false;
+  if (!Number.isInteger(pgn) || pgn < 0 || pgn > MAX_J1939_PGN) return false;
+  const parsed = parseCanHexId(trimmed);
+  if (parsed !== null && parsed <= MAX_J1939_PGN && pgn === parsed) return true;
+  const padded =
+    typeof pgnHex === 'string' && pgnHex.length > 0
+      ? (pgnHex.startsWith('0x') || pgnHex.startsWith('0X')
+          ? pgnHex.slice(2)
+          : pgnHex
+        ).toUpperCase()
+      : pgn.toString(16).toUpperCase().padStart(4, '0');
+  const unpadded = pgn.toString(16).toUpperCase();
+  return padded.startsWith(hex) || unpadded.startsWith(hex);
 }

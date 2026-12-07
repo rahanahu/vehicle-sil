@@ -275,6 +275,9 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.equal(formatCanIdHex(0x123, false), '0x123');
     assert.equal(formatCanDataHex('0102030405060708'), '01 02 03 04 05 06 07 08');
     assert.equal(formatCanDataHex(''), '');
+    assert.equal(formatCanDataHex(null), '');
+    assert.equal(formatCanDataHex(undefined), '');
+    assert.equal(formatCanDataHex(123), '');
 
     // 2. Fixture parsing, metadata, and filtering
     const tl = fixture('can_frames');
@@ -320,6 +323,10 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
       1,
     );
     assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: '0xEA00' }).length, 1);
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: 'EA' }).length, 1);
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: '0000EA00' }).length, 1);
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: '00000EA00' }).length, 0);
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: 'ZZ' }).length, 0);
 
     // 3. Legacy v1 timeline without can_frames remains unchanged (0 frames, hidden #can-frames)
     const legacyTl = reference('waits');

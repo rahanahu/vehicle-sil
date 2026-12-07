@@ -3542,4 +3542,185 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     expect(ctrl.state().filter.can_id_prefix).toBe('123');
     ctrl.dispose();
   });
+
+  it('tracks symmetric j1939Mode transitions, j1939Refreshing during silent refreshes, cancelJ1939(), and returnToLive()', async () => {
+    const pending: {
+      params: Record<string, unknown>;
+      signal: AbortSignal | undefined;
+      resolve: (resp: CanJ1939MessagesResponse) => void;
+      reject: (err: unknown) => void;
+    }[] = [];
+
+    const makeItem = (seq: number, atMs = seq * 10): CanJ1939MessageItem => ({
+      seq,
+      first_seq: seq,
+      last_seq: seq,
+      at_ns: Math.round(atMs * 1_000_000),
+      at_ms: atMs,
+      started_at_ns: Math.round(atMs * 1_000_000),
+      started_at_ms: atMs,
+      ack_at_ns: null,
+      ack_at_ms: null,
+      network: 'CAN1',
+      transport: 'single',
+      status: 'complete',
+      abort_reason: 0,
+      priority: 3,
+      pgn: 0xf004,
+      pgn_hex: '0xF004',
+      pdu1: false,
+      sa: 0,
+      sa_hex: '0x00',
+      da: null,
+      da_hex: null,
+      da_kind: 'none',
+      length: 8,
+      expected_length: 8,
+      packets_expected: 1,
+      packets_received: 1,
+      frame_count: 1,
+      retransmit_count: 0,
+      conflicting_packets: 0,
+      data: '0102030405060708',
+    });
+
+    const makeResp = (
+      seqs: number[],
+      overrides: Partial<CanJ1939MessagesResponse> = {},
+    ): CanJ1939MessagesResponse => ({
+      retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
+      networks: ['CAN1'],
+      items: seqs.map((s) => makeItem(s)),
+      has_more: false,
+      scan_limited: false,
+      cursor_at_ns: null,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 1,
+      requested_evicted: false,
+      skipped_non_j1939_frames: 0,
+      ...overrides,
+    });
+
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      queryCanJ1939Messages(_runId, params = {}, options) {
+        return new Promise<CanJ1939MessagesResponse>((resolve, reject) => {
+          pending.push({ params: { ...params }, signal: options?.signal, resolve, reject });
+        });
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { pageSize: 5 });
+    ctrl.setRun('run-j1939-mode');
+    expect(ctrl.state().j1939Mode).toBe('live');
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+
+    // 1. Non-silent queryJ1939Latest sets j1939Mode='live', j1939Loading=true, j1939Refreshing=true
+    const p1 = ctrl.queryJ1939Latest();
+    expect(ctrl.state().j1939Mode).toBe('live');
+    expect(ctrl.state().j1939Loading).toBe(true);
+    expect(ctrl.state().j1939Refreshing).toBe(true);
+    pending[0].resolve(
+      makeResp([10, 20], { has_more: true, cursor_at_ns: 100_000_000, cursor_seq: 10 }),
+    );
+    await p1;
+    expect(ctrl.state().j1939Mode).toBe('live');
+    expect(ctrl.state().j1939Loading).toBe(false);
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+    expect(ctrl.state().j1939Loaded).toBe(true);
+
+    // 2. Silent queryJ1939Latest keeps j1939Loading=false while setting j1939Refreshing=true;
+    //    cancelJ1939() MUST clear j1939Refreshing=false and abort the request.
+    const pSilentCancel = ctrl.queryJ1939Latest(undefined, { silent: true });
+    expect(ctrl.state().j1939Mode).toBe('live');
+    expect(ctrl.state().j1939Loading).toBe(false);
+    expect(ctrl.state().j1939Refreshing).toBe(true);
+    expect(pending[1].signal?.aborted).toBe(false);
+
+    ctrl.cancelJ1939();
+    expect(pending[1].signal?.aborted).toBe(true);
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+    expect(ctrl.state().j1939Loading).toBe(false);
+    pending[1].resolve(makeResp([30]));
+    await pSilentCancel;
+    expect(ctrl.state().j1939Messages.map((m) => m.seq)).toEqual([10, 20]);
+
+    // 3. Silent queryJ1939Latest error (transient 503) clears j1939Refreshing=false
+    const pSilentErr = ctrl.queryJ1939Latest(undefined, { silent: true });
+    expect(ctrl.state().j1939Refreshing).toBe(true);
+    pending[2].reject(
+      new HttpError(503, 'Service Unavailable', { code: 'unavailable', message: 'busy' }),
+    );
+    await pSilentErr;
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+    expect(ctrl.state().j1939Error).toBeNull();
+
+    // 4. loadJ1939Older and loadJ1939Newer transition j1939Mode -> 'scrollback'
+    const pOlder = ctrl.loadJ1939Older();
+    expect(ctrl.state().j1939Mode).toBe('scrollback');
+    expect(ctrl.state().j1939Loading).toBe(true);
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+    pending[3].resolve(makeResp([5]));
+    await pOlder;
+    expect(ctrl.state().j1939Mode).toBe('scrollback');
+    expect(ctrl.state().j1939Loading).toBe(false);
+
+    const pNewer = ctrl.loadJ1939Newer();
+    expect(ctrl.state().j1939Mode).toBe('scrollback');
+    pending[4].resolve(makeResp([25]));
+    await pNewer;
+    expect(ctrl.state().j1939Mode).toBe('scrollback');
+
+    // 5. queryJ1939Latest returns j1939Mode -> 'live'
+    const pLatestAgain = ctrl.queryJ1939Latest(undefined, { silent: true });
+    expect(ctrl.state().j1939Mode).toBe('live');
+    expect(ctrl.state().j1939Refreshing).toBe(true);
+    pending[5].resolve(makeResp([20, 25]));
+    await pLatestAgain;
+    expect(ctrl.state().j1939Mode).toBe('live');
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+
+    // 6. jumpJ1939ToTime transitions j1939Mode -> 'scrollback'; returnToLive() aborts in-flight
+    //    J1939 scan and resets j1939Mode/j1939Loading/j1939Refreshing/j1939Progress even when raw mode is already 'live'.
+    expect(ctrl.state().mode).toBe('live');
+    const pJump = ctrl.jumpJ1939ToTime(150);
+    expect(ctrl.state().j1939Mode).toBe('scrollback');
+    expect(ctrl.state().j1939Loading).toBe(true);
+    expect(pending[6].signal?.aborted).toBe(false);
+
+    ctrl.returnToLive();
+    expect(pending[6].signal?.aborted).toBe(true);
+    expect(ctrl.state().mode).toBe('live');
+    expect(ctrl.state().j1939Mode).toBe('live');
+    expect(ctrl.state().j1939Loading).toBe(false);
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+    expect(ctrl.state().j1939Progress).toBeNull();
+    // Late resolution of aborted jump is discarded
+    pending[6].resolve(makeResp([99]));
+    await pJump;
+    expect(ctrl.state().j1939Mode).toBe('live');
+    expect(ctrl.state().j1939Loading).toBe(false);
+
+    // 7. returnToLive() while silent refresh is in flight also aborts and clears j1939Refreshing
+    const pSilentBeforeReturn = ctrl.queryJ1939Latest(undefined, { silent: true });
+    expect(ctrl.state().j1939Refreshing).toBe(true);
+    ctrl.returnToLive();
+    expect(pending[7].signal?.aborted).toBe(true);
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+    pending[7].resolve(makeResp([88]));
+    await pSilentBeforeReturn;
+    expect(ctrl.state().j1939Refreshing).toBe(false);
+
+    ctrl.dispose();
+  });
 });

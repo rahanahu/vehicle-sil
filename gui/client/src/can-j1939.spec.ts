@@ -7,6 +7,8 @@ import {
   formatCanIdHex,
   formatCanIdHexCached,
   getJ1939DecodeCacheSize,
+  matchesJ1939Pgn,
+  matchesRawCanId,
   parseCanHexId,
 } from './can-j1939';
 
@@ -173,5 +175,58 @@ describe('can-j1939', () => {
     expect(formatCanIdHexCached(0x123, false)).toBe('0x123');
     expect(formatCanIdHexCached(0x123, true)).toBe('0x00000123');
     expect(formatCanIdHexCached(0x0cf00400, true)).toBe('0x0CF00400');
+  });
+
+  it('matches Raw CAN IDs using the 3-rule hex matcher (exact numeric, padded prefix, unpadded prefix)', () => {
+    // Empty / whitespace queries match any frame; non-hex or >8-digit queries never match
+    expect(matchesRawCanId(0x123, false, '')).toBe(true);
+    expect(matchesRawCanId(0x123, false, '   ')).toBe(true);
+    expect(matchesRawCanId(0x123, false, 'XYZ')).toBe(false);
+    expect(matchesRawCanId(0x123, false, '0x')).toBe(false);
+    expect(matchesRawCanId(0x123, false, '000000123')).toBe(false);
+
+    // 11-bit standard CAN IDs (3-digit padded display)
+    expect(matchesRawCanId(0x123, false, '0x123')).toBe(true);
+    expect(matchesRawCanId(0x123, false, '0123')).toBe(true); // exact numeric ignoring leading zeros
+    expect(matchesRawCanId(0x123, false, '12')).toBe(true);
+    expect(matchesRawCanId(0x012, false, '01')).toBe(true); // padded 012 prefix
+    expect(matchesRawCanId(0x012, false, '12')).toBe(true); // unpadded 12 prefix
+    expect(matchesRawCanId(0x000, false, '0')).toBe(true);
+    expect(matchesRawCanId(0x7ff, false, '7f')).toBe(true);
+    expect(matchesRawCanId(0x800, false, '800')).toBe(false); // out of 11-bit range
+
+    // 29-bit extended CAN IDs (8-digit padded display)
+    expect(matchesRawCanId(0x01234567, true, '123')).toBe(true); // unpadded 1234567 prefix
+    expect(matchesRawCanId(0x01234567, true, '0123')).toBe(true); // padded 01234567 prefix
+    expect(matchesRawCanId(0x01234567, true, '00123')).toBe(false);
+    expect(matchesRawCanId(0x00123456, true, '00123')).toBe(true);
+    expect(matchesRawCanId(0x00123456, true, '0123')).toBe(false);
+    expect(matchesRawCanId(0x0cf00400, true, '0x0cF0')).toBe(true);
+    expect(matchesRawCanId(0x1fffffff, true, '1FFFFFFF')).toBe(true);
+    expect(matchesRawCanId(0x20000000, true, '20000000')).toBe(false); // out of 29-bit range
+  });
+
+  it('matches J1939 18-bit PGNs using the 3-rule hex matcher (exact numeric, 4/5-digit padded prefix, unpadded prefix)', () => {
+    const dp1 = decodeJ1939Id(0x0df00400); // PGN 0x1F004
+    expect(dp1.pgn).toBe(0x1f004);
+    expect(dp1.pgnHex).toBe('0x1F004');
+
+    expect(matchesJ1939Pgn(dp1.pgn, dp1.pgnHex, '')).toBe(true);
+    expect(matchesJ1939Pgn(dp1.pgn, dp1.pgnHex, '   ')).toBe(true);
+    expect(matchesJ1939Pgn(dp1.pgn, dp1.pgnHex, '1F00')).toBe(true);
+    expect(matchesJ1939Pgn(dp1.pgn, dp1.pgnHex, '0x1f004')).toBe(true);
+    expect(matchesJ1939Pgn(dp1.pgn, dp1.pgnHex, '0001F004')).toBe(true); // exact numeric with leading zeros (<= 8 digits)
+    expect(matchesJ1939Pgn(dp1.pgn, dp1.pgnHex, '00001F004')).toBe(false); // > 8 digits
+    expect(matchesJ1939Pgn(dp1.pgn, dp1.pgnHex, '01F00')).toBe(false);
+
+    // 4-digit PGNs with leading zeros
+    expect(matchesJ1939Pgn(0x00ee, '0x00EE', '00EE')).toBe(true);
+    expect(matchesJ1939Pgn(0x00ee, '0x00EE', '00E')).toBe(true); // padded prefix
+    expect(matchesJ1939Pgn(0x00ee, '0x00EE', 'EE')).toBe(true); // unpadded prefix
+    expect(matchesJ1939Pgn(0x00ee, '0x00EE', '0x000000EE')).toBe(true);
+    expect(matchesJ1939Pgn(0x00ee, '0x00EE', 'ZZ')).toBe(false);
+    expect(matchesJ1939Pgn(0x0000, '0x0000', '0')).toBe(true);
+    expect(matchesJ1939Pgn(0x3ffff, '0x3FFFF', '3FFF')).toBe(true);
+    expect(matchesJ1939Pgn(0x40000, '0x40000', '40000')).toBe(false); // out of 18-bit PGN range
   });
 });
