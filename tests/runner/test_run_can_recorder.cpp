@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -2503,5 +2504,336 @@ TEST_CASE(run_can_recorder_tp_slot_exhaustion_ignored_announcement_promotion_and
         reader_thread.join();
         rec.untap();
         CHECK(!rec.tapped());
+    }
+}
+
+TEST_CASE(run_can_recorder_out_of_range_net_idx_guarded_in_gated_mode)
+{
+    const std::array<std::uint8_t, 8> payload_a{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    const std::array<std::uint8_t, 8> payload_b{0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8};
+    const std::array<std::uint8_t, 8> bam_cm{0x20, 14, 0, 2, 0xFF, 0xCA, 0xFE, 0x00};
+    const std::uint32_t tp_cm_id = make_j1939_id(7, j1939::kPgnTransportControl.value(), 0x10u, 0xFFu);
+    const std::uint16_t max_u16 = std::numeric_limits<std::uint16_t>::max();
+
+    sk::CanFrameEvent untimed{};
+    untimed.timestamp = std::chrono::nanoseconds{-1};
+    untimed.frame.canId = 0x123u;
+    untimed.frame.dlc = 8;
+    untimed.frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload_a.data(), payload_a.size());
+
+    // 1. Gated CanRingLog + scenario_begins(true) + live + tp_history:
+    //    out-of-range net_idx before, between, and on timestamp ties with valid frames must not
+    //    enter ring_staged, increment next_gated_seq, trigger committed_seq == expected_seq,
+    //    touch drop counters, or leak into live / TP trackers.
+    {
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_A"});
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A"}, CanTapOptions{.live = true, .scenario = true, .ring_log = ring});
+        rec.ring_begins(/*gated=*/true);
+        rec.scenario_begins(/*gated=*/true);
+        rec.live_begins();
+        rec.tp_history_begins();
+
+        rec.feed_for_test(1, make_can_event(5, 0x100u, false, payload_b));
+        rec.feed_for_test(max_u16, make_can_event(8, tp_cm_id, true, bam_cm));
+        rec.feed_for_test(1, untimed);
+        rec.feed_for_test(max_u16, untimed);
+        rec.feed_for_test(0, make_can_event(10, 0x200u, false, payload_a));
+        rec.feed_for_test(1, make_can_event(10, 0x101u, false, payload_b));
+        rec.feed_for_test(5, make_can_event(15, tp_cm_id, true, bam_cm));
+        rec.feed_for_test(0, make_can_event(20, 0x201u, false, payload_a));
+        rec.feed_for_test(1, make_can_event(25, 0x102u, false, payload_b));
+        rec.feed_for_test(0, make_can_event(30, 0x202u, false, payload_a));
+        rec.feed_for_test(1, make_can_event(40, 0x103u, false, payload_b));
+        rec.feed_for_test(0, make_can_event(40, 0x203u, false, payload_a));
+
+        const auto batch = rec.take_scenario_before(SimTime{40ms});
+        CHECK_EQ(batch.size(), std::size_t{3});
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            CHECK_EQ(batch[i].seq, static_cast<std::uint64_t>(i + 1));
+            CHECK_EQ(batch[i].net_idx, std::uint16_t{0});
+            CHECK_EQ(batch[i].id, static_cast<std::uint32_t>(0x200u + i));
+        }
+
+        // Must commit seq 1..3 without triggering committed_seq == expected_seq assertion.
+        rec.flush_ring_before(SimTime{40ms});
+        rec.release_ring_gating(/*flush_staged=*/true);
+        rec.scenario_ends();
+        rec.ring_ends();
+
+        can_log::CanQueryRequest q;
+        q.allow_unbounded = true;
+        const auto res = ring->query(q);
+        CHECK_EQ(res.items.size(), std::size_t{4});
+        for (std::size_t i = 0; i < 4; ++i)
+        {
+            CHECK_EQ(res.items[i].seq, static_cast<std::uint64_t>(i + 1));
+            CHECK_EQ(res.items[i].net_idx, std::uint16_t{0});
+            CHECK_EQ(res.items[i].id, static_cast<std::uint32_t>(0x200u + i));
+        }
+        const auto summary = ring->summary();
+        CHECK_EQ(summary.retention.total_frames, std::uint64_t{4});
+        CHECK_EQ(summary.retention.untimed_dropped, std::uint64_t{0});
+
+        const auto live = rec.take_live_and_end();
+        CHECK_EQ(live.frames.size(), std::size_t{4});
+        CHECK(!live.has_drops());
+        for (std::size_t i = 0; i < 4; ++i)
+        {
+            CHECK_EQ(live.frames[i].seq, static_cast<std::uint64_t>(i + 1));
+            CHECK_EQ(live.frames[i].net_idx, std::uint16_t{0});
+            CHECK_EQ(live.frames[i].id, static_cast<std::uint32_t>(0x200u + i));
+        }
+
+        const auto tp_snaps = rec.snapshot_tp_before(SimTime{50ms});
+        CHECK_EQ(tp_snaps.size(), std::size_t{1});
+        CHECK(tp_snaps[0].session_seqs.empty());
+        CHECK_EQ(rec.active_tp_sessions(0), std::size_t{0});
+        CHECK_EQ(rec.active_tp_sessions(1), std::size_t{0});
+        CHECK_EQ(rec.active_tp_sessions(max_u16), std::size_t{0});
+        CHECK(rec.network_name(1).empty());
+        CHECK(rec.network_name(max_u16).empty());
+        rec.tp_history_ends();
+    }
+
+    // 2. Direct gated ring_begins(true) without take_scenario_before() (flushed from ring_staged).
+    {
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_A"});
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A"}, CanTapOptions{.ring_log = ring});
+        rec.ring_begins(/*gated=*/true);
+
+        rec.feed_for_test(1, make_can_event(10, 0x100u, false, payload_b));
+        rec.feed_for_test(0, make_can_event(10, 0x200u, false, payload_a));
+        rec.feed_for_test(2, make_can_event(20, 0x101u, false, payload_b));
+        rec.feed_for_test(0, make_can_event(20, 0x201u, false, payload_a));
+
+        rec.flush_ring_before(SimTime{30ms});
+        rec.ring_ends();
+
+        can_log::CanQueryRequest q;
+        q.allow_unbounded = true;
+        const auto res = ring->query(q);
+        CHECK_EQ(res.items.size(), std::size_t{2});
+        CHECK_EQ(res.items[0].seq, std::uint64_t{1});
+        CHECK_EQ(res.items[0].id, 0x200u);
+        CHECK_EQ(res.items[1].seq, std::uint64_t{2});
+        CHECK_EQ(res.items[1].id, 0x201u);
+    }
+
+    // 3. Gated scenario_begins(true) without ring_log (live=true, scenario=true):
+    //    out-of-range net_idx must not enter scenario batch or live consumer.
+    {
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A"}, CanTapOptions{.live = true, .scenario = true});
+        rec.live_begins();
+        rec.scenario_begins(/*gated=*/true);
+
+        rec.feed_for_test(1, make_can_event(10, 0x100u, false, payload_b));
+        rec.feed_for_test(0, make_can_event(10, 0x200u, false, payload_a));
+        rec.feed_for_test(max_u16, make_can_event(20, 0x101u, false, payload_b));
+        rec.feed_for_test(0, make_can_event(20, 0x201u, false, payload_a));
+
+        const auto sc = rec.take_scenario_before(SimTime{30ms});
+        CHECK_EQ(sc.size(), std::size_t{2});
+        CHECK_EQ(sc[0].seq, std::uint64_t{1});
+        CHECK_EQ(sc[0].id, 0x200u);
+        CHECK_EQ(sc[1].seq, std::uint64_t{2});
+        CHECK_EQ(sc[1].id, 0x201u);
+
+        const auto live = rec.take_live_and_end();
+        CHECK_EQ(live.frames.size(), std::size_t{2});
+        CHECK_EQ(live.frames[0].id, 0x200u);
+        CHECK_EQ(live.frames[1].id, 0x201u);
+        CHECK(!live.has_drops());
+        rec.scenario_ends();
+    }
+
+    // 4. Defensive check: ring_log with fewer networks than recorder networks still prevents
+    //    next_gated_seq desync when a net_idx exceeds ring_log->networks().size().
+    {
+        auto small_ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_A"});
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A", "CAN_B"}, CanTapOptions{.scenario = true, .ring_log = small_ring});
+        rec.ring_begins(/*gated=*/true);
+        rec.scenario_begins(/*gated=*/true);
+
+        rec.feed_for_test(1, make_can_event(10, 0x100u, false, payload_b));
+        rec.feed_for_test(0, make_can_event(20, 0x200u, false, payload_a));
+
+        const auto sc = rec.take_scenario_before(SimTime{30ms});
+        CHECK_EQ(sc.size(), std::size_t{1});
+        CHECK_EQ(sc[0].seq, std::uint64_t{1});
+        CHECK_EQ(sc[0].net_idx, std::uint16_t{0});
+        CHECK_EQ(sc[0].id, 0x200u);
+
+        rec.flush_ring_before(SimTime{30ms});
+        rec.scenario_ends();
+        rec.ring_ends();
+
+        can_log::CanQueryRequest q;
+        q.allow_unbounded = true;
+        const auto res = small_ring->query(q);
+        CHECK_EQ(res.items.size(), std::size_t{1});
+        CHECK_EQ(res.items[0].seq, std::uint64_t{1});
+        CHECK_EQ(res.items[0].id, 0x200u);
+    }
+}
+
+TEST_CASE(run_can_recorder_out_of_range_net_idx_guarded_in_ungated_live_and_tp_modes)
+{
+    const std::array<std::uint8_t, 8> payload_a{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    const std::array<std::uint8_t, 8> payload_b{0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8};
+    const std::array<std::uint8_t, 8> bam_cm{0x20, 14, 0, 2, 0xFF, 0xCA, 0xFE, 0x00};
+    const std::uint32_t tp_cm_id = make_j1939_id(7, j1939::kPgnTransportControl.value(), 0x10u, 0xFFu);
+    const std::uint16_t max_u16 = std::numeric_limits<std::uint16_t>::max();
+
+    sk::CanFrameEvent untimed{};
+    untimed.timestamp = std::chrono::nanoseconds{-1};
+    untimed.frame.canId = 0x321u;
+    untimed.frame.dlc = 8;
+    untimed.frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload_a.data(), payload_a.size());
+
+    // 1. Ungated CanRingLog + scenario_begins(false) + live + tp_history_begins():
+    //    out-of-range timed and untimed frames must not leak into scenario_ungated, live,
+    //    ring_log, drop counters, or TP trackers.
+    {
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_A", "CAN_B"});
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A", "CAN_B"}, CanTapOptions{.live = true, .scenario = true, .ring_log = ring});
+        rec.ring_begins(/*gated=*/false);
+        rec.scenario_begins(/*gated=*/false);
+        rec.live_begins();
+        rec.tp_history_begins();
+
+        rec.feed_for_test(0, make_can_event(10, 0x200u, false, payload_a));
+        rec.feed_for_test(2, make_can_event(12, 0x100u, false, payload_b));
+        rec.feed_for_test(2, make_can_event(14, tp_cm_id, true, bam_cm));
+        rec.feed_for_test(max_u16, make_can_event(15, tp_cm_id, true, bam_cm));
+        rec.feed_for_test(2, untimed);
+        rec.feed_for_test(max_u16, untimed);
+        rec.feed_for_test(1, untimed); // valid untimed drop on net_idx=1
+        rec.feed_for_test(1, make_can_event(20, 0x201u, false, payload_a));
+
+        const auto sc = rec.take_scenario_before(SimTime{30ms});
+        CHECK_EQ(sc.size(), std::size_t{2});
+        CHECK_EQ(sc[0].seq, std::uint64_t{1});
+        CHECK_EQ(sc[0].net_idx, std::uint16_t{0});
+        CHECK_EQ(sc[0].id, 0x200u);
+        CHECK_EQ(sc[1].seq, std::uint64_t{2});
+        CHECK_EQ(sc[1].net_idx, std::uint16_t{1});
+        CHECK_EQ(sc[1].id, 0x201u);
+
+        can_log::CanQueryRequest q;
+        q.allow_unbounded = true;
+        const auto rq = ring->query(q);
+        CHECK_EQ(rq.items.size(), std::size_t{2});
+        CHECK_EQ(rq.items[0].seq, std::uint64_t{1});
+        CHECK_EQ(rq.items[1].seq, std::uint64_t{2});
+
+        const auto summary = ring->summary();
+        CHECK_EQ(summary.retention.total_frames, std::uint64_t{2});
+        CHECK_EQ(summary.retention.untimed_dropped, std::uint64_t{1});
+        CHECK_EQ(summary.can_networks.size(), std::size_t{2});
+        CHECK_EQ(summary.can_networks[0].untimed_dropped, std::uint64_t{0});
+        CHECK_EQ(summary.can_networks[1].untimed_dropped, std::uint64_t{1});
+
+        const auto live = rec.take_live_and_end();
+        CHECK_EQ(live.frames.size(), std::size_t{2});
+        CHECK_EQ(live.frames[0].seq, std::uint64_t{1});
+        CHECK_EQ(live.frames[1].seq, std::uint64_t{2});
+        CHECK_EQ(live.untimed_dropped.size(), std::size_t{2});
+        CHECK_EQ(live.untimed_dropped[0], std::uint64_t{0});
+        CHECK_EQ(live.untimed_dropped[1], std::uint64_t{1});
+        CHECK_EQ(live.queue_dropped[0], std::uint64_t{0});
+        CHECK_EQ(live.queue_dropped[1], std::uint64_t{0});
+
+        const auto tp_snaps = rec.snapshot_tp_before(SimTime{30ms});
+        CHECK_EQ(tp_snaps.size(), std::size_t{2});
+        CHECK(tp_snaps[0].session_seqs.empty());
+        CHECK(tp_snaps[1].session_seqs.empty());
+        CHECK_EQ(rec.active_tp_sessions(0), std::size_t{0});
+        CHECK_EQ(rec.active_tp_sessions(1), std::size_t{0});
+        CHECK_EQ(rec.active_tp_sessions(2), std::size_t{0});
+        CHECK_EQ(rec.active_tp_sessions(max_u16), std::size_t{0});
+
+        rec.scenario_ends();
+        rec.ring_ends();
+        rec.tp_history_ends();
+    }
+
+    // 2. Live-only consumer (ring_log == nullptr): out-of-range net_idx must not enter live,
+    //    must not increment untimed_dropped, and must not evict valid frames from a full ring.
+    {
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A"}, CanTapOptions{.live = true, .accept_untimed = false});
+        rec.live_begins();
+
+        for (std::size_t i = 0; i < RunCanRecorder::kLiveRingCapacity; ++i)
+        {
+            rec.feed_for_test(0, make_can_event(static_cast<std::int64_t>(i + 1), 0x300u, false, payload_a));
+        }
+        // Ring is now full: out-of-range timed and untimed frames must be ignored without evicting
+        // any valid frame or mutating queue_dropped / queue_dropped_from / untimed_dropped.
+        rec.feed_for_test(1, make_can_event(99999, 0x100u, false, payload_b));
+        rec.feed_for_test(max_u16, make_can_event(100000, 0x101u, false, payload_b));
+        rec.feed_for_test(1, untimed);
+        rec.feed_for_test(max_u16, untimed);
+
+        const auto live = rec.take_live_and_end();
+        CHECK_EQ(live.frames.size(), RunCanRecorder::kLiveRingCapacity);
+        CHECK(!live.has_drops());
+        CHECK_EQ(live.queue_dropped.size(), std::size_t{1});
+        CHECK_EQ(live.queue_dropped[0], std::uint64_t{0});
+        CHECK(!live.queue_dropped_from[0].has_value());
+        CHECK_EQ(live.untimed_dropped[0], std::uint64_t{0});
+        CHECK(live.frames.front().at == SimTime{1ms});
+        CHECK(live.frames.back().at == SimTime{std::chrono::milliseconds(RunCanRecorder::kLiveRingCapacity)});
+    }
+
+    // 3. Live consumer with accept_untimed = true: out-of-range untimed frames must still be ignored.
+    {
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A"}, CanTapOptions{.live = true, .accept_untimed = true});
+        rec.live_begins();
+
+        rec.feed_for_test(1, untimed);
+        rec.feed_for_test(max_u16, untimed);
+        rec.feed_for_test(0, untimed);
+
+        const auto live = rec.take_live_and_end();
+        CHECK_EQ(live.frames.size(), std::size_t{1});
+        CHECK_EQ(live.frames[0].net_idx, std::uint16_t{0});
+        CHECK(live.frames[0].untimed());
+        CHECK(!live.has_drops());
+    }
+
+    // 4. scenario_begins(false) without ring_log + tp_history_begins():
+    //    out-of-range frames must not leak into scenario_ungated or TP trackers while valid frames work.
+    {
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A"}, CanTapOptions{.scenario = true});
+        rec.scenario_begins(/*gated=*/false);
+        rec.tp_history_begins();
+
+        rec.feed_for_test(1, make_can_event(10, tp_cm_id, true, bam_cm));
+        rec.feed_for_test(max_u16, make_can_event(15, 0x100u, false, payload_b));
+        rec.feed_for_test(0, make_can_event(20, tp_cm_id, true, bam_cm));
+
+        const auto sc = rec.take_scenario_before(SimTime{30ms});
+        CHECK_EQ(sc.size(), std::size_t{1});
+        CHECK_EQ(sc[0].net_idx, std::uint16_t{0});
+        CHECK_EQ(sc[0].id, tp_cm_id);
+        CHECK_EQ(rec.active_tp_sessions(0), std::size_t{1});
+        CHECK_EQ(rec.active_tp_sessions(1), std::size_t{0});
+        CHECK_EQ(rec.active_tp_sessions(max_u16), std::size_t{0});
+
+        const auto tp_snaps = rec.snapshot_tp_before(SimTime{30ms});
+        CHECK_EQ(tp_snaps.size(), std::size_t{1});
+        CHECK_EQ(tp_snaps[0].session_seqs.size(), std::size_t{1});
+
+        rec.scenario_ends();
+        rec.tp_history_ends();
     }
 }

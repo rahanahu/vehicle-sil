@@ -47,11 +47,19 @@ struct CanTapOptions
 ///   ParticipantRuntime::add_communication_ready_handler(). NEVER calls SetBaudRate() or
 ///   SendFrame(), so CanBusSimulator bitrate conflict checks and bus arbitration timing are
 ///   completely unaffected.
-/// - Callback state lives in std::shared_ptr<State> guarded by a leaf std::mutex (no other lock
-///   is ever taken while holding it, and callbacks never touch RunCanRecorder, RunnerImpl,
-///   RunEvents, RunOutput, or TimeCommands). The live consumer's fixed-capacity ring is
-///   pre-allocated once in tap() so live pushes in on_frame() perform zero heap allocations; when
-///   the ring is full, the oldest slot is overwritten and counted in per-network queue_dropped.
+/// - Lock hierarchy:
+///   - lifecycle_mutex_ is a standalone leaf mutex guarding state_ and ring_log_ handle
+///     publication/acquisition (tap(), untap(), initialize_for_test(), acquire_state(),
+///     ring_log(), has_ring_log()); it is never nested with State::mutex or CanRingLog::mutex_,
+///     and untap() releases lifecycle_mutex_ before dropping the last shared_ptr references.
+///   - Callback state lives in std::shared_ptr<State> guarded by State::mutex. The only other lock
+///     ever acquired while holding State::mutex is CanRingLog::mutex_ (via CanRingLog::append(),
+///     note_untimed_dropped(), and summary()), which is strictly a leaf lock, giving the acyclic
+///     order RunCanRecorder::State::mutex -> CanRingLog::mutex_. Callbacks never touch
+///     RunCanRecorder, lifecycle_mutex_, RunnerImpl, RunEvents, RunOutput, or TimeCommands.
+///   - The live consumer's fixed-capacity ring is pre-allocated once in tap() so live pushes in
+///     on_frame() perform zero heap allocations; when the ring is full, the oldest slot is
+///     overwritten and counted in per-network queue_dropped.
 /// - untap() marks closed = true under state->mutex before close_connection(), so any late SIL Kit
 ///   callback on a detached closing thread returns safely without dangling references.
 /// - Ring log, scenario, and live consumers have independent lifecycles:
@@ -218,6 +226,7 @@ private:
         std::mutex mutex;
         bool closed = false;
         std::size_t net_count = 0;
+        std::size_t ring_net_count = 0;
         ConsumerRing live{};
         std::shared_ptr<can_log::CanRingLog> ring_log{};
         bool ring_active = false;
