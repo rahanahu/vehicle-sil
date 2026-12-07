@@ -345,7 +345,7 @@ class _Checker:
                     version_node,
                     "vehicle_sil_dashboard",
                     f"[yaml-format-version] legacy format vehicle_sil_dashboard: {version_node.value} is not "
-                    f"supported (this GUI server reads format {FORMAT}); run tools/yaml_migrate_check.py to "
+                    f"supported (this GUI server reads format {FORMAT}); run python3 -m vehicle_sil_control migrate-check to "
                     f"check for value or type changes before upgrading",
                 )
             elif version_node.value != FORMAT:

@@ -132,7 +132,7 @@
 | `yaml-limit` | エラー（読めない） | 入力がパーサーの上限（サイズ、ネスト深さ、ノード数、スカラー長）を超えました。 | ファイルの大きさやネスト深さを減らします。 |
 | `not-a-configuration` | エラー（読めない） | 空のファイルか、マッピングでないファイルです。 | `vehicle_sil_simulation: 3`、`networks`、`participants` を持つマッピングを書きます。 |
 | `encoding` | エラー（読めない） | UTF-8 でないファイルです（UTF-16、NUL を含む）。 | UTF-8 で保存します。 |
-| `format-version` | エラー（知らないバージョンは読めない） | `vehicle_sil_simulation` が対応する形式バージョンではありません。 | `vehicle_sil_simulation: 3` と書く（旧 YAML は `python3 tools/yaml_migrate_check.py <file>` で移行確認）か、そのファイルの形式を読める vehicle-sil を使います。 |
+| `format-version` | エラー（知らないバージョンは読めない） | `vehicle_sil_simulation` が対応する形式バージョンではありません。 | `vehicle_sil_simulation: 3` と書く（旧 YAML は `python3 -m vehicle_sil_control migrate-check <file>` で移行確認）か、そのファイルの形式を読める vehicle-sil を使います。 |
 | `file` | エラー（読めない） | ファイルがない、ディレクトリ、通常のファイルでない、大きすぎる、開けない、のどれかです。`--text-from-stdin` のときは、標準入力の文が 16 MiB を超えるか、標準入力を読めません。 | パスとファイルを確認します。 |
 | `missing-key` | エラー | 必須のキーがありません。 | 指摘の文にあるキーを追加します。 |
 | `unknown-key` | エラー | 知らないキーがあります。 | キーの名前を直します（指摘の文に、近い名前と書けるキーの一覧があります）。 |

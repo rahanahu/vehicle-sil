@@ -132,7 +132,7 @@ Each rule has a fixed name (the code; `code` in JSON) that the output shows. A s
 | `yaml-limit` | Error (unreadable) | The input exceeds parser safety limits (size, nesting depth, node count, or scalar length). | Reduce the size or nesting depth of the file. |
 | `not-a-configuration` | Error (unreadable) | The file is empty or is not a mapping. | Write a mapping with `vehicle_sil_simulation: 3`, `networks` and `participants`. |
 | `encoding` | Error (unreadable) | The file is not UTF-8 (UTF-16, or it contains NUL). | Save the file as UTF-8. |
-| `format-version` | Error (unreadable for an unknown version) | `vehicle_sil_simulation` is not a supported format version. | Write `vehicle_sil_simulation: 3` (migrate older YAML files with `python3 tools/yaml_migrate_check.py <file>`), or use a vehicle-sil that can read the format of that file. |
+| `format-version` | Error (unreadable for an unknown version) | `vehicle_sil_simulation` is not a supported format version. | Write `vehicle_sil_simulation: 3` (migrate older YAML files with `python3 -m vehicle_sil_control migrate-check <file>`), or use a vehicle-sil that can read the format of that file. |
 | `file` | Error (unreadable) | The file does not exist, is a directory, is not a regular file, is too large or cannot be opened. With `--text-from-stdin`: the text on stdin is larger than 16 MiB, or stdin cannot be read. | Check the path and the file. |
 | `missing-key` | Error | A required key is missing. | Add the key named in the finding message. |
 | `unknown-key` | Error | There is an unknown key. | Correct the key name (the finding message gives a close name and the list of valid keys). |

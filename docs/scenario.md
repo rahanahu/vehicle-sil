@@ -145,7 +145,7 @@ To suppress CAN traffic over fixed virtual-time windows `[from_ms, until_ms)` at
 
 ## File format
 
-A scenario is written in YAML following the shared YAML 1.2 Core input contract ([yaml-input-contract.md](yaml-input-contract.md)), or in JSON for `.json` files. Keep it in a file of its own, separate from the configuration file. Use `python3 tools/yaml_migrate_check.py <file>` to inspect legacy scenario files before upgrading their format version.
+A scenario is written in YAML following the shared YAML 1.2 Core input contract ([yaml-input-contract.md](yaml-input-contract.md)), or in JSON for `.json` files. Keep it in a file of its own, separate from the configuration file. Use `python3 -m vehicle_sil_control migrate-check <file>` to inspect legacy scenario files before upgrading their format version.
 
 How the format grows:
 
@@ -1106,7 +1106,7 @@ steps:
 ```
 
 - **Visual and semantic distinction**: Pre-run parameters are always written `${name}` (never containing `.`, resolved before execution from `params`, `cases.<name>.params`, `--param`, or template `parameters`), whereas runtime ECU signals are always `<participant>.<variable>` (containing `.`, never wrapped in `${...}`).
-- **Compatibility and migration**: Format `1` YAML scenarios and templates are rejected with guidance to inspect them via `python3 tools/yaml_migrate_check.py <file>` before bumping to `vehicle_sil_scenario: 2` / `vehicle_sil_scenario_template: 2`. Because GUI-recorded files use relative `after_ms` from step 2 onward (and include a commented `expect`/`wait_until` example in the header), you can insert `expect`/`wait_until` steps between any two steps without triggering `scenario-time`, or move repeated steps into a `vehicle_sil_scenario_template: 2` file and `cases:`, without changing step syntax.
+- **Compatibility and migration**: Format `1` YAML scenarios and templates are rejected with guidance to inspect them via `python3 -m vehicle_sil_control migrate-check <file>` before bumping to `vehicle_sil_scenario: 2` / `vehicle_sil_scenario_template: 2`. Because GUI-recorded files use relative `after_ms` from step 2 onward (and include a commented `expect`/`wait_until` example in the header), you can insert `expect`/`wait_until` steps between any two steps without triggering `scenario-time`, or move repeated steps into a `vehicle_sil_scenario_template: 2` file and `cases:`, without changing step syntax.
 - **Silent-misinterpretation guards**:
   - Passing a `vehicle_sil_scenario_template: 2` file directly to `--scenario` fails with `not-a-scenario` instead of running as an empty or partial scenario.
   - Calling `check` or `run` on a scenario with `cases:` without `--case <name>` fails with exit code `4` (`usage`) listing available cases rather than silently picking a default case (`test` expands all `(variant, scenario, case)` combinations unless filtered by `--case`).

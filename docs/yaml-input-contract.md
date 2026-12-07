@@ -15,7 +15,7 @@ Every YAML file owned by `vehicle-sil` follows one shared input rule based on YA
 
 ## Format identifiers and versions
 
-Each owned YAML file must declare its root format version as an exact unquoted integer (`1.0`, `"1"`, and `true` are rejected with `format-version` for `simulation`/`scenario`/`scenario_template` or `yaml-format-version` for `dashboard`/`project`/`codec`). Legacy headers or unlabeled Codec files are rejected with guidance to inspect them using `tools/yaml_migrate_check.py`.
+Each owned YAML file must declare its root format version as an exact unquoted integer (`1.0`, `"1"`, and `true` are rejected with `format-version` for `simulation`/`scenario`/`scenario_template` or `yaml-format-version` for `dashboard`/`project`/`codec`). Legacy headers or unlabeled Codec files are rejected with guidance to inspect them using `python3 -m vehicle_sil_control migrate-check`.
 
 | Owned YAML file | Required root header | Schema | Reference |
 |---|---|---|---|
@@ -109,8 +109,17 @@ These checks match standalone unquoted numeric tokens only—identifiers such as
 Run the read-only migration inspector before updating format versions on legacy YAML files:
 
 ```sh
-python3 tools/yaml_migrate_check.py <file-or-dir>...
-python3 tools/yaml_migrate_check.py --json <file-or-dir>...
+python3 -m vehicle_sil_control migrate-check <file-or-dir>...
+python3 -m vehicle_sil_control migrate-check --json <file-or-dir>...
 ```
 
-The inspector follows referenced templates and `vehicle-sil.yaml` project links, compares legacy per-tool interpretation against the unified YAML 1.2 Core contract, and reports findings in priority order (`both_ok_diff` for inputs that succeed under both rules with different types or values, `new_error`, `version_header`, and `unverified_legacy`) without modifying any file.
+The checker is bundled in `vehicle_sil_control` (including `<tools>/python` of the prebuilt tools archive) and requires PyYAML (not `-S`). From a prebuilt tools archive without system PyYAML, run with `uv` and the bundled `requirements.txt` (or `--with pyyaml`):
+
+```sh
+PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt \
+  python -P -m vehicle_sil_control migrate-check <file-or-dir>...
+```
+
+In a `vehicle-sil` source checkout, `python3 tools/yaml_migrate_check.py <file-or-dir>...` is also available as a wrapper.
+
+The inspector follows referenced templates, codecs (`networks[].codecs`, `codecs[].file`), and `vehicle-sil.yaml` project links, compares legacy per-tool interpretation against the unified YAML 1.2 Core contract, and reports findings in priority order (`both_ok_diff` for inputs that succeed under both rules with different types or values, `new_error`, `version_header`, and `unverified_legacy`) without modifying any file.

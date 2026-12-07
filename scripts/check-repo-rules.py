@@ -60,6 +60,7 @@ CONTROL_STDLIB_MODULES = (
     "protocol.py",
     "timeline.py",
     "yaml_contract.py",
+    "yaml_migrate_check.py",
     "launcher.py",
     "serve.py",
 )

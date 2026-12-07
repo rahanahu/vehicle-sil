@@ -79,7 +79,12 @@ README_PYTHON_POSIX = """The Control API client (`Control`, gRPC) from Python: p
 
 `Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export --format asc`, and `.dbc`/canonical `.json` `--codec`) need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, binary `.canlog` sidecars and `--codec` lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/`, and `.yaml`/`.yml` codecs require PyYAML without `-S` — e.g. `python3 -m vehicle_sil_control ...` or `uv run --no-project --with pyyaml python -m ...`; always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
 
-    PYTHONPATH=<tools>/python python3 -S your_launcher_script.py"""
+    PYTHONPATH=<tools>/python python3 -S your_launcher_script.py
+
+Inspect legacy YAML files before upgrading to YAML 1.2 Core (`migrate-check` requires PyYAML; use a Python with PyYAML installed, or `uv run` with `<tools>/python/requirements.txt` or `--with pyyaml`):
+
+    PYTHONPATH=<tools>/python uv run --no-project --no-build --python '{python_versions}' \\
+      --with-requirements <tools>/python/requirements.txt python -P -m vehicle_sil_control migrate-check simulation.yaml"""
 
 README_PYTHON_WINDOWS = """The Control API client (`Control`, gRPC) from Python (Command Prompt; in MSYS2 bash, use `PYTHONPATH=<tools>/python`
 and `/` paths, keeping `--managed-python`):
@@ -90,7 +95,12 @@ and `/` paths, keeping `--managed-python`):
 `Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export --format asc`, and `.dbc`/canonical `.json` `--codec`) need no `requirements-control.txt` (zero gRPC; JSON-only timelines use only Python's standard library, binary `.canlog` sidecars and `--codec` lazily load the bundled `vehicle_sil_can_log_c` under `python/vehicle_sil_control/_native/`, and `.yaml`/`.yml` codecs require PyYAML without `-S` — e.g. `python3 -m vehicle_sil_control ...` or `uv run --no-project --with pyyaml python -m ...`; always keep `*.timeline.json` and `*.canlog` paired when sharing, as sidecars are verified and read only when `can_log` is declared):
 
     set "PYTHONPATH=<tools>\\python"
-    python -S your_launcher_script.py"""
+    python -S your_launcher_script.py
+
+Inspect legacy YAML files before upgrading to YAML 1.2 Core (`migrate-check` requires PyYAML; use a Python with PyYAML installed, or `uv run` with `<tools>\\python\\requirements.txt` or `--with pyyaml`):
+
+    set "PYTHONPATH=<tools>\\python"
+    uv run --no-project --no-build --managed-python --python "{python_versions}" --with-requirements <tools>\\python\\requirements.txt python -P -m vehicle_sil_control migrate-check simulation.yaml"""
 
 README = """# vehicle-sil {version} tools ({platform})
 

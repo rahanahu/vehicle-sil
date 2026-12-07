@@ -436,7 +436,7 @@ def load_project(root: ConfigRoot) -> ProjectConfig | None:
             "invalid-path",
             f"{PROJECT_FILE}:{version_node.line}:{version_node.column}: [yaml-format-version] "
             f"legacy format vehicle_sil_project: {version_node.value} is not supported "
-            f"(this GUI server reads format {FORMAT}); run tools/yaml_migrate_check.py to check for "
+            f"(this GUI server reads format {FORMAT}); run python3 -m vehicle_sil_control migrate-check to check for "
             f"value or type changes before upgrading",
             line=version_node.line,
             column=version_node.column,

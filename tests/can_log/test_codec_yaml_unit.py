@@ -125,7 +125,7 @@ messages:
         # Missing, float, string, or unsupported vehicle_sil_codec header rejected with migration hint.
         with self.assertRaises(CanCodecYamlError) as ctx_hdr:
             yaml_to_codec_json("messages:\n  - name: A\n    can_id: 1\n")
-        self.assertIn("yaml_migrate_check.py", str(ctx_hdr.exception))
+        self.assertIn("vehicle_sil_control migrate-check", str(ctx_hdr.exception))
         for bad_hdr in ("vehicle_sil_codec: 1.0", 'vehicle_sil_codec: "1"', "vehicle_sil_codec: true", "vehicle_sil_codec: 2"):
             with self.assertRaises(CanCodecYamlError):
                 yaml_to_codec_json(f"{bad_hdr}\nmessages: []\n")

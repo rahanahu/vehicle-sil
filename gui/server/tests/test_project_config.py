@@ -351,7 +351,7 @@ def test_config_save_protects_project_file_dashboard_and_scenario_dirs(tmp_path:
     ("", "is empty"),
     ("- a\n- b\n", "must be a mapping"),
     ("paths:\n  scenarios: [a]\n", "has no vehicle_sil_project"),
-    ("vehicle_sil_project: 1\n", "yaml_migrate_check.py"),
+    ("vehicle_sil_project: 1\n", "vehicle_sil_control migrate-check"),
     ("vehicle_sil_project: 3\n", "reads format 2"),
     ("vehicle_sil_project: 0\n", "reads format 2"),
     ("vehicle_sil_project: 2.0\n", "must be integer 2"),

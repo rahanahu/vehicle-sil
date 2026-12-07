@@ -502,7 +502,7 @@ ParsedDeclaration DeclarationReader::read_header()
                     error_at("format-version", verNode,
                              "vehicle_sil_scenario is " + std::to_string(*version) +
                                  ", but YAML scenarios require format " + std::to_string(kScenarioFormat) +
-                                 ": inspect with python3 tools/yaml_migrate_check.py before updating the format "
+                                 ": inspect with python3 -m vehicle_sil_control migrate-check before updating the format "
                                  "version (legacy JSON format 1 remains supported for .json files)");
                 }
                 else

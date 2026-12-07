@@ -78,7 +78,7 @@ def test_a_configuration_in_a_directory(root: Path) -> None:
 
 @pytest.mark.parametrize("text, line, words", [
     ("sections: []\n", 1, "has no vehicle_sil_dashboard"),
-    ("vehicle_sil_dashboard: 1\nsections: []\n", 1, "yaml_migrate_check.py"),
+    ("vehicle_sil_dashboard: 1\nsections: []\n", 1, "vehicle_sil_control migrate-check"),
     ("vehicle_sil_dashboard: 3\nsections: []\n", 1, "reads format 2"),
     ("vehicle_sil_dashboard: 2.0\nsections: []\n", 1, "must be integer 2"),
     ("vehicle_sil_dashboard: 1.0\nsections: []\n", 1, "must be integer 2"),

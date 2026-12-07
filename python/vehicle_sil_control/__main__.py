@@ -3,10 +3,11 @@
 
     python -m vehicle_sil_control [--server HOST:PORT] [--json] <command> ...
     python -m vehicle_sil_control timeline <summary|window|stats|events|can|j1939|export|diff> ...
+    python -m vehicle_sil_control migrate-check [--json] [--no-follow] <paths...>
 
 Times are milliseconds of simulation time. The ``timeline`` subcommands and ``--help``
-use only the Python standard library (safe under ``python -S``); gRPC is imported lazily
-only when running a live Control API command.
+use only the Python standard library (safe under ``python -S``); gRPC and PyYAML are
+imported lazily only when running a command that needs them.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import argparse
 import json
 import math
 import os
+from pathlib import Path
 import re
 import sys
 from typing import Any, Sequence
@@ -752,6 +754,18 @@ def _build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--max-can", type=int, default=20)
     _add_json_flag(tp)
 
+    mc = sub.add_parser(
+        "migrate-check",
+        help="inspect legacy owned YAML files before upgrading to YAML 1.2 Core (requires PyYAML)",
+    )
+    mc.add_argument("paths", nargs="+", type=Path, help="YAML file(s) or directory tree(s) to inspect.")
+    mc.add_argument(
+        "--no-follow",
+        action="store_true",
+        help="do not follow referenced templates, codecs, includes, or project-linked YAML files",
+    )
+    _add_json_flag(mc)
+
     return parser
 
 
@@ -1305,6 +1319,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     use_json = bool(getattr(args, "json", False))
     if args.command == "timeline":
         return _run_timeline(args, use_json)
+    if args.command == "migrate-check":
+        from .yaml_migrate_check import run_migrate_check
+
+        return run_migrate_check(args.paths, as_json=use_json, follow_references=not args.no_follow)
     return _run_control(args, parser, use_json)
 
 

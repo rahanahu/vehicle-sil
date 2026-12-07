@@ -1490,6 +1490,53 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             self.assertEqual(len(wheels), 1, wheels)
             with zipfile.ZipFile(wheels[0]) as zf:
                 self.assertIn("vehicle_sil_control/py.typed", zf.namelist())
+                self.assertIn("vehicle_sil_control/yaml_migrate_check.py", zf.namelist())
+
+    def test_migrate_check_staged_in_tools_archive_and_runnable_from_staged_python(self) -> None:
+        import json
+        import os
+
+        stage, _ = self._run_prebuilt_tools(windows=False)
+        staged_py = stage / "python"
+        self.assertTrue((staged_py / "vehicle_sil_control" / "yaml_migrate_check.py").is_file())
+        self.assertIn('"python/vehicle_sil_control/yaml_migrate_check.py"', read_package_sources())
+        self.assertIn("migrate-check", (stage / "README.md").read_text(encoding="utf-8"))
+
+        env = dict(os.environ, PYTHONPATH=str(staged_py))
+        # Stdlib-only -S --help must work directly from the staged tools archive.
+        r_help = subprocess.run(
+            [sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "migrate-check", "--help"],
+            cwd=self.dir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        self.assertIn("migrate-check", r_help.stdout)
+
+        # If PyYAML is available in the current interpreter, execute end-to-end against a legacy YAML file.
+        has_yaml = subprocess.run([sys.executable, "-c", "import yaml"], capture_output=True).returncode == 0
+        if has_yaml:
+            legacy_sim = self.dir / "legacy_sim.yaml"
+            legacy_sim.write_text(
+                "vehicle_sil_simulation: 2\n"
+                "networks: [{name: CAN1, kind: can}]\n"
+                "participants: [{name: ECU, command: [/usr/bin/true, --port, 8080], describe: false}]\n",
+                encoding="utf-8",
+            )
+            r_chk = subprocess.run(
+                [sys.executable, "-P", "-m", "vehicle_sil_control", "migrate-check", "--json", str(legacy_sim)],
+                cwd=self.dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_chk.returncode, 1, r_chk.stderr)
+            payload = json.loads(r_chk.stdout)
+            self.assertEqual(payload["checked_files"], ["legacy_sim.yaml"])
+            cats = {f["path"]: f["category"] for f in payload["findings"]}
+            self.assertEqual(cats.get("participants[0].command[2]"), "new_error")
+            self.assertEqual(cats.get("vehicle_sil_simulation"), "version_header")
 
 
 class PackageVerifyChecksTest(unittest.TestCase):
