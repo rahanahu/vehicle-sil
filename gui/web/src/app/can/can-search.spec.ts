@@ -112,6 +112,7 @@ describe('can-search', () => {
       expect(matchesRawCanId(extWithZero, '00123')).toBe(false);
       expect(matchesRawCanId(extWithDoubleZero, '00123')).toBe(true);
       expect(matchesRawCanId(extWithDoubleZero, '0123')).toBe(false);
+      expect(matchesRawCanId(extWithDoubleZero, '123456789')).toBe(false);
     });
   });
 
@@ -126,6 +127,7 @@ describe('can-search', () => {
       expect(matchesJ1939Pgn(0x00ee, '0x00EE', '00EE')).toBe(true);
       expect(matchesJ1939Pgn(0x00ee, '0x00EE', 'EE')).toBe(true);
       expect(matchesJ1939Pgn(0x00ee, '0x00EE', 'ZZ')).toBe(false);
+      expect(matchesJ1939Pgn(0x00ee, '0x00EE', '123456789')).toBe(false);
     });
   });
 

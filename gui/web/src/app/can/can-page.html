@@ -959,7 +959,7 @@
       }
       @if (viewKind() === 'trace') {
         @if (useReconstructedJ1939()) {
-          @if (hasServerOlder() || hasServerNewer() || (!isReplay() && j1939Scrollback())) {
+          @if (hasServerOlder() || hasServerNewer() || isJ1939Scrollback()) {
             <span class="row" data-testid="can-window-controls">
               @if (hasServerOlder()) {
                 <button
@@ -985,7 +985,7 @@
                   新しいメッセージを読み込む
                 </button>
               }
-              @if (!isReplay() && j1939Scrollback()) {
+              @if (isJ1939Scrollback()) {
                 <button
                   matButton
                   type="button"
@@ -1075,7 +1075,7 @@
   <!-- トレース表 / ID 別最新値表 + フレーム／J1939 メッセージインスペクター -->
   <div
     class="workspace"
-    [class.has-inspector]="selectedFrame() !== null || selectedJ1939Message() !== null"
+    [class.has-inspector]="selection() !== null"
     [class.has-j1939-inspector]="selectedJ1939Message() !== null"
   >
     <div class="min0">
@@ -1496,7 +1496,7 @@
     </div>
 
     <!-- フレームインスペクター（選択したフレームのスナップショットを保持） -->
-    @if (selectedFrame() !== null || activeJ1939Message() !== null) {
+    @if (selection() !== null) {
       <app-can-inspector
         [frame]="selectedFrame()"
         [latestMeta]="selectedLatestMeta()"
