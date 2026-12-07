@@ -280,6 +280,7 @@ struct CanFilter
 {
     std::vector<std::string> can_networks{};
     std::vector<std::uint32_t> can_ids{};
+    std::string can_id_prefix{}; ///< Optional hex prefix (3-rule matchesRawCanId semantics).
     std::optional<bool> extended{};
     std::optional<bool> rtr{};
     std::optional<bool> fd{};
@@ -292,10 +293,23 @@ struct CanFilter
 
     [[nodiscard]] bool has_frame_filter() const noexcept
     {
-        return !can_networks.empty() || !can_ids.empty() || extended.has_value() || rtr.has_value() || fd.has_value() ||
-               !pgns.empty() || !sas.empty() || !das.empty() || da_kind.has_value();
+        bool has_prefix = false;
+        for (const unsigned char ch : can_id_prefix)
+        {
+            if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '\f' && ch != '\v')
+            {
+                has_prefix = true;
+                break;
+            }
+        }
+        return !can_networks.empty() || !can_ids.empty() || has_prefix || extended.has_value() || rtr.has_value() ||
+               fd.has_value() || !pgns.empty() || !sas.empty() || !das.empty() || da_kind.has_value();
     }
 };
+
+/// Evaluates the 3-rule Raw CAN ID hex prefix matcher (exact numeric, zero-padded display prefix,
+/// or unpadded minimal hex prefix) used by `CanFilter::can_id_prefix` and GUI `/can`.
+[[nodiscard]] bool match_can_id_prefix(std::uint32_t id, bool extended, std::string_view prefix) noexcept;
 
 struct CanQueryRequest
 {

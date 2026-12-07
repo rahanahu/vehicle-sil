@@ -260,6 +260,7 @@ def build_can_filter_proto(
     *,
     networks: Sequence[str] | None = None,
     can_ids: Sequence[int] | None = None,
+    can_id_prefix: str | None = None,
     extended: bool | None = None,
     rtr: bool | None = None,
     fd: bool | None = None,
@@ -279,6 +280,8 @@ def build_can_filter_proto(
         das=list(das) if das else [],
         da_kind=da_kind or "",
     )
+    if can_id_prefix:
+        flt.can_id_prefix = can_id_prefix
     if extended is not None:
         flt.extended = extended
     if rtr is not None:

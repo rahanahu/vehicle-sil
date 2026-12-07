@@ -1865,3 +1865,141 @@ TEST_CASE(c_api_v3_not_found_buckets_stats_and_diff_parity)
     vsl_can_log_reader_destroy(ca);
     vsl_can_log_reader_destroy(cb);
 }
+
+TEST_CASE(can_id_prefix_three_rule_matching_and_c_api_query_buckets)
+{
+    using namespace vehicle_sil::can_log;
+
+    // 1. Direct 3-rule matcher verification (exact numeric, zero-padded display prefix, unpadded prefix)
+    CHECK(match_can_id_prefix(0x123u, false, ""));
+    CHECK(match_can_id_prefix(0x123u, false, "   "));
+    CHECK(match_can_id_prefix(0x123u, false, "123"));
+    CHECK(match_can_id_prefix(0x123u, false, "0x123"));
+    CHECK(match_can_id_prefix(0x123u, false, "0123"));
+    CHECK(match_can_id_prefix(0x123u, false, "00000123"));
+    CHECK(match_can_id_prefix(0x01234567u, true, "123"));
+    CHECK(match_can_id_prefix(0x00123456u, true, "123"));
+    CHECK(match_can_id_prefix(0x01234567u, true, "0123"));
+    CHECK(!match_can_id_prefix(0x00123456u, true, "0123"));
+    CHECK(match_can_id_prefix(0x00123456u, true, "00123"));
+    CHECK(!match_can_id_prefix(0x01234567u, true, "00123"));
+    // STD 3-digit padded vs EXT 8-digit padded divergence on same numeric id 0x12
+    CHECK(match_can_id_prefix(0x12u, false, "01"));
+    CHECK(!match_can_id_prefix(0x12u, true, "01"));
+    CHECK(match_can_id_prefix(0x12u, true, "0000001"));
+    CHECK(!match_can_id_prefix(0x12u, false, "0000001"));
+    // Exact numeric match still applies with leading zeros <= 8 digits
+    CHECK(match_can_id_prefix(0x1u, false, "0000001"));
+    // Zero ID edge cases
+    CHECK(match_can_id_prefix(0x0u, false, "0"));
+    CHECK(match_can_id_prefix(0x0u, true, "0"));
+    CHECK(match_can_id_prefix(0x055u, false, "0"));
+    CHECK(!match_can_id_prefix(0x100u, false, "0"));
+    // Invalid / out-of-range prefixes
+    CHECK(!match_can_id_prefix(0x123u, false, "ZZZ"));
+    CHECK(!match_can_id_prefix(0x123u, false, "123456789"));
+    CHECK(!match_can_id_prefix(0x123u, true, "20000000"));
+    CHECK(!match_can_id_prefix(0x123u, false, "800"));
+
+    // 2. End-to-end multi-chunk C++ & C ABI query() + buckets() with can_id_prefix (including Bloom skip)
+    TempDirGuard tmp{unique_temp_dir("can_id_prefix")};
+    const fs::path log_path = tmp.dir / "prefix.canlog";
+
+    CanRingOptions opts;
+    opts.max_bytes = 4 * 1024 * 1024;
+    opts.chunk_target_bytes = 256;
+    CanRingLog ring({"CAN0"}, opts);
+    const std::array<std::uint8_t, 2> payload{0xAA, 0xBB};
+    // Chunk 1: target IDs (STD 0x123, STD 0x012, EXT 0x01234567, EXT 0x00123456, EXT 0x00000012)
+    CHECK_EQ(ring.append(from_ns(10'000'000LL), 0, 0x123u, false, false, false, 2u, payload), 1u);
+    CHECK_EQ(ring.append(from_ns(20'000'000LL), 0, 0x012u, false, false, false, 2u, payload), 2u);
+    CHECK_EQ(ring.append(from_ns(30'000'000LL), 0, 0x01234567u, true, false, false, 2u, payload), 3u);
+    CHECK_EQ(ring.append(from_ns(40'000'000LL), 0, 0x00123456u, true, false, false, 2u, payload), 4u);
+    CHECK_EQ(ring.append(from_ns(50'000'000LL), 0, 0x00000012u, true, false, false, 2u, payload), 5u);
+    // Subsequent chunks: 200 unrelated STD 0x456 frames to exercise chunk Bloom pruning
+    for (int i = 0; i < 200; ++i)
+    {
+        CHECK_EQ(ring.append(from_ns(100'000'000LL + static_cast<std::int64_t>(i) * 1'000'000LL), 0, 0x456u, false,
+                             false, false, 2u, payload),
+                 static_cast<std::uint64_t>(6 + i));
+    }
+    ring.close();
+    CHECK(ring.write_file(log_path).empty());
+
+    vsl_can_log_reader* reader = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&reader), VSL_CAN_LOG_OK);
+    CHECK_EQ(vsl_can_log_reader_open(reader, path_to_utf8(log_path).c_str()), VSL_CAN_LOG_OK);
+
+    auto run_query = [&](const char* prefix, int8_t ext_flag) {
+        vsl_can_query_request qreq{};
+        qreq.can_id_prefix = prefix;
+        qreq.extended = ext_flag;
+        qreq.rtr = -1;
+        qreq.fd = -1;
+        qreq.da_kind = VSL_CAN_DA_KIND_ANY;
+        qreq.direction = VSL_CAN_DIRECTION_FORWARD;
+        qreq.limit = 500;
+        vsl_can_query_result qres{};
+        CHECK_EQ(vsl_can_log_reader_query(reader, &qreq, &qres), VSL_CAN_LOG_OK);
+        std::vector<uint64_t> seqs;
+        for (size_t i = 0; i < qres.item_count; ++i)
+        {
+            seqs.push_back(qres.items[i].seq);
+        }
+        const uint32_t skipped = qres.skipped_chunks;
+        vsl_can_log_query_result_free(&qres);
+        return std::pair{seqs, skipped};
+    };
+
+    // Format=All, "123": finds STD 0x123 (seq=1), EXT 0x01234567 (seq=3), EXT 0x00123456 (seq=4)
+    // AND Bloom-skips all STD-only 0x456 chunks!
+    const auto [seqs_123, skipped_123] = run_query("123", -1);
+    CHECK_EQ(seqs_123.size(), 3u);
+    CHECK_EQ(seqs_123[0], 1u);
+    CHECK_EQ(seqs_123[1], 3u);
+    CHECK_EQ(seqs_123[2], 4u);
+    CHECK(skipped_123 > 0u);
+
+    // Format=All, "0123": finds STD 0x123 (seq=1) and EXT 0x01234567 (seq=3), excludes EXT 0x00123456
+    const auto [seqs_0123, _s1] = run_query("0123", -1);
+    CHECK_EQ(seqs_0123.size(), 2u);
+    CHECK_EQ(seqs_0123[0], 1u);
+    CHECK_EQ(seqs_0123[1], 3u);
+
+    // Format=All, "01": matches STD 0x012 (seq=2), NOT EXT 0x00000012 (seq=5), plus EXT 0x01234567 (seq=3)
+    const auto [seqs_01, _s2] = run_query("01", -1);
+    CHECK_EQ(seqs_01.size(), 2u);
+    CHECK_EQ(seqs_01[0], 2u);
+    CHECK_EQ(seqs_01[1], 3u);
+
+    // Format=STD, "12": matches STD 0x123 (seq=1) and STD 0x012 (seq=2)
+    const auto [seqs_std_12, skipped_std_12] = run_query("12", 0);
+    CHECK_EQ(seqs_std_12.size(), 2u);
+    CHECK_EQ(seqs_std_12[0], 1u);
+    CHECK_EQ(seqs_std_12[1], 2u);
+    CHECK(skipped_std_12 > 0u);
+
+    // Format=STD, "800" -> impossible (0 matches)
+    const auto [seqs_std_800, _s3] = run_query("800", 0);
+    CHECK_EQ(seqs_std_800.size(), 0u);
+
+    // Buckets with can_id_prefix="123" must count only the 3 matching frames (not all 205!)
+    vsl_can_buckets_request breq{};
+    breq.can_id_prefix = "123";
+    breq.bucket_count = 10;
+    breq.extended = -1;
+    breq.rtr = -1;
+    breq.fd = -1;
+    breq.da_kind = VSL_CAN_DA_KIND_ANY;
+    vsl_can_buckets_result bres{};
+    CHECK_EQ(vsl_can_log_reader_buckets(reader, &breq, &bres), VSL_CAN_LOG_OK);
+    uint64_t total_bucket_count = 0;
+    for (size_t i = 0; i < bres.bucket_count; ++i)
+    {
+        total_bucket_count += bres.buckets[i].count;
+    }
+    CHECK_EQ(total_bucket_count, 3u);
+    vsl_can_log_buckets_result_free(&bres);
+
+    vsl_can_log_reader_destroy(reader);
+}

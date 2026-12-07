@@ -2776,6 +2776,121 @@ def test_can_j1939_rest_transient_grpc_and_teardown_return_503_not_unsupported()
     asyncio.run(scenario())
 
 
+def test_read_after_accounts_for_evicted_gap_on_reconnect_and_preserves_contiguous_control() -> None:
+    """F-1: read_after(after_seq > 0) reports (oldest - 1) - after_seq in client_dropped on tail eviction gap."""
+    store = CanTraceStore(
+        limits=CanLimits(max_frames=100, max_frames_per_network=100, ws_batch_frames=16),
+        record_can=True,
+    )
+    store.on_status("recording", networks=["J1939_CAN"], max_bytes=65536)
+    assert store.ring_log_backed is True
+    # Phase 1: initial watch receives seq 1..10
+    store.add_batch(["J1939_CAN"], [[float(i * 10), 0, 0x18FF1000, 1, 2, "0102"] for i in range(1, 11)])
+    r1 = store.read_after(0)
+    assert [f[0] for f in r1.frames] == list(range(1, 11))
+    assert r1.client_dropped == 0
+    assert r1.cursor == 10
+
+    # Control: small advance without eviction (seq 11..20) has client_dropped == 0
+    store.add_batch(["J1939_CAN"], [[float(i * 10), 0, 0x18FF1000, 1, 2, "0102"] for i in range(11, 21)])
+    r_ctrl = store.read_after(10)
+    assert [f[0] for f in r_ctrl.frames] == list(range(11, 21))
+    assert r_ctrl.client_dropped == 0
+    assert r_ctrl.cursor == 20
+
+    # Phase 2: while unwatched/disconnected, 200 more frames arrive (total=220, kept=100 -> oldest=121)
+    # Skipped frames between cursor=20 and oldest=121 are seq 21..120 -> 100 frames
+    store.add_batch(["J1939_CAN"], [[float(i * 10), 0, 0x18FF1000, 1, 2, "0102"] for i in range(21, 221)])
+    assert store.oldest_seq == 121
+    r_gap = store.read_after(20)
+    assert r_gap.frames[0][0] == 121
+    assert r_gap.client_dropped == 100
+    assert r_gap.has_more is True
+
+    # Follow-up batch from returned cursor does NOT double-count the gap
+    r_next = store.read_after(r_gap.cursor)
+    assert r_next.frames[0][0] == r_gap.cursor + 1
+    assert r_next.client_dropped == 0
+
+
+def test_can_id_prefix_query_params_store_and_http_endpoints() -> None:
+    """Arch F6: can_id_prefix parses, validates, and filters Raw CAN frames + buckets with 3-rule semantics."""
+    from vehicle_sil_gui.can_trace import parse_can_query_params
+
+    # Parsing + validation
+    p_ok = parse_can_query_params({"can_id_prefix": "  0x123  "}, for_buckets=False)
+    assert p_ok["can_id_prefix"] == "0x123"
+    p_blank = parse_can_query_params({"can_id_prefix": "   "}, for_buckets=True)
+    assert p_blank["can_id_prefix"] is None
+    with pytest.raises(ValueError, match="can_id_prefix"):
+        parse_can_query_params({"can_id_prefix": "123\x00"}, for_buckets=False)
+    with pytest.raises(ValueError, match="can_id_prefix"):
+        parse_can_query_params({"can_id_prefix": "A" * 65}, for_buckets=False)
+
+    # CanTraceStore query() & buckets() 3-rule semantics
+    store = CanTraceStore(record_can=True)
+    store.add_batch(
+        ["CAN0"],
+        [
+            [10.0, 0, 0x123, 0, 2, "0102"],       # seq 1: STD 0x123
+            [20.0, 0, 0x012, 0, 2, "0102"],       # seq 2: STD 0x012
+            [30.0, 0, 0x01234567, 1, 2, "0102"],  # seq 3: EXT 0x01234567
+            [40.0, 0, 0x00123456, 1, 2, "0102"],  # seq 4: EXT 0x00123456
+            [50.0, 0, 0x00000012, 1, 2, "0102"],  # seq 5: EXT 0x00000012
+            [60.0, 0, 0x456, 0, 2, "0102"],       # seq 6: STD 0x456
+        ],
+    )
+    q_123 = store.query(can_id_prefix="123")
+    assert [it["seq"] for it in q_123["items"]] == [1, 3, 4]
+    q_0123 = store.query(can_id_prefix="0123")
+    assert [it["seq"] for it in q_0123["items"]] == [1, 3]
+    q_01 = store.query(can_id_prefix="01")
+    assert [it["seq"] for it in q_01["items"]] == [2, 3]
+    q_std_12 = store.query(can_id_prefix="12", extended=False)
+    assert [it["seq"] for it in q_std_12["items"]] == [1, 2]
+    b_123 = store.buckets(can_id_prefix="123", bucket_count=6)
+    assert sum(b["count"] for b in b_123["buckets"]) == 3
+
+    # End-to-end HTTP GET /api/runs/<rid>/can/{frames,buckets}?can_id_prefix=123
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            st, r = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st == 200
+            rid = r["run_id"]
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            run.emit("run_start", run=rid, id=1)
+            run.emit("can_status", run=rid, state="recording", networks=["CAN0"])
+            run.emit(
+                "can_batch",
+                run=rid,
+                networks=["CAN0"],
+                frames=[
+                    [10.0, 0, 0x123, 0, 2, "0102"],
+                    [20.0, 0, 0x01234567, 1, 2, "0102"],
+                    [30.0, 0, 0x456, 0, 2, "0102"],
+                ],
+            )
+            await asyncio.sleep(0.03)
+
+            st_f, body_f = await g.client.get(f"api/runs/{rid}/can/frames?can_id_prefix=123")
+            assert st_f == 200
+            assert [it["id"] for it in body_f["items"]] == [0x123, 0x01234567]
+
+            st_b, body_b = await g.client.get(f"api/runs/{rid}/can/buckets?can_id_prefix=123&bucket_count=10")
+            assert st_b == 200
+            assert sum(b["count"] for b in body_b["buckets"]) == 2
+
+            st_bad, body_bad = await g.client.get(f"api/runs/{rid}/can/frames?can_id_prefix={'A' * 65}")
+            assert st_bad == 400 and body_bad["error"]["code"] == "invalid-field"
+
+            run.emit("result", run=rid, result={"result": "passed", "ok": True, "findings": []})
+            await run.finish()
+
+    asyncio.run(scenario())
+
+
+
 
 
 

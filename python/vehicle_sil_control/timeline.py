@@ -29,6 +29,7 @@ from .can_log import (
     can_log_path_for,
     decode_j1939_id,
     diff_can_logs,
+    match_can_id_prefix,
     normalize_can_filter_args,
     open_and_verify_can_log,
     validate_can_log_metadata,
@@ -2465,6 +2466,7 @@ class Timeline:
         networks: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
         can_ids: Sequence[int] | None = None,
+        can_id_prefix: str | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
@@ -2503,6 +2505,7 @@ class Timeline:
             networks=networks,
             can_id=can_id,
             can_ids=can_ids,
+            can_id_prefix=can_id_prefix,
             extended=extended,
             rtr=rtr,
             fd=fd,
@@ -2573,6 +2576,10 @@ class Timeline:
                 if norm.networks is not None and fr["network"] not in norm.networks:
                     continue
                 if norm.can_ids is not None and fr["id"] not in norm.can_ids:
+                    continue
+                if norm.can_id_prefix is not None and not match_can_id_prefix(
+                    fr["id"], fr["extended"], norm.can_id_prefix
+                ):
                     continue
                 if norm.extended is not None and fr["extended"] is not norm.extended:
                     continue
@@ -2716,6 +2723,7 @@ class Timeline:
         networks: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
         can_ids: Sequence[int] | None = None,
+        can_id_prefix: str | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
@@ -2758,6 +2766,7 @@ class Timeline:
             networks=networks,
             can_id=can_id,
             can_ids=can_ids,
+            can_id_prefix=can_id_prefix,
             extended=extended,
             rtr=rtr,
             fd=fd,
@@ -2853,6 +2862,10 @@ class Timeline:
             if norm.networks is not None and fr["network"] not in norm.networks:
                 continue
             if norm.can_ids is not None and fr["id"] not in norm.can_ids:
+                continue
+            if norm.can_id_prefix is not None and not match_can_id_prefix(
+                fr["id"], fr["extended"], norm.can_id_prefix
+            ):
                 continue
             if norm.extended is not None and fr["extended"] is not norm.extended:
                 continue

@@ -547,6 +547,71 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
             with self.assertRaises(TimelineError):
                 tl_inline.can_j1939_message_detail(1)
 
+    def test_can_id_prefix_parity_between_canlog_and_inline_timeline(self) -> None:
+        """Arch F6: can_id_prefix matches identical 3-rule results on C++ .canlog and inline timeline."""
+        raw_frames = [
+            _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x123, extended=False, dlc=2, data=b"\x01\x02"),
+            _RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x012, extended=False, dlc=2, data=b"\x01\x02"),
+            _RawFrame(at_ns=30_000_000, net_idx=0, can_id=0x01234567, extended=True, dlc=2, data=b"\x01\x02"),
+            _RawFrame(at_ns=40_000_000, net_idx=0, can_id=0x00123456, extended=True, dlc=2, data=b"\x01\x02"),
+            _RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x00000012, extended=True, dlc=2, data=b"\x01\x02"),
+            _RawFrame(at_ns=60_000_000, net_idx=0, can_id=0x456, extended=False, dlc=2, data=b"\x01\x02"),
+        ]
+        inline_frames = [
+            {
+                "at_ms": fr.at_ns / 1_000_000.0,
+                "network": "CAN0",
+                "id": fr.can_id,
+                "extended": fr.extended,
+                "dlc": fr.dlc,
+                "data": fr.data.hex().upper(),
+            }
+            for fr in raw_frames
+        ]
+        tl_inline = Timeline.from_dict(_minimal_timeline(recorded_to_ms=60, can_frames=inline_frames))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tl_path = pathlib.Path(tmp) / "prefix.timeline.json"
+            canlog_path = pathlib.Path(tmp) / "prefix.timeline.canlog"
+            write_test_canlog(canlog_path, ["CAN0"], [raw_frames])
+            tl_doc = _minimal_timeline(
+                recorded_to_ms=60,
+                can_frames=[],
+                can_log={
+                    "format": 1,
+                    "max_bytes": 67108864,
+                    "total_frames": len(raw_frames),
+                    "retained_frames": len(raw_frames),
+                    "dropped_frames": 0,
+                    "untimed_dropped": 0,
+                    "oldest_seq": 1,
+                    "latest_seq": len(raw_frames),
+                    "oldest_ms": 10.0,
+                    "latest_ms": 60.0,
+                },
+            )
+            tl_path.write_text(json.dumps(tl_doc), encoding="utf-8")
+
+            cases = [
+                ({"can_id_prefix": "123"}, [1, 3, 4]),
+                ({"can_id_prefix": "0123"}, [1, 3]),
+                ({"can_id_prefix": "01"}, [2, 3]),
+                ({"can_id_prefix": "0000001"}, [5]),
+                ({"can_id_prefix": "12", "extended": False}, [1, 2]),
+                ({"can_id_prefix": "800", "extended": False}, []),
+                ({"can_id_prefix": "ZZZ"}, []),
+            ]
+            with Timeline.load(tl_path) as tl_canlog:
+                for kwargs, expected_seqs in cases:
+                    r_log = tl_canlog.can_frames(**kwargs)
+                    r_inl = tl_inline.can_frames(**kwargs)
+                    self.assertEqual([it["seq"] for it in r_log["items"]], expected_seqs, kwargs)
+                    self.assertEqual([it["seq"] for it in r_inl["items"]], expected_seqs, kwargs)
+                    b_log = tl_canlog.can_buckets(bucket_count=6, **kwargs)
+                    b_inl = tl_inline.can_buckets(bucket_count=6, **kwargs)
+                    self.assertEqual(sum(b["count"] for b in b_log["buckets"]), len(expected_seqs), kwargs)
+                    self.assertEqual(sum(b["count"] for b in b_inl["buckets"]), len(expected_seqs), kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

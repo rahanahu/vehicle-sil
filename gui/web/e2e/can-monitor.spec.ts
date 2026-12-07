@@ -2004,6 +2004,10 @@ test('keeps local and server CAN replay search results identical across multi-pa
       });
     }
     const canIds = url.searchParams.getAll('can_id').map((v) => Number.parseInt(v, 0));
+    const canIdPrefix = (url.searchParams.get('can_id_prefix') ?? '')
+      .trim()
+      .replace(/^0[xX]/, '')
+      .toUpperCase();
     const pgns = url.searchParams.getAll('pgn').map((v) => Number.parseInt(v, 0));
     const extParam = url.searchParams.get('extended');
     const extended = extParam === 'true' ? true : extParam === 'false' ? false : null;
@@ -2015,6 +2019,19 @@ test('keeps local and server CAN replay search results identical across multi-pa
       if (beforeSeq !== undefined && f.seq >= beforeSeq) return false;
       if (extended !== null && f.extended !== extended) return false;
       if (canIds.length > 0 && !canIds.includes(f.id)) return false;
+      if (canIdPrefix) {
+        const padded = f.id
+          .toString(16)
+          .toUpperCase()
+          .padStart(f.extended ? 8 : 3, '0');
+        const unpadded = f.id.toString(16).toUpperCase();
+        const parsed = Number.parseInt(canIdPrefix, 16);
+        const matchesPrefix =
+          (!Number.isNaN(parsed) && f.id === parsed) ||
+          padded.startsWith(canIdPrefix) ||
+          unpadded.startsWith(canIdPrefix);
+        if (!matchesPrefix) return false;
+      }
       if (pgns.length > 0) {
         if (!f.extended) return false;
         if (!pgns.includes(decodePgn(f.id))) return false;
@@ -2176,6 +2193,7 @@ test('keeps local and server CAN replay search results identical across multi-pa
   await expect(page.getByTestId('can-row')).toHaveCount(3);
   expect(await readRowIds()).toEqual(localRaw123);
   expect(serverFrameUrls.every((q) => !q.includes('can_id='))).toBe(true);
+  expect(serverFrameUrls.some((q) => q.includes('can_id_prefix=123'))).toBe(true);
 
   serverFrameUrls.length = 0;
   await page.getByTestId('filter-can-id').fill('0123');
@@ -2183,6 +2201,7 @@ test('keeps local and server CAN replay search results identical across multi-pa
   await expect(page.getByTestId('can-row')).toHaveCount(2);
   expect(await readRowIds()).toEqual(localRaw0123);
   expect(serverFrameUrls.every((q) => !q.includes('can_id='))).toBe(true);
+  expect(serverFrameUrls.some((q) => q.includes('can_id_prefix=0123'))).toBe(true);
 
   serverFrameUrls.length = 0;
   await page.getByTestId('filter-can-id').fill('00123');
@@ -2190,6 +2209,7 @@ test('keeps local and server CAN replay search results identical across multi-pa
   await expect(page.getByTestId('can-row')).toHaveCount(2);
   expect(await readRowIds()).toEqual(localRaw00123);
   expect(serverFrameUrls.every((q) => !q.includes('can_id='))).toBe(true);
+  expect(serverFrameUrls.some((q) => q.includes('can_id_prefix=00123'))).toBe(true);
 
   // Stale/delayed response test: hold a slow search for "123", switch to "456", then release the stale response.
   holdDelayedResponse = true;
@@ -2323,7 +2343,7 @@ test('keeps local and server CAN replay search results identical across multi-pa
               id: 0x01234567,
               extended: true,
               dlc: 2,
-              data: 'BB02',
+              data: 'AA02',
             }),
           ]
         : [
@@ -2361,7 +2381,8 @@ test('keeps local and server CAN replay search results identical across multi-pa
   await expect(page.getByTestId('can-row')).toHaveCount(1);
 
   deepFrameCalls = 0;
-  await page.getByTestId('filter-can-id').fill('123');
+  // Payload search stays a client-only filter, exercising bounded scanning & continuation cursor paging.
+  await page.getByTestId('filter-data').fill('AA');
   // Initial bounded scan stops after 8 pages (does NOT unconditionally load all 12 pages) and shows unscanned state, NOT can-filtered-empty!
   await expect(page.getByTestId('can-unscanned-empty')).toBeVisible();
   await expect(page.getByTestId('can-filtered-empty')).toHaveCount(0);

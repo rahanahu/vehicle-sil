@@ -444,6 +444,7 @@ message CanFilter {
   string da_kind = 9; // "", "specific", "global", or "none"
   optional sint64 from_ns = 10;
   optional sint64 to_ns = 11;
+  string can_id_prefix = 12; // optional hex prefix (3-rule matchesRawCanId semantics)
 }
 
 message CanRetention {

@@ -1353,4 +1353,86 @@ describe('ClientCan / CanFeed', () => {
     expect(feed.state().serverTailEvicted).toBe(0);
     expect(feed.state().droppedTotal).toBe(8);
   });
+
+  it('resets live ring without fake deltaMs on sequence gap and preserves contiguous batches (F-1)', () => {
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    const feed = new CanFeed({
+      send: () => true,
+      onBatch: (listener) => {
+        listeners.push(listener);
+        return () => undefined;
+      },
+    });
+    emit([
+      makeHelloPayload(
+        'inst-1',
+        makeSessionPayload('run-gap', makeCanSummary({ ring_log_backed: true })),
+      ),
+      {
+        type: 'can_frames',
+        run_id: 'run-gap',
+        networks: ['J1939_CAN'],
+        frames: [
+          [1, 100.0, 0, 0x18ff1000, 1, 2, '0102'],
+          [2, 200.0, 0, 0x18ff1000, 1, 2, '0304'],
+          [3, 300.0, 0, 0x18ff1000, 1, 2, '0506'],
+        ],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        kept_frames: 3,
+        oldest_seq: 1,
+        latest_seq: 3,
+        has_more: false,
+      },
+    ]);
+
+    // Control: contiguous batch appends cleanly with real deltaMs
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-gap',
+        networks: ['J1939_CAN'],
+        frames: [[4, 400.0, 0, 0x18ff1000, 1, 2, '0708']],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        kept_frames: 4,
+        oldest_seq: 1,
+        latest_seq: 4,
+        has_more: false,
+      },
+    ]);
+    const beforeGap = feed.state();
+    expect(beforeGap.frames.map((f) => f.seq)).toEqual([1, 2, 3, 4]);
+    expect(beforeGap.frames[3].deltaMs).toBe(100);
+    expect(beforeGap.clientDropped).toBe(0);
+    expect(beforeGap.droppedTotal).toBe(0);
+
+    // Repro: reconnect/replay->live jump across evicted gap (seq 5..602 skipped, client_dropped=598)
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-gap',
+        networks: ['J1939_CAN'],
+        frames: [
+          [603, 60100.0, 0, 0x18ff1000, 1, 2, '1111'],
+          [604, 60200.0, 0, 0x18ff1000, 1, 2, '2222'],
+        ],
+        dropped: { total: 602, queue: 0, stream: 0, untimed: 0, buffer: 602, by_network: {} },
+        client_dropped: 598,
+        kept_frames: 4000,
+        oldest_seq: 603,
+        latest_seq: 4602,
+        has_more: true,
+      },
+    ]);
+    const afterGap = feed.state();
+    // Must NOT stitch seq 4 -> seq 603 with fake +59700ms deltaMs, and firstBufferedSeq must be 603
+    expect(afterGap.frames.map((f) => f.seq)).toEqual([603, 604]);
+    expect(afterGap.frames[0].deltaMs).toBeNull();
+    expect(afterGap.frames[1].deltaMs).toBe(100);
+    expect(afterGap.clientDropped).toBe(598);
+    expect(afterGap.droppedTotal).toBe(598);
+    expect(afterGap.clientEvicted).toBe(4);
+  });
 });

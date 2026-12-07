@@ -182,14 +182,46 @@ export function buildStandaloneTimelineUrl(
   return `timeline/?src=${encodeURIComponent(`/${normalized}`)}${atPart}&lang=${encodeURIComponent(language)}`;
 }
 
+/** サーバーウィンドウの前後ページ有無（ウィンドウ外フォーカス時刻への誤ハイライト抑止用）。 */
+export interface CanFocusWindowBounds {
+  readonly hasOlder?: boolean;
+  readonly hasNewer?: boolean;
+}
+
 /**
  * 表示中フレーム列から `targetMs` に最も近いフレーム（同距離の同時刻フレームをすべて含む）を求める。
+ * `bounds` に前後ページあり（`hasOlder` / `hasNewer`）が指定され、`targetMs` が現在ウィンドウ外にあるときは `null` を返す。
  */
 export function findNearestFrameMatch(
   frames: readonly CanFrame[],
   targetMs: number | null,
+  bounds?: CanFocusWindowBounds,
 ): CanFocusMatch | null {
   if (targetMs === null || !Number.isFinite(targetMs) || frames.length === 0) return null;
+  if (bounds?.hasOlder || bounds?.hasNewer) {
+    let firstAtMs: number | null = null;
+    let lastAtMs: number | null = null;
+    for (const frame of frames) {
+      const at = frame.atMs;
+      if (at !== null && Number.isFinite(at)) {
+        firstAtMs = at;
+        break;
+      }
+    }
+    for (let i = frames.length - 1; i >= 0; i--) {
+      const at = frames[i].atMs;
+      if (at !== null && Number.isFinite(at)) {
+        lastAtMs = at;
+        break;
+      }
+    }
+    if (bounds.hasOlder && firstAtMs !== null && targetMs < firstAtMs - 1e-9) {
+      return null;
+    }
+    if (bounds.hasNewer && lastAtMs !== null && targetMs > lastAtMs + 1e-9) {
+      return null;
+    }
+  }
   let bestDist = Number.POSITIVE_INFINITY;
   let primaryIndex = -1;
   for (let i = 0; i < frames.length; i++) {
