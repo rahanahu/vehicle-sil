@@ -75,16 +75,47 @@ std::optional<std::size_t> arena_offset(ryml::csubstr arena, std::size_t source_
 
 struct RymlSession
 {
+    struct ErrorContext
+    {
+        const YamlSourceIndex* idx = nullptr;
+        const ryml::EventHandlerTree* handler = nullptr;
+    };
+
+    ErrorContext err_ctx{};
     std::unique_ptr<ryml::EventHandlerTree> handler;
     std::unique_ptr<ryml::Parser> parser;
     ryml::Tree tree;
 
+    RymlSession() = default;
+    RymlSession(const RymlSession&) = delete;
+    RymlSession& operator=(const RymlSession&) = delete;
+    RymlSession(RymlSession&&) = delete;
+    RymlSession& operator=(RymlSession&&) = delete;
+
     [[noreturn]] static void on_error(const char* msg, std::size_t len, ryml::Location loc, void* user_data)
     {
-        std::string source_line;
-        if (const auto* idx = static_cast<const YamlSourceIndex*>(user_data); idx != nullptr)
+        const auto* ctx = static_cast<const ErrorContext*>(user_data);
+        if (ctx != nullptr && ctx->handler != nullptr && ctx->handler->m_curr != nullptr)
         {
-            source_line = extract_uncorrupted_line(*idx, loc.line, loc.col);
+            // Some rapidyaml error paths (e.g. `_skip_comment` for unspaced '#' after a quoted
+            // scalar) invoke `_RYML_CB_ERR` with C++ `__FILE__`/`__LINE__` instead of the current
+            // YAML input cursor. Fall back to the handler's active YAML position.
+            const bool is_internal_loc =
+                !loc.name.empty() ||
+                (loc.offset == 0 && loc.col == 0 && ctx->idx != nullptr && loc.line > ctx->idx->line_count());
+            if (is_internal_loc)
+            {
+                const ryml::Location cur = ctx->handler->m_curr->pos;
+                if (cur.line > 0 || cur.offset > 0)
+                {
+                    loc = cur;
+                }
+            }
+        }
+        std::string source_line;
+        if (ctx != nullptr && ctx->idx != nullptr)
+        {
+            source_line = extract_uncorrupted_line(*ctx->idx, loc.line, loc.col);
         }
         const YamlSyntaxError formatted(std::string(msg, len), loc.line, std::move(source_line));
         throw RymlParseError(formatted.message(), loc, formatted.context());
@@ -93,8 +124,11 @@ struct RymlSession
     bool parse(std::string_view text, bool json_mode, bool scalar_filtering, const YamlSourceIndex& idx,
                std::vector<YamlContractError>& errors)
     {
+        err_ctx.idx = &idx;
+        err_ctx.handler = nullptr;
         handler = std::make_unique<ryml::EventHandlerTree>(
-            ryml::Callbacks(const_cast<YamlSourceIndex*>(&idx), nullptr, nullptr, &on_error));
+            ryml::Callbacks(&err_ctx, nullptr, nullptr, &on_error));
+        err_ctx.handler = handler.get();
         parser = std::make_unique<ryml::Parser>(
             handler.get(), ryml::ParserOptions().locations(true).scalar_filtering(scalar_filtering));
         try
@@ -115,17 +149,95 @@ struct RymlSession
     }
 };
 
+bool is_simple_path_key(std::string_view key) noexcept
+{
+    if (key.empty())
+    {
+        return false;
+    }
+    const auto is_start = [](char c) noexcept {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+    };
+    // Allow '.' in continuation characters so dotted Participant.variable keys (e.g.
+    // `steps[0].set.Door.level`, `inputs.Door.level`) keep their established dot-joined paths,
+    // while non-identifier keys such as merge key `<<` or keys with spaces/punctuation are
+    // bracket-quoted (`["<<"]`) to match Python `yaml_contract.format_path()`.
+    const auto is_cont = [](char c) noexcept {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+               c == '.';
+    };
+    if (!is_start(key[0]))
+    {
+        return false;
+    }
+    for (std::size_t i = 1; i < key.size(); ++i)
+    {
+        if (!is_cont(key[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string json_quote_path_key(std::string_view key)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(key.size() + 2);
+    out.push_back('"');
+    for (const char ch : key)
+    {
+        const auto u = static_cast<unsigned char>(ch);
+        switch (ch)
+        {
+        case '"': out.append("\\\""); break;
+        case '\\': out.append("\\\\"); break;
+        case '\b': out.append("\\b"); break;
+        case '\f': out.append("\\f"); break;
+        case '\n': out.append("\\n"); break;
+        case '\r': out.append("\\r"); break;
+        case '\t': out.append("\\t"); break;
+        default:
+            if (u < 0x20U)
+            {
+                out.append("\\u00");
+                out.push_back(kHex[(u >> 4U) & 0xFU]);
+                out.push_back(kHex[u & 0xFU]);
+            }
+            else
+            {
+                out.push_back(ch);
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
 std::string join_field_path(const std::string& parent, std::string_view key)
 {
-    if (parent.empty())
+    if (is_simple_path_key(key))
     {
-        return std::string(key);
+        if (parent.empty())
+        {
+            return std::string(key);
+        }
+        std::string out;
+        out.reserve(parent.size() + 1 + key.size());
+        out.append(parent);
+        out.push_back('.');
+        out.append(key);
+        return out;
     }
+    const std::string quoted = json_quote_path_key(key);
     std::string out;
-    out.reserve(parent.size() + 1 + key.size());
+    out.reserve(parent.size() + quoted.size() + 2);
     out.append(parent);
-    out.push_back('.');
-    out.append(key);
+    out.push_back('[');
+    out.append(quoted);
+    out.push_back(']');
     return out;
 }
 

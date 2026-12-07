@@ -291,6 +291,210 @@
       "expect": "error"
     },
     {
+      "id": "extreme-39-digit-int-scale-and-wide-fraction",
+      "filename": "extreme_int_frac.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: ExtremeScale\n    can_id: 0x200\n    length: 8\n    signals:\n      - name: huge_int_scale\n        start_bit: 0\n        length: 8\n        scale: 100000000000000000000000000000000000000\n        offset: 0\n        min: 100000000000000000000000000000000000000\n        max: 1000000000000000000000000000000000000000\n      - name: huge_frac_scale\n        start_bit: 8\n        length: 8\n        scale: \"100000000000000000000000000000000000000/3\"\n        offset: 0\n        min: \"100000000000000000000000000000000000000/3\"\n        max: \"100000000000000000000000000000000000000\"\n      - name: tiny_frac_scale\n        start_bit: 16\n        length: 8\n        scale: \"1/100000000000000000000000000000000000000\"\n        offset: 0\n        min: \"2/100000000000000000000000000000000000000\"\n        max: \"5/100000000000000000000000000000000000000\"\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "extreme_int_frac.yaml",
+        "messages": [
+          {
+            "name": "ExtremeScale",
+            "kind": "raw",
+            "can_id": 512,
+            "extended": false,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "huge_int_scale",
+                "start_bit": 0,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1e+38,
+                "offset": 0.0,
+                "raw_min": "1",
+                "raw_max": "10",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "huge_frac_scale",
+                "start_bit": 8,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 3.3333333333333333e+37,
+                "offset": 0.0,
+                "raw_min": "1",
+                "raw_max": "3",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "tiny_frac_scale",
+                "start_bit": 16,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1e-38,
+                "offset": 0.0,
+                "raw_min": "2",
+                "raw_max": "5",
+                "unit": "",
+                "comment": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "extreme-37-plus-frac-digits-subnormal-and-wide-bound-ratio",
+      "filename": "extreme_prec.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: ExtremePrec\n    can_id: 0x201\n    length: 8\n    signals:\n      - name: hi_prec_pos\n        start_bit: 0\n        length: 8\n        scale: 1\n        offset: 0\n        min: 1.0000000000000000000000000000000000001\n        max: 254.9999999999999999999999999999999999999\n      - name: hi_prec_neg\n        start_bit: 8\n        length: 8\n        scale: -1\n        offset: 0\n        min: -254.9999999999999999999999999999999999999\n        max: -1.0000000000000000000000000000000000001\n      - name: wide_ratio_bounds\n        start_bit: 16\n        length: 8\n        scale: 1e-300\n        offset: 0\n        min: -1e308\n        max: 1e308\n      - name: subnormal_scale\n        start_bit: 24\n        length: 8\n        scale: 5e-324\n        offset: 0\n        min: 1e-323\n        max: 2.5e-323\n      - name: unnorm_sci\n        start_bit: 32\n        length: 8\n        scale: \"10000000000000000000000000000000000000000e-41\"\n        offset: \"-0.0\"\n        min: \"0.00000000000000000000000000000000000000002e40\"\n        max: 1\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "extreme_prec.yaml",
+        "messages": [
+          {
+            "name": "ExtremePrec",
+            "kind": "raw",
+            "can_id": 513,
+            "extended": false,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "hi_prec_pos",
+                "start_bit": 0,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "2",
+                "raw_max": "254",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "hi_prec_neg",
+                "start_bit": 8,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": -1.0,
+                "offset": 0.0,
+                "raw_min": "2",
+                "raw_max": "254",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "wide_ratio_bounds",
+                "start_bit": 16,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1e-300,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "255",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "subnormal_scale",
+                "start_bit": 24,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 5e-324,
+                "offset": 0.0,
+                "raw_min": "2",
+                "raw_max": "5",
+                "unit": "",
+                "comment": ""
+              },
+              {
+                "name": "unnorm_sci",
+                "start_bit": 32,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 0.1,
+                "offset": 0.0,
+                "raw_min": "2",
+                "raw_max": "10",
+                "unit": "",
+                "comment": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "err-int-scale-overflows-double",
+      "filename": "int_overflow.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, scale: 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-str-scale-overflows-double",
+      "filename": "str_overflow.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, scale: \"1e500\"}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-str-scale-underflows-double",
+      "filename": "str_underflow.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, scale: \"1e-500\"}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-str-scale-subnormal-underflow",
+      "filename": "subnormal_underflow.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, scale: \"2e-324\"}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-str-exp-exceeds-1000",
+      "filename": "exp_over_1000.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, offset: \"0e1001\"}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-nonfinite-scale-nan",
+      "filename": "nan_scale.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, scale: .nan}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-nonfinite-scale-inf",
+      "filename": "inf_scale.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, scale: .inf}\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-zero-fraction-scale",
+      "filename": "zero_frac_scale.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: s, start_bit: 0, length: 8, scale: \"0/5\"}\n",
+      "expect": "error"
+    },
+    {
       "id": "err-falsy-indicator-profiles-list",
       "filename": "bad_profiles.yaml",
       "yaml": "vehicle_sil_codec: 1\nindicator_profiles: []\nmessages: []\n",

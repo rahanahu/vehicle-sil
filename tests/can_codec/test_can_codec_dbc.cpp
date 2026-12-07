@@ -730,8 +730,8 @@ void check_dbc_document_matches_json(const DefinitionDocument& doc, const vehicl
             CHECK_EQ(sig.layout.is_signed, *es.find("signed")->as_bool());
             CHECK((sig.kind == SignalKind::Enum ? std::string_view("enum") : std::string_view("numeric")) ==
                   *es.find("kind")->as_string());
-            CHECK(std::fabs(sig.layout.scale - *es.find("scale")->as_double()) <= 1e-12);
-            CHECK(std::fabs(sig.layout.offset - *es.find("offset")->as_double()) <= 1e-12);
+            CHECK_EQ(sig.layout.scale, *es.find("scale")->as_double());
+            CHECK_EQ(sig.layout.offset, *es.find("offset")->as_double());
             CHECK(format_dbc_raw_bits(sig.layout.raw_min, sig.layout.is_signed) == *es.find("raw_min")->as_string());
             CHECK(format_dbc_raw_bits(sig.layout.raw_max, sig.layout.is_signed) == *es.find("raw_max")->as_string());
             CHECK(sig.unit == *es.find("unit")->as_string());

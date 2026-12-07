@@ -40,7 +40,7 @@ _NUM_PAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _DEC_SCI_RE = re.compile(
     r"^[+-]?(?:(?P<int>\d+)(?:\.(?P<frac>\d*))?|\.(?P<frac2>\d+))(?:[eE](?P<exp>[+-]?\d+))?$"
 )
-_MAX_SAFE_DECIMAL_EXP = 400
+_MAX_SAFE_DECIMAL_EXP = 1_000_000
 
 _BO_RE = re.compile(
     r"^BO_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\d+)\s+(\S+)\s*$"
@@ -160,11 +160,40 @@ def _parse_fraction(text: str, *, filename: str, line: int, label: str, msg_name
         )
     int_part = m.group("int") or ""
     frac_part = m.group("frac") or m.group("frac2") or ""
-    if int_part.strip("0") == "" and frac_part.strip("0") == "":
+    sig_raw = (int_part + frac_part).lstrip("0")
+    if not sig_raw:
         return Fraction(0)
 
-    # Validate float range and exponent magnitude BEFORE Fraction(s) so extreme exponents
-    # such as `1e999999999` or `1e-999999999` fail instantaneously instead of computing 10**exp.
+    # Validate exponent magnitude and IEEE-754 double range BEFORE building Fraction so extreme
+    # exponents (e.g. `1e999999999` or `1e-999999999`) fail instantaneously, while unnormalized
+    # finite literals such as `1000...0e-401` (= 0.1) or `0.000...1e401` (= 1.0) are canonicalized
+    # identically to C++ `dbc_decimal.cpp`.
+    exp_part = 0
+    exp_str = m.group("exp")
+    if exp_str is not None:
+        exp_neg = exp_str.startswith("-")
+        exp_digits = exp_str.lstrip("+-0")
+        if len(exp_digits) > 7:
+            raise CanCodecDbcError(
+                f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': {label} {text!r} does not fit in double",
+                filename=filename,
+                line=line,
+                message_name=msg_name,
+                signal_name=sig_name,
+                reason="invalid-number",
+            )
+        exp_mag = int(exp_digits) if exp_digits else 0
+        if exp_mag > _MAX_SAFE_DECIMAL_EXP:
+            raise CanCodecDbcError(
+                f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': {label} {text!r} does not fit in double",
+                filename=filename,
+                line=line,
+                message_name=msg_name,
+                signal_name=sig_name,
+                reason="invalid-number",
+            )
+        exp_part = -exp_mag if exp_neg else exp_mag
+
     as_float = float(s)
     if not math.isfinite(as_float) or as_float == 0.0:
         raise CanCodecDbcError(
@@ -175,31 +204,23 @@ def _parse_fraction(text: str, *, filename: str, line: int, label: str, msg_name
             signal_name=sig_name,
             reason="invalid-number",
         )
-    exp_str = m.group("exp")
-    if exp_str is not None:
-        exp_digits = exp_str.lstrip("+-0")
-        if len(exp_digits) > 4 or abs(int(exp_str)) > _MAX_SAFE_DECIMAL_EXP:
-            raise CanCodecDbcError(
-                f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': {label} {text!r} does not fit in double",
-                filename=filename,
-                line=line,
-                message_name=msg_name,
-                signal_name=sig_name,
-                reason="invalid-number",
-            )
 
-    try:
-        frac = Fraction(s)
-    except (ValueError, ZeroDivisionError) as exc:
-        raise CanCodecDbcError(
-            f"{filename}:{line}: message '{msg_name}' signal '{sig_name}': invalid {label} {text!r}",
-            filename=filename,
-            line=line,
-            message_name=msg_name,
-            signal_name=sig_name,
-            reason="invalid-number",
-        ) from exc
-    return frac
+    sig_stripped = sig_raw.rstrip("0")
+    trailing_zeros = len(sig_raw) - len(sig_stripped)
+    total_exp = exp_part - len(frac_part) + trailing_zeros
+
+    if len(sig_stripped) <= 4000:
+        num = int(sig_stripped)
+    else:
+        num = 0
+        for i in range(0, len(sig_stripped), 9):
+            chunk = sig_stripped[i : i + 9]
+            num = num * (10 ** len(chunk)) + int(chunk)
+    if s.startswith("-"):
+        num = -num
+    if total_exp >= 0:
+        return Fraction(num * (10**total_exp), 1)
+    return Fraction(num, 10 ** (-total_exp))
 
 
 def _bit_positions(start_bit: int, length: int, byte_order: Literal["little", "big"]) -> list[int]:
