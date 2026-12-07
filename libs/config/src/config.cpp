@@ -10,9 +10,8 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
-#include <cstdio>
-#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -31,6 +30,15 @@ namespace {
 const std::vector<std::string> kTopKeys = {"vehicle_sil_simulation",
                                            "registry_uri", "time_step_ms", "networks",
                                            "participants", "variants", "params", "faults"};
+
+bool path_belongs_to_part(std::string_view path, std::string_view part) noexcept
+{
+    if (path.size() < part.size() || path.substr(0, part.size()) != part)
+    {
+        return false;
+    }
+    return path.size() == part.size() || path[part.size()] == '.' || path[part.size()] == '[';
+}
 
 } // namespace
 
@@ -75,57 +83,226 @@ std::string join_words(const std::vector<std::string>& words)
     return out;
 }
 
+Reader::Reader(const detail::YamlNode& root, const std::vector<detail::YamlContractError>& contract_errors,
+               bool json_mode, std::vector<Finding>& findings) :
+  root_(root), contract_errors_(contract_errors), json_mode_(json_mode), findings_(findings)
+{
+    for (const detail::YamlContractError& err : contract_errors_)
+    {
+        if (err.code == "yaml-number-spelling" || err.code == "yaml-number-range")
+        {
+            contract_value_errors_.emplace(err.path, err.location.line, err.location.column);
+        }
+    }
+}
+
+void Reader::add(Severity severity, std::string code, detail::YamlLocation loc, std::string path, std::string message,
+                 std::string participant, std::string network, std::string detail_text)
+{
+    findings_.push_back(Finding{severity, std::move(code), std::move(message), loc.line, std::move(participant),
+                                std::move(network), std::move(detail_text), {}, {}, loc.column, std::move(path)});
+}
+
+void Reader::error(std::string code, std::size_t line, std::string message, std::string participant, std::string network)
+{
+    add(Severity::Error, std::move(code), detail::YamlLocation{line, 0}, {}, std::move(message), std::move(participant),
+        std::move(network));
+}
+
+void Reader::error_at(std::string code, const detail::YamlNode& node, std::string message, std::string participant,
+                      std::string network)
+{
+    add(Severity::Error, std::move(code), node.location, node.path, std::move(message), std::move(participant),
+        std::move(network));
+}
+
+void Reader::error_at(std::string code, const detail::YamlMapEntry& entry, std::string message, std::string participant,
+                      std::string network)
+{
+    const std::string path = entry.value ? entry.value->path : entry.key;
+    add(Severity::Error, std::move(code), entry.key_location, path, std::move(message), std::move(participant),
+        std::move(network));
+}
+
+void Reader::note(std::string code, std::size_t line, std::string message, std::string participant)
+{
+    add(Severity::Note, std::move(code), detail::YamlLocation{line, 0}, {}, std::move(message), std::move(participant));
+}
+
+void Reader::note_at(std::string code, const detail::YamlNode& node, std::string message, std::string participant)
+{
+    add(Severity::Note, std::move(code), node.location, node.path, std::move(message), std::move(participant));
+}
+
+void Reader::unreadable(std::string code, detail::YamlLocation loc, std::string path, std::string message)
+{
+    findings_.clear();
+    add(Severity::Error, std::move(code), loc, std::move(path), std::move(message));
+}
+
+bool Reader::any_error_since(std::size_t before) const
+{
+    return std::any_of(findings_.begin() + static_cast<std::ptrdiff_t>(before), findings_.end(),
+                       [](const Finding& f) { return f.severity == Severity::Error; });
+}
+
+bool Reader::has_error(const std::vector<Finding>& findings)
+{
+    return std::any_of(findings.begin(), findings.end(), [](const Finding& f) { return f.severity == Severity::Error; });
+}
+
+void Reader::add_with_prefix(const Finding& f, const std::string& prefix)
+{
+    add(f.severity, f.code, detail::YamlLocation{f.line, f.column}, f.path, prefix + f.message, f.participant,
+        f.network, f.detail);
+}
+
+void Reader::record_command_part(const std::string& key)
+{
+    if (std::find(std::begin(kCommandParts), std::end(kCommandParts), key) != std::end(kCommandParts) &&
+        std::find(command_parts_with_errors_.begin(), command_parts_with_errors_.end(), key) ==
+            command_parts_with_errors_.end())
+    {
+        command_parts_with_errors_.push_back(key);
+    }
+}
+
+void Reader::note_command_part(const std::string& key, std::size_t before)
+{
+    if (any_error_since(before))
+    {
+        record_command_part(key);
+    }
+}
+
+void Reader::emit_contract_errors()
+{
+    for (const detail::YamlContractError& err : contract_errors_)
+    {
+        std::string message = err.message;
+        if (!err.path.empty() && message.rfind(err.path, 0) != 0)
+        {
+            message = err.path + ": " + message;
+        }
+        add(Severity::Error, err.code, err.location, err.path, std::move(message), {}, {}, err.detail);
+        for (const std::string_view part : kCommandParts)
+        {
+            if (path_belongs_to_part(err.path, part))
+            {
+                record_command_part(std::string(part));
+            }
+        }
+    }
+}
+
+bool Reader::has_contract_error_at(const detail::YamlNode& node) const
+{
+    return contract_value_errors_.find(ValueErrorKey{node.path, node.location.line, node.location.column}) !=
+           contract_value_errors_.end();
+}
+
+void Reader::unknown_key(const detail::YamlMapEntry& entry, const std::string& prefix,
+                         const std::vector<std::string>& known, std::string participant, std::string network)
+{
+    const std::string guess = detail::closest(entry.key, known);
+    error_at("unknown-key", entry,
+             prefix + "unknown key '" + entry.key + "': " +
+                 (guess.empty() ? "remove it, or use one of the keys here (" + join(known) + ")"
+                                : "did you mean '" + guess + "'? (the keys here: " + join(known) + ")"),
+             std::move(participant), std::move(network));
+}
+
+std::string Reader::shown_value(const detail::YamlNode& node)
+{
+    switch (node.kind)
+    {
+    case detail::YamlNodeKind::Mapping:
+        return "a mapping";
+    case detail::YamlNodeKind::Sequence:
+        return "a list";
+    case detail::YamlNodeKind::Null:
+        return node.raw.empty() ? "empty" : "'" + node.raw + "'";
+    case detail::YamlNodeKind::String:
+        return (node.is_quoted() || node.is_block_scalar()) ? "the text \"" + node.string_value + "\""
+                                                            : "'" + node.string_value + "'";
+    case detail::YamlNodeKind::Bool:
+        return "'" + (node.raw.empty() ? std::string(node.bool_value ? "true" : "false") : node.raw) + "'";
+    case detail::YamlNodeKind::Int:
+        return "'" + (node.raw.empty() ? node.int_value.canonical_decimal : node.raw) + "'";
+    case detail::YamlNodeKind::Real:
+        return "'" + node.raw + "'";
+    }
+    return "empty";
+}
+
 std::optional<SimulationConfig> Reader::read()
 {
-    const ryml::id_type root = doc().root();
-    if (root == ryml::NONE || !tree().is_map(root))
+    if (!root_.is_mapping())
     {
-        unreadable("not-a-configuration", root == ryml::NONE ? 0 : doc().line(root),
-                   "the file is not a configuration: it must be a mapping with vehicle_sil_simulation: 2, networks "
-                   "and participants (docs/simulation-config.md)");
+        unreadable("not-a-configuration", root_.location, root_.path,
+                   "the file is not a configuration: it must be a mapping with vehicle_sil_simulation: " +
+                       std::to_string(kSimulationFormat) + ", networks and participants (docs/simulation-config.md)");
         return std::nullopt;
     }
-    // Anchors and aliases are not read as YAML means them (an alias would stay "*name"):
-    // refused, so that no value is taken that the file does not say.
-    std::vector<std::size_t> refs;
-    find_references(root, refs);
-    if (!refs.empty())
+
+    // Check format version first so an older simulation file always reports a clean migration
+    // diagnostic before field-level contract findings.
+    if (const detail::YamlNode* ver = root_.find("vehicle_sil_simulation"); ver != nullptr && ver->is_int())
     {
-        findings_.clear();
-        for (const std::size_t line : refs)
+        const std::optional<std::int64_t> version = ver->as_int64();
+        const bool accepted =
+            version.has_value() &&
+            (*version == kSimulationFormat || (json_mode_ && *version == kLegacyJsonSimulationFormat));
+        if (!accepted)
         {
-            error("unsupported-yaml", line,
-                  "anchors and aliases (&name, *name, <<) are not read: write the values out (a value that "
-                  "starts with * or & must be in quotes)");
+            const std::string written = version ? std::to_string(*version) : ver->int_value.canonical_decimal;
+            if (!json_mode_ && version && (*version == 1 || *version == kLegacyJsonSimulationFormat))
+            {
+                unreadable("format-version", ver->location, ver->path,
+                           "vehicle_sil_simulation is " + written +
+                               ", but this vehicle_sil_launch reads YAML format " +
+                               std::to_string(kSimulationFormat) +
+                               " only (YAML 1.2 Core): migrate with python3 tools/yaml_migrate_check.py <file>, or use "
+                               "the vehicle-sil that the file was written for");
+            }
+            else
+            {
+                unreadable("format-version", ver->location, ver->path,
+                           "vehicle_sil_simulation is " + written + ", but this vehicle_sil_launch reads format " +
+                               std::to_string(kSimulationFormat) +
+                               (json_mode_ ? " (or legacy JSON format " +
+                                                 std::to_string(kLegacyJsonSimulationFormat) + ")"
+                                           : "") +
+                               " only: use the vehicle-sil that the file was written for");
+            }
+            return std::nullopt;
         }
-        return std::nullopt;
     }
+
+    emit_contract_errors();
+
     SimulationConfig config;
-    if (const ryml::id_type second = doc().second_document(); second != ryml::NONE)
-    {
-        error("unsupported-yaml", doc().line(second),
-              "a second document (after ---): a file has one configuration; only the first is read, so remove the "
-              "others or put them in files of their own");
-    }
     bool hasVersion = false;
     bool hasScenarioVersion = false;
     bool hasScenarioTemplateVersion = false;
     bool hasNetworks = false;
     bool hasParticipants = false;
     std::size_t participantsLine = 0;
-    ryml::id_type variantsNode = ryml::NONE;
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(root); child != ryml::NONE; child = tree().next_sibling(child))
+    const detail::YamlNode* variantsNode = nullptr;
+    std::set<std::string> seen;
+
+    for (const detail::YamlMapEntry& entry : root_.mapping_entries)
     {
-        const std::string key = detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, key, child, ""))
+        const std::string& key = entry.key;
+        if (!seen.insert(key).second)
         {
-            note_command_part(key, findings_.size() - 1); // the error duplicate-key: which one is meant is not known
-            continue;
+            record_command_part(key);
+            continue; // yaml-duplicate-key already emitted by parse_yaml_contract
         }
+        const detail::YamlNode& child = *entry.value;
         if (key == "variants")
         {
-            variantsNode = child; // read after the participants it changes
+            variantsNode = &child; // read after the participants it changes
         }
         else if (key == "params")
         {
@@ -138,21 +315,12 @@ std::optional<SimulationConfig> Reader::read()
         else if (key == "vehicle_sil_simulation")
         {
             hasVersion = true;
-            std::int64_t version = 0;
-            if (plain_integer(child, version) && version != kSimulationFormat)
+            if (!child.is_int() && !has_contract_error_at(child))
             {
-                unreadable("format-version", doc().line(child),
-                           "vehicle_sil_simulation is " + std::to_string(version) +
-                               ", but this vehicle_sil_launch reads format " + std::to_string(kSimulationFormat) +
-                               " only: use the vehicle-sil that the file was written for");
-                return std::nullopt;
-            }
-            if (!plain_integer(child, version))
-            {
-                error("format-version", doc().line(child),
-                      "vehicle_sil_simulation must be the format version " + std::to_string(kSimulationFormat) +
-                          ", not " + shown_value(child) + ": write vehicle_sil_simulation: " +
-                          std::to_string(kSimulationFormat));
+                error_at("format-version", child,
+                         "vehicle_sil_simulation must be the format version " + std::to_string(kSimulationFormat) +
+                             ", not " + shown_value(child) + ": write vehicle_sil_simulation: " +
+                             std::to_string(kSimulationFormat));
             }
         }
         else if (key == "registry_uri")
@@ -162,14 +330,15 @@ std::optional<SimulationConfig> Reader::read()
             note_command_part(key, before);
             if (config.registry_uri && !is_loopback_registry_uri(*config.registry_uri))
             {
-                note("registry-on-network", doc().line(child),
-                     "registry_uri " + *config.registry_uri +
-                         " is not a loopback address: the registry and the participants listen on the network, where "
-                         "anyone who reaches this computer can join the simulation (SIL Kit does not authenticate); run "
-                         "gives the participants it starts " + std::string(kListenOnNetworkVariable) +
-                         "=1 and shows it with the command of a participant you start yourself: set it for every "
-                         "participant on this computer that connects to the registry at a loopback address; to keep "
-                         "the simulation on this computer, use 127.0.0.1 or leave registry_uri out");
+                note_at("registry-on-network", child,
+                        "registry_uri " + *config.registry_uri +
+                            " is not a loopback address: the registry and the participants listen on the network, "
+                            "where anyone who reaches this computer can join the simulation (SIL Kit does not "
+                            "authenticate); run gives the participants it starts " +
+                            std::string(kListenOnNetworkVariable) +
+                            "=1 and shows it with the command of a participant you start yourself: set it for every "
+                            "participant on this computer that connects to the registry at a loopback address; to keep "
+                            "the simulation on this computer, use 127.0.0.1 or leave registry_uri out");
             }
         }
         else if (key == "time_step_ms")
@@ -185,7 +354,7 @@ std::optional<SimulationConfig> Reader::read()
         else if (key == "participants")
         {
             hasParticipants = true;
-            participantsLine = doc().line(child);
+            participantsLine = entry.key_location.line;
             const std::size_t before = findings_.size();
             read_participants(child, config);
             note_command_part(key, before);
@@ -200,7 +369,7 @@ std::optional<SimulationConfig> Reader::read()
             {
                 hasScenarioTemplateVersion = true;
             }
-            unknown_key(child, key, "", kTopKeys);
+            unknown_key(entry, "", kTopKeys);
         }
     }
     if (!hasVersion && (hasScenarioVersion || hasScenarioTemplateVersion))
@@ -232,204 +401,15 @@ std::optional<SimulationConfig> Reader::read()
               "the file has no participants: add participants, a list of the participants with name and command");
     }
     config.participants_line = participantsLine;
-    if (variantsNode != ryml::NONE)
+    if (variantsNode != nullptr)
     {
         const std::size_t before = findings_.size();
-        read_variants(variantsNode, config);
+        read_variants(*variantsNode, config);
         note_command_part("variants", before);
     }
     check_network_names(config);
     check_j1939_nodes(config);
     return config;
-}
-
-void Reader::note(std::string code, std::size_t line, std::string message, std::string participant)
-{
-    add(Severity::Note, std::move(code), line, std::move(message), std::move(participant));
-}
-
-void Reader::unreadable(std::string code, std::size_t line, std::string message)
-{
-    findings_.clear();
-    error(std::move(code), line, std::move(message));
-}
-
-bool Reader::any_error_since(std::size_t before) const
-{
-    return std::any_of(findings_.begin() + static_cast<std::ptrdiff_t>(before), findings_.end(),
-                       [](const Finding& f) { return f.severity == Severity::Error; });
-}
-
-bool Reader::has_error(const std::vector<Finding>& findings)
-{
-    return std::any_of(findings.begin(), findings.end(), [](const Finding& f) { return f.severity == Severity::Error; });
-}
-
-void Reader::add_with_prefix(const Finding& f, const std::string& prefix)
-{
-    add(f.severity, f.code, f.line, prefix + f.message, f.participant, f.network);
-}
-
-void Reader::note_command_part(const std::string& key, std::size_t before)
-{
-    if (std::find(std::begin(kCommandParts), std::end(kCommandParts), key) != std::end(kCommandParts) &&
-        any_error_since(before) &&
-        std::find(command_parts_with_errors_.begin(), command_parts_with_errors_.end(), key) ==
-            command_parts_with_errors_.end())
-    {
-        command_parts_with_errors_.push_back(key);
-    }
-}
-
-std::optional<std::int64_t> Reader::millis(ryml::id_type node, const std::string& prefix, const std::string& key,
-                                           const std::string& meaning, const std::string& participant)
-{
-    std::int64_t value = 0;
-    if (!plain_integer(node, value))
-    {
-        const bool quoted = is_scalar(node) && tree().is_val_quoted(node);
-        const std::string text = is_scalar(node) ? detail::to_string(tree().val(node)) : std::string{};
-        const bool digits = !quoted && !text.empty() && std::all_of(text.begin() + (text[0] == '-' ? 1 : 0), text.end(), [](char c) {
-            return std::isdigit(static_cast<unsigned char>(c)) != 0;
-        }) && text != "-";
-        if (digits) // only too many digits for an integer
-        {
-            error("value", doc().line(node),
-                  prefix + key + " is " + text + ", but it must be from 1 to " + std::to_string(kMaxMillis) + " (" +
-                      meaning + ")",
-                  participant);
-            return std::nullopt;
-        }
-        error("value", doc().line(node),
-              prefix + key + " must be a whole number (" + meaning + "), not " + shown_value(node) +
-                  (quoted ? ": write the number without quotes" : ""),
-              participant);
-        return std::nullopt;
-    }
-    if (value < 1 || value > kMaxMillis)
-    {
-        error("value", doc().line(node),
-              prefix + key + " is " + std::to_string(value) + ", but it must be from 1 to " +
-                  std::to_string(kMaxMillis) + " (" + meaning + ")",
-              participant);
-        return std::nullopt;
-    }
-    return value;
-}
-
-std::optional<bool> Reader::boolean(ryml::id_type node, const std::string& prefix, const std::string& key,
-                                    const std::string& participant)
-{
-    if (is_scalar(node) && !tree().is_val_quoted(node))
-    {
-        const std::string text = detail::to_string(tree().val(node));
-        if (text == "true" || text == "True" || text == "TRUE")
-        {
-            return true;
-        }
-        if (text == "false" || text == "False" || text == "FALSE")
-        {
-            return false;
-        }
-    }
-    error("value", doc().line(node), prefix + key + " must be true or false, not " + shown_value(node), participant);
-    return std::nullopt;
-}
-
-std::optional<std::string> Reader::registry_uri(ryml::id_type node)
-{
-    const std::string text = is_scalar(node) && !is_null(node) ? detail::to_string(tree().val(node)) : std::string{};
-    const std::string scheme = "silkit://";
-    const auto colon = text.rfind(':');
-    std::int64_t port = -1;
-    // Digits only, as the schema says: from_chars would take "-0" for 0.
-    const bool hasPort = colon != std::string::npos && colon > scheme.size() && colon + 1 < text.size() &&
-                         std::all_of(text.begin() + static_cast<std::ptrdiff_t>(colon) + 1, text.end(),
-                                     [](char c) { return c >= '0' && c <= '9'; }) &&
-                         std::from_chars(text.data() + colon + 1, text.data() + text.size(), port).ptr ==
-                             text.data() + text.size();
-    const bool plain = std::none_of(text.begin(), text.end(), [](char c) {
-        return static_cast<unsigned char>(c) <= 0x20 || c == 0x7F;
-    });
-    if (text.rfind(scheme, 0) != 0 || !hasPort || port < 0 || port > 65535 || !plain)
-    {
-        error("value", doc().line(node),
-              "registry_uri must be where the registry of the simulation listens, silkit://<host>:<port> with a port "
-              "from 0 to 65535 (e.g. silkit://127.0.0.1:8500, or silkit://0.0.0.0:8500 for other computers too; port "
-              "0: a free port, chosen when the run starts), not " +
-                  shown_value(node) + "; leave registry_uri out for a free port on 127.0.0.1");
-        return std::nullopt;
-    }
-    return text;
-}
-
-std::optional<std::string> Reader::name(ryml::id_type node, const std::string& prefix, const std::string& what,
-                                        const std::string& participant)
-{
-    if (!is_scalar(node) || is_null(node) || tree().val(node).empty())
-    {
-        error("value", doc().line(node), prefix + "name must be the " + what + "'s name, not " + shown_value(node),
-              participant);
-        return std::nullopt;
-    }
-    const std::string text = detail::to_string(tree().val(node));
-    const auto control = std::find_if(text.begin(), text.end(), [](char c) {
-        return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
-    });
-    if (control != text.end() || !vehicle_sil::detail::is_utf8(text))
-    {
-        char code[8];
-        std::snprintf(code, sizeof(code), "%02X", control != text.end() ? static_cast<unsigned char>(*control) : 0);
-        error("value", doc().line(node),
-              prefix + "the " + what + "'s name must be text on one line" +
-                  (control != text.end() ? std::string(" (it has the control character U+00") + code + ")"
-                                         : std::string(" (it is not UTF-8)")) +
-                  ": write the name without it",
-              participant);
-        return std::nullopt;
-    }
-    return text;
-}
-
-std::optional<std::uint32_t> Reader::whole_number(ryml::id_type node, std::uint32_t max) const
-{
-    if (!is_scalar(node) || tree().is_val_quoted(node) || is_null(node))
-    {
-        return std::nullopt;
-    }
-    std::string text = detail::to_string(tree().val(node));
-    if (text.size() > 1 && (text[1] == 'X' || text[1] == 'O'))
-    {
-        return std::nullopt;
-    }
-    if (text.size() > 2 && text[0] == '0' && text[1] == 'o')
-    {
-        std::uint64_t octal = 0;
-        const char* end = text.data() + text.size();
-        const auto [ptr, ec] = std::from_chars(text.data() + 2, end, octal, 8);
-        return ec == std::errc{} && ptr == end && octal <= max ? std::optional(static_cast<std::uint32_t>(octal))
-                                                               : std::nullopt;
-    }
-    if (text.size() > 1 && text[0] == '+')
-    {
-        if (!std::all_of(text.begin() + 1, text.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }))
-        {
-            return std::nullopt; // +0x10 is a text in YAML
-        }
-        text.erase(0, 1);
-    }
-    std::int64_t value = 0;
-    if (read_integer(text, value))
-    {
-        return value >= 0 && value <= static_cast<std::int64_t>(max) ? std::optional(static_cast<std::uint32_t>(value))
-                                                                     : std::nullopt;
-    }
-    const Hex hex = read_hex(text);
-    if (hex.kind == Hex::Kind::Read && hex.magnitude <= max)
-    {
-        return static_cast<std::uint32_t>(hex.magnitude);
-    }
-    return std::nullopt;
 }
 
 } // namespace reader
@@ -479,7 +459,45 @@ void check_required(const SimulationConfig& config, std::vector<Finding>& findin
                                "", ""});
 }
 
+detail::YamlContractMode resolve_contract_mode(std::string_view text, ConfigInputFormat format) noexcept
+{
+    if (format == ConfigInputFormat::Yaml)
+    {
+        return detail::YamlContractMode::Yaml;
+    }
+    if (format == ConfigInputFormat::Json)
+    {
+        return detail::YamlContractMode::Json;
+    }
+    if (text.substr(0, 3) == "\xEF\xBB\xBF")
+    {
+        text.remove_prefix(3);
+    }
+    const auto first = text.find_first_not_of(" \t\r\n");
+    return first != std::string_view::npos && text[first] == '{' ? detail::YamlContractMode::Json
+                                                                  : detail::YamlContractMode::Yaml;
+}
+
+bool is_fatal_contract_error(const detail::YamlContractError& err) noexcept
+{
+    return err.code == "yaml-syntax" || err.code == "yaml-version" || err.code == "yaml-limit";
+}
+
 } // namespace
+
+ConfigInputFormat config_input_format_for_path(const std::filesystem::path& path)
+{
+    const std::string ext = reader::lower(process::utf8_from_path(path.extension()));
+    if (ext == ".yaml" || ext == ".yml")
+    {
+        return ConfigInputFormat::Yaml;
+    }
+    if (ext == ".json")
+    {
+        return ConfigInputFormat::Json;
+    }
+    return ConfigInputFormat::Auto;
+}
 
 const char* to_string(ParticipantRole role)
 {
@@ -659,7 +677,7 @@ std::optional<Finding> inherited_listen_variable(const SimulationConfig& config,
                    0, "", ""};
 }
 
-ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides)
+ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides, ConfigInputFormat format)
 {
     ConfigRead out;
     if (text.substr(0, 2) == "\xFF\xFE" || text.substr(0, 2) == "\xFE\xFF" || text.find('\0') != std::string_view::npos)
@@ -670,38 +688,51 @@ ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides)
                                        0, "", ""});
         return out;
     }
-    try
+    const detail::YamlContractMode mode = resolve_contract_mode(text, format);
+    const detail::YamlContractResult contract = detail::parse_yaml_contract(text, detail::YamlContractOptions{mode});
+
+    if (!contract.root || std::any_of(contract.errors.begin(), contract.errors.end(), is_fatal_contract_error))
     {
-        const detail::YamlDocument doc(text);
-        if (doc.empty())
+        for (const detail::YamlContractError& err : contract.errors)
         {
-            out.findings.push_back(Finding{Severity::Error, "not-a-configuration",
-                                           "the file is empty: write vehicle_sil_simulation: 2, networks and participants "
-                                           "(docs/simulation-config.md)",
-                                           0, "", ""});
-            return out;
-        }
-        reader::Reader reader(doc, out.findings);
-        out.config = reader.read();
-        out.command_parts_with_errors = reader.command_parts_with_errors();
-        if (out.config)
-        {
-            const bool textHasErrors = std::any_of(out.findings.begin(), out.findings.end(),
-                                                   [](const Finding& f) { return f.severity == Severity::Error; });
-            out.override_errors = reader::choose_variant(*out.config, overrides.variant, !textHasErrors);
-            if (out.override_errors.empty())
+            std::string message = err.message;
+            if (!contract.root && err.code == "yaml-syntax" && message.rfind("syntax error: ", 0) != 0)
             {
-                out.override_errors = reader::apply_overrides(*out.config, overrides, !textHasErrors);
+                message = "syntax error: " + message;
             }
-            reader::note_unchecked_network_names(*out.config, out.findings);
-            reader::note_unchecked_j1939_nodes(*out.config, out.findings);
-            check_required(*out.config, out.findings);
+            else if (!err.path.empty() && message.rfind(err.path, 0) != 0)
+            {
+                message = err.path + ": " + message;
+            }
+            out.findings.push_back(Finding{Severity::Error, err.code, std::move(message), err.location.line, "", "",
+                                           err.detail, "", {}, err.location.column, err.path});
         }
+        return out;
     }
-    catch (const detail::YamlSyntaxError& e)
+    if (contract.empty)
     {
-        out.findings.push_back(Finding{Severity::Error, "syntax", "syntax error: " + e.message(), e.line(), "", "",
-                                       e.context()});
+        out.findings.push_back(Finding{Severity::Error, "not-a-configuration",
+                                       "the file is empty: write vehicle_sil_simulation: " +
+                                           std::to_string(kSimulationFormat) +
+                                           ", networks and participants (docs/simulation-config.md)",
+                                       0, "", ""});
+        return out;
+    }
+    reader::Reader reader(*contract.root, contract.errors, mode == detail::YamlContractMode::Json, out.findings);
+    out.config = reader.read();
+    out.command_parts_with_errors = reader.command_parts_with_errors();
+    if (out.config)
+    {
+        const bool textHasErrors = std::any_of(out.findings.begin(), out.findings.end(),
+                                               [](const Finding& f) { return f.severity == Severity::Error; });
+        out.override_errors = reader::choose_variant(*out.config, overrides.variant, !textHasErrors);
+        if (out.override_errors.empty())
+        {
+            out.override_errors = reader::apply_overrides(*out.config, overrides, !textHasErrors);
+        }
+        reader::note_unchecked_network_names(*out.config, out.findings);
+        reader::note_unchecked_j1939_nodes(*out.config, out.findings);
+        check_required(*out.config, out.findings);
     }
     return out;
 }

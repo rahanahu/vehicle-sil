@@ -88,7 +88,7 @@ class LaunchedTest(unittest.TestCase):
         engine = (example / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
         dashboard = (example / "dashboard" / f"vehicle_sil_dashboard_ecu{EXE}").as_posix()
         config = scratch / "python_client.yaml"
-        config.write_text("vehicle_sil_simulation: 2\nnetworks:\n  - name: J1939_CAN\n    kind: can\n"
+        config.write_text("vehicle_sil_simulation: 3\nnetworks:\n  - name: J1939_CAN\n    kind: can\n"
                           f"participants:\n  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
                           f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n")
         cls.config = config
@@ -582,7 +582,7 @@ class LaunchedTest(unittest.TestCase):
         engine = (example / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
         cfg = scratch / "step_until_10ms_grid.yaml"
         cfg.write_text(
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "networks:\n  - name: J1939_CAN\n    kind: can\n"
             "participants:\n"
             f"  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"

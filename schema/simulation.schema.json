@@ -1,14 +1,15 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "vehicle-sil simulation configuration (simulation.yaml), format 2",
-  "description": "The networks and the participants (ECU executables) of one simulation, for vehicle_sil_launch check, run and test. This schema finds unknown keys, missing keys and values of the wrong form while you write. It cannot see the executables: whether the names, the steps, the networks and the variables fit them is what `vehicle_sil_launch check <file>` says, and so is everything else this schema leaves open (a key written twice, names listed twice, combinations of keys, the arguments of a command). The manual is docs/simulation-config.md of vehicle-sil.",
+  "title": "vehicle-sil simulation configuration (simulation.yaml), format 3",
+  "description": "The networks and the participants (ECU executables) of one simulation, for vehicle_sil_launch check, run and test. Format 3 uses the YAML 1.2 Core input contract (single document, no raw tabs, no anchors/aliases/merge keys/explicit tags, no duplicate keys, no leading-zero/octal/binary/underscore/non-finite numeric spellings; quote strings that would otherwise resolve as null, boolean, or number). This schema finds unknown keys, missing keys and values of the wrong form while you write. It cannot see the executables: whether the names, the steps, the networks and the variables fit them is what `vehicle_sil_launch check <file>` says, and so is everything else this schema leaves open (a key written twice, names listed twice, combinations of keys, the arguments of a command). The manual is docs/simulation-config.md of vehicle-sil.",
   "type": "object",
   "additionalProperties": false,
   "required": ["vehicle_sil_simulation", "networks", "participants"],
   "properties": {
     "vehicle_sil_simulation": {
-      "const": 2,
-      "description": "The format version. Always 2."
+      "type": "integer",
+      "const": 3,
+      "description": "The format version. Always 3 for YAML (YAML 1.2 Core)."
     },
     "registry_uri": {
       "type": "string",
@@ -201,20 +202,20 @@
       "maximum": 1000000000000
     },
     "name": {
-      "type": ["string", "number", "boolean"],
+      "type": "string",
       "minLength": 1
     },
     "command": {
       "oneOf": [
         {
-          "type": ["string", "number", "boolean"],
+          "type": "string",
           "minLength": 1,
           "description": "The executable alone (the text is not split at spaces)."
         },
         {
           "type": "array",
           "minItems": 1,
-          "items": { "type": ["string", "number", "boolean"] },
+          "items": { "type": "string" },
           "description": "The executable, then its arguments, one item each. Write a placeholder in quotes (\"{registry_uri}\")."
         }
       ],
@@ -243,7 +244,7 @@
         "required": ["network"],
         "properties": {
           "network": {
-            "type": ["string", "number", "boolean"],
+            "type": "string",
             "minLength": 1,
             "pattern": "^[^-=][^=]*$",
             "description": "The simulation's name of the node's CAN network (a name from networks, not the name in the executable's code)."
@@ -286,7 +287,7 @@
       "description": "One of: the executable's name of the variable (renames it); { from, scale, offset } (the value seen is the executable's value * scale + offset); { from, map } (names for its values); { absent: true } (this executable does not have it).",
       "oneOf": [
         {
-          "type": ["string", "number", "boolean"],
+          "type": "string",
           "minLength": 1
         },
         {
@@ -294,7 +295,7 @@
           "additionalProperties": false,
           "properties": {
             "from": {
-              "type": ["string", "number", "boolean"],
+              "type": "string",
               "minLength": 1,
               "description": "The executable's name of the variable."
             },
@@ -318,8 +319,8 @@
               "examples": [{ "P": 0, "R": 1, "N": 2, "D": 3 }]
             },
             "unit": {
-              "type": ["string", "number", "boolean", "null"],
-              "description": "The unit of the value seen.",
+              "type": ["string", "null"],
+              "description": "The unit of the value seen, or null to clear the unit.",
               "examples": ["rpm"]
             },
             "absent": {

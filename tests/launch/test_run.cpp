@@ -80,7 +80,7 @@ RunReport report_of(const RunOutcome& outcome, bool strict = false)
 {
     RunReport r;
     r.check.file = "sim.yaml";
-    r.check.config = read_config("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: e\n").config;
+    r.check.config = read_config("vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: e\n").config;
     r.check.strict = strict;
     r.strict = strict;
     r.run = outcome;

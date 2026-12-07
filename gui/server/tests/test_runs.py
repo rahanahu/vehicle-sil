@@ -538,7 +538,7 @@ def test_checks_and_configs(tmp_path: Path) -> None:
     (root / "nested" / "deeper").mkdir(parents=True)
     shutil.copy(CONFIGS / "simulation.yaml", root / "nested" / "deeper" / "n.yml")
     (root / ".git").mkdir()
-    (root / ".git" / "x.yaml").write_text("vehicle_sil_simulation: 2\n")
+    (root / ".git" / "x.yaml").write_text("vehicle_sil_simulation: 3\n")
     with gui_server(tmp_path, root=root, env={"REPLAY_CHECK_DELAY_MS": "700"},
                     args=(str(root / "nested" / "deeper" / "n.yml"),)) as gui:
         async def main(c: Client) -> None:

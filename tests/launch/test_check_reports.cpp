@@ -918,7 +918,7 @@ TEST_CASE(check_file_neither_looks_for_nor_runs_a_disabled_executable)
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     const auto file = dir / "sim.yaml";
-    std::ofstream(file) << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    std::ofstream(file) << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                            "  - name: Engine\n    command: [missing/engine]\n"
                            "  - name: Ghost\n    command: [missing/ghost]\n    enabled: false\n";
     const vehicle_sil::config::test::InDirectory there(dir); // the files by their names
@@ -967,7 +967,7 @@ TEST_CASE(check_file_a_disabled_entry_with_errors_and_an_unreadable_enabled)
     std::filesystem::create_directories(dir);
     const auto file = dir / "sim.yaml";
     // Ghost is disabled and has no command; Maybe's enabled cannot be read: neither is looked for.
-    std::ofstream(file) << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    std::ofstream(file) << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                            "  - name: Engine\n    command: [missing/engine]\n"
                            "  - name: Ghost\n    enabled: false\n"
                            "  - name: Maybe\n    command: [missing/maybe]\n    enabled: no\n";
@@ -1316,7 +1316,7 @@ TEST_CASE(file_only_check_computes_raw_sha256_eligibility_and_sorted_findings_wi
     std::filesystem::create_directories(dir);
 
     const std::string lf_text =
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks:\n"
         "  - name: CAN1\n"
         "    kind: can\n"
@@ -1326,7 +1326,7 @@ TEST_CASE(file_only_check_computes_raw_sha256_eligibility_and_sorted_findings_wi
         "variants:\n"
         "  fast: {}\n";
     const std::string crlf_text =
-        "vehicle_sil_simulation: 2\r\n"
+        "vehicle_sil_simulation: 3\r\n"
         "networks:\n"
         "  - name: CAN1\r\n"
         "    kind: can\r\n"
@@ -1424,7 +1424,7 @@ TEST_CASE(file_only_check_computes_raw_sha256_eligibility_and_sorted_findings_wi
     const std::filesystem::path warn_err_cfg = dir / "warn_err.yaml";
     {
         std::ofstream out(warn_err_cfg, std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "unknown_top_key: true\n"
                "networks:\n"
                "  - name: CAN1\n"
@@ -1460,7 +1460,7 @@ TEST_CASE(check_with_param_on_failing_template_call_reports_template_error_not_u
 
     {
         std::ofstream out(dir / "sim.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "networks: []\n"
                "participants:\n"
                "  - name: Engine\n"
@@ -1518,7 +1518,7 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
     std::filesystem::create_directories(dir);
     {
         std::ofstream out(dir / "sim.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [missing/engine]\n"
+        out << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [missing/engine]\n"
                "variants:\n  small: {}\n  medium: {}\n";
     }
     {
@@ -1598,7 +1598,7 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
             CHECK(write_saved_descriptions(dir / "ok_descriptions.json", {okDesc}).empty());
         }
         std::ofstream out(dir / "sim_healthy.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+        out << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                "  - name: Engine\n    command: [./ok_ecu]\n";
     }
     RunRequest healthyMissingReq;
@@ -1633,7 +1633,7 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
     // Fixed registry configuration preserves hot_eligibility.reason == "fixed-registry" (not "usage").
     {
         std::ofstream out(dir / "sim_fixed.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\nregistry_uri: silkit://127.0.0.1:8500\nnetworks: []\n"
+        out << "vehicle_sil_simulation: 3\nregistry_uri: silkit://127.0.0.1:8500\nnetworks: []\n"
                "participants:\n  - name: Engine\n    command: [missing/engine]\n";
     }
     RunRequest fixedReq;
@@ -1968,7 +1968,7 @@ TEST_CASE(check_template_static_error_and_same_line_attribution)
     std::filesystem::create_directories(dir / "templates");
     {
         std::ofstream out(dir / "sim.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [missing/engine]\n";
+        out << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: [missing/engine]\n";
     }
     // Line 5 of templates/same_line.yaml has a static error, matching line 5 of main.yaml.
     {
@@ -2033,7 +2033,7 @@ TEST_CASE(check_file_allows_remote_manual_describe_false_without_loosening_local
 
     // 1. manual: true + describe: false with omitted command passes cleanly.
     write_cfg("omit.yaml",
-              "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+              "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
               "  - name: RemotePeer\n    describe: false\n    manual: true\n");
     {
         RunRequest req;
@@ -2054,7 +2054,7 @@ TEST_CASE(check_file_allows_remote_manual_describe_false_without_loosening_local
 
     // 2. manual: true + describe: false with non-existent remote command passes cleanly.
     write_cfg("remote_cmd.yaml",
-              "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+              "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
               "  - name: RemotePeer\n    command: [remote_only_peer, --uri, \"{registry_uri}\"]\n"
               "    describe: false\n    manual: true\n");
     {
@@ -2068,7 +2068,7 @@ TEST_CASE(check_file_allows_remote_manual_describe_false_without_loosening_local
 
     // 3. --manual override on describe: false with non-existent remote command passes cleanly.
     write_cfg("override.yaml",
-              "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+              "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
               "  - name: RemotePeer\n    command: [remote_only_peer, --uri, \"{registry_uri}\"]\n"
               "    describe: false\n");
     {
@@ -2083,7 +2083,7 @@ TEST_CASE(check_file_allows_remote_manual_describe_false_without_loosening_local
 
     // 4. manual: true + describe: false WITH an existing local executable still resolves it.
     write_cfg("local_manual.yaml",
-              "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+              "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
               "  - name: LocalManual\n    command: [./local_tool, --uri, \"{registry_uri}\"]\n"
               "    describe: false\n    manual: true\n");
     {
@@ -2108,7 +2108,7 @@ TEST_CASE(check_file_allows_remote_manual_describe_false_without_loosening_local
 
     // 6. Strict negative checks: manual: true + describe: true still fails with [executable].
     write_cfg("manual_describe_true.yaml",
-              "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+              "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
               "  - name: LocalEcu\n    command: [remote_only_ecu]\n    describe: true\n    manual: true\n");
     {
         RunRequest req;
@@ -2162,7 +2162,7 @@ TEST_CASE(check_unselected_case_preserves_prior_config_and_scenario_findings)
 
     {
         std::ofstream out(dir / "sim_broken.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "networks: []\n"
                "participants:\n"
                "  - name: Engine\n"
@@ -2172,7 +2172,7 @@ TEST_CASE(check_unselected_case_preserves_prior_config_and_scenario_findings)
     }
     {
         std::ofstream out(dir / "sim_other.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "networks: []\n"
                "participants:\n"
                "  - name: Brake\n"
@@ -2180,7 +2180,7 @@ TEST_CASE(check_unselected_case_preserves_prior_config_and_scenario_findings)
     }
     {
         std::ofstream out(dir / "sim_healthy.yaml", std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "networks: []\n"
                "participants:\n"
                "  - name: Brake\n"
@@ -2360,7 +2360,7 @@ TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_wit
     };
 
     const std::string sim_head =
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks:\n"
         "  - name: J1939_CAN\n"
         "    kind: can\n"
@@ -2427,7 +2427,7 @@ TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_wit
 
     // 3. Warnings (misaligned step, short duration, wrong controller, unknown participant) pass without --strict and fail with --strict.
     write_file("sim_warn.yaml",
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n"
                "  - { name: J1939_CAN, kind: can }\n"
                "participants:\n"
@@ -2455,7 +2455,7 @@ TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_wit
     // 4. Live tool check (without --descriptions): found in tool_directory passes; missing fails with fault-tool-missing;
     //    empty tool_directory skips tool check for unit-test compatibility.
     write_file("sim_tool.yaml",
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n"
                "  - { name: J1939_CAN, kind: can }\n"
                "participants:\n"
@@ -2491,7 +2491,7 @@ TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_wit
     // 5. Delimiter collisions (':' in network/participant/controller, '/' in participant/controller) fail check
     //    across simulation.yaml, scenario.yaml, and run-request (both full check and --file-only).
     write_file("sim_delim.yaml",
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n"
                "  - { name: \"CAN:1\", kind: can }\n"
                "  - { name: J1939_CAN, kind: can }\n"
@@ -2528,5 +2528,113 @@ TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_wit
             return f.severity == Severity::Error && f.code == "fault-delimiter";
         });
         CHECK(delim != rep.findings.end() && delim->file == "delim_req.json");
+    }
+}
+
+TEST_CASE(check_file_preserves_yaml12_param_types_unicode_columns_and_yaml_vs_json_mode)
+{
+    const std::filesystem::path dir =
+        std::filesystem::path(VEHICLE_SIL_LAUNCH_SCRATCH) / "check_reports" / "yaml12_check";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const vehicle_sil::config::test::InDirectory there(dir);
+
+    const auto write_file = [&](const std::string& name, const std::string& content) {
+        std::ofstream(dir / name, std::ios::binary) << content;
+    };
+    const auto has_finding = [](const Checked& rep, Severity sev, std::string_view code) {
+        return std::any_of(rep.findings.begin(), rep.findings.end(),
+                           [&](const Finding& f) { return f.severity == sev && f.code == code; });
+    };
+
+    // 1. Typed params through read_config -> check_file -> format_json (no string/bool/int re-inference).
+    write_file("sim_params.yaml",
+               "vehicle_sil_simulation: 3\n"
+               "networks: []\n"
+               "participants:\n"
+               "  - name: Tool\n"
+               "    command: [./missing_tool]\n"
+               "    describe: false\n"
+               "    manual: true\n"
+               "params:\n"
+               "  flag_upper: True\n"
+               "  flag_quoted: \"True\"\n"
+               "  word_on: on\n"
+               "  plus_int: +5\n"
+               "  hex_int: 0x0A\n"
+               "  u64_max: 18446744073709551615\n"
+               "  lead_dot: .5\n");
+    write_file("scen.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "params:\n"
+               "  flag_upper: false\n"
+               "  flag_quoted: x\n"
+               "  word_on: off\n"
+               "  plus_int: 0\n"
+               "  hex_int: 0\n"
+               "  u64_max: 0\n"
+               "  lead_dot: 0.0\n"
+               "steps:\n"
+               "  - at_ms: 10\n"
+               "    note: \"${flag_upper} ${flag_quoted} ${word_on} ${plus_int} ${hex_int} ${u64_max} ${lead_dot}\"\n");
+    {
+        RunRequest req;
+        req.host.config = "sim_params.yaml";
+        req.intent.scenario = "scen.yaml";
+        const Checked r = check_file(req);
+        CHECK(r.config.has_value());
+        const std::string json = format_json(r);
+        CHECK(json.find("\"name\": \"flag_upper\",\n        \"value\": true,") != std::string::npos);
+        CHECK(json.find("\"name\": \"flag_quoted\",\n        \"value\": \"True\",") != std::string::npos);
+        CHECK(json.find("\"name\": \"word_on\",\n        \"value\": \"on\",") != std::string::npos);
+        CHECK(json.find("\"name\": \"plus_int\",\n        \"value\": 5,") != std::string::npos);
+        CHECK(json.find("\"name\": \"hex_int\",\n        \"value\": 10,") != std::string::npos);
+        CHECK(json.find("\"name\": \"u64_max\",\n        \"value\": 18446744073709551615,") != std::string::npos);
+        CHECK(json.find("\"name\": \"lead_dot\",\n        \"value\": 0.5,") != std::string::npos);
+    }
+
+    // 2. Kanji + emoji 1-based Unicode scalar column and field path in both format_text() and format_json().
+    write_file("sim_col.yaml",
+               "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - { name: \"\xE8\xBB\x8A\xF0\x9F\x9A\x97\", kind: can, external: { bitrate: 010 } }\n"
+               "participants:\n"
+               "  - name: Tool\n"
+               "    command: [./missing_tool]\n"
+               "    describe: false\n"
+               "    manual: true\n");
+    {
+        RunRequest req;
+        req.host.config = "sim_col.yaml";
+        const Checked r = check_file(req);
+        CHECK(r.config.has_value());
+        CHECK(!r.passed());
+        const std::string text = format_text(r);
+        const std::string json = format_json(r);
+        CHECK(text.find("error: sim_col.yaml:3:51: networks[0].external.bitrate:") != std::string::npos);
+        CHECK(text.find("[yaml-number-spelling]") != std::string::npos);
+        CHECK(json.find("\"code\": \"yaml-number-spelling\"") != std::string::npos);
+        CHECK(json.find("\"line\": 3,\n      \"column\": 51,\n      \"path\": \"networks[0].external.bitrate\"") !=
+              std::string::npos);
+    }
+
+    // 3. .yaml root flow map starting with '{' stays in YAML mode (rejects v2); .json accepts legacy JSON v2.
+    const std::string flowV2 =
+        "{\"vehicle_sil_simulation\": 2, \"networks\": [], \"participants\": [{\"name\": \"Tool\", \"command\": [\"./missing_tool\"], \"describe\": false, \"manual\": true}]}\n";
+    write_file("flow_v2.yaml", flowV2);
+    write_file("legacy_v2.json", flowV2);
+    {
+        RunRequest reqYaml;
+        reqYaml.host.config = "flow_v2.yaml";
+        const Checked rYaml = check_file(reqYaml);
+        CHECK(!rYaml.config.has_value());
+        CHECK_EQ(check_exit_code(rYaml), 3);
+        CHECK(has_finding(rYaml, Severity::Error, "format-version"));
+
+        RunRequest reqJson;
+        reqJson.host.config = "legacy_v2.json";
+        const Checked rJson = check_file(reqJson);
+        CHECK(rJson.config.has_value());
+        CHECK(rJson.passed());
     }
 }

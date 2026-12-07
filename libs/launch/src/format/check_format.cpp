@@ -381,8 +381,13 @@ std::string detail::findings_text(const std::string& file, const std::vector<con
     for (const auto& finding : findings)
     {
         const std::string caller = config::format_call_site_inline(finding.call_stack);
+        const std::string where =
+            finding.line > 0
+                ? ":" + std::to_string(finding.line) +
+                      (finding.column > 0 ? ":" + std::to_string(finding.column) : std::string{})
+                : std::string{};
         out += std::string(severity_name(finding.severity)) + ": " + (finding.file.empty() ? file : finding.file) +
-               (finding.line > 0 ? ":" + std::to_string(finding.line) : std::string{}) + ": " + finding.message +
+               where + ": " + finding.message +
                (finding.code.empty() ? std::string{} : " [" + finding.code + "]") +
                (caller.empty() ? std::string{} : " (" + caller + ")") + "\n";
         if (!finding.detail.empty())
@@ -461,6 +466,14 @@ void detail::write_finding_members(vehicle_sil::json::JsonWriter& w, const std::
     else
     {
         w.null("line");
+    }
+    if (finding.column > 0)
+    {
+        w.integer("column", static_cast<std::int64_t>(finding.column));
+    }
+    if (!finding.path.empty())
+    {
+        w.string("path", finding.path);
     }
     optional_text("participant", finding.participant);
     optional_text("network", finding.network);
@@ -553,6 +566,38 @@ void detail::write_param_scalar(vehicle_sil::json::JsonWriter& w, std::string_vi
     }
 }
 
+void detail::write_param_scalar(vehicle_sil::json::JsonWriter& w, std::string_view key, const config::ParamValue& param)
+{
+    switch (param.kind)
+    {
+    case config::ParamValueKind::Unresolved:
+        write_param_scalar(w, key, param.text, param.quoted);
+        return;
+    case config::ParamValueKind::Null:
+        w.null(key);
+        return;
+    case config::ParamValueKind::Bool:
+        w.boolean(key, param.bool_value);
+        return;
+    case config::ParamValueKind::Int:
+        if (param.int_is_unsigned)
+        {
+            w.unsigned_integer(key, param.uint_value);
+        }
+        else
+        {
+            w.integer(key, param.int_value);
+        }
+        return;
+    case config::ParamValueKind::Real:
+        w.real(key, param.real_value);
+        return;
+    case config::ParamValueKind::String:
+        w.string(key, param.text);
+        return;
+    }
+}
+
 void detail::write_params_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const std::vector<config::ParamValue>& params)
 {
     w.begin_array(key);
@@ -560,7 +605,7 @@ void detail::write_params_json(vehicle_sil::json::JsonWriter& w, std::string_vie
     {
         w.begin_object();
         w.string("name", param.name);
-        write_param_scalar(w, "value", param.text, param.quoted);
+        write_param_scalar(w, "value", param);
         w.string("from", config::param_source_name(param.source));
         w.end_object();
     }

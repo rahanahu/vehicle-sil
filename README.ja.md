@@ -46,7 +46,7 @@ ECU は 1 つずつ別の実行ファイルです。何人かが別々に作っ�
 例は 2 つの ECU です。エンジンの ECU は、スロットルの値に合わせて回転数を変え、J1939 で送ります。表示の ECU は、それを受信して表示します。次の設定ファイルで、2 つを 1 つのシミュレーションにまとめます（[examples/ecu_main/simulation.yaml](examples/ecu_main/simulation.yaml)。コメントは省いています）。`participants` の 1 項目が、1 つの ECU の実行ファイルに対応します。
 
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 networks:
   - name: J1939_CAN
     kind: can

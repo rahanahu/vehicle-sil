@@ -123,7 +123,7 @@ passed: 0 errors, 0 warnings, 0 notes
 #   vehicle_sil_launch check simulation.yaml
 #   vehicle_sil_launch run simulation.yaml [--scenario scenarios/throttle_step.yaml]
 # The paths in command are relative to this file's directory.
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN

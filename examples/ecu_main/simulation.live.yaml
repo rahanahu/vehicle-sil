@@ -6,7 +6,7 @@
 #   vehicle-sil-gui simulation.live.yaml           # the browser GUI: start and stop on the screen
 # From the repository, scripts/run-gui.py starts the GUI with this file.
 # simulation.yaml is the one for scenarios and tests: as fast as possible, use --stop-at-ms 1000 to run for one virtual second.
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN

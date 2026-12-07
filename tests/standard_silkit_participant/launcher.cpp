@@ -164,7 +164,7 @@ fs::path write_pair_config(const Options& o, const fs::path& dir, const std::str
     const fs::path std_sum = dir / "std_peer.summary.json";
 
     std::ostringstream yaml;
-    yaml << "vehicle_sil_simulation: 2\n"
+    yaml << "vehicle_sil_simulation: 3\n"
          << "time_step_ms: 5\n"
          << "networks:\n"
          << "  - name: TEST_CAN\n"

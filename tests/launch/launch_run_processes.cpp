@@ -142,7 +142,7 @@ void docs(const Options& o)
 
 void check(const Options& o)
 {
-    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 2\n"
+    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 3\n"
                                          "networks: []\n"
                                          "participants:\n"
                                          "  - name: Logger\n"
@@ -157,7 +157,7 @@ void check(const Options& o)
                 "participant  step  networks\n"
                 "Logger       -     not checked (describe: false)\n"
                 "\n"
-                "error: sim.yaml:7: participant 'Logger': unknown key 'requried': did you mean 'required'? (the keys "
+                "error: sim.yaml:7:5: participant 'Logger': unknown key 'requried': did you mean 'required'? (the keys "
                 "here: name, command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes) [unknown-key]\n"
                 "note: sim.yaml:4: participant 'Logger': not checked (describe: false): vehicle_sil_launch cannot "
                 "compare its name, step and networks with this file [not-checked]\n"
@@ -178,7 +178,7 @@ const std::string kTwoEcusTable = "participant  step   networks\n";
 void crash(const Options& o)
 {
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -215,7 +215,7 @@ void crash(const Options& o)
 void step(const Options& o)
 {
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -245,7 +245,7 @@ void step(const Options& o)
 
 void optional(const Options& o)
 {
-    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 2\n"
+    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 3\n"
                                          "# run-option --stop-at-ms 1000\n"
                                          "networks: []\n"
                                          "participants:\n"
@@ -284,7 +284,7 @@ void not_joined(const Options& o)
         throw Skip("no console to send Ctrl+Break through (the participants are ended at once)");
     }
     // 1.5 s for Engine to join is ample; Ghost never joins.
-    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 2\n"
+    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 3\n"
                                          "# run-option --stop-at-ms 1000\n"
                                          "# run-option --participant-start-timeout-ms 1500\n"
                                          "networks: []\n"
@@ -334,7 +334,7 @@ void quitter(const Options& o)
     // join the simulation, so no wait inside SIL Kit can keep the request from reaching it (under the thread
     // sanitizer a signal is held back while a thread sleeps in such a wait); that ecu_main ends at once on a
     // stop request before the start is checked by not_joined.
-    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 2\n"
+    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 3\n"
                                          "# run-option --stop-at-ms 1000\n"
                                          "# run-option --participant-start-timeout-ms 600000\n"
                                          "networks: []\n"
@@ -393,7 +393,7 @@ void hang(const Options& o)
     // second period ends (else it is killed too): scaled, as that takes longer on a slow machine.
     const std::string stop_ms = std::to_string(scaled_timeout(300ms).count());
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "# run-option --participant-stop-timeout-ms " + stop_ms + "\n"
                                       "networks: []\n"
@@ -430,7 +430,7 @@ void hang(const Options& o)
 void grandchild(const Options& o)
 {
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -467,7 +467,7 @@ void path(const Options& o)
 {
     // A bare name runs from PATH (here: only the helper's directory); the participants run in the
     // directory of the configuration file.
-    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 2\n"
+    const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 3\n"
                                          "# run-option --stop-at-ms 1000\n"
                                          "networks: []\n"
                                          "participants:\n"
@@ -499,7 +499,7 @@ void path(const Options& o)
     const std::string err = lf(run.standard_error);
     // check runs --describe in the directory of the configuration file too: the helper writes a
     // description from a file there (a relative path).
-    write_file(dir / "check.yaml", "vehicle_sil_simulation: 2\n"
+    write_file(dir / "check.yaml", "vehicle_sil_simulation: 3\n"
                                    "networks: []\n"
                                    "participants:\n"
                                    "  - name: Described\n"
@@ -527,7 +527,7 @@ void interrupt(const Options& o)
 #endif
     // No stop_at_ms: the simulation runs until it is interrupted.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "networks: []\n"
                                       "participants:\n"
                                       "  - name: Engine\n"
@@ -572,7 +572,7 @@ void interrupt_twice(const Options& o)
     // Deaf does not end after the simulation and ignores the stop request; stop_timeout_ms would
     // wait 10 minutes twice. A second interrupt ends the waiting.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --participant-stop-timeout-ms 600000\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -635,7 +635,7 @@ void ended_early(const Options& o)
     }
     // stop_at_ms is far away; Engine stops the simulation (a stop request makes ecu_main stop it).
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000000000000\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -676,7 +676,7 @@ void interrupt_ending(const Options& o)
 #endif
     // Stuck does not end after the simulation; the launcher would wait 10 minutes for it.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "# run-option --participant-stop-timeout-ms 600000\n"
                                       "networks: []\n"
@@ -738,7 +738,7 @@ void timeout(const Options& o)
     // Hang never returns from its step at 200 ms: virtual time stops for everyone, and only the
     // wall-clock limit ends the run.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "# run-option --participant-stop-timeout-ms 300\n"
                                       "networks: []\n"
@@ -775,7 +775,7 @@ void no_console(const Options& o)
     // The launcher without a console (as from a service): it cannot send Ctrl+Break, so it ends a
     // participant that does not end at once, and says so.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "# run-option --participant-stop-timeout-ms 300\n"
                                       "networks: []\n"
@@ -815,7 +815,7 @@ void no_console(const Options& o)
 void killed(const Options& o)
 {
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "networks: []\n"
                                       "participants:\n"
                                       "  - name: Engine\n"
@@ -879,7 +879,7 @@ void sigkill_socket_cleanup(const Options& o)
     } isolated{fs::path(tmpl)};
 
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "networks: []\n"
                                       "participants:\n"
                                       "  - name: Engine\n"
@@ -970,7 +970,7 @@ void control(const Options& o)
         // Engine and Brake offer variables; Tool declares none (it has ecu.connected); Quiet has some and does not offer them
         // (--no-control, which its --describe says too).
         const fs::path dir = scenario_dir(o,
-                                          "vehicle_sil_simulation: 2\n"
+                                          "vehicle_sil_simulation: 3\n"
                                           "# run-option --stop-at-ms 200\n"
                                           "networks: []\n"
                                           "participants:\n"
@@ -1026,7 +1026,7 @@ void control(const Options& o)
         // --no-control behind the launcher's back): the start waits for its hello in vain, and
         // says so.
         const fs::path dir = scenario_dir(o,
-                                          "vehicle_sil_simulation: 2\n"
+                                          "vehicle_sil_simulation: 3\n"
                                           "# run-option --stop-at-ms 200\n"
                                           "networks: []\n"
                                           "participants:\n"
@@ -1052,7 +1052,7 @@ void disabled(const Options& o)
     // Ghost's executable does not exist, and it is required: started or waited for, it would fail
     // the run.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 300\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -1147,7 +1147,7 @@ void disabled(const Options& o)
 
     // A run that fails with a disabled participant: it stays not started, with no finding.
     const fs::path failing = scenario_dir(o,
-                                          "vehicle_sil_simulation: 2\n"
+                                          "vehicle_sil_simulation: 3\n"
                                           "# run-option --stop-at-ms 1000\n"
                                           "networks: []\n"
                                           "participants:\n"

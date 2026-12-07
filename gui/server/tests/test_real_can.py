@@ -45,7 +45,7 @@ def test_real_live_can_stream_observes_unmodified_standard_silkit_participant(tm
     configs = tmp_path / "configs"
     configs.mkdir()
     (configs / "standard_peer_can.yaml").write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "time_step_ms: 5\n"
         "networks:\n"
         "  - name: J1939_CAN\n"
@@ -461,7 +461,7 @@ def test_real_5000_frame_latest_parity_and_ring_vs_ws_eviction_distinction(tmp_p
     configs = tmp_path / "configs"
     configs.mkdir()
     (configs / "burst_5000.yaml").write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "time_step_ms: 5\n"
         "networks:\n"
         "  - name: CAN1\n"
@@ -475,7 +475,7 @@ def test_real_5000_frame_latest_parity_and_ring_vs_ws_eviction_distinction(tmp_p
         encoding="utf-8",
     )
     (configs / "burst_evict.yaml").write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "time_step_ms: 5\n"
         "networks:\n"
         "  - name: CAN1\n"
@@ -1024,7 +1024,7 @@ def test_real_j1939_tp_live_to_saved_replay_parity(tmp_path: Path) -> None:
     configs = tmp_path / "configs"
     configs.mkdir()
     (configs / "j1939_tp_demo.yaml").write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "time_step_ms: 5\n"
         "networks:\n"
         "  - name: CAN1\n"

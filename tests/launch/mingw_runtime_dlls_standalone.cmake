@@ -79,7 +79,7 @@ message(STATUS "launch.mingw_runtime_dlls_standalone: DLLs beside ${_ecu_name}: 
 # SEM_NOOPENFILEERRORBOX, so any unexpected missing transitive DLL fails non-interactively
 # instead of opening a Windows error dialog on desktop machines.
 file(WRITE "${WORK}/ok.yaml"
-  "vehicle_sil_simulation: 2\n"
+  "vehicle_sil_simulation: 3\n"
   "networks:\n"
   "  - name: J1939_CAN\n"
   "    kind: can\n"
@@ -127,7 +127,7 @@ file(COPY_FILE "${_ecu}" "${_bare_dir}/${_ecu_name}")
 file(COPY_FILE "${_ecu_dir}/${SILKIT_DLL}" "${_bare_dir}/${SILKIT_DLL}")
 cmake_path(SET _bare_ecu NORMALIZE "${_bare_dir}/${_ecu_name}")
 file(WRITE "${WORK}/missing.yaml"
-  "vehicle_sil_simulation: 2\n"
+  "vehicle_sil_simulation: 3\n"
   "networks:\n"
   "  - name: J1939_CAN\n"
   "    kind: can\n"

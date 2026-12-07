@@ -3,7 +3,7 @@
 # (StandardPeer, 25 ms step) sharing one CAN network under vehicle_sil_launch.
 # Explicit time_step_ms (gcd(10, 25) = 5) aligns both step grids and avoids the 1 ms fallback
 # used when a describe: false participant is present.
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 time_step_ms: 5
 networks:

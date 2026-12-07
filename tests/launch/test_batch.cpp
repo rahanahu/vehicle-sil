@@ -71,7 +71,7 @@ std::string results(const TestReport& report)
 }
 
 /// Two variants of a participant whose executable is missing: every check fails, nothing starts.
-const char* const kConfig = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+const char* const kConfig = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                             "  - name: Engine\n    command: [missing/engine]\n"
                             "variants:\n  small: {}\n  medium: { params: { depth: 4 } }\n";
 const char* const kPlain = "vehicle_sil_scenario: 1\nparams: { fill: 1 }\nsteps:\n  - set: { Engine.level: \"${fill}\" }\n";
@@ -229,7 +229,7 @@ TEST_CASE(a_test_that_cannot_begin_runs_nothing)
 
     // A participant that someone starts by hand: every run would wait for a person. Refused
     // before the first run, with what to do; left out with --disable, the test runs.
-    write(dir / "manual.yaml", "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    write(dir / "manual.yaml", "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                "  - name: Engine\n    command: [missing/engine]\n"
                                "  - name: Hil\n    command: [missing/hil]\n    manual: true\n"
                                "  - name: Off\n    command: [missing/off]\n    manual: true\n    enabled: false\n");
@@ -258,7 +258,7 @@ TEST_CASE(a_test_that_cannot_begin_runs_nothing)
           enabled.findings[0].message.rfind("participant 'Off' is manual (manual: true in the file): ", 0) == 0);
     options.request.intent.disable.clear();
     options.request.intent.enable.clear();
-    write(dir / "manual-variants.yaml", "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    write(dir / "manual-variants.yaml", "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                         "  - name: Hil\n    command: [missing/hil]\n    manual: true\n"
                                         "variants:\n  small: {}\n  medium: { participants: { Hil: { enabled: false } } }\n"
                                         "  large: {}\n");
@@ -320,7 +320,7 @@ TEST_CASE(a_test_runs_every_variant_with_every_scenario_in_order)
 }
 
 /// A participant with role: bridge (describe: false; its executable is missing, so nothing starts).
-const char* const kBridged = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+const char* const kBridged = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                              "  - name: Gateway\n    command: [missing/gateway]\n    role: bridge\n    describe: false\n";
 
 std::string codes_of(const CheckReport& check, std::string_view prefix)
@@ -574,7 +574,7 @@ TEST_CASE(test_file_and_run_alone_preserve_external_registry_and_all_options)
     const auto dir = fresh_dir("batch-run-alone-audit");
     std::filesystem::create_directories(dir / "scn");
     const std::string cfg =
-        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
         "  - name: Engine\n    command: [missing/engine]\n"
         "  - name: Dash\n    command: [missing/dash]\n"
         "  - name: Aux\n    command: [missing/aux]\n    enabled: false\n"
@@ -1003,7 +1003,7 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
 
     // 6. Bug A-1: failure_reason() includes template file even when first->line == 0 (empty template).
     write(dir / "sim_ok_exec.yaml",
-          std::string("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+          std::string("vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                       "  - name: Engine\n    command: [\"") +
               VEHICLE_SIL_PROCESS_HELPER +
               "\"]\n    describe: false\n"
@@ -1154,7 +1154,7 @@ TEST_CASE(batch_template_forwarded_params_and_only_intersection_with_case_filter
 
     // 3. Batch failure_reason() surfaces caller location on 1-line output for template-originated check failures.
     write(dir / "sim_ok_exec.yaml",
-          std::string("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+          std::string("vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                       "  - name: Engine\n    command: [\"") +
               VEHICLE_SIL_PROCESS_HELPER +
               "\"]\n    describe: false\n"
@@ -1377,7 +1377,7 @@ TEST_CASE(batch_failure_reason_uses_structured_call_stack_with_paren_filename)
     const auto dir = fresh_dir("batch-paren-callstack");
     std::filesystem::create_directories(dir / "templates");
     write(dir / "sim.yaml",
-          std::string("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+          std::string("vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                       "  - name: Engine\n    command: [\"") +
               VEHICLE_SIL_PROCESS_HELPER +
               "\"]\n    describe: false\n"
@@ -1573,7 +1573,7 @@ TEST_CASE(test_file_exits_4_without_scenario_table_when_config_check_fails)
     write(dir / "sim.yaml", kConfig);
     write(dir / "scn.yaml", kPlain);
     write(dir / "tpl.yaml", "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Engine.level: 1 }\n");
-    write(dir / "broken.yaml", "vehicle_sil_simulation: 2\nnetworks: []\n");
+    write(dir / "broken.yaml", "vehicle_sil_simulation: 3\nnetworks: []\n");
 
     // Scenario passed first as <config> (even with sim.yaml passed as scenario): usage error (exit 4),
     // dedicated first finding, no runs, no scenario table, no inverted run_alone command.

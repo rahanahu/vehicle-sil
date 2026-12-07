@@ -381,7 +381,7 @@ def test_a_saved_scenario_with_names_beyond_ascii_passes_the_real_check(tmp_path
     engine, dashboard = (p.as_posix() for p in executables(EXAMPLES))
     name = "Mot\u00f6r\u00b0\u00b5\u00e9\u4e00"
     (tmp_path / "sim.yaml").write_text(
-        f"vehicle_sil_simulation: 2\n{NETWORKS}participants:\n"
+        f"vehicle_sil_simulation: 3\n{NETWORKS}participants:\n"
         f"  - name: {name}\n    command: ['{engine}']\n    step_ms: 10\n"
         f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n", encoding="utf-8")
     text, steps, _ = scenario_yaml([(0, 1, name, "engine.throttle", 10.0), (20, 2, name, "ecu.connected", True)],
@@ -442,7 +442,7 @@ def test_real_launcher_gets_time_to_finish_participant_shutdown(tmp_path: Path, 
         f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
         "while True: time.sleep(0.1)\n", encoding="utf-8")
     (tmp_path / "sim.yaml").write_text(
-        f"vehicle_sil_simulation: 2\n{NETWORKS}participants:\n"
+        f"vehicle_sil_simulation: 3\n{NETWORKS}participants:\n"
         f"  - name: Engine\n    command: [{json.dumps(str(engine))}]\n"
         f"  - name: Logger\n    command: [{json.dumps(sys.executable)}, {json.dumps(str(helper))}]\n"
         "    describe: false\n    required: false\n", encoding="utf-8")
@@ -507,19 +507,19 @@ def test_real_single_check_describes_once_per_start_and_recovers_after_failed_ch
     cfg.mkdir()
     eng_w, dash_w = (p.as_posix() for p in wrappers)
     (cfg / "a.yaml").write_text(
-        f"vehicle_sil_simulation: 2\n{NETWORKS}participants:\n"
+        f"vehicle_sil_simulation: 3\n{NETWORKS}participants:\n"
         f"  - name: Engine\n    command: [{json.dumps(eng_w)}]\n    step_ms: 10\n"
         f"  - name: Dashboard\n    command: [{json.dumps(dash_w)}]\n    step_ms: 5\n",
         encoding="utf-8",
     )
     (cfg / "b.yaml").write_text(
-        f"vehicle_sil_simulation: 2\n{NETWORKS}participants:\n"
+        f"vehicle_sil_simulation: 3\n{NETWORKS}participants:\n"
         f"  - name: Engine\n    command: [{json.dumps(eng_w)}]\n    step_ms: 10\n"
         f"  - name: Dashboard\n    command: [{json.dumps(dash_w)}]\n    step_ms: 5\n",
         encoding="utf-8",
     )
     (cfg / "bad.yaml").write_text(
-        f"vehicle_sil_simulation: 2\n{NETWORKS}participants:\n"
+        f"vehicle_sil_simulation: 3\n{NETWORKS}participants:\n"
         f"  - name: Engine\n    command: [{json.dumps(eng_w)}]\n    step_ms: 20\n"
         f"  - name: Dashboard\n    command: [{json.dumps(dash_w)}]\n    step_ms: 5\n",
         encoding="utf-8",
@@ -691,7 +691,7 @@ def test_real_recording_roundtrip_with_yaml_reserved_enum_names(tmp_path: Path) 
 
     (tmp_path / "Body.behaviour").write_text("scenario-variables\n", encoding="utf-8")
     (tmp_path / "sim.yaml").write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks: []\n"
         "participants:\n"
         "  - name: Body\n"
@@ -1042,7 +1042,7 @@ def test_real_gui_manual_external_participant_without_local_executable(tmp_path:
     configs.mkdir(parents=True, exist_ok=True)
 
     (configs / "external_omit.yaml").write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "registry_uri: silkit://127.0.0.1:0\n"
         "time_step_ms: 10\n"
         "networks:\n"
@@ -1058,7 +1058,7 @@ def test_real_gui_manual_external_participant_without_local_executable(tmp_path:
         encoding="utf-8",
     )
     (configs / "external_remote_cmd.yaml").write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "registry_uri: silkit://127.0.0.1:0\n"
         "time_step_ms: 10\n"
         "networks:\n"
@@ -1075,7 +1075,7 @@ def test_real_gui_manual_external_participant_without_local_executable(tmp_path:
         encoding="utf-8",
     )
     (configs / "missing_local.yaml").write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks:\n"
         "  - name: J1939_CAN\n"
         "    kind: can\n"

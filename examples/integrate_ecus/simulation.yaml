@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=../../schema/simulation.schema.json
 # Two ECUs received from their authors, in one simulation (the guide docs/howto/integrate-ecus.md).
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN

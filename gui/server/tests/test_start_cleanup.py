@@ -18,7 +18,7 @@ from vehicle_sil_gui import config_service as config_service_mod, control
 def _config_with_scenario(tmp_path: Path) -> Path:
     root = tmp_path / "root"
     (root / "scenarios").mkdir(parents=True)
-    (root / "simple.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+    (root / "simple.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
     (root / "scenarios" / "smoke.yaml").write_text(
         "vehicle_sil_scenario: 1\nname: smoke\nsteps: []\n",
         encoding="utf-8",

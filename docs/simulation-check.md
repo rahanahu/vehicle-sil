@@ -123,15 +123,19 @@ Each rule has a fixed name (the code; `code` in JSON) that the output shows. A s
 
 | Code | Severity | Meaning | Fix |
 |---|---|---|---|
-| `syntax` | Error (unreadable) | A YAML or JSON syntax error. | Fix the syntax at the place given in the attached text. |
-| `not-a-configuration` | Error (unreadable) | The file is empty or is not a mapping. | Write a mapping with `vehicle_sil_simulation: 2`, `networks` and `participants`. |
+| `yaml-syntax` / `syntax` | Error (unreadable) | A YAML or JSON syntax error, unsupported YAML syntax (anchors/aliases/merge keys/tags, multiple documents, raw tabs, disallowed escapes), or malformed input. | Fix the syntax at the line and column given in the finding. |
+| `yaml-version` | Error (unreadable) | Unsupported `%YAML` directive (such as `%YAML 1.1`) or malformed directive header. | Remove the directive or use `%YAML 1.2` followed by `---`. |
+| `yaml-number-spelling` | Error | Ambiguous or disallowed numeric spelling (leading-zero decimal, octal `0o`, binary `0b`, underscore separators, uppercase/signed hex, `.nan`/`.inf`). | Write a standard decimal number, lowercase `0x` hex integer, or quote it if intended as text. |
+| `yaml-number-range` | Error | An integer or floating-point literal overflows or underflows its numeric representation. | Write a finite number within the supported 64-bit integer or double range. |
+| `yaml-duplicate-key` / `duplicate-key` | Error | The same key appears twice in a mapping (after decoding quotes and escapes). | Delete one of the duplicate entries. |
+| `yaml-type` | Error | A non-string mapping key or contract type mismatch. | Quote the key as a string or write a value of the expected YAML 1.2 Core type. |
+| `yaml-limit` | Error (unreadable) | The input exceeds parser safety limits (size, nesting depth, node count, or scalar length). | Reduce the size or nesting depth of the file. |
+| `not-a-configuration` | Error (unreadable) | The file is empty or is not a mapping. | Write a mapping with `vehicle_sil_simulation: 3`, `networks` and `participants`. |
 | `encoding` | Error (unreadable) | The file is not UTF-8 (UTF-16, or it contains NUL). | Save the file as UTF-8. |
-| `unsupported-yaml` | Error (unreadable for anchors and aliases) | The file has anchors and aliases, or a second document (`---`). | Write the values out in full, and delete the second and later documents or move them to other files. |
-| `format-version` | Error (unreadable for an unknown version) | `vehicle_sil_simulation` is not a supported format version. | Write `vehicle_sil_simulation: 2`, or use a vehicle-sil that can read the format of that file. |
+| `format-version` | Error (unreadable for an unknown version) | `vehicle_sil_simulation` is not a supported format version. | Write `vehicle_sil_simulation: 3` (migrate older YAML files with `python3 tools/yaml_migrate_check.py <file>`), or use a vehicle-sil that can read the format of that file. |
 | `file` | Error (unreadable) | The file does not exist, is a directory, is not a regular file, is too large or cannot be opened. With `--text-from-stdin`: the text on stdin is larger than 16 MiB, or stdin cannot be read. | Check the path and the file. |
 | `missing-key` | Error | A required key is missing. | Add the key named in the finding message. |
 | `unknown-key` | Error | There is an unknown key. | Correct the key name (the finding message gives a close name and the list of valid keys). |
-| `duplicate-key` | Error | The same key appears twice. | Delete one of them. |
 | `value` | Error | A value of the wrong type or out of range, an invalid name or a placeholder in the executable path. | Correct the value as the finding message says. |
 | `stop-not-on-step` | Error | The requested stop time falls between fixed controller steps. | Use a stop time on the step grid or omit the fixed step. |
 | `duplicate-name` | Error | A participant name or a network name appears twice. | Delete one of them, or rename it. |
@@ -375,7 +379,7 @@ An example with errors: it runs two instances of the same ECU, and has a wrong s
 
 <!-- two-engines.yaml -->
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN
@@ -408,7 +412,7 @@ Body_LIN   lin   -
 
 error: two-engines.yaml:4: network 'J1939_CAN': Engine and Engine2 have the same J1939 NAME 0x00000000FE000001, and they ask for the same address 0x00 (0), which none of them keeps (an equal NAME loses the address claim): each node needs its own NAME; to do it in this file, write under participant 'Engine2': j1939_nodes: [{ network: J1939_CAN, address: 0x01, identity_number: 2 }] [name-conflict]
 error: two-engines.yaml:11: participant 'Engine': step_ms is 20, but the executable's step is 10 ms: write step_ms: 10, or remove step_ms [step-mismatch]
-error: two-engines.yaml:16: participant 'Dashboard': unknown key 'requried': did you mean 'required'? (the keys here: name, command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes) [unknown-key]
+error: two-engines.yaml:16:5: participant 'Dashboard': unknown key 'requried': did you mean 'required'? (the keys here: name, command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes) [unknown-key]
 warning: two-engines.yaml:6: network 'Body_LIN': no participant uses it: remove it, or check the network names in the ECUs [unused-network]
 
 failed: 3 errors, 1 warning, 0 notes
@@ -560,7 +564,7 @@ Keys of each element of `networks[]` and `findings[]`:
 
 <!-- engine-alone.yaml -->
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 networks:
   - name: J1939_CAN
     kind: can
@@ -747,7 +751,7 @@ participants:
       "detail": null
     }
   ],
-  "file_sha256": "c34efb597077f856df9a19f08690c2fdc28c9e482d85f7a4c550f925393c5e27",
+  "file_sha256": "c7a47e38b9223f8f1b843a5e867b14a11f98d9ec1a3eb93a514b499961f128fa",
   "hot_eligibility": {
     "eligible": true,
     "reason": null,

@@ -27,7 +27,7 @@ def _simple_root(tmp_path: Path) -> Path:
     root = tmp_path / "root"
     root.mkdir()
     (root / "simple.yaml").write_text(
-        "vehicle_sil_simulation: 2\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+        "vehicle_sil_simulation: 3\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
         encoding="utf-8",
     )
     return root
@@ -137,7 +137,7 @@ def test_config_service_operates_independently_and_invokes_save_hook(tmp_path: P
         assert [f["path"] for f in listed["files"]] == ["simple.yaml"]
 
         got = await svc.get_config("simple.yaml")
-        assert got["file"] == "simple.yaml" and "vehicle_sil_simulation: 2" in got["text"]
+        assert got["file"] == "simple.yaml" and "vehicle_sil_simulation: 3" in got["text"]
 
         checked = await svc.check({"file": "simple.yaml"})
         assert checked["exit_code"] == 0 and checked["check"]["result"] == "passed"
@@ -629,7 +629,7 @@ def test_case_validation_and_root_relative_session_intent(tmp_path: Path) -> Non
     (sub / "scenarios").mkdir(parents=True)
     cfg = sub / "simple.yaml"
     cfg.write_text(
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks:\n"
         "  - name: CAN1\n"
         "    connect:\n"
@@ -788,7 +788,7 @@ def test_config_inspection_reuse_and_fallbacks(tmp_path: Path, monkeypatch: pyte
     alt.write_text(cfg.read_text(encoding="utf-8"), encoding="utf-8")
     cold = root / "cold.yaml"
     cold.write_text(
-        "vehicle_sil_simulation: 2\nregistry_uri: silkit://127.0.0.1:8500\n"
+        "vehicle_sil_simulation: 3\nregistry_uri: silkit://127.0.0.1:8500\n"
         "participants:\n  - name: Engine\n    command: [echo, ok]\n",
         encoding="utf-8",
     )

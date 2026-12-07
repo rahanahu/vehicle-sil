@@ -56,11 +56,11 @@ Use `res.variables(participant="Engine", writable=True)` to list only writable E
 
 ## 3. Author configuration and scenario YAML
 
-### Minimal simulation configuration (`vehicle_sil_simulation: 2`)
+### Minimal simulation configuration (`vehicle_sil_simulation: 3`)
 
 ```yaml
 # yaml-language-server: $schema=schema/simulation.schema.json
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 networks:
   - name: J1939_CAN
     kind: can

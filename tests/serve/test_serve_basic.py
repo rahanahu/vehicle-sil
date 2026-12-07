@@ -219,7 +219,7 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
             st = exe_path.stat()
             swap_cfg = ss.write(
                 "swap.yaml",
-                "vehicle_sil_simulation: 2\nnetworks:\n  - name: BUS\n    kind: can\nparticipants:\n"
+                "vehicle_sil_simulation: 3\nnetworks:\n  - name: BUS\n    kind: can\nparticipants:\n"
                 "  - name: T1\n    command: [\"./ecu_bin.sh\"]\n    step_ms: 10\n",
             )
             fx.set_behaviour(ss, "T1", fx.NORMAL)

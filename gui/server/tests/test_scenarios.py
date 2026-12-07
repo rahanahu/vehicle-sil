@@ -55,7 +55,7 @@ def test_listing_gives_the_name_the_scenario_file_gives_itself(tmp_path: Path) -
 def test_only_the_files_in_scenarios_next_to_the_configuration_are_listed_and_taken(tmp_path: Path) -> None:
     root = tmp_path / "root"
     (root / "bench" / "scenarios" / "deeper").mkdir(parents=True)
-    (root / "bench" / "sim.yaml").write_text("vehicle_sil_simulation: 2\n")
+    (root / "bench" / "sim.yaml").write_text("vehicle_sil_simulation: 3\n")
     scenarios = root / "bench" / "scenarios"
     for name in ("a.yaml", "b.yml", ".hidden.yaml", "notes.txt", "deeper/c.yaml", "x" * 250 + ".yaml"):
         (scenarios / name).write_text("vehicle_sil_scenario: 1\n")
@@ -96,7 +96,7 @@ def test_only_the_files_in_scenarios_next_to_the_configuration_are_listed_and_ta
         # A directory above scenarios that is a link inside the root: not read either
         (root / "other" / "scenarios").mkdir(parents=True)
         (root / "other" / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 1\n")
-        (root / "other" / "sim.yaml").write_text("vehicle_sil_simulation: 2\n")
+        (root / "other" / "sim.yaml").write_text("vehicle_sil_simulation: 3\n")
         os.symlink(root / "other", root / "linked")
         linked = cfg.resolve("linked/sim.yaml")  # a configuration may be reached through a link in the root
         assert list_scenarios(cfg, linked)[1:] == (False, [], False)
@@ -119,7 +119,7 @@ def test_resolve_scenario_and_list_without_titles_skip_reading_scenario_files(
 
     root = tmp_path / "root"
     (root / "bench" / "scenarios").mkdir(parents=True)
-    (root / "bench" / "sim.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+    (root / "bench" / "sim.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
     (root / "bench" / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 1\nname: alpha\n", encoding="utf-8")
     (root / "bench" / "scenarios" / "b.yaml").write_text("vehicle_sil_scenario: 1\nname: beta\n", encoding="utf-8")
     cfg = ConfigRoot(root)
@@ -593,7 +593,7 @@ def test_templates_subdir_is_excluded_and_multicase_returns_clean_error(tmp_path
     (such as a multi-case scenario selected without CLI --case or a direct template file) return clean errors."""
     root = tmp_path / "root"
     (root / "scenarios" / "templates").mkdir(parents=True)
-    (root / "simulation.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+    (root / "simulation.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
     (root / "scenarios" / "templates" / "shared.yaml").write_text(
         "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Engine.engine.throttle: 10 }\n", encoding="utf-8")
     (root / "scenarios" / "direct_template.yaml").write_text(

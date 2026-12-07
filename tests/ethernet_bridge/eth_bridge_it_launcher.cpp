@@ -811,7 +811,7 @@ int run_launcher(const Options& options)
     const fs::path scenario = options.workDir / "answers.yaml";
     {
         std::ofstream out(config, std::ios::binary);
-        out << "vehicle_sil_simulation: 2\n"
+        out << "vehicle_sil_simulation: 3\n"
                "registry_uri: silkit://127.0.0.1:0\n"
                "networks:\n"
                "  - name: ETH_EXT\n"

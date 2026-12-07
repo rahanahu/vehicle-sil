@@ -63,7 +63,7 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 # The two ECUs of this directory in one simulation. CMake copies this file next to the executables
 # (build/<preset>/examples/ecu_main/); there, vehicle_sil_launch check simulation.yaml checks it and
 # vehicle_sil_launch run simulation.yaml runs it.
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN
@@ -83,7 +83,7 @@ participants:
 
 | キー | 必須 | 値 | 書かないとき |
 |---|---|---|---|
-| `vehicle_sil_simulation` | はい | 形式のバージョン（今は `1`） | |
+| `vehicle_sil_simulation` | はい | 形式のバージョン（今は `3`、YAML 1.2 Core。`.json` では旧 JSON 形式 `2` も引き続き受理） | |
 | `registry_uri` | | `run` が registry を立てる場所（`silkit://<host>:<port>`、ポートは 0 以上 65535 以下。0 は空いているポート） | 127.0.0.1 の空いているポート |
 | `time_step_ms` | | controller のタイムステップ（ミリ秒の仮想時間、1 以上 10^12 以下の整数） | 自動決定 |
 | `networks` | はい | ネットワークの配列（空でもかまいません） | |
@@ -143,7 +143,7 @@ participants:
 
 **`time_step_ms`** は、コントローラーの仮想時間の刻みです。省略すると、ランチャーが稼働する ECU の周期、10 ms、Run の停止時刻（指定時）の最大公約数から求めます。固定値を使う場合は、Run の停止時刻がその倍数でなければ `check` と `run` が `stop-not-on-step` を報告します。
 
-形式 1 から移行する場合は、`vehicle_sil_simulation: 2` に変更し、`stop_at_ms` と `speed` を Run の引数か要求ファイルに、`late_tolerance_ms` を要求ファイルに移します。`start_timeout_ms` と `stop_timeout_ms` はホストの起動引数 `--participant-start-timeout-ms`、`--participant-stop-timeout-ms` に移します。
+形式 1 または 2 から移行する場合は、`python3 tools/yaml_migrate_check.py <file>` で確認し、`vehicle_sil_simulation: 3`（YAML 1.2 Core）に変更します。形式 1 から移行する場合はあわせて `stop_at_ms` と `speed` を Run の引数か要求ファイルに、`late_tolerance_ms` を要求ファイルに移し、`start_timeout_ms` と `stop_timeout_ms` をホストの起動引数 `--participant-start-timeout-ms`、`--participant-stop-timeout-ms` に移します。
 
 **`participants[].name`**: 空でなく、1 行で（制御文字なし）、`-` で始まらず、`.` を含まない名前にします（シナリオやツールは `<participant>.<variable>` を最初の `.` で分けるため、代わりに `_` や `-` を使います）。`SimulationController`（vehicle-sil の controller の participant 名）は使えません。照合では、ecu_main の実行ファイルに `--name` で渡します。
 
@@ -754,7 +754,7 @@ participants:
 | `function_instance` | | NAME の function instance の欄。0..31 |
 | `ecu_instance` | | NAME の ECU instance の欄。0..7 |
 
-- 数は引用符なしで、YAML 1.2 の整数の書き方で書きます。10 進（`010` は 10）か、小文字の `0x` を付けた 16 進（`0x01`）です（YAML は `0X01` を文字列として読みます。`1_0` と `0b11` も同じです）。範囲の外はエラー `value` です。欄の幅に切り詰めることはしません。
+- 数は引用符なしで、YAML 1.2 Core の整数表記で書きます。先頭ゼロなしの 10 進（`10`、`0`）か、小文字の `0x` を付けた 16 進（`0x01`）です。曖昧な数値表記（`010`、`0o10`、`0b11`、`1_0`、`0X01`、`-0x01`）はエラー `yaml-number-spelling` で拒否されます。範囲の外はエラー `value` です。欄の幅に切り詰めることはしません。
 - `from` は、実行ファイルのコードのアドレスです。`j1939_nodes` のないときに `check` の表がそのノードに出すアドレスで、新しいアドレスではありません。実行ファイルがそのネットワークにノードを 2 つ以上持つときは、どの行にも `from` が要ります（ないとエラー `j1939-node-ambiguous`）。
 - `from` のない行は、そこにある実行ファイルのただ 1 つのノードに当たります。ECU を作る人がコードでそのノードのアドレスを変えても、新しいアドレスのノードに当たります。アドレスを決めて指したいときは `from` を書きます。
 - ノードごとに 1 行です（同じ `network` と `from` の行が 2 つ、`from` のない行と同じネットワークのほかの行は、エラー `j1939-node-duplicate`）。

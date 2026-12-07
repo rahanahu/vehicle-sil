@@ -383,12 +383,12 @@ test('real 5,000-frame live Latest view (1x 0x123 + 4,999x 0x456) and small-ring
   const peerPosix = peerExe.replace(/\\/g, '/');
   writeFileSync(
     burst5kFile,
-    `vehicle_sil_simulation: 2\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: BurstWriter\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '10', '--burst-at-step-ms', '10', '--burst-seq', '0x123:1,0x456:4999']\n`,
+    `vehicle_sil_simulation: 3\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: BurstWriter\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '10', '--burst-at-step-ms', '10', '--burst-seq', '0x123:1,0x456:4999']\n`,
     'utf-8',
   );
   writeFileSync(
     burstEvictFile,
-    `vehicle_sil_simulation: 2\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: EvictWriter\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '10', '--burst-at-step-ms', '10', '--burst-seq', '0x123:1,0x456:2000', '--burst-fd-64']\n`,
+    `vehicle_sil_simulation: 3\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: EvictWriter\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '10', '--burst-at-step-ms', '10', '--burst-seq', '0x123:1,0x456:2000', '--burst-fd-64']\n`,
     'utf-8',
   );
 
@@ -535,7 +535,7 @@ test('J1939 TP live -> saved .canlog replay parity (20B BAM, RTS/CTS distinct AC
   const peerPosix = peerExe!.replace(/\\/g, '/');
   writeFileSync(
     tpDemoFile,
-    `vehicle_sil_simulation: 2\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: J1939TpDemo\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '5', '--j1939-tp-demo']\n`,
+    `vehicle_sil_simulation: 3\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: J1939TpDemo\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '5', '--j1939-tp-demo']\n`,
     'utf-8',
   );
 
@@ -686,7 +686,7 @@ test('registers a real YAML codec via /can UI and decodes real 20B J1939 BAM sig
   const peerPosix = peerExe!.replace(/\\/g, '/');
   writeFileSync(
     tpDemoFile,
-    `vehicle_sil_simulation: 2\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: J1939TpCodecDemo\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '5', '--j1939-tp-demo']\n`,
+    `vehicle_sil_simulation: 3\ntime_step_ms: 5\nnetworks:\n  - name: CAN1\n    kind: can\nparticipants:\n  - name: J1939TpCodecDemo\n    describe: false\n    command: ['${peerPosix}', '--role', 'writer', '--mode', 'coordinated-sync', '--name', '{name}', '--registry-uri', '{registry_uri}', '--network', 'CAN1', '--step-ms', '5', '--j1939-tp-demo']\n`,
     'utf-8',
   );
 

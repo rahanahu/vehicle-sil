@@ -23,8 +23,23 @@
 
 namespace vehicle_sil::config {
 
-/// The version of the configuration format (its "vehicle_sil_simulation" key).
-inline constexpr int kSimulationFormat = 2;
+/// The version of the YAML simulation configuration format (its "vehicle_sil_simulation" key).
+inline constexpr int kSimulationFormat = 3;
+
+/// Legacy format version still accepted when reading explicit JSON simulation configurations.
+inline constexpr int kLegacyJsonSimulationFormat = 2;
+
+/// Selects how a simulation configuration text is parsed.
+enum class ConfigInputFormat
+{
+    Auto, ///< Legacy auto-detection when no file extension is known: JSON if first non-ws is '{', else YAML.
+    Yaml, ///< Owned YAML (.yaml/.yml or inline YAML): always YAML 1.2 Core (format 3), even for root '{...}'.
+    Json, ///< JSON input (.json or explicit JSON): JSON mode accepting format 2 (legacy) or format 3.
+};
+
+/// Selects ConfigInputFormat from a file path extension ('.json' -> Json; '.yaml'/'.yml' -> Yaml;
+/// anything else -> Auto).
+[[nodiscard]] ConfigInputFormat config_input_format_for_path(const std::filesystem::path& path);
 
 /// The longest duration in milliseconds the configuration takes (about 31 years). It is also the
 /// largest --start-timeout-ms (and --run-for-ms) that ecu_main accepts (docs/ecu-executable.md):
@@ -127,6 +142,10 @@ struct Finding
     std::string file{};
     /// Template call chain enclosing this finding (outermost -> immediate), or empty for direct findings.
     std::vector<SourceFrame> call_stack{};
+    /// 1-based Unicode scalar column in the file (0 if unset).
+    std::size_t column = 0;
+    /// Field path (e.g. "time_step_ms", "networks[0].name"), or "".
+    std::string path{};
 
     friend bool operator==(const Finding&, const Finding&) = default;
 };
@@ -339,16 +358,33 @@ struct RequestOrigin
     friend bool operator==(const RequestOrigin&, const RequestOrigin&) = default;
 };
 
+/// Resolved YAML 1.2 Core scalar kind of a ParamValue (Unresolved for legacy/CLI string callers).
+enum class ParamValueKind
+{
+    Unresolved, ///< Legacy/CLI text (scenario v1 or CLI --param); parsed on demand.
+    Null,
+    Bool,
+    Int,
+    Real,
+    String,
+};
+
 /// A parameter of the scenarios: a name ("idle_rpm": letters, digits and '_', not a digit first)
-/// and the value a scenario's "${idle_rpm}" stands for, as it was written.
+/// and the value a scenario's "${idle_rpm}" stands for, with its resolved YAML 1.2 Core type.
 struct ParamValue
 {
     std::string name;
-    std::string text;    ///< the value as written, without its quotes
+    std::string text;    ///< the value as written/normalized, without its quotes
     bool quoted = false; ///< written in quotes: a text, also if it reads as a number
     ParamSource source = ParamSource::Configuration;
     std::size_t line = 0;  ///< in its file (0: the command line)
     bool from_cli = false; ///< true when parsed from CLI --param (shell strips quotes)
+    ParamValueKind kind = ParamValueKind::Unresolved;
+    bool bool_value = false;
+    std::int64_t int_value = 0;
+    std::uint64_t uint_value = 0;
+    bool int_is_unsigned = false;
+    double real_value = 0.0;
 
     friend bool operator==(const ParamValue&, const ParamValue&) = default;
 };
@@ -535,7 +571,8 @@ struct ConfigRead
 /// variant, which is laid over the common part (ConfigRead::config is the simulation of that
 /// variant), and then change the participants' "enabled", before the rules that depend on it (a
 /// required participant among the enabled ones).
-[[nodiscard]] ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides = {});
+[[nodiscard]] ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides = {},
+                                     ConfigInputFormat format = ConfigInputFormat::Auto);
 
 /// An error if `path` (resolve_executable() in the launcher's launch/probe.hpp), where the file system has `status`, is
 /// not an executable file of `participant`: missing (with a hint for PATH and for arguments in one

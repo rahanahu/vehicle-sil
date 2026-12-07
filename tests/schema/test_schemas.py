@@ -344,13 +344,13 @@ MISTAKES_IN_DOCUMENTS = {
 # --- samples --------------------------------------------------------------------------------------------------
 
 # @EXE@ is an executable that exists (the launcher itself; such a participant is not asked what it is).
-CONFIG_HEAD = "vehicle_sil_simulation: 2\nnetworks:\n  - { name: Body, kind: can }\n"
+CONFIG_HEAD = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: Body, kind: can }\n"
 P = "participants:\n  - name: Tool\n    command: ['@EXE@']\n    describe: false\n"
 
 # (what it shows, the text, "valid" | "invalid" | "check only": the launcher refuses it, the schema cannot tell)
 CONFIG_SAMPLES = [
     ("the least", CONFIG_HEAD + P, "valid"),
-    ("JSON", '{"vehicle_sil_simulation": 2, "networks": [], "participants": [{"name": "Tool", "command": ["@EXE@"], '
+    ("JSON", '{"vehicle_sil_simulation": 3, "networks": [], "participants": [{"name": "Tool", "command": ["@EXE@"], '
              '"describe": false}]}', "valid"),
     ("every key at the top",
      CONFIG_HEAD + P + "registry_uri: silkit://127.0.0.1:8500\ntime_step_ms: 10\n"
@@ -359,20 +359,30 @@ CONFIG_SAMPLES = [
      CONFIG_HEAD + "participants:\n  - name: Tool\n    command: '@EXE@'\n"
      "    describe: False\n    required: TRUE\n    enabled: True\n    manual: false\n", "valid"),
     ("more milliseconds than there are", CONFIG_HEAD + P + "time_step_ms: 1000000000001\n", "invalid"),
-    ("names that YAML reads as numbers and booleans",
-     "vehicle_sil_simulation: 2\nnetworks:\n  - { name: 7, kind: lin }\n  - { name: true, kind: ethernet }\n"
-     "participants:\n  - name: 12\n    command: ['@EXE@', --count, 3, --fast, true, 1.5, '']\n    describe: false\n", "valid"),
+    ("names that YAML 1.2 Core reads as strings (quoted numbers/booleans and YAML 1.1 words)",
+     "vehicle_sil_simulation: 3\nnetworks:\n  - { name: \"7\", kind: lin }\n  - { name: \"true\", kind: ethernet }\n"
+     "  - { name: on, kind: can }\n"
+     "participants:\n  - name: \"12\"\n    command: ['@EXE@', --count, \"3\", --fast, \"true\", \"1.5\", '']\n"
+     "    describe: false\n", "valid"),
+    ("unquoted number as network name",
+     "vehicle_sil_simulation: 3\nnetworks:\n  - { name: 7, kind: lin }\n" + P, "invalid"),
+    ("unquoted boolean as network name",
+     "vehicle_sil_simulation: 3\nnetworks:\n  - { name: true, kind: ethernet }\n" + P, "invalid"),
+    ("unquoted number in command argument list",
+     CONFIG_HEAD + "participants:\n  - name: Tool\n    command: ['@EXE@', --count, 3]\n    describe: false\n", "invalid"),
     ("every form of a variable mapping",
      CONFIG_HEAD + P + "    variables:\n      a.b: raw\n      a.c: { from: raw_c, scale: 0.1, offset: -40, unit: degC }\n"
-     "      a.d: { from: raw_d, map: { P: 0, R: 1 } }\n      a.e: { absent: true }\n      a.f: { from: 5, unit: }\n"
-     "      a.g: 5\n", "valid"),
+     "      a.d: { from: raw_d, map: { P: 0, R: 1 } }\n      a.e: { absent: true }\n      a.f: { from: \"5\", unit: }\n"
+     "      a.g: \"5\"\n", "valid"),
+    ("unquoted number as variable mapping from",
+     CONFIG_HEAD + P + "    variables:\n      a.f: { from: 5 }\n", "invalid"),
     ("variants",
      CONFIG_HEAD + P + "variants:\n  small:\n  medium: {}\n  \"7\":\n    participants:\n      Tool:\n"
      "        command: ['@EXE@', -v]\n        variables: { a.b: { absent: true } }\n        enabled: true\n"
      "    params: { idle_rpm: 650, name: \"a text\", on: true }\n", "valid"),
     ("an empty params", CONFIG_HEAD + P + "params: {}\n", "valid"),
     ("an unknown key at the top", CONFIG_HEAD + P + "stop_ms: 5\n", "invalid"),
-    ("an unknown key of a network", "vehicle_sil_simulation: 2\nnetworks:\n  - { name: Body, kind: can, baud: 1 }\n" + P,
+    ("an unknown key of a network", "vehicle_sil_simulation: 3\nnetworks:\n  - { name: Body, kind: can, baud: 1 }\n" + P,
      "invalid"),
     ("an unknown key of a participant", CONFIG_HEAD + P + "    step: 5\n", "invalid"),
     ("an unknown key of a variable mapping", CONFIG_HEAD + P + "    variables: { a.b: { from: x, factor: 2 } }\n", "invalid"),
@@ -380,8 +390,9 @@ CONFIG_SAMPLES = [
     ("an unknown key of a variant's participant",
      CONFIG_HEAD + P + "variants: { small: { participants: { Tool: { step_ms: 5 } } } }\n", "invalid"),
     ("no format version", "networks: []\n" + P, "invalid"),
-    ("another format version", CONFIG_HEAD.replace(": 2", ": 1") + P, "invalid"),
-    ("no networks", "vehicle_sil_simulation: 2\n" + P, "invalid"),
+    ("another format version", CONFIG_HEAD.replace(": 3", ": 1") + P, "invalid"),
+    ("old format version 2 in YAML", CONFIG_HEAD.replace(": 3", ": 2") + P, "invalid"),
+    ("no networks", "vehicle_sil_simulation: 3\n" + P, "invalid"),
     ("no participants", CONFIG_HEAD, "invalid"),
     ("an empty participants", CONFIG_HEAD + "participants: []\n", "invalid"),
     ("a participant without a name", CONFIG_HEAD + "participants:\n  - command: ['@EXE@']\n    describe: false\n", "invalid"),
@@ -405,7 +416,7 @@ CONFIG_SAMPLES = [
      CONFIG_HEAD + "participants:\n  - name: RemotePeer\n    describe: false\n    manual: \"true\"\n", "invalid"),
     ("a manual: true participant with invalid describe without a command",
      CONFIG_HEAD + "participants:\n  - name: RemotePeer\n    describe: \"false\"\n    manual: true\n", "invalid"),
-    ("a network without a kind", "vehicle_sil_simulation: 2\nnetworks:\n  - name: Body\n" + P, "invalid"),
+    ("a network without a kind", "vehicle_sil_simulation: 3\nnetworks:\n  - name: Body\n" + P, "invalid"),
     ("a kind there is not", CONFIG_HEAD.replace("can", "flexray") + P, "invalid"),
     ("a kind in capitals", CONFIG_HEAD.replace("can", "CAN") + P, "invalid"),
     ("a participant for testing", CONFIG_HEAD + P + "    role: test\n", "valid"),
@@ -422,7 +433,7 @@ CONFIG_SAMPLES = [
     ("a speed of 0", CONFIG_HEAD + P + "speed: 0\n", "invalid"),
     ("a speed that is a word", CONFIG_HEAD + P + "speed: fast\n", "invalid"),
     ("a registry without a port", CONFIG_HEAD + P + "registry_uri: silkit://localhost\n", "invalid"),
-    ("networks as a mapping", "vehicle_sil_simulation: 2\nnetworks: { Body: can }\n" + P, "invalid"),
+    ("networks as a mapping", "vehicle_sil_simulation: 3\nnetworks: { Body: can }\n" + P, "invalid"),
     ("an empty command", CONFIG_HEAD + "participants:\n  - name: Tool\n    command: []\n    describe: false\n", "invalid"),
     ("a placeholder without quotes",
      CONFIG_HEAD + "participants:\n  - name: Tool\n    command: ['@EXE@', {registry_uri}]\n    describe: false\n", "invalid"),
@@ -455,8 +466,10 @@ CONFIG_SAMPLES = [
      "check only"),
     ("two names for one value", CONFIG_HEAD + P + "    variables: { a.b: { from: x, map: { P: 0, Q: 0 } } }\n",
      "check only"),
-    ("network names, one that renames nothing and one that YAML reads as a number",
-     CONFIG_HEAD + "  - { name: Other, kind: can }\n" + P + "    network_names: { Body: CAN_1, Other: 5, Third: Third }\n", "valid"),
+    ("network names, one that renames nothing and one quoted digit string",
+     CONFIG_HEAD + "  - { name: Other, kind: can }\n" + P + "    network_names: { Body: CAN_1, Other: \"5\", Third: Third }\n", "valid"),
+    ("network names with unquoted integer value",
+     CONFIG_HEAD + "  - { name: Other, kind: can }\n" + P + "    network_names: { Body: CAN_1, Other: 5 }\n", "invalid"),
     ("network names of a variant",
      CONFIG_HEAD + P + "variants: { small: { participants: { Tool: { network_names: { Body: CAN_1 } } } } }\n", "valid"),
     ("a key of network_names with =", CONFIG_HEAD + P + "    network_names: { \"a=b\": CAN_1 }\n", "invalid"),
@@ -473,15 +486,15 @@ CONFIG_SAMPLES = [
      "      - { network: Body, from: 0x1f, function_instance: 0, ecu_instance: 0 }\n"
      "      - { network: Body, from: 0x21 }\n", "valid"),
     ("external of each kind that can be connected, EtherTypes in each form, the ends of the ranges",
-     "vehicle_sil_simulation: 2\nnetworks:\n  - { name: C, kind: can, external: { bitrate: 1000000 } }\n"
+     "vehicle_sil_simulation: 3\nnetworks:\n  - { name: C, kind: can, external: { bitrate: 1000000 } }\n"
      "  - { name: D, kind: can, external: { bitrate: 1 } }\n  - { name: E, external: {}, kind: can }\n"
      "  - name: F\n    kind: ethernet\n    external: { ethertypes: [0x88b5, 2048, \"0x86DD\", 0, 0xFFFF, \"0x1\"] }\n"
      "  - { name: G, kind: ethernet, external: { all_frames: true } }\n"
      "  - { name: H, kind: ethernet, external: { all_frames: false, ethertypes: [0x0800] } }\n" + P, "valid"),
     ("external in JSON, with an EtherType in hexadecimal as a text",
-     '{"vehicle_sil_simulation": 2, "networks": [{"name": "E", "kind": "ethernet", "external": {"ethertypes": '
+     '{"vehicle_sil_simulation": 3, "networks": [{"name": "E", "kind": "ethernet", "external": {"ethertypes": '
      '["0x88b5", 2048]}}], "participants": [{"name": "Tool", "command": "@EXE@", "describe": false}]}', "valid"),
-    ("external of a lin network", "vehicle_sil_simulation: 2\nnetworks:\n  - { name: L, kind: lin, external: {} }\n" + P,
+    ("external of a lin network", "vehicle_sil_simulation: 3\nnetworks:\n  - { name: L, kind: lin, external: {} }\n" + P,
      "invalid"),
     ("an EtherType of a can network", CONFIG_HEAD.replace("can }", "can, external: { ethertypes: [0x88b5] } }") + P,
      "invalid"),
@@ -571,11 +584,11 @@ CONFIG_SAMPLES = [
 # output), Engine.ecu.connected (bool input), Dashboard.dashboard.engine_lost (bool output). The launcher checks them
 # with this configuration, as its variant small (@DIR@: the directory of the built example).
 SCENARIO_CONFIG = (
-    "vehicle_sil_simulation: 2\nnetworks:\n  - { name: J1939_CAN, kind: can }\nparticipants:\n"
+    "vehicle_sil_simulation: 3\nnetworks:\n  - { name: J1939_CAN, kind: can }\nparticipants:\n"
     "  - name: Engine\n    command: ['@DIR@/engine/vehicle_sil_engine_ecu']\n"
     "    variables: { engine.turbo: { absent: true } }\n"
     "  - name: Dashboard\n    command: ['@DIR@/dashboard/vehicle_sil_dashboard_ecu']\n"
-    "variants: { small: {}, 7: {} }\nparams: { from_configuration: 20 }\n")
+    "variants: { small: {}, \"7\": {} }\nparams: { from_configuration: 20 }\n")
 S = "vehicle_sil_scenario: 1\nsteps:\n"
 SET = "  - set: { Engine.engine.throttle: 50 }\n"
 
@@ -2698,7 +2711,7 @@ class SchemaAndLauncher(unittest.TestCase):
     def test_the_keys_of_the_configuration_are_the_launchers(self):
         probes = {
             "top": CONFIG_HEAD + P + "zz_probe: 1\n",
-            "network": "vehicle_sil_simulation: 2\nnetworks:\n  - { name: Body, kind: can, zz_probe: 1 }\n" + P,
+            "network": "vehicle_sil_simulation: 3\nnetworks:\n  - { name: Body, kind: can, zz_probe: 1 }\n" + P,
             "participant": CONFIG_HEAD + P + "    zz_probe: 1\n",
             "variable": CONFIG_HEAD + P + "    variables: { a.b: { from: x, zz_probe: 1 } }\n",
             "variant": CONFIG_HEAD + P + "variants: { small: { zz_probe: 1 } }\n",
@@ -3570,7 +3583,7 @@ class DashboardSchema(unittest.TestCase):
         gui_paths, gui_dashboard = self._import_dashboard_modules()
         with tempfile.TemporaryDirectory(prefix="vehicle-sil-dashboard-schema-") as tmp:
             root = Path(tmp)
-            (root / "simulation.yaml").write_text("vehicle_sil_simulation: 2\n", encoding="utf-8")
+            (root / "simulation.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
             cfg_root = gui_paths.ConfigRoot(root)
             cfg_file = cfg_root.resolve("simulation.yaml")
             for what, text, verdict in DASHBOARD_SAMPLES:

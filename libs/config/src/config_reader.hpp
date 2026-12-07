@@ -10,13 +10,16 @@
 #pragma once
 
 #include "vehicle_sil/config/config.hpp"
-#include "vehicle_sil/config/detail/yaml_reader.hpp"
+#include "vehicle_sil/config/detail/check_words.hpp"
+#include "vehicle_sil/config/detail/yaml_contract.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace vehicle_sil::config::reader {
@@ -92,11 +95,13 @@ void note_unchecked_network_names(const SimulationConfig& config, std::vector<Fi
 /// the simulation, and has entries that change something.
 void note_unchecked_j1939_nodes(const SimulationConfig& config, std::vector<Finding>& findings);
 
-/// Reads the tree of a configuration into a SimulationConfig, collecting the findings.
-class Reader : detail::YamlReader
+/// Reads the resolved YAML 1.2 Core (or JSON) tree of a simulation configuration into a
+/// SimulationConfig, collecting findings.
+class Reader
 {
 public:
-    Reader(const detail::YamlDocument& doc, std::vector<Finding>& findings) : YamlReader(doc, findings) {}
+    Reader(const detail::YamlNode& root, const std::vector<detail::YamlContractError>& contract_errors,
+           bool json_mode, std::vector<Finding>& findings);
 
     /// The keys of what decides the commands that run whose text has an error (ConfigRead::
     /// command_parts_with_errors), after read().
@@ -106,39 +111,60 @@ public:
     std::optional<SimulationConfig> read();
 
 private:
+    using ValueErrorKey = std::tuple<std::string, std::size_t, std::size_t>;
+
+    void add(Severity severity, std::string code, detail::YamlLocation loc, std::string path, std::string message,
+             std::string participant = {}, std::string network = {}, std::string detail_text = {});
+    void error(std::string code, std::size_t line, std::string message, std::string participant = {},
+               std::string network = {});
+    void error_at(std::string code, const detail::YamlNode& node, std::string message, std::string participant = {},
+                  std::string network = {});
+    void error_at(std::string code, const detail::YamlMapEntry& entry, std::string message,
+                  std::string participant = {}, std::string network = {});
     void note(std::string code, std::size_t line, std::string message, std::string participant = {});
-    void unreadable(std::string code, std::size_t line, std::string message);
+    void note_at(std::string code, const detail::YamlNode& node, std::string message, std::string participant = {});
+    void unreadable(std::string code, detail::YamlLocation loc, std::string path, std::string message);
     [[nodiscard]] bool any_error_since(std::size_t before) const;
     static bool has_error(const std::vector<Finding>& findings);
     void add_with_prefix(const Finding& f, const std::string& prefix);
+    void record_command_part(const std::string& key);
     void note_command_part(const std::string& key, std::size_t before);
+    void emit_contract_errors();
+    [[nodiscard]] bool has_contract_error_at(const detail::YamlNode& node) const;
+    void unknown_key(const detail::YamlMapEntry& entry, const std::string& prefix,
+                     const std::vector<std::string>& known, std::string participant = {}, std::string network = {});
+    [[nodiscard]] static std::string shown_value(const detail::YamlNode& node);
 
-    // --- values (config.cpp) ---
-    std::optional<std::int64_t> millis(ryml::id_type node, const std::string& prefix, const std::string& key,
+    // --- values, params, faults (config.cpp) ---
+    std::optional<std::int64_t> millis(const detail::YamlNode& node, const std::string& prefix, const std::string& key,
                                        const std::string& meaning, const std::string& participant = {});
-    std::optional<bool> boolean(ryml::id_type node, const std::string& prefix, const std::string& key,
+    std::optional<bool> boolean(const detail::YamlNode& node, const std::string& prefix, const std::string& key,
                                 const std::string& participant);
-    std::optional<std::string> registry_uri(ryml::id_type node);
-    std::optional<std::string> name(ryml::id_type node, const std::string& prefix, const std::string& what,
+    std::optional<std::string> registry_uri(const detail::YamlNode& node);
+    std::optional<std::string> name(const detail::YamlNode& node, const std::string& prefix, const std::string& what,
                                     const std::string& participant = {});
-    std::optional<std::uint32_t> whole_number(ryml::id_type node, std::uint32_t max) const;
+    [[nodiscard]] static std::optional<std::uint32_t> whole_number(const detail::YamlNode& node, std::uint32_t max);
+    std::vector<ParamValue> read_params(const detail::YamlNode& node, const std::string& prefix, ParamSource source);
+    std::vector<CanFaultConfig> read_faults(const detail::YamlNode& node, const std::string& prefix = {});
 
     // --- networks (config_networks.cpp) ---
-    void read_networks(ryml::id_type node, SimulationConfig& config);
-    std::optional<NetworkKind> read_kind(ryml::id_type node, const std::string& prefix, const std::string& network);
-    std::optional<NetworkExternal> read_external(ryml::id_type node, const std::string& prefix, NetworkKind kind,
-                                                 const std::string& network);
-    void connect_in_file(ryml::id_type node, const std::string& what, const std::vector<std::string>& keys,
-                         const std::string& network);
+    void read_networks(const detail::YamlNode& node, SimulationConfig& config);
+    std::optional<NetworkKind> read_kind(const detail::YamlNode& node, const std::string& prefix,
+                                         const std::string& network);
+    std::optional<NetworkExternal> read_external(const detail::YamlNode& node, const std::string& prefix,
+                                                 NetworkKind kind, const std::string& network);
+    void connect_in_file(const detail::YamlMapEntry& entry, const std::string& what,
+                         const std::vector<std::string>& keys, const std::string& network);
     static bool is_external_key(const std::string& key);
-    bool read_ethertypes(ryml::id_type node, const std::string& at, const std::string& network,
+    bool read_ethertypes(const detail::YamlNode& node, const std::string& at, const std::string& network,
                          std::vector<std::uint16_t>& out);
-    std::optional<std::uint16_t> ethertype(ryml::id_type node) const;
+    [[nodiscard]] static std::optional<std::uint16_t> ethertype(const detail::YamlNode& node);
 
     // --- participants, commands, and network_names (config_participants.cpp) ---
-    std::optional<ParticipantRole> read_role(ryml::id_type node, const std::string& prefix, const std::string& participant);
-    void read_participants(ryml::id_type node, SimulationConfig& config);
-    bool read_network_names(ryml::id_type node, const std::string& prefix, const std::string& who,
+    std::optional<ParticipantRole> read_role(const detail::YamlNode& node, const std::string& prefix,
+                                             const std::string& participant);
+    void read_participants(const detail::YamlNode& node, SimulationConfig& config);
+    bool read_network_names(const detail::YamlNode& node, const std::string& prefix, const std::string& who,
                             std::vector<NetworkName>& names);
     static std::string written_network_names(const std::vector<std::string>& command, std::size_t at);
     void check_network_names(SimulationConfig& config);
@@ -148,30 +174,41 @@ private:
                                 const std::vector<std::string>& command, std::size_t command_line,
                                 const std::vector<NetworkName>& names, const ParticipantConfig* common,
                                 const VariantParticipant* change = nullptr);
-    void read_command(ryml::id_type node, const std::string& prefix, const std::string& who, ParticipantConfig& participant);
+    void read_command(const detail::YamlNode& node, const std::string& prefix, const std::string& who,
+                      ParticipantConfig& participant);
     bool check_arguments(const std::string& prefix, const std::string& who, ParticipantConfig& participant);
 
     // --- variants (config_variants.cpp) ---
-    void read_variants(ryml::id_type node, SimulationConfig& config);
-    void read_variant(ryml::id_type node, const std::string& prefix, const SimulationConfig& config, VariantConfig& variant);
-    void read_variant_participants(ryml::id_type node, const std::string& prefix, const SimulationConfig& config,
-                                   VariantConfig& variant);
+    void read_variants(const detail::YamlNode& node, SimulationConfig& config);
+    void read_variant(const detail::YamlNode& node, const std::string& prefix, const SimulationConfig& config,
+                      VariantConfig& variant);
+    void read_variant_participants(const detail::YamlNode& node, const std::string& prefix,
+                                   const SimulationConfig& config, VariantConfig& variant);
 
     // --- J1939 nodes (config_j1939.cpp) ---
-    bool read_j1939_nodes(ryml::id_type node, const std::string& prefix, const std::string& who,
+    bool read_j1939_nodes(const detail::YamlNode& node, const std::string& prefix, const std::string& who,
                           std::vector<J1939NodeEntry>& entries);
-    std::optional<J1939NodeEntry> read_j1939_node(ryml::id_type node, const std::string& prefix, const std::string& who);
+    std::optional<J1939NodeEntry> read_j1939_node(const detail::YamlNode& node, const std::string& prefix,
+                                                  const std::string& who);
     static std::string written_j1939_nodes(const std::vector<std::string>& command, std::size_t at);
     void check_j1939_nodes(SimulationConfig& config);
     std::vector<Finding> j1939_node_findings(const SimulationConfig& config, const ParticipantConfig& participant,
-                                             const ParticipantConfig* common, const VariantParticipant* change) const;
+                                             const ParticipantConfig* common,
+                                             const VariantParticipant* change) const;
 
     // --- variable map (config_variables.cpp) ---
-    void read_variables(ryml::id_type node, const std::string& prefix, const std::string& who, ParticipantConfig& participant);
-    std::optional<control::VariableMapping> read_variable(ryml::id_type node, const std::string& name,
+    void read_variables(const detail::YamlNode& node, const std::string& prefix, const std::string& who,
+                        ParticipantConfig& participant);
+    std::optional<control::VariableMapping> read_variable(const detail::YamlNode& node, const std::string& name,
                                                           const std::string& prefix, const std::string& who);
-    std::optional<std::vector<control::EnumItem>> read_value_names(ryml::id_type node, const std::string& prefix,
-                                                                   const std::string& who);
+    std::optional<std::vector<control::EnumItem>> read_value_names(const detail::YamlNode& node,
+                                                                   const std::string& prefix, const std::string& who);
+
+    const detail::YamlNode& root_;
+    const std::vector<detail::YamlContractError>& contract_errors_;
+    bool json_mode_ = false;
+    std::vector<Finding>& findings_;
+    std::set<ValueErrorKey> contract_value_errors_{};
 
     /// The prefix of each of config.participants in the messages ("participant 'Engine': ").
     std::vector<std::string> participant_prefixes_{};

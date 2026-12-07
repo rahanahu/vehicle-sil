@@ -56,7 +56,7 @@ def _config(name: str) -> pathlib.Path:
     dashboard = (EXAMPLE / "dashboard" / f"vehicle_sil_dashboard_ecu{EXE}").as_posix()
     path = SCRATCH / f"{name}.yaml"
     path.write_text(
-        f"vehicle_sil_simulation: 2\n"
+        f"vehicle_sil_simulation: 3\n"
         f"networks:\n"
         f"  - name: J1939_CAN\n"
         f"    kind: can\n"

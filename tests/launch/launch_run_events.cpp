@@ -291,7 +291,7 @@ void events_usage(const Options& o)
     // first at the check, the second when the time commands ended), then the result.
     const fs::path failing = dir / "not_started";
     fs::create_directories(failing);
-    write_file(failing / "sim.yaml", "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    write_file(failing / "sim.yaml", "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                      "  - name: Engine\n    command: [no-such-ecu]\n");
     const Captured checkFailed = launch(o, {"serve", "--once", "sim.yaml"}, failing);
     expect_code(checkFailed, 1, "serve --once with a missing participant executable");
@@ -367,7 +367,7 @@ void events_usage(const Options& o)
 fs::path two_ecus(const Options& o)
 {
     return scenario_dir(o,
-                        "vehicle_sil_simulation: 2\n"
+                        "vehicle_sil_simulation: 3\n"
                         "networks: []\n"
                         "participants:\n"
                         "  - name: Engine\n"
@@ -503,7 +503,7 @@ void stdin_stop(const Options& o)
 void stdin_eof(const Options& o)
 {
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 300\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -535,7 +535,7 @@ void stdin_twice(const Options& o)
     // Deaf does not end after the simulation and ignores the stop request; stop_timeout_ms would
     // wait 10 minutes twice. A second stop command ends the waiting.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --participant-stop-timeout-ms 600000\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -568,7 +568,7 @@ void stdin_ending(const Options& o)
     // Stuck does not end after the simulation; the launcher would wait 10 minutes for it. A stop
     // command while it waits: it asks Stuck to stop at once.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "# run-option --participant-stop-timeout-ms 600000\n"
                                       "networks: []\n"
@@ -610,7 +610,7 @@ void stdin_ending_optional(const Options& o)
     // that wait short; a second one does, and Deaf is ended by force. Every required participant
     // had ended by itself: the run passed, and its message names Deaf.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "# run-option --participant-stop-timeout-ms 600000\n"
                                       "networks: []\n"
@@ -654,7 +654,7 @@ void output_closed(const Options& o)
     // While it waits for a participant that never joins (10 minutes): nothing but the heartbeat
     // is written then, and the launcher notices all the same.
     {
-        const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 2\n"
+        const fs::path dir = scenario_dir(o, "vehicle_sil_simulation: 3\n"
                                              "# run-option --participant-start-timeout-ms 600000\n"
                                              "networks: []\n"
                                              "participants:\n"
@@ -677,7 +677,7 @@ void output_closed(const Options& o)
     // While it waits for a participant to end after the simulation (10 minutes).
     {
         const fs::path dir = scenario_dir(o,
-                                          "vehicle_sil_simulation: 2\n"
+                                          "vehicle_sil_simulation: 3\n"
                                           "# run-option --stop-at-ms 100\n"
                                           "# run-option --participant-stop-timeout-ms 600000\n"
                                           "networks: []\n"
@@ -703,7 +703,7 @@ void stop_once(const Options& o)
     // launcher waits stop_timeout_ms (10 minutes) for it. The end of input and a closed output
     // after that stop are no second stop: it still waits.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --participant-stop-timeout-ms 600000\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -737,7 +737,7 @@ void stop_once(const Options& o)
 fs::path chatty(const Options& o, int lines, const std::string& more = "")
 {
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n" + more +
+                                      "vehicle_sil_simulation: 3\n" + more +
                                       "networks: []\n"
                                       "participants:\n"
                                       "  - name: Engine\n"
@@ -1001,7 +1001,7 @@ void events_findings(const Options& o)
     // simulation, while the launcher ends the participants. What the launcher knows about Engine
     // changes in between (first that it left, then how its process ended).
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 1000\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -1235,7 +1235,7 @@ void events_output(const Options& o)
     throw Skip("the shell redirections of this scenario are POSIX");
 #else
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 300\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -1404,7 +1404,7 @@ void events_can_live(const Options& o)
                                    "vehicle_sil_engine_ecu";
 #endif
         std::ostringstream yaml;
-        yaml << "vehicle_sil_simulation: 2\n"
+        yaml << "vehicle_sil_simulation: 3\n"
              << "time_step_ms: 5\n"
              << "networks:\n"
              << "  - name: J1939_CAN\n"

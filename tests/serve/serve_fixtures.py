@@ -31,7 +31,7 @@ def example(*parts: str) -> pathlib.Path:
 def bench(scratch: Scratch, names: Sequence[str], behaviour: str = "variables talk BUS", name: str = "sim.yaml",
           extra: str = "", top: str = "") -> pathlib.Path:
     """A simulation of test ECUs `names` on one CAN network BUS, each with `behaviour` (its file is written)."""
-    lines = [f"vehicle_sil_simulation: 2\n{top}networks:\n  - name: BUS\n    kind: can\nparticipants:\n"]
+    lines = [f"vehicle_sil_simulation: 3\n{top}networks:\n  - name: BUS\n    kind: can\nparticipants:\n"]
     for n in names:
         lines.append(f"  - name: {n}\n    command: [{_q(test_ecu())}]\n    step_ms: 10\n")
         set_behaviour(scratch, n, behaviour)
@@ -123,7 +123,7 @@ def lin_pair(scratch: Scratch) -> pathlib.Path:
     master = env_path("VEHICLE_SIL_SERVE_LIN_MASTER")
     slave = env_path("VEHICLE_SIL_SERVE_LIN_SLAVE")
     return scratch.write("lin.yaml",
-                         "vehicle_sil_simulation: 2\nnetworks:\n  - name: DOOR\n    kind: lin\nparticipants:\n"
+                         "vehicle_sil_simulation: 3\nnetworks:\n  - name: DOOR\n    kind: lin\nparticipants:\n"
                          f"  - name: Master\n    command: [{_q(master)}]\n    step_ms: 10\n"
                          f"  - name: Slave\n    command: [{_q(slave)}]\n    step_ms: 5\n")
 

@@ -302,7 +302,7 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
     const std::filesystem::path dir = scratch_dir("prepare_meta");
     const std::filesystem::path valid_cfg = dir / "valid.yaml";
     const std::string valid_text =
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks:\n"
         "  - name: CAN1\n    kind: can\n"
         "  - name: ETH0\n    kind: ethernet\n"
@@ -315,13 +315,13 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
     write_text(valid_cfg, valid_text);
     const std::filesystem::path fixed_cfg = dir / "fixed.yaml";
     write_text(fixed_cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "registry_uri: silkit://127.0.0.1:8500\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n");
     const std::filesystem::path manual_cfg = dir / "manual.yaml";
     write_text(manual_cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n    manual: true\n");
 
@@ -507,7 +507,7 @@ TEST_CASE(execution_runtime_prepare_shutdown_race_stays_ending)
     const std::filesystem::path dir = scratch_dir("prepare_shutdown_race");
     const std::filesystem::path valid_cfg = dir / "valid.yaml";
     write_text(valid_cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n");
 
@@ -559,7 +559,7 @@ TEST_CASE(execution_runtime_start_run_contracts_and_in_memory_submission)
     const std::filesystem::path dir = scratch_dir("start_run_contracts");
     const std::filesystem::path valid_cfg = dir / "valid.yaml";
     write_text(valid_cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n");
 
@@ -1049,7 +1049,7 @@ TEST_CASE(execution_runtime_pipe_wakeup_order_allows_immediate_next_run_inside_f
     const std::filesystem::path dir = scratch_dir("pipe_wakeup_order");
     const std::filesystem::path valid_cfg = dir / "valid.yaml";
     write_text(valid_cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n");
 
@@ -1104,7 +1104,7 @@ TEST_CASE(execution_runtime_shutdown_during_run_transitions_directly_to_ending_i
     const std::filesystem::path dir = scratch_dir("shutdown_during_run_no_transient_ready");
     const std::filesystem::path valid_cfg = dir / "valid.yaml";
     write_text(valid_cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n");
 
@@ -1178,7 +1178,7 @@ TEST_CASE(execution_runtime_single_run_allows_trace_and_fixed_registry_and_exits
     const std::filesystem::path dir = scratch_dir("single_run_mode");
     const std::filesystem::path fixed_manual_cfg = dir / "fixed_manual.yaml";
     write_text(fixed_manual_cfg,
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "registry_uri: silkit://127.0.0.1:8500\n"
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n    manual: true\n");

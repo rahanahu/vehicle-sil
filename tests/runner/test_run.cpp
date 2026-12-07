@@ -2057,7 +2057,7 @@ TEST_CASE(with_bridges_adds_a_participant_for_each_connected_network_after_those
 {
     CheckReport check;
     check.file = "sim.yaml";
-    check.config = read_config("vehicle_sil_simulation: 2\n"
+    check.config = read_config("vehicle_sil_simulation: 3\n"
                                "networks:\n"
                                "  - { name: ETH, kind: ethernet }\n"
                                "  - { name: CAN1, kind: can }\n"

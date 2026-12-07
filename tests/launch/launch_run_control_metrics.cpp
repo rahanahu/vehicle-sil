@@ -161,7 +161,7 @@ void control_metrics(const Options& o)
     // 2. Pause + stop lifecycle via --start-paused --stdin-commands.
     {
         const fs::path dir = scenario_dir(o,
-                                          "vehicle_sil_simulation: 2\n"
+                                          "vehicle_sil_simulation: 3\n"
                                           "networks: []\n"
                                           "participants:\n"
                                           "  - name: Engine\n"
@@ -207,7 +207,7 @@ void control_metrics(const Options& o)
     // 3. Participant crash before start (transport created -> available, not_started, null sim_ms/wall_ms).
     {
         const fs::path dir = scenario_dir(o,
-                                          "vehicle_sil_simulation: 2\n"
+                                          "vehicle_sil_simulation: 3\n"
                                           "networks: []\n"
                                           "participants:\n"
                                           "  - name: Quitter\n"
@@ -226,7 +226,7 @@ void control_metrics(const Options& o)
     // 4. Runtime failure / abort & --timeout-ms.
     {
         const fs::path dir = scenario_dir(o,
-                                          "vehicle_sil_simulation: 2\n"
+                                          "vehicle_sil_simulation: 3\n"
                                           "# run-option --stop-at-ms 1000\n"
                                           "networks: []\n"
                                           "participants:\n"
@@ -242,7 +242,7 @@ void control_metrics(const Options& o)
 
         // --timeout-ms abort: transport created -> available, simulation aborted, failed, exit 1.
         const fs::path timeout_dir = scenario_dir(o,
-                                                  "vehicle_sil_simulation: 2\n"
+                                                  "vehicle_sil_simulation: 3\n"
                                                   "# run-option --participant-stop-timeout-ms 500\n"
                                                   "networks: []\n"
                                                   "participants:\n"
@@ -270,7 +270,7 @@ void control_metrics(const Options& o)
         require(contains(u, "\"time_step_ms\": null,"), "unreadable time_step_ms null:\n" + u);
 
         write_file(dir / "bad.yaml",
-                   "vehicle_sil_simulation: 2\n"
+                   "vehicle_sil_simulation: 3\n"
                    "networks: []\n"
                    "participants:\n"
                    "  - name: Missing\n"
@@ -284,7 +284,7 @@ void control_metrics(const Options& o)
 
         // Setup failure before transport creation: --log-dir pointing to an existing regular file.
         const fs::path setup_dir = scenario_dir(o,
-                                                "vehicle_sil_simulation: 2\n"
+                                                "vehicle_sil_simulation: 3\n"
                                                 "networks: []\n"
                                                 "participants:\n"
                                                 "  - name: Engine\n"
@@ -325,7 +325,7 @@ void control_metrics(const Options& o)
 
         // Failing run (exit 1) + unwritable metrics path: preserves exit code 1!
         const fs::path fail_dir = scenario_dir(o,
-                                               "vehicle_sil_simulation: 2\n"
+                                               "vehicle_sil_simulation: 3\n"
                                                "# run-option --stop-at-ms 1000\n"
                                                "networks: []\n"
                                                "participants:\n"
@@ -346,7 +346,7 @@ void control_metrics(const Options& o)
     {
         const fs::path dir = o.work_dir / "cli_reject";
         fs::create_directories(dir);
-        write_file(dir / "sim.yaml", "vehicle_sil_simulation: 2\nnetworks: []\nparticipants: []\n");
+        write_file(dir / "sim.yaml", "vehicle_sil_simulation: 3\nnetworks: []\nparticipants: []\n");
         expect_code(launch(o, {"run", "--control-metrics", "", "sim.yaml"}, dir), 4, "empty --control-metrics");
         expect_code(launch(o, {"check", "--control-metrics", "x.json", "sim.yaml"}, dir), 4, "check --control-metrics");
         expect_code(launch(o, {"test", "--control-metrics", "x.json", "sim.yaml", "s.yaml"}, dir), 4,

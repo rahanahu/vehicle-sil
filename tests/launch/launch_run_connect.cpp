@@ -106,7 +106,7 @@ fs::path connect_dir(const Options& o, const std::string& name, const std::strin
 {
     const fs::path dir = o.work_dir / name;
     fs::create_directories(dir);
-    write_file(dir / "sim.yaml", "vehicle_sil_simulation: 2\n"
+    write_file(dir / "sim.yaml", "vehicle_sil_simulation: 3\n"
                                  "# run-option --speed 1\n"
                                  "# run-option --late-tolerance-ms 60000\n"
                                  "registry_uri: silkit://127.0.0.1:0\n" +
@@ -1196,7 +1196,7 @@ void connect_device_shared_own(const Options& base)
     const ScopedEnvironment scope("VEHICLE_SIL_FAKE_DEVICE_SCOPE", device_scope("device-shared-own"));
     const fs::path dir = o.work_dir / "device_shared_own";
     fs::create_directories(dir);
-    write_file(dir / "sim.yaml", "vehicle_sil_simulation: 2\n"
+    write_file(dir / "sim.yaml", "vehicle_sil_simulation: 3\n"
                                  "# run-option --speed 1\n"
                                  "# run-option --late-tolerance-ms 60000\n"
                                  "registry_uri: silkit://127.0.0.1:0\n"

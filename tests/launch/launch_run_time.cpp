@@ -26,7 +26,7 @@
 fs::path one_ecu(const Options& o, const std::string& keys, const std::string& behaviour = "")
 {
     return scenario_dir(o,
-                        "vehicle_sil_simulation: 2\n" + keys +
+                        "vehicle_sil_simulation: 3\n" + keys +
                             "networks: []\n"
                             "participants:\n"
                             "  - name: Engine\n"
@@ -274,7 +274,7 @@ void stand_still(const Options& o)
     // connection, or hangs): after 10 s the launcher says that virtual time does not advance, and
     // what may cause it; when it moves again, it says so. The run passes.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n"
+                                      "vehicle_sil_simulation: 3\n"
                                       "# run-option --stop-at-ms 300\n"
                                       "networks: []\n"
                                       "participants:\n"
@@ -375,7 +375,7 @@ void run_until_stdin(const Options& o)
     {
         const fs::path aborted = scenario_dir(
             o,
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "networks: []\n"
             "participants:\n"
             "  - name: Engine\n"
@@ -553,7 +553,7 @@ void speed_change(const Options& o)
 void own_bridge(const Options& o)
 {
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\n# run-option --stop-at-ms 200\nnetworks: []\nparticipants:\n"
+                                      "vehicle_sil_simulation: 3\n# run-option --stop-at-ms 200\nnetworks: []\nparticipants:\n"
                                       "  - name: Body\n    command: [" + ecu(o) + "]\n"
                                       "  - name: Gateway\n    command: [" + helper(o) + ", --pid-file, gateway.pid]\n"
                                       "    role: bridge\n    describe: false\n    required: false\n",
@@ -680,7 +680,7 @@ void step_width(const Options& o)
                 "run --strict --speed max of a file with a speed and a coarse time_step_ms");
     // A participant that does not describe itself: with a speed, 1 ms to be safe.
     dir = scenario_dir(o,
-                       "vehicle_sil_simulation: 2\n# run-option --stop-at-ms 200\n# run-option --speed 4\nnetworks: []\nparticipants:\n"
+                       "vehicle_sil_simulation: 3\n# run-option --stop-at-ms 200\n# run-option --speed 4\nnetworks: []\nparticipants:\n"
                        "  - name: Engine\n    command: [" + ecu(o) + "]\n"
                        "  - name: Logger\n    command: [" + helper(o) + ", --pid-file, logger.pid]\n"
                        "    describe: false\n    required: false\n",
@@ -840,7 +840,7 @@ void paused_failures(const Options& o)
     // While it stands still, a participant whose process ends fails the run (as while it runs).
     {
         const fs::path dir = scenario_dir(o,
-                                          "vehicle_sil_simulation: 2\n"
+                                          "vehicle_sil_simulation: 3\n"
                                           "networks: []\n"
                                           "participants:\n"
                                           "  - name: Engine\n"

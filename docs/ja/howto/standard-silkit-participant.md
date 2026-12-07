@@ -37,7 +37,7 @@ vehicle-sil リポジトリ自体をビルドするとき（既定の `VEHICLE_S
 標準 participant は `simulation.yaml` で `describe: false` にし、`{name}` と `{registry_uri}` のプレースホルダーで participant 名と registry URI を渡します。
 
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 time_step_ms: 5
 networks:

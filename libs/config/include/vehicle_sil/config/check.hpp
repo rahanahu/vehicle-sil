@@ -379,7 +379,9 @@ struct CommandsComparison
 /// common part or in a variant (ParticipantConfig::valid): what does not read is not taken as the
 /// same. Pure: no file is read.
 [[nodiscard]] CommandsComparison compare_commands(std::string_view text, std::string_view other_text,
-                                                  std::string_view other_file);
+                                                  std::string_view other_file,
+                                                  ConfigInputFormat format = ConfigInputFormat::Auto,
+                                                  ConfigInputFormat other_format = ConfigInputFormat::Auto);
 
 /// Why the commands are not compared when the configuration being checked cannot be read.
 inline constexpr std::string_view kCheckedTextUnreadable = "the configuration being checked cannot be read: see the errors";

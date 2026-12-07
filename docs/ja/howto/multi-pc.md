@@ -83,7 +83,7 @@ flowchart LR
 
 <!-- examples/ecu_main/simulation.two-pcs.yaml -->
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 registry_uri: silkit://0.0.0.0:8500
 networks:
@@ -133,7 +133,7 @@ Dashboard    5 ms   J1939_CAN (j1939 0x28)
 network    kind  participants
 J1939_CAN  can   Engine, Dashboard
 
-note: simulation.two-pcs.yaml:10: registry_uri silkit://0.0.0.0:8500 is not a loopback address: the registry and the participants listen on the network, where anyone who reaches this computer can join the simulation (SIL Kit does not authenticate); run gives the participants it starts VEHICLE_SIL_LISTEN_ON_NETWORK=1 and shows it with the command of a participant you start yourself: set it for every participant on this computer that connects to the registry at a loopback address; to keep the simulation on this computer, use 127.0.0.1 or leave registry_uri out [registry-on-network]
+note: simulation.two-pcs.yaml:10:15: registry_uri silkit://0.0.0.0:8500 is not a loopback address: the registry and the participants listen on the network, where anyone who reaches this computer can join the simulation (SIL Kit does not authenticate); run gives the participants it starts VEHICLE_SIL_LISTEN_ON_NETWORK=1 and shows it with the command of a participant you start yourself: set it for every participant on this computer that connects to the registry at a loopback address; to keep the simulation on this computer, use 127.0.0.1 or leave registry_uri out [registry-on-network]
 note: simulation.two-pcs.yaml:18: participant 'Dashboard': you start it yourself (manual: true, or --manual): run does not start it, but prints the command to start it with, and waits for it to join without a time limit (with --timeout-ms, at most that long); start it with VEHICLE_SIL_LISTEN_ON_NETWORK=1 in its environment, so that the other computers reach it (registry_uri is not a loopback address) [participant-manual]
 
 passed: 0 errors, 0 warnings, 2 notes

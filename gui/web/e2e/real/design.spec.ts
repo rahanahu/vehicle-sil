@@ -21,7 +21,7 @@ function writeStart(file: string): void {
     join(root, file),
     [
       '# two ECUs; the networks are designed on the screen',
-      'vehicle_sil_simulation: 2',
+      'vehicle_sil_simulation: 3',
       'networks: []',
       'participants:',
       '  - name: ECU_A',

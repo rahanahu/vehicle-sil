@@ -63,7 +63,7 @@ Example: [examples/ecu_main/simulation.yaml](../examples/ecu_main/simulation.yam
 # The two ECUs of this directory in one simulation. CMake copies this file next to the executables
 # (build/<preset>/examples/ecu_main/); there, vehicle_sil_launch check simulation.yaml checks it and
 # vehicle_sil_launch run simulation.yaml runs it.
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN
@@ -83,7 +83,7 @@ Top-level keys:
 
 | Key | Required | Value | If omitted |
 |---|---|---|---|
-| `vehicle_sil_simulation` | Yes | Format version (currently `2`) | |
+| `vehicle_sil_simulation` | Yes | Format version (currently `3`, YAML 1.2 Core; legacy JSON format `2` is still accepted for `.json`) | |
 | `registry_uri` | | Where `run` starts the registry (`silkit://<host>:<port>`, port from 0 to 65535; 0: a free port) | A free port on 127.0.0.1 |
 | `time_step_ms` | | The controller's time step (ms of virtual time, an integer from 1 to 10^12) | Automatically resolved |
 | `networks` | Yes | Array of networks (may be empty) | |
@@ -143,7 +143,7 @@ For the steps to let participants join from other computers, see the guide [Run 
 
 **`time_step_ms`** sets the controller’s virtual-time step. If omitted, the launcher resolves it from the greatest common divisor of 10 ms, the active ECU periods and the requested stop time, when supplied. When the step is fixed, `check` and `run` report `stop-not-on-step` if the requested stop time is off that grid.
 
-To migrate from format 1, set `vehicle_sil_simulation: 2`, move `stop_at_ms` and `speed` to run arguments or the request file, and move `late_tolerance_ms` to the request file. Move `start_timeout_ms` and `stop_timeout_ms` to the host options `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`.
+To migrate from format 1 or 2, run `python3 tools/yaml_migrate_check.py <file>` and set `vehicle_sil_simulation: 3` (YAML 1.2 Core). When migrating from format 1, also move `stop_at_ms` and `speed` to run arguments or the request file, move `late_tolerance_ms` to the request file, and move `start_timeout_ms` and `stop_timeout_ms` to the host options `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`.
 
 **`participants[].name`**: The name must not be empty, must fit on one line (no control characters), must not start with `-`, and must not contain `.` (scenarios and tools split `<participant>.<variable>` at the first `.`; use `_` or `-` instead). `SimulationController` (the participant name of vehicle-sil's controller) is not allowed. For the check, the name is passed to ecu_main executables with `--name`.
 
@@ -756,7 +756,7 @@ Keys of an entry:
 | `function_instance` | | The function instance field of the NAME, 0..31 |
 | `ecu_instance` | | The ECU instance field of the NAME, 0..7 |
 
-- Write numbers without quotes, as YAML 1.2 writes an integer: in decimal (`010` is ten), or in hexadecimal with a lower-case `0x` (`0x01`; YAML reads `0X01` as text, and also `1_0` and `0b11`). A value out of its range is the error `value`; nothing is cut to the width of the field.
+- Write numbers without quotes, as YAML 1.2 Core integers: decimal without leading zeros (`10`, `0`) or hexadecimal with a lower-case `0x` (`0x01`). Ambiguous numeric spellings (`010`, `0o10`, `0b11`, `1_0`, `0X01`, `-0x01`) are rejected with `yaml-number-spelling`. A value out of its range is the error `value`; nothing is cut to the width of the field.
 - `from` is the address in the executable's code: the address that the table of `check` shows for the node without `j1939_nodes`. It is not the new address. With 2 or more nodes of the executable on the network, every entry needs `from` (otherwise the error `j1939-node-ambiguous`).
 - An entry without `from` follows the executable's only node there, also when the ECU's author changes that node's address in the code. To point at a fixed address, write `from`.
 - Write one entry for each node (the error `j1939-node-duplicate` for 2 entries with the same `network` and `from`, and for an entry without `from` beside another entry for the same network).

@@ -20,7 +20,7 @@
 /// write takes effect in the same step as without a map.
 void variable_map(const Options& o)
 {
-    const std::string head = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n";
+    const std::string head = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n";
     const std::string body = "  - name: Body\n    command: [" + ecu(o) + "]\n";
     const std::string door = "  - name: Door\n    command: [" + ecu(o) + "]\n";
     const std::string mapped = head + body +
@@ -125,7 +125,7 @@ void variable_map(const Options& o)
 
     // A participant that does not describe itself cannot be compared before the run: what does
     // not fit is said when its agent has connected (a line of the run), and with the result.
-    write_file(dir / "sim.yaml", std::string("vehicle_sil_simulation: 2\n# run-option --stop-at-ms 100\nnetworks: []\nparticipants:\n") +
+    write_file(dir / "sim.yaml", std::string("vehicle_sil_simulation: 3\n# run-option --stop-at-ms 100\nnetworks: []\nparticipants:\n") +
                                      "  - name: Body\n    command: [" + ecu(o) +
                                      ", --registry-uri, \"{registry_uri}\", --name, \"{name}\"]\n    describe: false\n"
                                      "    variables:\n      body.fill: { from: levle, scale: 0.01 }\n"
@@ -163,7 +163,7 @@ void variable_map(const Options& o)
 /// variant does not have, or of a participant the variant leaves out, is skipped and said so.
 void variants(const Options& o)
 {
-    const std::string config = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    const std::string config = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                "  - name: Body\n    command: [" + ecu(o) + "]\n"
                                "    variables:\n"
                                "      body.fill: level\n"
@@ -394,7 +394,7 @@ void variants(const Options& o)
 
 void test_command(const Options& o)
 {
-    const std::string participants = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    const std::string participants = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                      "  - name: Body\n    command: [" + ecu(o) + "]\n"
                                      "    variables:\n"
                                      "      body.fill: level\n"
@@ -775,7 +775,7 @@ void test_command(const Options& o)
     fs::create_directories(meta_scn_dir);
     write_file(meta_cfg_dir / "Body.behaviour", "scenario-variables\n");
     const std::string meta_cfg =
-        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
         "  - name: Body\n    command: [" + ecu(o) + "]\n    enabled: false\n"
         "    variables:\n      body.fill: level\n"
         "  - name: Extra\n    command: [./missing_extra_ecu]\n"
@@ -896,7 +896,7 @@ void test_command(const Options& o)
     fs::create_directories(accDir / "scenarios");
     write_file(accDir / "Body.behaviour", "scenario-variables\n");
     write_file(accDir / "sim_bridge.yaml",
-               "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+               "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                "  - name: Body\n    command: [" + ecu(o) + "]\n"
                "    variables:\n      body.fill: level\n"
                "  - name: Gateway\n    command: [" + ecu(o) + "]\n"
@@ -1051,7 +1051,7 @@ void test_interrupt(const Options& o)
     const std::string by = "SIGINT";
 #endif
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+                                      "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                       "  - name: Body\n    command: [" + ecu(o) + "]\n",
                                       {{"Body", "scenario-variables"}});
     // Far too long to end by itself, also as fast as possible.
@@ -1138,7 +1138,7 @@ void template_cases_matrix(const Options& o)
 {
     // Part A: Three ECUs (including glitch 150 on Engine), shared power-on template, and Japanese/space cases.
     const std::string multi_ecu =
-        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
         "  - name: Power\n    command: [" + ecu(o) + "]\n"
         "  - name: Engine\n    command: [" + ecu(o) + "]\n"
         "  - name: Body\n    command: [" + ecu(o) + "]\n";
@@ -1237,7 +1237,7 @@ void template_cases_matrix(const Options& o)
     fs::create_directories(dir_b / "scenarios" / "templates");
     write_file(dir_b / "Body.behaviour", "scenario-variables\n");
     write_file(dir_b / "sim.yaml",
-               "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+               "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                "  - name: Body\n    command: [" + ecu(o) + "]\n"
                "variants:\n"
                "  prototype:\n"
@@ -1339,7 +1339,7 @@ void template_csv_determinism(const Options& o)
     fs::create_directories(dir / "scenarios" / "templates" / "traces");
     write_file(dir / "Body.behaviour", "scenario-variables\n");
     write_file(dir / "sim_scaled.yaml",
-               "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+               "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                "  - name: Body\n    command: [" + ecu(o) + "]\n"
                "variants:\n"
                "  scaled:\n"
@@ -1408,7 +1408,7 @@ void template_csv_determinism(const Options& o)
                "  - template: templates/drive_cycle.yaml\n"
                "    params: { trace_csv: \"${trace_csv}\", dither_amp: \"${dither_amp}\", target_ticks: \"${target_ticks}\" }\n");
     write_file(dir / "sim_fast.yaml",
-               "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+               "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                "  - name: Body\n    command: [" + ecu(o) + "]\n");
 
     const Captured sweep = launch(o, {"test", "sim_fast.yaml", "scenarios/endurance.yaml", "--json"}, dir);
@@ -1437,7 +1437,7 @@ void template_csv_determinism(const Options& o)
     fs::create_directories(dir_slow / "scenarios" / "templates" / "traces");
     write_file(dir_slow / "Body.behaviour", "scenario-variables slow-ms 5\n");
     write_file(dir_slow / "sim_slow.yaml",
-               "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+               "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                "  - name: Body\n    command: [" + ecu(o) + "]\n");
     for (const char* name : {"city.csv", "highway.csv", "hill_climb.csv"})
     {
@@ -1463,7 +1463,7 @@ void template_equivalence_and_serve(const Options& o)
 {
     // Part A: cases + hex integer param (0x10 -> 16) + --param string override + serve --once Events v4 provenance.
     const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+                                      "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                       "  - name: Body\n    command: [" + ecu(o) + "]\n",
                                       {{"Body", "scenario-variables"}});
     fs::create_directories(dir / "templates");

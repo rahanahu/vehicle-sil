@@ -924,7 +924,7 @@ def launch(world: World, backend: str = "packet") -> None:
     answering.start()
 
     with open(os.path.join(world.work, "sim.yaml"), "w", encoding="utf-8") as f:
-        f.write("vehicle_sil_simulation: 2\n"
+        f.write("vehicle_sil_simulation: 3\n"
                 "registry_uri: silkit://127.0.0.1:0\n"
                 "networks:\n"
                 "  - name: ETH_EXT\n"

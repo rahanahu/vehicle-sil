@@ -25,7 +25,7 @@ void network(const Options& o)
     // 127.0.0.1; else 0, also when the launcher's own environment has 1 (a note says so). A
     // participant started by hand is told the variable in the line and the event.
     const auto config = [&o](const std::string& host) {
-        return "vehicle_sil_simulation: 2\n"
+        return "vehicle_sil_simulation: 3\n"
                "# run-option --stop-at-ms 1000\n"
                "registry_uri: silkit://" + host + ":0\n" // a free port, chosen by the registry
                "networks: []\n"
@@ -84,7 +84,7 @@ void network(const Options& o)
     const Captured run = launch(o, {"run", file}, dir);
     expect_code(run, 0, "run with a registry on 0.0.0.0");
     const std::string all = run.standard_output + lf(run.standard_error);
-    require(contains(run.standard_output, "note: " + file + ":3: registry_uri silkit://0.0.0.0:"),
+    require(contains(run.standard_output, "note: " + file + ":3:15: registry_uri silkit://0.0.0.0:"),
             "the note on the registry:\n" + run.standard_output);
     require(contains(run.standard_output, " is not a loopback address: the registry and the participants listen on the network"),
             "the note says what it means:\n" + run.standard_output);
@@ -185,7 +185,7 @@ std::string json_text(const std::string& line, const std::string& key)
 /// participant started by hand takes by default, which may be taken here).
 std::string hand_config(const Options& o, const std::string& keys, const std::string& more)
 {
-    return "vehicle_sil_simulation: 2\n" + keys + "registry_uri: silkit://127.0.0.1:0\n"
+    return "vehicle_sil_simulation: 3\n" + keys + "registry_uri: silkit://127.0.0.1:0\n"
            "networks: []\n"
            "participants:\n"
            "  - name: Auto\n"
@@ -467,7 +467,7 @@ void busy_port(const Options& o)
     // The registry's port is taken: run fails at once with the setup error, before it starts
     // anything (the registry does not go on with a local-domain socket only).
     const auto config = [&o](int port) {
-        return "vehicle_sil_simulation: 2\n"
+        return "vehicle_sil_simulation: 3\n"
                "# run-option --stop-at-ms 300\n"
                "registry_uri: silkit://127.0.0.1:" + std::to_string(port) + "\n"
                "networks: []\n"
@@ -666,7 +666,7 @@ void manual_external(const Options& o)
     // 1. Omitted command (manual: true, describe: false) under serve --once.
     {
         const std::string cfg =
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "# run-option --stop-at-ms 200\n"
             "registry_uri: silkit://127.0.0.1:0\n"
             "networks: []\n"
@@ -695,7 +695,7 @@ void manual_external(const Options& o)
     // 2. Omitted command under CLI run (verify stderr has no bogus cwd path and no "with the command above").
     {
         const std::string cfg =
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "# run-option --stop-at-ms 200\n"
             "registry_uri: silkit://127.0.0.1:0\n"
             "networks: []\n"
@@ -725,7 +725,7 @@ void manual_external(const Options& o)
     // 3. Non-existent remote command (manual: true, describe: false) under serve --once.
     {
         const std::string cfg =
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "# run-option --stop-at-ms 200\n"
             "registry_uri: silkit://127.0.0.1:0\n"
             "networks: []\n"
@@ -755,7 +755,7 @@ void manual_external(const Options& o)
     //    while without --manual it fails strictly with [executable].
     {
         const std::string cfg =
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "# run-option --stop-at-ms 200\n"
             "registry_uri: silkit://127.0.0.1:0\n"
             "networks: []\n"
@@ -791,7 +791,7 @@ void manual_external(const Options& o)
     // 5. manual: true + describe: true with missing executable still fails strictly.
     {
         const std::string cfg =
-            "vehicle_sil_simulation: 2\n"
+            "vehicle_sil_simulation: 3\n"
             "networks: []\n"
             "participants:\n" +
             autoPart +

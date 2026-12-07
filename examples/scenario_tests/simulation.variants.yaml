@@ -3,7 +3,7 @@
 # with both ECUs and one without the dashboard. The guide copies simulation.yaml and appends the
 # lines from "variants:" on; the scenarios of my_tests/ run with it:
 #   vehicle_sil_launch test simulation.variants.yaml my_tests/
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN

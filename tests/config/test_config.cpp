@@ -26,7 +26,7 @@ using vehicle_sil::config::test::lines;
 namespace {
 
 constexpr const char* kExample = R"(# two ECUs
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 time_step_ms: 5
 
 networks:
@@ -53,7 +53,7 @@ std::string read(const std::string& text)
 /// A minimal correct file with `participants` as its participants list.
 std::string with_participants(const std::string& participants)
 {
-    return "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n" + participants;
+    return "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n" + participants;
 }
 
 } // namespace
@@ -143,11 +143,11 @@ TEST_CASE(unknown_keys_are_errors_with_a_suggestion)
                "command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n"
                "E 7 unknown-key: participant 'A': unknown key 'Step_ms': did you mean 'step_ms'? (the keys here: name, "
                "command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n");
-    check_text(read("vehicle_sil_simulation: 2\nnetworks:\n  - name: N\n    kind: can\n    bitrate: 250000\n"
+    check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - name: N\n    kind: can\n    bitrate: 250000\n"
                     "participants:\n  - name: A\n    command: a\n"),
                "E 5 unknown-key: network 'N': unknown key 'bitrate': move it into external (external: { bitrate: ... }), "
                "which says how the network behaves when it is connected outside (the keys here: name, kind, external)\n");
-    check_text(read("vehicle_sil_simulation: 2\nnetworks:\n  - name: N\n    kind: can\n    connect: eth0\n    nam: x\n"
+    check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - name: N\n    kind: can\n    connect: eth0\n    nam: x\n"
                     "participants:\n  - name: A\n    command: a\n"),
                "E 5 unknown-key: network 'N': unknown key 'connect': where a network is connected is not written in the "
                "file, since it differs from PC to PC: remove connect, and give it when you start: vehicle_sil_launch check|run "
@@ -159,7 +159,7 @@ TEST_CASE(unknown_keys_are_errors_with_a_suggestion)
 TEST_CASE(the_configuration_owns_only_the_controller_step)
 {
     const auto config = [](const std::string& keys) {
-        return read_config("vehicle_sil_simulation: 2\n" + keys + "networks: []\nparticipants:\n  - name: A\n    command: a\n");
+        return read_config("vehicle_sil_simulation: 3\n" + keys + "networks: []\nparticipants:\n  - name: A\n    command: a\n");
     };
     CHECK(!config("").config->time_step_ms);
     CHECK(config("time_step_ms: 5\n").config->time_step_ms == 5);
@@ -182,22 +182,22 @@ TEST_CASE(an_unknown_key_does_not_stop_the_participant_from_being_checked)
 TEST_CASE(a_key_twice_is_an_error)
 {
     check_text(read(with_participants("  - name: A\n    command: a\n    command: b\n")),
-               "E 6 duplicate-key: participant 'A': 'command' appears twice (first at line 5); keep one of them\n");
-    check_text(read("vehicle_sil_simulation: 2\ntime_step_ms: 1\ntime_step_ms: 2\nnetworks: []\nparticipants:\n  - name: A\n    "
+               "E 6 yaml-duplicate-key: participants[0].command: duplicate key 'command' (first at line 5, column 5)\n");
+    check_text(read("vehicle_sil_simulation: 3\ntime_step_ms: 1\ntime_step_ms: 2\nnetworks: []\nparticipants:\n  - name: A\n    "
                     "command: a\n"),
-               "E 3 duplicate-key: 'time_step_ms' appears twice (first at line 2); keep one of them\n");
+               "E 3 yaml-duplicate-key: time_step_ms: duplicate key 'time_step_ms' (first at line 2, column 1)\n");
 }
 
 TEST_CASE(missing_keys_are_errors)
 {
     check_text(read("time_step_ms: 1\n"),
                "E 0 missing-key: the file has no vehicle_sil_simulation (the format version): add "
-               "vehicle_sil_simulation: 2\n"
+               "vehicle_sil_simulation: 3\n"
                "E 0 missing-key: the file has no networks: add networks, a list of the networks with name and kind (can, "
                "lin or ethernet)\n"
                "E 0 missing-key: the file has no participants: add participants, a list of the participants with name "
                "and command\n");
-    check_text(read("vehicle_sil_simulation: 2\nnetworks:\n  - kind: can\n  - name: N\nparticipants:\n  - command: [a]\n  - "
+    check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - kind: can\n  - name: N\nparticipants:\n  - command: [a]\n  - "
                     "name: B\n"),
                "E 3 missing-key: networks[0] has no name: add name: <the network's name>\n"
                "E 4 missing-key: network 'N': no kind: add kind: can, kind: lin or kind: ethernet\n"
@@ -208,7 +208,7 @@ TEST_CASE(missing_keys_are_errors)
 
 TEST_CASE(values_of_the_wrong_type_or_range_are_errors)
 {
-    check_text(read("vehicle_sil_simulation: 2\ntime_step_ms: 0\n# blank\nnetworks: {}\nparticipants: x\n"),
+    check_text(read("vehicle_sil_simulation: 3\ntime_step_ms: 0\n# blank\nnetworks: {}\nparticipants: x\n"),
                "E 2 value: time_step_ms is 0, but it must be from 1 to 1000000000000 (milliseconds of virtual time between two "
                "steps of the launcher's controller)\n"
                "E 4 value: networks must be a list of networks (\"- name: <name>\" and \"kind: can\", \"kind: lin\" or \"kind: ethernet\"), "
@@ -220,7 +220,7 @@ TEST_CASE(values_of_the_wrong_type_or_range_are_errors)
                "executable reports)\n"
                "E 7 value: participant 'A': describe must be true or false, not 'yes'\n"
                "E 8 value: participant 'A': required must be true or false, not empty\n");
-    check_text(read("vehicle_sil_simulation: 2\nnetworks:\n  - name: A\n    kind: CAN\n  - name: B\n    kind: flexray\n  - "
+    check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - name: A\n    kind: CAN\n  - name: B\n    kind: flexray\n  - "
                     "name: [x]\n    kind: can\n  - just text\nparticipants: []\n"),
                "E 4 value: network 'A': kind is 'CAN': write can (lower case)\n"
                "E 6 value: network 'B': kind is 'flexray': write can, lin or ethernet (the kinds of network there are)\n"
@@ -234,7 +234,7 @@ TEST_CASE(every_kind_of_network_is_read_by_its_name)
     // kNetworkKinds: also a kind added later is read without a change here.
     for (const NetworkKind kind : kNetworkKinds)
     {
-        const ConfigRead read = read_config(std::string("vehicle_sil_simulation: 2\nnetworks:\n  - name: N\n    kind: ") +
+        const ConfigRead read = read_config(std::string("vehicle_sil_simulation: 3\nnetworks:\n  - name: N\n    kind: ") +
                                             to_string(kind) + "\nparticipants:\n  - name: A\n    command: a\n");
         CHECK(read.findings.empty());
         CHECK(read.config && read.config->networks.size() == 1 && read.config->networks[0].valid &&
@@ -254,7 +254,7 @@ TEST_CASE(a_bad_describe_value_stops_the_participant_from_being_checked)
 TEST_CASE(a_network_without_a_valid_kind_stays_listed_but_invalid)
 {
     const ConfigRead read =
-        read_config("vehicle_sil_simulation: 2\nnetworks:\n  - name: A\n    kind: x\nparticipants:\n  - name: P\n    command: p\n");
+        read_config("vehicle_sil_simulation: 3\nnetworks:\n  - name: A\n    kind: x\nparticipants:\n  - name: P\n    command: p\n");
     CHECK_EQ(read.config->networks.size(), std::size_t{1});
     CHECK(read.config->networks[0].name == "A" && !read.config->networks[0].valid);
 }
@@ -262,14 +262,14 @@ TEST_CASE(a_network_without_a_valid_kind_stays_listed_but_invalid)
 /// A file with `networks` as its networks list and one participant.
 std::string with_network_list(const std::string& networks)
 {
-    return "vehicle_sil_simulation: 2\nnetworks:\n" + networks + "participants:\n  - name: P\n    command: p\n";
+    return "vehicle_sil_simulation: 3\nnetworks:\n" + networks + "participants:\n  - name: P\n    command: p\n";
 }
 
 TEST_CASE(external_of_a_network_is_read_for_its_kind_also_before_the_kind)
 {
     const ConfigRead read = read_config(with_network_list(
         "  - name: CAN1\n    external: { bitrate: 250000 }\n    kind: can\n"
-        "  - name: ETH1\n    kind: ethernet\n    external:\n      ethertypes: [0x88b5, 2048, \"0x86DD\", \"0x1\", 0o10]\n"
+        "  - name: ETH1\n    kind: ethernet\n    external:\n      ethertypes: [0x88b5, 2048, \"0x86DD\", \"0x1\", +8]\n"
         "  - name: ETH2\n    external: { all_frames: true }\n    kind: ethernet\n"
         "  - name: ETH3\n    kind: ethernet\n    external: { all_frames: false }\n"
         "  - name: CAN2\n    kind: can\n    external: {}\n"
@@ -328,6 +328,7 @@ TEST_CASE(external_of_the_wrong_form_is_an_error_and_says_what_to_write)
     check_text(read(with_network_list("  - name: CAN1\n    kind: can\n    external: { ethertypes: [0x88b5], bitrat: 1 }\n"
                                   "  - name: ETH1\n    kind: ethernet\n    external: { bitrate: 1, connect: eth0 }\n"
                                   "  - name: ETH2\n    kind: ethernet\n    external: { all_frames: true, all_frames: true }\n")),
+               "E 11 yaml-duplicate-key: networks[2].external.all_frames: duplicate key 'all_frames' (first at line 11, column 17)\n"
                "E 5 unknown-key: network 'CAN1': external: unknown key 'ethertypes': it is for an ethernet network, and "
                "this one is can (the keys here: bitrate)\n"
                "E 5 unknown-key: network 'CAN1': external: unknown key 'bitrat': did you mean 'bitrate'? (the keys here: "
@@ -336,9 +337,7 @@ TEST_CASE(external_of_the_wrong_form_is_an_error_and_says_what_to_write)
                "is ethernet (the keys here: ethertypes, all_frames)\n"
                "E 8 unknown-key: network 'ETH1': external.connect: where a network is connected is not written in the "
                "file, since it differs from PC to PC: remove connect, and give it when you start: vehicle_sil_launch check|run "
-               "--connect ETH1=<target> <file> (the keys here: ethertypes, all_frames)\n"
-               "E 11 duplicate-key: network 'ETH2': external: 'all_frames' appears twice (first at line 11); keep one of "
-               "them\n");
+               "--connect ETH1=<target> <file> (the keys here: ethertypes, all_frames)\n");
     // A network whose kind cannot be read: its external is not read.
     const ConfigRead noKind = read_config(with_network_list("  - name: X\n    kind: flexray\n    external: { zz: 1 }\n"));
     CHECK(lines(noKind.findings) ==
@@ -366,6 +365,7 @@ TEST_CASE(the_values_of_external_are_checked)
                                   "\"34997\", -1, \"0x\", 0X88b5, 0x88b5, 0x88B5]\n"
                                   "  - name: E3\n    kind: ethernet\n    external: { ethertypes: [0x0800], all_frames: true }\n"
                                   "  - name: E4\n    kind: ethernet\n    external: { all_frames: 1 }\n")),
+               "E 12 yaml-number-spelling: networks[2].external.ethertypes[5]: uppercase hexadecimal prefix in '0X88b5' is unsupported; use lowercase 0x\n"
                "E 5 value: network 'E0': external.ethertypes is empty: list the EtherTypes to pass, e.g. ethertypes: "
                "[0x88b5], or remove ethertypes\n"
                "E 8 value: network 'E1': external.ethertypes must be a list of EtherTypes (0x88b5, 34997, or \"0x88b5\" in "
@@ -380,8 +380,6 @@ TEST_CASE(the_values_of_external_are_checked)
                "\"0x88b5\" in quotes), not '-1'\n"
                "E 12 value: network 'E2': external.ethertypes[4] must be an EtherType from 0 to 0xFFFF (0x88b5, 34997, or "
                "\"0x88b5\" in quotes), not the text \"0x\"\n"
-               "E 12 value: network 'E2': external.ethertypes[5] must be an EtherType from 0 to 0xFFFF (0x88b5, 34997, or "
-               "\"0x88b5\" in quotes), not '0X88b5'\n"
                "E 12 value: network 'E2': external.ethertypes lists 0x88b5 twice: keep one\n"
                "E 15 value: network 'E3': external.all_frames: true passes every frame, so it cannot go with ethertypes: "
                "keep one or the other\n"
@@ -393,7 +391,7 @@ TEST_CASE(the_values_of_external_are_checked)
 
 TEST_CASE(names_twice_and_reserved_names_are_errors)
 {
-    check_text(read("vehicle_sil_simulation: 2\nnetworks:\n  - name: N\n    kind: can\n  - name: N\n    kind: lin\n"
+    check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - name: N\n    kind: can\n  - name: N\n    kind: lin\n"
                     "participants:\n  - name: A\n    command: a\n  - name: A\n    command: b\n  - name: SimulationController\n"
                     "    command: c\n  - name: --x\n    command: d\n  - name: \"\"\n    command: e\n"),
                "E 5 duplicate-name: network 'N' is listed twice (first at line 3); remove one, or give it another name\n"
@@ -502,7 +500,7 @@ TEST_CASE(step_ms_of_a_participant_that_is_not_described_is_noted)
 
 TEST_CASE(names_are_text_on_one_line)
 {
-    check_text(read("vehicle_sil_simulation: 2\nnetworks:\n  - name: \"N\\tX\"\n    kind: can\nparticipants:\n"
+    check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - name: \"N\\tX\"\n    kind: can\nparticipants:\n"
                     "  - name: \"A\\nB\"\n    command: a\n  - name: \"C\\x01\"\n    command: c\n"),
                "E 3 value: networks[0]: the network's name must be text on one line (it has the control character "
                "U+0009): write the name without it\n"
@@ -514,28 +512,25 @@ TEST_CASE(names_are_text_on_one_line)
 
 TEST_CASE(anchors_aliases_and_more_documents_are_refused)
 {
-    const ConfigRead aliased = read_config("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    const ConfigRead aliased = read_config("vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                            "  - name: &n Engine\n    command: [a]\n  - name: *n\n    command: [b]\n");
     CHECK(!aliased.config.has_value());
     check_text(lines(aliased.findings),
-               "E 4 unsupported-yaml: anchors and aliases (&name, *name, <<) are not read: write the values out (a value that "
-               "starts with * or & must be in quotes)\n"
-               "E 6 unsupported-yaml: anchors and aliases (&name, *name, <<) are not read: write the values out (a value that "
-               "starts with * or & must be in quotes)\n");
-    const ConfigRead merged = read_config("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+               "E 4 yaml-syntax: participants[0].name: YAML anchor '&n' is not allowed\n"
+               "E 6 yaml-syntax: participants[1].name: YAML alias '*n' is not allowed\n");
+    const ConfigRead merged = read_config("vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                                           "  - name: A\n    <<: {command: [a]}\n");
     CHECK(!merged.config.has_value());
-    // A "---" at the end is no second document.
+    CHECK(!merged.findings.empty() && merged.findings[0].code == "yaml-syntax");
+    // Trailing document end marker '...' is allowed, while trailing '---' or a second document is rejected.
+    const ConfigRead endMarker = read_config(std::string(kExample) + "...\n");
+    CHECK(endMarker.config.has_value() && endMarker.findings.empty());
     const ConfigRead tail = read_config(std::string(kExample) + "---\n");
-    CHECK(tail.config.has_value() && tail.findings.empty());
+    CHECK(!tail.config.has_value());
+    CHECK(!tail.findings.empty() && tail.findings[0].code == "yaml-syntax");
     const ConfigRead two = read_config(std::string(kExample) + "---\nvehicle_sil_simulation: 1\n");
-    CHECK(two.config.has_value());
-    CHECK_EQ(two.config->participants.size(), std::size_t{2});
-    CHECK_EQ(two.findings.size(), std::size_t{1});
-    CHECK(two.findings[0].code == "unsupported-yaml");
-    CHECK_EQ(two.findings[0].line, std::size_t{19});
-    check_text(two.findings[0].message, "a second document (after ---): a file has one configuration; only the first is "
-                                        "read, so remove the others or put them in files of their own");
+    CHECK(!two.config.has_value());
+    CHECK(!two.findings.empty() && two.findings[0].code == "yaml-syntax");
 }
 
 TEST_CASE(a_file_that_is_not_utf8_is_refused)
@@ -555,7 +550,7 @@ TEST_CASE(numbers_too_large_are_out_of_range)
 
 TEST_CASE(many_errors_are_reported_at_once_in_the_order_of_the_file)
 {
-    const std::string text = "vehicle_sil_simulation: 2\n"  // 1
+    const std::string text = "vehicle_sil_simulation: 3\n"  // 1
                              "time_step_ms: never\n"          // 2
                              "networks:\n"                  // 3
                              "  - name: N\n"                // 4
@@ -589,31 +584,36 @@ TEST_CASE(files_that_cannot_be_read)
         CHECK(!r.config.has_value());
         return lines(r.findings);
     };
-    check_text(unreadable("  \n\n"), "E 0 not-a-configuration: the file is empty: write vehicle_sil_simulation: 2, networks "
+    check_text(unreadable("  \n\n"), "E 0 not-a-configuration: the file is empty: write vehicle_sil_simulation: 3, networks "
                                      "and participants (docs/simulation-config.md)\n");
     check_text(unreadable("- a\n- b\n"),
                "E 1 not-a-configuration: the file is not a configuration: it must be a mapping with "
-               "vehicle_sil_simulation: 2, networks and participants (docs/simulation-config.md)\n");
+               "vehicle_sil_simulation: 3, networks and participants (docs/simulation-config.md)\n");
     // An unknown version: nothing else is reported (the keys may mean something else there).
     check_text(unreadable("unknown: 1\nvehicle_sil_simulation: 1\nnetworks: x\n"),
-               "E 2 format-version: vehicle_sil_simulation is 1, but this vehicle_sil_launch reads format 2 only: use the "
-               "vehicle-sil that the file was written for\n");
-    const ConfigRead syntax = read_config("vehicle_sil_simulation: 2\nnetworks: [a\nparticipants: []\n");
+               "E 2 format-version: vehicle_sil_simulation is 1, but this vehicle_sil_launch reads YAML format 3 only "
+               "(YAML 1.2 Core): migrate with python3 tools/yaml_migrate_check.py <file>, or use the vehicle-sil that "
+               "the file was written for\n");
+    check_text(unreadable("unknown: 1\nvehicle_sil_simulation: 2\nnetworks: x\n"),
+               "E 2 format-version: vehicle_sil_simulation is 2, but this vehicle_sil_launch reads YAML format 3 only "
+               "(YAML 1.2 Core): migrate with python3 tools/yaml_migrate_check.py <file>, or use the vehicle-sil that "
+               "the file was written for\n");
+    const ConfigRead syntax = read_config("vehicle_sil_simulation: 3\nnetworks: [a\nparticipants: []\n");
     CHECK(!syntax.config.has_value());
     CHECK_EQ(syntax.findings.size(), std::size_t{1});
-    CHECK(syntax.findings[0].code == "syntax" && syntax.findings[0].line >= 2);
+    CHECK(syntax.findings[0].code == "yaml-syntax" && syntax.findings[0].line >= 2);
     CHECK(syntax.findings[0].message.rfind("syntax error: ", 0) == 0);
     // The line of a syntax error, and the parser's view of the place.
     const ConfigRead brace = read_config(with_participants("  - name: A\n    command: [a, --x={y}]\n"));
     CHECK(!brace.config.has_value());
-    check_text(lines(brace.findings), "E 5 syntax: syntax error: invalid character: '{'\n"
+    check_text(lines(brace.findings), "E 5 yaml-syntax: syntax error: invalid character: '{'\n"
                                       "  | 5:22:     command: [a, --x={y}]\n"
                                       "                           ^~~~\n");
     // A version that is not a number is an error, but the file is read.
     const ConfigRead quoted = read_config("vehicle_sil_simulation: \"1\"\nnetworks: []\nparticipants:\n  - name: A\n    command: a\n");
     CHECK(quoted.config.has_value());
-    check_text(lines(quoted.findings), "E 1 format-version: vehicle_sil_simulation must be the format version 2, not the "
-                                       "text \"1\": write vehicle_sil_simulation: 2\n");
+    check_text(lines(quoted.findings), "E 1 format-version: vehicle_sil_simulation must be the format version 3, not the "
+                                       "text \"1\": write vehicle_sil_simulation: 3\n");
 }
 
 TEST_CASE(expands_the_placeholders_in_any_argument)
@@ -657,7 +657,7 @@ TEST_CASE(expands_escaped_braces)
 
 TEST_CASE(reads_where_the_registry_listens_and_how_long_to_wait_for_the_end)
 {
-    const ConfigRead read = read_config("vehicle_sil_simulation: 2\n\nregistry_uri: silkit://0.0.0.0:8500\n"
+    const ConfigRead read = read_config("vehicle_sil_simulation: 3\n\nregistry_uri: silkit://0.0.0.0:8500\n"
                                         "networks: []\nparticipants:\n  - name: A\n    command: a\n");
     // Not a loopback address: a note.
     check_text(lines(read.findings),
@@ -670,7 +670,7 @@ TEST_CASE(reads_where_the_registry_listens_and_how_long_to_wait_for_the_end)
     CHECK(read.config->registry_uri == "silkit://0.0.0.0:8500");
     for (const char* uri : {"silkit://127.0.0.1:8500", "'silkit://[::1]:8500'", "silkit://localhost:8500"})
     {
-        check_text(lines(read_config(std::string("vehicle_sil_simulation: 2\nregistry_uri: ") + uri +
+        check_text(lines(read_config(std::string("vehicle_sil_simulation: 3\nregistry_uri: ") + uri +
                                      "\nnetworks: []\nparticipants:\n  - name: A\n    command: a\n")
                              .findings),
                    "");
@@ -678,7 +678,7 @@ TEST_CASE(reads_where_the_registry_listens_and_how_long_to_wait_for_the_end)
     // Without a URI, the registry uses a free port.
     const ConfigRead defaults = read_config(with_participants("  - name: A\n    command: a\n"));
     CHECK(!defaults.config->registry_uri.has_value());
-    CHECK(read_config("vehicle_sil_simulation: 2\nregistry_uri: 'silkit://[::1]:65535'\nnetworks: []\nparticipants:\n"
+    CHECK(read_config("vehicle_sil_simulation: 3\nregistry_uri: 'silkit://[::1]:65535'\nnetworks: []\nparticipants:\n"
                       "  - name: A\n    command: a\n")
               .config->registry_uri == "silkit://[::1]:65535");
 }
@@ -686,7 +686,7 @@ TEST_CASE(reads_where_the_registry_listens_and_how_long_to_wait_for_the_end)
 TEST_CASE(run_decides_the_listen_variable_of_its_participants_and_notes_one_it_inherited)
 {
     const auto config_with = [](const std::string& registry) {
-        return *read_config("vehicle_sil_simulation: 2\n" + registry + "networks: []\nparticipants:\n  - name: A\n    command: a\n")
+        return *read_config("vehicle_sil_simulation: 3\n" + registry + "networks: []\nparticipants:\n  - name: A\n    command: a\n")
                     .config;
     };
     const SimulationConfig unwritten = config_with("");
@@ -724,7 +724,7 @@ TEST_CASE(a_registry_uri_must_be_a_silkit_uri_with_a_port)
              {"'silkit://local host:8500'", "the text \"silkit://local host:8500\""},
              {"8500", "the text \"8500\""}})
     {
-        const std::string got = read("vehicle_sil_simulation: 2\nregistry_uri: " + value +
+        const std::string got = read("vehicle_sil_simulation: 3\nregistry_uri: " + value +
                                      "\nnetworks: []\nparticipants:\n  - name: A\n    command: a\n");
         check_text(got.substr(0, std::min(got.size(), std::string("E 2 value: ").size())), "E 2 value: ", value.c_str());
         CHECK(got.find(expected) != std::string::npos);
@@ -733,7 +733,7 @@ TEST_CASE(a_registry_uri_must_be_a_silkit_uri_with_a_port)
     // Port 0: the registry takes a free port when the run starts.
     for (const std::string uri : {"silkit://127.0.0.1:0", "silkit://localhost:65535"})
     {
-        check_text(read("vehicle_sil_simulation: 2\nregistry_uri: " + uri + "\nnetworks: []\nparticipants:\n  - name: A\n    command: a\n"),
+        check_text(read("vehicle_sil_simulation: 3\nregistry_uri: " + uri + "\nnetworks: []\nparticipants:\n  - name: A\n    command: a\n"),
                    "", uri.c_str());
     }
 }
@@ -755,7 +755,7 @@ TEST_CASE(required_false_is_only_for_executables_that_are_not_ecu_main)
 
 TEST_CASE(a_simulation_needs_a_required_participant)
 {
-    check_text(read("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    check_text(read("vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                     "  - name: A\n    command: a\n    describe: false\n    required: false\n"
                     "  - name: B\n    command: b\n    describe: false\n    required: false\n"),
                "N 5 no-registry-uri: participant 'A': the command has no {registry_uri}, so the executable is not told "
@@ -768,7 +768,7 @@ TEST_CASE(a_simulation_needs_a_required_participant)
                "required participants have joined, so it needs at least one: remove required: false from the "
                "participants it must wait for (an ecu_main executable is always required)\n");
     // One required participant is enough.
-    check_text(read("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+    check_text(read("vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                     "  - name: A\n    command: a\n"
                     "  - name: B\n    command: [b, \"{registry_uri}\"]\n    describe: false\n    required: false\n"),
                "");
@@ -899,7 +899,7 @@ TEST_CASE(the_command_line_must_name_participants_of_the_file_once)
 
 TEST_CASE(the_command_line_cannot_name_the_bridge_of_a_connected_network)
 {
-    const std::string text = "vehicle_sil_simulation: 2\nnetworks:\n  - { name: ETH, kind: ethernet }\nparticipants:\n"
+    const std::string text = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: ETH, kind: ethernet }\nparticipants:\n"
                              "  - name: Engine\n    command: e\n";
     EnabledOverrides overrides;
     overrides.disable = {"bridge.ETH"};
@@ -919,7 +919,7 @@ TEST_CASE(the_command_line_cannot_name_the_bridge_of_a_connected_network)
 
 TEST_CASE(a_request_file_that_connects_the_network_names_the_file_for_its_bridge)
 {
-    const std::string text = "vehicle_sil_simulation: 2\nnetworks:\n  - { name: ETH, kind: ethernet }\nparticipants:\n"
+    const std::string text = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: ETH, kind: ethernet }\nparticipants:\n"
                              "  - name: Engine\n    command: e\n";
     EnabledOverrides overrides;
     overrides.disable = {"bridge.ETH"};
@@ -1086,6 +1086,8 @@ TEST_CASE(a_mapping_that_is_not_one_of_the_forms_is_an_error_and_is_left_out)
                                                        "      o: { absent: maybe }\n"));
     const std::string p = "participant 'A': variables: ";
     check_text(lines(r.findings),
+               "E 20 yaml-duplicate-key: participants[0].variables.ok: duplicate key 'ok' (first at line 7, column 7)\n"
+               "E 21 yaml-duplicate-key: participants[0].variables.m.from: duplicate key 'from' (first at line 21, column 12)\n"
                "E 8 value: " + p + "a: must be " + forms + ", not a list\n"
                "E 9 value: " + p + "b: must be " + forms + ", not empty\n"
                "E 10 value: " + p + "c: scale must be a number other than 0 (the value seen is the executable's value * "
@@ -1107,8 +1109,6 @@ TEST_CASE(a_mapping_that_is_not_one_of_the_forms_is_an_error_and_is_left_out)
                "E 17 value: " + p + "j: map: half must be the executable's value for that name, a whole number, not '0.5'\n"
                "E 18 value: " + p + "k: map must give the names of the executable's values ({ P: 0, R: 1 }), not a list\n"
                "E 19 value: " + p + "l: from must be the executable's name of the variable, not a list\n"
-               "E 20 duplicate-key: " + p + "'ok' appears twice (first at line 7); keep one of them\n"
-               "E 21 duplicate-key: " + p + "m: 'from' appears twice (first at line 21); keep one of them\n"
                "E 22 value: " + p + "n: unit must be the unit of the value seen (a text such as rpm), not a list\n"
                "E 23 value: " + p + "o: absent must be true or false, not 'maybe'\n");
     // Only the mapping that is a form is kept; the entry is checked all the same.
@@ -1130,7 +1130,7 @@ TEST_CASE(a_mapping_that_is_not_one_of_the_forms_is_an_error_and_is_left_out)
 namespace {
 
 /// A file with two variants over a common part.
-constexpr const char* kVariants = R"(vehicle_sil_simulation: 2
+constexpr const char* kVariants = R"(vehicle_sil_simulation: 3
 networks: []
 participants:
   - name: Engine
@@ -1222,7 +1222,7 @@ TEST_CASE(a_variant_is_laid_over_the_common_part)
     // Taken in again, it is not the variant's any more; --disable is not the variant either.
     CHECK(!overridden.config->participants[1].left_out_by_variant && !overridden.config->participants[2].left_out_by_variant);
     // The rules that depend on enabled are those of the variant: here nothing required is left.
-    const std::string lonely = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: A\n    command: a\n"
+    const std::string lonely = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: A\n    command: a\n"
                                "variants:\n  with: {}\n  without: { participants: { A: { enabled: false } } }\n";
     CHECK(lines(read_config(lonely, variant("with")).findings).empty());
     CHECK(lines(read_config(lonely, variant("without")).findings).find("E 3 no-required-participant: every participant is disabled") == 0);
@@ -1258,7 +1258,7 @@ TEST_CASE(a_file_with_variants_needs_one_and_says_which_there_are)
 
 TEST_CASE(every_variant_is_checked_and_only_its_keys_are_read)
 {
-    const std::string head = "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: Engine\n    command: ./engine\n"
+    const std::string head = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: ./engine\n"
                              "  - name: Tool\n    command: [./tool, \"{registry_uri}\"]\n    describe: false\n    required: false\n";
     const auto errors = [&head](const std::string& rest, const std::string& chosen = "a") {
         return lines(read_config(head + rest, variant(chosen)).findings);
@@ -1322,7 +1322,7 @@ TEST_CASE(every_variant_is_checked_and_only_its_keys_are_read)
     check_text(lines(read_config(head + "params: 3\n").findings),
                "E 10 value: params must be a mapping of parameter names to values (params: { idle_rpm: 800 }), not '3'\n");
     check_text(lines(read_config(head + "params: { a: 1, a: 2, b: }\n").findings),
-               "E 10 duplicate-key: params: 'a' appears twice (first at line 10); keep one of them\n"
+               "E 10 yaml-duplicate-key: params.a: duplicate key 'a' (first at line 10, column 11)\n"
                "E 10 value: params: b must be one value (a number, true or false, or a text), not empty\n");
 }
 
@@ -1333,7 +1333,7 @@ namespace {
 /// A file with the networks VehicleCAN, BodyCAN (can) and Body (lin), and `participants`.
 std::string with_networks(const std::string& participants, const std::string& more = {})
 {
-    return "vehicle_sil_simulation: 2\n"                    // 1
+    return "vehicle_sil_simulation: 3\n"                    // 1
            "networks:\n"                                    // 2
            "  - { name: VehicleCAN, kind: can }\n"          // 3
            "  - { name: BodyCAN, kind: can }\n"             // 4
@@ -1406,6 +1406,7 @@ TEST_CASE(network_names_of_the_wrong_form_are_errors_and_the_participant_is_not_
                                                    "  - name: C\n"
                                                    "    command: c\n"));
     check_text(lines(r.findings),
+               "E 16 yaml-duplicate-key: participants[1].network_names.Body: duplicate key 'Body' (first at line 15, column 7)\n"
                "E 9 value: participant 'A': network_names must be a mapping of the simulation's network names (the names "
                "in networks) to the names the executable's code gives them (network_names: { VehicleCAN: J1939_CAN }), "
                "not a list\n"
@@ -1413,8 +1414,6 @@ TEST_CASE(network_names_of_the_wrong_form_are_errors_and_the_participant_is_not_
                "this network (a text, as in VehicleCAN: J1939_CAN), not a list\n"
                "E 14 value: participant 'B': network_names: 'BodyCAN' must have the name the executable's code gives "
                "this network (a text, as in VehicleCAN: J1939_CAN), not empty\n"
-               "E 16 duplicate-key: participant 'B': network_names: 'Body' appears twice (first at line 15); keep one of "
-               "them\n"
                "E 17 value: participant 'B': network_names: the key 'a=b' cannot be given to the executable (run passes "
                "--map-network <key>=<value>, which is split at the first '='): a network that is named here needs a name "
                "that is not empty, has no '=' and does not start with '-'; change the name in networks\n"
@@ -1429,7 +1428,7 @@ TEST_CASE(network_names_of_the_wrong_form_are_errors_and_the_participant_is_not_
 TEST_CASE(a_key_of_network_names_is_a_network_of_the_file_and_an_executables_network_has_one_name)
 {
     // networks may come after participants: the keys are compared when the whole file is read.
-    const std::string file = "vehicle_sil_simulation: 2\n"            // 1
+    const std::string file = "vehicle_sil_simulation: 3\n"            // 1
                              "participants:\n"                        // 2
                              "  - name: Engine\n"                     // 3
                              "    command: engine\n"                  // 4
@@ -1694,7 +1693,7 @@ TEST_CASE(a_renamed_network_has_ascii_names_where_the_arguments_come_in_the_code
     // ecu_main on Windows refuses a --map-network that is not ASCII (its arguments are not UTF-8
     // there), so the launcher of a Windows build says it before anything is started. Elsewhere the
     // names go through as they are.
-    const std::string file = "vehicle_sil_simulation: 2\nnetworks:\n  - { name: \xE8\xBB\x8A\xE4\xB8\xA1""CAN, kind: can }\n"
+    const std::string file = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: \xE8\xBB\x8A\xE4\xB8\xA1""CAN, kind: can }\n"
                              "  - { name: Body, kind: can }\n"
                              "participants:\n  - name: A\n    command: a\n"
                              "    network_names: { \xE8\xBB\x8A\xE4\xB8\xA1""CAN: J1939_CAN, Body: \xE8\xBB\x8A, J1939_CAN: J1939_CAN }\n"; // 8
@@ -1751,10 +1750,10 @@ TEST_CASE(j1939_nodes_are_read_with_an_optional_from_and_hexadecimal_numbers)
         "    command: gateway\n"                                                                 // 17
         "    j1939_nodes: [{ network: VehicleCAN, from: 0xfe, address: 0, identity_number: 0, function_instance: 0, "
         "ecu_instance: 0 }, { network: BodyCAN, from: 0x21 }]\n"                                 // 18
-        // YAML 1.2 integers, as the schema's editors read them: 010 is ten, +1 one, 0o10 eight.
+        // YAML 1.2 Core integers: decimal without leading zeros, signed '+1', lowercase 0x hex.
         "  - name: Door\n"                                                                       // 19
         "    command: door\n"                                                                    // 20
-        "    j1939_nodes: [{ network: VehicleCAN, from: 010, address: +1, identity_number: 0o10 }]\n")); // 21
+        "    j1939_nodes: [{ network: VehicleCAN, from: 10, address: +1, identity_number: 8 }]\n")); // 21
     check_text(lines(r.findings), "");
     const ParticipantConfig& engine = r.config->participants[0];
     const ParticipantConfig& gateway = r.config->participants[1];
@@ -1806,6 +1805,11 @@ TEST_CASE(j1939_nodes_of_the_wrong_form_are_errors_and_the_participant_is_not_ch
                               "with j1939_nodes needs a name that has no '=' and does not start with '-'; change the name "
                               "in networks\n";
     check_text(lines(r.findings),
+               "E 24 yaml-number-spelling: participants[1].j1939_nodes[11].from: uppercase hexadecimal prefix in '0X10' is unsupported; use lowercase 0x\n"
+               "E 27 yaml-number-spelling: participants[1].j1939_nodes[14].address: binary integer '0b11' is unsupported; write a decimal or lowercase 0x hexadecimal integer\n"
+               "E 28 yaml-number-spelling: participants[1].j1939_nodes[15].address: underscore digit separator in '1_0' is unsupported; remove '_'\n"
+               "E 29 yaml-number-spelling: participants[1].j1939_nodes[16].address: signed hexadecimal integer '+0x10' is unsupported; write negative integers in decimal and hex without a sign\n"
+               "E 30 yaml-number-spelling: participants[1].j1939_nodes[17].address: octal integer '0O10' is unsupported; write a decimal or lowercase 0x hexadecimal integer\n"
                "E 9 value: participant 'A': j1939_nodes must be a list of the J1939 nodes to change, each with its network "
                "and the settings to change (j1939_nodes: [" + form + "]), not a mapping\n"
                "E 13 value: participant 'B': j1939_nodes: an entry must be a mapping with network and the settings to "
@@ -1828,21 +1832,9 @@ TEST_CASE(j1939_nodes_of_the_wrong_form_are_errors_and_the_participant_is_not_ch
                "0x.. in hexadecimal), not '32'\n"
                "E 23 value: participant 'B': j1939_nodes: ecu_instance must be a number from 0 to 7 (decimal, or 0x.. in "
                "hexadecimal), not '-1'\n"
-               "E 24 value: participant 'B': j1939_nodes: from must be the address of the node in the executable's code, "
-               "a number from 0 to 254 (decimal, or 0x.. in hexadecimal; 254: a node that takes any free address), not "
-               "'0X10'\n"
                "E 25 value: participant 'B': j1939_nodes: network must be the simulation's name of the node's CAN network "
-               "(a name in networks), not a list\n"
-               // Texts in YAML 1.2, as for the schema.
-               "E 27 value: participant 'B': j1939_nodes: address must be the node's new address, a number from 0 to 254 "
-               "(decimal, or 0x.. in hexadecimal; 254: any free address), not '0b11'\n"
-               "E 28 value: participant 'B': j1939_nodes: address must be the node's new address, a number from 0 to 254 "
-               "(decimal, or 0x.. in hexadecimal; 254: any free address), not '1_0'\n"
-               "E 29 value: participant 'B': j1939_nodes: address must be the node's new address, a number from 0 to 254 "
-               "(decimal, or 0x.. in hexadecimal; 254: any free address), not '+0x10'\n"
-               "E 30 value: participant 'B': j1939_nodes: address must be the node's new address, a number from 0 to 254 "
-               "(decimal, or 0x.. in hexadecimal; 254: any free address), not '0O10'\n");
-    CHECK(r.findings[3].participant == "B" && r.findings[4].network == "a=b" && r.findings[7].network == "VehicleCAN");
+               "(a name in networks), not a list\n");
+    CHECK(r.findings[8].participant == "B" && r.findings[9].network == "a=b" && r.findings[12].network == "VehicleCAN");
     // Neither described nor started with values the file does not mean; the next entry is.
     CHECK(!r.config->participants[0].valid && !r.config->participants[1].valid && r.config->participants[2].valid);
     check_text(nodes_text(r.config->participants[1]), "BodyCAN=address:0x01@26 ");
@@ -2071,7 +2063,7 @@ TEST_CASE(j1939_nodes_have_ascii_names_where_the_arguments_come_in_the_code_page
 {
     // ecu_main on Windows refuses a --j1939-node that is not ASCII (its arguments are not UTF-8
     // there), so the launcher of a Windows build says it before anything is started.
-    const std::string file = "vehicle_sil_simulation: 2\nnetworks:\n  - { name: \xE8\xBB\x8A\xE4\xB8\xA1""CAN, kind: can }\n"
+    const std::string file = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: \xE8\xBB\x8A\xE4\xB8\xA1""CAN, kind: can }\n"
                              "participants:\n  - name: A\n    command: a\n"
                              "    j1939_nodes: [{ network: \xE8\xBB\x8A\xE4\xB8\xA1""CAN, address: 1 }]\n"; // 7
     const ConfigRead r = read_config(file);
@@ -2181,7 +2173,7 @@ TEST_CASE(scenario_or_template_passed_as_config_emits_dedicated_first_finding)
     }
     // Does not emit not-a-configuration when vehicle_sil_simulation is already present.
     {
-        const ConfigRead r = read_config("vehicle_sil_simulation: 2\n"
+        const ConfigRead r = read_config("vehicle_sil_simulation: 3\n"
                                          "vehicle_sil_scenario: 1\n"
                                          "networks: []\n"
                                          "participants:\n"
@@ -2195,7 +2187,7 @@ TEST_CASE(scenario_or_template_passed_as_config_emits_dedicated_first_finding)
 TEST_CASE(yaml_unclosed_flow_mapping_keeps_uncorrupted_snippet_and_parse_error_hint)
 {
     const std::string broken =
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks: []\n"
         "participants:\n"
         "  - name: A\n"
@@ -2204,7 +2196,7 @@ TEST_CASE(yaml_unclosed_flow_mapping_keeps_uncorrupted_snippet_and_parse_error_h
     const ConfigRead r = read_config(broken);
     CHECK(!r.config.has_value());
     CHECK_EQ(r.findings.size(), std::size_t{1});
-    check_text(r.findings[0].code, "syntax");
+    check_text(r.findings[0].code, "yaml-syntax");
     // Uncorrupted original line is shown (never mutated into "- at_msms: 2000").
     CHECK(r.findings[0].detail.find("- at_ms: 2000") != std::string::npos);
     CHECK(r.findings[0].detail.find("at_msms") == std::string::npos);
@@ -2222,7 +2214,7 @@ TEST_CASE(yaml_unclosed_flow_mapping_keeps_uncorrupted_snippet_and_parse_error_h
     CHECK(long_err.findings[0].detail.find("--arg={bad}]") != std::string::npos);
 
     const std::string utf8_80 =
-        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: A\n    params: { x: 1\n  - " +
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: A\n    params: { x: 1\n  - " +
         std::string(75, 'a') + "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86: 2000\n";
     const ConfigRead utf8_err = read_config(utf8_80);
     CHECK(!utf8_err.config.has_value());
@@ -2231,7 +2223,7 @@ TEST_CASE(yaml_unclosed_flow_mapping_keeps_uncorrupted_snippet_and_parse_error_h
 
     // Extreme single-line truncation (>256 bytes past column) backs off to a UTF-8 codepoint boundary.
     const std::string utf8_cap =
-        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: A\n    command: [a, --x={y}, \"" +
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: A\n    command: [a, --x={y}, \"" +
         std::string(230, 'b') + "\xE3\x81\x82" + std::string(40, 'c') + "\"]\n";
     const ConfigRead cap_err = read_config(utf8_cap);
     CHECK(!cap_err.config.has_value());
@@ -2244,7 +2236,7 @@ TEST_CASE(reads_and_validates_can_faults_in_yaml_and_json)
 {
     // Valid YAML with tx/rx/both and optional controller.
     const std::string yaml =
-        "vehicle_sil_simulation: 2\n"
+        "vehicle_sil_simulation: 3\n"
         "networks:\n"
         "  - name: J1939_CAN\n"
         "    kind: can\n"
@@ -2295,7 +2287,7 @@ TEST_CASE(reads_and_validates_can_faults_in_yaml_and_json)
           json.config->faults[0].controller == std::optional<std::string>("CAN1"));
 
     // Rejects non-list, unknown key, duplicate key, missing required keys, bad direction, bad integers, non-string scalars.
-    const std::string base = "vehicle_sil_simulation: 2\nnetworks:\n  - { name: CAN1, kind: can }\nparticipants:\n"
+    const std::string base = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\nparticipants:\n"
                              "  - { name: A, command: a }\n";
     CHECK(read(base + "faults: {}\n").find("faults must be a list") != std::string::npos);
     CHECK(read(base + "faults:\n  - not_a_map\n").find("faults[0] must be a mapping") != std::string::npos);
@@ -2305,7 +2297,7 @@ TEST_CASE(reads_and_validates_can_faults_in_yaml_and_json)
     CHECK(unk.find("network, participant, controller, direction, from_ms, until_ms") != std::string::npos);
     const std::string dup =
         read(base + "faults: [{ network: CAN1, network: CAN1, participant: A, direction: tx, from_ms: 0, until_ms: 10 }]\n");
-    CHECK(dup.find("duplicate-key: faults[0]: 'network' appears twice") != std::string::npos);
+    CHECK(dup.find("yaml-duplicate-key: faults[0].network: duplicate key 'network'") != std::string::npos);
     const std::string missing = read(base + "faults: [{}]\n");
     CHECK(missing.find("missing-key: faults[0] has no network") != std::string::npos);
     CHECK(missing.find("missing-key: faults[0] has no participant") != std::string::npos);
@@ -2320,4 +2312,194 @@ TEST_CASE(reads_and_validates_can_faults_in_yaml_and_json)
               .find("until_ms must be an integer from 1") != std::string::npos);
     CHECK(read(base + "faults: [{ network: 7, participant: true, controller: \"\", direction: tx, from_ms: \"0\", until_ms: 1.5 }]\n")
               .find("network must be a non-empty string") != std::string::npos);
+}
+
+TEST_CASE(simulation_v3_yaml_contract_mode_separation_and_versioning)
+{
+    // .yaml root flow map starting with '{' must stay in YAML mode (rejecting v2 and YAML-disallowed spellings).
+    const std::string flowV3 =
+        "{vehicle_sil_simulation: 3, networks: [{name: CAN1, kind: can}], "
+        "participants: [{name: Engine, command: [./engine]}]}\n";
+    const ConfigRead okFlow = read_config(flowV3, {}, ConfigInputFormat::Yaml);
+    CHECK(okFlow.config.has_value());
+    CHECK(okFlow.findings.empty());
+    CHECK_EQ(okFlow.config->networks.size(), std::size_t{1});
+    CHECK_EQ(okFlow.config->participants.size(), std::size_t{1});
+
+    const std::string flowV2 =
+        "{\"vehicle_sil_simulation\": 2, \"networks\": [], \"participants\": [{\"name\": \"A\", \"command\": [\"a\"]}]}\n";
+    // Same text as explicit YAML rejects v2 with migration guidance.
+    const ConfigRead yamlFlowV2 = read_config(flowV2, {}, ConfigInputFormat::Yaml);
+    CHECK(!yamlFlowV2.config.has_value());
+    CHECK_EQ(yamlFlowV2.findings.size(), std::size_t{1});
+    CHECK(yamlFlowV2.findings[0].code == "format-version");
+    CHECK(yamlFlowV2.findings[0].message.find("tools/yaml_migrate_check.py") != std::string::npos);
+
+    // Same text as explicit JSON (and Auto) accepts legacy JSON format 2 cleanly.
+    const ConfigRead jsonV2 = read_config(flowV2, {}, ConfigInputFormat::Json);
+    CHECK(jsonV2.config.has_value());
+    CHECK(jsonV2.findings.empty());
+    const ConfigRead autoJsonV2 = read_config(flowV2);
+    CHECK(autoJsonV2.config.has_value());
+    CHECK(autoJsonV2.findings.empty());
+
+    // JSON mode also accepts format 3.
+    const std::string jsonV3Text =
+        "{\"vehicle_sil_simulation\": 3, \"networks\": [], \"participants\": [{\"name\": \"A\", \"command\": [\"a\"]}]}\n";
+    const ConfigRead jsonV3 = read_config(jsonV3Text, {}, ConfigInputFormat::Json);
+    CHECK(jsonV3.config.has_value());
+    CHECK(jsonV3.findings.empty());
+
+    // Path format mapping: .yaml/.yml -> Yaml, .json -> Json, others -> Auto.
+    CHECK(config_input_format_for_path("simulation.yaml") == ConfigInputFormat::Yaml);
+    CHECK(config_input_format_for_path("simulation.YML") == ConfigInputFormat::Yaml);
+    CHECK(config_input_format_for_path("simulation.json") == ConfigInputFormat::Json);
+    CHECK(config_input_format_for_path("simulation.conf") == ConfigInputFormat::Auto);
+
+    // Non-integer version (float, string, bool) is rejected with format-version.
+    for (const char* badVer : {"3.0", "\"3\"", "true", "null"})
+    {
+        const ConfigRead r = read_config(
+            std::string("vehicle_sil_simulation: ") + badVer +
+            "\nnetworks: []\nparticipants:\n  - name: A\n    command: [a]\n");
+        CHECK(!r.findings.empty());
+        CHECK(r.findings[0].code == "format-version");
+    }
+
+    // %YAML 1.2 + --- equals no directive; %YAML 1.1 is rejected with yaml-version.
+    const ConfigRead withDirective = read_config("%YAML 1.2\n---\n" + std::string(kExample));
+    CHECK(withDirective.config.has_value());
+    CHECK(withDirective.findings.empty());
+    const ConfigRead badDirective = read_config("%YAML 1.1\n---\n" + std::string(kExample));
+    CHECK(!badDirective.config.has_value());
+    CHECK(!badDirective.findings.empty() && badDirective.findings[0].code == "yaml-version");
+}
+
+TEST_CASE(simulation_v3_strict_scalar_types_nullability_and_params)
+{
+    // YAML 1.2 Core: on/off/yes/no are strings (allowed as names, rejected as booleans).
+    const ConfigRead yaml11Words = read_config(
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n"
+        "  - name: on\n"
+        "    kind: can\n"
+        "  - name: yes\n"
+        "    kind: ethernet\n"
+        "participants:\n"
+        "  - name: off\n"
+        "    command: [no, \"true\", \"10\"]\n"
+        "    variables:\n"
+        "      v1: { from: raw1, scale: +2, offset: .5, unit: null }\n"
+        "      v2: { from: raw2, scale: 0x0A, offset: 1e2 }\n"
+        "variants:\n"
+        "  base: null\n"
+        "  alt: ~\n"
+        "params:\n"
+        "  flag_upper: True\n"
+        "  flag_quoted: \"True\"\n"
+        "  word_on: on\n"
+        "  plus_int: +5\n"
+        "  hex_int: 0x0A\n"
+        "  u64_max: 18446744073709551615\n"
+        "  lead_dot: .5\n"
+        "  trail_dot: 1.\n",
+        EnabledOverrides{.variant = "base"});
+    CHECK(yaml11Words.config.has_value());
+    check_text(lines(yaml11Words.findings), "");
+    CHECK(yaml11Words.config->networks[0].name == "on");
+    CHECK(yaml11Words.config->networks[1].name == "yes");
+    CHECK(yaml11Words.config->participants[0].name == "off");
+    CHECK((yaml11Words.config->participants[0].command == std::vector<std::string>{"no", "true", "10"}));
+    CHECK(yaml11Words.config->participants[0].variables[0].scale == 2.0);
+    CHECK(yaml11Words.config->participants[0].variables[0].offset == 0.5);
+    CHECK(yaml11Words.config->participants[0].variables[0].unit.has_value() &&
+          yaml11Words.config->participants[0].variables[0].unit->empty());
+    CHECK(yaml11Words.config->participants[0].variables[1].scale == 10.0);
+    CHECK(yaml11Words.config->participants[0].variables[1].offset == 100.0);
+    CHECK_EQ(yaml11Words.config->variants.size(), std::size_t{2});
+
+    const auto find_param = [&](std::string_view name) -> const ParamValue* {
+        for (const auto& p : yaml11Words.config->params)
+        {
+            if (p.name == name) return &p;
+        }
+        return nullptr;
+    };
+    const ParamValue* flagUpper = find_param("flag_upper");
+    CHECK(flagUpper != nullptr && flagUpper->kind == ParamValueKind::Bool && flagUpper->bool_value);
+    const ParamValue* flagQuoted = find_param("flag_quoted");
+    CHECK(flagQuoted != nullptr && flagQuoted->kind == ParamValueKind::String && flagQuoted->text == "True" && flagQuoted->quoted);
+    const ParamValue* wordOn = find_param("word_on");
+    CHECK(wordOn != nullptr && wordOn->kind == ParamValueKind::String && wordOn->text == "on");
+    const ParamValue* plusInt = find_param("plus_int");
+    CHECK(plusInt != nullptr && plusInt->kind == ParamValueKind::Int && !plusInt->int_is_unsigned && plusInt->int_value == 5);
+    const ParamValue* hexInt = find_param("hex_int");
+    CHECK(hexInt != nullptr && hexInt->kind == ParamValueKind::Int && !hexInt->int_is_unsigned && hexInt->int_value == 10);
+    const ParamValue* u64Max = find_param("u64_max");
+    CHECK(u64Max != nullptr && u64Max->kind == ParamValueKind::Int && u64Max->int_is_unsigned &&
+          u64Max->uint_value == UINT64_MAX);
+    const ParamValue* leadDot = find_param("lead_dot");
+    CHECK(leadDot != nullptr && leadDot->kind == ParamValueKind::Real && leadDot->real_value == 0.5);
+    const ParamValue* trailDot = find_param("trail_dot");
+    CHECK(trailDot != nullptr && trailDot->kind == ParamValueKind::Real && trailDot->real_value == 1.0);
+
+    // Strict string fields reject bare bool/int; strict int fields reject 1e3/1.0/010/0o10/0b1010/1_000;
+    // strict bool fields reject on/off/yes/no; 64-bit overflow in params reports yaml-number-range.
+    const ConfigRead badTypes = read_config(
+        "vehicle_sil_simulation: 3\n"
+        "time_step_ms: 1e3\n"
+        "networks:\n"
+        "  - name: true\n"
+        "    kind: can\n"
+        "  - name: 10\n"
+        "    kind: can\n"
+        "participants:\n"
+        "  - name: Engine\n"
+        "    command: [./e, 123]\n"
+        "    step_ms: 1.0\n"
+        "    enabled: on\n"
+        "params:\n"
+        "  huge: 99999999999999999999\n"
+        "  bad_num: 010\n");
+    CHECK(badTypes.config.has_value());
+    const auto has_code_and_path = [&](std::string_view code, std::string_view path) {
+        return std::any_of(badTypes.findings.begin(), badTypes.findings.end(), [&](const Finding& f) {
+            return f.code == code && f.path == path;
+        });
+    };
+    CHECK(has_code_and_path("value", "time_step_ms"));
+    CHECK(has_code_and_path("value", "networks[0].name"));
+    CHECK(has_code_and_path("value", "networks[1].name"));
+    CHECK(has_code_and_path("value", "participants[0].command[1]"));
+    CHECK(has_code_and_path("value", "participants[0].step_ms"));
+    CHECK(has_code_and_path("value", "participants[0].enabled"));
+    CHECK(has_code_and_path("yaml-number-range", "params.huge"));
+    CHECK(has_code_and_path("yaml-number-spelling", "params.bad_num"));
+}
+
+TEST_CASE(simulation_v3_finding_unicode_scalar_column_with_kanji_and_emoji)
+{
+    // Line 4: "  - { name: \"車🚗\", kind: can, external: { bitrate: 010 } }"
+    // Unicode scalar columns (1-based):
+    //   1..12: "  - { name: " (12)
+    //   13: '"'
+    //   14: '車' (U+8ECA, 3 UTF-8 bytes)
+    //   15: '🚗' (U+1F697, 4 UTF-8 bytes)
+    //   16: '"'
+    //   17..52: ", kind: can, external: { bitrate: " (34 chars -> 17..50)
+    //   51: '0' of 010!
+    const std::string text =
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n"
+        "  - { name: \"\xE8\xBB\x8A\xF0\x9F\x9A\x97\", kind: can, external: { bitrate: 010 } }\n"
+        "participants:\n"
+        "  - name: Engine\n"
+        "    command: [./engine]\n";
+    const ConfigRead r = read_config(text);
+    CHECK(r.config.has_value());
+    CHECK_EQ(r.findings.size(), std::size_t{1});
+    CHECK(r.findings[0].code == "yaml-number-spelling");
+    CHECK_EQ(r.findings[0].line, std::size_t{3});
+    CHECK_EQ(r.findings[0].column, std::size_t{51});
+    CHECK(r.findings[0].path == "networks[0].external.bitrate");
 }

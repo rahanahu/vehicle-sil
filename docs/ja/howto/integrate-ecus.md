@@ -101,7 +101,7 @@ participant 名（シミュレーションの中での ECU の名前）は、設
 ```yaml
 # yaml-language-server: $schema=../../schema/simulation.schema.json
 # Two ECUs received from their authors, in one simulation (the guide docs/howto/integrate-ecus.md).
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN
@@ -118,7 +118,7 @@ participants:
 | 行 | 書くもの |
 |---|---|
 | 1 行目のコメント | エディターが補完と検査に使う JSON Schema の場所で、なくても動きます。 |
-| `vehicle_sil_simulation` | 設定ファイルの形式のバージョンで、`2` と書きます。 |
+| `vehicle_sil_simulation` | 設定ファイルの形式のバージョンで、`3` と書きます。 |
 | `networks` | 手順 1 で決めたネットワーク名と種類を、1 つずつ書きます。 |
 | `participants[].name` | participant 名です。シミュレーションの中で重ならず、`-` で始まらず、`.` を含まない名前にします（シナリオは `<participant>.<variable>` を最初の `.` で分けます）。 |
 | `participants[].command` | 実行ファイルのパスで、相対パスは設定ファイルのあるディレクトリを基準にします。 |

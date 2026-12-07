@@ -794,12 +794,12 @@ def tree(tmp_path: Path) -> Path:
     root = tmp_path / "root"
     (root / "sub" / "deeper").mkdir(parents=True)
     (root / ".hidden").mkdir()
-    (root / "a.yaml").write_text("vehicle_sil_simulation: 2\n")
+    (root / "a.yaml").write_text("vehicle_sil_simulation: 3\n")
     (root / "b.yml").write_text("other: 1\n")
     (root / "notes.txt").write_text("x")
-    (root / "sub" / "deeper" / "c.YAML").write_text("vehicle_sil_simulation: 2\n")
+    (root / "sub" / "deeper" / "c.YAML").write_text("vehicle_sil_simulation: 3\n")
     (root / ".hidden" / "h.yaml").write_text("x")
-    (tmp_path / "outside.yaml").write_text("vehicle_sil_simulation: 2\n")
+    (tmp_path / "outside.yaml").write_text("vehicle_sil_simulation: 3\n")
     (tmp_path / "outdir").mkdir()
     (tmp_path / "outdir" / "o.yaml").write_text("x")
     os.symlink(tmp_path / "outside.yaml", root / "link-out.yaml")
@@ -844,20 +844,20 @@ def test_listing_excludes_heavy_default_directories_without_breaking_security(tm
 
     root = tmp_path / "repo"
     (root / "examples").mkdir(parents=True)
-    (root / "examples" / "sim.yaml").write_text("vehicle_sil_simulation: 2\n")
+    (root / "examples" / "sim.yaml").write_text("vehicle_sil_simulation: 3\n")
     for name in ("build", "node_modules", "tools", "__pycache__"):
         d = root / name
         d.mkdir()
-        (d / "ignored.yaml").write_text("vehicle_sil_simulation: 2\n")
+        (d / "ignored.yaml").write_text("vehicle_sil_simulation: 3\n")
         nested = root / "examples" / name
         nested.mkdir()
-        (nested / "nested_ignored.yaml").write_text("vehicle_sil_simulation: 2\n")
+        (nested / "nested_ignored.yaml").write_text("vehicle_sil_simulation: 3\n")
     # Excluded directory sitting right at MAX_DEPTH must not falsely trigger truncation
     deep = root
     for i in range(paths_mod.MAX_DEPTH):
         deep = deep / f"d{i}"
     (deep / "build").mkdir(parents=True)
-    (deep / "build" / "deep.yaml").write_text("vehicle_sil_simulation: 2\n")
+    (deep / "build" / "deep.yaml").write_text("vehicle_sil_simulation: 3\n")
 
     cr = ConfigRoot(root)
     files, truncated = cr.list()
@@ -872,7 +872,7 @@ def test_listing_excludes_heavy_default_directories_without_breaking_security(tm
     # resolve() and configuration() security invariants remain intact
     assert cr.configuration("examples/sim.yaml").relative == "examples/sim.yaml"
     (root / ".secret").mkdir()
-    (root / ".secret" / "hidden.yaml").write_text("vehicle_sil_simulation: 2\n")
+    (root / ".secret" / "hidden.yaml").write_text("vehicle_sil_simulation: 3\n")
     with pytest.raises(PathRejected) as exc:
         cr.configuration(".secret/hidden.yaml")
     assert exc.value.code == "not-a-configuration"

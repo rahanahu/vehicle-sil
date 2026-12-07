@@ -123,15 +123,19 @@
 
 | コード | 重大度 | 意味 | 直し方 |
 |---|---|---|---|
-| `syntax` | エラー（読めない） | YAML または JSON の文法のエラーです。 | 添えられた場所の文法を直します。 |
-| `not-a-configuration` | エラー（読めない） | 空のファイルか、マッピングでないファイルです。 | `vehicle_sil_simulation: 2`、`networks`、`participants` を持つマッピングを書きます。 |
+| `yaml-syntax` / `syntax` | エラー（読めない） | YAML または JSON の文法エラー、非対応の YAML 構文（アンカー・エイリアス・マージキー・明示タグ、複数文書、生タブ、禁止エスケープなど）です。 | 指摘の行・列の文法を直します。 |
+| `yaml-version` | エラー（読めない） | 未対応の `%YAML` ディレクティブ（`%YAML 1.1` など）または不正なヘッダーです。 | ディレクティブを削除するか、`%YAML 1.2` の直後に `---` を書きます。 |
+| `yaml-number-spelling` | エラー | 曖昧または禁止された数値表記（先頭ゼロの 10 進、8 進 `0o`、2 進 `0b`、アンダースコア区切り、大文字/符号付き 16 進、`.nan`/`.inf`）です。 | 通常の 10 進数・小文字 `0x` の 16 進整数に直すか、文字列として使うなら引用符で囲みます。 |
+| `yaml-number-range` | エラー | 整数または浮動小数点リテラルが表現可能範囲を超えたか、非ゼロ値が 0 に丸められました。 | 64 bit 整数または有限の double の範囲内の値を書きます。 |
+| `yaml-duplicate-key` / `duplicate-key` | エラー | 同じキーが 2 回あります（引用やエスケープ復号後の一致を含む）。 | 重複した片方を削除します。 |
+| `yaml-type` | エラー | 文字列でないマッピングキー、または契約上の型不一致です。 | キーを文字列として引用符で囲むか、YAML 1.2 Core の期待される型で書きます。 |
+| `yaml-limit` | エラー（読めない） | 入力がパーサーの上限（サイズ、ネスト深さ、ノード数、スカラー長）を超えました。 | ファイルの大きさやネスト深さを減らします。 |
+| `not-a-configuration` | エラー（読めない） | 空のファイルか、マッピングでないファイルです。 | `vehicle_sil_simulation: 3`、`networks`、`participants` を持つマッピングを書きます。 |
 | `encoding` | エラー（読めない） | UTF-8 でないファイルです（UTF-16、NUL を含む）。 | UTF-8 で保存します。 |
-| `unsupported-yaml` | エラー（アンカーとエイリアスは読めない） | アンカーとエイリアスか、2 つ目の文書（`---`）があります。 | 値を書き下し、2 つ目以降の文書は削除するか別のファイルにします。 |
-| `format-version` | エラー（知らないバージョンは読めない） | `vehicle_sil_simulation` が対応する形式バージョンではありません。 | `vehicle_sil_simulation: 2` と書くか、そのファイルの形式を読める vehicle-sil を使います。 |
+| `format-version` | エラー（知らないバージョンは読めない） | `vehicle_sil_simulation` が対応する形式バージョンではありません。 | `vehicle_sil_simulation: 3` と書く（旧 YAML は `python3 tools/yaml_migrate_check.py <file>` で移行確認）か、そのファイルの形式を読める vehicle-sil を使います。 |
 | `file` | エラー（読めない） | ファイルがない、ディレクトリ、通常のファイルでない、大きすぎる、開けない、のどれかです。`--text-from-stdin` のときは、標準入力の文が 16 MiB を超えるか、標準入力を読めません。 | パスとファイルを確認します。 |
 | `missing-key` | エラー | 必須のキーがありません。 | 指摘の文にあるキーを追加します。 |
 | `unknown-key` | エラー | 知らないキーがあります。 | キーの名前を直します（指摘の文に、近い名前と書けるキーの一覧があります）。 |
-| `duplicate-key` | エラー | 同じキーが 2 回あります。 | 片方を削除します。 |
 | `value` | エラー | 型または範囲が違う値、使えない名前、実行ファイルのパスのプレースホルダーのどれかです。 | 指摘の文に従って、値を直します。 |
 | `stop-not-on-step` | エラー | Run の停止時刻が固定刻みの倍数ではありません。 | 停止時刻を倍数にするか、固定刻みを省略します。 |
 | `duplicate-name` | エラー | participant 名、またはネットワークの名前が 2 回あります。 | 片方を削除するか、別の名前にします。 |
@@ -375,7 +379,7 @@ passed: 0 errors, 0 warnings, 0 notes
 
 <!-- two-engines.yaml -->
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 
 networks:
   - name: J1939_CAN
@@ -408,7 +412,7 @@ Body_LIN   lin   -
 
 error: two-engines.yaml:4: network 'J1939_CAN': Engine and Engine2 have the same J1939 NAME 0x00000000FE000001, and they ask for the same address 0x00 (0), which none of them keeps (an equal NAME loses the address claim): each node needs its own NAME; to do it in this file, write under participant 'Engine2': j1939_nodes: [{ network: J1939_CAN, address: 0x01, identity_number: 2 }] [name-conflict]
 error: two-engines.yaml:11: participant 'Engine': step_ms is 20, but the executable's step is 10 ms: write step_ms: 10, or remove step_ms [step-mismatch]
-error: two-engines.yaml:16: participant 'Dashboard': unknown key 'requried': did you mean 'required'? (the keys here: name, command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes) [unknown-key]
+error: two-engines.yaml:16:5: participant 'Dashboard': unknown key 'requried': did you mean 'required'? (the keys here: name, command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes) [unknown-key]
 warning: two-engines.yaml:6: network 'Body_LIN': no participant uses it: remove it, or check the network names in the ECUs [unused-network]
 
 failed: 3 errors, 1 warning, 0 notes
@@ -560,7 +564,7 @@ failed: 3 errors, 1 warning, 0 notes
 
 <!-- engine-alone.yaml -->
 ```yaml
-vehicle_sil_simulation: 2
+vehicle_sil_simulation: 3
 networks:
   - name: J1939_CAN
     kind: can
@@ -747,7 +751,7 @@ participants:
       "detail": null
     }
   ],
-  "file_sha256": "c34efb597077f856df9a19f08690c2fdc28c9e482d85f7a4c550f925393c5e27",
+  "file_sha256": "c7a47e38b9223f8f1b843a5e867b14a11f98d9ec1a3eb93a514b499961f128fa",
   "hot_eligibility": {
     "eligible": true,
     "reason": null,
