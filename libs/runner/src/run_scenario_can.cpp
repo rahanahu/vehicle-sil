@@ -3,25 +3,15 @@
 
 #include "vehicle_sil/can_log/can_log.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <span>
 #include <utility>
 
 namespace vehicle_sil::runner::detail {
 
 namespace {
-
-inline constexpr std::uint32_t kPgnTpCm = 0xEC00u;
-inline constexpr std::uint32_t kPgnTpDt = 0xEB00u;
-
-[[nodiscard]] constexpr bool is_classic_j1939_frame(const CapturedCanFrame& f) noexcept
-{
-    return f.extended() && !f.rtr() && !f.fd() && f.dlc <= 8u && f.data_len <= 8u;
-}
 
 class ScopedEngineSink
 {
@@ -57,42 +47,18 @@ RunScenarioCanBridge::RunScenarioCanBridge(const scenario::Scenario& scenario,
         }
         if (bus.wants_j1939)
         {
-            bus.sniffer = std::make_unique<j1939::TransferSniffer>(trace_matching_sniffer_options());
-            bus.sniffer->on_frame_event([this, i](const j1939::SniffFrameEvent& ev) {
-                on_frame_event(buses_[i], ev);
-            });
-            bus.sniffer->on_transfer_end([this, i](const j1939::SniffedTransfer& transfer) {
-                on_transfer_end(buses_[i], transfer);
-            });
+            bus.tracker = std::make_unique<can_log::J1939SessionTracker>(
+                can_log::trace_sniffer_options(),
+                [this, i](const j1939::SniffedTransfer& transfer, std::uint64_t first_seq, std::uint64_t last_seq) {
+                    on_transfer_end(buses_[i], transfer, first_seq, last_seq);
+                });
         }
     }
 }
 
-void RunScenarioCanBridge::on_frame_event(BusState& bus, const j1939::SniffFrameEvent& ev)
+void RunScenarioCanBridge::on_transfer_end(const BusState& bus, const j1939::SniffedTransfer& transfer,
+                                           std::uint64_t first_seq, std::uint64_t last_seq)
 {
-    if (ev.role == j1939::SniffFrameRole::IgnoredAnnouncement || ev.session_id == 0)
-    {
-        return;
-    }
-    auto [it, inserted] = bus.session_seqs.try_emplace(ev.session_id, ev.tag, ev.tag);
-    if (!inserted)
-    {
-        if (it->second.first == 0 || (ev.tag != 0 && ev.tag < it->second.first))
-        {
-            it->second.first = ev.tag;
-        }
-        it->second.second = std::max(it->second.second, ev.tag);
-    }
-}
-
-void RunScenarioCanBridge::on_transfer_end(BusState& bus, const j1939::SniffedTransfer& transfer)
-{
-    std::optional<std::pair<std::uint64_t, std::uint64_t>> seqs;
-    if (const auto it = bus.session_seqs.find(transfer.session_id); it != bus.session_seqs.end())
-    {
-        seqs = it->second;
-        bus.session_seqs.erase(it);
-    }
     // Emit a physical J1939 CanObservation ONLY for Completed transfers. Incomplete, AbortedBySender,
     // AbortedByReceiver, TimedOut, Replaced, Lost, and Refused must never yield decoded values.
     if (transfer.result != j1939::SniffResult::Completed || current_engine_ == nullptr)
@@ -107,10 +73,10 @@ void RunScenarioCanBridge::on_transfer_end(BusState& bus, const j1939::SniffedTr
     obs.at = transfer.time;
     obs.ack_at = transfer.acknowledged_at;
     obs.observable_at = transfer.acknowledged_at.value_or(transfer.time);
-    if (has_ring_log_ && seqs && seqs->first != 0)
+    if (has_ring_log_ && first_seq != 0)
     {
-        obs.seq = seqs->first;
-        obs.last_seq = seqs->second;
+        obs.seq = first_seq;
+        obs.last_seq = last_seq;
     }
     obs.extended = true;
     obs.pgn = transfer.pgn.value();
@@ -137,28 +103,19 @@ void RunScenarioCanBridge::seed_tp_state(std::span<const TpBusSnapshot> snapshot
     for (std::size_t i = 0; i < buses_.size(); ++i)
     {
         BusState& bus = buses_[i];
-        if (!bus.wants_j1939 || !bus.sniffer)
+        if (!bus.wants_j1939 || !bus.tracker)
         {
             continue;
         }
-        bus.session_seqs.clear();
         if (i < snapshots.size())
         {
-            const TpBusSnapshot& snap = snapshots[i];
-            bus.sniffer->restore(snap.sniffer);
-            for (const TpSessionSeqSlot& slot : snap.session_seqs)
-            {
-                if (slot.session_id != 0)
-                {
-                    bus.session_seqs.emplace(slot.session_id, std::make_pair(slot.first_seq, slot.last_seq));
-                }
-            }
+            bus.tracker->restore(snapshots[i]);
         }
         else
         {
-            bus.sniffer->restore(j1939::TransferSniffer::Checkpoint{});
+            bus.tracker->restore(can_log::J1939SessionSnapshot{});
         }
-        bus.sniffer->advance(advance_to);
+        bus.tracker->advance(advance_to);
     }
 }
 
@@ -204,11 +161,11 @@ void RunScenarioCanBridge::feed(std::span<const CapturedCanFrame> frames, scenar
 
         if (bus.wants_j1939)
         {
-            if (!is_classic_j1939_frame(f))
+            if (!can_log::is_classic_j1939_frame_fields(f.extended(), f.rtr(), f.fd(), f.dlc, f.data_len))
             {
-                if (bus.sniffer)
+                if (bus.tracker)
                 {
-                    bus.sniffer->advance(f.at);
+                    bus.tracker->advance(f.at);
                 }
                 continue;
             }
@@ -216,29 +173,21 @@ void RunScenarioCanBridge::feed(std::span<const CapturedCanFrame> frames, scenar
             const std::uint32_t pf = (f.id >> 16) & 0xFFu;
             const std::uint8_t ps = static_cast<std::uint8_t>((f.id >> 8) & 0xFFu);
             const std::uint8_t sa = static_cast<std::uint8_t>(f.id & 0xFFu);
-            const std::uint8_t priority = static_cast<std::uint8_t>((f.id >> 26) & 0x7u);
             const std::uint32_t pgn = can_log::can_j1939_pgn(f.id);
+            const auto payload = std::span<const std::uint8_t>(f.data.data(), f.data_len);
 
-            if (pgn == kPgnTpCm || pgn == kPgnTpDt)
+            if (can_log::is_classic_j1939_tp_pgn(pgn))
             {
-                if (bus.sniffer)
+                if (bus.tracker)
                 {
-                    j1939::SniffFrame sf;
-                    sf.time = f.at;
-                    sf.pgn = j1939::Pgn{pgn};
-                    sf.priority = priority;
-                    sf.source = sa;
-                    sf.destination = ps;
-                    sf.data = std::span<const std::uint8_t>(f.data.data(), f.data_len);
-                    sf.tag = f.seq;
-                    bus.sniffer->feed(sf);
+                    bus.tracker->feed(can_log::make_j1939_sniff_frame(f.at, f.id, payload, f.seq));
                 }
                 continue;
             }
 
-            if (bus.sniffer)
+            if (bus.tracker)
             {
-                bus.sniffer->advance(f.at);
+                bus.tracker->advance(f.at);
             }
 
             scenario::CanObservation obs;
@@ -260,7 +209,7 @@ void RunScenarioCanBridge::feed(std::span<const CapturedCanFrame> frames, scenar
             {
                 obs.da = ps;
             }
-            obs.payload.assign(f.data.begin(), f.data.begin() + f.data_len);
+            obs.payload.assign(payload.begin(), payload.end());
             obs.transfer_status = can_codec::TransferStatus::Complete;
             engine.can_observation(std::move(obs));
         }
@@ -276,9 +225,9 @@ void RunScenarioCanBridge::advance(SimTime cutoff, scenario::ScenarioEngine& eng
     const ScopedEngineSink sink(current_engine_, engine);
     for (BusState& bus : buses_)
     {
-        if (bus.sniffer)
+        if (bus.tracker)
         {
-            bus.sniffer->advance(cutoff);
+            bus.tracker->advance(cutoff);
         }
     }
 }
@@ -289,7 +238,7 @@ bool RunScenarioCanBridge::has_j1939_sniffer(std::string_view network) const noe
     {
         if (bus.network == network)
         {
-            return bus.sniffer != nullptr;
+            return bus.tracker != nullptr;
         }
     }
     return false;

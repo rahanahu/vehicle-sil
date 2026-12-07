@@ -22,12 +22,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -2125,5 +2128,380 @@ TEST_CASE(run_can_recorder_long_bam_cts_hold_and_same_bus_flood_dynamic_parity)
         }
         rec.scenario_ends();
         rec.tp_history_ends();
+    }
+}
+
+TEST_CASE(run_can_recorder_tp_slot_exhaustion_ignored_announcement_promotion_and_concurrent_tsan)
+{
+    static_assert(!std::is_copy_constructible_v<RunScenarioCanBridge>);
+    static_assert(!std::is_copy_assignable_v<RunScenarioCanBridge>);
+    static_assert(!std::is_move_constructible_v<RunScenarioCanBridge>);
+    static_assert(!std::is_move_assignable_v<RunScenarioCanBridge>);
+
+    struct NullPort final : scenario::ScenarioPort
+    {
+        std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override { return 0; }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+        std::optional<control::OperationResult> wait_done(std::uint64_t) override { return std::nullopt; }
+    } port;
+
+    // 1. >32 concurrent TP sessions (40 RTS announcements -> 32 occupy slots, 8 hit NoSession),
+    //    scattered pre-origin aborts & slot reuse, and dynamic-origin handoff with --record-can OFF/ON.
+    {
+        scenario::Scenario sc;
+        scenario::ScenarioStep s1;
+        s1.kind = scenario::StepKind::ExpectCan;
+        s1.at_ms = 0;
+        s1.within_ms = 100;
+        scenario::ScenarioCanExpect ce;
+        ce.network = "CAN_MAIN";
+        ce.kind = can_codec::MatchKind::J1939;
+        ce.match = scenario::CanMatchMode::First;
+        ce.pgn = 0xEF00u;
+        ce.sa = 0x10u;
+        ce.da = 0x20u;
+        s1.can_expect = ce;
+        sc.steps.push_back(std::move(s1));
+
+        const std::array<std::uint8_t, 8> rts_decoy{0x10, 20, 0, 3, 3, 0x10, 0xFF, 0x00};
+        const std::array<std::uint8_t, 8> abort_decoy{0xFF, 1, 0xFF, 0xFF, 0xFF, 0x10, 0xFF, 0x00};
+        const std::array<std::uint8_t, 8> rts_target{0x10, 20, 0, 3, 3, 0x00, 0xEF, 0x00};
+        const std::array<std::uint8_t, 8> cts_target{0x11, 3, 1, 0xFF, 0xFF, 0x00, 0xEF, 0x00};
+        const std::array<std::uint8_t, 8> dt1{1, 1, 2, 3, 4, 5, 6, 7};
+        const std::array<std::uint8_t, 8> dt2{2, 8, 9, 10, 11, 12, 13, 14};
+        const std::array<std::uint8_t, 8> dt3{3, 15, 16, 17, 18, 19, 20, 0xFF};
+        const std::array<std::uint8_t, 8> eoma_target{0x13, 20, 0, 3, 0xFF, 0x00, 0xEF, 0x00};
+
+        std::optional<scenario::CanEvidence> ev_off;
+        std::optional<scenario::CanEvidence> ev_on;
+
+        for (const bool with_ring : {false, true})
+        {
+            auto ring =
+                with_ring ? std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_MAIN"}) : nullptr;
+            RunCanRecorder rec;
+            rec.initialize_for_test({"CAN_MAIN"}, CanTapOptions{.scenario = true, .ring_log = ring});
+            if (with_ring)
+            {
+                rec.ring_begins(/*gated=*/false);
+            }
+            rec.tp_history_begins();
+
+            // seq 1..40: 40 concurrent RTS sessions (> 32 slot limit).
+            for (std::uint8_t k = 0; k < 40; ++k)
+            {
+                const auto sa = static_cast<std::uint8_t>(0x40u + k);
+                rec.feed_for_test(0, make_can_event(10, make_j1939_id(7, 0xEC00u, sa, 0x20u), true, rts_decoy));
+            }
+            CHECK_EQ(rec.active_tp_sessions(0), std::size_t{32});
+
+            // seq 41..49: abort 9 scattered slots (indices 2, 5, 8, 11, 14, 17, 20, 23, 26).
+            for (std::uint8_t idx = 2; idx < 29; idx = static_cast<std::uint8_t>(idx + 3))
+            {
+                const auto sa = static_cast<std::uint8_t>(0x40u + idx);
+                rec.feed_for_test(0, make_can_event(20, make_j1939_id(7, 0xEC00u, sa, 0x20u), true, abort_decoy));
+            }
+            CHECK_EQ(rec.active_tp_sessions(0), std::size_t{23});
+
+            // seq 50..52: target RTS/CTS starts before origin (30ms, 40ms, 50ms).
+            const std::uint32_t cm_tx = make_j1939_id(7, 0xEC00u, 0x10u, 0x20u);
+            const std::uint32_t cm_rx = make_j1939_id(7, 0xEC00u, 0x20u, 0x10u);
+            const std::uint32_t dt_tx = make_j1939_id(7, 0xEB00u, 0x10u, 0x20u);
+            rec.feed_for_test(0, make_can_event(30, cm_tx, true, rts_target)); // seq 50
+            rec.feed_for_test(0, make_can_event(40, cm_rx, true, cts_target)); // seq 51
+            rec.feed_for_test(0, make_can_event(50, dt_tx, true, dt1));        // seq 52
+            CHECK_EQ(rec.active_tp_sessions(0), std::size_t{24});
+
+            const SimTime origin{60ms};
+            if (with_ring)
+            {
+                rec.enable_ring_gating();
+            }
+            rec.scenario_begins(/*gated=*/true, /*from=*/origin);
+            RunScenarioCanBridge bridge(sc, rec.can_networks(), rec.has_ring_log());
+            scenario::ScenarioEngine engine(sc, 10ms, port, {}, nullptr, std::nullopt, std::chrono::milliseconds(0),
+                                            origin);
+            engine.begin_at(SimTime{50ms}, {}, {});
+
+            const auto tp_seed = rec.snapshot_tp_before(origin);
+            CHECK_EQ(tp_seed.size(), std::size_t{1});
+            CHECK_EQ(tp_seed[0].sniffer.sessions.size(), std::size_t{24});
+            CHECK_EQ(tp_seed[0].session_seqs.size(), std::size_t{24});
+            for (std::size_t i = 1; i < tp_seed[0].session_seqs.size(); ++i)
+            {
+                CHECK(tp_seed[0].session_seqs[i - 1].session_id < tp_seed[0].session_seqs[i].session_id);
+            }
+            bridge.seed_tp_state(tp_seed, origin);
+            CHECK(!engine.tick(origin));
+
+            // seq 53..55: complete target transfer after origin (DT#2@65ms, DT#3@70ms, EOMA@80ms).
+            rec.feed_for_test(0, make_can_event(65, dt_tx, true, dt2));       // seq 53
+            rec.feed_for_test(0, make_can_event(70, dt_tx, true, dt3));       // seq 54
+            rec.feed_for_test(0, make_can_event(80, cm_rx, true, eoma_target)); // seq 55
+
+            const auto post = rec.take_scenario_before(SimTime{90ms});
+            bridge.feed(post, engine);
+            bridge.advance(SimTime{90ms}, engine);
+            CHECK(engine.tick(SimTime{90ms}));
+            if (with_ring)
+            {
+                rec.flush_ring_before(SimTime{90ms});
+            }
+
+            CHECK(engine.run().status == scenario::ScenarioStatus::Passed);
+            const auto& step = engine.run().steps[0];
+            CHECK(step.can_evidence.has_value());
+            CHECK(step.can_evidence->started_at == SimTime{30ms});
+            CHECK(step.can_evidence->at == SimTime{70ms});
+            CHECK(step.can_evidence->ack_at == SimTime{80ms});
+            CHECK(step.can_evidence->observable_at == SimTime{80ms});
+            CHECK(step.can_evidence->da == std::optional<std::uint8_t>{0x20});
+
+            if (with_ring)
+            {
+                ev_on = step.can_evidence;
+                CHECK(ev_on->seq == std::optional<std::uint64_t>{50});
+                CHECK(ev_on->last_seq == std::optional<std::uint64_t>{55});
+
+                can_log::CanJ1939MessagesRequest jq;
+                jq.filter.pgns = {0xEF00u};
+                jq.allow_unbounded = true;
+                const auto msgs = can_log::query_j1939_messages(*ring, jq);
+                CHECK_EQ(msgs.items.size(), std::size_t{1});
+                CHECK_EQ(msgs.items[0].first_seq, std::uint64_t{50});
+                CHECK_EQ(msgs.items[0].last_seq, std::uint64_t{55});
+                CHECK_EQ(msgs.items[0].data.size(), std::size_t{20});
+                for (std::size_t b = 0; b < 20; ++b)
+                {
+                    CHECK_EQ(msgs.items[0].data[b], static_cast<std::uint8_t>(b + 1));
+                }
+                rec.release_ring_gating(/*flush_staged=*/true);
+                rec.ring_ends();
+            }
+            else
+            {
+                ev_off = step.can_evidence;
+                CHECK(!ev_off->seq.has_value());
+                CHECK(!ev_off->last_seq.has_value());
+            }
+            rec.scenario_ends();
+            rec.tp_history_ends();
+        }
+        CHECK(ev_off.has_value() && ev_on.has_value());
+        CHECK(ev_off->pgn == ev_on->pgn);
+        CHECK(ev_off->sa == ev_on->sa);
+        CHECK(ev_off->da == ev_on->da);
+        CHECK(ev_off->started_at == ev_on->started_at);
+        CHECK(ev_off->at == ev_on->at);
+        CHECK(ev_off->ack_at == ev_on->ack_at);
+        CHECK(ev_off->observable_at == ev_on->observable_at);
+        CHECK_EQ(ev_off->matched_count, ev_on->matched_count);
+    }
+
+    // 2. KeepRunning IgnoredAnnouncement promotion across dynamic origin (both via CTS for the
+    //    waiting PGN and via Receiver Abort of the first PGN) with --record-can OFF and ON.
+    for (const bool promote_by_abort : {false, true})
+    {
+        scenario::Scenario sc;
+        scenario::ScenarioStep s1;
+        s1.kind = scenario::StepKind::ExpectCan;
+        s1.at_ms = 0;
+        s1.within_ms = 100;
+        scenario::ScenarioCanExpect ce;
+        ce.network = "CAN_MAIN";
+        ce.kind = can_codec::MatchKind::J1939;
+        ce.match = scenario::CanMatchMode::First;
+        ce.pgn = 0xFF20u;
+        ce.sa = 0x10u;
+        s1.can_expect = ce;
+        sc.steps.push_back(std::move(s1));
+
+        const std::uint32_t cm_tx = make_j1939_id(7, 0xEC00u, 0x10u, 0x20u);
+        const std::uint32_t cm_rx = make_j1939_id(7, 0xEC00u, 0x20u, 0x10u);
+        const std::uint32_t dt_tx = make_j1939_id(7, 0xEB00u, 0x10u, 0x20u);
+        const std::array<std::uint8_t, 8> rts1{0x10, 9, 0, 2, 2, 0x10, 0xFF, 0x00};
+        const std::array<std::uint8_t, 8> rts2{0x10, 14, 0, 2, 2, 0x20, 0xFF, 0x00};
+        const std::array<std::uint8_t, 8> abort1_rx{0xFF, 1, 0xFF, 0xFF, 0xFF, 0x10, 0xFF, 0x00};
+        const std::array<std::uint8_t, 8> cts2{0x11, 2, 1, 0xFF, 0xFF, 0x20, 0xFF, 0x00};
+        const std::array<std::uint8_t, 8> dt1{1, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7};
+        const std::array<std::uint8_t, 8> dt2{2, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7};
+        const std::array<std::uint8_t, 8> eoma2{0x13, 14, 0, 2, 0xFF, 0x20, 0xFF, 0x00};
+
+        for (const bool with_ring : {false, true})
+        {
+            auto ring =
+                with_ring ? std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_MAIN"}) : nullptr;
+            RunCanRecorder rec;
+            rec.initialize_for_test({"CAN_MAIN"}, CanTapOptions{.scenario = true, .ring_log = ring});
+            if (with_ring)
+            {
+                rec.ring_begins(/*gated=*/false);
+            }
+            rec.tp_history_begins();
+
+            // Pre-origin: RTS #1 (seq=1 @ 10ms), then RTS #2 for another PGN (seq=2 @ 20ms -> IgnoredAnnouncement).
+            rec.feed_for_test(0, make_can_event(10, cm_tx, true, rts1)); // seq 1
+            rec.feed_for_test(0, make_can_event(20, cm_tx, true, rts2)); // seq 2 (waiting.tag = 2)
+
+            const SimTime origin{30ms};
+            if (with_ring)
+            {
+                rec.enable_ring_gating();
+            }
+            rec.scenario_begins(/*gated=*/true, /*from=*/origin);
+            RunScenarioCanBridge bridge(sc, rec.can_networks(), rec.has_ring_log());
+            scenario::ScenarioEngine engine(sc, 10ms, port, {}, nullptr, std::nullopt, std::chrono::milliseconds(0),
+                                            origin);
+            engine.begin_at(SimTime{20ms}, {}, {});
+            bridge.seed_tp_state(rec.snapshot_tp_before(origin), origin);
+            CHECK(!engine.tick(origin));
+
+            if (promote_by_abort)
+            {
+                rec.feed_for_test(0, make_can_event(32, cm_rx, true, abort1_rx)); // seq 3
+            }
+            rec.feed_for_test(0, make_can_event(35, cm_rx, true, cts2));  // seq 3 or 4
+            rec.feed_for_test(0, make_can_event(40, dt_tx, true, dt1));   // seq 4 or 5
+            rec.feed_for_test(0, make_can_event(50, dt_tx, true, dt2));   // seq 5 or 6
+            rec.feed_for_test(0, make_can_event(60, cm_rx, true, eoma2)); // seq 6 or 7
+
+            const auto post = rec.take_scenario_before(SimTime{70ms});
+            bridge.feed(post, engine);
+            bridge.advance(SimTime{70ms}, engine);
+            CHECK(engine.tick(SimTime{70ms}));
+            if (with_ring)
+            {
+                rec.flush_ring_before(SimTime{70ms});
+            }
+
+            CHECK(engine.run().status == scenario::ScenarioStatus::Passed);
+            const auto& step = engine.run().steps[0];
+            CHECK(step.can_evidence.has_value());
+            CHECK(step.can_evidence->started_at == SimTime{20ms});
+            CHECK(step.can_evidence->at == SimTime{50ms});
+            CHECK(step.can_evidence->ack_at == SimTime{60ms});
+            CHECK(step.can_evidence->observable_at == SimTime{60ms});
+
+            const std::uint64_t expected_last_seq = promote_by_abort ? 7u : 6u;
+            if (with_ring)
+            {
+                CHECK(step.can_evidence->seq == std::optional<std::uint64_t>{2});
+                CHECK(step.can_evidence->last_seq == std::optional<std::uint64_t>{expected_last_seq});
+
+                can_log::CanJ1939MessagesRequest jq;
+                jq.filter.pgns = {0xFF20u};
+                jq.allow_unbounded = true;
+                const auto msgs = can_log::query_j1939_messages(*ring, jq);
+                CHECK_EQ(msgs.items.size(), std::size_t{1});
+                CHECK_EQ(msgs.items[0].first_seq, std::uint64_t{2});
+                CHECK_EQ(msgs.items[0].last_seq, expected_last_seq);
+                rec.release_ring_gating(/*flush_staged=*/true);
+                rec.ring_ends();
+            }
+            else
+            {
+                CHECK(!step.can_evidence->seq.has_value());
+                CHECK(!step.can_evidence->last_seq.has_value());
+            }
+            rec.scenario_ends();
+            rec.tp_history_ends();
+        }
+    }
+
+    // 3. Multi-threaded TSan stress: concurrent on_frame (feed_for_test) + snapshot_tp_before +
+    //    enable_ring_gating / release_ring_gating + take_scenario_before + flush_ring_before +
+    //    take_live + untap() preserving State::mutex -> CanRingLog::mutex_ lock order.
+    for (int round = 0; round < 6; ++round)
+    {
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN_A", "CAN_B"});
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN_A", "CAN_B"}, CanTapOptions{.live = true, .scenario = true, .ring_log = ring});
+        rec.ring_begins(/*gated=*/false);
+        rec.live_begins();
+        rec.tp_history_begins();
+
+        const std::array<std::uint8_t, 8> bam_9{0x20, 9, 0, 2, 0xFF, 0x20, 0xFF, 0x00};
+        const std::array<std::uint8_t, 8> dt1{1, 1, 2, 3, 4, 5, 6, 7};
+        const std::array<std::uint8_t, 8> dt2{2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        const std::array<std::uint8_t, 8> single_p{1, 2, 3, 4, 5, 6, 7, 8};
+
+        std::atomic<bool> start{false};
+        std::atomic<bool> producers_done{false};
+
+        auto producer_fn = [&](std::uint16_t net_idx, std::uint8_t base_sa) {
+            while (!start.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            for (int i = 0; i < 120; ++i)
+            {
+                const auto sa = static_cast<std::uint8_t>(base_sa + (i % 8));
+                const std::int64_t t_ms = 10 + i;
+                rec.feed_for_test(net_idx, make_can_event(t_ms, make_j1939_id(7, 0xEC00u, sa, 0xFFu), true, bam_9));
+                rec.feed_for_test(net_idx, make_can_event(t_ms, make_j1939_id(7, 0xEB00u, sa, 0xFFu), true, dt1));
+                rec.feed_for_test(net_idx, make_can_event(t_ms, make_j1939_id(3, 0xF004u, sa), true, single_p));
+                if ((i % 3) != 0)
+                {
+                    rec.feed_for_test(net_idx, make_can_event(t_ms, make_j1939_id(7, 0xEB00u, sa, 0xFFu), true, dt2));
+                }
+            }
+        };
+
+        std::thread prod0(producer_fn, std::uint16_t{0}, std::uint8_t{0x10});
+        std::thread prod1(producer_fn, std::uint16_t{1}, std::uint8_t{0x30});
+
+        std::thread controller_thread([&]() {
+            while (!start.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            for (int step = 0; step < 16 && !producers_done.load(std::memory_order_acquire); ++step)
+            {
+                const SimTime origin{std::chrono::milliseconds(20 + step * 8)};
+                rec.enable_ring_gating();
+                rec.scenario_begins(/*gated=*/true, /*from=*/origin);
+                const auto snap = rec.snapshot_tp_before(origin);
+                (void)snap;
+                (void)rec.active_tp_sessions(0);
+                const SimTime cutoff = origin + 5ms;
+                const auto batch = rec.take_scenario_before(cutoff);
+                (void)batch;
+                rec.flush_ring_before(cutoff);
+                rec.scenario_ends();
+                rec.release_ring_gating(/*flush_staged=*/true);
+            }
+        });
+
+        std::thread reader_thread([&]() {
+            while (!start.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            can_log::J1939IndexCache cache;
+            while (!producers_done.load(std::memory_order_acquire))
+            {
+                (void)rec.take_live(64);
+                can_log::CanJ1939MessagesRequest jq;
+                jq.limit = 16;
+                (void)can_log::query_j1939_messages(*ring, jq, &cache);
+                std::this_thread::yield();
+            }
+        });
+
+        start.store(true, std::memory_order_release);
+        if (round == 5)
+        {
+            // Exercise concurrent untap() teardown while producers and readers are mid-flight.
+            std::this_thread::yield();
+            rec.untap();
+        }
+        prod0.join();
+        prod1.join();
+        producers_done.store(true, std::memory_order_release);
+        controller_thread.join();
+        reader_thread.join();
+        rec.untap();
+        CHECK(!rec.tapped());
     }
 }

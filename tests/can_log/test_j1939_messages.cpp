@@ -15,8 +15,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -1511,5 +1513,160 @@ TEST_CASE(j1939_rts_cts_observable_time_window_filtering_and_pagination)
                 }
             }
         }
+    }
+}
+
+TEST_CASE(j1939_session_tracker_shared_helpers_snapshot_restore_and_callback_safety)
+{
+    static_assert(!std::is_copy_constructible_v<J1939SessionTracker>);
+    static_assert(!std::is_copy_assignable_v<J1939SessionTracker>);
+    static_assert(!std::is_move_constructible_v<J1939SessionTracker>);
+    static_assert(!std::is_move_assignable_v<J1939SessionTracker>);
+
+    const auto opts = trace_sniffer_options();
+    CHECK(opts.broadcasts);
+    CHECK(opts.delivery == j1939::SniffDelivery::WhenAcknowledged);
+    CHECK(opts.other_group == j1939::SniffSecondAnnouncement::KeepRunning);
+
+    CHECK(is_classic_j1939_frame_fields(true, false, false, 8, 8));
+    CHECK(is_classic_j1939_frame_fields(true, false, false, 3, 3));
+    CHECK(!is_classic_j1939_frame_fields(false, false, false, 8, 8)); // 11-bit standard
+    CHECK(!is_classic_j1939_frame_fields(true, true, false, 0, 0));   // RTR
+    CHECK(!is_classic_j1939_frame_fields(true, false, true, 8, 8));   // CAN FD
+    CHECK(!is_classic_j1939_frame_fields(true, false, false, 9, 8));  // DLC > 8
+    CHECK(!is_classic_j1939_frame_fields(true, false, false, 8, 9));  // data_len > 8
+
+    CHECK(is_classic_j1939_tp_pgn(0xEC00u));
+    CHECK(is_classic_j1939_tp_pgn(0xEB00u));
+    CHECK(!is_classic_j1939_tp_pgn(0xEA00u));
+    CHECK(!is_classic_j1939_tp_pgn(0xF004u));
+    CHECK(!is_classic_j1939_tp_pgn(0x1EC00u));
+
+    const std::array<std::uint8_t, 8> sample{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto sf_pdu1 = make_j1939_sniff_frame(ms(15), j1939_id(7, 0xEC00u, 0x20u, 0x10u), sample, 42);
+    CHECK(sf_pdu1.time == ms(15));
+    CHECK_EQ(sf_pdu1.pgn.value(), 0xEC00u);
+    CHECK_EQ(sf_pdu1.priority, std::uint8_t{7});
+    CHECK_EQ(sf_pdu1.source, std::uint8_t{0x10});
+    CHECK_EQ(sf_pdu1.destination, std::uint8_t{0x20});
+    CHECK_EQ(sf_pdu1.tag, std::uint64_t{42});
+    CHECK_EQ(sf_pdu1.data.size(), std::size_t{8});
+
+    const auto sf_pdu2 = make_j1939_sniff_frame(ms(25), j1939_id(3, 0xF004u, 0x00u, 0x11u), sample, 99);
+    CHECK_EQ(sf_pdu2.pgn.value(), 0xF004u);
+    CHECK_EQ(sf_pdu2.priority, std::uint8_t{3});
+    CHECK_EQ(sf_pdu2.source, std::uint8_t{0x11});
+    CHECK_EQ(sf_pdu2.destination, j1939::kGlobalAddress);
+    CHECK_EQ(sf_pdu2.tag, std::uint64_t{99});
+
+    // 1. Out-of-order slot churn -> snapshot() emits only occupied slots sorted by session_id,
+    //    and restore() keeps pre-sized capacity while ignoring zero/phantom/duplicate slots.
+    {
+        j1939::SnifferOptions small_opts = trace_sniffer_options();
+        small_opts.sessions = 4;
+        J1939SessionTracker src(small_opts);
+        CHECK_EQ(src.capacity(), std::size_t{4});
+        CHECK_EQ(src.active_sessions(), std::size_t{0});
+        CHECK(src.snapshot().session_seqs.empty());
+
+        const std::vector<std::uint8_t> p9{1, 2, 3, 4, 5, 6, 7, 8, 9};
+        // Start 3 sessions (IDs 1, 2, 3), abort ID 1 & 2, then start ID 4 (reuses slot 0 while ID 3 is in slot 2!).
+        src.feed_frame(ms(10), j1939_id(7, 0xEC00u, 0x20u, 0x01u), make_rts_cm(9, 2, 2, 0xFF20u), 10);
+        src.feed_frame(ms(11), j1939_id(7, 0xEC00u, 0x20u, 0x02u), make_rts_cm(9, 2, 2, 0xFF20u), 20);
+        src.feed_frame(ms(12), j1939_id(7, 0xEC00u, 0xFFu, 0x03u), make_bam_cm(9, 2, 0xFF20u), 30);
+        src.feed_frame(ms(13), j1939_id(7, 0xEC00u, 0x20u, 0x01u), make_abort_cm(1, 0xFF20u), 31);
+        src.feed_frame(ms(14), j1939_id(7, 0xEC00u, 0x20u, 0x02u), make_abort_cm(1, 0xFF20u), 32);
+        src.feed_frame(ms(15), j1939_id(7, 0xEC00u, 0xFFu, 0x04u), make_bam_cm(9, 2, 0xFF21u), 40);
+        src.feed_frame(ms(16), j1939_id(7, 0xEB00u, 0xFFu, 0x03u), make_dt(1, p9), 41);
+
+        CHECK_EQ(src.active_sessions(), std::size_t{2});
+        J1939SessionSnapshot snap = src.snapshot();
+        CHECK_EQ(snap.sniffer.sessions.size(), std::size_t{2});
+        CHECK_EQ(snap.session_seqs.size(), std::size_t{2});
+        // Sorted ascending by session_id (ID 3 before ID 4 even though ID 4 sits in slot 0).
+        CHECK_EQ(snap.session_seqs[0].session_id, std::uint64_t{3});
+        CHECK_EQ(snap.session_seqs[0].first_seq, std::uint64_t{30});
+        CHECK_EQ(snap.session_seqs[0].last_seq, std::uint64_t{41});
+        CHECK_EQ(snap.session_seqs[1].session_id, std::uint64_t{4});
+        CHECK_EQ(snap.session_seqs[1].first_seq, std::uint64_t{40});
+        CHECK_EQ(snap.session_seqs[1].last_seq, std::uint64_t{40});
+
+        // Inject unoccupied (0), phantom (999), and duplicate (ID 3) entries into snap.session_seqs:
+        // restore() must ignore 0 and 999, merge duplicate ID 3, and preserve capacity == 4.
+        snap.session_seqs.push_back(J1939SessionSeqSlot{0, 100, 200});
+        snap.session_seqs.push_back(J1939SessionSeqSlot{999, 500, 600});
+        snap.session_seqs.push_back(J1939SessionSeqSlot{3, 30, 41});
+
+        std::vector<std::tuple<std::uint32_t, std::uint64_t, std::uint64_t>> completed;
+        J1939SessionTracker dst(
+            small_opts,
+            [&completed](const j1939::SniffedTransfer& tr, std::uint64_t first_seq, std::uint64_t last_seq) {
+                if (tr.result == j1939::SniffResult::Completed)
+                {
+                    completed.emplace_back(tr.pgn.value(), first_seq, last_seq);
+                }
+            });
+        dst.restore(snap);
+        CHECK_EQ(dst.capacity(), std::size_t{4});
+        CHECK_EQ(dst.active_sessions(), std::size_t{2});
+        CHECK_EQ(dst.snapshot().session_seqs.size(), std::size_t{2});
+
+        dst.feed_frame(ms(20), j1939_id(7, 0xEB00u, 0xFFu, 0x03u), make_dt(2, p9), 50);
+        dst.feed_frame(ms(21), j1939_id(7, 0xEB00u, 0xFFu, 0x04u), make_dt(1, p9), 51);
+        dst.feed_frame(ms(22), j1939_id(7, 0xEB00u, 0xFFu, 0x04u), make_dt(2, p9), 52);
+        CHECK_EQ(completed.size(), std::size_t{2});
+        CHECK(completed[0] == std::make_tuple(0xFF20u, std::uint64_t{30}, std::uint64_t{50}));
+        CHECK(completed[1] == std::make_tuple(0xFF21u, std::uint64_t{40}, std::uint64_t{52}));
+        CHECK(dst.snapshot().session_seqs.empty());
+    }
+
+    // 2. Slot is cleared BEFORE TransferEndCallback runs, so re-inspection or throwing callback
+    //    never leaks a slot even across full capacity reuse.
+    {
+        j1939::SnifferOptions small_opts = trace_sniffer_options();
+        small_opts.sessions = 2;
+        bool throw_on_end = true;
+        std::size_t slots_seen_in_callback = 99;
+        J1939SessionTracker* tracker_ptr = nullptr;
+        J1939SessionTracker tracker(
+            small_opts,
+            [&](const j1939::SniffedTransfer& tr, std::uint64_t first_seq, std::uint64_t last_seq) {
+                CHECK_EQ(first_seq, std::uint64_t{1});
+                CHECK_EQ(last_seq, std::uint64_t{3});
+                for (const auto& s : tracker_ptr->snapshot().session_seqs)
+                {
+                    CHECK(s.session_id != tr.session_id);
+                }
+                slots_seen_in_callback = tracker_ptr->snapshot().session_seqs.size();
+                if (throw_on_end)
+                {
+                    throw std::runtime_error("callback error");
+                }
+            });
+        tracker_ptr = &tracker;
+
+        const std::vector<std::uint8_t> p9{1, 2, 3, 4, 5, 6, 7, 8, 9};
+        tracker.feed_frame(ms(10), j1939_id(7, 0xEC00u, 0xFFu, 0x10u), make_bam_cm(9, 2, 0xFF20u), 1);
+        tracker.feed_frame(ms(20), j1939_id(7, 0xEB00u, 0xFFu, 0x10u), make_dt(1, p9), 2);
+        bool caught = false;
+        try
+        {
+            tracker.feed_frame(ms(30), j1939_id(7, 0xEB00u, 0xFFu, 0x10u), make_dt(2, p9), 3);
+        }
+        catch (const std::runtime_error&)
+        {
+            caught = true;
+        }
+        CHECK(caught);
+        CHECK_EQ(slots_seen_in_callback, std::size_t{0});
+        CHECK_EQ(tracker.active_sessions(), std::size_t{0});
+        CHECK(tracker.snapshot().session_seqs.empty());
+
+        // All 2 slots remain reusable after the throwing callback!
+        throw_on_end = false;
+        tracker.feed_frame(ms(40), j1939_id(7, 0xEC00u, 0xFFu, 0x11u), make_bam_cm(9, 2, 0xFF20u), 10);
+        tracker.feed_frame(ms(41), j1939_id(7, 0xEC00u, 0xFFu, 0x12u), make_bam_cm(9, 2, 0xFF21u), 11);
+        CHECK_EQ(tracker.active_sessions(), std::size_t{2});
+        CHECK_EQ(tracker.snapshot().session_seqs.size(), std::size_t{2});
     }
 }

@@ -17,9 +17,6 @@ namespace {
 
 namespace sk = SilKit::Services::Can;
 
-inline constexpr std::uint32_t kPgnTpCm = 0xEC00u;
-inline constexpr std::uint32_t kPgnTpDt = 0xEB00u;
-
 constexpr sk::CanFrameFlagMask can_flag(sk::CanFrameFlag f) noexcept
 {
     return static_cast<sk::CanFrameFlagMask>(f);
@@ -35,12 +32,8 @@ constexpr std::uint32_t frame_arbitration_key(const CapturedCanFrame& f) noexcep
 
 constexpr bool is_classic_j1939_tp_frame(const CapturedCanFrame& f) noexcept
 {
-    if (!f.extended() || f.rtr() || f.fd() || f.dlc > 8u || f.data_len > 8u)
-    {
-        return false;
-    }
-    const std::uint32_t pgn = can_log::can_j1939_pgn(f.id);
-    return pgn == kPgnTpCm || pgn == kPgnTpDt;
+    return can_log::is_classic_j1939_frame_fields(f.extended(), f.rtr(), f.fd(), f.dlc, f.data_len) &&
+           can_log::is_classic_j1939_tp_pgn(can_log::can_j1939_pgn(f.id));
 }
 
 bool staged_frame_less(const CapturedCanFrame& a, const CapturedCanFrame& b) noexcept
@@ -77,106 +70,27 @@ bool ungated_frame_less(const CapturedCanFrame& a, const CapturedCanFrame& b) no
 
 } // namespace
 
-struct RunCanRecorder::TpBusTracker
-{
-    j1939::TransferSniffer sniffer{trace_matching_sniffer_options()};
-    std::vector<TpSessionSeqSlot> session_seqs{};
-
-    TpBusTracker()
-    {
-        session_seqs.resize(sniffer.options().sessions);
-        sniffer.on_frame_event([this](const j1939::SniffFrameEvent& ev) noexcept { on_frame_event(ev); });
-        sniffer.on_transfer_end([this](const j1939::SniffedTransfer& transfer) noexcept { on_transfer_end(transfer); });
-    }
-    TpBusTracker(const TpBusTracker&) = delete;
-    TpBusTracker& operator=(const TpBusTracker&) = delete;
-
-    void feed_frame(const CapturedCanFrame& frame) noexcept
-    {
-        const std::uint32_t pgn = can_log::can_j1939_pgn(frame.id);
-        const auto ps = static_cast<std::uint8_t>((frame.id >> 8) & 0xFFu);
-        const auto sa = static_cast<std::uint8_t>(frame.id & 0xFFu);
-        const auto priority = static_cast<std::uint8_t>((frame.id >> 26) & 0x7u);
-        j1939::SniffFrame sf;
-        sf.time = frame.at;
-        sf.pgn = j1939::Pgn{pgn};
-        sf.priority = priority;
-        sf.source = sa;
-        sf.destination = ps;
-        sf.data = std::span<const std::uint8_t>(frame.data.data(), frame.data_len);
-        sf.tag = frame.seq;
-        try
-        {
-            sniffer.feed(sf);
-        }
-        catch (...)
-        {
-        }
-    }
-
-    [[nodiscard]] TpBusSnapshot snapshot() const
-    {
-        TpBusSnapshot out;
-        out.sniffer = sniffer.checkpoint();
-        out.session_seqs = session_seqs;
-        return out;
-    }
-
-    void restore(const TpBusSnapshot& snap)
-    {
-        sniffer.restore(snap.sniffer);
-        session_seqs.assign(sniffer.options().sessions, TpSessionSeqSlot{});
-        const std::size_t n = std::min(session_seqs.size(), snap.session_seqs.size());
-        std::copy_n(snap.session_seqs.begin(), n, session_seqs.begin());
-    }
-
-    void on_frame_event(const j1939::SniffFrameEvent& ev) noexcept
-    {
-        if (ev.role == j1939::SniffFrameRole::IgnoredAnnouncement || ev.session_id == 0)
-        {
-            return;
-        }
-        TpSessionSeqSlot* empty = nullptr;
-        for (TpSessionSeqSlot& slot : session_seqs)
-        {
-            if (slot.session_id == ev.session_id)
-            {
-                if (slot.first_seq == 0 || (ev.tag != 0 && ev.tag < slot.first_seq))
-                {
-                    slot.first_seq = ev.tag;
-                }
-                slot.last_seq = std::max(slot.last_seq, ev.tag);
-                return;
-            }
-            if (empty == nullptr && slot.session_id == 0)
-            {
-                empty = &slot;
-            }
-        }
-        if (empty != nullptr)
-        {
-            empty->session_id = ev.session_id;
-            empty->first_seq = ev.tag;
-            empty->last_seq = ev.tag;
-        }
-    }
-
-    void on_transfer_end(const j1939::SniffedTransfer& transfer) noexcept
-    {
-        for (TpSessionSeqSlot& slot : session_seqs)
-        {
-            if (slot.session_id == transfer.session_id)
-            {
-                slot = TpSessionSeqSlot{};
-                return;
-            }
-        }
-    }
-};
-
 RunCanRecorder::~RunCanRecorder()
 {
     untap();
+}
+
+std::shared_ptr<RunCanRecorder::State> RunCanRecorder::acquire_state() const noexcept
+{
+    const std::lock_guard lock(lifecycle_mutex_);
+    return state_;
+}
+
+std::shared_ptr<can_log::CanRingLog> RunCanRecorder::ring_log() const noexcept
+{
+    const std::lock_guard lock(lifecycle_mutex_);
+    return ring_log_;
+}
+
+bool RunCanRecorder::has_ring_log() const noexcept
+{
+    const std::lock_guard lock(lifecycle_mutex_);
+    return ring_log_ != nullptr;
 }
 
 void RunCanRecorder::init_ring(ConsumerRing& ring, bool enabled, std::size_t capacity, std::size_t net_count)
@@ -286,7 +200,6 @@ void RunCanRecorder::tap(ParticipantRuntime& runtime, std::vector<std::string> n
     if (networks.empty() || (!options.live && !options.scenario && !options.ring_log))
     {
         networks_.clear();
-        ring_log_.reset();
         return;
     }
     if (networks.size() > std::numeric_limits<std::uint16_t>::max())
@@ -294,14 +207,18 @@ void RunCanRecorder::tap(ParticipantRuntime& runtime, std::vector<std::string> n
         throw std::invalid_argument("RunCanRecorder: too many CAN networks");
     }
     auto state = std::make_shared<State>();
+    state->net_count = networks.size();
     init_ring(state->live, options.live, kLiveRingCapacity, networks.size());
     state->ring_log = options.ring_log;
     state->ring_active = false;
     state->accept_untimed = options.accept_untimed;
     networks_ = std::move(networks);
-    ring_log_ = std::move(options.ring_log);
-    state_ = state;
-    tapped_ = true;
+    {
+        const std::lock_guard ptr_lock(lifecycle_mutex_);
+        ring_log_ = std::move(options.ring_log);
+        state_ = state;
+        tapped_.store(true, std::memory_order_release);
+    }
 
     try
     {
@@ -338,66 +255,79 @@ void RunCanRecorder::tap(ParticipantRuntime& runtime, std::vector<std::string> n
 
 void RunCanRecorder::untap() noexcept
 {
-    if (state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (state)
     {
-        const std::lock_guard lock(state_->mutex);
-        state_->closed = true;
-        state_->ring_active = false;
-        state_->ring_gated = false;
-        state_->ring_staged.clear();
-        state_->scenario_active = false;
-        state_->scenario_gated = false;
-        state_->scenario_from.reset();
-        state_->next_gated_seq = 1;
-        state_->pending_commit.clear();
-        state_->scenario_ungated.clear();
-        state_->tp_history_active = false;
-        state_->tp_buses.clear();
-        reset_ring(state_->live, false);
+        const std::lock_guard lock(state->mutex);
+        state->closed = true;
+        state->ring_active = false;
+        state->ring_gated = false;
+        state->ring_staged.clear();
+        state->scenario_active = false;
+        state->scenario_gated = false;
+        state->scenario_from.reset();
+        state->next_gated_seq = 1;
+        state->pending_commit.clear();
+        state->scenario_ungated.clear();
+        state->tp_history_active = false;
+        state->tp_buses.clear();
+        reset_ring(state->live, false);
     }
-    state_.reset();
-    ring_log_.reset();
-    tapped_ = false;
+    std::shared_ptr<State> released_state;
+    std::shared_ptr<can_log::CanRingLog> released_ring;
+    {
+        const std::lock_guard ptr_lock(lifecycle_mutex_);
+        if (state_ == state)
+        {
+            released_state = std::move(state_);
+            released_ring = std::move(ring_log_);
+            tapped_.store(false, std::memory_order_release);
+        }
+    }
 }
 
 bool RunCanRecorder::live_recording() const noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return false;
     }
-    const std::lock_guard lock(state_->mutex);
-    return !state_->closed && state_->live.active;
+    const std::lock_guard lock(state->mutex);
+    return !state->closed && state->live.active;
 }
 
 bool RunCanRecorder::ring_recording() const noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return false;
     }
-    const std::lock_guard lock(state_->mutex);
-    return !state_->closed && state_->ring_active && state_->ring_log != nullptr;
+    const std::lock_guard lock(state->mutex);
+    return !state->closed && state->ring_active && state->ring_log != nullptr;
 }
 
 bool RunCanRecorder::scenario_recording() const noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return false;
     }
-    const std::lock_guard lock(state_->mutex);
-    return !state_->closed && state_->scenario_active;
+    const std::lock_guard lock(state->mutex);
+    return !state->closed && state->scenario_active;
 }
 
 bool RunCanRecorder::recording() const noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return false;
     }
-    const std::lock_guard lock(state_->mutex);
-    return !state_->closed && (state_->live.active || state_->ring_active || state_->scenario_active);
+    const std::lock_guard lock(state->mutex);
+    return !state->closed && (state->live.active || state->ring_active || state->scenario_active);
 }
 
 std::string_view RunCanRecorder::network_name(std::uint16_t net_idx) const noexcept
@@ -430,54 +360,63 @@ void RunCanRecorder::feed_tp_tracker_locked(State& state, const CapturedCanFrame
     {
         return;
     }
-    if (TpBusTracker* const bus = state.tp_buses[frame.net_idx].get())
+    if (can_log::J1939SessionTracker* const bus = state.tp_buses[frame.net_idx].get())
     {
-        bus->feed_frame(frame);
+        try
+        {
+            bus->feed_frame(frame.at, frame.id, std::span<const std::uint8_t>(frame.data.data(), frame.data_len),
+                            frame.seq);
+        }
+        catch (...)
+        {
+        }
     }
 }
 
 void RunCanRecorder::ring_begins(bool gated) noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    if (state_->closed || !state_->ring_log)
+    const std::lock_guard lock(state->mutex);
+    if (state->closed || !state->ring_log)
     {
         return;
     }
-    state_->ring_active = true;
-    state_->ring_gated = gated;
-    state_->ring_staged.clear();
-    state_->pending_commit.clear();
-    state_->next_gated_seq = 1;
+    state->ring_active = true;
+    state->ring_gated = gated;
+    state->ring_staged.clear();
+    state->pending_commit.clear();
+    state->next_gated_seq = 1;
     if (!gated)
     {
-        state_->scenario_gated = false;
+        state->scenario_gated = false;
     }
 }
 
 void RunCanRecorder::enable_ring_gating() noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    if (state_->closed || !state_->ring_active || !state_->ring_log)
+    const std::lock_guard lock(state->mutex);
+    if (state->closed || !state->ring_active || !state->ring_log)
     {
         return;
     }
-    if (!state_->ring_gated)
+    if (!state->ring_gated)
     {
-        state_->ring_gated = true;
-        state_->ring_staged.clear();
-        state_->pending_commit.clear();
+        state->ring_gated = true;
+        state->ring_staged.clear();
+        state->pending_commit.clear();
         try
         {
-            const std::uint64_t latest_seq = state_->ring_log->summary().retention.latest_seq;
-            state_->next_gated_seq = std::max(state_->next_gated_seq, latest_seq + 1);
+            const std::uint64_t latest_seq = state->ring_log->summary().retention.latest_seq;
+            state->next_gated_seq = std::max(state->next_gated_seq, latest_seq + 1);
         }
         catch (...)
         {
@@ -552,94 +491,99 @@ void RunCanRecorder::flush_ring_before_locked(State& state, std::optional<SimTim
 
 void RunCanRecorder::flush_ring_before(std::optional<SimTime> before) noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    flush_ring_before_locked(*state_, before);
+    const std::lock_guard lock(state->mutex);
+    flush_ring_before_locked(*state, before);
 }
 
 void RunCanRecorder::release_ring_gating(bool flush_staged) noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    state_->ring_gated = false;
-    state_->scenario_gated = false;
-    if (flush_staged && !state_->closed && state_->ring_active && state_->ring_log)
+    const std::lock_guard lock(state->mutex);
+    state->ring_gated = false;
+    state->scenario_gated = false;
+    if (flush_staged && !state->closed && state->ring_active && state->ring_log)
     {
-        for (CapturedCanFrame& f : state_->pending_commit)
+        for (CapturedCanFrame& f : state->pending_commit)
         {
-            commit_ring_frame_locked(*state_, f);
+            commit_ring_frame_locked(*state, f);
         }
-        if (!state_->ring_staged.empty())
+        if (!state->ring_staged.empty())
         {
-            std::stable_sort(state_->ring_staged.begin(), state_->ring_staged.end(), staged_frame_less);
-            for (CapturedCanFrame& f : state_->ring_staged)
+            std::stable_sort(state->ring_staged.begin(), state->ring_staged.end(), staged_frame_less);
+            for (CapturedCanFrame& f : state->ring_staged)
             {
-                commit_ring_frame_locked(*state_, f);
+                commit_ring_frame_locked(*state, f);
             }
         }
     }
-    state_->pending_commit.clear();
-    state_->ring_staged.clear();
+    state->pending_commit.clear();
+    state->ring_staged.clear();
 }
 
 void RunCanRecorder::ring_ends() noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    state_->ring_active = false;
-    state_->ring_gated = false;
-    state_->ring_staged.clear();
-    state_->pending_commit.clear();
+    const std::lock_guard lock(state->mutex);
+    state->ring_active = false;
+    state->ring_gated = false;
+    state->ring_staged.clear();
+    state->pending_commit.clear();
 }
 
 void RunCanRecorder::scenario_begins(bool gated, std::optional<SimTime> from) noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    if (state_->closed)
+    const std::lock_guard lock(state->mutex);
+    if (state->closed)
     {
         return;
     }
-    state_->scenario_active = true;
-    state_->scenario_gated = gated && (!state_->ring_active || state_->ring_gated);
-    state_->scenario_from = from;
-    state_->scenario_ungated.clear();
-    if (!state_->ring_active)
+    state->scenario_active = true;
+    state->scenario_gated = gated && (!state->ring_active || state->ring_gated);
+    state->scenario_from = from;
+    state->scenario_ungated.clear();
+    if (!state->ring_active)
     {
-        state_->ring_staged.clear();
-        state_->pending_commit.clear();
-        state_->next_gated_seq = 1;
+        state->ring_staged.clear();
+        state->pending_commit.clear();
+        state->next_gated_seq = 1;
     }
 }
 
 std::vector<CapturedCanFrame> RunCanRecorder::take_scenario_before(SimTime cutoff)
 {
     std::vector<CapturedCanFrame> out;
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return out;
     }
-    const std::lock_guard lock(state_->mutex);
-    if (state_->closed || !state_->scenario_active)
+    const std::lock_guard lock(state->mutex);
+    if (state->closed || !state->scenario_active)
     {
         return out;
     }
 
-    if (state_->ring_gated || state_->scenario_gated)
+    if (state->ring_gated || state->scenario_gated)
     {
-        for (const CapturedCanFrame& f : state_->ring_staged)
+        for (const CapturedCanFrame& f : state->ring_staged)
         {
             if (f.at < cutoff)
             {
@@ -648,24 +592,24 @@ std::vector<CapturedCanFrame> RunCanRecorder::take_scenario_before(SimTime cutof
         }
         std::stable_sort(out.begin(), out.end(), staged_frame_less);
 
-        const bool defer_to_ring = state_->ring_active && state_->ring_log != nullptr;
+        const bool defer_to_ring = state->ring_active && state->ring_log != nullptr;
         if (defer_to_ring && !out.empty())
         {
-            state_->pending_commit.reserve(state_->pending_commit.size() + out.size());
+            state->pending_commit.reserve(state->pending_commit.size() + out.size());
         }
 
         // All allocations succeeded: commit state mutations without risk of partial state.
-        std::erase_if(state_->ring_staged, [cutoff](const CapturedCanFrame& f) noexcept { return f.at < cutoff; });
-        if (!defer_to_ring && state_->scenario_from)
+        std::erase_if(state->ring_staged, [cutoff](const CapturedCanFrame& f) noexcept { return f.at < cutoff; });
+        if (!defer_to_ring && state->scenario_from)
         {
-            const SimTime from = *state_->scenario_from;
-            if (state_->tp_history_active)
+            const SimTime from = *state->scenario_from;
+            if (state->tp_history_active)
             {
                 for (const CapturedCanFrame& f : out)
                 {
                     if (f.at < from)
                     {
-                        feed_tp_tracker_locked(*state_, f);
+                        feed_tp_tracker_locked(*state, f);
                     }
                 }
             }
@@ -673,22 +617,22 @@ std::vector<CapturedCanFrame> RunCanRecorder::take_scenario_before(SimTime cutof
         }
         for (CapturedCanFrame& f : out)
         {
-            f.seq = state_->next_gated_seq++;
+            f.seq = state->next_gated_seq++;
         }
         if (defer_to_ring && !out.empty())
         {
-            state_->pending_commit.insert(state_->pending_commit.end(), out.begin(), out.end());
-            if (state_->scenario_from)
+            state->pending_commit.insert(state->pending_commit.end(), out.begin(), out.end());
+            if (state->scenario_from)
             {
-                const SimTime from = *state_->scenario_from;
+                const SimTime from = *state->scenario_from;
                 std::erase_if(out, [from](const CapturedCanFrame& f) noexcept { return f.at < from; });
             }
         }
-        else if (!defer_to_ring && state_->tp_history_active)
+        else if (!defer_to_ring && state->tp_history_active)
         {
             for (const CapturedCanFrame& f : out)
             {
-                feed_tp_tracker_locked(*state_, f);
+                feed_tp_tracker_locked(*state, f);
             }
         }
         return out;
@@ -697,131 +641,135 @@ std::vector<CapturedCanFrame> RunCanRecorder::take_scenario_before(SimTime cutof
     // Ungated dynamic scenario path (e.g. `serve --allow-scenarios --record-can`):
     // `on_frame()` already appended to `CanRingLog` (populating canonical `f.seq`) and copied
     // into `scenario_ungated`.
-    for (const CapturedCanFrame& f : state_->scenario_ungated)
+    for (const CapturedCanFrame& f : state->scenario_ungated)
     {
-        if (f.at < cutoff && (!state_->scenario_from || f.at >= *state_->scenario_from))
+        if (f.at < cutoff && (!state->scenario_from || f.at >= *state->scenario_from))
         {
             out.push_back(f);
         }
     }
-    std::erase_if(state_->scenario_ungated, [cutoff](const CapturedCanFrame& f) noexcept { return f.at < cutoff; });
+    std::erase_if(state->scenario_ungated, [cutoff](const CapturedCanFrame& f) noexcept { return f.at < cutoff; });
     std::stable_sort(out.begin(), out.end(), ungated_frame_less);
     return out;
 }
 
 void RunCanRecorder::scenario_ends() noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    state_->scenario_active = false;
-    state_->scenario_gated = false;
-    state_->scenario_from.reset();
-    state_->scenario_ungated.clear();
-    if (!state_->ring_active || !state_->ring_gated)
+    const std::lock_guard lock(state->mutex);
+    state->scenario_active = false;
+    state->scenario_gated = false;
+    state->scenario_from.reset();
+    state->scenario_ungated.clear();
+    if (!state->ring_active || !state->ring_gated)
     {
-        state_->pending_commit.clear();
+        state->pending_commit.clear();
     }
-    if (!state_->ring_active)
+    if (!state->ring_active)
     {
-        if (state_->tp_history_active && !state_->ring_staged.empty())
+        if (state->tp_history_active && !state->ring_staged.empty())
         {
-            std::stable_sort(state_->ring_staged.begin(), state_->ring_staged.end(), staged_frame_less);
-            for (const CapturedCanFrame& f : state_->ring_staged)
+            std::stable_sort(state->ring_staged.begin(), state->ring_staged.end(), staged_frame_less);
+            for (const CapturedCanFrame& f : state->ring_staged)
             {
-                feed_tp_tracker_locked(*state_, f);
+                feed_tp_tracker_locked(*state, f);
             }
         }
-        state_->ring_staged.clear();
+        state->ring_staged.clear();
     }
 }
 
 void RunCanRecorder::tp_history_begins() noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    if (state_->closed)
+    const std::lock_guard lock(state->mutex);
+    if (state->closed)
     {
         return;
     }
     try
     {
-        std::vector<std::unique_ptr<TpBusTracker>> trackers;
-        trackers.reserve(networks_.size());
-        for (std::size_t i = 0; i < networks_.size(); ++i)
+        std::vector<std::unique_ptr<can_log::J1939SessionTracker>> trackers;
+        trackers.reserve(state->net_count);
+        for (std::size_t i = 0; i < state->net_count; ++i)
         {
-            trackers.push_back(std::make_unique<TpBusTracker>());
+            trackers.push_back(std::make_unique<can_log::J1939SessionTracker>());
         }
-        state_->tp_buses = std::move(trackers);
-        state_->tp_history_active = true;
+        state->tp_buses = std::move(trackers);
+        state->tp_history_active = true;
     }
     catch (...)
     {
-        state_->tp_buses.clear();
-        state_->tp_history_active = false;
+        state->tp_buses.clear();
+        state->tp_history_active = false;
     }
 }
 
 void RunCanRecorder::tp_history_ends() noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    state_->tp_history_active = false;
-    state_->tp_buses.clear();
+    const std::lock_guard lock(state->mutex);
+    state->tp_history_active = false;
+    state->tp_buses.clear();
 }
 
 std::vector<TpBusSnapshot> RunCanRecorder::snapshot_tp_before(SimTime to_exclusive)
 {
     std::vector<TpBusSnapshot> out;
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return out;
     }
-    const std::lock_guard lock(state_->mutex);
-    if (state_->closed || !state_->tp_history_active || state_->tp_buses.empty())
+    const std::lock_guard lock(state->mutex);
+    if (state->closed || !state->tp_history_active || state->tp_buses.empty())
     {
         return out;
     }
 
-    if (state_->ring_active && state_->ring_log != nullptr)
+    if (state->ring_active && state->ring_log != nullptr)
     {
-        flush_ring_before_locked(*state_, to_exclusive);
+        flush_ring_before_locked(*state, to_exclusive);
     }
-    else if ((state_->ring_gated || state_->scenario_gated) && !state_->ring_staged.empty() && state_->scenario_from)
+    else if ((state->ring_gated || state->scenario_gated) && !state->ring_staged.empty() && state->scenario_from)
     {
-        const SimTime perm_cutoff = std::min(to_exclusive, *state_->scenario_from);
+        const SimTime perm_cutoff = std::min(to_exclusive, *state->scenario_from);
         const auto split = std::stable_partition(
-            state_->ring_staged.begin(), state_->ring_staged.end(),
+            state->ring_staged.begin(), state->ring_staged.end(),
             [perm_cutoff](const CapturedCanFrame& f) noexcept { return f.at < perm_cutoff; });
-        if (split != state_->ring_staged.begin())
+        if (split != state->ring_staged.begin())
         {
-            std::stable_sort(state_->ring_staged.begin(), split, staged_frame_less);
-            for (auto it = state_->ring_staged.begin(); it != split; ++it)
+            std::stable_sort(state->ring_staged.begin(), split, staged_frame_less);
+            for (auto it = state->ring_staged.begin(); it != split; ++it)
             {
-                feed_tp_tracker_locked(*state_, *it);
+                feed_tp_tracker_locked(*state, *it);
             }
-            state_->ring_staged.erase(state_->ring_staged.begin(), split);
+            state->ring_staged.erase(state->ring_staged.begin(), split);
         }
     }
 
-    out.reserve(state_->tp_buses.size());
-    for (const auto& bus : state_->tp_buses)
+    out.reserve(state->tp_buses.size());
+    for (const auto& bus : state->tp_buses)
     {
         out.push_back(bus ? bus->snapshot() : TpBusSnapshot{});
     }
 
-    if (!state_->ring_active && (state_->ring_gated || state_->scenario_gated) && !state_->ring_staged.empty())
+    if (!state->ring_active && (state->ring_gated || state->scenario_gated) && !state->ring_staged.empty())
     {
         std::vector<CapturedCanFrame> extra;
-        for (const CapturedCanFrame& f : state_->ring_staged)
+        for (const CapturedCanFrame& f : state->ring_staged)
         {
             if (f.at < to_exclusive && is_classic_j1939_tp_frame(f))
             {
@@ -831,7 +779,7 @@ std::vector<TpBusSnapshot> RunCanRecorder::snapshot_tp_before(SimTime to_exclusi
         if (!extra.empty())
         {
             std::stable_sort(extra.begin(), extra.end(), staged_frame_less);
-            std::vector<std::unique_ptr<TpBusTracker>> temp_buses(out.size());
+            std::vector<std::unique_ptr<can_log::J1939SessionTracker>> temp_buses(out.size());
             for (const CapturedCanFrame& f : extra)
             {
                 if (f.net_idx >= out.size())
@@ -840,10 +788,11 @@ std::vector<TpBusSnapshot> RunCanRecorder::snapshot_tp_before(SimTime to_exclusi
                 }
                 if (!temp_buses[f.net_idx])
                 {
-                    temp_buses[f.net_idx] = std::make_unique<TpBusTracker>();
+                    temp_buses[f.net_idx] = std::make_unique<can_log::J1939SessionTracker>();
                     temp_buses[f.net_idx]->restore(out[f.net_idx]);
                 }
-                temp_buses[f.net_idx]->feed_frame(f);
+                temp_buses[f.net_idx]->feed_frame(f.at, f.id, std::span<const std::uint8_t>(f.data.data(), f.data_len),
+                                                  f.seq);
             }
             for (std::size_t i = 0; i < temp_buses.size(); ++i)
             {
@@ -859,60 +808,65 @@ std::vector<TpBusSnapshot> RunCanRecorder::snapshot_tp_before(SimTime to_exclusi
 
 std::size_t RunCanRecorder::active_tp_sessions(std::uint16_t net_idx) const noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return 0;
     }
-    const std::lock_guard lock(state_->mutex);
-    if (state_->closed || !state_->tp_history_active || net_idx >= state_->tp_buses.size() || !state_->tp_buses[net_idx])
+    const std::lock_guard lock(state->mutex);
+    if (state->closed || !state->tp_history_active || net_idx >= state->tp_buses.size() || !state->tp_buses[net_idx])
     {
         return 0;
     }
-    return state_->tp_buses[net_idx]->sniffer.active();
+    return state->tp_buses[net_idx]->active_sessions();
 }
 
 void RunCanRecorder::live_begins() noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    if (state_->closed)
+    const std::lock_guard lock(state->mutex);
+    if (state->closed)
     {
         return;
     }
-    reset_ring(state_->live, true);
+    reset_ring(state->live, true);
 }
 
 void RunCanRecorder::live_ends() noexcept
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return;
     }
-    const std::lock_guard lock(state_->mutex);
-    reset_ring(state_->live, false);
+    const std::lock_guard lock(state->mutex);
+    reset_ring(state->live, false);
 }
 
 RunCanRecorder::Taken RunCanRecorder::take_live(std::size_t max_frames)
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return {};
     }
-    const std::lock_guard lock(state_->mutex);
-    return drain_ring(state_->live, max_frames, false);
+    const std::lock_guard lock(state->mutex);
+    return drain_ring(state->live, max_frames, false);
 }
 
 RunCanRecorder::Taken RunCanRecorder::take_live_and_end()
 {
-    if (!state_)
+    const std::shared_ptr<State> state = acquire_state();
+    if (!state)
     {
         return {};
     }
-    const std::lock_guard lock(state_->mutex);
-    return drain_ring(state_->live, std::numeric_limits<std::size_t>::max(), true);
+    const std::lock_guard lock(state->mutex);
+    return drain_ring(state->live, std::numeric_limits<std::size_t>::max(), true);
 }
 
 void RunCanRecorder::initialize_for_test(std::vector<std::string> networks, TapOptions options)
@@ -921,7 +875,6 @@ void RunCanRecorder::initialize_for_test(std::vector<std::string> networks, TapO
     if (networks.empty() || (!options.live && !options.scenario && !options.ring_log))
     {
         networks_.clear();
-        ring_log_.reset();
         return;
     }
     if (networks.size() > std::numeric_limits<std::uint16_t>::max())
@@ -929,21 +882,25 @@ void RunCanRecorder::initialize_for_test(std::vector<std::string> networks, TapO
         throw std::invalid_argument("RunCanRecorder: too many CAN networks");
     }
     auto state = std::make_shared<State>();
+    state->net_count = networks.size();
     init_ring(state->live, options.live, kLiveRingCapacity, networks.size());
     state->ring_log = options.ring_log;
     state->ring_active = false;
     state->accept_untimed = options.accept_untimed;
     networks_ = std::move(networks);
-    ring_log_ = std::move(options.ring_log);
-    state_ = std::move(state);
-    tapped_ = true;
+    {
+        const std::lock_guard ptr_lock(lifecycle_mutex_);
+        ring_log_ = std::move(options.ring_log);
+        state_ = std::move(state);
+        tapped_.store(true, std::memory_order_release);
+    }
 }
 
 void RunCanRecorder::feed_for_test(std::uint16_t net_idx, const sk::CanFrameEvent& event) noexcept
 {
-    if (state_)
+    if (const std::shared_ptr<State> state = acquire_state())
     {
-        on_frame(*state_, net_idx, event);
+        on_frame(*state, net_idx, event);
     }
 }
 

@@ -31,9 +31,6 @@ namespace vehicle_sil::can_log {
 
 namespace {
 
-inline constexpr std::uint32_t kPgnTpCm = 0xEC00u;
-inline constexpr std::uint32_t kPgnTpDt = 0xEB00u;
-
 inline constexpr std::uint8_t kTpCtrlCts = 17;
 inline constexpr std::uint8_t kTpCtrlEoma = 19;
 inline constexpr std::uint8_t kTpCtrlBam = 32;
@@ -54,18 +51,9 @@ inline constexpr std::int64_t kConnLimitNs = kConnTimeoutNs + kConnGraceNs;
 inline constexpr std::int64_t kBroadcastTimeoutNs = 750'000'000LL;
 inline constexpr std::int64_t kMaxTpWindowNs = kConnLimitNs;
 
-[[nodiscard]] j1939::SnifferOptions default_trace_sniffer_options() noexcept
-{
-    j1939::SnifferOptions opts;
-    opts.broadcasts = true;
-    opts.delivery = j1939::SniffDelivery::WhenAcknowledged;
-    opts.other_group = j1939::SniffSecondAnnouncement::KeepRunning;
-    return opts;
-}
-
 [[nodiscard]] bool is_classic_j1939_frame(const CanFrameRecord& rec) noexcept
 {
-    return rec.extended() && !rec.rtr() && !rec.fd() && rec.dlc <= 8u && rec.data_len <= 8u;
+    return is_classic_j1939_frame_fields(rec.extended(), rec.rtr(), rec.fd(), rec.dlc, rec.data_len);
 }
 
 [[nodiscard]] constexpr std::uint32_t tp_raw_pgn(const std::uint8_t* data) noexcept
@@ -127,7 +115,7 @@ void set_bitmap_256(std::array<std::uint64_t, 4>& bitmap, std::uint8_t value) no
     {
         return false;
     }
-    return test_bloom_256(hdr.pgn_bloom, kPgnTpCm) || test_bloom_256(hdr.pgn_bloom, kPgnTpDt);
+    return test_bloom_256(hdr.pgn_bloom, kJ1939PgnTpCm) || test_bloom_256(hdr.pgn_bloom, kJ1939PgnTpDt);
 }
 
 // ---- PGN prefix compiler (exact 3-rule matchesJ1939Pgn semantics) ------------------------------
@@ -879,7 +867,7 @@ public:
       net_idx_(net_idx),
       net_has_eviction_(net_has_eviction),
       oldest_at_ns_(oldest_at_ns),
-      sniffer_(default_trace_sniffer_options())
+      sniffer_(trace_sniffer_options())
     {
         sniffer_.on_frame_event([this](const j1939::SniffFrameEvent& ev) { on_frame_event(ev); });
         sniffer_.on_transfer_end([this](const j1939::SniffedTransfer& t) { on_transfer_end(t); });
@@ -938,20 +926,12 @@ public:
         sniffer_.advance(SimTime{SimDuration{at_ns}});
     }
 
-    void feed_tp_frame(const CanFrameRecord& rec, std::uint32_t pgn)
+    void feed_tp_frame(const CanFrameRecord& rec)
     {
         expire_orphans(rec.at_ns);
-        const std::uint8_t priority = static_cast<std::uint8_t>((rec.id >> 26) & 0x7u);
-        const std::uint8_t da = static_cast<std::uint8_t>((rec.id >> 8) & 0xFFu);
-        const std::uint8_t sa = static_cast<std::uint8_t>(rec.id & 0xFFu);
-        j1939::SniffFrame sf;
-        sf.time = SimTime{SimDuration{rec.at_ns}};
-        sf.pgn = j1939::Pgn{pgn};
-        sf.priority = priority;
-        sf.source = sa;
-        sf.destination = da;
-        sf.data = std::span<const std::uint8_t>(rec.data.data(), rec.data_len);
-        sf.tag = rec.seq;
+        const j1939::SniffFrame sf =
+            make_j1939_sniff_frame(SimTime{SimDuration{rec.at_ns}}, rec.id,
+                                   std::span<const std::uint8_t>(rec.data.data(), rec.data_len), rec.seq);
 
         current_frame_ = &rec;
         sniffer_.feed(sf);
@@ -1868,9 +1848,9 @@ void initialize_buses_at_chunk(std::size_t target_ci, std::size_t cacheable_chun
                 continue;
             }
             const std::uint32_t pgn = can_j1939_pgn(rec.id);
-            if (pgn == kPgnTpCm || pgn == kPgnTpDt)
+            if (is_classic_j1939_tp_pgn(pgn))
             {
-                buses[rec.net_idx]->feed_tp_frame(rec, pgn);
+                buses[rec.net_idx]->feed_tp_frame(rec);
             }
         }
         for (auto& b : buses)
@@ -1947,9 +1927,9 @@ process_chunk_full(std::size_t ci, std::size_t cacheable_chunks, std::uint64_t o
             continue;
         }
         const std::uint32_t pgn = can_j1939_pgn(rec.id);
-        if (pgn == kPgnTpCm || pgn == kPgnTpDt)
+        if (is_classic_j1939_tp_pgn(pgn))
         {
-            buses[rec.net_idx]->feed_tp_frame(rec, pgn);
+            buses[rec.net_idx]->feed_tp_frame(rec);
         }
         else
         {
@@ -2041,7 +2021,7 @@ void emit_from_cached_chunk(std::size_t ci, std::size_t cacheable_chunks, std::s
             continue;
         }
         const std::uint32_t pgn = can_j1939_pgn(rec.id);
-        if (pgn == kPgnTpCm || pgn == kPgnTpDt)
+        if (is_classic_j1939_tp_pgn(pgn))
         {
             continue;
         }
@@ -2222,9 +2202,9 @@ void resolve_pending_past_bound(std::size_t start_ci, std::size_t chunk_count, s
                         continue;
                     }
                     const std::uint32_t pgn = can_j1939_pgn(rec.id);
-                    if (pgn == kPgnTpCm || pgn == kPgnTpDt)
+                    if (is_classic_j1939_tp_pgn(pgn))
                     {
-                        buses[rec.net_idx]->feed_tp_frame(rec, pgn);
+                        buses[rec.net_idx]->feed_tp_frame(rec);
                     }
                 }
             }
@@ -3062,7 +3042,7 @@ CanJ1939MessageDetailResult run_j1939_message_detail_engine(const CanRetention& 
     }
 
     const std::uint32_t pgn0 = can_j1939_pgn(rec0.id);
-    if (pgn0 != kPgnTpCm && pgn0 != kPgnTpDt)
+    if (!is_classic_j1939_tp_pgn(pgn0))
     {
         res.found = true;
         res.message = make_single_frame_message(rec0);
@@ -3221,6 +3201,180 @@ CanJ1939MessageDetailResult run_j1939_message_detail_engine(const CanRetention& 
 bool match_j1939_pgn_prefix(std::uint32_t pgn, std::string_view prefix) noexcept
 {
     return CompiledPgnPrefix::compile(prefix).matches(pgn);
+}
+
+J1939SessionTracker::J1939SessionTracker(j1939::SnifferOptions options, TransferEndCallback on_end) :
+  sniffer_(options),
+  session_seqs_(sniffer_.options().sessions),
+  on_end_(std::move(on_end))
+{
+    sniffer_.on_frame_event([this](const j1939::SniffFrameEvent& ev) noexcept { handle_frame_event(ev); });
+    sniffer_.on_transfer_end([this](const j1939::SniffedTransfer& transfer) { handle_transfer_end(transfer); });
+}
+
+J1939SessionTracker::~J1939SessionTracker() = default;
+
+void J1939SessionTracker::feed(const j1939::SniffFrame& frame)
+{
+    if (!on_end_)
+    {
+        try
+        {
+            sniffer_.feed(frame);
+        }
+        catch (...)
+        {
+        }
+        return;
+    }
+    sniffer_.feed(frame);
+}
+
+void J1939SessionTracker::feed_frame(SimTime time, std::uint32_t extended_can_id, std::span<const std::uint8_t> data,
+                                     std::uint64_t seq)
+{
+    feed(make_j1939_sniff_frame(time, extended_can_id, data, seq));
+}
+
+void J1939SessionTracker::advance(SimTime now)
+{
+    if (!on_end_)
+    {
+        try
+        {
+            sniffer_.advance(now);
+        }
+        catch (...)
+        {
+        }
+        return;
+    }
+    sniffer_.advance(now);
+}
+
+J1939SessionSnapshot J1939SessionTracker::snapshot() const
+{
+    J1939SessionSnapshot out;
+    out.sniffer = sniffer_.checkpoint();
+    std::size_t occupied = 0;
+    for (const J1939SessionSeqSlot& slot : session_seqs_)
+    {
+        if (slot.session_id != 0)
+        {
+            ++occupied;
+        }
+    }
+    out.session_seqs.reserve(occupied);
+    for (const J1939SessionSeqSlot& slot : session_seqs_)
+    {
+        if (slot.session_id != 0)
+        {
+            out.session_seqs.push_back(slot);
+        }
+    }
+    std::sort(out.session_seqs.begin(), out.session_seqs.end(),
+              [](const J1939SessionSeqSlot& a, const J1939SessionSeqSlot& b) noexcept {
+                  return a.session_id < b.session_id;
+              });
+    return out;
+}
+
+void J1939SessionTracker::restore(const J1939SessionSnapshot& snap)
+{
+    sniffer_.restore(snap.sniffer);
+    std::fill(session_seqs_.begin(), session_seqs_.end(), J1939SessionSeqSlot{});
+    for (const J1939SessionSeqSlot& incoming : snap.session_seqs)
+    {
+        if (incoming.session_id == 0)
+        {
+            continue;
+        }
+        const bool is_active_session =
+            std::any_of(snap.sniffer.sessions.begin(), snap.sniffer.sessions.end(),
+                        [&](const j1939::TransferSniffer::Checkpoint::SessionSnapshot& s) noexcept {
+                            return s.id == incoming.session_id;
+                        });
+        if (!is_active_session)
+        {
+            continue;
+        }
+        J1939SessionSeqSlot* empty = nullptr;
+        bool merged = false;
+        for (J1939SessionSeqSlot& slot : session_seqs_)
+        {
+            if (slot.session_id == incoming.session_id)
+            {
+                if (slot.first_seq == 0 || (incoming.first_seq != 0 && incoming.first_seq < slot.first_seq))
+                {
+                    slot.first_seq = incoming.first_seq;
+                }
+                slot.last_seq = std::max(slot.last_seq, std::max(incoming.first_seq, incoming.last_seq));
+                merged = true;
+                break;
+            }
+            if (empty == nullptr && slot.session_id == 0)
+            {
+                empty = &slot;
+            }
+        }
+        if (!merged && empty != nullptr)
+        {
+            empty->session_id = incoming.session_id;
+            empty->first_seq = incoming.first_seq;
+            empty->last_seq = std::max(incoming.first_seq, incoming.last_seq);
+        }
+    }
+}
+
+void J1939SessionTracker::handle_frame_event(const j1939::SniffFrameEvent& ev) noexcept
+{
+    if (ev.role == j1939::SniffFrameRole::IgnoredAnnouncement || ev.session_id == 0)
+    {
+        return;
+    }
+    J1939SessionSeqSlot* empty = nullptr;
+    for (J1939SessionSeqSlot& slot : session_seqs_)
+    {
+        if (slot.session_id == ev.session_id)
+        {
+            if (slot.first_seq == 0 || (ev.tag != 0 && ev.tag < slot.first_seq))
+            {
+                slot.first_seq = ev.tag;
+            }
+            slot.last_seq = std::max(slot.last_seq, ev.tag);
+            return;
+        }
+        if (empty == nullptr && slot.session_id == 0)
+        {
+            empty = &slot;
+        }
+    }
+    if (empty != nullptr)
+    {
+        empty->session_id = ev.session_id;
+        empty->first_seq = ev.tag;
+        empty->last_seq = ev.tag;
+    }
+}
+
+void J1939SessionTracker::handle_transfer_end(const j1939::SniffedTransfer& transfer)
+{
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+    for (J1939SessionSeqSlot& slot : session_seqs_)
+    {
+        if (slot.session_id == transfer.session_id)
+        {
+            first_seq = slot.first_seq;
+            last_seq = slot.last_seq;
+            slot = J1939SessionSeqSlot{};
+            break;
+        }
+    }
+    if (on_end_)
+    {
+        on_end_(transfer, first_seq, last_seq);
+    }
 }
 
 CanJ1939MessagesResult query_j1939_messages(const CanLogFileReader& reader, const CanJ1939MessagesRequest& request,

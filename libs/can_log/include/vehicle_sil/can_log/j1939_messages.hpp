@@ -11,8 +11,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -154,6 +156,127 @@ struct CanJ1939MessageDetailResult
 /// Returns `true` when `pgn` (0..0x3FFFF) matches `prefix` (trimmed, optional `0x` prefix, 1..8 hex
 /// digits; empty matches everything; invalid syntax matches nothing).
 [[nodiscard]] bool match_j1939_pgn_prefix(std::uint32_t pgn, std::string_view prefix) noexcept;
+
+// ---- Shared J1939 protocol rules & active TP session tracker -----------------------------------
+
+inline constexpr std::uint32_t kJ1939PgnTpCm = 0xEC00u;
+inline constexpr std::uint32_t kJ1939PgnTpDt = 0xEB00u;
+
+/// Canonical `j1939::SnifferOptions` shared across offline/live trace reconstruction,
+/// `RunCanRecorder` dynamic-scenario TP session tracking, and `RunScenarioCanBridge`.
+[[nodiscard]] inline j1939::SnifferOptions trace_sniffer_options() noexcept
+{
+    j1939::SnifferOptions opts;
+    opts.broadcasts = true;
+    opts.delivery = j1939::SniffDelivery::WhenAcknowledged;
+    opts.other_group = j1939::SniffSecondAnnouncement::KeepRunning;
+    return opts;
+}
+
+/// True when raw CAN frame attributes represent a classic 29-bit data frame (`<= 8` bytes,
+/// non-RTR, non-FD) eligible for J1939 single-frame or TP message reconstruction.
+[[nodiscard]] constexpr bool is_classic_j1939_frame_fields(bool extended, bool rtr, bool fd, std::uint8_t dlc,
+                                                           std::uint8_t data_len) noexcept
+{
+    return extended && !rtr && !fd && dlc <= 8u && data_len <= 8u;
+}
+
+/// True when `pgn` is J1939 Transport Protocol Connection Management (`0xEC00`) or Data Transfer (`0xEB00`).
+[[nodiscard]] constexpr bool is_classic_j1939_tp_pgn(std::uint32_t pgn) noexcept
+{
+    return pgn == kJ1939PgnTpCm || pgn == kJ1939PgnTpDt;
+}
+
+/// Decodes a classic 29-bit J1939 CAN identifier and payload view into a `j1939::SniffFrame`.
+/// `data` is borrowed only for the lifetime of the returned `SniffFrame`.
+[[nodiscard]] constexpr j1939::SniffFrame make_j1939_sniff_frame(SimTime time, std::uint32_t extended_can_id,
+                                                                 std::span<const std::uint8_t> data,
+                                                                 std::uint64_t tag = 0) noexcept
+{
+    const std::uint32_t pf = (extended_can_id >> 16) & 0xFFu;
+    const auto ps = static_cast<std::uint8_t>((extended_can_id >> 8) & 0xFFu);
+    j1939::SniffFrame sf;
+    sf.time = time;
+    sf.pgn = j1939::Pgn{can_j1939_pgn(extended_can_id)};
+    sf.priority = static_cast<std::uint8_t>((extended_can_id >> 26) & 0x7u);
+    sf.source = static_cast<std::uint8_t>(extended_can_id & 0xFFu);
+    sf.destination = (pf < 240u) ? ps : j1939::kGlobalAddress;
+    sf.data = data;
+    sf.tag = tag;
+    return sf;
+}
+
+/// Fixed-slot `(session_id, first_seq, last_seq)` record for an active J1939 TP transfer session.
+struct J1939SessionSeqSlot
+{
+    std::uint64_t session_id = 0; ///< 0 when slot is unoccupied.
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+
+    [[nodiscard]] friend constexpr bool operator==(const J1939SessionSeqSlot&,
+                                                   const J1939SessionSeqSlot&) noexcept = default;
+};
+
+/// Copyable snapshot of active J1939 TP transfer sessions and their `(first_seq, last_seq)` bounds
+/// on a single CAN bus.
+struct J1939SessionSnapshot
+{
+    j1939::TransferSniffer::Checkpoint sniffer{};
+    std::vector<J1939SessionSeqSlot> session_seqs{};
+};
+
+/// Fixed-slot J1939 TP session tracker pairing `j1939::TransferSniffer` with zero-steady-state-allocation
+/// `(session_id, first_seq, last_seq)` tracking and optional transfer-end notification.
+///
+/// Not thread safe: synchronize externally when shared across threads (e.g. `RunCanRecorder::State::mutex`).
+class J1939SessionTracker
+{
+public:
+    using TransferEndCallback =
+        std::function<void(const j1939::SniffedTransfer& transfer, std::uint64_t first_seq, std::uint64_t last_seq)>;
+
+    explicit J1939SessionTracker(j1939::SnifferOptions options = trace_sniffer_options(),
+                                 TransferEndCallback on_end = {});
+    ~J1939SessionTracker();
+
+    J1939SessionTracker(const J1939SessionTracker&) = delete;
+    J1939SessionTracker& operator=(const J1939SessionTracker&) = delete;
+    J1939SessionTracker(J1939SessionTracker&&) = delete;
+    J1939SessionTracker& operator=(J1939SessionTracker&&) = delete;
+
+    /// Feeds an already-decoded J1939 `SniffFrame`. Never throws when `on_end` is empty.
+    void feed(const j1939::SniffFrame& frame);
+
+    /// Packs a classic 29-bit J1939 CAN frame via `make_j1939_sniff_frame()` and feeds it.
+    /// Never throws when `on_end` is empty.
+    void feed_frame(SimTime time, std::uint32_t extended_can_id, std::span<const std::uint8_t> data,
+                    std::uint64_t seq = 0);
+
+    /// Advances virtual time on the underlying `TransferSniffer` without a frame.
+    /// Never throws when `on_end` is empty.
+    void advance(SimTime now);
+
+    /// Captures active `TransferSniffer` sessions and occupied `(session_id, first_seq, last_seq)`
+    /// slots (`session_id != 0`), sorted ascending by `session_id`.
+    [[nodiscard]] J1939SessionSnapshot snapshot() const;
+
+    /// Restores `TransferSniffer` and `(session_id, first_seq, last_seq)` slots from `snap`
+    /// without reallocating the pre-sized slot table.
+    void restore(const J1939SessionSnapshot& snap);
+
+    [[nodiscard]] std::size_t active_sessions() const noexcept { return sniffer_.active(); }
+    [[nodiscard]] std::size_t capacity() const noexcept { return session_seqs_.size(); }
+    [[nodiscard]] const j1939::SnifferOptions& options() const noexcept { return sniffer_.options(); }
+    [[nodiscard]] const j1939::SnifferStatistics& statistics() const noexcept { return sniffer_.statistics(); }
+
+private:
+    void handle_frame_event(const j1939::SniffFrameEvent& ev) noexcept;
+    void handle_transfer_end(const j1939::SniffedTransfer& transfer);
+
+    j1939::TransferSniffer sniffer_;
+    std::vector<J1939SessionSeqSlot> session_seqs_;
+    TransferEndCallback on_end_;
+};
 
 /// Thread-safe, per-chunk lazy checkpoint & TP transfer cache shared across repeated queries on a
 /// `CanLogFileReader` or live `CanRingLog`. Keyed by immutable chunk `(first_seq, frame_count,
