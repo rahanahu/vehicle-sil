@@ -802,7 +802,7 @@ messages:
 And assert `speed >= 1700` on that sequence in `scenarios/speed_check.yaml`:
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: j1939 speed check
 codecs:
   - network: J1939_CAN

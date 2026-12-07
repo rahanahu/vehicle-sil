@@ -478,6 +478,31 @@ TEST_CASE(codec_yaml_v1_contract_headers_nullability_and_exact_rationals)
         CHECK(std::fabs(sigs[2].layout.scale - 0.001) < 1e-15);
         // Exact decimal 1.00000000000000001 > 1, so ceil(min) = 2 (not 1 from double rounding).
         CHECK_EQ(sigs[3].layout.raw_min, std::uint64_t{2});
+
+        // Zero with large exponent and trailing fractional zeros stay exact in 128-bit arithmetic.
+        const auto zeroAndTrailing = parse_codec_yaml_to_document(
+            "vehicle_sil_codec: 1\n"
+            "messages:\n"
+            "  - name: ExactEdge\n"
+            "    pgn: 0xFF21\n"
+            "    length: 8\n"
+            "    signals:\n"
+            "      - name: zero_exp_offset\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            "        scale: 1\n"
+            "        offset: \"0e500\"\n"
+            "        min: 1.00000000000000001\n"
+            "      - name: trailing_zeros_min\n"
+            "        start_bit: 8\n"
+            "        length: 8\n"
+            "        scale: 1\n"
+            "        offset: 0\n"
+            "        min: \"1.000000000000000010000000000000000000000\"\n",
+            "exact_edge.yaml");
+        CHECK(zeroAndTrailing.document.has_value());
+        CHECK_EQ(zeroAndTrailing.document->messages[0].signals[0].layout.raw_min, std::uint64_t{2});
+        CHECK_EQ(zeroAndTrailing.document->messages[0].signals[1].layout.raw_min, std::uint64_t{2});
     }
     for (const char* badScale : {"\"010\"", "\" 1/8 \"", "\"1/0\"", "\"0x10\""})
     {

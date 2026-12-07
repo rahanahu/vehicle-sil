@@ -469,17 +469,23 @@ bool parse_decimal_rational(std::string_view raw, bool allow_fraction, Rational&
     if (i < raw.size() && raw[i] == '.')
     {
         ++i;
+        const std::size_t frac_start = i;
         while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
         {
             has_frac_digits = true;
-            if (exact_ok)
-            {
-                push_digit(raw[i]);
-                if (exact_ok) ++frac_digits;
-            }
             ++i;
         }
         if (!has_int_digits && !has_frac_digits) return false;
+        std::size_t frac_end = i;
+        while (frac_end > frac_start && raw[frac_end - 1] == '0')
+        {
+            --frac_end;
+        }
+        for (std::size_t k = frac_start; k < frac_end && exact_ok; ++k)
+        {
+            push_digit(raw[k]);
+            if (exact_ok) ++frac_digits;
+        }
     }
     else if (!has_int_digits)
     {
@@ -527,6 +533,11 @@ bool parse_decimal_rational(std::string_view raw, bool allow_fraction, Rational&
         return (exp_pos == std::string_view::npos || idx < exp_pos) && c >= '1' && c <= '9';
     });
     if (any_nonzero && dval == 0.0) return false;
+    if (!any_nonzero)
+    {
+        out = Rational::from_int(0);
+        return true;
+    }
 
     const int exp10 = parsed_exp - frac_digits;
     if (exact_ok && exp10 >= -36 && exp10 <= 36)

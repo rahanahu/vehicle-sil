@@ -802,7 +802,7 @@ messages:
 この同じ送信列に対して `scenarios/speed_check.yaml` で `speed >= 1700` を確認します。
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: j1939 speed check
 codecs:
   - network: J1939_CAN
