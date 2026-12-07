@@ -830,5 +830,6 @@ vehicle_sil_launch run simulation.yaml --request replay.request.json --control 0
 ## 次に読むもの
 
 - シナリオの形式、時刻、結果、指摘のコードを調べる → [scenario.md](../scenario.md)
+- Raw CAN・J1939 のバスメッセージやデコード済み信号を直接確認する（`codecs`、`expect_can`、`match: first` 対 `match: any`） → [CAN・J1939 のアサーション（`codecs`、`expect_can`）](../scenario.md#canj1939-のアサーションcodecsexpect_can)
 - 値を変えながら対話的に確認する、時間を止めて進める → [信号を外から操作する](operate-signals.md)
 - ほかの人が作った ECU と一緒に動かす → [複数の ECU をつないで動かす](integrate-ecus.md)

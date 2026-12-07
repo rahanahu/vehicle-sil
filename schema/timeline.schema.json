@@ -498,7 +498,7 @@
               "last_seq": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "1-based .canlog frame sequence number of the last frame of the matched message when --record-can is active (omitted otherwise)."
+                "description": "1-based .canlog frame sequence number of the last frame of the matched J1939 message when --record-can is active (kind \"j1939\" only; omitted otherwise)."
               },
               "matched_count": {
                 "type": "integer",

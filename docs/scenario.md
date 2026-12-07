@@ -782,6 +782,65 @@ Choose `match` based on whether the very first target message must already satis
 - **B — `match: any`**: evaluates each target-matching message in `[from, until]` and passes as soon as any one satisfies `expect:`. Mismatching target messages do not immediately fail the step; only the most recent mismatch is kept (`O(1)` memory) and reported in `can_evidence` if the window expires at `until` without a satisfying message. Use `any` for periodic broadcasts (such as J1939 `EEC1`) transitioning toward a target value.
 - If no target-matching message arrives in `[from, until]`, both `first` and `any` fail at `until` with `scenario-failed` and `matched_count: 0`.
 
+#### Concrete walkthrough: same bus, PGN, and SA with changing values
+
+In [examples/ecu_main](../examples/ecu_main), setting `Engine.engine.throttle: 50` at `0 ms` causes `Engine` (`SA 0x00`) to transmit `EngineSpeed` (`PGN 0xFF10`) on `J1939_CAN` every `100 ms` with the same bus, PGN, and source address (`0 ms: 50 rpm`, `100 ms: 550 rpm`, `200 ms: 1050 rpm`, `300 ms: 1550 rpm`, `400 ms: 1800 rpm`). Define the message in `scenarios/codecs/j1939.yaml`:
+
+```yaml
+vehicle_sil_codec: 1
+messages:
+  - name: EngineSpeed
+    proprietary_b: 0x10
+    length: 2
+    signals:
+      - name: speed
+        start_bit: 0
+        length: 16
+        unit: rpm
+```
+
+And assert `speed >= 1700` on that sequence in `scenarios/speed_check.yaml`:
+
+```yaml
+vehicle_sil_scenario: 1
+name: j1939 speed check
+codecs:
+  - network: J1939_CAN
+    file: codecs/j1939.yaml
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - expect_can:
+      network: J1939_CAN
+      j1939: { message: EngineSpeed, pgn: 0xFF10, sa: 0x00 }
+      match: any           # switch to "first" to fail immediately on 0 ms (50 rpm)
+      expect:
+        speed: { ge: 1700 }
+    within_ms: 500
+```
+
+Running `vehicle_sil_launch run simulation.yaml --scenario scenarios/speed_check.yaml` against that same bus sequence produces four distinct outcomes depending on `match`, `within_ms`, and the target selector:
+
+| Variant | Verdict (exit code) | `at_ms` | `matched_count` | Deciding `can_evidence` / failure reason |
+|---|---|---|---|---|
+| `match: first`, `within_ms: 500` | `FAILED` (`1`) | `0 ms` | `1` | Fails immediately on the first target message (`0 ms: speed=50 rpm (expected ge 1700)`); the later `1800 rpm` message at `400 ms` never rescues it. |
+| `match: any`, `within_ms: 500` | `passed` (`0`) | `400 ms` | `5` | Skips `50`, `550`, `1050`, and `1550 rpm`, and passes on the 5th message (`400 ms: speed=1800 rpm (ok)`). |
+| `match: any`, `within_ms: 250` | `FAILED` (`1`) | `250 ms` | `3` | Deadline expires before `400 ms`; reports `matched 3 ... messages ... last at 200 ms: speed = 1050 rpm [state=valid] (expected ge 1700)`. |
+| `match: any`, `sa: 0x01`, `within_ms: 250` | `FAILED` (`1`) | `250 ms` | `0` | No message matched `SA 0x01`; reports `no matching J1939_CAN j1939 'EngineSpeed' SA 0x01 arrived within 250 ms` (distinguishing missing traffic from wrong values). |
+
+Executed CLI output excerpts for `match: first` (with `--record-can`) versus `match: any`:
+
+```text
+# match: first (exit code 1)
+line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0x0FF10, SA 0x00) at 0 ms first_seq=2 [matched=1]: speed=50 rpm (expected ge 1700)
+error: scenarios/speed_first.yaml:9: expect_can J1939_CAN j1939 EngineSpeed SA 0x00 [first]: speed ge 1700 (within 500 ms): first matching J1939_CAN j1939 'EngineSpeed' SA 0x00 at 0 ms did not match: speed = 50 rpm [state=valid] (expected ge 1700) [scenario-failed]
+
+# match: any (exit code 0)
+line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0x0FF10, SA 0x00) at 400 ms first_seq=6 [matched=5]: speed=1800 rpm (ok)
+```
+
+#### Combining `match: any`, `match: first`, signal states, and raw CAN
+
 ```yaml
 vehicle_sil_scenario: 2
 name: j1939 engine speed and response
@@ -835,7 +894,7 @@ steps:
 
 - **Inclusive `[from, until]` window and arrival order**: an `expect_can` step starting at virtual time `T` watches the closed interval `[from, until]` (`from = T`, `until = T + within_ms`). At any timestamp `t`, watches starting at `from == t` open *before* CAN observations at `t` are evaluated, and watches expiring at `until == t` close *after* all CAN observations at `t` are evaluated. Multiple messages sharing the exact same virtual timestamp are evaluated individually in exact arrival order (never coalesced), so `match: first` sees the first one and `match: any` evaluates each in order.
 - **J1939 TP `started_at` vs. `observable_at`**: single-frame J1939 messages and raw CAN frames become observable at their frame timestamp (`started_at == at == observable_at`). Multi-frame J1939 Transport Protocol transfers (BAM and RTS/CTS) track both `started_at` (the `TP.CM` announcement time) and `observable_at` (the completion time: last `TP.DT` for BAM, or `TP.CM_EndOfMsgACK` `ack_at` for RTS/CTS). Window membership is tested against `observable_at`, so a TP transfer that starts before `from` (`started_at < from`) and completes inside `[from, until]` is observed at completion; incomplete, timed-out, or aborted transfers and unreadable-selector fragments are never decoded as physical values.
-- **`--record-can` ON/OFF parity and Trace row linking**: scenarios with `expect_can` activate the passive RX-only CAN observer automatically, so `--record-can` is **not** required. Verdicts, timestamps, `matched_count`, and decoded signal values are identical with `--record-can` ON or OFF. When `--record-can` is enabled alongside `--timeline`, `steps[].can_evidence` also populates `.canlog` frame sequence links (`seq` for `raw`, `first_seq` for `j1939`, plus `last_seq`) so you can jump straight to the deciding row in `vehicle_sil_control timeline j1939` / `timeline can` and the GUI `/can` Trace view (see [CAN and J1939 assertion evidence (`steps[].can_evidence`)](timeline.md#can-and-j1939-assertion-evidence-stepscan_evidence)).
+- **`--record-can` ON/OFF parity and Trace row linking**: scenarios with `expect_can` activate the passive RX-only CAN observer automatically, so `--record-can` is **not** required. Verdicts, timestamps, `matched_count`, and decoded signal values are identical with `--record-can` ON or OFF. When `--record-can` is enabled alongside `--timeline`, `steps[].can_evidence` also populates `.canlog` frame sequence links (`seq` for `raw`; `first_seq` and `last_seq` for `j1939`) so you can jump straight to the deciding row in `vehicle_sil_control timeline j1939` / `timeline can` and the GUI `/can` Trace view (see [CAN and J1939 assertion evidence (`steps[].can_evidence`)](timeline.md#can-and-j1939-assertion-evidence-stepscan_evidence)).
 
 ## Reusing a scenario
 
@@ -846,7 +905,7 @@ steps:
 | Skip the steps that use a variable a variant does not have | `absent: true` in the variable's entry, or `enabled: false` on the participant of a variant | [Skipping steps that use an absent variable](#skipping-steps-that-use-an-absent-variable) |
 | Run the scenario on some variants only | `only` | [Limiting a scenario to variants (`only`)](#limiting-a-scenario-to-variants-only) |
 | Use another variable name or unit per implementation | `variables` in the configuration file | "Matching variable names and values (`variables`)" in [simulation-config.md](simulation-config.md#matching-variable-names-and-values-variables) |
-| Use another network name per implementation | `network_names` in the configuration file (the scenario names no network) | "Matching network names (`network_names`)" in [simulation-config.md](simulation-config.md#matching-network-names-network_names) |
+| Use another network name per implementation | `network_names` in the configuration file (scenarios use the simulation's network names in `expect_can` and `faults`) | "Matching network names (`network_names`)" in [simulation-config.md](simulation-config.md#matching-network-names-network_names) |
 | Share the scenario and the choices (variant, parameters, participants, speed) as a file | A request file: `--request` of `check`, `run`, and `test` (`test` accepts shared execution settings and rejects single-run keys such as `scenario`/`case`). The file does not name the configuration file; a relative scenario path is read from the directory of the configuration file | "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request); [examples/ecu_main/requests/throttle_step.json](../examples/ecu_main/requests/throttle_step.json) |
 | Share a sequence of steps across scenarios | `template: <path>` and a template file (`vehicle_sil_scenario_template: 1`) | [Step templates](#step-templates-template-vehicle_sil_scenario_template); [examples/ecu_main/scenarios/templates/throttle_check.yaml](../examples/ecu_main/scenarios/templates/throttle_check.yaml) |
 | Compare direct hand-written, template + named-case, and GUI-recorded scenarios | Same `vehicle_sil_scenario: 1` step grammar and `<participant>.<variable>` vs `${name}` | [Comparing the 3 ways to write a scenario](#comparing-the-3-ways-to-write-a-scenario); [gui.md](gui.md#save-your-actions-as-a-scenario) |
@@ -1151,6 +1210,7 @@ The `at` of each step (`at_ms` in JSON) is the virtual time at which the step's 
 | `ramp`, `wave` | The end |
 | `expect` at one point | T |
 | `wait_until`, `within_ms` | The time of the sample on which the condition held |
+| `expect_can` | `observable_at` of the deciding CAN/J1939 message (on pass, or on `match: first` immediate failure); the deadline `T + within_ms` when `within_ms` expires |
 | `hold_for_ms` | The end (on failure, the time of the sample on which the condition did not hold) |
 | `ramp` and `wave` with an `expect` beside them, when the condition did not hold | The time of the sample on which the condition did not hold |
 | Timeout | The time of the timeout |
@@ -1424,7 +1484,7 @@ Static `inputs[]` and `lines[]` are in `check.scenario` (not duplicated here), a
 | `expect_skipped` | Present only on a `ramp` or `wave` that ran with the `expect` beside it skipped: the reason it was skipped. |
 | `can_evidence` | Present only on a decided `expect_can` step (`passed` or `failed`): structured CAN/J1939 observation and decoded signal evidence (same object as `steps[].can_evidence` in [timeline.md](timeline.md#can-and-j1939-assertion-evidence-stepscan_evidence)). |
 | `call_stack` | Present only for steps expanded from templates: list of caller frames (`file`, `line`, `name`, `params`) from outermost to immediate caller. |
-| `failure` | Present only on a `failed` step in `run --json` (omitted on other statuses, not emitted in `scenario_step` events, and separate from `steps[].failed` in a `--timeline` file): self-contained structured failure detail `{ "at_ms", "code", "conditions", "writes" }`, populated even without `--timeline`. Each entry of `conditions[]` holds `variable`, `expected[]` (`{ "op", "value", "tolerance" }`, with `"value": null` and `"variable"` for variable-to-variable comparisons), `actual`, `sample_ms`, and optional `compared[]` (`{ "variable", "value", "sample_ms" }`). Each entry of `writes[]` holds `variable`, `at_ms`, `value`, `applied` (`true`, `false`, or `null`), and `reason` (string or `null`). |
+| `failure` | Present only on a `failed` step in `run --json` (omitted on other statuses, not emitted in `scenario_step` events, and separate from `steps[].failed` in a `--timeline` file): self-contained structured failure detail `{ "at_ms", "code", "conditions", "writes" }`, populated even without `--timeline`. Each entry of `conditions[]` holds `variable`, `expected[]` (`{ "op", "value", "tolerance" }`, with `"value": null` and `"variable"` for variable-to-variable comparisons), `actual`, `sample_ms`, and optional `compared[]` (`{ "variable", "value", "sample_ms" }`). Each entry of `writes[]` holds `variable`, `at_ms`, `value`, `applied` (`true`, `false`, or `null`), and `reason` (string or `null`). On a failed `expect_can` step, `conditions` and `writes` are empty; inspect `can_evidence` and `message` for the CAN/J1939 details. |
 
 | Step `status` | Meaning |
 |---|---|

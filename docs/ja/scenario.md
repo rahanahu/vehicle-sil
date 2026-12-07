@@ -782,6 +782,65 @@ U は、E が ECU のステップの上なら E、間なら次のステップで
 - **B — `match: any`**: 区間 `[from, until]` 内の対象メッセージを順に評価し、`expect:` を満たすものが 1 件でも届いた時点で成功します。途中の不一致では即失敗せず、直近 1 件の不一致証拠だけを保持し（メモリ `O(1)`）、期限 `until` まで一致がなければその証拠とともに失敗します。J1939 `EEC1` のような周期送信メッセージが目標値へ到達するのを待つ場面に向きます。
 - 区間 `[from, until]` に対象メッセージが 1 件も届かなかったときは、`first`・`any` ともに `until` で失敗（`scenario-failed`、`matched_count: 0`）します。
 
+#### 具体例: 同じバス・PGN・SA で内容が順に変わるとき
+
+[examples/ecu_main](../../examples/ecu_main) で `0 ms` に `Engine.engine.throttle: 50` を設定すると、`Engine`（`SA 0x00`）は同じバス（`J1939_CAN`）・同じ PGN（`0xFF10`）・同じ送信元アドレス（`SA 0x00`）で `EngineSpeed` を `100 ms` ごとに送信します（`0 ms: 50 rpm`、`100 ms: 550 rpm`、`200 ms: 1050 rpm`、`300 ms: 1550 rpm`、`400 ms: 1800 rpm`）。`scenarios/codecs/j1939.yaml` にメッセージを定義します。
+
+```yaml
+vehicle_sil_codec: 1
+messages:
+  - name: EngineSpeed
+    proprietary_b: 0x10
+    length: 2
+    signals:
+      - name: speed
+        start_bit: 0
+        length: 16
+        unit: rpm
+```
+
+この同じ送信列に対して `scenarios/speed_check.yaml` で `speed >= 1700` を確認します。
+
+```yaml
+vehicle_sil_scenario: 1
+name: j1939 speed check
+codecs:
+  - network: J1939_CAN
+    file: codecs/j1939.yaml
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - expect_can:
+      network: J1939_CAN
+      j1939: { message: EngineSpeed, pgn: 0xFF10, sa: 0x00 }
+      match: any           # "first" に替えると 0 ms（50 rpm）で即失敗する
+      expect:
+        speed: { ge: 1700 }
+    within_ms: 500
+```
+
+同じバス上の送信列に対して `vehicle_sil_launch run simulation.yaml --scenario scenarios/speed_check.yaml` を実行すると、`match`・`within_ms`・対象セレクターの違いで次の 4 通りの結果に分かれます。
+
+| 条件 | 合否（終了コード） | `at_ms` | `matched_count` | 決定した `can_evidence`／失敗理由 |
+|---|---|---|---|---|
+| `match: first`、`within_ms: 500` | `FAILED`（`1`） | `0 ms` | `1` | 最初の対象メッセージ（`0 ms: speed=50 rpm (expected ge 1700)`）で即失敗します。後から届く `400 ms` の `1800 rpm` では救済されません。 |
+| `match: any`、`within_ms: 500` | `passed`（`0`） | `400 ms` | `5` | `50`・`550`・`1050`・`1550 rpm` を読み飛ばし、5 件目（`400 ms: speed=1800 rpm (ok)`）で成功します。 |
+| `match: any`、`within_ms: 250` | `FAILED`（`1`） | `250 ms` | `3` | `400 ms` より前に期限切れになり、`matched 3 ... messages ... last at 200 ms: speed = 1050 rpm [state=valid] (expected ge 1700)` を報告します。 |
+| `match: any`、`sa: 0x01`、`within_ms: 250` | `FAILED`（`1`） | `250 ms` | `0` | `SA 0x01` に一致するメッセージが 1 件も届かず、`no matching J1939_CAN j1939 'EngineSpeed' SA 0x01 arrived within 250 ms` を報告します（未到着と値不一致を区別）。 |
+
+`match: first`（`--record-can` 付き）と `match: any` を実測した CLI 出力の抜粋です。
+
+```text
+# match: first (exit code 1)
+line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0x0FF10, SA 0x00) at 0 ms first_seq=2 [matched=1]: speed=50 rpm (expected ge 1700)
+error: scenarios/speed_first.yaml:9: expect_can J1939_CAN j1939 EngineSpeed SA 0x00 [first]: speed ge 1700 (within 500 ms): first matching J1939_CAN j1939 'EngineSpeed' SA 0x00 at 0 ms did not match: speed = 50 rpm [state=valid] (expected ge 1700) [scenario-failed]
+
+# match: any (exit code 0)
+line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0x0FF10, SA 0x00) at 400 ms first_seq=6 [matched=5]: speed=1800 rpm (ok)
+```
+
+#### `match: any`・`match: first`・信号状態・Raw CAN の組み合わせ
+
 ```yaml
 vehicle_sil_scenario: 2
 name: j1939 engine speed and response
@@ -835,7 +894,7 @@ steps:
 
 - **両端含む `[from, until]` 区間と同一時刻の到着順評価**: 仮想時刻 `T` に始まる `expect_can` は閉区間 `[from, until]`（`from = T`、`until = T + within_ms`）を監視します。任意の時刻 `t` では、`from == t` の監視開始が時刻 `t` の CAN 観測評価より先に実行され、`until == t` の期限終了は時刻 `t` の全 CAN 観測を評価した後に実行されます。同じ仮想時刻を持つ複数のメッセージはまとめずに到着順どおり 1 件ずつ評価するため、`match: first` は先着の 1 件で判定し、`match: any` は順に全件を評価します。
 - **J1939 TP の `started_at` と `observable_at`**: シングルフレーム J1939 メッセージと Raw CAN フレームはフレーム時刻で観測可能になります（`started_at == at == observable_at`）。マルチフレームの J1939 トランスポート（BAM、RTS/CTS）は、転送開始時刻 `started_at`（`TP.CM` 通知時刻）と観測可能時刻 `observable_at`（BAM は最終 `TP.DT`、RTS/CTS は `TP.CM_EndOfMsgACK` の `ack_at`）を分けて扱います。区間判定は `observable_at` で行うため、`from` より前に開始して `[from, until]` 内で完了した TP メッセージは完了時点で観測されます。未完了・タイムアウト・中断の TP 転送や、セレクターを読めない断片から物理値をデコードすることはありません。
-- **`--record-can` の有無による同等性と Trace 行への紐付け**: `expect_can` を含むシナリオでは受動的な受信専用 CAN オブザーバーが自動で有効になるため、`--record-can` は不要です。合否、時刻、`matched_count`、デコード済み信号値は `--record-can` の有無で変わりません。`--timeline` と一緒に `--record-can` を有効にすると、`steps[].can_evidence` に `.canlog` のフレーム連番（`raw` は `seq`、`j1939` は `first_seq`、加えて `last_seq`）が記録され、`vehicle_sil_control timeline j1939`・`timeline can` や GUI `/can` の時系列 Trace 行と直接対応付けられます（[CAN・J1939 アサーションの証拠（`steps[].can_evidence`）](timeline.md#canj1939-アサーションの証拠stepscan_evidence)）。
+- **`--record-can` の有無による同等性と Trace 行への紐付け**: `expect_can` を含むシナリオでは受動的な受信専用 CAN オブザーバーが自動で有効になるため、`--record-can` は不要です。合否、時刻、`matched_count`、デコード済み信号値は `--record-can` の有無で変わりません。`--timeline` と一緒に `--record-can` を有効にすると、`steps[].can_evidence` に `.canlog` のフレーム連番（`raw` は `seq`、`j1939` は `first_seq` と `last_seq`）が記録され、`vehicle_sil_control timeline j1939`・`timeline can` や GUI `/can` の時系列 Trace 行と直接対応付けられます（[CAN・J1939 アサーションの証拠（`steps[].can_evidence`）](timeline.md#canj1939-アサーションの証拠stepscan_evidence)）。
 
 ## シナリオを使い回す
 
@@ -846,7 +905,7 @@ steps:
 | 機種にない変数を使う手順をスキップする | 変数の項目の `absent: true`、または機種の participant の `enabled: false` | [ない変数を使う手順のスキップ](#ない変数を使う手順のスキップ) |
 | 一部の機種だけでシナリオを実行する | `only` | [機種を限定する（`only`）](#機種を限定するonly) |
 | 実装ごとに変数の名前や単位を変える | 設定ファイルの `variables` | [simulation-config.md](simulation-config.md#変数の名前と値を合わせるvariables) の「変数の名前と値を合わせる（`variables`）」 |
-| 実装ごとにネットワークの名前を変える | 設定ファイルの `network_names`（シナリオにネットワークの名前は書かない） | [simulation-config.md](simulation-config.md#ネットワークの名前を合わせるnetwork_names) の「ネットワークの名前を合わせる（`network_names`）」 |
+| 実装ごとにネットワークの名前を変える | 設定ファイルの `network_names`（シナリオの `expect_can`・`faults` はシミュレーション側のネットワーク名を書く） | [simulation-config.md](simulation-config.md#ネットワークの名前を合わせるnetwork_names) の「ネットワークの名前を合わせる（`network_names`）」 |
 | シナリオと選択（機種、パラメーター、participant、速さ）を 1 つのファイルで共有する | 要求ファイル: `check`・`run`・`test` の `--request`（`test` は共有できる実行設定を受け、`scenario`/`case` などの単発実行向けキーは拒否します）。ファイルに設定ファイルの名前は書きません。シナリオの相対パスは、設定ファイルのあるディレクトリから読みます | [simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」、[examples/ecu_main/requests/throttle_step.json](../../examples/ecu_main/requests/throttle_step.json) |
 | 複数のシナリオで共通の手順を使い回す | `template: <パス>` とテンプレートファイル（`vehicle_sil_scenario_template: 1`） | [手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)、[examples/ecu_main/scenarios/templates/throttle_check.yaml](../../examples/ecu_main/scenarios/templates/throttle_check.yaml) |
 | 直接手書き・テンプレート＋名前付きケース・GUI 記録を比べる | 同じ `vehicle_sil_scenario: 1` 手順構文と `<participant>.<変数>` 対 `${name}` | [シナリオの 3 つの書き方を比べる](#シナリオの-3-つの書き方を比べる)、[gui.md](gui.md#操作をシナリオとして保存する) |
@@ -1151,6 +1210,7 @@ steps:
 | `ramp`、`wave` | 終わり |
 | その時点の `expect` | T |
 | `wait_until`、`within_ms` | 成り立ったサンプルの時刻 |
+| `expect_can` | 合否を決めた CAN・J1939 メッセージの `observable_at`（成功時、または `match: first` の即時失敗時）。`within_ms` の期限切れ時は `T + within_ms` |
 | `hold_for_ms` | 終わり（失敗なら、成り立たなかったサンプルの時刻） |
 | 横に `expect` のある `ramp` と `wave` で、条件が成り立たなかった | 成り立たなかったサンプルの時刻 |
 | タイムアウト | タイムアウトした時刻 |
@@ -1424,7 +1484,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `expect_skipped` | 横の `expect` をスキップして動かした `ramp` と `wave` にだけあり、スキップした理由です。 |
 | `can_evidence` | 結果が決まった `expect_can` 手順（`passed` または `failed`）にだけあり、CAN・J1939 の観測情報と信号ごとのデコード証拠を持ちます（[timeline.md](timeline.md#canj1939-アサーションの証拠stepscan_evidence) の `steps[].can_evidence` と同じ構造）。 |
 | `call_stack` | テンプレートから展開された手順にだけあり、呼び出し元から直近の呼び出しまでのフレーム（`file`、`line`、`name`、`params`）の配列です。 |
-| `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ちます。 |
+| `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ちます。失敗した `expect_can` 手順では `conditions` と `writes` が空配列になり、CAN・J1939 の詳細は `can_evidence` と `message` に入ります。 |
 
 | 手順の `status` | 意味 |
 |---|---|

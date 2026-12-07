@@ -204,12 +204,12 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 | `ack_at_ms` | J1939 RTS/CTS のみ | `TP.CM_EndOfMsgACK` フレームの仮想時刻（ms）。シングルフレーム・BAM・raw・未到着では省略 |
 | `seq` | `kind: "raw"` かつ `--record-can` 有効時 | 一致した Raw CAN フレームの `.canlog` 上の 1 始まりフレーム連番（`--record-can` 無効時や未一致時は省略） |
 | `first_seq` | `kind: "j1939"` かつ `--record-can` 有効時 | 一致した J1939 メッセージの先頭フレームの `.canlog` 上の 1 始まりフレーム連番（`--record-can` 無効時や未一致時は省略） |
-| `last_seq` | `--record-can` 有効時 | 一致したメッセージの末尾フレームの `.canlog` 上の 1 始まりフレーム連番（シングルフレームでは `seq` / `first_seq` と同値） |
+| `last_seq` | `kind: "j1939"` かつ `--record-can` 有効時 | 一致した J1939 メッセージの末尾フレームの `.canlog` 上の 1 始まりフレーム連番（シングルフレームでは `first_seq` と同値。`raw`、`--record-can` 無効時、未一致時は省略） |
 | `matched_count` | 常時 | 手順の合否が決まるまでに評価した対象一致メッセージ数（`within_ms` 内に未到着なら `0`） |
 | `signals[]` | 常時 | 合否を決めたメッセージに対する信号ごとの判定結果（`name`、`expected`、`actual`、`state`、`matched`）。ヘッダーのみのアサーションや `matched_count` が `0` のときは空配列 |
 
 - **`.canlog`・CLI・GUI `/can` Trace との対応付け:** `--record-can` の有無で合否・時刻・`matched_count`・`signals[]` は変わりません。`--record-can` を有効にして実行したときは、`seq`（Raw CAN）または `first_seq`（J1939）が併設 `.canlog` 上の該当行を直接指します。
-  - オフライン CLI（J1939）: `python3 -S -m vehicle_sil_control timeline j1939 <file> --detail <first_seq>` に `first_seq` を渡すと、完全な再構成ペイロードと構成生フレームを確認できます（前後の通信を見る場合は `--network <net> --from-ms <at_ms> --to-ms <at_ms>` を使います）。
+  - オフライン CLI（J1939）: `python3 -S -m vehicle_sil_control timeline j1939 <file> --detail <first_seq>` に `first_seq` を渡すと、完全な再構成ペイロードと構成生フレームを確認できます（前後の通信を見る場合は `--network <net> --from-ms <at_ms> --to-ms <at_ms>` を使います。`.dbc`・`.json` の `--codec` も `-S` のまま動作し、`.yaml`・`.yml` コーデックを併用するときだけ PyYAML が使える `-S` なしの Python を使います）。
   - オフライン CLI（Raw CAN）: `python3 -S -m vehicle_sil_control timeline can <file> --after-seq <seq-1> --limit 1` に `seq - 1` を渡すと、該当する生フレームを取得できます。
   - ブラウザ GUI（`/can`）: 実行またはタイムラインを `/can` で開き、**時系列 Trace** 上で `seq` / `first_seq` と仮想時刻 `at_ms` が一致する行を確認できます（[gui.md](gui.md#ロジックアナライザー)）。
 

@@ -830,5 +830,6 @@ If you use a different version of `vehicle_sil_launch`, the `features` in the ou
 ## What to read next
 
 - Look up the scenario format, timing, results and finding codes: [scenario.md](../scenario.md)
+- Assert directly on Raw CAN / J1939 bus messages and decoded signals (`codecs`, `expect_can`, `match: first` vs. `match: any`): [CAN and J1939 assertions (`codecs`, `expect_can`)](../scenario.md#can-and-j1939-assertions-codecs-expect_can)
 - Check values interactively while you change them, and pause and step time: [Read and write signals from outside](operate-signals.md)
 - Run your ECU with ECUs that other people built: [Integrate and run several ECUs](integrate-ecus.md)

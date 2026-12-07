@@ -32,7 +32,8 @@ For scenario files, **validate syntax with JSON Schema, and validate against the
 |---|---|---|
 | Scenario YAML | [schema/scenario.schema.json](../schema/scenario.schema.json) | Scenario files (`vehicle_sil_scenario: 1`) — syntax only; pair with Launcher `check` |
 | Simulation configuration YAML | [schema/simulation.schema.json](../schema/simulation.schema.json) | Simulation configuration files (`vehicle_sil_simulation: 3`) |
-| Project configuration YAML | [schema/project.schema.json](../schema/project.schema.json) | Optional GUI project defaults (`vehicle-sil.yaml`, `vehicle_sil_project: 1`) |
+| Project configuration YAML | [schema/project.schema.json](../schema/project.schema.json) | Optional GUI project defaults (`vehicle-sil.yaml`, `vehicle_sil_project: 2`) |
+| CAN / J1939 codec YAML | [schema/codec.schema.json](../schema/codec.schema.json) | CAN and J1939 signal codec definitions (`vehicle_sil_codec: 1`) for `j1939_codegen`, runtime Trace decoding, and scenario `expect_can` |
 | Run request JSON | [schema/run-request.schema.json](../schema/run-request.schema.json) | Launcher `--request` files and `POST /api/check` / `POST /api/run` intent fields (`vehicle_sil_run_request: 1`) |
 | Scenario timeline JSON | [schema/timeline.schema.json](../schema/timeline.schema.json) | Output of `--timeline` and `GET /api/timeline/<run_id>` |
 | Control Hub transport metrics JSON | [schema/control-metrics.schema.json](../schema/control-metrics.schema.json) | Output of `vehicle_sil_launch run --control-metrics <file>` (`vehicle_sil_control_metrics: 1`) |

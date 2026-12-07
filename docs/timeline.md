@@ -204,12 +204,12 @@ On a decided `expect_can` step (both `passed` and `failed`; omitted on all other
 | `ack_at_ms` | J1939 RTS/CTS only | Virtual time (ms) of the `TP.CM_EndOfMsgACK` frame; omitted for single-frame, BAM, raw, or unmatched steps |
 | `seq` | `kind: "raw"` with `--record-can` | 1-based `.canlog` frame sequence number of the matched raw CAN frame (omitted when `--record-can` is off or no target matched) |
 | `first_seq` | `kind: "j1939"` with `--record-can` | 1-based `.canlog` frame sequence number of the first frame of the matched J1939 message (omitted when `--record-can` is off or no target matched) |
-| `last_seq` | With `--record-can` | 1-based `.canlog` frame sequence number of the last frame of the matched message (equals `seq` / `first_seq` for single frames) |
+| `last_seq` | `kind: "j1939"` with `--record-can` | 1-based `.canlog` frame sequence number of the last frame of the matched J1939 message (equals `first_seq` for single frames; omitted on `raw`, when `--record-can` is off, or when no target matched) |
 | `matched_count` | Always | Number of target-matching messages evaluated before the step decided (`0` when none arrived within `within_ms`) |
 | `signals[]` | Always | Per-signal results on the deciding message (`name`, `expected`, `actual`, `state`, `matched`); empty for header-only assertions or when `matched_count` is `0` |
 
 - **Linking to `.canlog`, CLI, and GUI `/can` Trace:** Verdicts, timestamps, `matched_count`, and `signals[]` are identical whether `--record-can` is on or off. When `--record-can` is enabled, `seq` (raw) or `first_seq` (J1939) points directly to the deciding row in the sibling `.canlog` file:
-  - Offline CLI (J1939): pass `first_seq` to `python3 -S -m vehicle_sil_control timeline j1939 <file> --detail <first_seq>` to inspect the full reconstructed payload and constituent raw frames (or `--network <net> --from-ms <at_ms> --to-ms <at_ms>` to inspect surrounding traffic).
+  - Offline CLI (J1939): pass `first_seq` to `python3 -S -m vehicle_sil_control timeline j1939 <file> --detail <first_seq>` to inspect the full reconstructed payload and constituent raw frames (or `--network <net> --from-ms <at_ms> --to-ms <at_ms>` to inspect surrounding traffic; `.dbc`/`.json` `--codec` files also work under `-S`, whereas `.yaml`/`.yml` codecs require PyYAML without `-S`).
   - Offline CLI (Raw CAN): pass `seq - 1` to `python3 -S -m vehicle_sil_control timeline can <file> --after-seq <seq-1> --limit 1` to retrieve the exact raw frame.
   - Browser GUI (`/can`): open the run or timeline on `/can` and locate the row with matching `seq` / `first_seq` and timestamp `at_ms` in the **Trace** view (see [gui.md](gui.md#logic-analyzer)).
 
