@@ -146,14 +146,14 @@ TEST_CASE(unknown_keys_are_errors_with_a_suggestion)
     check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - name: N\n    kind: can\n    bitrate: 250000\n"
                     "participants:\n  - name: A\n    command: a\n"),
                "E 5 unknown-key: network 'N': unknown key 'bitrate': move it into external (external: { bitrate: ... }), "
-               "which says how the network behaves when it is connected outside (the keys here: name, kind, external)\n");
+               "which says how the network behaves when it is connected outside (the keys here: name, kind, external, codecs)\n");
     check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - name: N\n    kind: can\n    connect: eth0\n    nam: x\n"
                     "participants:\n  - name: A\n    command: a\n"),
                "E 5 unknown-key: network 'N': unknown key 'connect': where a network is connected is not written in the "
                "file, since it differs from PC to PC: remove connect, and give it when you start: vehicle_sil_launch check|run "
-               "--connect N=<target> <file> (the keys here: name, kind, external)\n"
+               "--connect N=<target> <file> (the keys here: name, kind, external, codecs)\n"
                "E 6 unknown-key: network 'N': unknown key 'nam': did you mean 'name'? (the keys here: name, kind, "
-               "external)\n");
+               "external, codecs)\n");
 }
 
 TEST_CASE(the_configuration_owns_only_the_controller_step)
@@ -2502,4 +2502,114 @@ TEST_CASE(simulation_v3_finding_unicode_scalar_column_with_kanji_and_emoji)
     CHECK_EQ(r.findings[0].line, std::size_t{3});
     CHECK_EQ(r.findings[0].column, std::size_t{51});
     CHECK(r.findings[0].path == "networks[0].external.bitrate");
+}
+
+TEST_CASE(reads_network_codecs_on_can_and_rejects_on_non_can)
+{
+    const std::string ok = R"(vehicle_sil_simulation: 3
+networks:
+  - name: CAN1
+    kind: can
+    codecs:
+      - codecs/j1939.yaml
+      - file: codecs/bus.dbc
+        dbc_mode: j1939
+      - file: codecs/raw.dbc
+        dbc_mode: raw
+participants:
+  - { name: A, command: a }
+)";
+    const ConfigRead r = read_config(ok);
+    check_text(lines(r.findings), "");
+    CHECK(r.config.has_value());
+    CHECK_EQ(r.config->networks.size(), std::size_t{1});
+    const auto& codecs = r.config->networks[0].codecs;
+    CHECK_EQ(codecs.size(), std::size_t{3});
+    CHECK(codecs[0].file == "codecs/j1939.yaml" && codecs[0].dbc_mode == can_codec::DbcMode::Auto && codecs[0].line == 6);
+    CHECK(codecs[1].file == "codecs/bus.dbc" && codecs[1].dbc_mode == can_codec::DbcMode::J1939 && codecs[1].line == 7);
+    CHECK(codecs[2].file == "codecs/raw.dbc" && codecs[2].dbc_mode == can_codec::DbcMode::Raw && codecs[2].line == 9);
+
+    // Non-CAN networks (lin / ethernet) reject `codecs:` with a clear finding + line number.
+    const std::string badKind = R"(vehicle_sil_simulation: 3
+networks:
+  - name: Body_LIN
+    kind: lin
+    codecs:
+      - foo.yaml
+  - name: Eth0
+    kind: ethernet
+    codecs:
+      - bar.yaml
+participants:
+  - { name: A, command: a }
+)";
+    const std::string kindErr = read(badKind);
+    CHECK(kindErr.find("E 5 value: network 'Body_LIN': codecs is only supported on CAN networks") != std::string::npos);
+    CHECK(kindErr.find("E 9 value: network 'Eth0': codecs is only supported on CAN networks") != std::string::npos);
+
+    // Invalid dbc_mode, missing file, unknown key.
+    const std::string badEntries = R"(vehicle_sil_simulation: 3
+networks:
+  - name: CAN1
+    kind: can
+    codecs:
+      - file: bus.dbc
+        dbc_mode: bogus
+      - dbc_mode: raw
+      - file: bus.yaml
+        extra: 1
+participants:
+  - { name: A, command: a }
+)";
+    const std::string entryErr = read(badEntries);
+    CHECK(entryErr.find("dbc_mode must be auto, raw, or j1939") != std::string::npos);
+    CHECK(entryErr.find("missing-key: network 'CAN1': codecs[1] has no file") != std::string::npos);
+    CHECK(entryErr.find("unknown-key: network 'CAN1': codecs[2]: unknown key 'extra'") != std::string::npos);
+
+    // Scoped relative POSIX paths: reject absolute paths, `..`, backslashes, `//`, trailing `/`, and directory `.`.
+    const std::string badPaths = R"(vehicle_sil_simulation: 3
+networks:
+  - name: CAN1
+    kind: can
+    codecs:
+      - /tmp/outside.yaml
+      - C:/outside.yaml
+      - ../../outside.yaml
+      - sub/../../outside.yaml
+      - codecs\bus.yaml
+      - codecs//bus.yaml
+      - codecs/
+      - .
+      - codecs/.
+      - file: ../secret.yaml
+participants:
+  - { name: A, command: a }
+)";
+    const ConfigRead badPathRead = read_config(badPaths);
+    const std::string pathErr = lines(badPathRead.findings);
+    CHECK(!badPathRead.findings.empty());
+    CHECK(pathErr.find("codecs[0] is an absolute path") != std::string::npos);
+    CHECK(pathErr.find("codecs[1] is an absolute path") != std::string::npos);
+    CHECK(pathErr.find("codecs[2] goes up a directory (..)") != std::string::npos);
+    CHECK(pathErr.find("codecs[3] goes up a directory (..)") != std::string::npos);
+    CHECK(pathErr.find("codecs[4] has '\\'") != std::string::npos);
+    CHECK(pathErr.find("codecs[5] is not a valid file path") != std::string::npos);
+    CHECK(pathErr.find("codecs[6] is not a valid file path") != std::string::npos);
+    CHECK(pathErr.find("codecs[7] must name a file, not a directory") != std::string::npos);
+    CHECK(pathErr.find("codecs[8] must name a file, not a directory") != std::string::npos);
+    CHECK(pathErr.find("codecs[9].file goes up a directory (..)") != std::string::npos);
+
+    // Leading `./` relative file path is allowed.
+    const std::string dotSlashOk = R"(vehicle_sil_simulation: 3
+networks:
+  - name: CAN1
+    kind: can
+    codecs:
+      - ./codecs/j1939.yaml
+participants:
+  - { name: A, command: a }
+)";
+    const ConfigRead dotSlashRead = read_config(dotSlashOk);
+    check_text(lines(dotSlashRead.findings), "");
+    CHECK(dotSlashRead.config.has_value());
 }

@@ -692,7 +692,8 @@ bool ScenarioEngine::can_settle_at(SimTime p) const
     {
         return false;
     }
-    if (!to_send_.empty() || !watches_.empty() || !base_.has_value() || next_ != scenario_.steps.size() || sent_.empty())
+    if (!to_send_.empty() || !watches_.empty() || !can_watches_.empty() || !base_.has_value() ||
+        next_ != scenario_.steps.size() || sent_.empty())
     {
         return false;
     }

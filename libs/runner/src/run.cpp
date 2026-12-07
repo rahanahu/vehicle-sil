@@ -422,6 +422,8 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         {
             runner.scenario_.end();
             runner.recorder_.end();
+            runner.can_recorder_.scenario_ends();
+            runner.can_recorder_.tp_history_ends();
             runner.can_recorder_.ring_ends();
             runner.can_recorder_.live_ends();
         }
@@ -566,10 +568,16 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         samples_.tap(control_.hub(), std::chrono::milliseconds(ctx_.plan.timing.time_step_ms),
                      [c = connection->controller.get()] { return c->runtime().now(); }, tap_events);
         const bool want_live_can = ctx_.plan.live_can;
-        if ((can_log_ != nullptr || want_live_can) && !ctx_.plan.can_networks.empty())
+        const bool want_scenario_can =
+            (ctx_.scenario != nullptr && ctx_.scenario->uses_can_assertions()) || plan_.allow_scenarios;
+        if ((can_log_ != nullptr || want_live_can || want_scenario_can) && !ctx_.plan.can_networks.empty())
         {
             can_recorder_.tap(connection->controller->runtime(), ctx_.plan.can_networks,
-                              RunCanRecorder::TapOptions{.live = want_live_can, .ring_log = can_log_});
+                              RunCanRecorder::TapOptions{
+                                  .live = want_live_can,
+                                  .scenario = want_scenario_can,
+                                  .ring_log = can_log_,
+                              });
         }
         if (ctx_.scenario != nullptr)
         {

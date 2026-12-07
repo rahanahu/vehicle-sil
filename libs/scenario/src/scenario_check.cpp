@@ -3,6 +3,7 @@
 // scenario_catalog(): the participants of a checked configuration as a scenario can use them.
 #include "vehicle_sil/scenario/scenario_check.hpp"
 
+#include "scenario_reader.hpp"
 #include "scenario_variable_hint.hpp"
 #include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
@@ -254,6 +255,89 @@ ScenarioCatalog scenario_catalog(const config::CheckReport& check)
         out.push_back(std::move(c));
     }
     return out;
+}
+
+void populate_scenario_can_context(
+    const config::CheckReport& check, ScenarioContext& context,
+    const std::function<std::optional<std::string>(const std::string& path, std::string& problem)>& read_config_file)
+{
+    if (!check.config)
+    {
+        return;
+    }
+    context.can_networks.clear();
+    context.non_can_networks.clear();
+    context.network_codecs.clear();
+    for (const config::NetworkConfig& net : check.config->networks)
+    {
+        if (!net.valid)
+        {
+            continue;
+        }
+        if (net.kind == NetworkKind::Can)
+        {
+            context.can_networks.push_back(net.name);
+            for (const config::NetworkCodecConfig& codec : net.codecs)
+            {
+                PreloadedNetworkCodec entry;
+                entry.network = net.name;
+                entry.file = codec.file;
+                entry.config_file = check.file;
+                entry.dbc_mode = codec.dbc_mode;
+                entry.line = codec.line;
+                if (!read_config_file)
+                {
+                    entry.read_error = "cannot be read (no file reader available)";
+                }
+                else
+                {
+                    std::string problem;
+                    if (auto text = read_config_file(codec.file, problem))
+                    {
+                        entry.text = std::move(*text);
+                    }
+                    else
+                    {
+                        entry.read_error = problem.empty() ? std::string("could not be read") : problem;
+                    }
+                }
+                context.network_codecs.push_back(std::move(entry));
+            }
+        }
+        else
+        {
+            context.non_can_networks.emplace_back(net.name, net.kind);
+        }
+    }
+}
+
+std::vector<config::Finding> check_network_codecs(
+    const config::CheckReport& check,
+    const std::function<std::optional<std::string>(const std::string& path, std::string& problem)>& read_config_file)
+{
+    ScenarioContext ctx;
+    populate_scenario_can_context(check, ctx, read_config_file);
+    if (ctx.network_codecs.empty())
+    {
+        return {};
+    }
+    can_codec::CodecRegistry registry;
+    std::vector<config::Finding> findings;
+    reader::register_preloaded_network_codecs(
+        ctx.network_codecs, registry,
+        [&findings](config::Severity sev, std::string code, std::string file, std::size_t line, std::string msg,
+                    std::string participant, std::string network) {
+            config::Finding f;
+            f.severity = sev;
+            f.code = std::move(code);
+            f.message = std::move(msg);
+            f.line = line;
+            f.participant = std::move(participant);
+            f.network = std::move(network);
+            f.file = std::move(file);
+            findings.push_back(std::move(f));
+        });
+    return findings;
 }
 
 RecordedVariablesCheck check_recorded_variables(std::span<const std::string> requested, const ScenarioCatalog& catalog)

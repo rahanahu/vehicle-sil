@@ -43,9 +43,9 @@ namespace vehicle_sil::scenario::reader {
 
 // kTopKeys and kCaseKeys live in scenario_declaration.hpp (the single authoritative header grammar).
 inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",      "after_ms", "set",        "ramp",       "wave",
-                                                   "dither",     "wait_until", "timeout_ms", "expect",  "within_ms",  "hold_for_ms",
-                                                   "undersampled", "template", "params"};
-inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "template"};
+                                                   "dither",     "wait_until", "timeout_ms", "expect",  "expect_can", "within_ms",
+                                                   "hold_for_ms", "undersampled", "template", "params"};
+inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template"};
 inline const std::vector<std::string> kTemplateTopKeys = {"vehicle_sil_scenario_template", "name", "parameters", "steps"};
 inline const std::vector<std::string> kParameterDefKeys = {"type", "default", "values", "description"};
 inline const std::vector<std::string> kParameterTypes = {"integer", "number", "boolean", "string"};
@@ -88,6 +88,11 @@ inline std::string short_loc(const std::string& file, std::size_t line)
 
 std::optional<std::string> resolve_scoped_path(const std::string& dir_rel, const std::string& raw,
                                                std::string& normalized_out, bool is_template = false);
+
+void register_preloaded_network_codecs(
+    const std::vector<PreloadedNetworkCodec>& codecs, can_codec::CodecRegistry& registry,
+    const std::function<void(config::Severity, std::string, std::string, std::size_t, std::string, std::string,
+                             std::string)>& emit);
 
 std::string span_text(SimDuration d);
 
@@ -612,6 +617,14 @@ private:
     std::string step_text(const ScenarioStep& step, const StepReadState& state) const;
     void check_same_time_order(const ScenarioStep& step, std::optional<std::int64_t> time, std::int64_t length);
 
+    // --- CAN/J1939 codecs & expect_can (scenario_can.cpp) ---
+
+    void load_codecs(ryml::id_type codecs_node);
+    void walk_expect_can_ast(ryml::id_type node, const StepAstVisitor& visitor);
+    void read_expect_can(ryml::id_type node, ScenarioStep& step);
+    std::string expect_can_step_text(const ScenarioStep& step) const;
+    bool check_can_network_name(const std::string& net, std::size_t line, const std::string& prefix);
+
     // --- inputs & shared cache ---
     const ScenarioCatalog& catalog_;
     const ScenarioContext& context_;
@@ -627,6 +640,7 @@ private:
     VariableBindings variables_{};
     StepTimelineState timeline_{};
     InputFlowState input_flow_{};
+    std::shared_ptr<can_codec::CodecRegistry> codec_registry_{};
     Scenario scenario_{};
 };
 

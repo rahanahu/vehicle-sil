@@ -355,6 +355,20 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time)
         }
         break;
     }
+    case StepKind::ExpectCan:
+    {
+        CanWatch watch;
+        watch.step = index;
+        watch.from = time;
+        watch.until = time + std::chrono::milliseconds(step.within_ms.value_or(0));
+        base_.reset(); // known when a matching message satisfies the expectation
+        can_watches_.push_back(std::move(watch));
+        if (record_ != nullptr)
+        {
+            record_->watch(index, TimelineRecord::Watch{WatchMode::Once, time, time + std::chrono::milliseconds(step.within_ms.value_or(0))});
+        }
+        break;
+    }
     }
 }
 
@@ -452,6 +466,8 @@ void ScenarioEngine::finish(ScenarioStatus status)
     disconnects_.resize(scenario_.participants.size());
     extra_samples_.clear();
     extra_samples_.resize(extra_participants_.size());
+    can_observations_.clear();
+    can_watches_.clear();
 }
 
 } // namespace vehicle_sil::scenario

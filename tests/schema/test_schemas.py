@@ -210,6 +210,7 @@ def simulation_mappings() -> dict[str, dict]:
         "j1939 node": definitions["j1939_nodes"]["items"],
         "can external": definitions["external_can"],
         "ethernet external": definitions["external_ethernet"],
+        "network codec": definitions["network_codec"],
         "fault": definitions["can_fault"],
     }
 
@@ -240,12 +241,14 @@ WAVE_SHAPES_WITH_KEYS = {
 def scenario_mappings() -> dict[str, dict]:
     definitions = SCENARIO["definitions"]
     comparison = next(o for o in definitions["condition"]["anyOf"] if o.get("type") == "object")
+    expect_can_signal = next(o for o in definitions["expect_can_signal_condition"]["anyOf"] if o.get("type") == "object")
     step = {"properties": {}}
     for kind in step_kinds().values():
         step["properties"].update(kind["properties"])
     return {
         "top": SCENARIO,
         "case": SCENARIO["properties"]["cases"]["additionalProperties"],
+        "codec": SCENARIO["properties"]["codecs"]["items"],
         "step": step,
         "comparison": comparison,
         "variable reference": definitions["variable_reference"],
@@ -255,6 +258,10 @@ def scenario_mappings() -> dict[str, dict]:
         "wave points file": definitions["points_file"],
         "input": SCENARIO["properties"]["inputs"]["additionalProperties"],
         "dither": definitions["overlay"],
+        "expect_can": definitions["expect_can"],
+        "expect_can j1939": definitions["expect_can_j1939"],
+        "expect_can raw": definitions["expect_can_raw"],
+        "expect_can signal": expect_can_signal,
         "fault": definitions["can_fault"],
     }
 
@@ -578,6 +585,47 @@ CONFIG_SAMPLES = [
     ("can faults unknown network",
      CONFIG_HEAD + P + "faults: [{ network: MissingCAN, participant: Tool, direction: tx, from_ms: 0, until_ms: 100 }]\n",
      "check only"),
+    ("network codecs string and mapping forms on CAN",
+     "vehicle_sil_simulation: 3\nnetworks:\n"
+     "  - name: Body\n    kind: can\n    codecs:\n"
+     "      - codecs/j1939.yaml\n"
+     "      - { file: codecs/bus.dbc }\n"
+     "      - { file: codecs/raw.dbc, dbc_mode: raw }\n"
+     "      - { file: codecs/pgn.dbc, dbc_mode: j1939 }\n"
+     "      - { file: codecs/auto.dbc, dbc_mode: auto }\n"
+     "  - { name: EmptyCan, kind: can, codecs: [] }\n" + P, "valid"),
+    ("network codecs on ethernet network",
+     "vehicle_sil_simulation: 3\nnetworks:\n  - { name: Eth, kind: ethernet, codecs: [bus.yaml] }\n" + P, "invalid"),
+    ("network codecs on lin network",
+     "vehicle_sil_simulation: 3\nnetworks:\n  - { name: Lin, kind: lin, codecs: [] }\n" + P, "invalid"),
+    ("network codecs not a list",
+     CONFIG_HEAD.replace("can }", "can, codecs: bus.yaml }") + P, "invalid"),
+    ("network codecs empty string entry",
+     CONFIG_HEAD.replace("can }", "can, codecs: [\"\"] }") + P, "invalid"),
+    ("network codecs numeric entry",
+     CONFIG_HEAD.replace("can }", "can, codecs: [123] }") + P, "invalid"),
+    ("network codecs boolean entry",
+     CONFIG_HEAD.replace("can }", "can, codecs: [true] }") + P, "invalid"),
+    ("network codecs entry with newline",
+     CONFIG_HEAD.replace("can }", "can, codecs: [\"a\\nb.yaml\"] }") + P, "invalid"),
+    ("network codecs path escaping with ..",
+     CONFIG_HEAD.replace("can }", "can, codecs: [\"../outside.yaml\"] }") + P, "invalid"),
+    ("network codecs absolute path",
+     CONFIG_HEAD.replace("can }", "can, codecs: [\"/tmp/outside.yaml\"] }") + P, "invalid"),
+    ("network codecs backslash path",
+     CONFIG_HEAD.replace("can }", "can, codecs: [\"codecs\\\\bus.yaml\"] }") + P, "invalid"),
+    ("network codecs dot directory path",
+     CONFIG_HEAD.replace("can }", "can, codecs: [\".\"] }") + P, "invalid"),
+    ("network codecs trailing dot directory path",
+     CONFIG_HEAD.replace("can }", "can, codecs: [\"sub/.\"] }") + P, "invalid"),
+    ("network codecs mapping file with ..",
+     CONFIG_HEAD.replace("can }", "can, codecs: [{ file: \"../outside.yaml\" }] }") + P, "invalid"),
+    ("network codecs mapping without file",
+     CONFIG_HEAD.replace("can }", "can, codecs: [{ dbc_mode: raw }] }") + P, "invalid"),
+    ("network codecs bad dbc_mode",
+     CONFIG_HEAD.replace("can }", "can, codecs: [{ file: bus.dbc, dbc_mode: J1939 }] }") + P, "invalid"),
+    ("network codecs unknown key",
+     CONFIG_HEAD.replace("can }", "can, codecs: [{ file: bus.dbc, mode: raw }] }") + P, "invalid"),
 ]
 
 # For the two ECUs of examples/ecu_main: Engine.engine.throttle (real input, 0 to 100), Engine.engine.speed (integer
@@ -939,6 +987,159 @@ SCENARIO_SAMPLES = [
     ("scenario can faults inverted interval",
      "vehicle_sil_scenario: 1\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 100, until_ms: 100 }]\nsteps:\n" + SET,
      "check only"),
+    ("scenario codecs and expect_can J1939 and Raw CAN valid",
+     "vehicle_sil_scenario: 1\n"
+     "codecs:\n"
+     "  - { network: J1939_CAN, file: codecs/test.yaml }\n"
+     "  - { network: J1939_CAN, file: codecs/extra.yaml, dbc_mode: j1939 }\n"
+     "params: { net: J1939_CAN, msg: SpeedResp, sa: 0x10, da: 0x20, mode: any, rpm: 3469, tol: 5, win: 50, ext: true }\n"
+     "steps:\n" + SET +
+     "  - name: j1939 signal assertions\n"
+     "    within_ms: 50\n"
+     "    expect_can:\n"
+     "      network: J1939_CAN\n"
+     "      j1939: { message: SpeedResp, pgn: 0xEF00, sa: 0x10, da: 0x20 }\n"
+     "      match: any\n"
+     "      expect:\n"
+     "        Speed: { near: 3469, tolerance: 5, ge: 0, le: 8000, gt: -1, lt: 9000, ne: 0 }\n"
+     "        Mode: On\n"
+     "  - within_ms: 50\n"
+     "    expect_can:\n"
+     "      network: J1939_CAN\n"
+     "      j1939: { message: SpeedResp, sa: 0 }\n"
+     "      match: first\n"
+     "      expect:\n"
+     "        Speed: { special: parameter_specific }\n"
+     "        Mode: { state: not_available }\n"
+     "  - within_ms: 50\n"
+     "    expect_can:\n"
+     "      network: J1939_CAN\n"
+     "      j1939: { pgn: 0xEF00, sa: 0xFF, da: 0xFF }\n"
+     "      match: first\n"
+     "  - within_ms: 50\n"
+     "    expect_can:\n"
+     "      network: J1939_CAN\n"
+     "      raw: { message: RawStd11, id: 0x123, extended: false }\n"
+     "      match: first\n"
+     "      expect: { Counter: 42 }\n"
+     "  - within_ms: 50\n"
+     "    expect_can:\n"
+     "      network: J1939_CAN\n"
+     "      raw: { message: RawExt29, id: 0x123456, extended: \"${ext}\" }\n"
+     "      match: any\n"
+     "      expect: { Torque: { eq: 12.5 } }\n"
+     "  - within_ms: 50\n"
+     "    expect_can:\n"
+     "      network: J1939_CAN\n"
+     "      raw: { id: 0x1FFFFFFF, extended: true }\n"
+     "      match: any\n"
+     "  - within_ms: \"${win}\"\n"
+     "    expect_can:\n"
+     "      network: \"${net}\"\n"
+     "      j1939: { message: \"${msg}\", sa: \"${sa}\", da: \"${da}\" }\n"
+     "      match: \"${mode}\"\n"
+     "      expect: { Speed: { near: \"${rpm}\", tolerance: \"${tol}\" } }\n", "valid"),
+    ("scenario codecs empty list",
+     "vehicle_sil_scenario: 1\ncodecs: []\nsteps:\n" + SET, "valid"),
+    ("scenario codecs not a list",
+     "vehicle_sil_scenario: 1\ncodecs: { network: J1939_CAN, file: codecs/test.yaml }\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs string shorthand not allowed",
+     "vehicle_sil_scenario: 1\ncodecs: [codecs/test.yaml]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs missing network",
+     "vehicle_sil_scenario: 1\ncodecs: [{ file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs numeric network",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: 7, file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs boolean network",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: true, file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs missing file",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs invalid dbc_mode",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, dbc_mode: bad }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs file with ..",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: ../codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs absolute file path",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: /tmp/test.yaml }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs dot directory path",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: \".\" }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs trailing dot directory path",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: \"sub/.\" }]\nsteps:\n" + SET, "invalid"),
+    ("scenario codecs unknown key",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, extra: 1 }]\nsteps:\n" + SET, "invalid"),
+    ("expect_can missing within_ms",
+     S + "  - expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first }\n", "invalid"),
+    ("expect_can with zero within_ms",
+     S + "  - within_ms: 0\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first }\n", "invalid"),
+    ("expect_can with hold_for_ms",
+     S + "  - within_ms: 50\n    hold_for_ms: 10\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first }\n", "invalid"),
+    ("expect_can missing network",
+     S + "  - within_ms: 50\n    expect_can: { j1939: { pgn: 0xEF00 }, match: first }\n", "invalid"),
+    ("expect_can numeric network",
+     S + "  - within_ms: 50\n    expect_can: { network: 7, j1939: { pgn: 0xEF00 }, match: first }\n", "invalid"),
+    ("expect_can missing match",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 } }\n", "invalid"),
+    ("expect_can invalid match",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: all }\n", "invalid"),
+    ("expect_can missing both j1939 and raw",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, match: first }\n", "invalid"),
+    ("expect_can with both j1939 and raw",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, raw: { id: 0x123 }, match: first }\n", "invalid"),
+    ("expect_can j1939 missing both message and pgn",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { sa: 0x10 }, match: first }\n", "invalid"),
+    ("expect_can j1939 pgn out of range",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0x40000 }, match: first }\n", "invalid"),
+    ("expect_can j1939 sa out of range",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00, sa: 256 }, match: first }\n", "invalid"),
+    ("expect_can j1939 da out of range",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00, da: -1 }, match: first }\n", "invalid"),
+    ("expect_can raw missing both message and id",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, raw: { extended: false }, match: first }\n", "invalid"),
+    ("expect_can raw id out of range",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, raw: { id: 0x20000000 }, match: first }\n", "invalid"),
+    ("expect_can raw extended id with extended false",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, raw: { id: 0x800, extended: false }, match: first }\n", "invalid"),
+    ("expect_can raw quoted extended boolean",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, raw: { id: 0x123, extended: \"false\" }, match: first }\n", "invalid"),
+    ("expect_can expect without codec message name",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first, expect: { Speed: 100 } }\n", "invalid"),
+    ("expect_can expect empty mapping",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: {} }\n", "invalid"),
+    ("expect_can signal boolean shorthand",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: true } }\n", "invalid"),
+    ("expect_can signal empty mapping",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: {} } }\n", "invalid"),
+    ("expect_can signal invalid state",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { state: bogus } } }\n", "invalid"),
+    ("expect_can signal state mixed with comparison",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { state: valid, ge: 0 } } }\n", "invalid"),
+    ("expect_can signal state mixed with special",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { state: special, special: parameter_specific } } }\n", "invalid"),
+    ("expect_can signal special mixed with comparison",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { special: parameter_specific, eq: 0 } } }\n", "invalid"),
+    ("expect_can signal near without tolerance",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { near: 1000 } } }\n", "invalid"),
+    ("expect_can signal tolerance without near",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { tolerance: 5 } } }\n", "invalid"),
+    ("expect_can signal negative tolerance",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Speed: { near: 1000, tolerance: -1 } } }\n", "invalid"),
+    ("expect_can signal ordering with non-numeric enum",
+     "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+     "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, expect: { Mode: { ge: On } } }\n", "invalid"),
+    ("expect_can j1939 da on PDU2 PGN",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xFF10, da: 0x20 }, match: first }\n", "check only"),
+    ("expect_can j1939 PDU1 PGN with nonzero low byte",
+     S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF01 }, match: first }\n", "check only"),
+    ("expect_can unknown network",
+     S + "  - within_ms: 50\n    expect_can: { network: MissingCAN, j1939: { pgn: 0xEF00 }, match: first }\n", "check only"),
 ]
 
 T = "vehicle_sil_scenario_template: 1\n"
@@ -999,6 +1200,12 @@ TEMPLATE_SAMPLES = [
      T + "parameters:\n  rhs: { type: string, default: Engine.engine.speed }\nsteps:\n"
      "  - expect: { Dashboard.dashboard.engine_speed: { variable: \"${rhs}\" } }\n",
      "invalid"),
+    ("expect_can step inside template",
+     T + "parameters:\n  win: { type: integer, default: 50 }\nsteps:\n"
+     "  - within_ms: \"${win}\"\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00, sa: 0x10 }, match: any }\n",
+     "valid"),
+    ("top-level codecs not allowed in template",
+     T + "codecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
 ]
 
 
@@ -1060,6 +1267,95 @@ class Launcher:
             "  - name: \"${label}\"\n"
             "    after_ms: ${ms}\n"
             "    set: { Engine.engine.throttle: 5 }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (directory / "codecs").mkdir(exist_ok=True)
+        (directory / "codecs" / "test.yaml").write_text(
+            "indicators: j1939\n"
+            "messages:\n"
+            "  - name: SpeedResp\n"
+            "    pgn: 0xEF00\n"
+            "    length: 8\n"
+            "    signals:\n"
+            "      - name: Speed\n"
+            "        start_bit: 8\n"
+            "        length: 16\n"
+            "        scale: 1\n"
+            "        offset: 0\n"
+            "        unit: rpm\n"
+            "      - name: Mode\n"
+            "        start_bit: 24\n"
+            "        length: 2\n"
+            "        values:\n"
+            "          Off: 0\n"
+            "          On: 1\n"
+            "  - name: RawStd11\n"
+            "    can_id: 0x123\n"
+            "    extended: false\n"
+            "    length: 8\n"
+            "    signals:\n"
+            "      - name: Counter\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            "        indicators: none\n"
+            "  - name: RawExt29\n"
+            "    can_id: 0x123456\n"
+            "    extended: true\n"
+            "    length: 8\n"
+            "    signals:\n"
+            "      - name: Torque\n"
+            "        start_bit: 0\n"
+            "        length: 16\n"
+            "        signed: true\n"
+            "        scale: 0.1\n"
+            "        offset: 0\n"
+            "        indicators: none\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (directory / "codecs" / "extra.yaml").write_text(
+            "indicators: j1939\n"
+            "messages:\n"
+            "  - name: ExtraMsg\n"
+            "    pgn: 0xFF99\n"
+            "    length: 8\n"
+            "    signals:\n"
+            "      - name: Val\n"
+            "        start_bit: 0\n"
+            "        length: 8\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # Non-conflicting codec files referenced by the valid simulation networks[].codecs sample.
+        (directory / "codecs" / "j1939.yaml").write_text(
+            "indicators: j1939\n"
+            "messages:\n"
+            "  - name: NetJ1939Msg\n"
+            "    pgn: 0xFF81\n"
+            "    length: 8\n"
+            "    signals:\n"
+            "      - { name: S1, start_bit: 0, length: 8 }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (directory / "codecs" / "bus.dbc").write_text(
+            "VERSION \"\"\nBO_ 257 BusMsg: 8 ECU\n SG_ BusSig : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (directory / "codecs" / "raw.dbc").write_text(
+            "VERSION \"\"\nBO_ 258 RawMsg: 8 ECU\n SG_ RawSig : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (directory / "codecs" / "pgn.dbc").write_text(
+            "VERSION \"\"\nBO_ 2566865424 PgnMsg: 8 ECU\n SG_ PgnSig : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (directory / "codecs" / "auto.dbc").write_text(
+            "VERSION \"\"\nBO_ 259 AutoMsg: 8 ECU\n SG_ AutoSig : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -1368,7 +1664,7 @@ class SchemaFiles(unittest.TestCase):
         for path in config_pages:
             doc = path.relative_to(ROOT).as_posix()
             spans = code_spans(path)
-            words = {word for span in spans for word in re.findall(r"[A-Za-z_]+", span)}
+            words = {word for span in spans for word in re.findall(r"[A-Za-z0-9_]+", span)}
             for key in keys_of(mappings["top"]):
                 self.assertIn(key, spans, f"{doc} has no `{key}` (the table of the keys)")
             for key in keys_of(mappings["network"]):
@@ -1387,11 +1683,13 @@ class SchemaFiles(unittest.TestCase):
                 self.assertIn(key, words, f"{doc} does not name the key {key} of an entry of j1939_nodes")
             for key in keys_of(mappings["can external"]) | keys_of(mappings["ethernet external"]):
                 self.assertIn(key, words, f"{doc} does not name the key {key} of a network's external")
+            for key in keys_of(mappings["network codec"]):
+                self.assertIn(key, words, f"{doc} does not name the key {key} of an entry of networks[].codecs")
 
         for path in scenario_pages:
             doc = path.relative_to(ROOT).as_posix()
             spans = code_spans(path)
-            words = {word for span in spans for word in re.findall(r"[A-Za-z_]+", span)}
+            words = {word for span in spans for word in re.findall(r"[A-Za-z0-9_]+", span)}
             for where, mapping in scenario_mappings().items():
                 for key in keys_of(mapping):
                     if where in ("top", "step"):
@@ -1768,6 +2066,20 @@ class TimelineSchema(unittest.TestCase):
             ("steps.", "failed_line"),
             ("steps.", "name"),
             ("steps.", "expect_skipped"),
+            ("steps.", "can_evidence"),
+            ("steps.can_evidence.", "message"),
+            ("steps.can_evidence.", "can_id"),
+            ("steps.can_evidence.", "extended"),
+            ("steps.can_evidence.", "pgn"),
+            ("steps.can_evidence.", "sa"),
+            ("steps.can_evidence.", "da"),
+            ("steps.can_evidence.", "at_ms"),
+            ("steps.can_evidence.", "started_at_ms"),
+            ("steps.can_evidence.", "observable_at_ms"),
+            ("steps.can_evidence.", "ack_at_ms"),
+            ("steps.can_evidence.", "seq"),
+            ("steps.can_evidence.", "first_seq"),
+            ("steps.can_evidence.", "last_seq"),
             ("steps.", "call_stack"),
             ("steps.watch.conditions.compare.", "variable"),
             ("steps.failed.conditions.", "compared"),
@@ -1915,6 +2227,22 @@ class TimelineSchema(unittest.TestCase):
                 "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 1,
                 "oldest_ms": 10, "latest_ms": 10, "sha256": "a" * 63,
             }),
+            "can_evidence missing matched_count": lambda d: d["steps"][0].update(can_evidence={
+                "network": "J1939_CAN", "kind": "j1939", "signals": [],
+            }),
+            "can_evidence negative matched_count": lambda d: d["steps"][0].update(can_evidence={
+                "network": "J1939_CAN", "kind": "j1939", "matched_count": -1, "signals": [],
+            }),
+            "can_evidence zero seq": lambda d: d["steps"][0].update(can_evidence={
+                "network": "J1939_CAN", "kind": "raw", "seq": 0, "matched_count": 1, "signals": [],
+            }),
+            "can_evidence out-of-range sa": lambda d: d["steps"][0].update(can_evidence={
+                "network": "J1939_CAN", "kind": "j1939", "pgn": 0xEF00, "sa": 256, "matched_count": 1, "signals": [],
+            }),
+            "can_evidence signal missing matched": lambda d: d["steps"][0].update(can_evidence={
+                "network": "J1939_CAN", "kind": "j1939", "matched_count": 1,
+                "signals": [{"name": "Speed", "expected": "eq 1000", "actual": "1000 rpm", "state": "valid"}],
+            }),
         }
         for what, change in mistakes.items():
             self.assertNotEqual(changed(change), [], f"the schema passes a timeline with {what}")
@@ -2054,6 +2382,36 @@ class TimelineSchema(unittest.TestCase):
                 "dropped_frames": 0, "untimed_dropped": 0, "oldest_seq": 1, "latest_seq": 2,
                 "oldest_ms": 10.0, "latest_ms": 20.0, "bytes": 512, "sha256": "0123456789abcdef" * 4,
             }),
+            "step with J1939 can_evidence": lambda d: d["steps"][0].update(
+                kind="expect_can",
+                can_evidence={
+                    "network": "J1939_CAN", "kind": "j1939", "message": "SpeedResp",
+                    "pgn": 0xEF00, "sa": 0x10, "da": 0x20,
+                    "at_ms": 35.0, "started_at_ms": 20.0, "observable_at_ms": 40.0, "ack_at_ms": 40.0,
+                    "first_seq": 12, "last_seq": 15, "matched_count": 2,
+                    "signals": [
+                        {"name": "Speed", "expected": "near 3469 ± 5", "actual": "3469 rpm", "state": "valid", "matched": True},
+                    ],
+                },
+            ),
+            "step with Raw CAN can_evidence": lambda d: d["steps"][0].update(
+                kind="expect_can",
+                can_evidence={
+                    "network": "CAN1", "kind": "raw", "message": "RawStd11",
+                    "can_id": 0x123, "extended": False,
+                    "at_ms": 60.0, "observable_at_ms": 60.0, "seq": 99, "matched_count": 1,
+                    "signals": [
+                        {"name": "Counter", "expected": "eq 42", "actual": "7", "state": "valid", "matched": False},
+                    ],
+                },
+            ),
+            "step with unmatched timeout can_evidence": lambda d: d["steps"][0].update(
+                kind="expect_can",
+                can_evidence={
+                    "network": "J1939_CAN", "kind": "j1939", "pgn": 0xEF00,
+                    "matched_count": 0, "signals": [],
+                },
+            ),
         }
         for what, change in additions.items():
             self.assertEqual(changed(change), [], f"the schema refuses a timeline with {what}")
@@ -2719,6 +3077,7 @@ class SchemaAndLauncher(unittest.TestCase):
             "j1939 node": CONFIG_HEAD + P + "    j1939_nodes: [{ network: Body, zz_probe: 1 }]\n",
             "can external": CONFIG_HEAD.replace("can }", "can, external: { zz_probe: 1 } }") + P,
             "ethernet external": CONFIG_HEAD.replace("can }", "ethernet, external: { zz_probe: 1 } }") + P,
+            "network codec": CONFIG_HEAD.replace("can }", "can, codecs: [{ file: bus.yaml, zz_probe: 1 }] }") + P,
             "fault": CONFIG_HEAD + P + "faults: [{ network: Body, participant: Tool, direction: both, from_ms: 0, until_ms: 100, zz_probe: 1 }]\n",
         }
         mappings = simulation_mappings()
@@ -2734,6 +3093,7 @@ class SchemaAndLauncher(unittest.TestCase):
         probes = {
             "top": S + SET + "zz_probe: 1\n",
             "case": S + SET + "cases: { a: { zz_probe: 1 } }\n",
+            "codec": "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml, zz_probe: 1 }]\nsteps:\n" + SET,
             "step": S + SET + "    zz_probe: 1\n",
             "comparison": S + "  - expect: { Engine.engine.speed: { ge: 0, zz_probe: 1 } }\n",
             "variable reference": S + "  - expect: { Dashboard.dashboard.engine_speed: { variable: Engine.engine.speed, zz_probe: 1 } }\n",
@@ -2745,6 +3105,12 @@ class SchemaAndLauncher(unittest.TestCase):
             "input": "vehicle_sil_scenario: 1\ninputs: { Engine.engine.throttle: { dither: { triangle: { amplitude: 1, period_ms: 100 } }, "
                      "zz_probe: 1 } }\nsteps:\n" + SET,
             "dither": S + "  - dither: { Engine.engine.throttle: { triangle: { amplitude: 1, period_ms: 100 }, zz_probe: 1 } }\n",
+            "expect_can": S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first, zz_probe: 1 }\n",
+            "expect_can j1939": S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00, zz_probe: 1 }, match: first }\n",
+            "expect_can raw": S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, raw: { id: 0x123, zz_probe: 1 }, match: first }\n",
+            "expect_can signal": "vehicle_sil_scenario: 1\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
+                                 "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, "
+                                 "expect: { Speed: { ge: 0, zz_probe: 1 } } }\n",
             "fault": "vehicle_sil_scenario: 1\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 0, until_ms: 100, zz_probe: 1 }]\nsteps:\n" + SET,
         }
         mappings = scenario_mappings()

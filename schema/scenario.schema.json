@@ -75,6 +75,35 @@
         }
       ]
     },
+    "codecs": {
+      "type": "array",
+      "description": "Additional CAN/J1939 codec files (.yaml, .yml, .dbc, .json) loaded for specific CAN networks in this scenario, on top of any codecs declared on networks[] in simulation.yaml.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["network", "file"],
+        "description": "One CAN/J1939 codec file attached to a CAN network for this scenario.",
+        "properties": {
+          "network": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The simulation's CAN network name (a CAN network from networks in simulation.yaml)."
+          },
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!.*//)(?!.*/$)(?!(.*/)?\\.\\.(/|$))(?!(.*/)?\\.$)[^\\x00-\\x1f\\x7f]+$(?!\\n)",
+            "description": "Path to the codec file (.yaml, .yml, .dbc, .json), relative to the scenario file's directory with / between directories (no absolute paths or '..')."
+          },
+          "dbc_mode": {
+            "enum": ["auto", "raw", "j1939"],
+            "default": "auto",
+            "description": "How .dbc files are interpreted: auto (the default), raw (Raw CAN IDs), or j1939 (J1939 PGNs)."
+          }
+        }
+      },
+      "examples": [[{ "network": "J1939_CAN", "file": "codecs/j1939.yaml" }, { "network": "CAN1", "file": "codecs/bus.dbc", "dbc_mode": "raw" }]]
+    },
     "inputs": {
       "type": "object",
       "propertyNames": { "$ref": "#/definitions/variable_name" },
@@ -112,7 +141,7 @@
     "steps": {
       "type": "array",
       "minItems": 1,
-      "description": "What to do, in order. A step does one thing (set, ramp, wave, dither, wait_until or expect) at its time: at_ms, or after_ms from the end of the step before it (without either: after_ms: 0). A ramp or a wave may have an expect beside it, which must be true all through it.",
+      "description": "What to do, in order. A step does one thing (set, ramp, wave, dither, wait_until, expect, expect_can or template) at its time: at_ms, or after_ms from the end of the step before it (without either: after_ms: 0). A ramp or a wave may have an expect beside it, which must be true all through it.",
       "items": { "$ref": "#/definitions/step" }
     }
   },
@@ -130,6 +159,7 @@
         { "$ref": "#/definitions/step_dither" },
         { "$ref": "#/definitions/step_wait_until" },
         { "$ref": "#/definitions/step_expect" },
+        { "$ref": "#/definitions/step_expect_can" },
         { "$ref": "#/definitions/step_template" }
       ]
     },
@@ -608,6 +638,213 @@
           "description": "expect passes if the conditions stay true for this many milliseconds of virtual time."
         }
       }
+    },
+    "step_expect_can": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["expect_can", "within_ms"],
+      "properties": {
+        "name": { "$ref": "#/definitions/step_name" },
+        "at_ms": { "$ref": "#/definitions/at_ms" },
+        "after_ms": { "$ref": "#/definitions/after_ms" },
+        "expect_can": {
+          "$ref": "#/definitions/expect_can",
+          "description": "Watches a CAN network for a matching J1939 or Raw CAN message (and optional decoded signal expectations) within within_ms."
+        },
+        "within_ms": {
+          "$ref": "#/definitions/duration_ms",
+          "description": "How long expect_can waits at most for a matching CAN/J1939 message, in milliseconds of virtual time. The steps after it take after_ms, not at_ms."
+        }
+      }
+    },
+    "expect_can": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network", "match"],
+      "oneOf": [
+        { "required": ["j1939"] },
+        { "required": ["raw"] }
+      ],
+      "if": { "required": ["expect"] },
+      "then": {
+        "anyOf": [
+          { "properties": { "j1939": { "required": ["message"] } }, "required": ["j1939"] },
+          { "properties": { "raw": { "required": ["message"] } }, "required": ["raw"] }
+        ]
+      },
+      "description": "Target CAN/J1939 message selector, match policy, and optional decoded signal expectations.",
+      "properties": {
+        "network": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The CAN network name to watch (a CAN network declared in simulation.yaml). Supports ${name} parameter references."
+        },
+        "j1939": {
+          "$ref": "#/definitions/expect_can_j1939"
+        },
+        "raw": {
+          "$ref": "#/definitions/expect_can_raw"
+        },
+        "match": {
+          "description": "How matching messages within within_ms are evaluated: first (the first matching message decides pass or fail immediately) or any (pass as soon as any matching message satisfies expect within within_ms).",
+          "anyOf": [
+            { "enum": ["first", "any"] },
+            { "$ref": "#/definitions/parameter" }
+          ]
+        },
+        "expect": {
+          "$ref": "#/definitions/expect_can_signals"
+        }
+      },
+      "examples": [
+        {
+          "network": "J1939_CAN",
+          "j1939": { "message": "SpeedResp", "sa": 16, "da": 32 },
+          "match": "any",
+          "expect": { "Speed": { "near": 3469, "tolerance": 5 } }
+        },
+        {
+          "network": "CAN1",
+          "raw": { "message": "MotorStatus", "id": 291, "extended": false },
+          "match": "first",
+          "expect": { "Mode": "RUN" }
+        }
+      ]
+    },
+    "expect_can_j1939": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        { "required": ["message"] },
+        { "required": ["pgn"] }
+      ],
+      "description": "J1939 message target selector: specify at least one of message or pgn, and optional sa and da filters.",
+      "properties": {
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of a J1939 message defined in a codec attached to the network. Required when expect is present. Supports ${name} parameter references."
+        },
+        "pgn": {
+          "description": "J1939 Parameter Group Number (0 to 0x3FFFF, decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "anyOf": [
+            { "type": "integer", "minimum": 0, "maximum": 262143 },
+            { "$ref": "#/definitions/hexadecimal" },
+            { "$ref": "#/definitions/parameter" }
+          ]
+        },
+        "sa": {
+          "description": "Optional J1939 Source Address filter (0 to 0xFF, decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "anyOf": [
+            { "type": "integer", "minimum": 0, "maximum": 255 },
+            { "$ref": "#/definitions/hexadecimal" },
+            { "$ref": "#/definitions/parameter" }
+          ]
+        },
+        "da": {
+          "description": "Optional J1939 Destination Address filter (0 to 0xFF, decimal or 0x hexadecimal; PDU1 PGNs only). Supports ${name} parameter references.",
+          "anyOf": [
+            { "type": "integer", "minimum": 0, "maximum": 255 },
+            { "$ref": "#/definitions/hexadecimal" },
+            { "$ref": "#/definitions/parameter" }
+          ]
+        }
+      }
+    },
+    "expect_can_raw": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        { "required": ["message"] },
+        { "required": ["id"] }
+      ],
+      "not": {
+        "properties": {
+          "id": { "type": "integer", "minimum": 2048 },
+          "extended": { "const": false }
+        },
+        "required": ["id", "extended"]
+      },
+      "description": "Raw CAN frame target selector: specify at least one of message or id, and optional extended frame flag.",
+      "properties": {
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of a Raw CAN message defined in a codec attached to the network. Required when expect is present. Supports ${name} parameter references."
+        },
+        "id": {
+          "description": "Raw CAN identifier (0 to 0x7FF for 11-bit standard, 0 to 0x1FFFFFFF for 29-bit extended; decimal or 0x hexadecimal). Supports ${name} parameter references.",
+          "anyOf": [
+            { "type": "integer", "minimum": 0, "maximum": 536870911 },
+            { "$ref": "#/definitions/hexadecimal" },
+            { "$ref": "#/definitions/parameter" }
+          ]
+        },
+        "extended": {
+          "$ref": "#/definitions/flag",
+          "description": "Whether the CAN ID is a 29-bit extended ID (true) or an 11-bit standard ID (false). Supports ${name} parameter references."
+        }
+      }
+    },
+    "expect_can_signals": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": { "$ref": "#/definitions/expect_can_signal_condition" },
+      "description": "Signal expectations on the decoded codec message: each signal name mapped to an expected value, comparison operators, state, or special value."
+    },
+    "expect_can_signal_condition": {
+      "description": "What a decoded CAN/J1939 signal must be: a number or enumerator name (equal to it), comparison operators ({ ge: 1000, le: 2000 }), a decode state ({ state: not_available }), or a named special value ({ special: ... }).",
+      "anyOf": [
+        { "type": "number" },
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "eq": {
+              "anyOf": [{ "type": "number" }, { "type": "string", "minLength": 1 }],
+              "description": "Equal to this number or enumerator name."
+            },
+            "ne": {
+              "anyOf": [{ "type": "number" }, { "type": "string", "minLength": 1 }],
+              "description": "Not equal to this number or enumerator name."
+            },
+            "ge": { "$ref": "#/definitions/number", "description": "Greater than or equal to (numeric signals only)." },
+            "le": { "$ref": "#/definitions/number", "description": "Less than or equal to (numeric signals only)." },
+            "gt": { "$ref": "#/definitions/number", "description": "Greater than (numeric signals only)." },
+            "lt": { "$ref": "#/definitions/number", "description": "Less than (numeric signals only)." },
+            "near": { "$ref": "#/definitions/number", "description": "At most tolerance away from this number (numeric signals only). Requires tolerance." },
+            "tolerance": {
+              "description": "Maximum allowed absolute difference from near (>= 0). Goes with near.",
+              "anyOf": [
+                { "type": "number", "minimum": 0 },
+                { "$ref": "#/definitions/hexadecimal" },
+                { "$ref": "#/definitions/parameter" }
+              ]
+            },
+            "state": {
+              "description": "Expected decoded signal state (mutually exclusive with special and value comparisons): valid, not_available, error, out_of_range, undefined, or special.",
+              "anyOf": [
+                { "enum": ["valid", "not_available", "error", "out_of_range", "undefined", "special"] },
+                { "$ref": "#/definitions/parameter" }
+              ]
+            },
+            "special": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Expected named special value defined by the signal in the codec (mutually exclusive with state and value comparisons). Supports ${name} parameter references."
+            }
+          },
+          "allOf": [
+            { "if": { "required": ["near"] }, "then": { "required": ["tolerance"] } },
+            { "if": { "required": ["tolerance"] }, "then": { "required": ["near"] } },
+            { "if": { "required": ["state"] }, "then": { "maxProperties": 1 } },
+            { "if": { "required": ["special"] }, "then": { "maxProperties": 1 } }
+          ]
+        }
+      ]
     },
     "step_template": {
       "type": "object",

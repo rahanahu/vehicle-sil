@@ -673,3 +673,32 @@ if(TARGET vehicle_sil_launch_test_ecu)
                        PROPERTIES COST 12)
   set_tests_properties(launch_control.the_start_is_limited_before_and_after_the_hold_but_not_in_it PROPERTIES COST 15)
 endif()
+
+# End-to-end CAN/J1939 scenario assertion tests (real check_file, run_file, test_file + real SIL Kit + real Runner).
+if(TARGET vehicle_sil::simulation)
+  add_executable(vehicle_sil_can_assertions_test_ecu can_assertions_test_ecu.cpp)
+  target_link_libraries(vehicle_sil_can_assertions_test_ecu PRIVATE vehicle_sil::simulation)
+  vehicle_sil_target_defaults(vehicle_sil_can_assertions_test_ecu)
+  vehicle_sil_copy_runtime_dlls(vehicle_sil_can_assertions_test_ecu)
+
+  add_executable(vehicle_sil_launch_can_assertions_test test_run_can_assertions.cpp)
+  target_link_libraries(vehicle_sil_launch_can_assertions_test PRIVATE vehicle_sil::launch vehicle_sil::can_log_j1939)
+  vehicle_sil_target_defaults(vehicle_sil_launch_can_assertions_test)
+  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_can_assertions_test)
+  add_dependencies(vehicle_sil_launch_can_assertions_test vehicle_sil_can_assertions_test_ecu)
+
+  _vehicle_sil_scaled_ctest_timeout(_launch_can_assertions_timeout 300)
+  foreach(part IN ITEMS acceptance_ab_and_test_file
+                        burst_and_immediate_step
+                        record_can_parity_and_trace_seq
+                        raw_can_and_bus_sa_filtering
+                        tp_bam_aborted_deadline_and_consecutive
+                        determinism_dynamic_tp_and_live_cutoff)
+    add_test(NAME launch_can_assertions.${part}
+             COMMAND vehicle_sil_launch_can_assertions_test $<TARGET_FILE:vehicle_sil_can_assertions_test_ecu>
+                     ${CMAKE_CURRENT_BINARY_DIR}/can_assertions ${part})
+    set_tests_properties(launch_can_assertions.${part} PROPERTIES
+                         LABELS "integration;launch" TIMEOUT ${_launch_can_assertions_timeout})
+    _vehicle_sil_tell_ctest_timeout_factor(launch_can_assertions.${part})
+  endforeach()
+endif()

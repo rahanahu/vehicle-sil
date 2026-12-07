@@ -41,6 +41,8 @@ void ScenarioEngine::begin_failing_tail(SimTime at)
     motions_.clear();
     sent_.clear();
     watches_.clear();
+    can_watches_.clear();
+    can_observations_.clear();
     base_.reset();
 }
 
@@ -53,6 +55,8 @@ void ScenarioEngine::finish_failing_tail(SimTime to)
     disconnects_.resize(scenario_.participants.size());
     extra_samples_.clear();
     extra_samples_.resize(extra_participants_.size());
+    can_observations_.clear();
+    can_watches_.clear();
     left_.clear();
     extra_left_.clear();
     if (record_ != nullptr && !record_closed_)

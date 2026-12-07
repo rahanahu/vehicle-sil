@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,7 @@ using runner::CapturedCanFrame;
 struct CanTapOptions
 {
     bool live = false;
+    bool scenario = false;
     /// Optional binary chunked CAN ring buffer (single source of truth when non-null).
     std::shared_ptr<can_log::CanRingLog> ring_log{};
     bool accept_untimed = false;
@@ -50,10 +52,14 @@ struct CanTapOptions
 ///   the ring is full, the oldest slot is overwritten and counted in per-network queue_dropped.
 /// - untap() marks closed = true under state->mutex before close_connection(), so any late SIL Kit
 ///   callback on a detached closing thread returns safely without dangling references.
-/// - Ring log and live consumers have independent lifecycles:
+/// - Ring log, scenario, and live consumers have independent lifecycles:
 ///   - Ring log (`CanRingLog`): ring_begins() on the start window thread; optional scenario
 ///     boundary gating via flush_ring_before() / release_ring_gating() on the scenario thread;
 ///     ring_ends() at scenario completion or run teardown.
+///   - Scenario observation: scenario_begins() on the start window or dynamic-scenario start
+///     thread; take_scenario_before() on the scenario thread before ScenarioEngine::tick(p);
+///     scenario_ends() at scenario completion or run teardown (alongside ring_ends() for static
+///     scenarios so post-ring_ends() shutdown frames never bypass the C10 guard).
 ///   - Live: live_begins() on the start window thread; take_live() on the main thread
 ///     (RunWatch::watch(), continuing across after_scenario: pause handover); take_live_and_end() /
 ///     live_ends() on the main thread (RunWatch::settle()).
@@ -62,6 +68,8 @@ class RunCanRecorder
 public:
     static constexpr std::size_t kLiveRingCapacity = 4096;
     static constexpr std::size_t kDefaultLiveBatchFrames = 512;
+    static constexpr std::size_t kMaxTpHistoryFrames = 4096;
+    static constexpr std::int64_t kMaxTpWindowNs = 1'500'000'000LL; // 1500 ms (J1939 TP timeout + grace)
 
     using TapOptions = CanTapOptions;
 
@@ -115,10 +123,12 @@ public:
     [[nodiscard]] bool tapped() const noexcept { return tapped_; }
     [[nodiscard]] bool live_recording() const noexcept;
     [[nodiscard]] bool ring_recording() const noexcept;
+    [[nodiscard]] bool scenario_recording() const noexcept;
     [[nodiscard]] bool recording() const noexcept;
 
     /// Authoritative binary chunked CAN ring buffer passed to tap() (null if not attached).
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> ring_log() const noexcept { return ring_log_; }
+    [[nodiscard]] bool has_ring_log() const noexcept { return ring_log_ != nullptr; }
 
     /// Networks registered by tap(), indexed by CapturedCanFrame::net_idx.
     [[nodiscard]] const std::vector<std::string>& can_networks() const noexcept { return networks_; }
@@ -130,6 +140,10 @@ public:
     /// concurrent `at >= over_at_ms` frames cannot enter `CanRingLog` or trigger eviction before
     /// the scenario completes.
     void ring_begins(bool gated = false) noexcept;
+    /// Enables scenario boundary gating on an active `CanRingLog` (e.g. during a guarded dynamic
+    /// scenario), synchronizing `next_gated_seq` with committed frames so staged frames receive
+    /// exact canonical `CanRingLog` sequence numbers in deterministic arbitration order.
+    void enable_ring_gating() noexcept;
     /// Commits staged frames with `at < *before` (or all staged frames when `before` is empty)
     /// into `ring_log` (assigning canonical `seq` and forwarding to `live` if active).
     void flush_ring_before(std::optional<SimTime> before) noexcept;
@@ -138,6 +152,40 @@ public:
     void release_ring_gating(bool flush_staged) noexcept;
     /// Stops recording into `ring_log` and discards any uncommitted gated frames.
     void ring_ends() noexcept;
+
+    // --- Scenario observation consumer ---
+    /// Activates CAN frame observation for a static or dynamic scenario.
+    /// When `gated` is true (or `ring_begins(true)` is active), timed frames are staged and
+    /// drained deterministically via `take_scenario_before(p)` (stable-sorted by
+    /// `(at, net_idx, arbitration_key)` so equal CAN IDs preserve FIFO arrival order while
+    /// concurrent ECUs on the same bus follow canonical CAN arbitration order, with 1-based `seq`
+    /// matching `CanRingLog` when `ring_log` is attached). When `gated` is false on an ungated
+    /// `CanRingLog` (e.g. `serve --allow-scenarios --record-can`), frames carry their canonical
+    /// `CanRingLog` `seq` directly and are drained in the same `(at, net_idx, arbitration_key)`
+    /// order. Optional `from` filters frames to `at >= *from`.
+    void scenario_begins(bool gated, std::optional<SimTime> from = std::nullopt) noexcept;
+    /// Extracts timed frames with `at < cutoff` (and `>= *from` when set) in deterministic order
+    /// for delivery to `ScenarioEngine` before `tick(cutoff)`. In gated mode with `ring_log`
+    /// active, copies are deferred in `pending_commit` until `flush_ring_before()` or
+    /// `release_ring_gating()` commits them into `CanRingLog`.
+    [[nodiscard]] std::vector<CapturedCanFrame> take_scenario_before(SimTime cutoff);
+    /// Stops scenario observation and clears scenario-owned buffers. Must be called alongside
+    /// `ring_ends()` on static scenario teardown (or before/after `release_ring_gating()` on
+    /// `after_scenario: pause` handover, preserving `pending_commit` while `ring_gated` is active).
+    void scenario_ends() noexcept;
+
+    // --- Bounded J1939 TP history for dynamic scenarios (`allow_scenarios`) ---
+    /// Begins retaining bounded classic J1939 TP.CM / TP.DT frame history across the run so
+    /// dynamically started scenarios can seed `RunScenarioCanBridge` with pre-`origin` in-progress
+    /// transfers (works identically with `--record-can` ON and OFF).
+    void tp_history_begins() noexcept;
+    /// Stops retaining J1939 TP history and clears buffered history frames.
+    void tp_history_ends() noexcept;
+    /// Copies retained J1939 TP.CM / TP.DT frames with `(!from_inclusive || at >= *from_inclusive)
+    /// && at < to_exclusive` in deterministic `(at, net_idx, arbitration_key)` order without
+    /// consuming them.
+    [[nodiscard]] std::vector<CapturedCanFrame> copy_tp_history_in(std::optional<SimTime> from_inclusive,
+                                                                   SimTime to_exclusive) const;
 
     // --- Live consumer ---
     void live_begins() noexcept;
@@ -172,6 +220,14 @@ private:
         bool ring_active = false;
         bool ring_gated = false;
         std::vector<CapturedCanFrame> ring_staged{};
+        bool scenario_active = false;
+        bool scenario_gated = false;
+        std::optional<SimTime> scenario_from{};
+        std::uint64_t next_gated_seq = 1;
+        std::vector<CapturedCanFrame> pending_commit{};
+        std::vector<CapturedCanFrame> scenario_ungated{};
+        bool tp_history_active = false;
+        std::vector<std::deque<CapturedCanFrame>> tp_history{};
         bool accept_untimed = false;
     };
 
@@ -179,6 +235,8 @@ private:
     static void reset_ring(ConsumerRing& ring, bool active) noexcept;
     static void push_ring(ConsumerRing& ring, const CapturedCanFrame& frame) noexcept;
     static Taken drain_ring(ConsumerRing& ring, std::size_t max_frames, bool end_after);
+    static void commit_ring_frame_locked(State& state, CapturedCanFrame& frame) noexcept;
+    static void record_tp_history_locked(State& state, const CapturedCanFrame& frame) noexcept;
     static void on_frame(State& state, std::uint16_t net_idx,
                          const SilKit::Services::Can::CanFrameEvent& event) noexcept;
 

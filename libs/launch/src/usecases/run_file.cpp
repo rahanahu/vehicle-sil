@@ -405,6 +405,10 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     if (request.intent.allow_scenarios && !run_observers.prepare_dynamic_scenario)
     {
         const scenario::ScenarioCatalog catalog = scenario::scenario_catalog(report.check);
+        scenario::ScenarioContext can_base_context;
+        scenario::populate_scenario_can_context(
+            report.check, can_base_context,
+            files_in_directory(base, "the codec file", "the configuration file's directory"));
         std::vector<config::ParamValue> fallback_params = report.check.config->params;
         for (config::ParamValue param : request.intent.params)
         {
@@ -416,7 +420,10 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         const std::vector<std::string> variants = report.check.variants;
         const bool strict = request.intent.strict;
         run_observers.prepare_dynamic_scenario =
-            [base, catalog, fallback_params = std::move(fallback_params), checked_ptr, variant, variants, strict](
+            [base, catalog, can_networks = std::move(can_base_context.can_networks),
+             non_can_networks = std::move(can_base_context.non_can_networks),
+             network_codecs = std::move(can_base_context.network_codecs),
+             fallback_params = std::move(fallback_params), checked_ptr, variant, variants, strict](
                 const runner::DynamicScenarioRequest& req, std::int64_t step_ms,
                 std::optional<std::int64_t> current_sim_ms) -> runner::PreparedDynamicScenario {
             runner::PreparedDynamicScenario out;
@@ -457,6 +464,10 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             context.scenario_file = file_label;
             context.read_file = files_in_directory(files_dir);
             context.read_template = files_in_directory(files_dir, "the template file");
+            context.read_codec = files_in_directory(files_dir, "the codec file");
+            context.can_networks = can_networks;
+            context.non_can_networks = non_can_networks;
+            context.network_codecs = network_codecs;
             if (!req.scenario_case.empty())
             {
                 context.case_name = req.scenario_case;

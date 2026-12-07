@@ -93,6 +93,10 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
     {
         can_recorder_.ring_begins(/*gated=*/ctx_.scenario != nullptr);
     }
+    if (ctx_.plan.allow_scenarios && !cancelled() && !has_before_start_error && !ctx_.plan.can_networks.empty())
+    {
+        can_recorder_.tp_history_begins();
+    }
     if (ctx_.scenario != nullptr && !cancelled())
     {
         scenario_.begin(transport, cancelled);

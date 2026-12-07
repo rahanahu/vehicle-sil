@@ -33,6 +33,8 @@
 
 namespace vehicle_sil::runner::detail {
 
+class RunScenarioCanBridge;
+
 /// The scenario of a run. Every call but end() and over() is made only in a run with a scenario
 /// (RunContext::scenario is not null), or does nothing without one (start(), finish()).
 ///
@@ -184,6 +186,9 @@ private:
     std::optional<scenario::CanCutoff> can_cutoff_{};
     bool can_handover_ = false;
     bool can_preview_populated_ = false;
+    std::unique_ptr<RunScenarioCanBridge> can_bridge_; ///< touched as engine_ is (window/scenario/main)
+    std::optional<SimTime> dynamic_origin_{};          ///< active dynamic scenario origin (worker/main)
+    std::optional<SimTime> dynamic_tp_seeded_to_{};    ///< exclusive upper bound already seeded into can_bridge_
     std::unique_ptr<scenario::ScenarioEngine> engine_; ///< the window's thread, then the scenario's, then main
     /// begin() found these and made no engine (the scenario does not begin). Touched as engine_ is.
     std::vector<ScenarioNotObserved> not_observed_;

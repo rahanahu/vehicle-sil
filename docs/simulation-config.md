@@ -22,6 +22,7 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 | Aligning network names that differ between executables | [Matching network names](#matching-network-names-network_names) |
 | Putting 2 copies of one ECU on a network (other J1939 addresses and NAMEs) | [Matching J1939 addresses and NAMEs](#matching-j1939-addresses-and-names-j1939_nodes) |
 | Changing executables or values per variant | [Variants](#variants-variants---variant), [Scenario parameters](#scenario-parameters-params---param) |
+| Attaching CAN/J1939 codec definitions to a CAN network | [CAN and J1939 codec definitions (`networks[].codecs`)](#can-and-j1939-codec-definitions-networkscodecs) |
 | Arguments and exit codes | [Arguments and exit codes](#arguments-and-exit-codes) |
 
 ## What `check` and `run` start
@@ -99,6 +100,7 @@ Keys of each element of `networks` (list every network that the ECUs use):
 | `networks[].name` | Yes | Name of the network (the name passed to the ECU's `j1939()`, `can()`, `lin_master()`, `lin_slave()` or `ethernet()`; if an executable calls it by another name, write that in the participant's `network_names`) |
 | `networks[].kind` | Yes | One of `can`, `lin` and `ethernet` |
 | `networks[].external` | | How the network behaves when it is connected outside to a real bus (`can`: `bitrate`; `ethernet`: `ethertypes`, `all_frames`). See [Connecting a network outside](#connecting-a-network-outside-external---connect) |
+| `networks[].codecs` | | CAN/J1939 signal codec files attached to this CAN network (`kind: can` only): a list of path strings or `{ file, dbc_mode }` mappings (`dbc_mode`: `auto`, `raw`, or `j1939`). See [CAN and J1939 codec definitions](#can-and-j1939-codec-definitions-networkscodecs) |
 
 Keys of each element of `participants`:
 
@@ -913,6 +915,33 @@ faults:
 - **Per-run automatic management**: Whenever a run has one or more fault rules (from `simulation.yaml`, a scenario file, or a run request), the launcher automatically starts and stops `vehicle_sil_can_bus_simulator` for that run as a coordinated participant with a generated per-run simulator configuration. Runs with no fault rules do not start `vehicle_sil_can_bus_simulator`.
 - **Automatic `time_step_ms` preserved**: Do not add `vehicle_sil_can_bus_simulator` manually to `participants` with `describe: false`. Because the launcher manages it per run outside `participants`, automatic step resolution (`plan_time_step()`) keeps full visibility of the described ECUs instead of degrading to a 1 ms fallback or suppressing coarse-step warnings.
 - **Validation and runtime details**: Fault rules are checked by `vehicle_sil_launch check` (see [simulation-check.md](simulation-check.md#finding-codes)). For runtime semantics, TX confirmation/buffer behavior, and simulator constraints, see [simulation-run.md](simulation-run.md).
+
+### CAN and J1939 codec definitions (`networks[].codecs`)
+
+`networks[].codecs` attaches one or more CAN/J1939 signal codec files (`.yaml`, `.yml`, `.json`, or `.dbc`) to a CAN network so every scenario run against this configuration can use `expect_can` without repeating the codec paths in each scenario file (see "CAN and J1939 assertions (`codecs`, `expect_can`)" in [scenario.md](scenario.md#can-and-j1939-assertions-codecs-expect_can)).
+
+```yaml
+networks:
+  - name: J1939_CAN
+    kind: can
+    codecs:
+      - codecs/j1939.yaml
+      - { file: codecs/vehicle.dbc, dbc_mode: auto }
+```
+
+Each item in `codecs` is either a path string shorthand (equivalent to `{ file: <path>, dbc_mode: auto }`) or a mapping with these keys:
+
+| Key | Required | Value | If omitted |
+|---|---|---|---|
+| `file` | Yes | UTF-8 single-line path to a `.yaml`, `.yml`, `.json`, or `.dbc` codec file, relative to the directory of the configuration file | |
+| `dbc_mode` | | How `.dbc` files are classified: `auto` (infer J1939 vs. raw CAN from DBC metadata), `raw` (treat all messages as raw CAN IDs), or `j1939` (treat extended IDs as J1939 PGNs). Ignored for non-DBC files | `auto` |
+
+Other rules:
+
+- `codecs` is allowed only on CAN networks (`kind: can`); setting it on an `ethernet` or `lin` network is a `value` error.
+- An empty list (`codecs: []`) is valid and attaches no codecs.
+- Codec files listed here are loaded when checking or running a scenario and combined with any top-level `codecs:` entries declared in the scenario file. Conflicting message definitions on the same network fail `check --scenario` with `scenario-codec-conflict`.
+- A variant (`variants`) cannot change `networks[].codecs`, as with every key of `networks`.
 
 ## Arguments and exit codes
 

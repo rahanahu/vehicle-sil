@@ -359,7 +359,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "\"set\", \"ramp\", \"wave\", \"expect\" or \"wait_until\"."
+            "description": "\"set\", \"ramp\", \"wave\", \"dither\", \"expect\", \"expect_can\" or \"wait_until\"."
           },
           "name": {
             "type": [
@@ -414,6 +414,134 @@
           "expect_skipped": {
             "type": "string",
             "description": "A ramp or a wave whose expect is not checked in this configuration: why."
+          },
+          "can_evidence": {
+            "type": "object",
+            "description": "Structured CAN/J1939 assertion evidence for an expect_can step (omitted on other step kinds).",
+            "required": [
+              "network",
+              "kind",
+              "matched_count",
+              "signals"
+            ],
+            "properties": {
+              "network": {
+                "type": "string",
+                "description": "The CAN network observed by the expect_can step."
+              },
+              "kind": {
+                "type": "string",
+                "description": "\"raw\" or \"j1939\"."
+              },
+              "message": {
+                "type": "string",
+                "description": "Matched codec message name when the step selected a codec message (omitted otherwise)."
+              },
+              "can_id": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 536870911,
+                "description": "Raw CAN identifier (kind \"raw\" only; omitted when unknown or on j1939)."
+              },
+              "extended": {
+                "type": "boolean",
+                "description": "Whether the Raw CAN identifier is 29-bit extended (kind \"raw\" only; omitted when unknown or on j1939)."
+              },
+              "pgn": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 262143,
+                "description": "J1939 Parameter Group Number (kind \"j1939\" only; omitted when unknown or on raw)."
+              },
+              "sa": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255,
+                "description": "J1939 Source Address (kind \"j1939\" only; omitted when unknown or on raw)."
+              },
+              "da": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255,
+                "description": "J1939 Destination Address for PDU1 messages (kind \"j1939\" only; omitted for PDU2, when unknown, or on raw)."
+              },
+              "at_ms": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Virtual time in milliseconds of the deciding CAN frame or J1939 message completion (omitted when no matching message arrived)."
+              },
+              "started_at_ms": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Virtual time in milliseconds when a multi-frame J1939 transport transfer began (omitted when identical to at_ms or not applicable)."
+              },
+              "observable_at_ms": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Virtual time in milliseconds at which the message became observable to the assertion (omitted when no matching message arrived)."
+              },
+              "ack_at_ms": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Virtual time in milliseconds of the J1939 RTS/CTS EndOfMsgACK frame (omitted for single-frame, BAM, raw, or unmatched assertions)."
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based .canlog frame sequence number of the matched Raw CAN frame when --record-can is active (kind \"raw\" only; omitted otherwise)."
+              },
+              "first_seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based .canlog frame sequence number of the first frame of the matched J1939 message when --record-can is active (kind \"j1939\" only; omitted otherwise)."
+              },
+              "last_seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based .canlog frame sequence number of the last frame of the matched message when --record-can is active (omitted otherwise)."
+              },
+              "matched_count": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of target-matching CAN/J1939 messages evaluated before the step decided (0 when none arrived before the deadline)."
+              },
+              "signals": {
+                "type": "array",
+                "description": "Per-signal decoded expectations and actual values evaluated on the deciding message (empty for existence-only assertions or when no matching message arrived).",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "expected",
+                    "actual",
+                    "state",
+                    "matched"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "Codec signal name."
+                    },
+                    "expected": {
+                      "type": "string",
+                      "description": "Human-readable description of the expected value, comparison, state, or special value."
+                    },
+                    "actual": {
+                      "type": "string",
+                      "description": "Human-readable decoded actual value (with unit or enumerator/special label when present)."
+                    },
+                    "state": {
+                      "type": "string",
+                      "description": "Decoded signal state (\"valid\", \"not_available\", \"error\", \"out_of_range\", \"undefined\", \"special\", or decode status)."
+                    },
+                    "matched": {
+                      "type": "boolean",
+                      "description": "Whether this signal satisfied its expectation."
+                    }
+                  }
+                }
+              }
+            }
           },
           "call_stack": {
             "type": "array",

@@ -282,6 +282,10 @@ ParsedDeclaration DeclarationReader::read_header()
             out.cases_node = child;
             out.has_cases = true;
         }
+        else if (key == "codecs")
+        {
+            out.codecs_node = child;
+        }
         else if (key == "vehicle_sil_scenario_template")
         {
             hasTemplateVersion = true;

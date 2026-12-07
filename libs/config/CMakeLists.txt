@@ -36,6 +36,8 @@ add_library(vehicle_sil_config STATIC
 add_library(vehicle_sil::config ALIAS vehicle_sil_config)
 target_include_directories(vehicle_sil_config PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(vehicle_sil_config PUBLIC vehicle_sil::ecu)
+# CAN/J1939 codec DbcMode for networks[].codecs (pure C++20; no SIL Kit).
+target_link_libraries(vehicle_sil_config PUBLIC vehicle_sil::can_codec)
 # The simulation time and the loopback test of a registry URI (registry_uri.hpp); no SIL Kit.
 target_link_libraries(vehicle_sil_config PUBLIC vehicle_sil::sim_base)
 # The public headers include control's (variable_map.hpp, wire.hpp); no SIL Kit.

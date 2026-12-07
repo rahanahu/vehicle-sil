@@ -82,6 +82,59 @@ struct StepFailure
     std::vector<StepFailedWrite> writes{};
 };
 
+/// One observed raw CAN frame or reconstructed J1939 message delivered to ScenarioEngine.
+struct CanObservation
+{
+    std::string network{};
+    can_codec::MatchKind kind = can_codec::MatchKind::Raw;
+    SimTime started_at{};          ///< TP: announcement time; single-frame/raw: frame time
+    SimTime at{};                  ///< Trace representative time: single-frame/raw time, or TP last DT time
+    SimTime observable_at{};       ///< When observation becomes complete: ack_at for RTS/CTS, else at
+    std::optional<SimTime> ack_at{};
+    std::optional<std::uint64_t> seq{};      ///< 1-based seq (Raw) or first_seq (J1939), only when --record-can is ON
+    std::optional<std::uint64_t> last_seq{}; ///< optional last_seq for multi-frame TP
+    std::uint32_t can_id = 0;
+    bool extended = false;
+    bool rtr = false;
+    bool fd = false;
+    std::uint32_t pgn = 0;
+    std::uint8_t sa = 0;
+    std::optional<std::uint8_t> da{};
+    std::vector<std::uint8_t> payload{};
+    can_codec::TransferStatus transfer_status = can_codec::TransferStatus::Complete;
+};
+
+/// Per-signal evaluation evidence recorded for an `expect_can` step (pass or fail).
+struct CanSignalEvidence
+{
+    std::string name{};
+    std::string expected{};
+    std::string actual{};
+    std::string state{};
+    bool matched = false;
+};
+
+/// Structured CAN/J1939 assertion evidence recorded on `ScenarioStepRun` (for both pass and fail).
+struct CanEvidence
+{
+    std::string network{};
+    can_codec::MatchKind kind = can_codec::MatchKind::J1939;
+    std::string message{};
+    std::optional<std::uint32_t> can_id{};
+    std::optional<bool> extended{};
+    std::optional<std::uint32_t> pgn{};
+    std::optional<std::uint8_t> sa{};
+    std::optional<std::uint8_t> da{};
+    std::optional<SimTime> at{};
+    std::optional<SimTime> started_at{}; ///< set when TP / differs from `at`
+    std::optional<SimTime> observable_at{};
+    std::optional<SimTime> ack_at{};
+    std::optional<std::uint64_t> seq{};      ///< Raw `seq` or J1939 `first_seq` (only when --record-can ON)
+    std::optional<std::uint64_t> last_seq{}; ///< J1939 TP `last_seq` (when present)
+    std::uint64_t matched_count = 0;
+    std::vector<CanSignalEvidence> signals{};
+};
+
 /// What became of one step.
 struct ScenarioStepRun
 {
@@ -115,6 +168,8 @@ struct ScenarioStepRun
     std::size_t failed_line = 0; ///< 1-based line of the specific failing clause/write if different from `line`
     /// Failed: self-contained structured failure detail, populated even without --timeline.
     std::optional<StepFailure> failure{};
+    /// ExpectCan: structured CAN/J1939 evaluation evidence (populated for both Passed and Failed steps).
+    std::optional<CanEvidence> can_evidence{};
 };
 
 enum class ScenarioStatus
@@ -400,6 +455,9 @@ public:
     /// Queues a sample for an extra-only participant (index in extra_participants()). Recorded
     /// only into TimelineRecord; never participates in scenario condition evaluation or verdicts.
     void extra_sample(std::size_t extra_participant, std::shared_ptr<const control::Snapshot> sample);
+    /// Queues one observed raw CAN frame or reconstructed J1939 message for deterministic
+    /// `expect_can` evaluation during `observe()` (never coalesced by timestamp).
+    void can_observation(CanObservation obs);
     bool tick(SimTime p);
     void stopped_at(SimTime p);
     void cut_short();
@@ -439,6 +497,23 @@ private:
         bool hold = false;              ///< until: true all the time (else: true at some time)
         bool beside = false;            ///< the expect beside a ramp or a wave: only samples from `from` count
         bool opened = false;
+    };
+    struct CanWatch
+    {
+        std::size_t step = 0;
+        SimTime from{};
+        SimTime until{};
+        bool opened = false;
+        bool decided = false;
+        std::uint64_t matched_count = 0;
+        std::optional<CanEvidence> last_mismatch{};
+        std::string last_mismatch_reason{};
+        SimTime last_mismatch_at{};
+    };
+    struct QueuedCanObservation
+    {
+        std::uint64_t arrival_seq = 0;
+        CanObservation obs{};
     };
     struct Write
     {
@@ -521,6 +596,8 @@ private:
     void record_tail_sample(std::size_t participant, bool extra_only, const control::Snapshot& sample, SimTime max_inclusive);
     void evaluate(Watch& watch, SimTime t);
     void close(Watch& watch, SimTime t);
+    void evaluate_can_observation(CanWatch& watch, const CanObservation& obs);
+    void close_can_watch(CanWatch& watch, SimTime until);
     void started(std::size_t step);
     void pass(std::size_t step, SimTime at, SimTime end);
     void fail(std::size_t step, SimTime at, std::string code, std::string message, TimelineFailure failure = {},
@@ -593,6 +670,9 @@ private:
     std::size_t next_ = 0;           ///< the next step to issue
     std::optional<SimTime> base_{SimTime{}}; ///< the end of the step before it; empty while that step waits
     std::deque<Watch> watches_;      ///< in step order
+    std::deque<CanWatch> can_watches_; ///< active `expect_can` watches in step order
+    std::deque<QueuedCanObservation> can_observations_; ///< queued CAN/J1939 observations in exact arrival order
+    std::uint64_t next_can_arrival_ = 0;
     std::deque<Write> to_send_;      ///< sets, by step
     std::deque<Write> sent_;         ///< in the order sent
     std::deque<Motion> motions_;

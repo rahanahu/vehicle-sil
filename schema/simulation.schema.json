@@ -42,6 +42,10 @@
             "type": "object",
             "description": "How the network behaves when it is connected outside (to a real bus): used only when it is connected. It holds what is the same on every PC; where the network is connected is not written in the file. A can network takes bitrate, an ethernet network ethertypes or all_frames; a lin network cannot be connected outside.",
             "examples": [{ "bitrate": 250000 }, { "ethertypes": [34997] }]
+          },
+          "codecs": {
+            "$ref": "#/definitions/network_codecs",
+            "description": "CAN/J1939 codec files (.yaml, .yml, .dbc, .json) attached to this CAN network (kind: can only), used by scenario expect_can assertions. Each item is a file path string or { file, dbc_mode }."
           }
         },
         "allOf": [
@@ -56,6 +60,10 @@
           {
             "if": { "properties": { "kind": { "const": "lin" } }, "required": ["kind"] },
             "then": { "not": { "required": ["external"] } }
+          },
+          {
+            "if": { "properties": { "kind": { "not": { "const": "can" } } }, "required": ["kind"] },
+            "then": { "not": { "required": ["codecs"] } }
           }
         ]
       }
@@ -391,6 +399,40 @@
           "description": "Parameters laid over the common params, name by name."
         }
       }
+    },
+    "network_codec_path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!.*//)(?!.*/$)(?!(.*/)?\\.\\.(/|$))(?!(.*/)?\\.$)[^\\x00-\\x1f\\x7f]+$(?!\\n)",
+      "description": "Path to a CAN/J1939 codec file (.yaml, .yml, .dbc, .json), relative to this configuration file's directory with / between directories (no absolute paths or '..')."
+    },
+    "network_codec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "description": "One CAN/J1939 codec file attached to a CAN network, with an optional DBC interpretation mode.",
+      "properties": {
+        "file": {
+          "$ref": "#/definitions/network_codec_path",
+          "description": "Path to a CAN/J1939 codec file (.yaml, .yml, .dbc, .json), relative to this configuration file's directory."
+        },
+        "dbc_mode": {
+          "enum": ["auto", "raw", "j1939"],
+          "default": "auto",
+          "description": "How .dbc files are interpreted: auto (the default), raw (Raw CAN IDs), or j1939 (J1939 PGNs)."
+        }
+      }
+    },
+    "network_codecs": {
+      "type": "array",
+      "description": "CAN/J1939 codec files (.yaml, .yml, .dbc, .json) attached to a CAN network (kind: can only). Each item is either a file path string or a { file, dbc_mode } mapping.",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/definitions/network_codec_path" },
+          { "$ref": "#/definitions/network_codec" }
+        ]
+      },
+      "examples": [["codecs/j1939.yaml", { "file": "codecs/bus.dbc", "dbc_mode": "j1939" }]]
     },
     "can_fault": {
       "type": "object",

@@ -597,7 +597,7 @@ bool ScenarioEngine::tick(SimTime p)
         settle_at(p);
     }
     if (phase_ == Phase::Running && end_ms_ && p >= *end_ms_ && done_ == run_.steps.size() && sent_.empty() && to_send_.empty() &&
-        watches_.empty() && base_.has_value() && next_ == scenario_.steps.size() &&
+        watches_.empty() && can_watches_.empty() && base_.has_value() && next_ == scenario_.steps.size() &&
         std::all_of(motions_.begin(), motions_.end(), [](const Motion& m) { return m.done; }))
     {
         finish(ScenarioStatus::Passed);
@@ -660,7 +660,7 @@ void ScenarioEngine::stopped_at(SimTime p)
     if (phase_ == Phase::Running)
     {
         if (done_ == run_.steps.size() && (!end_ms_ || p >= *end_ms_) && sent_.empty() && to_send_.empty() &&
-            watches_.empty() && base_.has_value() && next_ == scenario_.steps.size() &&
+            watches_.empty() && can_watches_.empty() && base_.has_value() && next_ == scenario_.steps.size() &&
             std::all_of(motions_.begin(), motions_.end(), [](const Motion& m) { return m.done; }))
         {
             finish(ScenarioStatus::Passed);
@@ -707,6 +707,7 @@ void ScenarioEngine::superseded()
             step.code.clear();
             step.message.clear();
             step.failure.reset();
+            step.can_evidence.reset();
         }
     }
     run_.over_at.reset();

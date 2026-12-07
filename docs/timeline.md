@@ -8,6 +8,7 @@ This reference describes `--timeline <file>`, `--record`, `--record-events`, `--
 |---|---|
 | Viewing a timeline file in a browser | [Viewing a timeline file](#viewing-a-timeline-file) |
 | Top-level keys, `watch`, and `failed` | [File format](#file-format) |
+| CAN/J1939 assertion evidence (`steps[].can_evidence`) | [CAN and J1939 assertion evidence (`steps[].can_evidence`)](#can-and-j1939-assertion-evidence-stepscan_evidence) |
 | `series[]`, `columns`, and `not_applied_from` | [Value series (`series[]`)](#value-series-series) |
 | `lines[]` and `dither` lines | [Input lines (`lines[]`)](#input-lines-lines) |
 | `recorded_to_ms` and time-step determinism | [End of the record (`recorded_to_ms`)](#end-of-the-record-recorded_to_ms) |
@@ -71,7 +72,7 @@ All times are virtual time in ms, and can be fractional. A variable is always re
 | `scenario` | `file`, `name`, optional `case`, `status`, `over_at_ms`, `end_ms` (as in `run --json`), optional `failed_at_ms` (emitted when `status` is `"failed"` and a virtual failure timestamp exists, including post-steps dither write failures), and optional scenario-level failure metadata (`code`, `message`, `failed_file`, `failed_line`, `failed_name`, `failed_call_stack`, emitted when `status` is `"failed"` and no step has `status: "failed"`); `null` for a manual run (`--record`, `--record-events` or `--record-can` without `--scenario`) |
 | `recorded_to_ms` | Always emitted at the top level (for both scenario runs and manual runs): the right edge of the recorded timeline in virtual time, or `null` if nothing was recorded (see "End of the record" below) |
 | `variables[]` | The variables that the scenario uses (in order of first use), followed by any extra variables requested with `--record` / `"record"`: `name`, `participant`, `type`, `causality`, `unit`, `min`, `max`, `items` (enum), `ecu_step_ms` (the step size of that ECU), `written` (the scenario writes it), `watched` (a condition reads it), and optional `recorded` (`true` when requested via `--record` / `"record"`, omitted otherwise) |
-| `steps[]` | The steps: the keys of `scenario.steps[]` of `run --json` (including optional `file`, `name`, `call_stack`), plus `lines`, `watch` and `failed` |
+| `steps[]` | The steps: the keys of `scenario.steps[]` of `run --json` (including optional `file`, `name`, `can_evidence`, `call_stack`), plus `lines`, `watch` and `failed` |
 | `series[]` | The value series (see below) |
 | `lines[]` | The line of each input: the values and motions that steps placed (see "Input lines" below) |
 | `events[]` | Optional (emitted only when `--record-events` / `"record_events"` is enabled; omitted completely otherwise): virtual-timestamped structured ECU events (`at_ms`, `participant`, `level`, `text`; see "Virtual-time ECU events" below) |
@@ -83,7 +84,7 @@ All times are virtual time in ms, and can be fractional. A variable is always re
 
 A reader ignores keys it does not know. For a value it does not know (`source` and `encoding` of a series, `mode` of `watch`, `op` of a condition, `kind` of a step, `kind` and `base_source` of a line, `type` of `shape`), it leaves that part undrawn and shows the name and `text`. Keys and values can be added without raising the format version. A step's `status` is not one of them: see [Values that carry the result](scenario.md#values-that-carry-the-result).
 
-Every key in this section is in every file. A key that does not apply has the value `null`. The exceptions are optional provenance/conditional keys: top-level `events` and `limits.events_per_participant` / `limits.events_total` / `limits.events_dropped` (only when `--record-events` / `"record_events"` is enabled), top-level `can_frames` (plus optional `rtr` / `fd` on frame items), top-level `can_log`, and `limits.can_frames_per_network` / `limits.can_frames_total` / `limits.can_dropped` (only when `--record-can` / `"record_can"` is enabled), top-level `faults` (plus optional `controller` and `requested_end_ms` on fault items, only when the run declared at least one fault rule or toggled a per-bus ECU gate `false`), `recorded` on a variable, `expect_skipped`, `file`, `name` and `call_stack` on a step, `variable` on `watch.conditions[].compare[]`, `compared` on `failed.conditions[]`, `file` on a line, and `case`, `failed_at_ms`, `code`, `message`, `failed_file`, `failed_line`, `failed_name` and `failed_call_stack` on `scenario`, which are emitted only when applicable.
+Every key in this section is in every file. A key that does not apply has the value `null`. The exceptions are optional provenance/conditional keys: top-level `events` and `limits.events_per_participant` / `limits.events_total` / `limits.events_dropped` (only when `--record-events` / `"record_events"` is enabled), top-level `can_frames` (plus optional `rtr` / `fd` on frame items), top-level `can_log`, and `limits.can_frames_per_network` / `limits.can_frames_total` / `limits.can_dropped` (only when `--record-can` / `"record_can"` is enabled), top-level `faults` (plus optional `controller` and `requested_end_ms` on fault items, only when the run declared at least one fault rule or toggled a per-bus ECU gate `false`), `recorded` on a variable, `expect_skipped`, `can_evidence` (plus its conditional target, timing, and sequence keys), `file`, `name` and `call_stack` on a step, `variable` on `watch.conditions[].compare[]`, `compared` on `failed.conditions[]`, `file` on a line, and `case`, `failed_at_ms`, `code`, `message`, `failed_file`, `failed_line`, `failed_name` and `failed_call_stack` on `scenario`, which are emitted only when applicable.
 
 The `lines` of a step is an array of the positions (from 0) in the top-level `lines[]` of the lines that the step placed. It is empty for a step that writes nothing, a step whose time is after `recorded_to_ms`, and a step that sent no write.
 
@@ -93,7 +94,7 @@ The `watch` of a step is the condition that the step checks (`null` for a step w
 |---|---|---|---|
 | `at` | `expect` at one point in time | The value at `from_ms` | `null` |
 | `always` | `expect` with `hold_for_ms` | The value at `from_ms` and every sample up to `to_ms` | The step's time + `hold_for_ms` |
-| `once` | `expect` with `within_ms`, `wait_until` | The value at `from_ms` and the samples after it. The time at which the condition held is the step's `at_ms` | The wait limit |
+| `once` | `expect` with `within_ms`, `wait_until`, `expect_can` | The value at `from_ms` and the samples after it (or CAN/J1939 messages observable in `[from_ms, to_ms]` for `expect_can`, where `watch.conditions` is empty and decoded expectations live in `can_evidence`). The time at which the condition held is the step's `at_ms` | The wait limit |
 | `during` | `expect` beside `ramp` and `wave` | Only the samples with times from `from_ms` to `to_ms` | The ECU step in which the final value enters the ECU (it can be after the step's `end_ms`; see "Checking values during a ramp or wave" in [scenario.md](scenario.md#checking-values-during-a-ramp-or-wave)) |
 
 - `watch.conditions[]` has one entry per variable: `variable` and `compare[]` (`op` is `eq`, `ne`, `ge`, `le`, `gt`, `lt` or `near`; `value`, or `value: null` with `"variable": "<participant>.<name>"` when comparing two variables; `tolerance` for `near`, `null` for the other ops).
@@ -161,6 +162,56 @@ For a step that failed on a write, `writes[]` holds every write that the scenari
 - `point` is the index (from 0) in the `points` of that variable's `written` series; that point is this write. It is `null` if nothing was sent. A point whose `applied` is `false` or `null` is at or after the `not_applied_from` of its series.
 - `write` is the index (from 0) in `writes[]` of the write that caused the failure: the write that the ECU or its Agent pointed at when it refused (by its position among that participant's writes, not by its name), or the only write for the participant that refused. It is `null` if no single write is known to be the cause (a participant refused several writes together without pointing at one, or no result came), and in a step that did not fail on a write.
 - If the step failed before it sent anything (the variable cannot be written, or a `ramp` or `wave` had no start value), `writes[]` holds that one write with `point: null` and `applied: false`. Its `value` is `null` if the value was never computed.
+
+### CAN and J1939 assertion evidence (`steps[].can_evidence`)
+
+On a decided `expect_can` step (both `passed` and `failed`; omitted on all other step kinds and on `not_run`/`unfinished`/`skipped` steps), `steps[].can_evidence` records the CAN or J1939 message observation and per-signal decode results that decided the step. The same object is emitted in `run --json` (`scenario.steps[].can_evidence`) and in `--timeline` (`steps[].can_evidence`).
+
+```json
+"can_evidence": {
+  "network": "J1939_CAN",
+  "kind": "j1939",
+  "message": "EEC1",
+  "pgn": 61444,
+  "sa": 0,
+  "at_ms": 260,
+  "observable_at_ms": 260,
+  "first_seq": 42,
+  "last_seq": 42,
+  "matched_count": 3,
+  "signals": [
+    {
+      "name": "EngineSpeed",
+      "expected": "near 1800 ± 50",
+      "actual": "1800 rpm",
+      "state": "valid",
+      "matched": true
+    }
+  ]
+}
+```
+
+| Key | Present | Value |
+|---|---|---|
+| `network` | Always | The CAN network observed by the `expect_can` step |
+| `kind` | Always | `"j1939"` or `"raw"` |
+| `message` | When a codec message was named | Matched/target codec message name (omitted for header-only assertions) |
+| `can_id`, `extended` | `kind: "raw"` when known | Raw CAN arbitration ID (`0..536870911`) and 29-bit extended flag (`true`/`false`); omitted on `j1939` |
+| `pgn`, `sa`, `da` | `kind: "j1939"` when known | J1939 PGN (`0..262143`), Source Address (`0..255`), and Destination Address (`0..255`, PDU1 only; omitted for PDU2 or on `raw`) |
+| `at_ms` | When a target message arrived | Virtual time (ms) of the deciding CAN frame or J1939 message completion |
+| `started_at_ms` | Multi-frame J1939 TP only | Virtual time (ms) when the transport transfer began (`TP.CM` announcement); omitted when identical to `at_ms` |
+| `observable_at_ms` | When a target message arrived | Virtual time (ms) when the message became observable to the assertion (`ack_at_ms` for RTS/CTS, otherwise `at_ms`) |
+| `ack_at_ms` | J1939 RTS/CTS only | Virtual time (ms) of the `TP.CM_EndOfMsgACK` frame; omitted for single-frame, BAM, raw, or unmatched steps |
+| `seq` | `kind: "raw"` with `--record-can` | 1-based `.canlog` frame sequence number of the matched raw CAN frame (omitted when `--record-can` is off or no target matched) |
+| `first_seq` | `kind: "j1939"` with `--record-can` | 1-based `.canlog` frame sequence number of the first frame of the matched J1939 message (omitted when `--record-can` is off or no target matched) |
+| `last_seq` | With `--record-can` | 1-based `.canlog` frame sequence number of the last frame of the matched message (equals `seq` / `first_seq` for single frames) |
+| `matched_count` | Always | Number of target-matching messages evaluated before the step decided (`0` when none arrived within `within_ms`) |
+| `signals[]` | Always | Per-signal results on the deciding message (`name`, `expected`, `actual`, `state`, `matched`); empty for header-only assertions or when `matched_count` is `0` |
+
+- **Linking to `.canlog`, CLI, and GUI `/can` Trace:** Verdicts, timestamps, `matched_count`, and `signals[]` are identical whether `--record-can` is on or off. When `--record-can` is enabled, `seq` (raw) or `first_seq` (J1939) points directly to the deciding row in the sibling `.canlog` file:
+  - Offline CLI (J1939): pass `first_seq` to `python3 -S -m vehicle_sil_control timeline j1939 <file> --detail <first_seq>` to inspect the full reconstructed payload and constituent raw frames (or `--network <net> --from-ms <at_ms> --to-ms <at_ms>` to inspect surrounding traffic).
+  - Offline CLI (Raw CAN): pass `seq - 1` to `python3 -S -m vehicle_sil_control timeline can <file> --after-seq <seq-1> --limit 1` to retrieve the exact raw frame.
+  - Browser GUI (`/can`): open the run or timeline on `/can` and locate the row with matching `seq` / `first_seq` and timestamp `at_ms` in the **Trace** view (see [gui.md](gui.md#logic-analyzer)).
 
 ## Value series (`series[]`)
 
@@ -288,7 +339,7 @@ Top-level `recorded_to_ms` is the virtual time at the right edge of the record (
 - The controller sees samples only once per time step, so the time at which it knows that the scenario is over (`over_at_ms`) is usually after `recorded_to_ms`. The samples and writes in between are left out of the file. Two exceptions can place `over_at_ms` at or before `recorded_to_ms`: a run that failed on a write that the ECU's Agent refused at once (`over_at_ms` is the time step of the refusal while `recorded_to_ms` is the time of that write), and a run with `--record-after-fail-ms` (where `over_at_ms` stays at the failure detection tick while `recorded_to_ms` extends through the passive post-failure tail). Post-failure tail recording applies only to normal assertion or wait-timeout failures (`scenario-failed` / `scenario-timeout`) when `--timeline` is active; write errors (`scenario-write`), unusable-variable failures, passes, and early stops before failure do not enter the tail. No new scenario steps, writes, motions, or dithers are issued after failure detection (`over_at_ms`), while writes already pipelined for `(at_ms, over_at_ms]` before detection (when `time_step_ms >= ecu_step_ms`) may already have been applied by the ECU and remain visible in the timeline.
 - **The same run gives the same file.** The file holds only what virtual time decides (no real time, process IDs or lateness counts), so a different speed (`--speed`) gives the same file. This holds for runs that passed and for runs that failed on a sample or a wait. If an ECU itself depends on real time or random numbers, its value series change too.
 - For runs that passed and runs that failed on a sample or a wait, a different controller time step (`time_step_ms`) gives the same file, except `over_at_ms` and `time_step_ms`. The following do depend on the time step, in the same places as the scenario result does (see "Timing" in [scenario.md](scenario.md#timing) and "Results" in [scenario.md](scenario.md#results)):
-  - The `end_ms` of a wait step that succeeded (`wait_until`, `expect` with `within_ms`), and the times of the steps after it.
+  - The `end_ms` of a wait step that succeeded (`wait_until`, `expect` with `within_ms`, `expect_can`), and the times of the steps after it.
   - In a run where a step failed, the `status` of the other steps (the steps after the failed one and the steps in progress), which can be `passed`, `unfinished` or `not_run`, and their `start_ms`, `at_ms` and `end_ms`. The time step decides how far ahead the controller had sent and how many results it had seen before the failure was known. **So a `passed` step can have an `at_ms` after `recorded_to_ms`, and the points of that step's writes are not in the series** (the series and `recorded_to_ms` do not depend on the time step).
   - Everything in a run that ended with a write not applied. When a write that a `dither` makes while no motion runs (a write that belongs to no step) is refused, the step that fails (the first step not yet decided at that moment) also depends on the time step. If that write would be sent after the time step that decides the last step, with some time steps the scenario passes without sending it (see "When a step fails" in [scenario.md](scenario.md#when-a-step-fails)).
   - The start value of a `ramp` or `wave` without `from` or `around` on a variable that the scenario has not written yet (the `base` of a line whose `base_source` is `sample`), and the values of that motion. When that motion ends by returning to its start value (`pulse`, and waveforms that return to the center, such as `sine` without `around`), the `base` of the following motions without `from` or `around` (`base_source` `line`) comes from the same sample and changes the same way. The controller sends a write for time T in its own time step before T, and the start value is the latest sample seen by then. A coarse time step therefore gives an older sample, and before any sample has been seen (T is at most the length of the controller's first time step: with a 30 ms time step, times up to 30 ms), the step fails with `scenario-write` (no start value). For a result that does not depend on the time step, write `from` or `around`, or `set` the variable first.

@@ -48,6 +48,19 @@ struct ScenarioCheck
 /// each participant as a scenario can use it, from its entry and what its executable described.
 [[nodiscard]] ScenarioCatalog scenario_catalog(const config::CheckReport& check);
 
+/// Populates `context.can_networks`, `context.non_can_networks`, and `context.network_codecs`
+/// from `check.config->networks`. `read_config_file` reads a codec path relative to the
+/// configuration file's directory (returning empty + `problem` on failure).
+void populate_scenario_can_context(
+    const config::CheckReport& check, ScenarioContext& context,
+    const std::function<std::optional<std::string>(const std::string& path, std::string& problem)>& read_config_file = {});
+
+/// Validates, parses, and Q8-conflict-checks CAN network codecs declared in `check.config->networks`
+/// even when no `--scenario` is passed.
+[[nodiscard]] std::vector<config::Finding> check_network_codecs(
+    const config::CheckReport& check,
+    const std::function<std::optional<std::string>(const std::string& path, std::string& problem)>& read_config_file = {});
+
 /// Result of validating and resolving extra recorded variables (RunIntent::record) against a
 /// ScenarioCatalog.
 struct RecordedVariablesCheck
