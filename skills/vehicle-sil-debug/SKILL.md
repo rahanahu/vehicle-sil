@@ -3,11 +3,11 @@ name: vehicle-sil-debug
 description: >-
   Diagnose failed vehicle-sil simulation runs and scenario tests with low-context,
   progressive inspection. Use when vehicle_sil_launch run or test fails, times out,
-  or aborts, to triage failure and end_detail JSON fields, rerun only the failing
-  case with --timeline (--record-events, --record-can producing .canlog sidecars),
-  drill down with python -S -m vehicle_sil_control timeline (summary, window, stats,
-  events, can, j1939 --detail, --codec signal decode, Vector ASC export), and verify
-  fixes with timeline diff.
+  or aborts, to triage failure, can_evidence (expect_can), and end_detail JSON fields,
+  rerun only the failing case with --timeline (--record-events, --record-can producing
+  .canlog sidecars), drill down with python -S -m vehicle_sil_control timeline (summary,
+  window, stats, events, can, j1939 --detail, --codec signal decode, Vector ASC export),
+  and verify fixes with timeline diff.
 ---
 
 # Vehicle-SIL Failure Debugging
@@ -34,9 +34,22 @@ Inspect these structured fields from `run --json` (or `runs[].run` for failed en
   - `at_ms`, `code`
   - `conditions[]`: `variable`, `expected[]` (`op`, `value`, `tolerance`, or `variable` for variable-to-variable checks), `actual`, `sample_ms`, optional `compared[]`
   - `writes[]`: `variable`, `at_ms`, `value`, `applied` (`true`, `false`, or `null`), `reason`
+- **`expect_can` assertion evidence (`scenario.steps[].can_evidence`)**: Present on every decided (`passed` or `failed`) `expect_can` step in `run --json` (and `runs[].run.scenario.steps[]` in `test --json`, and `steps[]` in `--timeline` — read it from `run.json`/`rerun.json`, as `timeline summary` does not embed `can_evidence`):
+  - Target & timing: `network`, `kind` (`"j1939"` or `"raw"`), optional `message` (codec message name), `pgn`/`sa`/`da` (for `j1939`) or `can_id`/`extended` (for `raw`), `at_ms`, `observable_at_ms`, optional `started_at_ms` (multi-frame TP), optional `ack_at_ms` (RTS/CTS).
+  - Decision: `matched_count` (`0` = no complete target message arrived in `[start_ms, at_ms]`; `>= 1` = target message(s) arrived and signal check failed — first target for `match: first`, last mismatch for `match: any`), `signals[]` (`{name, expected, actual, state, matched}`).
+  - Direct `.canlog` links (present when `--record-can` is enabled): `first_seq` (`j1939`) or `seq` (`raw`), plus `last_seq`.
 - **Batch test failures (`test --json`)**: Filter `runs[]` where `result == "failed"`. Each failed entry provides `rerun_args` (argument list without the executable) and `rerun_command` (shell string).
 
-If `failure` or `end_detail` already identifies the bug (for example, a rejected write, wrong enum value, crashed ECU, or `check_failed` finding), fix it directly without recording a timeline.
+If `failure`, `can_evidence`, or `end_detail` already identifies the bug (for example, a rejected write, wrong enum value, decoded signal mismatch in `can_evidence.signals[]`, crashed ECU, or `check_failed` finding), fix it directly without recording a timeline.
+
+### Fast `expect_can` drill-down (`can_evidence` → exact message / raw frames)
+
+When an `expect_can` step fails and you need the underlying payload, TP transfer status, or constituent raw wire frames, rerun **only** the failing case with `--timeline fail.timeline.json --record-can` (saving `> rerun.json`), then branch on `can_evidence.matched_count`:
+
+- **`matched_count > 0` (target arrived, signal/length mismatch)**: Read `can_evidence.first_seq` (`j1939`) or `can_evidence.seq` (`raw`) from `rerun.json` and jump directly to that single row—zero bulk scanning:
+  - J1939: `python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json --detail <first_seq> --codec <NETWORK>=<FILE> --json` (returns full 1–1785 B payload, decoded signals, and only its chronological constituent raw `frames[]`).
+  - Raw CAN: `python3 -S -m vehicle_sil_control timeline can fail.timeline.json --after-seq <seq-1> --limit 1 --codec <NETWORK>=<FILE> --json`.
+- **`matched_count == 0` (no complete target message arrived in `[step.start_ms, step.at_ms]`)**: Check `timeline can fail.timeline.json --summary --json` first (retention/drops), then query `timeline j1939 fail.timeline.json --network <net> --pgn <pgn> --from-ms <start_ms> --to-ms <at_ms> --limit 50 --json` **without filtering `--status complete`** to catch `aborted_by_sender` / `aborted_by_receiver` / `timed_out` / `incomplete` TP transfers (then `--detail <first_seq>` on any aborted transfer). If nothing matches that PGN, broaden to `--network <net> --from-ms <start_ms> --to-ms <at_ms> --limit 50` (or rerun with `--record-after-fail-ms` to check if the message was simply late, and check `faults[]` in `timeline summary`).
 
 ## 2. Rerun only the failing case with `--timeline`
 
@@ -76,7 +89,7 @@ Choose recording flags deliberately:
 Set `PYTHONPATH=<tools>/python` (for prebuilt tools) or `PYTHONPATH=python` (inside a repository checkout). All `timeline` subcommands require **zero gRPC packages** (`python -S` safe). Distinguish **no gRPC** from **no native library** and **PyYAML**:
 - **Stdlib-only**: JSON-only and legacy inline timelines (without `can_log`) run on Python 3.11+ stdlib alone.
 - **Native library (zero gRPC)**: Binary `.canlog` queries (`timeline can`, `timeline j1939`, `timeline export`, `timeline diff` on timelines declaring `can_log`, and `CanCodecRegistry`) lazily load `vehicle_sil_can_log_c` (bundled in `<tools>/python/vehicle_sil_control/_native/`; in a source checkout without a build yet, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`).
-- **Codec files (`--codec`)**: `.dbc` and canonical `.json` codecs work under bare `python -S` with **zero PyYAML**; `.yaml`/`.yml` codecs lazily import PyYAML (unavailable under bare `python -S` unless PyYAML is installed, e.g. via `<tools>/python/requirements.txt` or `--with pyyaml`).
+- **Codec files (`--codec`)**: `.dbc` and canonical `.json` codecs work under bare `python -S` with **zero PyYAML**; `.yaml`/`.yml` codecs (must declare `vehicle_sil_codec: 1` under YAML 1.2 Core) lazily import PyYAML (unavailable under bare `python -S` unless PyYAML is installed, e.g. via `<tools>/python/requirements.txt` or `--with pyyaml`).
 
 Follow this progressive drill-down (**failure reason → virtual time → bus/PGN → target message → constituent raw frames**) without dumping large recordings:
 
@@ -220,4 +233,6 @@ Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`,
 | `failure.writes[].applied == false` | Write rejected (range, read-only, late, disconnected) | Read `failure.writes[].reason`; re-check variable schema via `check --json`. |
 | `failure.conditions[]` shows `actual` still moving at `sample_ms` | Response slower than `timeout_ms` / `within_ms` or step lag | Check `timeline stats` `last_change_ms` and `window --around-failure` with `--record-after-fail-ms`. |
 | `failure.conditions[]` shows `actual` stuck at initial value | Bus frame not delivered, aborted/incomplete J1939 TP, `faults[]`/gate cut, address-claim conflict, or ECU logic | Check `traffic.networks[].delivered`, `control_link.state`, `faults[]` in `timeline summary`, `timeline can --summary --json`, then `timeline j1939` (status/PGN around failure) and `--detail <first_seq>` + `--codec`. |
+| `expect_can` step failed (`can_evidence.matched_count > 0`) | Target message arrived but decoded signal/state mismatched (`match: first` failed on first target, or `match: any` never satisfied before deadline) | Read `can_evidence.signals[]` in `run.json`; with `--record-can`, jump directly via `timeline j1939 --detail <first_seq>` or `timeline can --after-seq <seq-1> --limit 1`. |
+| `expect_can` step failed (`can_evidence.matched_count == 0`) | No complete target message arrived in `[start_ms, at_ms]` (late message, aborted/incomplete TP, bus fault/gate, or wrong PGN/SA/DA/ID/selector) | Rerun with `--timeline --record-can --record-after-fail-ms`; check `timeline can --summary`, `faults[]`, and `timeline j1939 --network <net> --pgn <pgn> --from-ms <start_ms> --to-ms <at_ms>` (all statuses, incl. `aborted_*`/`timed_out`). |
 | `result == "incomplete"` (exit 5) | `--stop-at-ms` cut off scenario before completion | Increase or omit `--stop-at-ms` when running with `--scenario`. |
