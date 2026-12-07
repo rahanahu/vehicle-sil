@@ -572,7 +572,7 @@ def test_real_template_provenance_multicase_error_and_recording_playback_parity(
     write(configs, EXAMPLES)
     (configs / "scenarios" / "templates").mkdir(parents=True)
     (configs / "scenarios" / "templates" / "throttle_check.yaml").write_text(
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  throttle: { type: number }\n"
         "  label: { type: string, default: check }\n"
@@ -585,7 +585,7 @@ def test_real_template_provenance_multicase_error_and_recording_playback_parity(
         encoding="utf-8",
     )
     (configs / "scenarios" / "tpl_run.yaml").write_text(
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "name: template run\n"
         "steps:\n"
         "  - name: outer call\n"
@@ -594,7 +594,7 @@ def test_real_template_provenance_multicase_error_and_recording_playback_parity(
         encoding="utf-8",
     )
     (configs / "scenarios" / "cases_run.yaml").write_text(
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "cases:\n"
         "  idle: { params: { target: 0 } }\n"
         "  load: { params: { target: 50 } }\n"
@@ -757,7 +757,7 @@ def test_real_multicase_params_session_intent_rerun_and_hot_standby(tmp_path: Pa
     write(sub, EXAMPLES)
     (sub / "scenarios" / "templates").mkdir(parents=True)
     (sub / "scenarios" / "templates" / "drive.yaml").write_text(
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  throttle:\n"
         "    type: integer\n"
@@ -782,7 +782,7 @@ def test_real_multicase_params_session_intent_rerun_and_hot_standby(tmp_path: Pa
         encoding="utf-8",
     )
     (sub / "scenarios" / "cases_tpl.yaml").write_text(
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "name: multicase drive\n"
         "params:\n"
         "  min_speed: 10.0\n"

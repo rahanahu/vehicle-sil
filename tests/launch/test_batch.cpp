@@ -74,7 +74,7 @@ std::string results(const TestReport& report)
 const char* const kConfig = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                             "  - name: Engine\n    command: [missing/engine]\n"
                             "variants:\n  small: {}\n  medium: { params: { depth: 4 } }\n";
-const char* const kPlain = "vehicle_sil_scenario: 1\nparams: { fill: 1 }\nsteps:\n  - set: { Engine.level: \"${fill}\" }\n";
+const char* const kPlain = "vehicle_sil_scenario: 2\nparams: { fill: 1 }\nsteps:\n  - set: { Engine.level: \"${fill}\" }\n";
 
 } // namespace
 
@@ -113,7 +113,7 @@ TEST_CASE(a_test_that_cannot_begin_runs_nothing)
     const auto dir = fresh_dir("batch-begin");
     write(dir / "sim.yaml", kConfig);
     write(dir / "plain.yaml", kPlain);
-    write(dir / "other.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Engine.level: \"${depth}\" }\n");
+    write(dir / "other.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Engine.level: \"${depth}\" }\n");
     TestOptions options;
     options.scenarios = {{"plain.yaml"}, {"other.yaml"}};
 
@@ -159,47 +159,47 @@ TEST_CASE(a_test_that_cannot_begin_runs_nothing)
     // the test runs and reports the template failure (exit 1).
     std::filesystem::create_directories(dir / "templates");
     write(dir / "missing_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/missing.yaml\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/missing.yaml\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "templates" / "cyc_a.yaml",
-          "vehicle_sil_scenario_template: 1\nparameters:\n  throttle: { type: integer }\nsteps:\n  - template: cyc_b.yaml\n");
+          "vehicle_sil_scenario_template: 2\nparameters:\n  throttle: { type: integer }\nsteps:\n  - template: cyc_b.yaml\n");
     write(dir / "templates" / "cyc_b.yaml",
-          "vehicle_sil_scenario_template: 1\nsteps:\n  - template: cyc_a.yaml\n    params: { throttle: 10 }\n");
+          "vehicle_sil_scenario_template: 2\nsteps:\n  - template: cyc_a.yaml\n    params: { throttle: 10 }\n");
     write(dir / "cyclic_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/cyc_a.yaml\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/cyc_a.yaml\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "templates" / "empty_steps.yaml",
-          "vehicle_sil_scenario_template: 1\nparameters:\n  throttle: { type: integer }\nsteps: []\n");
+          "vehicle_sil_scenario_template: 2\nparameters:\n  throttle: { type: integer }\nsteps: []\n");
     write(dir / "empty_steps_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/empty_steps.yaml\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/empty_steps.yaml\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "templates" / "bad_desc.yaml",
-          "vehicle_sil_scenario_template: 1\nparameters:\n  throttle: { type: integer, description: 123 }\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario_template: 2\nparameters:\n  throttle: { type: integer, description: 123 }\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "bad_desc_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/bad_desc.yaml\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/bad_desc.yaml\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "templates" / "missing_type.yaml",
-          "vehicle_sil_scenario_template: 1\nparameters:\n  throttle: { default: 1 }\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario_template: 2\nparameters:\n  throttle: { default: 1 }\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "missing_type_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/missing_type.yaml\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/missing_type.yaml\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "templates" / "unknown_key.yaml",
-          "vehicle_sil_scenario_template: 1\nonly: [small]\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario_template: 2\nonly: [small]\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "unknown_key_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/unknown_key.yaml\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/unknown_key.yaml\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "templates" / "dup_key.yaml",
-          "vehicle_sil_scenario_template: 1\nname: a\nname: b\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario_template: 2\nname: a\nname: b\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "dup_key_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/dup_key.yaml\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/dup_key.yaml\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "templates" / "healthy.yaml",
-          "vehicle_sil_scenario_template: 1\nparameters:\n  throttle: { type: integer }\nsteps:\n  - set: { Engine.level: \"${throttle}\" }\n");
+          "vehicle_sil_scenario_template: 2\nparameters:\n  throttle: { type: integer }\nsteps:\n  - set: { Engine.level: \"${throttle}\" }\n");
     write(dir / "mixed_action_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/healthy.yaml\n    set: { Engine.level: 1 }\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/healthy.yaml\n    set: { Engine.level: 1 }\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "null_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: null\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: null\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "params_on_set.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - set: { Engine.level: 1 }\n    params: { throttle: \"${cli_param}\" }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - set: { Engine.level: 1 }\n    params: { throttle: \"${cli_param}\" }\n");
     write(dir / "syntax_err.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - set: [1\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - set: [1\n");
     write(dir / "healthy_tpl.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/healthy.yaml\n    params: { throttle: 10 }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/healthy.yaml\n    params: { throttle: 10 }\n");
     write(dir / "bad_time.yaml",
-          "vehicle_sil_scenario: 1\nsteps:\n  - at_ms: \"bad\"\n    set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: \"bad\"\n    set: { Engine.level: 1 }\n");
     for (const char* brokenScenario : {"missing_tpl.yaml", "cyclic_tpl.yaml", "empty_steps_tpl.yaml", "bad_desc_tpl.yaml",
                                        "missing_type_tpl.yaml", "unknown_key_tpl.yaml", "dup_key_tpl.yaml",
                                        "mixed_action_tpl.yaml", "null_tpl.yaml", "params_on_set.yaml", "syntax_err.yaml"})
@@ -275,7 +275,7 @@ TEST_CASE(a_test_runs_every_variant_with_every_scenario_in_order)
     const auto dir = fresh_dir("batch-order");
     write(dir / "sim.yaml", kConfig);
     write(dir / "plain.yaml", kPlain);
-    write(dir / "only.yaml", "vehicle_sil_scenario: 1\nonly: [medium]\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "only.yaml", "vehicle_sil_scenario: 2\nonly: [medium]\nsteps:\n  - set: { Engine.level: 1 }\n");
     TestOptions options;
     options.scenarios = {{"plain.yaml"}, {"only.yaml"}};
     std::vector<std::string> lines;
@@ -583,17 +583,17 @@ TEST_CASE(test_file_and_run_alone_preserve_external_registry_and_all_options)
     write(dir / "-dash 'sim'.yaml", cfg);
     write(dir / "bridged.yaml", kBridged);
     write(dir / "scn" / "p 1.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "params: { fill: 1 }\n"
           "cases:\n  \"c '1'\": {}\n"
           "steps:\n  - set: { Engine.level: \"${fill}\" }\n");
     write(dir / "scn" / "other.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "params: { only_other: 2 }\n"
           "cases:\n  \"c '1'\": {}\n"
           "steps:\n  - set: { Engine.level: \"${only_other}\" }\n");
     write(dir / "scn" / "simple.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "steps:\n  - set: { Gateway.level: 1 }\n");
 
     const auto extract_run_alone = [](const TestReport& rep) -> std::string {
@@ -790,14 +790,14 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
     std::filesystem::create_directories(dir / "templates");
     write(dir / "sim.yaml", kConfig);
     write(dir / "templates" / "inner.yaml",
-          "vehicle_sil_scenario_template: 1\nparameters:\n  x: { type: integer }\nsteps:\n  - set: { Engine.level: \"${x}\" }\n");
+          "vehicle_sil_scenario_template: 2\nparameters:\n  x: { type: integer }\nsteps:\n  - set: { Engine.level: \"${x}\" }\n");
     write(dir / "a_cases.yaml",
-          "vehicle_sil_scenario: 1\nparams: { x: 1 }\n"
+          "vehicle_sil_scenario: 2\nparams: { x: 1 }\n"
           "cases:\n  無負荷: { params: { x: 0 } }\n  定格: { only: [medium], params: { x: 50 } }\n  \"-10C\": { params: { x: 20 } }\n"
           "steps:\n  - template: templates/inner.yaml\n    params: { x: \"${x}\" }\n");
     write(dir / "b_caseless.yaml", kPlain);
     write(dir / "c_only_b.yaml",
-          "vehicle_sil_scenario: 1\nparams: { z: 1 }\n"
+          "vehicle_sil_scenario: 2\nparams: { z: 1 }\n"
           "cases:\n  extra_only: { params: { z: 2 } }\n"
           "steps:\n  - set: { Engine.level: \"${z}\" }\n");
 
@@ -866,9 +866,9 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
     CHECK(unusedReport.result() == TestResult::Usage && unusedReport.exit_code() == 4);
 
     // 4b. Broken cases: ({}, 123, "--bad") never silently pass (exit 0); they always fail (exit 1).
-    write(dir / "empty_cases.yaml", "vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Engine.level: 1 }\n");
-    write(dir / "int_cases.yaml", "vehicle_sil_scenario: 1\ncases: 123\nsteps:\n  - set: { Engine.level: 1 }\n");
-    write(dir / "dashdash_cases.yaml", "vehicle_sil_scenario: 1\ncases: { \"--bad\": {} }\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "empty_cases.yaml", "vehicle_sil_scenario: 2\ncases: {}\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "int_cases.yaml", "vehicle_sil_scenario: 2\ncases: 123\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "dashdash_cases.yaml", "vehicle_sil_scenario: 2\ncases: { \"--bad\": {} }\nsteps:\n  - set: { Engine.level: 1 }\n");
     for (const auto& [badFile, expectMsg] : std::vector<std::pair<std::string, std::string>>{
              {"empty_cases.yaml", "cases must be a non-empty mapping"},
              {"int_cases.yaml", "cases must be a non-empty mapping"},
@@ -903,18 +903,18 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
 
     // 4c. Non-allowlisted broken scenarios (unknown-key, scenario-variant, value, duplicate-key) are surfaced, not skipped under --case + --param.
     write(dir / "typo_cases.yaml",
-          "vehicle_sil_scenario: 1\ncase: { a: { params: { bogus: 1 } } }\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\ncase: { a: { params: { bogus: 1 } } }\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "bad_only.yaml",
-          "vehicle_sil_scenario: 1\nonly: [nonexistent]\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\nonly: [nonexistent]\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "bad_name.yaml",
-          "vehicle_sil_scenario: 1\nname: [1, 2]\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\nname: [1, 2]\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "dup_top.yaml",
-          "vehicle_sil_scenario: 1\nname: a\nname: b\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\nname: a\nname: b\nsteps:\n  - set: { Engine.level: 1 }\n");
     for (const auto& [badFile, expectMsg] : std::vector<std::pair<std::string, std::string>>{
              {"typo_cases.yaml", "unknown key 'case'"},
              {"bad_only.yaml", "does not define"},
              {"bad_name.yaml", "name must be a text"},
-             {"dup_top.yaml", "'name' appears twice"}})
+             {"dup_top.yaml", "duplicate key 'name'"}})
     {
         TestOptions opts;
         opts.scenarios = {{"a_cases.yaml"}, {badFile}};
@@ -936,7 +936,7 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
     }
 
     // 4d. Healthy caseless scenarios with only: or declared params are skipped cleanly under --case and never trigger false skips.
-    write(dir / "only_medium.yaml", "vehicle_sil_scenario: 1\nonly: [medium]\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "only_medium.yaml", "vehicle_sil_scenario: 2\nonly: [medium]\nsteps:\n  - set: { Engine.level: 1 }\n");
     {
         TestOptions opts;
         opts.scenarios = {{"a_cases.yaml"}, {"only_medium.yaml"}};
@@ -947,7 +947,7 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
         CHECK_EQ(rep.exit_code(), 4);
     }
     write(dir / "caseless_param.yaml",
-          "vehicle_sil_scenario: 1\nparams: { fill: 1 }\nsteps:\n  - set: { Engine.level: \"${fill}\" }\n");
+          "vehicle_sil_scenario: 2\nparams: { fill: 1 }\nsteps:\n  - set: { Engine.level: \"${fill}\" }\n");
     {
         TestOptions opts;
         opts.scenarios = {{"a_cases.yaml"}, {"caseless_param.yaml"}};
@@ -1009,7 +1009,7 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
               "\"]\n    describe: false\n"
               "variants:\n  small: {}\n  medium: {}\n");
     write(dir / "templates" / "empty_tpl.yaml", "");
-    write(dir / "calls_empty_tpl.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/empty_tpl.yaml\n");
+    write(dir / "calls_empty_tpl.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/empty_tpl.yaml\n");
     {
         TestOptions opts;
         opts.variants = {"small"};
@@ -1036,7 +1036,7 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
         CHECK(singleUnused.findings[0].message.find("--param bogus=1: the scenario has no parameter bogus: its parameters are x") !=
               std::string::npos);
     }
-    write(dir / "caseless_noparams.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "caseless_noparams.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Engine.level: 1 }\n");
     {
         TestOptions opts;
         opts.variants = {"small"};
@@ -1049,7 +1049,7 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
               std::string::npos);
     }
     write(dir / "broken_unselected_case.yaml",
-          "vehicle_sil_scenario: 1\nparams: { x: 1 }\n"
+          "vehicle_sil_scenario: 2\nparams: { x: 1 }\n"
           "cases:\n  good: { params: { x: 5 } }\n  bad: { params: { typo: 99 } }\n"
           "steps:\n  - template: templates/inner.yaml\n    params: { x: \"${x}\" }\n");
     {
@@ -1064,7 +1064,7 @@ TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
         CHECK(!brokenOther.usage);
     }
     write(dir / "empty_only_inter.yaml",
-          "vehicle_sil_scenario: 1\nonly: [small]\n"
+          "vehicle_sil_scenario: 2\nonly: [small]\n"
           "cases:\n  c_empty: { only: [medium] }\n"
           "steps:\n  - set: { Engine.level: 1 }\n");
     {
@@ -1100,20 +1100,20 @@ TEST_CASE(batch_template_forwarded_params_and_only_intersection_with_case_filter
     std::filesystem::create_directories(dir / "templates");
     write(dir / "sim.yaml", kConfig);
     write(dir / "templates" / "forward.yaml",
-          "vehicle_sil_scenario_template: 1\n"
+          "vehicle_sil_scenario_template: 2\n"
           "parameters:\n"
           "  v: { type: integer }\n"
           "steps:\n"
           "  - set: { Engine.level: \"${v}\" }\n");
     // Parameter `fwd_only` is NOT declared in root `params:` and ONLY forwarded to `- template:`.
     write(dir / "forwarded.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "steps:\n"
           "  - template: templates/forward.yaml\n"
           "    params: { v: \"${fwd_only}\" }\n");
     // Scenario only: [small, medium] intersected with case only: [medium] -> only medium matches.
     write(dir / "inter.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "only: [small, medium]\n"
           "params: { lvl: 10 }\n"
           "cases:\n"
@@ -1160,11 +1160,11 @@ TEST_CASE(batch_template_forwarded_params_and_only_intersection_with_case_filter
               "\"]\n    describe: false\n"
               "variants:\n  small: {}\n  medium: {}\n");
     write(dir / "templates" / "bad_step.yaml",
-          "vehicle_sil_scenario_template: 1\n"
+          "vehicle_sil_scenario_template: 2\n"
           "steps:\n"
           "  - bogus_key: 1\n");
     write(dir / "calls_bad_step.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "steps:\n"
           "  - template: templates/bad_step.yaml\n");
     {
@@ -1186,7 +1186,7 @@ TEST_CASE(batch_normal_test_pre_enumeration_skips_reader_templates_and_csvs)
     std::filesystem::create_directories(dir / "traces");
     write(dir / "sim.yaml", kConfig);
     write(dir / "templates" / "forward.yaml",
-          "vehicle_sil_scenario_template: 1\n"
+          "vehicle_sil_scenario_template: 2\n"
           "parameters:\n"
           "  v: { type: integer }\n"
           "steps:\n"
@@ -1194,10 +1194,10 @@ TEST_CASE(batch_normal_test_pre_enumeration_skips_reader_templates_and_csvs)
     write(dir / "traces" / "drive.csv", "time_ms,v\n0,0\n100,50\n");
 
     // s1 fails check immediately (missing Engine executable) without referencing any template/CSV.
-    write(dir / "s1_fail.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "s1_fail.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Engine.level: 1 }\n");
     // s2 defines 3 cases and uses both a template (with `${fwd_only}`) and a CSV wave file.
     write(dir / "s2_cases.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "cases:\n"
           "  alpha: { params: { fwd_only: 10 } }\n"
           "  beta: { params: { fwd_only: 20 } }\n"
@@ -1209,7 +1209,7 @@ TEST_CASE(batch_normal_test_pre_enumeration_skips_reader_templates_and_csvs)
           "      Engine.level: { points: { file: traces/drive.csv, value: v } }\n");
     // s3 has partially broken cases (`good` valid, `bad` non-mapping, `after` valid).
     write(dir / "s3_partial.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "cases:\n"
           "  good: {}\n"
           "  bad: 123\n"
@@ -1217,7 +1217,7 @@ TEST_CASE(batch_normal_test_pre_enumeration_skips_reader_templates_and_csvs)
           "steps:\n"
           "  - set: { Engine.level: 1 }\n");
     // s4 has empty cases (broken).
-    write(dir / "s4_empty.yaml", "vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "s4_empty.yaml", "vehicle_sil_scenario: 2\ncases: {}\nsteps:\n  - set: { Engine.level: 1 }\n");
 
     // 1. Normal `test` (no --case, no --param) with --fail-fast proves pre-enumeration reads ONLY
     //    scenario declarations: 0 execution Reader runs, 0 template loads, 0 CSV loads for pre-enum,
@@ -1340,19 +1340,19 @@ TEST_CASE(batch_normal_test_pre_enumeration_skips_reader_templates_and_csvs)
     // 6. B1 & B2: malformed/duplicate root `params:`, duplicate `cases:`, duplicate per-case `params:`,
     //    malformed per-case `only:`, unknown per-case key, and filterless broken case param never
     //    falsely fail CLI `--param bogus=1` as unused (exit 4); all exit 1 and surface the file error.
-    write(dir / "b1_bad_params.yaml", "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "b1_bad_params.yaml", "vehicle_sil_scenario: 2\nparams: 123\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "b1_dup_params.yaml",
-          "vehicle_sil_scenario: 1\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "b2_dup_cases.yaml",
-          "vehicle_sil_scenario: 1\ncases: { a: {} }\ncases: { b: {} }\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\ncases: { a: {} }\ncases: { b: {} }\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "b2_dup_cparams.yaml",
-          "vehicle_sil_scenario: 1\ncases:\n  a:\n    params: { x: 1 }\n    params: { y: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\ncases:\n  a:\n    params: { x: 1 }\n    params: { y: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "b2_bad_conly.yaml",
-          "vehicle_sil_scenario: 1\ncases:\n  a: { only: [] }\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\ncases:\n  a: { only: [] }\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "b2_unknown_ckey.yaml",
-          "vehicle_sil_scenario: 1\ncases:\n  a: { unknown_ckey: 1 }\nsteps:\n  - set: { Engine.level: 1 }\n");
+          "vehicle_sil_scenario: 2\ncases:\n  a: { unknown_ckey: 1 }\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "b2_case_typo_param.yaml",
-          "vehicle_sil_scenario: 1\nparams: { x: 1 }\n"
+          "vehicle_sil_scenario: 2\nparams: { x: 1 }\n"
           "cases:\n  good: { params: { x: 5 } }\n  bad: { params: { typo: 99 } }\n"
           "steps:\n  - set: { Engine.level: \"${x}\" }\n");
     for (const std::string& file : std::vector<std::string>{
@@ -1383,16 +1383,16 @@ TEST_CASE(batch_failure_reason_uses_structured_call_stack_with_paren_filename)
               "\"]\n    describe: false\n"
               "variants:\n  small: {}\n");
     write(dir / "templates" / "outer (stage 1).yaml",
-          "vehicle_sil_scenario_template: 1\n"
+          "vehicle_sil_scenario_template: 2\n"
           "steps:\n"
           "  - name: call inner\n"
           "    template: inner.yaml\n");
     write(dir / "templates" / "inner.yaml",
-          "vehicle_sil_scenario_template: 1\n"
+          "vehicle_sil_scenario_template: 2\n"
           "steps:\n"
           "  - bogus_key: 1\n");
     write(dir / "test (cold).yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "steps:\n"
           "  - name: call outer\n"
           "    template: \"templates/outer (stage 1).yaml\"\n");
@@ -1411,7 +1411,7 @@ TEST_CASE(batch_failure_reason_uses_structured_call_stack_with_paren_filename)
 
     // Direct missing template: caller-site error has no self-referencing "(called from ...)".
     write(dir / "direct_missing (cold).yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "steps:\n"
           "  - template: templates/does_not_exist.yaml\n");
     {
@@ -1427,11 +1427,11 @@ TEST_CASE(batch_failure_reason_uses_structured_call_stack_with_paren_filename)
 
     // 1-level nested missing template: caller-site error names outer once and cites root once (no self-frame).
     write(dir / "templates" / "outer_missing (v1).yaml",
-          "vehicle_sil_scenario_template: 1\n"
+          "vehicle_sil_scenario_template: 2\n"
           "steps:\n"
           "  - template: missing_inner.yaml\n");
     write(dir / "test_nested_missing (cold).yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "steps:\n"
           "  - template: \"templates/outer_missing (v1).yaml\"\n");
     {
@@ -1572,7 +1572,7 @@ TEST_CASE(test_file_exits_4_without_scenario_table_when_config_check_fails)
     const auto dir = fresh_dir("batch-bad-config");
     write(dir / "sim.yaml", kConfig);
     write(dir / "scn.yaml", kPlain);
-    write(dir / "tpl.yaml", "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "tpl.yaml", "vehicle_sil_scenario_template: 2\nsteps:\n  - set: { Engine.level: 1 }\n");
     write(dir / "broken.yaml", "vehicle_sil_simulation: 3\nnetworks: []\n");
 
     // Scenario passed first as <config> (even with sim.yaml passed as scenario): usage error (exit 4),
@@ -1727,7 +1727,7 @@ TEST_CASE(can_scenarios_support_case_filtering_and_unused_param_detection)
           "  - name: Engine\n"
           "    command: [missing/engine]\n");
     write(dir / "can_caseless.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "steps:\n"
           "  - at_ms: 0\n"
           "    within_ms: 50\n"
@@ -1737,14 +1737,14 @@ TEST_CASE(can_scenarios_support_case_filtering_and_unused_param_detection)
           "      match: first\n"
           "      expect: { Speed: 1000 }\n");
     write(dir / "var_cases.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "cases:\n"
           "  nominal:\n"
           "    params: { target: 100 }\n"
           "steps:\n"
           "  - set: { Engine.level: \"${target}\" }\n");
     write(dir / "can_cases.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "cases:\n"
           "  nominal:\n"
           "    params: { target: 1000 }\n"
@@ -1807,6 +1807,7 @@ TEST_CASE(test_file_reports_broken_network_codecs_even_when_scenario_is_not_for_
     std::filesystem::create_directories(dir / "codecs");
     write(dir / "codecs/broken.yaml", "not_a_codec: 123\n");
     write(dir / "codecs/dup1.yaml",
+          "vehicle_sil_codec: 1\n"
           "messages:\n"
           "  - name: DupMsg\n"
           "    pgn: 0xFF40\n"
@@ -1814,6 +1815,7 @@ TEST_CASE(test_file_reports_broken_network_codecs_even_when_scenario_is_not_for_
           "    signals:\n"
           "      - { name: A, start_bit: 0, length: 8 }\n");
     write(dir / "codecs/dup2.yaml",
+          "vehicle_sil_codec: 1\n"
           "messages:\n"
           "  - name: DupMsgOther\n"
           "    pgn: 0xFF40\n"
@@ -1852,7 +1854,7 @@ TEST_CASE(test_file_reports_broken_network_codecs_even_when_scenario_is_not_for_
           "    command: [logger]\n"
           "    describe: false\n");
     write(dir / "only_full.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "only: [full]\n"
           "steps:\n"
           "  - at_ms: 0\n"
@@ -1862,7 +1864,7 @@ TEST_CASE(test_file_reports_broken_network_codecs_even_when_scenario_is_not_for_
           "      j1939: { pgn: 0xFF10 }\n"
           "      match: first\n");
     write(dir / "plain.yaml",
-          "vehicle_sil_scenario: 1\n"
+          "vehicle_sil_scenario: 2\n"
           "steps:\n"
           "  - at_ms: 0\n"
           "    within_ms: 50\n"

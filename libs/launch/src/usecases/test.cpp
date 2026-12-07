@@ -226,7 +226,8 @@ std::vector<InspectedScenario> inspect_scenarios(const std::vector<TestScenario>
                 {
                     // Normal `test` (no --case filter and no CLI/--request parameters): declaration-only header
                     // grammar; no execution Reader, no template loading, and no CSV loading.
-                    scenario::ScenarioDeclaration decl = scenario::read_scenario_declaration(text);
+                    scenario::ScenarioDeclaration decl =
+                        scenario::read_scenario_declaration(text, config::config_input_format_for_path(path));
                     item.has_cases = decl.has_cases;
                     item.cases_incomplete = decl.cases_incomplete;
                     item.cases = std::move(decl.cases);
@@ -240,6 +241,7 @@ std::vector<InspectedScenario> inspect_scenarios(const std::vector<TestScenario>
                     context.params.insert(context.params.end(), given.begin(), given.end());
                     context.params_for_many = true;
                     context.scenario_file = scenario.shown;
+                    context.input_format = config::config_input_format_for_path(path);
                     context.read_file = files_beside(path);
                     context.read_template = files_beside(path, "the template file");
                     context.read_codec = files_beside(path, "the codec file");

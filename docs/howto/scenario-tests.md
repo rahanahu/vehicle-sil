@@ -108,7 +108,7 @@ Here is `scenarios/throttle_step.yaml` without its comments. It sets the throttl
 
 <!-- examples/ecu_main/scenarios/throttle_step.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle step
 steps:
   - at_ms: 0
@@ -199,7 +199,7 @@ mkdir my_tests
 
 <!-- examples/scenario_tests/my_tests/throttle_up.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle up
 steps:
   - set: { Engine.engine.throttle: 50 }
@@ -298,7 +298,7 @@ Write a scenario that checks that the engine speed reaches 1700 rpm within 200 m
 
 <!-- scenario guide: my_tests/response_time.yaml with within_ms: 200 -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: response time
 steps:
   - set: { Engine.engine.throttle: 50 }
@@ -393,7 +393,7 @@ Create `my_tests/throttle_motion.yaml` with this content:
 
 <!-- examples/scenario_tests/my_tests/throttle_motion.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle motion
 steps:
   - set: { Engine.engine.throttle: 50 }
@@ -489,7 +489,7 @@ Create `my_tests/dashboard_speed.yaml` with this content:
 
 <!-- examples/scenario_tests/my_tests/dashboard_speed.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: dashboard speed
 only: [full]
 params: { throttle: 50, speed: 1800 }
@@ -704,7 +704,7 @@ Here is `scenarios/engine_disconnect.yaml` without its comments. It disconnects 
 
 <!-- examples/ecu_main/scenarios/engine_disconnect.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: engine disconnect
 steps:
   - at_ms: 300
@@ -760,7 +760,7 @@ See "Test an ECU" in [j1939-guide.md](../j1939-guide.md#test-an-ecu) and [exampl
 When you want a scenario to keep running after its last `set` or check — for example, a scenario recorded from an interactive run so that downstream ECUs like `Dashboard` finish reacting to the final `Engine.engine.throttle` write — set `end_ms` at the top level instead of adding dummy `set` or always-true `expect` steps:
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle replay
 end_ms: 1500
 steps:

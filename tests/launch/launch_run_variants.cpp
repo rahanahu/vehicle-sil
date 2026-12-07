@@ -38,7 +38,7 @@ void variable_map(const Options& o)
             std::snprintf(text, sizeof(text), "%g", percent * unit);
             return std::string(text);
         };
-        return "vehicle_sil_scenario: 1\n"
+        return "vehicle_sil_scenario: 2\n"
                "name: fill\n"
                "steps:\n"
                "  - set: { Body." + fill + ": " + n(5) + ", Door." + mode + " }\n"
@@ -97,7 +97,7 @@ void variable_map(const Options& o)
 
     // The executable's own names are not names of the simulation any more; a value is checked in
     // the seen range and against the map's names.
-    write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\nsteps:\n"
+    write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\nsteps:\n"
                                "  - set: { Body.level: 5 }\n"
                                "  - set: { Body.body.fill: 1.5 }\n"
                                "  - set: { Door.drive.mode: auto }\n"
@@ -106,8 +106,8 @@ void variable_map(const Options& o)
     expect_code(wrong, 1, "check --scenario with the executable's names");
     const std::string said = lf(wrong.standard_output);
     require(contains(said, "s.yaml:3: 'Body.level': participant 'Body' has no variable 'level'") &&
-                contains(said, "s.yaml:4: ") && contains(said, "Body.body.fill") &&
-                contains(said, "s.yaml:5: ") && contains(said, "standby (0), cruise (2)") &&
+                contains(said, "s.yaml:4:28: ") && contains(said, "Body.body.fill") &&
+                contains(said, "s.yaml:5:29: ") && contains(said, "standby (0), cruise (2)") &&
                 contains(said, "note: s.yaml:6: the step is skipped (set Body.body.heater): Body.body.heater is absent: "
                                "participant 'Body' does not have it in this configuration (absent: true in its variables)"),
             "the scenario's check uses the seen variables:\n" + said);
@@ -182,7 +182,7 @@ void variants(const Options& o)
                                "      Body:\n"
                                "        command: [./no_such_ecu]\n";
     const fs::path dir = scenario_dir(o, config, {{"Body", "scenario-variables"}, {"Door", "scenario-variables"}});
-    write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\n"
+    write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\n"
                                "name: variants\n"
                                "params: { fill: 1, extra: 3 }\n"
                                "steps:\n"
@@ -322,7 +322,7 @@ void variants(const Options& o)
             "the variant's command is checked:\n" + lf(broken.standard_output));
 
     // A scenario for other variants only is not run for this one.
-    write_file(dir / "only.yaml", "vehicle_sil_scenario: 1\nonly: [medium]\nsteps:\n  - expect: { Body.body.heater: { ge: 0 } }\n");
+    write_file(dir / "only.yaml", "vehicle_sil_scenario: 2\nonly: [medium]\nsteps:\n  - expect: { Body.body.heater: { ge: 0 } }\n");
     const Captured other = launch(o, {"run", "sim.yaml", "--variant", "small", "--scenario", "only.yaml"}, dir);
     expect_code(other, 1, "run a scenario that is only for another variant");
     require(contains(lf(other.standard_output), "error: only.yaml:2: the scenario is only for the variant medium (its only), not "
@@ -336,7 +336,7 @@ void variants(const Options& o)
 
     // A participant the variant leaves out: the steps that use it are skipped, with the time
     // their text says (hold_for_ms), so the step after them starts when it does in small.
-    write_file(dir / "door.yaml", "vehicle_sil_scenario: 1\n"
+    write_file(dir / "door.yaml", "vehicle_sil_scenario: 2\n"
                                   "steps:\n"
                                   "  - set: { Body.body.fill: 5 }\n"
                                   "  - expect: { Door.level: 0 }\n"
@@ -370,7 +370,7 @@ void variants(const Options& o)
     log("CHECK a participant the variant leaves out: its steps are skipped and take their time -> ok");
 
     // Nothing left that checks: a warning, which --strict does not let pass.
-    write_file(dir / "heater.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.body.fill: 5 }\n"
+    write_file(dir / "heater.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.body.fill: 5 }\n"
                                     "  - expect: { Body.body.heater: { ge: 0 } }\n");
     const Captured hollow = launch(o, {"check", "sim.yaml", "--variant", "small", "--scenario", "heater.yaml"}, dir);
     expect_code(hollow, 0, "check a scenario whose checks are all skipped");
@@ -411,13 +411,13 @@ void test_command(const Options& o)
     // Written in another order than their names; what is no scenario file is left alone.
     fs::remove_all(dir / "scn");
     fs::create_directories(dir / "scn" / "more");
-    write_file(dir / "scn" / "c_fails.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.body.fill: 5 }\n"
+    write_file(dir / "scn" / "c_fails.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.body.fill: 5 }\n"
                                              "  - after_ms: 20\n    expect: { Body.body.fill: 6 }\n");
-    write_file(dir / "scn" / "b_fill.yaml", "vehicle_sil_scenario: 1\nparams: { fill: 1 }\nsteps:\n"
+    write_file(dir / "scn" / "b_fill.yaml", "vehicle_sil_scenario: 2\nparams: { fill: 1 }\nsteps:\n"
                                             "  - set: { Body.body.fill: \"${fill}\" }\n"
                                             "  - after_ms: 20\n    expect: { Body.body.fill: \"${fill}\" }\n"
                                             "  - expect: { Body.body.heater: { ge: 1 } }\n");
-    write_file(dir / "scn" / "a_only.yaml", "vehicle_sil_scenario: 1\nonly: [medium]\nsteps:\n"
+    write_file(dir / "scn" / "a_only.yaml", "vehicle_sil_scenario: 2\nonly: [medium]\nsteps:\n"
                                             "  - after_ms: 20\n    expect: { Body.body.heater: { ge: 1 } }\n");
     write_file(dir / "scn" / "notes.txt", "not a scenario\n");
     write_file(dir / "scn" / "more" / "d.yaml", "not a scenario either\n");
@@ -504,7 +504,7 @@ void test_command(const Options& o)
 
     // A file without variants: no column for them. --strict fails on the warning of a scenario
     // that checks nothing here, and the others still run.
-    write_file(dir / "heater.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - expect: { Body.body.heater: { ge: 0 } }\n");
+    write_file(dir / "heater.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - expect: { Body.body.heater: { ge: 0 } }\n");
     const Captured plain = launch(o, {"test", "plain.yaml", "scn/b_fill.yaml", "heater.yaml"}, dir);
     expect_code(plain, 0, "test a file without variants");
     require(contains(lf(plain.standard_output), "scenario         result\n"
@@ -525,7 +525,7 @@ void test_command(const Options& o)
     // for a shell: a --param only for a scenario that has it. It is the same run: it fails as the
     // test's did (here by --strict, on the warning), where the bare command would pass.
     fs::create_directories(dir / "more scn");
-    write_file(dir / "more scn" / "heat it.yaml", "vehicle_sil_scenario: 1\nparams: { fill: 1 }\nsteps:\n"
+    write_file(dir / "more scn" / "heat it.yaml", "vehicle_sil_scenario: 2\nparams: { fill: 1 }\nsteps:\n"
                                                     "  - set: { Body.body.fill: \"${fill}\" }\n"
                                                     "  - expect: { Body.body.heater: { ge: 0 } }\n");
     const Captured again = launch(o, {"test", "plain.yaml", "--strict", "--timeout-ms", "60000", "--param", "fill=4 5",
@@ -678,7 +678,7 @@ void test_command(const Options& o)
         write_file(defDir / "Body.behaviour", "scenario-variables\n");
         write_file(defDir / "sim.yaml", participants);
         write_file(defDir / "scenarios" / "pass.yaml",
-                   "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.body.fill: 5 }\n  - after_ms: 20\n    expect: { Body.body.fill: 5 }\n");
+                   "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.body.fill: 5 }\n  - after_ms: 20\n    expect: { Body.body.fill: 5 }\n");
         const Captured defRun = launch(o, {"test", "default_scn_proj/sim.yaml", "--json"}, dir);
         expect_code(defRun, 0, "test <subdir>/sim.yaml defaults to <subdir>/scenarios");
         require(contains(lf(defRun.standard_output), "\"scenarios\": [\n    \"default_scn_proj/scenarios/pass.yaml\"\n  ]") &&
@@ -689,7 +689,7 @@ void test_command(const Options& o)
     // Named cases with Unicode + single-dash (-10C), --case filtering, template failure provenance & single-case re-run.
     fs::create_directories(dir / "scn_cases" / "templates");
     write_file(dir / "scn_cases" / "templates" / "fill_check.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  target: { type: integer }\n"
                "  wait_ms: { type: integer, default: 20 }\n"
@@ -701,7 +701,7 @@ void test_command(const Options& o)
                "    after_ms: \"${wait_ms}\"\n"
                "    expect: { Body.body.fill: \"${target}\" }\n");
     write_file(dir / "scn_cases" / "load_cases.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: load cases\n"
                "params: { target: 5, expected_fill: 5 }\n"
                "cases:\n"
@@ -758,7 +758,7 @@ void test_command(const Options& o)
 
     // Broken cases: {} fails test loudly (exit 1), never exits 0.
     fs::create_directories(dir / "bad_cases");
-    write_file(dir / "bad_cases" / "empty.yaml", "vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Body.body.fill: 1 }\n");
+    write_file(dir / "bad_cases" / "empty.yaml", "vehicle_sil_scenario: 2\ncases: {}\nsteps:\n  - set: { Body.body.fill: 1 }\n");
     const Captured emptyCasesCli = launch(
         o, {"test", "sim.yaml", "--variant", "small", "bad_cases/empty.yaml"}, dir);
     expect_code(emptyCasesCli, 1, "test broken cases: {}");
@@ -786,7 +786,7 @@ void test_command(const Options& o)
     write_file(dir / "req_timing.json",
                "{\"vehicle_sil_run_request\": 1, \"stop_at_ms\": 40, \"late_tolerance_ms\": 25}\n");
     write_file(meta_scn_dir / "case $x.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { fill: 1, note: base }\n"
                "cases:\n"
                "  \"case 'q' \\\"dq\\\" $var\": {}\n"
@@ -796,7 +796,7 @@ void test_command(const Options& o)
                "  - after_ms: 200\n"
                "    expect: { Body.body.fill: \"${fill}\" }\n");
     write_file(meta_scn_dir / "other.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { other_only: 1 }\n"
                "cases:\n"
                "  \"case 'q' \\\"dq\\\" $var\": {}\n"
@@ -912,7 +912,7 @@ void test_command(const Options& o)
                "  \"params\": { \"target\": 4, \"extra_req\": 1 }\n"
                "}\n");
     write_file(accDir / "scenarios" / "replay_cases.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { target: 5 }\n"
                "cases:\n"
                "  ok_case: { params: { target: 5 } }\n"
@@ -972,7 +972,7 @@ void test_command(const Options& o)
     write_file(dir / "--req 't'.json",
                "{\"vehicle_sil_run_request\": 1, \"stop_at_ms\": 40, \"late_tolerance_ms\": 25}\n");
     write_file(dir / "--fail 'scn'.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "steps:\n"
                "  - at_ms: 0\n"
                "    set: { Body.body.fill: 5 }\n"
@@ -1009,7 +1009,7 @@ void test_command(const Options& o)
     // Regression: a scenario case named `-h` must reproduce exit 1 via `run_alone()` (not print help and exit 0).
     fs::create_directories(dir / "scn_dash_h");
     write_file(dir / "scn_dash_h" / "case_h.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { target: 5 }\n"
                "cases:\n"
                "  \"-h\": { params: { target: 4 } }\n"
@@ -1055,8 +1055,8 @@ void test_interrupt(const Options& o)
                                       "  - name: Body\n    command: [" + ecu(o) + "]\n",
                                       {{"Body", "scenario-variables"}});
     // Far too long to end by itself, also as fast as possible.
-    write_file(dir / "long.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - at_ms: 100000000000\n    expect: { Body.ticks: { ge: 0 } }\n");
-    write_file(dir / "short.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - at_ms: 20\n    expect: { Body.ticks: { ge: 0 } }\n");
+    write_file(dir / "long.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 100000000000\n    expect: { Body.ticks: { ge: 0 } }\n");
+    write_file(dir / "short.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    expect: { Body.ticks: { ge: 0 } }\n");
     const auto [status, out] = run_until_running(
         o, dir,
         [](vehicle_sil::process::Process& launcher) {
@@ -1147,7 +1147,7 @@ void template_cases_matrix(const Options& o)
         {{"Power", "scenario-variables"}, {"Engine", "scenario-variables glitch 150"}, {"Body", "scenario-variables"}});
     fs::create_directories(dir_a / "scenarios" / "templates");
     write_file(dir_a / "scenarios" / "templates" / "power_on_neutral.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "name: Power-on, comms establish, neutral check\n"
                "parameters:\n"
                "  comms_timeout_ms: { type: integer, default: 2000 }\n"
@@ -1163,7 +1163,7 @@ void template_cases_matrix(const Options& o)
                "    expect: { Body.mode_now: \"${neutral_mode}\" }\n"
                "    within_ms: 500\n");
     write_file(dir_a / "scenarios" / "normal.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: 正常系走行\n"
                "steps:\n"
                "  - name: 初期化（電源ON〜通信確立〜レバー中立）\n"
@@ -1171,7 +1171,7 @@ void template_cases_matrix(const Options& o)
                "  - name: 負荷印加\n"
                "    set: { Body.level: 40 }\n");
     write_file(dir_a / "scenarios" / "comms_loss.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: 通信断リカバリ\n"
                "steps:\n"
                "  - name: 初期化（電源ON〜通信確立〜レバー中立）\n"
@@ -1180,7 +1180,7 @@ void template_cases_matrix(const Options& o)
                "    wait_until: { Engine.healthy: true }\n"
                "    timeout_ms: 400\n");
     write_file(dir_a / "scenarios" / "load_variation.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: 負荷変動試験\n"
                "params:\n"
                "  boot_timeout_ms: 2000\n"
@@ -1255,14 +1255,14 @@ void template_cases_matrix(const Options& o)
                "          heater: { from: ticks }\n"
                "          throttle: { from: level, scale: 1.0 }\n");
     write_file(dir_b / "scenarios" / "templates" / "heater_check.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  min_heater: { type: integer }\n"
                "steps:\n"
                "  - expect: { Body.heater: { ge: \"${min_heater}\" } }\n"
                "    within_ms: 100\n");
     write_file(dir_b / "scenarios" / "templates" / "init.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  target: { type: number }\n"
                "  min_heater: { type: integer }\n"
@@ -1271,7 +1271,7 @@ void template_cases_matrix(const Options& o)
                "  - template: heater_check.yaml\n"
                "    params: { min_heater: \"${min_heater}\" }\n");
     write_file(dir_b / "scenarios" / "calib.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { cal_target: 20, min_heater: 1 }\n"
                "cases:\n"
                "  nominal: { params: { min_heater: 1 } }\n"
@@ -1295,7 +1295,7 @@ void template_cases_matrix(const Options& o)
 
     // Template dither step + failing expect under (variant=production, case=定格) + run_alone() re-run.
     write_file(dir_b / "scenarios" / "templates" / "dither_check.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  min_ticks: { type: integer }\n"
                "steps:\n"
@@ -1304,7 +1304,7 @@ void template_cases_matrix(const Options& o)
                "    expect: { Body.heater: { ge: \"${min_ticks}\" } }\n"
                "    within_ms: 30\n");
     write_file(dir_b / "scenarios" / "dither_fail.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { min_ticks: 1 }\n"
                "cases:\n"
                "  無負荷: {}\n"
@@ -1355,7 +1355,7 @@ void template_csv_determinism(const Options& o)
     write_file(dir / "scenarios" / "templates" / "traces" / "low.csv", "ms,val\n0,0.1\n40,0.3\n");
     write_file(dir / "scenarios" / "templates" / "traces" / "high.csv", "ms,val\n0,0.4\n40,0.8\n");
     write_file(dir / "scenarios" / "templates" / "csv_wave.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  profile: { type: string }\n"
                "steps:\n"
@@ -1363,7 +1363,7 @@ void template_csv_determinism(const Options& o)
                "      Body.fill:\n"
                "        points: { file: \"traces/${profile}.csv\", value: val }\n");
     write_file(dir / "scenarios" / "sweep.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { profile: low }\n"
                "cases:\n"
                "  low_case: { params: { profile: low } }\n"
@@ -1383,7 +1383,7 @@ void template_csv_determinism(const Options& o)
     write_file(dir / "scenarios" / "templates" / "traces" / "highway.csv", "ms,throttle\n0,40\n40,70\n");
     write_file(dir / "scenarios" / "templates" / "traces" / "hill_climb.csv", "ms,throttle\n0,60\n40,90\n");
     write_file(dir / "scenarios" / "templates" / "drive_cycle.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  trace_csv: { type: string }\n"
                "  dither_amp: { type: number }\n"
@@ -1398,7 +1398,7 @@ void template_csv_determinism(const Options& o)
                "  - expect: { Body.ticks: { ge: \"${target_ticks}\" } }\n"
                "    hold_for_ms: 20\n");
     write_file(dir / "scenarios" / "endurance.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { trace_csv: \"traces/city.csv\", dither_amp: 1.5, target_ticks: 2 }\n"
                "cases:\n"
                "  city: { params: { trace_csv: \"traces/city.csv\", dither_amp: 1.0, target_ticks: 2 } }\n"
@@ -1468,7 +1468,7 @@ void template_equivalence_and_serve(const Options& o)
                                       {{"Body", "scenario-variables"}});
     fs::create_directories(dir / "templates");
     write_file(dir / "templates" / "apply.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  mode_name: { type: string }\n"
                "  hex_val: { type: integer }\n"
@@ -1477,7 +1477,7 @@ void template_equivalence_and_serve(const Options& o)
                "  - expect: { Body.mode_now: auto }\n"
                "    within_ms: 100\n");
     write_file(dir / "hex_cases.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { mode_name: off, hex_val: 0x10 }\n"
                "cases:\n"
                "  c1: { params: { mode_name: off, hex_val: 0x10 } }\n"
@@ -1494,14 +1494,14 @@ void template_equivalence_and_serve(const Options& o)
 
     // Interpolated Japanese step name in template: run --json with --case and serve --once Events v4 without case.
     write_file(dir / "templates" / "stage.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  stage: { type: string }\n"
                "steps:\n"
                "  - name: \"確認 (${stage})\"\n"
                "    set: { Body.level: 30 }\n");
     write_file(dir / "stage_cased.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { stage: base }\n"
                "cases:\n"
                "  定格: { params: { stage: \"定格\" } }\n"
@@ -1518,7 +1518,7 @@ void template_equivalence_and_serve(const Options& o)
             "cased template run JSON:\n" + cased_scn);
 
     write_file(dir / "stage_caseless.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { stage: base }\n"
                "steps:\n"
                "  - name: Run stage\n"
@@ -1540,7 +1540,7 @@ void template_equivalence_and_serve(const Options& o)
     const fs::path ex = example_copy(o);
     fs::create_directories(ex / "scenarios" / "templates");
     write_file(ex / "scenarios" / "templates" / "throttle_check.yaml",
-               "vehicle_sil_scenario_template: 1\n"
+               "vehicle_sil_scenario_template: 2\n"
                "parameters:\n"
                "  throttle: { type: integer }\n"
                "  min_speed: { type: integer }\n"
@@ -1552,7 +1552,7 @@ void template_equivalence_and_serve(const Options& o)
                "    expect: { Dashboard.dashboard.engine_speed: { ge: \"${min_speed}\" } }\n"
                "    within_ms: 200\n");
     write_file(ex / "scenarios" / "direct.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "steps:\n"
                "  - set: { Engine.engine.throttle: 50 }\n"
                "  - wait_until: { Engine.engine.speed: { ge: 1700 } }\n"
@@ -1561,7 +1561,7 @@ void template_equivalence_and_serve(const Options& o)
                "    expect: { Dashboard.dashboard.engine_speed: { ge: 1700 } }\n"
                "    within_ms: 200\n");
     write_file(ex / "scenarios" / "templated.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params: { throttle: 50, min_speed: 1700 }\n"
                "cases:\n"
                "  rated: { params: { throttle: 50, min_speed: 1700 } }\n"

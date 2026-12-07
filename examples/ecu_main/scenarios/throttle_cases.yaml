@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=../../../schema/scenario.schema.json
 # Named load cases calling a shared step template (無負荷, 定格, 上限直前).
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle load cases
 params:
   target_throttle: 50

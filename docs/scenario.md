@@ -46,7 +46,7 @@ On this page, a "step" is one item of the scenario's `steps`. One advance of vir
 [examples/ecu_main/scenarios/throttle_step.yaml](../examples/ecu_main/scenarios/throttle_step.yaml) is a scenario for the Engine and Dashboard ECUs of [examples/ecu_main](../examples/ecu_main).
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle step
 steps:
   - at_ms: 0
@@ -645,7 +645,7 @@ The value written to the ECU is **the value that the steps placed on the input (
 The base is the value of a `set`, or the value of a `ramp` or `wave` at that time. The dither stays on while the base moves.
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 inputs:
   Engine.engine.throttle:
     dither: { triangle: { amplitude: 2, period_ms: 40 } }   # stays on to the end of the scenario
@@ -802,7 +802,7 @@ messages:
 And assert `speed >= 1700` on that sequence in `scenarios/speed_check.yaml`:
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: j1939 speed check
 codecs:
   - network: J1939_CAN
@@ -842,7 +842,7 @@ line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0x0FF10, SA 0x00) at 400 m
 #### Combining `match: any`, `match: first`, signal states, and raw CAN
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: j1939 engine speed and response
 codecs:
   - network: J1939_CAN
@@ -928,7 +928,7 @@ When the configuration file has variants (`variants`), 3 mechanisms let one scen
 Write the differences between variants in the configuration file. Do not write steps that branch on variant names in the scenario. For the configuration side, see "Variants (`variants`, `--variant`)" and "Scenario parameters (`params`, `--param`)" in [simulation-config.md](simulation-config.md).
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: idle
 params: { idle_rpm: 800, settle_ms: 500 }      # default values
 steps:
@@ -976,7 +976,7 @@ While a parameter has an error, the contents of the steps are not checked. Fix t
 Add `cases` at the top level of a scenario to run the same steps or template calls under multiple named conditions (such as `無負荷`, `定格`, `上限直前`, or `-10C`) without duplicating the scenario file:
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle load cases
 params: { target_throttle: 50, timeout_ms: 500 }
 cases:
@@ -1003,7 +1003,7 @@ Rules for `cases`:
 Put shared step sequences in a template file (typically under `scenarios/templates/`, so `vehicle_sil_launch test simulation.yaml` or `vehicle_sil_launch test simulation.yaml scenarios/` does not treat it as a top-level scenario):
 
 ```yaml
-vehicle_sil_scenario_template: 1
+vehicle_sil_scenario_template: 2
 name: throttle and speed check
 parameters:
   throttle:
@@ -1061,7 +1061,7 @@ Side-by-side examples of all three forms:
 1. **Direct hand-written** (single scenario with literal values):
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle step
 steps:
   - at_ms: 0
@@ -1075,7 +1075,7 @@ steps:
 2. **Template + named cases** (shared `templates/throttle_check.yaml` using the exact same `set`, `wait_until`, and `expect` syntax, invoked under UTF-8 `cases:`):
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle load cases
 cases:
   無負荷: { params: { target_throttle: 0, min_speed: 750, wait_timeout_ms: 300 } }
@@ -1093,7 +1093,7 @@ steps:
 3. **GUI-recorded** (written by the GUI server with the same `vehicle_sil_scenario: 1` header and `<participant>.<variable>` `set` steps, using `at_ms` for the first step and relative `after_ms` for later steps):
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: "recorded from simulation.yaml (run 3)"
 end_ms: 1000
 steps:
@@ -1221,7 +1221,7 @@ A failure finding shows the scenario file and line, the step, the time and the v
 
 <!-- throttle_response.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle response
 steps:
   - at_ms: 0
@@ -1295,7 +1295,7 @@ An example with errors: it misspells a variable name, writes to an output, sets 
 
 <!-- throttle_mistakes.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle mistakes
 steps:
   - at_ms: 0
@@ -1323,8 +1323,8 @@ scenario throttle_mistakes.yaml (throttle mistakes): 5 steps
 
 error: throttle_mistakes.yaml:5: 'Engine.engine.throttel': participant 'Engine' has no variable 'engine.throttel': did you mean 'Engine.engine.throttle'? (vehicle_sil_launch check --json lists the variables) [scenario-variable]
 error: throttle_mistakes.yaml:6: Engine.engine.speed is an output of its ECU: it can be read (expect, wait_until), not written; write one of the ECU's inputs instead [scenario-not-writable]
-error: throttle_mistakes.yaml:7: the value of Engine.engine.throttle (real) is 150, outside its range (from 0 to 100 %) [scenario-value]
-error: throttle_mistakes.yaml:10: at_ms after a step that waits (line 8): when that step ends is not known before the run; give this step after_ms (from the end of the step before it) instead [scenario-time]
+error: throttle_mistakes.yaml:7:36: the value of Engine.engine.throttle (real) is 150, outside its range (from 0 to 100 %) [scenario-value]
+error: throttle_mistakes.yaml:10:12: at_ms after a step that waits (line 8): when that step ends is not known before the run; give this step after_ms (from the end of the step before it) instead [scenario-time]
 error: throttle_mistakes.yaml:11: Engine.engine.speed: near needs tolerance (how far from the value it may be): add tolerance: <number> [value]
 
 failed: 5 errors, 0 warnings, 0 notes

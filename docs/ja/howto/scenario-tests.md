@@ -108,7 +108,7 @@ passed: 0 errors, 0 warnings, 0 notes
 
 <!-- examples/ecu_main/scenarios/throttle_step.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle step
 steps:
   - at_ms: 0
@@ -199,7 +199,7 @@ mkdir my_tests
 
 <!-- examples/scenario_tests/my_tests/throttle_up.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle up
 steps:
   - set: { Engine.engine.throttle: 50 }
@@ -298,7 +298,7 @@ failed: 1 error, 0 warnings, 0 notes
 
 <!-- scenario guide: my_tests/response_time.yaml with within_ms: 200 -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: response time
 steps:
   - set: { Engine.engine.throttle: 50 }
@@ -393,7 +393,7 @@ line  step                                                result  at
 
 <!-- examples/scenario_tests/my_tests/throttle_motion.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle motion
 steps:
   - set: { Engine.engine.throttle: 50 }
@@ -489,7 +489,7 @@ variants:
 
 <!-- examples/scenario_tests/my_tests/dashboard_speed.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: dashboard speed
 only: [full]
 params: { throttle: 50, speed: 1800 }
@@ -704,7 +704,7 @@ CI では、次の引数も使います。
 
 <!-- examples/ecu_main/scenarios/engine_disconnect.yaml -->
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: engine disconnect
 steps:
   - at_ms: 300
@@ -760,7 +760,7 @@ line  step                                                             result  a
 最後の `set` や確認の後もしばらくシミュレーションを進めたい場合（たとえば対話実行から記録したシナリオで、最後の `Engine.engine.throttle` 書き込みに対する `Dashboard` などの下流 ECU の応答まで再現したい場合）は、ダミーの `set` や常に真の `expect` を足す代わりに、最上位に `end_ms` を書きます。
 
 ```yaml
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: throttle replay
 end_ms: 1500
 steps:

@@ -23,7 +23,6 @@
 #include "vehicle_sil/scenario/detail/scenario_csv.hpp"
 #include "vehicle_sil/scenario/detail/scenario_line.hpp"
 #include "vehicle_sil/scenario/detail/scenario_shapes.hpp"
-#include "vehicle_sil/config/detail/yaml_reader.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,6 +39,10 @@
 #include <utility>
 
 namespace vehicle_sil::scenario::reader {
+
+using YamlNode = config::detail::YamlNode;
+using YamlMapEntry = config::detail::YamlMapEntry;
+using YamlNodeKind = config::detail::YamlNodeKind;
 
 // kTopKeys and kCaseKeys live in scenario_declaration.hpp (the single authoritative header grammar).
 inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",      "after_ms", "set",        "ramp",       "wave",
@@ -137,11 +140,11 @@ private:
 
 struct CachedTemplate
 {
-    std::unique_ptr<config::detail::YamlDocument> doc;
+    std::unique_ptr<ParsedYamlDoc> doc;
     std::string shown_file;
     std::string dir_rel;
     std::vector<ParameterDef> parameters;
-    ryml::id_type steps_node = ryml::NONE;
+    const YamlNode* steps_node = nullptr;
     bool valid = false;
     std::string read_error{};
     std::string invalid_summary{};
@@ -174,13 +177,13 @@ struct Known
 
 struct EvalScope
 {
-    const config::detail::YamlDocument* doc = nullptr;
+    const ParsedYamlDoc* doc = nullptr;
     std::string file{};
     std::string dir_rel{};
-    std::vector<Known> params{};                         ///< every parameter that has a value
-    std::map<ryml::id_type, std::size_t> substituted{};  ///< a value node that is "${name}": its index in params
-    std::map<ryml::id_type, std::string> interpolated{}; ///< a scalar node with "${name}" interpolation resolved
-    std::set<std::string> undefined{};                   ///< the parameters without a value, said once
+    std::vector<Known> params{};                            ///< every parameter that has a value
+    std::map<const YamlNode*, std::size_t> substituted{};   ///< a value node that is "${name}": its index in params
+    std::map<const YamlNode*, std::string> interpolated{};  ///< a scalar node with "${name}" interpolation resolved
+    std::set<std::string> undefined{};                      ///< the parameters without a value, said once
 };
 
 /// Lexical evaluation scopes, active template call stack, and template expansion guards.
@@ -197,8 +200,7 @@ struct ScopeStack
     const EvalScope& current() const noexcept { return frames.back(); }
     bool is_root() const noexcept { return frames.size() <= 1; }
     std::string current_file() const { return is_root() ? std::string{} : frames.back().file; }
-    const config::detail::YamlDocument& doc() const noexcept { return *frames.back().doc; }
-    const ryml::Tree& tree() const noexcept { return frames.back().doc->tree(); }
+    const ParsedYamlDoc& doc() const noexcept { return *frames.back().doc; }
 };
 
 /// Catalog-bound variable lookup tables and absent/left-out variable tracking.
@@ -311,31 +313,32 @@ struct StepReadState
 /// Visitor driving the single authoritative step-sequence YAML/AST traversal (`Reader::walk_steps_ast`).
 struct StepAstVisitor
 {
-    std::function<void(ryml::id_type)> on_non_map_step{};
-    std::function<void(ryml::id_type)> on_key_node{};
-    std::function<void(ryml::id_type, bool allow_interpolation)> on_value_node{};
-    std::function<void(ryml::id_type)> on_variable_ref_node{};
-    std::function<void(ryml::id_type step_node, ryml::id_type template_node, ryml::id_type params_node)> on_template_call{};
+    std::function<void(const YamlNode&)> on_non_map_step{};
+    std::function<void(const YamlMapEntry&)> on_key_entry{};
+    std::function<void(const YamlNode&, bool allow_interpolation)> on_value_node{};
+    std::function<void(const YamlMapEntry&)> on_variable_ref_entry{};
+    std::function<void(const YamlNode& step_node, const YamlNode* template_node, const YamlNode* params_node)>
+        on_template_call{};
 };
 
 /// Hooks for silent recursive template-call traversal shared by metadata scanning and CLI string inference.
 struct TemplateCallScanHooks
 {
     bool mark_root_used_and_missing = false;
-    std::function<void(const ParameterDef& def, ryml::id_type arg_node, const std::string& forwarded_root)>
+    std::function<void(const ParameterDef& def, const YamlNode& arg_node, const std::string& forwarded_root)>
         on_forwarded_param{};
     std::function<void(const std::string& raw_text)> on_interpolated_string_arg{};
     std::function<void(const ParameterDef& def)> on_missing_required{};
-    std::function<void(ryml::id_type callee_steps_node)> on_enter_callee{};
+    std::function<void(const YamlNode& callee_steps_node)> on_enter_callee{};
 };
 
-class Reader : config::detail::YamlReader
+class Reader
 {
 public:
-    Reader(const config::detail::YamlDocument& doc, const ScenarioCatalog& catalog, const ScenarioContext& context,
+    Reader(const ParsedYamlDoc& doc, const ScenarioCatalog& catalog, const ScenarioContext& context,
            ScenarioRead& out, bool check_catalog = true, SharedReadCache* shared_cache = nullptr) :
-      config::detail::YamlReader(doc, out.findings), catalog_(catalog), context_(context), out_(out),
-      check_catalog_(check_catalog), cache_(shared_cache != nullptr ? *shared_cache : owned_cache_)
+      catalog_(catalog), context_(context), out_(out), findings_(out.findings), check_catalog_(check_catalog),
+      cache_(shared_cache != nullptr ? *shared_cache : owned_cache_)
     {
         const auto slash = context_.scenario_file.find_last_of("/\\");
         if (slash != std::string::npos)
@@ -358,74 +361,109 @@ public:
     void read();
 
 private:
-    const config::detail::YamlDocument& doc() const noexcept override { return scopes_.doc(); }
-    const ryml::Tree& tree() const noexcept override { return scopes_.tree(); }
+    const ParsedYamlDoc& doc() const noexcept { return scopes_.doc(); }
     EvalScope& scope() noexcept { return scopes_.current(); }
     const EvalScope& scope() const noexcept { return scopes_.current(); }
     std::string current_file() const { return scopes_.current_file(); }
+    bool has_contract_error_at(const YamlNode& node) const
+    {
+        return param_at(node) == nullptr && doc().has_contract_error_at(node);
+    }
 
     // --- findings ---
 
     void add(config::Severity severity, std::string code, std::size_t line, std::string message,
-             std::string participant = {}, std::string network = {}) override
+             std::string participant = {}, std::string network = {}, std::size_t column = 0, std::string path = {})
     {
         findings_.push_back(config::Finding{severity, std::move(code), std::move(message), line,
                                             std::move(participant), std::move(network),
                                             format_call_stack_text(scopes_.active_templates), current_file(),
-                                            scopes_.active_templates});
+                                            scopes_.active_templates, column, std::move(path)});
+    }
+    void error(std::string code, std::size_t line, std::string message, std::string participant = {},
+               std::string network = {})
+    {
+        add(config::Severity::Error, std::move(code), line, std::move(message), std::move(participant),
+            std::move(network));
+    }
+    void error_at(std::string code, const YamlNode& node, std::string message, std::string participant = {},
+                  std::string network = {})
+    {
+        add(config::Severity::Error, std::move(code), node.location.line, std::move(message), std::move(participant),
+            std::move(network), node.location.column, node.path);
+    }
+    void error_at(std::string code, const YamlMapEntry& entry, std::string message, std::string participant = {},
+                  std::string network = {})
+    {
+        const std::string path = entry.value ? entry.value->path : entry.key;
+        add(config::Severity::Error, std::move(code), entry.key_location.line, std::move(message),
+            std::move(participant), std::move(network), entry.key_location.column, path);
     }
     void add_at(config::Severity severity, std::string code, const std::string& file, std::size_t line,
                 std::string message, std::string participant = {}, std::string network = {},
-                std::string detail = {}, std::vector<SourceFrame> call_stack = {})
+                std::string detail = {}, std::vector<SourceFrame> call_stack = {}, std::size_t column = 0,
+                std::string path = {})
     {
         findings_.push_back(config::Finding{severity, std::move(code), std::move(message), line,
                                             std::move(participant), std::move(network), std::move(detail), file,
-                                            std::move(call_stack)});
+                                            std::move(call_stack), column, std::move(path)});
+    }
+    void unknown_key(const YamlMapEntry& entry, const std::string& prefix, const std::vector<std::string>& known,
+                     std::string participant = {}, std::string network = {})
+    {
+        const std::string guess = config::detail::closest(entry.key, known);
+        error_at("unknown-key", entry,
+                 prefix + "unknown key '" + entry.key + "': " +
+                     (guess.empty() ? "remove it, or use one of the keys here (" + config::detail::join(known) + ")"
+                                    : "did you mean '" + guess + "'? (the keys here: " + config::detail::join(known) + ")"),
+                 std::move(participant), std::move(network));
     }
 
     // --- parameters & unified step-AST traversal ---
 
     void record_template_param_constraint(const std::string& root_name, const ParameterDef& def, std::size_t line,
                                           bool emit_errors);
-    void record_direct_param_usage(ryml::id_type node, ParamType usage_type);
-    void collect_cli_string_params(ryml::id_type steps_node);
-    void scan_cli_string_bindings(ryml::id_type steps_node, std::set<std::string>& has_string,
+    void record_direct_param_usage(const YamlNode& node, ParamType usage_type);
+    void collect_cli_string_params(const YamlNode* steps_node);
+    void scan_cli_string_bindings(const YamlNode& steps_node, std::set<std::string>& has_string,
                                   std::set<std::string>& has_non_string);
-    bool is_cli_string_param(ryml::id_type node) const;
+    bool is_cli_string_param(const YamlNode& node) const;
     void add_missing_param(const std::string& name);
 
     /// Single authoritative step-sequence YAML/AST walker shared by runtime parameter resolution,
     /// metadata collection, and CLI string-parameter inference.
-    void walk_steps_ast(ryml::id_type steps_node, const StepAstVisitor& visitor);
+    void walk_steps_ast(const YamlNode& steps_node, const StepAstVisitor& visitor);
 
     /// Silently loads a cached template without polluting findings or poisoning the shared cache on error.
     const CachedTemplate* try_load_template_quiet(const std::string& normalized_rel, std::size_t call_line);
 
     /// Shared silent template-call binder and lexical scope recursion for metadata and CLI scans.
-    void visit_silent_template_call(ryml::id_type step_node, ryml::id_type template_node, ryml::id_type params_node,
-                                    const TemplateCallScanHooks& hooks);
+    void visit_silent_template_call(const YamlNode& step_node, const YamlNode* template_node,
+                                    const YamlNode* params_node, const TemplateCallScanHooks& hooks);
 
     /// Lightweight cache-sharing scan of inputs, steps, and templates for unselected/unknown case metadata
     /// (and fallback metadata collection when parameter resolution fails). Emits no findings.
-    void scan_metadata_only(ryml::id_type inputs_node, ryml::id_type steps_node);
-    void scan_scalar_param_refs(ryml::id_type node, bool allow_interpolation);
+    void scan_metadata_only(const YamlNode* inputs_node, const YamlNode* steps_node);
+    void scan_scalar_param_refs(const YamlNode& node, bool allow_interpolation);
     void scan_interpolated_text_refs(const std::string& text);
     void note_param_ref_metadata(const std::string& name);
-    void scan_steps_metadata(ryml::id_type steps_node);
+    void scan_steps_metadata(const YamlNode& steps_node);
 
-    /// The scenario's defaults (`node`, or ryml::NONE), then the context's and chosen case's by rank.
-    void take_params(ryml::id_type node, const std::vector<config::ParamValue>* case_params, bool& root_params_incomplete);
+    /// The scenario's defaults (`node`, or nullptr), then the context's and chosen case's by rank.
+    void take_params(const YamlNode* node, const std::vector<config::ParamValue>* case_params,
+                     bool& root_params_incomplete);
 
     /// Finds every "${name}" under `node`: as a whole value it stands for the parameter's value
     /// from here on (param_at()); anywhere else, or without a value, it is an error.
-    bool resolve_params(ryml::id_type node);
+    bool resolve_params(const YamlNode& node);
+    bool check_key_no_param_ref(const YamlMapEntry& entry);
 
     /// Resolves parameters in `steps` sequence via `walk_steps_ast()`: step `name:` and CSV points
     /// path/column scalars support `${name}` interpolation; all other values remain whole-value `${name}` only.
-    bool resolve_step_params(ryml::id_type steps_node);
+    bool resolve_step_params(const YamlNode& steps_node);
 
     /// Interpolates zero or more `${name}` placeholders in a scalar string (no `$${` escape).
-    bool resolve_interpolated_string(ryml::id_type node);
+    bool resolve_interpolated_string(const YamlNode& node);
     bool resolve_interpolated_string_text(const std::string& text, std::size_t line, std::string& out);
     void report_undefined_param(const std::string& name, std::size_t line);
 
@@ -437,26 +475,30 @@ private:
     void check_something_is_checked();
 
     /// The parameter whose value stands at `node`, or null.
-    const config::ParamValue* param_at(ryml::id_type node) const;
+    const config::ParamValue* param_at(const YamlNode& node) const;
 
     // What the steps' values are read with: a "${name}" reads as its parameter's value.
-    std::string text_of(ryml::id_type node) const;
-    bool quoted(ryml::id_type node) const;
-    bool plain_integer(ryml::id_type node, std::int64_t& value) const;
-    bool plain_number(ryml::id_type node, double& value) const;
-    std::string shown_value(ryml::id_type node) const;
+    bool is_scalar_value(const YamlNode& node) const;
+    std::string text_of(const YamlNode& node) const;
+    bool quoted(const YamlNode& node) const;
+    bool plain_bool(const YamlNode& node, bool& value) const;
+    bool plain_integer(const YamlNode& node, std::int64_t& value) const;
+    bool plain_number(const YamlNode& node, double& value) const;
+    bool plain_string(const YamlNode& node, std::string& value) const;
+    bool is_hex_node(const YamlNode& node) const;
+    bool is_uint64_overflow_i64(const YamlNode& node) const;
+    std::string shown_value(const YamlNode& node) const;
 
-    // --- hexadecimal & scalar values ---
+    // --- scalar values ---
 
-    ScenarioShapeText::Value shape_value(ryml::id_type node, std::size_t variable) const;
-    Hex hex_of(ryml::id_type node) const;
-    bool whole_number(ryml::id_type node, std::int64_t& value) const;
-    bool number_of(ryml::id_type node, std::size_t variable, double& value) const;
-    std::string hex_hint(ryml::id_type node, control::ValueType type) const;
-    std::string written(ryml::id_type node, double value) const;
+    ScenarioShapeText::Value shape_value(const YamlNode& node, std::size_t variable) const;
+    bool whole_number(const YamlNode& node, std::int64_t& value) const;
+    bool number_of(const YamlNode& node, std::size_t variable, double& value) const;
+    std::string overflow_hint(const YamlNode& node) const;
+    std::string written(const YamlNode& node, double value) const;
 
     /// A whole number of milliseconds from `least` to kMaxMillis, or empty (and an error).
-    std::optional<std::int64_t> millis(ryml::id_type node, const std::string& key, std::int64_t least,
+    std::optional<std::int64_t> millis(const YamlNode& node, const std::string& key, std::int64_t least,
                                        const std::string& meaning);
 
     // --- variables ---
@@ -465,11 +507,11 @@ private:
 
     std::optional<std::size_t> variable_by_name(std::string_view raw_name, std::size_t line,
                                                 std::vector<std::string>& absent);
-    std::optional<std::size_t> variable(ryml::id_type node, std::vector<std::string>& absent);
+    std::optional<std::size_t> variable(const YamlMapEntry& entry, std::vector<std::string>& absent);
     std::string example_variable() const;
 
-    std::optional<control::Value> value_of(ryml::id_type node, std::size_t variable, const std::string& what, bool write,
-                                           StepReadState* state = nullptr);
+    std::optional<control::Value> value_of(const YamlNode& node, std::size_t variable, const std::string& what,
+                                           bool write, StepReadState* state = nullptr);
     bool in_range(double value, std::size_t variable) const;
     bool writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time,
                   const char* over_time = nullptr);
@@ -482,15 +524,15 @@ private:
         std::int64_t after_ms = 0;
     };
 
-    void read_steps(ryml::id_type node, std::optional<InheritedTiming> first_timing = std::nullopt,
+    void read_steps(const YamlNode& node, std::optional<InheritedTiming> first_timing = std::nullopt,
                     bool* aborted = nullptr);
-    void read_step(ryml::id_type node, std::optional<InheritedTiming> inherited = std::nullopt);
-    void read_template_step(const std::map<std::string, ryml::id_type>& nodes, const std::string& step_name,
+    void read_step(const YamlNode& node, std::optional<InheritedTiming> inherited = std::nullopt);
+    void read_template_step(const std::map<std::string, const YamlNode*>& nodes, const std::string& step_name,
                             std::optional<InheritedTiming> inherited, bool valid_call_time, std::size_t step_line);
     const CachedTemplate* load_template(const std::string& normalized_rel, std::size_t call_line,
                                         const SourceFrame* call_frame = nullptr);
-    bool parse_template_parameters(ryml::id_type node, std::vector<ParameterDef>& out);
-    bool read_template_call_params(ryml::id_type params_node, const CachedTemplate& tpl, std::size_t call_line,
+    bool parse_template_parameters(const YamlNode& node, std::vector<ParameterDef>& out);
+    bool read_template_call_params(const YamlNode* params_node, const CachedTemplate& tpl, std::size_t call_line,
                                    std::vector<Known>& callee_params, std::vector<SourceParam>& frame_params);
     bool validate_and_report_param(config::ParamValue& val, ParamType type, std::size_t line, std::string_view label);
     std::string shown_path_for(const std::string& normalized_rel) const;
@@ -504,25 +546,26 @@ private:
     void check_dithers();
     void skip(ScenarioStep& step, const StepReadState& state);
     std::string skip_reason(const std::vector<std::string>& absent) const;
-    void read_set(ryml::id_type node, ScenarioStep& step, StepReadState& state, const std::optional<std::int64_t>& time);
-    std::int64_t skipped_over_ms(ryml::id_type node);
-    std::int64_t read_ramp(ryml::id_type node, ScenarioStep& step, StepReadState& state,
+    void read_set(const YamlNode& node, ScenarioStep& step, StepReadState& state,
+                  const std::optional<std::int64_t>& time);
+    std::int64_t skipped_over_ms(const YamlNode& node);
+    std::int64_t read_ramp(const YamlNode& node, ScenarioStep& step, StepReadState& state,
                            const std::optional<std::int64_t>& time);
 
     // --- wave ---
 
-    using Parts = std::map<std::string, ryml::id_type>;
+    using Parts = std::map<std::string, const YamlNode*>;
     using MakeShape = std::function<std::shared_ptr<const Waveform>(SimDuration)>;
 
-    std::optional<Parts> parts_of(ryml::id_type node, const std::string& what, const std::vector<std::string>& allowed,
+    std::optional<Parts> parts_of(const YamlNode& node, const std::string& what, const std::vector<std::string>& allowed,
                                   const std::string& must);
-    std::optional<double> measure(ryml::id_type node, const std::string& label, double least, bool above, double most,
+    std::optional<double> measure(const YamlNode& node, const std::string& label, double least, bool above, double most,
                                   const std::string& meaning);
-    std::optional<bool> flag(ryml::id_type node, const std::string& label, const std::string& meaning);
-    std::optional<std::string> choice(ryml::id_type node, const std::string& label,
+    std::optional<bool> flag(const YamlNode& node, const std::string& label, const std::string& meaning);
+    std::optional<std::string> choice(const YamlNode& node, const std::string& label,
                                       const std::vector<std::string>& options);
-    std::optional<std::uint64_t> seed_of(ryml::id_type node, const std::string& label);
-    std::optional<double> level(ryml::id_type node, std::size_t variable, const std::string& key,
+    std::optional<std::uint64_t> seed_of(const YamlNode& node, const std::string& label);
+    std::optional<double> level(const YamlNode& node, std::size_t variable, const std::string& key,
                                 const std::string& what, StepReadState* state = nullptr);
     std::optional<detail::Periodic> periodic_of(const Parts& parts, const std::string& what, std::size_t line,
                                                 std::string& text);
@@ -539,22 +582,22 @@ private:
                     const std::string& is, const std::string& sees, const std::string& make);
     void check_pulse(std::size_t variable, const std::string& what, std::size_t line, bool quiet, SimDuration width,
                      const std::optional<std::int64_t>& time);
-    std::int64_t skipped_wave_ms(ryml::id_type node);
-    std::int64_t read_wave(ryml::id_type node, ScenarioStep& step, StepReadState& state,
+    std::int64_t skipped_wave_ms(const YamlNode& node);
+    std::int64_t read_wave(const YamlNode& node, ScenarioStep& step, StepReadState& state,
                            const std::optional<std::int64_t>& time, bool quiet);
-    void read_inputs(ryml::id_type node);
-    void read_dither(ryml::id_type node, ScenarioStep& step, StepReadState& state, bool quiet);
-    std::optional<ScenarioOverlay> read_overlay(ryml::id_type node, std::size_t v, bool quiet, bool in_step,
+    void read_inputs(const YamlNode& node);
+    void read_dither(const YamlNode& node, ScenarioStep& step, StepReadState& state, bool quiet);
+    std::optional<ScenarioOverlay> read_overlay(const YamlNode& node, std::size_t v, bool quiet, bool in_step,
                                                 std::size_t shown, std::vector<DitherRecord>* step_dithers = nullptr);
-    bool read_shape(const std::string& shape, ryml::id_type body, const Parts& top_parts, std::size_t v,
+    bool read_shape(const std::string& shape, const YamlNode& body, const Parts& top_parts, std::size_t v,
                     const std::string& what, std::size_t line, const std::optional<std::int64_t>& time, bool quiet,
                     bool& good, ScenarioMotion& out, std::string& text, std::optional<std::int64_t>& length,
                     bool& wantsFor, std::string& noAround, std::optional<double>& swing, MakeShape& make,
                     StepReadState* state = nullptr);
-    std::optional<ScenarioMotion> read_wave_of(ryml::id_type node, std::size_t v, StepReadState& state,
+    std::optional<ScenarioMotion> read_wave_of(const YamlNode& node, std::size_t v, StepReadState& state,
                                                const std::optional<std::int64_t>& time, bool quiet);
     void check_chirp(std::size_t variable, const std::string& what, std::size_t line, bool quiet, double top_hz);
-    bool read_points(ryml::id_type body, ryml::id_type interpolate, std::size_t v, const std::string& what,
+    bool read_points(const YamlNode& body, const YamlNode* interpolate, std::size_t v, const std::string& what,
                      const std::optional<std::int64_t>& time, bool quiet, ScenarioMotion& out, std::string& text,
                      std::optional<std::int64_t>& length,
                      std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, StepReadState& state);
@@ -562,7 +605,7 @@ private:
     std::optional<double> cell_value(const std::string& cell, std::size_t variable, const std::string& where,
                                      std::size_t line, StepReadState& state);
     template <class Add>
-    bool file_points(ryml::id_type body, std::size_t v, const std::string& what, const Add& add, std::string& source,
+    bool file_points(const YamlNode& body, std::size_t v, const std::string& what, const Add& add, std::string& source,
                      ScenarioShapeText& described, StepReadState& state);
     void check_held_points(std::size_t variable, const std::string& what, std::size_t line, bool quiet,
                            const std::vector<signal::Point>& points, const std::vector<std::string>& names,
@@ -580,48 +623,49 @@ private:
     {
         Compare op = Compare::Eq;
         std::string key{};
-        ryml::id_type op_node = ryml::NONE;
+        const YamlNode* op_node = nullptr;
         UnboundRhsKind rhs_kind = UnboundRhsKind::Value;
-        ryml::id_type rhs_node = ryml::NONE;
+        const YamlNode* rhs_node = nullptr;
         std::size_t line = 0;
     };
 
     struct UnboundConditionEntry
     {
         std::string lhs_name{};
-        ryml::id_type entry_node = ryml::NONE;
+        const YamlNode* entry_node = nullptr;
         std::size_t line = 0;
         std::vector<UnboundComparison> comparisons{};
-        ryml::id_type tolerance_node = ryml::NONE;
+        const YamlNode* tolerance_node = nullptr;
         std::size_t tolerance_line = 0;
         bool has_near = false;
-        std::vector<ryml::id_type> key_nodes{};
-        std::vector<ryml::id_type> variable_ref_nodes{};
-        std::vector<ryml::id_type> value_nodes{};
+        std::vector<const YamlMapEntry*> key_entries{};
+        std::vector<const YamlMapEntry*> variable_ref_entries{};
+        std::vector<const YamlNode*> value_nodes{};
         bool valid = true;
     };
 
-    UnboundConditionEntry parse_unbound_condition_entry(ryml::id_type entry_node, const std::string& lhs_name,
+    UnboundConditionEntry parse_unbound_condition_entry(const YamlNode& entry_node, const std::string& lhs_name,
                                                         bool emit_errors, const ScenarioVariable* lhs_var = nullptr);
-    bool parse_unbound_variable_ref_map(ryml::id_type map_node, Compare op, const std::string& lhs_name,
+    bool parse_unbound_variable_ref_map(const YamlNode& map_node, Compare op, const std::string& lhs_name,
                                         const std::string& key, bool emit_errors, const ScenarioVariable* lhs_var,
-                                        UnboundConditionEntry& entry, ryml::id_type& var_node_out);
-    void walk_condition_param_nodes(ryml::id_type map_node, const std::function<void(ryml::id_type)>& on_key_node,
-                                    const std::function<void(ryml::id_type)>& on_variable_ref_node,
-                                    const std::function<void(ryml::id_type)>& on_value_node);
-    void read_conditions(ryml::id_type node, ScenarioStep& step, StepReadState& state, const std::string& action);
-    bool read_rhs_variable(ryml::id_type var_node, std::size_t lhs_variable, const std::string& what,
+                                        UnboundConditionEntry& entry, const YamlNode*& var_node_out);
+    void walk_condition_param_nodes(const YamlNode& map_node,
+                                    const std::function<void(const YamlMapEntry&)>& on_key_entry,
+                                    const std::function<void(const YamlMapEntry&)>& on_variable_ref_entry,
+                                    const std::function<void(const YamlNode&)>& on_value_node);
+    void read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action);
+    bool read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variable, const std::string& what,
                            const std::string& prefix, StepReadState& state, std::optional<std::size_t>& rhs_out,
                            std::string& rhs_text_out);
 
     std::string step_text(const ScenarioStep& step, const StepReadState& state) const;
     void check_same_time_order(const ScenarioStep& step, std::optional<std::int64_t> time, std::int64_t length);
 
-    // --- CAN/J1939 codecs & expect_can (scenario_can.cpp) ---
+    // --- CAN/J1939 codecs & expect_can (scenario_can.cpp, scenario_can_codecs.cpp) ---
 
-    void load_codecs(ryml::id_type codecs_node);
-    void walk_expect_can_ast(ryml::id_type node, const StepAstVisitor& visitor);
-    void read_expect_can(ryml::id_type node, ScenarioStep& step);
+    void load_codecs(const YamlNode* codecs_node);
+    void walk_expect_can_ast(const YamlNode& node, const StepAstVisitor& visitor);
+    void read_expect_can(const YamlNode& node, ScenarioStep& step);
     std::string expect_can_step_text(const ScenarioStep& step) const;
     bool check_can_network_name(const std::string& net, std::size_t line, const std::string& prefix);
 
@@ -629,6 +673,7 @@ private:
     const ScenarioCatalog& catalog_;
     const ScenarioContext& context_;
     ScenarioRead& out_;
+    std::vector<config::Finding>& findings_;
     bool check_catalog_ = true;
     SharedReadCache owned_cache_{};
     SharedReadCache& cache_;

@@ -375,7 +375,7 @@ TEST_CASE(scenario_dither_errors_say_what_is_wrong_and_what_to_write)
                // (Door.ratio's dither is read, and nothing puts a value on Door.ratio.)
                "W 6 scenario-dither-unused: the dither of Door.ratio is never written: no step that runs puts a value on Door.ratio "
                "(set, ramp or wave), and a dither is added to what the steps put; add a set of Door.ratio, or remove the entry\n"
-               "E 7 duplicate-key: inputs: 'Door.level' appears twice (first at line 5); keep one of them\n");
+               "E 7 yaml-duplicate-key: inputs.Door.level: duplicate key 'Door.level' (first at line 5, column 3)\n");
     // The step: none or a shape, one shape, the shape's own keys.
     check_text(errors("steps:\n"
                       "  - dither: { Body.level: off }\n"

@@ -836,7 +836,7 @@ def test_real_scenario_handover_holds_at_max_speed_and_unlocks_writes(tmp_path: 
     configs = tmp_path / "configs"
     write(configs, EXAMPLES)
     (configs / "scenarios" / "handover.yaml").write_text(
-        "vehicle_sil_scenario: 1\nname: handover\nend_ms: 400\nsteps:\n"
+        "vehicle_sil_scenario: 2\nname: handover\nend_ms: 400\nsteps:\n"
         "  - at_ms: 0\n    set: { Engine.engine.throttle: 50 }\n"
         "  - after_ms: 200\n    expect: { Engine.engine.speed: { ge: 1000 } }\n",
         encoding="utf-8",
@@ -916,7 +916,7 @@ def test_real_scenario_negative_cases_never_hand_over(tmp_path: Path) -> None:
     configs = tmp_path / "configs"
     write(configs, EXAMPLES)
     (configs / "scenarios" / "short_end.yaml").write_text(
-        "vehicle_sil_scenario: 1\nname: short\nend_ms: 150\nsteps:\n"
+        "vehicle_sil_scenario: 2\nname: short\nend_ms: 150\nsteps:\n"
         "  - at_ms: 0\n    set: { Engine.engine.throttle: 40 }\n",
         encoding="utf-8",
     )

@@ -94,7 +94,7 @@ def write(directory: Path, examples: Path) -> list[Path]:
         "scenarios/throttle_step.yaml": (EXAMPLE / "scenarios" / "throttle_step.yaml").read_text(encoding="utf-8"),
         "scenarios/engine_disconnect.yaml": (EXAMPLE / "scenarios" / "engine_disconnect.yaml").read_text(encoding="utf-8"),
         # The second step fails with the real ECUs (the speed stays far below)
-        "scenarios/fails.yaml": "vehicle_sil_scenario: 1\nname: speed too high\nsteps:\n  - at_ms: 0\n"
+        "scenarios/fails.yaml": "vehicle_sil_scenario: 2\nname: speed too high\nsteps:\n  - at_ms: 0\n"
                                 "    set: { Engine.engine.throttle: 50 }\n  - after_ms: 50\n"
                                 "    expect: { Engine.engine.speed: { ge: 5000 } }\n"
                                 "  - expect: { Engine.engine.speed: 0 }\n",

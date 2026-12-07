@@ -36,7 +36,7 @@ def test_listing_gives_the_name_the_scenario_file_gives_itself(tmp_path: Path) -
     scenarios = tmp_path / "scenarios"
     scenarios.mkdir()
     texts = {
-        "plain.yaml": "vehicle_sil_scenario: 1\nname: speed tracking\nsteps: []\n",
+        "plain.yaml": "vehicle_sil_scenario: 2\nname: speed tracking\nsteps: []\n",
         "quoted.yaml": "# first\nname: 'engine: idle'  # note\nsteps: []\n",
         "comment.yaml": 'name: "throttle up" # note\n',
         "indented.yaml": "steps:\n  - name: not the scenario's\n",
@@ -58,9 +58,9 @@ def test_only_the_files_in_scenarios_next_to_the_configuration_are_listed_and_ta
     (root / "bench" / "sim.yaml").write_text("vehicle_sil_simulation: 3\n")
     scenarios = root / "bench" / "scenarios"
     for name in ("a.yaml", "b.yml", ".hidden.yaml", "notes.txt", "deeper/c.yaml", "x" * 250 + ".yaml"):
-        (scenarios / name).write_text("vehicle_sil_scenario: 1\n")
+        (scenarios / name).write_text("vehicle_sil_scenario: 2\n")
     outside = tmp_path / "outside.yaml"
-    outside.write_text("vehicle_sil_scenario: 1\n")
+    outside.write_text("vehicle_sil_scenario: 2\n")
     links = hasattr(os, "symlink")
     try:
         os.symlink(outside, scenarios / "link.yaml")
@@ -87,7 +87,7 @@ def test_only_the_files_in_scenarios_next_to_the_configuration_are_listed_and_ta
     if links:  # a scenarios directory that is a link (or under one) is not read
         shutil.rmtree(scenarios)
         (tmp_path / "elsewhere").mkdir()
-        (tmp_path / "elsewhere" / "a.yaml").write_text("vehicle_sil_scenario: 1\n")
+        (tmp_path / "elsewhere" / "a.yaml").write_text("vehicle_sil_scenario: 2\n")
         os.symlink(tmp_path / "elsewhere", scenarios)
         assert list_scenarios(cfg, config)[1:] == (False, [], False)
         with pytest.raises(PathRejected) as e:
@@ -95,7 +95,7 @@ def test_only_the_files_in_scenarios_next_to_the_configuration_are_listed_and_ta
         assert e.value.code == "scenario-not-listed" and "symbolic link" in str(e.value)
         # A directory above scenarios that is a link inside the root: not read either
         (root / "other" / "scenarios").mkdir(parents=True)
-        (root / "other" / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 1\n")
+        (root / "other" / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 2\n")
         (root / "other" / "sim.yaml").write_text("vehicle_sil_simulation: 3\n")
         os.symlink(root / "other", root / "linked")
         linked = cfg.resolve("linked/sim.yaml")  # a configuration may be reached through a link in the root
@@ -120,8 +120,8 @@ def test_resolve_scenario_and_list_without_titles_skip_reading_scenario_files(
     root = tmp_path / "root"
     (root / "bench" / "scenarios").mkdir(parents=True)
     (root / "bench" / "sim.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
-    (root / "bench" / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 1\nname: alpha\n", encoding="utf-8")
-    (root / "bench" / "scenarios" / "b.yaml").write_text("vehicle_sil_scenario: 1\nname: beta\n", encoding="utf-8")
+    (root / "bench" / "scenarios" / "a.yaml").write_text("vehicle_sil_scenario: 2\nname: alpha\n", encoding="utf-8")
+    (root / "bench" / "scenarios" / "b.yaml").write_text("vehicle_sil_scenario: 2\nname: beta\n", encoding="utf-8")
     cfg = ConfigRoot(root)
     config = cfg.resolve("bench/sim.yaml")
 
@@ -293,7 +293,7 @@ def test_the_applied_writes_come_back_as_a_scenario(tmp_path: Path, control_env:
             r = body["recording"]
             assert (r["available"], r["writes"], r["omitted"], r["steps"], r["end_ms"]) == (True, 4, 0, 2, None), r
             scenario = yaml.safe_load(r["yaml"])
-            assert scenario == {"vehicle_sil_scenario": 1, "name": f"recorded from forever.yaml (run {run_id})",
+            assert scenario == {"vehicle_sil_scenario": 2, "name": f"recorded from forever.yaml (run {run_id})",
                                 "steps": [{"at_ms": 0, "set": {"Engine.engine.mode": "on", "Engine.engine.demand": 30.0,
                                                                 "Dashboard.ecu.connected": False}},
                                           {"after_ms": applied, "set": {"Engine.engine.demand": 62.5}}]}
@@ -595,11 +595,11 @@ def test_templates_subdir_is_excluded_and_multicase_returns_clean_error(tmp_path
     (root / "scenarios" / "templates").mkdir(parents=True)
     (root / "simulation.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
     (root / "scenarios" / "templates" / "shared.yaml").write_text(
-        "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Engine.engine.throttle: 10 }\n", encoding="utf-8")
+        "vehicle_sil_scenario_template: 2\nsteps:\n  - set: { Engine.engine.throttle: 10 }\n", encoding="utf-8")
     (root / "scenarios" / "direct_template.yaml").write_text(
-        "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Engine.engine.throttle: 10 }\n", encoding="utf-8")
+        "vehicle_sil_scenario_template: 2\nsteps:\n  - set: { Engine.engine.throttle: 10 }\n", encoding="utf-8")
     (root / "scenarios" / "cases.yaml").write_text(
-        "vehicle_sil_scenario: 1\ncases:\n  idle: {}\nsteps:\n  - set: { Engine.engine.throttle: 10 }\n",
+        "vehicle_sil_scenario: 2\ncases:\n  idle: {}\nsteps:\n  - set: { Engine.engine.throttle: 10 }\n",
         encoding="utf-8")
 
     # Custom fake launcher simulating real vehicle_sil_launch behavior on direct template and multi-case without --case
@@ -734,7 +734,7 @@ def test_stub_launcher_stringifies_param_values_for_check_contract(tmp_path: Pat
     (root / "scenarios").mkdir(parents=True)
     shutil.copy(REPOSITORY / "gui/server/tests/configs/simulation.yaml", root / "simulation.yaml")
     (root / "scenarios" / "typed_values.yaml").write_text(
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "name: typed values\n"
         "parameters:\n"
         "  step_val:\n"

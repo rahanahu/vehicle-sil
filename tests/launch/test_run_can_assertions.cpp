@@ -66,6 +66,7 @@ void write_text(const fs::path& path, std::string_view content)
 }
 
 constexpr const char* kCodecYaml = R"(
+vehicle_sil_codec: 1
 indicators: j1939
 messages:
   - name: SpeedResp
@@ -197,7 +198,7 @@ const scenario::ScenarioStepRun& find_expect_can_step(const launch::RunReport& r
 
 std::string make_speed_scenario(std::string_view name, int mode, std::string_view match_mode, int within_ms = 100)
 {
-    std::string yaml = "vehicle_sil_scenario: 1\nname: ";
+    std::string yaml = "vehicle_sil_scenario: 2\nname: ";
     yaml += name;
     yaml += "\nsteps:\n";
     yaml += "  - at_ms: 0\n";
@@ -232,7 +233,7 @@ void part_acceptance_ab_and_test_file(const fs::path& ecu, const fs::path& root)
     write_text(scen_a, make_speed_scenario("Acceptance A (first)", 1, "first", 100));
     write_text(scen_b, make_speed_scenario("Acceptance B (any)", 1, "any", 100));
     write_text(scen_bad, R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: invalid signal
 steps:
   - at_ms: 50
@@ -462,7 +463,7 @@ void part_record_can_parity_and_trace_seq(const fs::path& ecu, const fs::path& r
     {
         const fs::path scen_raw = dir / "scenarios" / "raw_seq.yaml";
         write_text(scen_raw, R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: Raw CAN seq parity
 steps:
   - at_ms: 0
@@ -510,7 +511,7 @@ steps:
     {
         const fs::path scen_rts = dir / "scenarios" / "rts_cts_ack.yaml";
         write_text(scen_rts, R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: RTS/CTS ack parity
 steps:
   - at_ms: 0
@@ -576,7 +577,7 @@ void part_raw_can_and_bus_sa_filtering(const fs::path& ecu, const fs::path& root
         const fs::path dir = setup_workspace(ecu, root / "raw_can_scen_codec", /*attach_codecs_in_sim=*/false);
         const fs::path scen_raw = dir / "raw_11_29.yaml";
         write_text(scen_raw, R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: Raw CAN 11-bit and 29-bit
 codecs:
   - network: CAN_MAIN
@@ -648,7 +649,7 @@ void part_tp_bam_aborted_deadline_and_consecutive(const fs::path& ecu, const fs:
     // 5a. 20-byte J1939 BAM (HighWord at bit 96, past byte 8) with preceding aborted RTS/CTS and incomplete BAM.
     const fs::path scen_bam = dir / "scenarios" / "bam_20b.yaml";
     write_text(scen_bam, R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: 20-byte J1939 BAM ignoring aborted TP
 steps:
   - at_ms: 0
@@ -711,7 +712,7 @@ steps:
     {
         const fs::path scen_aborted = dir / "scenarios" / "aborted_only.yaml";
         write_text(scen_aborted, R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: Aborted and incomplete TP ignored
 steps:
   - at_ms: 0
@@ -742,7 +743,7 @@ steps:
     {
         const fs::path scen_cross = dir / "scenarios" / "tp_cross_stim.yaml";
         write_text(scen_cross, R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: TP started before stimulus and completed after
 steps:
   - at_ms: 0
@@ -855,7 +856,7 @@ void part_determinism_dynamic_tp_and_live_cutoff(const fs::path& ecu, const fs::
         write_text(dir / "sim.yaml", sim);
 
         const auto make_multi_ecu_scenario = [](std::string_view match_mode) {
-            std::string yaml = "vehicle_sil_scenario: 1\nname: Multi-ECU same-at_ns (" + std::string(match_mode) + ")\n";
+            std::string yaml = "vehicle_sil_scenario: 2\nname: Multi-ECU same-at_ns (" + std::string(match_mode) + ")\n";
             yaml += "steps:\n";
             yaml += "  - at_ms: 0\n";
             yaml += "    set: { SenderA.mode: 13, SenderB.mode: 14 }\n";
@@ -945,7 +946,7 @@ void part_determinism_dynamic_tp_and_live_cutoff(const fs::path& ecu, const fs::
         write_text(dir / "sim.yaml", sim);
 
         const std::string dyn_yaml = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: Dynamic pre-origin BAM
 steps:
   - at_ms: 0
@@ -1131,7 +1132,7 @@ steps:
 
         const fs::path scen = dir / "scenarios" / "rts_post_burst.yaml";
         write_text(scen, R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: RTS/CTS with post-scenario burst
 steps:
   - at_ms: 0
@@ -1217,7 +1218,7 @@ steps:
         write_text(dir / "sim.yaml", sim);
 
         const auto make_dyn_multi_yaml = [](std::string_view match_mode) {
-            std::string yaml = "vehicle_sil_scenario: 1\nname: Dynamic multi-ECU (" + std::string(match_mode) + ")\n";
+            std::string yaml = "vehicle_sil_scenario: 2\nname: Dynamic multi-ECU (" + std::string(match_mode) + ")\n";
             yaml += "steps:\n";
             yaml += "  - at_ms: 0\n";
             yaml += "    set: { SenderA.mode: 13, SenderB.mode: 14 }\n";

@@ -308,6 +308,7 @@ namespace {
             context.request_file = origin.file; // the file's own scenario: its params must fit it
         }
         context.scenario_file = check.file;
+        context.input_format = config::config_input_format_for_path(path);
         context.read_file = files_beside(path);
         context.read_template = files_beside(path, "the template file");
         context.read_codec = files_beside(path, "the codec file");

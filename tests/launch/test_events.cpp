@@ -2108,16 +2108,16 @@ TEST_CASE(command_input_parses_run_scenario_and_rejects_invalid_forms)
     // Serve mode: inline yaml + run id.
     {
         const auto parsed = parse_serve_command(
-            R"({"command":"run_scenario","id":9,"run":"abc-1","yaml":"vehicle_sil_scenario: 1\nsteps: []\n"})");
+            R"({"command":"run_scenario","id":9,"run":"abc-1","yaml":"vehicle_sil_scenario: 2\nsteps: []\n"})");
         CHECK(parsed.has_value() && parsed->command.accepted);
         CHECK(parsed->run == std::optional<std::string>("abc-1"));
-        CHECK(parsed->dynamic_scenario && parsed->dynamic_scenario->yaml.find("vehicle_sil_scenario: 1") != std::string::npos);
+        CHECK(parsed->dynamic_scenario && parsed->dynamic_scenario->yaml.find("vehicle_sil_scenario: 2") != std::string::npos);
     }
 
     // Refusals: neither scenario nor yaml, both scenario and yaml, unknown key, single-run "run" key, non-string cli_params.
     for (const char* bad : {
              R"({"command":"run_scenario"})",
-             R"({"command":"run_scenario","scenario":"a.yaml","yaml":"vehicle_sil_scenario: 1\nsteps: []\n"})",
+             R"({"command":"run_scenario","scenario":"a.yaml","yaml":"vehicle_sil_scenario: 2\nsteps: []\n"})",
              R"({"command":"run_scenario","scenario":""})",
              R"({"command":"run_scenario","yaml":"x","extra":1})",
              R"({"command":"run_scenario","scenario":"a.yaml","run":"abc-1"})",

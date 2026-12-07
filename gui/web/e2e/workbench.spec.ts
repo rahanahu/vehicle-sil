@@ -41,7 +41,7 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
     writeFileSync(
       config,
       [
-        'vehicle_sil_simulation: 2',
+        'vehicle_sil_simulation: 3',
         'networks:',
         '  - { name: J1939_CAN, kind: can }',
         'participants:',
@@ -1549,7 +1549,7 @@ test('workbench selects variant (calling prepare with variant), case, and typed 
   writeFileSync(
     join(root, 'scenarios', 'cases_typed.yaml'),
     [
-      'vehicle_sil_scenario: 1',
+      'vehicle_sil_scenario: 2',
       'name: typed cases',
       'parameters:',
       '  code:',

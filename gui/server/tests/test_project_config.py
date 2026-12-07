@@ -35,7 +35,7 @@ def _write_sim(path: Path) -> None:
 def _write_scenario(path: Path, name: str = "throttle up") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        f"vehicle_sil_scenario: 1\nname: {name}\nsteps:\n  - at_ms: 0\n    set: {{ Engine.engine.demand: 50 }}\n",
+        f"vehicle_sil_scenario: 2\nname: {name}\nsteps:\n  - at_ms: 0\n    set: {{ Engine.engine.demand: 50 }}\n",
         encoding="utf-8",
     )
 

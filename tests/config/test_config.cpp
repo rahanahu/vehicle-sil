@@ -2141,7 +2141,7 @@ TEST_CASE(manual_describe_false_participant_may_omit_command_only_when_both_are_
 TEST_CASE(scenario_or_template_passed_as_config_emits_dedicated_first_finding)
 {
     {
-        const ConfigRead r = read_config("vehicle_sil_scenario: 1\n"
+        const ConfigRead r = read_config("vehicle_sil_scenario: 2\n"
                                          "steps:\n"
                                          "  - set: { Body.level: 1 }\n");
         CHECK(r.config.has_value());
@@ -2162,7 +2162,7 @@ TEST_CASE(scenario_or_template_passed_as_config_emits_dedicated_first_finding)
         CHECK(hasUnknown);
     }
     {
-        const ConfigRead r = read_config("vehicle_sil_scenario_template: 1\n"
+        const ConfigRead r = read_config("vehicle_sil_scenario_template: 2\n"
                                          "steps:\n"
                                          "  - set: { Body.level: 1 }\n");
         CHECK(r.config.has_value());
@@ -2174,7 +2174,7 @@ TEST_CASE(scenario_or_template_passed_as_config_emits_dedicated_first_finding)
     // Does not emit not-a-configuration when vehicle_sil_simulation is already present.
     {
         const ConfigRead r = read_config("vehicle_sil_simulation: 3\n"
-                                         "vehicle_sil_scenario: 1\n"
+                                         "vehicle_sil_scenario: 2\n"
                                          "networks: []\n"
                                          "participants:\n"
                                          "  - name: A\n"

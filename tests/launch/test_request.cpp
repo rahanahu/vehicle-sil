@@ -241,7 +241,7 @@ const char* const kSim = "vehicle_sil_simulation: 3\nnetworks:\n  - name: ETH1\n
                          "  - name: Gateway\n    command: [missing/gateway]\n    role: bridge\n    describe: false\n";
 const char* const kVariants = "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
                               "  - name: A\n    command: [missing/a]\nvariants:\n  winter: {}\n  summer: {}\n";
-const char* const kDrive = "vehicle_sil_scenario: 1\nparams: { x: 0 }\nsteps:\n  - set: { A.level: \"${x}\" }\n";
+const char* const kDrive = "vehicle_sil_scenario: 2\nparams: { x: 0 }\nsteps:\n  - set: { A.level: \"${x}\" }\n";
 
 /// The files above in a directory of their own: one for each test, since CTest may run two tests at
 /// once and each starts by removing what was there.

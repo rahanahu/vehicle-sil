@@ -46,7 +46,7 @@ def vt0_scenario(scratch: Scratch, participant: str = "T1", name: str = "vt0") -
     """The test ECU counts its 10 ms steps ("ticks", 1 after its step at 0): its samples at 0, 100 and 500 ms say
     that the Run's virtual time began at 0 and that the ECU's own steps began with it."""
     return scratch.write(f"{name}.scenario.yaml",
-                         f"vehicle_sil_scenario: 1\nname: {name}\nsteps:\n"
+                         f"vehicle_sil_scenario: 2\nname: {name}\nsteps:\n"
                          f"  - at_ms: 0\n    expect: {{ {participant}.ticks: {{ ge: 1, le: 1 }} }}\n"
                          f"  - at_ms: 100\n    expect: {{ {participant}.ticks: {{ ge: 11, le: 11 }} }}\n"
                          f"  - at_ms: 500\n    expect: {{ {participant}.ticks: {{ ge: 51, le: 51 }} }}\n")
@@ -55,7 +55,7 @@ def vt0_scenario(scratch: Scratch, participant: str = "T1", name: str = "vt0") -
 def probe_scenario(scratch: Scratch, participant: str = "T1", name: str = "probe") -> pathlib.Path:
     """Another scenario on the same ECU (writes its input and reads it back): the B of A -> B -> A."""
     return scratch.write(f"{name}.scenario.yaml",
-                         f"vehicle_sil_scenario: 1\nname: {name}\nsteps:\n"
+                         f"vehicle_sil_scenario: 2\nname: {name}\nsteps:\n"
                          f"  - at_ms: 100\n    set: {{ {participant}.level: 7 }}\n"
                          f"  - at_ms: 200\n    expect: {{ {participant}.ticks: {{ ge: 21, le: 21 }} }}\n"
                          f"  - at_ms: 300\n    expect: {{ {participant}.ticks: {{ ge: 31, le: 31 }} }}\n")
@@ -64,7 +64,7 @@ def probe_scenario(scratch: Scratch, participant: str = "T1", name: str = "probe
 def long_scenario(scratch: Scratch, participant: str = "T1", name: str = "long", at_ms: int = 600_000) -> pathlib.Path:
     """A scenario that is not over for a long virtual time (a Run that a stop ends)."""
     return scratch.write(f"{name}.scenario.yaml",
-                         f"vehicle_sil_scenario: 1\nname: {name}\nsteps:\n"
+                         f"vehicle_sil_scenario: 2\nname: {name}\nsteps:\n"
                          f"  - at_ms: {at_ms}\n    expect: {{ {participant}.ticks: {{ ge: 0 }} }}\n")
 
 
@@ -131,7 +131,7 @@ def lin_pair(scratch: Scratch) -> pathlib.Path:
 def lin_scenario(scratch: Scratch) -> pathlib.Path:
     """The master's command goes over LIN to the slave, whose answer comes back: values at fixed times."""
     return scratch.write("lin.scenario.yaml",
-                         "vehicle_sil_scenario: 1\nname: lin\nsteps:\n"
+                         "vehicle_sil_scenario: 2\nname: lin\nsteps:\n"
                          "  - at_ms: 0\n    set: { Master.door.command: 5 }\n"
                          "  - at_ms: 200\n    expect: { Slave.door.command: 5, Master.door.answer: 6 }\n"
                          "  - at_ms: 500\n    set: { Master.door.command: 9 }\n"

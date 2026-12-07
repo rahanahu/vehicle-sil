@@ -128,7 +128,7 @@ void scenario(const Options& o)
 void scenario_same(const Options& o)
 {
     // Every write is checked by what the ECU saw: the step in which its level changed.
-    const std::string file = "vehicle_sil_scenario: 1\n"
+    const std::string file = "vehicle_sil_scenario: 2\n"
                              "name: write times\n"
                              "steps:\n"
                              "  - set: { Body.level: 5, Body.gain: 3, Door.mode: auto }\n"
@@ -198,7 +198,7 @@ void scenario_each_write(const Options& o)
 {
     // "request" always reads false, and its setter counts each write: a write of the value the
     // variable has already is not dropped on the way.
-    const std::string file = "vehicle_sil_scenario: 1\n"
+    const std::string file = "vehicle_sil_scenario: 2\n"
                              "name: a write each time\n"
                              "steps:\n"
                              "  - set: { Body.request: true }\n"
@@ -223,7 +223,7 @@ void scenario_each_write(const Options& o)
     // 200 writes to one ECU for one time: the launcher sends them without waiting for each and
     // then waits once. Each is taken (fewer than the agent's 256 commands in flight), each reaches
     // the setter, and they take effect in the order of the steps: the last level stays.
-    std::string many = "vehicle_sil_scenario: 1\nname: many writes at once\nsteps:\n";
+    std::string many = "vehicle_sil_scenario: 2\nname: many writes at once\nsteps:\n";
     for (int i = 1; i <= 200; ++i)
     {
         many += "  - set: { Body.request: true, Body.level: " + std::to_string(20 + i % 70) + " }\n";
@@ -241,7 +241,7 @@ void scenario_each_write(const Options& o)
 void scenario_wave(const Options& o)
 {
     // What the ECU saw of each wave: the step in which its level changed last, and the level.
-    const std::string head = "vehicle_sil_scenario: 1\n"
+    const std::string head = "vehicle_sil_scenario: 2\n"
                              "name: waves\n"
                              "steps:\n"
                              "  - set: { Body.level: 20, Door.mode: off }\n"
@@ -307,7 +307,7 @@ void scenario_wave(const Options& o)
     // step if a step is in it (107 ms to 112 ms: the one at 110 ms), and never gets it otherwise
     // (201 ms to 206 ms: the level stays as it changed last, at 120 ms).
     const fs::path between = scenario_ecus(o, "",
-                                           "vehicle_sil_scenario: 1\nsteps:\n"
+                                           "vehicle_sil_scenario: 2\nsteps:\n"
                                            "  - set: { Body.level: 20 }\n"
                                            "  - at_ms: 107\n    wave: { Body.level: { pulse: { value: 50, width_ms: 5 } } }\n    undersampled: ok\n"
                                            "  - at_ms: 115\n    expect: { Body.level: 50, Body.level_changed_at_ms: 110 }\n"
@@ -319,7 +319,7 @@ void scenario_wave(const Options& o)
 
     // A wave that leaves the variable's range fails at the write that does, and says the value's time.
     const fs::path outside = scenario_ecus(o, "",
-                                           "vehicle_sil_scenario: 1\nsteps:\n"
+                                           "vehicle_sil_scenario: 2\nsteps:\n"
                                            "  - set: { Body.level: 95 }\n"
                                            "  - wave: { Body.level: { sawtooth: { amplitude: 10, period_ms: 80 }, for_ms: 80 } }\n");
     const Captured failed = launch(o, {"run", "sim.yaml", "--scenario", "s.yaml", "--json"}, outside);
@@ -348,7 +348,7 @@ void scenario_dither(const Options& o)
 {
     // A square of 5 on Body.level, high for the first 20 ms of every 40 ms. What the ECU saw: the
     // level, and the step in which it changed last.
-    const std::string text = "vehicle_sil_scenario: 1\n"
+    const std::string text = "vehicle_sil_scenario: 2\n"
                              "name: dither\n"
                              "inputs:\n"
                              "  Body.level: { dither: { square: { amplitude: 5, period_ms: 40 } } }\n"
@@ -394,7 +394,7 @@ void scenario_dither(const Options& o)
     // write when it gets it. It is no step's write, so the step that fails is the first that is
     // not decided, and the message says which dither wrote what.
     const fs::path outside = scenario_ecus(o, "",
-                                           "vehicle_sil_scenario: 1\n"
+                                           "vehicle_sil_scenario: 2\n"
                                            "inputs:\n"
                                            "  Body.level: { dither: { square: { amplitude: 5, period_ms: 40, phase_deg: 180 } } }\n"
                                            "steps:\n"
@@ -522,7 +522,7 @@ void scenario_dither(const Options& o)
     }
     // A scenario that cannot be read has no lists to give: both are null.
     const fs::path copy = example_copy(o);
-    write_file(copy / "unreadable.yaml", "vehicle_sil_scenario: 1\nsteps: [\n");
+    write_file(copy / "unreadable.yaml", "vehicle_sil_scenario: 2\nsteps: [\n");
     const Captured unreadable = launch(o, {"check", "--json", "simulation.yaml", "--scenario", "unreadable.yaml"}, copy);
     expect_code(unreadable, 1, "check --json --scenario unreadable.yaml");
     require(contains(lf(unreadable.standard_output), "\n    \"inputs\": null,\n    \"lines\": null"),
@@ -647,7 +647,7 @@ void scenario_expect_beside(const Options& o)
 {
     // Body.level goes 20, 21, ... from 100 ms, one more each 10 ms, and is 30 at the end, 200 ms.
     const auto steps = [](const std::string& expect) {
-        return "vehicle_sil_scenario: 1\nsteps:\n"
+        return "vehicle_sil_scenario: 2\nsteps:\n"
                "  - set: { Body.level: 20 }\n"
                "  - at_ms: 100\n"
                "    ramp: { Body.level: { to: 30, over_ms: 100 } }\n"
@@ -715,7 +715,7 @@ void scenario_expect_beside(const Options& o)
 
 void scenario_failures(const Options& o)
 {
-    const std::string head = "vehicle_sil_scenario: 1\nsteps:\n";
+    const std::string head = "vehicle_sil_scenario: 2\nsteps:\n";
     {
         // A wait that times out: the run fails, and says the line, the time and the value.
         const fs::path dir = scenario_ecus(o, "",
@@ -918,7 +918,7 @@ void scenario_failures(const Options& o)
         // end_ms holds the scenario cleanly, and request after_scenario: "pause" with --stdin-commands
         // hands over at end_ms and waits paused until stdin sends stop.
         const fs::path dir = scenario_ecus(o, "",
-                                           "vehicle_sil_scenario: 1\nname: handover stdin\nend_ms: 40\nsteps:\n"
+                                           "vehicle_sil_scenario: 2\nname: handover stdin\nend_ms: 40\nsteps:\n"
                                            "  - at_ms: 0\n    set: { Body.level: 25 }\n"
                                            "  - at_ms: 30\n    expect: { Body.level: 25 }\n");
         write_file(dir / "handover.request.json",
@@ -940,7 +940,7 @@ void scenario_failures(const Options& o)
         // Dither grid write failing in (last_step_at, end_ms] after all steps already passed:
         // fails at scenario level without mutating a Passed step or emitting a contradictory event.
         const fs::path dir = scenario_ecus(o, "",
-                                           "vehicle_sil_scenario: 1\n"
+                                           "vehicle_sil_scenario: 2\n"
                                            "end_ms: 80\n"
                                            "inputs:\n"
                                            "  Body.level: { dither: { square: { amplitude: 5, period_ms: 80, phase_deg: 180 } } }\n"
@@ -1006,7 +1006,7 @@ void scenario_failures(const Options& o)
             "    required: false\n"
             "    command: [" + helper(o) + "]\n",
             {{"Body", "scenario-variables"}});
-        write_file(dir / "s.yaml", "vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n  - at_ms: 0\n    set: { Body.level: 10 }\n");
+        write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\nend_ms: 40\nsteps:\n  - at_ms: 0\n    set: { Body.level: 10 }\n");
         write_file(dir / "rt.request.json",
                    "{\"vehicle_sil_run_request\": 1, \"scenario\": \"s.yaml\", \"after_scenario\": \"pause\"}");
         write_file(dir / "free.request.json",
@@ -1054,9 +1054,9 @@ void scenario_failures(const Options& o)
 
 void dynamic_scenarios(const Options& o)
 {
-    const fs::path dir = scenario_ecus(o, "", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 1 }\n");
+    const fs::path dir = scenario_ecus(o, "", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.level: 1 }\n");
     write_file(dir / "file_case.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "name: file with case\n"
                "params:\n"
                "  target: 10\n"
@@ -1099,20 +1099,20 @@ void dynamic_scenarios(const Options& o)
 
         // Invalid YAML & Causality::Parameter write refused with scenario-check-failed.
         serve.write("{\"command\":\"run_scenario\",\"id\":11,\"run\":\"" + run1 +
-                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.no_such: 1 }\\n\"}\n");
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.no_such: 1 }\\n\"}\n");
         const std::string c11 = serve.wait_for({"\"event\":\"command\"", "\"id\":11"});
         require(contains(c11, "\"accepted\":false") && contains(c11, "\"reason\":\"scenario-check-failed\""),
                 "unknown var refused:\n" + c11);
 
         serve.write("{\"command\":\"run_scenario\",\"id\":12,\"run\":\"" + run1 +
-                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.gain: 5 }\\n\"}\n");
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.gain: 5 }\\n\"}\n");
         const std::string c12 = serve.wait_for({"\"event\":\"command\"", "\"id\":12"});
         require(contains(c12, "\"accepted\":false") && contains(c12, "\"reason\":\"scenario-check-failed\""),
                 "parameter write refused:\n" + c12);
 
         // Submit scenario #2 inline YAML: ramp without `from:` seeded from scenario #1's Body.level (42) -> 62.
         serve.write("{\"command\":\"run_scenario\",\"id\":13,\"run\":\"" + run1 +
-                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nname: inline ramp\\nsteps:\\n"
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nname: inline ramp\\nsteps:\\n"
                     "  - ramp: { Body.level: { to: 62, over_ms: 20 } }\\n"
                     "  - expect: { Body.level: 62 }\\n\"}\n");
         const std::string c13 = serve.wait_for({"\"event\":\"command\"", "\"id\":13"});
@@ -1137,22 +1137,22 @@ void dynamic_scenarios(const Options& o)
 
         // Failing scenario #1 must NOT stop the simulation.
         serve.write("{\"command\":\"run_scenario\",\"id\":21,\"run\":\"" + run2 +
-                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - expect: { Body.level: 99 }\\n\"}\n");
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - expect: { Body.level: 99 }\\n\"}\n");
         const std::string r2_s1 = serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"scenario_result\"", "\"scenario_id\":1"});
         require(contains(r2_s1, "\"status\":\"failed\""), "run2 scenario #1 failed:\n" + r2_s1);
 
         // Passing scenario #2 runs right after failed scenario #1.
         serve.write("{\"command\":\"run_scenario\",\"id\":22,\"run\":\"" + run2 +
-                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.level: 15 }\\n  - expect: { Body.level: 15 }\\n\"}\n");
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.level: 15 }\\n  - expect: { Body.level: 15 }\\n\"}\n");
         const std::string r2_s2 = serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"scenario_result\"", "\"scenario_id\":2"});
         require(contains(r2_s2, "\"status\":\"passed\""), "run2 scenario #2 passed after failure:\n" + r2_s2);
 
         // Long scenario #3 -> concurrent duplicate rejected with scenario-busy -> stop cuts #3 short.
         serve.write("{\"command\":\"run_scenario\",\"id\":23,\"run\":\"" + run2 +
-                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - expect: { Body.level: 15 }\\n    hold_for_ms: 5000\\n\"}\n");
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - expect: { Body.level: 15 }\\n    hold_for_ms: 5000\\n\"}\n");
         serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"scenario_start\"", "\"scenario_id\":3"});
         serve.write("{\"command\":\"run_scenario\",\"id\":24,\"run\":\"" + run2 +
-                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.level: 1 }\\n\"}\n");
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.level: 1 }\\n\"}\n");
         const std::string c24 = serve.wait_for({"\"event\":\"command\"", "\"id\":24"});
         require(contains(c24, "\"accepted\":false") && contains(c24, "\"reason\":\"scenario-busy\""),
                 "concurrent run_scenario rejected with scenario-busy:\n" + c24);
@@ -1172,7 +1172,7 @@ void dynamic_scenarios(const Options& o)
         const std::string run3 = value_of(run3_start, "run");
         serve.wait_for({"\"run\":\"" + run3 + "\"", "\"event\":\"phase\"", "\"phase\":\"running\""});
         serve.write("{\"command\":\"run_scenario\",\"id\":31,\"run\":\"" + run3 +
-                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.level: 1 }\\n\"}\n");
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.level: 1 }\\n\"}\n");
         const std::string c31 = serve.wait_for({"\"event\":\"command\"", "\"id\":31"});
         require(contains(c31, "\"accepted\":false") && contains(c31, "\"reason\":\"scenarios-not-allowed\""),
                 "allow_scenarios:false rejected:\n" + c31);
@@ -1191,7 +1191,7 @@ void dynamic_scenarios(const Options& o)
     {
         Live once(o, dir, {"serve", "--once", "--allow-scenarios", "--speed", "0.5", "sim.yaml"});
         once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
-        once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+        once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                    "  - expect: { Body.level: 0 }\\n    hold_for_ms: 5000\\n\"}\n");
         once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
         once.write("{\"command\":\"stop\",\"id\":2}\n");
@@ -1237,14 +1237,14 @@ void dynamic_scenarios(const Options& o)
     // 4. Multi-rate alignment (5 ms controller + 10 ms Body), strict warnings, and not_observed over_at_ms: null.
     {
         const fs::path multi =
-            scenario_ecus(o, "time_step_ms: 5\n", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 1 }\n");
+            scenario_ecus(o, "time_step_ms: 5\n", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.level: 1 }\n");
         Live once(o, multi, {"serve", "--once", "--allow-scenarios", "--strict", "--start-paused", "--speed", "max", "sim.yaml"});
         once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
         once.write("{\"command\":\"step\",\"id\":1,\"ms\":5}\n");
         once.wait_for({"\"event\":\"state\"", "\"paused\":true", "\"paused_at_ms\":5"});
 
         // P = 5 ms on 5 ms/10 ms simulation: aligns to 10 ms and passes during step(20).
-        once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+        once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                    "  - set: { Body.level: 50 }\\n  - expect: { Body.level: 50 }\\n\"}\n");
         once.wait_for({"\"event\":\"command\"", "\"id\":2", "\"accepted\":true"});
         once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
@@ -1257,7 +1257,7 @@ void dynamic_scenarios(const Options& o)
         // Step 5 ms to unaligned P = 30 ms: Body step is 10 ms, so start_ms aligns to 40 ms (not 35 ms).
         once.write("{\"command\":\"step\",\"id\":4,\"ms\":5}\n");
         once.wait_for({"\"event\":\"state\"", "\"paused\":true", "\"paused_at_ms\":30"});
-        once.write("{\"command\":\"run_scenario\",\"id\":5,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+        once.write("{\"command\":\"run_scenario\",\"id\":5,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                    "  - ramp: { Body.level: { to: 70, over_ms: 20 } }\\n  - expect: { Body.level: 70 }\\n\"}\n");
         once.wait_for({"\"event\":\"command\"", "\"id\":5", "\"accepted\":true"});
         once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":2"});
@@ -1267,7 +1267,7 @@ void dynamic_scenarios(const Options& o)
                 "multi-rate P=30 passed aligned at 40 ms:\n" + msRes2);
 
         // --strict refuses scenario warnings (e.g. scenario-wave-undersampled) with scenario-check-failed.
-        once.write("{\"command\":\"run_scenario\",\"id\":7,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+        once.write("{\"command\":\"run_scenario\",\"id\":7,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                    "  - wave: { Body.level: { pulse: { value: 10, width_ms: 5 } } }\\n\"}\n");
         const std::string strictRefusal = once.wait_for({"\"event\":\"command\"", "\"id\":7"});
         require(contains(strictRefusal, "\"accepted\":false") &&
@@ -1284,12 +1284,12 @@ void dynamic_scenarios(const Options& o)
     // 5. Dynamic scenario-not-observed fails with over_at_ms: null without stopping the simulation.
     {
         const fs::path noObs =
-            scenario_ecus(o, "", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 1 }\n");
+            scenario_ecus(o, "", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.level: 1 }\n");
         write_file(noObs / "test-ecu-step-ms", "1\n");
         write_file(noObs / "test-ecu-own-sample-period", "\n");
         Live once(o, noObs, {"serve", "--once", "--allow-scenarios", "--speed", "max", "sim.yaml"});
         once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
-        once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+        once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                    "  - expect: { Body.level: 0 }\\n\"}\n");
         const std::string res = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
         require(contains(res, "\"status\":\"failed\"") && contains(res, "\"over_at_ms\":null"),

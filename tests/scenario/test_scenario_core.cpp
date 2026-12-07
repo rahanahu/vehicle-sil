@@ -28,7 +28,7 @@ using namespace vehicle_sil::scenario::test::scenario_model;
 
 TEST_CASE(scenario_file_is_read_with_its_steps_and_what_each_does)
 {
-    const Scenario s = read("vehicle_sil_scenario: 1\n"
+    const Scenario s = read("vehicle_sil_scenario: 2\n"
                             "name: all the steps\n"
                             "steps:\n"
                             "  - at_ms: 0\n"
@@ -68,13 +68,13 @@ TEST_CASE(scenario_file_errors_say_the_line_what_is_wrong_and_how_to_fix_it)
 {
     const auto errors = [](const std::string& text) { return lines(read_scenario(text, catalog()).findings); };
     // The form.
-    check_text(errors(""), "E 0 not-a-scenario: the file is empty: write vehicle_sil_scenario: 1 and steps (docs/scenario.md)\n");
-    check_text(errors("vehicle_sil_scenario: 2\nsteps: []\n"),
-               "E 1 format-version: vehicle_sil_scenario is 2, but this vehicle_sil_launch reads format 1 only: use the "
+    check_text(errors(""), "E 0 not-a-scenario: the file is empty: write vehicle_sil_scenario: 2 and steps (docs/scenario.md)\n");
+    check_text(errors("vehicle_sil_scenario: 3\nsteps: []\n"),
+               "E 1 format-version: vehicle_sil_scenario is 3, but this vehicle_sil_launch reads format 2 only: use the "
                "vehicle-sil that the file was written for\n");
     check_text(errors("steps:\n  - set: { Body.level: 1 }\nstep: 1\n"),
                "E 3 unknown-key: unknown key 'step': did you mean 'steps'? (the keys here: vehicle_sil_scenario, name, samples, only, params, cases, codecs, inputs, end_ms, faults, steps)\n"
-               "E 0 missing-key: the file has no vehicle_sil_scenario (the format version): add vehicle_sil_scenario: 1\n");
+               "E 0 missing-key: the file has no vehicle_sil_scenario (the format version): add vehicle_sil_scenario: 2\n");
     check_text(errors(kHead + "  - sets: { Body.level: 1 }\n"),
                "E 3 unknown-key: unknown key 'sets': did you mean 'set'? (the keys here: name, at_ms, after_ms, set, ramp, wave, dither, "
                "wait_until, timeout_ms, expect, expect_can, within_ms, hold_for_ms, undersampled, template, params)\n"
@@ -136,9 +136,9 @@ TEST_CASE(scenario_file_errors_say_the_line_what_is_wrong_and_how_to_fix_it)
                "E 7 scenario-time: the scenario can last 1100000000000 ms up to the end of this step, more than the longest time "
                "(1000000000000 ms): shorten the times (after_ms, over_ms, for_ms, hold_for_ms, the timeouts) of the steps up to here\n");
     // A syntax error has its line.
-    const auto syntax = read_scenario("vehicle_sil_scenario: 1\nsteps: [\n", catalog()).findings;
+    const auto syntax = read_scenario("vehicle_sil_scenario: 2\nsteps: [\n", catalog()).findings;
     CHECK_EQ(syntax.size(), std::size_t{1});
-    CHECK(syntax.at(0).code == "syntax");
+    CHECK(syntax.at(0).code == "yaml-syntax");
 }
 
 TEST_CASE(scenario_writes_take_effect_in_the_step_of_their_time_however_the_steps_interleave)
@@ -716,15 +716,15 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
     {
         const ScenarioRead neg = read_scenario(kHead + "  - set: { Body.level: 10 }\n", catalog());
         CHECK(neg.scenario.has_value());
-        const ScenarioRead badNeg = read_scenario("vehicle_sil_scenario: 1\nend_ms: -1\nsteps:\n  - set: { Body.level: 10 }\n", catalog());
+        const ScenarioRead badNeg = read_scenario("vehicle_sil_scenario: 2\nend_ms: -1\nsteps:\n  - set: { Body.level: 10 }\n", catalog());
         CHECK(!badNeg.scenario.has_value());
         CHECK(!badNeg.findings.empty() && badNeg.findings[0].code == "value");
 
-        const ScenarioRead badMax = read_scenario("vehicle_sil_scenario: 1\nend_ms: 1000000000001\nsteps:\n  - set: { Body.level: 10 }\n", catalog());
+        const ScenarioRead badMax = read_scenario("vehicle_sil_scenario: 2\nend_ms: 1000000000001\nsteps:\n  - set: { Body.level: 10 }\n", catalog());
         CHECK(!badMax.scenario.has_value());
         CHECK(!badMax.findings.empty() && badMax.findings[0].code == "value");
 
-        const ScenarioRead badEarly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n"
+        const ScenarioRead badEarly = read_scenario("vehicle_sil_scenario: 2\nend_ms: 40\nsteps:\n"
                                                     "  - at_ms: 50\n    set: { Body.level: 10 }\n",
                                                     catalog());
         CHECK(!badEarly.scenario.has_value());
@@ -732,14 +732,14 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
 
         // wait_until / within_ms have unknown static end, yet static lower bound min_end_ms_ still
         // rejects end_ms smaller than the earliest possible end across steps (including after_ms).
-        const ScenarioRead waitTooEarly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 5\nsteps:\n"
+        const ScenarioRead waitTooEarly = read_scenario("vehicle_sil_scenario: 2\nend_ms: 5\nsteps:\n"
                                                         "  - at_ms: 100\n    set: { Body.level: 10 }\n"
                                                         "  - wait_until: { Body.body.speed: { ge: 10 } }\n    timeout_ms: 200\n",
                                                         catalog());
         CHECK(!waitTooEarly.scenario.has_value());
         CHECK(!waitTooEarly.findings.empty() && waitTooEarly.findings[0].code == "scenario-time");
 
-        const ScenarioRead afterWaitTooEarly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n"
+        const ScenarioRead afterWaitTooEarly = read_scenario("vehicle_sil_scenario: 2\nend_ms: 40\nsteps:\n"
                                                              "  - at_ms: 10\n    set: { Body.level: 10 }\n"
                                                              "  - wait_until: { Body.body.speed: { ge: 10 } }\n    timeout_ms: 200\n"
                                                              "  - after_ms: 50\n    set: { Body.level: 20 }\n",
@@ -747,30 +747,30 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
         CHECK(!afterWaitTooEarly.scenario.has_value());
         CHECK(!afterWaitTooEarly.findings.empty() && afterWaitTooEarly.findings[0].code == "scenario-time");
 
-        const ScenarioRead withinTooEarly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 20\nsteps:\n"
+        const ScenarioRead withinTooEarly = read_scenario("vehicle_sil_scenario: 2\nend_ms: 20\nsteps:\n"
                                                           "  - at_ms: 50\n    expect: { Body.level: 0 }\n    within_ms: 100\n",
                                                           catalog());
         CHECK(!withinTooEarly.scenario.has_value());
         CHECK(!withinTooEarly.findings.empty() && withinTooEarly.findings[0].code == "scenario-time");
 
-        const ScenarioRead waitExact = read_scenario("vehicle_sil_scenario: 1\nend_ms: 10\nsteps:\n"
+        const ScenarioRead waitExact = read_scenario("vehicle_sil_scenario: 2\nend_ms: 10\nsteps:\n"
                                                      "  - at_ms: 10\n    set: { Body.level: 10 }\n"
                                                      "  - wait_until: { Body.body.speed: { ge: 10 } }\n    timeout_ms: 200\n",
                                                      catalog());
         CHECK(waitExact.scenario.has_value() && waitExact.scenario->end_ms == std::optional<std::int64_t>(10));
 
-        const ScenarioRead withinExact = read_scenario("vehicle_sil_scenario: 1\nend_ms: 50\nsteps:\n"
+        const ScenarioRead withinExact = read_scenario("vehicle_sil_scenario: 2\nend_ms: 50\nsteps:\n"
                                                        "  - at_ms: 50\n    expect: { Body.level: 0 }\n    within_ms: 100\n",
                                                        catalog());
         CHECK(withinExact.scenario.has_value() && withinExact.scenario->end_ms == std::optional<std::int64_t>(50));
 
-        const ScenarioRead waitOk = read_scenario("vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n"
+        const ScenarioRead waitOk = read_scenario("vehicle_sil_scenario: 2\nend_ms: 40\nsteps:\n"
                                                   "  - at_ms: 10\n    set: { Body.level: 10 }\n"
                                                   "  - wait_until: { Body.body.speed: { ge: 10 } }\n    timeout_ms: 200\n",
                                                   catalog());
         CHECK(waitOk.scenario.has_value() && waitOk.scenario->end_ms == std::optional<std::int64_t>(40));
 
-        const ScenarioRead expectOnly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 50\nsteps:\n"
+        const ScenarioRead expectOnly = read_scenario("vehicle_sil_scenario: 2\nend_ms: 50\nsteps:\n"
                                                       "  - expect: { Body.level: 0 }\n",
                                                       catalog());
         CHECK(expectOnly.scenario.has_value() && expectOnly.scenario->end_ms == std::optional<std::int64_t>(50));
@@ -778,7 +778,7 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
 
     // 2. end_ms == last.at_ms settles without advancing an extra tick across all timing policies.
     {
-        const Scenario s = read("vehicle_sil_scenario: 1\nname: exact end\nend_ms: 50\nsteps:\n"
+        const Scenario s = read("vehicle_sil_scenario: 2\nname: exact end\nend_ms: 50\nsteps:\n"
                                 "  - at_ms: 50\n    set: { Body.level: 77 }\n");
         CHECK(s.end_ms == std::optional<std::int64_t>(50));
         for (const auto& [name, policy] : policies())
@@ -797,7 +797,7 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
     // 3. Misaligned ECU step > end_ms (write at 20 ms, Body step 15 ms -> applied at 30 ms):
     // can_settle_at waits until P >= applied_step (30 ms) so it never deadlocks.
     {
-        const Scenario s = read("vehicle_sil_scenario: 1\nend_ms: 20\nsteps:\n"
+        const Scenario s = read("vehicle_sil_scenario: 2\nend_ms: 20\nsteps:\n"
                                 "  - at_ms: 20\n    set: { Body.level: 33 }\n");
         World world;
         world.tick = 10ms;
@@ -842,7 +842,7 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
         CHECK(r0.status == ScenarioStatus::Passed);
         CHECK(r0.over_at == std::optional<SimTime>(at(40ms)));
 
-        const Scenario expOnly = read("vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n"
+        const Scenario expOnly = read("vehicle_sil_scenario: 2\nend_ms: 40\nsteps:\n"
                                       "  - at_ms: 0\n    expect: { Body.level: 0 }\n");
         World w1;
         w1.tick = 10ms;
@@ -854,7 +854,7 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
     // 6. stop_at_ms < end_ms ends incomplete even if all steps ran; stop_at_ms == end_ms passes if
     // all steps completed (with no suppressed write at stop_at_ms).
     {
-        const Scenario s = read("vehicle_sil_scenario: 1\nend_ms: 60\nsteps:\n"
+        const Scenario s = read("vehicle_sil_scenario: 2\nend_ms: 60\nsteps:\n"
                                 "  - at_ms: 10\n    expect: { Body.level: 0 }\n");
         World early;
         early.tick = 10ms;
@@ -943,7 +943,7 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
         // failed_line, failed_name, and failed_call_stack.
         std::map<std::string, std::string> files;
         files["templates/dither_step.yaml"] =
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n"
             "  amp: { type: integer }\n"
             "steps:\n"
@@ -995,7 +995,7 @@ TEST_CASE(scenario_step_names_work_on_every_step_kind_with_interpolation)
                   ParamValue{"phase", "定格", true, ParamSource::Configuration},
                   ParamValue{"unused_top", "ignored", true, ParamSource::Scenario}};
     const std::string yaml =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "name: \"literal ${unused}\"\n"
         "params: { rpm: 1800, label: \"待機\", n: 5 }\n"
         "steps:\n"
@@ -1004,7 +1004,7 @@ TEST_CASE(scenario_step_names_work_on_every_step_kind_with_interpolation)
         "  - name: \"${phase}: ${rpm} rpm\"\n"
         "    ramp: { Body.ratio: { to: 0.5, over_ms: 40 } }\n"
         "    expect: { Body.level: 50 }\n"
-        "  - name: 1\n"
+        "  - name: \"1\"\n"
         "    wave: { Body.ratio: { sine: { amplitude: 0.1, period_ms: 100 }, around: 0.5, for_ms: 100 } }\n"
         "  - name: \"$${n} dither\"\n"
         "    dither: { Body.ratio: none }\n"
@@ -1069,16 +1069,16 @@ TEST_CASE(scenario_step_name_errors_reject_empty_whitespace_control_chars_and_ba
     CHECK(errors(kHead + "  - name: \"   \"\n    set: { Body.level: 1 }\n").find("must not be empty or whitespace-only") != std::string::npos);
     CHECK(errors(kHead + "  - name: \"\u3000\"\n    set: { Body.level: 1 }\n").find("must not be empty or whitespace-only") != std::string::npos);
     CHECK(errors(kHead + "  - name: \"\u00a0\"\n    set: { Body.level: 1 }\n").find("must not be empty or whitespace-only") != std::string::npos);
-    CHECK(errors("vehicle_sil_scenario: 1\nparams: { blank: \"  \" }\nsteps:\n  - name: \"${blank}\"\n    set: { Body.level: 1 }\n")
+    CHECK(errors("vehicle_sil_scenario: 2\nparams: { blank: \"  \" }\nsteps:\n  - name: \"${blank}\"\n    set: { Body.level: 1 }\n")
               .find("must not be empty or whitespace-only") != std::string::npos);
-    CHECK(errors("vehicle_sil_scenario: 1\nparams: { u3000: \"\u3000\" }\nsteps:\n  - name: \"${u3000}\"\n    set: { Body.level: 1 }\n")
+    CHECK(errors("vehicle_sil_scenario: 2\nparams: { u3000: \"\u3000\" }\nsteps:\n  - name: \"${u3000}\"\n    set: { Body.level: 1 }\n")
               .find("must not be empty or whitespace-only") != std::string::npos);
     const Scenario okUnicodeWs = read(kHead + "  - name: \"a\u3000b\"\n    set: { Body.level: 1 }\n");
     CHECK(okUnicodeWs.steps.at(0).name == "a\u3000b");
     CHECK(errors(kHead + "  - name: \"a\\nb\"\n    set: { Body.level: 1 }\n").find("control character") != std::string::npos);
     CHECK(errors(kHead + "  - name: \"a\\tb\"\n    set: { Body.level: 1 }\n").find("control character") != std::string::npos);
     CHECK(errors(kHead + "  - name: \"a\\x7fb\"\n    set: { Body.level: 1 }\n").find("control character") != std::string::npos);
-    CHECK(errors(kHead + "  - name: \"bad\x80\"\n    set: { Body.level: 1 }\n").find("not UTF-8") != std::string::npos);
+    CHECK(errors(kHead + "  - name: \"bad\x80\"\n    set: { Body.level: 1 }\n").find("UTF-8") != std::string::npos);
     CHECK(errors(kHead + "  - name: a\n    name: b\n    set: { Body.level: 1 }\n").find("duplicate-key") != std::string::npos);
     for (const char* bad : {"\"${missing}\"", "\"$${missing}\"", "\"${a+1}\"", "\"${}\"", "\"${unclosed\"", "\"${a${b}}\""})
     {
@@ -1144,7 +1144,7 @@ TEST_CASE(scenario_step_and_dither_file_provenance_flows_through_runs)
 TEST_CASE(scenario_yaml_unclosed_flow_mapping_shows_uncorrupted_snippet_and_hint)
 {
     const std::string broken =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - at_ms: 1000\n"
         "    set: { Body.level: 10\n"
@@ -1153,7 +1153,7 @@ TEST_CASE(scenario_yaml_unclosed_flow_mapping_shows_uncorrupted_snippet_and_hint
     const ScenarioRead r = read_scenario(broken, catalog());
     CHECK(!r.scenario.has_value());
     CHECK_EQ(r.findings.size(), std::size_t{1});
-    check_text(r.findings[0].code, "syntax");
+    check_text(r.findings[0].code, "yaml-syntax");
     CHECK(r.findings[0].detail.find("- at_ms: 2000") != std::string::npos);
     CHECK(r.findings[0].detail.find("at_msms") == std::string::npos);
     CHECK(r.findings[0].message.find("check preceding lines for an unclosed '{', '[', quote, or mismatched indentation") !=
@@ -1177,7 +1177,7 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
     //     while static scenarios continue to read faults normally.
     {
         const std::string with_fault =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "faults:\n"
             "  - { network: J1939_CAN, participant: Body, direction: tx, from_ms: 0, until_ms: 100 }\n"
             "steps:\n"
@@ -1191,7 +1191,7 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         }));
 
         const std::string empty_faults =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "faults: []\n"
             "steps:\n"
             "  - set: { Body.level: 10 }\n";
@@ -1210,7 +1210,7 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
     // 2. Dynamic anchor T_base = P + tick shifts at_ms, end_ms, and start_at; ramp without from:
     //    is seeded from < P snapshot (not 0).
     {
-        const Scenario s = read("vehicle_sil_scenario: 1\n"
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
                                 "name: dynamic ramp\n"
                                 "end_ms: 60\n"
                                 "steps:\n"
@@ -1262,7 +1262,7 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
 
     // 4. stopped_at / cut_short / superseded work cleanly at T_base > 0.
     {
-        const Scenario s = read("vehicle_sil_scenario: 1\nend_ms: 60\nsteps:\n"
+        const Scenario s = read("vehicle_sil_scenario: 2\nend_ms: 60\nsteps:\n"
                                 "  - at_ms: 10\n    expect: { Body.level: 0 }\n");
         World early;
         early.tick = 10ms;
@@ -1278,7 +1278,7 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         CHECK(rExact.status == ScenarioStatus::Passed);
         CHECK(rExact.over_at == std::optional<SimTime>(at(160ms)));
 
-        const Scenario failing = read("vehicle_sil_scenario: 1\nsteps:\n"
+        const Scenario failing = read("vehicle_sil_scenario: 2\nsteps:\n"
                                       "  - at_ms: 10\n    expect: { Body.level: 99 }\n");
         World sup;
         sup.tick = 10ms;
@@ -1366,7 +1366,7 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         CHECK(scenario_origin_align(inputDitherAlign, 5ms) == std::optional<SimDuration>(100ms));
 
         // Non-skipped multi-rate participant step folds into lcm.
-        const Scenario active = read("vehicle_sil_scenario: 1\nsteps:\n"
+        const Scenario active = read("vehicle_sil_scenario: 2\nsteps:\n"
                                      "  - set: { Body.level: 5 }\n");
         CHECK(scenario_origin_align(active, 5ms) == std::optional<SimDuration>(10ms));
     }

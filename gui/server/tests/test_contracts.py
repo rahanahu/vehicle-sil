@@ -1348,7 +1348,7 @@ def test_after_scenario_recording_end_ms_and_handover_state_contracts() -> None:
         "writes": 1,
         "omitted": 0,
         "steps": 1,
-        "yaml": "vehicle_sil_scenario: 1\n",
+        "yaml": "vehicle_sil_scenario: 2\n",
     }
     assert C.RecordingSummary.model_validate({**base_rec, "end_ms": 0}).end_ms == 0
     assert C.RecordingSummary.model_validate({**base_rec, "end_ms": 1200}).end_ms == 1200

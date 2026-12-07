@@ -190,7 +190,7 @@ TEST_CASE(a_scenario_may_write_what_the_hub_takes_of_a_converted_variable)
     report.participants = s.results;
     const ScenarioCatalog catalog = scenario_catalog(report);
     const auto errors = [&catalog](const std::string& steps) {
-        return lines(read_scenario("vehicle_sil_scenario: 1\nsteps:\n" + steps, catalog).findings);
+        return lines(read_scenario("vehicle_sil_scenario: 2\nsteps:\n" + steps, catalog).findings);
     };
     check_text(errors("  - set: { Engine.pressure: 435, Engine.level: 0.3 }\n"
                       "  - set: { Engine.pressure: 0, Engine.level: 1 }\n"
@@ -1469,22 +1469,22 @@ TEST_CASE(check_with_param_on_failing_template_call_reports_template_error_not_u
     }
     {
         std::ofstream out(dir / "missing_tpl.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\n"
+        out << "vehicle_sil_scenario: 2\n"
                "steps:\n"
                "  - template: templates/missing.yaml\n"
                "    params: { throttle: \"${cli_param}\" }\n";
     }
     {
         std::ofstream out(dir / "templates" / "cyc_a.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario_template: 1\nparameters:\n  throttle: { type: integer }\nsteps:\n  - template: cyc_b.yaml\n";
+        out << "vehicle_sil_scenario_template: 2\nparameters:\n  throttle: { type: integer }\nsteps:\n  - template: cyc_b.yaml\n";
     }
     {
         std::ofstream out(dir / "templates" / "cyc_b.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario_template: 1\nsteps:\n  - template: cyc_a.yaml\n    params: { throttle: 10 }\n";
+        out << "vehicle_sil_scenario_template: 2\nsteps:\n  - template: cyc_a.yaml\n    params: { throttle: 10 }\n";
     }
     {
         std::ofstream out(dir / "cyclic_tpl.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\n"
+        out << "vehicle_sil_scenario: 2\n"
                "steps:\n"
                "  - template: templates/cyc_a.yaml\n"
                "    params: { throttle: \"${cli_param}\" }\n";
@@ -1523,17 +1523,17 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
     }
     {
         std::ofstream out(dir / "cases.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\nname: load\nparams: { lvl: 10 }\n"
+        out << "vehicle_sil_scenario: 2\nname: load\nparams: { lvl: 10 }\n"
                "cases:\n  無負荷: { params: { lvl: 0 } }\n  定格: { params: { lvl: 50 } }\n"
                "steps:\n  - set: { Engine.level: \"${lvl}\" }\n";
     }
     {
         std::ofstream out(dir / "single_case.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\ncases:\n  only_one: {}\nsteps:\n  - set: { Engine.level: 1 }\n";
+        out << "vehicle_sil_scenario: 2\ncases:\n  only_one: {}\nsteps:\n  - set: { Engine.level: 1 }\n";
     }
     {
         std::ofstream out(dir / "caseless.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\nsteps:\n  - set: { Engine.level: 1 }\n";
+        out << "vehicle_sil_scenario: 2\nsteps:\n  - set: { Engine.level: 1 }\n";
     }
     const vehicle_sil::config::test::InDirectory there(dir);
 
@@ -1689,7 +1689,7 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
         std::filesystem::create_directories(dir / "templates");
         {
             std::ofstream out(dir / "templates" / "meta_step.yaml", std::ios::binary);
-            out << "vehicle_sil_scenario_template: 1\n"
+            out << "vehicle_sil_scenario_template: 2\n"
                    "parameters:\n"
                    "  lvl: { type: integer, description: \"target level\" }\n"
                    "steps:\n"
@@ -1697,7 +1697,7 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
         }
         {
             std::ofstream out(dir / "cases_with_top_err.yaml", std::ios::binary);
-            out << "vehicle_sil_scenario: 1\n"
+            out << "vehicle_sil_scenario: 2\n"
                    "extra_unknown_key: 1\n"
                    "params: { lvl: 10 }\n"
                    "cases:\n"
@@ -1732,7 +1732,7 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
     {
         {
             std::ofstream out(dir / "partial_cases_tpl.yaml", std::ios::binary);
-            out << "vehicle_sil_scenario: 1\n"
+            out << "vehicle_sil_scenario: 2\n"
                    "params: { lvl: 10 }\n"
                    "cases:\n"
                    "  good: { only: [small], params: { lvl: 0 } }\n"
@@ -1766,9 +1766,9 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
     // B1 regression: malformed or duplicate root `params:` with CLI `--param bogus=1` returns
     // exit 1 (file error), never exit 4 (unused `--param` usage error).
     for (const auto& [fname, body] : std::vector<std::pair<std::string, std::string>>{
-             {"bad_root_params.yaml", "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Engine.level: 1 }\n"},
+             {"bad_root_params.yaml", "vehicle_sil_scenario: 2\nparams: 123\nsteps:\n  - set: { Engine.level: 1 }\n"},
              {"dup_root_params.yaml",
-              "vehicle_sil_scenario: 1\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n"}})
+              "vehicle_sil_scenario: 2\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n"}})
     {
         {
             std::ofstream out(dir / fname, std::ios::binary);
@@ -1788,14 +1788,14 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
 TEST_CASE(check_json_records_template_after_file_and_after_line_in_scenario_lines)
 {
     const std::string tplText =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "steps:\n"
         "  - wait_until: { Engine.speed: { ge: 50 } }\n"
         "    timeout_ms: 100\n"
         "  - dither: { Engine.level: { square: { amplitude: 2, period_ms: 40 } } }\n"
         "  - set: { Engine.level: 50 }\n";
     const std::string scnText =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - template: templates/wait_dither.yaml\n";
 
@@ -1856,7 +1856,7 @@ TEST_CASE(check_json_emits_param_metadata_case_details_missing_params_and_hex_in
     r.participants = s.results;
 
     const std::string tplText =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  lvl:\n"
         "    type: integer\n"
@@ -1885,7 +1885,7 @@ TEST_CASE(check_json_emits_param_metadata_case_details_missing_params_and_hex_in
     };
 
     const std::string scnText =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "cases:\n"
         "  hex_case:\n"
         "    only: [small]\n"
@@ -1936,7 +1936,7 @@ TEST_CASE(check_json_emits_param_metadata_case_details_missing_params_and_hex_in
     missCtx.case_name.reset();
     missCtx.params.clear();
     const std::string missScn =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - template: templates/t.yaml\n"
         "    params: { lvl: \"${need_lvl}\", tag: \"ok\" }\n";
@@ -1973,7 +1973,7 @@ TEST_CASE(check_template_static_error_and_same_line_attribution)
     // Line 5 of templates/same_line.yaml has a static error, matching line 5 of main.yaml.
     {
         std::ofstream out(dir / "templates" / "same_line.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario_template: 1\n"
+        out << "vehicle_sil_scenario_template: 2\n"
                "name: same line\n"
                "steps:\n"
                "  - set: { NoSuchEcu.level: 1 }\n"
@@ -1981,7 +1981,7 @@ TEST_CASE(check_template_static_error_and_same_line_attribution)
     }
     {
         std::ofstream out(dir / "main.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\n"
+        out << "vehicle_sil_scenario: 2\n"
                "name: main\n"
                "steps:\n"
                "  - name: call same line\n"
@@ -2188,7 +2188,7 @@ TEST_CASE(check_unselected_case_preserves_prior_config_and_scenario_findings)
     }
     {
         std::ofstream out(dir / "cases_with_error.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\n"
+        out << "vehicle_sil_scenario: 2\n"
                "name: load\n"
                "unknown_top_key: 1\n"
                "params: { lvl: 10 }\n"
@@ -2200,7 +2200,7 @@ TEST_CASE(check_unselected_case_preserves_prior_config_and_scenario_findings)
     }
     {
         std::ofstream out(dir / "cases_healthy.yaml", std::ios::binary);
-        out << "vehicle_sil_scenario: 1\n"
+        out << "vehicle_sil_scenario: 2\n"
                "name: load\n"
                "params: { lvl: 10 }\n"
                "cases:\n"
@@ -2378,7 +2378,7 @@ TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_wit
                    "faults:\n"
                    "  - { network: J1939_CAN, participant: Engine, controller: J1939_CAN, direction: tx, from_ms: 0, until_ms: 100 }\n");
     write_file("scen_ok.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "faults:\n"
                "  - { network: J1939_CAN, participant: Dashboard, direction: rx, from_ms: 100, until_ms: 200 }\n"
                "steps:\n"
@@ -2404,7 +2404,7 @@ TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_wit
 
     // 2. Scenario fault error (inverted interval) & non-CAN network error fail check and attribute file.
     write_file("scen_bad.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "faults:\n"
                "  - { network: J1939_CAN, participant: Engine, direction: tx, from_ms: 200, until_ms: 100 }\n"
                "  - { network: Body_LIN, participant: Engine, direction: rx, from_ms: 0, until_ms: 100 }\n"
@@ -2565,7 +2565,7 @@ TEST_CASE(check_file_preserves_yaml12_param_types_unicode_columns_and_yaml_vs_js
                "  u64_max: 18446744073709551615\n"
                "  lead_dot: .5\n");
     write_file("scen.yaml",
-               "vehicle_sil_scenario: 1\n"
+               "vehicle_sil_scenario: 2\n"
                "params:\n"
                "  flag_upper: false\n"
                "  flag_quoted: x\n"

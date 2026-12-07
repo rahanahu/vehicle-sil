@@ -502,7 +502,7 @@ namespace {
 
 const char* const kSim = "vehicle_sil_simulation: 3\nnetworks:\n  - name: ETH1\n    kind: ethernet\nparticipants:\n"
                          "  - name: A\n    command: [missing/a]\n    describe: false\n";
-const char* const kDrive = "vehicle_sil_scenario: 1\nsteps:\n  - at_ms: 0\n    set: { A.level: 1 }\n";
+const char* const kDrive = "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 0\n    set: { A.level: 1 }\n";
 
 /// sim.yaml and its scenario in <scratch>/request_file/project, and another directory to stand in.
 // A directory of its own for each test: ctest runs the tests of this file at the same time.
@@ -624,7 +624,7 @@ TEST_CASE(a_parameter_of_the_request_file_that_its_own_scenario_lacks_is_a_usage
     const vehicle_sil::config::test::InDirectory there(dir / "project");
     // The scenario has the parameter "level"; the file writes it wrong.
     std::ofstream(dir / "project" / "scenarios" / "drive.yaml", std::ios::binary)
-        << "vehicle_sil_scenario: 1\nparams: { level: 1 }\nsteps:\n  - at_ms: 0\n    set: { A.level: \"${level}\" }\n";
+        << "vehicle_sil_scenario: 2\nparams: { level: 1 }\nsteps:\n  - at_ms: 0\n    set: { A.level: \"${level}\" }\n";
     RunRequest given;
     given.host.config = "sim.yaml";
     const auto file = [](const char* params) {
@@ -717,7 +717,7 @@ TEST_CASE(request_file_parameter_precedence_with_variant_case_cli_and_template)
         << "  fast:\n"
         << "    params: { p_var: 20, p_case: 20, p_req: 20, p_cli: 20 }\n";
     std::ofstream(dir / "project" / "scenarios" / "templates" / "forward.yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "parameters:\n"
         << "  a: { type: integer }\n"
         << "  b: { type: integer }\n"
@@ -727,7 +727,7 @@ TEST_CASE(request_file_parameter_precedence_with_variant_case_cli_and_template)
         << "steps:\n"
         << "  - set: { A.level: \"${a}\" }\n";
     std::ofstream(dir / "project" / "scenarios" / "prec.yaml", std::ios::binary)
-        << "vehicle_sil_scenario: 1\n"
+        << "vehicle_sil_scenario: 2\n"
         << "params: { p_cfg: 1, p_var: 1, p_case: 1, p_req: 1, p_cli: 1 }\n"
         << "cases:\n"
         << "  c1:\n"
@@ -808,7 +808,7 @@ TEST_CASE(request_file_case_validation_origin_and_cli_override)
     // Unknown case and caseless scenario attribute errors to the request file when case came from it.
     const std::filesystem::path dir = project("case_origin");
     std::ofstream(dir / "project" / "scenarios" / "cases.yaml", std::ios::binary)
-        << "vehicle_sil_scenario: 1\ncases:\n  low: {}\n  high: {}\nsteps:\n  - set: { A.level: 1 }\n";
+        << "vehicle_sil_scenario: 2\ncases:\n  low: {}\n  high: {}\nsteps:\n  - set: { A.level: 1 }\n";
     const vehicle_sil::config::test::InDirectory there(dir / "project");
     RunRequest base;
     base.host.config = "sim.yaml";
@@ -870,7 +870,7 @@ TEST_CASE(read_request_intent_cli_params_preserves_strings_hex_and_precedence)
     const std::filesystem::path dir = project("cli_params_roundtrip");
     std::filesystem::create_directories(dir / "project" / "scenarios" / "templates");
     std::ofstream(dir / "project" / "scenarios" / "templates" / "typed.yaml", std::ios::binary)
-        << "vehicle_sil_scenario_template: 1\n"
+        << "vehicle_sil_scenario_template: 2\n"
         << "parameters:\n"
         << "  code: { type: string }\n"
         << "  tag: { type: string }\n"
@@ -882,7 +882,7 @@ TEST_CASE(read_request_intent_cli_params_preserves_strings_hex_and_precedence)
         << "  - after_ms: 10\n"
         << "    set: { A.level: \"${keep}\" }\n";
     std::ofstream(dir / "project" / "scenarios" / "t.yaml", std::ios::binary)
-        << "vehicle_sil_scenario: 1\n"
+        << "vehicle_sil_scenario: 2\n"
         << "cases:\n"
         << "  c1: { params: { code: \"9999\", tag: \"99\", hex: 1, keep: 2 } }\n"
         << "steps:\n"

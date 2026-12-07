@@ -95,7 +95,7 @@ set(cases_dir "${DIR}/scenarios_cases")
 file(REMOVE_RECURSE "${cases_dir}")
 file(MAKE_DIRECTORY "${cases_dir}/templates")
 file(WRITE "${cases_dir}/templates/throttle_case.yaml"
-"vehicle_sil_scenario_template: 1
+"vehicle_sil_scenario_template: 2
 parameters:
   throttle: { type: integer }
   min_speed: { type: integer }
@@ -107,7 +107,7 @@ steps:
     timeout_ms: 500
 ")
 file(WRITE "${cases_dir}/multi_case.yaml"
-"vehicle_sil_scenario: 1
+"vehicle_sil_scenario: 2
 params: { throttle: 30, min_speed: 1200 }
 cases:
   low: { params: { throttle: 30, min_speed: 1200 } }

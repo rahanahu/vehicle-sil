@@ -179,7 +179,7 @@ test('saves the writes of a run as a scenario', async ({ page, target }) => {
   const fileMid = await downloadMid;
   expect(fileMid.suggestedFilename()).toMatch(/^forever-run.+\.yaml$/);
   const midText = await readFile(await fileMid.path(), 'utf8');
-  expect(midText).toContain('vehicle_sil_scenario: 1');
+  expect(midText).toContain('vehicle_sil_scenario: 2');
   expect(midText).toContain('Engine.engine.demand: 30.0');
   expect(midText).not.toMatch(/^end_ms:/m);
 
@@ -364,7 +364,7 @@ test('selects variant, case (with only disabled), typed parameters, and reruns w
   writeFileSync(
     join(root, 'scenarios', 'cases_typed.yaml'),
     [
-      'vehicle_sil_scenario: 1',
+      'vehicle_sil_scenario: 2',
       'name: typed cases',
       'parameters:',
       '  code:',

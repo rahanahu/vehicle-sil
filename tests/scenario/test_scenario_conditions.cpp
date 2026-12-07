@@ -41,7 +41,7 @@ TEST_CASE(scenario_variable_to_variable_comparisons_syntax_and_static_checks)
         }
     }
     const Scenario s = read(
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "params: { tol: 2.5 }\n"
         "steps:\n"
         "  - expect: { Body.level: { variable: Door.level }, Door.mode: { eq: { variable: Body.mode }, ne: { variable: Body.mode } } }\n"
@@ -156,7 +156,7 @@ TEST_CASE(scenario_variable_comparisons_absent_skip_vs_runtime_mismatch)
     ScenarioContext ctx;
     ctx.variant = "small";
     const ScenarioRead r = read_scenario(
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "steps:\n"
         "  - set: { Body.level: 10 }\n"
         "  - expect: { Body.level: { near: { variable: Door.missing }, tolerance: 5 } }\n"
@@ -478,7 +478,7 @@ TEST_CASE(scenario_variable_comparisons_multirate_batch_latch_and_driven_dither)
     // scheduled written value for Door.level at 20 ms is 40 + dither (40), while ECU sampled value is 77!
     {
         const Scenario s = read(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "inputs:\n"
             "  Door.level: { dither: { triangle: { amplitude: 4, period_ms: 40 } } }\n"
             "steps:\n"
@@ -493,7 +493,7 @@ TEST_CASE(scenario_variable_comparisons_multirate_batch_latch_and_driven_dither)
 
         // Conversely, expecting Body.level == 40 (the scheduled written value) via Door.level when Door sampled 77 fails!
         const Scenario sFail = read(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "inputs:\n"
             "  Door.level: { dither: { triangle: { amplitude: 4, period_ms: 40 } } }\n"
             "steps:\n"
@@ -517,7 +517,7 @@ TEST_CASE(scenario_variable_comparisons_during_boundaries_mixed_and_unseen_rhs)
     {
         ScenarioCatalog cat = catalog(10ms, 100ms);
         const Scenario s = read(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "samples: as_sent\n"
             "steps:\n"
             "  - at_ms: 20\n"
@@ -544,7 +544,7 @@ TEST_CASE(scenario_variable_comparisons_during_boundaries_mixed_and_unseen_rhs)
     {
         ScenarioCatalog cat = catalog(10ms, 100ms);
         const Scenario s = read(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "samples: as_sent\n"
             "steps:\n"
             "  - at_ms: 20\n"
@@ -696,7 +696,7 @@ TEST_CASE(scenario_variable_comparisons_during_boundaries_mixed_and_unseen_rhs)
         cat.push_back(CatalogParticipant{"Fast", "", 10ms, model_variables()});
         cat.push_back(CatalogParticipant{"Slow", "", 100ms, model_variables()});
         const Scenario s = read(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "samples: as_sent\n"
             "steps:\n"
             "  - at_ms: 20\n"
@@ -862,7 +862,7 @@ TEST_CASE(scenario_unified_condition_parser_precedence_and_templates)
     //    parameter resolution, metadata discovery, variable-ref rejection of ${...}, and binding.
     {
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params:\n"
             "  lo: 10\n"
             "  tol: 5\n"
@@ -897,7 +897,7 @@ TEST_CASE(scenario_unified_condition_parser_precedence_and_templates)
         // ${param} inside { variable: ... } is forbidden in both shorthand and operator forms, and
         // is never discovered as a parameter reference by inspect_scenario().
         const std::string badVarRef =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - expect:\n"
             "      Body.level: { variable: \"${bad_short}\" }\n"
@@ -918,7 +918,7 @@ TEST_CASE(scenario_unified_condition_parser_precedence_and_templates)
     // 2. Full 6-layer parameter precedence: scenario < config < variant < case < request < CLI.
     {
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params:\n"
             "  p_scen: 1\n"
             "  p_cfg: 1\n"
@@ -983,7 +983,7 @@ TEST_CASE(scenario_unified_condition_parser_precedence_and_templates)
     // 3. Same template called from multiple sites with forwarding (${fwd_only}) and defaults.
     {
         const std::string tplText =
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n"
             "  lvl: { type: integer }\n"
             "  wait_ms: { type: integer, default: 10 }\n"
@@ -991,7 +991,7 @@ TEST_CASE(scenario_unified_condition_parser_precedence_and_templates)
             "  - after_ms: \"${wait_ms}\"\n"
             "    set: { Body.level: \"${lvl}\" }\n";
         const std::string scenText =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - name: first call\n"
             "    template: templates/step.yaml\n"
@@ -1036,7 +1036,7 @@ TEST_CASE(scenario_cross_ecu_multi_rate_same_time_and_skipped_motion_durations)
         ScenarioCatalog cat = catalog();
         cat[1].step = 50ms; // Door runs at 50 ms, Body runs at 10 ms.
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - at_ms: 0\n"
             "    set: { Body.level: 10, Door.level: 10 }\n"
@@ -1094,7 +1094,7 @@ TEST_CASE(scenario_cross_ecu_multi_rate_same_time_and_skipped_motion_durations)
             return std::nullopt;
         };
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - at_ms: 0\n"
             "    ramp: { Body.ghost: { from: 0, to: 10, over_ms: 200 } }\n"

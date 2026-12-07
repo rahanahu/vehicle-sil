@@ -463,7 +463,7 @@ passed: 0 errors, 2 warnings, 0 notes
 ```yaml
 # yaml-language-server: $schema=../../../schema/scenario.schema.json
 # The dashboard shows the speed the engine sends (the guide docs/howto/integrate-ecus.md).
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: the dashboard receives the engine speed
 steps:
   - at_ms: 0

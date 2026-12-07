@@ -30,6 +30,7 @@ using namespace vehicle_sil::scenario::test;
 namespace {
 
 constexpr const char* kTestCodecYaml = R"(
+vehicle_sil_codec: 1
 indicators: j1939
 messages:
   - name: SpeedResp
@@ -240,6 +241,7 @@ TEST_CASE(codec_yaml_loader_parses_j1939_profiles_selectors_proprietary_enums_an
 TEST_CASE(codec_yaml_loader_supports_proprietary_a_negative_scale_and_raw_bounds)
 {
     const std::string yaml = R"(
+vehicle_sil_codec: 1
 messages:
   - name: PropAMsg
     proprietary_a:
@@ -326,7 +328,7 @@ TEST_CASE(scenario_can_check_valid_scenario_params_and_helpers)
 {
     auto ctx = can_context({{"codecs/bus.yaml", kTestCodecYaml}});
     const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: can check
 params:
   target_sa: 0x10
@@ -376,7 +378,7 @@ TEST_CASE(scenario_can_check_diagnostics_for_networks_conflicts_targets_and_sign
     {
         auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN9
     file: bus.yaml
@@ -408,7 +410,7 @@ steps:
         ctx.network_codecs.push_back(pre);
 
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: dup.yaml
@@ -429,6 +431,7 @@ steps:
     // 3. Unknown message, ambiguous message, contradictory PGN/ID/extended, DA on PDU2, id>0x7FF w/ extended:false.
     {
         const std::string otherBus = R"(
+vehicle_sil_codec: 1
 messages:
   - name: SpeedResp
     pgn: 0xFF99
@@ -437,7 +440,7 @@ messages:
 )";
         auto ctx = can_context({{"a.yaml", kTestCodecYaml}, {"b.yaml", otherBus}});
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: a.yaml
@@ -484,7 +487,7 @@ steps:
     {
         auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -546,7 +549,7 @@ TEST_CASE(scenario_engine_acceptance_a_and_b_prompt_sequence)
     const auto make_scenario = [](const std::string& match_mode) {
         auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "codecs:\n"
             "  - network: CAN1\n"
             "    file: bus.yaml\n"
@@ -628,7 +631,7 @@ TEST_CASE(scenario_engine_match_any_distinguishes_mismatch_vs_no_target)
 {
     auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
     const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -684,7 +687,7 @@ TEST_CASE(scenario_engine_same_timestamp_burst_never_coalesced)
     const auto run_burst = [](const std::string& match_mode) {
         auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "codecs:\n"
             "  - network: CAN1\n"
             "    file: bus.yaml\n"
@@ -726,7 +729,7 @@ TEST_CASE(scenario_engine_inclusive_window_boundaries_from_and_until)
 {
     auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
     const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -805,7 +808,7 @@ TEST_CASE(scenario_engine_tp_started_before_stimulus_20b_bam_incomplete_and_shor
     // 1. 20-byte BAM / RTS-CTS TP started at 5ms (before stimulus 10ms), last DT at 25ms, EOMA ack at 30ms!
     {
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -876,7 +879,7 @@ steps:
     // 2. Short payload: unreadable selector (0 bytes) is ignored, while readable selector (2 bytes) fails target!
     {
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -932,7 +935,7 @@ TEST_CASE(scenario_engine_raw_11bit_29bit_bus_and_sa_isolation_and_special_state
     // 1. Raw 11-bit vs 29-bit same ID, RTR ignored, different bus ignored.
     {
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -997,7 +1000,7 @@ steps:
     // 2. Different SA ignored; J1939 special values & states (`not_available`, `parameter_specific`).
     {
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -1035,7 +1038,7 @@ steps:
     // 3. `not_available` signal NEVER satisfies `{ ne: 0 }`!
     {
         const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -1065,6 +1068,7 @@ TEST_CASE(codec_yaml_64bit_ranges_scientific_plus_and_unquoted_float_rejection)
 {
     // 1. Full 64-bit unsigned and signed signals (including length 64 and 63, and 64-bit selector) without UB.
     const std::string yaml64 = R"(
+vehicle_sil_codec: 1
 messages:
   - name: WideUnsigned
     can_id: 0x100
@@ -1118,6 +1122,7 @@ messages:
 
     // 2. Scientific notation with explicit '+' exponent and leading '+' decimals.
     const std::string yamlSci = R"(
+vehicle_sil_codec: 1
 messages:
   - name: SciMsg
     can_id: 0x200
@@ -1154,6 +1159,7 @@ messages:
 
     // Malformed double signs must still be rejected.
     const std::string badPlus = R"(
+vehicle_sil_codec: 1
 messages:
   - name: BadPlus
     can_id: 0x201
@@ -1167,6 +1173,7 @@ messages:
     CHECK(!load_codec_document("bad_plus.yaml", badPlus).ok());
 
     const std::string badLeadPlus = R"(
+vehicle_sil_codec: 1
 messages:
   - name: BadLeadPlus
     can_id: 0x202
@@ -1181,6 +1188,7 @@ messages:
 
     // 3. Unquoted floats in string positions (e.g. unit: 1.5, unit: 1e3) are rejected (Minor #13).
     const std::string badUnitFloat = R"(
+vehicle_sil_codec: 1
 messages:
   - name: BadUnit
     can_id: 0x203
@@ -1200,7 +1208,7 @@ TEST_CASE(scenario_engine_stopped_at_does_not_open_unopened_can_watch_at_boundar
 {
     auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
     const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -1241,7 +1249,7 @@ steps:
     // Conversely, an already-opened CanWatch with `until == stop_at_ms` DOES observe at `t == p`
     // and passes if a matching observation arrives at `t == p`.
     const std::string openedText = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: bus.yaml
@@ -1278,7 +1286,7 @@ TEST_CASE(scenario_engine_numeric_signal_partial_val_enumerators_ne_unlabeled_va
         "VAL_ 256 Gear 0 \"Off\" 1 \"On\" ;\n";
     auto ctx = can_context({{"gear.dbc", dbc}});
     const std::string text = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: gear.dbc
@@ -1342,6 +1350,7 @@ steps:
 TEST_CASE(scenario_can_cli_param_accepts_yaml_keyword_and_numeric_enum_names_and_codecs_network_rejects_unquoted_scalars)
 {
     const std::string switchYaml = R"(
+vehicle_sil_codec: 1
 messages:
   - name: SwitchMsg
     pgn: 0xFF30
@@ -1360,7 +1369,7 @@ messages:
           Gear2: 6
 )";
     const std::string scenarioText = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: switch.yaml
@@ -1414,7 +1423,7 @@ steps:
     {
         auto ctx = can_context({{"switch.yaml", switchYaml}});
         const std::string yamlUnquoted = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 params:
   sw: true
 codecs:
@@ -1439,7 +1448,7 @@ steps:
     {
         auto ctx = can_context({{"switch.yaml", switchYaml}});
         const std::string badNetNum = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 codecs:
   - network: 7
     file: switch.yaml
@@ -1463,7 +1472,7 @@ steps:
 TEST_CASE(inspect_scenario_suppresses_catalog_dependent_can_errors_for_case_and_param_inspection)
 {
     const std::string caselessCan = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 params:
   target: 1000
 codecs:
@@ -1488,7 +1497,7 @@ steps:
     CHECK(std::find(ins.param_names.begin(), ins.param_names.end(), "target") != ins.param_names.end());
 
     const std::string multiCaseCan = R"(
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 cases:
   nominal:
     params: { target: 1000 }

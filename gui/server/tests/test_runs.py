@@ -1032,7 +1032,7 @@ def test_multicase_check_usage_and_subdirectory_intent_rerun_http(tmp_path: Path
     shutil.copytree(CONFIGS, sub)
     (sub / "scenarios").mkdir(exist_ok=True)
     (sub / "scenarios" / "cases.yaml").write_text(
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "name: drive cases\n"
         "parameters:\n"
         "  mode:\n"

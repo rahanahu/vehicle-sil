@@ -829,7 +829,7 @@ int run_launcher(const Options& options)
     {
         // The bridge joins in real time, outside the coordinated start: the answers come once it runs.
         std::ofstream out(scenario, std::ios::binary);
-        out << "vehicle_sil_scenario: 1\n"
+        out << "vehicle_sil_scenario: 2\n"
                "steps:\n"
                "  - expect: { Pinger.answers: { ge: 3 } }\n"
                "    within_ms: 55000\n";

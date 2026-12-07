@@ -922,7 +922,7 @@ void usage(const Options& o)
                        "\"items\":[],\"builtin\":false}],"
                        "\"control\":{\"transport\":\"silkit\",\"wire_version\":2,\"wire_revision\":1},\"features\":[]}']\n");
         write_file(brokenScn,
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "unknown_top_key: 1\n"
                    "cases:\n"
                    "  idle: {}\n"
@@ -930,7 +930,7 @@ void usage(const Options& o)
                    "steps:\n"
                    "  - set: { Brake.pressure: 1 }\n");
         write_file(healthyScn,
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "cases:\n"
                    "  idle: {}\n"
                    "  full: {}\n"
@@ -1016,7 +1016,7 @@ void request(const Options& o)
     const fs::path dir = example_copy(o);
     const std::string config = shown_path(dir / "simulation.yaml");
     fs::create_directories(dir / "scenarios");
-    write_file(dir / "scenarios" / "level.yaml", "vehicle_sil_scenario: 1\n"
+    write_file(dir / "scenarios" / "level.yaml", "vehicle_sil_scenario: 2\n"
                                                  "name: level\n"
                                                  "params: { level: 10 }\n"
                                                  "steps:\n"

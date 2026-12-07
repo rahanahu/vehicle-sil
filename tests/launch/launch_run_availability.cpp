@@ -14,7 +14,7 @@
 void availability(const Options& o)
 {
     // Profile 1: io.in0 and io.out0 are used, io.in1 and io.out1 are not (Inactive from 20 ms on).
-    const std::string file = "vehicle_sil_scenario: 1\n"
+    const std::string file = "vehicle_sil_scenario: 2\n"
                              "name: unused inputs\n"
                              "steps:\n"
                              "  - set: { Nvm.nvm.profile: 1, Nvm.io.in0: 2 }\n"

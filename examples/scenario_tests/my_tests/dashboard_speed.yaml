@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../../../schema/scenario.schema.json
 # Of the guide docs/howto/scenario-tests.md: parameters (params, ${name}, --param) and a scenario
 # that is only for the variant with the dashboard (only), with ../simulation.variants.yaml.
-vehicle_sil_scenario: 1
+vehicle_sil_scenario: 2
 name: dashboard speed
 only: [full]
 params: { throttle: 50, speed: 1800 }

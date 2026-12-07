@@ -180,7 +180,7 @@ void external_registry(const Options& o)
         // 3. `test --external-registry` across multiple scenarios back-to-back on the persistent registry.
         fs::create_directories(ex / "scenarios");
         write_file(ex / "scenarios" / "smoke1.yaml",
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "name: smoke 1\n"
                    "steps:\n"
                    "  - at_ms: 0\n"
@@ -188,7 +188,7 @@ void external_registry(const Options& o)
                    "  - wait_until: { Engine.engine.speed: { ge: 1200 } }\n"
                    "    timeout_ms: 500\n");
         write_file(ex / "scenarios" / "smoke2.yaml",
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "name: smoke 2\n"
                    "steps:\n"
                    "  - at_ms: 0\n"
@@ -206,7 +206,7 @@ void external_registry(const Options& o)
         //     `--external-registry`, and executing that exact command connects to the external
         //     registry on a fresh `/vsil-<16hex>` path and reproduces the failure.
         write_file(ex / "scenarios" / "fail_ext.yaml",
-                   "vehicle_sil_scenario: 1\n"
+                   "vehicle_sil_scenario: 2\n"
                    "name: fail ext\n"
                    "steps:\n"
                    "  - at_ms: 0\n"

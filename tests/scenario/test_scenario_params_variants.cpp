@@ -22,7 +22,7 @@ using namespace vehicle_sil::scenario::test::scenario_model;
 
 TEST_CASE(scenario_parameters_stand_for_values_and_the_later_source_wins)
 {
-    const std::string text = "vehicle_sil_scenario: 1\n"
+    const std::string text = "vehicle_sil_scenario: 2\n"
                              "params: { level: 5, mode: auto, wait: 100, unused: 1 }\n"
                              "steps:\n"
                              "  - set: { Body.level: \"${level}\", Door.mode: \"${mode}\", Door.lamp: \"${lamp}\" }\n"
@@ -72,7 +72,7 @@ TEST_CASE(scenario_parameter_errors_say_what_to_write)
         return lines(read_scenario(text, catalog(), context).findings);
     };
     // Only a whole value; not a key, not a part, no expression.
-    check_text(errors("vehicle_sil_scenario: 1\n"
+    check_text(errors("vehicle_sil_scenario: 2\n"
                       "params: { n: 5, 2nd: 1, list: [1], other: \"${n}\" }\n"
                       "steps:\n"
                       "  - set: { \"Body.${n}\": 1 }\n"
@@ -98,7 +98,7 @@ TEST_CASE(scenario_parameter_errors_say_what_to_write)
     // A value that does not fit says where it comes from.
     ScenarioContext context;
     context.params = {param("n", "high", ParamSource::CommandLine), param("t", "10", ParamSource::Variant, true)};
-    check_text(errors("vehicle_sil_scenario: 1\n"
+    check_text(errors("vehicle_sil_scenario: 2\n"
                       "params: { n: 5 }\n"
                       "steps:\n"
                       "  - set: { Body.level: \"${n}\" }\n"
@@ -112,7 +112,7 @@ TEST_CASE(scenario_parameter_errors_say_what_to_write)
     // A --param that the scenario does not have changes nothing: an error, not silence. It is the
     // command line's (a usage error), not a finding of the file.
     context.params = {param("leve", "1", ParamSource::CommandLine), param("elsewhere", "1", ParamSource::Configuration)};
-    const ScenarioRead near = read_scenario("vehicle_sil_scenario: 1\n"
+    const ScenarioRead near = read_scenario("vehicle_sil_scenario: 2\n"
                                             "params: { level: 5 }\n"
                                             "steps:\n"
                                             "  - set: { Body.level: \"${level}\" }\n",
@@ -130,16 +130,16 @@ TEST_CASE(scenario_parameter_errors_say_what_to_write)
 
 TEST_CASE(scenario_values_of_integers_and_enums_may_be_hexadecimal)
 {
-    // Where a value of an integer or an enum stands; the steps' texts stay decimal.
+    // Where a value of an integer, enum, or real stands; the steps' texts stay decimal.
     ScenarioContext context;
-    context.params = {param("code", "0X1f", ParamSource::CommandLine)};
+    context.params = {param("code", "0x1f", ParamSource::CommandLine)};
     const ScenarioRead r = read_scenario(
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "params: { code: 0, top: 0x64 }\n"
         "steps:\n"
-        "  - set: { Body.level: 0x0, Body.gain: 0x7FFFFFFFFFFFFFFF, Door.mode: 0x2, Door.level: \"${top}\" }\n"
-        "  - ramp: { Body.level: { from: 0x0A, to: 0X64, over_ms: 100 } }\n"
-        "  - expect: { Body.level: 0x64, Door.mode: { ne: 0x0 }, Body.gain: { ge: 0x10, le: 0x7fffffffffffffff, gt: 0xf, lt: 0x7FFFFFFFFFFFFFFF } }\n"
+        "  - set: { Body.level: 0x0, Body.gain: 0x7FFFFFFFFFFFFFFF, Door.mode: 0x2, Door.level: \"${top}\", Body.ratio: 0x1 }\n"
+        "  - ramp: { Body.level: { from: 0x0A, to: 0x64, over_ms: 100 }, Body.ratio: { to: 0x1, over_ms: 10 } }\n"
+        "  - expect: { Body.level: 0x64, Door.mode: { ne: 0x0 }, Body.gain: { ge: 0x10, le: 0x7fffffffffffffff, gt: 0xf, lt: 0x7FFFFFFFFFFFFFFF }, Body.body.speed: { le: 0x10 } }\n"
         "  - wait_until: { Body.level: { eq: \"${code}\" } }\n"
         "    timeout_ms: 10\n"
         "  - wave: { Body.level: { square: { low: 0x10, high: 0x20, period_ms: 100 }, for_ms: 200 },\n"
@@ -157,10 +157,10 @@ TEST_CASE(scenario_values_of_integers_and_enums_may_be_hexadecimal)
     {
         texts += step.text + "\n";
     }
-    check_text(texts, "set Body.level = 0; Body.gain = 9223372036854775807; Door.mode = auto (2); Door.level = 100\n"
-                      "ramp Body.level from 10 to 100 over 100 ms\n"
+    check_text(texts, "set Body.level = 0; Body.gain = 9223372036854775807; Door.mode = auto (2); Door.level = 100; Body.ratio = 1\n"
+                      "ramp Body.level from 10 to 100 over 100 ms; Body.ratio to 1 over 10 ms\n"
                       "expect Body.level eq 100; Door.mode ne off (0); Body.gain ge 16, le 9223372036854775807, gt 15, lt "
-                      "9223372036854775807\n"
+                      "9223372036854775807; Body.body.speed le 16\n"
                       "wait_until Body.level eq 31 (timeout 10 ms)\n"
                       "wave Body.level square low 16 high 32 period 100 ms for 200 ms; Door.level sine amplitude 5 period 100 ms "
                       "around 50 for 100 ms\n"
@@ -168,42 +168,39 @@ TEST_CASE(scenario_values_of_integers_and_enums_may_be_hexadecimal)
 
     // What is not read, and what to write instead.
     const auto errors = [](const std::string& text) { return lines(read_scenario(text, catalog()).findings); };
-    check_text(errors(kHead + "  - set: { Body.level: 0x65, Door.level: -0x10, Body.gain: \"0x10\", Body.ratio: 0x1 }\n"),
-               "E 3 scenario-value: the value of Body.level (integer) is 0x65 (101), outside its range (from 0 to 100)\n"
-               "E 3 scenario-value: the value of Door.level (integer) must be a whole number, not '-0x10': write a negative number "
-               "in decimal (-16)\n"
-               "E 3 scenario-value: the value of Body.gain (integer) must be a whole number, not the text \"0x10\": write the "
-               "number without quotes\n"
-               "E 3 scenario-value: the value of Body.ratio (real) must be a number, not '0x1': hexadecimal (0x...) is for "
-               "integer and enum variables only; write 1\n");
-    check_text(errors(kHead + "  - set: { Body.gain: 0x8000000000000000, Door.gain: 0x, Body.level: 0x1G, Door.level: 0o17 }\n"),
-               "E 3 scenario-value: the value of Body.gain (integer) must be a whole number, not '0x8000000000000000': it is "
-               "more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)\n"
-               "E 3 scenario-value: the value of Door.gain (integer) must be a whole number, not '0x'\n"
-               "E 3 scenario-value: the value of Body.level (integer) must be a whole number, not '0x1G'\n"
-               "E 3 scenario-value: the value of Door.level (integer) must be a whole number, not '0o17'\n");
-    check_text(errors(kHead + "  - set: { Door.mode: -0x1, Body.mode: 0x5, Door.lamp: 0x1 }\n"),
-               "E 3 scenario-value: the value of Door.mode (enum) must be one of its items, by name or by value, not '-0x1': "
-               "write a negative number in decimal (-1); the items are off (0), on (1), auto (2)\n"
-               "E 3 scenario-value: the value of Body.mode (enum) must be one of its items, by name or by value, not '0x5': the "
-               "items are off (0), on (1), auto (2)\n"
-               "E 3 scenario-value: the value of Door.lamp (bool) must be true or false, not '0x1'\n");
-    check_text(errors(kHead + "  - ramp: { Body.level: { to: 0x65, over_ms: 10 }, Body.ratio: { to: 0x1, over_ms: 10 } }\n"
-                              "  - expect: { Body.level: { ge: -0x1 }, Body.body.speed: { le: 0x10 } }\n"
-                              "  - wave: { Body.level: { pulse: { value: 0x65, width_ms: 10 } } }\n"),
-               "E 3 scenario-value: to of the ramp of Body.level is 0x65 (101), outside its range (from 0 to 100)\n"
-               "E 3 scenario-value: to of the ramp of Body.ratio must be a number, not '0x1': hexadecimal (0x...) is for "
-               "integer and enum variables only; write 1\n"
-               "E 4 scenario-value: ge of Body.level (integer) must be a whole number, not '-0x1': write a negative number in "
-               "decimal (-1)\n"
-               "E 4 scenario-value: le of Body.body.speed (real) must be a number, not '0x10': hexadecimal (0x...) is for "
-               "integer and enum variables only; write 16\n"
-               "E 5 scenario-value: value of the pulse of Body.level is 0x65 (101), outside its range (from 0 to 100)\n");
+    {
+        const std::string e = errors(kHead + "  - set: { Body.level: 0x65, Door.level: -0x10, Body.gain: \"0x10\", Door.mode: 0X1F }\n");
+        CHECK(e.find("E 3 scenario-value: the value of Body.level (integer) is 0x65 (101), outside its range (from 0 to 100)\n") != std::string::npos);
+        CHECK(e.find("E 3 yaml-number-spelling: steps[0].set.Door.level:") != std::string::npos);
+        CHECK(e.find("E 3 scenario-value: the value of Body.gain (integer) must be a whole number, not the text \"0x10\": write the number without quotes\n") != std::string::npos);
+        CHECK(e.find("E 3 yaml-number-spelling: steps[0].set.Door.mode:") != std::string::npos);
+    }
+    {
+        const std::string e = errors(kHead + "  - set: { Body.gain: 0x8000000000000000, Door.gain: 0x, Body.level: 0x1G, Door.level: 0o17 }\n");
+        CHECK(e.find("E 3 scenario-value: the value of Body.gain (integer) must be a whole number, not '0x8000000000000000': it is more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)\n") != std::string::npos);
+        CHECK(e.find("E 3 scenario-value: the value of Door.gain (integer) must be a whole number, not '0x'\n") != std::string::npos);
+        CHECK(e.find("E 3 scenario-value: the value of Body.level (integer) must be a whole number, not '0x1G'\n") != std::string::npos);
+        CHECK(e.find("E 3 yaml-number-spelling: steps[0].set.Door.level:") != std::string::npos);
+    }
+    {
+        const std::string e = errors(kHead + "  - set: { Door.mode: -0x1, Body.mode: 0x5, Door.lamp: 0x1 }\n");
+        CHECK(e.find("E 3 yaml-number-spelling: steps[0].set.Door.mode:") != std::string::npos);
+        CHECK(e.find("E 3 scenario-value: the value of Body.mode (enum) must be one of its items, by name or by value, not '0x5': the items are off (0), on (1), auto (2)\n") != std::string::npos);
+        CHECK(e.find("E 3 scenario-value: the value of Door.lamp (bool) must be true or false, not '0x1'\n") != std::string::npos);
+    }
+    {
+        const std::string e = errors(kHead + "  - ramp: { Body.level: { to: 0x65, over_ms: 10 } }\n"
+                                             "  - expect: { Body.level: { ge: -0x1 } }\n"
+                                             "  - wave: { Body.level: { pulse: { value: 0x65, width_ms: 10 } } }\n");
+        CHECK(e.find("E 3 scenario-value: to of the ramp of Body.level is 0x65 (101), outside its range (from 0 to 100)\n") != std::string::npos);
+        CHECK(e.find("E 4 yaml-number-spelling: steps[1].expect.Body.level.ge:") != std::string::npos);
+        CHECK(e.find("E 5 scenario-value: value of the pulse of Body.level is 0x65 (101), outside its range (from 0 to 100)\n") != std::string::npos);
+    }
 }
 
 TEST_CASE(scenario_only_names_the_variants_it_is_for)
 {
-    const std::string text = "vehicle_sil_scenario: 1\n"
+    const std::string text = "vehicle_sil_scenario: 2\n"
                              "only: [small, medium]\n"
                              "steps:\n"
                              "  - set: { Body.nothing: 1 }\n";
@@ -226,15 +223,15 @@ TEST_CASE(scenario_only_names_the_variants_it_is_for)
     // The names must be variants of the configuration.
     context.variants = {"small", "large"};
     context.variant = "small";
-    check_text(lines(read_scenario("vehicle_sil_scenario: 1\nonly: [small, medum, larg]\nsteps:\n  - set: { Body.level: 1 }\n", catalog(), context).findings),
+    check_text(lines(read_scenario("vehicle_sil_scenario: 2\nonly: [small, medum, larg]\nsteps:\n  - set: { Body.level: 1 }\n", catalog(), context).findings),
                "E 2 scenario-variant: only names the variant 'medum', which the configuration does not define; its variants are "
                "small, large\n"
                "E 2 scenario-variant: only names the variant 'larg', which the configuration does not define (did you mean "
                "'large'?); its variants are small, large\n");
-    check_text(lines(read_scenario("vehicle_sil_scenario: 1\nonly: [small]\nsteps:\n  - set: { Body.level: 1 }\n", catalog()).findings),
+    check_text(lines(read_scenario("vehicle_sil_scenario: 2\nonly: [small]\nsteps:\n  - set: { Body.level: 1 }\n", catalog()).findings),
                "E 2 scenario-variant: only names small, but the configuration defines no variants: remove only, or add variants "
                "to the configuration (docs/simulation-config.md)\n");
-    check_text(lines(read_scenario("vehicle_sil_scenario: 1\nonly: small\nsteps:\n  - set: { Body.level: 1 }\n", catalog(), context).findings),
+    check_text(lines(read_scenario("vehicle_sil_scenario: 2\nonly: small\nsteps:\n  - set: { Body.level: 1 }\n", catalog(), context).findings),
                "E 2 value: only must be a list of the variants the scenario is for (only: [small, medium]), not 'small'; remove "
                "it for a scenario for every variant\n");
 }
@@ -497,6 +494,6 @@ TEST_CASE(scenario_parameter_without_quotes_in_braces_gets_a_hint)
     // YAML does not take "${" in { ... } without quotes: the syntax error says what to write.
     const ScenarioRead r = read_scenario(kHead + "  - set: { Body.level: ${n} }\n", catalog());
     CHECK_EQ(r.findings.size(), std::size_t{1});
-    CHECK(r.findings[0].code == "syntax" && r.findings[0].line == 3);
+    CHECK(r.findings[0].code == "yaml-syntax" && r.findings[0].line == 3);
     CHECK(r.findings[0].message.find(": inside { ... } or [ ... ], write a parameter in quotes (\"${name}\")") != std::string::npos);
 }

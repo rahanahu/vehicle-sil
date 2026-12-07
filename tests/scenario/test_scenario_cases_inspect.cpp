@@ -32,7 +32,7 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
 
     // 1. Parsing valid cases (Unicode, -10C, a--b, empty {}, JSON), preserving file order.
     const std::string multi =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "params: { lvl: 10, ms: 50 }\n"
         "cases:\n"
         "  無負荷: { params: { lvl: 0 } }\n"
@@ -89,25 +89,25 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
         ctx.case_name = c;
         return lines(read_scenario(text, catalog(), ctx).findings);
     };
-    CHECK(err("vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Body.level: 1 }\n").find("non-empty mapping") !=
+    CHECK(err("vehicle_sil_scenario: 2\ncases: {}\nsteps:\n  - set: { Body.level: 1 }\n").find("non-empty mapping") !=
           std::string::npos);
-    CHECK(err("vehicle_sil_scenario: 1\ncases: 1\nsteps:\n  - set: { Body.level: 1 }\n").find("non-empty mapping") !=
+    CHECK(err("vehicle_sil_scenario: 2\ncases: 1\nsteps:\n  - set: { Body.level: 1 }\n").find("non-empty mapping") !=
           std::string::npos);
-    CHECK(err("vehicle_sil_scenario: 1\ncases:\n  a: {}\n  a: {}\nsteps:\n  - set: { Body.level: 1 }\n", "a").find("duplicate-key") !=
+    CHECK(err("vehicle_sil_scenario: 2\ncases:\n  a: {}\n  a: {}\nsteps:\n  - set: { Body.level: 1 }\n", "a").find("duplicate-key") !=
           std::string::npos);
-    CHECK(err("vehicle_sil_scenario: 1\ncases:\n  \"--bad\": {}\nsteps:\n  - set: { Body.level: 1 }\n").find("does not start with '--'") !=
+    CHECK(err("vehicle_sil_scenario: 2\ncases:\n  \"--bad\": {}\nsteps:\n  - set: { Body.level: 1 }\n").find("does not start with '--'") !=
           std::string::npos);
-    CHECK(err("vehicle_sil_scenario: 1\ncases:\n  \"\": {}\nsteps:\n  - set: { Body.level: 1 }\n").find("non-empty UTF-8") !=
+    CHECK(err("vehicle_sil_scenario: 2\ncases:\n  \"\": {}\nsteps:\n  - set: { Body.level: 1 }\n").find("non-empty UTF-8") !=
           std::string::npos);
-    CHECK(err("vehicle_sil_scenario: 1\ncases:\n  \"a\\n\": {}\nsteps:\n  - set: { Body.level: 1 }\n").find("on one line") !=
+    CHECK(err("vehicle_sil_scenario: 2\ncases:\n  \"a\\n\": {}\nsteps:\n  - set: { Body.level: 1 }\n").find("on one line") !=
           std::string::npos);
-    CHECK(err(std::string("vehicle_sil_scenario: 1\ncases:\n  \"\xFF\": {}\nsteps:\n  - set: { Body.level: 1 }\n"))
-              .find("non-empty UTF-8") != std::string::npos);
-    CHECK(err("vehicle_sil_scenario: 1\ncases:\n  a:\nsteps:\n  - set: { Body.level: 1 }\n", "a").find("must be a mapping") !=
+    CHECK(err(std::string("vehicle_sil_scenario: 2\ncases:\n  \"\xFF\": {}\nsteps:\n  - set: { Body.level: 1 }\n"))
+              .find("UTF-8") != std::string::npos);
+    CHECK(err("vehicle_sil_scenario: 2\ncases:\n  a:\nsteps:\n  - set: { Body.level: 1 }\n", "a").find("must be a mapping") !=
           std::string::npos);
-    CHECK(err("vehicle_sil_scenario: 1\ncases:\n  a: { steps: [] }\nsteps:\n  - set: { Body.level: 1 }\n", "a")
+    CHECK(err("vehicle_sil_scenario: 2\ncases:\n  a: { steps: [] }\nsteps:\n  - set: { Body.level: 1 }\n", "a")
               .find("unknown key 'steps'") != std::string::npos);
-    CHECK(err("vehicle_sil_scenario: 1\nparams: { y: 1 }\ncases:\n  a: { params: { x: \"${y}\" } }\nsteps:\n  - set: { Body.level: \"${y}\" }\n",
+    CHECK(err("vehicle_sil_scenario: 2\nparams: { y: 1 }\ncases:\n  a: { params: { x: \"${y}\" } }\nsteps:\n  - set: { Body.level: \"${y}\" }\n",
               "a")
               .find("cannot use another parameter") != std::string::npos);
 
@@ -137,7 +137,7 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
     // 4. Rank-merged 6-level outer precedence independent of context.params vector order.
     {
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p_scn: 1, p_cfg: 1, p_var: 1, p_case: 1, p_req: 1, p_cli: 1 }\n"
             "cases:\n"
             "  c1:\n"
@@ -179,11 +179,11 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
     {
         std::map<std::string, std::string> files;
         files["templates/t.yaml"] =
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n  x: { type: integer }\n"
             "steps:\n  - set: { Body.level: \"${x}\" }\n";
         const std::string badCaseParam =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { val: 1 }\n"
             "cases:\n"
             "  ok_case: { params: { val: 5 } }\n"
@@ -207,10 +207,10 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
 
         // Template lexical isolation: case param cannot leak into template without explicit params:.
         files["templates/leak.yaml"] =
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "steps:\n  - set: { Body.level: \"${val}\" }\n";
         const std::string leakText =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { val: 1 }\n"
             "cases: { c: { params: { val: 7 } } }\n"
             "steps:\n  - template: templates/leak.yaml\n";
@@ -222,7 +222,7 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
     // 6. only: intersection (Reconciled Contract 4).
     {
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "only: [small, medium]\n"
             "cases:\n"
             "  c_med: { only: [medium, large], params: { unused_typo: 1 } }\n"
@@ -249,7 +249,7 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
 
         // Raw variant typo in unselected case -> errors > 1 so test.cpp fails loudly instead of skipping.
         const std::string typoText =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "only: [small, medium]\n"
             "cases:\n"
             "  c_med: { only: [medium] }\n"
@@ -276,7 +276,7 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
                            [](const Finding& f) { return f.severity == Severity::Error; }));
 
         const ScenarioInspection inspCaseless =
-            inspect_scenario("vehicle_sil_scenario: 1\nparams: { p: 1 }\nsteps:\n  - set: { Body.level: \"${p}\" }\n", inspectCtx);
+            inspect_scenario("vehicle_sil_scenario: 2\nparams: { p: 1 }\nsteps:\n  - set: { Body.level: \"${p}\" }\n", inspectCtx);
         CHECK(!inspCaseless.has_cases);
         CHECK(inspCaseless.cases.empty());
         CHECK(!inspCaseless.params_incomplete);
@@ -284,21 +284,21 @@ TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
         CHECK(inspCaseless.findings.empty());
 
         const ScenarioInspection inspOnlyOk =
-            inspect_scenario("vehicle_sil_scenario: 1\nonly: [medium]\nsteps:\n  - set: { Body.level: 1 }\n", inspectCtx);
+            inspect_scenario("vehicle_sil_scenario: 2\nonly: [medium]\nsteps:\n  - set: { Body.level: 1 }\n", inspectCtx);
         CHECK(inspOnlyOk.findings.empty());
 
         const ScenarioInspection inspOnlyBad =
-            inspect_scenario("vehicle_sil_scenario: 1\nonly: [bogus]\nsteps:\n  - set: { Body.level: 1 }\n", inspectCtx);
+            inspect_scenario("vehicle_sil_scenario: 2\nonly: [bogus]\nsteps:\n  - set: { Body.level: 1 }\n", inspectCtx);
         CHECK(std::any_of(inspOnlyBad.findings.begin(), inspOnlyBad.findings.end(),
                           [](const Finding& f) { return f.severity == Severity::Error && f.code == "scenario-variant"; }));
 
         const ScenarioInspection inspBrokenCases =
-            inspect_scenario("vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Body.level: 1 }\n", inspectCtx);
+            inspect_scenario("vehicle_sil_scenario: 2\ncases: {}\nsteps:\n  - set: { Body.level: 1 }\n", inspectCtx);
         CHECK(inspBrokenCases.has_cases);
         CHECK(inspBrokenCases.cases.empty());
         CHECK(inspBrokenCases.params_incomplete);
 
-        const ScenarioInspection inspSyntax = inspect_scenario("vehicle_sil_scenario: 1\nsteps:\n  - set: [1\n", inspectCtx);
+        const ScenarioInspection inspSyntax = inspect_scenario("vehicle_sil_scenario: 2\nsteps:\n  - set: [1\n", inspectCtx);
         CHECK(!inspSyntax.has_cases);
         CHECK(inspSyntax.params_incomplete);
     }
@@ -308,7 +308,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
 {
     std::map<std::string, std::string> files;
     files["templates/num.yaml"] =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  x:\n"
         "    type: number\n"
@@ -317,7 +317,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         "steps:\n"
         "  - expect: { Body.body.speed: { ge: \"${x}\" } }\n";
     files["templates/int.yaml"] =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  y:\n"
         "    type: integer\n"
@@ -326,7 +326,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         "steps:\n"
         "  - set: { Body.level: \"${y}\" }\n";
     files["templates/disjoint.yaml"] =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  z:\n"
         "    type: integer\n"
@@ -334,7 +334,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         "steps:\n"
         "  - set: { Body.level: \"${z}\" }\n";
     files["templates/str.yaml"] =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  tag:\n"
         "    type: string\n"
@@ -343,7 +343,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         "  - name: \"Tag ${tag}\"\n"
         "    set: { Body.level: 10 }\n";
     files["templates/bool.yaml"] =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  flag:\n"
         "    type: boolean\n"
@@ -351,7 +351,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         "steps:\n"
         "  - set: { Door.lamp: \"${flag}\" }\n";
     files["templates/outer_forward.yaml"] =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  p:\n"
         "    type: number\n"
@@ -375,7 +375,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
     // 1. Direct untyped root step produces no inferred param_meta.
     {
         const ScenarioRead direct = read_scenario(
-            "vehicle_sil_scenario: 1\nparams: { lvl: 20 }\nsteps:\n  - set: { Body.level: \"${lvl}\" }\n",
+            "vehicle_sil_scenario: 2\nparams: { lvl: 20 }\nsteps:\n  - set: { Body.level: \"${lvl}\" }\n",
             catalog(), ctx);
         CHECK(direct.scenario.has_value());
         CHECK(direct.param_meta.empty());
@@ -385,7 +385,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
     //    and string interpolation in step name adds no type constraint.
     {
         const ScenarioRead narrowed = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: 20 }\n"
             "steps:\n"
             "  - name: \"Run ${p}\"\n"
@@ -405,7 +405,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
     // 3. Transitive narrowing through nested templates (outer number -> inner integer) canonicalizes hex values to decimal.
     {
         const ScenarioRead nested = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: 30 }\n"
             "steps:\n"
             "  - template: templates/outer_forward.yaml\n"
@@ -421,7 +421,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
     // 4. Empty values intersection is a static scenario-param error.
     {
         const ScenarioRead emptyInter = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: 20 }\n"
             "steps:\n"
             "  - template: templates/int.yaml\n"
@@ -440,7 +440,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         ScenarioContext cliCtx = ctx;
         cliCtx.params = {ParamValue{"x", "10", false, ParamSource::CommandLine, 0, true}};
         const ScenarioRead strAndDirect = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - set: { Body.level: \"${x}\" }\n"
             "  - template: templates/str.yaml\n"
@@ -450,7 +450,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         CHECK(lines(strAndDirect.findings).find("incompatible types") != std::string::npos);
 
         const ScenarioRead strAndBool = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - template: templates/bool.yaml\n"
             "    params: { flag: \"${x}\" }\n"
@@ -461,7 +461,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         CHECK(lines(strAndBool.findings).find("incompatible types") != std::string::npos);
 
         const ScenarioRead boolAndInt = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - template: templates/bool.yaml\n"
             "    params: { flag: \"${x}\" }\n"
@@ -477,7 +477,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         ScenarioContext cliCtx = ctx;
         cliCtx.params = {ParamValue{"p", "123", false, ParamSource::CommandLine, 0, true}};
         const ScenarioRead strOnly = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - name: \"Label ${p}\"\n"
             "    template: templates/str.yaml\n"
@@ -496,7 +496,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
     //    succeeds in both call orders and canonicalizes values to decimal integers.
     {
         files["templates/num_float_whole.yaml"] =
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n"
             "  y:\n"
             "    type: number\n"
@@ -504,7 +504,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
             "steps:\n"
             "  - expect: { Body.body.speed: { ge: \"${y}\" } }\n";
         files["templates/int_plain.yaml"] =
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n"
             "  x:\n"
             "    type: integer\n"
@@ -512,7 +512,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
             "  - set: { Body.level: \"${x}\" }\n";
 
         const ScenarioRead numFirst = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: 16 }\n"
             "steps:\n"
             "  - template: templates/num_float_whole.yaml\n"
@@ -526,7 +526,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         CHECK((numFirst.param_meta[0].values == std::vector<std::string>{"16", "10"}));
 
         const ScenarioRead intFirst = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: 10 }\n"
             "steps:\n"
             "  - template: templates/int_plain.yaml\n"
@@ -544,14 +544,14 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
     //    and every advertised value is accepted when supplied.
     {
         files["templates/num_plain.yaml"] =
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n"
             "  x: { type: number }\n"
             "steps:\n"
             "  - expect: { Body.body.speed: { ge: \"${x}\" } }\n";
 
         const ScenarioRead intThenNumVals = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: 20 }\n"
             "steps:\n"
             "  - template: templates/int.yaml\n"
@@ -565,7 +565,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         CHECK((intThenNumVals.param_meta[0].values == std::vector<std::string>{"20", "30"}));
 
         const ScenarioRead intThenNumPlain = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: 20 }\n"
             "steps:\n"
             "  - template: templates/int.yaml\n"
@@ -593,7 +593,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         cliCtx.params = {ParamValue{"p", "123", false, ParamSource::CommandLine, 0, true}};
 
         const ScenarioRead tplFirst = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: \"off\" }\n"
             "steps:\n"
             "  - template: templates/str.yaml\n"
@@ -608,7 +608,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         CHECK(std::get<std::int64_t>(tplFirst.scenario->steps[1].writes[0].value) == 1);
 
         const ScenarioRead setFirst = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: \"off\" }\n"
             "steps:\n"
             "  - set: { Body.weird_mode: \"${p}\" }\n"
@@ -627,7 +627,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
     //     unselected-case lightweight metadata scan.
     {
         const ScenarioRead fullConflict = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "params: { p: \"20\" }\n"
             "steps:\n"
             "  - template: templates/str.yaml\n"
@@ -639,7 +639,7 @@ TEST_CASE(scenario_parameter_type_lattice_metadata_conflicts_and_cli_string_quot
         CHECK(fullConflict.param_meta.empty());
 
         const ScenarioRead unselectedConflict = read_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "cases:\n"
             "  c1: { params: { p: 20 } }\n"
             "steps:\n"
@@ -657,7 +657,7 @@ TEST_CASE(scenario_unselected_case_metadata_scan_and_shared_inspect_cache)
 {
     int templateReads = 0;
     const std::string tplText =
-        "vehicle_sil_scenario_template: 1\n"
+        "vehicle_sil_scenario_template: 2\n"
         "parameters:\n"
         "  lvl:\n"
         "    type: integer\n"
@@ -688,7 +688,7 @@ TEST_CASE(scenario_unselected_case_metadata_scan_and_shared_inspect_cache)
     };
 
     const std::string scenarioText =
-        "vehicle_sil_scenario: 1\n"
+        "vehicle_sil_scenario: 2\n"
         "only: [small, medium]\n"
         "params: { base_p: 10 }\n"
         "cases:\n"
@@ -745,7 +745,7 @@ TEST_CASE(scenario_unselected_case_metadata_scan_and_shared_inspect_cache)
     // Omitted required template parameter (no default) is reported in missing_params; template default is not.
     {
         const std::string omittedText =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "cases:\n  c1: {}\n"
             "steps:\n"
             "  - template: templates/step.yaml\n"
@@ -776,7 +776,7 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
         scenario::detail::ReadCounters counters;
         scenario::detail::ScopedReadCounters guard(counters);
         const std::string text =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "name: \"Load cases\"\n"
             "params:\n"
             "  base_lvl: 10\n"
@@ -809,7 +809,7 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
     // 2. Caseless scenario with root params.
     {
         const ScenarioDeclaration decl = read_scenario_declaration(
-            "vehicle_sil_scenario: 1\nparams: { p: 42 }\nsteps:\n  - set: { Body.level: \"${p}\" }\n");
+            "vehicle_sil_scenario: 2\nparams: { p: 42 }\nsteps:\n  - set: { Body.level: \"${p}\" }\n");
         CHECK(!decl.has_cases);
         CHECK(decl.cases.empty());
         CHECK(!decl.incomplete);
@@ -822,7 +822,7 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
     //    sets incomplete == true.
     {
         const ScenarioDeclaration nonMapBody = read_scenario_declaration(
-            "vehicle_sil_scenario: 1\ncases:\n  good: {}\n  bad: 123\n  after: { params: { x: 1 } }\n"
+            "vehicle_sil_scenario: 2\ncases:\n  good: {}\n  bad: 123\n  after: { params: { x: 1 } }\n"
             "steps:\n  - set: { Body.level: 1 }\n");
         CHECK(nonMapBody.has_cases);
         CHECK((nonMapBody.cases == std::vector<std::string>{"good", "bad", "after"}));
@@ -830,7 +830,7 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
         CHECK(lines(nonMapBody.findings).find("case 'bad' must be a mapping") != std::string::npos);
 
         const ScenarioDeclaration badName = read_scenario_declaration(
-            "vehicle_sil_scenario: 1\ncases:\n  good: {}\n  \"--bad\": {}\n  after: {}\n"
+            "vehicle_sil_scenario: 2\ncases:\n  good: {}\n  \"--bad\": {}\n  after: {}\n"
             "steps:\n  - set: { Body.level: 1 }\n");
         CHECK(badName.has_cases);
         CHECK((badName.cases == std::vector<std::string>{"good", "after"}));
@@ -838,22 +838,22 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
         CHECK(lines(badName.findings).find("does not start with '--'") != std::string::npos);
 
         const ScenarioDeclaration dupCase = read_scenario_declaration(
-            "vehicle_sil_scenario: 1\ncases:\n  good: {}\n  good: { params: { x: 2 } }\n  after: {}\n"
+            "vehicle_sil_scenario: 2\ncases:\n  good: {}\n  good: { params: { x: 2 } }\n  after: {}\n"
             "steps:\n  - set: { Body.level: 1 }\n");
         CHECK(dupCase.has_cases);
         CHECK((dupCase.cases == std::vector<std::string>{"good", "after"}));
         CHECK(dupCase.incomplete);
-        CHECK(lines(dupCase.findings).find("appears twice") != std::string::npos);
+        CHECK(lines(dupCase.findings).find("duplicate key") != std::string::npos);
     }
 
     // 4. Malformed headers, encoding, syntax, template files, wrong versions, and bad root params.
     {
         const ScenarioDeclaration emptyCases = read_scenario_declaration(
-            "vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Body.level: 1 }\n");
+            "vehicle_sil_scenario: 2\ncases: {}\nsteps:\n  - set: { Body.level: 1 }\n");
         CHECK(emptyCases.has_cases && emptyCases.cases.empty() && emptyCases.incomplete);
 
         const ScenarioDeclaration tplFile = read_scenario_declaration(
-            "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Body.level: 1 }\n");
+            "vehicle_sil_scenario_template: 2\nsteps:\n  - set: { Body.level: 1 }\n");
         CHECK(!tplFile.has_cases && tplFile.cases.empty() && tplFile.incomplete);
         CHECK(lines(tplFile.findings).find("not-a-scenario") != std::string::npos);
 
@@ -866,20 +866,20 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
         CHECK(!nulBytes.has_cases && nulBytes.incomplete);
         CHECK(lines(nulBytes.findings).find("encoding") != std::string::npos);
 
-        const ScenarioDeclaration syntaxErr = read_scenario_declaration("vehicle_sil_scenario: 1\nsteps: [1\n");
+        const ScenarioDeclaration syntaxErr = read_scenario_declaration("vehicle_sil_scenario: 2\nsteps: [1\n");
         CHECK(!syntaxErr.has_cases && syntaxErr.incomplete);
         CHECK(lines(syntaxErr.findings).find("syntax") != std::string::npos);
 
         const ScenarioDeclaration badParams = read_scenario_declaration(
-            "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Body.level: 1 }\n");
+            "vehicle_sil_scenario: 2\nparams: 123\nsteps:\n  - set: { Body.level: 1 }\n");
         CHECK(!badParams.has_cases && !badParams.cases_incomplete && badParams.params_incomplete && badParams.incomplete);
         CHECK(lines(badParams.findings).find("params must be a mapping") != std::string::npos);
 
         // B1: malformed and duplicate root `params:` set params_incomplete and suppress false unused CLI `--param` errors.
         for (const std::string& badRootParams : std::vector<std::string>{
-                 "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Body.level: 1 }\n",
-                 "vehicle_sil_scenario: 1\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Body.level: 1 }\n",
-                 "vehicle_sil_scenario: 1\nparams: { \"1bad\": 1 }\nsteps:\n  - set: { Body.level: 1 }\n"})
+                 "vehicle_sil_scenario: 2\nparams: 123\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 2\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 2\nparams: { \"1bad\": 1 }\nsteps:\n  - set: { Body.level: 1 }\n"})
         {
             const ScenarioDeclaration d = read_scenario_declaration(badRootParams);
             CHECK(d.params_incomplete && d.incomplete && !d.cases_incomplete);
@@ -893,10 +893,10 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
         // B2: duplicate top-level `cases:`, duplicate per-case `params:`, malformed per-case `only:`,
         // and unknown keys inside a case all mark `cases_incomplete`.
         for (const std::string& badCasesDecl : std::vector<std::string>{
-                 "vehicle_sil_scenario: 1\ncases: { a: {} }\ncases: { b: {} }\nsteps:\n  - set: { Body.level: 1 }\n",
-                 "vehicle_sil_scenario: 1\ncases:\n  a:\n    params: { x: 1 }\n    params: { y: 2 }\nsteps:\n  - set: { Body.level: 1 }\n",
-                 "vehicle_sil_scenario: 1\ncases:\n  a: { only: [] }\nsteps:\n  - set: { Body.level: 1 }\n",
-                 "vehicle_sil_scenario: 1\ncases:\n  a: { bogus_key: 1 }\nsteps:\n  - set: { Body.level: 1 }\n"})
+                 "vehicle_sil_scenario: 2\ncases: { a: {} }\ncases: { b: {} }\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 2\ncases:\n  a:\n    params: { x: 1 }\n    params: { y: 2 }\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 2\ncases:\n  a: { only: [] }\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 2\ncases:\n  a: { bogus_key: 1 }\nsteps:\n  - set: { Body.level: 1 }\n"})
         {
             const ScenarioDeclaration d = read_scenario_declaration(badCasesDecl);
             CHECK(d.has_cases && d.cases_incomplete && d.incomplete);
@@ -909,13 +909,13 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
     //    pass: 2 cases -> exactly 2 Reader runs, 1 shared template read, and `${fwd_only}` discovered.
     {
         const std::string tplText =
-            "vehicle_sil_scenario_template: 1\n"
+            "vehicle_sil_scenario_template: 2\n"
             "parameters:\n"
             "  v: { type: integer }\n"
             "steps:\n"
             "  - set: { Body.level: \"${v}\" }\n";
         const std::string scenarioText =
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "cases:\n"
             "  c1: { params: { fwd_only: 10 } }\n"
             "  c2: { params: { fwd_only: 20 } }\n"
@@ -950,12 +950,12 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
         ScenarioContext ctx;
         ctx.scenario_file = "scenarios/broken.yaml";
         ctx.read_template = [](const std::string&, std::string&) -> std::optional<std::string> {
-            return "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Body.level: 1 }\n";
+            return "vehicle_sil_scenario_template: 2\nsteps:\n  - set: { Body.level: 1 }\n";
         };
         scenario::detail::ReadCounters counters;
         scenario::detail::ScopedReadCounters guard(counters);
         const ScenarioInspection insp = inspect_scenario(
-            "vehicle_sil_scenario: 1\n"
+            "vehicle_sil_scenario: 2\n"
             "cases:\n  good: {}\n  \"--bad\": {}\n"
             "steps:\n  - template: templates/t.yaml\n",
             ctx);

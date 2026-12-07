@@ -15,7 +15,8 @@ bool looks_like_variable_name(std::string_view text) noexcept
     {
         return false;
     }
-    if (std::any_of(text.begin(), text.end(), [](unsigned char c) { return std::isspace(c) != 0 || c < 0x20 || c == 0x7F; }))
+    if (std::any_of(text.begin(), text.end(),
+                    [](unsigned char c) { return std::isspace(c) != 0 || c < 0x20 || c == 0x7F; }))
     {
         return false;
     }
@@ -28,10 +29,11 @@ bool looks_like_variable_name(std::string_view text) noexcept
 
 } // namespace
 
-ScenarioShapeText::Value Reader::shape_value(ryml::id_type node, std::size_t variable) const
+ScenarioShapeText::Value Reader::shape_value(const YamlNode& node, std::size_t variable) const
 {
     std::int64_t whole = 0;
     double number = 0;
+    bool boolean = false;
     if (plain_integer(node, whole))
     {
         return whole;
@@ -40,72 +42,40 @@ ScenarioShapeText::Value Reader::shape_value(ryml::id_type node, std::size_t var
     {
         return number;
     }
-    const std::string text = text_of(node);
-    if (!quoted(node) && (text == "true" || text == "false"))
+    if (plain_bool(node, boolean))
     {
-        return text == "true";
+        return boolean;
     }
-    return text;
+    return text_of(node);
 }
 
-Reader::Hex Reader::hex_of(ryml::id_type node) const
+bool Reader::whole_number(const YamlNode& node, std::int64_t& value) const
 {
-    if (param_at(node) == nullptr && (!is_scalar(node) || is_null(node)))
-    {
-        return {};
-    }
-    return quoted(node) ? Hex{} : read_hex(text_of(node));
+    return plain_integer(node, value);
 }
 
-bool Reader::whole_number(ryml::id_type node, std::int64_t& value) const
+bool Reader::number_of(const YamlNode& node, std::size_t /*variable*/, double& value) const
 {
-    if (plain_integer(node, value))
-    {
-        return true;
-    }
-    const Hex hex = hex_of(node);
-    if (hex.kind != Hex::Kind::Read)
-    {
-        return false;
-    }
-    value = static_cast<std::int64_t>(hex.magnitude);
-    return true;
+    return plain_number(node, value);
 }
 
-bool Reader::number_of(ryml::id_type node, std::size_t variable, double& value) const
+std::string Reader::overflow_hint(const YamlNode& node) const
 {
-    std::int64_t i = 0;
-    if (plain_number(node, value))
+    if (is_uint64_overflow_i64(node))
     {
-        return true;
-    }
-    if (scenario_.variables[variable].type != control::ValueType::Integer || !whole_number(node, i))
-    {
-        return false;
-    }
-    value = static_cast<double>(i);
-    return true;
-}
-
-std::string Reader::hex_hint(ryml::id_type node, control::ValueType type) const
-{
-    const Hex hex = hex_of(node);
-    const std::string decimal = std::to_string(hex.magnitude);
-    switch (hex.kind)
-    {
-    case Hex::Kind::None: return {};
-    case Hex::Kind::Negative: return ": write a negative number in decimal (-" + decimal + ")";
-    case Hex::Kind::TooLarge: return ": it is more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)";
-    case Hex::Kind::Read:
-        return type == control::ValueType::Real ? ": hexadecimal (0x...) is for integer and enum variables only; write " + decimal
-                                                : std::string{};
+        return ": it is more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)";
     }
     return {};
 }
 
-std::string Reader::written(ryml::id_type node, double value) const
+std::string Reader::written(const YamlNode& node, double value) const
 {
-    return hex_of(node).kind == Hex::Kind::Read ? text_of(node) + " (" + number_text(value) + ")" : number_text(value);
+    if (is_hex_node(node))
+    {
+        const std::string raw = param_at(node) != nullptr ? param_at(node)->text : node.raw;
+        return raw + " (" + number_text(value) + ")";
+    }
+    return number_text(value);
 }
 
 std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, std::size_t line,
@@ -153,8 +123,6 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     }
     if (p->not_in_variant)
     {
-        // The variant leaves the participant out: as for an absent variable, the step is
-        // skipped (read_step()). What the variable would be is not known, so any name passes.
         variables_.bad.erase(text);
         variables_.absent.emplace(text, participant);
         variables_.left_out.insert(participant);
@@ -170,7 +138,6 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
                                 [&name](const control::VariableInfo& i) { return i.name == name; });
     if (v == p->variables.end() && std::find(p->absent.begin(), p->absent.end(), name) != p->absent.end())
     {
-        // Said to be missing on purpose: no error, the step is skipped (read_step()).
         variables_.bad.erase(text);
         variables_.absent.emplace(text, participant);
         absent.push_back(text);
@@ -258,9 +225,9 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     return scenario_.variables.size() - 1;
 }
 
-std::optional<std::size_t> Reader::variable(ryml::id_type node, std::vector<std::string>& absent)
+std::optional<std::size_t> Reader::variable(const YamlMapEntry& entry, std::vector<std::string>& absent)
 {
-    return variable_by_name(config::detail::to_string(tree().key(node)), doc().line(node), absent);
+    return variable_by_name(entry.key, entry.key_location.line, absent);
 }
 
 std::string Reader::example_variable() const
@@ -275,37 +242,44 @@ std::string Reader::example_variable() const
     return "Engine.engine.speed";
 }
 
-std::optional<control::Value> Reader::value_of(ryml::id_type node, std::size_t variable, const std::string& what, bool write,
-                                               StepReadState* state)
+std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t variable, const std::string& what,
+                                               bool write, StepReadState* state)
 {
     const ScenarioVariable& v = scenario_.variables[variable];
     const control::VariableInfo& info = *info_of(variable);
-    const std::size_t line = doc().line(node);
+    const std::size_t line = node.location.line;
     const std::string pre = what + " of " + v.text + " (" + type_name(v.type) + ")";
-    if (!is_scalar(node) || is_null(node))
+    if (has_contract_error_at(node))
     {
-        error("scenario-value", line, pre + " must be a value, not " + shown_value(node));
+        return std::nullopt;
+    }
+    if (!is_scalar_value(node))
+    {
+        error_at("scenario-value", node, pre + " must be a value, not " + shown_value(node));
         return std::nullopt;
     }
     const std::string text = text_of(node);
-    const bool quoted = this->quoted(node);
-    const std::string varRefHint = !write && !quoted && param_at(node) == nullptr && looks_like_variable_name(text)
+    const bool isQuoted = this->quoted(node);
+    const std::string varRefHint = !write && !isQuoted && param_at(node) == nullptr && looks_like_variable_name(text)
                                        ? "; to compare with another variable, write { variable: " + text + " }"
                                        : std::string{};
     std::optional<control::Value> out;
     switch (v.type)
     {
     case control::ValueType::Bool:
+    {
         record_direct_param_usage(node, ParamType::Boolean);
-        if (!quoted && (text == "true" || text == "false"))
+        bool b = false;
+        if (plain_bool(node, b))
         {
-            out = control::Value{text == "true"};
+            out = control::Value{b};
         }
         else
         {
-            error("scenario-value", line, pre + " must be true or false, not " + shown_value(node) + varRefHint);
+            error_at("scenario-value", node, pre + " must be true or false, not " + shown_value(node) + varRefHint);
         }
         break;
+    }
     case control::ValueType::Integer:
     {
         record_direct_param_usage(node, write ? ParamType::Integer : ParamType::Number);
@@ -321,9 +295,9 @@ std::optional<control::Value> Reader::value_of(ryml::id_type node, std::size_t v
         }
         else
         {
-            error("scenario-value", line,
-                  pre + " must be a whole number, not " + shown_value(node) +
-                      (quoted ? ": write the number without quotes" : hex_hint(node, v.type)) + varRefHint);
+            error_at("scenario-value", node,
+                     pre + " must be a whole number, not " + shown_value(node) +
+                         (isQuoted ? ": write the number without quotes" : overflow_hint(node)) + varRefHint);
         }
         break;
     }
@@ -337,9 +311,9 @@ std::optional<control::Value> Reader::value_of(ryml::id_type node, std::size_t v
         }
         else
         {
-            error("scenario-value", line,
-                  pre + " must be a number, not " + shown_value(node) +
-                      (quoted ? ": write the number without quotes" : hex_hint(node, v.type)) + varRefHint);
+            error_at("scenario-value", node,
+                     pre + " must be a number, not " + shown_value(node) +
+                         (isQuoted ? ": write the number without quotes" : overflow_hint(node)) + varRefHint);
         }
         break;
     }
@@ -347,14 +321,24 @@ std::optional<control::Value> Reader::value_of(ryml::id_type node, std::size_t v
     {
         const bool cliString = is_cli_string_param(node);
         std::int64_t i = 0;
-        const bool number = !cliString && whole_number(node, i);
-        if (number)
+        std::string nameStr;
+        const bool isInt = !cliString && whole_number(node, i);
+        const bool isStr = !isInt && plain_string(node, nameStr);
+        if (isInt)
         {
             record_direct_param_usage(node, ParamType::Integer);
         }
-        const auto item = std::find_if(info.items.begin(), info.items.end(), [&](const control::EnumItem& e) {
-            return number ? e.value == i : e.name == text;
-        });
+        auto item = info.items.end();
+        if (isInt)
+        {
+            item = std::find_if(info.items.begin(), info.items.end(),
+                                [i](const control::EnumItem& e) { return e.value == i; });
+        }
+        else if (isStr)
+        {
+            item = std::find_if(info.items.begin(), info.items.end(),
+                                [&nameStr](const control::EnumItem& e) { return e.name == nameStr; });
+        }
         if (item != info.items.end())
         {
             out = control::Value{item->value};
@@ -366,13 +350,13 @@ std::optional<control::Value> Reader::value_of(ryml::id_type node, std::size_t v
             {
                 names.push_back(e.name);
             }
-            const std::string hint = hex_hint(node, v.type);
-            const std::string guess = number || !hint.empty() ? std::string{} : config::detail::closest(text, names);
-            error("scenario-value", line,
-                  pre + " must be one of its items, by name or by value, not " + shown_value(node) +
-                      (hint.empty() ? std::string(": ") : hint + "; ") +
-                      (guess.empty() ? std::string{} : "did you mean '" + guess + "'? ") + "the items are " +
-                      items_text(info.items) + varRefHint);
+            const std::string hint = overflow_hint(node);
+            const std::string guess = isStr && hint.empty() ? config::detail::closest(nameStr, names) : std::string{};
+            error_at("scenario-value", node,
+                     pre + " must be one of its items, by name or by value, not " + shown_value(node) +
+                         (hint.empty() ? std::string(": ") : hint + "; ") +
+                         (guess.empty() ? std::string{} : "did you mean '" + guess + "'? ") + "the items are " +
+                         items_text(info.items) + varRefHint);
         }
         break;
     }
@@ -380,8 +364,9 @@ std::optional<control::Value> Reader::value_of(ryml::id_type node, std::size_t v
     if (out && write && v.type != control::ValueType::Bool && v.type != control::ValueType::Enum &&
         !in_range(as_number(*out), variable))
     {
-        error("scenario-value", line, pre + " is " + (hex_of(node).kind == Hex::Kind::Read ? written(node, as_number(*out)) : text) +
-                                          ", outside its range (" + range_text(info) + ")");
+        error_at("scenario-value", node,
+                 pre + " is " + (is_hex_node(node) ? written(node, as_number(*out)) : text) +
+                     ", outside its range (" + range_text(info) + ")");
         return std::nullopt;
     }
     if (out && write && state != nullptr && (v.type == control::ValueType::Integer || v.type == control::ValueType::Real))
@@ -404,7 +389,8 @@ bool Reader::in_range(double value, std::size_t variable) const
     return !(info.min && value < *info.min) && !(info.max && value > *info.max);
 }
 
-bool Reader::writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time, const char* over_time)
+bool Reader::writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time,
+                      const char* over_time)
 {
     const ScenarioVariable& v = scenario_.variables[variable];
     const control::VariableInfo& info = *info_of(variable);
@@ -420,7 +406,8 @@ bool Reader::writable(std::size_t variable, std::size_t line, const std::optiona
         if (context_.dynamic)
         {
             error("scenario-not-writable", line,
-                  v.text + " is a parameter: parameter variables cannot be written in a dynamic scenario because step 0 has already passed");
+                  v.text + " is a parameter: parameter variables cannot be written in a dynamic scenario because step "
+                           "0 has already passed");
             return false;
         }
         if (over_time != nullptr || !time || *time != 0)
@@ -428,7 +415,9 @@ bool Reader::writable(std::size_t variable, std::size_t line, const std::optiona
             error("scenario-not-writable", line,
                   v.text + " is a parameter: it can be written only before the first step, that is with set in a step at "
                            "0 (at_ms: 0, or the first steps without a time)" +
-                      (over_time != nullptr ? std::string(", not with ") + over_time : time ? ", not at " + std::to_string(*time) + " ms" : std::string(", not after a step that waits")));
+                      (over_time != nullptr ? std::string(", not with ") + over_time
+                                            : time ? ", not at " + std::to_string(*time) + " ms"
+                                                   : std::string(", not after a step that waits")));
             return false;
         }
     }

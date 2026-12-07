@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -158,9 +159,9 @@ bool Reader::check_can_network_name(const std::string& net, std::size_t line, co
     return false;
 }
 
-void Reader::load_codecs(ryml::id_type codecs_node)
+void Reader::load_codecs(const YamlNode* codecs_node)
 {
-    if ((!check_catalog_ || context_.network_codecs.empty()) && codecs_node == ryml::NONE)
+    if ((!check_catalog_ || context_.network_codecs.empty()) && codecs_node == nullptr)
     {
         if (check_catalog_)
         {
@@ -172,7 +173,6 @@ void Reader::load_codecs(ryml::id_type codecs_node)
     {
         codec_registry_ = std::make_shared<can_codec::CodecRegistry>();
 
-        // 1. Register codecs declared on CAN networks in simulation.yaml (`networks[].codecs`).
         register_preloaded_network_codecs(
             context_.network_codecs, *codec_registry_,
             [this](config::Severity sev, std::string code, std::string file, std::size_t line, std::string msg,
@@ -183,28 +183,28 @@ void Reader::load_codecs(ryml::id_type codecs_node)
         out_.network_codecs_checked = true;
     }
 
-    if (codecs_node == ryml::NONE)
+    if (codecs_node == nullptr)
     {
         return;
     }
-    if (!tree().is_seq(codecs_node))
+    if (!codecs_node->is_sequence())
     {
-        error("value", doc().line(codecs_node),
-              "codecs must be a list of { network: <can-network>, file: <path>, dbc_mode?: auto|raw|j1939 }, not " +
-                  shown_value(codecs_node));
+        error_at("value", *codecs_node,
+                 "codecs must be a list of { network: <can-network>, file: <path>, dbc_mode?: auto|raw|j1939 }, not " +
+                     shown_value(*codecs_node));
         return;
     }
 
-    std::size_t index = 0;
-    for (auto item = tree().first_child(codecs_node); item != ryml::NONE; item = tree().next_sibling(item), ++index)
+    for (std::size_t index = 0; index < codecs_node->sequence_items.size(); ++index)
     {
+        const YamlNode& item = *codecs_node->sequence_items[index];
         const std::string at = "codecs[" + std::to_string(index) + "]";
-        const std::size_t itemLine = doc().line(item);
-        if (!tree().is_map(item))
+        const std::size_t itemLine = item.location.line;
+        if (!item.is_mapping())
         {
-            error("value", itemLine,
-                  at + " must be a mapping with network and file ({ network: CAN1, file: codecs/bus.yaml }), not " +
-                      shown_value(item));
+            error_at("value", item,
+                     at + " must be a mapping with network and file ({ network: CAN1, file: codecs/bus.yaml }), not " +
+                         shown_value(item));
             continue;
         }
         std::string network;
@@ -216,66 +216,83 @@ void Reader::load_codecs(ryml::id_type codecs_node)
         bool hasFile = false;
         bool ok = true;
 
-        std::map<std::string, std::size_t> seen;
-        for (auto child = tree().first_child(item); child != ryml::NONE; child = tree().next_sibling(child))
+        std::set<std::string> seen;
+        for (const YamlMapEntry& entry : item.mapping_entries)
         {
-            const std::string key = config::detail::to_string(tree().key(child));
-            if (!first_occurrence(seen, key, child, at + ": "))
+            const std::string& key = entry.key;
+            if (!seen.insert(key).second)
             {
                 ok = false;
-                continue;
+                continue; // yaml-duplicate-key already emitted
             }
+            const YamlNode& child = *entry.value;
             if (key == "network")
             {
                 hasNet = true;
-                netLine = doc().line(child);
-                const std::string val =
-                    is_scalar(child) && !is_null(child) ? config::detail::to_string(tree().val(child)) : std::string{};
-                if (val.empty() || (!tree().is_val_quoted(child) && is_yaml12_non_string_literal(val)))
+                netLine = child.location.line;
+                if (has_contract_error_at(child))
                 {
-                    error("value", netLine,
-                          at + ": network must be a non-empty CAN network name, not " + shown_value(child));
+                    ok = false;
+                }
+                else if (!child.is_string() || child.string_value.empty())
+                {
+                    error_at("value", child,
+                             at + ": network must be a non-empty CAN network name, not " + shown_value(child));
                     ok = false;
                 }
                 else
                 {
-                    network = val;
+                    network = child.string_value;
                 }
             }
             else if (key == "file")
             {
                 hasFile = true;
-                fileLine = doc().line(child);
-                const std::string val =
-                    is_scalar(child) && !is_null(child) ? config::detail::to_string(tree().val(child)) : std::string{};
-                if (val.empty() || (!tree().is_val_quoted(child) && is_yaml12_non_string_literal(val)))
+                fileLine = child.location.line;
+                if (has_contract_error_at(child))
                 {
-                    error("value", fileLine, at + ": file must be a relative codec file path, not " + shown_value(child));
+                    ok = false;
+                }
+                else if (!child.is_string() || child.string_value.empty())
+                {
+                    error_at("value", child,
+                             at + ": file must be a relative codec file path, not " + shown_value(child));
                     ok = false;
                 }
                 else
                 {
-                    rawFile = val;
+                    rawFile = child.string_value;
                 }
             }
             else if (key == "dbc_mode")
             {
-                const std::string modeStr =
-                    is_scalar(child) && !is_null(child) ? config::detail::to_string(tree().val(child)) : std::string{};
-                if (const auto parsedMode = parse_dbc_mode(modeStr))
+                if (has_contract_error_at(child))
                 {
-                    dbcMode = *parsedMode;
+                    ok = false;
+                }
+                else if (child.is_string())
+                {
+                    if (const auto parsedMode = parse_dbc_mode(child.string_value))
+                    {
+                        dbcMode = *parsedMode;
+                    }
+                    else
+                    {
+                        error_at("value", child,
+                                 at + ": dbc_mode must be auto, raw, or j1939, not " + shown_value(child));
+                        ok = false;
+                    }
                 }
                 else
                 {
-                    error("value", doc().line(child),
-                          at + ": dbc_mode must be auto, raw, or j1939, not " + shown_value(child));
+                    error_at("value", child,
+                             at + ": dbc_mode must be auto, raw, or j1939, not " + shown_value(child));
                     ok = false;
                 }
             }
             else
             {
-                unknown_key(child, key, at + ": ", kCodecEntryKeys);
+                unknown_key(entry, at + ": ", kCodecEntryKeys);
                 ok = false;
             }
         }
@@ -341,47 +358,44 @@ void Reader::load_codecs(ryml::id_type codecs_node)
     }
 }
 
-void Reader::walk_expect_can_ast(ryml::id_type node, const StepAstVisitor& visitor)
+void Reader::walk_expect_can_ast(const YamlNode& node, const StepAstVisitor& visitor)
 {
-    if (!visitor.on_key_node && !visitor.on_value_node)
+    if (!visitor.on_key_entry && !visitor.on_value_node)
     {
         return;
     }
-    if (visitor.on_key_node)
+    for (const YamlMapEntry& entry : node.mapping_entries)
     {
-        visitor.on_key_node(node);
-    }
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
-    {
-        const std::string key = tree().has_key(child) ? config::detail::to_string(tree().key(child)) : std::string{};
-        if (visitor.on_key_node)
+        const std::string& key = entry.key;
+        const YamlNode& child = *entry.value;
+        if (visitor.on_key_entry)
         {
-            visitor.on_key_node(child);
+            visitor.on_key_entry(entry);
         }
-        if ((key == "j1939" || key == "raw") && tree().is_map(child))
+        if ((key == "j1939" || key == "raw") && child.is_mapping())
         {
-            for (auto sub = tree().first_child(child); sub != ryml::NONE; sub = tree().next_sibling(sub))
+            for (const YamlMapEntry& sub : child.mapping_entries)
             {
-                if (visitor.on_key_node) visitor.on_key_node(sub);
-                if (visitor.on_value_node) visitor.on_value_node(sub, /*allow_interpolation=*/false);
+                if (visitor.on_key_entry) visitor.on_key_entry(sub);
+                if (visitor.on_value_node) visitor.on_value_node(*sub.value, /*allow_interpolation=*/false);
             }
         }
-        else if (key == "expect" && tree().is_map(child))
+        else if (key == "expect" && child.is_mapping())
         {
-            for (auto sig = tree().first_child(child); sig != ryml::NONE; sig = tree().next_sibling(sig))
+            for (const YamlMapEntry& sig : child.mapping_entries)
             {
-                if (visitor.on_key_node) visitor.on_key_node(sig);
-                if (tree().is_map(sig))
+                if (visitor.on_key_entry) visitor.on_key_entry(sig);
+                if (sig.value->is_mapping())
                 {
-                    for (auto op = tree().first_child(sig); op != ryml::NONE; op = tree().next_sibling(op))
+                    for (const YamlMapEntry& op : sig.value->mapping_entries)
                     {
-                        if (visitor.on_key_node) visitor.on_key_node(op);
-                        if (visitor.on_value_node) visitor.on_value_node(op, /*allow_interpolation=*/false);
+                        if (visitor.on_key_entry) visitor.on_key_entry(op);
+                        if (visitor.on_value_node) visitor.on_value_node(*op.value, /*allow_interpolation=*/false);
                     }
                 }
                 else if (visitor.on_value_node)
                 {
-                    visitor.on_value_node(sig, /*allow_interpolation=*/false);
+                    visitor.on_value_node(*sig.value, /*allow_interpolation=*/false);
                 }
             }
         }

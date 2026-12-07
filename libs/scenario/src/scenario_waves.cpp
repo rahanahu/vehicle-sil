@@ -4,6 +4,10 @@
 // file), and what the ECU's step makes of them.
 #include "scenario_reader.hpp"
 
+#include "vehicle_sil/config/detail/yaml_reader.hpp"
+
+#include <set>
+
 namespace vehicle_sil::scenario::reader {
 
 namespace {
@@ -14,9 +18,13 @@ constexpr std::int64_t kSmoothSteps = 8;
 constexpr double kSameValue = 1e-9;
 constexpr std::int64_t kMaxBounces = 1'000'000;
 
-struct WaveScalar : private config::detail::YamlReader
+/// CSV cell scalar parsers (independent of the YAML 1.2 Core contract).
+struct CsvCellParsers : private config::detail::YamlReader
 {
 public:
+    using YamlReader::Hex;
+    using YamlReader::read_hex;
+    using YamlReader::read_integer;
     using YamlReader::read_number;
 };
 
@@ -28,94 +36,114 @@ std::string span_text(SimDuration d)
     return (ns % 1'000'000 == 0 ? std::to_string(ns / 1'000'000) : number_text(static_cast<double>(ns) / 1e6)) + " ms";
 }
 
-std::optional<Reader::Parts> Reader::parts_of(ryml::id_type node, const std::string& what, const std::vector<std::string>& allowed,
-                                              const std::string& must)
+std::optional<Reader::Parts> Reader::parts_of(const YamlNode& node, const std::string& what,
+                                              const std::vector<std::string>& allowed, const std::string& must)
 {
-    if (!tree().is_map(node))
+    if (!node.is_mapping())
     {
-        error("value", doc().line(node), what + " must be " + must + ", not " + shown_value(node));
+        error_at("value", node, what + " must be " + must + ", not " + shown_value(node));
         return std::nullopt;
     }
     Parts out;
-    std::map<std::string, std::size_t> seen;
-    for (auto part = tree().first_child(node); part != ryml::NONE; part = tree().next_sibling(part))
+    std::set<std::string> seen;
+    for (const YamlMapEntry& entry : node.mapping_entries)
     {
-        const std::string key = config::detail::to_string(tree().key(part));
-        if (!first_occurrence(seen, key, part, what + ": "))
+        const std::string& key = entry.key;
+        if (!seen.insert(key).second)
         {
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         if (std::find(allowed.begin(), allowed.end(), key) == allowed.end())
         {
-            unknown_key(part, key, what + ": ", allowed);
+            unknown_key(entry, what + ": ", allowed);
             continue;
         }
-        out.emplace(key, part);
+        out.emplace(key, entry.value.get());
     }
     return out;
 }
 
-std::optional<double> Reader::measure(ryml::id_type node, const std::string& label, double least, bool above, double most,
-                                      const std::string& meaning)
+std::optional<double> Reader::measure(const YamlNode& node, const std::string& label, double least, bool above,
+                                      double most, const std::string& meaning)
 {
     record_direct_param_usage(node, ParamType::Number);
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
     double d = 0;
     if (!plain_number(node, d))
     {
-        error("value", doc().line(node),
-              label + " must be a number (" + meaning + "), not " + shown_value(node) +
-                  (quoted(node) ? ": write the number without quotes" : ""));
+        error_at("value", node,
+                 label + " must be a number (" + meaning + "), not " + shown_value(node) +
+                     (quoted(node) ? ": write the number without quotes" : ""));
         return std::nullopt;
     }
     if (d < least || (above && d == least) || d > most)
     {
-        error("value", doc().line(node),
-              label + " is " + number_text(d) + ", but it must be " + (above ? "more than " : "from ") + number_text(least) +
-                  (std::isfinite(most) ? std::string(above ? " and at most " : " to ") + number_text(most) : std::string{}) + " (" +
-                  meaning + ")");
+        error_at("value", node,
+                 label + " is " + number_text(d) + ", but it must be " + (above ? "more than " : "from ") +
+                     number_text(least) +
+                     (std::isfinite(most) ? std::string(above ? " and at most " : " to ") + number_text(most)
+                                          : std::string{}) +
+                     " (" + meaning + ")");
         return std::nullopt;
     }
     return d;
 }
 
-std::optional<bool> Reader::flag(ryml::id_type node, const std::string& label, const std::string& meaning)
+std::optional<bool> Reader::flag(const YamlNode& node, const std::string& label, const std::string& meaning)
 {
     record_direct_param_usage(node, ParamType::Boolean);
-    const std::string text = is_scalar(node) && !is_null(node) && !quoted(node) ? text_of(node) : std::string{};
-    if (text != "true" && text != "false")
+    if (has_contract_error_at(node))
     {
-        error("value", doc().line(node), label + " must be true or false (" + meaning + "), not " + shown_value(node));
         return std::nullopt;
     }
-    return text == "true";
+    bool value = false;
+    if (!plain_bool(node, value))
+    {
+        error_at("value", node, label + " must be true or false (" + meaning + "), not " + shown_value(node));
+        return std::nullopt;
+    }
+    return value;
 }
 
-std::optional<std::string> Reader::choice(ryml::id_type node, const std::string& label, const std::vector<std::string>& options)
+std::optional<std::string> Reader::choice(const YamlNode& node, const std::string& label,
+                                          const std::vector<std::string>& options)
 {
-    const std::string text = is_scalar(node) && !is_null(node) ? text_of(node) : std::string{};
-    if (std::find(options.begin(), options.end(), text) == options.end())
+    if (has_contract_error_at(node))
     {
-        error("value", doc().line(node), label + " must be " + config::detail::or_list(options) + ", not " + shown_value(node));
+        return std::nullopt;
+    }
+    std::string text;
+    if (!plain_string(node, text) || std::find(options.begin(), options.end(), text) == options.end())
+    {
+        error_at("value", node, label + " must be " + config::detail::or_list(options) + ", not " + shown_value(node));
         return std::nullopt;
     }
     return text;
 }
 
-std::optional<std::uint64_t> Reader::seed_of(ryml::id_type node, const std::string& label)
+std::optional<std::uint64_t> Reader::seed_of(const YamlNode& node, const std::string& label)
 {
     record_direct_param_usage(node, ParamType::Integer);
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
     std::int64_t value = 0;
     if (!plain_integer(node, value) || value < 0)
     {
-        error("value", doc().line(node),
-              label + " must be a whole number from 0 (the same seed gives the same values in every run), not " + shown_value(node));
+        error_at("value", node,
+                 label + " must be a whole number from 0 (the same seed gives the same values in every run), not " +
+                     shown_value(node));
         return std::nullopt;
     }
     return static_cast<std::uint64_t>(value);
 }
 
-std::optional<double> Reader::level(ryml::id_type node, std::size_t variable, const std::string& key, const std::string& what,
-                                    StepReadState* state)
+std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, const std::string& key,
+                                    const std::string& what, StepReadState* state)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
     if (var.type == control::ValueType::Bool || var.type == control::ValueType::Enum)
@@ -124,29 +152,34 @@ std::optional<double> Reader::level(ryml::id_type node, std::size_t variable, co
         return value ? std::optional<double>{as_number(*value)} : std::nullopt;
     }
     record_direct_param_usage(node, ParamType::Number);
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
     double d = 0;
     if (!number_of(node, variable, d))
     {
-        error("scenario-value", doc().line(node),
-              key + " of " + what + " of " + var.text + " must be a number, not " + shown_value(node) +
-                  (quoted(node) ? ": write the number without quotes" : hex_hint(node, var.type)));
+        error_at("scenario-value", node,
+                 key + " of " + what + " of " + var.text + " must be a number, not " + shown_value(node) +
+                     (quoted(node) ? ": write the number without quotes" : overflow_hint(node)));
         return std::nullopt;
     }
     if (!in_range(d, variable))
     {
-        error("scenario-value", doc().line(node),
-              key + " of " + what + " of " + var.text + " is " + written(node, d) + ", outside its range (" +
-                  range_text(*info_of(variable)) + ")");
+        error_at("scenario-value", node,
+                 key + " of " + what + " of " + var.text + " is " + written(node, d) + ", outside its range (" +
+                     range_text(*info_of(variable)) + ")");
         return std::nullopt;
     }
     if (state != nullptr)
     {
-        note_base(*state, variable, d, doc().line(node), key == "to"); // (what a lag or a chatter comes to rest at)
+        note_base(*state, variable, d, node.location.line, key == "to");
     }
     return d;
 }
 
-std::optional<detail::Periodic> Reader::periodic_of(const Parts& parts, const std::string& what, std::size_t line, std::string& text)
+std::optional<detail::Periodic> Reader::periodic_of(const Parts& parts, const std::string& what, std::size_t line,
+                                                    std::string& text)
 {
     detail::Periodic out;
     bool ok = true;
@@ -154,13 +187,13 @@ std::optional<detail::Periodic> Reader::periodic_of(const Parts& parts, const st
     const bool hasFrequency = parts.count("frequency_hz") > 0;
     if (hasPeriod && hasFrequency)
     {
-        error("value", doc().line(parts.at("frequency_hz")),
-              what + " has period_ms and frequency_hz: give one of them (frequency_hz: 50 is period_ms: 20)");
+        error_at("value", *parts.at("frequency_hz"),
+                 what + " has period_ms and frequency_hz: give one of them (frequency_hz: 50 is period_ms: 20)");
         ok = false;
     }
     else if (hasPeriod)
     {
-        if (const auto ms = millis(parts.at("period_ms"), "period_ms", 1, "milliseconds of virtual time of one period"))
+        if (const auto ms = millis(*parts.at("period_ms"), "period_ms", 1, "milliseconds of virtual time of one period"))
         {
             out.period = std::chrono::milliseconds(*ms);
             text += " period " + std::to_string(*ms) + " ms";
@@ -172,9 +205,9 @@ std::optional<detail::Periodic> Reader::periodic_of(const Parts& parts, const st
     }
     else if (hasFrequency)
     {
-        // A period of a whole number of nanoseconds, at least 1 and within the longest time.
         const double least = 1e3 / static_cast<double>(config::kMaxMillis);
-        if (const auto hz = measure(parts.at("frequency_hz"), "frequency_hz of " + what, least, false, 1e9, "periods per second of virtual time"))
+        if (const auto hz = measure(*parts.at("frequency_hz"), "frequency_hz of " + what, least, false, 1e9,
+                                    "periods per second of virtual time"))
         {
             out.period = SimDuration{std::llround(1e9 / *hz)};
             text += " frequency " + number_text(*hz) + " Hz";
@@ -186,12 +219,13 @@ std::optional<detail::Periodic> Reader::periodic_of(const Parts& parts, const st
     }
     else
     {
-        error("missing-key", line, what + " needs period_ms or frequency_hz: how long one period is, or how many there are in a second");
+        error("missing-key", line,
+              what + " needs period_ms or frequency_hz: how long one period is, or how many there are in a second");
         ok = false;
     }
     if (parts.count("phase_deg") > 0)
     {
-        if (const auto phase = measure(parts.at("phase_deg"), "phase_deg of " + what, -36000.0, false, 36000.0,
+        if (const auto phase = measure(*parts.at("phase_deg"), "phase_deg of " + what, -36000.0, false, 36000.0,
                                        "where in its period the shape begins, in degrees: 360 is a whole period"))
         {
             out.phase_deg = *phase;
@@ -218,8 +252,8 @@ std::optional<SimDuration> Reader::sampling(std::size_t variable, const std::str
     if (p.step <= SimDuration::zero())
     {
         add(config::Severity::Note, "scenario-wave-not-checked", line,
-            "whether participant '" + p.name + "' can see " + what + " as it is written is not checked: the participant's step "
-            "is not known",
+            "whether participant '" + p.name + "' can see " + what +
+                " as it is written is not checked: the participant's step is not known",
             p.name);
         return std::nullopt;
     }
@@ -248,8 +282,8 @@ const std::string& Reader::owner_of(std::size_t variable) const
     return scenario_.participants[scenario_.variables[variable].participant].name;
 }
 
-bool Reader::check_period(std::size_t variable, const std::string& what, std::size_t line, bool quiet, SimDuration period,
-                          const std::function<double(SimDuration)>& factor)
+bool Reader::check_period(std::size_t variable, const std::string& what, std::size_t line, bool quiet,
+                          SimDuration period, const std::function<double(SimDuration)>& factor)
 {
     const auto step = sampling(variable, what, line, quiet);
     if (!step)
@@ -257,7 +291,6 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
         return true;
     }
     const bool smooth = static_cast<bool>(factor);
-    // What to make of a smooth shape: a period that shows it. Two values per period show a square.
     const std::string longer = smooth ? "Make the period " + span_text(kSmoothSteps * *step) + " or more (" +
                                             std::to_string(kSmoothSteps) + " values per period)"
                                       : "Make the period " + span_text(2 * *step) + " or more";
@@ -265,14 +298,13 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
     {
         add(config::Severity::Warning, "scenario-wave-undersampled", line,
             what + " has a period of " + span_text(period) + ", but " + takes_inputs(variable) +
-                ": with fewer than two values per period the ECU sees a slower shape or a constant, not this one. " + longer +
-                input_flow_.as_it_is,
+                ": with fewer than two values per period the ECU sees a slower shape or a constant, not this one. " +
+                longer + input_flow_.as_it_is,
             owner_of(variable));
         return true;
     }
     if (smooth && period < kSmoothSteps * *step)
     {
-        // The values the ECU takes repeat after `count` of them: if they are few, look at them.
         const std::int64_t count = period.count() / std::gcd(period.count(), step->count());
         if (count <= kSmoothSteps)
         {
@@ -288,8 +320,9 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
             {
                 const std::string shape = what.substr(0, what.find(" of "));
                 add(config::Severity::Warning, "scenario-wave-undersampled", line,
-                    what + " has a period of " + span_text(period) + ", and " + takes_inputs(variable) + ": at each of those times " +
-                        shape + " is at " + (std::fabs(low) <= kSameValue ? "its middle" : "the same value") +
+                    what + " has a period of " + span_text(period) + ", and " + takes_inputs(variable) +
+                        ": at each of those times " + shape + " is at " +
+                        (std::fabs(low) <= kSameValue ? "its middle" : "the same value") +
                         ", so the ECU sees a constant, not " + shape + ". " + longer + input_flow_.as_it_is,
                     owner_of(variable));
                 return true;
@@ -299,14 +332,15 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
             what + " has a period of " + span_text(period) + ", and " + takes_inputs(variable) + ": the ECU sees " +
                 rounded_text(static_cast<double>(period.count()) / static_cast<double>(step->count())) +
                 " values per period, so it can miss the highest and the lowest. A period of " +
-                span_text(kSmoothSteps * *step) + " or more gives it " + std::to_string(kSmoothSteps) + input_flow_.as_it_is,
+                span_text(kSmoothSteps * *step) + " or more gives it " + std::to_string(kSmoothSteps) +
+                input_flow_.as_it_is,
             owner_of(variable));
     }
     return false;
 }
 
-void Reader::check_square(std::size_t variable, const std::string& what, std::size_t line, bool quiet, const detail::Periodic& periodic,
-                          double duty)
+void Reader::check_square(std::size_t variable, const std::string& what, std::size_t line, bool quiet,
+                          const detail::Periodic& periodic, double duty)
 {
     if (check_period(variable, what, line, quiet, periodic.period))
     {
@@ -317,36 +351,38 @@ void Reader::check_square(std::size_t variable, const std::string& what, std::si
     if (period % step != 0)
     {
         add(config::Severity::Warning, "scenario-wave-duty", line,
-            what + " has a period of " + span_text(periodic.period) + ", which is not a multiple of " + step_of(variable) +
+            what + " has a period of " + span_text(periodic.period) + ", which is not a multiple of " +
+                step_of(variable) +
                 ": the ECU sees high and low times that change from period to period. Make the period a multiple of " +
                 span_text(SimDuration{step}) + input_flow_.as_it_is,
             owner_of(variable));
         return;
     }
-    // The ECU takes the values at 0, step, 2 step, ... of the wave: those of them that are high.
     const std::int64_t high = signal::square_high_time(periodic.period, duty).count();
     const std::int64_t first = signal::time_in_period(SimDuration::zero(), periodic.period, periodic.phase_deg).count() % step;
     const std::int64_t seen = high > first ? (high - first + step - 1) / step * step : 0;
     if (seen != high)
     {
         add(config::Severity::Warning, "scenario-wave-duty", line,
-            what + " is high for " + span_text(SimDuration{high}) + " of each period of " + span_text(periodic.period) + " (duty " +
-                number_text(duty) + " %), but " + takes_inputs(variable) + ": the ECU sees it high for " +
+            what + " is high for " + span_text(SimDuration{high}) + " of each period of " + span_text(periodic.period) +
+                " (duty " + number_text(duty) + " %), but " + takes_inputs(variable) + ": the ECU sees it high for " +
                 span_text(SimDuration{seen}) + " of each period (" +
                 rounded_text(100.0 * static_cast<double>(seen) / static_cast<double>(period)) +
-                " %). Make the high time (period x duty / 100) a multiple of " + span_text(SimDuration{step}) + input_flow_.as_it_is,
+                " %). Make the high time (period x duty / 100) a multiple of " + span_text(SimDuration{step}) +
+                input_flow_.as_it_is,
             owner_of(variable));
     }
 }
 
-void Reader::check_span(std::size_t variable, const std::string& what, std::size_t line, bool quiet, SimDuration span, const std::string& is,
-                        const std::string& sees, const std::string& make)
+void Reader::check_span(std::size_t variable, const std::string& what, std::size_t line, bool quiet, SimDuration span,
+                        const std::string& is, const std::string& sees, const std::string& make)
 {
     const auto step = sampling(variable, what, line, quiet);
     if (step && span < *step)
     {
         add(config::Severity::Warning, "scenario-wave-undersampled", line,
-            what + " " + is + " " + step_of(variable) + ": " + sees + ". " + make + input_flow_.as_it_is, owner_of(variable));
+            what + " " + is + " " + step_of(variable) + ": " + sees + ". " + make + input_flow_.as_it_is,
+            owner_of(variable));
     }
 }
 
@@ -354,14 +390,14 @@ Seen seen_between(SimDuration step, const std::optional<std::int64_t>& time, Sim
                   SimDuration length, SimDuration& written, SimDuration& ends)
 {
     const std::int64_t s = step.count();
-    const std::int64_t first = (from.count() + s - 1) / s * s; // the first regular write at or after `from`
+    const std::int64_t first = (from.count() + s - 1) / s * s;
     if (first >= to.count())
     {
         return Seen::No;
     }
     if (first + s <= length.count())
     {
-        return Seen::Yes; // the write after it is a regular one
+        return Seen::Yes;
     }
     written = SimDuration{first};
     ends = length;
@@ -372,7 +408,7 @@ Seen seen_between(SimDuration step, const std::optional<std::int64_t>& time, Sim
     const SimDuration begins = std::chrono::milliseconds(*time);
     written += begins;
     ends += begins;
-    const std::int64_t applied = (written.count() + s - 1) / s * s; // the ECU's first step at or after the write
+    const std::int64_t applied = (written.count() + s - 1) / s * s;
     return applied < ends.count() ? Seen::Yes : Seen::No;
 }
 
@@ -391,73 +427,67 @@ void Reader::check_pulse(std::size_t variable, const std::string& what, std::siz
     {
     case Seen::Yes:
         sees = "this step begins at " + span_text(written) + ", so the ECU has the pulse's value for one whole step of " +
-               span_text(*step) + " (the one at " + span_text(SimDuration{(written.count() + step->count() - 1) / step->count() * step->count()}) +
+               span_text(*step) + " (the one at " +
+               span_text(SimDuration{(written.count() + step->count() - 1) / step->count() * step->count()}) +
                "), not for " + span_text(width);
         break;
     case Seen::No:
-        sees = "this step begins at " + span_text(written) + ", and none of the ECU's steps is from then until the pulse ends (" +
-               span_text(ends) + "), so the ECU never gets the pulse's value";
+        sees = "this step begins at " + span_text(written) +
+               ", and none of the ECU's steps is from then until the pulse ends (" + span_text(ends) +
+               "), so the ECU never gets the pulse's value";
         break;
     case Seen::Depends:
-        sees = "the ECU has the pulse's value for one whole step if one of its steps is from the pulse's beginning until its end, "
-               "and never otherwise; when this step begins is not known before the run";
+        sees = "the ECU has the pulse's value for one whole step if one of its steps is from the pulse's beginning "
+               "until its end, and never otherwise; when this step begins is not known before the run";
         break;
     }
     add(config::Severity::Warning, "scenario-wave-undersampled", line,
-        what + " is " + span_text(width) + " wide, shorter than " + step_of(variable) + ": " + sees + ". Make width_ms " +
-            whole_ms(*step) + " or more" + input_flow_.as_it_is,
+        what + " is " + span_text(width) + " wide, shorter than " + step_of(variable) + ": " + sees +
+            ". Make width_ms " + whole_ms(*step) + " or more" + input_flow_.as_it_is,
         owner_of(variable));
 }
 
-std::int64_t Reader::skipped_wave_ms(ryml::id_type node)
+std::int64_t Reader::skipped_wave_ms(const YamlNode& node)
 {
-    if (!tree().is_map(node))
+    if (!node.is_mapping())
     {
         return 0;
     }
     std::int64_t length = 0;
-    const auto child = [&](ryml::id_type of, const std::string& key) {
-        if (tree().is_map(of))
-        {
-            for (auto part = tree().first_child(of); part != ryml::NONE; part = tree().next_sibling(part))
-            {
-                if (config::detail::to_string(tree().key(part)) == key)
-                {
-                    return part;
-                }
-            }
-        }
-        return static_cast<ryml::id_type>(ryml::NONE);
+    const auto child = [](const YamlNode* of, std::string_view key) -> const YamlNode* {
+        return of != nullptr && of->is_mapping() ? of->find(key) : nullptr;
     };
-    const auto whole = [&](ryml::id_type of) {
+    const auto whole = [&](const YamlNode* of) {
         std::int64_t value = 0;
-        return of != ryml::NONE && plain_integer(of, value) && value >= 0 && value <= config::kMaxMillis ? value : std::int64_t{0};
+        return of != nullptr && plain_integer(*of, value) && value >= 0 && value <= config::kMaxMillis ? value
+                                                                                                       : std::int64_t{0};
     };
-    if (const auto forMs = child(node, "for_ms"); forMs != ryml::NONE)
+    if (const YamlNode* forMs = child(&node, "for_ms"))
     {
-        return millis(forMs, "for_ms", 1, "milliseconds of virtual time the wave takes").value_or(0);
+        return millis(*forMs, "for_ms", 1, "milliseconds of virtual time the wave takes").value_or(0);
     }
-    if (const auto pulse = child(node, "pulse"); pulse != ryml::NONE)
+    if (const YamlNode* pulse = child(&node, "pulse"))
     {
         length = whole(child(pulse, "width_ms"));
     }
-    else if (const auto chatter = child(node, "chatter"); chatter != ryml::NONE)
+    else if (const YamlNode* chatter = child(&node, "chatter"))
     {
         const std::int64_t bounces = whole(child(chatter, "bounces"));
         const std::int64_t interval = whole(child(chatter, "interval_ms"));
         length = bounces <= kMaxBounces && interval <= config::kMaxMillis / (2 * kMaxBounces) ? 2 * bounces * interval : 0;
     }
-    else if (const auto points = child(node, "points"); points != ryml::NONE && tree().is_seq(points) && tree().has_children(points))
+    else if (const YamlNode* points = child(&node, "points");
+             points != nullptr && points->is_sequence() && !points->sequence_items.empty())
     {
-        const ryml::id_type last = tree().last_child(points);
-        length = tree().is_seq(last) && tree().has_children(last) ? whole(tree().first_child(last)) : 0;
+        const YamlNode& last = *points->sequence_items.back();
+        length = last.is_sequence() && !last.sequence_items.empty() ? whole(last.sequence_items.front().get()) : 0;
     }
-    else if (points != ryml::NONE && tree().is_map(points))
+    else if (points != nullptr && points->is_mapping())
     {
-        // The time on the file's last line, if it can be read.
-        const auto name = [&](const std::string& key) {
-            const auto of = child(points, key);
-            return of != ryml::NONE && is_scalar(of) && !is_null(of) ? std::optional<std::string>{text_of(of)} : std::nullopt;
+        const auto name = [&](std::string_view key) -> std::optional<std::string> {
+            const YamlNode* of = child(points, key);
+            std::string s;
+            return of != nullptr && plain_string(*of, s) ? std::optional<std::string>{std::move(s)} : std::nullopt;
         };
         const auto path = name("file");
         std::string normalizedPath;
@@ -469,34 +499,38 @@ std::int64_t Reader::skipped_wave_ms(ryml::id_type node)
             const auto& columns = file->table->columns;
             const auto at = column ? std::find(columns.begin(), columns.end(), *column) : columns.begin();
             double ms = 0;
-            const auto end = at == columns.end() ? std::nullopt
-                                                 : cell_ms(file->table->rows.back().cells[static_cast<std::size_t>(at - columns.begin())],
-                                                           name("time_unit") == std::optional<std::string>{"s"}, ms);
+            const auto end =
+                at == columns.end()
+                    ? std::nullopt
+                    : cell_ms(file->table->rows.back().cells[static_cast<std::size_t>(at - columns.begin())],
+                              name("time_unit") == std::optional<std::string>{"s"}, ms);
             length = end.value_or(0);
         }
     }
     return length;
 }
 
-std::int64_t Reader::read_wave(ryml::id_type node, ScenarioStep& step, StepReadState& state, const std::optional<std::int64_t>& time, bool quiet)
+std::int64_t Reader::read_wave(const YamlNode& node, ScenarioStep& step, StepReadState& state,
+                               const std::optional<std::int64_t>& time, bool quiet)
 {
     std::int64_t longest = 0;
-    if (!tree().is_map(node) || !tree().has_children(node))
+    if (!node.is_mapping() || node.mapping_entries.empty())
     {
-        error("value", doc().line(node),
-              "wave must be a mapping of variables to a shape and how long it lasts ({ " + example_variable() +
-                  ": { sine: { amplitude: 1, period_ms: 100 }, for_ms: 1000 } }), not " + shown_value(node));
+        error_at("value", node,
+                 "wave must be a mapping of variables to a shape and how long it lasts ({ " + example_variable() +
+                     ": { sine: { amplitude: 1, period_ms: 100 }, for_ms: 1000 } }), not " + shown_value(node));
         return longest;
     }
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    std::set<std::string> seen;
+    for (const YamlMapEntry& entry : node.mapping_entries)
     {
-        if (!first_occurrence(seen, config::detail::to_string(tree().key(child)), child, "wave: "))
+        if (!seen.insert(entry.key).second)
         {
-            continue;
+            continue; // yaml-duplicate-key already emitted
         }
         const std::size_t absentBefore = state.absent.size();
-        const auto v = variable(child, state.absent);
+        const auto v = variable(entry, state.absent);
+        const YamlNode& child = *entry.value;
         if (!v)
         {
             if (state.absent.size() > absentBefore)
@@ -514,10 +548,11 @@ std::int64_t Reader::read_wave(ryml::id_type node, ScenarioStep& step, StepReadS
     return longest;
 }
 
-bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Parts& top_parts, std::size_t v, const std::string& what,
-                        std::size_t line, const std::optional<std::int64_t>& time, bool quiet, bool& good, ScenarioMotion& out,
-                        std::string& text, std::optional<std::int64_t>& length, bool& wantsFor, std::string& noAround,
-                        std::optional<double>& swing, MakeShape& make, StepReadState* state)
+bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Parts& top_parts, std::size_t v,
+                        const std::string& what, std::size_t line, const std::optional<std::int64_t>& time, bool quiet,
+                        bool& good, ScenarioMotion& out, std::string& text, std::optional<std::int64_t>& length,
+                        bool& wantsFor, std::string& noAround, std::optional<double>& swing, MakeShape& make,
+                        StepReadState* state)
 {
     const Parts* top = &top_parts;
     const ScenarioVariable& var = scenario_.variables[v];
@@ -545,13 +580,13 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         {"lag", "{ to: 1, tau_ms: 100 }"},
         {"chatter", "{ to: 1, bounces: 3, interval_ms: 10 }"},
     };
-    const auto parts = parts_of(body, what, kShapeKeys.at(shape), "a mapping of its values (" + kShapeExample.at(shape) + ")");
+    const auto parts =
+        parts_of(body, what, kShapeKeys.at(shape), "a mapping of its values (" + kShapeExample.at(shape) + ")");
     if (!parts)
     {
         return false;
     }
     const auto has = [&](const char* key) { return parts->count(key) > 0; };
-    // A key the shape cannot do without: `meaning` says what it is.
     const auto need = [&](const char* key, const std::string& meaning) {
         if (!has(key))
         {
@@ -565,7 +600,7 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         std::optional<double> amplitude;
         if (need("amplitude", meaning))
         {
-            amplitude = measure(parts->at("amplitude"), "amplitude of " + what, 0.0, false, HUGE_VAL, meaning);
+            amplitude = measure(*parts->at("amplitude"), "amplitude of " + what, 0.0, false, HUGE_VAL, meaning);
             good = good && amplitude.has_value();
             text += amplitude ? " amplitude " + number_text(*amplitude) : "";
         }
@@ -579,7 +614,7 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         bool falling = false;
         if (has("falling"))
         {
-            const auto said = flag(parts->at("falling"), "falling of " + what, "true: each period goes down and jumps up");
+            const auto said = flag(*parts->at("falling"), "falling of " + what, "true: each period goes down and jumps up");
             good = good && said.has_value();
             falling = said.value_or(false);
             text += falling ? " falling" : "";
@@ -613,8 +648,9 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
             {
                 if (has(key))
                 {
-                    error("value", doc().line(parts->at(key)),
-                          std::string(key) + " does not go with " + what + ": the square of a bool is false and true; remove it");
+                    error_at("value", *parts->at(key),
+                             std::string(key) + " does not go with " + what +
+                                 ": the square of a bool is false and true; remove it");
                     good = false;
                 }
             }
@@ -623,17 +659,17 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         }
         else if (levels && has("amplitude"))
         {
-            error("value", doc().line(parts->at("amplitude")),
-                  what + " has amplitude and " + (has("low") ? "low" : "high") +
-                      ": give low and high (its two values), or amplitude (so far above and below the middle)");
+            error_at("value", *parts->at("amplitude"),
+                     what + " has amplitude and " + (has("low") ? "low" : "high") +
+                         ": give low and high (its two values), or amplitude (so far above and below the middle)");
             good = false;
         }
         else if (levels)
         {
             if (need("low", "the value while it is low") && need("high", "the value while it is high"))
             {
-                low = level(parts->at("low"), v, "low", "the square", state);
-                high = level(parts->at("high"), v, "high", "the square", state);
+                low = level(*parts->at("low"), v, "low", "the square", state);
+                high = level(*parts->at("high"), v, "high", "the square", state);
                 good = good && low && high;
                 text += low && high ? " low " + number_text(*low) + " high " + number_text(*high) : "";
             }
@@ -648,7 +684,7 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         double duty = 50.0;
         if (has("duty"))
         {
-            const auto said = measure(parts->at("duty"), "duty of " + what, 0.0, false, 100.0,
+            const auto said = measure(*parts->at("duty"), "duty of " + what, 0.0, false, 100.0,
                                       "the percent of each period for which it is high");
             good = good && said.has_value();
             duty = said.value_or(50.0);
@@ -680,13 +716,13 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         }
         else if (need("value", "the value during the pulse"))
         {
-            value = level(parts->at("value"), v, "value", "the pulse", state);
+            value = level(*parts->at("value"), v, "value", "the pulse", state);
             good = good && value.has_value();
         }
         text += value ? " " + (isBool ? std::string(*value != 0.0 ? "true" : "false") : number_text(*value)) : "";
         if (need("width_ms", "how long the pulse lasts, in milliseconds of virtual time"))
         {
-            length = millis(parts->at("width_ms"), "width_ms", 1, "milliseconds of virtual time the pulse lasts");
+            length = millis(*parts->at("width_ms"), "width_ms", 1, "milliseconds of virtual time the pulse lasts");
             good = good && length.has_value();
             text += length ? " width " + std::to_string(*length) + " ms" : "";
         }
@@ -716,7 +752,7 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         bool gaussian = false;
         if (has("distribution"))
         {
-            const auto said = choice(parts->at("distribution"), "distribution of " + what, {"uniform", "gaussian"});
+            const auto said = choice(*parts->at("distribution"), "distribution of " + what, {"uniform", "gaussian"});
             good = good && said.has_value();
             gaussian = said && *said == "gaussian";
         }
@@ -725,7 +761,7 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         std::optional<std::int64_t> hold;
         if (need("hold_ms", "how long each value is kept, in milliseconds of virtual time"))
         {
-            hold = millis(parts->at("hold_ms"), "hold_ms", 1, "milliseconds of virtual time each value is kept");
+            hold = millis(*parts->at("hold_ms"), "hold_ms", 1, "milliseconds of virtual time each value is kept");
             good = good && hold.has_value();
             text += hold ? " hold " + std::to_string(*hold) + " ms" : "";
         }
@@ -733,14 +769,14 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         if (need("seed", "a whole number that picks the values; the same seed gives the same values in every run, so that a "
                          "failure can be run again"))
         {
-            seed = seed_of(parts->at("seed"), "seed of " + what);
+            seed = seed_of(*parts->at("seed"), "seed of " + what);
             good = good && seed.has_value();
             text += seed ? " seed " + std::to_string(*seed) : "";
         }
         text += gaussian ? " gaussian" : "";
         if (!gaussian)
         {
-            swing = amplitude; // a gaussian value has no bound worth checking: the run refuses what is outside
+            swing = amplitude;
         }
         if (hold && seed)
         {
@@ -748,7 +784,6 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
             check_span(v, what, line, quiet, held, "changes every " + span_text(held) + ", faster than",
                        "the ECU gets only the value at the time of each of its steps; the values between are never applied",
                        "Make hold_ms " + whole_ms(step_ns(v)) + " or more");
-            // (The variable's name is part of the seed: the same seed for two variables is two sequences.)
             make = [=, mixed = detail::seed_of_variable(*seed, name)](SimDuration) {
                 return detail::noise_shape(amplitude, held, mixed, gaussian);
             };
@@ -759,22 +794,21 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         const double amplitude = amplitude_of("how far the value goes above and below the middle");
         std::optional<double> fromHz;
         std::optional<double> toHz;
-        // (0 Hz is a frequency: a linear sweep can begin or end standing still.)
         if (need("from_hz", "the frequency at the beginning, in periods per second of virtual time"))
         {
-            fromHz = measure(parts->at("from_hz"), "from_hz of " + what, 0.0, false, 1e9, "the frequency at the beginning");
+            fromHz = measure(*parts->at("from_hz"), "from_hz of " + what, 0.0, false, 1e9, "the frequency at the beginning");
             good = good && fromHz.has_value();
         }
         if (need("to_hz", "the frequency at the end (after for_ms)"))
         {
-            toHz = measure(parts->at("to_hz"), "to_hz of " + what, 0.0, false, 1e9, "the frequency at the end");
+            toHz = measure(*parts->at("to_hz"), "to_hz of " + what, 0.0, false, 1e9, "the frequency at the end");
             good = good && toHz.has_value();
         }
         text += fromHz && toHz ? " from " + number_text(*fromHz) + " Hz to " + number_text(*toHz) + " Hz" : "";
         signal::Sweep sweep = signal::Sweep::Linear;
         if (has("sweep"))
         {
-            const auto said = choice(parts->at("sweep"), "sweep of " + what, {"linear", "log"});
+            const auto said = choice(*parts->at("sweep"), "sweep of " + what, {"linear", "log"});
             good = good && said.has_value();
             sweep = said && *said == "log" ? signal::Sweep::Log : signal::Sweep::Linear;
             text += sweep == signal::Sweep::Log ? " log" : "";
@@ -783,15 +817,16 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         if (fromHz && toHz && sweep == signal::Sweep::Log && (*fromHz == 0.0 || *toHz == 0.0))
         {
             const char* key = *fromHz == 0.0 ? "from_hz" : "to_hz";
-            error("value", doc().line(parts->at(key)),
-                  std::string(key) + " of " + what + " is 0, but a log sweep changes the frequency by the same factor every second, "
-                  "which neither begins nor ends at 0 Hz: give a frequency above 0, or write sweep: linear");
+            error_at("value", *parts->at(key),
+                     std::string(key) + " of " + what +
+                         " is 0, but a log sweep changes the frequency by the same factor every second, which neither "
+                         "begins nor ends at 0 Hz: give a frequency above 0, or write sweep: linear");
             good = false;
         }
         else if (fromHz && toHz && *fromHz == 0.0 && *toHz == 0.0)
         {
-            error("value", doc().line(parts->at("to_hz")),
-                  what + " goes from 0 Hz to 0 Hz, which does not move: give from_hz or to_hz a frequency above 0");
+            error_at("value", *parts->at("to_hz"),
+                     what + " goes from 0 Hz to 0 Hz, which does not move: give from_hz or to_hz a frequency above 0");
             good = false;
         }
         else if (fromHz && toHz)
@@ -805,12 +840,12 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         std::optional<double> to;
         if (need("to", "the value it goes towards"))
         {
-            to = level(parts->at("to"), v, "to", "the lag", state);
+            to = level(*parts->at("to"), v, "to", "the lag", state);
             good = good && to.has_value();
         }
         if (has("from"))
         {
-            out.base = level(parts->at("from"), v, "from", "the lag", state);
+            out.base = level(*parts->at("from"), v, "from", "the lag", state);
             good = good && out.base.has_value();
             text += out.base ? " from " + number_text(*out.base) : "";
         }
@@ -818,14 +853,14 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         std::optional<std::int64_t> tau;
         if (need("tau_ms", "its time constant in milliseconds of virtual time: after this long it has gone 63 % of the way"))
         {
-            tau = millis(parts->at("tau_ms"), "tau_ms", 1, "the time constant in milliseconds of virtual time");
+            tau = millis(*parts->at("tau_ms"), "tau_ms", 1, "the time constant in milliseconds of virtual time");
             good = good && tau.has_value();
             text += tau ? " tau " + std::to_string(*tau) + " ms" : "";
         }
         bool settle = false;
         if (has("settle"))
         {
-            const auto said = flag(parts->at("settle"), "settle of " + what, "true: at the end the value is set to `to`");
+            const auto said = flag(*parts->at("settle"), "settle of " + what, "true: at the end the value is set to `to`");
             good = good && said.has_value();
             settle = said.value_or(false);
             text += settle ? " settle" : "";
@@ -842,18 +877,18 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         std::optional<double> to;
         if (need("to", "the value it comes to rest at"))
         {
-            to = level(parts->at("to"), v, "to", "the chatter", state);
+            to = level(*parts->at("to"), v, "to", "the chatter", state);
             good = good && to.has_value();
         }
         if (has("from") && isBool)
         {
-            error("value", doc().line(parts->at("from")),
-                  "from does not go with " + what + ": a bool bounces between to and the other value; remove it");
+            error_at("value", *parts->at("from"),
+                     "from does not go with " + what + ": a bool bounces between to and the other value; remove it");
             good = false;
         }
         else if (has("from"))
         {
-            out.base = level(parts->at("from"), v, "from", "the chatter", state);
+            out.base = level(*parts->at("from"), v, "from", "the chatter", state);
             good = good && out.base.has_value();
             text += out.base ? " from " + number_text(*out.base) : "";
         }
@@ -865,41 +900,47 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         std::optional<std::int64_t> interval;
         if (need("interval_ms", "how long it stays at a value between two changes, in milliseconds of virtual time"))
         {
-            interval = millis(parts->at("interval_ms"), "interval_ms", 1, "milliseconds of virtual time between two changes");
+            interval = millis(*parts->at("interval_ms"), "interval_ms", 1, "milliseconds of virtual time between two changes");
             good = good && interval.has_value();
         }
         std::optional<std::uint64_t> seed;
         if (has("seed"))
         {
-            seed = seed_of(parts->at("seed"), "seed of " + what);
+            seed = seed_of(*parts->at("seed"), "seed of " + what);
             good = good && seed.has_value();
         }
         const bool hasFor = top->count("for_ms") > 0;
         if (has("bounces") && hasFor)
         {
-            error("value", doc().line(top->at("for_ms")),
-                  what + " has bounces and for_ms: give one of them (bounces: how often it falls back; for_ms: how long it bounces)");
+            error_at("value", *top->at("for_ms"),
+                     what + " has bounces and for_ms: give one of them (bounces: how often it falls back; for_ms: how long it bounces)");
             good = false;
         }
         else if (has("bounces"))
         {
+            const YamlNode& bouncesNode = *parts->at("bounces");
+            record_direct_param_usage(bouncesNode, ParamType::Integer);
             std::int64_t bounces = 0;
-            if (!plain_integer(parts->at("bounces"), bounces) || bounces < 1 || bounces > kMaxBounces)
+            if (has_contract_error_at(bouncesNode))
             {
-                error("value", doc().line(parts->at("bounces")),
-                      "bounces of " + what + " must be a whole number from 1 to " + std::to_string(kMaxBounces) +
-                          " (how often it falls back before it rests), not " + shown_value(parts->at("bounces")));
+                good = false;
+            }
+            else if (!plain_integer(bouncesNode, bounces) || bounces < 1 || bounces > kMaxBounces)
+            {
+                error_at("value", bouncesNode,
+                         "bounces of " + what + " must be a whole number from 1 to " + std::to_string(kMaxBounces) +
+                             " (how often it falls back before it rests), not " + shown_value(bouncesNode));
                 good = false;
             }
             else if (interval && *interval > config::kMaxMillis / (2 * bounces))
             {
-                error("value", doc().line(parts->at("bounces")),
-                      what + " lasts 2 x bounces x interval_ms, more than the longest time (" + std::to_string(config::kMaxMillis) + " ms): lower them");
+                error_at("value", bouncesNode,
+                         what + " lasts 2 x bounces x interval_ms, more than the longest time (" +
+                             std::to_string(config::kMaxMillis) + " ms): lower them");
                 good = false;
             }
             else if (interval)
             {
-                // To, back, to, back, ...: two stretches per bounce, then it rests.
                 length = 2 * bounces * *interval;
                 text += " " + std::to_string(bounces) + (bounces == 1 ? " bounce" : " bounces");
             }
@@ -918,7 +959,6 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
         out.hint = "give the chatter from: <value>";
         if (interval)
         {
-            // With a seed two changes are as little as half an interval apart.
             const SimDuration regular = std::chrono::milliseconds(*interval);
             const SimDuration apart = seed ? regular / 2 : regular;
             check_span(v, what, line, quiet, apart,
@@ -934,21 +974,20 @@ bool Reader::read_shape(const std::string& shape, ryml::id_type body, const Part
             make = [=](SimDuration) { return detail::chatter_shape(*to, std::chrono::milliseconds(*interval), mixed); };
         }
     }
-    // The shape as the text has it (what it starts from is the base, not of the shape).
     for (const std::string& key : kShapeKeys.at(shape))
     {
-        if (key != "from" && has(key.c_str()) && is_scalar(parts->at(key)))
+        if (key != "from" && has(key.c_str()) && is_scalar_value(*parts->at(key)))
         {
-            out.described.values.emplace_back(key, shape_value(parts->at(key), v));
+            out.described.values.emplace_back(key, shape_value(*parts->at(key), v));
         }
     }
     return true;
 }
 
-std::optional<ScenarioMotion> Reader::read_wave_of(ryml::id_type node, std::size_t v, StepReadState& state,
+std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::size_t v, StepReadState& state,
                                                    const std::optional<std::int64_t>& time, bool quiet)
 {
-    const std::size_t line = doc().line(node);
+    const std::size_t line = node.location.line;
     const ScenarioVariable& var = scenario_.variables[v];
     const std::string name = var.text;
     bool good = writable(v, line, time, "wave");
@@ -968,13 +1007,14 @@ std::optional<ScenarioMotion> Reader::read_wave_of(ryml::id_type node, std::size
     }
     if (shapes.size() != 1)
     {
-        error("value", line,
-              shapes.empty() ? "wave of " + name + " names no shape: give it one of " + config::detail::join(kWaveShapes)
-                             : "wave of " + name + " has " + config::detail::join(shapes) + ": a variable takes one shape in a step; make a step of each");
+        error_at("value", node,
+                 shapes.empty() ? "wave of " + name + " names no shape: give it one of " + config::detail::join(kWaveShapes)
+                                : "wave of " + name + " has " + config::detail::join(shapes) +
+                                      ": a variable takes one shape in a step; make a step of each");
         return std::nullopt;
     }
     const std::string& shape = shapes.front();
-    const ryml::id_type body = top->at(shape);
+    const YamlNode& body = *top->at(shape);
     const std::string what = "the " + shape + " of " + name;
     const bool isBool = var.type == control::ValueType::Bool;
     const bool isEnum = var.type == control::ValueType::Enum;
@@ -982,9 +1022,9 @@ std::optional<ScenarioMotion> Reader::read_wave_of(ryml::id_type node, std::size
     const bool switching = shape == "square" || shape == "pulse" || shape == "chatter";
     if (!(number || shape == "points" || (isBool && switching)))
     {
-        error("scenario-value", line,
-              shape + " needs a number, and " + var.text + " is " +
-                  (isBool ? "a bool: for a bool use square, pulse, chatter or points" : "an enum: for an enum use points, or set"));
+        error_at("scenario-value", node,
+                 shape + " needs a number, and " + var.text + " is " +
+                     (isBool ? "a bool: for a bool use square, pulse, chatter or points" : "an enum: for an enum use points, or set"));
         return std::nullopt;
     }
 
@@ -993,49 +1033,52 @@ std::optional<ScenarioMotion> Reader::read_wave_of(ryml::id_type node, std::size
     out.line = line;
     out.hint = "give the wave around: <value>";
     std::string text = name + " " + shape;
-    std::optional<std::int64_t> length; // of a shape that says it itself
-    bool wantsFor = true;               // for_ms is how long it lasts
-    std::string noAround;               // why around does not go with it, or ""
-    std::optional<double> swing;        // how far from around it goes at most, if that is known
-    // What makes the shape, once everything is read: (around or its other base, the length).
+    std::optional<std::int64_t> length;
+    bool wantsFor = true;
+    std::string noAround;
+    std::optional<double> swing;
     MakeShape make;
 
     if (shape == "points")
     {
-        good = read_points(body, top->count("interpolate") > 0 ? top->at("interpolate") : ryml::NONE, v, what, time, quiet, out, text, length, make, state) && good;
+        good = read_points(body, top->count("interpolate") > 0 ? top->at("interpolate") : nullptr, v, what, time, quiet,
+                           out, text, length, make, state) &&
+               good;
         wantsFor = false;
         noAround = "the points are the values themselves (for where it begins, start with a point at 0: [0, <value>])";
     }
-    else if (!read_shape(shape, body, *top, v, what, line, time, quiet, good, out, text, length, wantsFor, noAround, swing, make, &state))
+    else if (!read_shape(shape, body, *top, v, what, line, time, quiet, good, out, text, length, wantsFor, noAround,
+                         swing, make, &state))
     {
         return std::nullopt;
     }
     out.described.type = shape;
 
-    // What stands beside the shape.
     if (top->count("interpolate") > 0 && shape != "points")
     {
-        error("value", doc().line(top->at("interpolate")), "interpolate goes with points, not with " + shape + ": remove it");
+        error_at("value", *top->at("interpolate"), "interpolate goes with points, not with " + shape + ": remove it");
         good = false;
     }
     if (top->count("for_ms") > 0)
     {
         if (wantsFor)
         {
-            length = millis(top->at("for_ms"), "for_ms", 1, "milliseconds of virtual time the wave takes");
+            length = millis(*top->at("for_ms"), "for_ms", 1, "milliseconds of virtual time the wave takes");
             good = good && length.has_value();
         }
-        else if (shape != "chatter") // (a chatter with bounces and for_ms: said above)
+        else if (shape != "chatter")
         {
-            error("value", doc().line(top->at("for_ms")),
-                  "for_ms does not go with " + shape + ": " +
-                      (shape == "pulse" ? "a pulse lasts its width_ms" : "the points end at the last of them") + "; remove it");
+            error_at("value", *top->at("for_ms"),
+                     "for_ms does not go with " + shape + ": " +
+                         (shape == "pulse" ? "a pulse lasts its width_ms" : "the points end at the last of them") +
+                         "; remove it");
             good = false;
         }
     }
     else if (wantsFor)
     {
-        error("missing-key", line, "wave of " + name + " needs for_ms: how long the " + shape + " lasts, in milliseconds of virtual time");
+        error("missing-key", line,
+              "wave of " + name + " needs for_ms: how long the " + shape + " lasts, in milliseconds of virtual time");
         good = false;
     }
     std::optional<double> around;
@@ -1043,12 +1086,12 @@ std::optional<ScenarioMotion> Reader::read_wave_of(ryml::id_type node, std::size
     {
         if (!noAround.empty())
         {
-            error("value", doc().line(top->at("around")), "around does not go with " + what + ": " + noAround + "; remove it");
+            error_at("value", *top->at("around"), "around does not go with " + what + ": " + noAround + "; remove it");
             good = false;
         }
         else
         {
-            around = level(top->at("around"), v, "around", "the " + shape, &state);
+            around = level(*top->at("around"), v, "around", "the " + shape, &state);
             good = good && around.has_value();
             out.base = around;
         }
@@ -1056,8 +1099,8 @@ std::optional<ScenarioMotion> Reader::read_wave_of(ryml::id_type node, std::size
     if (good && around && swing && (!in_range(*around - *swing, v) || !in_range(*around + *swing, v)))
     {
         error("scenario-value", line,
-              what + " goes from " + number_text(*around - *swing) + " to " + number_text(*around + *swing) + " (around " +
-                  number_text(*around) + ", amplitude " + number_text(*swing) + "), outside its range (" +
+              what + " goes from " + number_text(*around - *swing) + " to " + number_text(*around + *swing) +
+                  " (around " + number_text(*around) + ", amplitude " + number_text(*swing) + "), outside its range (" +
                   range_text(*info_of(v)) + "): lower the amplitude, or move around");
         good = false;
     }
@@ -1067,10 +1110,9 @@ std::optional<ScenarioMotion> Reader::read_wave_of(ryml::id_type node, std::size
     }
     if (around && swing)
     {
-        // Where the wave takes the input: what a dither on top of it starts from.
         note_base(state, v, *around - *swing, line, false);
         note_base(state, v, *around + *swing, line, false);
-        note_base(state, v, *around, line, true); // (where it leaves the input)
+        note_base(state, v, *around, line, true);
     }
     out.length_ms = *length;
     if (wantsFor)
@@ -1079,7 +1121,10 @@ std::optional<ScenarioMotion> Reader::read_wave_of(ryml::id_type node, std::size
     }
     out.shape = make(std::chrono::milliseconds(*length));
     out.text = text + (around ? " around " + number_text(*around) : "") +
-               (shape == "pulse" || shape == "points" ? "" : (shape == "chatter" && !wantsFor ? "" : " for " + std::to_string(*length) + " ms"));
+               (shape == "pulse" || shape == "points" ? ""
+                                                      : (shape == "chatter" && !wantsFor
+                                                             ? ""
+                                                             : " for " + std::to_string(*length) + " ms"));
     return out;
 }
 
@@ -1090,7 +1135,7 @@ void Reader::check_chirp(std::size_t variable, const std::string& what, std::siz
     {
         return;
     }
-    const double period = 1e9 / top_hz; // in nanoseconds
+    const double period = 1e9 / top_hz;
     const double steps = period / static_cast<double>(step->count());
     const auto hz_at = [&](std::int64_t count) { return rounded_text(1e9 / static_cast<double>(count * step->count())); };
     if (steps < 2.0)
@@ -1098,8 +1143,8 @@ void Reader::check_chirp(std::size_t variable, const std::string& what, std::siz
         add(config::Severity::Warning, "scenario-wave-undersampled", line,
             what + " goes up to " + number_text(top_hz) + " Hz (a period of " + rounded_text(period / 1e6) + " ms), but " +
                 takes_inputs(variable) + ": above " + hz_at(2) +
-                " Hz (two steps per period) the ECU sees a slower shape, not the sweep. Keep from_hz and to_hz at " + hz_at(2) +
-                " or less" + input_flow_.as_it_is,
+                " Hz (two steps per period) the ECU sees a slower shape, not the sweep. Keep from_hz and to_hz at " +
+                hz_at(2) + " or less" + input_flow_.as_it_is,
             owner_of(variable));
     }
     else if (steps < static_cast<double>(kSmoothSteps))
@@ -1107,33 +1152,34 @@ void Reader::check_chirp(std::size_t variable, const std::string& what, std::siz
         add(config::Severity::Note, "scenario-wave-coarse", line,
             what + " goes up to " + number_text(top_hz) + " Hz (a period of " + rounded_text(period / 1e6) + " ms), and " +
                 takes_inputs(variable) + ": at that frequency the ECU sees " + rounded_text(steps) +
-                " values per period, so it can miss the highest and the lowest. Up to " + hz_at(kSmoothSteps) + " Hz it gets " +
-                std::to_string(kSmoothSteps) + " or more" + input_flow_.as_it_is,
+                " values per period, so it can miss the highest and the lowest. Up to " + hz_at(kSmoothSteps) +
+                " Hz it gets " + std::to_string(kSmoothSteps) + " or more" + input_flow_.as_it_is,
             owner_of(variable));
     }
 }
 
-bool Reader::read_points(ryml::id_type body, ryml::id_type interpolate, std::size_t v, const std::string& what,
-                         const std::optional<std::int64_t>& time, bool quiet, ScenarioMotion& out, std::string& text, std::optional<std::int64_t>& length,
+bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std::size_t v, const std::string& what,
+                         const std::optional<std::int64_t>& time, bool quiet, ScenarioMotion& out, std::string& text,
+                         std::optional<std::int64_t>& length,
                          std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, StepReadState& state)
 {
     const ScenarioVariable& var = scenario_.variables[v];
     const bool number = var.type == control::ValueType::Integer || var.type == control::ValueType::Real;
     bool good = true;
     bool hold = !number;
-    if (interpolate != ryml::NONE)
+    if (interpolate != nullptr)
     {
-        const auto said = choice(interpolate, "interpolate of " + what, {"linear", "hold"});
+        const auto said = choice(*interpolate, "interpolate of " + what, {"linear", "hold"});
         if (!said)
         {
             good = false;
         }
         else if (*said == "linear" && !number)
         {
-            error("scenario-value", doc().line(interpolate),
-                  "interpolate: linear needs a number, and " + var.text + " is " +
-                      (var.type == control::ValueType::Bool ? "a bool" : "an enum") +
-                      ": write interpolate: hold (each value is kept until the next point), or leave it out");
+            error_at("scenario-value", *interpolate,
+                     "interpolate: linear needs a number, and " + var.text + " is " +
+                         (var.type == control::ValueType::Bool ? "a bool" : "an enum") +
+                         ": write interpolate: hold (each value is kept until the next point), or leave it out");
             good = false;
         }
         else
@@ -1142,18 +1188,17 @@ bool Reader::read_points(ryml::id_type body, ryml::id_type interpolate, std::siz
         }
     }
     std::vector<signal::Point> points;
-    std::vector<std::string> names; // of each point, as the messages name it
+    std::vector<std::string> names;
     std::optional<std::int64_t> before;
-    std::optional<std::pair<std::int64_t, std::int64_t>> closest; // the two times that are closest
-    // The next point (`after`: how a message names the one before it), or false and an error at `line`.
+    std::optional<std::pair<std::int64_t, std::int64_t>> closest;
     const auto add = [&](std::int64_t at, double value, std::string name, const std::string& after, std::size_t line) {
         if (before && at <= *before)
         {
             error("value", line,
-                  "the times of " + what + " must go up: " + name + " is at " + std::to_string(at) + " ms, not after " + after + " (" +
-                      std::to_string(*before) + " ms)" +
-                      (at == *before && !hold ? "; for a value that jumps, write interpolate: hold beside the points (each value is "
-                                                "then kept until the next point)"
+                  "the times of " + what + " must go up: " + name + " is at " + std::to_string(at) +
+                      " ms, not after " + after + " (" + std::to_string(*before) + " ms)" +
+                      (at == *before && !hold ? "; for a value that jumps, write interpolate: hold beside the points "
+                                                "(each value is then kept until the next point)"
                                               : ""));
             return false;
         }
@@ -1166,8 +1211,8 @@ bool Reader::read_points(ryml::id_type body, ryml::id_type interpolate, std::siz
         names.push_back(std::move(name));
         return true;
     };
-    std::string source; // " from <file> column <name>" for points from a file
-    if (tree().is_map(body))
+    std::string source;
+    if (body.is_mapping())
     {
         const bool read = file_points(body, v, what, add, source, out.described, state);
         if (!good || !read)
@@ -1178,31 +1223,35 @@ bool Reader::read_points(ryml::id_type body, ryml::id_type interpolate, std::siz
     }
     else
     {
-        if (!tree().is_seq(body) || !tree().has_children(body))
+        if (!body.is_sequence() || body.sequence_items.empty())
         {
-            error("value", doc().line(body),
-                  "points of " + var.text + " must be a list of [<milliseconds since the step began>, <value>] ([[0, 0], [100, 50]]), or " +
-                      "a CSV file and its column (" + kPointsFileExample + "), not " +
-                      (tree().is_seq(body) ? std::string("an empty list") : shown_value(body)));
+            error_at("value", body,
+                     "points of " + var.text +
+                         " must be a list of [<milliseconds since the step began>, <value>] ([[0, 0], [100, 50]]), or "
+                         "a CSV file and its column (" +
+                         kPointsFileExample + "), not " +
+                         (body.is_sequence() ? std::string("an empty list") : shown_value(body)));
             return false;
         }
         std::size_t index = 0;
-        for (auto item = tree().first_child(body); item != ryml::NONE; item = tree().next_sibling(item))
+        for (const auto& itemPtr : body.sequence_items)
         {
+            const YamlNode& item = *itemPtr;
             ++index;
             const std::string label = "point " + std::to_string(index);
-            if (!tree().is_seq(item) || tree().num_children(item) != 2)
+            if (!item.is_sequence() || item.sequence_items.size() != 2)
             {
-                error("value", doc().line(item),
-                      label + " of " + what + " must be [<milliseconds since the step began>, <value>], not " + shown_value(item));
+                error_at("value", item,
+                         label + " of " + what + " must be [<milliseconds since the step began>, <value>], not " +
+                             shown_value(item));
                 good = false;
                 continue;
             }
-            const ryml::id_type timeNode = tree().first_child(item);
-            const ryml::id_type valueNode = tree().last_child(item);
+            const YamlNode& timeNode = *item.sequence_items[0];
+            const YamlNode& valueNode = *item.sequence_items[1];
             const auto at = millis(timeNode, "the time of " + label, 0, "milliseconds of virtual time since the step began");
             const auto value = level(valueNode, v, "the value of " + label, "the points", &state);
-            if (!at || !value || !add(*at, *value, label, "point " + std::to_string(index - 1), doc().line(item)))
+            if (!at || !value || !add(*at, *value, label, "point " + std::to_string(index - 1), item.location.line))
             {
                 good = false;
             }
@@ -1215,28 +1264,29 @@ bool Reader::read_points(ryml::id_type body, ryml::id_type interpolate, std::siz
     }
     if (points.back().time <= SimDuration::zero())
     {
-        error("value", doc().line(body),
-              what + " end at 0 ms: a wave takes time; give a later point, or use set for a value at one time");
+        error_at("value", body,
+                 what + " end at 0 ms: a wave takes time; give a later point, or use set for a value at one time");
         return false;
     }
     length = points.back().time.count() / 1'000'000;
-    text += source + " (" + std::to_string(points.size()) + (hold ? ", hold" : ", linear") + ") over " + std::to_string(*length) + " ms";
+    text += source + " (" + std::to_string(points.size()) + (hold ? ", hold" : ", linear") + ") over " +
+            std::to_string(*length) + " ms";
     if (hold)
     {
-        check_held_points(v, what, doc().line(body), quiet, points, names, time);
+        check_held_points(v, what, body.location.line, quiet, points, names, time);
     }
     else if (closest)
     {
-        // On lines every point is a corner: closer than a step, the ECU misses some of them.
         const SimDuration apart = std::chrono::milliseconds(closest->second - closest->first);
-        check_span(v, what, doc().line(body), quiet, apart,
+        check_span(v, what, body.location.line, quiet, apart,
                    "are as little as " + span_text(apart) + " apart (at " + std::to_string(closest->first) + " ms and " +
                        std::to_string(closest->second) + " ms), closer than",
                    "the ECU gets only the value at the time of each of its steps, so it does not see every point",
                    "Put the points " + span_text(step_ns(v)) + " or more apart");
     }
-    out.described.values.insert(out.described.values.begin(),
-                                {{"points", static_cast<std::int64_t>(points.size())}, {"interpolate", std::string(hold ? "hold" : "linear")}});
+    out.described.values.insert(
+        out.described.values.begin(),
+        {{"points", static_cast<std::int64_t>(points.size())}, {"interpolate", std::string(hold ? "hold" : "linear")}});
     make = [points = std::move(points), hold](SimDuration) { return detail::points_shape(points, hold); };
     return true;
 }
@@ -1269,14 +1319,13 @@ const CsvFile& Reader::csv(const std::string& path)
 std::optional<std::int64_t> cell_ms(const std::string& cell, bool seconds, double& ms)
 {
     double read = 0;
-    if (!WaveScalar::read_number(cell, read))
+    if (!CsvCellParsers::read_number(cell, read))
     {
         ms = std::nan("");
         return std::nullopt;
     }
     ms = seconds ? read * 1000.0 : read;
     const double whole = std::round(ms);
-    // A time in seconds is whole milliseconds when it differs from them only in its last bits (0.001 * 1000).
     if (std::abs(ms - whole) > 1e-6 + std::abs(ms) * 4 * DBL_EPSILON)
     {
         return std::nullopt;
@@ -1289,13 +1338,13 @@ std::optional<std::int64_t> cell_ms(const std::string& cell, bool seconds, doubl
     return static_cast<std::int64_t>(whole);
 }
 
-std::optional<double> Reader::cell_value(const std::string& cell, std::size_t variable, const std::string& where, std::size_t line,
-                                         StepReadState& state)
+std::optional<double> Reader::cell_value(const std::string& cell, std::size_t variable, const std::string& where,
+                                         std::size_t line, StepReadState& state)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
     const control::VariableInfo& info = *info_of(variable);
     const std::string pre = "the value on " + where + " for " + var.text + " (" + type_name(var.type) + ")";
-    const Hex hex = read_hex(cell);
+    const CsvCellParsers::Hex hex = CsvCellParsers::read_hex(cell);
     switch (var.type)
     {
     case control::ValueType::Bool:
@@ -1308,8 +1357,8 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
     case control::ValueType::Enum:
     {
         std::int64_t i = 0;
-        const bool number = read_integer(cell, i) || hex.kind == Hex::Kind::Read;
-        if (hex.kind == Hex::Kind::Read)
+        const bool number = CsvCellParsers::read_integer(cell, i) || hex.kind == CsvCellParsers::Hex::Kind::Read;
+        if (hex.kind == CsvCellParsers::Hex::Kind::Read)
         {
             i = static_cast<std::int64_t>(hex.magnitude);
         }
@@ -1320,8 +1369,8 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
             return static_cast<double>(item->value);
         }
         error("scenario-value", line,
-              pre + " must be one of its items, by name or by value, not " + detail::shown_cell(cell) + ": the items are " +
-                  items_text(info.items));
+              pre + " must be one of its items, by name or by value, not " + detail::shown_cell(cell) +
+                  ": the items are " + items_text(info.items));
         return std::nullopt;
     }
     case control::ValueType::Integer:
@@ -1329,9 +1378,9 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
         break;
     }
     double d = 0;
-    if (!read_number(cell, d))
+    if (!CsvCellParsers::read_number(cell, d))
     {
-        if (var.type != control::ValueType::Integer || hex.kind != Hex::Kind::Read)
+        if (var.type != control::ValueType::Integer || hex.kind != CsvCellParsers::Hex::Kind::Read)
         {
             error("scenario-value", line, pre + " must be a number, not " + detail::shown_cell(cell));
             return std::nullopt;
@@ -1348,36 +1397,44 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
 }
 
 template <class Add>
-bool Reader::file_points(ryml::id_type body, std::size_t v, const std::string& what, const Add& add, std::string& source,
-                         ScenarioShapeText& described, StepReadState& state)
+bool Reader::file_points(const YamlNode& body, std::size_t v, const std::string& what, const Add& add,
+                         std::string& source, ScenarioShapeText& described, StepReadState& state)
 {
-    const auto parts = parts_of(body, what, kPointsFileKeys, std::string("a CSV file and its column (") + kPointsFileExample + ")");
+    const auto parts =
+        parts_of(body, what, kPointsFileKeys, std::string("a CSV file and its column (") + kPointsFileExample + ")");
     if (!parts)
     {
         return false;
     }
     bool good = true;
-    // The name in `key` (a column, the file), or empty and an error.
     const auto name = [&](const std::string& key, const std::string& meaning) -> std::optional<std::string> {
         if (parts->count(key) == 0)
         {
             return std::nullopt;
         }
-        const ryml::id_type node = parts->at(key);
-        if (!is_scalar(node) || is_null(node) || text_of(node).empty())
+        const YamlNode& node = *parts->at(key);
+        if (has_contract_error_at(node))
         {
-            error("value", doc().line(node), key + " of " + what + " must be " + meaning + ", not " + shown_value(node));
             good = false;
             return std::nullopt;
         }
-        return text_of(node);
+        std::string s;
+        if (!plain_string(node, s) || s.empty())
+        {
+            error_at("value", node, key + " of " + what + " must be " + meaning + ", not " + shown_value(node));
+            good = false;
+            return std::nullopt;
+        }
+        return s;
     };
-    for (const auto& [key, meaning] : {std::pair<std::string, std::string>{"file", "the CSV file, from the scenario file's directory"},
-                                       {"value", "the name of the column of the values"}})
+    for (const auto& [key, meaning] :
+         {std::pair<std::string, std::string>{"file", "the CSV file, from the scenario file's directory"},
+          {"value", "the name of the column of the values"}})
     {
         if (parts->count(key) == 0)
         {
-            error("missing-key", doc().line(body), what + " from a file need " + key + ": " + meaning + " (" + kPointsFileExample + ")");
+            error("missing-key", body.location.line,
+                  what + " from a file need " + key + ": " + meaning + " (" + kPointsFileExample + ")");
             good = false;
         }
     }
@@ -1387,7 +1444,7 @@ bool Reader::file_points(ryml::id_type body, std::size_t v, const std::string& w
     bool seconds = false;
     if (parts->count("time_unit") > 0)
     {
-        const auto unit = choice(parts->at("time_unit"), "time_unit of " + what, {"ms", "s"});
+        const auto unit = choice(*parts->at("time_unit"), "time_unit of " + what, {"ms", "s"});
         good = unit.has_value() && good;
         seconds = unit == std::optional<std::string>{"s"};
     }
@@ -1395,7 +1452,7 @@ bool Reader::file_points(ryml::id_type body, std::size_t v, const std::string& w
     {
         return false;
     }
-    const std::size_t line = doc().line(parts->at("file"));
+    const std::size_t line = parts->at("file")->location.line;
     std::string normalizedPath;
     if (const auto wrong = resolve_scoped_path(scope().dir_rel, *path, normalizedPath, false))
     {
@@ -1409,7 +1466,6 @@ bool Reader::file_points(ryml::id_type body, std::size_t v, const std::string& w
         return false;
     }
     const detail::CsvTable& table = *file.table;
-    // The index of a column, or empty and an error.
     const auto column = [&](const std::string& wanted, const std::string& key) -> std::optional<std::size_t> {
         std::vector<std::size_t> found;
         for (std::size_t i = 0; i < table.columns.size(); ++i)
@@ -1425,10 +1481,10 @@ bool Reader::file_points(ryml::id_type body, std::size_t v, const std::string& w
         }
         if (found.size() > 1)
         {
-            error("scenario-points-file", doc().line(parts->at(key)),
-                  what + ": " + *path + " has " + std::to_string(found.size()) + " columns named " + detail::shown_cell(wanted) +
-                      " (columns " + std::to_string(found[0]) + " and " + std::to_string(found[1]) +
-                      "): give its columns different names on its first line");
+            error_at("scenario-points-file", *parts->at(key),
+                     what + ": " + *path + " has " + std::to_string(found.size()) + " columns named " +
+                         detail::shown_cell(wanted) + " (columns " + std::to_string(found[0]) + " and " +
+                         std::to_string(found[1]) + "): give its columns different names on its first line");
             return std::nullopt;
         }
         std::vector<std::string> shown;
@@ -1437,11 +1493,14 @@ bool Reader::file_points(ryml::id_type body, std::size_t v, const std::string& w
             shown.push_back(detail::shown_cell(table.columns[i]));
         }
         const std::string guess = config::detail::closest(wanted, table.columns);
-        error("scenario-points-file", doc().line(parts->at(key)),
-              what + ": " + *path + " has no column " + detail::shown_cell(wanted) + " on its first line (line " +
-                  std::to_string(table.header_line) + ")" +
-                  (guess.empty() ? std::string{} : ": did you mean " + detail::shown_cell(guess) + "?") + "; its columns are " +
-                  config::detail::join(shown) + (table.columns.size() > shown.size() ? " and " + std::to_string(table.columns.size() - shown.size()) + " more" : ""));
+        error_at("scenario-points-file", *parts->at(key),
+                 what + ": " + *path + " has no column " + detail::shown_cell(wanted) + " on its first line (line " +
+                     std::to_string(table.header_line) + ")" +
+                     (guess.empty() ? std::string{} : ": did you mean " + detail::shown_cell(guess) + "?") +
+                     "; its columns are " + config::detail::join(shown) +
+                     (table.columns.size() > shown.size()
+                          ? " and " + std::to_string(table.columns.size() - shown.size()) + " more"
+                          : ""));
         return std::nullopt;
     };
     const auto valueColumn = column(*valueName, "value");
@@ -1453,9 +1512,10 @@ bool Reader::file_points(ryml::id_type body, std::size_t v, const std::string& w
     const std::string& timeHead = table.columns[*timeColumn];
     if (*valueColumn == *timeColumn)
     {
-        error("scenario-points-file", doc().line(parts->at("value")),
-              what + ": value names the column of the times (" + detail::shown_cell(timeHead) + (timeName ? "" : ", the first column") +
-                  "): name the column of the values" + (timeName ? "" : ", or the column of the times with time"));
+        error_at("scenario-points-file", *parts->at("value"),
+                 what + ": value names the column of the times (" + detail::shown_cell(timeHead) +
+                     (timeName ? "" : ", the first column") + "): name the column of the values" +
+                     (timeName ? "" : ", or the column of the times with time"));
         return false;
     }
     std::string after;
@@ -1471,15 +1531,18 @@ bool Reader::file_points(ryml::id_type body, std::size_t v, const std::string& w
             const std::string pre = "the time on " + at + " (column " + detail::shown_cell(timeHead) + ")";
             const std::string unit = seconds ? "seconds" : "milliseconds";
             error("value", line,
-                  std::isnan(ms) ? pre + " must be a number of " + unit + " since the step began, not " + detail::shown_cell(cell) +
+                  std::isnan(ms) ? pre + " must be a number of " + unit + " since the step began, not " +
+                                       detail::shown_cell(cell) +
                                        (seconds || timeName ? "" : " (the times are in the first column unless time names another)")
                   : std::round(ms) != ms
-                      ? pre + " is " + number_text(ms) + " ms: the times of points are whole milliseconds; round them in the file"
-                      : pre + " is " + number_text(ms) + " ms, but it must be from 0 to " + std::to_string(config::kMaxMillis) +
-                            " (milliseconds of virtual time since the step began)");
+                      ? pre + " is " + number_text(ms) +
+                            " ms: the times of points are whole milliseconds; round them in the file"
+                      : pre + " is " + number_text(ms) + " ms, but it must be from 0 to " +
+                            std::to_string(config::kMaxMillis) + " (milliseconds of virtual time since the step began)");
             return false;
         }
-        const auto value = cell_value(row.cells[*valueColumn], v, at + " (column " + detail::shown_cell(*valueName) + ")", line, state);
+        const auto value =
+            cell_value(row.cells[*valueColumn], v, at + " (column " + detail::shown_cell(*valueName) + ")", line, state);
         if (!value || !add(*time, *value, at, after, line))
         {
             return false;
@@ -1516,31 +1579,36 @@ void Reader::check_held_points(std::size_t variable, const std::string& what, st
     {
         SimDuration written{};
         SimDuration ends{};
-        const Seen seen = seen_between(*step, time, points[i].time, points[i + 1].time, points.back().time, written, ends);
+        const Seen seen =
+            seen_between(*step, time, points[i].time, points[i + 1].time, points.back().time, written, ends);
         const bool last = i + 2 == points.size();
-        const std::string span = names[i] + " from " + span_text(points[i].time) + " to " + span_text(points[i + 1].time) +
-                                 (last ? ", where they end" : "") + ", and " + takes_inputs(variable) + ": ";
+        const std::string span = names[i] + " from " + span_text(points[i].time) + " to " +
+                                 span_text(points[i + 1].time) + (last ? ", where they end" : "") + ", and " +
+                                 takes_inputs(variable) + ": ";
         if (seen == Seen::No && written == SimDuration::zero() && ends == SimDuration::zero())
         {
             add(config::Severity::Warning, "scenario-wave-undersampled", line,
-                head + span + "the wave writes a value every " + span_text(*step) + " from the step's beginning, and none of those "
-                "times is in that span, so the value of " + names[i] + " is never applied" + fix,
+                head + span + "the wave writes a value every " + span_text(*step) +
+                    " from the step's beginning, and none of those times is in that span, so the value of " + names[i] +
+                    " is never applied" + fix,
                 owner_of(variable));
             return;
         }
         if (seen == Seen::No)
         {
             add(config::Severity::Warning, "scenario-wave-undersampled", line,
-                head + span + "this step begins at " + std::to_string(*time) + " ms, and none of the ECU's steps is from " +
-                    span_text(written) + " (when the value of " + names[i] + " is written) until the points end (" +
-                    span_text(ends) + "), so that value is never applied" + fix,
+                head + span + "this step begins at " + std::to_string(*time) +
+                    " ms, and none of the ECU's steps is from " + span_text(written) + " (when the value of " +
+                    names[i] + " is written) until the points end (" + span_text(ends) +
+                    "), so that value is never applied" + fix,
                 owner_of(variable));
             return;
         }
         if (seen == Seen::Depends && unknown.empty())
         {
-            unknown = head + span + "the value of " + names[i] + " is applied only if one of the ECU's steps is from " +
-                      span_text(written) + " to " + span_text(ends) + " after this step begins, and when it begins is not known before the run" + fix;
+            unknown = head + span + "the value of " + names[i] +
+                      " is applied only if one of the ECU's steps is from " + span_text(written) + " to " +
+                      span_text(ends) + " after this step begins, and when it begins is not known before the run" + fix;
         }
     }
     if (!unknown.empty())

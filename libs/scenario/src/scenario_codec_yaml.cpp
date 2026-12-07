@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: MIT
 //
 // Unified CAN/J1939 codec definition loader and Codec YAML -> can_codec::DefinitionDocument parser.
-// Matches python/vehicle_sil_control/codec_yaml.py semantics using rapidyaml (zero SIL Kit).
+// Matches python/vehicle_sil_control/codec_yaml.py under the shared YAML 1.2 Core contract.
 #include "vehicle_sil/scenario/codec_loader.hpp"
 
 #include "scenario_codec_yaml_math.hpp"
-#include "scenario_param_constraints.hpp"
-#include "vehicle_sil/config/detail/yaml_tree.hpp"
+#include "vehicle_sil/config/detail/yaml_contract.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -34,68 +32,109 @@ using can_codec::SelectorDef;
 using can_codec::SignalDef;
 using can_codec::SignalKind;
 using can_codec::SpecialValueDef;
-using config::detail::YamlDocument;
-using config::detail::YamlSyntaxError;
+using config::detail::YamlContractError;
+using config::detail::YamlContractMode;
+using config::detail::YamlContractOptions;
+using config::detail::YamlContractResult;
+using config::detail::YamlMapEntry;
+using config::detail::YamlNode;
 using j1939::codec::ByteOrder;
 
 constexpr std::uint32_t kMaxRawLength = 64u;
 constexpr std::uint32_t kMaxJ1939Length = static_cast<std::uint32_t>(j1939::kMaxTransportLength);
+constexpr int kCodecFormat = 1;
 
-// ---- YAML Parser --------------------------------------------------------------------------------
+std::string format_contract_error(const std::string& filename, const YamlContractError& err)
+{
+    std::string out = filename;
+    if (err.location.line > 0)
+    {
+        out += ":" + std::to_string(err.location.line);
+        if (err.location.column > 0)
+        {
+            out += ":" + std::to_string(err.location.column);
+        }
+    }
+    out += " [" + err.code + "] ";
+    if (!err.path.empty() && err.message.rfind(err.path, 0) != 0)
+    {
+        out += err.path + ": ";
+    }
+    out += err.message;
+    return out;
+}
 
 class CodecYamlParser
 {
 public:
-    CodecYamlParser(const YamlDocument& doc, std::string filename)
-      : doc_(doc), tree_(doc.tree()), filename_(std::move(filename))
-    {
-    }
+    CodecYamlParser(const YamlNode& root, std::string filename) : root_(root), filename_(std::move(filename)) {}
 
     DefinitionDocument parse()
     {
-        const ryml::id_type root = doc_.root();
-        if (root == ryml::NONE || !tree_.is_map(root))
+        if (!root_.is_mapping())
         {
-            fail(filename_, "expected a mapping with 'messages'");
+            fail(filename_, "expected a mapping with 'vehicle_sil_codec' and 'messages'");
         }
-        check_no_anchors(root);
+        // Validate required format header first (matching Python check_format_version).
+        const YamlNode* ver = root_.find("vehicle_sil_codec");
+        if (ver == nullptr)
+        {
+            fail(loc(root_),
+                 "[yaml-format-version] vehicle_sil_codec: missing required 'vehicle_sil_codec: " +
+                     std::to_string(kCodecFormat) +
+                     "' header; run tools/yaml_migrate_check.py to inspect legacy files before upgrading");
+        }
+        if (!ver->is_int())
+        {
+            fail(loc(*ver),
+                 "[yaml-format-version] vehicle_sil_codec: expected integer " + std::to_string(kCodecFormat) +
+                     " for 'vehicle_sil_codec', found '" + ver->raw + "'");
+        }
+        const std::optional<std::int64_t> v64 = ver->as_int64();
+        if (!v64 || *v64 != kCodecFormat)
+        {
+            fail(loc(*ver),
+                 "[yaml-format-version] vehicle_sil_codec: unsupported 'vehicle_sil_codec: " +
+                     ver->int_value.canonical_decimal + "' (expected " + std::to_string(kCodecFormat) + ")");
+        }
+
         const auto top = read_map_keys(
-            root, filename_, {"messages"},
-            {"vehicle_sil_codec", "namespace", "indicators", "indicator_profiles", "fill"});
+            root_, filename_, {"vehicle_sil_codec", "messages"},
+            {"namespace", "indicators", "indicator_profiles", "fill"});
 
-        if (const auto it = top.find("vehicle_sil_codec"); it != top.end())
+        if (const auto it = top.find("namespace"); it != top.end())
         {
-            (void)read_int(it->second, filename_ + ".vehicle_sil_codec", 1, 1);
-        }
-
-        if (const auto it = top.find("namespace"); it != top.end() && !is_null(it->second))
-        {
-            (void)read_non_empty_string(it->second, filename_ + ".namespace");
+            reject_null(*it->second, filename_ + ".namespace", "namespace", "a non-empty string");
+            (void)read_non_empty_string(*it->second, filename_ + ".namespace");
         }
         if (const auto it = top.find("fill"); it != top.end())
         {
-            if (tree_.is_seq(it->second))
+            reject_null(*it->second, filename_ + ".fill", "fill", "an integer from 0 to 255");
+            if (it->second->is_sequence())
             {
                 fail(filename_ + ".fill", "the default fill is one byte (a list of bytes belongs to a message)");
             }
-            (void)read_int(it->second, filename_ + ".fill", 0, 255);
+            (void)read_int(*it->second, filename_ + ".fill", 0, 255);
         }
 
         auto profiles = builtin_profiles();
         std::set<std::string> defined_profiles;
-        if (const auto it = top.find("indicator_profiles"); it != top.end() && !is_null(it->second))
+        if (const auto it = top.find("indicator_profiles"); it != top.end())
         {
-            parse_profiles(it->second, filename_ + ".indicator_profiles", profiles, defined_profiles);
+            reject_null(*it->second, filename_ + ".indicator_profiles", "indicator_profiles",
+                        "a mapping of names to profiles");
+            parse_profiles(*it->second, filename_ + ".indicator_profiles", profiles, defined_profiles);
         }
 
         std::string default_profile = "none";
         if (const auto it = top.find("indicators"); it != top.end())
         {
-            default_profile = read_profile_name(it->second, filename_ + ".indicators", profiles);
+            reject_null(*it->second, filename_ + ".indicators", "indicators", "a profile name");
+            default_profile = read_profile_name(*it->second, filename_ + ".indicators", profiles);
         }
 
-        const ryml::id_type messages_node = top.at("messages");
-        if (!tree_.is_seq(messages_node))
+        const YamlNode& messages_node = *top.at("messages");
+        if (!messages_node.is_sequence())
         {
             fail(filename_ + ".messages", "expected a list");
         }
@@ -105,13 +144,12 @@ public:
         std::unordered_set<std::string> seen_names;
         std::vector<InheritingSig> file_inheriting;
 
-        std::size_t idx = 0;
-        for (auto m = tree_.first_child(messages_node); m != ryml::NONE; m = tree_.next_sibling(m), ++idx)
+        for (std::size_t idx = 0; idx < messages_node.sequence_items.size(); ++idx)
         {
             bool own_ind = false;
             std::vector<InheritingSig> msg_inheriting;
             MessageDef msg = parse_message(
-                m, filename_ + ".messages[" + std::to_string(idx) + "]",
+                *messages_node.sequence_items[idx], filename_ + ".messages[" + std::to_string(idx) + "]",
                 {default_profile, "the file"}, profiles, defined_profiles, own_ind, msg_inheriting);
             if (!seen_names.insert(msg.name).second)
             {
@@ -129,41 +167,43 @@ public:
     }
 
 private:
-    bool is_scalar(ryml::id_type n) const { return tree_.has_val(n) && !tree_.is_container(n); }
-    bool is_null(ryml::id_type n) const { return is_scalar(n) && tree_.val_is_null(n); }
-    std::string val_str(ryml::id_type n) const { return config::detail::to_string(tree_.val(n)); }
-    std::string key_str(ryml::id_type n) const { return config::detail::to_string(tree_.key(n)); }
-
-    void check_no_anchors(ryml::id_type n) const
+    std::string loc(const YamlNode& n) const
     {
-        if (tree_.is_ref(n) || tree_.has_anchor(n) || (tree_.has_key(n) && tree_.key(n) == "<<"))
+        if (n.location.line > 0)
         {
-            fail(filename_ + ":" + std::to_string(doc_.line(n)),
-                 "YAML anchors/aliases (&, *, <<) are not supported in C++ codec YAML loader");
+            return filename_ + ":" + std::to_string(n.location.line) +
+                   (n.location.column > 0 ? ":" + std::to_string(n.location.column) : std::string{});
         }
-        for (auto c = tree_.first_child(n); c != ryml::NONE; c = tree_.next_sibling(c))
+        return filename_;
+    }
+
+    static void reject_null(const YamlNode& node, const std::string& where, std::string_view key,
+                            std::string_view expected)
+    {
+        if (node.is_null())
         {
-            check_no_anchors(c);
+            fail(where, "null is not allowed for '" + std::string(key) + "'; omit '" + std::string(key) +
+                            "' instead, or write " + std::string(expected));
         }
     }
 
-    std::map<std::string, ryml::id_type> read_map_keys(ryml::id_type node, const std::string& where,
-                                                       const std::vector<std::string>& required,
-                                                       const std::vector<std::string>& optional) const
+    std::map<std::string, const YamlNode*> read_map_keys(const YamlNode& node, const std::string& where,
+                                                         const std::vector<std::string>& required,
+                                                         const std::vector<std::string>& optional) const
     {
-        if (!tree_.is_map(node))
+        if (!node.is_mapping())
         {
             fail(where, "expected a mapping");
         }
         std::set<std::string> allowed(required.begin(), required.end());
         allowed.insert(optional.begin(), optional.end());
-        std::map<std::string, ryml::id_type> out;
-        for (auto child = tree_.first_child(node); child != ryml::NONE; child = tree_.next_sibling(child))
+        std::map<std::string, const YamlNode*> out;
+        for (const YamlMapEntry& entry : node.mapping_entries)
         {
-            const std::string k = key_str(child);
-            if (!out.emplace(k, child).second)
+            const std::string& k = entry.key;
+            if (!out.emplace(k, entry.value.get()).second)
             {
-                fail(where, "line " + std::to_string(doc_.line(child)) + ": duplicate key '" + k + "'");
+                fail(where, "line " + std::to_string(entry.key_location.line) + ": duplicate key '" + k + "'");
             }
             if (!allowed.contains(k))
             {
@@ -180,27 +220,16 @@ private:
         return out;
     }
 
-    std::string read_string(ryml::id_type node, const std::string& where) const
+    static std::string read_string(const YamlNode& node, const std::string& where)
     {
-        if (!is_scalar(node) || is_null(node))
+        if (!node.is_string())
         {
-            fail(where, "expected a string");
+            fail(where, "expected a string" + (node.raw.empty() ? std::string{} : ", got '" + node.raw + "'"));
         }
-        const std::string text = val_str(node);
-        if (!tree_.is_val_quoted(node))
-        {
-            bool b = false;
-            Int128 iv = 0;
-            if (parse_strict_bool(text, false, b) || parse_strict_int128(text, iv) ||
-                reader::is_yaml12_non_string_literal(text))
-            {
-                fail(where, "expected a string, got '" + text + "'");
-            }
-        }
-        return text;
+        return node.string_value;
     }
 
-    std::string read_non_empty_string(ryml::id_type node, const std::string& where) const
+    static std::string read_non_empty_string(const YamlNode& node, const std::string& where)
     {
         const std::string s = read_string(node, where);
         if (s.empty())
@@ -210,62 +239,69 @@ private:
         return s;
     }
 
-    bool read_bool(ryml::id_type node, const std::string& where) const
+    static bool read_bool(const YamlNode& node, const std::string& where)
     {
-        if (!is_scalar(node) || is_null(node))
+        const std::optional<bool> b = node.as_bool();
+        if (!b)
         {
             fail(where, "expected true or false");
         }
-        bool b = false;
-        if (!parse_strict_bool(val_str(node), tree_.is_val_quoted(node), b))
-        {
-            fail(where, "expected true or false");
-        }
-        return b;
+        return *b;
     }
 
-    Int128 read_int(ryml::id_type node, const std::string& where, Int128 low, Int128 high) const
+    static Int128 read_int(const YamlNode& node, const std::string& where, Int128 low, Int128 high)
     {
-        if (!is_scalar(node) || is_null(node) || tree_.is_val_quoted(node))
+        if (!node.is_int())
         {
-            fail(where, "expected an integer");
+            fail(where, "expected an integer" + (node.raw.empty() ? std::string{} : ", got '" + node.raw + "'"));
         }
         Int128 val = 0;
-        if (!parse_strict_int128(val_str(node), val))
+        if (!parse_strict_int128(node.int_value.canonical_decimal, val))
         {
-            fail(where, "expected an integer, got '" + val_str(node) + "'");
+            fail(where, "integer '" + node.int_value.canonical_decimal + "' is outside " + int128_to_string(low) +
+                            " .. " + int128_to_string(high));
         }
         if (val < low || val > high)
         {
-            fail(where, int128_to_string(val) + " is outside " + int128_to_string(low) + " .. " + int128_to_string(high));
+            fail(where, int128_to_string(val) + " is outside " + int128_to_string(low) + " .. " +
+                            int128_to_string(high));
         }
         return val;
     }
 
-    Rational read_number(ryml::id_type node, const std::string& where) const
+    static Rational read_number(const YamlNode& node, const std::string& where)
     {
-        if (!is_scalar(node) || is_null(node))
+        if (node.is_int())
         {
-            fail(where, "expected a number");
+            Int128 iv = 0;
+            if (!parse_strict_int128(node.int_value.canonical_decimal, iv))
+            {
+                fail(where, node.raw + " does not fit in a double");
+            }
+            const double d = iv.to_double();
+            if (!std::isfinite(d) || (!iv.is_zero() && d == 0.0))
+            {
+                fail(where, node.raw + " does not fit in a double");
+            }
+            return Rational::from_int(iv);
         }
-        const std::string text = val_str(node);
-        bool b = false;
-        if (parse_strict_bool(text, tree_.is_val_quoted(node), b))
+        if (node.is_real() || node.is_string())
         {
-            fail(where, "expected a number, got '" + text + "'");
+            const std::string_view text = node.is_real() ? std::string_view(node.raw) : std::string_view(node.string_value);
+            Rational r;
+            if (!parse_decimal_rational(text, /*allow_fraction=*/node.is_string(), r))
+            {
+                fail(where, "expected a finite number, got '" + std::string(text) + "'");
+            }
+            return r;
         }
-        Rational r;
-        if (!parse_decimal_rational(text, r))
-        {
-            fail(where, "expected a finite number, got '" + text + "'");
-        }
-        return r;
+        fail(where, "expected a number");
     }
 
-    std::vector<std::pair<std::string, RawSpecialSpec>> parse_special_values_map(ryml::id_type node,
+    std::vector<std::pair<std::string, RawSpecialSpec>> parse_special_values_map(const YamlNode& node,
                                                                                  const std::string& where) const
     {
-        if (!tree_.is_map(node))
+        if (!node.is_mapping())
         {
             fail(where, "expected a mapping of names to values");
         }
@@ -273,9 +309,9 @@ private:
         constexpr Int128 kHigh = Int128::pow2(64u) - Int128{1};
         std::vector<std::pair<std::string, RawSpecialSpec>> out;
         std::set<std::string> seen;
-        for (auto child = tree_.first_child(node); child != ryml::NONE; child = tree_.next_sibling(child))
+        for (const YamlMapEntry& entry : node.mapping_entries)
         {
-            const std::string name = key_str(child);
+            const std::string& name = entry.key;
             if (!seen.insert(name).second)
             {
                 fail(where, "duplicate special value '" + name + "'");
@@ -284,16 +320,16 @@ private:
             {
                 fail(where, "'" + name + "' is not a special value name (lowercase letters, digits, _)");
             }
-            out.emplace_back(name, parse_one_special_spec(child, where + "." + name, kLow, kHigh));
+            out.emplace_back(name, parse_one_special_spec(*entry.value, where + "." + name, kLow, kHigh));
         }
         return out;
     }
 
-    RawSpecialSpec parse_one_special_spec(ryml::id_type node, const std::string& where, Int128 low, Int128 high) const
+    RawSpecialSpec parse_one_special_spec(const YamlNode& node, const std::string& where, Int128 low, Int128 high) const
     {
         RawSpecialSpec spec;
-        ryml::id_type val_node = node;
-        if (tree_.is_map(node))
+        const YamlNode* val_node = &node;
+        if (node.is_mapping())
         {
             const auto m = read_map_keys(node, where, {}, {"value", "range", "send"});
             const bool has_value = m.contains("value");
@@ -304,46 +340,44 @@ private:
             }
             if (const auto it = m.find("send"); it != m.end())
             {
-                spec.send = read_int(it->second, where + ".send", low, high);
+                reject_null(*it->second, where + ".send", "send", "an integer");
+                spec.send = read_int(*it->second, where + ".send", low, high);
             }
             val_node = has_value ? m.at("value") : m.at("range");
         }
-        if (tree_.is_seq(val_node))
+        if (val_node->is_sequence())
         {
-            std::vector<ryml::id_type> elems;
-            for (auto c = tree_.first_child(val_node); c != ryml::NONE; c = tree_.next_sibling(c))
-            {
-                elems.push_back(c);
-            }
-            if (elems.size() != 2)
+            if (val_node->sequence_items.size() != 2)
             {
                 fail(where, "expected a value or [first, last]");
             }
-            spec.first = read_int(elems[0], where, low, high);
-            spec.last = read_int(elems[1], where, low, high);
+            spec.first = read_int(*val_node->sequence_items[0], where, low, high);
+            spec.last = read_int(*val_node->sequence_items[1], where, low, high);
         }
         else
         {
-            spec.first = spec.last = read_int(val_node, where, low, high);
+            spec.first = spec.last = read_int(*val_node, where, low, high);
         }
         return spec;
     }
 
-    ProfileRule parse_rule(ryml::id_type node, const std::string& where) const
+    ProfileRule parse_rule(const YamlNode& node, const std::string& where) const
     {
         const auto m = read_map_keys(node, where, {"values"}, {"when"});
         ProfileRule rule;
-        if (const auto it = m.find("when"); it != m.end() && !is_null(it->second))
+        if (const auto it = m.find("when"); it != m.end())
         {
-            const auto when = read_map_keys(it->second, where + ".when", {}, {"length", "signed"});
+            reject_null(*it->second, where + ".when", "when", "a mapping with length or signed");
+            const auto when = read_map_keys(*it->second, where + ".when", {}, {"length", "signed"});
             if (const auto lit = when.find("length"); lit != when.end())
             {
+                reject_null(*lit->second, where + ".when.length", "length", "an integer or list of integers");
                 std::set<std::uint8_t> lens;
-                if (tree_.is_seq(lit->second))
+                if (lit->second->is_sequence())
                 {
-                    for (auto c = tree_.first_child(lit->second); c != ryml::NONE; c = tree_.next_sibling(c))
+                    for (const auto& c : lit->second->sequence_items)
                     {
-                        lens.insert(static_cast<std::uint8_t>(read_int(c, where + ".when.length", 1, 64).to_u64()));
+                        lens.insert(static_cast<std::uint8_t>(read_int(*c, where + ".when.length", 1, 64).to_u64()));
                     }
                     if (lens.empty())
                     {
@@ -352,35 +386,34 @@ private:
                 }
                 else
                 {
-                    lens.insert(static_cast<std::uint8_t>(read_int(lit->second, where + ".when.length", 1, 64).to_u64()));
+                    lens.insert(static_cast<std::uint8_t>(read_int(*lit->second, where + ".when.length", 1, 64).to_u64()));
                 }
                 rule.lengths = std::move(lens);
             }
             if (const auto sit = when.find("signed"); sit != when.end())
             {
-                rule.is_signed = read_bool(sit->second, where + ".when.signed");
+                reject_null(*sit->second, where + ".when.signed", "signed", "true or false");
+                rule.is_signed = read_bool(*sit->second, where + ".when.signed");
             }
         }
-        const ryml::id_type vnode = m.at("values");
-        if (!is_null(vnode))
-        {
-            rule.values = parse_special_values_map(vnode, where + ".values");
-        }
+        const YamlNode& vnode = *m.at("values");
+        reject_null(vnode, where + ".values", "values", "a mapping of names to values");
+        rule.values = parse_special_values_map(vnode, where + ".values");
         return rule;
     }
 
-    void parse_profiles(ryml::id_type node, const std::string& where,
+    void parse_profiles(const YamlNode& node, const std::string& where,
                         std::map<std::string, std::vector<ProfileRule>>& profiles,
                         std::set<std::string>& defined) const
     {
-        if (!tree_.is_map(node))
+        if (!node.is_mapping())
         {
             fail(where, "expected a mapping of names to profiles");
         }
         std::set<std::string> seen;
-        for (auto child = tree_.first_child(node); child != ryml::NONE; child = tree_.next_sibling(child))
+        for (const YamlMapEntry& entry : node.mapping_entries)
         {
-            const std::string name = key_str(child);
+            const std::string& name = entry.key;
             if (!seen.insert(name).second)
             {
                 fail(where, "duplicate indicator profile '" + name + "'");
@@ -395,25 +428,24 @@ private:
             }
             const std::string pw = where + "." + name;
             std::vector<ProfileRule> rules;
-            if (tree_.is_seq(child))
+            if (entry.value->is_sequence())
             {
-                std::size_t i = 0;
-                for (auto r = tree_.first_child(child); r != ryml::NONE; r = tree_.next_sibling(r), ++i)
+                for (std::size_t i = 0; i < entry.value->sequence_items.size(); ++i)
                 {
-                    rules.push_back(parse_rule(r, pw + "[" + std::to_string(i) + "]"));
+                    rules.push_back(parse_rule(*entry.value->sequence_items[i], pw + "[" + std::to_string(i) + "]"));
                 }
             }
             else
             {
-                rules.push_back(parse_rule(child, pw));
+                rules.push_back(parse_rule(*entry.value, pw));
             }
             profiles[name] = std::move(rules);
             defined.insert(name);
         }
     }
 
-    std::string read_profile_name(ryml::id_type node, const std::string& where,
-                                  const std::map<std::string, std::vector<ProfileRule>>& profiles) const
+    static std::string read_profile_name(const YamlNode& node, const std::string& where,
+                                         const std::map<std::string, std::vector<ProfileRule>>& profiles)
     {
         const std::string name = read_string(node, where);
         if (name != "none" && !profiles.contains(name))
@@ -429,20 +461,22 @@ private:
         return name;
     }
 
-    void parse_layout(const std::map<std::string, ryml::id_type>& m, const std::string& where,
-                      std::uint32_t message_bits, std::uint32_t& start_bit, std::uint8_t& length,
-                      ByteOrder& byte_order, std::vector<std::uint32_t>& bits) const
+    static void parse_layout(const std::map<std::string, const YamlNode*>& m, const std::string& where,
+                             std::uint32_t message_bits, std::uint32_t& start_bit, std::uint8_t& length,
+                             ByteOrder& byte_order, std::vector<std::uint32_t>& bits)
     {
         if (message_bits == 0)
         {
             fail(where, "does not fit in a 0-byte message");
         }
-        start_bit = static_cast<std::uint32_t>(read_int(m.at("start_bit"), where + ".start_bit", 0, message_bits - 1).to_u64());
-        length = static_cast<std::uint8_t>(read_int(m.at("length"), where + ".length", 1, 64).to_u64());
+        start_bit = static_cast<std::uint32_t>(
+            read_int(*m.at("start_bit"), where + ".start_bit", 0, message_bits - 1).to_u64());
+        length = static_cast<std::uint8_t>(read_int(*m.at("length"), where + ".length", 1, 64).to_u64());
         byte_order = ByteOrder::LittleEndian;
         if (const auto it = m.find("byte_order"); it != m.end())
         {
-            const std::string order = read_string(it->second, where + ".byte_order");
+            reject_null(*it->second, where + ".byte_order", "byte_order", "'little' or 'big'");
+            const std::string order = read_string(*it->second, where + ".byte_order");
             if (order == "big")
             {
                 byte_order = ByteOrder::BigEndian;
@@ -460,7 +494,7 @@ private:
         }
     }
 
-    std::uint32_t parse_pgn(const std::map<std::string, ryml::id_type>& m, const std::string& where) const
+    std::uint32_t parse_pgn(const std::map<std::string, const YamlNode*>& m, const std::string& where) const
     {
         std::vector<std::string> kinds;
         for (const char* k : {"pgn", "proprietary_a", "proprietary_b"})
@@ -477,23 +511,26 @@ private:
         const std::string& kind = kinds.front();
         if (kind == "pgn")
         {
-            const auto pgn = static_cast<std::uint32_t>(read_int(m.at("pgn"), where + ".pgn", 0, 0x3FFFF).to_u64());
+            const auto pgn = static_cast<std::uint32_t>(read_int(*m.at("pgn"), where + ".pgn", 0, 0x3FFFF).to_u64());
             if (((pgn >> 8u) & 0xFFu) < 0xF0u && (pgn & 0xFFu) != 0u)
             {
                 fail(where + ".pgn", hex_raw(pgn, 18) + " is a PDU1 group: its low byte must be 0");
             }
             return pgn;
         }
-        const ryml::id_type node = m.at(kind);
+        const YamlNode& node = *m.at(kind);
         if (kind == "proprietary_a")
         {
+            // Explicit nullable shorthand: proprietary_a: null / proprietary_a: -> PGN 0xEF00 (data_page 0).
             std::uint32_t page = 0;
-            if (!is_null(node))
+            if (!node.is_null())
             {
                 const auto pm = read_map_keys(node, where + ".proprietary_a", {}, {"data_page"});
                 if (const auto it = pm.find("data_page"); it != pm.end())
                 {
-                    page = static_cast<std::uint32_t>(read_int(it->second, where + ".proprietary_a.data_page", 0, 1).to_u64());
+                    reject_null(*it->second, where + ".proprietary_a.data_page", "data_page", "0 or 1");
+                    page = static_cast<std::uint32_t>(
+                        read_int(*it->second, where + ".proprietary_a.data_page", 0, 1).to_u64());
                 }
             }
             return (page << 16u) | 0xEF00u;
@@ -501,14 +538,16 @@ private:
         // proprietary_b
         std::uint32_t ext = 0;
         std::uint32_t page = 0;
-        if (tree_.is_map(node))
+        if (node.is_mapping())
         {
             const auto pm = read_map_keys(node, where + ".proprietary_b", {"group_extension"}, {"data_page"});
             ext = static_cast<std::uint32_t>(
-                read_int(pm.at("group_extension"), where + ".proprietary_b.group_extension", 0, 255).to_u64());
+                read_int(*pm.at("group_extension"), where + ".proprietary_b.group_extension", 0, 255).to_u64());
             if (const auto it = pm.find("data_page"); it != pm.end())
             {
-                page = static_cast<std::uint32_t>(read_int(it->second, where + ".proprietary_b.data_page", 0, 1).to_u64());
+                reject_null(*it->second, where + ".proprietary_b.data_page", "data_page", "0 or 1");
+                page = static_cast<std::uint32_t>(
+                    read_int(*it->second, where + ".proprietary_b.data_page", 0, 1).to_u64());
             }
         }
         else
@@ -518,7 +557,7 @@ private:
         return (page << 16u) | 0xFF00u | ext;
     }
 
-    SignalDef parse_signal(ryml::id_type node, const std::string& raw_where,
+    SignalDef parse_signal(const YamlNode& node, const std::string& raw_where,
                            const std::pair<std::string, std::string>& inherited,
                            const std::map<std::string, std::vector<ProfileRule>>& profiles,
                            std::uint32_t message_bits, std::vector<std::uint32_t>& out_bits,
@@ -529,7 +568,7 @@ private:
             {"byte_order", "signed", "scale", "offset", "min", "max", "raw_min", "raw_max", "unit", "indicators",
              "special_values", "not_available", "error", "spn", "values", "comment"});
 
-        const std::string sig_name = read_non_empty_string(m.at("name"), raw_where + ".name");
+        const std::string sig_name = read_non_empty_string(*m.at("name"), raw_where + ".name");
         const std::string where = raw_where + " (" + sig_name + ")";
 
         std::uint32_t start_bit = 0;
@@ -537,19 +576,55 @@ private:
         ByteOrder byte_order = ByteOrder::LittleEndian;
         parse_layout(m, where, message_bits, start_bit, length, byte_order, out_bits);
 
-        const bool is_signed = m.contains("signed") ? read_bool(m.at("signed"), where + ".signed") : false;
-        const Rational scale = m.contains("scale") ? read_number(m.at("scale"), where + ".scale") : Rational::from_int(1);
-        const Rational offset = m.contains("offset") ? read_number(m.at("offset"), where + ".offset") : Rational::from_int(0);
+        const bool is_signed = [&]() {
+            if (const auto it = m.find("signed"); it != m.end())
+            {
+                reject_null(*it->second, where + ".signed", "signed", "true or false");
+                return read_bool(*it->second, where + ".signed");
+            }
+            return false;
+        }();
+        const Rational scale = [&]() {
+            if (const auto it = m.find("scale"); it != m.end())
+            {
+                reject_null(*it->second, where + ".scale", "scale", "a number");
+                return read_number(*it->second, where + ".scale");
+            }
+            return Rational::from_int(1);
+        }();
+        const Rational offset = [&]() {
+            if (const auto it = m.find("offset"); it != m.end())
+            {
+                reject_null(*it->second, where + ".offset", "offset", "a number");
+                return read_number(*it->second, where + ".offset");
+            }
+            return Rational::from_int(0);
+        }();
         if (scale.is_zero())
         {
             fail(where + ".scale", "must not be 0");
         }
-        const std::string unit = m.contains("unit") ? read_string(m.at("unit"), where + ".unit") : std::string{};
-        const std::string comment = m.contains("comment") ? read_string(m.at("comment"), where + ".comment") : std::string{};
+        const std::string unit = [&]() {
+            if (const auto it = m.find("unit"); it != m.end())
+            {
+                reject_null(*it->second, where + ".unit", "unit", "a string");
+                return read_string(*it->second, where + ".unit");
+            }
+            return std::string{};
+        }();
+        const std::string comment = [&]() {
+            if (const auto it = m.find("comment"); it != m.end())
+            {
+                reject_null(*it->second, where + ".comment", "comment", "a string");
+                return read_string(*it->second, where + ".comment");
+            }
+            return std::string{};
+        }();
         std::optional<std::uint32_t> spn{};
-        if (const auto it = m.find("spn"); it != m.end() && !is_null(it->second))
+        if (const auto it = m.find("spn"); it != m.end())
         {
-            spn = static_cast<std::uint32_t>(read_int(it->second, where + ".spn", 0, Int128{0xFFFFFFFFULL}).to_u64());
+            reject_null(*it->second, where + ".spn", "spn", "an integer");
+            spn = static_cast<std::uint32_t>(read_int(*it->second, where + ".spn", 0, Int128{0xFFFFFFFFULL}).to_u64());
         }
 
         // Resolve special values / indicator profile.
@@ -567,9 +642,10 @@ private:
             }
             std::vector<std::pair<std::string, RawSpecialSpec>> own_vals;
             std::set<std::string> own_names;
-            if (const auto it = m.find("special_values"); it != m.end() && !is_null(it->second))
+            if (const auto it = m.find("special_values"); it != m.end())
             {
-                own_vals = parse_special_values_map(it->second, where + ".special_values");
+                reject_null(*it->second, where + ".special_values", "special_values", "a mapping of names to values");
+                own_vals = parse_special_values_map(*it->second, where + ".special_values");
                 for (const auto& [n, _] : own_vals)
                 {
                     own_names.insert(n);
@@ -581,11 +657,12 @@ private:
             {
                 if (const auto it = m.find(key); it != m.end())
                 {
+                    reject_null(*it->second, where + "." + key, key, "an integer or [first, last]");
                     if (!own_names.insert(key).second)
                     {
                         fail(where, std::string("'") + key + "' is given twice");
                     }
-                    own_vals.emplace_back(key, parse_one_special_spec(it->second, where + "." + key, kLow, kHigh));
+                    own_vals.emplace_back(key, parse_one_special_spec(*it->second, where + "." + key, kLow, kHigh));
                 }
             }
             source = "the signal's own";
@@ -597,7 +674,8 @@ private:
             bool explicit_prof = false;
             if (const auto it = m.find("indicators"); it != m.end())
             {
-                prof_name = read_profile_name(it->second, where + ".indicators", profiles);
+                reject_null(*it->second, where + ".indicators", "indicators", "a profile name");
+                prof_name = read_profile_name(*it->second, where + ".indicators", profiles);
                 explicit_prof = true;
                 source = "profile " + prof_name + " of the signal";
             }
@@ -645,7 +723,8 @@ private:
 
         if (const auto vit = m.find("values"); vit != m.end())
         {
-            if (!tree_.is_map(vit->second) || !tree_.has_children(vit->second))
+            reject_null(*vit->second, where + ".values", "values", "a mapping of names to raw values");
+            if (!vit->second->is_mapping() || vit->second->mapping_entries.empty())
             {
                 fail(where + ".values", "expected a mapping of names to raw values");
             }
@@ -657,9 +736,9 @@ private:
             sig.kind = SignalKind::Enum;
             std::set<std::string> seen_enum_names;
             std::set<Int128> seen_raw;
-            for (auto child = tree_.first_child(vit->second); child != ryml::NONE; child = tree_.next_sibling(child))
+            for (const YamlMapEntry& entry : vit->second->mapping_entries)
             {
-                const std::string ename = key_str(child);
+                const std::string& ename = entry.key;
                 if (ename.empty())
                 {
                     fail(where + ".values", "expected a non-empty enumerator name");
@@ -668,7 +747,7 @@ private:
                 {
                     fail(where + ".values", "duplicate enumerator name '" + ename + "'");
                 }
-                const Int128 raw_val = read_int(child, where + ".values." + ename, 0, bit_high);
+                const Int128 raw_val = read_int(*entry.value, where + ".values." + ename, 0, bit_high);
                 if (!seen_raw.insert(raw_val).second)
                 {
                     fail(where + ".values", "raw value " + int128_to_string(raw_val) + " appears twice");
@@ -693,12 +772,14 @@ private:
             {
                 if (const auto it = m.find("min"); it != m.end())
                 {
-                    const Rational bound = rational_div(rational_sub(read_number(it->second, where + ".min"), offset), scale);
+                    reject_null(*it->second, where + ".min", "min", "a number");
+                    const Rational bound = rational_div(rational_sub(read_number(*it->second, where + ".min"), offset), scale);
                     low = std::max(low, rational_ceil_clamped(bound, bit_low, bit_high));
                 }
                 if (const auto it = m.find("max"); it != m.end())
                 {
-                    const Rational bound = rational_div(rational_sub(read_number(it->second, where + ".max"), offset), scale);
+                    reject_null(*it->second, where + ".max", "max", "a number");
+                    const Rational bound = rational_div(rational_sub(read_number(*it->second, where + ".max"), offset), scale);
                     high = std::min(high, rational_floor_clamped(bound, bit_low, bit_high));
                 }
             }
@@ -706,30 +787,34 @@ private:
             {
                 if (const auto it = m.find("min"); it != m.end())
                 {
-                    const Rational bound = rational_div(rational_sub(read_number(it->second, where + ".min"), offset), scale);
+                    reject_null(*it->second, where + ".min", "min", "a number");
+                    const Rational bound = rational_div(rational_sub(read_number(*it->second, where + ".min"), offset), scale);
                     high = std::min(high, rational_floor_clamped(bound, bit_low, bit_high));
                 }
                 if (const auto it = m.find("max"); it != m.end())
                 {
-                    const Rational bound = rational_div(rational_sub(read_number(it->second, where + ".max"), offset), scale);
+                    reject_null(*it->second, where + ".max", "max", "a number");
+                    const Rational bound = rational_div(rational_sub(read_number(*it->second, where + ".max"), offset), scale);
                     low = std::max(low, rational_ceil_clamped(bound, bit_low, bit_high));
                 }
             }
             if (const auto it = m.find("raw_min"); it != m.end())
             {
+                reject_null(*it->second, where + ".raw_min", "raw_min", "an integer");
                 constexpr Int128 kRawLow = -Int128::pow2(64u);
                 constexpr Int128 kRawHigh = Int128::pow2(64u) - Int128{1};
                 const Int128 rmin = fit_raw_value(where + ".raw_min",
-                                                  read_int(it->second, where + ".raw_min", kRawLow, kRawHigh),
+                                                  read_int(*it->second, where + ".raw_min", kRawLow, kRawHigh),
                                                   length, is_signed);
                 low = std::max(low, rmin);
             }
             if (const auto it = m.find("raw_max"); it != m.end())
             {
+                reject_null(*it->second, where + ".raw_max", "raw_max", "an integer");
                 constexpr Int128 kRawLow = -Int128::pow2(64u);
                 constexpr Int128 kRawHigh = Int128::pow2(64u) - Int128{1};
                 const Int128 rmax = fit_raw_value(where + ".raw_max",
-                                                  read_int(it->second, where + ".raw_max", kRawLow, kRawHigh),
+                                                  read_int(*it->second, where + ".raw_max", kRawLow, kRawHigh),
                                                   length, is_signed);
                 high = std::min(high, rmax);
             }
@@ -774,7 +859,7 @@ private:
         return sig;
     }
 
-    MessageDef parse_message(ryml::id_type node, const std::string& raw_where,
+    MessageDef parse_message(const YamlNode& node, const std::string& raw_where,
                              const std::pair<std::string, std::string>& default_indicators,
                              const std::map<std::string, std::vector<ProfileRule>>& profiles,
                              const std::set<std::string>& defined_profiles,
@@ -786,7 +871,7 @@ private:
             {"can_id", "extended", "pgn", "proprietary_a", "proprietary_b", "sa", "da", "priority", "length",
              "fill", "indicators", "selector", "signals", "comment"});
 
-        const std::string msg_name = read_non_empty_string(m.at("name"), raw_where + ".name");
+        const std::string msg_name = read_non_empty_string(*m.at("name"), raw_where + ".name");
         const std::string where = raw_where + " (" + msg_name + ")";
 
         const bool has_can_id = m.contains("can_id");
@@ -802,9 +887,10 @@ private:
 
         MessageDef msg;
         msg.name = msg_name;
-        if (const auto it = m.find("comment"); it != m.end() && !is_null(it->second))
+        if (const auto it = m.find("comment"); it != m.end())
         {
-            msg.comment = read_string(it->second, where + ".comment");
+            reject_null(*it->second, where + ".comment", "comment", "a string");
+            msg.comment = read_string(*it->second, where + ".comment");
         }
 
         if (has_can_id)
@@ -818,12 +904,22 @@ private:
                 fail(where, "'da' is only valid for J1939 messages, not 'can_id' messages");
             }
             msg.kind = MatchKind::Raw;
-            msg.extended = m.contains("extended") ? read_bool(m.at("extended"), where + ".extended") : false;
+            if (const auto it = m.find("extended"); it != m.end())
+            {
+                reject_null(*it->second, where + ".extended", "extended", "true or false");
+                msg.extended = read_bool(*it->second, where + ".extended");
+            }
             const Int128 max_id = msg.extended ? Int128{0x1FFFFFFF} : Int128{0x7FF};
-            msg.can_id = static_cast<std::uint32_t>(read_int(m.at("can_id"), where + ".can_id", 0, max_id).to_u64());
-            msg.length = m.contains("length")
-                             ? static_cast<std::uint32_t>(read_int(m.at("length"), where + ".length", 0, kMaxRawLength).to_u64())
-                             : 8u;
+            msg.can_id = static_cast<std::uint32_t>(read_int(*m.at("can_id"), where + ".can_id", 0, max_id).to_u64());
+            if (const auto it = m.find("length"); it != m.end())
+            {
+                reject_null(*it->second, where + ".length", "length", "an integer");
+                msg.length = static_cast<std::uint32_t>(read_int(*it->second, where + ".length", 0, kMaxRawLength).to_u64());
+            }
+            else
+            {
+                msg.length = 8u;
+            }
         }
         else
         {
@@ -833,54 +929,66 @@ private:
             }
             msg.kind = MatchKind::J1939;
             msg.pgn = parse_pgn(m, where);
-            if (const auto it = m.find("sa"); it != m.end() && !is_null(it->second))
+            if (const auto it = m.find("sa"); it != m.end())
             {
-                msg.sa = static_cast<std::uint8_t>(read_int(it->second, where + ".sa", 0, 0xFF).to_u64());
+                reject_null(*it->second, where + ".sa", "sa", "an integer from 0 to 255");
+                msg.sa = static_cast<std::uint8_t>(read_int(*it->second, where + ".sa", 0, 0xFF).to_u64());
             }
-            if (const auto it = m.find("da"); it != m.end() && !is_null(it->second))
+            if (const auto it = m.find("da"); it != m.end())
             {
+                reject_null(*it->second, where + ".da", "da", "an integer from 0 to 255");
                 if (((msg.pgn >> 8u) & 0xFFu) >= 0xF0u)
                 {
                     fail(where + ".da", "destination address filter is only valid for PDU1 PGNs (PF < 0xF0), not " +
                                             hex_raw(msg.pgn, 18));
                 }
-                msg.da = static_cast<std::uint8_t>(read_int(it->second, where + ".da", 0, 0xFF).to_u64());
+                msg.da = static_cast<std::uint8_t>(read_int(*it->second, where + ".da", 0, 0xFF).to_u64());
             }
-            msg.length = m.contains("length")
-                             ? static_cast<std::uint32_t>(read_int(m.at("length"), where + ".length", 0, kMaxJ1939Length).to_u64())
-                             : 8u;
+            if (const auto it = m.find("length"); it != m.end())
+            {
+                reject_null(*it->second, where + ".length", "length", "an integer");
+                msg.length = static_cast<std::uint32_t>(read_int(*it->second, where + ".length", 0, kMaxJ1939Length).to_u64());
+            }
+            else
+            {
+                msg.length = 8u;
+            }
         }
 
         if (const auto it = m.find("priority"); it != m.end())
         {
-            (void)read_int(it->second, where + ".priority", 0, 7);
+            reject_null(*it->second, where + ".priority", "priority", "an integer from 0 to 7");
+            (void)read_int(*it->second, where + ".priority", 0, 7);
         }
         if (const auto it = m.find("fill"); it != m.end())
         {
-            if (tree_.is_seq(it->second))
+            reject_null(*it->second, where + ".fill", "fill", "an integer or list of bytes");
+            if (it->second->is_sequence())
             {
-                std::size_t count = 0;
-                for (auto b = tree_.first_child(it->second); b != ryml::NONE; b = tree_.next_sibling(b), ++count)
+                for (const auto& b : it->second->sequence_items)
                 {
-                    (void)read_int(b, where + ".fill", 0, 255);
+                    (void)read_int(*b, where + ".fill", 0, 255);
                 }
-                if (count != msg.length)
+                if (it->second->sequence_items.size() != msg.length)
                 {
                     fail(where + ".fill", "a list of " + std::to_string(msg.length) + " bytes, got " +
-                                              std::to_string(count));
+                                              std::to_string(it->second->sequence_items.size()));
                 }
             }
             else
             {
-                (void)read_int(it->second, where + ".fill", 0, 255);
+                (void)read_int(*it->second, where + ".fill", 0, 255);
             }
         }
 
         out_own_indicators = m.contains("indicators");
-        const std::pair<std::string, std::string> indicators =
-            out_own_indicators ? std::make_pair(read_profile_name(m.at("indicators"), where + ".indicators", profiles),
-                                                std::string("the message"))
-                               : default_indicators;
+        std::pair<std::string, std::string> indicators = default_indicators;
+        if (out_own_indicators)
+        {
+            reject_null(*m.at("indicators"), where + ".indicators", "indicators", "a profile name");
+            indicators = std::make_pair(read_profile_name(*m.at("indicators"), where + ".indicators", profiles),
+                                        std::string("the message"));
+        }
 
         const std::uint32_t msg_bits = msg.length * 8u;
         std::unordered_map<std::uint32_t, std::string> used_bits;
@@ -895,17 +1003,18 @@ private:
             }
         };
 
-        if (const auto it = m.find("selector"); it != m.end() && !is_null(it->second))
+        if (const auto it = m.find("selector"); it != m.end())
         {
+            reject_null(*it->second, where + ".selector", "selector", "a mapping with start_bit, length, value");
             const std::string sw = where + ".selector";
-            const auto sm = read_map_keys(it->second, sw, {"start_bit", "length", "value"}, {"byte_order"});
+            const auto sm = read_map_keys(*it->second, sw, {"start_bit", "length", "value"}, {"byte_order"});
             std::uint32_t sel_start = 0;
             std::uint8_t sel_len = 1;
             ByteOrder sel_order = ByteOrder::LittleEndian;
             std::vector<std::uint32_t> sel_bits;
             parse_layout(sm, sw, msg_bits, sel_start, sel_len, sel_order, sel_bits);
             const Int128 max_val = Int128::pow2(sel_len) - Int128{1};
-            const std::uint64_t sel_val = read_int(sm.at("value"), sw + ".value", 0, max_val).to_u64();
+            const std::uint64_t sel_val = read_int(*sm.at("value"), sw + ".value", 0, max_val).to_u64();
             claim("the selector", sel_bits);
 
             SelectorDef sel;
@@ -919,21 +1028,21 @@ private:
             msg.selector = sel;
         }
 
-        if (const auto it = m.find("signals"); it != m.end() && !is_null(it->second))
+        if (const auto it = m.find("signals"); it != m.end())
         {
-            if (!tree_.is_seq(it->second))
+            reject_null(*it->second, where + ".signals", "signals", "a list of signals");
+            if (!it->second->is_sequence())
             {
                 fail(where + ".signals", "expected a list");
             }
             std::unordered_set<std::string> seen_sigs;
-            std::size_t sidx = 0;
-            for (auto s = tree_.first_child(it->second); s != ryml::NONE; s = tree_.next_sibling(s), ++sidx)
+            for (std::size_t sidx = 0; sidx < it->second->sequence_items.size(); ++sidx)
             {
                 std::vector<std::uint32_t> sig_bits;
                 bool inherits = false;
                 bool inherited_match = false;
                 SignalDef sig = parse_signal(
-                    s, where + ".signals[" + std::to_string(sidx) + "]",
+                    *it->second->sequence_items[sidx], where + ".signals[" + std::to_string(sidx) + "]",
                     indicators, profiles, msg_bits, sig_bits, inherits, inherited_match);
                 if (!seen_sigs.insert(sig.name).second)
                 {
@@ -955,8 +1064,7 @@ private:
         return msg;
     }
 
-    const YamlDocument& doc_;
-    const ryml::Tree& tree_;
+    const YamlNode& root_;
     std::string filename_;
 };
 
@@ -970,29 +1078,25 @@ ParseDocumentResult parse_codec_yaml_to_document(std::string_view yaml_text, std
     {
         return ParseDocumentResult{std::nullopt, fname + ": file is not UTF-8 text (UTF-16 BOM or NUL byte)"};
     }
+    const YamlContractResult contract =
+        config::detail::parse_yaml_contract(yaml_text, YamlContractOptions{YamlContractMode::Yaml});
+    if (!contract.ok())
+    {
+        return ParseDocumentResult{std::nullopt, format_contract_error(fname, contract.errors.front())};
+    }
+    if (contract.empty || !contract.root)
+    {
+        return ParseDocumentResult{std::nullopt, fname + ": expected a mapping with 'vehicle_sil_codec' and 'messages'"};
+    }
     try
     {
-        YamlDocument doc(yaml_text);
-        if (doc.empty())
-        {
-            return ParseDocumentResult{std::nullopt, fname + ": expected a mapping with 'messages'"};
-        }
-        if (doc.second_document() != ryml::NONE)
-        {
-            return ParseDocumentResult{std::nullopt, fname + ": multiple YAML documents are not supported"};
-        }
-        DefinitionDocument parsed = CodecYamlParser(doc, fname).parse();
+        DefinitionDocument parsed = CodecYamlParser(*contract.root, fname).parse();
         std::string validation_error;
         if (!can_codec::validate_document(parsed, validation_error))
         {
             return ParseDocumentResult{std::nullopt, fname + ": " + validation_error};
         }
         return ParseDocumentResult{std::move(parsed), {}};
-    }
-    catch (const YamlSyntaxError& e)
-    {
-        return ParseDocumentResult{std::nullopt,
-                                   fname + ":" + std::to_string(e.line()) + ": YAML syntax error: " + e.message()};
     }
     catch (const CodecYamlError& e)
     {

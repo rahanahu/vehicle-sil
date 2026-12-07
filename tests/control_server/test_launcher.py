@@ -86,7 +86,7 @@ def bridged_config(name: str) -> pathlib.Path:
 
 
 # As examples/ecu_main/scenarios/throttle_step.yaml: writes, a ramp, waits and comparisons.
-THROTTLE_STEP = """vehicle_sil_scenario: 1
+THROTTLE_STEP = """vehicle_sil_scenario: 2
 name: throttle step
 steps:
   - at_ms: 0
@@ -103,13 +103,13 @@ steps:
     within_ms: 100
 """
 # One that writes in every step of the engine for ten minutes of the simulation's time.
-RAMP = """vehicle_sil_scenario: 1
+RAMP = """vehicle_sil_scenario: 2
 name: ramp
 steps:
   - ramp: { Engine.engine.throttle: { from: 0, to: 50, over_ms: 600000 } }
 """
 # One that is not over for ten minutes of the simulation's time.
-LONG = """vehicle_sil_scenario: 1
+LONG = """vehicle_sil_scenario: 2
 name: long
 steps:
   - at_ms: 0
@@ -1075,7 +1075,7 @@ class LauncherTest(unittest.TestCase):
         cfg = config("handover_pause")
         cfg_play = SCRATCH / "handover_end_in_dir.yaml"
         cfg_play.write_text(
-            "vehicle_sil_scenario: 1\nname: handover\nend_ms: 500\nsteps:\n"
+            "vehicle_sil_scenario: 2\nname: handover\nend_ms: 500\nsteps:\n"
             "  - at_ms: 0\n    set: { Engine.engine.throttle: 45 }\n"
             "  - at_ms: 30\n    expect: { Engine.engine.throttle: 45 }\n"
         )
@@ -1137,7 +1137,7 @@ class LauncherTest(unittest.TestCase):
         cfg = config("handover_fail")
         play = SCRATCH / "handover_fail.scenario.yaml"
         play.write_text(
-            "vehicle_sil_scenario: 1\nname: fail_before_handover\nsteps:\n"
+            "vehicle_sil_scenario: 2\nname: fail_before_handover\nsteps:\n"
             "  - at_ms: 0\n    set: { Engine.engine.throttle: 10 }\n"
             "  - at_ms: 200\n    expect: { Engine.engine.throttle: 99 }\n"
         )

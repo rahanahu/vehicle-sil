@@ -547,8 +547,18 @@ void detail::write_param_scalar(vehicle_sil::json::JsonWriter& w, std::string_vi
     }
     else
     {
-        double number = 0;
+        std::uint64_t unsignedValue = 0;
         const char* end = text.data() + text.size();
+        const bool plainUint = !quoted && !text.empty() && text.front() != '-' && text.front() != '+' &&
+                               std::all_of(text.begin(), text.end(),
+                                           [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
+        if (const auto [uAt, uBad] = std::from_chars(text.data(), end, unsignedValue);
+            plainUint && uBad == std::errc{} && uAt == end)
+        {
+            w.unsigned_integer(key, unsignedValue);
+            return;
+        }
+        double number = 0;
         const bool plain = !quoted && !text.empty() &&
                            (std::isdigit(static_cast<unsigned char>(text.front())) != 0 || text.front() == '-') &&
                            std::all_of(text.begin(), text.end(), [](char c) {

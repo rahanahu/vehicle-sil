@@ -4,6 +4,8 @@
 // Core (or JSON) nodes.
 #include "config_reader.hpp"
 
+#include "vehicle_sil/config/detail/yaml_contract_config.hpp"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -16,11 +18,55 @@
 #include <utility>
 #include <vector>
 
-namespace vehicle_sil::config::reader {
+namespace vehicle_sil::config::detail {
 
-namespace {
+YamlContractMode resolve_contract_mode(std::string_view text, ConfigInputFormat format) noexcept
+{
+    if (format == ConfigInputFormat::Yaml)
+    {
+        return YamlContractMode::Yaml;
+    }
+    if (format == ConfigInputFormat::Json)
+    {
+        return YamlContractMode::Json;
+    }
+    if (text.substr(0, 3) == "\xEF\xBB\xBF")
+    {
+        text.remove_prefix(3);
+    }
+    const auto first = text.find_first_not_of(" \t\r\n");
+    return first != std::string_view::npos && text[first] == '{' ? YamlContractMode::Json : YamlContractMode::Yaml;
+}
 
-std::string canonical_real_text(const detail::YamlNode& node)
+bool is_fatal_contract_error(const YamlContractError& err) noexcept
+{
+    return err.code == "yaml-syntax" || err.code == "yaml-version" || err.code == "yaml-limit";
+}
+
+std::string shown_yaml_value(const YamlNode& node)
+{
+    switch (node.kind)
+    {
+    case YamlNodeKind::Null:
+        return node.raw.empty() ? "empty" : "'" + node.raw + "'";
+    case YamlNodeKind::Bool:
+        return "'" + (node.raw.empty() ? std::string(node.bool_value ? "true" : "false") : node.raw) + "'";
+    case YamlNodeKind::Int:
+        return "'" + (node.raw.empty() ? node.int_value.canonical_decimal : node.raw) + "'";
+    case YamlNodeKind::Real:
+        return "'" + node.raw + "'";
+    case YamlNodeKind::String:
+        return node.is_quoted() || node.is_block_scalar() ? "the text \"" + node.string_value + "\""
+                                                          : "'" + node.string_value + "'";
+    case YamlNodeKind::Sequence:
+        return "a list";
+    case YamlNodeKind::Mapping:
+        return "a mapping";
+    }
+    return "empty";
+}
+
+std::string canonical_real_text(const YamlNode& node)
 {
     // Keep exact raw decimal when already in standard decimal form (e.g. "0.5", "-2.5", "1e3");
     // normalize YAML-only spellings like ".5", "+1.5", "1." so downstream text consumers and
@@ -41,7 +87,273 @@ std::string canonical_real_text(const detail::YamlNode& node)
     return std::string(raw);
 }
 
-} // namespace
+bool param_value_from_yaml(const YamlNode& node, std::string name, ParamSource source, std::size_t line,
+                           bool forbid_param_refs, ParamValue& out, std::string& error_code,
+                           std::string& error_message, std::string_view label_prefix)
+{
+    const std::string prefix(label_prefix);
+    if (node.is_null() || node.is_sequence() || node.is_mapping())
+    {
+        error_code = "value";
+        error_message =
+            prefix + name + " must be one value (a number, true or false, or a text), not " + shown_yaml_value(node);
+        return false;
+    }
+    ParamValue param;
+    param.name = std::move(name);
+    param.source = source;
+    param.line = line;
+    switch (node.kind)
+    {
+    case YamlNodeKind::Bool:
+        param.kind = ParamValueKind::Bool;
+        param.bool_value = node.bool_value;
+        param.text = node.bool_value ? "true" : "false";
+        param.quoted = false;
+        break;
+    case YamlNodeKind::Int:
+        if (!node.int_value.fits_64bit())
+        {
+            error_code = "yaml-number-range";
+            error_message = prefix + param.name + " integer '" + node.int_value.canonical_decimal +
+                            "' is outside the 64-bit integer range";
+            return false;
+        }
+        param.kind = ParamValueKind::Int;
+        if (node.int_value.fits_int64())
+        {
+            param.int_value = *node.int_value.i64;
+            param.int_is_unsigned = false;
+        }
+        else
+        {
+            param.uint_value = *node.int_value.u64;
+            param.int_is_unsigned = true;
+        }
+        param.text = node.int_value.canonical_decimal;
+        param.quoted = false;
+        break;
+    case YamlNodeKind::Real:
+        param.kind = ParamValueKind::Real;
+        param.real_value = node.real_value;
+        param.text = canonical_real_text(node);
+        param.quoted = false;
+        break;
+    case YamlNodeKind::String:
+        param.kind = ParamValueKind::String;
+        param.text = node.string_value;
+        param.quoted = node.is_quoted() || node.is_block_scalar();
+        if (forbid_param_refs && param.text.find("${") != std::string::npos)
+        {
+            error_code = "value";
+            error_message = prefix + param.name + " is " + shown_yaml_value(node) +
+                            ", but a parameter's value cannot use another parameter (${...}): write the value out";
+            return false;
+        }
+        break;
+    case YamlNodeKind::Null:
+    case YamlNodeKind::Sequence:
+    case YamlNodeKind::Mapping:
+        return false;
+    }
+    out = std::move(param);
+    return true;
+}
+
+std::vector<CanFaultConfig> read_faults_from_yaml(
+    const YamlNode& node, const std::string& prefix,
+    const std::function<bool(const YamlNode&)>& has_contract_error,
+    const std::function<void(std::string, const YamlNode*, const YamlMapEntry*, std::size_t, std::string)>& emit_error)
+{
+    static const std::vector<std::string> kFaultKeys = {
+        "network", "participant", "controller", "direction", "from_ms", "until_ms"};
+    std::vector<CanFaultConfig> out;
+    if (!node.is_sequence())
+    {
+        emit_error("value", &node, nullptr, node.location.line,
+                   prefix + "faults must be a list of CAN fault rules ([{ network: CAN1, participant: Engine, "
+                            "direction: both, from_ms: 100, until_ms: 500 }]), not " +
+                       shown_yaml_value(node));
+        return out;
+    }
+    const auto read_non_empty_string = [&](const YamlNode& child, const std::string& at, const std::string& key,
+                                           std::string& value) -> bool {
+        if (has_contract_error && has_contract_error(child))
+        {
+            return false;
+        }
+        if (!child.is_string() || child.string_value.empty())
+        {
+            emit_error("value", &child, nullptr, child.location.line,
+                       at + ": " + key + " must be a non-empty string, not " + shown_yaml_value(child));
+            return false;
+        }
+        const std::string& text = child.string_value;
+        const auto control = std::find_if(text.begin(), text.end(), [](char c) {
+            return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
+        });
+        if (control != text.end() || !vehicle_sil::detail::is_utf8(text))
+        {
+            emit_error("value", &child, nullptr, child.location.line,
+                       at + ": " + key + " must be UTF-8 text on one line without control characters");
+            return false;
+        }
+        value = text;
+        return true;
+    };
+    for (std::size_t index = 0; index < node.sequence_items.size(); ++index)
+    {
+        const YamlNode& item = *node.sequence_items[index];
+        const std::string at = prefix + "faults[" + std::to_string(index) + "]";
+        if (!item.is_mapping())
+        {
+            emit_error("value", &item, nullptr, item.location.line,
+                       at + " must be a mapping with network, participant, direction, from_ms and until_ms, not " +
+                           shown_yaml_value(item));
+            continue;
+        }
+        CanFaultConfig entry;
+        entry.line = item.location.line;
+        bool ok = true;
+        bool hasNetwork = false;
+        bool hasParticipant = false;
+        bool hasDirection = false;
+        bool hasFrom = false;
+        bool hasUntil = false;
+        std::set<std::string> seen;
+        for (const YamlMapEntry& childEntry : item.mapping_entries)
+        {
+            const std::string& key = childEntry.key;
+            if (!seen.insert(key).second)
+            {
+                ok = false;
+                continue; // yaml-duplicate-key already emitted
+            }
+            const YamlNode& child = *childEntry.value;
+            if (key == "network")
+            {
+                hasNetwork = true;
+                ok = read_non_empty_string(child, at, key, entry.network) && ok;
+            }
+            else if (key == "participant")
+            {
+                hasParticipant = true;
+                ok = read_non_empty_string(child, at, key, entry.participant) && ok;
+            }
+            else if (key == "controller")
+            {
+                std::string controller;
+                if (read_non_empty_string(child, at, key, controller))
+                {
+                    entry.controller = std::move(controller);
+                }
+                else
+                {
+                    ok = false;
+                }
+            }
+            else if (key == "direction")
+            {
+                hasDirection = true;
+                if (has_contract_error && has_contract_error(child))
+                {
+                    ok = false;
+                    continue;
+                }
+                const std::optional<CanFaultDirection> dir =
+                    child.is_string() ? can_fault_direction_named(child.string_value) : std::nullopt;
+                if (dir)
+                {
+                    entry.direction = *dir;
+                }
+                else
+                {
+                    emit_error("value", &child, nullptr, child.location.line,
+                               at + ": direction must be tx, rx or both, not " + shown_yaml_value(child));
+                    ok = false;
+                }
+            }
+            else if (key == "from_ms" || key == "until_ms")
+            {
+                const bool isFrom = key == "from_ms";
+                if (isFrom)
+                {
+                    hasFrom = true;
+                }
+                else
+                {
+                    hasUntil = true;
+                }
+                if (has_contract_error && has_contract_error(child))
+                {
+                    ok = false;
+                    continue;
+                }
+                const std::int64_t min = isFrom ? 0 : 1;
+                const std::optional<std::int64_t> value = child.as_int64();
+                if (!value || *value < min || *value > kMaxMillis)
+                {
+                    emit_error("value", &child, nullptr, child.location.line,
+                               at + ": " + key + " must be an integer from " + std::to_string(min) + " to " +
+                                   std::to_string(kMaxMillis) + ", not " + shown_yaml_value(child));
+                    ok = false;
+                }
+                else if (isFrom)
+                {
+                    entry.from_ms = *value;
+                }
+                else
+                {
+                    entry.until_ms = *value;
+                }
+            }
+            else
+            {
+                const std::string guess = closest(key, kFaultKeys);
+                emit_error("unknown-key", nullptr, &childEntry, childEntry.key_location.line,
+                           at + ": unknown key '" + key + "': " +
+                               (guess.empty() ? "remove it, or use one of the keys here (" + join(kFaultKeys) + ")"
+                                              : "did you mean '" + guess + "'? (the keys here: " + join(kFaultKeys) + ")"));
+                ok = false;
+            }
+        }
+        if (!hasNetwork)
+        {
+            emit_error("missing-key", nullptr, nullptr, entry.line, at + " has no network: add network: <CAN network name>");
+            ok = false;
+        }
+        if (!hasParticipant)
+        {
+            emit_error("missing-key", nullptr, nullptr, entry.line,
+                       at + " has no participant: add participant: <participant name>");
+            ok = false;
+        }
+        if (!hasDirection)
+        {
+            emit_error("missing-key", nullptr, nullptr, entry.line, at + " has no direction: add direction: tx, rx or both");
+            ok = false;
+        }
+        if (!hasFrom)
+        {
+            emit_error("missing-key", nullptr, nullptr, entry.line, at + " has no from_ms: add from_ms: <start time in ms>");
+            ok = false;
+        }
+        if (!hasUntil)
+        {
+            emit_error("missing-key", nullptr, nullptr, entry.line, at + " has no until_ms: add until_ms: <end time in ms>");
+            ok = false;
+        }
+        if (ok)
+        {
+            out.push_back(std::move(entry));
+        }
+    }
+    return out;
+}
+
+} // namespace vehicle_sil::config::detail
+
+namespace vehicle_sil::config::reader {
 
 std::optional<std::int64_t> Reader::millis(const detail::YamlNode& node, const std::string& prefix,
                                            const std::string& key, const std::string& meaning,
@@ -236,7 +548,7 @@ std::vector<ParamValue> Reader::read_params(const detail::YamlNode& node, const 
         case detail::YamlNodeKind::Real:
             param.kind = ParamValueKind::Real;
             param.real_value = val.real_value;
-            param.text = canonical_real_text(val);
+            param.text = detail::canonical_real_text(val);
             param.quoted = false;
             break;
         case detail::YamlNodeKind::String:
@@ -263,183 +575,23 @@ std::vector<ParamValue> Reader::read_params(const detail::YamlNode& node, const 
 
 std::vector<CanFaultConfig> Reader::read_faults(const detail::YamlNode& node, const std::string& prefix)
 {
-    static const std::vector<std::string> kFaultKeys = {
-        "network", "participant", "controller", "direction", "from_ms", "until_ms"};
-    std::vector<CanFaultConfig> out;
-    if (!node.is_sequence())
-    {
-        error_at("value", node,
-                 prefix + "faults must be a list of CAN fault rules ([{ network: CAN1, participant: Engine, direction: "
-                          "both, from_ms: 100, until_ms: 500 }]), not " +
-                     shown_value(node));
-        return out;
-    }
-    const auto read_non_empty_string = [&](const detail::YamlNode& child, const std::string& at,
-                                           const std::string& key, std::string& value) -> bool {
-        if (has_contract_error_at(child))
-        {
-            return false;
-        }
-        if (!child.is_string() || child.string_value.empty())
-        {
-            error_at("value", child, at + ": " + key + " must be a non-empty string, not " + shown_value(child));
-            return false;
-        }
-        const std::string& text = child.string_value;
-        const auto control = std::find_if(text.begin(), text.end(), [](char c) {
-            return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
-        });
-        if (control != text.end() || !vehicle_sil::detail::is_utf8(text))
-        {
-            error_at("value", child,
-                     at + ": " + key + " must be UTF-8 text on one line without control characters");
-            return false;
-        }
-        value = text;
-        return true;
-    };
-    for (std::size_t index = 0; index < node.sequence_items.size(); ++index)
-    {
-        const detail::YamlNode& item = *node.sequence_items[index];
-        const std::string at = prefix + "faults[" + std::to_string(index) + "]";
-        if (!item.is_mapping())
-        {
-            error_at("value", item,
-                     at + " must be a mapping with network, participant, direction, from_ms and until_ms, not " +
-                         shown_value(item));
-            continue;
-        }
-        CanFaultConfig entry;
-        entry.line = item.location.line;
-        bool ok = true;
-        bool hasNetwork = false;
-        bool hasParticipant = false;
-        bool hasDirection = false;
-        bool hasFrom = false;
-        bool hasUntil = false;
-        std::set<std::string> seen;
-        for (const detail::YamlMapEntry& childEntry : item.mapping_entries)
-        {
-            const std::string& key = childEntry.key;
-            if (!seen.insert(key).second)
+    return detail::read_faults_from_yaml(
+        node, prefix, [this](const detail::YamlNode& n) { return has_contract_error_at(n); },
+        [this](std::string code, const detail::YamlNode* value_node, const detail::YamlMapEntry* key_entry,
+               std::size_t fallback_line, std::string message) {
+            if (value_node != nullptr)
             {
-                ok = false;
-                continue; // yaml-duplicate-key already emitted
+                error_at(std::move(code), *value_node, std::move(message));
             }
-            const detail::YamlNode& child = *childEntry.value;
-            if (key == "network")
+            else if (key_entry != nullptr)
             {
-                hasNetwork = true;
-                ok = read_non_empty_string(child, at, key, entry.network) && ok;
-            }
-            else if (key == "participant")
-            {
-                hasParticipant = true;
-                ok = read_non_empty_string(child, at, key, entry.participant) && ok;
-            }
-            else if (key == "controller")
-            {
-                std::string controller;
-                if (read_non_empty_string(child, at, key, controller))
-                {
-                    entry.controller = std::move(controller);
-                }
-                else
-                {
-                    ok = false;
-                }
-            }
-            else if (key == "direction")
-            {
-                hasDirection = true;
-                if (has_contract_error_at(child))
-                {
-                    ok = false;
-                    continue;
-                }
-                const std::optional<CanFaultDirection> dir =
-                    child.is_string() ? can_fault_direction_named(child.string_value) : std::nullopt;
-                if (dir)
-                {
-                    entry.direction = *dir;
-                }
-                else
-                {
-                    error_at("value", child, at + ": direction must be tx, rx or both, not " + shown_value(child));
-                    ok = false;
-                }
-            }
-            else if (key == "from_ms" || key == "until_ms")
-            {
-                const bool isFrom = key == "from_ms";
-                if (isFrom)
-                {
-                    hasFrom = true;
-                }
-                else
-                {
-                    hasUntil = true;
-                }
-                if (has_contract_error_at(child))
-                {
-                    ok = false;
-                    continue;
-                }
-                const std::int64_t min = isFrom ? 0 : 1;
-                const std::optional<std::int64_t> value = child.as_int64();
-                if (!value || *value < min || *value > kMaxMillis)
-                {
-                    error_at("value", child,
-                             at + ": " + key + " must be an integer from " + std::to_string(min) + " to " +
-                                 std::to_string(kMaxMillis) + ", not " + shown_value(child));
-                    ok = false;
-                }
-                else if (isFrom)
-                {
-                    entry.from_ms = *value;
-                }
-                else
-                {
-                    entry.until_ms = *value;
-                }
+                error_at(std::move(code), *key_entry, std::move(message));
             }
             else
             {
-                unknown_key(childEntry, at + ": ", kFaultKeys);
-                ok = false;
+                error(std::move(code), fallback_line, std::move(message));
             }
-        }
-        if (!hasNetwork)
-        {
-            error("missing-key", entry.line, at + " has no network: add network: <CAN network name>");
-            ok = false;
-        }
-        if (!hasParticipant)
-        {
-            error("missing-key", entry.line, at + " has no participant: add participant: <participant name>");
-            ok = false;
-        }
-        if (!hasDirection)
-        {
-            error("missing-key", entry.line, at + " has no direction: add direction: tx, rx or both");
-            ok = false;
-        }
-        if (!hasFrom)
-        {
-            error("missing-key", entry.line, at + " has no from_ms: add from_ms: <start time in ms>");
-            ok = false;
-        }
-        if (!hasUntil)
-        {
-            error("missing-key", entry.line, at + " has no until_ms: add until_ms: <end time in ms>");
-            ok = false;
-        }
-        if (ok)
-        {
-            out.push_back(std::move(entry));
-        }
-    }
-    return out;
+        });
 }
 
 } // namespace vehicle_sil::config::reader
