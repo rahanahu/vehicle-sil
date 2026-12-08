@@ -6,6 +6,7 @@
 #pragma once
 
 #include "vehicle_sil/config/check.hpp"
+#include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/connections.hpp"
 #include "vehicle_sil/launch/run.hpp"
 #include "vehicle_sil/launch/test.hpp"
@@ -52,6 +53,23 @@ struct ResultMeaning
         return 3;
     }
     return report.passed() ? 0 : 1;
+}
+
+[[nodiscard]] inline int exit_code_of(const Checked& report)
+{
+    if (report.usage)
+    {
+        return 4;
+    }
+    if (report.scenario_only)
+    {
+        if (!report.scenario_readable)
+        {
+            return 3;
+        }
+        return report.check_passed() ? 0 : 1;
+    }
+    return exit_code_of(static_cast<const config::CheckReport&>(report));
 }
 
 /// The one table of `connections`: 4 the command line was wrong, 3 the file could not be read, 1

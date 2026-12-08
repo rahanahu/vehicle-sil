@@ -8,6 +8,7 @@
 |---|---|
 | 何を、どの順に照合するか | [照合の順序](#照合の順序) |
 | 実行ファイルを起動せず設定ファイルだけ照合する | [ファイルだけを照合する（`--file-only`）](#ファイルだけを照合する--file-only) |
+| 設定ファイルなしでシナリオファイルだけを照合する | [シナリオファイルだけを照合する（`--scenario-only`）](#シナリオファイルだけを照合する--scenario-only) |
 | 実行ファイルを起動せずに照合する | [保存した説明](#保存した説明--write-descriptions--descriptions) |
 | 編集で、実行されるコマンドが変わるか | [実行されるコマンドを比べる](#実行されるコマンドを比べる--compare-commands) |
 | 指摘のコードの意味と直し方 | [指摘のコード](#指摘のコード) |
@@ -42,6 +43,12 @@
 ### ファイルだけを照合する（`--file-only`）
 
 `check --file-only` は順 1（設定テキスト、機種の差分、時間ロック、`--connect` の形式とネットワーク名の検証）だけを実行し、順 2〜4 とシナリオの読み込みを省略して ECU やブリッジの実行ファイルを一切起動しません。指摘はソートして返します。`--json` では `file_sha256`（生の構成ファイルバイト列に対する小文字 16 進 FIPS 180-4 SHA-256。読めない・未読時は `null`）と `hot_eligibility`（`vehicle_sil_launch serve` で実行可能か）を追加します。`--file-only` は `--text-from-stdin` と併用できず、`run`、`test`、`serve` では拒否されます（終了コード 4）。
+
+### シナリオファイルだけを照合する（`--scenario-only`）
+
+`check --scenario-only [--text-from-stdin] [--json] [--strict] [--case <name>] [--param <name>=<value>]... [--] <scenario-file>` は、`simulation.yaml`、ECU 実行ファイル、`vehicle_sil_can_bus_simulator` なしでシナリオファイル単体を照合します。YAML 1.2 Core 契約、形式バージョン（`vehicle_sil_scenario: 2` またはレガシー JSON `1`。`vehicle_sil_scenario_template` は `not-a-scenario` で拒否）、最上位キー、`samples`、`end_ms`、`faults` の文法と範囲、`only`、`params`、`cases`（`--case` 省略時は全ケースを宣言順に展開、指定時はそのケースのみを照合）、`<participant>.<variable>` の構文、ステップ・波形・条件・ディザーの文法、`<scenario-file>` と同ディレクトリ配下のテンプレート・CSV・コーデックの相対パス（シンボリックリンク封じ込め付き）、および `expect_can` の対象範囲と信号演算子文法（シナリオの `codecs:` がある場合は照合、ない場合は非拘束の文法検査）を検証します。ECU の `--describe` や `simulation.yaml` が必要な検査（変数の存在・範囲・書き込み可否、サンプリング周期警告、シミュレーションのネットワーク定義）は省略します。
+
+`--text-from-stdin` を付けると、一時ファイルを作らずに標準入力からシナリオ文を読み、`<scenario-file>` を論理パスおよび相対読み込みの基準ディレクトリとして使います（親ディレクトリがまだ存在しなくても動作します）。シミュレーション向けのオプション（`--file-only`、`--scenario`、`--request`、`--variant`、`--disable`、`--enable`、`--manual`、`--connect`、`--time-policy`、`--speed`、`--stop-at-ms`、`--after-scenario`、`--record*`、`--can-max-bytes`、`--allow-scenarios`、`--descriptions`、`--write-descriptions`、`--compare-commands`、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--describe-timeout-ms`）は終了コード 4（`usage`）で拒否します。終了コードは `check` と同じ `0`（成功）、`1`（失敗）、`3`（読めない）、`4`（引数のエラー）です。
 
 **順 1 の補足**
 
@@ -451,7 +458,8 @@ failed: 3 errors, 1 warning, 0 notes
 |---|---|
 | `vehicle_sil_check` | 形式のバージョン（今は 2） |
 | `vehicle_sil` | `vehicle_sil_launch` の vehicle-sil のバージョン |
-| `file` | 設定ファイル（引数に書いたとおり） |
+| `file` | 設定ファイル（`--scenario-only` ではシナリオファイル。引数に書いたとおり） |
+| `scenario_only` | `--scenario-only` のときだけ `true`（それ以外は省略） |
 | `result` | `"passed"`、`"failed"`、`"unreadable"`、`"usage"` |
 | `strict` | `--strict` を付けたか |
 | `errors`、`warnings`、`notes` | エラー、警告、注記の数 |
@@ -465,7 +473,7 @@ failed: 3 errors, 1 warning, 0 notes
 | `networks[]` | ネットワークの配列（設定ファイルの順） |
 | `findings[]` | 指摘の配列（人向けと同じ順） |
 | `file_sha256` | 生の設定ファイルバイト列の小文字 16 進 SHA-256（読めない・未読時は `null`） |
-| `hot_eligibility` | `vehicle_sil_launch serve` 向け適格性 `{ "eligible": bool, "reason": string\|null, "message": string\|null }`（`reason` は `"usage"`、`"config-unreadable"`、`"fixed-registry"`、`"manual-participants"`、`"trace-enabled"`、適格時は `null`） |
+| `hot_eligibility` | `vehicle_sil_launch serve` 向け適格性 `{ "eligible": bool, "reason": string\|null, "message": string\|null }`（`reason` は `"usage"`、`"config-unreadable"`、`"scenario-only"`、`"fixed-registry"`、`"manual-participants"`、`"trace-enabled"`、適格時は `null`） |
 
 - `--variant` がない、または名前が違うとき（`result` が `"usage"`）は、`variant` が `null` で、`variants` に選べる名前が出ます。このとき `participants` と `networks` は空、`scenario` は省かれ、`hot_eligibility.reason` は `"usage"` です。
 - `--scenario` で複数ケースを持つシナリオを指定し、`--case`（または要求ファイルの `case`）が未指定・不明なとき（`result` が `"usage"`、終了コード 4）は、`usage` を立てる前に構成の `hot_eligibility` を評価して保持し、`participants`、`networks`、`commands`、`time_lock`、`scenario`（`"case": null`、`cases`、`params`、`param_meta`、`missing_params`）をそのまま返すとともに、それまでに収集した構成およびシナリオの `findings`（エラー・警告・注記）を `usage` エラーとあわせて保持します（件数にも反映されます）。人向けテキスト出力は簡潔な表示のままです。

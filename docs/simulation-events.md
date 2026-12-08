@@ -786,7 +786,8 @@ A run with a scenario (`--scenario`) accepts the time commands from both. They d
     "faults",
     "can-ring-log",
     "can-monitor",
-    "can-log-cli"
+    "can-log-cli",
+    "check-scenario-only"
   ]
 }
 ```
@@ -872,6 +873,7 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `can-ring-log` | `--can-max-bytes` on `check` and `run`, `"can_max_bytes"` (`65536..4294967296`, default `67108864`) in request files and `serve` inline `intent`, byte-budgeted C++ CAN ring buffer, `.canlog` v1 sidecar files alongside `--timeline`, and Control Server CAN query RPCs |
 | `can-monitor` | Standalone passive CAN monitor (`vehicle_sil_launch monitor --registry <uri> --network <name>... [--json] [--stdin-commands] [--timeout-ms <ms>]`) and nullable `at_ms` in `can_batch` (see "[Passive external CAN monitoring (`vehicle_sil_launch monitor`)](simulation-run.md#passive-external-can-monitoring-vehicle_sil_launch-monitor)") |
 | `can-log-cli` | Offline `vehicle_sil_launch can-log <summary\|query\|buckets\|latest\|stats\|diff>` subcommand backed by C++ `CanLogFileReader` |
+| `check-scenario-only` | `check --scenario-only`: validates a scenario file standalone without `simulation.yaml` or executables, supporting `--text-from-stdin`, `--json`, `--strict`, `--case`, and `--param` (see [Checking a scenario file standalone (`--scenario-only`)](simulation-check.md#checking-a-scenario-file-standalone---scenario-only)) |
 | `control-server` | `run --control` (only in builds with the Control Server) |
 | `scenario-control` | `run --scenario` and `--control` can be used together (only in builds with the Control Server) |
 | `scenario-time` | Control Server clients can move time while a scenario runs (only in builds with the Control Server) |
@@ -916,6 +918,7 @@ Each name indicates that the following are present:
 | `can-ring-log` | `--can-max-bytes` / `"can_max_bytes"` (`65536..4294967296`, default `67108864`), `--record-can` on `run --control` without `--timeline`, sibling `.canlog` v1 files and top-level `can_log` metadata in `--timeline`, additive `can_status.max_bytes` and `can_batch.seqs`, and Control Server `GetCanSummary` / `QueryCanFrames` / `GetCanBuckets` / `GetCanLatest` RPCs |
 | `can-monitor` | `vehicle_sil_launch monitor` (`OperationMode::Autonomous` without `TimeSyncService`, passive RX-only CAN taps), Events v4 `can_status` / `can_batch` / `can_dropped` without `"run"`, nullable `at_ms` (`number \| null`) for untimed frames, and `monitor --stdin-commands` (`{"command":"stop"}` / EOF) |
 | `can-log-cli` | `vehicle_sil_launch can-log <summary\|query\|buckets\|latest\|stats\|diff> <file> [<file2>] [--json]` for high-throughput offline `.canlog` v1 analytics and diffing |
+| `check-scenario-only` | `vehicle_sil_launch check --scenario-only [--text-from-stdin] [--json] [--strict] [--case <name>] [--param <name>=<value>]... [--] <scenario-file>`, `scenario_only: true` and `hot_eligibility.reason: "scenario-only"` in `check --json`, and all-cases standalone validation without `simulation.yaml` |
 
 In a build with `scenario-control`, clients cannot write while a scenario runs: calls that write are rejected with `FAILED_PRECONDITION` (reason `scenario-running`). In a build with `scenario-time`, calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) are accepted during a scenario, as the same commands from stdin are, and do not change the result of the scenario; a build with `scenario-control` alone rejects them with the same reason (see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)).
 

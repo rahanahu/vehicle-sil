@@ -1121,6 +1121,7 @@ int check(const cli::Args& args)
         launch_cli::build_check_request(args, launch_cli::default_request_env(kControlServerEnabled));
     launch::CheckOptions options;
     options.file_only = parsed.file_only;
+    options.scenario_only = parsed.scenario_only;
     options.trace_enabled = vehicle_sil::trace::enabled();
     const launch::Checked report = launch::check_file(parsed.request, options);
     if (report.usage)

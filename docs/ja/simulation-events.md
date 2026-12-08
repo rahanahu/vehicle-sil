@@ -786,7 +786,8 @@ participant の `log` の終わりの側には、保証がありません。part
     "faults",
     "can-ring-log",
     "can-monitor",
-    "can-log-cli"
+    "can-log-cli",
+    "check-scenario-only"
   ]
 }
 ```
@@ -872,6 +873,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `can-ring-log` | `check` と `run` の `--can-max-bytes`、要求ファイル・`serve` インライン `intent` の `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）、バイト予算付き C++ CAN リングバッファ、`--timeline` に併記する `.canlog` v1 サイドカーファイル、および Control Server の CAN 照会 RPC |
 | `can-monitor` | スタンドアロンの受動 CAN モニター（`vehicle_sil_launch monitor --registry <uri> --network <name>... [--json] [--stdin-commands] [--timeout-ms <ms>]`）と `can_batch` の nullable `at_ms`（[simulation-run.md](simulation-run.md#外部レジストリの受動-can-監視vehicle_sil_launch-monitor) の「外部レジストリの受動 CAN 監視（`vehicle_sil_launch monitor`）」） |
 | `can-log-cli` | C++ `CanLogFileReader` によるオフライン `vehicle_sil_launch can-log <summary\|query\|buckets\|latest\|stats\|diff>` サブコマンド |
+| `check-scenario-only` | `check --scenario-only`: `simulation.yaml` や実行ファイルなしでシナリオファイル単体を照合する（`--text-from-stdin`、`--json`、`--strict`、`--case`、`--param` 対応。[シナリオファイルだけを照合する（`--scenario-only`）](simulation-check.md#シナリオファイルだけを照合する--scenario-only)） |
 | `control-server` | `run --control`（Control Server を持つビルドだけ） |
 | `scenario-control` | `run --scenario` と `--control` を一緒に使える（Control Server を持つビルドだけ） |
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かせる（Control Server を持つビルドだけ） |
@@ -916,6 +918,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `can-ring-log` | `--can-max-bytes` / `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）、`--timeline` なしでの `run --control --record-can`、`--timeline` と並ぶ `.canlog` v1 ファイルおよび最上位 `can_log` メタデータ、追加の `can_status.max_bytes` と `can_batch.seqs`、および Control Server の `GetCanSummary` / `QueryCanFrames` / `GetCanBuckets` / `GetCanLatest` RPC |
 | `can-monitor` | `vehicle_sil_launch monitor`（`TimeSyncService` なしの `OperationMode::Autonomous`、受動 RX 専用 CAN タップ）、`"run"` なしの Events v4 `can_status`・`can_batch`・`can_dropped`、時刻なしフレーム向けの nullable `at_ms`（`number \| null`）、および `monitor --stdin-commands`（`{"command":"stop"}` / EOF） |
 | `can-log-cli` | オフライン `.canlog` v1 の高速集計・比較を行う `vehicle_sil_launch can-log <summary\|query\|buckets\|latest\|stats\|diff> <file> [<file2>] [--json]` |
+| `check-scenario-only` | `vehicle_sil_launch check --scenario-only [--text-from-stdin] [--json] [--strict] [--case <name>] [--param <name>=<value>]... [--] <scenario-file>`、`check --json` の `scenario_only: true` および `hot_eligibility.reason: "scenario-only"`、`simulation.yaml` なしの全ケース単体照合 |
 
 `scenario-control` のあるビルドでは、シナリオの実行中、クライアントは書けません。書く呼び出しは、`FAILED_PRECONDITION`（理由 `scenario-running`）で拒否します。`scenario-time` のあるビルドでは、時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`）を、シナリオの実行中も、標準入力の同じコマンドと同じように受け付けます。シナリオの結果は変わりません。`scenario-control` だけのビルドは、これらも同じ理由で拒否します（[scenario.md](scenario.md) の「実行中に変数を見る」）。
 

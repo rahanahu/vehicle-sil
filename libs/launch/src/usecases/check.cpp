@@ -252,6 +252,7 @@ std::vector<DescribeSlot> run_describe_tasks(const std::vector<DescribeTask>& ta
 } // namespace detail
 
 int check_exit_code(const config::CheckReport& report) { return exit_code_of(report); }
+int check_exit_code(const Checked& report) { return exit_code_of(report); }
 
 namespace {
 
@@ -414,6 +415,12 @@ HotEligibility evaluate_hot_eligibility(const Checked& checked, bool trace_enabl
         out.message = first_error_message(checked.findings, "invalid prepare arguments");
         return out;
     }
+    if (checked.scenario_only)
+    {
+        out.reason = "scenario-only";
+        out.message = "standalone scenario check has no simulation configuration";
+        return out;
+    }
     if (!checked.config)
     {
         out.reason = "config-unreadable";
@@ -473,6 +480,70 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
                 evaluate_hot_eligibility(out, options.trace_enabled, /*refuse_fixed_registry=*/true);
         }
     };
+    if (options.scenario_only)
+    {
+        report.scenario_only = true;
+        std::string text;
+        if (const std::string problem =
+                host.config_from_stdin ? read_config_stdin(text) : read_scenario_file(path, text);
+            !problem.empty())
+        {
+            report.scenario_readable = false;
+            report.findings.push_back(config::Finding{config::Severity::Error, "file", problem, 0, "", ""});
+            finalize(report);
+            return report;
+        }
+        report.scenario_readable = true;
+        report.file_sha256 = detail::sha256_hex(text);
+
+        scenario::ScenarioContext context;
+        context.params = intent.params;
+        context.params_for_many = options.params_for_many;
+        context.scenario_file = host.config;
+        context.input_format = config::config_input_format_for_path(path);
+        context.read_file = files_beside(path);
+        context.read_template = files_beside(path, "the template file");
+        context.read_codec = files_beside(path, "the codec file");
+        context.case_name = intent.scenario_case;
+
+        scenario::ScenarioRead read = scenario::check_scenario_standalone(text, context);
+        scenario::ScenarioCheck check;
+        check.file = host.config;
+        check.name = std::move(read.name);
+        check.case_name = std::move(read.case_name);
+        check.cases = std::move(read.cases);
+        check.case_details = std::move(read.case_details);
+        check.steps = read.steps;
+        check.end_ms = read.end_ms;
+        check.scenario = std::move(read.scenario);
+        check.params = std::move(read.params);
+        check.param_meta = std::move(read.param_meta);
+        check.missing_params = std::move(read.missing_params);
+        check.only = std::move(read.only);
+        check.skipped = read.skipped;
+        check.unchecked_expects = read.unchecked_expects;
+        check.not_for_variant = read.not_for_variant;
+
+        if (!read.usage_errors.empty())
+        {
+            report.usage = true;
+            report.findings = std::move(read.usage_errors);
+            report.scenario = std::move(check);
+            finalize(report);
+            return report;
+        }
+        for (config::Finding& finding : read.findings)
+        {
+            if (finding.file.empty())
+            {
+                finding.file = check.file;
+            }
+            report.findings.push_back(std::move(finding));
+        }
+        report.scenario = std::move(check);
+        finalize(report);
+        return report;
+    }
     // Known without the file.
     if (auto invalid = validate_timing(request); !invalid.empty())
     {

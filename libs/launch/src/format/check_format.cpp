@@ -433,30 +433,82 @@ const char* detail::severity_text(config::Severity severity) { return severity_n
 
 namespace {
 
-std::string text_of(const config::CheckReport& report, const scenario::ScenarioCheck* scenario)
+std::string scenario_text_block(const scenario::ScenarioCheck& scenario)
 {
-    std::string out = detail::check_text_body(report, scenario);
-    const std::string counts = count_text(report.errors(), "error", "errors") + ", " +
-                               count_text(report.warnings(), "warning", "warnings") + ", " +
-                               count_text(report.notes(), "note", "notes");
-    if (report.usage || !report.config)
+    std::string out;
+    std::string meta;
+    if (!scenario.name.empty())
     {
-        out += "cannot read " + report.file + ": " + counts + "\n";
+        meta = scenario.name;
     }
-    else if (report.passed())
+    if (!scenario.case_name.empty())
+    {
+        meta += (meta.empty() ? "" : ", ") + std::string("case ") + scenario.case_name;
+    }
+    out += "scenario " + scenario.file + (meta.empty() ? "" : " (" + meta + ")") +
+           ": " + count_text(scenario.steps, "step", "steps") +
+           scenario_counts_text(scenario) + "\n";
+    if (scenario.case_name.empty() && !scenario.cases.empty())
+    {
+        out += "cases: " + config::detail::join(scenario.cases) + "\n";
+    }
+    if (!scenario.params.empty())
+    {
+        std::string params;
+        for (const config::ParamValue& param : scenario.params)
+        {
+            params += (params.empty() ? "" : ", ") + param.name + " = " + param.text + " (" + config::param_source_text(param.source) + ")";
+        }
+        out += "parameters: " + params + "\n";
+    }
+    out += "\n";
+    if (scenario.scenario && scenario.scenario->has_dither)
+    {
+        // Only for a scenario with a dither: another one's output is as it was.
+        out += detail::scenario_lines_text(scenario.scenario->lines) + "\n";
+    }
+    return out;
+}
+
+std::string text_of(const Checked& checked)
+{
+    const scenario::ScenarioCheck* const scenario = detail::scenario_of(checked);
+    std::string out;
+    if (checked.scenario_only)
+    {
+        if (!checked.usage && checked.scenario_readable && scenario != nullptr)
+        {
+            out += scenario_text_block(*scenario);
+        }
+        out += detail::findings_text(checked.file, checked.findings);
+    }
+    else
+    {
+        out = detail::check_text_body(checked, scenario);
+    }
+    const std::string counts = count_text(checked.errors(), "error", "errors") + ", " +
+                               count_text(checked.warnings(), "warning", "warnings") + ", " +
+                               count_text(checked.notes(), "note", "notes");
+    const bool readable = checked.scenario_only ? checked.scenario_readable : checked.config.has_value();
+    const bool passed = checked.check_passed();
+    if (checked.usage || !readable)
+    {
+        out += "cannot read " + checked.file + ": " + counts + "\n";
+    }
+    else if (passed)
     {
         out += "passed: " + counts + "\n";
     }
     else
     {
-        out += std::string("failed: ") + counts + (report.errors() == 0 ? " (--strict)" : "") + "\n";
+        out += std::string("failed: ") + counts + (checked.errors() == 0 ? " (--strict)" : "") + "\n";
     }
     return out;
 }
 
 } // namespace
 
-std::string format_text(const Checked& checked) { return text_of(checked, detail::scenario_of(checked)); }
+std::string format_text(const Checked& checked) { return text_of(checked); }
 
 void detail::write_finding_members(vehicle_sil::json::JsonWriter& w, const std::string& file, const config::Finding& finding)
 {
@@ -692,10 +744,16 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
     w.integer("vehicle_sil_check", kCheckFormat);
     w.string("vehicle_sil", version());
     optional_text("file", report.file);
-    w.string("result", report.usage     ? "usage"
-                       : !report.config ? "unreadable"
-                       : report.passed() ? "passed"
-                                         : "failed");
+    const bool readable = checked.scenario_only ? checked.scenario_readable : report.config.has_value();
+    const bool passed = checked.check_passed();
+    w.string("result", report.usage ? "usage"
+                       : !readable  ? "unreadable"
+                       : passed     ? "passed"
+                                    : "failed");
+    if (checked.scenario_only)
+    {
+        w.boolean("scenario_only", true);
+    }
     w.boolean("strict", report.strict);
     w.integer("errors", static_cast<std::int64_t>(report.errors()));
     w.integer("warnings", static_cast<std::int64_t>(report.warnings()));

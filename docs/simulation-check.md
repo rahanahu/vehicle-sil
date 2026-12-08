@@ -8,6 +8,7 @@ This is the reference for `vehicle_sil_launch check <file>`: the order in which 
 |---|---|
 | What is checked, and in which order | [Check order](#check-order) |
 | Checking only the configuration file without running executables | [Checking the file only (`--file-only`)](#checking-the-file-only---file-only) |
+| Checking a scenario file without a configuration file | [Checking a scenario file standalone (`--scenario-only`)](#checking-a-scenario-file-standalone---scenario-only) |
 | Checking without starting the executables | [Saved descriptions](#saved-descriptions---write-descriptions---descriptions) |
 | Whether an edit changes the commands that run | [Comparing the commands that run](#comparing-the-commands-that-run---compare-commands) |
 | What each finding code means and how to fix it | [Finding codes](#finding-codes) |
@@ -42,6 +43,12 @@ With `--connect`, after stage 3 the check also looks for the bridge of each conn
 ### Checking the file only (`--file-only`)
 
 `check --file-only` runs only stage 1 (reading and validating the configuration text, variant overrides, time lock, and `--connect` syntax/network names), skipping stages 2–4 and scenario reading, and starting no ECU or bridge executable. Findings are sorted before returning. With `--json`, it adds `file_sha256` (lowercase hexadecimal FIPS 180-4 SHA-256 of the raw configuration file bytes, or `null` when unreadable/not read) and `hot_eligibility` (whether the configuration can run in `vehicle_sil_launch serve`). `--file-only` cannot be combined with `--text-from-stdin`, and is refused by `run`, `test`, and `serve` (exit code 4).
+
+### Checking a scenario file standalone (`--scenario-only`)
+
+`check --scenario-only [--text-from-stdin] [--json] [--strict] [--case <name>] [--param <name>=<value>]... [--] <scenario-file>` validates a scenario file on its own without `simulation.yaml`, ECU executables, or `vehicle_sil_can_bus_simulator`. It checks the YAML 1.2 Core contract, format version (`vehicle_sil_scenario: 2` or legacy JSON `1`; `vehicle_sil_scenario_template` is rejected with `not-a-scenario`), top-level keys, `samples`, `end_ms`, `faults` grammar and bounds, `only`, `params`, `cases` (expanding every case in declaration order when `--case` is omitted, or only the named case when `--case` is given), `<participant>.<variable>` syntax, step/wave/condition/dither grammars, relative template/CSV/codec paths beside `<scenario-file>` (with symlink confinement), and `expect_can` target bounds and signal operator grammar (against scenario-declared `codecs:` when present, or unbound otherwise). Checks that require ECU `--describe` output or `simulation.yaml` (variable existence, ranges, writability, sampling-rate warnings, and simulation networks) are skipped.
+
+With `--text-from-stdin`, the scenario text is read from stdin without creating temporary files, while `<scenario-file>` provides the logical file path and directory for relative includes (even if its parent directories do not yet exist). Simulation-only options (`--file-only`, `--scenario`, `--request`, `--variant`, `--disable`, `--enable`, `--manual`, `--connect`, `--time-policy`, `--speed`, `--stop-at-ms`, `--after-scenario`, `--record*`, `--can-max-bytes`, `--allow-scenarios`, `--descriptions`, `--write-descriptions`, `--compare-commands`, `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, `--describe-timeout-ms`) are rejected with exit code 4 (`usage`). Exit codes match `check`: `0` (passed), `1` (failed), `3` (unreadable), and `4` (usage).
 
 **Notes on stage 1**
 
@@ -451,7 +458,8 @@ Top-level keys:
 |---|---|
 | `vehicle_sil_check` | Format version (currently 2) |
 | `vehicle_sil` | The vehicle-sil version of `vehicle_sil_launch` |
-| `file` | The configuration file (as given in the argument) |
+| `file` | The configuration file (or scenario file with `--scenario-only`, as given in the argument) |
+| `scenario_only` | `true` when invoked with `--scenario-only`; omitted otherwise |
 | `result` | `"passed"`, `"failed"`, `"unreadable"`, `"usage"` |
 | `strict` | Whether `--strict` was given |
 | `errors`, `warnings`, `notes` | The numbers of errors, warnings and notes |
@@ -465,7 +473,7 @@ Top-level keys:
 | `networks[]` | Array of networks (in the order of the configuration file) |
 | `findings[]` | Array of findings (in the same order as the human-readable output) |
 | `file_sha256` | Lowercase hex SHA-256 of the raw configuration file bytes (`null` if unreadable or not read) |
-| `hot_eligibility` | Object `{ "eligible": bool, "reason": string\|null, "message": string\|null }` for `vehicle_sil_launch serve` (`reason` is `"usage"`, `"config-unreadable"`, `"fixed-registry"`, `"manual-participants"`, `"trace-enabled"`, or `null` when eligible) |
+| `hot_eligibility` | Object `{ "eligible": bool, "reason": string\|null, "message": string\|null }` for `vehicle_sil_launch serve` (`reason` is `"usage"`, `"config-unreadable"`, `"scenario-only"`, `"fixed-registry"`, `"manual-participants"`, `"trace-enabled"`, or `null` when eligible) |
 
 - If `--variant` is missing or names no variant (`result` is `"usage"`), `variant` is `null`, `variants` gives the names you can choose from, `participants` and `networks` are empty, `scenario` is omitted, and `hot_eligibility.reason` is `"usage"`.
 - If `--scenario` names a multi-case scenario and `--case` (or `case` in a request file) is missing or names no case (`result` is `"usage"`, exit code 4), `check --json` evaluates `hot_eligibility` for the configuration before setting `usage`, keeps `participants`, `networks`, `commands`, `time_lock`, and `scenario` (`"case": null`, `cases`, `params`, `param_meta`, `missing_params`), and preserves previously collected configuration and scenario `findings` (errors, warnings, and notes) alongside the `usage` error (counts reflect all findings). Human-readable output stays concise.
