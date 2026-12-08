@@ -1,9 +1,10 @@
 # Challenger dispatch
 
 Fill this brief with concrete facts for the assigned attack surface. Omit unused
-fields; when dispatching in `/swarm` (`swarm{action:"add"}`), prepend the full
-instructions from `.github/agents/challenger.agent.md` so the fresh worker receives
-the complete Challenger profile.
+fields; when dispatching in `/swarm` (`swarm{action:"add"}`), start the brief with
+`First read .github/agents/challenger.agent.md and follow it.` instead of pasting
+`challenger.agent.md` inline onto the shared board (prepend the full text only in
+hosts without repository file access).
 
 - **Subject:** repository/worktree path, exact commit (`git rev-parse HEAD`) and
   base revision (or saved diff/fingerprint for uncommitted work), and existing
@@ -24,8 +25,10 @@ the complete Challenger profile.
   chosen internal mechanism as the expected answer, and leave specific probe inputs,
   schedules, and higher-impact angles within scope open to the Challenger.
 - **Reviewer-owned checks & exclusions:** test suites (`verify-gui.py`,
-  `verify-web.py`, `verify.py` targets) or surfaces owned by the primary reviewer
-  or a parallel Challenger so work and ports/builds do not collide.
+  `verify-web.py`, `verify.py` targets), surfaces owned by the primary reviewer or
+  a parallel Challenger, and (on a fresh fix-recheck Challenger) already-passed
+  Round-1 probes on untouched paths so work and ports/builds do not collide or
+  repeat cold-start sweeps.
 - **Isolation & resource hygiene:** target worktree and shared build dirs are
   strictly read-only; stage all probe scripts, bundles, mutants, and redirected
   tool caches (`pytest -o cache_dir=...`) inside `mktemp -d "${TMPDIR:-/tmp}/challenger_probe.XXXXXX"`
