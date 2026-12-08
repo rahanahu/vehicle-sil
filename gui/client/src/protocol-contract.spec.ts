@@ -884,7 +884,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         continue;
       }
       if (key.startsWith('GET api/timeline/')) {
-        expect((example.response as Record<string, unknown>)['vehicle_sil_timeline']).toBe(2);
+        expect((example.response as Record<string, unknown>)['vehicle_sil_timeline']).toBe(3);
         continue;
       }
       const read = HTTP_READERS[key];

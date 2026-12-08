@@ -395,16 +395,10 @@ function endMsOf(
   }
   let end = 0;
   for (const s of seriesMap.values()) {
-    if (s.appliedLen > 0) {
-      const lastPt = s.times[s.appliedLen - 1];
+    if (s.times.length > 0) {
+      const lastPt = s.times[s.times.length - 1];
       if (lastPt > end) end = lastPt;
     }
-    if (s.lastMs !== null && s.lastMs > end) end = s.lastMs;
-  }
-  for (const st of (doc.steps || []) as RawStep[]) {
-    if (isNum(st.start_ms) && st.start_ms > end) end = st.start_ms;
-    if (isNum(st.at_ms) && st.at_ms > end) end = st.at_ms;
-    if (isNum(st.end_ms) && st.end_ms > end) end = st.end_ms;
   }
   for (const ev of events) {
     if (ev.atMs > end) end = ev.atMs;

@@ -310,3 +310,70 @@ test('diffTimelines supports atol/rtol, sampled last_ms horizon, dropped gaps, e
   assert.equal(ioDiff.events.totalAfter, 1);
   assert.equal(ioDiff.can.totalAfter, 1);
 });
+
+test('diffTimelines matches Python Timeline.end_ms when recorded_to_ms is null (last_ms, unapplied writes, steps)', () => {
+  // 1. Differing last_ms on sampled series with recorded_to_ms: null does not shift end_ms.
+  const nullRecA = minimalTimeline({
+    recorded_to_ms: null,
+    variables: [{ name: 'E.x', type: 'real', recorded: true, written: false, watched: false }],
+    series: [{ variable: 'E.x', source: 'sampled', last_ms: 100, points: [[0, 100]] }],
+  });
+  const nullRecB = cloneJson(nullRecA);
+  nullRecB.series[0].last_ms = 200;
+  const lastMsDiff = diffTimelines(nullRecA, nullRecB);
+  assert.equal(lastMsDiff.identical, true);
+  assert.equal(lastMsDiff.commonEndMs, 0);
+  assert.equal(lastMsDiff.endTimeDiffMs, 0);
+
+  // 2. Unapplied writes beyond not_applied_from still contribute s.times[last] to end_ms (matching Python s.times[-1]).
+  const unappliedA = minimalTimeline({
+    recorded_to_ms: null,
+    variables: [{ name: 'E.cmd', type: 'integer', written: true, watched: false }],
+    series: [
+      {
+        variable: 'E.cmd',
+        source: 'written',
+        not_applied_from: 1,
+        points: [
+          [0, 1],
+          [50, 2],
+        ],
+      },
+    ],
+  });
+  const unappliedB = cloneJson(unappliedA);
+  unappliedB.series[0].points = [
+    [0, 1],
+    [80, 2],
+  ];
+  const unappliedDiff = diffTimelines(unappliedA, unappliedB);
+  assert.equal(unappliedDiff.identical, false);
+  assert.equal(unappliedDiff.commonEndMs, 50);
+  assert.equal(unappliedDiff.endTimeDiffMs, 30);
+
+  // 3. Steps timestamps do not affect end_ms when recorded_to_ms is null, while events/can_frames do.
+  const stepOnlyA = minimalTimeline({
+    recorded_to_ms: null,
+    steps: [{ index: 1, kind: 'set', status: 'passed', start_ms: 0, at_ms: 0, end_ms: 90 }],
+  });
+  const stepOnlyB = minimalTimeline({
+    recorded_to_ms: null,
+    steps: [{ index: 1, kind: 'set', status: 'passed', start_ms: 0, at_ms: 0, end_ms: 120 }],
+  });
+  const stepDiff = diffTimelines(stepOnlyA, stepOnlyB);
+  assert.equal(stepDiff.identical, true);
+  assert.equal(stepDiff.commonEndMs, 0);
+  assert.equal(stepDiff.endTimeDiffMs, 0);
+
+  const evA = minimalTimeline({
+    recorded_to_ms: null,
+    events: [{ at_ms: 40, participant: 'E', level: 'info', text: 'ok' }],
+  });
+  const evB = minimalTimeline({
+    recorded_to_ms: null,
+    events: [{ at_ms: 40, participant: 'E', level: 'info', text: 'ok' }],
+  });
+  const evDiff = diffTimelines(evA, evB);
+  assert.equal(evDiff.identical, true);
+  assert.equal(evDiff.commonEndMs, 40);
+});
