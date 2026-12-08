@@ -152,7 +152,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_j1939_codec.cpp
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_j1939_codec_profiles.cpp
            COMMAND_EXPAND_LISTS)
-  set_tests_properties(j1939_codec.compiles_with_gcc_undefined_behavior_sanitizer PROPERTIES LABELS "unit;j1939" TIMEOUT 120)
+  _vehicle_sil_scaled_ctest_timeout(_j1939_ubsan_compile_timeout 120)
+  set_tests_properties(j1939_codec.compiles_with_gcc_undefined_behavior_sanitizer PROPERTIES LABELS "unit;j1939" TIMEOUT ${_j1939_ubsan_compile_timeout})
 endif()
 # The check itself: a header that includes the engine (with angle brackets) fails.
 add_test(NAME j1939_codec.independent_check_rejects_the_engine

@@ -22,6 +22,7 @@ add_test(
           # The consumer does not use vehicle-sil's .venv; it gets the Python found here.
           -DPYTHON=${VEHICLE_SIL_J1939_CODEGEN_PYTHON}
           -P ${CMAKE_CURRENT_SOURCE_DIR}/run_consumer.cmake)
+# check-repo-rules: allow-raw-timeout (2h hard cap; scaling would exceed CI job limit)
 set_tests_properties(fetchcontent.consumer PROPERTIES LABELS fetchcontent TIMEOUT 7200)
 
 # The ECU project template as a user has it: copied to a directory of its own, vehicle-sil fetched
@@ -40,5 +41,6 @@ if(TARGET vehicle_sil_launch)
             "-DC_FLAGS_DEBUG=${CMAKE_C_FLAGS_DEBUG}"
             "-DCXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG}"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/run_template.cmake)
+  # check-repo-rules: allow-raw-timeout (2h hard cap; scaling would exceed CI job limit)
   set_tests_properties(fetchcontent.template PROPERTIES LABELS fetchcontent TIMEOUT 7200)
 endif()

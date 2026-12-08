@@ -7,7 +7,8 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
                    -DEXAMPLE=${PROJECT_SOURCE_DIR}/examples/ecu_main/simulation.two-pcs.yaml
                    -DEXAMPLE_DIR=$<TARGET_FILE_DIR:vehicle_sil_engine_ecu>/..
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/docs.cmake)
-  set_tests_properties(multi_host.docs PROPERTIES LABELS "integration;launch" TIMEOUT 120)
+  _vehicle_sil_scaled_ctest_timeout(_multi_host_docs_timeout 120)
+  set_tests_properties(multi_host.docs PROPERTIES LABELS "integration;launch" TIMEOUT ${_multi_host_docs_timeout})
 endif()
 
 # A simulation over two computers, made as two Linux network namespaces in a user namespace: the
