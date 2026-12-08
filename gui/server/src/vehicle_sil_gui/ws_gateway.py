@@ -103,19 +103,23 @@ class WsGateway:
             return
         run_id = variables.run_id
         for watch, client in list(self._watching.items()):
-            if watch.cancelled or client not in self.hub.clients:
-                continue
-            if client.items and (client.items[0] is RESYNC or client.items[-1] is CLOSE):
-                continue
-            knows_run = (
-                client.variables_of == run_id
-                or any(isinstance(it, Outgoing) and it.variables_of == run_id for it in client.items)
-            )
-            if not knows_run:
-                continue
-            if variables.stamp(watch) != watch.sent:
-                client.drop_deferred(watch)
-                client.put(Outgoing(variables.values_message(watch)))
+            try:
+                if watch.cancelled or client not in self.hub.clients:
+                    continue
+                if client.items and (client.items[0] is RESYNC or client.items[-1] is CLOSE):
+                    continue
+                knows_run = (
+                    client.variables_of == run_id
+                    or any(isinstance(it, Outgoing) and it.variables_of == run_id for it in client.items)
+                )
+                if not knows_run:
+                    continue
+                if variables.stamp(watch) != watch.sent:
+                    msg = Outgoing(variables.values_message(watch))
+                    client.drop_deferred(watch)
+                    client.put(msg)
+            except Exception:
+                log.exception("flushing final watched variable values for watch %s", getattr(watch, "id", "?"))
 
     def wake_can(self) -> None:
         """Wakes the opt-in CAN watch scheduler when new frames, drops, or status arrive."""

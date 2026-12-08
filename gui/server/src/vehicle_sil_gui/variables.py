@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
                      TimeInfo)
@@ -188,6 +189,7 @@ class Variables:
         self._write_slots = asyncio.Semaphore(self.limits.writes_waiting)
         self._closing = False
         self._closed = False
+        self._finalized = False
         self._last_read_ended = False
         self._lost_at_end = False
         self._end_flushed = False
@@ -560,13 +562,15 @@ class Variables:
     def _can_promote_for_final_read(self) -> bool:
         return self.state == CONNECTING and not self.was_ready and self._lost is None
 
-    async def _ensure_final_read(self) -> None:
+    async def _ensure_final_read(self, budget_s: float | None = None) -> None:
         """Reads any not-yet-synced peer schemas and the final committed snapshot before closing."""
         try:
             source = self.source
             if self._closed or source is None or self._last_read_ended:
                 return
             flush_timeout = min(self.limits.read_timeout_s, 1.0)
+            if budget_s is not None:
+                flush_timeout = min(flush_timeout, max(0.01, budget_s))
             need_peers = not self.peers or (self._expected_peers > 0 and len(self.peers) < self._expected_peers)
             if self._can_promote_for_final_read():
                 self._cancel_ready_timer()
@@ -770,72 +774,82 @@ class Variables:
     # ------------------------------------------------------------ the end of the run
 
     @staticmethod
-    async def _drain_cancelled(tasks: list[asyncio.Task]) -> None:
-        if not tasks:
+    def _consume_task_exception(task: asyncio.Task) -> None:
+        if task.cancelled():
             return
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for res in results:
-            if isinstance(res, asyncio.CancelledError):
+        exc = task.exception()
+        if isinstance(exc, Exception):
+            log.exception("background variables task failed during close", exc_info=exc)
+
+    @classmethod
+    async def _await_bounded(
+        cls,
+        coro_or_task: Any,
+        timeout_s: float,
+        *,
+        cancelled_tasks: list[asyncio.Task] | None = None,
+    ) -> bool:
+        task = coro_or_task if isinstance(coro_or_task, asyncio.Task) else asyncio.create_task(coro_or_task)
+        try:
+            done, _ = await asyncio.wait((task,), timeout=max(0.0, timeout_s))
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(cls._consume_task_exception)
+            raise
+        if not done:
+            task.cancel()
+            if cancelled_tasks is not None:
+                cancelled_tasks.append(task)
+            else:
+                task.add_done_callback(cls._consume_task_exception)
+            return False
+        if task.cancelled():
+            return True
+        exc = task.exception()
+        if exc is not None:
+            raise exc
+        return True
+
+    @classmethod
+    async def _drain_cancelled(cls, tasks: list[asyncio.Task], timeout_s: float) -> None:
+        live: list[asyncio.Task] = []
+        for task in tasks:
+            if task.done():
+                cls._consume_task_exception(task)
+            else:
+                live.append(task)
+        if not live:
+            return
+        try:
+            done, pending = await asyncio.wait(live, timeout=max(0.0, timeout_s))
+        except asyncio.CancelledError:
+            for task in live:
+                if not task.done():
+                    task.add_done_callback(cls._consume_task_exception)
+            raise
+        for task in done:
+            if task.cancelled():
                 continue
-            if isinstance(res, Exception):
-                log.exception("background variables task failed during close", exc_info=res)
-            elif isinstance(res, BaseException):
-                raise res
+            exc = task.exception()
+            if isinstance(exc, Exception):
+                log.exception("background variables task failed during close", exc_info=exc)
+            elif exc is not None:
+                raise exc
+        if pending:
+            log.warning("%d cancelled variables task(s) did not exit within %.2fs", len(pending), max(0.0, timeout_s))
+            for task in pending:
+                task.add_done_callback(cls._consume_task_exception)
 
-    async def close(self) -> None:
-        """The run is over: the source is closed, the operations still open get their end, the last state is
-        told. The last values stay (a watch still gets them once)."""
-        if self._closed or self._closing:
+    def _finalize_close(self, *, want_final_read: bool) -> None:
+        if self._finalized:
             return
-        self._closing = True
-        current = asyncio.current_task()
-        reconciling, self._reconciling = self._reconciling, None
-        cancelled_tasks: list[asyncio.Task] = []
-        if reconciling is not None and reconciling is not current:
-            reconciling.cancel()
-            cancelled_tasks.append(reconciling)
-        self._cancel_ready_timer()
-
-        last_read, self._last_read = self._last_read, None
-        want_final_read = (
-            last_read is not None
-            or (self.time is not None and self.time.ended)
-            or self._ending()
-        )
-        flush_budget = min(max(self.limits.read_timeout_s, 0.05), 1.0)
-        if last_read is not None and last_read is not current:
-            try:
-                await asyncio.wait_for(asyncio.shield(last_read), timeout=flush_budget)
-            except TimeoutError:
-                last_read.cancel()
-                cancelled_tasks.append(last_read)
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                log.exception("final variables read failed during close")
-        if (
-            want_final_read
-            and not self._last_read_ended
-            and self.source is not None
-            and (self.state == READY or self._can_promote_for_final_read())
-        ):
-            final_task = asyncio.create_task(self._ensure_final_read())
-            try:
-                await asyncio.wait_for(asyncio.shield(final_task), timeout=flush_budget)
-            except TimeoutError:
-                final_task.cancel()
-                cancelled_tasks.append(final_task)
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                log.exception("final variables snapshot drain failed during close")
-
-        if want_final_read and self.state == READY:
+        self._finalized = True
+        if want_final_read and not self._closed and self.state == READY:
             if self._schema_timer is not None:
                 self._tell_schema()
             elif self._availability_timer is not None:
                 self._tell_availability()
-
         self._closed = True
         self._lost_at_end = False
         if self._schema_timer is not None:
@@ -844,12 +858,6 @@ class Variables:
         if self._availability_timer is not None:
             self._availability_timer.cancel()
             self._availability_timer = None
-        if self.source is not None:
-            try:
-                await self.source.close()
-            except Exception:
-                log.exception("closing the source of the variables")
-        await self._drain_cancelled(cancelled_tasks)
         open_ones = [e for e in self.operations.values() if not e["done"]]
         for entry in open_ones:
             closed = close_open_operation(entry)
@@ -882,6 +890,102 @@ class Variables:
         after = self.summary()
         if open_ones or self._availability_changed or after != before:
             self._tell_schema()  # with the availability not told yet
+
+    async def close(self) -> None:
+        """The run is over: the source is closed, the operations still open get their end, the last state is
+        told. The last values stay (a watch still gets them once)."""
+        if self._closed or self._closing:
+            return
+        self._closing = True
+        current = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        flush_budget = min(max(self.limits.read_timeout_s, 0.05), 1.0)
+        deadline = loop.time() + flush_budget
+
+        reconciling, self._reconciling = self._reconciling, None
+        cancelled_tasks: list[asyncio.Task] = []
+        if reconciling is not None and reconciling is not current and not reconciling.done():
+            reconciling.cancel()
+            cancelled_tasks.append(reconciling)
+        self._cancel_ready_timer()
+
+        last_read, self._last_read = self._last_read, None
+        want_final_read = (
+            last_read is not None
+            or (self.time is not None and self.time.ended)
+            or self._ending()
+        )
+        source_close_started = False
+        try:
+            if last_read is not None and last_read is not current:
+                try:
+                    await self._await_bounded(
+                        last_read,
+                        deadline - loop.time(),
+                        cancelled_tasks=cancelled_tasks,
+                    )
+                except asyncio.CancelledError:
+                    if current is not None and current.cancelling() > 0:
+                        raise
+                except Exception:
+                    log.exception("final variables read failed during close")
+            elif (
+                last_read is None
+                and want_final_read
+                and not self._last_read_ended
+                and self.source is not None
+                and (self.state == READY or self._can_promote_for_final_read())
+            ):
+                remaining = max(0.0, deadline - loop.time())
+                final_task = asyncio.create_task(self._ensure_final_read(remaining))
+                try:
+                    await self._await_bounded(
+                        final_task,
+                        remaining,
+                        cancelled_tasks=cancelled_tasks,
+                    )
+                except asyncio.CancelledError:
+                    if current is not None and current.cancelling() > 0:
+                        raise
+                except Exception:
+                    log.exception("final variables snapshot drain failed during close")
+
+            if want_final_read and self.state == READY:
+                if self._schema_timer is not None:
+                    self._tell_schema()
+                elif self._availability_timer is not None:
+                    self._tell_availability()
+
+            self._closed = True
+            self._lost_at_end = False
+            if self._schema_timer is not None:
+                self._schema_timer.cancel()
+                self._schema_timer = None
+            if self._availability_timer is not None:
+                self._availability_timer.cancel()
+                self._availability_timer = None
+
+            cleanup_deadline = loop.time() + min(flush_budget, 0.5)
+            if self.source is not None:
+                source_close_started = True
+                try:
+                    if not await self._await_bounded(self.source.close(), cleanup_deadline - loop.time()):
+                        log.warning("closing the variables source timed out")
+                except asyncio.CancelledError:
+                    if current is not None and current.cancelling() > 0:
+                        raise
+                except Exception:
+                    log.exception("closing the source of the variables")
+            if cancelled_tasks:
+                await self._drain_cancelled(cancelled_tasks, cleanup_deadline - loop.time())
+        finally:
+            if self.source is not None and not source_close_started:
+                try:
+                    bg_close = asyncio.create_task(self.source.close())
+                    bg_close.add_done_callback(self._consume_task_exception)
+                except Exception:
+                    log.exception("scheduling background close of variables source")
+            self._finalize_close(want_final_read=want_final_read)
 
     # ------------------------------------------------------------ values for a watch
 

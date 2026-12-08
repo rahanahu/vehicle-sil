@@ -91,6 +91,8 @@ import { webSocketUrl } from './urls';
 import { VariableBinder } from './variable-binding';
 import {
   ClientVariables,
+  InternalClientVariables,
+  RUN_EPOCH,
   VariableRef,
   WATCH_PERIOD_MS,
   WATCH_PERIOD_MS_MAX,
@@ -712,7 +714,8 @@ export function buildClient(options: ClientOptions): ClientParts {
       enqueue: (writes, writeOptions) => variables.enqueue(writes, writeOptions),
       write: (writes, writeOptions) => variables.write(writes, writeOptions),
       bind: (ref, bindOptions) => binder.bind(ref, bindOptions),
-    },
+      [RUN_EPOCH]: () => variables.runEpoch(),
+    } as InternalClientVariables,
     can: {
       state: () => can.state(),
       subscribe: (listener) => can.subscribe(listener),

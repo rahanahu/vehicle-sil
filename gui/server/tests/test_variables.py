@@ -1126,27 +1126,156 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
 
     asyncio.run(verify_ws_order())
 
-    # Bounded timeout guarantee: a hung source during final snapshot drain never blocks close().
+    # Bounded timeout guarantee: a hung source during final snapshot drain never blocks close(),
+    # never runs a duplicate final_task after last_read times out, propagates external cancellation
+    # while still finalizing state/flush, and bounds hung source.close() / uncancellable tasks.
     class _HungSnapshotSource(_FastEndingSource):
         async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
+            self.read_snapshot_calls += 1
             await asyncio.Event().wait()
             raise AssertionError("unreachable")
 
     async def verify_bounded_close() -> None:
+        # 1. Single shared budget (no 2x duplicate final_task when last_read already timed out).
         sent: list[dict] = []
-        v = Variables("r-hung", sent.extend, limits=VariableLimits(read_timeout_s=0.08), ending=lambda: True)
+        v = Variables("r-hung", sent.extend, limits=VariableLimits(read_timeout_s=0.12), ending=lambda: True)
         v.expect()
         src = _HungSnapshotSource()
         v.connect(src)
         v.on_peers(await src.read_peers(0.1), [])
         v.on_synced()
         v.read_last()
+        await asyncio.sleep(0)  # let last_read enter read_snapshot
         loop = asyncio.get_running_loop()
         t0 = loop.time()
         await v.close()
         elapsed = loop.time() - t0
-        assert elapsed < 0.6, elapsed
+        assert src.read_snapshot_calls == 1, f"expected single final read attempt, got {src.read_snapshot_calls}"
+        assert elapsed < 0.22, elapsed
         assert v.state == "ended" and src.closed is True
 
+        # 2. External cancellation (e.g. asyncio.timeout / task.cancel) is NOT swallowed, yet finally:
+        # still transitions state to ended and runs _flush_before_end().
+        flushed_on_cancel: list[str] = []
+        v_cancel = Variables(
+            "r-cancel",
+            lambda _msgs: None,
+            limits=VariableLimits(read_timeout_s=1.0),
+            ending=lambda: True,
+            on_before_end=lambda var: flushed_on_cancel.append(var.state),
+        )
+        v_cancel.expect()
+        src_cancel = _HungSnapshotSource()
+        v_cancel.connect(src_cancel)
+        v_cancel.on_peers(await src_cancel.read_peers(0.1), [])
+        v_cancel.on_samples({"Engine": ListSample("inc-fast-1", 10_000_000, 1, [True, 10.0, 1200])})
+        v_cancel.on_synced()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await v_cancel.close()
+        assert v_cancel.state == "ended"
+        assert flushed_on_cancel == ["ended"]
+
+        # 3. Hung source.close() + cancellation-ignoring background task remain bounded and still finalize.
+        class _UncancellableHungSource(_FastEndingSource):
+            async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
+                self.read_snapshot_calls += 1
+                gate = asyncio.Event()
+                while True:
+                    try:
+                        await gate.wait()
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(5.0)
+                        raise
+
+            async def close(self) -> None:
+                await asyncio.Event().wait()
+
+        flushed_uncancel: list[str] = []
+        v_stuck = Variables(
+            "r-stuck",
+            lambda _msgs: None,
+            limits=VariableLimits(read_timeout_s=0.06),
+            ending=lambda: True,
+            on_before_end=lambda var: flushed_uncancel.append(var.state),
+        )
+        v_stuck.expect()
+        src_stuck = _UncancellableHungSource()
+        v_stuck.connect(src_stuck)
+        v_stuck.on_peers(await src_stuck.read_peers(0.1), [])
+        v_stuck.on_samples({"Engine": ListSample("inc-fast-1", 20_000_000, 2, [True, 20.0, 2400])})
+        v_stuck.on_synced()
+        v_stuck.read_last()
+        await asyncio.sleep(0)
+        t1 = loop.time()
+        await v_stuck.close()
+        assert (loop.time() - t1) < 0.35
+        assert v_stuck.state == "ended"
+        assert flushed_uncancel == ["ended"]
+
     asyncio.run(verify_bounded_close())
+
+
+def test_ws_gateway_flush_watches_isolates_per_watch_exception() -> None:
+    """A broken watch/client in WsGateway.flush_watches() must not abort flushing remaining watchers."""
+    from types import SimpleNamespace
+
+    from vehicle_sil_gui.hub import Client, Outgoing
+    from vehicle_sil_gui.source import ListSample, PeerInfo
+    from vehicle_sil_gui.variables import Variables, Watch, check_watch
+    from vehicle_sil_gui.ws_gateway import WsGateway
+
+    async def _noop_send(_text: str) -> None:
+        return None
+
+    async def verify_isolation() -> None:
+        runs = SimpleNamespace(next_stream_seq=lambda: 1)
+        gw = WsGateway(runs, auth=False)  # type: ignore[arg-type]
+
+        v = Variables("run-iso", lambda _msgs: None)
+        v.expect()
+        v.on_peers(
+            [
+                PeerInfo(
+                    name="Engine",
+                    incarnation="inc-1",
+                    connected=True,
+                    variables=[{"name": "engine.speed", "type": "integer", "role": "output"}],
+                )
+            ],
+            [],
+        )
+        v.on_samples({"Engine": ListSample("inc-1", 10_000_000, 1, [3200])})
+        v.on_synced()
+
+        bad_client = Client(_noop_send)
+        good_client = Client(_noop_send)
+        bad_client.variables_of = "run-iso"
+        good_client.variables_of = "run-iso"
+        gw.hub.clients.add(bad_client)
+        gw.hub.clients.add(good_client)
+
+        bad_watch = Watch(1, None, 1.0, 0.0, lambda _w: "")
+        good_watch = Watch(2, None, 1.0, 0.0, lambda _w: "")
+        gw._watching[bad_watch] = bad_client
+        gw._watching[good_watch] = good_client
+
+        orig_values_message = v.values_message
+
+        def flaky_values_message(watch: Watch) -> dict:
+            if watch is bad_watch:
+                raise RuntimeError("boom on bad watch")
+            return orig_values_message(watch)
+
+        v.values_message = flaky_values_message  # type: ignore[method-assign]
+        gw.flush_watches(v)
+
+        good_msgs = [json.loads(it.text) for it in good_client.items if isinstance(it, Outgoing)]
+        assert len(good_msgs) == 1
+        assert good_msgs[0]["type"] == "values"
+        assert good_msgs[0]["watch_id"] == 2
+        assert good_msgs[0]["peers"]["Engine"]["values"] == {"engine.speed": 3200}
+
+    asyncio.run(verify_isolation())
+
 

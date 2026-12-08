@@ -20,9 +20,11 @@ import type { BoundVariable, VariableBinding } from './variable-binding';
 import type { ValueCondition, WriteBlock, WriteStatus, WriteValue } from './variable-state';
 import { Readable, Writable } from './values';
 import {
+  InternalClientVariables,
   InternalQueuedOperation,
   ON_SETTLED,
   OperationView,
+  RUN_EPOCH,
   VariableRef,
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
@@ -154,8 +156,6 @@ export function validateFrontSubscribeOptions(options: unknown): { periodMs?: nu
   return periodMs !== undefined ? { periodMs } : {};
 }
 
-const IDLE_WRITE_STATUS: WriteStatus = { kind: 'idle' };
-
 export interface Track {
   writing: boolean;
   problem: Reason | null;
@@ -182,10 +182,7 @@ function whyOf(bound: BoundVariable, launcher: Control): Reason | null {
  * `bind` reports it (`block` `launcher`) or as `launcher` has it.
  */
 export function viewOf(bound: BoundVariable, track: Track, launcher: Control): VariableView {
-  const status =
-    bound.writeStatus.kind !== 'idle'
-      ? bound.writeStatus
-      : (track.writeStatus ?? bound.writeStatus);
+  const status = track.writeStatus ?? bound.writeStatus;
   const failed =
     status.kind === 'invalid' || status.kind === 'dropped' || 'code' in status
       ? ({
@@ -499,20 +496,17 @@ export function makeVariable(
     binderStatusAtSettle: WriteStatus;
   } | null = null;
   let lastProblem: ScopedProblem | null = null;
-  const track = new Writable<Track>(
-    { writing: false, problem: null, writeStatus: IDLE_WRITE_STATUS },
-    sameData,
-  );
+  const track = new Writable<Track>({ writing: false, problem: null }, sameData);
   let binding: VariableBinding | null = null;
   let count = 0;
   let stops: (() => void)[] = [];
 
   const currentScope = (): string => {
-    const vars = low.variables as {
+    const vars = low.variables as InternalClientVariables & {
       runEpoch?(): number;
-      state: Readable<{ session: string | null }>;
     };
-    return `${vars.runEpoch?.() ?? 0}:${vars.state.get().session ?? ''}`;
+    const epoch = vars[RUN_EPOCH]?.() ?? vars.runEpoch?.() ?? low.session?.currentInstance?.() ?? 0;
+    return `${epoch}:${vars.state.get().session ?? ''}`;
   };
 
   const currentBinderStatus = (): WriteStatus => {
@@ -525,33 +519,27 @@ export function makeVariable(
     }
   };
 
-  const computeTrack = (boundStatus?: WriteStatus): Track => {
+  const computeTrack = (): Track => {
     const scope = currentScope();
     for (const [token, entry] of [...active]) {
       if (entry.scope !== scope) active.delete(token);
     }
-    if (settledStatus) {
+    if (settledStatus !== null || lastProblem !== null) {
+      const realBinderStatus = binding ? binding.state.get().writeStatus : currentBinderStatus();
       if (
-        settledStatus.scope !== scope ||
-        (boundStatus !== undefined &&
-          boundStatus.kind !== 'idle' &&
-          boundStatus !== settledStatus.binderStatusAtSettle)
+        settledStatus !== null &&
+        (settledStatus.scope !== scope || realBinderStatus !== settledStatus.binderStatusAtSettle)
       ) {
         settledStatus = null;
       }
-    }
-    if (lastProblem) {
-      if (lastProblem.scope !== scope) {
-        lastProblem = null;
-      } else if (
-        boundStatus !== undefined &&
-        boundStatus.kind === 'applied' &&
-        boundStatus !== lastProblem.binderStatusAtFailure
+      if (
+        lastProblem !== null &&
+        (lastProblem.scope !== scope || realBinderStatus !== lastProblem.binderStatusAtFailure)
       ) {
         lastProblem = null;
       }
     }
-    let writeStatus: WriteStatus = IDLE_WRITE_STATUS;
+    let writeStatus: WriteStatus | undefined;
     if (latestToken !== null && active.has(latestToken)) {
       writeStatus = active.get(latestToken)!.status;
     } else if (active.size > 0) {
@@ -560,11 +548,13 @@ export function makeVariable(
     } else if (settledStatus !== null) {
       writeStatus = settledStatus.status;
     }
-    return { writing: active.size > 0, problem: lastProblem?.reason ?? null, writeStatus };
+    return writeStatus !== undefined
+      ? { writing: active.size > 0, problem: lastProblem?.reason ?? null, writeStatus }
+      : { writing: active.size > 0, problem: lastProblem?.reason ?? null };
   };
 
   const syncTrack = () => {
-    track.set(computeTrack(binding?.state.get().writeStatus));
+    track.set(computeTrack());
   };
 
   const setProblemForScope = (writeScope: string, failure: ActionError) => {
@@ -587,7 +577,7 @@ export function makeVariable(
   const refresh = (): VariableView | null => {
     if (!binding) return null;
     const bound = binding.state.get();
-    const currentTrack = computeTrack(bound.writeStatus);
+    const currentTrack = computeTrack();
     track.set(currentTrack);
     const next = viewOf(bound, track.get(), launcher.get());
     if (!binding) return next;
@@ -601,7 +591,7 @@ export function makeVariable(
     const once = low.variables.bind(ref, { visible: false });
     try {
       const bound = once.state.get();
-      const currentTrack = computeTrack(bound.writeStatus);
+      const currentTrack = computeTrack();
       track.set(currentTrack);
       const next = viewOf(bound, track.get(), launcher.get());
       if (!peeked || !sameData(peeked, next)) peeked = next;
@@ -822,7 +812,11 @@ export function makeVariable(
         stopLauncher();
       };
     },
-    viewFor: (bound) => viewOf(bound, computeTrack(bound.writeStatus), launcher.get()),
+    viewFor: (bound) => {
+      const nextTrack = computeTrack();
+      track.set(nextTrack);
+      return viewOf(bound, nextTrack, launcher.get());
+    },
   });
   return frontVar;
 }

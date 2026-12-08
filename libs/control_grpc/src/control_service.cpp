@@ -14,8 +14,10 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <string_view>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -825,7 +827,7 @@ public:
             }
             if (include_ended)
             {
-                note_post_end_snapshot();
+                note_post_end_snapshot(requested_peers);
             }
             return grpc::Status::OK;
         });
@@ -1124,11 +1126,38 @@ public:
         });
     }
 
-    void note_post_end_snapshot()
+    void note_post_end_snapshot(const std::vector<std::string>& requested_peers)
     {
+        const auto known_peers = requested_peers.empty() ? std::vector<PeerInfo>{} : hub_.peers();
         const std::lock_guard lock(watches_mutex_);
-        ++post_end_snapshots_;
-        watches_cv_.notify_all();
+        if (requested_peers.empty())
+        {
+            post_end_snapshot_complete_ = true;
+        }
+        else
+        {
+            for (const auto& name : requested_peers)
+            {
+                served_post_end_peers_.insert(name);
+            }
+            bool all_served = true;
+            for (const auto& peer : known_peers)
+            {
+                if (!served_post_end_peers_.contains(peer.participant))
+                {
+                    all_served = false;
+                    break;
+                }
+            }
+            if (all_served)
+            {
+                post_end_snapshot_complete_ = true;
+            }
+        }
+        if (post_end_snapshot_complete_)
+        {
+            watches_cv_.notify_all();
+        }
     }
 
     void wait_for_final_snapshot(std::chrono::milliseconds timeout,
@@ -1142,7 +1171,7 @@ public:
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         std::unique_lock lock(watches_mutex_);
         const auto ready_to_leave = [&]() noexcept {
-            return watches_closed_ || stopping_.load() || post_end_snapshots_ > 0 ||
+            return watches_closed_ || stopping_.load() || post_end_snapshot_complete_ ||
                    (!credentialed && active_watches_.empty()) ||
                    (ever_watched_ && active_watches_.empty());
         };
@@ -1248,7 +1277,8 @@ private:
     std::condition_variable watches_cv_;
     bool watches_closed_ = false;
     bool ever_watched_ = false;
-    std::uint64_t post_end_snapshots_ = 0;
+    bool post_end_snapshot_complete_ = false;
+    std::set<std::string> served_post_end_peers_;
     std::uint64_t next_watch_id_ = 0;
     std::map<std::uint64_t, std::weak_ptr<control::Subscription>> active_watches_;
 };

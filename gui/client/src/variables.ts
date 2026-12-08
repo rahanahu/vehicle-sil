@@ -31,6 +31,7 @@ export {
   HISTORY_TOTAL_MAX,
   ON_SETTLED,
   OPERATIONS_KEPT,
+  RUN_EPOCH,
   WATCH_PERIODS_MS,
   WATCH_PERIOD_MS,
   WATCH_PERIOD_MS_MAX,
@@ -41,6 +42,7 @@ export {
 export type {
   ClientVariables,
   HistoryPoint,
+  InternalClientVariables,
   InternalQueuedOperation,
   OperationPeer,
   OperationView,

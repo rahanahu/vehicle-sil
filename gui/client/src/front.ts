@@ -146,7 +146,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     limits: low.limits.get(),
     busy: actions.busyForCurrent(),
     awaitingRunSession: actions.isAwaitingRunSession(),
-    startedRunId: actions.startedRunId.get(),
+    startedRunId: actions.currentStartedRunId(),
     stopConfirmed: actions.isStopConfirmed(),
     valuesSimMs: valuesSimMs.get(),
     valuesSession: low.variables.state.get().session,
@@ -849,6 +849,22 @@ async function open(rawOptions: unknown, onClose: () => void): Promise<Front> {
  * defaults (`DEFAULT_LIMITS`).
  * Most code wants `connect()`.
  */
+function safeTakeToken(page: Window): string | null {
+  if (typeof page.location?.hash !== 'string') return null;
+  if (typeof page.history?.replaceState !== 'function') {
+    return takeToken({
+      location: {
+        hash: page.location.hash,
+        pathname: typeof page.location.pathname === 'string' ? page.location.pathname : '/',
+        search: typeof page.location.search === 'string' ? page.location.search : '',
+      },
+      history: { state: null, replaceState: () => undefined },
+      sessionStorage: page.sessionStorage,
+    });
+  }
+  return takeToken(page);
+}
+
 function resolveCreateFrontOptions(rawOptions?: Partial<ClientOptions>): ClientOptions {
   if (rawOptions !== undefined) {
     if (typeof rawOptions !== 'object' || rawOptions === null || Array.isArray(rawOptions)) {
@@ -869,33 +885,44 @@ function resolveCreateFrontOptions(rawOptions?: Partial<ClientOptions>): ClientO
   }
   const candidate = (rawOptions ?? {}) as Partial<ClientOptions>;
   const page = (globalThis as { window?: Window }).window;
+  const pageHref = typeof page?.location?.href === 'string' ? page.location.href : undefined;
   if (candidate.baseUrl === undefined) {
-    if (!page) {
+    if (!page || !pageHref) {
       throw new ActionError(
         'no-token',
         'createFront() without baseUrl works in a page that the GUI server served. In Node, pass { baseUrl } (and token unless the server runs with --no-auth)',
         'refused',
       );
     }
-    const baseUrl = new URL('/', page.location.href).href;
-    const token = candidate.token !== undefined ? candidate.token : takeToken(page);
+    let baseUrl: string;
+    try {
+      baseUrl = new URL('/', pageHref).href;
+    } catch {
+      throw new ActionError(
+        'no-token',
+        'createFront() without baseUrl works in a page that the GUI server served. In Node, pass { baseUrl } (and token unless the server runs with --no-auth)',
+        'refused',
+      );
+    }
+    const token = candidate.token !== undefined ? candidate.token : safeTakeToken(page);
     return { ...candidate, baseUrl, token };
   }
   if (
     candidate.token === undefined &&
     page &&
+    pageHref &&
     typeof candidate.baseUrl === 'string' &&
     candidate.baseUrl.length > 0 &&
     !candidate.baseUrl.includes('#')
   ) {
     let sameOrigin: boolean;
     try {
-      sameOrigin = new URL(candidate.baseUrl).origin === new URL(page.location.href).origin;
+      sameOrigin = new URL(candidate.baseUrl).origin === new URL(pageHref).origin;
     } catch {
       sameOrigin = false;
     }
     if (sameOrigin) {
-      return { ...(candidate as ClientOptions), token: takeToken(page) };
+      return { ...(candidate as ClientOptions), token: safeTakeToken(page) };
     }
   }
   return candidate as ClientOptions;
@@ -908,14 +935,15 @@ export function createFront(options?: Partial<ClientOptions>): Front {
 /** Where this page was opened from, in the browser (the server's root and, if present, the token of the URL it printed). */
 function pageOptions(): ConnectOptions {
   const page = (globalThis as { window?: Window }).window;
-  if (!page) {
+  const pageHref = typeof page?.location?.href === 'string' ? page.location.href : undefined;
+  if (!page || !pageHref) {
     throw new ActionError(
       'no-token',
       'connect() without options works in a page that the GUI server served. In Node, pass { baseUrl } (and token unless the server runs with --no-auth)',
       'refused',
     );
   }
-  return { baseUrl: new URL('/', page.location.href).href, token: takeToken(page) };
+  return { baseUrl: new URL('/', pageHref).href, token: safeTakeToken(page) };
 }
 
 /**

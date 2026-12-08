@@ -1097,6 +1097,16 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         fakeCross.last().open();
         expect(fakeCross.last().greeting).toEqual([{ type: 'auth', token: '' }]);
         frontCross.close();
+
+        // Partial SSR window = {} or window = { location: {} } throws ActionError('no-token') rather than TypeError
+        globalRecord.window = {};
+        expect(() => createFront()).toThrow(
+          expect.objectContaining({ name: 'ActionError', code: 'no-token', outcome: 'refused' }),
+        );
+        globalRecord.window = { location: {} };
+        expect(() => createFront()).toThrow(
+          expect.objectContaining({ name: 'ActionError', code: 'no-token', outcome: 'refused' }),
+        );
       } finally {
         if (prevWindow === undefined) {
           delete globalRecord.window;

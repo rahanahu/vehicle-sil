@@ -838,3 +838,95 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
     CHECK(snap.values(0).peer() == "Engine" && snap.values(0).has_snapshot());
     CHECK_EQ(snap.values(0).snapshot().values(0).d(), 99.5);
 }
+
+TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_reads)
+{
+    SetTime time;
+    time.set(at(50ms), false, /*ended=*/false, /*running=*/true, 10ms);
+    control_grpc::ServerOptions opts;
+    opts.listen = "127.0.0.1:0";
+    opts.time = &time;
+    opts.security.credentials.push_back(
+        control_grpc::Credential{"gui", "secret-token-for-split-drain", control_grpc::Role::Operator});
+
+    // Determine single-peer reply size first using an unrestricted probe, then cap max_snapshot_bytes
+    // so 1 peer fits in a GetSnapshot reply while 2+ peers trigger RESOURCE_EXHAUSTED.
+    std::size_t one_peer_bytes = 0;
+    {
+        control_grpc::ControlServer probe(opts);
+        FedPeer p1(probe.hub(), "P1", "i1");
+        p1.sample(at(50ms), 11.0);
+        auto ch = grpc::CreateChannel("127.0.0.1:" + std::to_string(probe.port()), grpc::InsecureChannelCredentials());
+        auto stub = v1::ControlService::NewStub(ch);
+        grpc::ClientContext ctx;
+        ctx.AddMetadata("authorization", "Bearer secret-token-for-split-drain");
+        v1::GetSnapshotRequest req;
+        req.add_peers("P1");
+        v1::GetSnapshotReply rep;
+        CHECK(stub->GetSnapshot(&ctx, req, &rep).ok());
+        one_peer_bytes = rep.ByteSizeLong();
+    }
+    opts.max_snapshot_bytes = one_peer_bytes + 8;
+
+    control_grpc::ControlServer server(opts);
+    FedPeer p1(server.hub(), "P1", "i1");
+    FedPeer p2(server.hub(), "P2", "i2");
+    FedPeer p3(server.hub(), "P3", "i3");
+    p1.sample(at(50ms), 11.0);
+    p2.sample(at(50ms), 22.0);
+    p3.sample(at(50ms), 33.0);
+    server.hub().agent_disconnected(p1.connection);
+    server.hub().agent_disconnected(p2.connection);
+    server.hub().agent_disconnected(p3.connection);
+
+    time.set(at(50ms), false, /*ended=*/true, /*running=*/false, 10ms);
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+    const auto authed_snapshot = [&](const std::vector<std::string>& peers, v1::GetSnapshotReply& out) {
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + 20s);
+        ctx.AddMetadata("authorization", "Bearer secret-token-for-split-drain");
+        v1::GetSnapshotRequest req;
+        for (const auto& p : peers)
+        {
+            req.add_peers(p);
+        }
+        out.Clear();
+        return stub->GetSnapshot(&ctx, req, &out);
+    };
+
+    std::atomic<bool> drain_finished{false};
+    const auto drain_start = std::chrono::steady_clock::now();
+    std::thread drainer([&] {
+        server.wait_for_final_snapshot(5000ms);
+        drain_finished.store(true);
+    });
+
+    v1::GetSnapshotReply snap;
+    // Multi-peer read hits RESOURCE_EXHAUSTED and must NOT wake wait_for_final_snapshot().
+    CHECK_EQ(authed_snapshot({"P1", "P2", "P3"}, snap).error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    std::this_thread::sleep_for(25ms);
+    CHECK(!drain_finished.load());
+
+    // First partial batch ["P1"] succeeds, but P2 and P3 are not served yet: drainer keeps waiting.
+    CHECK(authed_snapshot({"P1"}, snap).ok());
+    CHECK_EQ(snap.values_size(), 1);
+    CHECK_EQ(snap.values(0).snapshot().values(0).d(), 11.0);
+    std::this_thread::sleep_for(25ms);
+    CHECK(!drain_finished.load());
+
+    // Second split ["P2", "P3"] also hits RESOURCE_EXHAUSTED, then ["P2"] succeeds: drainer still waits for P3.
+    CHECK_EQ(authed_snapshot({"P2", "P3"}, snap).error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    CHECK(authed_snapshot({"P2"}, snap).ok());
+    CHECK_EQ(snap.values_size(), 1);
+    CHECK_EQ(snap.values(0).snapshot().values(0).d(), 22.0);
+    std::this_thread::sleep_for(25ms);
+    CHECK(!drain_finished.load());
+
+    // Final remaining peer ["P3"] completes coverage of all known peers and wakes drainer immediately.
+    CHECK(authed_snapshot({"P3"}, snap).ok());
+    CHECK_EQ(snap.values_size(), 1);
+    CHECK_EQ(snap.values(0).snapshot().values(0).d(), 33.0);
+    drainer.join();
+    CHECK((std::chrono::steady_clock::now() - drain_start) < 2000ms);
+}
