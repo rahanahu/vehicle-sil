@@ -207,5 +207,145 @@ class TestCheckRepoRules(unittest.TestCase):
         self.assertIn("python3 scripts/check-repo-rules.py", ci_text)
 
 
+class SwarmTelemetryScriptTest(unittest.TestCase):
+    """Tests for .agents/scripts/swarm-telemetry.py."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import datetime as dt
+        import importlib.util
+
+        cls.dt = dt
+        cls.script_path = ROOT / ".agents" / "scripts" / "swarm-telemetry.py"
+        spec = importlib.util.spec_from_file_location("swarm_telemetry_under_test", cls.script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.mod = mod
+
+    def test_cli_ide_desktop_discovery_and_generic_spoof_resistance(self) -> None:
+        import json
+
+        dt = self.dt
+        now = dt.datetime(2026, 12, 8, 6, 30, 0, tzinfo=dt.timezone.utc)
+        now_z = "2026-12-08T06:25:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            f_cli = home / ".gemini/antigravity-cli/brain/c-cli/.system_generated/logs/transcript.jsonl"
+            f_cli.parent.mkdir(parents=True)
+            f_cli.write_text(
+                json.dumps(
+                    {
+                        "step_index": 35,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": now_z,
+                        "input_tokens": 270_000,
+                        "cache_read_tokens": 40_000,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            f_gen = home / ".gemini/antigravity/brain/c-gen/.system_generated/logs/transcript.jsonl"
+            f_gen.parent.mkdir(parents=True)
+            lines = [
+                json.dumps(
+                    {
+                        "step_index": 40,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": now_z,
+                        "input_tokens": 10_000,
+                        "cache_read_tokens": 200_000,
+                    }
+                )
+            ]
+            for idx in range(120):
+                lines.append(
+                    json.dumps(
+                        {
+                            "step_index": 41 + idx,
+                            "type": "GENERIC",
+                            "created_at": now_z,
+                            "content": 'read swarm.md: "PLANNER_RESPONSE" in line',
+                        }
+                    )
+                )
+            f_gen.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(self.script_path), "c-cli", "c-gen", "c-missing"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "HOME": tmp, "ANTIGRAVITY_DATA_DIR": ""},
+                check=True,
+            )
+            out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+            self.assertEqual(out[0]["ctx"], 310_000)
+            self.assertEqual(out[0]["checkpoint_action"], "rotate")
+            self.assertEqual(out[0]["wake_action"], "rotate")
+            self.assertEqual(out[1]["step"], 40)
+            self.assertEqual(out[1]["ctx"], 210_000)
+            self.assertEqual(out[1]["checkpoint_action"], "rotate")
+            self.assertFalse(out[2]["found"])
+            self.assertIsNone(out[2]["ctx"])
+            self.assertEqual(out[2]["wake_action"], "unknown")
+
+            info = self.mod.inspect_conversation(
+                "c-gen",
+                data_dirs=[home / ".gemini/antigravity"],
+                now=now,
+            )
+            self.assertEqual(info["idle_min"], 5.0)
+            self.assertEqual(info["wake_action"], "reuse")
+
+    def test_partial_json_u2028_large_window_and_thresholds(self) -> None:
+        import json
+
+        dt = self.dt
+        now = dt.datetime(2026, 12, 8, 6, 30, 0, tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "custom-agy"
+            f_part = root / "brain/c-part/.system_generated/logs/transcript_full.jsonl"
+            f_part.parent.mkdir(parents=True)
+            f_part.write_text(
+                '{"step_index":7,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T06:15:00.123456789z","input_tokens":19999,"cache_read_tokens":100000,"content":"raw'
+                + "\u2028"
+                + 'sep"}\n{"type":"PLANNER_RESPONSE","content":"truncated',
+                encoding="utf-8",
+            )
+            r_part = self.mod.inspect_conversation("c-part", data_dirs=[root], now=now)
+            self.assertEqual(r_part["ctx"], 119_999)
+            self.assertEqual(r_part["idle_min"], 15.0)
+            self.assertEqual(r_part["checkpoint_action"], "continue")
+            self.assertEqual(r_part["wake_action"], "reuse")
+
+            f_big = root / "brain/c-big/.system_generated/logs/transcript.jsonl"
+            f_big.parent.mkdir(parents=True)
+            f_big.write_text(
+                json.dumps(
+                    {
+                        "step_index": 99,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-08T06:20:00Z",
+                        "input_tokens": 20_000,
+                        "cache_read_tokens": 100_000,
+                    }
+                )
+                + "\n"
+                + json.dumps({"step_index": 100, "type": "GENERIC", "content": "X" * 400_000})
+                + "\n",
+                encoding="utf-8",
+            )
+            r_big = self.mod.inspect_conversation("c-big", data_dirs=[root], now=now)
+            self.assertEqual(r_big["step"], 99)
+            self.assertEqual(r_big["ctx"], 120_000)
+            self.assertEqual(r_big["idle_min"], 10.0)
+            self.assertEqual(r_big["wake_action"], "rotate")
+
+            r_bad = self.mod.inspect_conversation("../outside", data_dirs=[root], now=now)
+            self.assertFalse(r_bad["found"])
+            self.assertIsNone(r_bad["ctx"])
+
+
 if __name__ == "__main__":
     unittest.main()
