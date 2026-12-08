@@ -218,16 +218,19 @@ class TestCheckRepoRules(unittest.TestCase):
                     'set_tests_properties(area.scaled PROPERTIES LABELS "integration" TIMEOUT ${_t})\n'
                     "vehicle_sil_add_harness_tests(area_tests PREFIX area LABELS unit TIMEOUT 120 SOURCES a.cpp)\n"
                     'set_tests_properties(area.unit PROPERTIES LABELS "unit;area" TIMEOUT 60)\n'
+                    'set_tests_properties(area.quoted PROPERTIES LABELS "unit" TIMEOUT ${_t} PASS_REGULAR_EXPRESSION "TIMEOUT 120")\n'
                 ),
             )
             proc = run_check(root)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-        # Violations: raw >60, raw <=60 on non-unit/integration, and multi-line raw timeout.
+        # Violations: raw >60, raw <=60 on non-unit/integration, multi-line raw timeout, and quoted masking.
         for snippet in (
             'set_tests_properties(area.int PROPERTIES LABELS "integration" TIMEOUT 60)\n',
             "set_tests_properties(area.slow PROPERTIES LABELS unit TIMEOUT 120)\n",
             'set_tests_properties(\n  area.multi\n  PROPERTIES\n    LABELS "unit"\n    TIMEOUT 300\n)\n',
+            'set_tests_properties(area.masked PROPERTIES LABELS unit PASS_REGULAR_EXPRESSION "TIMEOUT 10" TIMEOUT 300)\n',
+            'set_tests_properties(area.masked_lbl PROPERTIES PASS_REGULAR_EXPRESSION "LABELS unit " TIMEOUT 30)\n',
         ):
             with self.subTest(snippet=snippet), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -262,16 +265,23 @@ class TestCheckRepoRules(unittest.TestCase):
                     "const s1 = 'page.waitForTimeout(300)';\n"
                     'const s2 = "page.waitForTimeout(400)";\n'
                     "const s3 = `hello ${x} waitForTimeout(500)`;\n"
+                    "const r1 = /waitForTimeout(100)/;\n"
+                    r"const r2 = /waitForTimeout(?=\()/;" + "\n"
                 ),
             )
             proc = run_check(root)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-        # Violations: direct call, frame call, and template-expression call.
+        # Violations: direct call, frame call, template-expression call, regex quote state, and optional chaining.
         for snippet in (
             "await page.waitForTimeout(250);\n",
             "await frame.waitForTimeout(100);\n",
             "const bad = `${await page.waitForTimeout(100)}`;\n",
+            "const r = /'/;\nawait page.waitForTimeout(500);\n",
+            'const r = /"/;\nawait page.waitForTimeout(500);\n',
+            "const r = /`/;\nawait page.waitForTimeout(500);\n",
+            "const x = `${/'/.test(s)}`;\nawait page.waitForTimeout(100);\n",
+            "await page.waitForTimeout?.(250);\n",
         ):
             with self.subTest(snippet=snippet), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)

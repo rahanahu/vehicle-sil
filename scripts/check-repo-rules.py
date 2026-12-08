@@ -615,13 +615,70 @@ def _iter_cmake_command_calls(text: str, command_name: str) -> list[tuple[int, i
     return results
 
 
+def _tokenize_cmake_args(clean_call: str, start_line: int) -> list[tuple[str, bool, int]]:
+    """Tokenize arguments inside a comment-stripped CMake command call into (value, was_quoted, lineno)."""
+    open_paren = clean_call.find("(")
+    if open_paren == -1:
+        return []
+    pos = open_paren + 1
+    end = len(clean_call) - 1 if clean_call.endswith(")") else len(clean_call)
+    lineno = start_line + clean_call[:pos].count("\n")
+    tokens: list[tuple[str, bool, int]] = []
+    while pos < end:
+        ch = clean_call[pos]
+        if ch.isspace():
+            if ch == "\n":
+                lineno += 1
+            pos += 1
+            continue
+        if ch == '"':
+            tok_line = lineno
+            pos += 1
+            buf: list[str] = []
+            while pos < end:
+                c = clean_call[pos]
+                if c == "\\" and pos + 1 < end:
+                    nxt = clean_call[pos + 1]
+                    if nxt == "\n":
+                        lineno += 1
+                    buf.append(nxt)
+                    pos += 2
+                    continue
+                if c == "\n":
+                    lineno += 1
+                    buf.append(c)
+                    pos += 1
+                    continue
+                if c == '"':
+                    pos += 1
+                    break
+                buf.append(c)
+                pos += 1
+            tokens.append(("".join(buf), True, tok_line))
+            continue
+        tok_line = lineno
+        buf = []
+        while pos < end and not clean_call[pos].isspace():
+            c = clean_call[pos]
+            if c == "\\" and pos + 1 < end:
+                nxt = clean_call[pos + 1]
+                if nxt == "\n":
+                    lineno += 1
+                buf.append(nxt)
+                pos += 2
+                continue
+            buf.append(c)
+            pos += 1
+        tokens.append(("".join(buf), False, tok_line))
+    return tokens
+
+
 def check_ctest_raw_timeout(root: Path) -> list[str]:
     tests_dir = root / "tests"
     if not tests_dir.is_dir():
         return []
     problems: list[str] = []
-    timeout_re = re.compile(r"\bTIMEOUT\s+([0-9]+(?:\.[0-9]+)?)\b")
-    labels_re = re.compile(r'\bLABELS\s+(?:"([^"]*)"|([^\s)]+))')
+    num_re = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
     for path in sorted(tests_dir.rglob("CMakeLists.txt")):
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -629,42 +686,94 @@ def check_ctest_raw_timeout(root: Path) -> list[str]:
         for start_line, end_line, _raw_call, clean_call in _iter_cmake_command_calls(
             text, "set_tests_properties"
         ):
-            tm = timeout_re.search(clean_call)
-            if not tm:
+            tokens = _tokenize_cmake_args(clean_call, start_line)
+            props_idx = next(
+                (idx for idx, (tok, was_quoted, _) in enumerate(tokens) if not was_quoted and tok == "PROPERTIES"),
+                None,
+            )
+            if props_idx is None:
                 continue
-            val_str = tm.group(1)
-            timeout_line = start_line + clean_call[: tm.start()].count("\n")
+            labels: set[str] = set()
+            raw_timeouts: list[tuple[str, int]] = []
+            for idx in range(props_idx + 1, len(tokens)):
+                tok, was_quoted, _tok_line = tokens[idx]
+                if was_quoted or idx + 1 >= len(tokens):
+                    continue
+                if tok == "LABELS":
+                    labels.update(lbl.strip() for lbl in tokens[idx + 1][0].split(";") if lbl.strip())
+                elif tok == "TIMEOUT":
+                    val_str, _val_quoted, val_line = tokens[idx + 1]
+                    if num_re.match(val_str):
+                        raw_timeouts.append((val_str, val_line))
+            if not raw_timeouts:
+                continue
             allow = "check-repo-rules: allow-raw-timeout" in _prev_nonempty_line(lines, start_line) or any(
                 "check-repo-rules: allow-raw-timeout" in lines[idx]
                 for idx in range(start_line - 1, min(end_line, len(lines)))
             )
             if allow:
                 continue
-            lm = labels_re.search(clean_call)
-            raw_labels = (lm.group(1) if lm.group(1) is not None else lm.group(2)) if lm else ""
-            labels = {lbl.strip() for lbl in raw_labels.split(";") if lbl.strip()}
-            is_lightweight_unit = (
-                float(val_str) <= 60.0
-                and "unit" in labels
-                and not (labels & {"integration", "examples", "benchmark"})
-            )
-            if not is_lightweight_unit:
-                problems.append(
-                    f"{rel}:{timeout_line}: ctest-raw-timeout: set_tests_properties uses raw numeric TIMEOUT "
-                    f"{val_str}; use _vehicle_sil_scaled_ctest_timeout(...) "
-                    "(or '# check-repo-rules: allow-raw-timeout' for intentional hard caps)"
-                )
+            has_unit = "unit" in labels and not (labels & {"integration", "examples", "benchmark"})
+            for val_str, timeout_line in raw_timeouts:
+                if not (has_unit and float(val_str) <= 60.0):
+                    problems.append(
+                        f"{rel}:{timeout_line}: ctest-raw-timeout: set_tests_properties uses raw numeric TIMEOUT "
+                        f"{val_str}; use _vehicle_sil_scaled_ctest_timeout(...) "
+                        "(or '# check-repo-rules: allow-raw-timeout' for intentional hard caps)"
+                    )
     return problems
 
 
+_JS_REGEX_PREV_TOKENS = frozenset(
+    {
+        "",
+        "(",
+        "[",
+        "{",
+        ",",
+        ";",
+        ":",
+        "=",
+        "!",
+        "?",
+        "&",
+        "|",
+        "^",
+        "~",
+        "+",
+        "-",
+        "*",
+        "%",
+        "<",
+        ">",
+        "=>",
+        "return",
+        "case",
+        "throw",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "await",
+        "yield",
+        "else",
+        "do",
+    }
+)
+
+
 def _strip_js_comments_and_strings(text: str) -> str:
-    """Replace JS/TS comments and string/template literal text with spaces, keeping newlines and ${...} code."""
+    """Replace JS/TS comments, strings, regex literals, and template text with spaces, keeping newlines and ${...}."""
     out: list[str] = []
     n = len(text)
     i = 0
     # Stack of brace nesting depths for active template literal ${...} expressions.
     tmpl_depths: list[int] = []
     in_template = False
+    prev_token = ""
 
     while i < n:
         ch = text[i]
@@ -679,11 +788,13 @@ def _strip_js_comments_and_strings(text: str) -> str:
                 out.extend((" ", " "))
                 tmpl_depths.append(1)
                 in_template = False
+                prev_token = "{"
                 i += 2
                 continue
             if ch == "`":
                 out.append(" ")
                 in_template = False
+                prev_token = "STR"
                 i += 1
                 continue
             out.append("\n" if ch == "\n" else " ")
@@ -707,6 +818,37 @@ def _strip_js_comments_and_strings(text: str) -> str:
                 out.append("\n" if text[i] == "\n" else " ")
                 i += 1
             continue
+        if ch == "/" and prev_token in _JS_REGEX_PREV_TOKENS:
+            out.append(" ")
+            i += 1
+            in_char_class = False
+            while i < n:
+                c = text[i]
+                if c == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                if c == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    out.append(" ")
+                    out.append("\n" if nxt == "\n" else " ")
+                    i += 2
+                    continue
+                if c == "[":
+                    in_char_class = True
+                elif c == "]" and in_char_class:
+                    in_char_class = False
+                elif c == "/" and not in_char_class:
+                    out.append(" ")
+                    i += 1
+                    while i < n and text[i].isalpha():
+                        out.append(" ")
+                        i += 1
+                    break
+                out.append(" ")
+                i += 1
+            prev_token = "REGEX"
+            continue
         if ch in ("'", '"'):
             quote = ch
             out.append(" ")
@@ -722,11 +864,12 @@ def _strip_js_comments_and_strings(text: str) -> str:
                 if c == "\n":
                     out.append("\n")
                     i += 1
-                    continue
+                    break
                 out.append(" ")
                 i += 1
                 if c == quote:
                     break
+            prev_token = "STR"
             continue
         if ch == "`":
             out.append(" ")
@@ -744,7 +887,32 @@ def _strip_js_comments_and_strings(text: str) -> str:
                     in_template = True
                     i += 1
                     continue
+        if ch.isalpha() or ch in ("_", "$"):
+            start_ident = i
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
+                i += 1
+            ident = text[start_ident:i]
+            out.append(ident)
+            prev_token = ident
+            continue
+        if ch.isdigit():
+            start_num = i
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in (".", "_")):
+                i += 1
+            out.append(text[start_num:i])
+            prev_token = "NUM"
+            continue
+        two = text[i : i + 2]
+        if two in ("=>", "++", "--"):
+            out.append(two)
+            prev_token = two
+            i += 2
+            continue
         out.append(ch)
+        if not ch.isspace():
+            prev_token = ch
         i += 1
     return "".join(out)
 
@@ -754,7 +922,7 @@ def check_e2e_wait_for_timeout(root: Path) -> list[str]:
     if not e2e_dir.is_dir():
         return []
     exts = {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"}
-    wait_re = re.compile(r"\bwaitForTimeout\s*\(")
+    wait_re = re.compile(r"\bwaitForTimeout\s*(?:\?\.\s*)?\(")
     problems: list[str] = []
     for path in sorted(e2e_dir.rglob("*")):
         if not path.is_file() or path.suffix not in exts or "node_modules" in path.parts:
