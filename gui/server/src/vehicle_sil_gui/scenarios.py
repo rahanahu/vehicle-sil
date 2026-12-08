@@ -257,6 +257,8 @@ class ScenarioMetadata:
     variant_names: tuple[str, ...] = ()
     participant_names: tuple[str, ...] = ()
     can_networks: tuple[str, ...] = ()
+    top_only: tuple[str, ...] = ()
+    case_variants: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def resolve_scenario_save_target(
@@ -641,17 +643,23 @@ def validate_scenario_yaml_contract(relative: str, text: str) -> ScenarioMetadat
 
     variants: list[str] = []
     cases: list[str] = []
+    top_only: tuple[str, ...] = ()
+    case_variants: list[tuple[str, tuple[str, ...]]] = []
     participants: list[str] = []
     can_networks: list[str] = []
 
-    def _check_only(onode: YamlNode) -> None:
+    def _check_only(onode: YamlNode) -> tuple[str, ...]:
         if onode.kind != "sequence" or not onode.value:
             raise _scenario_error(relative, "value", "only must be a non-empty list of variant names", line=onode.line)
+        local_only: list[str] = []
         for item in onode.value:
             if item.kind != "string" or not item.value:
                 raise _scenario_error(relative, "value", "only items must be non-empty strings", line=item.line)
             if item.value not in variants:
                 variants.append(item.value)
+            if item.value not in local_only:
+                local_only.append(item.value)
+        return tuple(local_only)
 
     def _check_params(pnode: YamlNode) -> None:
         if pnode.kind != "mapping":
@@ -664,7 +672,7 @@ def validate_scenario_yaml_contract(relative: str, text: str) -> ScenarioMetadat
                 raise _scenario_error(relative, "scenario-param", f"invalid default value for parameter {pk!r}", line=pv.line)
 
     if "only" in root_map:
-        _check_only(root_map["only"])
+        top_only = _check_only(root_map["only"])
     if "params" in root_map:
         _check_params(root_map["params"])
     if "cases" in root_map:
@@ -679,9 +687,9 @@ def validate_scenario_yaml_contract(relative: str, text: str) -> ScenarioMetadat
                 raise _scenario_error(relative, "value", f"case {cname!r} must be a mapping with optional params and only", line=cbody.line)
             if "params" in cbody.value:
                 _check_params(cbody.value["params"])
-            if "only" in cbody.value:
-                _check_only(cbody.value["only"])
+            c_only = _check_only(cbody.value["only"]) if "only" in cbody.value else ()
             cases.append(cname)
+            case_variants.append((cname, c_only))
 
     if "codecs" in root_map:
         cdnode = root_map["codecs"]
@@ -878,14 +886,37 @@ def validate_scenario_yaml_contract(relative: str, text: str) -> ScenarioMetadat
         variant_names=tuple(variants),
         participant_names=tuple(participants),
         can_networks=tuple(can_networks),
+        top_only=top_only,
+        case_variants=tuple(case_variants),
     )
+
+
+def scenario_check_targets(meta: ScenarioMetadata, default_variant: str) -> tuple[tuple[str | None, str], ...]:
+    """Returns `(case_name, compatible_variant)` pairs for standalone C++ scenario checks."""
+    if meta.case_variants:
+        out: list[tuple[str | None, str]] = []
+        for cname, c_only in meta.case_variants:
+            if c_only and meta.top_only:
+                chosen = next((v for v in c_only if v in meta.top_only), c_only[0])
+            elif c_only:
+                chosen = c_only[0]
+            elif meta.top_only:
+                chosen = meta.top_only[0]
+            else:
+                chosen = default_variant
+            out.append((cname, chosen))
+        return tuple(out)
+    base_v = meta.top_only[0] if meta.top_only else default_variant
+    if meta.case_names:
+        return tuple((cname, base_v) for cname in meta.case_names)
+    return ((None, base_v),)
 
 
 def build_standalone_scenario_check_sim(meta: ScenarioMetadata) -> tuple[str, str]:
     """Synthesizes a minimal format-3 simulation YAML so C++ `vehicle_sil_launch check` validates the scenario."""
     import json as _json
 
-    check_variant = meta.variant_names[0] if meta.variant_names else "__check__"
+    check_variant = meta.top_only[0] if meta.top_only else (meta.variant_names[0] if meta.variant_names else "__check__")
     other_variant = "__other__" if check_variant != "__other__" else "__other2__"
     all_variants: list[str] = [check_variant, other_variant]
     for v in meta.variant_names:
@@ -894,7 +925,7 @@ def build_standalone_scenario_check_sim(meta: ScenarioMetadata) -> tuple[str, st
 
     lines = ["vehicle_sil_simulation: 3", "variants:"]
     for v in all_variants:
-        if v == check_variant and meta.participant_names:
+        if meta.participant_names:
             lines.append(f"  {_json.dumps(v)}:")
             lines.append("    participants:")
             for p in meta.participant_names:
@@ -938,6 +969,8 @@ def filter_standalone_scenario_findings(check_doc: dict[str, Any], scenario_rel:
         if code == "scenario-can-message" and "no codec messages are registered on this network" in msg:
             continue
         if code == "scenario-can-network" and "the configuration declares no CAN networks" in msg:
+            continue
+        if code == "fault-tool-missing":
             continue
         errors.append({
             "severity": "error",

@@ -43,7 +43,8 @@ from .refusal import Refused
 from .runtime_protocol import ConfigInspection, HotDecision, parse_file_only_check, pre_launch_hot_guard
 from .scenarios import (ScenarioMetadata, build_standalone_scenario_check_sim, ensure_real_scenario_directory,
                         filter_standalone_scenario_findings, list_scenarios_detailed, relative_to_config,
-                        resolve_scenario, resolve_scenario_save_target, validate_scenario_yaml_contract)
+                        resolve_scenario, resolve_scenario_save_target, scenario_check_targets,
+                        validate_scenario_yaml_contract)
 
 MAX_BODY = 64 * 1024
 # The text of a configuration file: `text` of api/check and of POST api/config (as UTF-8), the file of GET api/config
@@ -672,10 +673,9 @@ class ConfigService:
                 return sim_p, sc_p
 
             temp_sim_path, temp_sc_path = await asyncio.to_thread(_stage_temps)
-            cases_to_check: tuple[str | None, ...] = meta.case_names if meta.case_names else (None,)
-            for case_name in cases_to_check:
+            for case_name, target_variant in scenario_check_targets(meta, check_variant):
                 req_payload: dict[str, object] = {
-                    "variant": check_variant,
+                    "variant": target_variant,
                     "scenario": str(temp_sc_path),
                 }
                 if case_name is not None:

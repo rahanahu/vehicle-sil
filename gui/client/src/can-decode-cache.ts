@@ -144,6 +144,14 @@ export function j1939ItemRowDecodeKey(
   );
 }
 
+function keyNetwork(key: string): string | null {
+  const colon = key.indexOf(':', 2);
+  if (colon < 3) return null;
+  const len = Number(key.slice(2, colon));
+  if (!Number.isInteger(len) || len < 0) return null;
+  return key.slice(colon + 1, colon + 1 + len);
+}
+
 function candidateKey(candidate: CanDecodeBatchCandidate): string {
   if (candidate.kind === 'raw') {
     return canFrameRowDecodeKey(candidate.frame);
@@ -318,6 +326,19 @@ class CanRowDecodeCacheImpl implements CanRowDecodeCache {
         if (this.entries.size > 0) {
           this.entries.clear();
         }
+      } else {
+        for (const k of [...this.entries.keys()]) {
+          const net = keyNetwork(k);
+          if (net !== null && !nextNets.has(net)) {
+            this.entries.delete(k);
+          }
+        }
+        for (const k of [...this.inFlightKeys]) {
+          const net = keyNetwork(k);
+          if (net !== null && !nextNets.has(net)) {
+            this.inFlightKeys.delete(k);
+          }
+        }
       }
       this.version += 1;
       this.publish();
@@ -388,7 +409,7 @@ class CanRowDecodeCacheImpl implements CanRowDecodeCache {
   ): Promise<void> {
     if (this.disposed || candidates.length === 0) return;
 
-    const misses: { key: string; wire: CanCodecDecodeRequest }[] = [];
+    const misses: { key: string; network: string; wire: CanCodecDecodeRequest }[] = [];
     const batchSeen = new Set<string>();
     for (const c of candidates) {
       const net = candidateNetwork(c);
@@ -396,21 +417,22 @@ class CanRowDecodeCacheImpl implements CanRowDecodeCache {
       const key = candidateKey(c);
       if (batchSeen.has(key) || this.entries.has(key) || this.inFlightKeys.has(key)) continue;
       batchSeen.add(key);
-      misses.push({ key, wire: candidateToWireRequest(c) });
+      misses.push({ key, network: net, wire: candidateToWireRequest(c) });
     }
     if (misses.length === 0) return;
 
+    const callEpoch = this.clearEpoch;
     for (let offset = 0; offset < misses.length; offset += MAX_DECODE_BATCH_ITEMS) {
-      if (this.disposed) return;
+      if (this.disposed || this.clearEpoch !== callEpoch) return;
       const rawSlice = misses.slice(offset, offset + MAX_DECODE_BATCH_ITEMS);
       const sliceRev = this.knownRevision;
-      const sliceEpoch = this.clearEpoch;
       if (this.inFlightRevision !== sliceRev) {
         this.inFlightRevision = sliceRev;
         this.inFlightKeys.clear();
       }
-      const activeSlice: { key: string; wire: CanCodecDecodeRequest }[] = [];
+      const activeSlice: { key: string; network: string; wire: CanCodecDecodeRequest }[] = [];
       for (const m of rawSlice) {
+        if (!this.shouldDecodeNetwork(m.network)) continue;
         if (this.entries.has(m.key) || this.inFlightKeys.has(m.key)) continue;
         this.inFlightKeys.add(m.key);
         activeSlice.push(m);
@@ -427,15 +449,16 @@ class CanRowDecodeCacheImpl implements CanRowDecodeCache {
           },
           { signal: ac.signal },
         );
-        if (this.disposed || ac.signal.aborted || this.clearEpoch !== sliceEpoch) return;
+        if (this.disposed || ac.signal.aborted || this.clearEpoch !== callEpoch) return;
         if (!this.observeRevision(resp.codec_revision)) {
           // Stale revision: discard cleanly without poisoning newer entries.
           return;
         }
-        if (this.clearEpoch !== sliceEpoch) return;
+        if (this.clearEpoch !== callEpoch) return;
         const limit = Math.min(activeSlice.length, resp.items.length);
         let touched = false;
         for (let i = 0; i < limit; i++) {
+          if (!this.shouldDecodeNetwork(activeSlice[i].network)) continue;
           this.setLru(activeSlice[i].key, resp.items[i] ?? null);
           touched = true;
         }
@@ -444,10 +467,11 @@ class CanRowDecodeCacheImpl implements CanRowDecodeCache {
           this.publish();
         }
       } catch {
-        // Non-fatal: cancelled or transient batch errors leave rows rendering fallback `—`
+        if (this.disposed || ac.signal.aborted || this.clearEpoch !== callEpoch) return;
+        // Non-fatal: transient batch errors leave rows rendering fallback `—`
       } finally {
         this.activeControllers.delete(ac);
-        if (this.inFlightRevision === sliceRev && this.clearEpoch === sliceEpoch) {
+        if (this.inFlightRevision === sliceRev && this.clearEpoch === callEpoch) {
           for (const m of activeSlice) {
             this.inFlightKeys.delete(m.key);
           }

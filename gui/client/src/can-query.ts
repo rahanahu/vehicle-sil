@@ -746,6 +746,7 @@ class CanQueryControllerImpl implements CanQueryController {
     readonly runId: string | null;
     readonly vis: string;
     readonly total: number;
+    readonly timelineReady: boolean;
     aligned: boolean;
   } | null = null;
   private evaluatingLiveRefresh = false;
@@ -897,7 +898,7 @@ class CanQueryControllerImpl implements CanQueryController {
     const snap = this.j1939ManualInFlightSnap;
     if (state.j1939Loading && snap !== null && snap.runId === state.runId) {
       if (!snap.aligned && snap.total > 0 && state.runId !== null) {
-        const tlTag = config.timelineReady ? 'tl' : 'no-tl';
+        const tlTag = snap.timelineReady ? 'tl' : 'no-tl';
         const qKey = config.queryKey ?? '';
         const alignedKey = `${state.runId}:${snap.vis}:${tlTag}:${snap.total}:${qKey}`;
         this.j1939LiveLastFlushAt = Date.now();
@@ -1220,6 +1221,7 @@ class CanQueryControllerImpl implements CanQueryController {
     filter?: CanJ1939MessageFilterParams,
     options: CanJ1939QueryFetchOptions = {},
   ): Promise<void> {
+    let ownedSnap: typeof this.j1939ManualInFlightSnap = null;
     if (!options.silent) {
       this.clearJ1939LiveTimer();
       const startState = this.store.get();
@@ -1227,18 +1229,20 @@ class CanQueryControllerImpl implements CanQueryController {
       const vis =
         liveSnap && liveSnap.runId === startState.runId ? liveSnap.visibility : 'unattached';
       const key = this.buildJ1939LiveKey(startState);
-      this.j1939ManualInFlightSnap = {
+      ownedSnap = {
         runId: startState.runId,
         vis,
         total: startState.effectiveTotalFrames,
+        timelineReady: Boolean(this.j1939LiveFollow?.timelineReady),
         aligned: key !== null,
       };
+      this.j1939ManualInFlightSnap = ownedSnap;
       if (key !== null) {
         this.markJ1939LiveExecuted(key);
       }
     }
     return this.j1939Engine.queryLatest(filter, options).finally(() => {
-      if (!options.silent) {
+      if (!options.silent && ownedSnap !== null && this.j1939ManualInFlightSnap === ownedSnap) {
         this.j1939ManualInFlightSnap = null;
       }
     });
@@ -1708,13 +1712,16 @@ class CanQueryControllerImpl implements CanQueryController {
     }
     const retTotal = retention?.total_frames ?? 0;
     const liveSnap = readLiveFeedSnapshot(this.liveFeed);
+    let eagerFramesLen = 0;
+    if (liveSnap && liveSnap.runId === runId) {
+      const desc = Object.getOwnPropertyDescriptor(liveSnap, 'frames');
+      if (desc && 'value' in desc && Array.isArray(desc.value)) {
+        eagerFramesLen = desc.value.length;
+      }
+    }
     const liveTotal =
       liveSnap && liveSnap.runId === runId
-        ? Math.max(
-            liveSnap.summary?.total_frames ?? 0,
-            liveSnap.frames.length,
-            liveSnap.latestSeq ?? 0,
-          )
+        ? Math.max(liveSnap.summary?.total_frames ?? 0, eagerFramesLen, liveSnap.latestSeq ?? 0)
         : 0;
     const next = Math.max(this.maxObservedTotalFrames, retTotal, liveTotal);
     this.maxObservedTotalFrames = next;

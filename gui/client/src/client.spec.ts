@@ -848,6 +848,27 @@ describe('CanMonitor loopback shorthands, waitCanMonitorReady, and saveScenario'
       const timeoutErr = await timeoutOutcome;
       expect(timeoutErr).toBeInstanceOf(Error);
       expect((timeoutErr as Error).message).toMatch(/timed out after 100 ms/);
+
+      // 5. Finding B3 regression: startCanMonitor({ waitReady: true, readyTimeoutMs }) validates timeout BEFORE POST api/can-monitor
+      for (const badTimeout of [-1, 0, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await expect(
+          httpOnlyClient.startCanMonitor(
+            { registry_uri: ':8500', networks: ['CAN1'] },
+            { waitReady: true, readyTimeoutMs: badTimeout },
+          ),
+        ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+        http.expectNone('api/can-monitor');
+      }
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await expect(
+        httpOnlyClient.startCanMonitor(
+          { registry_uri: ':8500', networks: ['CAN1'] },
+          { waitReady: true, signal: preAborted.signal },
+        ),
+      ).rejects.toMatchObject({ code: 'aborted' });
+      http.expectNone('api/can-monitor');
+
       httpOnlyClient.close();
 
       client.close();

@@ -1,4 +1,4 @@
-import { CAN_FLAG_EXTENDED, CanFrame, createLazyCanFrame } from './can';
+import { CAN_FLAG_EXTENDED, CanFrame, CanSnapshot, createLazyCanFrame } from './can';
 import { createCanRowDecodeCache } from './can-decode-cache';
 import { CanQueryClient, CanQueryProgress, createCanQueryController } from './can-query';
 import { queryItemToCanFrame } from './index';
@@ -3820,7 +3820,7 @@ describe('CanQueryController effectiveTotalFrames, setJ1939LiveFollow (B-B2), an
   it('tracks monotonic effectiveTotalFrames, auto-refreshes J1939 live follow without aborting manual navigation (B-B2), and ingests inline decode summaries', async () => {
     vi.useFakeTimers();
     try {
-      const makeLiveSnap = (total: number): import('./can').CanSnapshot => ({
+      const makeLiveSnap = (total: number): CanSnapshot => ({
         runId: 'run-live',
         visibility: 'recording',
         summary: {
@@ -3848,10 +3848,10 @@ describe('CanQueryController effectiveTotalFrames, setJ1939LiveFollow (B-B2), an
         latestSeq: total,
       });
       let liveSnap = makeLiveSnap(50);
-      const feedListeners = new Set<(snap: import('./can').CanSnapshot) => void>();
+      const feedListeners = new Set<(snap: CanSnapshot) => void>();
       const liveFeed = {
         state: () => liveSnap,
-        subscribe: (fn: (snap: import('./can').CanSnapshot) => void) => {
+        subscribe: (fn: (snap: CanSnapshot) => void) => {
           feedListeners.add(fn);
           return () => {
             feedListeners.delete(fn);
@@ -4104,6 +4104,189 @@ describe('CanQueryController effectiveTotalFrames, setJ1939LiveFollow (B-B2), an
       manualEntry.resolve(makeJ1939Resp(90));
       await manualJump;
       expect(ctrl.state().j1939Mode).toBe('scrollback');
+
+      ctrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves timelineReady terminal refresh across pre-timeline in-flight queryJ1939Latest and overlapping non-silent queries without materializing lazy frames getter (Finding B2)', async () => {
+    vi.useFakeTimers();
+    try {
+      let lazyFramesMaterialized = 0;
+      const makeLazySnap = (visibility: CanSnapshot['visibility']): CanSnapshot => ({
+        runId: 'run-b2',
+        visibility,
+        summary: {
+          state: visibility === 'ended' ? 'ended' : 'recording',
+          reason: null,
+          networks: ['J1939_CAN'],
+          total_frames: 10,
+          kept_frames: 10,
+          oldest_seq: 1,
+          latest_seq: 10,
+          ring_log_backed: true,
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        },
+        monitor: null,
+        ringLogBacked: true,
+        serverTailEvicted: 0,
+        droppedTotal: 0,
+        get frames(): readonly CanFrame[] {
+          lazyFramesMaterialized += 1;
+          return [];
+        },
+        latest: [],
+        latestOverflow: 0,
+        maxAtMs: 100,
+        clientDropped: 0,
+        clientEvicted: 0,
+        watching: true,
+        latestSeq: 10,
+      });
+      let feedSnap: CanSnapshot = makeLazySnap('ended');
+      const listeners = new Set<(s: CanSnapshot) => void>();
+      const liveFeed = {
+        state: () => feedSnap,
+        subscribe: (fn: (s: CanSnapshot) => void) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+      };
+
+      const pending: {
+        signal?: AbortSignal;
+        resolve: (v: CanJ1939MessagesResponse) => void;
+        reject: (e: unknown) => void;
+      }[] = [];
+      const makeResp = (seq: number): CanJ1939MessagesResponse => ({
+        retention: makeRetention({ total_frames: 10, retained_frames: 10, latest_seq: 10 }),
+        networks: ['J1939_CAN'],
+        items: [
+          {
+            seq,
+            first_seq: seq,
+            last_seq: seq,
+            at_ns: seq * 1_000_000,
+            at_ms: seq,
+            started_at_ns: seq * 1_000_000,
+            started_at_ms: seq,
+            ack_at_ns: null,
+            ack_at_ms: null,
+            network: 'J1939_CAN',
+            transport: 'single',
+            status: 'complete',
+            abort_reason: 0,
+            priority: 3,
+            pgn: 0xf004,
+            pgn_hex: '0xF004',
+            pdu1: false,
+            sa: 0,
+            sa_hex: '0x00',
+            da: null,
+            da_hex: null,
+            da_kind: 'none',
+            length: 8,
+            expected_length: 8,
+            packets_expected: 1,
+            packets_received: 1,
+            frame_count: 1,
+            retransmit_count: 0,
+            conflicting_packets: 0,
+            data: '0102030405060708',
+          },
+        ],
+        has_more: false,
+        scan_limited: false,
+        cursor_at_ns: null,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+        skipped_non_j1939_frames: 0,
+      });
+
+      const mockClient: CanQueryClient = {
+        async getCanSummary() {
+          return { format: 1, retention: makeRetention(), networks: [] };
+        },
+        async queryCanFrames() {
+          return {
+            retention: makeRetention(),
+            networks: [],
+            items: [],
+            has_more: false,
+            scan_limited: false,
+            cursor_seq: null,
+            scanned_chunks: 0,
+            skipped_chunks: 0,
+            total_chunks_in_range: 0,
+            requested_evicted: false,
+          };
+        },
+        async getCanBuckets() {
+          throw new Error('unused');
+        },
+        async getCanLatest() {
+          return { retention: makeRetention(), entries: [], overflow: 0 };
+        },
+        queryCanJ1939Messages(_runId, _params, opts) {
+          return new Promise((resolve, reject) => {
+            opts?.signal?.addEventListener(
+              'abort',
+              () => reject(new HttpError(0, 'aborted', null)),
+              { once: true },
+            );
+            pending.push({ signal: opts?.signal, resolve, reject });
+          });
+        },
+      };
+
+      const ctrl = createCanQueryController(mockClient, { liveFeed, j1939LiveRefreshMs: 150 });
+      ctrl.setRun('run-b2');
+      expect(ctrl.effectiveTotalFrames()).toBe(10);
+      expect(lazyFramesMaterialized).toBe(0);
+
+      // 1. Pre-timeline queryJ1939Latest starts while timelineReady=false / follow not enabled yet
+      const pPre = ctrl.queryJ1939Latest();
+      expect(pending).toHaveLength(1);
+
+      // timeline_url arrives mid-flight -> caller enables follow with timelineReady: true
+      ctrl.setJ1939LiveFollow({ enabled: true, timelineReady: true, queryKey: 'all' });
+      expect(pending).toHaveLength(1);
+
+      // Pre-timeline query resolves with stale partial seq=5 -> terminal refresh MUST fire immediately!
+      pending[0].resolve(makeResp(5));
+      await pPre;
+      expect(pending).toHaveLength(2);
+      pending[1].resolve(makeResp(10));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctrl.state().j1939Messages[0]?.seq).toBe(10);
+
+      // 2. Overlapping non-silent queries (#1 superseded by #2): #1's .finally() MUST NOT wipe #2's snapshot
+      ctrl.setJ1939LiveFollow({ enabled: false });
+      feedSnap = makeLazySnap('recording');
+      for (const fn of listeners) fn(feedSnap);
+
+      const p1 = ctrl.queryJ1939Latest({ pgns: [0xf003] });
+      const p2 = ctrl.queryJ1939Latest({ pgns: [0xf004] });
+      await p1.catch(() => undefined);
+      // #1 has now aborted and run its .finally(); enable live follow for #2 while #2 is still in flight
+      ctrl.setJ1939LiveFollow({
+        enabled: true,
+        timelineReady: false,
+        filter: { pgns: [0xf004] },
+        queryKey: 'pgns:f004',
+      });
+      const countBeforeResolve2 = pending.length;
+      pending.at(-1)!.resolve(makeResp(10));
+      await p2;
+      await vi.advanceTimersByTimeAsync(200);
+      // Aligned to #2, so NO spurious 3rd query fired!
+      expect(pending).toHaveLength(countBeforeResolve2);
+      expect(lazyFramesMaterialized).toBe(0);
 
       ctrl.dispose();
     } finally {

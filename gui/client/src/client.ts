@@ -139,7 +139,7 @@ const reportToConsole: ErrorSink = (error) =>
 
 /** Options for `GuiClient.waitCanMonitorReady`. */
 export interface CanMonitorReadyOptions {
-  /** Maximum time to wait for `monitor.state === 'recording'` (ms; default `DEFAULT_TIMEOUT_MS` = 10_000). */
+  /** Maximum time to wait for `monitor.state === 'recording'` (ms; default `DEFAULT_TIMEOUT_MS` = 30_000). */
   timeoutMs?: number;
   /** Optional AbortSignal cancelling the readiness wait immediately. */
   signal?: AbortSignal;
@@ -808,6 +808,20 @@ export function buildClient(options: ClientOptions): ClientParts {
     recording: () => call({ method: 'GET', path: 'api/recording' }, readRecording),
     canMonitor: () => call({ method: 'GET', path: 'api/can-monitor' }, readCanMonitorResponse),
     startCanMonitor: async (body, startOptions) => {
+      if (startOptions?.waitReady) {
+        if (startOptions.readyTimeoutMs !== undefined) {
+          validateMonitorReadyTimeout(startOptions.readyTimeoutMs, 'readyTimeoutMs');
+        } else if (startOptions.timeoutMs !== undefined) {
+          validateMonitorReadyTimeout(startOptions.timeoutMs, 'timeoutMs');
+        }
+        if (startOptions.signal?.aborted) {
+          throw new ActionError(
+            'aborted',
+            'aborted while waiting for CAN monitor readiness',
+            'unknown',
+          );
+        }
+      }
       const normalizedBody: CanMonitorStartRequest = {
         ...body,
         registry_uri: normalizeCanMonitorRegistryUri(body.registry_uri),
@@ -1017,24 +1031,33 @@ export function buildClient(options: ClientOptions): ClientParts {
     );
   }
 
-  function waitCanMonitorReadyInternal(
-    readyOptions?: CanMonitorReadyOptions,
-    initialResponse?: CanMonitorResponse,
-  ): Promise<CanMonitorResponse> {
-    const rawTimeout = readyOptions?.timeoutMs;
+  function validateMonitorReadyTimeout(
+    rawTimeout: number | undefined,
+    fieldName: 'timeoutMs' | 'readyTimeoutMs',
+  ): number {
     if (
       rawTimeout !== undefined &&
       (typeof rawTimeout !== 'number' || !Number.isFinite(rawTimeout) || rawTimeout <= 0)
     ) {
-      return Promise.reject(
-        new ActionError(
-          'invalid-argument',
-          'options.timeoutMs must be a finite number of milliseconds greater than 0',
-          'refused',
-        ),
+      throw new ActionError(
+        'invalid-argument',
+        `options.${fieldName} must be a finite number of milliseconds greater than 0`,
+        'refused',
       );
     }
-    const timeoutMs = rawTimeout ?? DEFAULT_TIMEOUT_MS;
+    return rawTimeout ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  function waitCanMonitorReadyInternal(
+    readyOptions?: CanMonitorReadyOptions,
+    initialResponse?: CanMonitorResponse,
+  ): Promise<CanMonitorResponse> {
+    let timeoutMs: number;
+    try {
+      timeoutMs = validateMonitorReadyTimeout(readyOptions?.timeoutMs, 'timeoutMs');
+    } catch (err) {
+      return Promise.reject(err);
+    }
     const signal = readyOptions?.signal;
     if (signal?.aborted) {
       return Promise.reject(

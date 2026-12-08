@@ -966,6 +966,122 @@ def test_save_scenario_confinement_overwrite_no_save_and_real_cpp_validation(tmp
                         body_ok = await r_ok.json()
                         assert r_ok.status == 200, body_ok
                         assert (root / "scenarios" / "cpp_valid.yaml").is_file()
+
+                    # A1 regression: multi-case scenarios whose cases target disjoint `only:` variants succeed (200),
+                    # while contradictory top-level `only:` vs case `only:` is still rejected (422)!
+                    disjoint_cases_yaml = (
+                        "vehicle_sil_scenario: 2\n"
+                        "name: Multi-case with disjoint variant only\n"
+                        "params:\n"
+                        "  p: 1\n"
+                        "cases:\n"
+                        "  case_any:\n"
+                        "    params: { p: 5 }\n"
+                        "  case_a:\n"
+                        "    only: [var_a]\n"
+                        "    params: { p: 10 }\n"
+                        "  case_b:\n"
+                        "    only: [var_b]\n"
+                        "    params: { p: 20 }\n"
+                        "steps:\n"
+                        "  - at_ms: 0\n"
+                        '    set: { Engine.throttle: "${p}" }\n'
+                    )
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/disjoint_cases.yaml", "text": disjoint_cases_yaml},
+                        headers=headers,
+                    ) as r_disjoint:
+                        body_disjoint = await r_disjoint.json()
+                        assert r_disjoint.status == 200, body_disjoint
+                        assert (root / "scenarios" / "disjoint_cases.yaml").is_file()
+
+                    contradictory_only_yaml = (
+                        "vehicle_sil_scenario: 2\n"
+                        "only: [var_a]\n"
+                        "cases:\n"
+                        "  case_b:\n"
+                        "    only: [var_b]\n"
+                        "steps:\n"
+                        "  - at_ms: 0\n"
+                        "    set: { Engine.throttle: 1 }\n"
+                    )
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/contradictory_only.yaml", "text": contradictory_only_yaml},
+                        headers=headers,
+                    ) as r_contra:
+                        body_contra = await r_contra.json()
+                        assert r_contra.status == 422 and body_contra["error"]["code"] == "invalid-scenario", body_contra
+                        assert not (root / "scenarios" / "contradictory_only.yaml").exists()
+
+                    # A2 regression: valid `faults:` scenarios (including LIN/Ethernet faults or builds without
+                    # vehicle_sil_can_bus_simulator next to vehicle_sil_launch) succeed (200)!
+                    lin_fault_yaml = (
+                        "vehicle_sil_scenario: 2\n"
+                        "faults:\n"
+                        "  - network: LIN1\n"
+                        "    participant: EcuA\n"
+                        "    direction: tx\n"
+                        "    from_ms: 10\n"
+                        "    until_ms: 50\n"
+                        "steps:\n"
+                        "  - at_ms: 0\n"
+                        "    set: { EcuA.x: 1 }\n"
+                    )
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/lin_fault.yaml", "text": lin_fault_yaml},
+                        headers=headers,
+                    ) as r_fault:
+                        body_fault = await r_fault.json()
+                        assert r_fault.status == 200, body_fault
+                        assert (root / "scenarios" / "lin_fault.yaml").is_file()
                 await srv.shutdown()
+
+    # Unit check (runs even without real C++ launcher binary): per-case variant selection, disabled
+    # synthetic participants across all variants, and fault-tool-missing filtering.
+    from vehicle_sil_gui.scenarios import (
+        build_standalone_scenario_check_sim,
+        filter_standalone_scenario_findings,
+        scenario_check_targets,
+        validate_scenario_yaml_contract,
+    )
+
+    meta_disjoint = validate_scenario_yaml_contract(
+        "scenarios/disjoint.yaml",
+        (
+            "vehicle_sil_scenario: 2\n"
+            "cases:\n"
+            "  c_any: { params: { p: 1 } }\n"
+            "  c_a: { only: [var_a], params: { p: 2 } }\n"
+            "  c_b: { only: [var_b], params: { p: 3 } }\n"
+            "params: { p: 0 }\n"
+            "steps:\n"
+            '  - at_ms: 0\n    set: { Engine.throttle: "${p}" }\n'
+        ),
+    )
+    sim_yaml_str, default_var = build_standalone_scenario_check_sim(meta_disjoint)
+    targets = scenario_check_targets(meta_disjoint, default_var)
+    assert targets == (("c_any", "var_a"), ("c_a", "var_a"), ("c_b", "var_b"))
+    parsed_sim = yaml.safe_load(sim_yaml_str)
+    for v_name in ("var_a", "var_b"):
+        assert parsed_sim["variants"][v_name]["participants"]["Engine"]["enabled"] is False
+    assert (
+        filter_standalone_scenario_findings(
+            {
+                "findings": [
+                    {
+                        "severity": "error",
+                        "code": "fault-tool-missing",
+                        "file": "scenarios/lin_fault.yaml",
+                        "message": "CAN fault rules require vehicle_sil_can_bus_simulator",
+                    }
+                ]
+            },
+            "scenarios/lin_fault.yaml",
+        )
+        == []
+    )
 
     asyncio.run(run_in_process())

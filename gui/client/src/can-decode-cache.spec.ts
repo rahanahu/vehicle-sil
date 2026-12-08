@@ -415,4 +415,116 @@ describe('CanRowDecodeCache', () => {
       })?.message_name,
     ).toBe('B_v2');
   });
+
+  it('stops remaining >500-item slices on clear() or codec removal and prunes removed bus entries (Finding B1)', async () => {
+    const codecA = {
+      id: 'cA',
+      network: 'busA',
+      filename: 'a.yaml',
+      format: 'yaml' as const,
+      source_kind: 'file' as const,
+      origin: 'user' as const,
+      file: 'a.yaml',
+      message_count: 1,
+      raw_count: 1,
+      j1939_count: 0,
+    };
+    const codecB = { ...codecA, id: 'cB', network: 'busB', filename: 'b.yaml', file: 'b.yaml' };
+
+    const makeCandidates = (network: string, count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        kind: 'raw' as const,
+        frame: {
+          network,
+          id: 0x100 + i,
+          extended: false,
+          rtr: false,
+          fd: false,
+          dataHex: '01020304',
+        },
+      }));
+
+    // 1. clear() during slice 1 aborts slice 1 and does NOT fire slices 2..3 or repopulate the cache
+    const cache1 = createCanRowDecodeCache();
+    cache1.syncCodecs({ codec_revision: 1, available: true, items: [codecA] });
+    let calls1 = 0;
+    const abortAwareClient1: CanRowDecodeBatchClient = {
+      decodeCanBatch: (_req, opts) => {
+        calls1 += 1;
+        return new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          });
+          if (calls1 === 1) {
+            queueMicrotask(() => cache1.clear());
+          }
+        });
+      },
+    };
+    await cache1.ensureBatch(makeCandidates('busA', 1250), abortAwareClient1);
+    expect(calls1).toBe(1);
+    expect(cache1.state().size).toBe(0);
+
+    // 2. syncCodecs removing all codecs during slice 1 aborts slice 1 and stops slices 2..3
+    const cache2 = createCanRowDecodeCache();
+    cache2.syncCodecs({ codec_revision: 1, available: true, items: [codecA] });
+    let calls2 = 0;
+    const abortAwareClient2: CanRowDecodeBatchClient = {
+      decodeCanBatch: (_req, opts) => {
+        calls2 += 1;
+        return new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          });
+          if (calls2 === 1) {
+            queueMicrotask(() =>
+              cache2.syncCodecs({ codec_revision: 2, available: true, items: [] }),
+            );
+          }
+        });
+      },
+    };
+    await cache2.ensureBatch(makeCandidates('busA', 1250), abortAwareClient2);
+    expect(calls2).toBe(1);
+    expect(cache2.state().size).toBe(0);
+
+    // 3. syncCodecs removing busA while busB stays active at rev 2 skips busA in slices 2..3
+    const cache3 = createCanRowDecodeCache();
+    cache3.syncCodecs({ codec_revision: 1, available: true, items: [codecA, codecB] });
+    let calls3 = 0;
+    const client3: CanRowDecodeBatchClient = {
+      decodeCanBatch: async (req) => {
+        calls3 += 1;
+        if (calls3 === 1) {
+          cache3.syncCodecs({ codec_revision: 2, available: true, items: [codecB] });
+        }
+        return { codec_revision: 2, items: req.items.map(() => null) };
+      },
+    };
+    await cache3.ensureBatch(makeCandidates('busA', 1250), client3);
+    expect(calls3).toBe(1);
+    expect(cache3.state().size).toBe(0);
+
+    // 4. syncCodecs removing busA without revision change still prunes cached busA entries while keeping busB
+    cache3.syncCodecs({ codec_revision: 3, available: true, items: [codecA, codecB] });
+    await cache3.ensureBatch([...makeCandidates('busA', 1), ...makeCandidates('busB', 1)], {
+      decodeCanBatch: async (req) => ({
+        codec_revision: 3,
+        items: req.items.map((it) => ({
+          status: 'decoded' as const,
+          transfer_status: null,
+          source_id: 's',
+          message_name: `MSG_${it.network}`,
+          total_signals: 1,
+          error_count: 0,
+          signals: [],
+        })),
+      }),
+    });
+    expect(cache3.getFrame(makeCandidates('busA', 1)[0].frame)?.message_name).toBe('MSG_busA');
+    expect(cache3.getFrame(makeCandidates('busB', 1)[0].frame)?.message_name).toBe('MSG_busB');
+    cache3.syncCodecs({ codec_revision: 3, available: true, items: [codecB] });
+    expect(cache3.getFrame(makeCandidates('busA', 1)[0].frame)).toBeUndefined();
+    expect(cache3.getFrame(makeCandidates('busB', 1)[0].frame)?.message_name).toBe('MSG_busB');
+  });
 });
