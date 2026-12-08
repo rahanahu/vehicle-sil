@@ -7,7 +7,7 @@ import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { provideVisibleNow } from '../testing/visible-now';
-import { DashboardSpec } from './dashboard-spec';
+import { DashboardSpec, fileDashboard } from './dashboard-spec';
 import { DashboardView } from './dashboard-view';
 
 /**
@@ -185,5 +185,206 @@ describe('DashboardView', () => {
     expect(
       all(fixture, '[data-testid="widget-placeholder"]').map((stand) => stand.textContent?.trim()),
     ).toEqual(['engine.speed', 'engine.temp']);
+  });
+
+  it('identifies peers in mixed multi-ECU sections (auto mix & explicit built-ins) while keeping single-ECU sections unchanged', async () => {
+    const busGateVars = (net: string) => [
+      variable(`ecu.bus.${net}.connected`, {
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: true,
+      }),
+      variable(`ecu.bus.${net}.tx`, { type: 'bool', role: 'input', writable: true, builtin: true }),
+      variable(`ecu.bus.${net}.rx`, { type: 'bool', role: 'input', writable: true, builtin: true }),
+    ];
+    const multiPeers = [
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          variable('ecu.connected', { type: 'bool', role: 'input', writable: true, builtin: true }),
+          ...busGateVars('CAN1'),
+          variable('engine.throttle'),
+          variable('engine.speed'),
+          variable('peer.steps', {
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+        ],
+      },
+      {
+        name: 'Dashboard',
+        connected: true,
+        variables: [
+          variable('ecu.connected', { type: 'bool', role: 'input', writable: true, builtin: true }),
+          ...busGateVars('CAN1'),
+          variable('dashboard.temp'),
+          variable('dashboard.rpm'),
+          variable('peer.steps', {
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+        ],
+      },
+    ];
+    const multiHello = {
+      ...hello,
+      session: {
+        ...hello.session,
+        variables: {
+          ...hello.session.variables,
+          peers: multiPeers,
+        },
+      },
+    };
+    TestBed.inject(ServerConnection);
+    fake.sockets[0].open();
+    fake.sockets[0].send(multiHello);
+
+    const mixedSpec = fileDashboard(
+      {
+        title: null,
+        panels: [],
+        sections: [
+          {
+            title: 'Mixed Auto',
+            collapsed: false,
+            items: [{ auto: 'Engine' }, { auto: 'Dashboard' }],
+          },
+          {
+            title: 'Explicit Builtins',
+            collapsed: false,
+            items: [
+              {
+                variable: { peer: 'Engine', name: 'peer.steps' },
+                widget: 'value',
+                label: null,
+                options: {},
+              },
+              {
+                variable: { peer: 'Dashboard', name: 'peer.steps' },
+                widget: 'value',
+                label: null,
+                options: {},
+              },
+              {
+                variable: { peer: 'Dashboard', name: 'dashboard.rpm' },
+                widget: 'value',
+                label: 'Custom RPM',
+                options: {},
+              },
+            ],
+          },
+          {
+            title: 'Single ECU',
+            collapsed: false,
+            items: [
+              {
+                variable: { peer: 'Engine', name: 'engine.speed' },
+                widget: 'value',
+                label: null,
+                options: {},
+              },
+            ],
+          },
+        ],
+      },
+      multiPeers,
+      (peer) => `${peer} (monitoring)`,
+    );
+    // Add single-ECU connection and busGates to verify single-ECU section keeps peer badges hidden.
+    const singleSection = mixedSpec.sections.find((s) => s.title === 'Single ECU')!;
+    singleSection.connection = { peer: 'Engine', name: 'ecu.connected' };
+    singleSection.busGates = [
+      {
+        peer: 'Engine',
+        peerConnected: true,
+        network: 'CAN1',
+        connected: 'ecu.bus.CAN1.connected',
+        tx: 'ecu.bus.CAN1.tx',
+        rx: 'ecu.bus.CAN1.rx',
+        hasEcuConnected: true,
+        ecuConnectedWritable: true,
+        complete: true,
+        writable: true,
+      },
+    ];
+
+    const fixture = TestBed.createComponent(DashboardView);
+    fixture.componentRef.setInput('spec', mixedSpec);
+    await settle(fixture);
+
+    const sections = all(fixture, 'section.section');
+    const mixedSection = sections.find((s) =>
+      s.querySelector('[data-testid="dashboard-section"]')?.textContent?.includes('Mixed Auto'),
+    )!;
+    const explicitSection = sections.find((s) =>
+      s
+        .querySelector('[data-testid="dashboard-section"]')
+        ?.textContent?.includes('Explicit Builtins'),
+    )!;
+    const singleEl = sections.find((s) =>
+      s.querySelector('[data-testid="dashboard-section"]')?.textContent?.includes('Single ECU'),
+    )!;
+
+    // Mixed Auto section: BusConnection shows Engine peer badge; BusGates shows Engine & Dashboard peer badges.
+    expect(
+      mixedSection.querySelector('[data-testid="bus-connection-peer"]')?.textContent?.trim(),
+    ).toBe('Engine');
+    expect(
+      [...mixedSection.querySelectorAll('[data-testid="bus-gate-peer"]')].map((e) =>
+        e.textContent?.trim(),
+      ),
+    ).toEqual(['Engine', 'Dashboard']);
+
+    // Mixed Auto placeholders: unlabeled items (including 2nd ECU's ecu.connected switch) include peer / name.
+    const mixedPlaceholders = [
+      ...mixedSection.querySelectorAll<HTMLElement>('[data-testid="widget-placeholder"]'),
+    ];
+    expect(mixedPlaceholders.map((p) => p.textContent?.trim())).toEqual([
+      'Engine / engine.throttle',
+      'Dashboard / ecu.connected',
+      'Dashboard / dashboard.temp',
+    ]);
+
+    // Hydrate Dashboard / ecu.connected switch and verify VariableFrame renders the same peer-qualified label.
+    const observer = FakeObserver.last as FakeObserver;
+    observer.tell(mixedPlaceholders[1], true);
+    await vi.waitFor(
+      async () => {
+        await settle(fixture);
+        const frame = mixedSection.querySelector<HTMLElement>(
+          '[data-variable="Dashboard/ecu.connected"]',
+        );
+        expect(frame?.querySelector('.name')?.textContent?.trim()).toBe(
+          'Dashboard / ecu.connected',
+        );
+      },
+      { timeout: 10_000 },
+    );
+
+    // Explicit Builtins section: unlabeled built-ins get peer / name; explicit label stays unchanged.
+    const explicitPlaceholders = [
+      ...explicitSection.querySelectorAll<HTMLElement>('[data-testid="widget-placeholder"]'),
+    ];
+    expect(explicitPlaceholders.map((p) => p.textContent?.trim())).toEqual([
+      'Engine / peer.steps',
+      'Dashboard / peer.steps',
+      'Custom RPM',
+    ]);
+
+    // Single ECU section: no peer badges on BusConnection / BusGates, and unlabeled item shows bare name.
+    expect(singleEl.querySelector('[data-testid="bus-connection-peer"]')).toBeNull();
+    expect(singleEl.querySelector('[data-testid="bus-gate-peer"]')).toBeNull();
+    expect(
+      [...singleEl.querySelectorAll('[data-testid="widget-placeholder"]')].map((p) =>
+        p.textContent?.trim(),
+      ),
+    ).toEqual(['engine.speed']);
   });
 });

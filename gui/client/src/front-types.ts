@@ -501,7 +501,11 @@ export interface Front {
    * Fetches the recorded timeline JSON over the authenticated transport (`GET api/timeline/<run_id>` or `options.url`,
    * defaulting to the current `timelineUrl`). Failures do not write to `status.problem`.
    */
-  timeline(options?: { runId?: string; url?: string; signal?: AbortSignal }): Promise<unknown>;
+  timeline(
+    options?:
+      | { runId?: string; url?: never; signal?: AbortSignal }
+      | { url?: string; runId?: never; signal?: AbortSignal },
+  ): Promise<unknown>;
   /**
    * Reads the dashboard file next to `options.file` (default: the start-up file) via `GET api/dashboard`.
    * Failures do not write to `status.problem`.

@@ -38,10 +38,16 @@ struct InterfaceInfo
     bool up = false;
     /// The link has a carrier (a cable and a peer that answer); nullopt: the OS does not say.
     std::optional<bool> carrier;
+    /// The interface is a TAP device (Linux: /sys/class/net/<name>/tun_flags has IFF_TAP).
+    bool tap = false;
 };
 
 /// Whether make_tap_link() and make_packet_link() work on this operating system.
 [[nodiscard]] bool has_os_links() noexcept;
+
+/// Whether this process can open a raw packet socket (AF_PACKET, SOCK_RAW; Linux: CAP_NET_RAW).
+/// Returns false when the OS refuses with EPERM or EACCES; true elsewhere.
+[[nodiscard]] bool packet_socket_permitted() noexcept;
 
 /// The network interfaces of this computer, in the OS's order. Empty where has_os_links() is false.
 [[nodiscard]] std::vector<InterfaceInfo> list_interfaces();

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -18,14 +19,50 @@ from . import common, deps, templates, verify, version as pkg_version
 from .common import Step, StepFailed, Usage
 
 
-def _rewrite_gui_starter_readmes(gui_starter_dir: Path, version: str) -> None:
-    """Rewrite repo-relative `../../` links in packaged gui_starter READMEs to tag-pinned GitHub URLs."""
+_REL_PARENT_LINK_RE = re.compile(r"\]\(((?:\.\./)+[^)\s]+)\)")
+
+
+def _rewrite_packaged_readmes(readme_dir: Path, source_rel_dir: str, version: str) -> None:
+    """Rewrite repo-relative `../` markdown links in packaged READMEs to tag-pinned GitHub URLs."""
     blob_prefix = f"https://github.com/rahanahu/vehicle-sil/blob/v{version}/"
-    for readme in sorted(gui_starter_dir.glob("README*.md")):
+    for readme in sorted(readme_dir.glob("README*.md")):
         text = readme.read_text(encoding="utf-8")
-        updated = text.replace("](../../", f"]({blob_prefix}")
+        in_fence = False
+        out_lines: list[str] = []
+
+        def _replace(match: re.Match[str]) -> str:
+            target = match.group(1)
+            raw_path, sep, fragment = target.partition("#")
+            trailing_slash = "/" if raw_path.endswith("/") else ""
+            resolved = posixpath.normpath(posixpath.join(source_rel_dir, raw_path))
+            if resolved in (".", "..") or resolved.startswith("../") or resolved.startswith("/"):
+                raise StepFailed(
+                    f"{readme.name}: relative link {target!r} escapes repository root from {source_rel_dir!r}"
+                )
+            return f"]({blob_prefix}{resolved}{trailing_slash}{sep}{fragment})"
+
+        for line in text.splitlines(keepends=True):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                out_lines.append(line)
+                continue
+            if in_fence:
+                out_lines.append(line)
+                continue
+            rewritten = _REL_PARENT_LINK_RE.sub(_replace, line)
+            if "](../" in rewritten:
+                raise StepFailed(
+                    f"{readme.name}: packaged README still contains a '../' relative link: {rewritten.strip()}"
+                )
+            out_lines.append(rewritten)
+        updated = "".join(out_lines)
         if updated != text:
             readme.write_text(updated, encoding="utf-8")
+
+
+def _rewrite_gui_starter_readmes(gui_starter_dir: Path, version: str) -> None:
+    """Rewrite repo-relative `../` links in packaged gui_starter READMEs to tag-pinned GitHub URLs."""
+    _rewrite_packaged_readmes(gui_starter_dir, "examples/gui_starter", version)
 
 
 def _copy_user_skills(dst_root: Path) -> None:
@@ -291,6 +328,9 @@ def tools_command(args: argparse.Namespace) -> int:
         shutil.copy2(client, stage / "client" / "vehicle-sil-gui-client.mjs")
         shutil.copy2(bundles[1], stage / "client" / common.CLIENT_BUNDLES[1])
         shutil.copy2(client_package, stage / "client" / client_package.name)
+        for name in common.CLIENT_READMES:
+            shutil.copy2(common.ROOT / "gui" / "client" / name, stage / "client" / name)
+        _rewrite_packaged_readmes(stage / "client", "gui/client", version)
         for name in common.TIMELINE_ELEMENT:
             src = timeline if name == "vehicle-sil-timeline.js" else common.ROOT / "gui" / "timeline" / name
             shutil.copy2(src, stage / "client" / name)

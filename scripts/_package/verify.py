@@ -268,6 +268,7 @@ def verify_command(args: argparse.Namespace) -> int:
                      f"python/vehicle_sil_control/_native/{common.can_log_c_lib()}",
                      "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py",
                      *(f"client/{name}" for name in common.CLIENT_BUNDLES), f"client/{common.client_package_path(version).name}",
+                     *(f"client/{name}" for name in common.CLIENT_READMES),
                      *(f"client/{name}" for name in common.TIMELINE_ELEMENT),
                      "gui_starter/index.html", "gui_starter/main.js",
                      *common.ARCHIVE_SCHEMAS,
@@ -298,6 +299,16 @@ def verify_command(args: argparse.Namespace) -> int:
         if (tools / "bin" / common.can_log_c_lib()).exists():
             raise StepFailed(f"{top}/bin/{common.can_log_c_lib()} must not exist in bin/")
         check_client_package_manifest(tools / "client" / common.client_package_path(version).name, version)
+        for name in common.CLIENT_READMES:
+            in_fence = False
+            for line in (tools / "client" / name).read_text(encoding="utf-8").splitlines():
+                if line.lstrip().startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if not in_fence and "](../" in line:
+                    raise StepFailed(
+                        f"{top}/client/{name} still contains a relative '../' link: {line.strip()}"
+                    )
 
     def alone(s: Step) -> None:
         env = dict(os.environ, PATH=common.minimal_path())

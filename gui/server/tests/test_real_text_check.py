@@ -180,3 +180,197 @@ def test_saved_check_reuses_descriptions_and_falls_back_when_executable_changes(
 
     with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER)) as gui:
         run_async(talk, gui)
+
+
+def test_saving_variants_config_against_real_launcher(tmp_path: Path) -> None:
+    """POST api/config on a multi-variant simulation config validates every variant against the real launcher:
+    non-command edits save with --allow-command-changes OFF, command/variant diffs return 403, broken YAML/structure
+    is never saved, and new multi-variant files work with --allow-command-changes ON."""
+    root = tmp_path / "root"
+    root.mkdir()
+    ecu, mark = tmp_path / "ecu.py", tmp_path / "started.txt"
+    ecu.write_text(ECU, encoding="utf-8")
+
+    def make_variants_yaml(
+        *,
+        network: str = "CAN1",
+        engine_net_map: str = "",
+        dashboard_net_map: str = "",
+        extra_big_arg: str = "",
+        extra_variant: str = "",
+        include_big: bool = True,
+        big_body: str | None = None,
+    ) -> str:
+        lines = [
+            "vehicle_sil_simulation: 3",
+            "networks:",
+            f"  - name: {network}",
+            "    kind: can",
+            "participants:",
+            "  - name: Engine",
+            f"    command: [{sys.executable.replace(chr(92), '/')!r}, {ecu.as_posix()!r}, {mark.as_posix()!r}, Engine]",
+        ]
+        if engine_net_map:
+            lines.append(f"    network_names: {{{engine_net_map}}}")
+        lines += [
+            "  - name: Dashboard",
+            f"    command: [{sys.executable.replace(chr(92), '/')!r}, {ecu.as_posix()!r}, {mark.as_posix()!r}, Dashboard]",
+        ]
+        if dashboard_net_map:
+            lines.append(f"    network_names: {{{dashboard_net_map}}}")
+        lines += [
+            "variants:",
+            "  small: {}",
+        ]
+        if include_big:
+            if big_body is not None:
+                lines.append(f"  big: {big_body}")
+            elif extra_big_arg:
+                lines += [
+                    "  big:",
+                    "    participants:",
+                    "      Engine:",
+                    f"        command: [{sys.executable.replace(chr(92), '/')!r}, {ecu.as_posix()!r}, {mark.as_posix()!r}, Engine, {extra_big_arg}]",
+                ]
+            else:
+                lines.append("  big: {}")
+        if extra_variant:
+            lines.append(extra_variant)
+        return "\n".join(lines) + "\n"
+
+    saved = make_variants_yaml()
+    (root / "variants.yaml").write_text(saved, encoding="utf-8")
+
+    # Non-command edit: rename network + network_names mapping (commands stay identical in all variants).
+    non_cmd_edit = make_variants_yaml(
+        network="BodyCAN",
+        engine_net_map="BodyCAN: CAN1",
+        dashboard_net_map="BodyCAN: CAN1",
+    )
+    # Command change ONLY in the 2nd variant ("big").
+    cmd_in_second_variant = make_variants_yaml(
+        network="BodyCAN",
+        engine_net_map="BodyCAN: CAN1",
+        dashboard_net_map="BodyCAN: CAN1",
+        extra_big_arg="--big-flag",
+    )
+    # Adding a new variant ("extra").
+    added_variant = make_variants_yaml(
+        network="BodyCAN",
+        engine_net_map="BodyCAN: CAN1",
+        dashboard_net_map="BodyCAN: CAN1",
+        extra_variant="  extra: {}",
+    )
+    # Removing a variant ("big").
+    removed_variant = make_variants_yaml(
+        network="BodyCAN",
+        engine_net_map="BodyCAN: CAN1",
+        dashboard_net_map="BodyCAN: CAN1",
+        include_big=False,
+    )
+    # Broken YAML syntax in a variant.
+    broken_yaml = non_cmd_edit + "  broken: [unterminated\n"
+    # Broken variant structure: non-mapping variant value.
+    broken_variant_scalar = make_variants_yaml(
+        network="BodyCAN",
+        engine_net_map="BodyCAN: CAN1",
+        dashboard_net_map="BodyCAN: CAN1",
+        big_body="123",
+    )
+    # Broken variant structure: invalid participant override inside variant.
+    broken_variant_override = (
+        make_variants_yaml(
+            network="BodyCAN",
+            engine_net_map="BodyCAN: CAN1",
+            dashboard_net_map="BodyCAN: CAN1",
+            include_big=False,
+        )
+        + "  big:\n    participants:\n      Engine: 123\n"
+    )
+
+    def starts() -> int:
+        return mark.read_text(encoding="utf-8").count("started\n") if mark.exists() else 0
+
+    async def by_default(c: Client) -> None:
+        # Warm saved descriptions for both variants before saving so we can confirm save invalidates both.
+        for variant in ("small", "big"):
+            status, reply = await c.post("api/check", {"file": "variants.yaml", "text": saved, "variant": variant})
+            assert status == 200 and reply["check"]["result"] == "passed", (variant, reply)
+        assert starts() == 4
+
+        # 1) Non-command edit saves cleanly with --allow-command-changes OFF (no ECU processes started during save).
+        status, reply = await c.post("api/config", {
+            "file": "variants.yaml", "text": non_cmd_edit, "stamp": reply_stamp(saved),
+        })
+        assert status == 200 and reply == {"file": "variants.yaml", "stamp": reply_stamp(non_cmd_edit)}, reply
+        assert (root / "variants.yaml").read_text(encoding="utf-8") == non_cmd_edit
+        assert starts() == 4
+
+        # Both variant description caches were invalidated by the save, so text checks re-describe each variant.
+        for variant in ("small", "big"):
+            status, reply = await c.post("api/check", {
+                "file": "variants.yaml", "text": non_cmd_edit, "variant": variant,
+            })
+            assert status == 200 and reply["check"]["result"] == "passed", (variant, reply)
+        assert starts() == 8
+
+        cur_stamp = reply_stamp(non_cmd_edit)
+
+        # 2) Changing command ONLY in 2nd variant -> 403 commands-changed.
+        status, reply = await c.post("api/config", {
+            "file": "variants.yaml", "text": cmd_in_second_variant, "stamp": cur_stamp,
+        })
+        assert status == 403 and reply["error"]["code"] == "commands-changed", reply
+        assert (root / "variants.yaml").read_text(encoding="utf-8") == non_cmd_edit
+
+        # 3) Adding a variant -> 403 commands-changed.
+        status, reply = await c.post("api/config", {
+            "file": "variants.yaml", "text": added_variant, "stamp": cur_stamp,
+        })
+        assert status == 403 and reply["error"]["code"] == "commands-changed", reply
+        assert (root / "variants.yaml").read_text(encoding="utf-8") == non_cmd_edit
+
+        # 4) Removing a variant -> 403 commands-changed.
+        status, reply = await c.post("api/config", {
+            "file": "variants.yaml", "text": removed_variant, "stamp": cur_stamp,
+        })
+        assert status == 403 and reply["error"]["code"] == "commands-changed", reply
+        assert (root / "variants.yaml").read_text(encoding="utf-8") == non_cmd_edit
+
+        # 5) Broken YAML syntax in a variant -> 422 config-unreadable.
+        status, reply = await c.post("api/config", {
+            "file": "variants.yaml", "text": broken_yaml, "stamp": cur_stamp,
+        })
+        assert status == 422 and reply["error"]["code"] == "config-unreadable", reply
+        assert (root / "variants.yaml").read_text(encoding="utf-8") == non_cmd_edit
+
+        # 6) Broken variant structures -> 403 commands-changed or 422 config-unreadable, never saved.
+        for bad_text in (broken_variant_scalar, broken_variant_override):
+            status, reply = await c.post("api/config", {
+                "file": "variants.yaml", "text": bad_text, "stamp": cur_stamp,
+            })
+            assert (status, reply["error"]["code"]) in (
+                (403, "commands-changed"),
+                (422, "config-unreadable"),
+            ), reply
+            assert (root / "variants.yaml").read_text(encoding="utf-8") == non_cmd_edit
+
+    async def allowed(c: Client) -> None:
+        # 7) New file (stamp=None) with variants: succeeds with --allow-command-changes ON.
+        status, reply = await c.post("api/config", {
+            "file": "new-variants.yaml", "text": non_cmd_edit, "stamp": None,
+        })
+        assert status == 200 and reply == {"file": "new-variants.yaml", "stamp": reply_stamp(non_cmd_edit)}, reply
+        assert (root / "new-variants.yaml").read_text(encoding="utf-8") == non_cmd_edit
+
+        # Broken YAML new file with variants: refused with 422 and not created.
+        status, reply = await c.post("api/config", {
+            "file": "bad-variants.yaml", "text": broken_yaml, "stamp": None,
+        })
+        assert status == 422 and reply["error"]["code"] == "config-unreadable", reply
+        assert not (root / "bad-variants.yaml").exists()
+
+    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER)) as gui:
+        run_async(by_default, gui)
+    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER), args=("--allow-command-changes",)) as gui:
+        run_async(allowed, gui)

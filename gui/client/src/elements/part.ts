@@ -1,7 +1,7 @@
 // The base of the parts: a light-DOM element that binds to the page's connection while it is in the document.
 import { connect, watch } from '../index';
-import type { Front, OperationName } from '../index';
-import { reasonText } from './reasons';
+import type { Front, FrontControls, OperationName } from '../index';
+import { onReasonTextChange, reasonText } from './reasons';
 
 let ids = 0;
 
@@ -255,18 +255,23 @@ export abstract class Part extends HTMLElement {
   protected describe(client: Front, control: OperationName, element: HTMLElement): HTMLElement {
     const why = h('small', { id: `vsil-why-${++ids}`, class: 'vsil-why' });
     element.setAttribute('aria-describedby', why.id);
+    const renderWhy = (controls: FrontControls) => {
+      const { reason, caution } = controls[control];
+      const shown = reason ?? caution;
+      const text = shown ? reasonText(shown) : '';
+      why.textContent = text;
+      why.hidden = text === '' || (shown !== null && QUIET.has(shown.code));
+    };
     this.own(
       watch(client.controls, (controls) => {
         const { ok, reason, caution } = controls[control];
         element.setAttribute('aria-disabled', String(!ok));
         setData(element, 'reason', reason?.code ?? null);
         setData(element, 'caution', caution?.code ?? null);
-        const shown = reason ?? caution;
-        const text = shown ? reasonText(shown) : '';
-        why.textContent = text;
-        why.hidden = text === '' || (shown !== null && QUIET.has(shown.code));
+        renderWhy(controls);
       }),
     );
+    this.own(onReasonTextChange(() => renderWhy(client.controls.get())));
     return why;
   }
 
@@ -279,7 +284,7 @@ export abstract class Part extends HTMLElement {
     label: string,
     control: OperationName,
     action: () => Promise<void>,
-  ): HTMLElement[] {
+  ): [HTMLButtonElement, HTMLElement] {
     const button = h('button', { type: 'button' }, label);
     const why = this.describe(client, control, button);
     button.addEventListener('click', () => {

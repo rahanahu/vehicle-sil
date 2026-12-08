@@ -26,7 +26,7 @@ from vehicle_sil_control.protocol import EXIT_USAGE as USAGE_EXIT_CODE
 from . import control, dashboard, process, recording
 from .allowed import Facts, allowed_save
 from .config_save import (check_text, check_unchanged, decide, existing_file, new_file, replace_file, save_request,
-                          stamp_of)
+                          stamp_of, variants_to_check)
 from .contracts import (CHECK_FIELDS, CheckFileRequest, CheckTextRequest, ConnectionsRequest, DescribeRequest, RunRequest,
                         format_validation_error, model_allowed_fields, validate_model_defer_file)
 from .descriptions import Descriptions
@@ -452,7 +452,20 @@ class ConfigService:
             _, result = await self._run_launcher_check(argv, request, descriptions, data)
         finally:
             control.remove(request)
-        decide(config.relative, result, self._command_changes_allowed)
+        variants = variants_to_check(result)
+        if variants is not None:
+            for variant in variants:
+                v_descriptions = await asyncio.to_thread(self.descriptions.path_of, (config.relative, variant))
+                v_request = make_request_file({"variant": variant})
+                try:
+                    v_argv = save_check_command(self.launcher, config.relative, v_request, v_descriptions,
+                                                real if stamp is not None else None)
+                    _, v_result = await self._run_launcher_check(v_argv, v_request, v_descriptions, data)
+                finally:
+                    control.remove(v_request)
+                decide(config.relative, v_result, self._command_changes_allowed)
+        else:
+            decide(config.relative, result, self._command_changes_allowed)
         await self._unchanged(config, stamp)
         try:
             await asyncio.to_thread(replace_file, config.absolute, data, stamp is None)

@@ -1,5 +1,7 @@
 import { ActionError } from './front-types';
+import { noteOf, noteReasonOf } from './front-variable';
 import { HttpError } from './http';
+import type { ValueCondition } from './variable-state';
 import {
   Rig,
   alreadyRunning,
@@ -987,6 +989,31 @@ describe('the front door: a variable', () => {
         write_status: { kind: 'idle' },
       });
       unsub();
+    });
+
+    it('noteReasonOf maps every ValueCondition to a stable Reason code and matches noteOf()', () => {
+      const reading = { value: 1, sampleMs: 10, simMs: 10, paused: false };
+      expect(noteReasonOf({ kind: 'live', reading })).toBeNull();
+      expect(noteOf({ kind: 'live', reading })).toBeNull();
+
+      const cases: [ValueCondition, string][] = [
+        [{ kind: 'paused', reading: { ...reading, paused: true } }, 'paused'],
+        [{ kind: 'waiting' }, 'waiting'],
+        [{ kind: 'missing' }, 'missing'],
+        [{ kind: 'ended', reading }, 'ended'],
+        [{ kind: 'unavailable', status: 'off' }, 'unavailable'],
+        [{ kind: 'stale', reading, why: 'connection' }, 'stale-connection'],
+        [{ kind: 'stale', reading, why: 'reconnecting' }, 'stale-reconnecting'],
+        [{ kind: 'stale', reading, why: 'peer' }, 'stale-peer'],
+        [{ kind: 'stale', reading, why: 'reading' }, 'stale-reading'],
+      ];
+      for (const [condition, code] of cases) {
+        const reason = noteReasonOf(condition);
+        expect(reason).not.toBeNull();
+        expect(reason!.code).toBe(code);
+        expect(reason!.message.length).toBeGreaterThan(0);
+        expect(noteOf(condition)).toBe(reason!.message);
+      }
     });
   });
 });

@@ -85,7 +85,12 @@ std::string interface_list(const BridgeOptions& options)
     {
         look(entry.name);
     }
-    return options.json ? os_interfaces_json(backend, interfaces, inUse) : format_os_interface_list(interfaces, inUse);
+    if (options.json)
+    {
+        const bool packetPermitted = backend != Backend::Packet || eth_link::packet_socket_permitted();
+        return os_interfaces_json(backend, interfaces, inUse, packetPermitted);
+    }
+    return format_os_interface_list(interfaces, inUse);
 }
 
 } // namespace vehicle_sil::ethernet_bridge

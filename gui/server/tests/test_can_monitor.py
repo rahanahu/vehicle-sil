@@ -512,3 +512,137 @@ def test_can_monitor_start_stop_race_and_premature_exit_hardening(monkeypatch: p
                 await sock.close()
 
     asyncio.run(scenario())
+
+
+def test_can_monitor_ws_allowed_unlocks_on_stop_and_natural_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def wait_since(sock, start_idx: int, predicate) -> dict:
+        for msg in sock.received[start_idx:]:
+            if predicate(msg):
+                return msg
+        got = await sock.until(predicate)
+        return got[-1]
+
+    async def scenario() -> None:
+        # 1. Explicit stop (POST api/can-monitor/stop) AND natural clean process exit (EOF -> rc=0)
+        #    must immediately push `allowed` WS messages unlocking start without reconnecting or GET api/session.
+        async with in_process_gui(CONFIGS) as env:
+            sock = await env.client.ws()
+            try:
+                init_msgs = await sock.until(lambda m: m["type"] == "synced")
+                assert init_msgs[0]["type"] == "hello"
+                assert init_msgs[0]["allowed"]["start"]["ok"] is True
+
+                # Start monitor #1 -> WS immediately receives allowed.start.ok == False
+                idx = len(sock.received)
+                st, started = await env.client.post(
+                    "api/can-monitor",
+                    {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]},
+                )
+                assert st == 200, started
+                locked = await wait_since(
+                    sock,
+                    idx,
+                    lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"] is False,
+                )
+                assert locked["allowed"]["start"]["reason"] == "already-running"
+                assert "external CAN monitor" in (locked["allowed"]["start"]["message"] or "")
+                await wait_since(
+                    sock,
+                    idx,
+                    lambda m: m["type"] == "can_status"
+                    and m["run_id"] == "can-monitor-1"
+                    and m["can"]["state"] == "recording",
+                )
+
+                # Stop via POST api/can-monitor/stop -> same WS receives allowed.start.ok == True
+                stop_idx = len(sock.received)
+                st_stop, stopped = await env.client.post("api/can-monitor/stop", {})
+                assert st_stop == 200, stopped
+                assert stopped["monitor"]["state"] == "ended"
+                unlocked_stop = await wait_since(
+                    sock,
+                    stop_idx,
+                    lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"] is True,
+                )
+                assert unlocked_stop["allowed"]["start"]["reason"] is None
+
+                # Start monitor #2 -> WS receives allowed.start.ok == False again
+                idx2 = len(sock.received)
+                st2, started2 = await env.client.post(
+                    "api/can-monitor",
+                    {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]},
+                )
+                assert st2 == 200, started2
+                await wait_since(
+                    sock,
+                    idx2,
+                    lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"] is False,
+                )
+                await wait_since(
+                    sock,
+                    idx2,
+                    lambda m: m["type"] == "can_status"
+                    and m["run_id"] == "can-monitor-2"
+                    and m["can"]["state"] == "recording",
+                )
+
+                # Trigger natural clean process exit (close child stdin -> EOF -> rc=0, no /stop call)
+                exit_idx = len(sock.received)
+                mon = env.server.can_monitor.current
+                assert mon is not None and mon.proc is not None and mon.proc.stdin is not None
+                mon.proc.stdin.close()
+
+                ended_ev = await wait_since(
+                    sock,
+                    exit_idx,
+                    lambda m: m["type"] == "can_status"
+                    and m["run_id"] == "can-monitor-2"
+                    and (m.get("monitor") or {}).get("state") == "ended",
+                )
+                assert ended_ev["monitor"]["error"] is None
+                unlocked_natural = await wait_since(
+                    sock,
+                    exit_idx,
+                    lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"] is True,
+                )
+                assert unlocked_natural["allowed"]["start"]["reason"] is None
+                assert env.server.can_monitor.is_active() is False
+            finally:
+                await sock.close()
+
+        # 2. Natural failure exit (connect-error, rc=3) also unlocks allowed.start over the same WS.
+        monkeypatch.setenv("REPLAY_MONITOR_FAULT", "connect-error")
+        async with in_process_gui(CONFIGS) as env:
+            sock = await env.client.ws()
+            try:
+                init_msgs = await sock.until(lambda m: m["type"] == "synced")
+                assert init_msgs[0]["allowed"]["start"]["ok"] is True
+
+                idx = len(sock.received)
+                st, _ = await env.client.post(
+                    "api/can-monitor",
+                    {"registry_uri": "silkit://127.0.0.1:8599", "networks": ["CAN1"]},
+                )
+                assert st == 200
+                await wait_since(
+                    sock,
+                    idx,
+                    lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"] is False,
+                )
+                await wait_since(
+                    sock,
+                    idx,
+                    lambda m: m["type"] == "can_status"
+                    and (m.get("monitor") or {}).get("state") == "failed",
+                )
+                unlocked_fail = await wait_since(
+                    sock,
+                    idx,
+                    lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"] is True,
+                )
+                assert unlocked_fail["allowed"]["start"]["reason"] is None
+                assert env.server.can_monitor.is_active() is False
+            finally:
+                await sock.close()
+
+    asyncio.run(scenario())

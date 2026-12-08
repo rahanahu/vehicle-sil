@@ -2,7 +2,7 @@
 // `createClient` makes; the same object is `front.low`), the launcher's `state` and the GUI server's `allowed`. It adds
 // to the low client and changes nothing in it. The rules of what it shows are in front-compose.ts, the operations in
 // front-actions.ts and the variable in front-variable.ts.
-import { CLIENT_OPTION_FIELDS, ClientOptions, buildClient } from './client';
+import { CLIENT_OPTION_FIELDS, ClientOptions, buildClient, validateClientOptions } from './client';
 import { HttpError } from './http';
 import { ANSWER_TIMEOUT_MS } from './time';
 import { takeToken } from './token';
@@ -958,7 +958,10 @@ export function connect(
 ): Promise<Front>;
 export function connect(options: ConnectOptions): Promise<Front>;
 export function connect(
-  optionsOrUrl?: ConnectOptions | string,
+  options: Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string },
+): Promise<Front>;
+export function connect(
+  optionsOrUrl?: (Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string }) | string,
   extraOptions?: Omit<ConnectOptions, 'baseUrl'>,
 ): Promise<Front> {
   if (typeof optionsOrUrl === 'string') {
@@ -989,6 +992,28 @@ export function connect(
       return Promise.reject(
         new ActionError('invalid-argument', 'connect(options) takes only one argument', 'refused'),
       );
+    }
+    if (
+      typeof optionsOrUrl === 'object' &&
+      optionsOrUrl !== null &&
+      !Array.isArray(optionsOrUrl) &&
+      (optionsOrUrl as Record<string, unknown>)['baseUrl'] === undefined
+    ) {
+      let defaults: ConnectOptions;
+      try {
+        const { clientOptions } = splitConnectOptions(optionsOrUrl);
+        validateClientOptions({ ...clientOptions, baseUrl: 'http://vehicle-sil.invalid/' });
+        defaults = pageOptions();
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const record = optionsOrUrl as Record<string, unknown>;
+      const merged: Record<string, unknown> = { ...defaults };
+      for (const key of Object.keys(record)) {
+        if ((key === 'baseUrl' || key === 'token') && record[key] === undefined) continue;
+        merged[key] = record[key];
+      }
+      return open(merged, () => undefined);
     }
     return open(optionsOrUrl, () => undefined);
   }

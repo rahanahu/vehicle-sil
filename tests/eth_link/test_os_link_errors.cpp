@@ -206,16 +206,18 @@ TEST_CASE(os_links_exist_on_linux_only)
 {
 #if defined(__linux__)
     CHECK(has_os_links());
-    // Every Linux has the loopback interface, and it is not Ethernet.
+    // Every Linux has the loopback interface, and it is neither Ethernet nor TAP.
     bool loopback = false;
     for (const auto& entry : list_interfaces())
     {
-        loopback = loopback || (entry.name == "lo" && !entry.ethernet);
+        loopback = loopback || (entry.name == "lo" && !entry.ethernet && !entry.tap);
     }
     CHECK(loopback);
+    (void)packet_socket_permitted();
 #else
     CHECK(!has_os_links());
     CHECK(list_interfaces().empty());
+    CHECK(packet_socket_permitted());
     try
     {
         (void)make_packet_link({"eth0", Promiscuous::Off});

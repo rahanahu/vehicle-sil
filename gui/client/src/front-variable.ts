@@ -51,30 +51,52 @@ const WHY_BLOCKED: Record<Exclude<WriteBlock, 'launcher'>, string> = {
   'no-value': 'there is no value yet',
 };
 
-/** The sentence for a value that is not a live one (null while it is live). */
-export function noteOf(condition: ValueCondition): string | null {
+/** The reason (stable code and English sentence) for a value that is not a live one (null while it is live). */
+export function noteReasonOf(condition: ValueCondition): Reason | null {
   switch (condition.kind) {
     case 'live':
       return null;
     case 'paused':
-      return 'the value at the paused time';
+      return { code: 'paused', message: 'the value at the paused time' };
     case 'waiting':
-      return 'no value has arrived yet';
+      return { code: 'waiting', message: 'no value has arrived yet' };
     case 'missing':
-      return 'this variable is not in the current run: check the names (ECU and variable)';
+      return {
+        code: 'missing',
+        message: 'this variable is not in the current run: check the names (ECU and variable)',
+      };
     case 'ended':
-      return 'the last value of the run that has ended';
+      return { code: 'ended', message: 'the last value of the run that has ended' };
     case 'unavailable':
-      return 'the variables are not available now (no run, or the run has no Control Server)';
+      return {
+        code: 'unavailable',
+        message: 'the variables are not available now (no run, or the run has no Control Server)',
+      };
     case 'stale':
       return {
-        connection: 'the connection to the GUI server is down: the value may be out of date',
-        reconnecting:
-          'the server is connecting to the launcher again: the value may be out of date',
-        peer: 'the ECU is not connected to the Control Server: the value may be out of date',
-        reading: 'reading the values keeps failing: the value may be out of date',
+        connection: {
+          code: 'stale-connection',
+          message: 'the connection to the GUI server is down: the value may be out of date',
+        },
+        reconnecting: {
+          code: 'stale-reconnecting',
+          message: 'the server is connecting to the launcher again: the value may be out of date',
+        },
+        peer: {
+          code: 'stale-peer',
+          message: 'the ECU is not connected to the Control Server: the value may be out of date',
+        },
+        reading: {
+          code: 'stale-reading',
+          message: 'reading the values keeps failing: the value may be out of date',
+        },
       }[condition.why];
   }
+}
+
+/** The sentence for a value that is not a live one (null while it is live). */
+export function noteOf(condition: ValueCondition): string | null {
+  return noteReasonOf(condition)?.message ?? null;
 }
 
 function textOf(bound: BoundVariable): string {

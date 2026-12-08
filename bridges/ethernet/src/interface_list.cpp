@@ -115,7 +115,8 @@ std::string format_pcap_list(const eth_link::PcapInterfaceList& list, InUse in_u
     return eth_link::format_pcap_interface_list(list, in_use_notes(in_use));
 }
 
-std::string os_interfaces_json(Backend backend, const std::vector<eth_link::InterfaceInfo>& interfaces, InUse in_use)
+std::string os_interfaces_json(Backend backend, const std::vector<eth_link::InterfaceInfo>& interfaces, InUse in_use,
+                               bool packet_permitted)
 {
     json::JsonWriter w;
     begin(w, backend, {});
@@ -123,8 +124,19 @@ std::string os_interfaces_json(Backend backend, const std::vector<eth_link::Inte
     {
         const auto& entry = interfaces[i];
         w.begin_object();
-        const std::string why =
-            entry.ethernet ? std::string() : "not Ethernet (link type " + std::to_string(entry.link_type) + ")";
+        std::string why;
+        if (!entry.ethernet)
+        {
+            why = "not Ethernet (link type " + std::to_string(entry.link_type) + ")";
+        }
+        else if (backend == Backend::Tap && !entry.tap)
+        {
+            why = "not a TAP device";
+        }
+        else if (backend == Backend::Packet && !packet_permitted)
+        {
+            why = "needs CAP_NET_RAW (run sudo setcap cap_net_raw+ep on vehicle_sil_ethernet_bridge, or run as root)";
+        }
         target(w, entry.name, eth_link::interface_detail(entry), why, peers_at(in_use, i));
         w.begin_object("ethernet");
         w.string("name", entry.name);

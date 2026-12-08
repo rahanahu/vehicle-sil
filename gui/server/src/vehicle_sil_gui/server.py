@@ -915,6 +915,8 @@ class GuiServer:
             return web.Response(status=404, text="the GUI server does not serve service workers\n",
                                 content_type="text/plain")
         path, media, status = self.static.lookup(request.path, page_load(request))
+        if status == 204:
+            return web.Response(status=204)
         if status != 200:
             return not_found
         if path is None:
