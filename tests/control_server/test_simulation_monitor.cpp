@@ -424,7 +424,7 @@ TEST_CASE(simulation_monitor_thread_reads_on_its_own_and_unsubscribes_while_it_r
     options.period = 1ms;
     SimulationMonitor monitor(time, options);
     const auto wait_for = [](auto pred) {
-        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(10s);
         while (!pred() && std::chrono::steady_clock::now() < deadline)
         {
             std::this_thread::sleep_for(1ms);
@@ -450,11 +450,10 @@ TEST_CASE(simulation_monitor_thread_reads_on_its_own_and_unsubscribes_while_it_r
         {
             return;
         }
-        const auto until = std::chrono::steady_clock::now() + 2s;
         std::unique_lock lock(reset_mutex);
-        reset_cv.wait_until(lock, until, [&] { return resetting; });
+        reset_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&] { return resetting; });
         // reset() must not return while this call runs: the wait runs out (2 s) unless it does.
-        reset_cv.wait_until(lock, until, [&] { return reset_returned; });
+        reset_cv.wait_for(lock, 2s, [&] { return reset_returned; });
         returned_while_inside = reset_returned;
     });
     time.change([](ScriptedTime& t) { t.view.now = SimTime{} + 6ms; });
@@ -669,7 +668,7 @@ TEST_CASE(simulation_monitor_stop_joins_thread_and_stops_reading_time_control)
     SimulationMonitorOptions options;
     options.period = 1ms;
     SimulationMonitor monitor(*time, options);
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(10s);
     while (time->state_reads.load() < 2 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(1ms);
@@ -696,7 +695,7 @@ TEST_CASE(control_server_shutdown_stops_monitor_before_time_control_is_destroyed
     WatchStream w(*stub, true, true);
     CHECK(!w.initial().empty());
 
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(10s);
     while (time->state_reads.load() < 2 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(1ms);

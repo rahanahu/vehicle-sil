@@ -79,7 +79,7 @@ void start_and_wait_for_the_error(SimulationController& controller, Peer& body, 
     std::thread starter([&] {
         try
         {
-            body.start(30s);
+            body.start(scaled_timeout(30s));
         }
         catch (...)
         {
@@ -102,7 +102,7 @@ void start_and_wait_for_the_error(SimulationController& controller, Peer& body, 
     };
     try
     {
-        controller.start(30s, give_up);
+        controller.start(scaled_timeout(30s), give_up);
     }
     catch (const std::exception& e)
     {
@@ -200,7 +200,7 @@ TEST_CASE(peer_runs_j1939_and_lin_nodes_in_three_participants)
     start_together(controller, {&engine, &body, &door});
     for (Peer* p : {&engine, &body, &door})
     {
-        const auto state = p->wait(60s);
+        const auto state = p->wait(scaled_timeout(60s));
         CHECK(state.has_value() && *state == orch::ParticipantState::Shutdown);
         CHECK(!p->failed());
     }
@@ -314,8 +314,8 @@ std::vector<std::string> on_silkit()
     install_brake_ecu(brakeCan, model);
     brake.on_step([&](SimTime now) { brake_step(brakeCan, now); });
     start_together(controller, {&engine, &brake});
-    CHECK(engine.wait(60s) == orch::ParticipantState::Shutdown);
-    CHECK(brake.wait(60s) == orch::ParticipantState::Shutdown);
+    CHECK(engine.wait(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
+    CHECK(brake.wait(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     CHECK(!engine.failed());
     CHECK(!brake.failed());
     return model.seen.lines;
@@ -353,7 +353,7 @@ TEST_CASE(peer_runs_alone_until_the_end_of_its_virtual_time)
     std::vector<std::int64_t> once;
     peer.at(at(25ms), [&](SimTime now) { once.push_back(ms(now)); }); // not on the step grid: 30
     peer.at(at(0ms), [&](SimTime now) { once.push_back(100 + ms(now)); });
-    CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+    CHECK(peer.run(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     CHECK((once == std::vector<std::int64_t>{100, 30}));
     CHECK(!steps.empty());
     CHECK_EQ(steps.front(), 0);
@@ -391,7 +391,7 @@ TEST_CASE(peer_stops_from_a_step_and_reports_failures)
                 peer.request_stop("done");
             }
         });
-        CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+        CHECK(peer.run(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
         CHECK(last >= 100);
         CHECK(!peer.failed());
     }
@@ -469,7 +469,7 @@ TEST_CASE(peer_setup_errors)
     CHECK(throws<std::invalid_argument>([&] { static_cast<void>(peer.lin_slave("LIN5", lin::LinSlaveOptions{{0x40}, std::nullopt})); }));
     CHECK(throws<std::invalid_argument>([&] { static_cast<void>(peer.lin_slave("LIN5", lin::LinSlaveOptions{{}, 0ms})); }));
     static_cast<void>(peer.lin_slave("LIN5", lin::LinSlaveOptions{{0x10}, std::nullopt}));
-    CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+    CHECK(peer.run(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     CHECK(throws<std::logic_error>([&] { peer.j1939("CAN3"); }));
     CHECK(throws<std::logic_error>([&] { static_cast<void>(peer.lin_slave("LIN3")); }));
     // The master ran its schedule (nobody answers 0x10).
@@ -683,7 +683,7 @@ TEST_CASE(peer_wait_returns_when_another_thread_stops)
         peer.on_step([&steps](SimTime) { ++steps; });
         peer.start();
         std::optional<orch::ParticipantState> waited;
-        std::thread waiter([&] { waited = peer.wait(30s); });
+        std::thread waiter([&] { waited = peer.wait(scaled_timeout(30s)); });
         const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(20s);
         while (steps.load() < 5 && std::chrono::steady_clock::now() < deadline)
         {
@@ -692,7 +692,7 @@ TEST_CASE(peer_wait_returns_when_another_thread_stops)
         peer.stop("main thread");
         waiter.join();
         CHECK(waited == std::optional<orch::ParticipantState>{orch::ParticipantState::Shutdown});
-        CHECK(peer.wait(1s) == std::optional<orch::ParticipantState>{orch::ParticipantState::Shutdown});
+        CHECK(peer.wait(scaled_timeout(1s)) == std::optional<orch::ParticipantState>{orch::ParticipantState::Shutdown});
         CHECK(!peer.failed());
     }
 }
@@ -722,7 +722,7 @@ TEST_CASE(peer_real_time_failure_leaves_through_error)
             throw std::runtime_error("model failed");
         }
     });
-    start_together(controller, {&peer}, 30s);
+    start_together(controller, {&peer}, scaled_timeout(30s));
     CHECK(vehicle_sil::unit::eventually([&] { return peer.failed(); }, 20s));
     peer.stop("the owner saw the failure");
     CHECK(vehicle_sil::unit::eventually([&] { return log.reached(orch::ParticipantState::Shutdown); }, 10s));
@@ -779,7 +779,7 @@ TEST_CASE(peer_real_time_stop_request_right_after_the_failure_leaves_through_err
             throw e;
         }
     });
-    start_together(controller, {&peer}, 30s);
+    start_together(controller, {&peer}, scaled_timeout(30s));
     CHECK(vehicle_sil::unit::eventually([&] { return log.reached(orch::ParticipantState::Shutdown); }, 20s));
     CHECK(asked.load());
     if (log.after_running() != orch::ParticipantState::Error)
@@ -825,7 +825,7 @@ TEST_CASE(peer_starts_its_controllers_also_when_the_application_sets_a_communica
     body.runtime().set_communication_ready_handler([&] { ++applicationCalls; });
 
     start_together(controller, {&body});
-    const auto state = body.wait(60s);
+    const auto state = body.wait(scaled_timeout(60s));
     CHECK(state.has_value() && *state == orch::ParticipantState::Shutdown);
     CHECK(!body.failed());
     CHECK_EQ(applicationCalls.load(), 1);
@@ -883,7 +883,7 @@ TEST_CASE(peer_start_together_reports_a_failed_start)
     started.start(); // a second start() throws std::logic_error
     Peer member(coordinated("Member", registry.uri, 10ms));
     CHECK(throws<std::logic_error>([&] { start_together(controller, {&member, &started}); }));
-    CHECK(member.wait(60s) == orch::ParticipantState::Shutdown);
+    CHECK(member.wait(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     started.stop();
 }
 
@@ -934,8 +934,8 @@ std::vector<std::string> ecu_pair_on_silkit()
     ecu_pair::install_cab(cabPeer, dash);
     cabPeer.on_step([&](SimTime now) { trace.record(now, dash); });
     start_together(controller, {&enginePeer, &cabPeer});
-    CHECK(enginePeer.wait(60s) == orch::ParticipantState::Shutdown);
-    CHECK(cabPeer.wait(60s) == orch::ParticipantState::Shutdown);
+    CHECK(enginePeer.wait(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
+    CHECK(cabPeer.wait(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     CHECK(!enginePeer.failed() && !cabPeer.failed());
     return trace.lines;
 }
@@ -1009,7 +1009,7 @@ TEST_CASE(peer_is_an_ecu_and_destroys_what_it_emplaced_last)
         CHECK(throws<std::invalid_argument>([&] { vehicle_sil::detail::set_virtual_time_end(peer, SimTime{}); }));
         vehicle_sil::detail::set_virtual_time_end(peer, at(95ms));  // earlier than virtual_time.end: it applies
         vehicle_sil::detail::set_virtual_time_end(peer, at(150ms)); // later: the earlier one stays
-        CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+        CHECK(peer.run(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
         CHECK((counter->sent == std::vector<std::int64_t>{0, 20, 40, 60, 80}));
         CHECK(throws<std::logic_error>([&] { ecu.emplace<Probe>(log, "late"); }));
         CHECK(throws<std::logic_error>([&] { vehicle_sil::detail::set_virtual_time_end(peer, at(50ms)); }));
@@ -1074,7 +1074,7 @@ TEST_CASE(peer_refuses_a_controller_name_it_uses)
                                              "\"G.raw\", the name of this raw channel's controller; rename one of the "
                                              "networks"));
     CHECK((peer.network_names() == std::vector<std::string>{"B", "D", "A"}));
-    CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+    CHECK(peer.run(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     CHECK(!peer.failed());
 }
 
@@ -1100,7 +1100,7 @@ TEST_CASE(peer_finds_a_raw_channel_by_name)
                                          "(\"J\" is a J1939 network of it: network(name))"));
     CHECK(throws_with<std::out_of_range>([&] { static_cast<void>(peer.network("A")); },
                                          "has no network named \"A\". Its networks: \"J\" (\"A\" is a raw CAN channel"));
-    CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+    CHECK(peer.run(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     CHECK(!peer.failed());
 }
 
@@ -1418,7 +1418,7 @@ TEST_CASE(peer_start_together_refuses_j1939_nodes_that_no_node_took_before_it_st
     Peer engine2(o);
     engine1.j1939("VehicleCAN").add_node({0x00, engine_name()});
     engine2.j1939("VehicleCAN").add_node({0x00, engine_name()});
-    same_text(refusal([&] { start_together(controller, {&engine1, &engine2}, 5s); }),
+    same_text(refusal([&] { start_together(controller, {&engine1, &engine2}, scaled_timeout(5s)); }),
               "vehicle_sil::Peer \"Engine2\": PeerOptions::j1939_nodes has entries that no node took "
               "(VehicleCAN=from:0x10,address:0x01: no node at 0x10 in the code there; its nodes there: 0x00): correct "
               "or remove them; nodes added after start() keep the values in their code");
@@ -1580,7 +1580,7 @@ TEST_CASE(peer_validates_raw_can_and_ethernet_capacities_before_creating_control
         }
     });
 
-    CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+    CHECK(peer.run(scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     CHECK(!peer.failed());
     CHECK_EQ(canTx.size(), 4u);
     CHECK(canTx[0] == (can::TransmitEvent{can::TransmitEvent::Kind::Completed, 0, 0x150, at(0ms), at(0ms)}));
@@ -1718,8 +1718,8 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
         });
 
         start_together(controller, {&a, &b});
-        const auto stateA = a.wait(60s);
-        const auto stateB = b.wait(60s);
+        const auto stateA = a.wait(scaled_timeout(60s));
+        const auto stateB = b.wait(scaled_timeout(60s));
         CHECK(stateA.has_value() && *stateA == orch::ParticipantState::Shutdown);
         CHECK(stateB.has_value() && *stateB == orch::ParticipantState::Shutdown);
         CHECK(!a.failed());

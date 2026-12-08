@@ -319,16 +319,31 @@ void events_usage(const Options& o)
     }
 
 #ifndef _WIN32
-    // Normal exit joins EventStream and POSIX stdin reader threads cleanly (under ThreadSanitizer's
-    // default atexit_sleep_ms=1000, any live detached thread at exit forces >= 1000 ms).
+    // Normal exit joins EventStream and POSIX stdin reader threads cleanly. Under ThreadSanitizer
+    // we amplify atexit_sleep_ms strictly above the exit ceiling so loaded CI scheduling jitter
+    // does not false-fail clean joins while any live detached thread at exit deterministically
+    // exceeds the limit.
+#if defined(__SANITIZE_THREAD__)
+    constexpr bool kUnderTsan = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    constexpr bool kUnderTsan = true;
+#else
+    constexpr bool kUnderTsan = false;
+#endif
+#else
+    constexpr bool kUnderTsan = false;
+#endif
     const auto fastest_exit_ms = [&](bool open_stdin, const std::vector<std::string>& args,
-                                     const std::string& initial_stdin, int expected_code) {
+                                     const std::string& initial_stdin, int expected_code,
+                                     const std::vector<std::pair<std::string, std::string>>& env) {
         std::chrono::milliseconds best{999999};
         for (int attempt = 0; attempt < 3; ++attempt)
         {
             vehicle_sil::process::ProcessOptions opts;
             opts.working_directory = dir;
             opts.input = open_stdin;
+            opts.environment = env;
             const auto from = std::chrono::steady_clock::now();
             vehicle_sil::process::Process proc(o.launch, args, std::move(opts));
             if (open_stdin && !initial_stdin.empty())
@@ -346,12 +361,27 @@ void events_usage(const Options& o)
         }
         return best;
     };
-    const auto baseline_ms = fastest_exit_ms(false, {"--version"}, "", 0);
-    const auto limit_ms = std::max(std::chrono::milliseconds{750}, baseline_ms + std::chrono::milliseconds{700});
-    const auto devnull_ms = fastest_exit_ms(false, {"serve", "--once", "missing.yaml"}, "", 0);
+    const auto baseline_ms = fastest_exit_ms(false, {"--version"}, "", 0, {});
+    const auto limit_ms =
+        kUnderTsan ? std::max(std::chrono::milliseconds{2000}, baseline_ms + std::chrono::milliseconds{1800})
+                   : std::max(scaled_timeout(2000ms), baseline_ms + scaled_timeout(1800ms));
+    std::vector<std::pair<std::string, std::string>> child_env;
+    if constexpr (kUnderTsan)
+    {
+        const auto tsan_sleep_ms = limit_ms + std::chrono::milliseconds{1000};
+        const char* existing = std::getenv("TSAN_OPTIONS");
+        std::string tsan_opts = existing != nullptr ? std::string(existing) : std::string();
+        if (!tsan_opts.empty())
+        {
+            tsan_opts.push_back(':');
+        }
+        tsan_opts += "atexit_sleep_ms=" + std::to_string(tsan_sleep_ms.count());
+        child_env.emplace_back("TSAN_OPTIONS", std::move(tsan_opts));
+    }
+    const auto devnull_ms = fastest_exit_ms(false, {"serve", "--once", "missing.yaml"}, "", 0, child_env);
     const auto open_serve_ms =
-        fastest_exit_ms(true, {"serve", "--once", "missing.yaml"}, "{\"command\":\"run\"}\n", 3);
-    const auto open_run_ms = fastest_exit_ms(true, {"run", "--stdin-commands", "missing.yaml"}, "", 3);
+        fastest_exit_ms(true, {"serve", "--once", "missing.yaml"}, "{\"command\":\"run\"}\n", 3, child_env);
+    const auto open_run_ms = fastest_exit_ms(true, {"run", "--stdin-commands", "missing.yaml"}, "", 3, child_env);
     const auto limit_note =
         " ms (limit " + std::to_string(limit_ms.count()) + " ms, baseline " + std::to_string(baseline_ms.count()) + " ms)";
     require(devnull_ms < limit_ms,

@@ -300,7 +300,7 @@ public:
     JsonLine wait_for(const std::function<bool(const JsonLine&)>& pred, std::size_t from = 0, std::chrono::milliseconds limit = 5000ms)
     {
         std::unique_lock lock(state_->mutex);
-        const bool ok = state_->changed.wait_for(lock, limit, [&] {
+        const bool ok = state_->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(limit), [&] {
             for (std::size_t i = from; i < state_->lines.size(); ++i)
             {
                 if (pred(state_->lines[i]))
@@ -678,7 +678,7 @@ TEST_CASE(serve_window_drops_events_after_result_and_tags_state_and_log_dropped)
     st.instance = instance;
     st.launcher_state = LauncherState::Unprepared;
     cap.stream().status(st);
-    CHECK(cap.stream().wait_written(2000ms));
+    CHECK(cap.stream().wait_written(vehicle_sil::test::scaled_timeout(2000ms)));
 
     const auto lines = cap.lines();
     bool saw_result = false;

@@ -150,7 +150,7 @@ TEST_CASE(silkit_bridge_carries_xl_frames_to_silkit_unchanged)
     {
         node.send(to_fake(frame));
     }
-    const auto received = f.peerInbox.wait_for(matrix.size(), 5000ms);
+    const auto received = f.peerInbox.wait_for(matrix.size(), vehicle_sil::test::scaled_timeout(5000ms));
     CHECK_EQ(received.size(), matrix.size());
     for (std::size_t i = 0; i < matrix.size() && i < received.size(); ++i)
     {
@@ -223,7 +223,7 @@ TEST_CASE(silkit_bridge_bidirectional_burst_keeps_order)
         CHECK_EQ(received->id, 0x200u + (i % 0x100));
         CHECK(received->data == payload(i));
     }
-    const auto inbox = f.peerInbox.wait_for(kFrames, 10000ms);
+    const auto inbox = f.peerInbox.wait_for(kFrames, vehicle_sil::test::scaled_timeout(10000ms));
     CHECK_EQ(inbox.size(), static_cast<std::size_t>(kFrames));
     for (std::uint32_t i = 0; i < kFrames && i < inbox.size(); ++i)
     {

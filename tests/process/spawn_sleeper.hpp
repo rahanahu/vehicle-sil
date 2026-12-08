@@ -34,6 +34,42 @@ extern char** environ;
 
 namespace vehicle_sil::test {
 
+/// Writes `content` to `path` atomically (temp file + flush + close + rename) so a parent
+/// polling for the file never observes an empty or partially written file.
+inline void write_text_atomic(const std::string& path, const std::string& content)
+{
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    const std::string tmp = path + ".tmp." + std::to_string(pid);
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+    }
+#ifdef _WIN32
+    const auto to_wide = [](const std::string& utf8) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<std::size_t>(n > 0 ? n : 1), L'\0');
+        if (n > 0)
+        {
+            MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, w.data(), n);
+        }
+        return w;
+    };
+    const std::wstring wtmp = to_wide(tmp);
+    const std::wstring wpath = to_wide(path);
+    if (!MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        std::rename(tmp.c_str(), path.c_str());
+    }
+#else
+    std::rename(tmp.c_str(), path.c_str());
+#endif
+}
+
 /// The path of the running executable.
 inline std::string own_executable()
 {

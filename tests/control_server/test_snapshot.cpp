@@ -446,7 +446,7 @@ TEST_CASE(control_server_snapshots_are_never_older_than_their_time_while_the_sim
     }
 
     const Client client(server);
-    const auto give_up = std::chrono::steady_clock::now() + 120s;
+    const auto give_up = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(120s);
     constexpr std::uint64_t kMoving = 3000;
     int rounds = 0;
     for (; (rounds < 20 || moving.load() < kMoving) && std::chrono::steady_clock::now() < give_up; ++rounds)
@@ -815,7 +815,7 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
     std::atomic<bool> drain_finished{false};
     const auto drain_start = std::chrono::steady_clock::now();
     std::thread drainer([&] {
-        server.wait_for_final_snapshot(5000ms);
+        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms));
         drain_finished.store(true);
     });
 
@@ -824,7 +824,7 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
     CHECK(authed_snapshot({}, snap).ok());
     drainer.join();
     const auto drain_elapsed = std::chrono::steady_clock::now() - drain_start;
-    CHECK(drain_elapsed < 2000ms);
+    CHECK(drain_elapsed < vehicle_sil::test::scaled_timeout(2000ms));
     CHECK(snap.time().ended());
     CHECK(!snap.consistent() && !snap.settled());
     CHECK_EQ(snap.values_size(), 2);
@@ -898,7 +898,7 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
     std::atomic<bool> drain_finished{false};
     const auto drain_start = std::chrono::steady_clock::now();
     std::thread drainer([&] {
-        server.wait_for_final_snapshot(5000ms);
+        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms));
         drain_finished.store(true);
     });
 
@@ -928,5 +928,5 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
     CHECK_EQ(snap.values_size(), 1);
     CHECK_EQ(snap.values(0).snapshot().values(0).d(), 33.0);
     drainer.join();
-    CHECK((std::chrono::steady_clock::now() - drain_start) < 2000ms);
+    CHECK((std::chrono::steady_clock::now() - drain_start) < vehicle_sil::test::scaled_timeout(2000ms));
 }

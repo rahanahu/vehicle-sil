@@ -144,7 +144,7 @@ TEST_CASE(stops_a_process_that_writes_without_end)
     const auto start = std::chrono::steady_clock::now();
     const Captured run = run_captured(kHelper, {"--flood"}, CaptureOptions{300ms, 1000});
     CHECK(!run.exit_code.has_value());
-    CHECK(std::chrono::steady_clock::now() - start < 20s);
+    CHECK(std::chrono::steady_clock::now() - start < scaled_timeout(20s));
     CHECK(run.output_truncated);
 }
 

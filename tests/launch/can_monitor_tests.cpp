@@ -161,12 +161,14 @@ PeerSummary parse_peer_summary(const fs::path& path)
 class ManagedProcess
 {
 public:
-    ManagedProcess(const fs::path& exe, const std::vector<std::string>& args, const fs::path& cwd, bool with_input = true)
+    ManagedProcess(const fs::path& exe, const std::vector<std::string>& args, const fs::path& cwd, bool with_input = true,
+                   std::vector<std::pair<std::string, std::string>> env = {})
     {
         process::ProcessOptions opts;
         opts.working_directory = cwd;
         opts.input = with_input;
         opts.max_line = std::size_t{1} << 20;
+        opts.environment = std::move(env);
         opts.on_line = [this](process::Stream stream, std::string_view line) {
             const std::lock_guard lock(mu_);
             std::string clean(line);
@@ -792,8 +794,11 @@ void scenario_clean_shutdown(const SuiteOptions& o)
     writer.wait_stdout([](const auto& lines) { return max_peer_progress(lines, "ACKED ") >= 5; },
                        "writer streaming CAN FD frames");
 
-    // Measure threadless `--version` exit baseline so slow CI runners have room while still catching
-    // ThreadSanitizer's mandatory 1000 ms atexit sleep if any worker thread is left detached.
+    // Measure threadless `--version` exit baseline so loaded CI runners have generous room while
+    // still catching ThreadSanitizer's atexit_sleep_ms if any worker thread is left detached. Under
+    // TSan we amplify atexit_sleep_ms strictly above the exit ceiling so clean joins (~50-500 ms,
+    // even with 4-vCPU CI scheduling jitter) never false-fail while leaked threads deterministically
+    // exceed the limit.
     std::chrono::milliseconds baseline_ms{999'999};
     for (int attempt = 0; attempt < 3; ++attempt)
     {
@@ -803,12 +808,39 @@ void scenario_clean_shutdown(const SuiteOptions& o)
         require(!st.signal.has_value() && st.code == 0, "--version exited 0");
         baseline_ms = std::min(baseline_ms, elapsed);
     }
-    const auto stop_limit_ms = std::max(std::chrono::milliseconds{750}, baseline_ms + std::chrono::milliseconds{700});
-    const auto timeout_limit_ms =
-        std::max(std::chrono::milliseconds{850}, baseline_ms + std::chrono::milliseconds{750});
+#if defined(__SANITIZE_THREAD__)
+    constexpr bool kUnderTsan = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    constexpr bool kUnderTsan = true;
+#else
+    constexpr bool kUnderTsan = false;
+#endif
+#else
+    constexpr bool kUnderTsan = false;
+#endif
+    const auto stop_limit_ms =
+        kUnderTsan ? std::max(std::chrono::milliseconds{2000}, baseline_ms + std::chrono::milliseconds{1800})
+                   : std::max(scaled_timeout(2000ms), baseline_ms + scaled_timeout(1800ms));
+    const auto timeout_limit_ms = stop_limit_ms + (kUnderTsan ? std::chrono::milliseconds{150} : scaled_timeout(150ms));
+    std::vector<std::pair<std::string, std::string>> child_env;
+#ifndef _WIN32
+    if constexpr (kUnderTsan)
+    {
+        const auto tsan_sleep_ms = timeout_limit_ms + std::chrono::milliseconds{1000};
+        const char* existing = std::getenv("TSAN_OPTIONS");
+        std::string tsan_opts = existing != nullptr ? std::string(existing) : std::string();
+        if (!tsan_opts.empty())
+        {
+            tsan_opts.push_back(':');
+        }
+        tsan_opts += "atexit_sleep_ms=" + std::to_string(tsan_sleep_ms.count());
+        child_env.emplace_back("TSAN_OPTIONS", std::move(tsan_opts));
+    }
+#endif
 
     // 1. `monitor --stdin-commands --json` stopped via `{"command":"stop"}` WITH STDIN KEPT OPEN:
-    //    StdinReader must wake via self-pipe and join cleanly without TSan 1000 ms atexit sleep.
+    //    StdinReader must wake via self-pipe and join cleanly without TSan atexit sleep.
     {
         std::chrono::milliseconds best{999'999};
         for (int attempt = 0; attempt < 3; ++attempt)
@@ -816,7 +848,7 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             ManagedProcess mon(
                 o.launch,
                 {"monitor", "--registry", uri, "--network", "CAN1", "--stdin-commands", "--json"},
-                o.work_dir, true);
+                o.work_dir, true, child_env);
             mon.wait_line_contains(R"("state":"recording")", "stop-cmd monitor recording");
             mon.wait_stdout([](const auto& lines) { return !collect_all_frames(lines).empty(); },
                             "stop-cmd monitor saw frame");
@@ -847,7 +879,7 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             ManagedProcess mon(
                 o.launch,
                 {"monitor", "--registry", uri, "--network", "CAN1", "--stdin-commands", "--json"},
-                o.work_dir, true);
+                o.work_dir, true, child_env);
             mon.wait_line_contains(R"("state":"recording")", "eof monitor recording");
             mon.wait_stdout([](const auto& lines) { return !collect_all_frames(lines).empty(); },
                             "eof monitor saw frame");
@@ -878,7 +910,7 @@ void scenario_clean_shutdown(const SuiteOptions& o)
                 o.launch,
                 {"monitor", "--registry", uri, "--network", "CAN1", "--stdin-commands", "--json",
                  "--timeout-ms", "60"},
-                o.work_dir, true);
+                o.work_dir, true, child_env);
             mon.wait_line_contains(R"("state":"recording")", "timeout-json monitor recording");
             const auto from = std::chrono::steady_clock::now();
             // Keep stdin open across timeout expiry and process exit!
@@ -907,7 +939,7 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             ManagedProcess mon(
                 o.launch,
                 {"monitor", "--registry", uri, "--network", "CAN1", "--stdin-commands", "--timeout-ms", "80"},
-                o.work_dir, true);
+                o.work_dir, true, child_env);
             mon.wait_stdout([](const auto& lines) { return !lines.empty(); }, "timeout-text monitor saw line");
             const auto from = std::chrono::steady_clock::now();
             const auto [st, elapsed] = mon.wait_exit_timed(from, "timeout-text monitor exit");
@@ -932,7 +964,7 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             ManagedProcess mon(
                 o.launch,
                 {"monitor", "--registry", uri, "--network", "CAN1", "--stdin-commands", "--json"},
-                o.work_dir, true);
+                o.work_dir, true, child_env);
             mon.wait_line_contains(R"("state":"recording")", "sigint-stdin monitor recording");
             mon.wait_stdout([](const auto& lines) { return !collect_all_frames(lines).empty(); },
                             "sigint-stdin monitor saw frame");

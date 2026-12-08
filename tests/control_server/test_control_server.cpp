@@ -547,7 +547,7 @@ TEST_CASE(control_server_shutdown_ends_waiting_calls)
         grpc::ClientContext context;
         v1::WaitOperationRequest request;
         request.set_seq(seq);
-        request.set_timeout_ms(50000);
+        request.set_timeout_ms(vehicle_sil::test::scaled_timeout(50s).count());
         v1::Operation op;
         static_cast<void>(stub->WaitOperation(&context, request, &op));
         returned = true;
@@ -556,7 +556,7 @@ TEST_CASE(control_server_shutdown_ends_waiting_calls)
     CHECK(!returned.load());
     const auto begin = std::chrono::steady_clock::now();
     server->shutdown();
-    CHECK(std::chrono::steady_clock::now() - begin < 5s);
+    CHECK(std::chrono::steady_clock::now() - begin < vehicle_sil::test::scaled_timeout(5s));
     CHECK(eventually([&] { return returned.load(); }));
     waiter.join();
 }
@@ -643,13 +643,13 @@ TEST_CASE(control_server_time_control_of_matches_simulation_lifecycle)
     // Advance while paused, then stop while a run_until() pause_target is active: ended clears
     // pause_target, excludes paused, clamps now >= runtime().now(), and overrides holding=true.
     time->run_until(SimTime{} + 30ms);
-    const auto reached = time->wait_paused(10s);
+    const auto reached = time->wait_paused(vehicle_sil::test::scaled_timeout(10s));
     CHECK(reached.has_value() && *reached == SimTime{} + 30ms);
     time->set_speed(0.001);
     time->run_until(SimTime{} + 200ms);
     CHECK(time->state().pause_target == SimTime{} + 200ms);
     time->stop("done");
-    const auto finished = plain.wait_until_finished(30s);
+    const auto finished = plain.wait_until_finished(vehicle_sil::test::scaled_timeout(30s));
     CHECK(finished.has_value() && *finished == orch::ParticipantState::Shutdown);
     CHECK(eventually([&] { return time->state().ended; }));
     const auto after = time->state();
@@ -722,9 +722,9 @@ TEST_CASE(control_server_time_view_of_holding_after_abort_reports_ended)
 
     CHECK(saw_window);
     CHECK(start_threw);
-    const auto ctrl_finished = controller.wait_until_finished(30s);
+    const auto ctrl_finished = controller.wait_until_finished(vehicle_sil::test::scaled_timeout(30s));
     CHECK(ctrl_finished.has_value() && *ctrl_finished == orch::ParticipantState::Shutdown);
-    const auto plain_finished = plain.wait_until_finished(30s);
+    const auto plain_finished = plain.wait_until_finished(vehicle_sil::test::scaled_timeout(30s));
     CHECK(plain_finished.has_value() && *plain_finished == orch::ParticipantState::Shutdown);
 
     const auto holding_after = time_view_of(controller, /*holding=*/true);

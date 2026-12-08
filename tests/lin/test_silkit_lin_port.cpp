@@ -577,7 +577,7 @@ TEST_CASE(silkit_lin_port_slave_and_master_real_controllers_close_cleanly)
         slave.set_response(now, 0x10, data);
     });
 
-    start_together(controller, {masterRuntime.get(), slaveRuntime.get()}, 30s);
+    start_together(controller, {masterRuntime.get(), slaveRuntime.get()}, scaled_timeout(30s));
     CHECK(controller.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
     CHECK(masterRuntime->wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
     CHECK(slaveRuntime->wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);

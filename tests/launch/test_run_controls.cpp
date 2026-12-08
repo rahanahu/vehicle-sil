@@ -87,7 +87,7 @@ struct Written
     /// The values of "phase" of the phase events written so far, in their order.
     std::vector<std::string> phases()
     {
-        CHECK(stream->wait_written(10s));
+        CHECK(stream->wait_written(vehicle_sil::test::scaled_timeout(10s)));
         const std::lock_guard lock(mutex);
         std::vector<std::string> out;
         const std::string_view key = "\"event\":\"phase\"";
@@ -102,7 +102,7 @@ struct Written
 
     bool has(std::string_view part)
     {
-        CHECK(stream->wait_written(10s));
+        CHECK(stream->wait_written(vehicle_sil::test::scaled_timeout(10s)));
         const std::lock_guard lock(mutex);
         return text.find(part) != std::string::npos;
     }
@@ -587,7 +587,7 @@ TEST_CASE(the_state_event_follows_the_command_event_of_the_command_that_made_it)
     controls.set_time_lock({});
     // Each state is written before the next is made (one that waits would be replaced).
     controls.set_phase(vehicle_sil::runner::Phase::Starting);
-    CHECK(written.stream->wait_written(10s));
+    CHECK(written.stream->wait_written(vehicle_sil::test::scaled_timeout(10s)));
     CHECK(controls.time().apply(command("pause"), "stdin").accepted);
     CHECK(!controls.time().apply(command("step"), "stdin").accepted);
     CHECK(written.has("\"event\":\"state\""));
@@ -905,12 +905,12 @@ TEST_CASE(launch_time_control_reports_ended_only_after_detach)
     peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
 
     vehicle_sil::runner::detail::attach_controller(controls->time(), controller, 10, std::nullopt);
-    vehicle_sil::unit::start_together(controller, {peer.get()}, 30s);
+    vehicle_sil::unit::start_together(controller, {peer.get()}, vehicle_sil::test::scaled_timeout(30s));
 
     // Abort the controller while TimeCommands is still Attached: LaunchTimeControl::state().ended
     // must stay false until TimeCommands::detach() has recorded how the simulation ended.
     controller.abort();
-    CHECK(controller.wait_until_finished(10s).has_value());
+    CHECK(controller.wait_until_finished(vehicle_sil::test::scaled_timeout(10s)).has_value());
     CHECK(!vehicle_sil::launch::detail::launch_time_ended_for_test(*endpoint));
 
     controls->time().detach("it was aborted because participant 'Member' failed");
@@ -918,6 +918,6 @@ TEST_CASE(launch_time_control_reports_ended_only_after_detach)
 
     endpoint->end();
     endpoint.reset();
-    static_cast<void>(peer->wait_until_finished(10s));
+    static_cast<void>(peer->wait_until_finished(vehicle_sil::test::scaled_timeout(10s)));
     peer.reset();
 }

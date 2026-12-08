@@ -113,7 +113,7 @@ public:
         const int target = state_->writes + n;
         state_->allowed = n;
         state_->changed.notify_all();
-        return state_->changed.wait_for(lock, 10s, [&] { return state_->writes == target && state_->inside; });
+        return state_->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&] { return state_->writes == target && state_->inside; });
     }
     void unblock() { set(&State::blocked, false); }
     /// Destroys the stream and waits for its writer and watch threads to exit.
@@ -127,14 +127,14 @@ public:
     bool wait_inside()
     {
         std::unique_lock lock(state_->mutex);
-        return state_->changed.wait_for(lock, 10s, [this] { return state_->inside; });
+        return state_->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [this] { return state_->inside; });
     }
 
     /// Waits until the caller has been told that the stream closed; the reasons.
     std::vector<std::string> wait_closed(std::chrono::milliseconds timeout = 10s)
     {
         std::unique_lock lock(state_->mutex);
-        state_->changed.wait_for(lock, timeout, [this] { return !state_->closed.empty(); });
+        state_->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(timeout), [this] { return !state_->closed.empty(); });
         return state_->closed;
     }
 
@@ -277,7 +277,7 @@ TEST_CASE(each_event_is_one_line_with_event_seq_and_t_ms_first)
     e.command(bad, "stdin");
     e.command(stop_command(), "eof");
     e.phase(Phase::Ended);
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     const std::string v = version();
     check_text(sink.text(),
                R"({"event":"hello","seq":0,"t_ms":7,"vehicle_sil_events":4,"vehicle_sil":")" + v +
@@ -394,7 +394,7 @@ TEST_CASE(seq_follows_the_order_of_the_lines_whatever_thread_writes)
     {
         thread.join();
     }
-    CHECK(e.wait_written(30s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(30s)));
     const auto lines = sink.lines();
     CHECK(lines.size() == 2000);
     std::vector<int> next(4, 0);
@@ -413,7 +413,7 @@ TEST_CASE(a_reader_that_went_away_closes_the_stream_and_the_caller_is_told_once_
     Sink sink;
     EventStream& e = sink.start();
     e.phase(Phase::Running);
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     sink.break_it();
     e.log("Engine", "lost");
     const auto closed = sink.wait_closed();
@@ -480,12 +480,12 @@ TEST_CASE(wait_on_closed_waits_for_on_closed_callback_with_a_timeout)
             options);
 
         e.phase(Phase::Running);
-        CHECK(e.wait_written(10s));
+        CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
         st->fail_write.store(true);
         e.log("Engine", "triggers close");
         {
             std::unique_lock lock(st->mu);
-            CHECK(st->cv.wait_for(lock, 10s, [&] { return st->entered; }));
+            CHECK(st->cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&] { return st->entered; }));
         }
         CHECK(e.closed());
         // While on_closed is still running, wait_on_closed respects the timeout.
@@ -500,7 +500,7 @@ TEST_CASE(wait_on_closed_waits_for_on_closed_callback_with_a_timeout)
             }
             st->cv.notify_all();
         });
-        CHECK(e.wait_on_closed(10s));
+        CHECK(e.wait_on_closed(vehicle_sil::test::scaled_timeout(10s)));
         CHECK(st->note_written.load());
         releaser.join();
     }
@@ -542,10 +542,10 @@ TEST_CASE(no_maker_of_events_waits_for_a_reader_that_does_not_read_and_only_log_
     CHECK(took < 1000ms);
     CHECK(!e.closed() && sink.text().empty());
     sink.unblock();
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     // There is room again: lines are taken, and what is dropped later is counted at its own place.
     e.log("B", "8");
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     sink.block();
     e.phase(Phase::Stopping);
     CHECK(sink.wait_inside());
@@ -594,7 +594,7 @@ TEST_CASE(lines_dropped_after_a_line_that_was_taken_are_counted_at_a_place_of_th
     e.log("A", "6");
     e.log("B", "7"); // dropped behind 6: a second place
     sink.unblock();
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     check_text(shape(sink.lines()), R"(phase "phase":"running"}
 log "source":"A","line":"1"}
 log "source":"A","line":"2"}
@@ -618,7 +618,7 @@ TEST_CASE(a_log_event_as_large_as_the_limit_is_taken_when_none_waits)
     e.log("A", std::string(200, 'x')); // alone: taken
     e.log("A", "short");               // the bytes are over the limit
     sink.unblock();
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     const auto lines = sink.lines();
     CHECK(lines.size() == 3);
     CHECK(lines.at(1).find(std::string(200, 'x')) != std::string::npos);
@@ -672,7 +672,7 @@ TEST_CASE(a_state_event_has_the_state_and_what_is_allowed_with_the_ranges)
     EventStream& e = sink.start();
     // Each is written before the next is made: one that waits would be replaced.
     e.state(state_of(1));
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     RunState s = state_of(2);
     s.phase = Phase::Running;
     s.paused = true;
@@ -688,12 +688,12 @@ TEST_CASE(a_state_event_has_the_state_and_what_is_allowed_with_the_ranges)
     s.allowed.pause.caution = Caution{"some-code", "a caution"};
     s.allowed.write = Allowed{false, "scenario-running", "why \"not\"", std::nullopt, std::nullopt};
     e.state(s);
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     s.rev = 3;
     s.speed = std::optional<double>();
     s.pacing = Pacing::OnTime;
     e.state(s);
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     const std::vector<std::string> lines = sink.lines();
     CHECK_EQ(lines.size(), std::size_t{3});
     check_text(lines.at(0),
@@ -728,7 +728,7 @@ TEST_CASE(a_state_event_has_an_element_for_each_bridge_with_its_condition_and_re
     s.outside = {eth, can};
     CHECK(s != state_of(1));
     e.state(s);
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     const std::vector<std::string> lines = sink.lines();
     CHECK_EQ(lines.size(), std::size_t{1});
     CHECK(lines.at(0).find(R"("outside":[{"network":"ETH_EXT","target":"enp3s0","participant":"bridge.ETH_EXT","link":"up","bus":null,"nothing_received":true,"condition":"degraded","reasons":["frames-dropped","device-shared"]},{"network":"CAN","target":"can0","participant":"bridge.CAN","link":"down","bus":"bus-off","nothing_received":false,"condition":"interrupted","reasons":["link-down","bus-off"]}]})") !=
@@ -761,7 +761,7 @@ TEST_CASE(only_the_latest_state_waits_and_states_never_close_the_stream)
     // The other events still close it at their limit, states or not.
     CHECK(!e.closed());
     sink.unblock();
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     std::string all;
     for (const std::string& line : sink.lines())
     {
@@ -787,14 +787,14 @@ TEST_CASE(only_the_latest_state_waits_and_states_never_close_the_stream)
     e.state(state_of(10003));
     e.state(state_of(10004));
     sink.unblock();
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     CHECK_EQ(sink.lines().size(), std::size_t{7});
     CHECK(sink.lines().at(5).find("\"rev\":10002,") != std::string::npos);
     CHECK(sink.lines().at(6).find("\"rev\":10004,") != std::string::npos);
     // Nothing follows the result, a state neither.
     CHECK(e.result(format_result_event(RunReport{}, true)));
     e.state(state_of(10005));
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     CHECK_EQ(sink.lines().size(), std::size_t{8});
     CHECK(sink.lines().back().find("\"event\":\"result\"") != std::string::npos);
     CHECK(sink.closed().empty());
@@ -833,7 +833,7 @@ TEST_CASE(a_reader_that_does_not_read_is_given_up_after_the_limit)
         options.stall_timeout = 150ms;
         EventStream& e = sink.start(options);
         e.phase(Phase::Checking);
-        CHECK(e.wait_written(10s));
+        CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
         // Nothing waits: no limit runs.
         std::this_thread::sleep_for(400ms);
         CHECK(!e.closed());
@@ -845,23 +845,24 @@ TEST_CASE(a_reader_that_does_not_read_is_given_up_after_the_limit)
         const auto after = std::chrono::steady_clock::now() - from;
         CHECK(closed.size() == 1 && e.closed());
         check_text(closed.at(0), "their reader has not read for 150 ms");
-        CHECK(after >= 150ms && after < 5s);
-        CHECK(time_of([&e] { e.log("A", "x"); }) < 1000ms);
+        CHECK(after >= 150ms && after < vehicle_sil::test::scaled_timeout(5s));
+        CHECK(time_of([&e] { e.log("A", "x"); }) < vehicle_sil::test::scaled_timeout(1000ms));
         CHECK(!e.result(format_result_event(RunReport{}, true)));
     }
     // A reader that reads slowly is not given up: every write that is taken starts the limit anew.
     Sink sink;
     EventStreamOptions options = Sink::quiet();
-    options.stall_timeout = 300ms;
+    const auto stall = vehicle_sil::test::scaled_timeout(300ms);
+    options.stall_timeout = stall;
     EventStream& e = sink.start(options);
     for (int i = 0; i < 6; ++i)
     {
         sink.block();
         e.registry("silkit://" + std::to_string(i));
         CHECK(sink.wait_inside());
-        std::this_thread::sleep_for(100ms);
+        std::this_thread::sleep_for(stall / 3);
         sink.unblock();
-        CHECK(e.wait_written(10s));
+        CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     }
     CHECK(!e.closed() && sink.lines().size() == 6);
 }
@@ -914,7 +915,7 @@ TEST_CASE(the_result_waits_to_be_written_but_not_for_a_reader_that_does_not_read
         sink.block();
         bool written = true;
         const auto took = time_of([&] { written = e.result(format_result_event(RunReport{}, true)); });
-        CHECK(!written && took >= 200ms && took < 5s);
+        CHECK(!written && took >= 200ms && took < vehicle_sil::test::scaled_timeout(5s));
         CHECK(e.closed());
         CHECK(e.close_reason() == "the result could not be written within 200 ms" ||
               e.close_reason() == "their reader has not read for 200 ms");
@@ -935,7 +936,7 @@ TEST_CASE(the_result_waits_to_be_written_but_not_for_a_reader_that_does_not_read
         }
         bool written = true;
         const auto took = time_of([&] { written = e.result(format_result_event(RunReport{}, true)); });
-        CHECK(!written && took >= 300ms && took < 1500ms);
+        CHECK(!written && took >= 300ms && took < vehicle_sil::test::scaled_timeout(1500ms));
         check_text(e.close_reason(), "the result could not be written within 300 ms");
         const auto count = sink.lines().size();
         CHECK(count >= 1 && count < 40);
@@ -952,7 +953,7 @@ TEST_CASE(the_result_waits_to_be_written_but_not_for_a_reader_that_does_not_read
         const auto took = time_of(
             [&] { written = e.result(format_result_event(RunReport{}, true), [&asked] { return ++asked >= 3; }); });
         // Asked only once the reader has not read for a moment: a reader that reads gets the result.
-        CHECK(!written && took >= 500ms && took < 5s && asked.load() == 3);
+        CHECK(!written && took >= 500ms && took < vehicle_sil::test::scaled_timeout(5s) && asked.load() == 3);
         check_text(e.close_reason(), "the result was not read, and the wait for its reader was stopped");
         CHECK(sink.closed().empty());
     }
@@ -1082,7 +1083,7 @@ TEST_CASE(a_command_may_carry_the_senders_number_which_comes_back_in_its_event)
     static_cast<void>(commands.apply(*parse_command(R"({"command":"step","ms":10,"id":42})"), "stdin"));
     e.command(*parse_command(R"({"command":"jump","id":43})"), "stdin");
     e.command(*parse_command("x"), "stdin");
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     check_text(shape(sink.lines()), R"(command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":41}
 command "command":"step","source":"stdin","accepted":false,"message":"the simulation has not been set up yet: step works once the simulation stands still","reason":"not-set-up","id":42}
 command "command":"jump","source":"stdin","accepted":false,"message":"unknown command 'jump': the commands are stop, pause, resume, step, run_until, speed and run_scenario","reason":"unknown-command","id":43}
@@ -1165,7 +1166,7 @@ TEST_CASE(time_commands_before_the_simulation_are_kept_and_after_it_refused)
     CHECK(!late.accepted);
     check_text(late.message, "the simulation is not running (it is over, or it did not start): pause works from the start "
                              "of the run until the simulation ends");
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     check_text(shape(sink.lines()),
                R"(command "command":"speed","source":"stdin","accepted":true,"message":null,"reason":null,"id":null}
 command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":null}
@@ -1259,7 +1260,7 @@ TEST_CASE(an_accepted_step_says_where_it_ends_in_its_command_event)
     CHECK(commands.apply(command(R"({"command":"resume"})"), "stdin").accepted);
     CHECK(!commands.apply(command(R"({"command":"step","ms":10})"), "stdin").at_ms);
     commands.detach();
-    CHECK(events.wait_written(10s));
+    CHECK(events.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     const std::string refused = R"x(,"accepted":false,"message":"step works while the simulation is paused: pause it first","reason":"not-paused")x";
     check_text(shape(sink.lines()), R"(command "command":"step","source":"stdin")" + refused + R"(,"id":1}
 command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":null}
@@ -1459,7 +1460,7 @@ TEST_CASE(time_commands_of_a_control_server_run_until_and_pause_at_a_time_and_ar
     at.at_ms = -1;
     check_text(commands.apply(at, "control_server").message, "pause at a time needs a time from 0 to 1000000000000 ms");
     commands.detach();
-    CHECK(e.wait_written(10s));
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     check_text(shape(sink.lines()),
                R"(command "command":"run_until","source":"control_server","accepted":false,"message":"the simulation has not been set up yet: run_until at a time works once the participants have been started","reason":"not-set-up","id":null}
 command "command":"run_until","source":"control_server","accepted":true,"message":null,"reason":null,"at_ms":30,"id":null}
@@ -1678,7 +1679,7 @@ TEST_CASE(wait_paused_waits_for_detach_after_controller_abort_and_respects_timeo
         CHECK(waiter_refusal->message ==
               "the simulation is not running: " + cause + "; wait_paused works from the start of the run until the simulation ends");
     }
-    static_cast<void>(peer->wait_until_finished(std::chrono::seconds(10)));
+    static_cast<void>(peer->wait_until_finished(vehicle_sil::test::scaled_timeout(std::chrono::seconds(10))));
     peer.reset();
 }
 
@@ -1906,7 +1907,7 @@ TEST_CASE(event_stream_formats_prepare_and_status_replies)
         stream.status(prep_busy.status, 12);
 
         std::unique_lock lock(mu);
-        CHECK(cv.wait_for(lock, 5000ms, [&] { return count_lines() >= 3; }));
+        CHECK(cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5000ms), [&] { return count_lines() >= 3; }));
     }
     std::vector<std::string> lines;
     std::size_t pos = 0;
@@ -2331,7 +2332,7 @@ can_batch "run":"run-43","networks":["CAN_A"],"frames":[[10,0,256,0,1,"42"],[20,
         options.max_other_events = 4;
         EventStream& stream = sink.start(options);
         auto win = stream.open_run("flood-1", 1);
-        CHECK(stream.wait_written(10s));
+        CHECK(stream.wait_written(vehicle_sil::test::scaled_timeout(10s)));
 
         sink.block();
         win->phase(Phase::Running); // writer blocks inside this line
@@ -2376,7 +2377,7 @@ can_batch "run":"run-43","networks":["CAN_A"],"frames":[[10,0,256,0,1,"42"],[20,
         CHECK(!stream.closed());
 
         sink.unblock();
-        CHECK(stream.wait_written(10s));
+        CHECK(stream.wait_written(vehicle_sil::test::scaled_timeout(10s)));
 
         // After reader catches up, new batches flow again and any later flood gets its own can_dropped place.
         win->can_batch(nets, std::span<const CapturedCanFrame>(&fA, 1));

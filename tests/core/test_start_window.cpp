@@ -269,7 +269,7 @@ TEST_CASE(start_window_that_opens_after_start_gave_up_is_completed_without_its_f
             }
             const auto begin = std::chrono::steady_clock::now();
             controller.reset(); // its stop ends the simulation in order, without waiting out its shutdown timeout
-            CHECK(std::chrono::steady_clock::now() - begin < 4s);
+            CHECK(std::chrono::steady_clock::now() - begin < scaled_timeout(4s));
             start_a.join();
             // In order: Shutdown, not an Error after a lost connection.
             CHECK(a.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);

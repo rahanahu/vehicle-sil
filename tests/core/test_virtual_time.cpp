@@ -120,7 +120,7 @@ std::chrono::nanoseconds run_simulation(const std::vector<PeerSpec>& peers, SimD
         runtimes.push_back(std::move(runtime));
     }
 
-    start_together(controller, runtimePointers, 30s);
+    start_together(controller, runtimePointers, scaled_timeout(30s));
 
     const auto controllerState = controller.wait_until_finished(scaled_timeout(60s));
     CHECK(controllerState.has_value());
@@ -383,12 +383,12 @@ BesideADynamicStepDriver run_beside_a_dynamic_step_driver(const std::string& ecu
     start_together(controller, {&ecu}, 30s);
     CHECK(vehicle_sil::unit::eventually(
         [&] { return controller.failed_participant().has_value() || controller.wait_until_finished(0ms).has_value(); }, 30s));
-    result.state = ecu.wait_until_finished(10s);
+    result.state = ecu.wait_until_finished(scaled_timeout(10s));
     if (controller.failed_participant().has_value())
     {
         controller.abort(); // SIL Kit does not end the simulation for a participant in Error
     }
-    CHECK(driverDone.wait_for(10s) == std::future_status::ready);
+    CHECK(driverDone.wait_for(scaled_timeout(10s)) == std::future_status::ready);
     result.step_error = ecu.step_error();
     result.driver_steps = driverSteps.load();
     const std::lock_guard lock(mutex);
@@ -651,7 +651,7 @@ ReadyOrder run_ready_handlers(bool set_async, bool second_throws)
     starter.join();
     if (second_throws)
     {
-        result.state = runtime.wait_until_finished(10s);
+        result.state = runtime.wait_until_finished(scaled_timeout(10s));
     }
     else
     {
