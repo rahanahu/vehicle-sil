@@ -12,6 +12,7 @@ import {
   type CanCodecSignalState,
   type CanCodecUnregisterResponse,
   type CanCodecsListResponse,
+  type CanRowDecodeSummary,
   MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
   ProtocolError,
   buildCanCodecsListPath,
@@ -24,8 +25,10 @@ import {
   readCanCodecDecodeResponse,
   readCanCodecInvalidDetail,
   readCanCodecRegisterResponse,
+  readCanCodecSyncWarning,
   readCanCodecUnregisterResponse,
   readCanCodecsListResponse,
+  readCanRowDecodeSummary,
 } from './index';
 import { FakeHttp } from './testing/fake-http';
 
@@ -353,37 +356,44 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
       http.verify();
     });
 
-    it('supports decodeCanBatch on GuiClient and Front with 64-bit string fidelity, AbortSignal, and ActionError mapping', async () => {
+    it('supports decodeCanBatch on GuiClient and Front with compact CanRowDecodeSummary, codec_revision, max_signals, AbortSignal, and ActionError mapping', async () => {
       expect(MAX_CAN_CODEC_DECODE_BATCH_ITEMS).toBe(2000);
       const http = new FakeHttp();
       const front = createFront({ baseUrl: 'http://127.0.0.1:8765/', http: http.transport });
-      const batchPayload: CanCodecDecodeBatchResponse = {
-        items: [
-          makeDecodeResponse({
-            signals: [
-              makeSignal({
-                name: 'u64',
-                raw: '18446744073709551615',
-                raw_max: '18446744073709551615',
-              }),
-            ],
-          }),
-          makeDecodeResponse({
-            kind: 'j1939',
-            matched: false,
-            status: 'unmatched',
-            transfer_status: 'complete',
-            source_id: null,
-            filename: null,
-            definition: null,
-            signals: [],
-          }),
+      const rowSummary: CanRowDecodeSummary = {
+        status: 'decoded',
+        transfer_status: null,
+        source_id: 'codec-1',
+        message_name: 'Wide64',
+        total_signals: 1,
+        error_count: 0,
+        signals: [
+          {
+            name: 'u64',
+            state: 'valid',
+            physical: 1.8446744073709552e19,
+            unit: '',
+            label: null,
+            exact: '18446744073709551615',
+          },
         ],
       };
+      expect(readCanRowDecodeSummary(rowSummary)).toEqual(rowSummary);
+      const batchPayload: CanCodecDecodeBatchResponse = {
+        codec_revision: 3,
+        items: [rowSummary, null],
+      };
       expect(readCanCodecDecodeBatchResponse(batchPayload)).toEqual(batchPayload);
-      expect(() => readCanCodecDecodeBatchResponse({ items: 'bad' })).toThrow(ProtocolError);
+      expect(() => readCanCodecDecodeBatchResponse({ codec_revision: 0, items: 'bad' })).toThrow(
+        ProtocolError,
+      );
+      expect(() => readCanCodecDecodeBatchResponse({ items: [] })).toThrow(ProtocolError);
+      expect(() => readCanCodecDecodeBatchResponse({ codec_revision: -1, items: [] })).toThrow(
+        ProtocolError,
+      );
 
       const pLow = front.low.decodeCanBatch({
+        max_signals: 4,
         items: [
           {
             kind: 'raw',
@@ -397,15 +407,18 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
       });
       const rLow = http.expectOne('api/can-codecs/decode-batch');
       expect(rLow.request.method).toBe('POST');
+      expect((rLow.request.body as { max_signals?: number }).max_signals).toBe(4);
       rLow.flush(batchPayload);
       const lowAns = await pLow;
-      expect(lowAns.items[0].signals[0].raw).toBe('18446744073709551615');
+      expect(lowAns.codec_revision).toBe(3);
+      expect(lowAns.items[0]?.signals[0].exact).toBe('18446744073709551615');
+      expect(lowAns.items[1]).toBeNull();
 
       const pFront = front.decodeCanBatch({ items: [] }, { timeoutMs: 2500 });
       const rFront = http.expectOne('api/can-codecs/decode-batch');
       expect(rFront.request.timeoutMs).toBe(2500);
-      rFront.flush({ items: [] });
-      expect(await pFront).toEqual({ items: [] });
+      rFront.flush({ codec_revision: 3, items: [] });
+      expect(await pFront).toEqual({ codec_revision: 3, items: [] });
 
       // Server refusal maps to ActionError without polluting front.status.problem.
       const pErr = front.decodeCanBatch({ items: [] });
@@ -965,6 +978,53 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
       http.expectOne('api/can-codecs/decode').flush({ broken: true });
       await expect(p).rejects.toThrowError(ProtocolError);
       http.verify();
+    });
+
+    it('validates codec_revision, origin, and sync_warnings across codec readers', () => {
+      const configCodec: CanCodecInfo = {
+        ...SAMPLE_CODEC_FILE,
+        origin: 'config',
+      };
+      const warning = readCanCodecSyncWarning({
+        network: 'CAN1',
+        file: 'codecs/bad.dbc',
+        code: 'invalid-codec',
+        message: 'syntax error',
+      });
+      expect(warning.code).toBe('invalid-codec');
+
+      const listResp = readCanCodecsListResponse({
+        instance: 'i1',
+        available: true,
+        reason: null,
+        codec_revision: 5,
+        networks: { CAN1: [configCodec] },
+        items: [configCodec],
+        sync_warnings: [warning],
+      });
+      expect(listResp.codec_revision).toBe(5);
+      expect(listResp.items[0].origin).toBe('config');
+      expect(listResp.sync_warnings).toEqual([warning]);
+
+      expect(() =>
+        readCanCodecsListResponse({
+          instance: 'i1',
+          available: true,
+          reason: null,
+          codec_revision: -1,
+          networks: {},
+          items: [],
+        }),
+      ).toThrowError(ProtocolError);
+      expect(() =>
+        readCanCodecsListResponse({
+          instance: 'i1',
+          available: true,
+          reason: null,
+          networks: {},
+          items: [{ ...SAMPLE_CODEC_FILE, origin: 'remote' }],
+        }),
+      ).toThrowError(ProtocolError);
     });
   });
 });

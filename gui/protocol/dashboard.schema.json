@@ -31,6 +31,7 @@
             "type": "boolean",
             "description": "Start folded (its widgets are made when opened). Omit to default to false; null and non-boolean strings such as on are rejected."
           },
+          "span": { "$ref": "#/$defs/span" },
           "items": { "type": "array", "items": { "$ref": "#/$defs/item" } }
         }
       }
@@ -38,6 +39,10 @@
   },
   "$defs": {
     "text": { "type": "string", "minLength": 1, "maxLength": 1024 },
+    "span": {
+      "enum": ["normal", "wide", "full"],
+      "description": "Column span in the dashboard grid ('normal' = 1 column, 'wide' = 2 columns, 'full' = full row)."
+    },
     "variable": {
       "type": "string",
       "pattern": "^[^.]+\\..+$",
@@ -62,6 +67,7 @@
               "description": "Leave it out for the variable's default widget."
             },
             "label": { "$ref": "#/$defs/text", "description": "Shown instead of the variable's name." },
+            "span": { "$ref": "#/$defs/span" },
             "options": {
               "$ref": "#/$defs/options",
               "description": "slider: {step: <positive number>}; graph: {points: <integer from 2>}."
@@ -76,6 +82,7 @@
           "properties": {
             "panel": { "type": "string", "pattern": "^[a-z][a-z0-9._]*-[a-z0-9._-]*$" },
             "label": { "$ref": "#/$defs/text" },
+            "span": { "$ref": "#/$defs/span" },
             "variables": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/variable" } },
             "options": { "$ref": "#/$defs/options" }
           }

@@ -15,6 +15,8 @@ import asyncio
 import hashlib
 import json
 import os
+import secrets
+import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,16 +30,20 @@ from .allowed import Facts, allowed_save
 from .config_save import (check_text, check_unchanged, decide, existing_file, new_file, replace_file, save_request,
                           stamp_of, variants_to_check)
 from .contracts import (CHECK_FIELDS, CheckFileRequest, CheckTextRequest, ConnectionsRequest, DescribeRequest, RunRequest,
-                        format_validation_error, model_allowed_fields, validate_model_defer_file)
+                        ScenarioSaveRequest, format_validation_error, model_allowed_fields,
+                        validate_model_defer_file)
 from .descriptions import Descriptions
 from .launcher import (DESCRIPTIONS_NAME, NO_CONNECTION, InvalidRequest, Launcher,
-                       cached_check_command, check_command, connections_command, describe_command, hide_request,
+                       cached_check_command, check_command, connections_command, describe_command,
+                       file_only_check_command, hide_request,
                        save_check_command, text_check_command, with_participant_timeouts, write_request_file)
 from .paths import ConfigFile, ConfigRoot, PathRejected
 from .project import load_project
 from .refusal import Refused
 from .runtime_protocol import ConfigInspection, HotDecision, parse_file_only_check, pre_launch_hot_guard
-from .scenarios import list_scenarios_detailed, relative_to_config, resolve_scenario
+from .scenarios import (ScenarioMetadata, build_standalone_scenario_check_sim, ensure_real_scenario_directory,
+                        filter_standalone_scenario_findings, list_scenarios_detailed, relative_to_config,
+                        resolve_scenario, resolve_scenario_save_target, validate_scenario_yaml_contract)
 
 MAX_BODY = 64 * 1024
 # The text of a configuration file: `text` of api/check and of POST api/config (as UTF-8), the file of GET api/config
@@ -266,6 +272,7 @@ class ConfigService:
         ensure_usable: Callable[[], Awaitable[None]] | None = None,
         facts: Callable[[], Facts] = Facts,
         on_config_saved: Callable[[str], Awaitable[None]] | None = None,
+        on_check_completed: Callable[[str, dict], Awaitable[None]] | None = None,
     ):
         self.root = root if isinstance(root, ConfigRoot) else ConfigRoot(root)
         load_project(self.root)
@@ -280,6 +287,7 @@ class ConfigService:
         self._ensure_usable_cb = ensure_usable
         self._facts = facts
         self._on_config_saved = on_config_saved
+        self._on_check_completed = on_check_completed
         self.descriptions = Descriptions()
         self._checks: set[asyncio.subprocess.Process] = set()  # checks and launcher version/check probes
         self.launcher.track = self._checks
@@ -303,12 +311,14 @@ class ConfigService:
         ensure_usable: Callable[[], Awaitable[None]],
         facts: Callable[[], Facts],
         on_config_saved: Callable[[str], Awaitable[None]],
+        on_check_completed: Callable[[str, dict], Awaitable[None]] | None = None,
     ) -> None:
         """Wires server lifecycle hooks without introducing a ConfigService -> RunManager import."""
         self._not_closing = not_closing
         self._ensure_usable_cb = ensure_usable
         self._facts = facts
         self._on_config_saved = on_config_saved
+        self._on_check_completed = on_check_completed
 
     async def _ensure_usable(self) -> None:
         if self._ensure_usable_cb is not None:
@@ -452,9 +462,10 @@ class ConfigService:
             _, result = await self._run_launcher_check(argv, request, descriptions, data)
         finally:
             control.remove(request)
+        sync_result = result
         variants = variants_to_check(result)
         if variants is not None:
-            for variant in variants:
+            for idx, variant in enumerate(variants):
                 v_descriptions = await asyncio.to_thread(self.descriptions.path_of, (config.relative, variant))
                 v_request = make_request_file({"variant": variant})
                 try:
@@ -464,6 +475,8 @@ class ConfigService:
                 finally:
                     control.remove(v_request)
                 decide(config.relative, v_result, self._command_changes_allowed)
+                if idx == 0:
+                    sync_result = v_result
         else:
             decide(config.relative, result, self._command_changes_allowed)
         await self._unchanged(config, stamp)
@@ -482,6 +495,7 @@ class ConfigService:
         self._forget_inspections_for_file(config.relative, config.absolute)
         if self._on_config_saved is not None:
             await self._on_config_saved(config.relative)
+        await self.notify_check_completed(config.relative, sync_result)
         for kept in (self._names, self._networks):
             for key in [
                 k for k, entry in kept.items()
@@ -504,6 +518,7 @@ class ConfigService:
         scenario = await self.resolve_scenario(config, body.get("scenario"))
         intent, disable, manual = await self.build_intent(config, req, scenario)
         code, result = await self._in_check_queue(lambda: self._check_and_guard(config.relative, intent))
+        await self.notify_check_completed(config.relative, result)
         return {"file": config.relative, "disable": disable, "manual": manual,
                 "scenario": scenario, "exit_code": code, "check": result}
 
@@ -536,6 +551,7 @@ class ConfigService:
         config = await self._configuration(raw_file)
         await self._ensure_usable()
         code, result = await self._in_check_queue(lambda: self._describe_locked(config.relative, req.variant))
+        await self.notify_check_completed(config.relative, result)
         return {"file": config.relative, "variant": req.variant, "exit_code": code, "check": result}
 
     async def connections(self, req: ConnectionsRequest, raw_file: object) -> dict:
@@ -554,6 +570,161 @@ class ConfigService:
                           f"{said or 'usage error'}): give the name of a can or ethernet network of the file, "
                           "as networks[].name of its check", {"network": network, "findings": findings})
         return {"file": config.relative, "network": network, "exit_code": code, "connections": result}
+
+    async def notify_check_completed(self, relative: str, result: object) -> None:
+        if self._on_check_completed is not None and isinstance(result, dict):
+            await self._on_check_completed(relative, result)
+
+    async def sync_file_only_codecs(self, relative: str, *, variant: str | None = None) -> None:
+        """Non-blocking `check --file-only --json` fallback so direct runs without prior `api/check` sync codecs."""
+        if self._on_check_completed is None or self._check_runner is not None:
+            return
+        argv = file_only_check_command(self.launcher, relative, variant=variant)
+        try:
+            _, out, _ = await process.run_to_end(
+                argv, cwd=self.root.root, timeout_s=self._check_timeout_s, track=self._checks,
+            )
+            doc = json.loads(out)
+        except (OSError, TimeoutError, ValueError, RecursionError):
+            return
+        if isinstance(doc, dict):
+            await self.notify_check_completed(relative, doc)
+
+    async def save_scenario(self, body: dict) -> dict:
+        """Validates and atomically saves a scenario v2 YAML file under `scenarios/<relative>.yaml`."""
+        self.check_save_allowed()
+        try:
+            req, raw_file = validate_model_defer_file(ScenarioSaveRequest, body)
+        except ValidationError as exc:
+            code, message = format_validation_error(
+                exc, endpoint="api/scenario", allowed_fields=model_allowed_fields(ScenarioSaveRequest),
+            )
+            raise Refused(400, code, message) from None
+        try:
+            canonical_rel, _, _ = await asyncio.to_thread(
+                resolve_scenario_save_target, self.root, raw_file, overwrite=req.overwrite,
+            )
+        except PathRejected as e:
+            raise refusal_of(e) from None
+        data = req.text.encode("utf-8")
+        if len(data) > MAX_TEXT:
+            raise Refused(
+                413,
+                "text-too-large",
+                f"text is {len(data)} bytes as UTF-8, more than the {MAX_TEXT} (1 MiB) that the GUI server saves",
+            )
+        if b"\0" in data:
+            raise Refused(
+                422,
+                "invalid-scenario",
+                f"the text for {canonical_rel} has a NUL character at byte {data.index(0)}",
+            )
+        meta = validate_scenario_yaml_contract(canonical_rel, req.text)
+        await self._ensure_usable()
+        await self._in_check_queue(
+            lambda: self._save_scenario_locked(canonical_rel, data, req.overwrite, meta)
+        )
+        return {"file": canonical_rel, "stamp": stamp_of(data)}
+
+    async def _save_scenario_locked(
+        self,
+        canonical_rel: str,
+        data: bytes,
+        overwrite: bool,
+        meta: ScenarioMetadata,
+    ) -> None:
+        try:
+            _, target_path, existing_dir = await asyncio.to_thread(
+                resolve_scenario_save_target, self.root, canonical_rel, overwrite=overwrite,
+            )
+        except PathRejected as e:
+            raise refusal_of(e) from None
+        sim_text, check_variant = build_standalone_scenario_check_sim(meta)
+        temp_sim_path: Path | None = None
+        temp_sc_path: Path | None = None
+        try:
+            def _stage_temps() -> tuple[Path, Path]:
+                fd_sim, raw_sim = tempfile.mkstemp(prefix="vehicle-sil-gui-sc-sim-", suffix=".yaml")
+                sim_p = Path(raw_sim)
+                try:
+                    with os.fdopen(fd_sim, "wb") as f_sim:
+                        f_sim.write(sim_text.encode("utf-8"))
+                except BaseException:
+                    sim_p.unlink(missing_ok=True)
+                    raise
+                if existing_dir is not None:
+                    sc_p = existing_dir / f".vehicle-sil-gui-scenario-{secrets.token_hex(8)}.yaml"
+                    fd_sc = os.open(
+                        sc_p,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                        0o600,
+                    )
+                else:
+                    fd_sc, raw_sc = tempfile.mkstemp(prefix="vehicle-sil-gui-sc-", suffix=".yaml")
+                    sc_p = Path(raw_sc)
+                try:
+                    with os.fdopen(fd_sc, "wb") as f_sc:
+                        f_sc.write(data)
+                except BaseException:
+                    sc_p.unlink(missing_ok=True)
+                    sim_p.unlink(missing_ok=True)
+                    raise
+                return sim_p, sc_p
+
+            temp_sim_path, temp_sc_path = await asyncio.to_thread(_stage_temps)
+            cases_to_check: tuple[str | None, ...] = meta.case_names if meta.case_names else (None,)
+            for case_name in cases_to_check:
+                req_payload: dict[str, object] = {
+                    "variant": check_variant,
+                    "scenario": str(temp_sc_path),
+                }
+                if case_name is not None:
+                    req_payload["case"] = case_name
+                req_file = make_request_file(req_payload)
+                try:
+                    _, raw_doc = await self._run_launcher_check(
+                        check_command(self.launcher, str(temp_sim_path), req_file), req_file,
+                    )
+                finally:
+                    control.remove(req_file)
+                cleaned = hide_request(raw_doc, temp_sc_path, canonical_rel)
+                cleaned = hide_request(cleaned, temp_sim_path, "the scenario check")
+                bad = filter_standalone_scenario_findings(
+                    cleaned if isinstance(cleaned, dict) else {}, canonical_rel,
+                )
+                if bad:
+                    raise Refused(
+                        422,
+                        "invalid-scenario",
+                        f"the launcher rejected scenario {canonical_rel} ({bad[0]['message']})",
+                        {"findings": bad},
+                    )
+        finally:
+            if temp_sc_path is not None:
+                await asyncio.to_thread(temp_sc_path.unlink, True)
+            if temp_sim_path is not None:
+                await asyncio.to_thread(temp_sim_path.unlink, True)
+        try:
+            _, target_path, _ = await asyncio.to_thread(
+                resolve_scenario_save_target, self.root, canonical_rel, overwrite=overwrite,
+            )
+            await asyncio.to_thread(ensure_real_scenario_directory, self.root, canonical_rel.split("/"))
+        except PathRejected as e:
+            raise refusal_of(e) from None
+        try:
+            await asyncio.to_thread(replace_file, target_path, data, not overwrite)
+        except FileExistsError:
+            raise Refused(
+                409,
+                "already-exists",
+                f"{canonical_rel!r} already exists: set overwrite: true to replace it, or choose another scenario file name",
+            ) from None
+        except OSError as e:
+            raise Refused(
+                409,
+                "config-busy",
+                f"{canonical_rel} could not be written ({e.strerror or e})",
+            ) from None
 
     # ------------------------------------------------------------ collaborator API for RunManager
 

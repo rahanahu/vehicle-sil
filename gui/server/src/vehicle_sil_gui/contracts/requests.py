@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Union
 
@@ -153,6 +154,12 @@ class ConfigSaveRequest(ContractModel):
     stamp: StampStr | None
 
 
+class ScenarioSaveRequest(ContractModel):
+    file: NonEmptyStr
+    text: Utf8Str
+    overwrite: OmitBool = False
+
+
 class PrepareRequest(ContractModel):
     file: NonEmptyStr
     variant: OmitNonEmptyStr = None
@@ -262,8 +269,84 @@ def _has_control_char(value: str) -> bool:
     return any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)
 
 
+def _is_canonical_ipv4_loopback(host: str) -> bool:
+    parts = host.split(".")
+    if len(parts) != 4:
+        return False
+    octets: list[int] = []
+    for part in parts:
+        if not part or len(part) > 3 or not part.isascii() or not part.isdigit():
+            return False
+        if len(part) > 1 and part[0] == "0":
+            return False
+        val = int(part)
+        if val > 255:
+            return False
+        octets.append(val)
+    return octets[0] == 127
+
+
+def _is_valid_loopback_silkit_uri(uri: str) -> bool:
+    if not uri.startswith("silkit://"):
+        return False
+    rest = uri[len("silkit://") :]
+    if not rest or any(ord(c) <= 0x20 or ord(c) == 0x7F or c in "/?#@%" for c in rest):
+        return False
+    if rest.startswith("["):
+        close = rest.find("]")
+        if close <= 1 or close + 2 > len(rest) or rest[close + 1] != ":":
+            return False
+        host = rest[1:close]
+        port_part = rest[close + 2 :]
+        try:
+            addr6 = ipaddress.IPv6Address(host)
+            mapped = addr6.ipv4_mapped
+            if not (addr6.is_loopback or (mapped is not None and mapped.is_loopback)):
+                return False
+        except ValueError:
+            return False
+    else:
+        colon = rest.find(":")
+        if colon <= 0 or rest.find(":", colon + 1) != -1:
+            return False
+        host = rest[:colon]
+        if "[" in host or "]" in host:
+            return False
+        port_part = rest[colon + 1 :]
+        trimmed = host[:-1] if host.endswith(".") else host
+        if trimmed.lower() != "localhost" and not _is_canonical_ipv4_loopback(host):
+            return False
+    if not port_part or port_part[0] == "0" or not port_part.isascii() or not port_part.isdigit():
+        return False
+    return 1 <= int(port_part) <= 65535
+
+
+def normalize_loopback_registry_uri(uri: str) -> str:
+    """Normalizes loopback shorthands (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, `:<port>`) to `silkit://...`.
+
+    Non-loopback hosts, explicit non-`silkit://` schemes, paths/queries/fragments/userinfo, bad ports, and
+    control/whitespace characters are returned unchanged so downstream validation rejects them cleanly.
+    """
+    if not uri or "://" in uri:
+        return uri
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c in "/?#@%" for c in uri):
+        return uri
+    if uri.startswith(":"):
+        if ":" in uri[1:]:
+            return uri
+        candidate = f"silkit://127.0.0.1{uri}"
+    else:
+        candidate = f"silkit://{uri}"
+    return candidate if _is_valid_loopback_silkit_uri(candidate) else uri
+
+
 class CanMonitorStartRequest(ContractModel):
     registry_uri: NonEmptyStr
+
+    @field_validator("registry_uri")
+    @classmethod
+    def _normalize_registry_uri(cls, value: str) -> str:
+        return normalize_loopback_registry_uri(value)
     networks: Annotated[
         list[NonEmptyStr],
         Field(min_length=1, max_length=32, json_schema_extra={"uniqueItems": True}),
@@ -393,6 +476,7 @@ MAX_DECODE_BATCH_ITEMS: int = 2000
 
 class CanCodecDecodeBatchRequest(ContractModel):
     items: Annotated[list[CanCodecDecodeRequest], Field(max_length=MAX_DECODE_BATCH_ITEMS)]
+    max_signals: Annotated[StrictInt, Field(ge=1, le=64), OmitOnly] = 6
 
 
 # ------------------------------------------------------------ CAN export requests

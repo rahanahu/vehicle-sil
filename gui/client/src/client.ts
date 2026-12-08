@@ -51,6 +51,8 @@ import {
   SaveConfigRequest,
   SavedConfig,
   ScenarioList,
+  ScenarioSaveRequest,
+  ScenarioSaveResponse,
   buildCanBucketsQueryPath,
   buildCanCodecsListPath,
   buildCanExportsPath,
@@ -59,6 +61,7 @@ import {
   buildCanJ1939MessagesPath,
   buildCanLatestPath,
   buildCanSummaryPath,
+  normalizeCanMonitorRegistryUri,
   readAppInfo,
   readCanBuckets,
   readCanCodecDecodeBatchResponse,
@@ -81,6 +84,7 @@ import {
   readPrepareResponse,
   readRecording,
   readScenarioList,
+  readScenarioSaveResponse,
   readSavedConfig,
 } from './protocol';
 import { ClientRun, RunControl } from './run';
@@ -132,6 +136,22 @@ export const DEFAULT_LIMITS: AppInfo['limits'] = {
 /** Default onError: prints to stderr (only what subscribers threw; never the token). */
 const reportToConsole: ErrorSink = (error) =>
   console.error('vehicle-sil gui-client: a subscriber threw (the client goes on):', error);
+
+/** Options for `GuiClient.waitCanMonitorReady`. */
+export interface CanMonitorReadyOptions {
+  /** Maximum time to wait for `monitor.state === 'recording'` (ms; default `DEFAULT_TIMEOUT_MS` = 10_000). */
+  timeoutMs?: number;
+  /** Optional AbortSignal cancelling the readiness wait immediately. */
+  signal?: AbortSignal;
+}
+
+/** Options for `GuiClient.startCanMonitor`. */
+export interface CanMonitorStartOptions extends CanRequestOptions {
+  /** When `true`, waits until the started CAN monitor reaches `state === 'recording'` (rejecting on `'failed'` or `'ended'`). */
+  waitReady?: boolean;
+  /** Timeout for the readiness wait when `waitReady: true` (ms; default `DEFAULT_TIMEOUT_MS`). */
+  readyTimeoutMs?: number;
+}
 
 /** Options of createClient. */
 export interface ClientOptions {
@@ -256,6 +276,8 @@ export interface GuiClient {
   dashboard(file: string): Promise<DashboardResponse>;
   /** `GET api/scenarios`: the scenario files in `scenarios` next to the configuration file (relative to root). */
   scenarios(file: string): Promise<ScenarioList>;
+  /** `POST api/scenario`: validate and atomically save a format-2 scenario YAML file under `scenarios/<relative>.yaml`. */
+  saveScenario(request: ScenarioSaveRequest): Promise<ScenarioSaveResponse>;
   /**
    * `GET api/recording`: the values written through this server and applied in the current (or last) run, as scenario
    * YAML (null if there has been no run yet). Not written to a file.
@@ -263,8 +285,17 @@ export interface GuiClient {
   recording(): Promise<Recording | null>;
   /** `GET api/can-monitor`: current or last standalone external CAN monitor summary. */
   canMonitor(): Promise<CanMonitorResponse>;
-  /** `POST api/can-monitor`: attach a passive standalone CAN monitor to a local external SIL Kit registry. */
-  startCanMonitor(request: CanMonitorStartRequest): Promise<CanMonitorResponse>;
+  /**
+   * `POST api/can-monitor`: attach a passive standalone CAN monitor to a local external SIL Kit registry.
+   * Normalizes loopback shorthands (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, `:<port>`)
+   * and optionally waits for `monitor.state === 'recording'` when `options.waitReady` is `true`.
+   */
+  startCanMonitor(
+    request: CanMonitorStartRequest,
+    options?: CanMonitorStartOptions,
+  ): Promise<CanMonitorResponse>;
+  /** Waits until the active standalone external CAN monitor reaches `state === 'recording'`, rejecting on `'failed'` or `'ended'`. */
+  waitCanMonitorReady(options?: CanMonitorReadyOptions): Promise<CanMonitorResponse>;
   /** `POST api/can-monitor/stop`: disconnect the active standalone external CAN monitor (idempotent). */
   stopCanMonitor(): Promise<CanMonitorResponse>;
   /** `GET api/runs/{run_id}/can/summary`: retention stats and per-network drop summary for a run's CAN log. */
@@ -643,6 +674,8 @@ export function buildClient(options: ClientOptions): ClientParts {
     onError,
   });
 
+  const pendingMonitorWaits = new Set<() => void>();
+
   /** Sends and parses. after is called with the parsed value before the Promise resolves (in the same call). */
   const call = <T>(req: HttpRequest, read: (body: unknown) => T, after?: (value: T) => void) =>
     new Promise<T>((resolve, reject) =>
@@ -728,6 +761,10 @@ export function buildClient(options: ClientOptions): ClientParts {
       if (!session.stopped) connection.connect();
     },
     close: () => {
+      for (const abortWait of [...pendingMonitorWaits]) {
+        abortWait();
+      }
+      pendingMonitorWaits.clear();
       connection.close();
       time.dispose();
       variables.dispose();
@@ -763,10 +800,44 @@ export function buildClient(options: ClientOptions): ClientParts {
         { method: 'GET', path: `api/scenarios?file=${encodeURIComponent(file)}` },
         readScenarioList,
       ),
+    saveScenario: (body) =>
+      call(
+        { method: 'POST', path: 'api/scenario', body, timeoutMs: longRequestMs(limits.get()) },
+        readScenarioSaveResponse,
+      ),
     recording: () => call({ method: 'GET', path: 'api/recording' }, readRecording),
     canMonitor: () => call({ method: 'GET', path: 'api/can-monitor' }, readCanMonitorResponse),
-    startCanMonitor: (body) =>
-      call({ method: 'POST', path: 'api/can-monitor', body }, readCanMonitorResponse),
+    startCanMonitor: async (body, startOptions) => {
+      const normalizedBody: CanMonitorStartRequest = {
+        ...body,
+        registry_uri: normalizeCanMonitorRegistryUri(body.registry_uri),
+      };
+      const resp = await call(
+        {
+          method: 'POST',
+          path: 'api/can-monitor',
+          body: normalizedBody,
+          ...(startOptions?.signal ? { signal: startOptions.signal } : {}),
+          ...(startOptions?.timeoutMs !== undefined ? { timeoutMs: startOptions.timeoutMs } : {}),
+        },
+        readCanMonitorResponse,
+      );
+      if (!startOptions?.waitReady) {
+        return resp;
+      }
+      return waitCanMonitorReadyInternal(
+        {
+          ...(startOptions.readyTimeoutMs !== undefined
+            ? { timeoutMs: startOptions.readyTimeoutMs }
+            : startOptions.timeoutMs !== undefined
+              ? { timeoutMs: startOptions.timeoutMs }
+              : {}),
+          ...(startOptions.signal ? { signal: startOptions.signal } : {}),
+        },
+        resp,
+      );
+    },
+    waitCanMonitorReady: (readyOptions) => waitCanMonitorReadyInternal(readyOptions),
     stopCanMonitor: () =>
       call({ method: 'POST', path: 'api/can-monitor/stop', body: {} }, readCanMonitorResponse),
     getCanSummary: (runId, reqOptions) =>
@@ -928,6 +999,279 @@ export function buildClient(options: ClientOptions): ClientParts {
         readPrepareResponse,
       ),
   };
+  function monitorTerminalError(mon: CanMonitorResponse['monitor']): ActionError {
+    if (mon === null) {
+      return new ActionError('can-monitor-stopped', 'no external CAN monitor is active', 'refused');
+    }
+    if (mon.state === 'failed') {
+      return new ActionError(
+        'can-monitor-failed',
+        mon.error ?? 'external CAN monitor failed to start',
+        'refused',
+      );
+    }
+    return new ActionError(
+      'can-monitor-ended',
+      mon.error ?? 'external CAN monitor ended before recording started',
+      'refused',
+    );
+  }
+
+  function waitCanMonitorReadyInternal(
+    readyOptions?: CanMonitorReadyOptions,
+    initialResponse?: CanMonitorResponse,
+  ): Promise<CanMonitorResponse> {
+    const rawTimeout = readyOptions?.timeoutMs;
+    if (
+      rawTimeout !== undefined &&
+      (typeof rawTimeout !== 'number' || !Number.isFinite(rawTimeout) || rawTimeout <= 0)
+    ) {
+      return Promise.reject(
+        new ActionError(
+          'invalid-argument',
+          'options.timeoutMs must be a finite number of milliseconds greater than 0',
+          'refused',
+        ),
+      );
+    }
+    const timeoutMs = rawTimeout ?? DEFAULT_TIMEOUT_MS;
+    const signal = readyOptions?.signal;
+    if (signal?.aborted) {
+      return Promise.reject(
+        new ActionError('aborted', 'aborted while waiting for CAN monitor readiness', 'unknown'),
+      );
+    }
+
+    if (initialResponse !== undefined) {
+      const mon = initialResponse.monitor;
+      if (mon === null || mon.state === 'failed' || mon.state === 'ended') {
+        return Promise.reject(monitorTerminalError(mon));
+      }
+      if (mon.state === 'recording') {
+        return Promise.resolve(initialResponse);
+      }
+    }
+
+    const expectedId = initialResponse?.monitor?.id;
+    let fallbackInstance = initialResponse?.instance ?? session.currentInstance() ?? '';
+    let seenExpectedOnWs = false;
+
+    const evaluateSnapshot = (): CanMonitorResponse | ActionError | null => {
+      const snap = can.state();
+      const wsMon = snap.monitor;
+      if (wsMon === null) {
+        return null;
+      }
+      if (expectedId !== undefined) {
+        if (wsMon.id !== expectedId) {
+          return seenExpectedOnWs
+            ? new ActionError(
+                'can-monitor-replaced',
+                `external CAN monitor '${expectedId}' was replaced by '${wsMon.id}'`,
+                'refused',
+              )
+            : null;
+        }
+        seenExpectedOnWs = true;
+      }
+      const inst = session.currentInstance() || fallbackInstance;
+      if (wsMon.state === 'recording' && snap.summary !== null && inst.length > 0) {
+        return {
+          instance: inst,
+          monitor: {
+            id: wsMon.id,
+            registry_uri: wsMon.registry_uri || initialResponse?.monitor?.registry_uri || '',
+            networks:
+              wsMon.networks.length > 0
+                ? [...wsMon.networks]
+                : [...(initialResponse?.monitor?.networks ?? snap.summary.networks)],
+            participant_name:
+              wsMon.participant_name ?? initialResponse?.monitor?.participant_name ?? null,
+            state: 'recording',
+            error: wsMon.error,
+            can: snap.summary,
+          },
+        };
+      }
+      if (wsMon.state === 'failed' || wsMon.state === 'ended') {
+        return new ActionError(
+          wsMon.state === 'failed' ? 'can-monitor-failed' : 'can-monitor-ended',
+          wsMon.error ??
+            (wsMon.state === 'failed'
+              ? 'external CAN monitor failed to start'
+              : 'external CAN monitor ended before recording started'),
+          'refused',
+        );
+      }
+      return null;
+    };
+
+    const immediateWs = evaluateSnapshot();
+    if (immediateWs !== null) {
+      return immediateWs instanceof ActionError
+        ? Promise.reject(immediateWs)
+        : Promise.resolve(immediateWs);
+    }
+
+    return new Promise<CanMonitorResponse>((resolve, reject) => {
+      let settled = false;
+      let pollTimer: ReturnType<typeof setTimeout> | null = null;
+      let pollAc: AbortController | null = null;
+      let unsubCan: (() => void) | null = null;
+      let unsubConn: (() => void) | null = null;
+      let unsubReady: (() => void) | null = null;
+
+      const isWsSynced = () => connection.state.get() === 'open' && session.ready.get();
+
+      const clearPollTimer = () => {
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      };
+
+      const cleanup = () => {
+        pendingMonitorWaits.delete(onClosed);
+        clearTimeout(timeoutTimer);
+        clearPollTimer();
+        if (pollAc !== null) {
+          pollAc.abort();
+          pollAc = null;
+        }
+        unsubCan?.();
+        unsubCan = null;
+        unsubConn?.();
+        unsubConn = null;
+        unsubReady?.();
+        unsubReady = null;
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      const finishOk = (resp: CanMonitorResponse) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(resp);
+      };
+
+      const finishErr = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const onAbort = () => {
+        finishErr(
+          new ActionError('aborted', 'aborted while waiting for CAN monitor readiness', 'unknown'),
+        );
+      };
+
+      const onClosed = () => {
+        finishErr(
+          new ActionError(
+            'closed',
+            'client closed while waiting for CAN monitor readiness',
+            'unknown',
+          ),
+        );
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        finishErr(
+          new ActionError(
+            'timeout',
+            `timed out after ${timeoutMs} ms waiting for external CAN monitor to reach 'recording'`,
+            'unknown',
+          ),
+        );
+      }, timeoutMs);
+
+      pendingMonitorWaits.add(onClosed);
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const checkWsSnapshot = () => {
+        const res = evaluateSnapshot();
+        if (res === null) return;
+        if (res instanceof ActionError) finishErr(res);
+        else finishOk(res);
+      };
+
+      unsubCan = can.subscribe(checkWsSnapshot);
+
+      const schedulePoll = (delayMs: number) => {
+        if (settled || pollTimer !== null || pollAc !== null) return;
+        pollTimer = setTimeout(async () => {
+          pollTimer = null;
+          if (settled || isWsSynced()) return;
+          const ac = new AbortController();
+          pollAc = ac;
+          try {
+            const resp = await call(
+              {
+                method: 'GET',
+                path: 'api/can-monitor',
+                signal: ac.signal,
+                timeoutMs: Math.min(timeoutMs, DEFAULT_TIMEOUT_MS),
+              },
+              readCanMonitorResponse,
+            );
+            if (settled) return;
+            fallbackInstance = resp.instance;
+            const mon = resp.monitor;
+            if (mon === null) {
+              finishErr(monitorTerminalError(null));
+              return;
+            }
+            if (expectedId !== undefined && mon.id !== expectedId) {
+              finishErr(
+                new ActionError(
+                  'can-monitor-replaced',
+                  `external CAN monitor '${expectedId}' was replaced by '${mon.id}'`,
+                  'refused',
+                ),
+              );
+              return;
+            }
+            if (mon.state === 'recording') {
+              finishOk(resp);
+              return;
+            }
+            if (mon.state === 'failed' || mon.state === 'ended') {
+              finishErr(monitorTerminalError(mon));
+              return;
+            }
+          } catch (err) {
+            if (settled || ac.signal.aborted) return;
+            finishErr(err);
+          } finally {
+            if (pollAc === ac) pollAc = null;
+            if (!settled && !isWsSynced() && pollTimer === null) {
+              schedulePoll(50);
+            }
+          }
+        }, delayMs);
+      };
+
+      const syncTransportFallback = () => {
+        if (settled) return;
+        if (isWsSynced()) {
+          clearPollTimer();
+          checkWsSnapshot();
+        } else if (pollTimer === null && pollAc === null) {
+          schedulePoll(0);
+        }
+      };
+
+      unsubConn = connection.state.subscribe(syncTransportFallback);
+      unsubReady = session.ready.subscribe(syncTransportFallback);
+
+      if (!isWsSynced()) {
+        schedulePoll(initialResponse === undefined ? 0 : 50);
+      }
+    });
+  }
+
   clientErrorSinks.set(client, onError);
   clientStaleChecks.set(client, (ref) => variables.isStale(ref));
   clientBatches.set(client, batch);

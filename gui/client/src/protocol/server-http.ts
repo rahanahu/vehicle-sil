@@ -445,6 +445,34 @@ export const readSavedConfig = (value: unknown): SavedConfig => {
   };
 };
 
+/** Body of `POST api/scenario`: validates and atomically writes `scenarios/<relative>.yaml`. */
+export interface ScenarioSaveRequest {
+  /** Path relative to root under `scenarios/` (e.g. `scenarios/recorded.yaml`). */
+  file: string;
+  /** Format-2 scenario YAML text (at most 1 MiB as UTF-8). */
+  text: string;
+  /** true: replace an existing scenario file; false/omitted: fail with `409 already-exists`. */
+  overwrite?: boolean;
+}
+
+/** Answer of `POST api/scenario`. */
+export interface ScenarioSaveResponse {
+  /** Canonical root-relative scenario path saved under `scenarios/`. */
+  file: string;
+  /** SHA-256 of the bytes that were saved. */
+  stamp: string;
+}
+
+/** Reads the answer of `POST api/scenario`. */
+export const readScenarioSaveResponse = (value: unknown): ScenarioSaveResponse => {
+  const path = 'saved_scenario';
+  const f = object(value, path);
+  return {
+    file: field(f, path, 'file', nonEmptyString),
+    stamp: field(f, path, 'stamp', nonEmptyString),
+  };
+};
+
 /** Takes the launcher's check result out of the answer to POST api/check (and POST api/describe). */
 export const readCheckResponse = (value: unknown): CheckResult =>
   field(object(value, 'response'), 'response', 'check', readCheckResult);
@@ -550,6 +578,38 @@ export const readWriteResponse = (value: unknown): WriteAnswer => {
 /** Scan direction for cursor-paged CAN frame queries. */
 export type CanScanDirection = 'forward' | 'backward';
 
+/** Optional inline row decode mode for `/can/{frames,latest,j1939/messages}`. */
+export type CanDecodeMode = 'none' | 'summary';
+
+/** Compact row decode summary status returned by `?decode=summary` and `POST api/can-codecs/decode-batch`. */
+export type CanRowDecodeSummaryStatus =
+  'decoded' | 'transfer_incomplete' | 'payload_too_short' | 'rtr_frame';
+
+/** Compact signal state carried on `CanRowDecodedSignalSummary`. */
+export type CanRowSignalState =
+  'valid' | 'out_of_range' | 'error' | 'not_available' | 'special' | 'undefined';
+
+/** Lightweight signal summary attached to a CAN/J1939 list row. */
+export interface CanRowDecodedSignalSummary {
+  name: string;
+  state: CanRowSignalState;
+  physical: number | null;
+  unit: string;
+  label: string | null;
+  exact?: string;
+}
+
+/** Lightweight row decode summary attached to a CAN frame or J1939 message row. */
+export interface CanRowDecodeSummary {
+  status: CanRowDecodeSummaryStatus;
+  transfer_status: CanJ1939MessageStatus | null;
+  source_id: string | null;
+  message_name: string | null;
+  total_signals: number;
+  error_count: number;
+  signals: CanRowDecodedSignalSummary[];
+}
+
 /** Common filter parameters accepted by `GET api/runs/{run_id}/can/{frames,buckets}`. */
 export interface CanFilterParams {
   networks?: readonly string[];
@@ -575,6 +635,7 @@ export interface CanFramesQueryParams extends CanFilterParams {
   before_seq?: number;
   limit?: number;
   scan_limit_chunks?: number;
+  decode?: CanDecodeMode;
 }
 
 /** Query parameters for `GET api/runs/{run_id}/can/buckets`. */
@@ -587,6 +648,7 @@ export interface CanBucketsQueryParams extends CanFilterParams {
 /** Query parameters for `GET api/runs/{run_id}/can/latest`. */
 export interface CanLatestQueryParams {
   max_keys?: number;
+  decode?: CanDecodeMode;
 }
 
 /** Per-request HTTP options for CAN query endpoints (`AbortSignal` cancellation + timeout). */
@@ -662,6 +724,7 @@ export interface CanQueryFrameItem {
   rtr: boolean;
   fd: boolean;
   j1939: CanQueryJ1939 | null;
+  decode?: CanRowDecodeSummary | null;
 }
 
 /** Answer of `GET api/runs/{run_id}/can/frames`. */
@@ -676,6 +739,7 @@ export interface CanFramesQueryResponse {
   skipped_chunks: number;
   total_chunks_in_range: number;
   requested_evicted: boolean;
+  codec_revision?: number;
 }
 
 /** One time-bucket density item returned by `GET api/runs/{run_id}/can/buckets`. */
@@ -776,6 +840,63 @@ const readCanQueryJ1939: Reader<CanQueryJ1939> = (value, path) => {
   };
 };
 
+const VALID_ROW_SUMMARY_STATUSES = new Set<string>([
+  'decoded',
+  'transfer_incomplete',
+  'payload_too_short',
+  'rtr_frame',
+]);
+const VALID_ROW_SIGNAL_STATES = new Set<string>([
+  'valid',
+  'out_of_range',
+  'error',
+  'not_available',
+  'special',
+  'undefined',
+]);
+
+const readCanRowDecodeSummaryStatus: Reader<CanRowDecodeSummaryStatus> = (value, path) => {
+  if (typeof value === 'string' && VALID_ROW_SUMMARY_STATUSES.has(value)) {
+    return value as CanRowDecodeSummaryStatus;
+  }
+  throw new ProtocolError(path, 'a valid CAN row decode summary status');
+};
+
+const readCanRowSignalState: Reader<CanRowSignalState> = (value, path) => {
+  if (typeof value === 'string' && VALID_ROW_SIGNAL_STATES.has(value)) {
+    return value as CanRowSignalState;
+  }
+  throw new ProtocolError(path, 'a valid CAN row signal state');
+};
+
+const readCanRowDecodedSignalSummary: Reader<CanRowDecodedSignalSummary> = (value, path) => {
+  const f = object(value, path);
+  return {
+    name: field(f, path, 'name', nonEmptyString),
+    state: field(f, path, 'state', readCanRowSignalState),
+    physical: field(f, path, 'physical', nullable(number)),
+    unit: field(f, path, 'unit', string),
+    label: field(f, path, 'label', nullable(string)),
+    ...(f['exact'] !== undefined ? { exact: field(f, path, 'exact', nonEmptyString) } : {}),
+  };
+};
+
+export const readCanRowDecodeSummary = (
+  value: unknown,
+  path = 'can_row_decode_summary',
+): CanRowDecodeSummary => {
+  const f = object(value, path);
+  return {
+    status: field(f, path, 'status', readCanRowDecodeSummaryStatus),
+    transfer_status: field(f, path, 'transfer_status', nullable(readJ1939Status)),
+    source_id: field(f, path, 'source_id', nullable(nonEmptyString)),
+    message_name: field(f, path, 'message_name', nullable(nonEmptyString)),
+    total_signals: field(f, path, 'total_signals', nonNegativeInteger),
+    error_count: field(f, path, 'error_count', nonNegativeInteger),
+    signals: field(f, path, 'signals', array(readCanRowDecodedSignalSummary)),
+  };
+};
+
 const readCanQueryFrameItem: Reader<CanQueryFrameItem> = (value, path) => {
   const f = object(value, path);
   return {
@@ -791,6 +912,9 @@ const readCanQueryFrameItem: Reader<CanQueryFrameItem> = (value, path) => {
     rtr: field(f, path, 'rtr', boolean),
     fd: field(f, path, 'fd', boolean),
     j1939: field(f, path, 'j1939', nullable(readCanQueryJ1939)),
+    ...(f['decode'] !== undefined
+      ? { decode: field(f, path, 'decode', nullable(readCanRowDecodeSummary)) }
+      : {}),
   };
 };
 
@@ -809,6 +933,9 @@ export const readCanFramesQuery = (value: unknown): CanFramesQueryResponse => {
     skipped_chunks: field(f, path, 'skipped_chunks', nonNegativeInteger),
     total_chunks_in_range: field(f, path, 'total_chunks_in_range', nonNegativeInteger),
     requested_evicted: field(f, path, 'requested_evicted', boolean),
+    ...(f['codec_revision'] !== undefined
+      ? { codec_revision: field(f, path, 'codec_revision', nonNegativeInteger) }
+      : {}),
   };
 };
 
@@ -857,6 +984,7 @@ export interface CanLatestResponse {
   retention: CanRetention;
   entries: CanLatestApiEntry[];
   overflow: number;
+  codec_revision?: number;
 }
 
 const readCanLatestApiEntry = (value: unknown, path: string): CanLatestApiEntry => {
@@ -879,6 +1007,9 @@ export const readCanLatest = (value: unknown): CanLatestResponse => {
     retention: field(f, path, 'retention', readCanRetention),
     entries: field(f, path, 'entries', array(readCanLatestApiEntry)),
     overflow: field(f, path, 'overflow', nonNegativeInteger),
+    ...(f['codec_revision'] !== undefined
+      ? { codec_revision: field(f, path, 'codec_revision', nonNegativeInteger) }
+      : {}),
   };
 };
 
@@ -941,6 +1072,7 @@ export interface CanJ1939MessagesQueryParams extends CanJ1939MessageFilterParams
   before_seq?: number;
   limit?: number;
   scan_limit_chunks?: number;
+  decode?: CanDecodeMode;
 }
 
 /** One reconstructed 1-message=1-row J1939 entry returned by `GET api/runs/{run_id}/can/j1939/messages`. */
@@ -975,6 +1107,7 @@ export interface CanJ1939MessageItem {
   retransmit_count: number;
   conflicting_packets: number;
   data: string;
+  decode?: CanRowDecodeSummary | null;
 }
 
 /** Answer of `GET api/runs/{run_id}/can/j1939/messages`. */
@@ -991,6 +1124,7 @@ export interface CanJ1939MessagesResponse {
   total_chunks_in_range: number;
   requested_evicted: boolean;
   skipped_non_j1939_frames: number;
+  codec_revision?: number;
 }
 
 /** One chronological constituent raw CAN frame of a reconstructed J1939 message. */
@@ -1103,6 +1237,9 @@ const readCanJ1939MessageItem: Reader<CanJ1939MessageItem> = (value, path) => {
     retransmit_count: field(f, path, 'retransmit_count', nonNegativeInteger),
     conflicting_packets: field(f, path, 'conflicting_packets', nonNegativeInteger),
     data: field(f, path, 'data', string),
+    ...(f['decode'] !== undefined
+      ? { decode: field(f, path, 'decode', nullable(readCanRowDecodeSummary)) }
+      : {}),
   };
 };
 
@@ -1123,6 +1260,9 @@ export const readCanJ1939Messages = (value: unknown): CanJ1939MessagesResponse =
     total_chunks_in_range: field(f, path, 'total_chunks_in_range', nonNegativeInteger),
     requested_evicted: field(f, path, 'requested_evicted', boolean),
     skipped_non_j1939_frames: field(f, path, 'skipped_non_j1939_frames', nonNegativeInteger),
+    ...(f['codec_revision'] !== undefined
+      ? { codec_revision: field(f, path, 'codec_revision', nonNegativeInteger) }
+      : {}),
   };
 };
 
@@ -1222,6 +1362,9 @@ export function buildCanJ1939MessagesPath(
   if (params.scan_limit_chunks !== undefined) {
     query.set('scan_limit_chunks', String(Math.trunc(params.scan_limit_chunks)));
   }
+  if (params.decode !== undefined) {
+    query.set('decode', params.decode);
+  }
   const qs = query.toString();
   const base = `api/runs/${encodeURIComponent(runId)}/can/j1939/messages`;
   return qs ? `${base}?${qs}` : base;
@@ -1285,12 +1428,15 @@ export function buildCanSummaryPath(runId: string): string {
 /** Builds the relative path (+ optional query string) for `GET api/runs/{run_id}/can/latest`. */
 export function buildCanLatestPath(runId: string, params: CanLatestQueryParams = {}): string {
   const base = `api/runs/${encodeURIComponent(runId)}/can/latest`;
+  const query = new URLSearchParams();
   if (params.max_keys !== undefined) {
-    const query = new URLSearchParams();
     query.set('max_keys', String(Math.trunc(params.max_keys)));
-    return `${base}?${query.toString()}`;
   }
-  return base;
+  if (params.decode !== undefined) {
+    query.set('decode', params.decode);
+  }
+  const qs = query.toString();
+  return qs ? `${base}?${qs}` : base;
 }
 
 /** Builds the relative path + query string for `GET api/runs/{run_id}/can/frames`. */
@@ -1304,6 +1450,9 @@ export function buildCanFramesQueryPath(runId: string, params: CanFramesQueryPar
   if (params.limit !== undefined) query.set('limit', String(Math.trunc(params.limit)));
   if (params.scan_limit_chunks !== undefined) {
     query.set('scan_limit_chunks', String(Math.trunc(params.scan_limit_chunks)));
+  }
+  if (params.decode !== undefined) {
+    query.set('decode', params.decode);
   }
   const qs = query.toString();
   const base = `api/runs/${encodeURIComponent(runId)}/can/frames`;
@@ -1330,8 +1479,84 @@ export function buildCanBucketsQueryPath(
 }
 
 /** Body of `POST api/can-monitor`: attach a standalone passive CAN monitor to a local external SIL Kit registry. */
+function isCanonicalIpv4Loopback(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!part || part.length > 3 || !/^[0-9]+$/.test(part)) return false;
+    if (part.length > 1 && part[0] === '0') return false;
+    const val = Number(part);
+    if (val > 255) return false;
+    octets.push(val);
+  }
+  return octets[0] === 127;
+}
+
+function isIpv6Loopback(host: string): boolean {
+  if (!host || host.includes('%')) return false;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(`http://[${host}]:80/`);
+  } catch {
+    return false;
+  }
+  const canonical = parsedUrl.hostname.toLowerCase();
+  return canonical === '[::1]' || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(canonical);
+}
+
+function isValidLoopbackSilkitUri(uri: string): boolean {
+  if (!uri.startsWith('silkit://')) return false;
+  const rest = uri.slice('silkit://'.length);
+  if (!rest) return false;
+  for (let i = 0; i < rest.length; i++) {
+    const code = rest.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f || '/?#@%'.includes(rest[i])) return false;
+  }
+  let portPart: string;
+  if (rest.startsWith('[')) {
+    const close = rest.indexOf(']');
+    if (close <= 1 || close + 2 > rest.length || rest[close + 1] !== ':') return false;
+    const host = rest.slice(1, close);
+    if (!isIpv6Loopback(host)) return false;
+    portPart = rest.slice(close + 2);
+  } else {
+    const colon = rest.indexOf(':');
+    if (colon <= 0 || rest.indexOf(':', colon + 1) !== -1) return false;
+    const host = rest.slice(0, colon);
+    if (host.includes('[') || host.includes(']')) return false;
+    const trimmed = host.endsWith('.') ? host.slice(0, -1) : host;
+    if (trimmed.toLowerCase() !== 'localhost' && !isCanonicalIpv4Loopback(host)) return false;
+    portPart = rest.slice(colon + 1);
+  }
+  if (!portPart || portPart[0] === '0' || !/^[0-9]+$/.test(portPart)) return false;
+  const port = Number(portPart);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/**
+ * Normalizes loopback shorthands (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, `:<port>`)
+ * to `silkit://<loopback>:<port>`. Non-loopback hosts, explicit non-`silkit://` schemes, paths/queries/
+ * fragments/userinfo, and invalid ports are returned unchanged so server validation rejects them.
+ */
+export function normalizeCanMonitorRegistryUri(uri: string): string {
+  if (!uri || uri.includes('://')) return uri;
+  for (let i = 0; i < uri.length; i++) {
+    const code = uri.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f || '/?#@%'.includes(uri[i])) return uri;
+  }
+  let candidate: string;
+  if (uri.startsWith(':')) {
+    if (uri.slice(1).includes(':')) return uri;
+    candidate = `silkit://127.0.0.1${uri}`;
+  } else {
+    candidate = `silkit://${uri}`;
+  }
+  return isValidLoopbackSilkitUri(candidate) ? candidate : uri;
+}
+
 export interface CanMonitorStartRequest {
-  /** Loopback SIL Kit registry URI (`silkit://<loopback-host>:<port>`). */
+  /** Loopback SIL Kit registry URI (`silkit://<loopback-host>:<port>` or loopback shorthand). */
   registry_uri: string;
   /** 1..32 unique non-empty CAN network names to observe passively. */
   networks: string[];

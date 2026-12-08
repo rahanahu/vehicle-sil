@@ -2936,3 +2936,235 @@ def test_parse_can_j1939_messages_params_preserves_strict_rest_bounds() -> None:
 
 
 
+
+
+def test_can_queries_inline_decode_summary_across_live_replay_inline_and_close_race(tmp_path: Path) -> None:
+    import hashlib
+    from test_timelines import _write_minimal_canlog
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "simulation.yaml").write_text(
+        "vehicle_sil_simulation: 3\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+    (root / "codecs").mkdir()
+    (root / "codecs" / "bus.yaml").write_text(
+        "vehicle_sil_codec: 1\n"
+        "indicators: j1939\n"
+        "messages:\n"
+        "  - name: Raw101\n"
+        "    can_id: 0x101\n"
+        "    length: 2\n"
+        "    signals:\n"
+        "      - {name: raw_val, start_bit: 0, length: 16, scale: 1.0, unit: cnt, indicators: none}\n"
+        "  - name:EEC1\n"
+        "    pgn: 0xF004\n"
+        "    length: 8\n"
+        "    signals:\n"
+        "      - {name: rpm, start_bit: 24, length: 16, scale: 0.125, unit: rpm, indicators: none}\n".replace(
+            "name:EEC1", "name: EEC1"
+        ),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        async with in_process_gui(root) as g:
+            st_chk, info = await g.client.get("api/can-codecs")
+            assert st_chk == 200
+            if not info["available"]:
+                pytest.skip(f"native codec library unavailable: {info['reason']}")
+
+            for net in ("CAN_A", "CAN_B"):
+                st_r, _ = await g.client.post("api/can-codecs/register", {"network": net, "file": "codecs/bus.yaml"})
+                assert st_r == 200
+
+            # Start Run 1 (Live CanTraceStore + Live FakeSource for J1939, then finish with .canlog sidecar)
+            st1, r1 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st1 == 200
+            rid1 = r1["run_id"]
+            run1 = g.runtime.runs[-1]
+            await run1.started.wait()
+            run1.emit("run_start", run=rid1, id=1)
+            run1.emit("can_status", run=rid1, state="recording", networks=["CAN_A"])
+            run1.emit(
+                "can_batch",
+                run=rid1,
+                networks=["CAN_A"],
+                frames=[
+                    [5.0, 0, 0x101, 0, 2, "3412"],
+                    [10.0, 0, 0x799, 0, 2, "FFFF"],
+                ],
+                seqs=[1, 2],
+            )
+            await asyncio.sleep(0.05)
+
+            # Invalid ?decode= values -> 400 invalid-field across frames, latest, j1939/messages
+            for bad_ep in (
+                f"api/runs/{rid1}/can/frames?decode=full",
+                f"api/runs/{rid1}/can/frames?decode=none&decode=summary",
+                f"api/runs/{rid1}/can/latest?decode=yes",
+                f"api/runs/{rid1}/can/j1939/messages?decode=invalid",
+            ):
+                st_b, err_b = await g.client.get(bad_ep)
+                assert st_b == 400 and err_b["error"]["code"] == "invalid-field", (bad_ep, st_b, err_b)
+
+            # Default / ?decode=none omits codec_revision & decode
+            st_none, fr_none = await g.client.get(f"api/runs/{rid1}/can/frames?decode=none")
+            assert st_none == 200
+            assert "codec_revision" not in fr_none and "decode" not in fr_none["items"][0]
+
+            # 1. Live CanTraceStore ?decode=summary on /can/frames and /can/latest
+            st_lf, fr_live = await g.client.get(f"api/runs/{rid1}/can/frames?decode=summary")
+            assert st_lf == 200, fr_live
+            C.CanFramesQueryResponse.model_validate(fr_live)
+            assert fr_live["codec_revision"] == 2
+            assert fr_live["items"][0]["decode"]["message_name"] == "Raw101"
+            assert fr_live["items"][0]["decode"]["status"] == "decoded"
+            assert fr_live["items"][1]["decode"] is None
+
+            st_ll, lat_live = await g.client.get(f"api/runs/{rid1}/can/latest?decode=summary")
+            assert st_ll == 200, lat_live
+            C.CanLatestResponse.model_validate(lat_live)
+            assert lat_live["codec_revision"] == 2
+            assert lat_live["entries"][0]["latest"]["decode"]["message_name"] == "Raw101"
+            assert lat_live["entries"][1]["latest"]["decode"] is None
+
+            # Live J1939 gRPC source with ?decode=summary
+            class _LiveJ1939Source:
+                async def query_can_j1939_messages(self, **kwargs) -> dict:
+                    return {
+                        "retention": fr_live["retention"],
+                        "networks": ["CAN_A"],
+                        "items": [
+                            {
+                                "seq": 1, "first_seq": 1, "last_seq": 1,
+                                "at_ns": 10_000_000, "at_ms": 10.0,
+                                "started_at_ns": 10_000_000, "started_at_ms": 10.0,
+                                "ack_at_ns": None, "ack_at_ms": None,
+                                "network": "CAN_A", "transport": "single", "status": "complete",
+                                "abort_reason": 0, "priority": 3, "pgn": 0xF004, "pgn_hex": "0xF004",
+                                "pdu1": False, "sa": 0x00, "sa_hex": "0x00", "da": None, "da_hex": None,
+                                "da_kind": "none", "length": 8, "expected_length": 8,
+                                "packets_expected": 1, "packets_received": 1, "frame_count": 1,
+                                "retransmit_count": 0, "conflicting_packets": 0,
+                                "data": "0000004006000000",
+                            },
+                        ],
+                        "has_more": False, "scan_limited": False, "cursor_at_ns": None, "cursor_seq": None,
+                        "scanned_chunks": 1, "skipped_chunks": 0, "total_chunks_in_range": 1,
+                        "requested_evicted": False, "skipped_non_j1939_frames": 0,
+                    }
+
+                async def close(self) -> None:
+                    return None
+
+            active = g.server.runs.current
+            assert active is not None
+            active.variables.source = _LiveJ1939Source()
+            try:
+                st_lj, j_live = await g.client.get(f"api/runs/{rid1}/can/j1939/messages?decode=summary")
+                assert st_lj == 200, j_live
+                C.CanJ1939MessagesResponse.model_validate(j_live)
+                assert j_live["codec_revision"] == 2
+                assert j_live["items"][0]["decode"]["message_name"] == "EEC1"
+                assert j_live["items"][0]["decode"]["signals"][0]["name"] == "rpm"
+            finally:
+                active.variables.source = None
+
+            # 2. Finish Run 1 with .canlog sidecar and verify Replay ?decode=summary across frames, latest, j1939/messages
+            tl1 = run1.spec.timeline
+            assert tl1 is not None
+            c1 = can_log_path_for(tl1)
+            _write_minimal_canlog(
+                c1,
+                [
+                    (10_000_000, 0, 0x101, 2, b"\x10\x00"),
+                    (20_000_000, 0, 0x0CF00400, (1 << 4) | 8, b"\x00\x00\x00\x40\x06\x00\x00\x00"),
+                ],
+            )
+            c1_raw = c1.read_bytes()
+            tl1.write_text(
+                json.dumps({
+                    "vehicle_sil_timeline": 2,
+                    "recorded_to_ms": 50,
+                    "can_log": {
+                        "format": 1, "max_bytes": 67_108_864,
+                        "total_frames": 2, "retained_frames": 2, "dropped_frames": 0, "untimed_dropped": 0,
+                        "oldest_seq": 1, "latest_seq": 2, "oldest_ms": 10.0, "latest_ms": 20.0,
+                        "bytes": len(c1_raw), "sha256": hashlib.sha256(c1_raw).hexdigest(),
+                    },
+                }),
+                encoding="utf-8",
+            )
+            run1.emit("can_status", run=rid1, state="ended", networks=["CAN_A"])
+            run1.emit("result", run=rid1, result={"result": "passed", "ok": True, "findings": []})
+            await run1.finish()
+            await asyncio.sleep(0.05)
+
+            # 3. Run 2 with Inline Timeline JSON fallback (no .canlog)
+            st2, r2 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st2 == 200
+            rid2 = r2["run_id"]
+            run2 = g.runtime.runs[-1]
+            await run2.started.wait()
+            assert run2.spec.timeline is not None
+            run2.spec.timeline.write_text(
+                json.dumps({
+                    "vehicle_sil_timeline": 2,
+                    "vehicle_sil": "0.1.0",
+                    "file": "simulation.yaml",
+                    "variant": None, "params": [], "time_step_ms": 5, "scenario": None, "recorded_to_ms": 30,
+                    "variables": [], "steps": [], "series": [], "lines": [], "findings": [],
+                    "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+                    "can_frames": [
+                        {"at_ms": 1.0, "network": "CAN_B", "id": 0x101, "extended": False, "rtr": False, "dlc": 2, "data": "0500"},
+                        {"at_ms": 2.0, "network": "CAN_B", "id": 0x202, "extended": False, "rtr": False, "dlc": 1, "data": "FF"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            run2.emit("run_start", run=rid2, id=2)
+            run2.emit("result", run=rid2, result={"result": "passed", "ok": True, "findings": []})
+            await run2.finish()
+            await asyncio.sleep(0.05)
+
+            # Replay .canlog ?decode=summary
+            st_rf, fr_rep = await g.client.get(f"api/runs/{rid1}/can/frames?decode=summary")
+            assert st_rf == 200, fr_rep
+            C.CanFramesQueryResponse.model_validate(fr_rep)
+            assert fr_rep["items"][0]["decode"]["message_name"] == "Raw101"
+
+            st_rl, lat_rep = await g.client.get(f"api/runs/{rid1}/can/latest?decode=summary")
+            assert st_rl == 200, lat_rep
+            C.CanLatestResponse.model_validate(lat_rep)
+            assert lat_rep["entries"][0]["latest"]["decode"]["message_name"] == "Raw101"
+
+            st_rj, j_rep = await g.client.get(f"api/runs/{rid1}/can/j1939/messages?decode=summary")
+            assert st_rj == 200, j_rep
+            C.CanJ1939MessagesResponse.model_validate(j_rep)
+            assert j_rep["items"][0]["decode"]["message_name"] == "EEC1"
+
+            # Inline Timeline ?decode=summary
+            st_if, fr_inl = await g.client.get(f"api/runs/{rid2}/can/frames?decode=summary")
+            assert st_if == 200, fr_inl
+            C.CanFramesQueryResponse.model_validate(fr_inl)
+            assert fr_inl["items"][0]["decode"]["message_name"] == "Raw101"
+            assert fr_inl["items"][1]["decode"] is None
+
+            st_il, lat_inl = await g.client.get(f"api/runs/{rid2}/can/latest?decode=summary")
+            assert st_il == 200, lat_inl
+            C.CanLatestResponse.model_validate(lat_inl)
+            assert lat_inl["entries"][0]["latest"]["decode"]["message_name"] == "Raw101"
+            assert lat_inl["entries"][1]["latest"]["decode"] is None
+
+            # 4. Non-fatal close() / CanCodecError guard: queries still succeed with decode=None!
+            g.server.can_codecs.close()
+            st_closed, fr_closed = await g.client.get(f"api/runs/{rid2}/can/frames?decode=summary")
+            assert st_closed == 200, fr_closed
+            C.CanFramesQueryResponse.model_validate(fr_closed)
+            assert [it["decode"] for it in fr_closed["items"]] == [None, None]
+
+    asyncio.run(scenario())

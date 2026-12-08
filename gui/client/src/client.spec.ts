@@ -1,6 +1,7 @@
 import { DEFAULT_LIMITS, createClient, defaultOrigin, isNode } from './client';
 import { BATCH_MS } from './connection';
 import { DEFAULT_TIMEOUT_MS, HttpError, fetchTransport } from './http';
+import { normalizeCanMonitorRegistryUri } from './protocol';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { httpExamples } from './testing/protocol-examples';
@@ -631,5 +632,227 @@ describe('createClient', () => {
         waitForSync: true,
       } as unknown as Parameters<typeof createClient>[0]),
     ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+  });
+});
+
+describe('CanMonitor loopback shorthands, waitCanMonitorReady, and saveScenario', () => {
+  it('normalizes loopback shorthands without rewriting non-loopback or invalid URIs', () => {
+    expect(normalizeCanMonitorRegistryUri('127.0.0.1:8500')).toBe('silkit://127.0.0.1:8500');
+    expect(normalizeCanMonitorRegistryUri('localhost:8501')).toBe('silkit://localhost:8501');
+    expect(normalizeCanMonitorRegistryUri('[::1]:8502')).toBe('silkit://[::1]:8502');
+    expect(normalizeCanMonitorRegistryUri(':8503')).toBe('silkit://127.0.0.1:8503');
+    expect(normalizeCanMonitorRegistryUri('LOCALHOST:8504')).toBe('silkit://LOCALHOST:8504');
+    expect(normalizeCanMonitorRegistryUri('silkit://127.0.0.1:8505')).toBe(
+      'silkit://127.0.0.1:8505',
+    );
+
+    for (const bad of [
+      '',
+      '  localhost:8504  ',
+      '0.0.0.0:8500',
+      '[::]:8500',
+      '192.168.1.10:8500',
+      'example.com:8500',
+      'http://127.0.0.1:8500',
+      'user@127.0.0.1:8500',
+      'silkit://user@127.0.0.1:8500',
+      '[::1%eth0]:8500',
+      '127.0.0.1:8500/path',
+      '127.0.0.1:8500?x=1',
+      '127.0.0.1:8500#frag',
+      '127.1:8500',
+      '0177.0.0.1:8500',
+      ':0',
+      ':65536',
+    ]) {
+      expect(normalizeCanMonitorRegistryUri(bad), bad).toBe(bad);
+    }
+  });
+
+  it('supports startCanMonitor({ waitReady: true }), waitCanMonitorReady over WS and HTTP fallback, and saveScenario', async () => {
+    vi.useFakeTimers();
+    try {
+      const http = new FakeHttp();
+      const sockets = new FakeWebSockets();
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'secret',
+        http: http.transport,
+        socket: sockets.factory,
+      });
+
+      const makeCanSummary = (state: 'waiting' | 'recording' | 'ended') => ({
+        state,
+        reason: null,
+        networks: ['CAN1'],
+        total_frames: 0,
+        kept_frames: 0,
+        oldest_seq: null,
+        latest_seq: 0,
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+      });
+
+      // 1. saveScenario posts to api/scenario and parses ScenarioSaveResponse
+      const saveP = client.saveScenario({
+        file: 'scenarios/a.yaml',
+        text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+        overwrite: true,
+      });
+      const saveReq = http.expectOne('api/scenario');
+      expect(saveReq.request.method).toBe('POST');
+      expect(saveReq.request.body).toEqual({
+        file: 'scenarios/a.yaml',
+        text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+        overwrite: true,
+      });
+      saveReq.flush({ file: 'scenarios/a.yaml', stamp: 'c'.repeat(64) });
+      await expect(saveP).resolves.toEqual({ file: 'scenarios/a.yaml', stamp: 'c'.repeat(64) });
+
+      // 2. startCanMonitor normalizes shorthand and waits for recording over WS while ignoring stale monitor IDs
+      client.connect();
+      const sock = sockets.last();
+      sock.open();
+      sock.send({
+        type: 'hello',
+        vehicle_sil_gui: 5,
+        stream_seq: 0,
+        instance: 'inst-1',
+        session: null,
+        allowed: {
+          start: { ok: true, reason: null, message: null },
+          stop: { ok: false, reason: 'not-running', message: 'not running' },
+          force: { ok: false, reason: 'not-running', message: 'not running' },
+          save: { ok: true, reason: null, message: null, caution: null },
+        },
+        replay: null,
+        runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      });
+      sock.send({ type: 'synced', stream_seq: 0, run_id: null, last_seq: null });
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+      const startP = client.startCanMonitor(
+        { registry_uri: ':8500', networks: ['CAN1'] },
+        { waitReady: true, readyTimeoutMs: 5000 },
+      );
+      const startReq = http.expectOne('api/can-monitor');
+      expect(startReq.request.body).toEqual({
+        registry_uri: 'silkit://127.0.0.1:8500',
+        networks: ['CAN1'],
+      });
+      startReq.flush({
+        instance: 'inst-1',
+        monitor: {
+          id: 'can-monitor-2',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: null,
+          state: 'connecting',
+          error: null,
+          can: makeCanSummary('waiting'),
+        },
+      });
+      await Promise.resolve();
+
+      // Stale previous monitor ID 'can-monitor-1' does not resolve startP
+      sock.send({
+        type: 'can_status',
+        stream_seq: 2,
+        run_id: 'can-monitor-1',
+        can: makeCanSummary('recording'),
+        monitor: {
+          id: 'can-monitor-1',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: null,
+          state: 'recording',
+          error: null,
+        },
+      });
+      vi.advanceTimersByTime(BATCH_MS);
+
+      // Matching monitor ID transitions to recording -> resolves!
+      sock.send({
+        type: 'can_status',
+        stream_seq: 3,
+        run_id: 'can-monitor-2',
+        can: makeCanSummary('recording'),
+        monitor: {
+          id: 'can-monitor-2',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: null,
+          state: 'recording',
+          error: null,
+        },
+      });
+      vi.advanceTimersByTime(BATCH_MS);
+      const readyRes = await startP;
+      expect(readyRes.monitor?.id).toBe('can-monitor-2');
+      expect(readyRes.monitor?.state).toBe('recording');
+
+      // 3. waitCanMonitorReady over HTTP-only fallback polls GET api/can-monitor and rejects immediately on 'failed' state
+      const httpOnlyClient = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'secret',
+        http: http.transport,
+      });
+      const failWait = httpOnlyClient.waitCanMonitorReady({ timeoutMs: 2000 });
+      const failOutcome = failWait.catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(0);
+      http.expectOne('api/can-monitor').flush({
+        instance: 'inst-1',
+        monitor: {
+          id: 'can-monitor-3',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: null,
+          state: 'failed',
+          error: 'registry connection refused',
+          can: makeCanSummary('ended'),
+        },
+      });
+      const failErr = await failOutcome;
+      expect(failErr).toBeInstanceOf(Error);
+      expect((failErr as Error).message).toMatch(/registry connection refused/);
+
+      // 4. waitCanMonitorReady times out cleanly when monitor stays 'connecting'
+      const timeoutWait = httpOnlyClient.waitCanMonitorReady({ timeoutMs: 100 });
+      const timeoutOutcome = timeoutWait.catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(0);
+      http.expectOne('api/can-monitor').flush({
+        instance: 'inst-1',
+        monitor: {
+          id: 'can-monitor-4',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: null,
+          state: 'connecting',
+          error: null,
+          can: makeCanSummary('waiting'),
+        },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      http.expectOne('api/can-monitor').flush({
+        instance: 'inst-1',
+        monitor: {
+          id: 'can-monitor-4',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: null,
+          state: 'connecting',
+          error: null,
+          can: makeCanSummary('waiting'),
+        },
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      const timeoutErr = await timeoutOutcome;
+      expect(timeoutErr).toBeInstanceOf(Error);
+      expect((timeoutErr as Error).message).toMatch(/timed out after 100 ms/);
+      httpOnlyClient.close();
+
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

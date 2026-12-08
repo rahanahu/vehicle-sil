@@ -646,3 +646,64 @@ def test_can_monitor_ws_allowed_unlocks_on_stop_and_natural_exit(monkeypatch: py
                 await sock.close()
 
     asyncio.run(scenario())
+
+
+def test_can_monitor_loopback_shorthand_normalization_and_ssrf_rejections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    calls_file = tmp_path / "calls_shorthand.jsonl"
+    monkeypatch.setenv("REPLAY_CALLS", str(calls_file))
+
+    async def scenario() -> None:
+        async with in_process_gui(CONFIGS) as env:
+            # 1. All 4 loopback shorthands normalize to canonical silkit:// URIs without weakening validation.
+            shorthands = [
+                ("127.0.0.1:8500", "silkit://127.0.0.1:8500"),
+                ("localhost:8501", "silkit://localhost:8501"),
+                ("[::1]:8502", "silkit://[::1]:8502"),
+                (":8503", "silkit://127.0.0.1:8503"),
+                ("LOCALHOST:8504", "silkit://LOCALHOST:8504"),
+            ]
+            for raw_uri, expected_uri in shorthands:
+                st, started = await env.client.post(
+                    "api/can-monitor",
+                    {"registry_uri": raw_uri, "networks": ["CAN1"]},
+                )
+                assert st == 200, (raw_uri, st, started)
+                assert started["monitor"]["registry_uri"] == expected_uri
+                st_stop, _ = await env.client.post("api/can-monitor/stop", {})
+                assert st_stop == 200
+
+            recorded_calls = [json.loads(line) for line in calls_file.read_text().splitlines() if line.strip()]
+            monitor_uris = [c[2] for c in recorded_calls if c[:2] == ["monitor", "--registry"]]
+            assert monitor_uris == [exp for _, exp in shorthands]
+
+            # 2. Shorthand-shaped SSRF / wildcard / userinfo / zone / non-canonical IPv4 inputs stay rejected.
+            rejected = [
+                "0.0.0.0:8500",
+                "[::]:8500",
+                "192.168.1.10:8500",
+                "10.0.0.1:8500",
+                "example.com:8500",
+                "user@127.0.0.1:8500",
+                "silkit://user@127.0.0.1:8500",
+                "[::1%eth0]:8500",
+                "127.0.0.1:8500/path",
+                "127.0.0.1:8500?x=1",
+                "127.0.0.1:8500#frag",
+                "127.1:8500",
+                "0177.0.0.1:8500",
+                ":0",
+                ":65536",
+                ":abc",
+                "ws://127.0.0.1:8500",
+                "  localhost:8504  ",
+            ]
+            for bad_uri in rejected:
+                st, err = await env.client.post(
+                    "api/can-monitor",
+                    {"registry_uri": bad_uri, "networks": ["CAN1"]},
+                )
+                assert st == 400 and err["error"]["code"] == "invalid-field", (bad_uri, st, err)
+
+    asyncio.run(scenario())

@@ -18,6 +18,7 @@ from .base import (
     NonNegFiniteNumber,
     NonNegInt,
     OmitNonEmptyStr,
+    OmitNonNegInt,
     OmitOnly,
     OpenContractModel,
     ParamScalar,
@@ -112,6 +113,11 @@ class ConfigGetResponse(ContractModel):
 
 
 class ConfigSaveResponse(ContractModel):
+    file: NonEmptyStr
+    stamp: StampStr
+
+
+class ScenarioSaveResponse(ContractModel):
     file: NonEmptyStr
     stamp: StampStr
 
@@ -296,11 +302,15 @@ class DashboardPanel(ContractModel):
     url: NonEmptyStr
 
 
+DashboardSpan = Literal["normal", "wide", "full"]
+
+
 class DashboardVariableItem(ContractModel):
     variable: VariableRef
     widget: StrictStr | None
     label: StrictStr | None
     options: dict[StrictStr, Any]
+    span: Annotated[DashboardSpan | None, OmitOnly] = None
 
 
 class DashboardPanelItem(ContractModel):
@@ -308,6 +318,7 @@ class DashboardPanelItem(ContractModel):
     label: StrictStr | None
     options: dict[StrictStr, Any]
     variables: list[VariableRef]
+    span: Annotated[DashboardSpan | None, OmitOnly] = None
 
 
 class DashboardAutoItem(ContractModel):
@@ -320,6 +331,7 @@ DashboardItem = DashboardVariableItem | DashboardPanelItem | DashboardAutoItem
 class DashboardSection(ContractModel):
     title: StrictStr | None
     collapsed: StrictBool
+    span: Annotated[DashboardSpan | None, OmitOnly] = None
     items: list[DashboardItem]
 
 
@@ -420,6 +432,43 @@ class CanJ1939Decoded(ContractModel):
     pdu1: StrictBool
 
 
+CanCodecSignalState = Literal[
+    "valid",
+    "out_of_range",
+    "error",
+    "not_available",
+    "special",
+    "undefined",
+]
+
+
+class CanRowDecodedSignalSummary(ContractModel):
+    name: NonEmptyStr
+    state: CanCodecSignalState
+    physical: FiniteNumber | None
+    unit: StrictStr
+    label: StrictStr | None
+    exact: OmitNonEmptyStr = None
+
+
+CanRowDecodeSummaryStatus = Literal[
+    "decoded",
+    "transfer_incomplete",
+    "payload_too_short",
+    "rtr_frame",
+]
+
+
+class CanRowDecodeSummary(ContractModel):
+    status: CanRowDecodeSummaryStatus
+    transfer_status: CanJ1939MessageStatus | None
+    source_id: NonEmptyStr | None
+    message_name: NonEmptyStr | None
+    total_signals: NonNegInt
+    error_count: NonNegInt
+    signals: list[CanRowDecodedSignalSummary]
+
+
 class CanQueryFrameItem(ContractModel):
     seq: PosInt
     at_ns: StrictInt | None
@@ -433,9 +482,11 @@ class CanQueryFrameItem(ContractModel):
     rtr: StrictBool
     fd: StrictBool
     j1939: CanJ1939Decoded | None
+    decode: CanRowDecodeSummary | None = None
 
 
 class CanFramesQueryResponse(ContractModel):
+    codec_revision: OmitNonNegInt = None
     retention: CanRetentionResponse
     networks: list[StrictStr]
     items: list[CanQueryFrameItem]
@@ -480,6 +531,7 @@ class CanLatestApiEntry(ContractModel):
 
 
 class CanLatestResponse(ContractModel):
+    codec_revision: OmitNonNegInt = None
     retention: CanRetentionResponse
     entries: list[CanLatestApiEntry]
     overflow: NonNegInt
@@ -547,9 +599,11 @@ class CanJ1939MessageItem(ContractModel):
     retransmit_count: NonNegInt
     conflicting_packets: NonNegInt
     data: StrictStr
+    decode: CanRowDecodeSummary | None = None
 
 
 class CanJ1939MessagesResponse(ContractModel):
+    codec_revision: OmitNonNegInt = None
     retention: CanRetentionResponse
     networks: list[StrictStr]
     items: list[CanJ1939MessageItem]
@@ -590,20 +644,13 @@ class CanJ1939MessageDetailResponse(ContractModel):
 
 CanCodecSourceFormat = Literal["yaml", "dbc", "json"]
 CanCodecSourceKind = Literal["file", "text"]
+CanCodecOrigin = Literal["config", "user"]
 CanCodecDecodeStatus = Literal[
     "decoded",
     "unmatched",
     "transfer_incomplete",
     "payload_too_short",
     "rtr_frame",
-]
-CanCodecSignalState = Literal[
-    "valid",
-    "out_of_range",
-    "error",
-    "not_available",
-    "special",
-    "undefined",
 ]
 
 
@@ -614,26 +661,38 @@ class CanCodecInfo(ContractModel):
     format: CanCodecSourceFormat
     source_kind: CanCodecSourceKind
     file: StrictStr | None
+    origin: CanCodecOrigin = "user"
     message_count: NonNegInt
     raw_count: NonNegInt
     j1939_count: NonNegInt
 
 
+class CanCodecSyncWarning(ContractModel):
+    network: NonEmptyStr
+    file: NonEmptyStr
+    code: NonEmptyStr
+    message: StrictStr
+
+
 class CanCodecsListResponse(ContractModel):
+    codec_revision: NonNegInt
     instance: NonEmptyStr
     available: StrictBool
     reason: StrictStr | None
     networks: dict[StrictStr, list[CanCodecInfo]]
     items: list[CanCodecInfo]
+    sync_warnings: list[CanCodecSyncWarning] = Field(default_factory=list)
 
 
 class CanCodecRegisterResponse(ContractModel):
+    codec_revision: NonNegInt
     instance: NonEmptyStr
     codec: CanCodecInfo
     warnings: list[StrictStr]
 
 
 class CanCodecUnregisterResponse(ContractModel):
+    codec_revision: NonNegInt
     instance: NonEmptyStr
     removed_ids: list[NonEmptyStr]
 
@@ -674,6 +733,7 @@ class CanCodecDecodedSignal(ContractModel):
 
 
 class CanCodecDecodeResponse(ContractModel):
+    codec_revision: NonNegInt
     kind: Literal["raw", "j1939"]
     network: NonEmptyStr
     matched: StrictBool
@@ -689,7 +749,8 @@ class CanCodecDecodeResponse(ContractModel):
 
 
 class CanCodecDecodeBatchResponse(ContractModel):
-    items: list[CanCodecDecodeResponse]
+    codec_revision: NonNegInt
+    items: list[CanRowDecodeSummary | None]
 
 
 # ------------------------------------------------------------ CAN export responses

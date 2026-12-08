@@ -180,6 +180,7 @@ class RunManager:
         self._next_session_id = 1
         self._can_source_order = 0
         self._can_monitor_active: Callable[[], bool] = lambda: False
+        self._codec_sync_needed: Callable[[str], bool] = lambda _rel: False
         self._stream_seq = 0
         self._hurry = asyncio.Event()
         self._closing = False
@@ -220,6 +221,10 @@ class RunManager:
     def bind_can_monitor_active(self, predicate: Callable[[], bool]) -> None:
         """Connects the mutual-exclusion check for an active standalone CAN monitor."""
         self._can_monitor_active = predicate
+
+    def bind_codec_sync_needed(self, predicate: Callable[[str], bool]) -> None:
+        """Connects CanCodecService predicate so hot-prepared runs without prior check still sync codecs."""
+        self._codec_sync_needed = predicate
 
     def next_can_source_order(self) -> int:
         self._can_source_order += 1
@@ -933,11 +938,16 @@ class RunManager:
             passed_check = await self._await_staged_check(run, sink, resolved)
         reply = await self._commit_run(run, sink, finish_starting)
         if passed_check is not None and not self._closing:
+            await self._configs.notify_check_completed(resolved.config.relative, passed_check)
             await self._configs.record_staged_check(
                 resolved.config.relative,
                 resolved.intent.get("variant"),
                 resolved.checked_version,
                 passed_check,
+            )
+        elif not run.session.staged and not self._closing and self._codec_sync_needed(resolved.config.relative):
+            await self._configs.sync_file_only_codecs(
+                resolved.config.relative, variant=resolved.intent.get("variant"),
             )
         return reply
 

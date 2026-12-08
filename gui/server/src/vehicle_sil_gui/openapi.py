@@ -3,7 +3,7 @@
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
 
-  - `build/gui-protocol/openapi.yaml`                        (all 33 `/api/*` HTTP endpoints)
+  - `build/gui-protocol/openapi.yaml`                        (all 34 `/api/*` HTTP endpoints)
   - `build/gui-protocol/schemas/ws-server.schema.json`       (all 15 server -> client WebSocket frames)
   - `build/gui-protocol/schemas/ws-client.schema.json`       (all 5 client -> server WebSocket frames)
   - `build/gui-protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
@@ -59,7 +59,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all 33 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
+    "OpenAPI 3.1.0 schema covering all 34 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -133,10 +133,10 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     401: "Missing or wrong bearer token (`unauthorized`). Skipped when the server is started with `--no-auth`.",
     403: "Forbidden `Host` or `Origin` header, CORS preflight, disabled save, or disallowed command change (`forbidden-host`, `forbidden-origin`, `cors-not-allowed`, `save-disabled`, `commands-changed`).",
     404: "Requested resource, file, or timeline was not found (`file-not-found`, `not-found`, `no-timeline`).",
-    409: "Conflict with current server, run, or file state (`already-running`, `starting`, `not-running`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `variables-not-ready`, `codec-conflict`, `run-active`).",
+    409: "Conflict with current server, run, or file state (`already-running`, `starting`, `not-running`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `already-exists`, `variables-not-ready`, `codec-conflict`, `run-active`).",
     413: "Request body or file exceeds the configured size limit (`too-large`, `text-too-large`, `config-too-large`).",
     415: "`Content-Type` is not `application/json` (`unsupported-media-type`).",
-    422: "Configuration check failed, file is not valid UTF-8, CAN/J1939 codec definition is invalid/unsupported, or CAN export encountered an unrepresentable frame (`check-failed`, `config-unreadable`, `invalid-codec`, `export-format-error`).",
+    422: "Configuration or scenario check failed, file is not valid UTF-8, CAN/J1939 codec definition is invalid/unsupported, or CAN export encountered an unrepresentable frame (`check-failed`, `config-unreadable`, `invalid-scenario`, `invalid-codec`, `export-format-error`).",
     500: "Internal server error or request-file write failure (`internal`, `request-file`).",
     502: "Launcher start/output failure or Control Server write/queue RPC failure (`launcher-start`, `launcher-output`, `write-failed`; post-registration `write-failed` includes `detail: {operation, state: \"sent\"}`).",
     503: "Server is shutting down, launcher is unusable, native CAN codec library is unavailable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `check-busy`, `write-busy`, `too-many-connections`, `codec-unavailable`).",
@@ -173,6 +173,7 @@ QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "scan_limit_chunks": "Maximum decoded chunks per call before returning a continuation cursor (`1..256`, default `64`).",
     "bucket_count": "Number of equal-width time buckets (`1..500`, default `120`).",
     "max_keys": "Maximum distinct `(network, extended, id)` keys tracked (`1..65536`, default `4096`).",
+    "decode": "Optional inline row decode mode (`none` or `summary`, default `none`). When `summary`, attaches `codec_revision` and per-row `decode` summaries across registered CAN/J1939 codecs without failing the query on decode errors.",
 }
 
 PATH_PARAM_DESCRIPTIONS: dict[str, str] = {
@@ -313,7 +314,7 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
 
 
 def build_openapi_document() -> dict[str, Any]:
-    """Builds the complete OpenAPI 3.1.0 document for all 33 `/api/*` endpoints."""
+    """Builds the complete OpenAPI 3.1.0 document for all 34 `/api/*` endpoints."""
     routes = route_specs()
     refs, schemas = _collect_openapi_schemas(routes)
 

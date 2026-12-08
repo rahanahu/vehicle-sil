@@ -4,7 +4,12 @@
 
 // Client: connection, session copy, run and time control, server information
 export { DEFAULT_LIMITS, createClient } from './client';
-export type { ClientOptions, GuiClient } from './client';
+export type {
+  CanMonitorReadyOptions,
+  CanMonitorStartOptions,
+  ClientOptions,
+  GuiClient,
+} from './client';
 export type { ClientConnection, CloseInfo, ConnectionState } from './connection';
 export type { ClientSession, Notice, RunTarget } from './session';
 export type { ClientRun, StopAction } from './run';
@@ -171,20 +176,41 @@ export {
 } from './can-latest';
 export type { CanLatestEntry, CanPayloadDiff } from './can-latest';
 export {
+  DEFAULT_DECODE_CACHE_MAX_ENTRIES,
+  MAX_DECODE_BATCH_ITEMS,
+  canFrameRowDecodeKey,
+  createCanRowDecodeCache,
+  j1939ItemRowDecodeKey,
+  j1939RowDecodeKey,
+  rawCanRowDecodeKey,
+} from './can-decode-cache';
+export type {
+  CanDecodeBatchCandidate,
+  CanFrameKeyInput,
+  CanJ1939MessagesResponseLike,
+  CanRowDecodeBatchClient,
+  CanRowDecodeCache,
+  CanRowDecodeCacheSink,
+  CanRowDecodeCacheSnapshot,
+} from './can-decode-cache';
+export {
   DEFAULT_CAN_BUCKET_COUNT,
   DEFAULT_CAN_MAX_PREDICATE_PAGES,
   DEFAULT_CAN_MAX_SCAN_HOPS,
   DEFAULT_CAN_QUERY_PAGE_SIZE,
   DEFAULT_CAN_SCAN_LIMIT_CHUNKS,
+  DEFAULT_J1939_LIVE_REFRESH_MS,
   createCanQueryController,
   queryItemToCanFrame,
 } from './can-query';
 export type {
   CanBucketsLoadOptions,
   CanFramePredicate,
+  CanJ1939LiveFollowConfig,
   CanJ1939MessagePredicate,
   CanJ1939QueryFetchOptions,
   CanLatestLoadOptions,
+  CanLiveFeedSource,
   CanQueryClient,
   CanQueryController,
   CanQueryControllerOptions,
@@ -244,6 +270,7 @@ export {
   buildCanJ1939MessagesPath,
   buildCanLatestPath,
   buildCanSummaryPath,
+  normalizeCanMonitorRegistryUri,
   extractCanCodecConflictDetail,
   extractCanCodecInvalidDetail,
   isCanCodecUnavailableError,
@@ -254,6 +281,7 @@ export {
   readCanCodecDecodeResponse,
   readCanCodecInvalidDetail,
   readCanCodecRegisterResponse,
+  readCanCodecSyncWarning,
   readCanCodecUnregisterResponse,
   readCanCodecsListResponse,
   readCanDropCounts,
@@ -266,6 +294,7 @@ export {
   readCanMonitorResponse,
   readCanMonitorSummary,
   readCanRetention,
+  readCanRowDecodeSummary,
   readCanRunSummary,
   readCanSummary,
   readCheckResponse,
@@ -279,6 +308,7 @@ export {
   readRunResponse,
   readRuntimeStatus,
   readScenarioList,
+  readScenarioSaveResponse,
   readServerMessage,
   readSessionAllowed,
   readSessionResponse,
@@ -313,12 +343,14 @@ export type {
   CanCodecInfo,
   CanCodecInvalidDetail,
   CanCodecMatchKind,
+  CanCodecOrigin,
   CanCodecRegisterFileRequest,
   CanCodecRegisterRequest,
   CanCodecRegisterResponse,
   CanCodecRegisterTextRequest,
   CanCodecSignalState,
   CanCodecSourceKind,
+  CanCodecSyncWarning,
   CanCodecUnregisterRequest,
   CanCodecUnregisterResponse,
   CanCodecsListResponse,
@@ -333,6 +365,7 @@ export type {
   CanExportReport,
   CanExportScope,
   CanExportSourceGapSummary,
+  CanDecodeMode,
   CanFilterParams,
   CanFrameTuple,
   CanFramesMessage,
@@ -358,6 +391,10 @@ export type {
   CanQueryJ1939,
   CanRequestOptions,
   CanRetention,
+  CanRowDecodedSignalSummary,
+  CanRowDecodeSummary,
+  CanRowDecodeSummaryStatus,
+  CanRowSignalState,
   CanRunSummaryResponse,
   CanScanDirection,
   CanServerLimits,
@@ -391,6 +428,7 @@ export type {
   DashboardFileSection,
   DashboardPanelModule,
   DashboardResponse,
+  DashboardSpan,
   DescribeRequest,
   DashboardVariable,
   Dropped,
@@ -425,6 +463,8 @@ export type {
   ScenarioCallFrame,
   ScenarioFile,
   ScenarioList,
+  ScenarioSaveRequest,
+  ScenarioSaveResponse,
   ScenarioParamType,
   ScenarioParamValue,
   ScenarioResult,

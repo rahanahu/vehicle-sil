@@ -18,7 +18,13 @@ import {
   string,
 } from './read';
 import { nonEmptyString, nonNegativeInteger, safeInteger } from './server-common';
-import { CanJ1939MessageStatus, CanJ1939Transport, readJ1939Status } from './server-http';
+import {
+  CanJ1939MessageStatus,
+  CanJ1939Transport,
+  CanRowDecodeSummary,
+  readCanRowDecodeSummary,
+  readJ1939Status,
+} from './server-http';
 
 /** Source definition format accepted by `POST api/can-codecs/register`. */
 export type CanCodecFormat = 'yaml' | 'dbc' | 'json';
@@ -28,6 +34,9 @@ export type CanCodecDbcMode = 'auto' | 'raw' | 'j1939';
 
 /** How a registered codec definition was supplied to the GUI server. */
 export type CanCodecSourceKind = 'file' | 'text';
+
+/** Whether a registered codec was auto-synced from `simulation.yaml` or registered manually. */
+export type CanCodecOrigin = 'config' | 'user';
 
 /** Byte order of a decoded CAN/J1939 signal. */
 export type CanCodecByteOrder = 'little' | 'big';
@@ -53,10 +62,19 @@ export interface CanCodecInfo {
   filename: string;
   format: CanCodecFormat;
   source_kind: CanCodecSourceKind;
+  origin?: CanCodecOrigin;
   file: string | null;
   message_count: number;
   raw_count: number;
   j1939_count: number;
+}
+
+/** Non-blocking warning produced while auto-syncing `networks[].codecs` from `check --json`. */
+export interface CanCodecSyncWarning {
+  network: string;
+  file: string;
+  code: string;
+  message: string;
 }
 
 /** Answer of `GET api/can-codecs` (optionally filtered by `network`). */
@@ -64,8 +82,10 @@ export interface CanCodecsListResponse {
   instance: string;
   available: boolean;
   reason: string | null;
+  codec_revision?: number;
   networks: Record<string, CanCodecInfo[]>;
   items: CanCodecInfo[];
+  sync_warnings?: CanCodecSyncWarning[];
 }
 
 /** Body of `POST api/can-codecs/register` when registering a workspace-relative file under `--root`. */
@@ -91,6 +111,7 @@ export type CanCodecRegisterRequest = CanCodecRegisterFileRequest | CanCodecRegi
 /** Answer of `POST api/can-codecs/register`. */
 export interface CanCodecRegisterResponse {
   instance: string;
+  codec_revision?: number;
   codec: CanCodecInfo;
   warnings: string[];
 }
@@ -104,6 +125,7 @@ export type CanCodecUnregisterRequest =
 /** Answer of `POST api/can-codecs/unregister`. */
 export interface CanCodecUnregisterResponse {
   instance: string;
+  codec_revision?: number;
   removed_ids: string[];
 }
 
@@ -139,6 +161,7 @@ export const MAX_CAN_CODEC_DECODE_BATCH_ITEMS = 2000;
 /** Body of `POST api/can-codecs/decode-batch`. */
 export interface CanCodecDecodeBatchRequest {
   items: readonly CanCodecDecodeRequest[];
+  max_signals?: number;
 }
 
 /** Matched message definition metadata returned in `CanCodecDecodeResponse.definition`. */
@@ -197,11 +220,13 @@ export interface CanCodecDecodeResponse {
   expected_length: number | null;
   reason: string | null;
   signals: CanCodecDecodedSignal[];
+  codec_revision?: number;
 }
 
 /** Answer of `POST api/can-codecs/decode-batch`. */
 export interface CanCodecDecodeBatchResponse {
-  items: CanCodecDecodeResponse[];
+  codec_revision: number;
+  items: (CanRowDecodeSummary | null)[];
 }
 
 /** One overlapping definition entry in `409 codec-conflict` (`detail.conflicts[]`). */
@@ -283,6 +308,24 @@ const readCanCodecSourceKind: Reader<CanCodecSourceKind> = (value, path) => {
   throw new ProtocolError(path, '"file" or "text"');
 };
 
+const readCanCodecOrigin: Reader<CanCodecOrigin> = (value, path) => {
+  if (value === 'config' || value === 'user') return value;
+  throw new ProtocolError(path, '"config" or "user"');
+};
+
+export const readCanCodecSyncWarning = (
+  value: unknown,
+  path = 'can_codec_sync_warning',
+): CanCodecSyncWarning => {
+  const f = object(value, path);
+  return {
+    network: field(f, path, 'network', nonEmptyString),
+    file: field(f, path, 'file', nonEmptyString),
+    code: field(f, path, 'code', nonEmptyString),
+    message: field(f, path, 'message', string),
+  };
+};
+
 const readCanCodecMatchKind: Reader<CanCodecMatchKind> = (value, path) => {
   if (value === 'raw' || value === 'j1939') return value;
   throw new ProtocolError(path, '"raw" or "j1939"');
@@ -315,6 +358,7 @@ const readCanCodecInfo: Reader<CanCodecInfo> = (value, path) => {
     filename: field(f, path, 'filename', nonEmptyString),
     format: field(f, path, 'format', readCanCodecFormat),
     source_kind: field(f, path, 'source_kind', readCanCodecSourceKind),
+    ...(f['origin'] !== undefined ? { origin: field(f, path, 'origin', readCanCodecOrigin) } : {}),
     file: field(f, path, 'file', nullable(string)),
     message_count: field(f, path, 'message_count', nonNegativeInteger),
     raw_count: field(f, path, 'raw_count', nonNegativeInteger),
@@ -330,8 +374,14 @@ export const readCanCodecsListResponse = (value: unknown): CanCodecsListResponse
     instance: field(f, path, 'instance', nonEmptyString),
     available: field(f, path, 'available', boolean),
     reason: field(f, path, 'reason', nullable(string)),
+    ...(f['codec_revision'] !== undefined
+      ? { codec_revision: field(f, path, 'codec_revision', nonNegativeInteger) }
+      : {}),
     networks: field(f, path, 'networks', record(array(readCanCodecInfo))),
     items: field(f, path, 'items', array(readCanCodecInfo)),
+    ...(f['sync_warnings'] !== undefined
+      ? { sync_warnings: field(f, path, 'sync_warnings', array(readCanCodecSyncWarning)) }
+      : {}),
   };
 };
 
@@ -341,6 +391,9 @@ export const readCanCodecRegisterResponse = (value: unknown): CanCodecRegisterRe
   const f = object(value, path);
   return {
     instance: field(f, path, 'instance', nonEmptyString),
+    ...(f['codec_revision'] !== undefined
+      ? { codec_revision: field(f, path, 'codec_revision', nonNegativeInteger) }
+      : {}),
     codec: field(f, path, 'codec', readCanCodecInfo),
     warnings: field(f, path, 'warnings', array(string)),
   };
@@ -352,6 +405,9 @@ export const readCanCodecUnregisterResponse = (value: unknown): CanCodecUnregist
   const f = object(value, path);
   return {
     instance: field(f, path, 'instance', nonEmptyString),
+    ...(f['codec_revision'] !== undefined
+      ? { codec_revision: field(f, path, 'codec_revision', nonNegativeInteger) }
+      : {}),
     removed_ids: field(f, path, 'removed_ids', array(nonEmptyString)),
   };
 };
@@ -412,6 +468,9 @@ const readCanCodecDecodeItem: Reader<CanCodecDecodeResponse> = (value, path) => 
     expected_length: field(f, path, 'expected_length', nullable(nonNegativeInteger)),
     reason: field(f, path, 'reason', nullable(string)),
     signals: field(f, path, 'signals', array(readCanCodecDecodedSignal)),
+    ...(f['codec_revision'] !== undefined
+      ? { codec_revision: field(f, path, 'codec_revision', nonNegativeInteger) }
+      : {}),
   };
 };
 
@@ -424,7 +483,8 @@ export const readCanCodecDecodeBatchResponse = (value: unknown): CanCodecDecodeB
   const path = 'can_codec_decode_batch';
   const f = object(value, path);
   return {
-    items: field(f, path, 'items', array(readCanCodecDecodeItem)),
+    codec_revision: field(f, path, 'codec_revision', nonNegativeInteger),
+    items: field(f, path, 'items', array(nullable(readCanRowDecodeSummary))),
   };
 };
 

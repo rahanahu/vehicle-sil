@@ -10,6 +10,7 @@
 #include "launch_test_util.hpp"
 #include "run_can_recorder.hpp"
 
+#include "vehicle_sil/core/registry_uri.hpp"
 #include "vehicle_sil/launch/command_input.hpp"
 #include "vehicle_sil/launch/error_result.hpp"
 #include "vehicle_sil/launch/monitor.hpp"
@@ -271,6 +272,56 @@ TEST_CASE(monitor_stop_stdin_commands_formatting_and_error_json)
         host.output_joined = &joined;
         CHECK_EQ(run_monitor(blank_net, {}, std::move(host)), 4);
         CHECK(joined);
+
+        // Loopback shorthand normalization (127.0.0.1:<port>, localhost:<port>, [::1]:<port>, :<port>)
+        check_text(normalize_loopback_registry_uri("127.0.0.1:8500"), "silkit://127.0.0.1:8500");
+        check_text(normalize_loopback_registry_uri("localhost:8500"), "silkit://localhost:8500");
+        check_text(normalize_loopback_registry_uri("LOCALHOST.:18500"), "silkit://LOCALHOST.:18500");
+        check_text(normalize_loopback_registry_uri("[::1]:8500"), "silkit://[::1]:8500");
+        check_text(normalize_loopback_registry_uri(":8500"), "silkit://127.0.0.1:8500");
+        check_text(normalize_loopback_registry_uri("silkit://127.0.0.1:8500"), "silkit://127.0.0.1:8500");
+
+        for (const char* valid_shorthand : {"127.0.0.1:8500", "localhost:8500", "[::1]:8500", ":8500"})
+        {
+            MonitorRequest mreq = ok;
+            mreq.registry_uri = valid_shorthand;
+            CHECK(!validate_monitor_request(mreq).has_value());
+        }
+
+        // Strict SSRF, scheme, path, query, fragment, userinfo, port, and control-char rejections
+        for (const char* rejected : {"0.0.0.0:8500",
+                                     "silkit://0.0.0.0:8500",
+                                     "[::]:8500",
+                                     "silkit://[::]:8500",
+                                     "192.168.1.10:8500",
+                                     "10.0.0.1:8500",
+                                     "example.com:8500",
+                                     "http://127.0.0.1:8500",
+                                     "tcp://localhost:8500",
+                                     "127.0.0.1:8500/path",
+                                     ":8500/path",
+                                     "localhost:8500?x=1",
+                                     "[::1]:8500#frag",
+                                     "user@127.0.0.1:8500",
+                                     "silkit://user@127.0.0.1:8500",
+                                     "user:pass@localhost:8500",
+                                     ":0",
+                                     ":65536",
+                                     ":08500",
+                                     ":",
+                                     "::1:8500",
+                                     "[::1%lo]:8500",
+                                     "127.1:8500",
+                                     "0177.0.0.1:8500",
+                                     "0x7f.0.0.1:8500",
+                                     ":8500\n",
+                                     " :8500",
+                                     ""})
+        {
+            MonitorRequest bad = ok;
+            bad.registry_uri = rejected;
+            CHECK(validate_monitor_request(bad).has_value());
+        }
     }
 }
 

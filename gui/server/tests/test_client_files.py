@@ -194,7 +194,7 @@ def test_the_repository_is_searched_where_the_build_writes() -> None:
     assert built == REPOSITORY / "build" / "gui-client"
     script = json.loads((REPOSITORY / "gui" / "web" / "package.json").read_text(encoding="utf-8"))["scripts"][
         "build:client"]
-    for name in client_files.FILES:  # npm run build:client writes the files to build/gui-client
+    for name in client_files.REQUIRED_FILES:  # npm run build:client writes the core bundles to build/gui-client
         assert f"../../build/gui-client/{name}" in script, name
 
 
@@ -223,5 +223,25 @@ def test_head_and_the_cache_header(tmp_path: Path, monkeypatch) -> None:
                         assert r.status == 200, method
                         # A new server must not be answered with an old library from the browser's cache.
                         assert r.headers["Cache-Control"] in ("no-cache", "no-store"), r.headers
+
+    asyncio.run(main())
+
+
+def test_optional_elements_css_and_panel_dts_are_served_with_strict_content_types(tmp_path: Path, monkeypatch) -> None:
+    directory = built(tmp_path / "gui-client")
+    (directory / "vehicle-sil-elements.css").write_text(":root { --vsil-ok: 1; }\n", encoding="utf-8")
+    (directory / "panel.d.ts").write_text("export interface DashboardPanelProps {}\n", encoding="utf-8")
+    _, ts = serving(directory, monkeypatch=monkeypatch)
+
+    async def main() -> None:
+        async with ts:
+            for name, expected_ct in (
+                ("vehicle-sil-elements.css", "text/css; charset=utf-8"),
+                ("panel.d.ts", "text/plain; charset=utf-8"),
+            ):
+                status, body, headers = await fetch(ts, f"/vsil/{name}")
+                assert status == 200 and body == (directory / name).read_bytes(), name
+                assert headers["Content-Type"] == expected_ct
+                assert headers["Content-Security-Policy"] == CSP and headers["X-Content-Type-Options"] == "nosniff"
 
     asyncio.run(main())

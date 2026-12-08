@@ -122,6 +122,8 @@ def test_omit_only_fields_reject_null_at_runtime_and_emit_no_null_in_json_schema
         (C.CanExportCreateRequest, {"networks": None}),
         (C.CanExportCreateRequest, {"from_ms": None}),
         (C.CanExportCreateRequest, {"on_unsupported": None}),
+        (C.ScenarioSaveRequest, {"file": "scenarios/a.yaml", "text": "x", "overwrite": None}),
+        (C.CanCodecDecodeBatchRequest, {"items": [], "max_signals": None}),
     ):
         with pytest.raises(ValidationError):
             model.model_validate(bad)
@@ -418,7 +420,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 33
+    assert len(specs) == 34
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -519,6 +521,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("GET", "/api/session"): {"instance": "0123456789abcdef", "session": session_summary, "allowed": allowed, "runtime": runtime_status},
         ("GET", "/api/dashboard"): {"file": "simulation.yaml", "path": "simulation.dashboard.yaml", "found": False, "errors": [], "dashboard": None},
         ("GET", "/api/scenarios"): {"file": "simulation.yaml", "directory": "scenarios", "found": True, "scenarios": [], "truncated": False},
+        ("POST", "/api/scenario"): {"file": "scenarios/saved.yaml", "stamp": stamp},
         ("GET", "/api/recording"): {"recording": None},
         ("GET", "/api/runs/{run_id}/can/summary"): {
             "format": 1,
@@ -851,6 +854,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
             "instance": "0123456789abcdef",
             "available": True,
             "reason": None,
+            "codec_revision": 1,
             "networks": {
                 "CAN1": [
                     {
@@ -859,6 +863,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                         "filename": "engine.yaml",
                         "format": "yaml",
                         "source_kind": "file",
+                        "origin": "user",
                         "file": "engine.yaml",
                         "message_count": 2,
                         "raw_count": 1,
@@ -873,21 +878,25 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                     "filename": "engine.yaml",
                     "format": "yaml",
                     "source_kind": "file",
+                    "origin": "user",
                     "file": "engine.yaml",
                     "message_count": 2,
                     "raw_count": 1,
                     "j1939_count": 1,
                 },
             ],
+            "sync_warnings": [],
         },
         ("POST", "/api/can-codecs/register"): {
             "instance": "0123456789abcdef",
+            "codec_revision": 1,
             "codec": {
                 "id": "codec-1",
                 "network": "CAN1",
                 "filename": "engine.yaml",
                 "format": "yaml",
                 "source_kind": "text",
+                "origin": "user",
                 "file": None,
                 "message_count": 1,
                 "raw_count": 1,
@@ -897,9 +906,11 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         },
         ("POST", "/api/can-codecs/unregister"): {
             "instance": "0123456789abcdef",
+            "codec_revision": 2,
             "removed_ids": ["codec-1"],
         },
         ("POST", "/api/can-codecs/decode"): {
+            "codec_revision": 1,
             "kind": "raw",
             "network": "CAN1",
             "matched": True,
@@ -947,21 +958,26 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
             ],
         },
         ("POST", "/api/can-codecs/decode-batch"): {
+            "codec_revision": 1,
             "items": [
                 {
-                    "kind": "raw",
-                    "network": "CAN1",
-                    "matched": False,
-                    "status": "unmatched",
+                    "status": "decoded",
                     "transfer_status": None,
-                    "source_id": None,
-                    "filename": None,
-                    "definition": None,
-                    "payload_length": 8,
-                    "expected_length": None,
-                    "reason": None,
-                    "signals": [],
+                    "source_id": "codec-1",
+                    "message_name": "EngineRaw",
+                    "total_signals": 1,
+                    "error_count": 0,
+                    "signals": [
+                        {
+                            "name": "speed",
+                            "state": "valid",
+                            "physical": 200.0,
+                            "unit": "rpm",
+                            "label": None,
+                        },
+                    ],
                 },
+                None,
             ],
         },
         ("POST", "/api/runs/{run_id}/can/exports"): {
@@ -1046,6 +1062,10 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     # All HTTP request models (both file and text forms of POST /api/check + TimeCommandRequest)
     http_requests: dict[tuple[str, str], list[dict]] = {
         ("POST", "/api/config"): [{"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "stamp": stamp}],
+        ("POST", "/api/scenario"): [
+            {"file": "scenarios/saved.yaml", "text": "vehicle_sil_scenario: 2\nsteps: []\n"},
+            {"file": "scenarios/saved.yaml", "text": "vehicle_sil_scenario: 2\nsteps: []\n", "overwrite": True},
+        ],
         ("POST", "/api/check"): [
             {"file": "simulation.yaml", "disable": ["Logger"]},
             {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n"},
@@ -1079,6 +1099,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                     {"kind": "raw", "network": "CAN1", "can_id": 0x100, "extended": False, "rtr": False, "data": "4006000000000000"},
                     {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 0x00, "da": None, "transport": "single", "status": "complete", "expected_length": 8, "data": "0000004006000000"},
                 ],
+                "max_signals": 8,
             },
         ],
         ("POST", "/api/runs/{run_id}/can/exports"): [

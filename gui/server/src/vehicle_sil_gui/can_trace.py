@@ -1274,6 +1274,16 @@ def parse_can_j1939_messages_params(query: Any) -> dict[str, Any]:
     }
 
 
+def parse_can_decode_param(query: Any) -> Literal["none", "summary"]:
+    """Parses optional `?decode=none|summary` query parameter (defaults to `'none'`)."""
+    raw = _query_getone(query, "decode")
+    if raw is None:
+        return "none"
+    if raw == "none" or raw == "summary":
+        return raw
+    raise ValueError(f"decode must be 'none' or 'summary', got {raw!r}")
+
+
 def parse_can_j1939_seq_param(raw: str) -> int:
     """Parses and validates the path parameter `{seq}` for `GET /api/runs/{run_id}/can/j1939/messages/{seq}`."""
     if not raw or not raw.isascii() or not raw.isdigit():
