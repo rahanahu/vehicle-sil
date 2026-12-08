@@ -41,7 +41,7 @@
 
 ```sh
 python3 get_tools.py             # ビルド済みのツールを tools/ にダウンロードし、最後に export PATH=... の行を表示する
-export PATH="$PWD/tools/vehicle-sil-tools-<version>-linux-x86_64/bin:$PATH"   # 表示された行。シェルを開くたびに実行する
+export PATH="$PWD/tools/current/bin:$PATH"   # 表示された行。シェルを開くたびに実行する
 cmake --preset linux             # vehicle-sil と SIL Kit をダウンロードする
 cmake --build --preset linux     # 最初の 1 回だけ、SIL Kit のコンパイルに数分かかる
 vehicle_sil_launch check simulation.yaml
@@ -121,7 +121,10 @@ passed: 0 errors, 0 warnings, 0 notes
 # yaml-language-server: $schema=schema/simulation.schema.json
 # The two ECUs of this project in one simulation. Build them first (README.md), then, here:
 #   vehicle_sil_launch check simulation.yaml
-#   vehicle_sil_launch run simulation.yaml [--scenario scenarios/throttle_step.yaml]
+#   vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
+#   vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
+#   vehicle_sil_launch run simulation.yaml --speed 1   # real-time until Ctrl+C (exit code 130)
+#   vehicle-sil-gui simulation.yaml                    # browser GUI (start and stop interactively)
 # The paths in command are relative to this file's directory.
 vehicle_sil_simulation: 3
 
@@ -224,22 +227,18 @@ ecu.log(vehicle_sil::control::EventLevel::Info, "hit scored");
 
 ## 手順 3: CMake に追加してビルドする
 
-`CMakeLists.txt` の末尾に、次の 4 行を追加します。エンジンの ECU の 4 行（[template/CMakeLists.txt](../../../template/CMakeLists.txt) の 32〜36 行からコメントを除いたもの）の、名前とソースファイルを変えたものです。
+`CMakeLists.txt` の末尾に、次の 1 行を追加します。[template/CMakeLists.txt](../../../template/CMakeLists.txt) の `engine_ecu` と `dashboard_ecu` で使っている `vehicle_sil_add_ecu()` の、ターゲット名とソースファイルを変えたものです。
 
 <!-- examples/first_ecu/CMakeLists.txt -->
 ```cmake
-add_executable(cooler_ecu cooler/main.cpp)
-target_include_directories(cooler_ecu PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(cooler_ecu PRIVATE vehicle_sil::simulation)
-vehicle_sil_copy_runtime_dlls(cooler_ecu)
+vehicle_sil_add_ecu(cooler_ecu SOURCES cooler/main.cpp INCLUDE_DIRS ${PROJECT_SOURCE_DIR})
 ```
 
-| 行 | 意味 |
+| 指定 | 意味 |
 |---|---|
-| `add_executable` | 実行ファイルの名前（`cooler_ecu`）とソースファイルを指定します。 |
-| `target_include_directories` | プロジェクトのルートにあるヘッダー（`engine_speed.hpp` など）を `#include` できるようにします。 |
-| `target_link_libraries` | `ecu_main()` と、ECU が使うライブラリ（変数、CAN、LIN、J1939 のスタック）をリンクします。 |
-| `vehicle_sil_copy_runtime_dlls` | Windows（非静的 MinGW ビルド）で、`SilKit.dll` とツールチェーンに一致する MinGW ランタイム DLL を実行ファイルの隣にコピーします（`VEHICLE_SIL_STATIC=ON` では 0 個、Linux では何もしません）。 |
+| `vehicle_sil_add_ecu(cooler_ecu ...)` | 実行ファイル（`cooler_ecu`）を定義し、`vehicle_sil::simulation` をリンクして C++20 既定設定を適用し、Windows（非静的 MinGW ビルド）では `SilKit.dll` とツールチェーンに一致する MinGW ランタイム DLL を実行ファイルの隣にコピーします（`vehicle_sil_copy_runtime_dlls()`）。 |
+| `SOURCES cooler/main.cpp` | ECU の C++ ソースファイルです。 |
+| `INCLUDE_DIRS ${PROJECT_SOURCE_DIR}` | プロジェクトのルートにあるヘッダー（`engine_speed.hpp` など）を `#include` できるようにします。 |
 
 ビルドします。`CMakeLists.txt` を変更したので、CMake が configure を自動でやり直します。
 
@@ -440,10 +439,10 @@ with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launc
               f"cooler.temperature = {values['cooler.temperature']}")
 ```
 
-Python のクライアント（`vehicle_sil_control`）は、ビルド済みのツールの `python/` に入っています。uv で実行します。`<version>` は、`vehicle_sil_launch version` が表示するバージョン（`tools/` の下のディレクトリの名前と同じ）です。
+Python のクライアント（`vehicle_sil_control`）は、ビルド済みのツールの `python/`（`tools/current/python`）に入っています。uv で実行します（最初に `python3 get_tools.py --setup-venv` を実行しておけば `.venv/bin/python read_cooler.py` で実行できます）。
 
 ```sh
-T=tools/vehicle-sil-tools-<version>-linux-x86_64
+T=tools/current
 export PATH="$PWD/$T/bin:$PATH"   # 手順 1 と同じ。スクリプトが vehicle_sil_launch を起動する
 PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python read_cooler.py

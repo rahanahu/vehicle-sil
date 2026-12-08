@@ -41,7 +41,7 @@ If `get_tools.py` stops without the tools (it prints `may not be published yet`,
 
 ```sh
 python3 get_tools.py             # downloads the prebuilt tools to tools/, then prints an export PATH=... line
-export PATH="$PWD/tools/vehicle-sil-tools-<version>-linux-x86_64/bin:$PATH"   # the printed line; run it in every new shell
+export PATH="$PWD/tools/current/bin:$PATH"   # the printed line; run it in every new shell
 cmake --preset linux             # downloads vehicle-sil and SIL Kit
 cmake --build --preset linux     # the first time only, compiling SIL Kit takes a few minutes
 vehicle_sil_launch check simulation.yaml
@@ -121,7 +121,10 @@ The `simulation.yaml` that you passed to `check` and `run` is the configuration 
 # yaml-language-server: $schema=schema/simulation.schema.json
 # The two ECUs of this project in one simulation. Build them first (README.md), then, here:
 #   vehicle_sil_launch check simulation.yaml
-#   vehicle_sil_launch run simulation.yaml [--scenario scenarios/throttle_step.yaml]
+#   vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
+#   vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
+#   vehicle_sil_launch run simulation.yaml --speed 1   # real-time until Ctrl+C (exit code 130)
+#   vehicle-sil-gui simulation.yaml                    # browser GUI (start and stop interactively)
 # The paths in command are relative to this file's directory.
 vehicle_sil_simulation: 3
 
@@ -224,22 +227,18 @@ Capture these events during a run with `vehicle_sil_launch run simulation.yaml -
 
 ## Step 3: Add the ECU to CMake and build it
 
-Add these 4 lines to the end of `CMakeLists.txt`. They are the 4 lines of the engine ECU (lines 32–36 of [template/CMakeLists.txt](../../template/CMakeLists.txt) without the comment) with the name and the source file changed.
+Add this line to the end of `CMakeLists.txt`. It follows the `vehicle_sil_add_ecu()` call used for `engine_ecu` and `dashboard_ecu` in [template/CMakeLists.txt](../../template/CMakeLists.txt) with the target name and source file changed.
 
 <!-- examples/first_ecu/CMakeLists.txt -->
 ```cmake
-add_executable(cooler_ecu cooler/main.cpp)
-target_include_directories(cooler_ecu PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(cooler_ecu PRIVATE vehicle_sil::simulation)
-vehicle_sil_copy_runtime_dlls(cooler_ecu)
+vehicle_sil_add_ecu(cooler_ecu SOURCES cooler/main.cpp INCLUDE_DIRS ${PROJECT_SOURCE_DIR})
 ```
 
-| Line | Meaning |
+| Part | Meaning |
 |---|---|
-| `add_executable` | Names the executable (`cooler_ecu`) and its source file. |
-| `target_include_directories` | Lets the code `#include` headers in the project root, such as `engine_speed.hpp`. |
-| `target_link_libraries` | Links `ecu_main()` and the libraries that an ECU uses (variables and the CAN, LIN and J1939 stacks). |
-| `vehicle_sil_copy_runtime_dlls` | On Windows (non-static MinGW builds), copies `SilKit.dll` and the toolchain-matched MinGW runtime DLLs next to the executable (0 DLLs when `VEHICLE_SIL_STATIC=ON`; no-op on Linux). |
+| `vehicle_sil_add_ecu(cooler_ecu ...)` | Defines the executable (`cooler_ecu`), links `vehicle_sil::simulation`, enables C++20 defaults, and on Windows (non-static MinGW builds) copies `SilKit.dll` and toolchain-matched MinGW runtime DLLs next to it (`vehicle_sil_copy_runtime_dlls()`). |
+| `SOURCES cooler/main.cpp` | The C++ source file(s) of the ECU. |
+| `INCLUDE_DIRS ${PROJECT_SOURCE_DIR}` | Lets the code `#include` headers in the project root, such as `engine_speed.hpp`. |
 
 Build the project. Because `CMakeLists.txt` changed, CMake reruns the configure step on its own.
 
@@ -440,10 +439,10 @@ with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launc
               f"cooler.temperature = {values['cooler.temperature']}")
 ```
 
-The Python client (`vehicle_sil_control`) is in the `python/` directory of the prebuilt tools. Run the script with uv. Replace `<version>` with the version that `vehicle_sil_launch version` prints; it is also part of the directory name under `tools/`.
+The Python client (`vehicle_sil_control`) is in the `python/` directory of the prebuilt tools (`tools/current/python`). Run the script with uv (or run `python3 get_tools.py --setup-venv` once and use `.venv/bin/python read_cooler.py`).
 
 ```sh
-T=tools/vehicle-sil-tools-<version>-linux-x86_64
+T=tools/current
 export PATH="$PWD/$T/bin:$PATH"   # as in step 1: the script starts vehicle_sil_launch
 PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python read_cooler.py

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT-0
 """Fetches the vehicle-sil tools (vehicle_sil_launch, the browser GUI) of this project's vehicle-sil
-version into tools/, after checking the archive's SHA-256.
+version into tools/ and maintains tools/current, after checking the archive's SHA-256.
 
     python get_tools.py                      download from the vehicle-sil release, check, unpack
     python get_tools.py --archive FILE       use an archive you downloaded yourself (checked the same way)
+    python get_tools.py --setup-venv [DIR]   also create/update a Python venv (default: .venv)
 
 It also copies the JSON Schemas of the tools (their schema/*.json) over the ones of this project (schema/,
 which the first line of each YAML file names), so that an editor knows the keys of the same version as the
@@ -28,6 +29,8 @@ import http.client
 import os
 import platform
 import shutil
+import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -142,6 +145,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--schema-dir", type=Path, default=HERE / "schema", metavar="DIR",
                         help="where the JSON Schemas of the tools are copied, over the files of the same names "
                              "(default: %(default)s)")
+    parser.add_argument("--setup-venv", nargs="?", const=Path(".venv"), default=None, type=Path, metavar="DIR",
+                        help="create or update a Python virtual environment (default: .venv) with "
+                             "requirements-control.txt and a .pth link to tools/current/python")
     args = parser.parse_args(argv)
     try:
         return fetch(args)
@@ -167,7 +173,11 @@ def fetch(args: argparse.Namespace) -> int:
     target = args.dir / top
     if (target / "VERSION").is_file() and (target / "VERSION").read_text(encoding="utf-8").strip() == VERSION:
         copy_schemas(target, args.schema_dir)
-        report(target, plat, "already there")
+        current, current_is_link = update_current_pointer(args.dir, target)
+        report(target, plat, "already there", current=current, current_is_link=current_is_link)
+        if args.setup_venv is not None:
+            python_dir = (current / "python") if current_is_link else (target / "python")
+            setup_venv(args.setup_venv, python_dir)
         return 0
     expected = (args.sha256 or SHA256[plat]).strip().lower()
     if not expected:
@@ -205,8 +215,163 @@ def fetch(args: argparse.Namespace) -> int:
     finally:
         shutil.rmtree(work, ignore_errors=True)
     copy_schemas(target, args.schema_dir)
-    report(target, plat, "unpacked")
+    current, current_is_link = update_current_pointer(args.dir, target)
+    report(target, plat, "unpacked", current=current, current_is_link=current_is_link)
+    if args.setup_venv is not None:
+        python_dir = (current / "python") if current_is_link else (target / "python")
+        setup_venv(args.setup_venv, python_dir)
     return 0
+
+
+def _is_windows_reparse(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _remove_existing_current(current: Path) -> None:
+    if current.is_symlink() or _is_windows_reparse(current):
+        if current.is_dir():
+            os.rmdir(current)
+        else:
+            current.unlink()
+    elif current.exists():
+        if current.is_dir():
+            shutil.rmtree(current)
+        else:
+            current.unlink()
+
+
+def _write_windows_shim(target: Path, current: Path) -> None:
+    bin_dir = current / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    version_file = target / "VERSION"
+    version_text = version_file.read_text(encoding="utf-8") if version_file.is_file() else f"{VERSION}\n"
+    (current / "VERSION").write_text(version_text, encoding="utf-8", newline="\n")
+    src_bin = target / "bin"
+    if not src_bin.is_dir():
+        return
+    for item in sorted(src_bin.iterdir()):
+        if not item.is_file():
+            continue
+        suffix = item.suffix.lower()
+        if suffix == ".exe":
+            (bin_dir / f"{item.stem}.cmd").write_text(
+                f'@echo off\r\n"%~dp0..\\..\\{target.name}\\bin\\{item.name}" %*\r\n',
+                encoding="ascii",
+                newline="",
+            )
+        elif suffix == ".cmd":
+            (bin_dir / item.name).write_text(
+                f'@echo off\r\ncall "%~dp0..\\..\\{target.name}\\bin\\{item.name}" %*\r\n',
+                encoding="ascii",
+                newline="",
+            )
+        elif not suffix:
+            (bin_dir / item.name).write_text(
+                f'#!/bin/sh\nexec "$(dirname -- "$0")/../../{target.name}/bin/{item.name}" "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+
+
+def _update_posix_current(tools_dir: Path, target: Path, current: Path) -> bool:
+    if current.is_dir() and not current.is_symlink():
+        shutil.rmtree(current)
+    work = Path(tempfile.mkdtemp(prefix=".get-tools-current-", dir=tools_dir))
+    try:
+        tmp_link = work / "current"
+        os.symlink(target.name, tmp_link)
+        os.replace(tmp_link, current)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return True
+
+
+def _update_windows_current(target: Path, current: Path) -> bool:
+    _remove_existing_current(current)
+    try:
+        os.symlink(target.name, current, target_is_directory=True)
+        return True
+    except OSError:
+        pass
+    try:
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(current), str(target.resolve())],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        return True
+    except (OSError, subprocess.CalledProcessError):
+        _remove_existing_current(current)
+        _write_windows_shim(target, current)
+        return False
+
+
+def update_current_pointer(tools_dir: Path, target: Path) -> tuple[Path, bool]:
+    """Creates or atomically updates `<tools_dir>/current` to point at `target`."""
+    current = tools_dir / "current"
+    if sys.platform == "win32":
+        return current, _update_windows_current(target, current)
+    return current, _update_posix_current(tools_dir, target, current)
+
+
+def _run_checked(cmd: list[str], what: str) -> subprocess.CompletedProcess[str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise Failure(f"{what} failed ({e})") from None
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout or f"exit code {p.returncode}").strip()
+        tail = detail.splitlines()[-1] if detail else f"exit code {p.returncode}"
+        raise Failure(f"{what} failed: {tail}")
+    return p
+
+
+def setup_venv(venv_dir: Path, python_dir: Path) -> None:
+    """Creates or updates `venv_dir` with requirements-control.txt and writes vehicle_sil_tools.pth."""
+    req_file = python_dir / "requirements-control.txt"
+    if not req_file.is_file():
+        raise Failure(f"cannot set up Python environment: {req_file} is missing "
+                      "(the tools archive does not contain python/requirements-control.txt)")
+    venv_python = venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    uv = shutil.which("uv")
+    if uv:
+        uv_managed = ["--managed-python"] if sys.platform == "win32" else []
+        _run_checked(
+            [uv, "venv", "--no-project", "--allow-existing", *uv_managed, "--python", ">=3.11,<3.15", str(venv_dir)],
+            "uv venv",
+        )
+        _run_checked(
+            [uv, "pip", "install", "--python", str(venv_python), "--no-build", "--require-hashes", "-r", str(req_file)],
+            "uv pip install",
+        )
+    else:
+        if sys.version_info < (3, 11):
+            raise Failure("Python 3.11 or newer (or uv) is required for --setup-venv")
+        if not venv_python.is_file():
+            _run_checked([sys.executable, "-m", "venv", str(venv_dir)], "python -m venv")
+        _run_checked(
+            [str(venv_python), "-m", "pip", "install", "--require-hashes", "-r", str(req_file)],
+            "pip install",
+        )
+    p = _run_checked(
+        [str(venv_python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        "query venv site-packages",
+    )
+    site_packages = Path(p.stdout.strip())
+    if not site_packages.is_dir():
+        raise Failure(f"virtual environment site-packages directory not found: {site_packages}")
+    tools_python_abs = os.path.abspath(python_dir)
+    pth_path = site_packages / "vehicle_sil_tools.pth"
+    pth_path.write_text(tools_python_abs + "\n", encoding="utf-8", newline="\n")
+    print(f"get_tools: Python environment ready in {venv_dir} (added {tools_python_abs} via {pth_path})")
 
 
 def copy_schemas(target: Path, into: Path) -> None:
@@ -242,10 +407,14 @@ def copy_schemas(target: Path, into: Path) -> None:
               f"(0 updated, {unchanged} unchanged)")
 
 
-def report(target: Path, plat: str, what: str) -> None:
-    bin_dir = target / "bin"
-    python_dir = target / "python"
+def report(target: Path, plat: str, what: str, *, current: Path | None = None, current_is_link: bool = True) -> None:
+    active = current if current is not None else target
+    bin_dir = active / "bin"
+    python_dir = (active / "python") if (current is None or current_is_link) else (target / "python")
     print(f"get_tools: vehicle-sil {VERSION} tools {what} in {target}")
+    if current is not None:
+        kind = "link" if current_is_link else "shim"
+        print(f"get_tools: {current} -> {target.name} ({kind})")
     if not plat.startswith("windows"):
         print("get_tools: put their bin directory on PATH, in each new shell:")
         print(f"  export PATH=\"{bin_dir}:$PATH\"")

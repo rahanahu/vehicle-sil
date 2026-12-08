@@ -91,12 +91,25 @@ def test_fetch(tmp: Path) -> None:
     launcher = tools / LINUX / "bin" / "vehicle_sil_launch"
     check(launcher.is_file() and (sys.platform == "win32" or launcher.stat().st_mode & 0o100 != 0),
           "the launcher unpacked, executable")
-    check(f"{tools / LINUX / 'bin'}" in p.stdout and "PATH" in p.stdout, f"says how to put bin on PATH: {p.stdout}")
+    check(f"{tools / 'current' / 'bin'}" in p.stdout and "PATH" in p.stdout, f"says how to put bin on PATH: {p.stdout}")
+    check((tools / "current").is_symlink() and (tools / "current" / "VERSION").read_text(encoding="utf-8").strip() == VERSION,
+          "tools/current points to unpacked tools")
     check(not any(x.name.startswith(".get-tools-") for x in tools.iterdir()), "no work directory left behind")
 
     p = get_tools(GET_TOOLS, "--platform", "linux-x86_64", "--dir", tools)
     check(p.returncode == 0 and "already there" in p.stdout,
           f"a second time: already there, no download ({p.returncode}: {p.stdout} {p.stderr})")
+    check((tools / "current").is_symlink() and os.readlink(tools / "current") == LINUX,
+          "tools/current still points to linux-x86_64 after already-there run")
+
+    win_archive = zip_archive(tmp / f"{WINDOWS}.zip", WINDOWS)
+    p = get_tools(GET_TOOLS, "--platform", "windows-x86_64", "--dir", tools,
+                  "--archive", win_archive, "--sha256", sha256(win_archive))
+    check(p.returncode == 0 and (tools / "current").is_symlink() and os.readlink(tools / "current") == WINDOWS,
+          f"tools/current atomically updates to new platform target ({p.returncode}: {p.stderr})")
+    p = get_tools(GET_TOOLS, "--platform", "linux-x86_64", "--dir", tools)
+    check(p.returncode == 0 and "already there" in p.stdout and os.readlink(tools / "current") == LINUX,
+          "tools/current atomically switches back even on already-there run")
 
     (tmp / "wrong").mkdir()
     wrong = tar_archive(tmp / "wrong" / f"{LINUX}.tar.gz", LINUX, version="9.9.9")
@@ -145,7 +158,7 @@ def test_path_lines(tmp: Path) -> None:
     ]
     for i, (plat, top, archive, env, want_fn, unwanted) in enumerate(cases):
         tools = tmp / f"tools-{i}"
-        python_dir = tools / top / "python"
+        python_dir = tools / "current" / "python"
         want = want_fn(python_dir)
         for run in ("unpacked", "already there"):
             p = get_tools(GET_TOOLS, "--platform", plat, "--dir", tools, "--archive", archive,
@@ -247,10 +260,12 @@ def test_template_archive(tmp: Path) -> None:
     readmes = sorted(p.name for p in (ROOT / "template").glob("README*.md"))  # English and Japanese
     check(bool(readmes), "template/ has a README")
     for name in ["LICENSE", "CMakeLists.txt", "CMakePresets.json", *readmes, ".gitignore", "get_tools.py",
-                 "simulation.yaml", "simulation.live.yaml", "simulation.live.dashboard.yaml",
+                 "simulation.yaml", "simulation.dashboard.yaml",
                  "vehicle-sil.yaml", "schema/project.schema.json",
                  "engine/main.cpp", "dashboard/main.cpp", "scenarios/throttle_step.yaml"]:
         check((top / name).is_file(), f"the template archive has {name}")
+    check(not (top / "simulation.live.yaml").exists() and not (top / "simulation.live.dashboard.yaml").exists(),
+          "the template archive omits removed simulation.live*.yaml files")
     pkg_common, _, _ = package_modules()
     tpl_skills_dir = top / ".agents" / "skills"
     check(tpl_skills_dir.is_dir(), "the template archive has .agents/skills/")
@@ -564,8 +579,8 @@ def test_changelog() -> None:
 def test_user_skills(tmp: Path) -> None:
     """USER_SKILLS have valid frontmatter, no symlinks, and copy_template() copies only USER_SKILLS as real files."""
     pkg_common, pkg_tools, _ = package_modules()
-    check(pkg_common.USER_SKILLS == ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"),
-          f"USER_SKILLS defines the three official user skills ({pkg_common.USER_SKILLS})")
+    check(pkg_common.USER_SKILLS == ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu"),
+          f"USER_SKILLS defines the four official user skills ({pkg_common.USER_SKILLS})")
     for skill in pkg_common.USER_SKILLS:
         src_dir = ROOT / "skills" / skill
         src_md = src_dir / "SKILL.md"
@@ -608,10 +623,156 @@ def test_user_skills(tmp: Path) -> None:
             check(not links, f"copy_template() {skill} contains no symlinks: {links}")
 
 
+def test_windows_current_fallback(tmp: Path) -> None:
+    """Windows current pointer tries relative symlink -> NTFS junction -> .cmd shim + VERSION fallback."""
+    from unittest import mock
+
+    spec = importlib.util.spec_from_file_location("get_tools_win", GET_TOOLS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    tools_dir = tmp / "tools"
+    target = tools_dir / WINDOWS
+    (target / "bin").mkdir(parents=True)
+    (target / "VERSION").write_text(f"{VERSION}\n", encoding="utf-8")
+    (target / "bin" / "vehicle_sil_launch.exe").write_bytes(b"MZ")
+    (target / "bin" / "vehicle-sil-control.cmd").write_text("@echo off\r\n", encoding="ascii")
+    (target / "bin" / "vehicle-sil-control").write_text("#!/bin/sh\n", encoding="utf-8")
+    current = tools_dir / "current"
+
+    # 1. Symlink succeeds.
+    symlink_calls: list[tuple[str, Path, bool]] = []
+    def fake_symlink_ok(src, dst, target_is_directory=False):
+        symlink_calls.append((str(src), Path(dst), target_is_directory))
+
+    with mock.patch.object(module.os, "symlink", fake_symlink_ok):
+        is_link = module._update_windows_current(target, current)
+    check(is_link is True and symlink_calls == [(WINDOWS, current, True)],
+          f"Windows relative directory symlink tried first ({symlink_calls})")
+
+    # 2. Symlink denied -> mklink /J junction succeeds.
+    junction_cmds: list[list[str]] = []
+    def fake_symlink_fail(src, dst, target_is_directory=False):
+        raise PermissionError("privilege not held")
+    def fake_run_junction(cmd, **kwargs):
+        junction_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch.object(module.os, "symlink", fake_symlink_fail),
+        mock.patch.object(module.subprocess, "run", fake_run_junction),
+    ):
+        is_link = module._update_windows_current(target, current)
+    check(is_link is True and len(junction_cmds) == 1
+          and junction_cmds[0][:4] == ["cmd", "/c", "mklink", "/J"],
+          f"Windows falls back to mklink /J on symlink PermissionError ({junction_cmds})")
+
+    # 3. Both symlink and mklink /J fail -> .cmd shim + VERSION fallback.
+    def fake_run_fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd)
+
+    with (
+        mock.patch.object(module.os, "symlink", fake_symlink_fail),
+        mock.patch.object(module.subprocess, "run", fake_run_fail),
+    ):
+        is_link = module._update_windows_current(target, current)
+    check(is_link is False, "Windows shim fallback returns is_link=False")
+    check((current / "VERSION").is_file() and (current / "VERSION").read_text(encoding="utf-8").strip() == VERSION,
+          "Windows shim fallback writes tools/current/VERSION")
+    exe_shim = current / "bin" / "vehicle_sil_launch.cmd"
+    cmd_shim = current / "bin" / "vehicle-sil-control.cmd"
+    check(exe_shim.is_file() and f"..\\..\\{WINDOWS}\\bin\\vehicle_sil_launch.exe" in exe_shim.read_text(encoding="ascii"),
+          "Windows shim fallback writes .cmd shim for .exe binaries")
+    check(cmd_shim.is_file() and f'call "%~dp0..\\..\\{WINDOWS}\\bin\\vehicle-sil-control.cmd"' in cmd_shim.read_text(encoding="ascii"),
+          "Windows shim fallback writes call .cmd shim for .cmd wrappers")
+
+    # 4. Subsequent symlink/junction update cleanly replaces an existing shim directory.
+    with mock.patch.object(module.os, "symlink", fake_symlink_ok):
+        is_link = module._update_windows_current(target, current)
+    check(is_link is True and not current.exists(), "existing shim dir cleared before recreating link")
+
+
+def test_setup_venv(tmp: Path) -> None:
+    """--setup-venv installs requirements-control.txt with --require-hashes and writes vehicle_sil_tools.pth."""
+    from unittest import mock
+
+    spec = importlib.util.spec_from_file_location("get_tools_venv", GET_TOOLS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    tools_dir = tmp / "tools"
+    target = tools_dir / LINUX
+    py_pkg = target / "python"
+    (py_pkg / "dummy_mod").mkdir(parents=True)
+    (py_pkg / "dummy_mod" / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (py_pkg / "requirements-control.txt").write_text("pyyaml==6.0.3 --hash=sha256:abc\n", encoding="utf-8")
+    (target / "VERSION").write_text(f"{VERSION}\n", encoding="utf-8")
+    current, is_link = module.update_current_pointer(tools_dir, target)
+    check(is_link and current == tools_dir / "current", "current link created for --setup-venv test")
+
+    # Missing requirements-control.txt fails cleanly with Failure.
+    empty_py = tmp / "empty-python"
+    empty_py.mkdir()
+    try:
+        module.setup_venv(tmp / "venv-missing", empty_py)
+        check(False, "missing requirements-control.txt should raise Failure")
+    except module.Failure as exc:
+        check("requirements-control.txt" in str(exc), f"missing requirements-control.txt error: {exc}")
+
+    # Real venv + .pth verification (skip network pip/uv install by recording the install cmd).
+    real_venv = tmp / "real-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(real_venv)], check=True)
+    recorded_uv: list[list[str]] = []
+
+    def fake_run_checked_uv(cmd, what):
+        recorded_uv.append(list(cmd))
+        if cmd[0] == "/fake/uv":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8")
+
+    with (
+        mock.patch.object(module.shutil, "which", return_value="/fake/uv"),
+        mock.patch.object(module, "_run_checked", fake_run_checked_uv),
+    ):
+        module.setup_venv(real_venv, current / "python")
+
+    check(any(c[:2] == ["/fake/uv", "venv"] and "--allow-existing" in c for c in recorded_uv),
+          f"uv path invokes uv venv --allow-existing ({recorded_uv})")
+    check(any(c[:3] == ["/fake/uv", "pip", "install"] and "--require-hashes" in c
+              and str(current / "python" / "requirements-control.txt") in c for c in recorded_uv),
+          f"uv path invokes uv pip install --require-hashes ({recorded_uv})")
+
+    venv_py = real_venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    sp = Path(subprocess.check_output([str(venv_py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                                      text=True).strip())
+    pth = sp / "vehicle_sil_tools.pth"
+    check(pth.is_file() and pth.read_text(encoding="utf-8").strip() == os.path.abspath(current / "python"),
+          f".pth points to tools/current/python ({pth.read_text(encoding='utf-8') if pth.is_file() else 'missing'})")
+    imported = subprocess.check_output([str(venv_py), "-P", "-c", "import dummy_mod; print(dummy_mod.VALUE)"], text=True)
+    check(imported.strip() == "42", f"venv imports module through vehicle_sil_tools.pth ({imported!r})")
+
+    # Fallback path without uv (python -m venv + pip --require-hashes).
+    recorded_pip: list[list[str]] = []
+
+    def fake_run_checked_pip(cmd, what):
+        recorded_pip.append(list(cmd))
+        if "-m" in cmd and "pip" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8")
+
+    with (
+        mock.patch.object(module.shutil, "which", return_value=None),
+        mock.patch.object(module, "_run_checked", fake_run_checked_pip),
+    ):
+        module.setup_venv(real_venv, current / "python")
+    check(any("-m" in c and "pip" in c and "--require-hashes" in c for c in recorded_pip),
+          f"no-uv fallback invokes pip install --require-hashes ({recorded_pip})")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         for test in (test_fetch, test_path_lines, test_broken, test_unsafe, test_template_archive, test_schemas,
-                     test_user_skills, test_prerelease):
+                     test_user_skills, test_prerelease, test_windows_current_fallback, test_setup_venv):
             d = Path(tmp) / test.__name__
             d.mkdir()
             test(d)
