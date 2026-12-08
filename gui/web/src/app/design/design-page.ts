@@ -360,6 +360,25 @@ export class DesignPage {
     return checkStatusLabel(status);
   }
 
+  /** J1939 アドレスを 2 桁 hex（254 は any）へ整形する。 */
+  protected formatJ1939Address(address: number): string {
+    const hex = `0x${address.toString(16).toUpperCase().padStart(2, '0')}`;
+    return address === 0xfe ? `any (${hex})` : hex;
+  }
+
+  /** ナノ秒のスロット長を ms / µs / ns へ読みやすく整形する。 */
+  protected formatDurationNs(ns: number): string {
+    if (ns >= 1_000_000) {
+      const ms = ns / 1_000_000;
+      return `${Number.isInteger(ms) ? ms : Number(ms.toFixed(3))} ms`;
+    }
+    if (ns >= 1_000) {
+      const us = ns / 1_000;
+      return `${Number.isInteger(us) ? us : Number(us.toFixed(3))} µs`;
+    }
+    return `${ns} ns`;
+  }
+
   /** 文を、表の操作で書き換える。書き換えられなければ（共通の部分にいない participant など）、理由を出す。 */
   private edit(change: (model: DesignerModel) => void): boolean {
     const draft = this.draft();

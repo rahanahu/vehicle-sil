@@ -1442,6 +1442,30 @@
       "source": "監視する CAN ネットワーク名を 1 つ以上入力してください。",
       "target": "Enter at least one CAN network name to monitor."
     },
+    "disconnectMonitorFailed": {
+      "source": "外部モニターの切断に失敗しました:",
+      "target": "Failed to disconnect external monitor:"
+    },
+    "headerActionErrorPrefix": {
+      "source": "操作を受け付けられませんでした:",
+      "target": "Action was not accepted:"
+    },
+    "headerActionErrorClearStaged": {
+      "source": " 予約をクリア ",
+      "target": " Clear staged "
+    },
+    "crashAlertHideTail": {
+      "source": "詳細を隠す",
+      "target": "Hide details"
+    },
+    "crashAlertShowTail": {
+      "source": "stderr / ログを表示",
+      "target": "Show stderr / log"
+    },
+    "crashAlertOpenLogs": {
+      "source": " ログを開く ",
+      "target": " Open logs "
+    },
     "7698381377817405864": {
       "source": "シミュレーション制御",
       "target": "Simulation controls"
@@ -1485,42 +1509,6 @@
     "3969642018190845113": {
       "source": "{$INTERPOLATION} s",
       "target": "{$INTERPOLATION} s"
-    },
-    "disconnectMonitorFailed": {
-      "source": "外部モニターの切断に失敗しました:",
-      "target": "Failed to disconnect external monitor:"
-    },
-    "disconnectMonitorTimeout": {
-      "source": "外部 CAN モニターの切断を確認できませんでした。もう一度試してください。",
-      "target": "Could not confirm that the external CAN monitor disconnected. Please try again."
-    },
-    "disconnectMonitorStartBlocked": {
-      "source": "外部モニター切断後にシミュレーションを開始できませんでした。",
-      "target": "Could not start the simulation after disconnecting the external monitor."
-    },
-    "startRefusedStagedWithScenario": {
-      "source": "シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。",
-      "target": "Step-0 staged parameters cannot be combined with a scenario run. Clear the staged parameters or switch to Free run before starting."
-    },
-    "headerActionErrorPrefix": {
-      "source": "操作を受け付けられませんでした:",
-      "target": "Action was not accepted:"
-    },
-    "headerActionErrorClearStaged": {
-      "source": " 予約をクリア ",
-      "target": " Clear staged "
-    },
-    "crashAlertHideTail": {
-      "source": "詳細を隠す",
-      "target": "Hide details"
-    },
-    "crashAlertShowTail": {
-      "source": "stderr / ログを表示",
-      "target": "Show stderr / log"
-    },
-    "crashAlertOpenLogs": {
-      "source": " ログを開く ",
-      "target": " Open logs "
     },
     "9016893360605284053": {
       "source": "開始",
@@ -1617,6 +1605,18 @@
     "5129112349886741575": {
       "source": "時刻の補足欄の一部を省いています",
       "target": "Some time detail fields were omitted"
+    },
+    "startRefusedStagedWithScenario": {
+      "source": "シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。",
+      "target": "Step-0 staged parameters cannot be combined with a scenario run. Clear the staged parameters or switch to Free run before starting."
+    },
+    "disconnectMonitorTimeout": {
+      "source": "外部 CAN モニターの切断を確認できませんでした。もう一度試してください。",
+      "target": "Could not confirm that the external CAN monitor disconnected. Please try again."
+    },
+    "disconnectMonitorStartBlocked": {
+      "source": "外部モニター切断後にシミュレーションを開始できませんでした。",
+      "target": "Could not start the simulation after disconnecting the external monitor."
     },
     "2003932294110602969": {
       "source": "ネットワークの設計",
@@ -1730,6 +1730,10 @@
       "source": "つながっている participant はありません",
       "target": "No participant is on it"
     },
+    "designNetworkCodecLabel": {
+      "source": "Codec",
+      "target": "Codec"
+    },
     "5238953066811527365": {
       "source": " 消す ",
       "target": " Remove "
@@ -1769,6 +1773,30 @@
     "6021256028984459213": {
       "source": "報告なし",
       "target": "not reported"
+    },
+    "designChannelAddr": {
+      "source": "Addr",
+      "target": "Addr"
+    },
+    "designChannelName": {
+      "source": "NAME",
+      "target": "NAME"
+    },
+    "designChannelAac": {
+      "source": "AAC",
+      "target": "AAC"
+    },
+    "designChannelLin": {
+      "source": "LIN",
+      "target": "LIN"
+    },
+    "designChannelMinSlot": {
+      "source": "min_slot",
+      "target": "min_slot"
+    },
+    "designChannelController": {
+      "source": "controller",
+      "target": "controller"
     },
     "4037092514112040149": {
       "source": "が上書きする（文の欄で直す）:",
@@ -2217,34 +2245,6 @@
     "1507490651024932329": {
       "source": "変数: {$state}",
       "target": "Variables: {$state}"
-    },
-    "guiCliLinesBridgeShow": {
-      "source": "「ログ」タブの [{$name}] のブリッジ出力を確認してください",
-      "target": "check the [{$name}] bridge output in the Logs tab"
-    },
-    "guiCliLinesParticipantShow": {
-      "source": "「ログ」タブの [{$name}] の出力を確認してください",
-      "target": "check the [{$name}] output in the Logs tab"
-    },
-    "guiCliLinesParticipantsShow": {
-      "source": "「ログ」タブで participant の出力を確認してください",
-      "target": "check the participant output in the Logs tab"
-    },
-    "guiCliLinesFindingsEnded": {
-      "source": "他の所見と「ログ」タブで終了理由を確認してください",
-      "target": "check the other findings and the Logs tab to see why the simulation ended"
-    },
-    "guiCliLinesWhichOne": {
-      "source": "「ログ」タブでどの participant か確認してください",
-      "target": "check the Logs tab to see which participant stopped it"
-    },
-    "guiCliLinesParticipantRef": {
-      "source": "「ログ」タブの [{$name}] の出力",
-      "target": "the [{$name}] output in the Logs tab"
-    },
-    "guiCliLinesRef": {
-      "source": "「ログ」タブの出力",
-      "target": "the output in the Logs tab"
     },
     "crashAlertParticipantExitCode": {
       "source": "participant '{$name}' が終了コード {$code} で異常終了しました",
@@ -3506,6 +3506,10 @@
       "source": "変数の種別フィルター",
       "target": "Filter variables by kind"
     },
+    "workbenchFilterMonitoring": {
+      "source": "監視変数",
+      "target": "Monitoring variables"
+    },
     "workbenchEmptyPinned": {
       "source": "ピン留めされた変数はありません。",
       "target": "No pinned variables."
@@ -3650,6 +3654,10 @@
       "source": "シナリオ完了後、手動操作で実行中です。変数を書き換えられます。",
       "target": "Running under manual control after the scenario passed. You can write variables."
     },
+    "5371106956488523846": {
+      "source": "このランチャーか GUI サーバーでは、ECU の変数を読み書きできません:",
+      "target": "This launcher or GUI server cannot read or write ECU variables:"
+    },
     "3148904264671010136": {
       "source": "実行は終わりました。最後に読めた値を出しています。書くことはできません。",
       "target": "The run has ended. Showing the last values read; they cannot be written."
@@ -3661,10 +3669,6 @@
     "6079158957856682268": {
       "source": "ランチャーにつながらないので、変数を読み書きできません:",
       "target": "Cannot connect to the launcher, so variables cannot be read or written:"
-    },
-    "5371106956488523846": {
-      "source": "このランチャーか GUI サーバーでは、ECU の変数を読み書きできません:",
-      "target": "This launcher or GUI server cannot read or write ECU variables:"
     },
     "5741968327750002915": {
       "source": "この実行では、ECU の変数を読み書きできません:",
@@ -4126,6 +4130,10 @@
       "source": "パネル <{$name}> を作れませんでした: {$message}",
       "target": "Could not create the panel <{$name}>: {$message}"
     },
+    "panelReloadAlreadyDefined": {
+      "source": "パネル <{$name}> を再読み込みできませんでした（同じ custom element がすでに登録されています）。ホットリロードに対応するには、customElements.define の代わりに @vehicle-sil/gui-client/panel の definePanel を使用してください: {$failures}",
+      "target": "Could not hot-reload panel <{$name}> (the custom element is already registered). Use definePanel from @vehicle-sil/gui-client/panel instead of customElements.define to support hot-reload: {$failures}"
+    },
     "8976420207740708241": {
       "source": "読み込めなかったモジュールがあります。パネル <{$name}> は、この画面で前に読み込んだ定義で描いています（別の構成ファイルの、同じ名前のパネルかもしれません。ページを読み直すと、このファイルのモジュールで描きます）: {$failures}",
       "target": "Some modules could not be loaded. The panel <{$name}> is drawn with a definition this page loaded earlier (possibly a panel of the same name from another configuration file; reload the page to draw it with this file's modules): {$failures}"
@@ -4142,6 +4150,34 @@
       "source": "{$peer} をバスにつなぐ",
       "target": "Connect {$peer} to the bus"
     },
+    "guiCliLinesBridgeShow": {
+      "source": "「ログ」タブの [{$name}] のブリッジ出力を確認してください",
+      "target": "check the [{$name}] bridge output in the Logs tab"
+    },
+    "guiCliLinesParticipantShow": {
+      "source": "「ログ」タブの [{$name}] の出力を確認してください",
+      "target": "check the [{$name}] output in the Logs tab"
+    },
+    "guiCliLinesParticipantsShow": {
+      "source": "「ログ」タブで participant の出力を確認してください",
+      "target": "check the participant output in the Logs tab"
+    },
+    "guiCliLinesFindingsEnded": {
+      "source": "他の所見と「ログ」タブで終了理由を確認してください",
+      "target": "check the other findings and the Logs tab to see why the simulation ended"
+    },
+    "guiCliLinesWhichOne": {
+      "source": "「ログ」タブでどの participant か確認してください",
+      "target": "check the Logs tab to see which participant stopped it"
+    },
+    "guiCliLinesParticipantRef": {
+      "source": "「ログ」タブの [{$name}] の出力",
+      "target": "the [{$name}] output in the Logs tab"
+    },
+    "guiCliLinesRef": {
+      "source": "「ログ」タブの出力",
+      "target": "the output in the Logs tab"
+    },
     "6497667756406747543": {
       "source": "書く値",
       "target": "Value to write"
@@ -4149,6 +4185,10 @@
     "2801277815975594602": {
       "source": " 書く ",
       "target": " Write "
+    },
+    "panelReloadAria": {
+      "source": "{$title} パネルを再読み込み",
+      "target": "Reload {$title} panel"
     },
     "sliderWaitingHint": {
       "source": " 値が届くまでスライダーはロックされます。いまは数値入力から値を設定できます。 ",

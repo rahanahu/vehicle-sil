@@ -15,6 +15,7 @@ import {
 import { EcuVariables } from '../core/session/ecu-variables';
 import {
   DashboardPanel,
+  DashboardSpan,
   DashboardSpec,
   ItemProblem,
   WidgetKind,
@@ -35,11 +36,12 @@ type Cell =
       /** 部品を作るまで代わりに出す名前（部品の見出しと同じ）。 */
       name: string;
       widget: WidgetKind;
+      span: DashboardSpan;
       component: Type<unknown>;
       inputs: Record<string, unknown>;
     }
-  | { kind: 'panel'; key: string; panel: DashboardPanel }
-  | { kind: 'problem'; key: string; problem: string; name: string };
+  | { kind: 'panel'; key: string; span: DashboardSpan; panel: DashboardPanel }
+  | { kind: 'problem'; key: string; span: DashboardSpan; problem: string; name: string };
 
 /**
  * ダッシュボードを描く: まとまりごとに見出しと部品を、幅に合わせて並べる。描くのは DashboardSpec だけで、
@@ -54,7 +56,11 @@ type Cell =
   imports: [BusConnection, BusGates, NgComponentOutlet, PanelHost],
   template: `
     @for (section of sections(); track section.key) {
-      <section class="section" [attr.aria-labelledby]="section.id + '-title'">
+      <section
+        class="section"
+        [attr.aria-labelledby]="section.id + '-title'"
+        [attr.data-span]="section.span"
+      >
         @if (section.collapsible) {
           <h2 [id]="section.id + '-title'" data-testid="dashboard-section">
             <button
@@ -80,40 +86,44 @@ type Cell =
           <app-bus-gates [gates]="section.busGates" [showPeer]="section.multiPeer" />
         }
         @if (section.open) {
-          <div class="grid" [id]="section.id + '-items'">
-            @for (cell of section.cells; track cell.key) {
-              @if (cell.kind === 'panel') {
-                <app-panel-host [panel]="cell.panel" [modules]="modules()" />
-              } @else if (cell.kind === 'widget') {
-                <!-- 部品は、画面に近づいてから作る（変数が数千あっても、画面に入るのが重くならない） -->
-                @defer (
-                  when hydratedKeys().has(cell.key);
-                  on viewport({ rootMargin: '100% 0px' });
-                  prefetch on immediate
-                ) {
-                  <ng-container
-                    [ngComponentOutlet]="cell.component"
-                    [ngComponentOutletInputs]="cell.inputs"
-                  />
-                } @placeholder {
-                  <div
-                    class="placeholder"
-                    data-testid="widget-placeholder"
-                    [attr.data-widget]="cell.widget"
-                    [attr.data-cell-key]="cell.key"
-                  >
-                    <span class="name">{{ cell.name }}</span>
-                    <span class="ph-line" aria-hidden="true"></span>
-                    <span class="ph-line short" aria-hidden="true"></span>
-                  </div>
-                }
-              } @else {
-                <p class="problem" data-testid="widget-problem">
-                  <span class="name">{{ cell.name }}</span>
-                  <span><span class="mark" aria-hidden="true">⚠</span>{{ cell.problem }}</span>
-                </p>
+          <div class="grid-wrap">
+            <div class="grid" [id]="section.id + '-items'">
+              @for (cell of section.cells; track cell.key) {
+                <div class="cell" data-testid="dashboard-cell" [attr.data-span]="cell.span">
+                  @if (cell.kind === 'panel') {
+                    <app-panel-host [panel]="cell.panel" [modules]="modules()" />
+                  } @else if (cell.kind === 'widget') {
+                    <!-- 部品は、画面に近づいてから作る（変数が数千あっても、画面に入るのが重くならない） -->
+                    @defer (
+                      when hydratedKeys().has(cell.key);
+                      on viewport({ rootMargin: '100% 0px' });
+                      prefetch on immediate
+                    ) {
+                      <ng-container
+                        [ngComponentOutlet]="cell.component"
+                        [ngComponentOutletInputs]="cell.inputs"
+                      />
+                    } @placeholder {
+                      <div
+                        class="placeholder"
+                        data-testid="widget-placeholder"
+                        [attr.data-widget]="cell.widget"
+                        [attr.data-cell-key]="cell.key"
+                      >
+                        <span class="name">{{ cell.name }}</span>
+                        <span class="ph-line" aria-hidden="true"></span>
+                        <span class="ph-line short" aria-hidden="true"></span>
+                      </div>
+                    }
+                  } @else {
+                    <p class="problem" data-testid="widget-problem">
+                      <span class="name">{{ cell.name }}</span>
+                      <span><span class="mark" aria-hidden="true">⚠</span>{{ cell.problem }}</span>
+                    </p>
+                  }
+                </div>
               }
-            }
+            </div>
           </div>
         }
       </section>
@@ -162,10 +172,31 @@ type Cell =
       padding-inline-start: var(--app-space-3);
     }
 
+    .grid-wrap {
+      container-type: inline-size;
+      min-inline-size: 0;
+    }
+
     .grid {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
       gap: var(--app-space-3);
+      min-inline-size: 0;
+    }
+
+    .cell {
+      display: grid;
+      min-inline-size: 0;
+    }
+
+    .cell[data-span='full'] {
+      grid-column: 1 / -1;
+    }
+
+    @container (inline-size >= 34rem) {
+      .cell[data-span='wide'] {
+        grid-column: span 2;
+      }
     }
 
     /* 作る前の部品の代わり: 部品の枠と同じ形と、おおよその高さ（作ったときに並びが大きく動かないように） */
@@ -342,33 +373,44 @@ export class DashboardView {
         }
       }
       const multiPeer = sectionPeers.size > 1;
+      const sectionSpan: DashboardSpan = section.span ?? 'normal';
       return {
         // 絞り込みでまとまりの番号が変わっても、同じまとまりの部品を作り直さない
         key: unique(`section\u0000${section.title}`),
         id: `dashboard-section-${s}`,
         title: section.title,
+        span: sectionSpan,
         collapsed: section.collapsed === true,
         connection: section.connection ?? null,
         busGates: section.busGates ?? [],
         multiPeer,
         cells: section.items.map((item): Cell => {
-          if (isPanel(item))
-            return { kind: 'panel', key: unique(`panel\u0000${item.panel}`), panel: item };
+          if (isPanel(item)) {
+            return {
+              kind: 'panel',
+              key: unique(`panel\u0000${item.panel}`),
+              span: item.span ?? sectionSpan,
+              panel: item,
+            };
+          }
           if ('missing' in item) {
             return {
               kind: 'problem',
               key: unique(`auto\u0000${item.missing}`),
+              span: sectionSpan,
               name: `auto: ${item.missing}`,
               problem: missingParticipantText(item.missing),
             };
           }
           const key = unique(`${item.peer}\u0000${item.name}\u0000${item.widget}`);
+          const span = item.span ?? sectionSpan;
           const info = this.variables.find(item);
           const problem: ItemProblem | null = checkItem(item, info);
           if (problem) {
             return {
               kind: 'problem',
               key,
+              span,
               name: item.label ?? `${item.peer} / ${item.name}`,
               problem: itemProblemText(problem, item.widget, info?.type ?? ''),
             };
@@ -379,6 +421,7 @@ export class DashboardView {
             key,
             name: label ?? item.name,
             widget: item.widget as WidgetKind,
+            span,
             component: WIDGETS[item.widget as WidgetKind],
             inputs: {
               ref: { peer: item.peer, name: item.name },

@@ -366,6 +366,7 @@ interface Notice {
             [groups]="workbenchData().groups"
             [density]="density()"
             [(filter)]="workbenchFilter"
+            [(showMonitoring)]="showMonitoring"
             [counts]="workbenchData().counts"
             [pins]="pins()"
             [changed]="changedKeys()"
@@ -738,6 +739,8 @@ export class VariablesPage {
   protected readonly density = signal<WorkbenchDensity>(readStoredDensity(this.window));
   /** ワークベンチの種別フィルターチップ。 */
   protected readonly workbenchFilter = signal<WorkbenchFilter>('all');
+  /** ワークベンチで監視変数（peer.* / j1939.* / can.* / lin.* / eth.*）を展開するか。 */
+  protected readonly showMonitoring = signal(false);
   /** ピン留めされた変数（`peer/name`、localStorage に保存）。 */
   protected readonly pins = signal<ReadonlySet<string>>(readStoredPins(this.window));
   /** 現在の実行で初期観測値から変化した変数（`peer/name`）。 */
@@ -876,6 +879,7 @@ export class VariablesPage {
       selectedEcu: this.selectedEcu(),
       query: this.query(),
       filter: this.workbenchFilter(),
+      showMonitoring: this.showMonitoring(),
       pins: this.pins(),
       changed: this.changedKeys(),
     }),
@@ -892,7 +896,11 @@ export class VariablesPage {
   );
   protected readonly isFiltered = computed(() => {
     if (this.query().trim() !== '' || this.selectedEcu() !== null) return true;
-    return this.viewMode() === 'workbench' && this.workbenchFilter() !== 'all';
+    return (
+      this.viewMode() === 'workbench' &&
+      (this.workbenchFilter() !== 'all' ||
+        (!this.showMonitoring() && this.workbenchData().counts.monitoring > 0))
+    );
   });
 
   constructor() {

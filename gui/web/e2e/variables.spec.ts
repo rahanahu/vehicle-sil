@@ -134,6 +134,15 @@ test('per-ECU selector pills and High-Density Workbench mode work across viewpor
   await page.getByTestId('density-M').click();
   await expect(workbench).toHaveAttribute('data-density', 'M');
 
+  // Monitoring variables toggle chip defaults collapsed and toggles aria-pressed cleanly
+  const monitoringToggle = page.getByTestId('workbench-toggle-monitoring');
+  await expect(monitoringToggle).toBeVisible();
+  await expect(monitoringToggle).toHaveAttribute('aria-pressed', 'false');
+  await monitoringToggle.click();
+  await expect(monitoringToggle).toHaveAttribute('aria-pressed', 'true');
+  await monitoringToggle.click();
+  await expect(monitoringToggle).toHaveAttribute('aria-pressed', 'false');
+
   // DI switch writes and updates state, DO LED reflects boolean output, AI/AO show units
   const enabledRow = page.locator('app-dense-variable-row[data-variable="Engine/engine.enabled"]');
   const enabledSwitch = enabledRow.getByTestId('dense-switch');
@@ -244,6 +253,9 @@ test.describe('in English', () => {
       // Workbench mode also has zero untranslated Japanese text in English
       await page.getByTestId('view-mode-workbench').click();
       await expect(page.getByTestId('dense-workbench-view')).toBeVisible();
+      await expect(page.getByTestId('workbench-toggle-monitoring')).toContainText(
+        'Monitoring variables',
+      );
       expect(await content.innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
     } finally {
       await stopRun(page, freshTarget).catch(() => undefined);

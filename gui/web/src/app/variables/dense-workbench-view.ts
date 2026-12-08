@@ -56,6 +56,17 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
           <span class="chip-count pw-mono">{{ countOf(chip.id) }}</span>
         </button>
       }
+      <button
+        type="button"
+        class="filter-chip monitoring-chip"
+        data-testid="workbench-toggle-monitoring"
+        [attr.aria-pressed]="showMonitoring()"
+        (click)="toggleMonitoring()"
+      >
+        <span class="toggle-mark" aria-hidden="true">{{ showMonitoring() ? '▾' : '▸' }}</span>
+        <span i18n="@@workbenchFilterMonitoring">監視変数</span>
+        <span class="chip-count pw-mono">{{ counts().monitoring }}</span>
+      </button>
     </div>
 
     @if (groups().length === 0) {
@@ -206,6 +217,15 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
       opacity: 0.85;
     }
 
+    .monitoring-chip {
+      margin-inline-start: auto;
+    }
+
+    .toggle-mark {
+      font-size: 0.7rem;
+      line-height: 1;
+    }
+
     .sections {
       display: grid;
       gap: var(--app-space-4);
@@ -295,6 +315,7 @@ export class DenseWorkbenchView {
   readonly groups = input.required<readonly DenseEcuGroup[]>();
   readonly density = input<WorkbenchDensity>('M');
   readonly filter = model<WorkbenchFilter>('all');
+  readonly showMonitoring = model<boolean>(false);
   readonly counts = input.required<WorkbenchFilterCounts>();
   readonly pins = input.required<ReadonlySet<string>>();
   readonly changed = input.required<ReadonlySet<string>>();
@@ -303,6 +324,10 @@ export class DenseWorkbenchView {
   readonly observed = output<DenseObservation>();
 
   protected readonly filterChips = FILTER_CHIPS;
+
+  protected toggleMonitoring(): void {
+    this.showMonitoring.update((shown) => !shown);
+  }
 
   protected countOf(id: WorkbenchFilter): number {
     return this.counts()[id];

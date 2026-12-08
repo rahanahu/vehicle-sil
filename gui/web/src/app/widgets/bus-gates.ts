@@ -41,6 +41,22 @@ import { CONNECTING_TEXT } from './control-labels';
 import { ReasonLine, blockText, writeText } from './labels';
 import { Visibility } from './visibility';
 
+export type BusKindBadge = 'CAN' | 'LIN' | 'ETH';
+
+export function busKindBadgeOf(kind: string | null | undefined): BusKindBadge | null {
+  switch (kind?.toLowerCase()) {
+    case 'can':
+      return 'CAN';
+    case 'lin':
+      return 'LIN';
+    case 'ethernet':
+    case 'eth':
+      return 'ETH';
+    default:
+      return null;
+  }
+}
+
 type BusGateStatusKind = 'ecu-disconnected' | BusGateMode;
 
 interface PendingWrite {
@@ -59,6 +75,7 @@ interface BusGateRowView {
   readonly key: string;
   readonly id: string;
   readonly gate: BusGateNetwork;
+  readonly busKind: BusKindBadge | null;
   readonly state: BusGateState;
   readonly statusKind: BusGateStatusKind;
   readonly statusMark: string;
@@ -239,6 +256,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
             data-testid="bus-gate-row"
             [attr.data-peer]="row.gate.peer"
             [attr.data-network]="row.gate.network"
+            [attr.data-bus-kind]="row.busKind ? row.busKind.toLowerCase() : null"
             [attr.data-mode]="row.state.mode"
             [attr.data-status]="row.statusKind"
             [attr.data-effective-tx]="row.effectiveTxData"
@@ -249,6 +267,15 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
               <div class="identity">
                 @if (showPeerBadge()) {
                   <span class="peer pw-mono" data-testid="bus-gate-peer">{{ row.gate.peer }}</span>
+                }
+                @if (row.busKind; as busKind) {
+                  <span
+                    class="kind-badge pw-mono"
+                    lang="en"
+                    data-testid="bus-gate-kind"
+                    [attr.data-kind]="busKind.toLowerCase()"
+                    >{{ busKind }}</span
+                  >
                 }
                 <code class="network pw-mono" lang="en" data-testid="bus-gate-network">{{
                   row.gate.network
@@ -440,6 +467,34 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
       color: var(--pw-text-muted);
       overflow-wrap: anywhere;
     }
+    .kind-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border: 1px solid var(--pw-border);
+      border-radius: 4px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      line-height: 1.4;
+      background: var(--pw-surface-muted);
+      color: var(--pw-text);
+      white-space: nowrap;
+    }
+    .kind-badge[data-kind='can'] {
+      border-color: var(--pw-accent, var(--mat-sys-primary));
+      color: var(--pw-accent, var(--mat-sys-primary));
+    }
+    .kind-badge[data-kind='lin'] {
+      border-color: var(--pw-warn-border, var(--mat-sys-tertiary));
+      background: var(--pw-warn-soft, var(--pw-surface-2));
+      color: var(--pw-warn-ink, var(--mat-sys-tertiary));
+    }
+    .kind-badge[data-kind='eth'] {
+      border-color: var(--pw-ok-border, var(--mat-sys-secondary));
+      background: var(--pw-ok-soft, var(--pw-surface-2));
+      color: var(--pw-ok-ink, var(--mat-sys-secondary));
+    }
     .network {
       font-size: 0.8125rem;
       overflow-wrap: anywhere;
@@ -575,6 +630,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
       .panel,
       .row,
       .peer,
+      .kind-badge,
       .badge,
       .eff,
       .modes {
@@ -603,10 +659,30 @@ export class BusGates {
   readonly gates = input.required<readonly BusGateNetwork[]>();
   readonly compact = input(false);
   readonly showPeer = input(false);
+  /** Optional explicit `<network> -> <kind>` map; defaults to active check's `networks[]`. */
+  readonly networkKinds = input<
+    ReadonlyMap<string, string> | Readonly<Record<string, string>> | null
+  >(null);
 
   protected readonly showPeerBadge = computed(
     () => this.showPeer() || new Set(this.gates().map((g) => g.peer)).size > 1,
   );
+
+  private readonly resolvedNetworkKinds = computed<ReadonlyMap<string, string>>(() => {
+    const provided = this.networkKinds();
+    if (provided instanceof Map) return provided;
+    const map = new Map<string, string>();
+    if (provided) {
+      for (const [name, kind] of Object.entries(provided)) {
+        if (kind) map.set(name, kind);
+      }
+      return map;
+    }
+    for (const net of this.variables.selectedCheck()?.networks ?? []) {
+      if (net.name && net.kind) map.set(net.name, net.kind);
+    }
+    return map;
+  });
 
   protected readonly modes = BUS_GATE_MODES;
 
@@ -640,10 +716,12 @@ export class BusGates {
     const varsStatus = this.variables.status();
     const session = this.server.session();
     const launcher = launcherAnswer(session?.launcherState ?? null, 'write');
+    const networkKinds = this.resolvedNetworkKinds();
 
     return this.gates().map((gate): BusGateRowView => {
       const key = rowKeyOf(gate.peer, gate.network);
       const id = this.idFor(key);
+      const busKind = busKindBadgeOf(networkKinds.get(gate.network));
       const ecuConnected = gate.hasEcuConnected
         ? readBoolValue(values, gate.peer, ECU_CONNECTED_VARIABLE)
         : true;
@@ -671,6 +749,7 @@ export class BusGates {
         key,
         id,
         gate,
+        busKind,
         state,
         statusKind: statusDisplay.kind,
         statusMark: statusDisplay.mark,

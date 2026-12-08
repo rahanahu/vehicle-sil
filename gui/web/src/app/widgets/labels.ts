@@ -247,7 +247,12 @@ export const monitoringTitle = (peer: string): string => $localize`${peer}:peer:
 export type PanelProblem =
   | { kind: 'not-defined'; name: string; failures: readonly { module: string; message: string }[] }
   | { kind: 'failed'; name: string; message: string }
-  | { kind: 'load-failed'; name: string; failures: readonly { module: string; message: string }[] };
+  | { kind: 'load-failed'; name: string; failures: readonly { module: string; message: string }[] }
+  | {
+      kind: 'reload-already-defined';
+      name: string;
+      failures: readonly { module: string; message: string }[];
+    };
 
 /** 持ち込みのパネルを置けない理由の文（直し方を含む。モジュールの誤りの文は英語のまま）。 */
 export function panelProblemText(problem: PanelProblem): string {
@@ -255,6 +260,10 @@ export function panelProblemText(problem: PanelProblem): string {
   if (problem.kind === 'failed') {
     const message = problem.message;
     return $localize`パネル <${name}:name:> を作れませんでした: ${message}:message:`;
+  }
+  if (problem.kind === 'reload-already-defined') {
+    const failures = problem.failures.map((f) => `${f.module}: ${f.message}`).join('; ');
+    return $localize`:@@panelReloadAlreadyDefined:パネル <${name}:name:> を再読み込みできませんでした（同じ custom element がすでに登録されています）。ホットリロードに対応するには、customElements.define の代わりに @vehicle-sil/gui-client/panel の definePanel を使用してください: ${failures}:failures:`;
   }
   if (problem.kind === 'load-failed') {
     const failures = problem.failures.map((f) => `${f.module}: ${f.message}`).join('; ');

@@ -148,11 +148,19 @@ export function participantNames(model: DesignerModel): Set<string> {
 
 // --- 見る ---------------------------------------------------------------------------------------------
 
+export interface NetworkCodecView {
+  file: string;
+  dbcMode: string;
+  line: number | null;
+}
+
 export interface NetworkView {
   name: string;
   kind: string;
   /** 照合が言う、このネットワークにいる participant。 */
   participants: string[];
+  /** 構成ファイルで宣言された Codec ファイル（なければ空）。 */
+  codecs: NetworkCodecView[];
 }
 
 /** 写像の 1 行（照合の `network_map[]`）。 */
@@ -164,6 +172,16 @@ export interface MapLine {
   line: number | null;
 }
 
+/** J1939 チャネルのノード申告。 */
+export interface J1939NodeView {
+  address: number;
+  j1939Name: string | null;
+  arbitraryAddressCapable: boolean;
+}
+
+/** LIN チャネルの役割。 */
+export type LinRole = 'master' | 'slave';
+
 /** 実行ファイルのネットワークの名前ごとの口（同じ名前の `can()` と `j1939()` は 1 つにまとめる）。 */
 export interface ChannelView {
   /** 実行ファイルの名前。 */
@@ -172,6 +190,14 @@ export interface ChannelView {
   uses: string[];
   /** ECU が報告した MAC（なければ null: 報告なし）。 */
   mac: string | null;
+  /** J1939 ノードの申告（アドレス、NAME、AAC）。 */
+  j1939Nodes: J1939NodeView[];
+  /** LIN ロール（`lin_master` / `lin_slave` または `role` 由来。LIN 以外は空）。 */
+  linRoles: LinRole[];
+  /** 申告されたコントローラー名（重複なし。なければ空）。 */
+  controllers: string[];
+  /** 申告された最小スロット長（ナノ秒。なければ null）。 */
+  minSlotNs: number | null;
   /** つながっているシミュレーションのネットワーク（写像の行がなければ、実行ファイルの名前のまま）。 */
   network: string;
   /** 写像の行（なければ null）。 */
@@ -210,7 +236,21 @@ export interface DesignerView {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const asText = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+const asNonEmptyText = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
+const asInt = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isInteger(value) ? value : null;
 const asList = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
+function parseLinRole(use: string | null, role: string | null): LinRole | null {
+  const normalizedRole = role?.toLowerCase() ?? '';
+  if (normalizedRole === 'master' || use === 'lin_master') return 'master';
+  if (normalizedRole === 'slave' || use === 'lin_slave') return 'slave';
+  return null;
+}
 
 /** 文の木の中の `variants.<名前>` の行の範囲。 */
 function variantRanges(model: DesignerModel): { name: string; from: number; to: number }[] {
@@ -251,7 +291,26 @@ export function view(model: DesignerModel, check: CheckResult): DesignerView {
   const inCommon = commonNames(model);
   const networks = check.networks
     .filter((n) => n.name !== null)
-    .map((n) => ({ name: n.name as string, kind: n.kind ?? '', participants: n.participants }));
+    .map((n): NetworkView => {
+      const codecs: NetworkCodecView[] = asList(n.raw?.['codecs']).flatMap((entry) => {
+        if (!isRecord(entry)) return [];
+        const file = asText(entry['file']);
+        if (file === null || file.length === 0) return [];
+        return [
+          {
+            file,
+            dbcMode: asText(entry['dbc_mode']) ?? 'auto',
+            line: asInt(entry['line']),
+          },
+        ];
+      });
+      return {
+        name: n.name as string,
+        kind: n.kind ?? '',
+        participants: n.participants,
+        codecs,
+      };
+    });
   const participants = check.participants
     .filter((p) => p.name !== null)
     .map((p): ParticipantView => {
@@ -267,17 +326,65 @@ export function view(model: DesignerModel, check: CheckResult): DesignerView {
         const line = typeof entry['line'] === 'number' ? entry['line'] : null;
         return from !== null && mapped !== null ? [{ name: mapped, from, line }] : [];
       });
-      const byName = new Map<string, { kinds: string[]; uses: string[]; mac: string | null }>();
+      const byName = new Map<
+        string,
+        {
+          kinds: string[];
+          uses: string[];
+          mac: string | null;
+          j1939Nodes: J1939NodeView[];
+          linRoles: LinRole[];
+          controllers: string[];
+          minSlotNs: number | null;
+        }
+      >();
       for (const entry of reportedNetworks ?? []) {
         if (!isRecord(entry)) continue;
         const from = asText(entry['name']);
         if (from === null) continue;
-        const channel = byName.get(from) ?? { kinds: [], uses: [], mac: null };
+        const channel = byName.get(from) ?? {
+          kinds: [],
+          uses: [],
+          mac: null,
+          j1939Nodes: [],
+          linRoles: [],
+          controllers: [],
+          minSlotNs: null,
+        };
         const kind = asText(entry['kind']);
         const use = asText(entry['use']);
-        if (kind !== null) channel.kinds.push(kind);
-        if (use !== null) channel.uses.push(use);
-        channel.mac ??= asText(entry['mac']);
+        if (kind !== null && !channel.kinds.includes(kind)) channel.kinds.push(kind);
+        if (use !== null && !channel.uses.includes(use)) channel.uses.push(use);
+        if (kind === 'ethernet') {
+          channel.mac ??= asNonEmptyText(entry['mac']);
+        }
+        const linRole = parseLinRole(use, asText(entry['role']));
+        if (linRole !== null && !channel.linRoles.includes(linRole)) {
+          channel.linRoles.push(linRole);
+        }
+        const controller = asText(entry['controller']);
+        if (
+          controller !== null &&
+          controller.length > 0 &&
+          !channel.controllers.includes(controller)
+        ) {
+          channel.controllers.push(controller);
+        }
+        const minSlotNs = asInt(entry['min_slot_ns']);
+        if (minSlotNs !== null && minSlotNs > 0) {
+          channel.minSlotNs =
+            channel.minSlotNs === null ? minSlotNs : Math.min(channel.minSlotNs, minSlotNs);
+        }
+        for (const rawNode of asList(entry['nodes'])) {
+          if (!isRecord(rawNode)) continue;
+          const address = asInt(rawNode['address']);
+          if (address === null || address < 0 || address > 255) continue;
+          channel.j1939Nodes.push({
+            address,
+            j1939Name: asNonEmptyText(rawNode['j1939_name']) ?? asNonEmptyText(rawNode['name']),
+            arbitraryAddressCapable: rawNode['arbitrary_address_capable'] === true,
+          });
+        }
         byName.set(from, channel);
       }
       const channels = [...byName].map(([from, c]): ChannelView => {
