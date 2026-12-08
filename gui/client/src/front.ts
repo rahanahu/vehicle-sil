@@ -11,12 +11,14 @@ import {
   Front,
   FrontClock,
   FrontControls,
+  FrontQueuedOperation,
   FrontResult,
   FrontScenario,
   FrontStartOptions,
   FrontStatus,
   Intent,
   Reason,
+  RunState,
   StagedParameterInput,
   SweepCase,
   SweepCaseResult,
@@ -743,17 +745,21 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       }
     });
 
+  const isActiveRunState = (run: RunState): boolean =>
+    run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
+
   const startWithStagedParameters = async (
     intent: Intent = {},
     startOptions?: FrontStartOptions,
-  ): Promise<void> => {
-    const stagedSnapshot = [...stagedEntries.values()];
-    if (stagedSnapshot.length === 0) {
-      return actions.start(intent, startOptions);
-    }
+  ): Promise<FrontQueuedOperation | null> => {
     const signal = startOptions?.signal;
     if (signal?.aborted) {
       throw new ActionError('aborted', 'the start was aborted before it was sent', 'refused');
+    }
+    const stagedSnapshot = [...stagedEntries.values()];
+    if (stagedSnapshot.length === 0) {
+      await actions.start(intent, startOptions);
+      return null;
     }
     const targetFile = startOptions?.file ?? initialFile();
     if (targetFile !== null) {
@@ -825,8 +831,9 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       if (keepPaused) {
         if (!holding) {
           await queued.applied(waitOpts);
+          return null;
         }
-        return;
+        return queued;
       }
 
       const appliedPromise = queued.applied(waitOpts);
@@ -834,8 +841,16 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       const target = startedAck ?? low.session.currentTarget();
       await withAbortSignal(actions.resume(target), signal);
       await appliedPromise;
+      return null;
     } catch (error: unknown) {
       const err = actionError(error);
+      if (isActiveRunState(status.get().run)) {
+        if (err.code === 'aborted' || signal?.aborted) {
+          void actions.stop().catch(() => undefined);
+        } else {
+          await actions.stop().catch(() => undefined);
+        }
+      }
       if (err.code !== 'aborted') actions.record(err);
       throw err;
     }
@@ -1024,7 +1039,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 mergedIntent.start_paused === undefined
                   ? { ...mergedIntent, start_paused: true }
                   : mergedIntent;
-              await front.run.start(startIntent, {
+              const pendingStagedOp = await startWithStagedParameters(startIntent, {
                 ...(caseFile !== undefined ? { file: caseFile } : {}),
                 ...waitOpts,
                 onStarted: (ack) => {
@@ -1033,8 +1048,17 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 },
               });
               startedThisCase = true;
+              const stagedAppliedPromise = pendingStagedOp
+                ? pendingStagedOp.applied(waitOpts)
+                : null;
+              stagedAppliedPromise?.catch(() => undefined);
               await front.run.ready(waitOpts);
-              await withAbortSignal(front.time.runUntil(item.runUntilMs), signal);
+              const runUntilPromise = withAbortSignal(front.time.runUntil(item.runUntilMs), signal);
+              if (stagedAppliedPromise) {
+                await Promise.all([runUntilPromise, stagedAppliedPromise]);
+              } else {
+                await runUntilPromise;
+              }
               values = readCollected();
               if (item.measure) {
                 output = await withAbortSignal(
@@ -1045,7 +1069,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               await withAbortSignal(front.run.stop(), signal);
               runResult = await front.run.done(waitOpts);
             } else {
-              await front.run.start(mergedIntent, {
+              const pendingStagedOp = await startWithStagedParameters(mergedIntent, {
                 ...(caseFile !== undefined ? { file: caseFile } : {}),
                 ...waitOpts,
                 onStarted: (ack) => {
@@ -1054,7 +1078,19 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 },
               });
               startedThisCase = true;
-              runResult = await front.run.done(waitOpts);
+              const stagedAppliedPromise = pendingStagedOp
+                ? pendingStagedOp.applied(waitOpts)
+                : null;
+              stagedAppliedPromise?.catch(() => undefined);
+              if (stagedAppliedPromise) {
+                const [doneResult] = await Promise.all([
+                  front.run.done(waitOpts),
+                  stagedAppliedPromise,
+                ]);
+                runResult = doneResult;
+              } else {
+                runResult = await front.run.done(waitOpts);
+              }
               values = readCollected();
               if (item.measure) {
                 output = await withAbortSignal(
@@ -1082,27 +1118,25 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               ? new ActionError('aborted', 'the sweep was aborted', 'unknown')
               : actionError(error);
             if (startedThisCase) {
-              const runState = status.get().run;
-              if (
-                runState === 'starting' ||
-                runState === 'waiting' ||
-                runState === 'running' ||
-                runState === 'paused'
-              ) {
+              if (isActiveRunState(status.get().run)) {
                 if (signal?.aborted) {
                   void actions.stop().catch(() => undefined);
                 } else {
                   await actions.stop().catch(() => undefined);
-                  if (sweepOptions?.continueOnError) {
-                    await front.run
-                      .done({
-                        ...(sweepOptions?.timeoutMs !== undefined
-                          ? { timeoutMs: sweepOptions.timeoutMs }
-                          : {}),
-                      })
-                      .catch(() => undefined);
-                  }
                 }
+              }
+              if (
+                !signal?.aborted &&
+                sweepOptions?.continueOnError &&
+                (isActiveRunState(status.get().run) || status.get().run === 'stopping')
+              ) {
+                await front.run
+                  .done({
+                    ...(sweepOptions?.timeoutMs !== undefined
+                      ? { timeoutMs: sweepOptions.timeoutMs }
+                      : {}),
+                  })
+                  .catch(() => undefined);
               }
             }
             if (signal?.aborted || !sweepOptions?.continueOnError) {
@@ -1417,7 +1451,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     describeAgain: (describeOptions) => actions.describeAgain(describeOptions),
     saveConfig: (saveOptions) => actions.saveConfig(saveOptions),
     run: {
-      start: (intent, startOptions) => startWithStagedParameters(intent, startOptions),
+      start: (intent, startOptions) =>
+        startWithStagedParameters(intent, startOptions).then(() => undefined),
       ready: (waitOptions) =>
         waitUntil(
           status,

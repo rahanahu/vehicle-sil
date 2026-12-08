@@ -215,6 +215,29 @@ const def: DefinePanelResult = definePanel<GaugeOptions>('example-gauge-panel', 
 void [def, createPanelVariableHandle, mountPanel, null as unknown as DashboardPanelProps<GaugeOptions>];
 `;
 
+const STANDALONE_PANEL_DTS_EXAMPLE = `
+import type { Front, VariableView, WriteResult } from '@vehicle-sil/gui-client';
+import type {
+  PanelContext,
+  PanelFront,
+  PanelFrontVariable,
+  PanelVariableHandle,
+  PanelVariableView,
+  PanelWriteResult,
+} from './standalone-panel.js';
+declare const realFront: Front;
+const panelFront: PanelFront = realFront;
+const panelVar: PanelFrontVariable = realFront.variable('Engine.rpm');
+const panelView: PanelVariableView = panelVar.get();
+const realView: VariableView = realFront.variable('Engine.rpm').get();
+const panelViewFromReal: PanelVariableView = realView;
+declare const realWriteResult: WriteResult;
+const panelWriteResult: PanelWriteResult = realWriteResult;
+declare const ctx: PanelContext;
+const handle: PanelVariableHandle | null = ctx.variable(0);
+void [panelFront, panelVar, panelView, panelViewFromReal, panelWriteResult, handle];
+`;
+
 const EMPTY_MODULE =
   '// Runtime no-op module for type-only framework adapter entry points (./react, ./vue, ./svelte).\nexport {};\n';
 
@@ -526,6 +549,7 @@ function fmtSec(ms) {
 async function check(packageDir, checkDir, tsc) {
   rmSync(checkDir, { recursive: true, force: true });
   cpSync(packageDir, join(checkDir, 'node_modules', ...NAME.split('/')), { recursive: true });
+  cpSync(join(packageDir, 'dist', 'panel.d.ts'), join(checkDir, 'standalone-panel.d.ts'));
   writeFileSync(join(checkDir, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
   const examples = readmeExamples();
   const others = [
@@ -534,6 +558,10 @@ async function check(packageDir, checkDir, tsc) {
     { what: 'gui/client/pack.mjs (FRONT_TYPES_EXAMPLE)', code: FRONT_TYPES_EXAMPLE },
     { what: 'gui/client/pack.mjs (VITE_EXAMPLE)', code: VITE_EXAMPLE },
     { what: 'gui/client/pack.mjs (PANEL_EXAMPLE)', code: PANEL_EXAMPLE },
+    {
+      what: 'gui/client/pack.mjs (STANDALONE_PANEL_DTS_EXAMPLE)',
+      code: STANDALONE_PANEL_DTS_EXAMPLE,
+    },
     ...elementsReadme().map((code) => ({
       what: 'gui/client/README.md, "## Parts (custom elements)" ```ts block',
       code,

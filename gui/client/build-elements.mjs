@@ -94,7 +94,6 @@ export interface PanelVariableView {
 }
 
 export interface PanelFrontVariable {
-  readonly ref: PanelVariableRef;
   get(): PanelVariableView;
   subscribe(
     listener: (value: PanelVariableView) => void,

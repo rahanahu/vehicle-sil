@@ -156,8 +156,8 @@ interface PanelRegistryEntry {
 }
 
 interface GlobalPanelRegistry {
-  entries: Map<string, PanelRegistryEntry>;
-  ctorTags: WeakMap<object, string>;
+  entriesByRegistry: WeakMap<object, Map<string, PanelRegistryEntry>>;
+  ctorTagsByRegistry: WeakMap<object, WeakMap<object, string>>;
   nextImplId: number;
 }
 
@@ -171,12 +171,36 @@ function getGlobalPanelRegistry(): GlobalPanelRegistry {
   const g = globalThis as GlobalWithPanelSupport;
   if (!g[PANEL_REGISTRY_KEY]) {
     g[PANEL_REGISTRY_KEY] = {
-      entries: new Map(),
-      ctorTags: new WeakMap(),
+      entriesByRegistry: new WeakMap(),
+      ctorTagsByRegistry: new WeakMap(),
       nextImplId: 1,
     };
   }
   return g[PANEL_REGISTRY_KEY];
+}
+
+function getRegistryEntries(
+  globalReg: GlobalPanelRegistry,
+  registry: object,
+): Map<string, PanelRegistryEntry> {
+  let map = globalReg.entriesByRegistry.get(registry);
+  if (!map) {
+    map = new Map();
+    globalReg.entriesByRegistry.set(registry, map);
+  }
+  return map;
+}
+
+function getRegistryCtorTags(
+  globalReg: GlobalPanelRegistry,
+  registry: object,
+): WeakMap<object, string> {
+  let map = globalReg.ctorTagsByRegistry.get(registry);
+  if (!map) {
+    map = new WeakMap();
+    globalReg.ctorTagsByRegistry.set(registry, map);
+  }
+  return map;
 }
 
 function normalizeRef(ref: VariableRef | string): VariableRef {
@@ -247,9 +271,7 @@ export function createPanelVariableHandle(
   const resolveProblem = (view: VariableView): Reason | null => {
     if (!sameReason(view.problem, lastSeenViewProblem)) {
       lastSeenViewProblem = view.problem;
-      if (view.problem !== null) {
-        localWriteProblem = undefined;
-      }
+      localWriteProblem = undefined;
     }
     if (localWriteProblem !== undefined) return localWriteProblem;
     return view.problem;
@@ -312,8 +334,9 @@ export function createPanelVariableHandle(
     try {
       const result = await variable.write(value, options);
       const prev = get().lastWriteProblem;
-      localWriteProblem = null;
-      lastSeenViewProblem = variable.get().problem;
+      const currentViewProblem = variable.get().problem;
+      lastSeenViewProblem = currentViewProblem;
+      localWriteProblem = currentViewProblem === null ? undefined : null;
       if (prev !== null) emitLocal();
       return result;
     } catch (error) {
@@ -490,19 +513,25 @@ export function mountPanel<Options extends Record<string, unknown> = Record<stri
       styleEl.textContent = styles;
       host.prepend(styleEl);
     }
-    const ctx = buildContext(nextProps);
-    const res = mountFn(ctx);
-    if (typeof res === 'function') {
-      onCleanup(res);
-      mountedHooks = null;
-    } else if (res && typeof res === 'object') {
-      mountedHooks = res;
-      if (typeof res.dispose === 'function') {
-        const disposeHook = res.dispose;
-        onCleanup(() => disposeHook());
+    try {
+      const ctx = buildContext(nextProps);
+      const res = mountFn(ctx);
+      if (typeof res === 'function') {
+        onCleanup(res);
+        mountedHooks = null;
+      } else if (res && typeof res === 'object') {
+        mountedHooks = res;
+        if (typeof res.dispose === 'function') {
+          const disposeHook = res.dispose;
+          onCleanup(() => disposeHook());
+        }
+      } else {
+        mountedHooks = null;
       }
-    } else {
+    } catch (error) {
       mountedHooks = null;
+      runCleanups();
+      throw error;
     }
   };
 
@@ -537,14 +566,15 @@ function registerInternalImplClass(
   globalReg: GlobalPanelRegistry,
   ctor: PanelElementConstructor<Record<string, unknown>>,
 ): string {
-  const cached = globalReg.ctorTags.get(ctor);
+  const ctorTags = getRegistryCtorTags(globalReg, registry);
+  const cached = ctorTags.get(ctor);
   if (cached && registry.get(cached)) return cached;
   let internalTag = `vsil-panel-impl-${globalReg.nextImplId++}`;
   while (registry.get(internalTag)) {
     internalTag = `vsil-panel-impl-${globalReg.nextImplId++}`;
   }
   registry.define(internalTag, ctor);
-  globalReg.ctorTags.set(ctor, internalTag);
+  ctorTags.set(ctor, internalTag);
   return internalTag;
 }
 
@@ -575,13 +605,14 @@ export function definePanel<Options extends Record<string, unknown> = Record<str
   }
 
   const globalReg = getGlobalPanelRegistry();
+  const entries = getRegistryEntries(globalReg, registry);
   const normalizedImpl = impl as PanelImplementation<Record<string, unknown>>;
-  const implTag = isElementClass(normalizedImpl, BaseHTMLElement)
-    ? registerInternalImplClass(registry, globalReg, normalizedImpl)
-    : null;
 
-  const existingEntry = globalReg.entries.get(tag);
+  const existingEntry = entries.get(tag);
   if (existingEntry) {
+    const implTag = isElementClass(normalizedImpl, BaseHTMLElement)
+      ? registerInternalImplClass(registry, globalReg, normalizedImpl)
+      : null;
     existingEntry.impl = normalizedImpl;
     existingEntry.implTag = implTag;
     for (const instance of [...existingEntry.instances]) {
@@ -590,16 +621,19 @@ export function definePanel<Options extends Record<string, unknown> = Record<str
     return { tag, hotReloaded: true, external: false };
   }
 
+  if (registry.get(tag)) {
+    return { tag, hotReloaded: false, external: true };
+  }
+
+  const implTag = isElementClass(normalizedImpl, BaseHTMLElement)
+    ? registerInternalImplClass(registry, globalReg, normalizedImpl)
+    : null;
+
   const entry: PanelRegistryEntry = {
     impl: normalizedImpl,
     implTag,
     instances: new Set(),
   };
-  globalReg.entries.set(tag, entry);
-
-  if (registry.get(tag)) {
-    return { tag, hotReloaded: true, external: true };
-  }
 
   class VsilDefinedPanel extends BaseHTMLElement implements PanelShellInstance {
     private _client: GuiClient | undefined;
@@ -609,6 +643,20 @@ export function definePanel<Options extends Record<string, unknown> = Record<str
     private _connected = false;
     private _mounted: PanelMountHandle<Record<string, unknown>> | null = null;
     private _innerEl: HTMLElement | null = null;
+
+    constructor() {
+      super();
+      this.upgradeProps('client', 'front', 'options', 'variables');
+    }
+
+    private upgradeProps(...names: ('client' | 'front' | 'options' | 'variables')[]): void {
+      for (const name of names) {
+        if (!Object.hasOwn(this, name)) continue;
+        const value: unknown = Reflect.get(this, name);
+        Reflect.deleteProperty(this, name);
+        Reflect.set(this, name, value);
+      }
+    }
 
     get client(): GuiClient | undefined {
       return this._client;
@@ -714,6 +762,12 @@ export function definePanel<Options extends Record<string, unknown> = Record<str
     }
   }
 
-  registry.define(tag, VsilDefinedPanel);
+  entries.set(tag, entry);
+  try {
+    registry.define(tag, VsilDefinedPanel);
+  } catch (error) {
+    entries.delete(tag);
+    throw error;
+  }
   return { tag, hotReloaded: false, external: false };
 }

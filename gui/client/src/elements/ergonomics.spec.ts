@@ -490,4 +490,42 @@ describe('definePanel in real Chromium CustomElementRegistry', () => {
     el.remove();
     expect(lifecycle).toEqual(['v1:connect', 'v1:disconnect', 'v2:connect', 'v2:disconnect']);
   });
+
+  it('upgrades pre-existing properties set before definePanel() registers the tag in Chromium (B-4c / B7)', () => {
+    const front = fakeFront();
+    const tag = 'vsil-test-preupgrade-panel';
+
+    // Create and populate the element BEFORE definePanel() defines the custom element.
+    const el = document.createElement(tag) as HTMLElement & Partial<DashboardPanelProps>;
+    el.client = {} as DashboardPanelProps['client'];
+    el.front = front;
+    el.options = { title: 'BeforeDefine' };
+    el.variables = [{ peer: 'Engine', name: 'e.rpm' }];
+    document.body.append(el);
+
+    const seenTitles: unknown[] = [];
+    let seenVarsLen = -1;
+    let seenHasFront = false;
+
+    definePanel<{ title?: string }>(tag, (ctx) => {
+      seenTitles.push(ctx.options.title);
+      seenVarsLen = ctx.variables.length;
+      seenHasFront = ctx.front === front;
+      return {
+        update(next) {
+          seenTitles.push(next.options.title);
+        },
+      };
+    });
+
+    expect(seenHasFront).toBe(true);
+    expect(seenVarsLen).toBe(1);
+    expect(seenTitles).toEqual(['BeforeDefine']);
+
+    // Subsequent property writes invoke setters rather than being shadowed.
+    el.options = { title: 'AfterDefine' };
+    expect(seenTitles).toEqual(['BeforeDefine', 'AfterDefine']);
+
+    el.remove();
+  });
 });
