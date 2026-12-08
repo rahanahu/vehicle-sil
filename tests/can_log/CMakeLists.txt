@@ -18,6 +18,7 @@ target_compile_definitions(vehicle_sil_can_log_tests PRIVATE
 if("${VEHICLE_SIL_SANITIZERS}" STREQUAL "")
   vehicle_sil_find_python(_can_log_python ctypes)
   if(_can_log_python)
+    _vehicle_sil_scaled_ctest_timeout(_can_log_py_timeout 60)
     set(_can_log_py_env
         "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
         "VEHICLE_SIL_CAN_LOG_LIB=$<TARGET_FILE:vehicle_sil_can_log_c>")
@@ -28,37 +29,37 @@ if("${VEHICLE_SIL_SANITIZERS}" STREQUAL "")
              COMMAND "${_can_log_python}" -S -m unittest -v test_can_log_unit
              WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/control_server")
     set_tests_properties(can_log.python_unit PROPERTIES
-      LABELS "unit;can_log;python" TIMEOUT 60
+      LABELS "unit;can_log;python" TIMEOUT ${_can_log_py_timeout}
       ENVIRONMENT "${_can_log_py_env}")
     add_test(NAME can_log.timeline_python_unit
              COMMAND "${_can_log_python}" -S -m unittest -v test_timeline_canlog_unit
              WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/can_log")
     set_tests_properties(can_log.timeline_python_unit PROPERTIES
-      LABELS "unit;can_log;python" TIMEOUT 60
+      LABELS "unit;can_log;python" TIMEOUT ${_can_log_py_timeout}
       ENVIRONMENT "${_can_log_py_env}")
     add_test(NAME can_log.export_python_unit
              COMMAND "${_can_log_python}" -S -m unittest -v test_can_export_unit
              WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/can_log")
     set_tests_properties(can_log.export_python_unit PROPERTIES
-      LABELS "unit;can_log;python" TIMEOUT 60
+      LABELS "unit;can_log;python" TIMEOUT ${_can_log_py_timeout}
       ENVIRONMENT "${_can_log_py_env}")
     add_test(NAME can_log.dbc_convert_python_unit
              COMMAND "${_can_log_python}" -S -m unittest -v test_dbc_convert_unit
              WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/can_log")
     set_tests_properties(can_log.dbc_convert_python_unit PROPERTIES
-      LABELS "unit;can_log;python" TIMEOUT 60
+      LABELS "unit;can_log;python" TIMEOUT ${_can_log_py_timeout}
       ENVIRONMENT "${_can_log_py_env}")
     add_test(NAME can_log.codec_python_unit
              COMMAND "${_can_log_python}" -S -m unittest -v test_can_codec_unit
              WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/can_log")
     set_tests_properties(can_log.codec_python_unit PROPERTIES
-      LABELS "unit;can_log;python" TIMEOUT 60
+      LABELS "unit;can_log;python" TIMEOUT ${_can_log_py_timeout}
       ENVIRONMENT "${_can_log_py_env}")
     add_test(NAME can_log.cli_j1939_codec_python_unit
              COMMAND "${_can_log_python}" -S -m unittest -v test_cli_j1939_codec_unit
              WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/can_log")
     set_tests_properties(can_log.cli_j1939_codec_python_unit PROPERTIES
-      LABELS "unit;can_log;python" TIMEOUT 60
+      LABELS "unit;can_log;python" TIMEOUT ${_can_log_py_timeout}
       ENVIRONMENT "${_can_log_py_env}")
   endif()
 endif()
