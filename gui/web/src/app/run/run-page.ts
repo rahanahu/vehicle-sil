@@ -44,9 +44,10 @@ import { parseFiniteNonNegativeMs } from '../can/can-replay';
 import { shortPath } from '../core/format/short-path';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { CanMonitor } from '../core/session/can-monitor';
-import { withoutScenarioFields } from '../core/session/run-commands';
+import { RunCommands, extractTimeLock, withoutScenarioFields } from '../core/session/run-commands';
 import { ServerInfo } from '../core/session/server-info';
 import { SimulationTime } from '../core/session/simulation-time';
+import { isCanMonitorStartBlock } from '../widgets/control-labels';
 import { CheckPanel } from './check-panel';
 import { FindingsList } from '../widgets/findings-list';
 import { cutShort, failureLine, resultTone } from './labels';
@@ -199,6 +200,7 @@ export class RunPage {
   private readonly destroyRef = inject(DestroyRef);
   protected readonly auth = inject(AuthToken);
   protected readonly run = inject(RunSession);
+  protected readonly runCommands = inject(RunCommands);
   private readonly canMonitor = inject(CanMonitor);
   private readonly info = inject(ServerInfo);
   /** 時刻（仮想時間、一時停止、速さ）と、その操作。 */
@@ -814,6 +816,18 @@ export class RunPage {
     });
   });
 
+  /** True when Start is blocked by an active standalone external CAN monitor and 1-click disconnect & start is ready. */
+  protected readonly canDisconnectMonitorAndStart = computed(
+    () =>
+      !this.running() &&
+      isCanMonitorStartBlock(this.run.controls().start.reason) &&
+      this.selected() !== null &&
+      this.blockedBy().length === 0,
+  );
+  protected readonly disconnectingAndStarting = this.runCommands.disconnectingAndStarting;
+  protected readonly disconnectStartError = this.runCommands.disconnectStartError;
+  protected readonly disconnectStartErrorEnglish = this.runCommands.disconnectStartErrorEnglish;
+
   protected readonly connectionText = computed(() =>
     connectionBannerText({
       incompatible: this.run.incompatible(),
@@ -1051,8 +1065,12 @@ export class RunPage {
     });
     effect(() => {
       const file = this.selected();
-      if (this.running()) return;
+      if (this.running()) {
+        this.runCommands.setOnRunPage(true);
+        return;
+      }
       const blocked = this.blockedBy();
+      const check = this.selectedCheck();
       this.run.setLaunchDraft({
         file,
         intent: this.intent(),
@@ -1060,6 +1078,8 @@ export class RunPage {
         blockedReason: blocked[0] ?? null,
         otherSelection: this.otherSelection(),
         onRunPage: true,
+        timeLock: extractTimeLock(check),
+        check,
       });
     });
     this.destroyRef.onDestroy(() => {
@@ -1126,6 +1146,16 @@ export class RunPage {
       preserveScenario: true,
       preserveIntentSpeed: true,
     });
+  }
+
+  /** Disconnects the active external CAN monitor and starts the selected simulation in one click. */
+  protected disconnectMonitorAndStart(): void {
+    if (!this.canDisconnectMonitorAndStart() || this.disconnectingAndStarting()) return;
+    const file = this.selected();
+    if (file === null) return;
+    this.clearInitialTimelineCursor();
+    this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
+    void this.runCommands.disconnectMonitorAndStart(this.intent(), file);
   }
 
   /** 失敗後の追加記録を付けて同じセッションを再実行する。 */

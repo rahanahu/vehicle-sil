@@ -6,13 +6,11 @@ import {
   LOCALE_ID,
   afterRenderEffect,
   computed,
-  effect,
   inject,
   input,
   output,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { MatDialog, MatDialogRef } from '@angular/material/dialog';
 import {
   FrontControls,
   FrontStatus,
@@ -24,10 +22,8 @@ import {
   severityRank,
 } from '@vehicle-sil/gui-client';
 import { MeasurePipe } from '../core/format/measure-pipe';
-import { settledAfter } from '../core/streams/stream-signals';
 import { reasonText } from '../widgets/control-labels';
-import { ForceStopDialog } from './force-stop-dialog';
-import { LATE_ANNOUNCEMENT, latenessText, phaseLabel } from './labels';
+import { LATE_ANNOUNCEMENT, latenessText, phaseLabel, sanitizeCliWording } from './labels';
 import { ACTION_GUARD, ACTION_GUARD_MS, outcomeToneOf, stopRequestsOf } from './run-outcome';
 import { StopAction } from './run-session';
 
@@ -35,8 +31,9 @@ export { ACTION_GUARD, ACTION_GUARD_MS };
 
 /**
  * Sticky Phase & Summary metadata strip on `/`.
- * Execution buttons, speed preset controls, virtual time, and the primary outcome pill
- * live in the Tier 2 `app-control-bar` header so there is only one authoritative control set.
+ * Execution buttons (Start, Stop, Force stop), speed preset controls, virtual time,
+ * and the primary outcome pill live in the Tier 2 `app-control-bar` header so there is
+ * only one authoritative control set across all routes.
  */
 @Component({
   selector: 'app-run-status',
@@ -46,23 +43,20 @@ export { ACTION_GUARD, ACTION_GUARD_MS };
 })
 export class RunStatus {
   private readonly list = new Intl.ListFormat(inject(LOCALE_ID), { type: 'conjunction' });
-  private readonly dialog = inject(MatDialog);
   private readonly document = inject(DOCUMENT);
   private readonly hostElement = inject<ElementRef<HTMLElement>>(ElementRef);
-  private readonly guardMs = inject(ACTION_GUARD);
-  private forceDialog: MatDialogRef<ForceStopDialog, boolean> | null = null;
 
   readonly session = input.required<SessionView | null>();
   readonly currentTarget = input<() => RunTarget | null>(() => null);
   /** 実行の状態と結果（正面の口の `status`）。色、結果の文、異常終了かは、ここから決める。 */
   readonly status = input.required<FrontStatus>();
-  /** 開始、停止、待たずに止めるを押せるか、押せない理由（正面の口の `controls`）。 */
+  /** 開始、停止、強制停止を押せるか、押せない理由（正面の口の `controls`）。 */
   readonly controls = input.required<FrontControls>();
   /** サーバーと揃っている（つながっていて、再送を受け終えた）。揃っていないときの、帯の一言に使う。 */
   readonly ready = input.required<boolean>();
   /** 開始を送って、応答を待っている。 */
   readonly starting = input(false);
-  /** 停止を送って、応答を待っている。 */
+  /** 停止を送って、応答を待っている（どちらの停止か）。 */
   readonly stopping = input<StopAction | null>(null);
   /** 開始の応答を待っている間に、止めるよう頼んだ。 */
   readonly stopWhileStarting = input(false);
@@ -70,12 +64,8 @@ export class RunStatus {
   /** 始められない理由（なければ空）。 */
   readonly blockedBy = input.required<readonly string[]>();
 
-  readonly forceStop = output<RunTarget>();
   /** 結果（または異常終了）の詳しい表示へ移りたい。 */
   readonly showDetails = output();
-
-  /** 待たずに止めるボタンが、最後にフォーカスを持っていた（消えたら、帯の文へフォーカスを移す）。 */
-  private forceHadFocus = false;
 
   private readonly running = computed(() => isRunActive(this.session()));
   private readonly stopRequests = computed(() =>
@@ -96,18 +86,6 @@ export class RunStatus {
   );
 
   private readonly stopApplies = computed(() => this.running() || this.starting());
-
-  /**
-   * 「待たずに止める」を出すか: 順に止めるよう頼んだ後、まだ待たずに止めるよう頼んでいないとき（押せるかは
-   * `controls.force_stop`）。
-   */
-  protected readonly canForce = computed(() => {
-    const force = this.controls().force_stop;
-    return this.stopRequests() >= 1 && (force.ok || force.reason?.code === 'busy');
-  });
-  /** 「待たずに止める」を押せるか。 */
-  private readonly forceEnabled = computed(() => this.controls().force_stop.ok);
-  protected readonly forceArmed = settledAfter(this.forceEnabled, this.guardMs);
 
   /** 帯に出す理由の 1 行: 開始が関係する間は開始できない理由、止められる間は停止の事情。 */
   protected readonly reason = computed<string | null>(() => {
@@ -150,7 +128,7 @@ export class RunStatus {
     return parts.length === 0 ? null : this.list.format(parts);
   });
 
-  /** 失敗したとき（結果の色が悪い）、最初の誤り（ランチャーの英語の文。所見はセッションの写しから）。 */
+  /** 失敗したとき（結果の色が悪い）、最初の誤り（CLI 専用文言は GUI 表現へ改める）。 */
   protected readonly firstError = computed(() => {
     const session = this.session();
     const result = this.status().result;
@@ -160,7 +138,7 @@ export class RunStatus {
     const worst = [...findings].sort(
       (a, b) => severityRank(a.severity) - severityRank(b.severity),
     )[0];
-    return worst ? `${worst.code}: ${worst.message}` : null;
+    return worst ? `${worst.code}: ${sanitizeCliWording(worst.message)}` : null;
   });
 
   /** 動いているランチャーから、心拍も含めて何も届かない秒数（なければ null）。 */
@@ -204,15 +182,6 @@ export class RunStatus {
   });
 
   constructor() {
-    effect(() => {
-      if (!this.canForce()) this.forceDialog?.close(false);
-    });
-    afterRenderEffect(() => {
-      if (this.canForce() || !this.forceHadFocus) return;
-      this.forceHadFocus = false;
-      const active = this.document.activeElement;
-      if (!active || active === this.document.body) this.focusOutcome();
-    });
     let stickyTarget: HTMLElement | null = null;
     const syncStickyPadding = () => {
       const host = this.hostElement.nativeElement;
@@ -237,38 +206,8 @@ export class RunStatus {
       resizeObserver.observe(this.hostElement.nativeElement);
     }
     inject(DestroyRef).onDestroy(() => {
-      this.forceDialog?.close(false);
       resizeObserver?.disconnect();
       stickyTarget?.style.removeProperty('--app-sticky-top');
-    });
-  }
-
-  private focusOutcome(): void {
-    const outcome = this.document.getElementById('run-outcome');
-    if (outcome instanceof HTMLElement) outcome.focus();
-  }
-
-  protected forceFocus(focused: boolean, event?: FocusEvent): void {
-    if (focused) this.forceHadFocus = true;
-    else if (event?.relatedTarget) this.forceHadFocus = false;
-  }
-
-  protected askForceStop(): void {
-    if (!this.forceEnabled() || !this.forceArmed() || this.forceDialog) return;
-    const target = this.currentTarget()();
-    if (!target) return;
-    this.forceDialog = this.dialog.open<ForceStopDialog, void, boolean>(ForceStopDialog);
-    this.forceDialog.afterClosed().subscribe((confirmed) => {
-      this.forceDialog = null;
-      const current = this.currentTarget()();
-      if (
-        confirmed &&
-        this.forceEnabled() &&
-        current?.run_id === target.run_id &&
-        current.instance === target.instance
-      )
-        this.forceStop.emit(target);
-      if (!this.canForce()) this.focusOutcome();
     });
   }
 }

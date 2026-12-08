@@ -25,7 +25,8 @@ app-run-status {
   margin-block-end: var(--app-space-2);
 }
 
-.can-chip-bar {
+.can-chip-bar,
+.monitor-start-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -37,6 +38,20 @@ app-run-status {
   border-radius: 8px;
   background: var(--pw-surface);
   box-shadow: var(--pw-shadow-sm);
+}
+
+.monitor-start-bar {
+  border-color: var(--pw-warn-border, var(--pw-border));
+  background: var(--pw-warn-soft, var(--pw-surface));
+  color: var(--pw-warn-ink, var(--pw-text));
+  box-shadow: none;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.monitor-start-text {
+  overflow-wrap: anywhere;
+  min-inline-size: 0;
 }
 
 .can-chip-badge {
@@ -265,15 +280,24 @@ mat-card-content {
   margin-block-start: var(--app-space-2);
 }
 
+.case-tag,
+.case-reason,
+.hint,
+.after-scenario-label,
+.problems .count,
+.stderr-first summary,
+.stderr-gap,
+.stderr-label {
+  color: var(--mat-sys-on-surface-variant);
+}
+
 .case-tag {
   margin-inline-start: var(--app-space-1);
   font: var(--mat-sys-label-medium);
-  color: var(--mat-sys-on-surface-variant);
 }
 
 .case-reason {
   font: var(--mat-sys-body-small);
-  color: var(--mat-sys-on-surface-variant);
 }
 
 .file {
@@ -283,7 +307,6 @@ mat-card-content {
 
 .hint {
   margin: var(--app-space-2) 0 0;
-  color: var(--mat-sys-on-surface-variant);
 }
 
 .root {
@@ -309,7 +332,6 @@ mat-card-content {
 
 .after-scenario-label {
   font: var(--mat-sys-label-medium);
-  color: var(--mat-sys-on-surface-variant);
 }
 
 .after-scenario mat-radio-group {
@@ -435,7 +457,6 @@ mat-card-content {
 
 .problems .count {
   margin-inline: var(--app-space-1);
-  color: var(--mat-sys-on-surface-variant);
 }
 
 .stderr {
@@ -460,13 +481,11 @@ mat-card-content {
 
 .stderr-first summary {
   cursor: pointer;
-  color: var(--mat-sys-on-surface-variant);
 }
 
 .stderr-gap,
 .stderr-label {
   margin: var(--app-space-2) 0 0;
-  color: var(--mat-sys-on-surface-variant);
   font: var(--mat-sys-body-small);
 }
 

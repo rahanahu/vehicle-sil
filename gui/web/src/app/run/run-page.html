@@ -77,9 +77,35 @@
     [stopWhileStarting]="run.stopWhileStarting()"
     [elapsedMs]="run.elapsedMs()"
     [blockedBy]="blockedBy()"
-    (forceStop)="run.forceStop($event)"
     (showDetails)="showDetails()"
   />
+  @if (canDisconnectMonitorAndStart()) {
+    <div class="monitor-start-bar" data-testid="run-monitor-start-bar" role="status">
+      <span class="monitor-start-text" i18n="@@runMonitorActiveNotice">
+        外部 CAN モニターが接続中のためシミュレーションを開始できません。
+      </span>
+      <button
+        matButton="filled"
+        type="button"
+        data-testid="run-disconnect-monitor-and-start"
+        [disabled]="disconnectingAndStarting()"
+        [attr.aria-busy]="disconnectingAndStarting() || null"
+        (click)="disconnectMonitorAndStart()"
+      >
+        @if (disconnectingAndStarting()) {
+          <ng-container i18n="@@disconnectMonitorStarting">切断して開始中…</ng-container>
+        } @else {
+          <ng-container i18n="@@disconnectMonitorAndStart">外部モニターを切断して開始</ng-container>
+        }
+      </button>
+    </div>
+  }
+  @if (disconnectStartError(); as err) {
+    <p class="action-error" role="alert" data-testid="run-disconnect-monitor-error">
+      <ng-container i18n="@@disconnectMonitorFailed">外部モニターの切断に失敗しました:</ng-container
+      >&ngsp;<span [attr.lang]="disconnectStartErrorEnglish() ? 'en' : null">{{ err }}</span>
+    </p>
+  }
   @if (showCanChip()) {
     <div class="can-chip-bar" data-testid="run-can-chip">
       <span class="can-chip-badge" data-testid="run-can-count">
@@ -118,12 +144,13 @@
       }}</span>
     </p>
   }
-  <!-- 開始と停止の失敗は、いつも持ち主の英語の文（failureLine） -->
+  <!-- 開始と停止の失敗（UI 側の拒否は画面の言葉、サーバーの拒否は持ち主の英語の文） -->
   <p class="action-error" role="alert" data-testid="action-error">
     @if (actionError(); as error) {
-      <ng-container i18n>操作を受け付けられませんでした:</ng-container>&ngsp;<span lang="en">{{
-        error.text
-      }}</span>
+      <ng-container i18n>操作を受け付けられませんでした:</ng-container>&ngsp;<span
+        [attr.lang]="error.english ? 'en' : null"
+        >{{ error.text }}</span
+      >
     }
   </p>
 

@@ -128,7 +128,6 @@ class FakeRunStatusBackend {
       [stopWhileStarting]="backend.stopWhileStarting()"
       [elapsedMs]="null"
       [blockedBy]="[]"
-      (forceStop)="backend.forces = backend.forces + 1"
     />
   `,
 })
@@ -285,6 +284,9 @@ describe('RunStatus', () => {
             stop: () => {
               b.stops += 1;
             },
+            forceStop: () => {
+              b.forces += 1;
+            },
           }),
           deps: [FakeRunStatusBackend],
         },
@@ -318,6 +320,7 @@ describe('RunStatus', () => {
           useFactory: (b: FakeRunStatusBackend) => ({
             connectionState: b.connectionState,
             session: b.session,
+            currentTarget: () => b.currentTarget(),
           }),
           deps: [FakeRunStatusBackend],
         },

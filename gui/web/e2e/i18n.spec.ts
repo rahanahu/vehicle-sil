@@ -106,13 +106,13 @@ test('the dialog to stop without waiting is in English', async ({ page }) => {
   await expect(stopButton(page)).toHaveText(/Stop/);
   await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
   const force = page.getByTestId('force-stop');
-  await expect(force).toHaveText(/Stop without waiting…/);
+  await expect(force).toHaveText(/Force stop/);
   await press(force);
   const dialog = page.getByRole('dialog');
-  await expect(dialog).toContainText('Stop without waiting?');
+  await expect(dialog).toContainText('Force stop?');
   await expect(dialog).toContainText('may be lost');
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
-  await expect(dialog.getByRole('button', { name: 'Stop without waiting' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Force stop' })).toBeVisible();
   await page.keyboard.press('Enter');
   await expect(dialog).toBeHidden();
   await stopOnServer(page);

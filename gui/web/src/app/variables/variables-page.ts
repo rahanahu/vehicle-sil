@@ -185,6 +185,58 @@ interface Notice {
         }
       }
 
+      @if (stagedEntries().length > 0 || (variables.canStageParameters() && hasParameters())) {
+        <div class="staged-params-bar" data-testid="staged-params-bar" role="status">
+          @if (stagedEntries().length > 0) {
+            <span
+              class="staged-count-pill"
+              data-testid="variables-staged-count"
+              i18n="@@variablesStagedCount"
+            >
+              Step-0 予約済み: {{ stagedEntries().length }} 件
+            </span>
+            <div class="staged-chips">
+              @for (entry of stagedEntries(); track entry.key) {
+                <span class="staged-chip pw-mono" data-testid="staged-param-chip">
+                  <span>{{ entry.key }}={{ entry.text }}</span>
+                  @if (variables.canStageParameters()) {
+                    <button
+                      type="button"
+                      class="staged-chip-remove"
+                      data-testid="staged-param-remove"
+                      [attr.aria-label]="removeStagedLabel(entry.key)"
+                      (click)="clearStagedParameter(entry.key)"
+                    >
+                      ×
+                    </button>
+                  }
+                </span>
+              }
+            </div>
+            @if (variables.canStageParameters()) {
+              <button
+                type="button"
+                class="staged-clear-all"
+                data-testid="variables-staged-clear"
+                (click)="clearAllStagedParameters()"
+                i18n="@@variablesStagedClearAll"
+              >
+                すべてクリア
+              </button>
+            }
+          } @else {
+            <span
+              class="staged-hint"
+              data-testid="variables-stage-hint"
+              i18n="@@variablesStageHint"
+            >
+              実行開始前のパラメーター（role: parameter）は、ここから編集して Step 0
+              の適用値を予約できます。
+            </span>
+          }
+        </div>
+      }
+
       @if (hasVariables()) {
         <div
           class="workbench-toolbar"
@@ -572,11 +624,98 @@ interface Notice {
       margin-block-end: var(--app-space-3);
     }
 
+    .staged-params-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 10px;
+      padding: 7px 12px;
+      margin-block-end: var(--app-space-3);
+      border: 1px solid var(--pw-warn-border, var(--pw-border));
+      border-radius: var(--mat-sys-corner-medium);
+      background: var(--pw-warn-soft, var(--pw-surface-2));
+      color: var(--pw-warn-ink, var(--pw-text));
+      font-size: 0.8125rem;
+      min-inline-size: 0;
+    }
+
+    .staged-count-pill {
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .staged-chips {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 6px;
+      min-inline-size: 0;
+    }
+
+    .staged-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border: 1px solid var(--pw-warn-border, var(--pw-border));
+      border-radius: 999px;
+      background: var(--pw-surface);
+      color: var(--pw-text);
+      font-size: 0.75rem;
+      overflow-wrap: anywhere;
+    }
+
+    .staged-chip-remove,
+    .staged-clear-all {
+      appearance: none;
+      border: 1px solid var(--pw-warn-border, var(--pw-border));
+      border-radius: 999px;
+      background: var(--pw-surface);
+      color: var(--pw-text);
+      font: inherit;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .staged-chip-remove {
+      border: 0;
+      background: transparent;
+      padding: 0 2px;
+      line-height: 1;
+    }
+
+    .staged-clear-all {
+      margin-inline-start: auto;
+      padding: 2px 9px;
+      white-space: nowrap;
+    }
+
+    .staged-clear-all:hover {
+      background: var(--pw-surface-muted);
+    }
+
+    .staged-chip-remove:focus-visible,
+    .staged-clear-all:focus-visible {
+      outline: 2px solid var(--pw-accent);
+      outline-offset: 1px;
+    }
+
+    .staged-hint {
+      overflow-wrap: anywhere;
+    }
+
     @media (forced-colors: active) {
       .ecu-pill[aria-pressed='true'],
       .seg-btn[aria-pressed='true'] {
         background: Highlight;
         color: HighlightText;
+      }
+
+      .staged-params-bar,
+      .staged-chip,
+      .staged-clear-all {
+        border: 1px solid CanvasText;
       }
     }
   `,
@@ -608,19 +747,24 @@ export class VariablesPage {
   private lastSessionKey: string | null = null;
   protected readonly changedKeys = signal<ReadonlySet<string>>(new Set());
 
-  /** サーバー再起動（新 instance + 同じ run_id）を識別する実行キー。同一 instance の再接続では変わらない。 */
+  /** サーバー再起動（新 instance + 同じ run_id）や終了後の別構成ファイル切替を識別する実行キー。 */
   private readonly sessionKey = computed(() => {
     const sessionId = this.variables.session();
     // server.session() を購読し、同じ run_id でも instance が替わったときに再評価させる
     this.server.session();
-    if (sessionId === null) return null;
+    const otherConfig = this.variables.isShowingOtherConfig()
+      ? (this.variables.activeConfigFile() ?? '')
+      : '';
+    if (sessionId === null && !otherConfig) return null;
     const instance = this.server.currentTarget()?.instance ?? '';
-    return `${instance}:${sessionId}`;
+    return otherConfig
+      ? `${instance}:${sessionId ?? ''}:${otherConfig}`
+      : `${instance}:${sessionId}`;
   });
 
-  /** ダッシュボードのファイルを探す構成ファイル: いまの（最後の）実行のもの、なければ起動のときに渡したもの。 */
+  /** ダッシュボードのファイルを探す構成ファイル: 実行中または終了後に選択中の構成ファイル、なければ起動時のファイル。 */
   protected readonly configFile = computed(
-    () => this.server.session()?.file ?? this.info.initialFile() ?? null,
+    () => this.variables.activeConfigFile() ?? this.info.initialFile() ?? null,
   );
   /** いまの（最後の）実行の番号（要約が変わるたびに読み直さないよう、番号だけ）。 */
   private readonly sessionId = computed(() => this.server.session()?.id ?? null);
@@ -670,17 +814,30 @@ export class VariablesPage {
     };
   });
   protected readonly fileErrors = computed(() => this.loaded()?.value?.errors ?? []);
-  /** `session.check.participants`（`simulation.yaml` 記載順）の participant 名一覧。 */
+  /** 選択中構成ファイルの `check.participants`（`simulation.yaml` 記載順）の participant 名一覧。 */
   private readonly participantOrder = computed(
     () =>
-      this.server
-        .session()
-        ?.check?.participants.map((p) => p.name)
+      this.variables
+        .selectedCheck()
+        ?.participants.map((p) => p.name)
         .filter((name): name is string => typeof name === 'string' && name.length > 0) ?? [],
   );
   /** `simulation.yaml` 記載順を優先し、含まれない接続先のみ接続順フォールバックとした peer 一覧。 */
   private readonly orderedPeers = computed(() =>
-    orderPeersByParticipants(this.variables.peers(), this.participantOrder()),
+    orderPeersByParticipants(this.variables.catalogPeers(), this.participantOrder()),
+  );
+  /** Whether any displayed peer declares a writable `role: parameter` variable. */
+  protected readonly hasParameters = computed(() =>
+    this.orderedPeers().some((peer) =>
+      peer.variables.some((v) => v.role === 'parameter' && v.writable),
+    ),
+  );
+  /** Staged Step-0 parameter entries formatted for the summary bar. */
+  protected readonly stagedEntries = computed(() =>
+    [...this.variables.stagedParameters().entries()].map(([key, value]) => ({
+      key,
+      text: String(value),
+    })),
   );
   /** 描くダッシュボード: ファイルがあればそのとおり、なければ変数の一覧から自動で（一覧が変わったときだけ作り直す）。 */
   protected readonly dashboard = computed(() => {
@@ -757,6 +914,18 @@ export class VariablesPage {
     this.reloads.update((n) => n + 1);
   }
 
+  protected clearAllStagedParameters(): void {
+    this.variables.clearStagedParameters();
+  }
+
+  protected clearStagedParameter(key: string): void {
+    this.variables.clearStagedParameters([key]);
+  }
+
+  protected removeStagedLabel(key: string): string {
+    return $localize`:@@variablesStagedRemove:${key}:name: の Step-0 予約を解除`;
+  }
+
   protected setViewMode(mode: VariablesViewMode): void {
     if (this.viewMode() === mode) return;
     this.viewMode.set(mode);
@@ -782,11 +951,16 @@ export class VariablesPage {
   protected recordObservation(event: DenseObservation): void {
     this.syncSession(untracked(this.sessionKey));
     const effective = event.pending ?? event.reading;
-    if (event.reading === undefined && event.pending === null && event.writeRejected) {
+    if (
+      event.reading === undefined &&
+      event.pending === null &&
+      (event.writeRejected || event.staging)
+    ) {
       this.preBaselineDirty.delete(event.key);
     } else if (
       event.reading === undefined &&
       event.pending !== null &&
+      !event.staging &&
       !this.initialValues.has(event.key)
     ) {
       this.preBaselineDirty.add(event.key);
@@ -887,6 +1061,16 @@ export class VariablesPage {
         }
         return null;
       case 'ended':
+        if (this.variables.isShowingOtherConfig()) {
+          if (app && !app.available) {
+            return {
+              text: $localize`このランチャーか GUI サーバーでは、ECU の変数を読み書きできません:`,
+              english: app.reason,
+              tone: 'warn',
+            };
+          }
+          return null;
+        }
         return {
           text: $localize`実行は終わりました。最後に読めた値を出しています。書くことはできません。`,
           english: reason,

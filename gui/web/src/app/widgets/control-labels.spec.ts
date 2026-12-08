@@ -1,5 +1,5 @@
 import { Control } from '@vehicle-sil/gui-client';
-import { controlLine, reasonLine, reasonText } from './control-labels';
+import { controlLine, isCanMonitorStartBlock, reasonLine, reasonText } from './control-labels';
 
 describe('control-labels', () => {
   it('distinguishes external CAN monitor already-running reason from active simulation run', () => {
@@ -42,6 +42,33 @@ describe('control-labels', () => {
       text: '実行中は開始できません。',
       english: false,
     });
+  });
+
+  it('detects can-monitor-active and external CAN monitor start blocks and unifies force-stop wording', () => {
+    expect(isCanMonitorStartBlock({ code: 'can-monitor-active', message: 'active' })).toBe(true);
+    expect(
+      isCanMonitorStartBlock({
+        code: 'already-running',
+        message: 'an external CAN monitor is active: disconnect it before starting a simulation',
+      }),
+    ).toBe(true);
+    expect(
+      isCanMonitorStartBlock({ code: 'already-running', message: 'a simulation is running' }),
+    ).toBe(false);
+    expect(isCanMonitorStartBlock(null)).toBe(false);
+
+    expect(reasonText('start', { code: 'can-monitor-active', message: 'monitor active' })).toBe(
+      '外部 CAN モニターが接続中のため開始できません（CAN 画面で切断してください）。',
+    );
+    expect(reasonText('force_stop', { code: 'already-forced', message: 'forced' })).toBe(
+      '強制停止を頼みました。',
+    );
+    expect(reasonText('force_stop', { code: 'busy', message: 'busy' })).toBe(
+      '強制停止を頼みました。',
+    );
+    expect(reasonText('force_stop', { code: 'not-stopping', message: 'stop first' })).toContain(
+      '強制停止',
+    );
   });
 
   it('falls back to raw English message for unknown reason codes', () => {

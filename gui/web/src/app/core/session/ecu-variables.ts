@@ -1,17 +1,59 @@
 import { DestroyRef, Injectable, Signal, computed, inject, signal } from '@angular/core';
 import {
+  CheckResult,
   HistoryPoint,
   OperationView,
+  StagedParameterInput,
   VariableInfo,
+  VariablePeer,
   VariableReading,
   VariableRef,
+  VariableScalar,
   VariableWatch,
   WatchOptions,
   WatchValues,
   WriteOptions,
+  isRunActive,
 } from '@vehicle-sil/gui-client';
-import { GUI_CLIENT, readableSignal } from './gui-client';
+import { GUI_CLIENT, GUI_FRONT, readableSignal } from './gui-client';
+import { RunCommands } from './run-commands';
 import { ServerConnection } from './server-connection';
+
+/** Converts `CheckResult.participants[].variables` into `VariablePeer[]` for pre-run inspection/staging. */
+export function peersFromCheck(check: CheckResult | null | undefined): readonly VariablePeer[] {
+  if (!check) return [];
+  const peers: VariablePeer[] = [];
+  for (const participant of check.participants) {
+    if (
+      !participant.name ||
+      participant.enabled === false ||
+      !participant.variables ||
+      participant.variables.length === 0
+    ) {
+      continue;
+    }
+    const variables: VariableInfo[] = participant.variables.map((v) => ({
+      name: v.name,
+      type: v.type,
+      role: v.causality,
+      writable: v.causality === 'input' || v.causality === 'parameter',
+      builtin: v.builtin,
+      availability: 'active',
+      unit: v.unit,
+      min: v.min,
+      max: v.max,
+      step: v.step ?? null,
+      description: v.description ?? '',
+      enum: v.items ? v.items.map((item) => ({ name: item.name, value: item.value })) : null,
+    }));
+    peers.push({
+      name: participant.name,
+      connected: false,
+      variables,
+    });
+  }
+  return peers;
+}
 
 /** 部品が持つ変数の watch: 値は signal。部品（注入の文脈）が壊れると、自分でやめる。 */
 export interface WatchedVariables {
@@ -34,9 +76,11 @@ export interface WatchedVariables {
  */
 @Injectable({ providedIn: 'root' })
 export class EcuVariables {
+  private readonly front = inject(GUI_FRONT);
   private readonly client = inject(GUI_CLIENT).variables;
   // 接続を始めさせる（変数の状態は WebSocket で届く）
   private readonly server = inject(ServerConnection);
+  private readonly runCommands = inject(RunCommands, { optional: true });
   private readonly current = readableSignal(this.client.state);
 
   /** どの実行のものか（実行がなければ null）。 */
@@ -47,6 +91,59 @@ export class EcuVariables {
   readonly reason = computed(() => this.current().reason);
   /** 変数を持つ participant と、その変数（宣言の順）。 */
   readonly peers = computed(() => this.current().peers);
+  /**
+   * Pre-run or active `check()` result matching the currently targeted configuration file.
+   * When idle/ended after switching to a different config, prefers the newly selected config's check.
+   */
+  readonly selectedCheck = computed<CheckResult | null>(() => {
+    const session = this.server.session();
+    if (isRunActive(session)) return session?.check ?? null;
+    const draft = this.runCommands?.launchDraft() ?? null;
+    const lastCheck = this.runCommands?.lastCheck() ?? null;
+    if (draft?.file) {
+      if (draft.check && (!draft.check.file || draft.check.file === draft.file)) {
+        return draft.check;
+      }
+      if (lastCheck && lastCheck.file === draft.file) return lastCheck;
+      if (draft.file === session?.file) return session.check ?? draft.check ?? null;
+      return draft.check ?? null;
+    }
+    return lastCheck ?? session?.check ?? null;
+  });
+  /** Currently targeted configuration file (active session file, or newly selected idle/checked config). */
+  readonly activeConfigFile = computed<string | null>(() => {
+    const session = this.server.session();
+    if (isRunActive(session)) return session?.file ?? null;
+    const draftFile = this.runCommands?.launchDraft()?.file ?? null;
+    if (draftFile) return draftFile;
+    const checkFile = this.selectedCheck()?.file ?? null;
+    if (checkFile) return checkFile;
+    return session?.file ?? null;
+  });
+  /**
+   * True when the last run has ended and the user has selected or checked a different configuration
+   * file, so stale ended-run variables from the previous config must not shadow the new config's catalog.
+   */
+  readonly isShowingOtherConfig = computed<boolean>(() => {
+    const session = this.server.session();
+    if (!session || isRunActive(session)) return false;
+    const targetFile =
+      this.runCommands?.launchDraft()?.file ?? this.runCommands?.lastCheck()?.file ?? null;
+    return targetFile !== null && targetFile !== session.file;
+  });
+  /**
+   * 画面表示と実行前パラメーターステージング用の peer 一覧:
+   * 実行中・同一ファイルの終了後は変数が届いていればそれを優先し、未実行時や別構成ファイルへ切り替えた後は
+   * 選択中ファイルの照合結果（`check()`）から構築する。
+   */
+  readonly catalogPeers = computed<readonly VariablePeer[]>(() => {
+    if (this.isShowingOtherConfig()) {
+      return peersFromCheck(this.selectedCheck());
+    }
+    const live = this.peers();
+    if (live.length > 0) return live;
+    return peersFromCheck(this.selectedCheck());
+  });
   /** 読み書きできるか（状態が ready）。 */
   readonly ready = computed(() => this.current().status === 'ready');
   /** 上限を超えたのでサーバーが覚えていない変数の数。 */
@@ -56,10 +153,22 @@ export class EcuVariables {
   /** 最近の書き込みの結果（古い順）。 */
   readonly operations: Signal<readonly OperationView[]> = readableSignal(this.client.operations);
 
+  /** Step-0 parameters staged via `Front.stageParameters()`. */
+  readonly stagedParameters = readableSignal(this.front.stagedParameters);
+  /** Number of currently staged Step-0 parameters. */
+  readonly stagedParameterCount = computed(() => this.stagedParameters().size);
+  /** True when pre-run Step-0 `role: parameter` staging is allowed (idle or ended, not actively running). */
+  readonly canStageParameters = computed(() => {
+    if (this.runCommands?.starting()) return false;
+    if (isRunActive(this.server.session())) return false;
+    const status = this.status();
+    return status !== 'ready' && status !== 'connecting';
+  });
+
   /** participant の名前と変数の名前から、定義と participant がつながっているか（多くの部品が引くので、表にしておく）。 */
   private readonly table = computed(() => {
     const table = new Map<string, Map<string, VariableInfo>>();
-    for (const peer of this.peers()) {
+    for (const peer of this.catalogPeers()) {
       table.set(peer.name, new Map(peer.variables.map((variable) => [variable.name, variable])));
     }
     return table;
@@ -73,7 +182,7 @@ export class EcuVariables {
       ),
   );
 
-  /** 変数の定義（いまの実行になければ undefined）。signal を読むので、template と computed の中で使える。 */
+  /** 変数の定義（いまの実行または照合になければ undefined）。signal を読むので、template と computed の中で使える。 */
   find(ref: VariableRef): VariableInfo | undefined {
     return this.table().get(ref.peer)?.get(ref.name);
   }
@@ -81,6 +190,26 @@ export class EcuVariables {
   /** その participant が、いま Control Server とつながっているか。 */
   peerConnected(peer: string): boolean {
     return this.connectedPeers().has(peer);
+  }
+
+  /** Returns the staged Step-0 value for `ref`, if staged. */
+  stagedValue(ref: VariableRef): VariableScalar | undefined {
+    return this.stagedParameters().get(`${ref.peer}.${ref.name}`);
+  }
+
+  /** Stages a single `role: parameter` value for Step 0 of the next run. */
+  stageParameter(ref: VariableRef, value: VariableScalar): void {
+    this.front.stageParameters([{ peer: ref.peer, name: ref.name, value }]);
+  }
+
+  /** Stages one or more `role: parameter` values for Step 0 of the next run. */
+  stageParameters(writes: StagedParameterInput): void {
+    this.front.stageParameters(writes);
+  }
+
+  /** Clears all staged Step-0 parameters, or only the named `"Peer.variable"` keys. */
+  clearStagedParameters(keys?: readonly string[]): void {
+    this.front.clearStagedParameters(keys);
   }
 
   /**

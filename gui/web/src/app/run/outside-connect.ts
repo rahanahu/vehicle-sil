@@ -8,12 +8,43 @@ import {
   computed,
   inject,
   input,
+  output,
   signal,
 } from '@angular/core';
 import { MatCardModule } from '@angular/material/card';
 import { CheckResult, Front } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { GUI_FRONT, readableSignal } from '../core/session/gui-client';
+import { extractRemediationCommands } from './labels';
+
+/** Unusable target or connect-failed remediation note extracted from `<vsil-connect>` for wrapped display. */
+export interface OutsideRemediationItem {
+  readonly text: string;
+  readonly commands: readonly string[];
+}
+
+/** Collects `usable: false` option notes and remediation commands from a rendered `<vsil-connect>` element. */
+function collectConnectRemediations(part: HTMLElement): readonly OutsideRemediationItem[] {
+  const items: OutsideRemediationItem[] = [];
+  const seen = new Set<string>();
+  const push = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    const commands = extractRemediationCommands(trimmed);
+    if (commands.length === 0) return;
+    seen.add(trimmed);
+    items.push({ text: trimmed, commands });
+  };
+
+  for (const option of part.querySelectorAll<HTMLOptionElement>('select option[disabled]')) {
+    if (option.value === 'none') continue;
+    push(option.textContent ?? '');
+  }
+  for (const li of part.querySelectorAll<HTMLElement>('.vsil-why li, .vsil-findings li')) {
+    push(li.textContent ?? '');
+  }
+  return items;
+}
 
 /** 外につなげるネットワークの種類（照合の `networks[].kind`）。 */
 const CONNECTABLE = ['can', 'ethernet'];
@@ -29,6 +60,7 @@ const CONNECTABLE = ['can', 'ethernet'];
 export class PartHost implements OnInit {
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
   private readonly front = inject(GUI_FRONT);
+  private readonly destroyRef = inject(DestroyRef);
 
   /** 部品の要素名。 */
   readonly appPart = input.required<'vsil-connect' | 'vsil-outside'>();
@@ -36,6 +68,8 @@ export class PartHost implements OnInit {
   readonly partNetwork = input<string | null>(null);
   /** 部品の `file` 属性（`<vsil-connect>`: 一覧を取り、照合する構成ファイル）。 */
   readonly partFile = input<string | null>(null);
+  /** Emits extracted remediation notes/commands whenever `<vsil-connect>` populates targets or findings. */
+  readonly remediationsChange = output<readonly OutsideRemediationItem[]>();
 
   ngOnInit(): void {
     const part = document.createElement(this.appPart()) as HTMLElement & { client: Front | null };
@@ -47,6 +81,14 @@ export class PartHost implements OnInit {
     // 部品の語は英語のまま（部品の約束）
     part.lang = 'en';
     this.host.append(part);
+
+    if (this.appPart() === 'vsil-connect' && typeof MutationObserver === 'function') {
+      const sync = () => this.remediationsChange.emit(collectConnectRemediations(part));
+      const observer = new MutationObserver(sync);
+      observer.observe(part, { childList: true, subtree: true, characterData: true });
+      this.destroyRef.onDestroy(() => observer.disconnect());
+      sync();
+    }
   }
 }
 
@@ -87,8 +129,23 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
             [appPart]="'vsil-connect'"
             [partNetwork]="network.name"
             [partFile]="network.file"
+            (remediationsChange)="setRemediations(network.key, $event)"
           ></span>
         </label>
+        @if (remediationsFor(network.key); as notes) {
+          @if (notes.length > 0) {
+            <div class="remediation-box" data-testid="outside-remediations">
+              @for (item of notes; track $index) {
+                <p class="remediation-note" lang="en">{{ item.text }}</p>
+                @for (cmd of item.commands; track $index) {
+                  <code class="remediation-cmd" data-testid="outside-remediation-cmd" lang="en">{{
+                    cmd
+                  }}</code>
+                }
+              }
+            </div>
+          }
+        }
       }
     }
   `,
@@ -122,6 +179,43 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
     .kind {
       color: var(--mat-sys-on-surface-variant);
     }
+    .remediation-box {
+      display: grid;
+      gap: var(--app-space-1);
+      padding: var(--app-space-2);
+      border-inline-start: 3px solid var(--pw-warn, var(--mat-sys-tertiary));
+      border-radius: var(--mat-sys-corner-extra-small);
+      background: var(--pw-surface-2, var(--mat-sys-surface-container-low));
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+    .remediation-note {
+      margin: 0;
+      font: var(--mat-sys-body-small);
+      color: var(--pw-text-muted, var(--mat-sys-on-surface-variant));
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      min-inline-size: 0;
+    }
+    .remediation-cmd {
+      display: block;
+      box-sizing: border-box;
+      max-inline-size: 100%;
+      min-inline-size: 0;
+      padding: 6px 8px;
+      border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
+      border-radius: var(--mat-sys-corner-extra-small);
+      background: var(--pw-surface, var(--mat-sys-surface-container-high));
+      color: var(--pw-text, var(--mat-sys-on-surface));
+      font-family: var(--app-font-mono);
+      font-size: 0.8em;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      text-overflow: clip;
+      user-select: all;
+    }
     /*
      * 部品にはスタイルがない: 選択の箱は幅に収める（先の説明が長くても、横にはみ出さない）。部品の中の要素は
      * Angular が作らないので、閉じ込めたスタイルが届かない（::ng-deep を :host の下だけに使う）
@@ -149,6 +243,16 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
     :host ::ng-deep ul {
       margin: 0;
       padding-inline-start: var(--app-space-4);
+      max-inline-size: 100%;
+      min-inline-size: 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    :host ::ng-deep li {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
   `,
 })
@@ -157,6 +261,10 @@ export class OutsideChoice {
   readonly check = input.required<CheckResult | null>();
   /** 次に始める構成ファイル（root からの相対。部品が一覧を取り、照合するファイル）。 */
   readonly file = input.required<string | null>();
+
+  private readonly remediationsByKey = signal<
+    Readonly<Record<string, readonly OutsideRemediationItem[]>>
+  >({});
 
   protected readonly networks = computed(() => {
     const file = this.file();
@@ -167,6 +275,14 @@ export class OutsideChoice {
         : [],
     );
   });
+
+  protected setRemediations(key: string, items: readonly OutsideRemediationItem[]): void {
+    this.remediationsByKey.update((current) => ({ ...current, [key]: items }));
+  }
+
+  protected remediationsFor(key: string): readonly OutsideRemediationItem[] {
+    return this.remediationsByKey()[key] ?? [];
+  }
 }
 
 /** 実行が外につないだネットワーク（`<vsil-outside>`。1 つ 1 行）。なければ何も出さない。 */

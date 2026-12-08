@@ -1,14 +1,16 @@
 import { Component, computed, input } from '@angular/core';
 import { Finding, severityRank } from '@vehicle-sil/gui-client';
 import { severityLabel } from './check-labels';
+import { extractRemediationCommands, sanitizeCliWording } from './labels';
 
-/** 所見の一覧。重い順（同じ重さは届いた順）。文はランチャーの英語のまま出す。 */
+/** 所見の一覧。重い順（同じ重さは届いた順）。CLI 専用文言は GUI 表現へ改め、修復コマンドは折り返し表示する。 */
 @Component({
   selector: 'app-findings-list',
   template: `
     @if (sorted().length > 0) {
       <ul class="findings" [attr.aria-label]="label()">
-        @for (finding of sorted(); track $index) {
+        @for (entry of sorted(); track $index) {
+          @let finding = entry.finding;
           <li class="finding" [attr.data-severity]="rank(finding)" data-testid="finding">
             <span class="severity">
               <span class="mark" aria-hidden="true">{{ mark(finding) }}</span>
@@ -20,7 +22,18 @@ import { severityLabel } from './check-labels';
                 >{{ finding.file }}{{ finding.line !== null ? ':' + finding.line : '' }}</span
               >
             }
-            <span class="message" lang="en">{{ finding.message }}</span>
+            <span class="message" [attr.lang]="entry.rewritten ? null : 'en'">{{
+              entry.message
+            }}</span>
+            @if (entry.commands.length > 0) {
+              <div class="remediations" data-testid="finding-remediations">
+                @for (cmd of entry.commands; track $index) {
+                  <code class="remediation-cmd" data-testid="finding-remediation" lang="en">{{
+                    cmd
+                  }}</code>
+                }
+              </div>
+            }
             @if (finding.detail) {
               <pre class="detail" lang="en">{{ finding.detail }}</pre>
             }
@@ -69,11 +82,44 @@ import { severityLabel } from './check-labels';
     }
     .message {
       flex-basis: 100%;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      min-inline-size: 0;
+    }
+    .remediations {
+      flex-basis: 100%;
+      display: grid;
+      gap: var(--app-space-1);
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+    .remediation-cmd {
+      display: block;
+      box-sizing: border-box;
+      max-inline-size: 100%;
+      min-inline-size: 0;
+      padding: 6px 8px;
+      border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
+      border-radius: var(--mat-sys-corner-extra-small);
+      background: var(--pw-surface-2, var(--mat-sys-surface-container-high));
+      color: var(--pw-text, var(--mat-sys-on-surface));
+      font-family: var(--app-font-mono);
+      font-size: 0.85em;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      text-overflow: clip;
+      user-select: all;
     }
     .detail {
       flex-basis: 100%;
       margin: 0;
+      max-inline-size: 100%;
+      min-inline-size: 0;
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
       font-size: 0.85em;
     }
     .none {
@@ -93,7 +139,18 @@ export class FindingsList {
       .sort(
         (a, b) => severityRank(a.finding.severity) - severityRank(b.finding.severity) || a.i - b.i,
       )
-      .map(({ finding }) => finding),
+      .map(({ finding }) => {
+        const message = sanitizeCliWording(finding.message);
+        const commands = extractRemediationCommands(
+          finding.detail ? `${finding.message}\n${finding.detail}` : finding.message,
+        );
+        return {
+          finding,
+          message,
+          rewritten: message !== finding.message,
+          commands,
+        };
+      }),
   );
 
   protected rank(finding: Finding): number {

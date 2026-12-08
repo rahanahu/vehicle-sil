@@ -590,7 +590,7 @@ export type {
 export const DEFAULT_UI_TEXT = {
   start: 'Start',
   stop: 'Stop',
-  'force-stop': 'Stop without waiting',
+  'force-stop': 'Force stop',
   'start-paused': 'Start paused',
   'record-can': 'Record CAN',
   'record-events': 'Record events',

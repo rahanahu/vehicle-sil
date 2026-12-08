@@ -269,3 +269,64 @@ export function panelProblemText(problem: PanelProblem): string {
 
 /** ECU の見出しの「バスにつなぐ」のスイッチの、読み上げの名前。 */
 export const busToggleLabel = (peer: string): string => $localize`${peer}:peer: をバスにつなぐ`;
+
+/**
+ * Replaces CLI-only diagnostic wording (such as `"the lines [X] above show what it wrote"`)
+ * with clear GUI wording referring to the Logs tab / stderr output in the active locale.
+ */
+export function sanitizeCliWording(message: string): string {
+  if (!/lines\s+(?:\[[^\]]+\]\s+)?above/i.test(message)) return message;
+  return message
+    .replace(
+      /\bthe lines \[([^\]]+)\] above show what the bridge wrote\b/gi,
+      (_, name: string) =>
+        $localize`:@@guiCliLinesBridgeShow:「ログ」タブの [${name}:name:] のブリッジ出力を確認してください`,
+    )
+    .replace(
+      /\bthe lines \[([^\]]+)\] above show what it wrote\b/gi,
+      (_, name: string) =>
+        $localize`:@@guiCliLinesParticipantShow:「ログ」タブの [${name}:name:] の出力を確認してください`,
+    )
+    .replace(
+      /\bthe lines above show what the participants wrote\b/gi,
+      () =>
+        $localize`:@@guiCliLinesParticipantsShow:「ログ」タブで participant の出力を確認してください`,
+    )
+    .replace(
+      /\bthe other findings and the lines above say why the simulation ended\b/gi,
+      () =>
+        $localize`:@@guiCliLinesFindingsEnded:他の所見と「ログ」タブで終了理由を確認してください`,
+    )
+    .replace(
+      /\bthe lines above show which one\b/gi,
+      () => $localize`:@@guiCliLinesWhichOne:「ログ」タブでどの participant か確認してください`,
+    )
+    .replace(
+      /\bthe lines \[([^\]]+)\] above\b/gi,
+      (_, name: string) =>
+        $localize`:@@guiCliLinesParticipantRef:「ログ」タブの [${name}:name:] の出力`,
+    )
+    .replace(/\bthe lines above\b/gi, () => $localize`:@@guiCliLinesRef:「ログ」タブの出力`);
+}
+
+const REMEDIATION_COMMAND_RE =
+  /'((?:sudo\s+[^']+|setcap\s+[^']+|ip\s+(?:link|tuntap)\s+[^']+|modprobe\s+[^']+|ethtool\s+[^']+|vehicle_sil_launch\s+[^']+))'/g;
+
+/**
+ * Extracts quoted shell remediation commands (e.g. `sudo setcap cap_net_raw+ep ...`, `sudo ip link set ...`)
+ * from launcher findings or unusable bridge target reasons so the GUI can display them in wrappable `<code>` blocks.
+ */
+export function extractRemediationCommands(text: string): readonly string[] {
+  const seen = new Set<string>();
+  const commands: string[] = [];
+  REMEDIATION_COMMAND_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REMEDIATION_COMMAND_RE.exec(text)) !== null) {
+    const cmd = match[1].trim();
+    if (cmd.length > 0 && !seen.has(cmd)) {
+      seen.add(cmd);
+      commands.push(cmd);
+    }
+  }
+  return commands;
+}

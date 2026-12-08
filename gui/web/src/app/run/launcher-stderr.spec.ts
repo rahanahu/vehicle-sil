@@ -1,6 +1,6 @@
-import { readServerMessage } from '@vehicle-sil/gui-client';
+import { FrontStatus, SessionView, readServerMessage } from '@vehicle-sil/gui-client';
 import { webSocketExamples } from '@vehicle-sil/gui-client/testing';
-import { launcherStderr } from './launcher-stderr';
+import { extractCrashAlert, extractStderrTail, launcherStderr } from './launcher-stderr';
 
 const line = (text: string) => ({
   code: 'launcher-stderr',
@@ -39,5 +39,221 @@ describe('launcherStderr', () => {
       skipped: 120,
       last: ['last 1', 'last 2'],
     });
+  });
+});
+
+describe('extractCrashAlert', () => {
+  const statusOf = (partial: Partial<FrontStatus> = {}): FrontStatus => ({
+    link: 'online',
+    run: 'ended',
+    run_id: 'r1',
+    file: 'sim.yaml',
+    result: null,
+    problem: null,
+    ...partial,
+  });
+
+  const sessionOf = (partial: Partial<SessionView> = {}): SessionView =>
+    ({
+      id: 'r1',
+      file: 'sim.yaml',
+      participants: [],
+      findings: [],
+      problems: [],
+      logs: [],
+      result: null,
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: 0,
+        signal: null,
+        silentSeconds: null,
+      },
+      ...partial,
+    }) as unknown as SessionView;
+
+  it('builds a crash alert with failed participant exit code, sanitized detail, and log tail', () => {
+    const session = sessionOf({
+      participants: [
+        {
+          name: 'Engine',
+          state: 'failed',
+          exitCode: 139,
+          signal: null,
+          failure: 'process_ended',
+          message:
+            "participant 'Engine' exited with code 139: the lines [Engine] above show what it wrote",
+          stopRequested: false,
+          manual: false,
+        },
+      ] as unknown as SessionView['participants'],
+      logs: [
+        { seq: 1, key: '1', source: 'Dashboard', line: 'ok' },
+        { seq: 2, key: '2', source: 'Engine', line: 'fatal: null deref' },
+      ],
+    });
+    const alert = extractCrashAlert(
+      session,
+      statusOf({
+        run: 'ended',
+        result: { end: 'failed', scenario: null, ok: false, message: 'failed' },
+      }),
+    );
+    expect(alert).not.toBeNull();
+    expect(alert!.summary).toContain("participant 'Engine'");
+    expect(alert!.summary).toContain('139');
+    expect(alert!.detail).not.toContain('the lines [Engine] above');
+    expect(alert!.detail).toContain('「ログ」タブの [Engine] の出力を確認してください');
+    expect(alert!.tailLines).toEqual(['[Engine] fatal: null deref']);
+    expect(alert!.previewLine).toBe('[Engine] fatal: null deref');
+    expect(alert!.targetFragment).toBe('run-log');
+  });
+
+  it('builds a crash alert with launcher stderr tail when the launcher crashes', () => {
+    const session = sessionOf({
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: 70,
+        signal: null,
+        silentSeconds: null,
+      },
+      problems: [line('fatal launcher panic'), line('aborting now')],
+    });
+    const alert = extractCrashAlert(
+      session,
+      statusOf({
+        run: 'crashed',
+        result: { end: 'crashed', scenario: null, ok: false, message: 'launcher crashed' },
+      }),
+    );
+    expect(alert).not.toBeNull();
+    expect(alert!.summary).toContain('70');
+    expect(alert!.tailLines).toEqual(['fatal launcher panic', 'aborting now']);
+    expect(alert!.previewLine).toBe('aborting now');
+    expect(alert!.targetFragment).toBe('run-stderr');
+  });
+
+  it('preserves launcher stderr in tailLines and prefers stderr for previewLine even with >= 10 normal logs', () => {
+    const logs = Array.from({ length: 12 }, (_, idx) => ({
+      seq: idx + 1,
+      key: String(idx + 1),
+      source: 'ECU_A',
+      line: `heartbeat tick ${idx + 1}`,
+    }));
+    const session = sessionOf({
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: 70,
+        signal: null,
+        silentSeconds: null,
+      },
+      problems: [
+        line('replay_launcher: dying on purpose (fault launcher-crash)'),
+        line('fatal abort detail'),
+      ],
+      logs,
+    });
+
+    const tail = extractStderrTail(session, []);
+    expect(tail.hasLauncherStderr).toBe(true);
+    expect(tail.lines).toHaveLength(10);
+    expect(tail.lines).toContain('replay_launcher: dying on purpose (fault launcher-crash)');
+    expect(tail.lines).toContain('fatal abort detail');
+    expect(tail.previewLine).toBe('fatal abort detail');
+
+    const alert = extractCrashAlert(
+      session,
+      statusOf({
+        run: 'crashed',
+        result: { end: 'crashed', scenario: null, ok: false, message: 'launcher crashed' },
+      }),
+    );
+    expect(alert).not.toBeNull();
+    expect(alert!.tailLines).toContain('replay_launcher: dying on purpose (fault launcher-crash)');
+    expect(alert!.tailLines).toContain('fatal abort detail');
+    expect(alert!.previewLine).toBe('fatal abort detail');
+    expect(alert!.targetFragment).toBe('run-stderr');
+  });
+
+  it('suppresses stale crash alerts while a new run is starting or status.run_id belongs to a different run', () => {
+    const crashedRun1 = sessionOf({
+      id: 'r1',
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: 70,
+        signal: null,
+        silentSeconds: null,
+      },
+      problems: [line('fatal crash from run 1')],
+    });
+    expect(
+      extractCrashAlert(
+        crashedRun1,
+        statusOf({
+          run: 'starting',
+          run_id: 'r1',
+          result: null,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      extractCrashAlert(
+        crashedRun1,
+        statusOf({
+          run: 'crashed',
+          run_id: 'r2',
+          result: { end: 'crashed', scenario: null, ok: false, message: 'crashed' },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it('returns null for normal passed, operator-stopped, and pure scenario assertion failures', () => {
+    const base = sessionOf();
+    expect(
+      extractCrashAlert(
+        base,
+        statusOf({
+          run: 'ended',
+          result: { end: 'completed', scenario: null, ok: true, message: 'passed' },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      extractCrashAlert(
+        base,
+        statusOf({
+          run: 'ended',
+          result: { end: 'stopped', scenario: null, ok: true, message: 'stopped' },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      extractCrashAlert(
+        sessionOf({
+          result: {
+            result: 'failed',
+            end: 'completed',
+            ok: false,
+            message: 'scenario assertion failed',
+            findings: [
+              { severity: 'error', code: 'scenario-expect', message: 'expected 10, got 5' },
+            ],
+            participants: [],
+          } as unknown as SessionView['result'],
+        }),
+        statusOf({
+          run: 'ended',
+          result: { end: 'completed', scenario: 'failed', ok: false, message: 'scenario failed' },
+        }),
+      ),
+    ).toBeNull();
   });
 });

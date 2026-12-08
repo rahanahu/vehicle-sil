@@ -236,7 +236,11 @@ const QUIET_TIME_FAILURES = new Set(['interrupted', 'not-running']);
  * 答えがない（`no-answer`、`answerMs` はその待ち時間）ときは画面の文、ほかは持ち主の英語の文（`english`）。
  */
 export function failureLine(
-  failure: { op: OperationName; problem: { code: string; message: string } } | null,
+  failure: {
+    op: OperationName;
+    problem: { code: string; message: string };
+    localized?: boolean;
+  } | null,
   answerMs?: number,
 ): { text: string; english: boolean } | null {
   if (!failure || NOT_OPERATION_FAILURES.has(failure.problem.code)) return null;
@@ -249,7 +253,7 @@ export function failureLine(
       english: false,
     };
   }
-  return { text: problem.message, english: true };
+  return { text: problem.message, english: !failure.localized };
 }
 
 /**
@@ -287,3 +291,5 @@ export function controlLabel(link: ControlLink): { text: string; trouble: boolea
       return { text: $localize`変数: ${link.state}:state:`, trouble: false };
   }
 }
+
+export { extractRemediationCommands, sanitizeCliWording } from '../widgets/labels';

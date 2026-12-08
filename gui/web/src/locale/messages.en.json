@@ -1458,6 +1458,10 @@
       "source": " 1x に変更 ",
       "target": " Set 1x "
     },
+    "headerStagedCount": {
+      "source": "Step-0: {$INTERPOLATION} 件",
+      "target": "Step-0: {$INTERPOLATION}"
+    },
     "3733201445584599627": {
       "source": "目標速度",
       "target": "Target speed"
@@ -1481,6 +1485,42 @@
     "3969642018190845113": {
       "source": "{$INTERPOLATION} s",
       "target": "{$INTERPOLATION} s"
+    },
+    "disconnectMonitorFailed": {
+      "source": "外部モニターの切断に失敗しました:",
+      "target": "Failed to disconnect external monitor:"
+    },
+    "disconnectMonitorTimeout": {
+      "source": "外部 CAN モニターの切断を確認できませんでした。もう一度試してください。",
+      "target": "Could not confirm that the external CAN monitor disconnected. Please try again."
+    },
+    "disconnectMonitorStartBlocked": {
+      "source": "外部モニター切断後にシミュレーションを開始できませんでした。",
+      "target": "Could not start the simulation after disconnecting the external monitor."
+    },
+    "startRefusedStagedWithScenario": {
+      "source": "シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。",
+      "target": "Step-0 staged parameters cannot be combined with a scenario run. Clear the staged parameters or switch to Free run before starting."
+    },
+    "headerActionErrorPrefix": {
+      "source": "操作を受け付けられませんでした:",
+      "target": "Action was not accepted:"
+    },
+    "headerActionErrorClearStaged": {
+      "source": " 予約をクリア ",
+      "target": " Clear staged "
+    },
+    "crashAlertHideTail": {
+      "source": "詳細を隠す",
+      "target": "Hide details"
+    },
+    "crashAlertShowTail": {
+      "source": "stderr / ログを表示",
+      "target": "Show stderr / log"
+    },
+    "crashAlertOpenLogs": {
+      "source": " ログを開く ",
+      "target": " Open logs "
     },
     "9016893360605284053": {
       "source": "開始",
@@ -1526,6 +1566,26 @@
       "source": "止めています…",
       "target": "Stopping…"
     },
+    "forceStopLabel": {
+      "source": "強制停止",
+      "target": "Force stop"
+    },
+    "disconnectMonitorAndStart": {
+      "source": "外部モニターを切断して開始",
+      "target": "Disconnect external monitor & Start"
+    },
+    "disconnectMonitorStarting": {
+      "source": "切断して開始中…",
+      "target": "Disconnecting & starting…"
+    },
+    "headerStagedClear": {
+      "source": "予約済みパラメーターをクリア",
+      "target": "Clear staged parameters"
+    },
+    "crashAlertDismiss": {
+      "source": "アラートを閉じる",
+      "target": "Dismiss alert"
+    },
     "headerHandoverSpeed1xAria": {
       "source": "目標速度を 1x に変更",
       "target": "Switch target speed to 1x"
@@ -1541,6 +1601,18 @@
     "5355857844268745846": {
       "source": "ステップ送りの量は {$min} から {$max} までの整数（ミリ秒）にしてください。",
       "target": "Enter a whole number of milliseconds from {$min} to {$max}."
+    },
+    "headerRealTimeLockBecause": {
+      "source": "1x 実時間固定 ({$because})",
+      "target": "1x Real-time lock ({$because})"
+    },
+    "headerRealTimeLock": {
+      "source": "1x 実時間固定",
+      "target": "1x Real-time lock"
+    },
+    "headerRealTimeLockTitle": {
+      "source": "外部接続または bridge により実時間 (1x) に固定されています",
+      "target": "Locked to real time (1x) by an external connection or bridge participant"
     },
     "5129112349886741575": {
       "source": "時刻の補足欄の一部を省いています",
@@ -1870,21 +1942,17 @@
       "source": "{$name} を自分で起動する",
       "target": "Start {$name} yourself"
     },
-    "1255610003415040995": {
-      "source": "待たずに止めますか",
-      "target": "Stop without waiting?"
+    "forceStopDialogTitle": {
+      "source": "強制停止しますか",
+      "target": "Force stop?"
     },
-    "8072528740842311599": {
-      "source": " participant の終わりを待たずに、ランチャーに強制終了を頼みます。participant が書き終えていない結果やログは失われることがあります。 ",
-      "target": " This asks the launcher to kill the participants without waiting for them to exit. Results and logs they have not finished writing may be lost. "
+    "forceStopDialogBody": {
+      "source": " participant の終わりを待たずに、ランチャーに強制停止を頼みます。participant が書き終えていない結果やログは失われることがあります。 ",
+      "target": " Ask the launcher to force stop without waiting for participants to exit. Results and logs they have not finished writing may be lost. "
     },
     "5368637977289654342": {
       "source": " やめる ",
       "target": " Cancel "
-    },
-    "1462265652524498832": {
-      "source": " 待たずに止める ",
-      "target": " Stop without waiting "
     },
     "8436857783983636398": {
       "source": "照合",
@@ -2149,6 +2217,70 @@
     "1507490651024932329": {
       "source": "変数: {$state}",
       "target": "Variables: {$state}"
+    },
+    "guiCliLinesBridgeShow": {
+      "source": "「ログ」タブの [{$name}] のブリッジ出力を確認してください",
+      "target": "check the [{$name}] bridge output in the Logs tab"
+    },
+    "guiCliLinesParticipantShow": {
+      "source": "「ログ」タブの [{$name}] の出力を確認してください",
+      "target": "check the [{$name}] output in the Logs tab"
+    },
+    "guiCliLinesParticipantsShow": {
+      "source": "「ログ」タブで participant の出力を確認してください",
+      "target": "check the participant output in the Logs tab"
+    },
+    "guiCliLinesFindingsEnded": {
+      "source": "他の所見と「ログ」タブで終了理由を確認してください",
+      "target": "check the other findings and the Logs tab to see why the simulation ended"
+    },
+    "guiCliLinesWhichOne": {
+      "source": "「ログ」タブでどの participant か確認してください",
+      "target": "check the Logs tab to see which participant stopped it"
+    },
+    "guiCliLinesParticipantRef": {
+      "source": "「ログ」タブの [{$name}] の出力",
+      "target": "the [{$name}] output in the Logs tab"
+    },
+    "guiCliLinesRef": {
+      "source": "「ログ」タブの出力",
+      "target": "the output in the Logs tab"
+    },
+    "crashAlertParticipantExitCode": {
+      "source": "participant '{$name}' が終了コード {$code} で異常終了しました",
+      "target": "Participant '{$name}' exited with code {$code}"
+    },
+    "crashAlertParticipantSignal": {
+      "source": "participant '{$name}' がシグナル {$signal} で異常終了しました",
+      "target": "Participant '{$name}' exited with signal {$signal}"
+    },
+    "crashAlertParticipantFailedReason": {
+      "source": "participant '{$name}' が失敗しました（{$reason}）",
+      "target": "Participant '{$name}' failed ({$reason})"
+    },
+    "crashAlertParticipantFailed": {
+      "source": "participant '{$name}' が異常終了しました",
+      "target": "Participant '{$name}' crashed"
+    },
+    "crashAlertLauncherExitCode": {
+      "source": "ランチャーが異常終了しました（終了コード {$code}）",
+      "target": "Launcher crashed (exit code {$code})"
+    },
+    "crashAlertLauncherSignal": {
+      "source": "ランチャーが異常終了しました（シグナル {$signal}）",
+      "target": "Launcher crashed (signal {$signal})"
+    },
+    "crashAlertLauncherUnknown": {
+      "source": "ランチャーが異常終了しました",
+      "target": "Launcher crashed unexpectedly"
+    },
+    "crashAlertUnexpectedFailure": {
+      "source": "実行が予期せず失敗しました（{$code}）",
+      "target": "Run failed unexpectedly ({$code})"
+    },
+    "crashAlertRunFailed": {
+      "source": "実行が予期せず失敗しました",
+      "target": "Run failed unexpectedly"
     },
     "4756073670678722404": {
       "source": "文字で絞る",
@@ -2658,6 +2790,10 @@
       "source": "閉じる",
       "target": "Close"
     },
+    "runMonitorActiveNotice": {
+      "source": " 外部 CAN モニターが接続中のためシミュレーションを開始できません。 ",
+      "target": " Cannot start a simulation while an external CAN monitor is connected. "
+    },
     "4595188329018235770": {
       "source": "CAN: {$INTERPOLATION} フレーム",
       "target": "CAN: {$INTERPOLATION} frames"
@@ -2989,10 +3125,6 @@
     "7115163054325885874": {
       "source": "経過",
       "target": "Elapsed"
-    },
-    "2236669895312382111": {
-      "source": " 待たずに止める… ",
-      "target": " Stop without waiting… "
     },
     "102436029108002807": {
       "source": " 詳しく ",
@@ -3342,6 +3474,14 @@
       "source": "{$name} のスライダー",
       "target": "Slider for {$name}"
     },
+    "denseStagedTag": {
+      "source": "Step-0",
+      "target": "Step-0"
+    },
+    "widgetUnstageParam": {
+      "source": "Step-0 予約を解除",
+      "target": "Unstage Step-0 value"
+    },
     "workbenchFilterAll": {
       "source": "すべて",
       "target": "All"
@@ -3406,6 +3546,18 @@
       "source": "{$INTERPOLATION} 行 {$INTERPOLATION_1} 桁",
       "target": "line {$INTERPOLATION}, column {$INTERPOLATION_1}"
     },
+    "variablesStagedCount": {
+      "source": " Step-0 予約済み: {$INTERPOLATION} 件 ",
+      "target": " Step-0 staged: {$INTERPOLATION} "
+    },
+    "variablesStagedClearAll": {
+      "source": " すべてクリア ",
+      "target": " Clear all "
+    },
+    "variablesStageHint": {
+      "source": " 実行開始前のパラメーター（role: parameter）は、ここから編集して Step 0 の適用値を予約できます。 ",
+      "target": " Before starting a run, edit role: parameter variables here to stage values applied at Step 0. "
+    },
     "variablesEcuSelectorLabel": {
       "source": "ECU を選択",
       "target": "Select ECU"
@@ -3457,6 +3609,10 @@
     "7536389574407035612": {
       "source": "{$START_LINK}「実行」の画面{$CLOSE_LINK}で実行を始めると、ECU の変数がここに並びます。 ",
       "target": "Start a run on the {$START_LINK}Run screen{$CLOSE_LINK} to see the ECUs' variables here. "
+    },
+    "variablesStagedRemove": {
+      "source": "{$name} の Step-0 予約を解除",
+      "target": "Remove staged Step-0 value for {$name}"
     },
     "1786186159333010746": {
       "source": "サーバーとの接続が切れています。値は古いかもしれず、書けません。",
@@ -3666,9 +3822,21 @@
       "source": "サーバーとの接続が切れています。つなぎ直したら、もう一度押してください。",
       "target": "The connection to the server is down. Press again once it has reconnected."
     },
+    "controlBusyForceStop": {
+      "source": "強制停止を頼みました。",
+      "target": "Force stop requested."
+    },
     "8870991040093646901": {
       "source": "止めるよう頼みました。",
       "target": "Stop requested."
+    },
+    "controlAlreadyForced": {
+      "source": "強制停止を頼みました。",
+      "target": "Force stop requested."
+    },
+    "controlNotStopping": {
+      "source": "先に「停止」を押してください（終わらない場合は「強制停止」を使用できます）。",
+      "target": "Request Stop first (use Force stop if participants do not exit)."
     },
     "5201109295240183808": {
       "source": "時刻の操作は、実行が動いている間だけできます。",
@@ -3990,6 +4158,10 @@
       "source": " 書く ",
       "target": " Write "
     },
+    "widgetStagedBadge": {
+      "source": "Step-0 予約済み",
+      "target": "Staged for Step 0"
+    },
     "3599633625644188035": {
       "source": "この ECU はいま使っていません",
       "target": "Not used by this ECU now"
@@ -3997,6 +4169,14 @@
     "7912602377845951306": {
       "source": "未使用",
       "target": "Not in use"
+    },
+    "widgetStagedAppliedNextStart": {
+      "source": "次の実行開始時に Step 0 で適用されます",
+      "target": "Will be applied at Step 0 on next start"
+    },
+    "widgetStagingHint": {
+      "source": "実行開始時の Step 0 に適用するパラメーター値を予約できます",
+      "target": "Edit to stage a Step-0 parameter value for the next run"
     }
   }
 }

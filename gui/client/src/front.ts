@@ -321,10 +321,11 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     stamp,
     onCheck: (result, file) => recordCheckMetadata(result, file),
   });
-  // Register clock before controlsValue, writeControl, and status so subscribers to status or
-  // controls reading front.clock.get() during a run switch always see the updated run's clock.
+  // Register clock before controlsValue, writeControl, and status (and subscribe to
+  // actions.startedRunId) so subscribers to status or controls reading front.clock.get() during
+  // a run switch always see the updated run's clock even when FrontActions clears startedRunId first.
   const clock: Readable<FrontClock> = derived(
-    [...sources, valuesSimMs],
+    [...sources, valuesSimMs, actions.startedRunId],
     () => clockOf(snapshot()),
     sameData,
     onError,
@@ -669,7 +670,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
             );
             return;
           }
-          const simMs = clock.get().sim_ms;
+          const simMs = clockOf(snapshot()).sim_ms;
           if (s.run === 'running' || (simMs !== null && simMs > 0)) {
             finish(() =>
               reject(

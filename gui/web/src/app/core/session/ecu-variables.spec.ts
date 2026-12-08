@@ -11,6 +11,7 @@ import { FakeWebSockets, httpExamples, webSocketExamples } from '@vehicle-sil/gu
 import { authInterceptor } from '../auth/auth-interceptor';
 import { EcuVariables } from './ecu-variables';
 import { SOCKET_FACTORY, httpClientTransport } from './gui-client';
+import { RunCommands } from './run-commands';
 
 const DEMAND = { peer: 'Engine', name: 'engine.demand' };
 
@@ -127,6 +128,73 @@ describe('EcuVariables', () => {
       error: { status: 0, message: 'HTTP 0 aborted' },
     });
     http.verify();
+  });
+
+  it('prefers newly checked config metadata over stale ended-run variables when switching configs', async () => {
+    const variables = TestBed.inject(EcuVariables);
+    const runCommands = TestBed.inject(RunCommands);
+
+    fake.sockets[0].open();
+    for (const message of server.get('ws-variables') ?? []) fake.sockets[0].send(message);
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    expect(variables.status()).toBe('ended');
+    expect(variables.isShowingOtherConfig()).toBe(false);
+    expect(variables.catalogPeers().map((p) => p.name)).toEqual(['Engine', 'Dashboard']);
+
+    runCommands.setLaunchDraft({
+      file: 'other.yaml',
+      intent: {},
+      pageBlocked: false,
+      check: {
+        result: 'passed',
+        file: 'other.yaml',
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        findings: [],
+        networks: [],
+        variants: [],
+        variant: null,
+        scenario: null,
+        participants: [
+          {
+            name: 'Brake',
+            line: 1,
+            required: true,
+            enabled: true,
+            manual: false,
+            step_ms: 10,
+            status: 'described',
+            control: null,
+            variables: [
+              {
+                name: 'brake.gain',
+                type: 'real',
+                causality: 'parameter',
+                unit: '',
+                min: 0,
+                max: 5,
+                step: 0.1,
+                description: 'Brake gain',
+                items: null,
+                builtin: false,
+              },
+            ],
+          },
+        ],
+      } as never,
+    });
+
+    expect(variables.isShowingOtherConfig()).toBe(true);
+    expect(variables.activeConfigFile()).toBe('other.yaml');
+    expect(variables.catalogPeers().map((p) => p.name)).toEqual(['Brake']);
+    expect(variables.find({ peer: 'Brake', name: 'brake.gain' })).toMatchObject({
+      role: 'parameter',
+      writable: true,
+      max: 5,
+    });
+    expect(variables.find(DEMAND)).toBeUndefined();
   });
 
   it('makes no watch when it is called outside an injection context', async () => {

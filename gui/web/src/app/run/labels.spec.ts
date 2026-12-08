@@ -1,6 +1,12 @@
 import { OperationName } from '@vehicle-sil/gui-client';
 import { reasonText } from '../widgets/control-labels';
-import { failureLine, simulationLabel, stepStateLabel } from './labels';
+import {
+  extractRemediationCommands,
+  failureLine,
+  sanitizeCliWording,
+  simulationLabel,
+  stepStateLabel,
+} from './labels';
 
 describe('stepStateLabel', () => {
   it('translates skipped scenario steps', () => {
@@ -66,5 +72,50 @@ describe('failureLine', () => {
       expect(failureLine(failure('step', code), 5000)).toBeNull();
     // 停止の not-running（止める前に実行が終わった）は、いまどおり帯の下に出す
     expect(failureLine(failure('stop', 'not-running'))?.text).toBe('english not-running');
+  });
+});
+
+describe('sanitizeCliWording', () => {
+  it('replaces CLI-only "the lines [X] above" phrases with GUI Logs-tab wording', () => {
+    expect(
+      sanitizeCliWording(
+        "network 'CAN': connection lost; the lines [can_bridge] above show what the bridge wrote",
+      ),
+    ).toBe(
+      "network 'CAN': connection lost; 「ログ」タブの [can_bridge] のブリッジ出力を確認してください",
+    );
+    expect(
+      sanitizeCliWording(
+        "participant 'Engine' exited with code 139: the lines [Engine] above show what it wrote",
+      ),
+    ).toBe(
+      "participant 'Engine' exited with code 139: 「ログ」タブの [Engine] の出力を確認してください",
+    );
+    expect(
+      sanitizeCliWording(
+        'the simulation was aborted: the lines above show what the participants wrote',
+      ),
+    ).toBe('the simulation was aborted: 「ログ」タブで participant の出力を確認してください');
+    expect(
+      sanitizeCliWording('the other findings and the lines above say why the simulation ended'),
+    ).toBe('他の所見と「ログ」タブで終了理由を確認してください');
+    expect(sanitizeCliWording('if that is not expected, the lines above show which one')).toBe(
+      'if that is not expected, 「ログ」タブでどの participant か確認してください',
+    );
+    expect(sanitizeCliWording('normal finding message without CLI wording')).toBe(
+      'normal finding message without CLI wording',
+    );
+  });
+});
+
+describe('extractRemediationCommands', () => {
+  it('extracts quoted shell remediation commands without duplicates', () => {
+    const msg =
+      "cannot open a packet socket on 'eth0': EPERM. A network interface needs CAP_NET_RAW: run 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge' once, or run as root. Bring it up with 'sudo ip link set eth0 up'.";
+    expect(extractRemediationCommands(msg)).toEqual([
+      'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge',
+      'sudo ip link set eth0 up',
+    ]);
+    expect(extractRemediationCommands('plain error without commands')).toEqual([]);
   });
 });

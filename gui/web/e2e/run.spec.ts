@@ -376,7 +376,7 @@ test('a double click on stop does not stop without waiting', async ({ page }) =>
   // 待たずに止める: 確かめの「やめる」では止めない
   const force = page.getByTestId('force-stop');
   await press(force);
-  await expect(page.getByRole('dialog')).toContainText('待たずに止めますか');
+  await expect(page.getByRole('dialog')).toContainText('強制停止しますか');
   await expect(page.getByRole('button', { name: 'やめる' })).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.getByRole('dialog')).toBeHidden();
@@ -411,7 +411,7 @@ test('the dialog to stop without waiting closes when the run ends meanwhile', as
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
   await press(stopButton(page));
   await press(page.getByTestId('force-stop'));
-  await expect(page.getByRole('dialog')).toContainText('待たずに止めますか');
+  await expect(page.getByRole('dialog')).toContainText('強制停止しますか');
   // 別のところ（ここでは API）で止めた
   await stopOnServer(page);
   await expect(page.getByRole('dialog')).toBeHidden();
