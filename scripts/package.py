@@ -15,7 +15,7 @@ Commands:
               compiler   the build was made with GCC (MinGW-w64 included): the archive this repository hands out is
                          not made with another compiler (anyone may build so for themselves)
               python     python/requirements.txt (uv export of the GUI server with gRPC, pinned with hashes from uv.lock),
-                         python/requirements-control.txt (uv export of vehicle-sil-control[grpc], control-only, pinned
+                         python/requirements-control.txt (uv export of vehicle-sil-control[grpc,yaml], control + PyYAML, pinned
                          with hashes from uv.lock), and the gRPC stubs of the Control API (uv run ... python -m
                          vehicle_sil_control.generate)
               stage      bin/ (the launcher, the CAN bus simulator vehicle_sil_can_bus_simulator, the Ethernet bridge

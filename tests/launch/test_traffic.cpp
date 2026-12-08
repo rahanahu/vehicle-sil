@@ -71,15 +71,15 @@ TEST_CASE(the_traffic_for_people_is_a_line_and_a_table)
                "network  participant  sent  received\n"
                "A        Engine       1234         0\n"
                "A        Both            7         8\n"
-               "A        P0              -         -  not counted: no J1939 counters\n"
+               "A        P0              -         -  not counted: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
                "Quiet    Q               0         0\n"
                "B        P1              -         -  not counted: no control link\n"
                "B        P2              -         -  not counted: restarted\n"
                "B        P3              -         -  not counted: real time\n"
-               "B        P4              -         -  not counted: no J1939 counters\n"
+               "B        P4              -         -  not counted: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
                "B        P5              -         -  not counted: counters mapped by variables\n"
                "B        P6              -         -  not counted: no sample before the end\n"
-               "One      P7              -         -  not counted: no J1939 counters\n"
+               "One      P7              -         -  not counted: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
                "Nobody   -               -         -  no participant known to be on it\n");
 
     // "nothing sent" only when everyone who may be on the network is counted and nobody received:
@@ -111,10 +111,10 @@ TEST_CASE(the_traffic_for_people_is_a_line_and_a_table)
                "(steps before 1000 ms)\n\n"
                "network    participant  sent  received\n"
                "J1939_CAN  Engine       1234         0\n"
-               "J1939_CAN  Gateway         -         -  unplaced: no J1939 counters\n"
+               "J1939_CAN  Gateway         -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
                "Quiet      Q               0         0\n"
                "Nobody     -               -         -  no participant known to be on it\n"
-               "Nobody     Gateway         -         -  unplaced: no J1939 counters\n"
+               "Nobody     Gateway         -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
                "-          Bridge          -         -  unplaced: no control link\n"
-               "-          Tool            -         -  unplaced: no J1939 counters\n");
+               "-          Tool            -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n");
 }

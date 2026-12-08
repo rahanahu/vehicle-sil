@@ -393,7 +393,7 @@ std::string detail::traffic_text(const runner::RunTraffic& traffic)
         case runner::TrafficNotCounted::NoControlLink: return "not counted: no control link";
         case runner::TrafficNotCounted::Restarted: return "not counted: restarted";
         case runner::TrafficNotCounted::RealTime: return "not counted: real time";
-        case runner::TrafficNotCounted::NoCounters: return "not counted: no J1939 counters";
+        case runner::TrafficNotCounted::NoCounters: return "not counted: J1939 only (raw CAN/non-J1939 traffic not counted)";
         case runner::TrafficNotCounted::Mapped: return "not counted: counters mapped by variables";
         case runner::TrafficNotCounted::NoSample: return "not counted: no sample before the end";
         }
@@ -403,7 +403,7 @@ std::string detail::traffic_text(const runner::RunTraffic& traffic)
         switch (p.reason)
         {
         case runner::TrafficUnplacedReason::NoControlLink: return "unplaced: no control link";
-        case runner::TrafficUnplacedReason::NoCounters: return "unplaced: no J1939 counters";
+        case runner::TrafficUnplacedReason::NoCounters: return "unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)";
         }
         return {};
     };

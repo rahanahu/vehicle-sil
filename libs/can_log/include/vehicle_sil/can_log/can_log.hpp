@@ -285,6 +285,7 @@ struct CanFilter
     std::optional<bool> rtr{};
     std::optional<bool> fd{};
     std::vector<std::uint32_t> pgns{};
+    std::string pgn_prefix{}; ///< Optional hex prefix on raw 29-bit frame header PGN (3-rule matchesJ1939Pgn semantics).
     std::vector<std::uint8_t> sas{};
     std::vector<std::uint8_t> das{};
     std::optional<CanDaKind> da_kind{};
@@ -293,17 +294,19 @@ struct CanFilter
 
     [[nodiscard]] bool has_frame_filter() const noexcept
     {
-        bool has_prefix = false;
-        for (const unsigned char ch : can_id_prefix)
-        {
-            if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '\f' && ch != '\v')
+        auto has_non_ws = [](const std::string& s) noexcept {
+            for (const unsigned char ch : s)
             {
-                has_prefix = true;
-                break;
+                if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '\f' && ch != '\v')
+                {
+                    return true;
+                }
             }
-        }
-        return !can_networks.empty() || !can_ids.empty() || has_prefix || extended.has_value() || rtr.has_value() ||
-               fd.has_value() || !pgns.empty() || !sas.empty() || !das.empty() || da_kind.has_value();
+            return false;
+        };
+        return !can_networks.empty() || !can_ids.empty() || has_non_ws(can_id_prefix) || extended.has_value() ||
+               rtr.has_value() || fd.has_value() || !pgns.empty() || has_non_ws(pgn_prefix) || !sas.empty() ||
+               !das.empty() || da_kind.has_value();
     }
 };
 

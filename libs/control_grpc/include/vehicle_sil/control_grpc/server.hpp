@@ -86,6 +86,7 @@ struct CanFilter
     std::optional<bool> rtr{};
     std::optional<bool> fd{};
     std::vector<std::uint32_t> pgns{};
+    std::string pgn_prefix{};
     std::vector<std::uint8_t> sas{};
     std::vector<std::uint8_t> das{};
     std::optional<CanDaKind> da_kind{};

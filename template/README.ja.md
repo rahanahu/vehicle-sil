@@ -152,7 +152,7 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python your_script.py
 ```
 
-Windows では `tools/vehicle-sil-tools-0.10.0-rc.2-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`Launch`、`Serve`、およびオフラインの `Timeline` / `timeline` CLI（`summary`・`can`・`j1939`・`export` および `.dbc`/`.json` の `--codec`）には `requirements-control.txt` のパッケージは不要で、`PYTHONPATH=$T/python python3 -S your_script.py` のように gRPC なしで動きます（バイナリ `.canlog` の照会と信号デコードには `$T/python/vehicle_sil_control/_native/` 同梱のネイティブライブラリ `vehicle_sil_can_log_c` が自動で使われ、`.yaml`/`.yml` コーデックのみ PyYAML を遅延読込します。ライブ `Control` およびライブ `can`/`j1939` CLI には `requirements-control.txt` を使います）。
+Windows では `tools/vehicle-sil-tools-0.10.0-rc.2-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`requirements-control.txt` は `grpcio`・`protobuf`・`PyYAML` を固定しているため、ライブ `Control`、ライブ/オフラインの `.yaml`/`.yml` コーデック、および `migrate-check` はすべて `requirements-control.txt` だけで動作します。一方、`Launch`、`Serve`、およびオフラインの `Timeline` / `timeline` CLI（`summary`・`can`・`j1939`・`export` および `.dbc`/`.json` の `--codec`）には `requirements-control.txt` のパッケージは不要で、`PYTHONPATH=$T/python python3 -S your_script.py` のように gRPC なしで動きます（バイナリ `.canlog` の照会と信号デコードには `$T/python/vehicle_sil_control/_native/` 同梱のネイティブライブラリ `vehicle_sil_can_log_c` が自動で使われます）。
 
 自分のモジュールも `PYTHONPATH` に入れるときは、Python が動く OS の区切り文字でディレクトリを区切ります。
 
@@ -207,6 +207,45 @@ Manufacturer Code の 0x7F0 は仮の値です。`CMakeLists.txt` では `vehicl
 
 ECU を 1 つ追加する手順の全体は、ガイド「[最初の ECU を作る](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/howto/first-ecu.md)」にあります。
 
+### 最小 C++ 例: 生の CAN と J1939 マルチフレーム（BAM / RTS-CTS）
+
+- **生の CAN 送受信（`ecu.can()`、`can::Frame::standard` / `can::Frame::extended`）**:
+
+```cpp
+namespace can = vehicle_sil::can;
+
+auto& raw = ecu.can("VehicleCAN");
+raw.on_frame([this](const can::TimedFrame& f) {
+    if (f.frame.format == can::IdFormat::Standard && f.frame.id == 0x100 && f.frame.length >= 2) {
+        last_cmd_ = f.frame.data[0];
+    }
+});
+ecu.every(50ms, [&raw](vehicle_sil::SimTime) {
+    static_cast<void>(raw.send(can::Frame::standard(0x100, {0x42, 0x01})));
+    // 29 ビット生フレーム: raw.send(can::Frame::extended(0x18FF5001, {0xAA, 0xBB}));
+});
+```
+
+- **J1939 マルチフレーム送受信（9〜1785 バイト、トランスポートプロトコル）**: `node.send()` に 9 バイト以上を渡すと、`j1939::kGlobalAddress`（既定）宛ては **BAM**、特定の宛先アドレス指定時は **RTS/CTS** で自動分割送信され、受信側は `node.on_message()` で再構成済みのペイロードを 1 回で受け取ります:
+
+```cpp
+namespace j1939 = vehicle_sil::j1939;
+
+auto& node = ecu.j1939("J1939_CAN").add_node({.address = 0x00});
+const std::array<std::uint8_t, 12> payload{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+
+// ブロードキャスト（>8 バイト -> BAM）と宛先指定（>8 バイト -> 0x28 宛て RTS/CTS）:
+ecu.every(200ms, [&node, payload](vehicle_sil::SimTime) {
+    static_cast<void>(node.send(j1939::Pgn{0xFF20}, payload));        // BAM（グローバル）
+    static_cast<void>(node.send(j1939::Pgn{0xEF00}, payload, 0x28));  // RTS/CTS（DA=0x28）
+});
+
+// 受信側（BAM・RTS/CTS ともに再構成済みで 1 回だけコールバック）:
+node.on_message(j1939::Pgn{0xEF00}, [this](const j1939::Message& m) {
+    last_len_ = m.data.size(); // 12 バイト
+});
+```
+
 ## 1 つの実行ファイルで配布する
 
 ECU の実行ファイルを、ほかのファイル（`libSilKit.so`、`SilKit.dll`、MinGW の DLL）なしで人に渡したいときは、`VEHICLE_SIL_STATIC` を付けて configure し直します。ほかの PC にコピーする実行ファイル（たとえば、別のホストで `manual: true` として起動する ECU）は、Release の preset でビルドします。SIL Kit を静的にリンクした Debug の実行ファイルは、かなり大きくなります。どちらの preset も `bin/` にビルドします。
@@ -229,9 +268,9 @@ ECU とツールは、同じバージョンの vehicle-sil にそろえます。
 | 1 | 新しいバージョンのテンプレートから、`get_tools.py` と、`CMakeLists.txt` の `GIT_TAG` の行をコピーします。 |
 | 2 | `python3 get_tools.py` をもう一度実行します。 |
 | 3 | `cmake --build --preset linux` でビルドし直します（Windows は `windows`）。 |
-| 4 | 旧版の YAML ファイルは `python3 -m vehicle_sil_control migrate-check <path>`（`<tools>/python` に同梱。PyYAML が必要なため、未導入環境では `PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt python -P -m vehicle_sil_control migrate-check <path>` または `--with pyyaml` で実行）で確認したうえで、YAML 1.2 Core 契約に合わせて形式ヘッダー（`vehicle_sil_simulation: 3`、`vehicle_sil_scenario: 2`、`vehicle_sil_scenario_template: 2`、`vehicle_sil_project: 2`、`vehicle_sil_dashboard: 2`、`vehicle_sil_codec: 1`）を更新します。形式 1 のシミュレーション構成から移行する場合はあわせて、`stop_at_ms`・`speed`・`late_tolerance_ms` を実行時の引数か要求ファイルへ移し、`start_timeout_ms` と `stop_timeout_ms` を `--participant-start-timeout-ms` と `--participant-stop-timeout-ms` へ移し、刻みを固定する場合は `time_step_ms` を設定ファイルに残します。 |
+| 4 | 旧版の YAML ファイルは `python3 -m vehicle_sil_control migrate-check <path>`（`<tools>/python` に同梱。PyYAML は `requirements-control.txt` に含まれるため、`PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements-control.txt python -P -m vehicle_sil_control migrate-check <path>` だけで実行できます）で確認したうえで、YAML 1.2 Core 契約に合わせて形式ヘッダー（`vehicle_sil_simulation: 3`、`vehicle_sil_scenario: 2`、`vehicle_sil_scenario_template: 2`、`vehicle_sil_project: 2`、`vehicle_sil_dashboard: 2`、`vehicle_sil_codec: 1`）を更新します。形式 1 のシミュレーション構成から移行する場合はあわせて、`stop_at_ms`・`speed`・`late_tolerance_ms` を実行時の引数か要求ファイルへ移し、`start_timeout_ms` と `stop_timeout_ms` を `--participant-start-timeout-ms` と `--participant-stop-timeout-ms` へ移し、刻みを固定する場合は `time_step_ms` を設定ファイルに残します。 |
 
-`get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、コピーしたファイルを 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。`get_tools.py` が表示したコマンドで `PATH` と `PYTHONPATH` も新しいツールディレクトリへ更新してください（同梱の `vehicle_sil_can_log_c` もそこから読み込まれます）。更新された公式スキルは `tools/vehicle-sil-tools-<version>-<platform>/skills/` へ展開されますが、`.agents/skills/` と `.claude/skills/` は利用者の編集やリンクを黙って上書きしないため変更されません。公式スキルを使う場合は差分を確認したうえで `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` を `.agents/skills/` へコピーしてください（手順は「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/ai-workflow.md#既存プロジェクトでのスキル更新)」を参照してください）。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
+`get_tools.py` は、ツールに入っている JSON Schema を `schema/` にコピーし直し、更新件数と変更なし件数を 1 行で表示します。これで、エディターの補完と検査が、新しいバージョンのキーに対応します。`get_tools.py` が表示したコマンドで `PATH` と `PYTHONPATH` も新しいツールディレクトリへ更新してください（同梱の `vehicle_sil_can_log_c` もそこから読み込まれます）。更新された公式スキルは `tools/vehicle-sil-tools-<version>-<platform>/skills/` へ展開されますが、`.agents/skills/` と `.claude/skills/` は利用者の編集やリンクを黙って上書きしないため変更されません。公式スキルを使う場合は差分を確認したうえで `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` を `.agents/skills/` へコピーしてください（手順は「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ja/ai-workflow.md#既存プロジェクトでのスキル更新)」を参照してください）。変更点と対応のしかたは、vehicle-sil の `CHANGELOG.md` にあります。
 
 ## 次に読むもの
 
