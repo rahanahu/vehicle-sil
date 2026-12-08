@@ -76,6 +76,11 @@ VSL_CAN_LOG_API int32_t vsl_can_codec_registry_register_json(
 /// Removes the registered source `source_id`. Returns `VSL_CAN_CODEC_ERR_NOT_FOUND` if absent.
 VSL_CAN_LOG_API int32_t vsl_can_codec_registry_unregister(vsl_can_codec_registry* registry, const char* source_id);
 
+/// Same as `vsl_can_codec_registry_unregister`, also writing the post-operation `codec_revision`
+/// to `*out_revision` (when non-NULL) under the registry mutex.
+VSL_CAN_LOG_API int32_t vsl_can_codec_registry_unregister_ex(vsl_can_codec_registry* registry, const char* source_id,
+                                                             uint64_t* out_revision);
+
 /// Removes all sources on `network_or_null` (or across all networks when `network_or_null` is
 /// `NULL`). If `out_removed_json` is non-NULL, writes `{"removed_ids":[...]}` (freed via
 /// `vsl_can_codec_string_free`). Passing `""` returns `VSL_CAN_CODEC_ERR_INVALID_ARG`.
@@ -103,6 +108,35 @@ VSL_CAN_LOG_API int32_t vsl_can_codec_registry_decode_j1939_json(
     const vsl_can_codec_registry* registry, const char* network, uint8_t has_pgn, uint32_t pgn, uint8_t sa,
     uint8_t has_da, uint8_t da, uint8_t transport, uint8_t status, uint8_t has_expected_length,
     uint32_t expected_length, const uint8_t* data, size_t data_len, char** out_json);
+
+/// Fixed-width binary batch item passed to `vsl_can_codec_registry_decode_summary_batch_json`.
+typedef struct vsl_can_codec_batch_item {
+    const char* network;     ///< non-empty UTF-8 bus name
+    const uint8_t* data;     ///< payload bytes (may be NULL when data_len == 0)
+    size_t data_len;         ///< <= 64 for Raw CAN, <= 1785 for J1939
+    uint32_t can_id_or_pgn;  ///< CAN arbitration ID when kind == 0, or J1939 PGN when kind == 1
+    uint8_t kind;            ///< 0 = Raw CAN frame, 1 = J1939 reconstructed message
+    uint8_t extended;        ///< Raw only: 0 = 11-bit STD, 1 = 29-bit EXT
+    uint8_t rtr;             ///< Raw only: 0 = data frame, 1 = RTR frame
+    uint8_t has_pgn;         ///< J1939 only: 0/1
+    uint8_t sa;              ///< J1939 only: source address (0..255)
+    uint8_t has_da;          ///< J1939 only: 0/1
+    uint8_t da;              ///< J1939 only: destination address (0..255)
+    uint8_t transfer_status; ///< J1939 only: VSL_CAN_J1939_STATUS_*
+} vsl_can_codec_batch_item;
+
+/// Reads the monotonically increasing mutation revision of `registry`.
+VSL_CAN_LOG_API int32_t vsl_can_codec_registry_revision(const vsl_can_codec_registry* registry,
+                                                        uint64_t* out_revision);
+
+/// Decodes a batch of Raw CAN and/or J1939 rows into bounded list-row summaries under one shared
+/// lock, writing `{"codec_revision":...,"items":[...]}` to `*out_json` (freed via
+/// `vsl_can_codec_string_free`). Rejects `max_signals` outside `1..64` with
+/// `VSL_CAN_CODEC_ERR_INVALID_ARG`. Set `stringified != 0` to emit flat formatted summary strings
+/// instead of structured signal summaries (for benchmark comparisons).
+VSL_CAN_LOG_API int32_t vsl_can_codec_registry_decode_summary_batch_json(
+    const vsl_can_codec_registry* registry, const vsl_can_codec_batch_item* items, size_t item_count,
+    size_t max_signals, uint8_t stringified, char** out_json);
 
 /// Frees a UTF-8 JSON string returned by any `vsl_can_codec_*` function. Safe to call with `NULL`.
 VSL_CAN_LOG_API void vsl_can_codec_string_free(char* ptr);

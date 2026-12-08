@@ -126,6 +126,58 @@ void decode_from_candidates(const std::vector<std::shared_ptr<const RegisteredEn
     res.signals = detail::decode_signals_for_definition(matched->def, payload);
 }
 
+void decode_summary_from_candidates(const std::vector<std::shared_ptr<const RegisteredEntry>>& candidates,
+                                    std::span<const std::uint8_t> payload, std::size_t max_signals,
+                                    RowDecodeSummary& out)
+{
+    if (candidates.empty())
+    {
+        out.status = DecodeStatus::Unmatched;
+        return;
+    }
+
+    const RegisteredEntry* matched = nullptr;
+    bool too_short_for_selector = false;
+
+    for (const auto& entry : candidates)
+    {
+        if (!entry->def.selector)
+        {
+            matched = entry.get();
+            break;
+        }
+        const std::size_t need = j1939::codec::end_byte(entry->def.selector->layout);
+        if (payload.size() < need)
+        {
+            too_short_for_selector = true;
+            continue;
+        }
+        if (j1939::codec::extract(payload, entry->def.selector->layout) == entry->def.selector->value)
+        {
+            matched = entry.get();
+            break;
+        }
+    }
+
+    if (!matched)
+    {
+        out.status = too_short_for_selector ? DecodeStatus::PayloadTooShort : DecodeStatus::Unmatched;
+        return;
+    }
+
+    out.source_id = matched->source_id;
+    out.message_name = matched->def.name;
+    out.total_signals = static_cast<std::uint32_t>(matched->def.signals.size());
+    if (payload.size() < matched->def.length)
+    {
+        out.status = DecodeStatus::PayloadTooShort;
+        return;
+    }
+
+    out.status = DecodeStatus::Decoded;
+    detail::decode_row_signals_for_definition(matched->def, payload, max_signals, out);
+}
+
 void collect_bucket_conflicts(const std::vector<std::shared_ptr<const RegisteredEntry>>& bucket,
                               const std::string& network, std::string_view incoming_file, const MessageDef& incoming,
                               const detail::SelectorConstraints& incoming_sel, std::vector<ConflictInfo>& conflicts)
@@ -157,6 +209,7 @@ struct CodecRegistry::Impl
     std::unordered_map<std::string, NetworkIndex> by_network{};
     std::vector<std::shared_ptr<const RegisteredEntry>> all_entries{};
     std::uint64_t next_auto_id = 1;
+    std::uint64_t revision = 0;
 
     std::string allocate_source_id()
     {
@@ -212,17 +265,17 @@ RegisterResult CodecRegistry::register_json(std::string_view network, std::strin
 {
     if (network.empty())
     {
-        return RegisterResult{.ok = false, .error = "network name must not be empty"};
+        return RegisterResult{.ok = false, .error = "network name must not be empty", .codec_revision = revision()};
     }
     if (filename.empty())
     {
-        return RegisterResult{.ok = false, .error = "filename must not be empty"};
+        return RegisterResult{.ok = false, .error = "filename must not be empty", .codec_revision = revision()};
     }
 
     auto parsed = parse_definition_json(json_text, filename);
     if (!parsed.ok())
     {
-        return RegisterResult{.ok = false, .error = std::move(parsed.error)};
+        return RegisterResult{.ok = false, .error = std::move(parsed.error), .codec_revision = revision()};
     }
     return register_document(network, source_id, filename, std::move(*parsed.document));
 }
@@ -232,18 +285,18 @@ RegisterResult CodecRegistry::register_document(std::string_view network, std::s
 {
     if (network.empty())
     {
-        return RegisterResult{.ok = false, .error = "network name must not be empty"};
+        return RegisterResult{.ok = false, .error = "network name must not be empty", .codec_revision = revision()};
     }
     const std::string effective_filename = !filename.empty() ? std::string(filename) : document.source_name;
     if (effective_filename.empty())
     {
-        return RegisterResult{.ok = false, .error = "filename must not be empty"};
+        return RegisterResult{.ok = false, .error = "filename must not be empty", .codec_revision = revision()};
     }
 
     std::string validation_error;
     if (!validate_document(document, validation_error))
     {
-        return RegisterResult{.ok = false, .error = std::move(validation_error)};
+        return RegisterResult{.ok = false, .error = std::move(validation_error), .codec_revision = revision()};
     }
 
     auto& messages = document.messages;
@@ -259,7 +312,8 @@ RegisterResult CodecRegistry::register_document(std::string_view network, std::s
     if (!source_id.empty() && impl_->source_ids.contains(std::string(source_id)))
     {
         return RegisterResult{.ok = false,
-                              .error = "source_id '" + std::string(source_id) + "' is already registered"};
+                              .error = "source_id '" + std::string(source_id) + "' is already registered",
+                              .codec_revision = impl_->revision};
     }
 
     std::vector<ConflictInfo> conflicts;
@@ -315,7 +369,11 @@ RegisterResult CodecRegistry::register_document(std::string_view network, std::s
     if (!conflicts.empty())
     {
         std::string err = detail::format_conflicts_error(network, conflicts);
-        return RegisterResult{.ok = false, .source = std::nullopt, .error = std::move(err), .conflicts = std::move(conflicts)};
+        return RegisterResult{.ok = false,
+                              .source = std::nullopt,
+                              .error = std::move(err),
+                              .conflicts = std::move(conflicts),
+                              .codec_revision = impl_->revision};
     }
 
     // 3. Transactional commit: allocate auto source_id only after validation & conflict checks pass.
@@ -355,16 +413,22 @@ RegisterResult CodecRegistry::register_document(std::string_view network, std::s
 
     impl_->source_ids.insert(resolved_id);
     impl_->sources.push_back(summary);
-    return RegisterResult{.ok = true, .source = std::move(summary), .error = {}, .conflicts = {}};
+    const std::uint64_t rev = ++impl_->revision;
+    return RegisterResult{
+        .ok = true, .source = std::move(summary), .error = {}, .conflicts = {}, .codec_revision = rev};
 }
 
-bool CodecRegistry::unregister(std::string_view source_id)
+bool CodecRegistry::unregister(std::string_view source_id, std::uint64_t* out_revision)
 {
     std::unique_lock lock(mutex_);
     const auto it = std::find_if(impl_->sources.begin(), impl_->sources.end(),
                                  [source_id](const SourceSummary& s) { return s.id == source_id; });
     if (it == impl_->sources.end())
     {
+        if (out_revision != nullptr)
+        {
+            *out_revision = impl_->revision;
+        }
         return false;
     }
     const std::string network = it->network;
@@ -372,10 +436,15 @@ bool CodecRegistry::unregister(std::string_view source_id)
     impl_->sources.erase(it);
     impl_->source_ids.erase(id);
     impl_->remove_entries_for_source(network, id);
+    const std::uint64_t rev = ++impl_->revision;
+    if (out_revision != nullptr)
+    {
+        *out_revision = rev;
+    }
     return true;
 }
 
-std::vector<std::string> CodecRegistry::clear_network(std::string_view network)
+std::vector<std::string> CodecRegistry::clear_network(std::string_view network, std::uint64_t* out_revision)
 {
     std::unique_lock lock(mutex_);
     std::vector<std::string> removed;
@@ -397,10 +466,18 @@ std::vector<std::string> CodecRegistry::clear_network(std::string_view network)
         std::remove_if(impl_->all_entries.begin(), impl_->all_entries.end(),
                        [network](const auto& e) { return e->network == network; }),
         impl_->all_entries.end());
+    if (!removed.empty())
+    {
+        ++impl_->revision;
+    }
+    if (out_revision != nullptr)
+    {
+        *out_revision = impl_->revision;
+    }
     return removed;
 }
 
-std::vector<std::string> CodecRegistry::clear_all()
+std::vector<std::string> CodecRegistry::clear_all(std::uint64_t* out_revision)
 {
     std::unique_lock lock(mutex_);
     std::vector<std::string> removed;
@@ -413,12 +490,31 @@ std::vector<std::string> CodecRegistry::clear_all()
     impl_->source_ids.clear();
     impl_->by_network.clear();
     impl_->all_entries.clear();
+    if (!removed.empty())
+    {
+        ++impl_->revision;
+    }
+    if (out_revision != nullptr)
+    {
+        *out_revision = impl_->revision;
+    }
     return removed;
 }
 
-std::vector<SourceSummary> CodecRegistry::list_sources(std::optional<std::string_view> network) const
+std::uint64_t CodecRegistry::revision() const noexcept
 {
     std::shared_lock lock(mutex_);
+    return impl_->revision;
+}
+
+std::vector<SourceSummary> CodecRegistry::list_sources(std::optional<std::string_view> network,
+                                                       std::uint64_t* out_revision) const
+{
+    std::shared_lock lock(mutex_);
+    if (out_revision != nullptr)
+    {
+        *out_revision = impl_->revision;
+    }
     if (!network)
     {
         return impl_->sources;
@@ -491,6 +587,7 @@ DecodeResult CodecRegistry::decode_raw(const RawFrameInput& input) const
     res.payload_length = static_cast<std::uint32_t>(input.data.size());
 
     std::shared_lock lock(mutex_);
+    res.codec_revision = impl_->revision;
     const auto net_it = impl_->by_network.find(res.network);
     const std::vector<std::shared_ptr<const RegisteredEntry>>* bucket = nullptr;
     if (net_it != impl_->by_network.end())
@@ -536,14 +633,14 @@ DecodeResult CodecRegistry::decode_j1939(const J1939MessageInput& input) const
     res.payload_length = static_cast<std::uint32_t>(input.data.size());
     res.expected_length = input.expected_length;
 
+    std::shared_lock lock(mutex_);
+    res.codec_revision = impl_->revision;
     if (!input.has_pgn)
     {
         res.status = DecodeStatus::TransferIncomplete;
         res.reason = "J1939 transfer has no known original PGN (" + std::string(to_string(input.transfer_status)) + ")";
         return res;
     }
-
-    std::shared_lock lock(mutex_);
     std::vector<std::shared_ptr<const RegisteredEntry>> matching;
     if (const auto net_it = impl_->by_network.find(res.network); net_it != impl_->by_network.end())
     {
@@ -586,6 +683,96 @@ DecodeResult CodecRegistry::decode_j1939(const J1939MessageInput& input) const
 
     decode_from_candidates(matching, input.data, res);
     return res;
+}
+
+RowBatchResult CodecRegistry::decode_row_summaries(std::span<const RowBatchInput> inputs,
+                                                   std::size_t max_signals) const
+{
+    const std::size_t capped_max_signals = std::clamp<std::size_t>(max_signals, 1, 64);
+    std::shared_lock lock(mutex_);
+    RowBatchResult out{};
+    out.codec_revision = impl_->revision;
+    out.items.reserve(inputs.size());
+
+    std::vector<std::shared_ptr<const RegisteredEntry>> j1939_matching;
+    for (const auto& in : inputs)
+    {
+        RowDecodeSummary row{};
+        const auto net_it = impl_->by_network.find(std::string(in.network));
+        if (in.kind == MatchKind::Raw)
+        {
+            const std::vector<std::shared_ptr<const RegisteredEntry>>* bucket = nullptr;
+            if (net_it != impl_->by_network.end())
+            {
+                if (const auto id_it = net_it->second.raw_by_key.find(make_raw_key(in.extended, in.can_id_or_pgn));
+                    id_it != net_it->second.raw_by_key.end())
+                {
+                    bucket = &id_it->second;
+                }
+            }
+            if (in.rtr)
+            {
+                row.status = DecodeStatus::RtrFrame;
+                if (bucket && bucket->size() == 1 && !(*bucket)[0]->def.selector)
+                {
+                    row.source_id = (*bucket)[0]->source_id;
+                    row.message_name = (*bucket)[0]->def.name;
+                    row.total_signals = static_cast<std::uint32_t>((*bucket)[0]->def.signals.size());
+                }
+            }
+            else if (bucket)
+            {
+                decode_summary_from_candidates(*bucket, in.data, capped_max_signals, row);
+            }
+        }
+        else
+        {
+            row.transfer_status = in.transfer_status;
+            if (!in.has_pgn)
+            {
+                row.status = DecodeStatus::TransferIncomplete;
+            }
+            else
+            {
+                j1939_matching.clear();
+                if (net_it != impl_->by_network.end())
+                {
+                    if (const auto pgn_it = net_it->second.j1939_by_pgn.find(in.can_id_or_pgn);
+                        pgn_it != net_it->second.j1939_by_pgn.end())
+                    {
+                        for (const auto& entry : pgn_it->second)
+                        {
+                            if (entry->def.sa && *entry->def.sa != in.sa)
+                            {
+                                continue;
+                            }
+                            if (entry->def.da && (!in.da || *entry->def.da != *in.da))
+                            {
+                                continue;
+                            }
+                            j1939_matching.push_back(entry);
+                        }
+                    }
+                }
+                if (in.transfer_status != TransferStatus::Complete)
+                {
+                    // Security/correctness invariant: non-Complete J1939 transfers NEVER decode physical values.
+                    row.status = DecodeStatus::TransferIncomplete;
+                    if (j1939_matching.size() == 1 && !j1939_matching[0]->def.selector)
+                    {
+                        row.source_id = j1939_matching[0]->source_id;
+                        row.message_name = j1939_matching[0]->def.name;
+                    }
+                }
+                else
+                {
+                    decode_summary_from_candidates(j1939_matching, in.data, capped_max_signals, row);
+                }
+            }
+        }
+        out.items.push_back(std::move(row));
+    }
+    return out;
 }
 
 } // namespace vehicle_sil::can_codec

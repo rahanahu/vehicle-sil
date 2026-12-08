@@ -15,7 +15,7 @@ import json
 import os
 import pathlib
 import re
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Sequence
 
 from .can_log import J1939_STATUS_TO_INT, J1939_TRANSPORT_TO_INT
 from .codec_yaml import CanCodecYamlError, yaml_file_to_codec_json, yaml_to_codec_json
@@ -246,33 +246,54 @@ class CanCodecRegistry:
             f"unsupported codec file suffix {suffix!r} for {p.name!r} (expected .json, .dbc, .yaml, or .yml)"
         )
 
-    def unregister(self, source_id: str) -> None:
-        """Remove a previously registered source by `source_id`."""
-        _check_non_empty_c_str(source_id, "source_id")
+    def revision(self) -> int:
+        """Return the current monotonically increasing registry mutation revision."""
         try:
-            self._native.unregister(source_id)
+            return self._native.revision()
         except self._native_mod.NativeCanCodecCallError as exc:
             raise self._translate_native_error(exc) from None
 
-    def clear(self, network: str | None = None) -> list[str]:
-        """Remove all sources on `network` (or across all networks if `None`), returning removed IDs."""
+    def unregister_with_revision(self, source_id: str) -> int:
+        """Remove `source_id` and return the post-unregister registry revision."""
+        _check_non_empty_c_str(source_id, "source_id")
+        try:
+            return self._native.unregister_ex(source_id)
+        except self._native_mod.NativeCanCodecCallError as exc:
+            raise self._translate_native_error(exc) from None
+
+    def unregister(self, source_id: str) -> None:
+        """Remove a previously registered source by `source_id`."""
+        self.unregister_with_revision(source_id)
+
+    def clear_with_revision(self, network: str | None = None) -> tuple[int, list[str]]:
+        """Remove all sources on `network` (or all networks), returning `(codec_revision, removed_ids)`."""
         _check_optional_c_str(network, "network")
         try:
             raw = self._native.clear_json(network)
         except self._native_mod.NativeCanCodecCallError as exc:
             raise self._translate_native_error(exc) from None
         parsed = json.loads(raw)
-        return list(parsed.get("removed_ids", []))
+        return int(parsed.get("codec_revision", 0)), list(parsed.get("removed_ids", []))
 
-    def list(self, network: str | None = None) -> list[dict[str, Any]]:
-        """List registered codec sources (filtered to `network` if provided)."""
+    def clear(self, network: str | None = None) -> list[str]:
+        """Remove all sources on `network` (or across all networks if `None`), returning removed IDs."""
+        _, removed = self.clear_with_revision(network)
+        return removed
+
+    def list_with_revision(self, network: str | None = None) -> tuple[int, list[dict[str, Any]]]:
+        """List registered codec sources along with the atomic `codec_revision`."""
         _check_optional_c_str(network, "network")
         try:
             raw = self._native.list_json(network)
         except self._native_mod.NativeCanCodecCallError as exc:
             raise self._translate_native_error(exc) from None
         parsed = json.loads(raw)
-        return list(parsed.get("items", []))
+        return int(parsed.get("codec_revision", 0)), list(parsed.get("items", []))
+
+    def list(self, network: str | None = None) -> list[dict[str, Any]]:
+        """List registered codec sources (filtered to `network` if provided)."""
+        _, items = self.list_with_revision(network)
+        return items
 
     def decode_raw(
         self,
@@ -379,3 +400,66 @@ class CanCodecRegistry:
             expected_length=item.get("expected_length"),
             data=item.get("data", b""),
         )
+
+    def decode_summary_batch(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        max_signals: int = 6,
+        stringified: bool = False,
+    ) -> dict[str, Any]:
+        """Decode a heterogeneous sequence of Raw/J1939 rows into bounded `RowDecodeSummary` objects."""
+        if isinstance(items, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(items, Sequence):
+            raise CanCodecError(f"items must be a sequence of row mappings, got {type(items).__name__}")
+        if not _is_strict_int(max_signals) or not (1 <= max_signals <= 64):
+            raise CanCodecError(f"max_signals must be an integer in 1..64, got {max_signals!r}")
+        if not isinstance(stringified, bool):
+            raise CanCodecError("stringified must be a bool")
+
+        prepared: list[tuple[int, str, int, bool, bool, bool, int, int | None, int, bytes]] = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, Mapping):
+                raise CanCodecError(f"batch item {idx} must be a mapping")
+            kind = item.get("kind")
+            network = _check_non_empty_c_str(item.get("network"), f"items[{idx}].network")
+            if kind == "raw":
+                can_id = item["can_id"] if "can_id" in item else item.get("id")
+                extended = item.get("extended", False)
+                rtr = item.get("rtr", False)
+                if not isinstance(extended, bool):
+                    raise CanCodecError(f"items[{idx}].extended must be a bool")
+                if not isinstance(rtr, bool):
+                    raise CanCodecError(f"items[{idx}].rtr must be a bool")
+                max_id = 0x1FFFFFFF if extended else 0x7FF
+                if not _is_strict_int(can_id) or not (0 <= can_id <= max_id):
+                    raise CanCodecError(f"items[{idx}].can_id out of range: {can_id!r}")
+                payload = _normalize_payload(item.get("data", b""), max_len=64)
+                prepared.append((0, network, can_id, extended, rtr, False, 0, None, 0, payload))
+            elif kind == "j1939":
+                pgn = item.get("pgn")
+                sa = item.get("sa")
+                da = item.get("da")
+                status = item.get("status", "complete")
+                if pgn is not None and (not _is_strict_int(pgn) or not (0 <= pgn <= 0x3FFFF)):
+                    raise CanCodecError(f"items[{idx}].pgn out of range: {pgn!r}")
+                if not _is_strict_int(sa) or not (0 <= sa <= 0xFF):
+                    raise CanCodecError(f"items[{idx}].sa out of range: {sa!r}")
+                if da is not None and (not _is_strict_int(da) or not (0 <= da <= 0xFF)):
+                    raise CanCodecError(f"items[{idx}].da out of range: {da!r}")
+                st_code = J1939_STATUS_TO_INT.get(status) if isinstance(status, str) else None
+                if st_code is None:
+                    raise CanCodecError(f"items[{idx}].status invalid: {status!r}")
+                payload = _normalize_payload(item.get("data", b""), max_len=1785)
+                prepared.append(
+                    (1, network, 0 if pgn is None else pgn, False, False, pgn is not None, sa, da, st_code, payload)
+                )
+            else:
+                raise CanCodecError(f"items[{idx}].kind must be 'raw' or 'j1939', got {kind!r}")
+
+        try:
+            raw = self._native.decode_summary_batch_json(
+                prepared, max_signals=max_signals, stringified=stringified
+            )
+        except self._native_mod.NativeCanCodecCallError as exc:
+            raise self._translate_native_error(exc) from None
+        return json.loads(raw)

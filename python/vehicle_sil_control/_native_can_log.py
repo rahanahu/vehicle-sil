@@ -26,8 +26,8 @@ elif sys.platform == "darwin":
 else:
     NATIVE_LIB_FILENAME = "libvehicle_sil_can_log_c.so"
 
-VSL_CAN_LOG_C_ABI_VERSION = 7
-VSL_CAN_LOG_C_ABI_MIN_VERSION = 7
+VSL_CAN_LOG_C_ABI_VERSION = 8
+VSL_CAN_LOG_C_ABI_MIN_VERSION = 8
 
 VSL_CAN_LOG_OK = 0
 VSL_CAN_LOG_ERR_INVALID_ARG = 1
@@ -125,6 +125,23 @@ class NativeCanCodecCallError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.detail_json = detail_json
+
+
+class _VslCanCodecBatchItem(ctypes.Structure):
+    _fields_ = [
+        ("network", ctypes.c_char_p),
+        ("data", ctypes.c_void_p),
+        ("data_len", ctypes.c_size_t),
+        ("can_id_or_pgn", ctypes.c_uint32),
+        ("kind", ctypes.c_uint8),
+        ("extended", ctypes.c_uint8),
+        ("rtr", ctypes.c_uint8),
+        ("has_pgn", ctypes.c_uint8),
+        ("sa", ctypes.c_uint8),
+        ("has_da", ctypes.c_uint8),
+        ("da", ctypes.c_uint8),
+        ("transfer_status", ctypes.c_uint8),
+    ]
 
 
 class _VslCanFileIdentity(ctypes.Structure):
@@ -980,6 +997,29 @@ class _LoadedNativeLib:
                     ctypes.c_char_p,
                 ]
                 cdll.vsl_can_codec_registry_unregister.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_unregister_ex.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_uint64),
+                ]
+                cdll.vsl_can_codec_registry_unregister_ex.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_revision.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint64),
+                ]
+                cdll.vsl_can_codec_registry_revision.restype = ctypes.c_int32
+
+                cdll.vsl_can_codec_registry_decode_summary_batch_json.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_VslCanCodecBatchItem),
+                    ctypes.c_size_t,
+                    ctypes.c_size_t,
+                    ctypes.c_uint8,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                cdll.vsl_can_codec_registry_decode_summary_batch_json.restype = ctypes.c_int32
 
                 cdll.vsl_can_codec_registry_clear.argtypes = [
                     ctypes.c_void_p,
@@ -2386,6 +2426,83 @@ class NativeCanCodecRegistry:
         with self._borrow_handle() as h:
             status = self._lib.cdll.vsl_can_codec_registry_unregister(h, id_b)
             self._lib.check_codec(status, "unregister failed")
+
+    def unregister_ex(self, source_id: str) -> int:
+        id_b = source_id.encode("utf-8")
+        rev = ctypes.c_uint64()
+        with self._borrow_handle() as h:
+            status = self._lib.cdll.vsl_can_codec_registry_unregister_ex(h, id_b, ctypes.byref(rev))
+            self._lib.check_codec(status, "unregister_ex failed")
+        return int(rev.value)
+
+    def revision(self) -> int:
+        rev = ctypes.c_uint64()
+        with self._borrow_handle() as h:
+            status = self._lib.cdll.vsl_can_codec_registry_revision(h, ctypes.byref(rev))
+            self._lib.check_codec(status, "revision failed")
+        return int(rev.value)
+
+    def decode_summary_batch_json(
+        self,
+        items: Sequence[tuple[int, str, int, bool, bool, bool, int, int | None, int, bytes]],
+        *,
+        max_signals: int = 6,
+        stringified: bool = False,
+    ) -> str:
+        n = len(items)
+        arr = (_VslCanCodecBatchItem * n)()
+        net_cache: dict[str, bytes] = {}
+        arena = bytearray()
+        offsets: list[tuple[int, int]] = []
+        for idx, it in enumerate(items):
+            kind, network, can_id_or_pgn, extended, rtr, has_pgn, sa, da, transfer_status, data = it
+            net_b = net_cache.get(network)
+            if net_b is None:
+                net_b = network.encode("utf-8")
+                net_cache[network] = net_b
+            off = len(arena)
+            dlen = len(data)
+            if dlen:
+                arena.extend(data)
+            offsets.append((off, dlen))
+            c_item = arr[idx]
+            c_item.network = net_b
+            c_item.data_len = dlen
+            c_item.can_id_or_pgn = can_id_or_pgn
+            c_item.kind = kind
+            c_item.extended = 1 if extended else 0
+            c_item.rtr = 1 if rtr else 0
+            c_item.has_pgn = 1 if has_pgn else 0
+            c_item.sa = sa
+            c_item.has_da = 1 if da is not None else 0
+            c_item.da = 0 if da is None else da
+            c_item.transfer_status = transfer_status
+
+        if arena:
+            arena_buf = (ctypes.c_uint8 * len(arena)).from_buffer(arena)
+            base_addr = ctypes.addressof(arena_buf)
+            for idx, (off, dlen) in enumerate(offsets):
+                arr[idx].data = (base_addr + off) if dlen > 0 else None
+        else:
+            arena_buf = None
+
+        with self._borrow_handle() as h:
+            out_ptr = ctypes.c_void_p()
+            items_ptr = arr if n > 0 else ctypes.POINTER(_VslCanCodecBatchItem)()
+            status = self._lib.cdll.vsl_can_codec_registry_decode_summary_batch_json(
+                h,
+                items_ptr,
+                ctypes.c_size_t(n),
+                ctypes.c_size_t(max_signals),
+                ctypes.c_uint8(1 if stringified else 0),
+                ctypes.byref(out_ptr),
+            )
+            if status != VSL_CAN_CODEC_OK:
+                if out_ptr.value:
+                    self._lib.cdll.vsl_can_codec_string_free(out_ptr)
+                self._lib.check_codec(status, "decode_summary_batch_json failed")
+            _ = (arena_buf, net_cache)  # keep buffers alive across FFI call
+            return self._take_utf8(out_ptr)
 
     def clear_json(self, network: str | None = None) -> str:
         net_b = network.encode("utf-8") if network is not None else None
