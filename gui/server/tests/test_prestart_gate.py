@@ -10,7 +10,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
-from conftest import Client, Gui, free_port, is_ended, is_synced
+from conftest import BoundTestServer, Client, Gui, is_ended, is_synced
 from fake_runtime import FakeLauncher, FakeRun, FakeRuntime, default_check_result
 
 from vehicle_sil_gui import process
@@ -57,7 +57,6 @@ class _GatedFakeRuntime(FakeRuntime):
 
 
 async def _start_gui(root: Path, runtime: FakeRuntime, limits: Limits):
-    port = free_port()
     token = "test-token"
 
     async def fake_check(argv, request, descriptions=None, text=None):
@@ -66,15 +65,17 @@ async def _start_gui(root: Path, runtime: FakeRuntime, limits: Limits):
     server = GuiServer(Options(
         root=root,
         launcher=FakeLauncher(),
-        port=port,
+        port=0,
         token=token,
         variables=False,
         limits=limits,
         runtime=runtime,
         check_runner=fake_check,
     ))
-    test_server = TestServer(server.app(), host="127.0.0.1", port=port)
+    test_server = BoundTestServer(server)
     await test_server.start_server()
+    port = test_server.port
+    assert port is not None
     http = aiohttp.ClientSession()
     gui = Gui(proc=None, port=port, token=token, url=f"http://127.0.0.1:{port}/#token={token}",
               stderr=root / ".unused.err")

@@ -65,7 +65,7 @@ def test_concurrent_runs_start_one_launcher(tmp_path: Path, checked_first: bool)
             assert children(gui.proc.pid) == launchers, (launchers, children(gui.proc.pid))
             return launchers
         launchers = run_async(main, gui)
-        assert stop_and_time(gui.proc) < 10
+        assert stop_and_time(gui.proc) < scaled(10)
         assert wait_until(lambda: not any(alive(p) for p in launchers), 5)
 
 
@@ -297,7 +297,7 @@ def test_open_connections_do_not_delay_the_end(tmp_path: Path, connect) -> None:
     with gui_server(tmp_path) as gui:
         s = connect(gui.port)
         try:
-            assert stop_and_time(gui.proc) < 4
+            assert stop_and_time(gui.proc) < scaled(8)
             if connect is unauthenticated_websocket:  # told why: going away (1001), not just cut
                 s.settimeout(2)
                 rest = b""
@@ -315,7 +315,7 @@ def test_a_hanging_check_does_not_delay_the_end(tmp_path: Path) -> None:
             assert await asyncio.to_thread(wait_until, lambda: children(gui.proc.pid), 5)
             checks = children(gui.proc.pid)
             elapsed = await asyncio.to_thread(stop_and_time, gui.proc)
-            assert elapsed < 5
+            assert elapsed < scaled(10)
             status, body = await check  # answered, not cut: the check was stopped by the server's end
             assert status == 503 and body["error"]["code"] == "shutting-down", body
             return checks

@@ -22,6 +22,10 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _PYTHON_DIR = _REPO_ROOT / "python"
 if str(_PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(_PYTHON_DIR))
+_COMMON_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "common")
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from timeout_scale import scaled  # noqa: E402
 
 from vehicle_sil_control import (  # noqa: E402
     Launch,
@@ -402,8 +406,8 @@ class ServeUnitTest(unittest.TestCase):
         t0 = time.monotonic()
         with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=trace_popen):
             with self.assertRaises(ServeError) as ctx:
-                Serve("/fake/launch", "sim.yaml", startup_timeout=30.0)
-        self.assertLess(time.monotonic() - t0, 2.0)
+                Serve("/fake/launch", "sim.yaml", startup_timeout=scaled(30.0))
+        self.assertLess(time.monotonic() - t0, scaled(2.0))
         self.assertEqual(ctx.exception.reason, "trace-enabled")
         self.assertIn("VEHICLE_SIL_TRACE", str(ctx.exception))
 
@@ -977,7 +981,7 @@ class ServeUnitTest(unittest.TestCase):
                 t = threading.Thread(target=first_call)
                 t.start()
                 self.assertTrue(block_status.wait(timeout=2.0))
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + scaled(2.0)
                 while 77 not in runner._pending and time.monotonic() < deadline:
                     time.sleep(0.005)
                 self.assertIn(77, runner._pending)
@@ -1050,7 +1054,7 @@ class ServeUnitTest(unittest.TestCase):
                     multi_chunks.append(chunk)
                     procs[0].stderr.push_raw(chunk.encode("ascii"))
                 multi_full = "".join(multi_chunks)
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + scaled(2.0)
                 while not runner.stderr_text.endswith("line-0099-" + ("a" * 1000) + "\n") and time.monotonic() < deadline:
                     time.sleep(0.005)
                 self.assertEqual(len(runner.stderr_text), _MAX_STDERR_CHARS)
@@ -1196,7 +1200,7 @@ class ServeUnitTest(unittest.TestCase):
             self.assertTrue(runner._closed)
             self.assertFalse(pathlib.Path(temp_paths[0]).exists())
 
-        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertLess(time.monotonic() - t0, scaled(2.0))
         for key in (
             "on_hello_hello",
             "on_hello_instance",
@@ -1445,7 +1449,7 @@ class ServeUnitTest(unittest.TestCase):
                 assert procs[0].stderr is not None
                 procs[0].stderr.push_raw(b"idle crash fatal stderr\n")
                 procs[0].finish(134)
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + scaled(2.0)
                 while not runner._ended and time.monotonic() < deadline:
                     time.sleep(0.005)
                 self.assertTrue(runner._ended)
@@ -1980,7 +1984,7 @@ class ServeUnitTest(unittest.TestCase):
                         "status": {"launcher_state": "ended"},
                         "result": {"result": "passed"},
                     })
-                    deadline = time.monotonic() + 5.0
+                    deadline = time.monotonic() + scaled(5.0)
                     while launch._run.result_event is None and time.monotonic() < deadline:
                         time.sleep(0.005)
                     raise ServeError(f"run r-race did not finish within {timeout} s")

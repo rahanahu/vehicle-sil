@@ -11,7 +11,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
-from conftest import CONFIGS, REPLAY, REPOSITORY, free_port
+from conftest import CONFIGS, REPLAY, REPOSITORY, BoundTestServer
 
 from vehicle_sil_gui import client_files
 from vehicle_sil_gui.launcher import Launcher
@@ -37,11 +37,10 @@ async def fetch(server: TestServer, path: str, **headers) -> tuple[int, bytes, d
 
 
 def serving(client_dir: Path | None, web_dir: Path | None = None, monkeypatch=None) -> tuple[GuiServer, TestServer]:
-    """The server (its Host check wants the port it is given) and the test server that serves its app."""
+    """The server and the test server bound atomically to 127.0.0.1:0."""
     monkeypatch.setattr(client_files, "find_dir", lambda: client_dir)
-    port = free_port()
-    server = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=port, token="t", web_dir=web_dir))
-    return server, TestServer(server.app(), host="127.0.0.1", port=port)
+    server = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=0, token="t", web_dir=web_dir))
+    return server, BoundTestServer(server)
 
 
 def test_the_two_files_are_served_without_a_token_with_the_servers_headers(tmp_path: Path, monkeypatch) -> None:

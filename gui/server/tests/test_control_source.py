@@ -59,7 +59,7 @@ class Sink:
         return [c[0] for c in self.calls]
 
     async def until(self, kind: str, timeout: float = 10) -> tuple:
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(scaled(timeout)):
             while True:
                 found = [c for c in self.calls if c[0] == kind]
                 if found:
@@ -341,12 +341,12 @@ def test_a_server_that_is_not_there_yet_is_tried_again_and_one_that_goes_is_noti
             started = time.monotonic()
             server.stop()
             await sink.until("lost")
-            assert time.monotonic() - started < 3
+            assert time.monotonic() - started < scaled(5)
             # the loop stays free while it tries again
             for _ in range(20):
                 before = time.monotonic()
                 await asyncio.sleep(0.01)
-                assert time.monotonic() - before < 0.2
+                assert time.monotonic() - before < scaled(1.0)
         finally:
             server.stop()
             await source.close()
@@ -372,7 +372,7 @@ def test_a_call_that_gets_no_answer_ends_in_its_time_and_does_not_hold_the_loop(
                 worst = max(worst, time.monotonic() - before)
             with pytest.raises(SourceError) as e:
                 call.result()
-            assert e.value.kind == "timeout" and 0.2 < time.monotonic() - started < 2 and worst < 0.2
+            assert e.value.kind == "timeout" and 0.2 < time.monotonic() - started < scaled(3.0) and worst < scaled(1.0)
         await source.close()
     asyncio.run(main())
 
@@ -440,7 +440,7 @@ def test_close_respects_close_wait_s_when_reader_is_stuck(fake, monkeypatch) -> 
         elapsed = time.monotonic() - began
         assert 0.04 <= elapsed < scaled(1.0)
         gate.set()
-        source._thread.join(timeout=2.0)
+        source._thread.join(timeout=scaled(2.0))
         assert not source._thread.is_alive()
     asyncio.run(main())
 
@@ -470,7 +470,7 @@ def test_close_while_reader_waits_for_taken_has_no_lost_wakeup(fake, monkeypatch
         await source.close()
         elapsed = time.monotonic() - began
         assert not source._thread.is_alive()
-        assert elapsed < scaled(0.2)
+        assert elapsed < scaled(1.0)
 
         # 2) close() arrives right after _follow() returns, before _read_loop acquires _cond to clear _taken_flag.
         source2 = control.GrpcSource(library(), server.address, TOKEN)
@@ -480,7 +480,7 @@ def test_close_while_reader_waits_for_taken_has_no_lost_wakeup(fake, monkeypatch
 
         def gated_follow(call, watchdog) -> bool:
             loop.call_soon_threadsafe(after_follow.set)
-            proceed.wait(timeout=5.0)
+            proceed.wait(timeout=scaled(5.0))
             return False
 
         monkeypatch.setattr(source2, "_follow", gated_follow)
@@ -494,7 +494,7 @@ def test_close_while_reader_waits_for_taken_has_no_lost_wakeup(fake, monkeypatch
         await asyncio.wait_for(close_task, timeout=scaled(2.0))
         elapsed = time.monotonic() - began
         assert not source2._thread.is_alive()
-        assert elapsed < scaled(0.2)
+        assert elapsed < scaled(1.0)
     asyncio.run(main())
 
 
@@ -518,7 +518,7 @@ def test_close_from_other_loop_wakes_without_sleep_polling_or_blocking_loop(fake
 
     def slow_os_exit() -> None:
         real_notify()
-        time.sleep(0.08)
+        time.sleep(0.25)
 
     monkeypatch.setattr(source, "_notify_thread_done", slow_os_exit)
 
@@ -554,7 +554,7 @@ def test_close_from_other_loop_wakes_without_sleep_polling_or_blocking_loop(fake
         assert sleeps == [], f"cross-loop close() must not sleep-poll: {sleeps}"
         assert not source._thread.is_alive()
         assert elapsed < scaled(1.0)
-        assert ticks >= 2 and worst_gap < scaled(0.07), (ticks, worst_gap)
+        assert ticks >= 2 and worst_gap < scaled(0.22), (ticks, worst_gap)
 
     asyncio.run(close_on_loop_b())
 

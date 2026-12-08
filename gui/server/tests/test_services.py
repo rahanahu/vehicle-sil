@@ -1056,8 +1056,7 @@ def test_config_inspection_reuse_and_fallbacks(tmp_path: Path, monkeypatch: pyte
 
 def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> None:
     import aiohttp
-    from aiohttp.test_utils import TestServer
-    from conftest import free_port
+    from conftest import BoundTestServer
     from vehicle_sil_gui.server import GuiServer, Options
     from vehicle_sil_gui.source import OperationInfo, PeerInfo, TargetInfo
 
@@ -1123,26 +1122,25 @@ def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> 
         return 0, default_check_result("simple.yaml")
 
     async def main() -> None:
-        port = free_port()
         stub_src = _BatchedGateSource()
         server = GuiServer(Options(
             root=root,
             launcher=FakeLauncher(),
-            port=port,
+            port=0,
             token="tok",
             runtime=FakeRuntime(),
             check_runner=fake_check,
             variables=True,
             source=lambda _addr, _tok: stub_src,
         ))
-        ts = TestServer(server.app(), host="127.0.0.1", port=port)
-        headers = {
-            "Authorization": "Bearer tok",
-            "Origin": f"http://127.0.0.1:{port}",
-            "Content-Type": "application/json",
-        }
+        ts = BoundTestServer(server)
         try:
             async with ts, aiohttp.ClientSession() as http:
+                headers = {
+                    "Authorization": "Bearer tok",
+                    "Origin": f"http://127.0.0.1:{ts.port}",
+                    "Content-Type": "application/json",
+                }
                 async with http.post(ts.make_url("/api/run"), headers=headers, json={"file": "simple.yaml"}) as r:
                     assert r.status == 200
                     started = await r.json()

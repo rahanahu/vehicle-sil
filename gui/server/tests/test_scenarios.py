@@ -789,8 +789,7 @@ def test_save_scenario_confinement_overwrite_no_save_and_real_cpp_validation(tmp
     from fake_runtime import in_process_gui
     from vehicle_sil_gui.launcher import Launcher
     from vehicle_sil_gui.server import GuiServer, Options
-    from aiohttp.test_utils import TestServer
-    from conftest import free_port
+    from conftest import BoundTestServer
 
     symlinks = os.name != "nt"
     real_launch = REPOSITORY / "build" / "linux-gcc-release" / "tools" / "launch" / "vehicle_sil_launch"
@@ -910,12 +909,12 @@ def test_save_scenario_confinement_overwrite_no_save_and_real_cpp_validation(tmp
 
         # 3. Real C++ vehicle_sil_launch standalone scenario check catches timing/param/template errors!
         if real_launch.is_file():
-            port = free_port()
-            srv = GuiServer(Options(root=root, launcher=Launcher(real_launch), port=port, token="tok"))
-            ts = TestServer(srv.app(), host="127.0.0.1", port=port)
+            srv = GuiServer(Options(root=root, launcher=Launcher(real_launch), port=0, token="tok"))
+            ts = BoundTestServer(srv)
             async with ts:
                 import aiohttp
 
+                port = ts.port
                 headers = {
                     "Authorization": "Bearer tok",
                     "Origin": f"http://127.0.0.1:{port}",

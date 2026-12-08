@@ -622,8 +622,7 @@ async def in_process_gui(
     token: str = "test-token",
 ) -> AsyncIterator[InProcessGui]:
     """Starts GuiServer over aiohttp TestServer with an in-memory LauncherRuntime."""
-    from conftest import free_port
-    port = free_port()
+    from conftest import BoundTestServer
 
     fake_runtime = runtime or FakeRuntime()
     use_variables = (source is not None) if variables is None else variables
@@ -643,7 +642,7 @@ async def in_process_gui(
     server = GuiServer(Options(
         root=root,
         launcher=FakeLauncher(features=features),
-        port=port,
+        port=0,
         token=token,
         stop_timeout_s=stop_timeout_s,
         silent_after_s=silent_after_s,
@@ -653,8 +652,10 @@ async def in_process_gui(
         check_runner=fake_check,
         **extra,
     ))
-    test_server = TestServer(server.app(), host="127.0.0.1", port=port)
+    test_server = BoundTestServer(server)
     await test_server.start_server()
+    port = test_server.port
+    assert port is not None
     http = aiohttp.ClientSession()
     gui = Gui(proc=None, port=port, token=token, url=f"http://127.0.0.1:{port}/#token={token}",
               stderr=root / ".unused.err")
