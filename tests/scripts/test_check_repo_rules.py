@@ -304,7 +304,7 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
             self.assertEqual(out[0]["wake_action"], "rotate")
             self.assertEqual(out[1]["step"], 40)
             self.assertEqual(out[1]["ctx"], 210_000)
-            self.assertEqual(out[1]["checkpoint_action"], "rotate")
+            self.assertEqual(out[1]["checkpoint_action"], "continue")
             self.assertFalse(out[2]["found"])
             self.assertIsNone(out[2]["ctx"])
             self.assertEqual(out[2]["wake_action"], "unknown")
@@ -327,13 +327,14 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
             f_part = root / "brain/c-part/.system_generated/logs/transcript_full.jsonl"
             f_part.parent.mkdir(parents=True)
             f_part.write_text(
-                '{"step_index":7,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T06:15:00.123456789z","input_tokens":19999,"cache_read_tokens":100000,"content":"raw'
+                '{"step_index":7,"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-high","created_at":"2026-12-08T06:15:00.123456789z","input_tokens":19999,"cache_read_tokens":65000,"content":"raw'
                 + "\u2028"
                 + 'sep"}\n{"type":"PLANNER_RESPONSE","content":"truncated',
                 encoding="utf-8",
             )
             r_part = self.mod.inspect_conversation("c-part", data_dirs=[root], now=now)
-            self.assertEqual(r_part["ctx"], 119_999)
+            self.assertEqual(r_part["model"], "gemini-4-hydrogen-high")
+            self.assertEqual(r_part["ctx"], 84_999)
             self.assertEqual(r_part["idle_min"], 15.0)
             self.assertEqual(r_part["checkpoint_action"], "continue")
             self.assertEqual(r_part["wake_action"], "reuse")
@@ -345,9 +346,10 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
                     {
                         "step_index": 99,
                         "type": "PLANNER_RESPONSE",
-                        "created_at": "2026-12-08T06:20:00Z",
+                        "model": "gemini-4-neon-high",
+                        "created_at": "2026-12-08T06:21:30Z",
                         "input_tokens": 20_000,
-                        "cache_read_tokens": 100_000,
+                        "cache_read_tokens": 65_000,
                     }
                 )
                 + "\n"
@@ -357,9 +359,37 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
             )
             r_big = self.mod.inspect_conversation("c-big", data_dirs=[root], now=now)
             self.assertEqual(r_big["step"], 99)
-            self.assertEqual(r_big["ctx"], 120_000)
-            self.assertEqual(r_big["idle_min"], 10.0)
+            self.assertEqual(r_big["model"], "gemini-4-neon-high")
+            self.assertEqual(r_big["ctx"], 85_000)
+            self.assertEqual(r_big["idle_min"], 8.5)
             self.assertEqual(r_big["wake_action"], "rotate")
+
+            cases = [
+                ("c-h-warm", "gemini-4-hydrogen-high", "2026-12-08T06:26:36Z", 249_999, "continue", "reuse"),
+                ("c-h-cold", "gemini-4-hydrogen-high", "2026-12-08T06:26:30Z", 250_000, "rotate", "rotate"),
+                ("c-n-warm", "gemini-4-carbon-medium", "2026-12-08T06:21:36Z", 379_999, "rotate", "reuse"),
+                ("c-n-cap", "gemini-4-carbon-medium", "2026-12-08T06:29:00Z", 380_000, "rotate", "rotate"),
+            ]
+            for cid, model_name, created_at, total_ctx, exp_ckpt, exp_wake in cases:
+                f_case = root / f"brain/{cid}/.system_generated/logs/transcript.jsonl"
+                f_case.parent.mkdir(parents=True)
+                f_case.write_text(
+                    json.dumps(
+                        {
+                            "step_index": 12,
+                            "type": "PLANNER_RESPONSE",
+                            "model": model_name,
+                            "created_at": created_at,
+                            "input_tokens": 10_000,
+                            "cache_read_tokens": total_ctx - 10_000,
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                res = self.mod.inspect_conversation(cid, data_dirs=[root], now=now)
+                self.assertEqual(res["checkpoint_action"], exp_ckpt, cid)
+                self.assertEqual(res["wake_action"], exp_wake, cid)
 
             r_bad = self.mod.inspect_conversation("../outside", data_dirs=[root], now=now)
             self.assertFalse(r_bad["found"])
