@@ -380,8 +380,16 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
     def test_cpp_hash_paths_exist_and_produce_hex_digest(self):
         step = next(s for s in JOBS["changes"]["steps"] if s.get("id") == "cpp-hash")
         paths = re.findall(r"HEAD:([^\s\\)]+)", step["run"])
-        self.assertGreaterEqual(len(paths), 13)
-        for required in (".github/workflows/ci.yml", "CMakeLists.txt", "CMakePresets.json", ".gitmodules", "libs", "tests"):
+        self.assertGreaterEqual(len(paths), 14)
+        for required in (
+            ".github/workflows/ci.yml",
+            "CMakeLists.txt",
+            "CMakePresets.json",
+            ".gitmodules",
+            "libs",
+            "tests",
+            "template",
+        ):
             self.assertIn(required, paths)
         for rel in paths:
             self.assertTrue((ROOT / rel).exists(), f"cpp-hash path missing on HEAD: {rel}")
@@ -648,6 +656,12 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
                     non_gui_modules.add(pkg_dir.name)
                 else:
                     self.fail(f"classify internal script package module {rel} in ci.yml non_gui_scripts")
+
+        agents_scripts = ROOT / ".agents" / "scripts"
+        if agents_scripts.is_dir():
+            for path in sorted(agents_scripts.glob("*.py")):
+                rel = path.relative_to(ROOT).as_posix()
+                self.assertRegex(rel, pattern, f"{rel} should match non_gui_scripts so it runs scoped Linux + Windows")
 
         for name in sorted(gui_scripts):
             text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
@@ -1027,6 +1041,41 @@ class ChangesTruthTable(unittest.TestCase):
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
             ),
             (
+                "pure .agents/scripts/*.py uses non-GUI scripts fast path (runs Linux + Windows scripts.*)",
+                "pull_request",
+                [".agents/scripts/swarm-telemetry.py", "tests/scripts/test_check_repo_rules.py"],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "true",
+                 "presets": debug, "ctest_filter": scripts_filter},
+            ),
+            (
+                ".agents/scripts/*.py mixed with .agents/*.md runs Linux + Windows (no Windows skip)",
+                "pull_request",
+                [".agents/scripts/swarm-telemetry.py", ".agents/rules/swarm.md", "tests/scripts/test_check_repo_rules.py"],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "repo-rules markdown files (.agents/*.md, AGENTS.md, CLAUDE.md, skills/*/SKILL.md) stay docs_only (checked by python)",
+                "pull_request",
+                [
+                    ".agents/rules/swarm.md",
+                    ".agents/plugins/challenger/agents/challenger.md",
+                    "AGENTS.md",
+                    "CLAUDE.md",
+                    "skills/vehicle-sil-debug/SKILL.md",
+                ],
+                {"docs_only": "true", "full": "false", "gui": "false", "gui_server": "false",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "false", "presets": "[]"},
+            ),
+            (
+                ".claude/skills symlink path is non-md and runs Windows + Linux",
+                "pull_request",
+                [".claude/skills/run-challenge"],
+                {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
                 "non-GUI script mixed with C++ skips gui/gui-server and runs full C++",
                 "pull_request",
                 ["scripts/package.py", "libs/launch/src/run.cpp"],
@@ -1051,6 +1100,39 @@ class ChangesTruthTable(unittest.TestCase):
                 "libs/can_log C++ changes run gui-server alongside C++, tsan and Windows without Playwright gui",
                 "pull_request",
                 ["libs/can_log/src/can_log.cpp", "libs/can_log/src/c_api.cpp"],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "standalone CAN log C ABI inputs (can_codec, json, j1939 codec.hpp, sim_time.hpp) run gui-server without Playwright gui",
+                "pull_request",
+                [
+                    "libs/can_codec/src/decoder.cpp",
+                    "libs/json/include/vehicle_sil/json/json_reader.hpp",
+                    "libs/j1939/codec/include/vehicle_sil/j1939/codec.hpp",
+                    "libs/core/include/vehicle_sil/core/sim_time.hpp",
+                ],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "libs/can_codec/CMakeLists.txt runs full C++ matrix plus gui-server without Playwright gui",
+                "pull_request",
+                ["libs/can_codec/CMakeLists.txt"],
+                {"docs_only": "false", "full": "true", "gui": "false", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": full_pr},
+            ),
+            (
+                "tests/can_log/corpus_prefix_match.json triggers gui and gui-server alongside C++, tsan and Windows",
+                "pull_request",
+                ["tests/can_log/corpus_prefix_match.json"],
+                {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "schema/timeline.schema.json triggers gui-server (--with-contract) alongside C++, tsan and Windows without Playwright gui",
+                "pull_request",
+                ["schema/timeline.schema.json"],
                 {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "true",
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
             ),
@@ -1151,6 +1233,17 @@ class ChangesTruthTable(unittest.TestCase):
                         "true",
                         f"{description}: gui runs with --skip-contract while gui_server is false (would drop contract)",
                     )
+                if actual["tsan"] == "true":
+                    self.assertEqual(
+                        actual["ctest_filter"],
+                        "",
+                        f"{description}: tsan=true must not coexist with a narrowed ctest_filter",
+                    )
+                if actual["ctest_filter"]:
+                    self.assertTrue(
+                        actual["presets"] != "[]" or actual["windows"] == "true",
+                        f"{description}: non-empty ctest_filter without linux or windows jobs",
+                    )
 
     def test_contract_sensitive_changes_always_run_gui_server_non_docs_only(self):
         # Every file category that can affect OpenAPI/WS schemas, protocol examples, or client contract checks must
@@ -1169,6 +1262,8 @@ class ChangesTruthTable(unittest.TestCase):
             "schema/simulation.schema.json",
             "schema/run-request.schema.json",
             "schema/shared-constants.json",
+            "schema/timeline.schema.json",
+            "tests/can_log/corpus_prefix_match.json",
             "examples/ecu_main/simulation.dashboard.yaml",
             "examples/ecu_main/panels/rpm-bar.js",
             "scripts/verify-gui.py",
@@ -1178,6 +1273,144 @@ class ChangesTruthTable(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(actual["docs_only"], "false", f"{path} must not be classified docs_only")
                 self.assertEqual(actual["gui_server"], "true", f"{path} must run gui-server (--with-contract)")
+
+    def test_standalone_can_log_c_abi_dependencies_always_trigger_gui_server(self):
+        # `gui-server` builds `cmake -S libs/can_log -B build/can-log-c` and runs CAN log/codec server tests
+        # against the resulting library. Every C++ source, header, and CMakeLists in its standalone transitive
+        # include closure must trigger gui-server on pull requests.
+        seed_files: list[Path] = [
+            *(ROOT / "libs" / "can_log").rglob("*"),
+            *(ROOT / "libs" / "can_codec").rglob("*"),
+            ROOT / "libs" / "j1939" / "src" / "transfer_sniffer.cpp",
+            ROOT / "libs" / "j1939" / "src" / "types.cpp",
+            ROOT / "libs" / "j1939" / "src" / "transport_wire.hpp",
+        ]
+        include_roots = [
+            ROOT / "libs" / "can_log" / "include",
+            ROOT / "libs" / "can_codec" / "include",
+            ROOT / "libs" / "j1939" / "include",
+            ROOT / "libs" / "j1939" / "codec" / "include",
+            ROOT / "libs" / "can" / "include",
+            ROOT / "libs" / "core" / "include",
+            ROOT / "libs" / "json" / "include",
+        ]
+        closure: set[str] = set()
+        allowed_suffixes = {".c", ".cc", ".cpp", ".h", ".hpp", ".ver", ".txt"}
+        queue = [p for p in seed_files if p.is_file() and p.suffix in allowed_suffixes]
+        include_re = re.compile(r'^\s*#\s*include\s+"(vehicle_sil/[^"]+)"', re.MULTILINE)
+        while queue:
+            cur = queue.pop()
+            rel = cur.relative_to(ROOT).as_posix()
+            if rel in closure:
+                continue
+            closure.add(rel)
+            text = cur.read_text(encoding="utf-8", errors="replace")
+            for header in include_re.findall(text):
+                resolved = next((inc / header for inc in include_roots if (inc / header).is_file()), None)
+                self.assertIsNotNone(resolved, f"unresolved standalone CAN log include {header!r} from {rel}")
+                assert resolved is not None
+                queue.append(resolved)
+
+        paths = sorted(closure)
+        self.assertGreaterEqual(len(paths), 25)
+        actuals = self.evaluate_many([("pull_request", [p]) for p in paths])
+        for rel, actual in zip(paths, actuals, strict=True):
+            with self.subTest(path=rel):
+                self.assertEqual(actual["docs_only"], "false", rel)
+                self.assertEqual(actual["gui_server"], "true", f"{rel} is compiled by gui-server's standalone C ABI")
+
+    def test_gui_client_and_web_external_imports_trigger_gui(self):
+        # Any non-contract test under gui/client/src/ that imports a file outside gui/ (e.g. a shared JSON corpus
+        # under tests/ or schema/) must trigger both `gui` and `gui-server`.
+        import_re = re.compile(r"""(?:from|import)\s+['"](\.\./\.\./\.\./(?:tests|schema|examples)/[^'"]+)['"]""")
+        external_refs: set[str] = set()
+        for spec in sorted((ROOT / "gui" / "client" / "src").rglob("*.spec.ts")):
+            if spec.name == "protocol-contract.spec.ts":
+                continue
+            for rel_import in import_re.findall(spec.read_text(encoding="utf-8")):
+                target = (spec.parent / rel_import).resolve()
+                self.assertTrue(target.is_file(), f"{spec.relative_to(ROOT)} imports missing {rel_import}")
+                external_refs.add(target.relative_to(ROOT).as_posix())
+        self.assertIn("tests/can_log/corpus_prefix_match.json", external_refs)
+        actuals = self.evaluate_many([("pull_request", [p]) for p in sorted(external_refs)])
+        for rel, actual in zip(sorted(external_refs), actuals, strict=True):
+            with self.subTest(path=rel):
+                self.assertEqual(actual["gui"], "true", f"{rel} is imported by gui/client specs and must trigger gui")
+                self.assertEqual(actual["gui_server"], "true", f"{rel} must also trigger gui-server")
+
+    def test_changes_pairwise_monotonicity_and_filter_consistency(self):
+        # Combining any two change categories in one PR must never drop a job required by either file alone,
+        # narrow an unfiltered preset run into a ctest_filter, or break the gui/gui-server/tsan invariants.
+        import itertools
+
+        reps = [
+            "AGENTS.md",
+            ".agents/scripts/swarm-telemetry.py",
+            ".github/agents/challenger.agent.md",
+            ".github/workflows/ci.yml",
+            "CMakeLists.txt",
+            "docs/simulation-config.md",
+            "docs/howto/first-ecu.md",
+            "docs/gui.md",
+            "docs/images/gui-variables.png",
+            "gui/protocol/README.md",
+            "gui/protocol/dashboard.schema.json",
+            "gui/web/src/app/app.ts",
+            "gui/client/README.md",
+            "gui/server/src/vehicle_sil_gui/server.py",
+            "examples/gui_starter/README.md",
+            "libs/launch/src/run.cpp",
+            "libs/can_codec/src/decoder.cpp",
+            "schema/timeline.schema.json",
+            "tests/can_log/corpus_prefix_match.json",
+            "scripts/trace-report.py",
+            "scripts/benchmark-vtime.py",
+            "scripts/verify-gui.py",
+            "tools/knowledge/shared_edit.py",
+        ]
+        pairs = list(itertools.combinations(reps, 2))
+        inputs = [("pull_request", [r]) for r in reps] + [("pull_request", [a, b]) for a, b in pairs]
+        results = self.evaluate_many(inputs)
+        single = dict(zip(reps, results[: len(reps)], strict=True))
+
+        def eff(d: dict[str, str]) -> dict[str, object]:
+            return {
+                "gui_full": d["gui"] == "true" and d["docs_only"] != "true",
+                "gui_any": d["gui"] == "true",
+                "gui_server_full": d["gui_server"] == "true" and d["docs_only"] != "true",
+                "gui_server_any": d["gui_server"] == "true",
+                "gui_docs": d["gui_docs"] == "true" or (d["gui"] == "true" and d["docs_only"] != "true"),
+                "gui_pack": d["gui_pack_docs"] == "true" or (d["gui"] == "true" and d["docs_only"] != "true"),
+                "windows": d["windows"] == "true",
+                "tsan": d["tsan"] == "true",
+                "oldest_cmake": d["docs_only"] != "true" and d["full"] == "true",
+                "presets": set(json.loads(d["presets"])),
+                "ctest_filter": d["ctest_filter"],
+            }
+
+        for (a, b), dab in zip(pairs, results[len(reps) :], strict=True):
+            ea, eb, eab = eff(single[a]), eff(single[b]), eff(dab)
+            for key in (
+                "gui_full",
+                "gui_any",
+                "gui_server_full",
+                "gui_server_any",
+                "gui_docs",
+                "gui_pack",
+                "windows",
+                "tsan",
+                "oldest_cmake",
+            ):
+                if ea[key] or eb[key]:
+                    self.assertTrue(eab[key], f"{a} + {b} dropped {key}: ab={dab}")
+            missing_presets = (ea["presets"] | eb["presets"]) - eab["presets"]  # type: ignore[operator]
+            self.assertEqual(missing_presets, set(), f"{a} + {b} dropped presets {missing_presets}: ab={dab}")
+            if (ea["presets"] and not ea["ctest_filter"]) or (eb["presets"] and not eb["ctest_filter"]):
+                self.assertEqual(eab["ctest_filter"], "", f"{a} + {b} narrowed unfiltered presets: ab={dab}")
+            if dab["docs_only"] != "true" and dab["gui"] == "true":
+                self.assertEqual(dab["gui_server"], "true", f"{a} + {b} dropped gui_server under full gui: ab={dab}")
+            if dab["tsan"] == "true":
+                self.assertEqual(dab["ctest_filter"], "", f"{a} + {b} set ctest_filter with tsan=true: ab={dab}")
 
 
 if __name__ == "__main__":

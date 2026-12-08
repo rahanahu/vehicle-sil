@@ -99,11 +99,12 @@ jobs:
           windows=true
           ctest_filter=''
           # Paths outside gui/ that the gui and gui-server jobs' tests read: the launcher's reference timelines
-          # (gui/timeline's and gui/web's tests), the shared schemas/manifest verified by gui/client, gui/web and
-          # gui/server unit tests, and the example dashboard and panels read by test_dashboard.py and
-          # test_protocol_examples.py.
-          gui_web_reads='^tests/launch/timeline/|^schema/(simulation\.schema|run-request\.schema|shared-constants)\.json$'
-          gui_reads="${gui_web_reads}"'|^examples/ecu_main/(simulation\.dashboard\.yaml$|panels/)|^libs/can_log/|^libs/j1939/(include/vehicle_sil/j1939/(types|transfer_sniffer)\.hpp|src/(types|transfer_sniffer)\.cpp|src/transport_wire\.hpp)$|^libs/can/include/vehicle_sil/can/frame\.hpp$'
+          # (gui/timeline's and gui/web's tests), the shared CAN/J1939 prefix corpus (gui/client's tests), the
+          # shared schemas/manifest verified by gui/client, gui/web and gui/server unit/contract tests, the
+          # example dashboard and panels read by test_dashboard.py / test_project_config.py / test_protocol_examples.py,
+          # and the standalone CAN log C ABI build inputs (libs/can_log/CMakeLists.txt) compiled by gui-server.
+          gui_web_reads='^tests/launch/timeline/|^tests/can_log/corpus_prefix_match\.json$|^schema/(simulation\.schema|run-request\.schema|shared-constants)\.json$'
+          gui_reads="${gui_web_reads}"'|^schema/timeline\.schema\.json$|^examples/ecu_main/(simulation\.dashboard\.yaml$|panels/)|^libs/can_log/|^libs/can_codec/|^libs/json/include/|^libs/j1939/(include/vehicle_sil/j1939/(types|transfer_sniffer)\.hpp|codec/include/vehicle_sil/j1939/codec\.hpp|src/(types|transfer_sniffer)\.cpp|src/transport_wire\.hpp)$|^libs/can/include/vehicle_sil/can/frame\.hpp$|^libs/core/include/vehicle_sil/core/sim_time\.hpp$'
           # The manuals that the GUI server's tests and the timeline's test hold against the code.
           gui_doc_reads='^docs/(ja/)?gui\.md$|^gui/protocol/README(\.ja)?\.md$'
           # The READMEs whose ```ts code blocks gui/client/pack.mjs (npm run pack:client) type-checks.
@@ -117,7 +118,7 @@ jobs:
           # Allowlist of scripts/ and script unit tests never executed or imported by gui/gui-server jobs.
           # Scripts shared with GUI jobs (verify-gui.py, verify-web.py, web_i18n.py, busy_machine.py, run-gui.py,
           # verify_common.py, job_summary.py) are intentionally omitted so changes to them still run gui/gui-server.
-          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|check-repo-rules|doctor|hotspots|mutate|package|trace-report|verify|verify-python|watch-prs)\.py$|^scripts/_package/[^/]+\.py$|^scripts/_benchmark_vtime/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
+          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|check-repo-rules|doctor|hotspots|mutate|package|trace-report|verify|verify-python|watch-prs)\.py$|^scripts/_package/[^/]+\.py$|^scripts/_benchmark_vtime/[^/]+\.py$|^\.agents/scripts/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
           if [ "$EVENT" = pull_request ]; then
             files=$(git diff --name-only --no-renames HEAD^1 HEAD)
             echo "$files"
@@ -179,7 +180,7 @@ jobs:
             presets='[]'
             tsan=false
             windows=false
-          elif [ "$EVENT" = pull_request ] && [ -n "${files:-}" ] && ! grep -qvE '^(gui|examples/gui_(client|starter)|docs)/|\.md$' <<<"$files" && ! grep -qE '^gui/(server/|protocol/dashboard\.schema\.json$)' <<<"$files" && ! grep -qE "$control_reads" <<<"$files"; then
+          elif [ "$EVENT" = pull_request ] && [ -n "${files:-}" ] && ! grep -qvE '^(gui|examples/gui_(client|starter)|docs)/|\.md$' <<<"$files" && ! grep -qE "$cpp_reads_gui" <<<"$files" && ! grep -qE "$control_reads" <<<"$files"; then
             presets='["linux-gcc-debug"]'
             tsan=false
             windows=false
@@ -228,7 +229,8 @@ jobs:
             HEAD:tools \
             HEAD:bridges \
             HEAD:tests \
-            HEAD:examples)
+            HEAD:examples \
+            HEAD:template)
           hash=$(printf '%s\n' "$trees" | sha256sum | cut -c1-16)
           test -n "$hash"
           echo "hash=$hash" | tee -a "$GITHUB_OUTPUT"
