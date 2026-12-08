@@ -301,6 +301,7 @@ def test_the_browser_is_not_given_the_token(tmp_path: Path) -> None:
     # Another user of the computer can read the command line of a process (/proc/<pid>/cmdline): the browser is
     # given a file that only this user can read, which forwards to the URL with the token.
     record = tmp_path / "browser.json"
+    tmp = tmp_path / "browser.json.tmp"
     script = tmp_path / "browser.py"
     script.write_text(
         f"#!{sys.executable}\n"
@@ -310,12 +311,15 @@ def test_the_browser_is_not_given_the_token(tmp_path: Path) -> None:
         "path = unquote(sys.argv[1][len('file://'):]) if sys.argv[1].startswith('file://') else None\n"
         "if path and os.path.exists(path):\n"
         "    info['mode'] = stat.S_IMODE(os.stat(path).st_mode)\n"
-        "    info['content'] = open(path, encoding='utf-8').read()\n"
-        f"open({str(record)!r}, 'w').write(json.dumps(info))\n")
+        "    with open(path, encoding='utf-8') as f:\n"
+        "        info['content'] = f.read()\n"
+        f"with open({str(tmp)!r}, 'w', encoding='utf-8') as f:\n"
+        "    json.dump(info, f)\n"
+        f"os.replace({str(tmp)!r}, {str(record)!r})\n")
     script.chmod(0o755)
     with gui_server(tmp_path, browser=True, env={"BROWSER": str(script)}) as gui:
         assert wait_until(record.exists, 10)
-        info = json.loads(record.read_text())
+        info = json.loads(record.read_text(encoding="utf-8"))
         assert all(gui.token not in a for a in info["argv"]), info["argv"]
         assert info["argv"][0].startswith("file://") and info["mode"] == 0o600
         assert gui.url in info["content"]
@@ -380,15 +384,18 @@ def test_no_auth_startup_output_json_and_stderr(tmp_path: Path) -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="BROWSER as a script")
 def test_no_auth_browser_opens_url_directly_without_token(tmp_path: Path) -> None:
     record = tmp_path / "browser.json"
+    tmp = tmp_path / "browser.json.tmp"
     script = tmp_path / "browser.py"
     script.write_text(
         f"#!{sys.executable}\n"
-        "import json, sys\n"
-        f"open({str(record)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:]}}))\n")
+        "import json, os, sys\n"
+        f"with open({str(tmp)!r}, 'w', encoding='utf-8') as f:\n"
+        "    json.dump({'argv': sys.argv[1:]}, f)\n"
+        f"os.replace({str(tmp)!r}, {str(record)!r})\n")
     script.chmod(0o755)
     with gui_server(tmp_path, browser=True, args=("--no-auth",), env={"BROWSER": str(script)}) as gui:
         assert wait_until(record.exists, 10)
-        info = json.loads(record.read_text())
+        info = json.loads(record.read_text(encoding="utf-8"))
         assert info["argv"] == [f"http://127.0.0.1:{gui.port}/"]
         assert "#token=" not in info["argv"][0]
 
