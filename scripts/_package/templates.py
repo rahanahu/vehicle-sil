@@ -94,6 +94,7 @@ else
 fi
 
 has_yaml=0
+has_help=0
 subcmd=""
 skip_next=0
 for arg in "$@"; do
@@ -111,7 +112,13 @@ for arg in "$@"; do
       ;;
     --server=*|--token=*|--root-cert=*|--run=*|--json)
       ;;
-    -h|--help|--version)
+    -h|--help)
+      has_help=1
+      if [ -z "$subcmd" ]; then
+        subcmd="$arg"
+      fi
+      ;;
+    --version)
       if [ -z "$subcmd" ]; then
         subcmd="$arg"
       fi
@@ -128,9 +135,13 @@ done
 
 use_stdlib=0
 if [ "$has_yaml" -eq 0 ]; then
-  case "$subcmd" in
-    timeline|can-log|-h|--help|--version) use_stdlib=1 ;;
-  esac
+  if [ "$#" -eq 0 ] || [ "$has_help" -eq 1 ]; then
+    use_stdlib=1
+  else
+    case "$subcmd" in
+      ""|timeline|can-log|-h|--help|--version) use_stdlib=1 ;;
+    esac
+  fi
 fi
 
 pick_python3() {
@@ -157,9 +168,40 @@ if [ "$use_stdlib" -eq 1 ]; then
   exec "$py" -S -P -m vehicle_sil_control "$@"
 fi
 
+need_yaml=0
+need_grpc=0
+if [ "$has_yaml" -eq 1 ] || [ "$subcmd" = "migrate-check" ]; then
+  need_yaml=1
+fi
+case "$subcmd" in
+  peers|show|set|snapshot|operation|time|pause|resume|step|run-until|speed|forget|stop|watch|can|j1939)
+    need_grpc=1
+    ;;
+esac
+if [ "$need_yaml" -eq 1 ] && [ "$need_grpc" -eq 1 ]; then
+  import_stmt="import yaml, grpc"
+elif [ "$need_yaml" -eq 1 ]; then
+  import_stmt="import yaml"
+elif [ "$need_grpc" -eq 1 ]; then
+  import_stmt="import grpc"
+else
+  import_stmt=""
+fi
+
+check_python() {
+  cand="$1"
+  [ -n "$cand" ] || return 1
+  if [ -z "$import_stmt" ]; then
+    return 0
+  fi
+  "$cand" -P -c "$import_stmt" >/dev/null 2>&1
+}
+
 py=""
 if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
-  py="$VEHICLE_SIL_PYTHON"
+  if check_python "$VEHICLE_SIL_PYTHON"; then
+    py="$VEHICLE_SIL_PYTHON"
+  fi
 else
   for candidate in \
     "$PWD/.venv/bin/python" \
@@ -172,17 +214,20 @@ else
     "$tools/../.venv/Scripts/python.exe" \
     "$tools/../../.venv/bin/python" \
     "$tools/../../.venv/Scripts/python.exe"; do
-    if [ -x "$candidate" ]; then
+    if [ -x "$candidate" ] && check_python "$candidate"; then
       py="$candidate"
       break
     fi
   done
   if [ -z "$py" ]; then
-    py=$(pick_python3 || true)
+    sys_py=$(pick_python3 || true)
+    if [ -n "$sys_py" ] && check_python "$sys_py"; then
+      py="$sys_py"
+    fi
   fi
 fi
 
-if [ -z "$py" ] || ! "$py" -P -c "import yaml, grpc" >/dev/null 2>&1; then
+if [ -z "$py" ]; then
   echo "Run: python3 get_tools.py --setup-venv" >&2
   exit 2
 fi
@@ -200,11 +245,18 @@ if defined PYTHONPATH (
   set "PYTHONPATH=%VSIL_TOOLS%\python"
 )
 set "VSIL_HAS_YAML=0"
+set "VSIL_HAS_HELP=0"
+set "VSIL_ARGC=0"
 set "VSIL_SUBCMD="
 set "VSIL_SKIP_NEXT=0"
 
 :arg_loop
-if "%~1"=="" goto arg_done
+if [%1]==[] goto arg_done
+set /a VSIL_ARGC+=1
+if "%~1"=="" (
+  if "%VSIL_SKIP_NEXT%"=="1" set "VSIL_SKIP_NEXT=0"
+  goto arg_next
+)
 if /I "%~x1"==".yaml" set "VSIL_HAS_YAML=1"
 if /I "%~x1"==".yml" set "VSIL_HAS_YAML=1"
 if "%VSIL_SKIP_NEXT%"=="1" (
@@ -221,6 +273,8 @@ if "%VSIL_ARG:~0,8%"=="--token=" goto arg_next
 if "%VSIL_ARG:~0,12%"=="--root-cert=" goto arg_next
 if "%VSIL_ARG:~0,6%"=="--run=" goto arg_next
 if "%VSIL_ARG%"=="--json" goto arg_next
+if "%VSIL_ARG%"=="-h" set "VSIL_HAS_HELP=1"
+if "%VSIL_ARG%"=="--help" set "VSIL_HAS_HELP=1"
 if not defined VSIL_SUBCMD (
   if "%VSIL_ARG%"=="-h" set "VSIL_SUBCMD=-h"
   if "%VSIL_ARG%"=="--help" set "VSIL_SUBCMD=--help"
@@ -234,6 +288,9 @@ goto arg_loop
 :arg_done
 set "VSIL_STDLIB=0"
 if "%VSIL_HAS_YAML%"=="0" (
+  if "%VSIL_ARGC%"=="0" set "VSIL_STDLIB=1"
+  if "%VSIL_HAS_HELP%"=="1" set "VSIL_STDLIB=1"
+  if not defined VSIL_SUBCMD set "VSIL_STDLIB=1"
   if "%VSIL_SUBCMD%"=="timeline" set "VSIL_STDLIB=1"
   if "%VSIL_SUBCMD%"=="can-log" set "VSIL_STDLIB=1"
   if "%VSIL_SUBCMD%"=="-h" set "VSIL_STDLIB=1"
@@ -250,9 +307,22 @@ if "%VSIL_STDLIB%"=="1" (
   goto run_stdlib
 )
 
+set "VSIL_NEED_YAML=0"
+set "VSIL_NEED_GRPC=0"
+if "%VSIL_HAS_YAML%"=="1" set "VSIL_NEED_YAML=1"
+if "%VSIL_SUBCMD%"=="migrate-check" set "VSIL_NEED_YAML=1"
+for %%S in (peers show set snapshot operation time pause resume step run-until speed forget stop watch can j1939) do (
+  if "%VSIL_SUBCMD%"=="%%S" set "VSIL_NEED_GRPC=1"
+)
+set "VSIL_IMPORT="
+if "%VSIL_NEED_YAML%"=="1" if "%VSIL_NEED_GRPC%"=="1" set "VSIL_IMPORT=import yaml, grpc"
+if "%VSIL_NEED_YAML%"=="1" if "%VSIL_NEED_GRPC%"=="0" set "VSIL_IMPORT=import yaml"
+if "%VSIL_NEED_YAML%"=="0" if "%VSIL_NEED_GRPC%"=="1" set "VSIL_IMPORT=import grpc"
+
 if defined VEHICLE_SIL_PYTHON (
   set "VSIL_PY=%VEHICLE_SIL_PYTHON%"
-  goto check_deps
+  call :try_python || goto missing_deps
+  goto run_full
 )
 for %%P in (
   ".venv\Scripts\python.exe"
@@ -263,18 +333,23 @@ for %%P in (
 ) do (
   if exist "%%~fP" (
     set "VSIL_PY=%%~fP"
-    goto check_deps
+    call :try_python && goto run_full
   )
 )
 where python >nul 2>nul && (set "VSIL_PY=python") || (set "VSIL_PY=python3")
-goto check_deps
+call :try_python || goto missing_deps
+goto run_full
+
+:try_python
+if not defined VSIL_IMPORT exit /b 0
+"%VSIL_PY%" -P -c "%VSIL_IMPORT%" >nul 2>nul
+exit /b %ERRORLEVEL%
 
 :run_stdlib
 "%VSIL_PY%" -S -P -m vehicle_sil_control %*
 exit /b %ERRORLEVEL%
 
-:check_deps
-"%VSIL_PY%" -P -c "import yaml, grpc" >nul 2>nul || goto missing_deps
+:run_full
 "%VSIL_PY%" -P -m vehicle_sil_control %*
 exit /b %ERRORLEVEL%
 

@@ -691,6 +691,26 @@ def test_windows_current_fallback(tmp: Path) -> None:
         is_link = module._update_windows_current(target, current)
     check(is_link is True and not current.exists(), "existing shim dir cleared before recreating link")
 
+    # 5. Broken directory symlink / NTFS junction removes via os.rmdir() first, not unlink().
+    broken = tmp / "broken-current"
+    broken.symlink_to(tmp / "nonexistent-target")
+    rmdir_calls: list[Path] = []
+    orig_unlink = Path.unlink
+    unlink_calls: list[Path] = []
+    def fake_rmdir_win(p):
+        rmdir_calls.append(Path(p))
+        orig_unlink(Path(p))
+    def fake_unlink_fail(self_p):
+        unlink_calls.append(self_p)
+        raise PermissionError("WinError 5: unlink on directory reparse point")
+    with (
+        mock.patch.object(module.os, "rmdir", fake_rmdir_win),
+        mock.patch.object(Path, "unlink", fake_unlink_fail),
+    ):
+        module._remove_existing_current(broken)
+    check(rmdir_calls == [broken] and not unlink_calls and not broken.is_symlink(),
+          f"_remove_existing_current tries os.rmdir before unlink on broken symlink/junction ({rmdir_calls}, {unlink_calls})")
+
 
 def test_setup_venv(tmp: Path) -> None:
     """--setup-venv installs requirements-control.txt with --require-hashes and writes vehicle_sil_tools.pth."""
@@ -767,6 +787,39 @@ def test_setup_venv(tmp: Path) -> None:
         module.setup_venv(real_venv, current / "python")
     check(any("-m" in c and "pip" in c and "--require-hashes" in c for c in recorded_pip),
           f"no-uv fallback invokes pip install --require-hashes ({recorded_pip})")
+
+    # Empty/whitespace --setup-venv is rejected with Usage exit code 2.
+    for empty_arg in ("", "   "):
+        p_empty = get_tools(GET_TOOLS, "--setup-venv", empty_arg)
+        check(p_empty.returncode == 2, f"--setup-venv {empty_arg!r} exits 2 ({p_empty.returncode}: {p_empty.stderr})")
+
+    # Default --setup-venv DIR resolves to HERE/.venv (beside get_tools.py), not caller cwd.
+    proj_b = tmp / "proj-b"
+    other_cwd = tmp / "other-cwd"
+    proj_b.mkdir()
+    other_cwd.mkdir()
+    script_b = proj_b / "get_tools.py"
+    shutil.copy2(GET_TOOLS, script_b)
+    archive_b = tar_archive(tmp / f"b-{LINUX}.tar.gz", LINUX)
+    # Put requirements-control.txt inside archive_b's python/ and pre-populate tools.
+    p_unpack_b = subprocess.run(
+        [sys.executable, "-I", str(script_b), "--platform", "linux-x86_64", "--archive", str(archive_b),
+         "--sha256", sha256(archive_b)],
+        cwd=other_cwd, capture_output=True, text=True, encoding="utf-8",
+    )
+    check(p_unpack_b.returncode == 0 and (proj_b / "tools" / "current").is_symlink() and not (other_cwd / "tools").exists(),
+          f"default --dir places tools under script dir when cwd != script dir ({p_unpack_b.stderr})")
+    spec_b = importlib.util.spec_from_file_location("get_tools_b", script_b)
+    mod_b = importlib.util.module_from_spec(spec_b)
+    spec_b.loader.exec_module(mod_b)
+    seen_venv_dirs: list[Path] = []
+    with (
+        mock.patch.object(mod_b, "setup_venv", lambda vdir, pdir: seen_venv_dirs.append(vdir)),
+        mock.patch.object(mod_b, "this_platform", return_value="linux-x86_64"),
+    ):
+        rc_b = mod_b.main(["--setup-venv"])
+    check(rc_b == 0 and seen_venv_dirs == [proj_b.resolve() / ".venv"],
+          f"--setup-venv default resolves to script_dir/.venv, not cwd/.venv ({seen_venv_dirs})")
 
 
 def main() -> int:

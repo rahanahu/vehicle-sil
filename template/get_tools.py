@@ -145,8 +145,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--schema-dir", type=Path, default=HERE / "schema", metavar="DIR",
                         help="where the JSON Schemas of the tools are copied, over the files of the same names "
                              "(default: %(default)s)")
-    parser.add_argument("--setup-venv", nargs="?", const=Path(".venv"), default=None, type=Path, metavar="DIR",
-                        help="create or update a Python virtual environment (default: .venv) with "
+    parser.add_argument("--setup-venv", nargs="?", const=HERE / ".venv", default=None, type=_non_empty_path,
+                        metavar="DIR",
+                        help="create or update a Python virtual environment (default: %(const)s) with "
                              "requirements-control.txt and a .pth link to tools/current/python")
     args = parser.parse_args(argv)
     try:
@@ -232,11 +233,19 @@ def _is_windows_reparse(path: Path) -> bool:
     return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
+def _non_empty_path(raw: str) -> Path:
+    if not raw.strip():
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(raw)
+
+
 def _remove_existing_current(current: Path) -> None:
     if current.is_symlink() or _is_windows_reparse(current):
-        if current.is_dir():
+        try:
             os.rmdir(current)
-        else:
+        except OSError as exc:
+            if sys.platform == "win32" and isinstance(exc, PermissionError):
+                raise
             current.unlink()
     elif current.exists():
         if current.is_dir():

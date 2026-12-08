@@ -1634,6 +1634,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         staged_ctl_cmd = (stage_win / "bin" / "vehicle-sil-control.cmd").read_bytes()
         self.assertIn(b'set "ERRORLEVEL="\r\n', staged_ctl_cmd)
         self.assertIn(b"-S -P -m vehicle_sil_control %*\r\n", staged_ctl_cmd)
+        self.assertIn(b"if [%1]==[] goto arg_done\r\n", staged_ctl_cmd)
+        self.assertIn(b"call :try_python && goto run_full\r\n", staged_ctl_cmd)
         self.assertIn(b"Run: python3 get_tools.py --setup-venv", staged_ctl_cmd)
         staged_ctl_sh = (stage_win / "bin" / "vehicle-sil-control").read_text(encoding="ascii")
         self.assertIn('exec "$py" -S -P -m vehicle_sil_control "$@"', staged_ctl_sh)
@@ -1648,7 +1650,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertTrue(wrapper.is_file())
         self.assertTrue(wrapper.stat().st_mode & stat.S_IXUSR)
 
-        # Put a fake `python3` in an isolated bin/ to record exact flags, PYTHONPATH, and env.
+        # Fake `python3` checking FAKE_HAS_YAML and FAKE_HAS_GRPC per requested import.
         fake_bin = self.dir / "fake-bin"
         fake_bin.mkdir()
         log_file = self.dir / "py-calls.log"
@@ -1658,8 +1660,13 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             f'log="{log_file}"\n'
             'printf "PY=%s|PYTHONPATH=%s|ARGS=%s\\n" "$0" "${PYTHONPATH:-}" "$*" >> "$log"\n'
             'if [ "${1:-}" = "-P" ] && [ "${2:-}" = "-c" ]; then\n'
-            '  if [ "${FAKE_HAS_DEPS:-0}" = "1" ]; then exit 0; fi\n'
-            '  exit 1\n'
+            '  case "${3:-}" in\n'
+            '    *yaml*) [ "${FAKE_HAS_YAML:-0}" = "1" ] || exit 1 ;;\n'
+            '  esac\n'
+            '  case "${3:-}" in\n'
+            '    *grpc*) [ "${FAKE_HAS_GRPC:-0}" = "1" ] || exit 1 ;;\n'
+            '  esac\n'
+            '  exit 0\n'
             'fi\n'
             'exit 0\n',
             encoding="utf-8",
@@ -1680,25 +1687,41 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         )
         venv_py.chmod(0o755)
 
-        base_env = {"PATH": f"{fake_bin}:/usr/bin:/bin", "FAKE_HAS_DEPS": "0"}
+        unrelated_cwd = self.dir / "unrelated-cwd"
+        unrelated_venv_py = unrelated_cwd / ".venv" / "bin" / "python"
+        unrelated_venv_py.parent.mkdir(parents=True)
+        unrelated_venv_py.write_text(
+            "#!/bin/sh\n"
+            f'log="{log_file}"\n'
+            'printf "UNRELATED=%s|ARGS=%s\\n" "$0" "$*" >> "$log"\n'
+            'exit 1\n',
+            encoding="utf-8",
+        )
+        unrelated_venv_py.chmod(0o755)
 
-        # 1. Offline subcommands without .yaml/.yml use `python3 -S -P`.
+        base_env = {"PATH": f"{fake_bin}:/usr/bin:/bin", "FAKE_HAS_YAML": "0", "FAKE_HAS_GRPC": "0"}
+
+        # 1. Offline subcommands, empty args, and --help/-h without .yaml/.yml use `python3 -S -P`.
         for args in (
+            [],
             ["timeline", "summary", "a.timeline.json"],
             ["--server", "127.0.0.1:8510", "timeline", "--help"],
             ["can-log", "--help"],
+            ["migrate-check", "--help"],
+            ["can", "--help"],
             ["-h"],
             ["--help"],
             ["--version"],
+            ["--bogus"],
         ):
             log_file.write_text("", encoding="utf-8")
             p = subprocess.run([str(wrapper), *args], cwd=self.dir, env=base_env, capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, f"{args}: {p.stderr}")
             line = log_file.read_text(encoding="utf-8").strip()
             self.assertIn(f"PYTHONPATH={stage / 'python'}", line)
-            self.assertIn("|ARGS=-S -P -m vehicle_sil_control ", line)
+            self.assertIn("|ARGS=-S -P -m vehicle_sil_control", line)
 
-        # 2. `.yaml`/`.yml` on timeline or non-offline subcommands without .venv and without yaml/grpc exit 2 with hint.
+        # 2. `.yaml`/`.yml` on timeline or non-offline subcommands without .venv and without required pkg exit 2 with hint.
         for args in (
             ["timeline", "j1939", "a.timeline.json", "--codec", "net=bus.yaml"],
             ["timeline", "j1939", "a.timeline.json", "--codec", "BUS.YML"],
@@ -1709,11 +1732,31 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         ):
             log_file.write_text("", encoding="utf-8")
             p = subprocess.run([str(wrapper), *args], cwd=self.dir, env=base_env, capture_output=True, text=True)
-            self.assertNotEqual(p.returncode, 0, f"{args} should fail without yaml/grpc")
+            self.assertNotEqual(p.returncode, 0, f"{args} should fail without required deps")
             self.assertIn("Run: python3 get_tools.py --setup-venv", p.stderr)
             self.assertNotIn("-S -P -m", log_file.read_text(encoding="utf-8"))
 
-        # 3. With nearby .venv present, non-offline and YAML-codec runs use .venv Python with -P (no -S).
+        # 3. PyYAML-only works for migrate-check and timeline+--codec .yaml, but fails on live gRPC subcommands.
+        yaml_only_env = {**base_env, "FAKE_HAS_YAML": "1"}
+        for args in (["migrate-check", "dir/"], ["timeline", "j1939", "a.timeline.json", "--codec", "bus.yaml"]):
+            p = subprocess.run([str(wrapper), *args], cwd=self.dir, env=yaml_only_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, f"yaml-only {args}: {p.stderr}")
+        p = subprocess.run([str(wrapper), "can", "--summary"], cwd=self.dir, env=yaml_only_env,
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("Run: python3 get_tools.py --setup-venv", p.stderr)
+
+        # 4. gRPC-only works for live peers/can without .yaml, but fails on migrate-check or --codec .yaml.
+        grpc_only_env = {**base_env, "FAKE_HAS_GRPC": "1"}
+        for args in (["peers"], ["can", "--summary"]):
+            p = subprocess.run([str(wrapper), *args], cwd=self.dir, env=grpc_only_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, f"grpc-only {args}: {p.stderr}")
+        for args in (["migrate-check", "dir/"], ["can", "--codec", "bus.yaml"]):
+            p = subprocess.run([str(wrapper), *args], cwd=self.dir, env=grpc_only_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("Run: python3 get_tools.py --setup-venv", p.stderr)
+
+        # 5. With nearby .venv present, non-offline and YAML-codec runs use .venv Python with -P (no -S).
         for args in (
             ["timeline", "j1939", "a.timeline.json", "--codec", "bus.yaml"],
             ["migrate-check", "simulation.yaml"],
@@ -1726,13 +1769,14 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             self.assertTrue(any("VENV=" in ln and "|ARGS=-P -m vehicle_sil_control " in ln for ln in lines), lines)
             self.assertFalse(any("-S -P -m" in ln for ln in lines), lines)
 
-        # 4. Without .venv but with site-packages yaml/grpc present, system python3 -P works.
-        env_with_deps = {**base_env, "FAKE_HAS_DEPS": "1"}
+        # 6. An unrelated $PWD/.venv lacking required deps falls through to system python3 (or project .venv).
+        env_both = {**base_env, "FAKE_HAS_YAML": "1", "FAKE_HAS_GRPC": "1"}
         log_file.write_text("", encoding="utf-8")
-        p = subprocess.run([str(wrapper), "can", "--summary"], cwd=self.dir, env=env_with_deps,
+        p = subprocess.run([str(wrapper), "can", "--summary"], cwd=unrelated_cwd, env=env_both,
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         lines = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any("UNRELATED=" in ln for ln in lines), lines)
         self.assertTrue(any("PY=" in ln and "|ARGS=-P -m vehicle_sil_control can --summary" in ln for ln in lines), lines)
 
     def test_template_zip_preserves_dotfiles_and_rejects_missing_dotfiles(self) -> None:

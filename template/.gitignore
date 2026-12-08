@@ -3,4 +3,5 @@
 /bin/
 # The tools that get_tools.py fetches (vehicle_sil_launch and the GUI)
 /tools/
+/.venv/
 __pycache__/
