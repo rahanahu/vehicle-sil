@@ -30,7 +30,7 @@ import type {
 } from '../index';
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
 import { Part, h, isQuietReason, setData } from './part';
-import { reasonText } from './reasons';
+import { onReasonTextChange, reasonText } from './reasons';
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
@@ -812,6 +812,7 @@ export class VsilBusGatesElement extends Part {
     if (sessionReadable) {
       this.own(sessionReadable.subscribe(() => render()));
     }
+    this.own(onReasonTextChange(() => render()));
     render();
   }
 }

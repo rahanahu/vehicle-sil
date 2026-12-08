@@ -60,7 +60,13 @@ describe('<vsil-status>', () => {
     front.cells.status.patch({ run: 'running' });
     front.cells.clock.patch({ sim_ms: 120, pacing: 'late' });
     front.cells.status.patch({ problem: { code: 'x', message: 'It broke.' } });
-    expect(part.dataset).toMatchObject({ link: 'online', run: 'running', pacing: 'late' });
+    expect(part.dataset).toMatchObject({
+      link: 'online',
+      run: 'running',
+      pacing: 'late',
+      problem: 'x',
+    });
+    expect(part.dataset['result']).toBeUndefined();
     expect(part.textContent).toContain('120 ms (behind real time)');
     expect(part.querySelector('[role=alert]')?.textContent).toBe('It broke.');
     front.cells.status.patch({
@@ -68,9 +74,26 @@ describe('<vsil-status>', () => {
       run: 'ended',
       result: { end: 'completed', scenario: null, ok: true, message: 'Finished.' },
     });
+    expect(part.dataset['result']).toBe('ok');
+    expect(part.dataset['problem']).toBeUndefined();
     expect(part.textContent).toContain('Finished.');
-    front.cells.status.patch({ link: 'offline' });
+    front.cells.status.patch({
+      problem: { code: 'run-failed', message: 'Failed.' },
+      run: 'ended',
+      result: { end: 'failed', scenario: 'failed', ok: false, message: 'Failed.' },
+    });
+    expect(part.dataset['result']).toBe('failed');
+    expect(part.dataset['problem']).toBe('run-failed');
+    front.cells.status.patch({ link: 'offline', result: null, problem: null });
+    expect(part.dataset['result']).toBeUndefined();
+    expect(part.dataset['problem']).toBeUndefined();
     expect(part.textContent).toContain('offline');
+    part.remove();
+    expect(part.dataset['link']).toBeUndefined();
+    expect(part.dataset['run']).toBeUndefined();
+    expect(part.dataset['pacing']).toBeUndefined();
+    expect(part.dataset['result']).toBeUndefined();
+    expect(part.dataset['problem']).toBeUndefined();
   });
 
   it('writes the problem with setReasonText, and the owner sentence when it returns null', async () => {
@@ -79,25 +102,106 @@ describe('<vsil-status>', () => {
     setReasonText((reason) => (reason.code === 'busy' ? 'Warten.' : null));
     const part = await mount('vsil-status', front);
     expect(part.querySelector('[role=alert]')?.textContent).toBe('Warten.');
+    // Reactive update without requiring another status change:
     setReasonText(() => undefined);
-    front.cells.status.patch({ problem: { code: 'busy', message: 'Wait.' } });
+    expect(part.querySelector('[role=alert]')?.textContent).toBe('Wait.');
     front.cells.status.patch({ problem: { code: 'busy', message: 'Wait!' } });
     expect(part.querySelector('[role=alert]')?.textContent).toBe('Wait!');
   });
 });
 
 describe('setReasonText', () => {
-  it('falls back to the owner sentence when the function throws, and says so once on the console', async () => {
+  it('reactively updates already-mounted status, run-controls, and time-controls (including speed reason and dictionary switch)', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      run: 'running',
+      problem: { code: 'busy', message: 'Wait.' },
+    });
+    front.cells.controls.patch({
+      start: refused('already-running', 'A run is going.'),
+      stop: refused('scenario-running', 'A scenario is running.'),
+      speed: {
+        ...refused('scenario-running', 'Speed locked during scenario.'),
+        min: 0.1,
+        max: 100,
+        fastest: true,
+      },
+    });
+    const status = await mount('vsil-status', front);
+    const runControls = await mount('vsil-run-controls', front);
+    const timeControls = await mount('vsil-time-controls', front);
+
+    const stopBtn = button(runControls, 'Stop');
+    const speedSel = timeControls.querySelector('select')!;
+
+    expect(status.querySelector('[role=alert]')?.textContent).toBe('Wait.');
+    expect(described(stopBtn).textContent).toBe('A scenario is running.');
+    expect(described(speedSel).textContent).toBe('Speed locked during scenario.');
+
+    // Calling setReasonText AFTER mount immediately updates all mounted parts (ESM import-order fix).
+    setReasonText((r) =>
+      r.code === 'busy'
+        ? 'お待ちください。'
+        : r.code === 'scenario-running'
+          ? 'シナリオ実行中。'
+          : null,
+    );
+    expect(status.querySelector('[role=alert]')?.textContent).toBe('お待ちください。');
+    expect(described(stopBtn).textContent).toBe('シナリオ実行中。');
+    expect(described(speedSel).textContent).toBe('シナリオ実行中。');
+
+    // Dynamic dictionary switch updates mounted parts again.
+    setReasonText((r) => (r.code === 'scenario-running' ? 'Szenario läuft.' : null));
+    expect(status.querySelector('[role=alert]')?.textContent).toBe('Wait.');
+    expect(described(stopBtn).textContent).toBe('Szenario läuft.');
+    expect(described(speedSel).textContent).toBe('Szenario läuft.');
+
+    // Idle speed control stays enabled with empty hidden description across setReasonText updates.
+    front.cells.status.patch({ run: 'none' });
+    front.cells.controls.patch({
+      speed: { ...refused('not-running', 'No run is going.'), min: 0.1, max: 100, fastest: true },
+    });
+    setReasonText((r) => (r.code === 'not-running' ? '停止中' : null));
+    expect(speedSel.getAttribute('aria-disabled')).toBe('false');
+    expect(described(speedSel).textContent).toBe('');
+    expect(described(speedSel).hidden).toBe(true);
+
+    // Resetting to null restores English sentences and unmounted parts are no longer touched.
+    status.remove();
+    setReasonText(null);
+    expect(described(stopBtn).textContent).toBe('A scenario is running.');
+  });
+
+  it('falls back to the owner sentence when the function throws, says so once, and recovers on a subsequent valid function', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const front = fakeFront();
     front.cells.status.patch({ problem: { code: 'busy', message: 'Wait.' } });
+    front.cells.controls.patch({ stop: refused('scenario-running', 'A scenario is running.') });
+    const status = await mount('vsil-status', front);
+    const runControls = await mount('vsil-run-controls', front);
+    const stopBtn = button(runControls, 'Stop');
+
     setReasonText(() => {
       throw new Error('boom');
     });
-    const part = await mount('vsil-status', front);
+    expect(status.querySelector('[role=alert]')?.textContent).toBe('Wait.');
+    expect(described(stopBtn).textContent).toBe('A scenario is running.');
     front.cells.status.patch({ problem: { code: 'busy', message: 'Wait!' } });
-    expect(part.querySelector('[role=alert]')?.textContent).toBe('Wait!');
+    expect(status.querySelector('[role=alert]')?.textContent).toBe('Wait!');
     expect(error).toHaveBeenCalledTimes(1);
+
+    // Subsequent valid setReasonText resets reported and updates all mounted parts.
+    setReasonText((r) => `ja:${r.code}`);
+    expect(status.querySelector('[role=alert]')?.textContent).toBe('ja:busy');
+    expect(described(stopBtn).textContent).toBe('ja:scenario-running');
+
+    // A new throwing function logs once again.
+    setReasonText(() => {
+      throw new Error('boom2');
+    });
+    expect(status.querySelector('[role=alert]')?.textContent).toBe('Wait!');
+    expect(described(stopBtn).textContent).toBe('A scenario is running.');
+    expect(error).toHaveBeenCalledTimes(2);
     error.mockRestore();
   });
 });
@@ -143,7 +247,7 @@ describe('the buttons', () => {
     expect(front.spies.forceStop).toHaveBeenCalledOnce();
   });
 
-  it('names the buttons by attributes', async () => {
+  it('names the buttons by attributes and exposes stable data-action hooks', async () => {
     const part = await mount('vsil-run-controls', front, {
       'label-start': 'Los',
       'label-stop': 'Halt',
@@ -153,6 +257,7 @@ describe('the buttons', () => {
       'Halt',
       'Stop without waiting',
     ]);
+    expect(buttons(part).map((b) => b.dataset['action'])).toEqual(['start', 'stop', 'force-stop']);
   });
 
   it('starts with the page selection, and the intent property wins', async () => {

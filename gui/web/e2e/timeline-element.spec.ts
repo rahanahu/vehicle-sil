@@ -877,3 +877,23 @@ test('timeline element: compact mode shows trailing signal names clearly and lef
     .toBeLessThanOrEqual(2);
   expect(problems).toEqual([]);
 });
+
+test('the [hidden] attribute forces display: none even when host page CSS sets display: block', async ({
+  page,
+}) => {
+  const problems = await serve(
+    page,
+    '<vehicle-sil-timeline id="t" hidden></vehicle-sil-timeline>',
+    RECORD,
+    'vehicle-sil-timeline { display: block; }',
+  );
+  await page.goto(`${ORIGIN}/test.html`);
+  const el = page.locator('#t');
+  await expect(el).toBeHidden();
+  expect(await el.evaluate((node) => getComputedStyle(node).display)).toBe('none');
+
+  await el.evaluate((node) => ((node as HTMLElement).hidden = false));
+  await expect(el).toBeVisible();
+  expect(await el.evaluate((node) => getComputedStyle(node).display)).toBe('block');
+  expect(problems).toEqual([]);
+});

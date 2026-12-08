@@ -279,11 +279,12 @@ export class VsilScenarioResultElement extends Part {
         result.textContent = scenario?.status ?? '-';
         setData(this, 'status', scenario?.status ?? null);
         setData(this, 'case', scenario?.case ?? null);
-        const metaNodes: HTMLElement[] = [];
+        const metaNodes: (HTMLElement | string)[] = [];
         if (scenario?.case) {
           metaNodes.push(h('span', { 'data-part': 'case' }, `case: ${scenario.case}`));
         }
         if (scenario?.params && scenario.params.length > 0) {
+          if (metaNodes.length > 0) metaNodes.push(' ');
           const text = scenario.params
             .map((param) => `${param.name}=${formatParamValue(param.value)}`)
             .join(', ');

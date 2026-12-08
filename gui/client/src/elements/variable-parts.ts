@@ -5,6 +5,7 @@ import {
   WATCH_PERIODS_MS,
   hasRange,
   normalizeNumberText,
+  noteReasonOf,
   parseVariableNumber,
   watch,
 } from '../index';
@@ -12,13 +13,14 @@ import type {
   Front,
   FrontVariable,
   QueuedWrite,
+  Reason,
   RunState,
   VariableRef,
   VariableView,
 } from '../index';
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
 import { Part, h, isQuietReason, setData } from './part';
-import { reasonText } from './reasons';
+import { onReasonTextChange, reasonText } from './reasons';
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
@@ -52,6 +54,17 @@ const writeNote = (v: VariableView): string => {
   if (v.problem) return reasonText(v.problem);
   if (!v.can_write && v.why) return reasonText(v.why);
   return v.writing ? 'writing…' : '';
+};
+
+/** Resolves the `Reason` for `<vsil-value>`'s non-live note, preserving synthetic `v.note` overrides. */
+const valueNoteReason = (v: VariableView): Reason | null => {
+  const canonical = noteReasonOf(v.condition);
+  if (canonical) {
+    return v.note !== null && v.note !== canonical.message
+      ? { code: canonical.code, message: v.note }
+      : canonical;
+  }
+  return v.note ? { code: v.condition.kind, message: v.note } : null;
 };
 
 /** Splits `"Peer.variable"` at the first dot, matching `refOf` for failure metadata when `enqueue` fails before queuing. */
@@ -240,11 +253,31 @@ abstract class VariablePart extends Part {
     root.append(' ', note);
     this.own(() => {
       setData(this, 'stale', null);
+      setData(this, 'condition', null);
       setData(this, 'canWrite', null);
       setData(this, 'availability', null);
       setData(this, 'reason', null);
       setData(this, 'writeStatus', null);
     });
+    const renderWriteNote = (v: VariableView): void => {
+      const text = writeNote(v);
+      note.textContent = text;
+      setData(this, 'reason', !v.can_write && v.why ? v.why.code : null);
+      note.hidden =
+        text === '' || (!v.problem && !v.can_write && v.why !== null && isQuietReason(v.why.code));
+    };
+    if (this.writes) {
+      this.own(
+        onReasonTextChange(() => {
+          if (
+            lastView &&
+            (lastView.problem !== null || (!lastView.can_write && lastView.why !== null))
+          ) {
+            renderWriteNote(lastView);
+          }
+        }),
+      );
+    }
     if (this.writes && client.status) {
       let prevRun: RunState | null = null;
       let prevFile: string | null | undefined;
@@ -302,15 +335,11 @@ abstract class VariablePart extends Part {
       prevCanWrite = v.can_write;
       prevHasProblem = v.problem !== null;
       setData(this, 'stale', String(v.stale));
+      setData(this, 'condition', v.condition.kind);
       setData(this, 'canWrite', String(v.can_write));
       setData(this, 'availability', v.availability);
       if (this.writes) {
-        const text = writeNote(v);
-        note.textContent = text;
-        setData(this, 'reason', !v.can_write && v.why ? v.why.code : null);
-        note.hidden =
-          text === '' ||
-          (!v.problem && !v.can_write && v.why !== null && isQuietReason(v.why.code));
+        renderWriteNote(v);
         syncWriteStatus();
       }
       show(v);
@@ -445,7 +474,20 @@ export class VsilValueElement extends VariablePart {
 
   protected build({ root, note }: VariableDrawContext) {
     const output = root.appendChild(h('output'));
+    let lastView: VariableView | null = null;
+    const renderNote = (v: VariableView): void => {
+      const reason = valueNoteReason(v);
+      const text = reason ? reasonText(reason) : '';
+      note.textContent = text;
+      note.hidden = text === '';
+    };
+    this.own(
+      onReasonTextChange(() => {
+        if (lastView) renderNote(lastView);
+      }),
+    );
     return (v: VariableView) => {
+      lastView = v;
       if (typeof v.value === 'boolean') {
         setData(this, 'on', String(v.value));
         output.textContent = v.value ? this.text('on', 'on') : this.text('off', 'off');
@@ -454,9 +496,7 @@ export class VsilValueElement extends VariablePart {
         const unit = this.noUnit || !v.unit ? '' : ` ${v.unit}`;
         output.textContent = v.value === null ? '-' : `${v.text}${unit}`;
       }
-      const text = v.note ?? '';
-      note.textContent = text;
-      note.hidden = text === '';
+      renderNote(v);
     };
   }
 }

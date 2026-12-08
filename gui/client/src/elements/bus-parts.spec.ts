@@ -879,5 +879,15 @@ describe('<vsil-bus-gates>', () => {
     expect(rxCutBtn.getAttribute('aria-disabled')).toBe('true');
     rxCutBtn.click();
     expect(front.enqueueBatch).not.toHaveBeenCalled();
+
+    // Calling setReasonText after mount updates row notes reactively with zero watch/write side effects.
+    const rowNote = row.querySelector<HTMLElement>('.vsil-note')!;
+    expect(rowNote.textContent).not.toBe('');
+    setReasonText((r) => (r.code === 'unsupported' ? '未対応のランチャー' : null));
+    expect(rowNote.textContent).toBe('未対応のランチャー');
+    expect(front.watchCalls).toHaveLength(1);
+    expect(front.enqueueBatch).not.toHaveBeenCalled();
+    setReasonText(null);
+    expect(rowNote.textContent).not.toBe('未対応のランチャー');
   });
 });

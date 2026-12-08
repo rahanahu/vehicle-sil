@@ -54,14 +54,14 @@
     'Segoe UI',
     sans-serif;
 }
+:host([hidden]) {
+  display: none !important;
+}
 :host([theme='light']) {
   color-scheme: light;
 }
 :host([theme='dark']) {
   color-scheme: dark;
-}
-:host([hidden]) {
-  display: none;
 }
 :host([compact]) {
   font-size: 12px;

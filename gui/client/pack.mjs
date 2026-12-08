@@ -148,6 +148,20 @@ void [_contractChecks, busGates, caseSelect, variantSelect, num, sel, sw];
 document.body.append(write);
 `;
 
+const FRONT_TYPES_EXAMPLE = `
+import { connect } from '@vehicle-sil/gui-client';
+import type { Front } from '@vehicle-sil/gui-client';
+async function checkFrontTypes() {
+  const front: Front = await connect({ waitForSync: true });
+  await front.timeline();
+  await front.timeline({ runId: '1' });
+  await front.timeline({ url: 'api/timeline/1' });
+  // @ts-expect-error runId and url are mutually exclusive
+  await front.timeline({ runId: '1', url: 'api/timeline/1' });
+}
+void checkFrontTypes;
+`;
+
 const EMPTY_MODULE =
   '// Runtime no-op module for type-only framework adapter entry points (./react, ./vue, ./svelte).\nexport {};\n';
 
@@ -464,6 +478,7 @@ async function check(packageDir, checkDir, tsc) {
   const others = [
     { what: 'gui/client/pack.mjs (TIMELINE_EXAMPLE)', code: TIMELINE_EXAMPLE },
     { what: 'gui/client/pack.mjs (ELEMENTS_EXAMPLE)', code: ELEMENTS_EXAMPLE },
+    { what: 'gui/client/pack.mjs (FRONT_TYPES_EXAMPLE)', code: FRONT_TYPES_EXAMPLE },
     ...elementsReadme().map((code) => ({
       what: 'gui/client/README.md, "## Parts (custom elements)" ```ts block',
       code,

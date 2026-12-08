@@ -422,6 +422,9 @@ describe('<vsil-scenario-result>', () => {
     expect(part.querySelector('span[data-part="params"]')!.textContent).toBe(
       'params: target_rpm=3000, tag=<script>x</script>',
     );
+    expect(part.querySelector<HTMLDivElement>('.vsil-scenario-meta')!.textContent).toBe(
+      'case: full_load params: target_rpm=3000, tag=<script>x</script>',
+    );
     expect(part.querySelector('script')).toBeNull();
     const item = part.querySelector<HTMLLIElement>('ol > li')!;
     expect(item.dataset['status']).toBe('failed');
@@ -440,6 +443,34 @@ describe('<vsil-scenario-result>', () => {
     expect(part.dataset['status']).toBeUndefined();
     expect(part.dataset['case']).toBeUndefined();
     expect(part.querySelector<HTMLDivElement>('.vsil-scenario-meta')!.hidden).toBe(true);
+
+    // Case-only or params-only metadata has no leading or trailing space.
+    front.cells.scenario.set({
+      file: 'scenarios/cases.yaml',
+      name: 'cases',
+      case: 'idle',
+      params: [],
+      status: 'passed',
+      handed_over: false,
+      over_at_ms: 10,
+      steps: [],
+    } as never);
+    expect(part.querySelector<HTMLDivElement>('.vsil-scenario-meta')!.textContent).toBe(
+      'case: idle',
+    );
+    front.cells.scenario.set({
+      file: 'scenarios/cases.yaml',
+      name: 'cases',
+      case: null,
+      params: [{ name: 'rpm', value: 1200, from: 'default', type: 'integer' }],
+      status: 'passed',
+      handed_over: false,
+      over_at_ms: 10,
+      steps: [],
+    } as never);
+    expect(part.querySelector<HTMLDivElement>('.vsil-scenario-meta')!.textContent).toBe(
+      'params: rpm=1200',
+    );
   });
 
   it('prefers distinct failed_line over step line and shows 2-frame nested call_stack with paren filenames', async () => {

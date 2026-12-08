@@ -1,6 +1,6 @@
 import { userEvent } from 'vitest/browser';
 import { ActionError } from '../index';
-import type { QueuedWrite, VariableInfo, WriteResult } from '../index';
+import type { QueuedWrite, ValueCondition, VariableInfo, WriteResult } from '../index';
 import { fakeFront, viewOf } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';
@@ -179,6 +179,108 @@ describe('<vsil-value>', () => {
     const part = await mount('vsil-value', fakeFront(), {});
     expect(part.querySelector('[role=alert]')?.textContent).toContain('variable="ECU.variable"');
   });
+
+  it('sets data-condition, routes non-live notes through setReasonText, preserves ended visibility, and re-renders reactively', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-value', front, { variable: 'Dash.d.speed' });
+    const cell = front.variables.get('Dash.d.speed')!.cell;
+    const reading = { value: 42, sampleMs: 10, simMs: 10, paused: false };
+
+    expect(part.dataset['condition']).toBe('live');
+    expect(note(part)).toBe('');
+    expect(noteEl(part).hidden).toBe(true);
+
+    const cases: {
+      condition: ValueCondition;
+      expectedKind: string;
+      expectedCode: string;
+      expectedEnglish: string;
+    }[] = [
+      {
+        condition: { kind: 'paused', reading: { ...reading, paused: true } },
+        expectedKind: 'paused',
+        expectedCode: 'paused',
+        expectedEnglish: 'the value at the paused time',
+      },
+      {
+        condition: { kind: 'waiting' },
+        expectedKind: 'waiting',
+        expectedCode: 'waiting',
+        expectedEnglish: 'no value has arrived yet',
+      },
+      {
+        condition: { kind: 'missing' },
+        expectedKind: 'missing',
+        expectedCode: 'missing',
+        expectedEnglish:
+          'this variable is not in the current run: check the names (ECU and variable)',
+      },
+      {
+        condition: { kind: 'ended', reading },
+        expectedKind: 'ended',
+        expectedCode: 'ended',
+        expectedEnglish: 'the last value of the run that has ended',
+      },
+      {
+        condition: { kind: 'unavailable', status: 'off' },
+        expectedKind: 'unavailable',
+        expectedCode: 'unavailable',
+        expectedEnglish:
+          'the variables are not available now (no run, or the run has no Control Server)',
+      },
+      {
+        condition: { kind: 'stale', reading, why: 'connection' },
+        expectedKind: 'stale',
+        expectedCode: 'stale-connection',
+        expectedEnglish: 'the connection to the GUI server is down: the value may be out of date',
+      },
+      {
+        condition: { kind: 'stale', reading, why: 'reconnecting' },
+        expectedKind: 'stale',
+        expectedCode: 'stale-reconnecting',
+        expectedEnglish:
+          'the server is connecting to the launcher again: the value may be out of date',
+      },
+      {
+        condition: { kind: 'stale', reading, why: 'peer' },
+        expectedKind: 'stale',
+        expectedCode: 'stale-peer',
+        expectedEnglish:
+          'the ECU is not connected to the Control Server: the value may be out of date',
+      },
+      {
+        condition: { kind: 'stale', reading, why: 'reading' },
+        expectedKind: 'stale',
+        expectedCode: 'stale-reading',
+        expectedEnglish: 'reading the values keeps failing: the value may be out of date',
+      },
+    ];
+
+    for (const c of cases) {
+      cell.set(viewOf({ value: 42, text: '42', condition: c.condition, note: c.expectedEnglish }));
+      expect(part.dataset['condition']).toBe(c.expectedKind);
+      expect(note(part)).toBe(c.expectedEnglish);
+      expect(noteEl(part).hidden).toBe(false);
+
+      // Reactive setReasonText updates immediately after mount with the stable reason code.
+      setReasonText((reason) => `ja:${reason.code}`);
+      expect(note(part)).toBe(`ja:${c.expectedCode}`);
+      expect(noteEl(part).hidden).toBe(false);
+
+      setReasonText(null);
+      expect(note(part)).toBe(c.expectedEnglish);
+      expect(noteEl(part).hidden).toBe(false);
+    }
+
+    // Synthetic note override in test fixture is still routed through setReasonText.
+    cell.set(viewOf({ value: 42, text: '42', note: 'Synthetic paused note' }));
+    expect(note(part)).toBe('Synthetic paused note');
+    setReasonText((r) => `wrapped:${r.code}:${r.message}`);
+    expect(note(part)).toBe('wrapped:live:Synthetic paused note');
+
+    part.remove();
+    expect(part.dataset['condition']).toBeUndefined();
+  });
 });
 
 describe('<vsil-slider>', () => {
@@ -254,10 +356,40 @@ describe('<vsil-slider>', () => {
     expect(part.dataset['reason']).toBe('ended');
     expect(document.getElementById(input.getAttribute('aria-describedby')!)).toBe(noteEl(part));
     setReasonText(() => 'Beendet.');
-    cell.set(
-      viewOf({ ...range, can_write: false, why: { code: 'ended', message: 'The run has ended!' } }),
-    );
+    // Reactive update happens immediately without needing another cell.set().
     expect(note(part)).toBe('Beendet.');
+    setReasonText(null);
+    expect(note(part)).toBe('The run has ended.');
+    // Reactive re-render does not clobber user draft input, drag state, write events, or subclass-owned notes.
+    const num = await mount('vsil-number', front, { variable: 'Engine.e.rpm' });
+    const numCell = front.variables.get('Engine.e.rpm')!.cell;
+    numCell.set(viewOf({ value: 1000, text: '1000', min: 0, max: 5000 }));
+    const numInput = num.querySelector<HTMLInputElement>('input')!;
+    numInput.value = '2500';
+    numInput.dispatchEvent(new Event('input'));
+    const writeEvents: string[] = [];
+    num.addEventListener('vsil-write-queued', () => writeEvents.push('queued'));
+    num.addEventListener('vsil-write-result', () => writeEvents.push('result'));
+    numCell.set(
+      viewOf({
+        value: 1000,
+        text: '1000',
+        min: 0,
+        max: 5000,
+        problem: { code: 'busy', message: 'Busy.' },
+      }),
+    );
+    setReasonText((r) => (r.code === 'busy' ? 'ビジー' : null));
+    expect(note(num)).toBe('ビジー');
+    expect(numInput.value).toBe('2500');
+    expect(writeEvents).toEqual([]);
+    // Subclass-owned note (e.g. slider no-range) is preserved when setReasonText updates while can_write && !problem.
+    const noRangeSlider = await mount('vsil-slider', front, { variable: 'Engine.e.norang' });
+    front.variables.get('Engine.e.norang')!.cell.set(viewOf({ value: 1, min: null, max: null }));
+    expect(note(noRangeSlider)).toBe('this variable has no range to set');
+    setReasonText((r) => `ja:${r.code}`);
+    expect(note(noRangeSlider)).toBe('this variable has no range to set');
+    expect(noRangeSlider.dataset['reason']).toBe('no-range');
     setReasonText(null);
     // Quiet reason stays hidden visually while remaining accessible and exposing data-reason.
     cell.set(
