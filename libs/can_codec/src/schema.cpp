@@ -117,7 +117,7 @@ bool parse_message(const JsonValue& val, std::string_view where, MessageDef& out
         const j1939::Pgn pgn{static_cast<std::uint32_t>(pgn_val)};
         if (!pgn.is_valid())
         {
-            error = msg_where + ".pgn: " + detail::format_hex(pgn.value(), 5) +
+            error = msg_where + ".pgn: " + detail::format_hex(pgn.value(), 4) +
                     " is a PDU1 PGN and its low byte (PS) must be 0";
             return false;
         }
@@ -137,7 +137,7 @@ bool parse_message(const JsonValue& val, std::string_view where, MessageDef& out
             if (pgn.is_pdu2())
             {
                 error = msg_where + ".da: destination address filter is only valid for PDU1 PGNs (PF < 0xF0), " +
-                        "not PDU2 PGN " + detail::format_hex(pgn.value(), 5);
+                        "not PDU2 PGN " + detail::format_hex(pgn.value(), 4);
                 return false;
             }
             std::int64_t da = 0;
@@ -345,14 +345,14 @@ bool validate_document(const DefinitionDocument& document, std::string& error)
             const j1939::Pgn pgn{msg.pgn};
             if (!pgn.is_valid())
             {
-                error = msg_where + ".pgn: " + detail::format_hex(pgn.value(), 5) +
+                error = msg_where + ".pgn: " + detail::format_hex(pgn.value(), 4) +
                         " is a PDU1 PGN and its low byte (PS) must be 0";
                 return false;
             }
             if (msg.da && pgn.is_pdu2())
             {
                 error = msg_where + ".da: destination address filter is only valid for PDU1 PGNs (PF < 0xF0), " +
-                        "not PDU2 PGN " + detail::format_hex(pgn.value(), 5);
+                        "not PDU2 PGN " + detail::format_hex(pgn.value(), 4);
                 return false;
             }
         }

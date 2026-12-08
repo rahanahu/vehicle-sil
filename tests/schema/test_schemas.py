@@ -3971,6 +3971,48 @@ class DashboardSchema(unittest.TestCase):
                         self.assertNotEqual(res.errors, [], f"{what}: read_dashboard() must refuse\n{text}")
 
 
+class CodecSchema(unittest.TestCase):
+    maxDiff = None
+
+    def test_enum_values_mutual_exclusion(self):
+        base = (
+            "vehicle_sil_codec: 1\n"
+            "messages:\n"
+            "  - name: Engine\n"
+            "    pgn: 0xF004\n"
+            "    length: 8\n"
+            "    signals:\n"
+            "      - name: mode\n"
+            "        start_bit: 0\n"
+            "        length: 4\n"
+        )
+        valid_cases = (
+            ("pure enum", base + "        values: { off: 0, on: 1 }\n"),
+            ("enum with special_values", base + "        values: { off: 0, on: 1 }\n        special_values: { error: 14, not_available: 15 }\n"),
+            ("scaled numeric with special_values", base + "        scale: 0.5\n        offset: -40\n        min: -40\n        max: 100\n        unit: C\n        special_values: { not_available: 15 }\n"),
+        )
+        for label, text in valid_cases:
+            with self.subTest(valid=label):
+                self.assertEqual(problems(CODEC, load(text)), [], f"{label} should be accepted by codec.schema.json")
+
+        for extra_key, extra_val in (
+            ("scale", "1"),
+            ("offset", "0"),
+            ("min", "0"),
+            ("max", "1"),
+            ("unit", "state"),
+            ("signed", "false"),
+            ("signed", "true"),
+        ):
+            with self.subTest(forbidden=f"values+{extra_key}={extra_val}"):
+                text = base + f"        values: {{ off: 0, on: 1 }}\n        {extra_key}: {extra_val}\n"
+                self.assertNotEqual(
+                    problems(CODEC, load(text)),
+                    [],
+                    f"values + {extra_key}: {extra_val} must be rejected by codec.schema.json",
+                )
+
+
 if __name__ == "__main__":
     if "--sync" in sys.argv[1:]:
         changed = sync_schemas(ROOT)

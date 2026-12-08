@@ -355,7 +355,13 @@ class CanCodecService:
                     422,
                     "invalid-codec",
                     str(exc),
-                    {"reason": "invalid-yaml", "filename": filename},
+                    {
+                        "reason": "invalid-yaml",
+                        "filename": exc.filename or filename,
+                        "message_name": exc.message_name,
+                        "signal_name": exc.signal_name,
+                        "line": exc.line,
+                    },
                 ) from None
         else:
             try:

@@ -834,11 +834,11 @@ Executed CLI output excerpts for `match: first` (with `--record-can`) versus `ma
 
 ```text
 # match: first (exit code 1)
-line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0x0FF10, SA 0x00) at 0 ms first_seq=2 [matched=1]: speed=50 rpm (expected ge 1700)
+line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0xFF10, SA 0x00) at 0 ms first_seq=2 [matched=1]: speed=50 rpm (expected ge 1700)
 error: scenarios/speed_first.yaml:9: expect_can J1939_CAN j1939 EngineSpeed SA 0x00 [first]: speed ge 1700 (within 500 ms): first matching J1939_CAN j1939 'EngineSpeed' SA 0x00 at 0 ms did not match: speed = 50 rpm [state=valid] (expected ge 1700) [scenario-failed]
 
 # match: any (exit code 0)
-line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0x0FF10, SA 0x00) at 400 ms first_seq=6 [matched=5]: speed=1800 rpm (ok)
+line 9 can evidence: J1939_CAN j1939 EngineSpeed (PGN 0xFF10, SA 0x00) at 400 ms first_seq=6 [matched=5]: speed=1800 rpm (ok)
 ```
 
 #### Combining `match: any`, `match: first`, signal states, and raw CAN

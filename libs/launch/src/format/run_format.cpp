@@ -254,7 +254,7 @@ std::string format_can_evidence_text(const scenario::CanEvidence& ev)
     }
     else if (ev.kind == can_codec::MatchKind::J1939 && ev.pgn)
     {
-        out += " (PGN " + hex_u32(*ev.pgn, 5);
+        out += " (PGN " + hex_u32(*ev.pgn, 4);
         if (ev.sa)
         {
             out += ", SA " + hex_u32(*ev.sa, 2);

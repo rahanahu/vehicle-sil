@@ -35,7 +35,7 @@ std::string describe_target(const ScenarioCanExpect& target)
     }
     else if (target.kind == can_codec::MatchKind::J1939 && target.pgn)
     {
-        out += " PGN " + hex_u32(*target.pgn, 5);
+        out += " PGN " + hex_u32(*target.pgn, 4);
     }
     else if (target.kind == can_codec::MatchKind::Raw && target.can_id)
     {

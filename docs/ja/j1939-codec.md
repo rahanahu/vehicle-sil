@@ -134,7 +134,7 @@ messages:
 | `indicators` | この信号の、特別な値のプロファイル（既定はメッセージの `indicators`）。下の「特別な値」 |
 | `special_values` | この信号だけの特別な値（名前と値。書き方はプロファイルの `values` と同じ）。継承したプロファイルを置き換える |
 | `not_available`、`error` | `special_values` の `not_available`、`error` の短い書き方 |
-| `values` | 名前と raw 値の列挙で、scoped enum の型を作る（unsigned だけ。`scale`、`offset`、`min`、`max`、`unit` と一緒には書けない） |
+| `values` | 名前と raw 値の列挙で、scoped enum の型を作る（unsigned だけ。`scale`、`offset`、`min`、`max`、`unit`、`signed` とは併用できない。物理スケーリングされた数値信号に状態ラベルを付けたい場合は `special_values` を使う） |
 | `spn` | SPN の番号（読む人のための値。Codec は使わない） |
 | `comment` | メンバーのコメントになる |
 
@@ -536,7 +536,7 @@ Vector `.dbc` ファイルは、`vehicle_sil_launch` がシナリオの `expect_
 - **文字コード**: `.dbc` ファイルは UTF-8（BOM 付き可）を読み取り、UTF-8 でない場合は Windows-1252（`cp1252`）へフォールバックします。
 - **ビット配置とスケール**: `@1` は `"little"`（Intel）、`@0` は `"big"`（Motorola、`codec.hpp` と 1:1 対応）に対応します。`[0|0]` は範囲未指定として扱い、負の `scale` にも対応します。`VAL_`、`CM_`、`BA_ "SPN"` も引き継ぎます。
 - **Raw と J1939 の切替（`mode`）**: `"auto"`（既定）では既定で Raw `can_id` 定義を出力し、`BA_ "ProtocolType" "J1939"` またはメッセージごとの `BA_ "VFrameFormat" BO_ <id> 3` が付いた 29 ビットメッセージは J1939 定義として出力します（SA `0xFE`/`0xFF` と PDU1 の DA `0xFE`/`0xFF` はワイルドカード扱い）。`"raw"` または `"j1939"` で明示指定もできます。
-- **マルチプレクス未対応**: DBC マルチプレクス（`M`、`m0`、`m1`、`m0M`、および `SG_MUL_VAL_`）と IEEE-754 浮動小数点信号（`SIG_VALTYPE_` 1 または 2）はファイル名・行番号・メッセージ名・信号名付きで明示的に拒否します。識別値でレイアウトが分かれるメッセージは YAML の `selector` で別メッセージ定義に分けて記述してください。
+- **マルチプレクス未対応**: DBC マルチプレクス（`M`、`m0`、`m1`、`m0M`、およびトップレベルの `SG_MUL_VAL_` レコード）と IEEE-754 浮動小数点信号（`SIG_VALTYPE_` 1 または 2）はファイル名・行番号・メッセージ名・信号名付きで明示的に拒否します。Vector CANdb++／`cantools` が出力する `BS_:` 前の `NS_ :` シンボル宣言ブロック（`SG_MUL_VAL_` の予約語列挙を含む）はスキップします。識別値でレイアウトが分かれるメッセージは YAML の `selector` で別メッセージ定義に分けて記述してください。
 
 ### 正準 JSON 契約（`schema_version: 1`）
 
@@ -658,7 +658,7 @@ GUI サーバーは、サーバー単位・ネットワーク単位の `CanCodec
     "comment": "",
     "match_kind": "j1939",
     "pgn": 61444,
-    "pgn_hex": "0x0F004",
+    "pgn_hex": "0xF004",
     "can_id": null,
     "can_id_hex": null,
     "extended": null,
@@ -696,7 +696,7 @@ GUI サーバーは、サーバー単位・ネットワーク単位の `CanCodec
 
 エラーレスポンスは GUI サーバー共通の `{"error": {"code", "message", "detail"}}` 形式を返します。
 - `409 codec-conflict`: 同一バス上の定義競合（`detail.conflicts[]` に `network`、`existing_id`、`existing_file`、`existing_definition`、`incoming_file`、`incoming_definition`、`reason`）。
-- `422 invalid-codec`: YAML／DBC／JSON の不正または DBC 未対応機能（`detail` に `reason`、例 `"multiplexing-unsupported"`、`filename`、`message_name`、`signal_name`、`line`）。
+- `422 invalid-codec`: YAML／DBC／JSON の不正または DBC 未対応機能（`detail` に `reason`、例 `"invalid-yaml"` や `"multiplexing-unsupported"`、`filename`、`message_name`、`signal_name`、`line`）。
 - `413 too-large`: リクエスト本文が 8 MiB 超、または定義テキスト／ファイルが 4 MiB 超。
 - `503 codec-unavailable`: サーバー上で `vehicle_sil_can_log_c` ABI v5 以降が利用不可。
 

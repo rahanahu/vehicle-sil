@@ -499,6 +499,12 @@
       "filename": "bad_profiles.yaml",
       "yaml": "vehicle_sil_codec: 1\nindicator_profiles: []\nmessages: []\n",
       "expect": "error"
+    },
+    {
+      "id": "err-enum-with-signed-false",
+      "filename": "enum_signed_false.yaml",
+      "yaml": "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n      - {name: mode, start_bit: 0, length: 4, signed: false, values: {off: 0, on: 1}}\n",
+      "expect": "error"
     }
   ]
 }

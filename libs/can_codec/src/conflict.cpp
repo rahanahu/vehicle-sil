@@ -74,7 +74,7 @@ bool messages_conflict(const MessageDef& existing, const SelectorConstraints& ex
         return false;
     }
 
-    reason_out = "PGN " + format_hex(existing.pgn, 5) + ", sa (" + format_opt_addr(existing.sa) + " vs " +
+    reason_out = "PGN " + format_hex(existing.pgn, 4) + ", sa (" + format_opt_addr(existing.sa) + " vs " +
                  format_opt_addr(incoming.sa) + ")";
     if (j1939::Pgn{existing.pgn}.is_pdu1())
     {

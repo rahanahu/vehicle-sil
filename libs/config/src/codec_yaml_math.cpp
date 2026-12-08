@@ -180,9 +180,9 @@ ProfileRule make_j1939_bytes_rule(std::uint8_t length)
 
 } // namespace
 
-void fail(const std::string& where, const std::string& msg)
+void fail(const std::string& where, const std::string& msg, std::size_t line)
 {
-    throw CodecYamlError(where + ": " + msg);
+    throw CodecYamlError(where + ": " + msg, line);
 }
 
 std::string int128_to_string(Int128 v)
@@ -227,6 +227,24 @@ std::string hex_raw(Int128 value, std::uint8_t length)
         return int128_to_string(value) + " (0x" + hex + ")";
     }
     return "0x" + hex;
+}
+
+std::string hex_pgn(std::uint32_t pgn)
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string digits;
+    std::uint32_t v = pgn;
+    do
+    {
+        digits.push_back(kHex[v & 0xFu]);
+        v >>= 4u;
+    } while (v != 0u);
+    while (digits.size() < 4u)
+    {
+        digits.push_back('0');
+    }
+    std::reverse(digits.begin(), digits.end());
+    return "0x" + digits;
 }
 
 BigUint::BigUint(std::uint64_t v)

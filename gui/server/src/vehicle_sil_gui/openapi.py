@@ -154,7 +154,7 @@ QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "rtr": "Filter by RTR flag (`true` or `false`).",
     "fd": "Filter by CAN FD flag (`true` or `false`).",
     "pgn": "J1939 PGN filter in decimal or `0x` hex (repeatable).",
-    "pgn_prefix": "J1939 original PGN hex prefix filter matching numeric exact, 4/5-digit padded prefix, or unpadded hex prefix.",
+    "pgn_prefix": "J1939 original PGN hex prefix filter matching numeric exact, canonical zero-padded hex prefix (4 digits for 0x0000..0xFFFF, 5 digits for 0x10000..0x3FFFF), or unpadded minimal hex prefix.",
     "sa": "J1939 source address filter in decimal or `0x` hex (repeatable).",
     "da": "J1939 destination address filter in decimal or `0x` hex (repeatable).",
     "da_kind": "J1939 destination kind: `specific`, `global`, or `none`.",
