@@ -175,7 +175,9 @@ void scenario_same(const Options& o)
     // With the time commands: paused in the middle and stepped on, the result is the same. (Slow
     // enough that the pause comes long before the end: 260 ms take 2.6 s.)
     {
-        Live live(o, dir, {"serve", "--once", "--stdin-commands", "--scenario", "s.yaml", "--speed", "0.1", "sim.yaml"});
+        const double scale = static_cast<double>(scaled_timeout(1000ms).count()) / 1000.0;
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "--scenario", "s.yaml", "--speed",
+                           std::to_string(0.1 / scale), "sim.yaml"});
         live.wait_for({"\"event\":\"scenario_step\"", "\"line\":6,", "\"status\":\"passed\""});
         live.write("{\"command\":\"pause\"}\n");
         live.wait_paused();

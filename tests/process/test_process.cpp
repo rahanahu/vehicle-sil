@@ -80,7 +80,7 @@ public:
     bool wait_for(const std::string& line)
     {
         std::unique_lock lock(mutex_);
-        return changed_.wait_for(lock, 60s, [&] { return std::find(lines_.begin(), lines_.end(), line) != lines_.end(); });
+        return changed_.wait_for(lock, scaled_timeout(60s), [&] { return std::find(lines_.begin(), lines_.end(), line) != lines_.end(); });
     }
 
 private:
@@ -237,7 +237,7 @@ TEST_CASE(process_reports_its_exit_code_and_the_signal_that_ended_it)
 {
     Lines lines;
     Process exited(kHelper, {"--exit", "3"}, lines.options());
-    CHECK(exited.wait_for(60s) == (ExitStatus{3, std::nullopt}));
+    CHECK(exited.wait_for(scaled_timeout(60s)) == (ExitStatus{3, std::nullopt}));
 #ifndef _WIN32
     Process aborted(kHelper, {"--abort"}, lines.options());
     CHECK(aborted.wait_for(scaled_timeout(60s)) == (ExitStatus{128 + SIGABRT, SIGABRT}));
@@ -255,7 +255,7 @@ TEST_CASE(process_stop_request_reaches_the_process)
     Process p(kHelper, {"--on-stop", "9", "--out", "ready\n", "--sleep-ms", "600000"}, lines.options());
     CHECK(lines.wait_for("out: ready"));
     CHECK(p.request_stop());
-    CHECK(p.wait_for(60s) == (ExitStatus{9, std::nullopt}));
+    CHECK(p.wait_for(scaled_timeout(60s)) == (ExitStatus{9, std::nullopt}));
     CHECK(!p.request_stop()); // it has ended
 }
 
@@ -289,7 +289,7 @@ TEST_CASE(process_tells_that_processes_it_started_outlive_it)
     Process p(kHelper, {"--spawn-sleeper", pidFile, "--exit", "0"}, lines.options());
     const long grandchild = vehicle_sil::test::read_pid(pidFile, 60s);
     CHECK(grandchild > 0);
-    CHECK(p.wait_for(60s) == (ExitStatus{0, std::nullopt}));
+    CHECK(p.wait_for(scaled_timeout(60s)) == (ExitStatus{0, std::nullopt}));
     CHECK(p.others_running());
     p.kill_tree();
     const bool gone = vehicle_sil::test::wait_gone(grandchild, 60s);

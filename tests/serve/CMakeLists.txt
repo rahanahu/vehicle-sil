@@ -48,11 +48,12 @@ set(_serve_common_env
 )
 
 # Pure unit tests for tests/serve helpers (digest and stream validator).
+_vehicle_sil_scaled_ctest_timeout(_serve_tools_timeout 60)
 add_test(NAME serve.tools
          COMMAND "${_serve_python}" -m unittest -v test_serve_tools
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(serve.tools PROPERTIES
-  LABELS "unit;serve;python" TIMEOUT 60)
+  LABELS "unit;serve;python" TIMEOUT ${_serve_tools_timeout})
 
 _vehicle_sil_scaled_ctest_timeout(_serve_long_timeout 600)
 

@@ -72,6 +72,8 @@
 <vsil-run-controls
   client={front}
   {intent}
+  startPaused={true}
+  record-can
   label-start="Run"
   labelStop="Halt"
   labelForceStop="Kill"
@@ -122,9 +124,19 @@
   period-ms={20}
   on="ON"
   off="OFF"
+  quiet="read-only"
   onvsil-write-queued={onWriteQueued}
   onvsil-write-result={onWriteResult}
 ></vsil-switch>
+<vsil-momentary
+  client={front}
+  variable="Engine.e.horn"
+  on={1}
+  off={0}
+  allowWhilePaused={true}
+  label="Horn"
+  quiet="paused"
+></vsil-momentary>
 <vsil-write
   client={front}
   variable="Engine.e.flag"

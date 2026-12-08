@@ -280,10 +280,10 @@ Records run_on_silkit(const std::vector<SimDuration>& steps)
         runtimes.push_back(n.runtime.get());
     }
 
-    start_together(controller, runtimes, 30s);
+    start_together(controller, runtimes, vehicle_sil::test::scaled_timeout(30s));
     for (auto& n : nodes)
     {
-        const auto state = n.runtime->wait_until_finished(60s);
+        const auto state = n.runtime->wait_until_finished(vehicle_sil::test::scaled_timeout(60s));
         if (!state || *state != orch::ParticipantState::Shutdown)
         {
             throw std::runtime_error(n.runtime->name() + " did not shut down: " + n.runtime->step_error());
@@ -628,10 +628,10 @@ TEST_CASE(network_simulator_correlates_delayed_reordered_identical_frames)
     vehicle_sil::bind_host(*receiver.runtime, *receiver.host);
 
     std::vector<ParticipantRuntime*> runtimes = {simRuntime.get(), sender.runtime.get(), receiver.runtime.get()};
-    start_together(controller, runtimes, 30s);
+    start_together(controller, runtimes, vehicle_sil::test::scaled_timeout(30s));
     for (ParticipantRuntime* rt : runtimes)
     {
-        const auto state = rt->wait_until_finished(60s);
+        const auto state = rt->wait_until_finished(vehicle_sil::test::scaled_timeout(60s));
         CHECK(state.has_value() && *state == orch::ParticipantState::Shutdown);
     }
 

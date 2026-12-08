@@ -51,6 +51,8 @@ export interface ActionSources {
   onError: ErrorSink;
   /** The next stamp (shared with the other sources of problems). */
   stamp(): number;
+  /** Optional observer called when a non-text `check()` resolves. */
+  onCheck?(result: CheckResult, file: string | null): void;
 }
 
 /** Turns what went wrong on the way to the server into an ActionError. */
@@ -286,7 +288,14 @@ export class FrontActions {
       going.callers.push(signal);
       return going.promise;
     }
-    return this.enqueue(key, [signal], () => this.src.low.check(request));
+    return this.enqueue(key, [signal], () =>
+      this.src.low.check(request).then((result) => {
+        if (options.text === undefined) {
+          this.src.onCheck?.(result, options.file ?? this.src.initialFile());
+        }
+        return result;
+      }),
+    );
   }
 
   /** Reads a configuration file as it is saved. Its failure is the caller's: it is not kept for `status.problem`. */

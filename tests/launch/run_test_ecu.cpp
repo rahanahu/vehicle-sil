@@ -281,7 +281,7 @@ public:
                     if (!heard_)
                     {
                         heard_ = true;
-                        std::ofstream(name_ + ".heard") << "heard\n";
+                        vehicle_sil::test::write_text_atomic(name_ + ".heard", "heard\n");
                     }
                 });
             }
@@ -315,12 +315,12 @@ public:
             gain_at_0_ = gain_;
             if (pid_)
             {
-                std::ofstream(name_ + ".pid") <<
 #ifdef _WIN32
-                    GetCurrentProcessId();
+                const std::string pid_text = std::to_string(GetCurrentProcessId());
 #else
-                    ::getpid();
+                const std::string pid_text = std::to_string(::getpid());
 #endif
+                vehicle_sil::test::write_text_atomic(name_ + ".pid", pid_text);
             }
             if (!grandchild_.empty())
             {
@@ -407,12 +407,12 @@ public:
         {
             return; // also --describe constructs and destroys it
         }
-        std::ofstream(name_ + ".hanging") <<
 #ifdef _WIN32
-            GetCurrentProcessId();
+        const std::string pid_text = std::to_string(GetCurrentProcessId());
 #else
-            ::getpid();
+        const std::string pid_text = std::to_string(::getpid());
 #endif
+        vehicle_sil::test::write_text_atomic(name_ + ".hanging", pid_text);
         while (true)
         {
             std::this_thread::sleep_for(1s);
@@ -491,8 +491,8 @@ int main(int argc, char** argv)
         options.registry_uri = argv[3];
         options.lifecycle_mode = vehicle_sil::LifecycleMode::Autonomous;
         vehicle_sil::ParticipantRuntime runtime(options);
-        runtime.start(std::chrono::seconds(30));
-        std::ofstream(std::string(argv[2]) + ".running") << "running\n";
+        runtime.start(vehicle_sil::test::scaled_timeout(std::chrono::seconds(30)));
+        vehicle_sil::test::write_text_atomic(std::string(argv[2]) + ".running", "running\n");
         std::this_thread::sleep_for(std::chrono::minutes(5));
         return 0;
     }
@@ -529,7 +529,7 @@ int main(int argc, char** argv)
                             name.c_str());
                 return 0;
             }
-            std::ofstream(name + ".started") << "started\n";
+            vehicle_sil::test::write_text_atomic(name + ".started", "started\n");
             std::fprintf(stderr, "error: unknown argument \"--map-network\"\n");
             return 4;
         }

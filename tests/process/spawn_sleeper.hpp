@@ -34,6 +34,31 @@ extern char** environ;
 
 namespace vehicle_sil::test {
 
+/// Writes `content` to `path` atomically (temp file + flush + close + rename) so a parent
+/// polling for the file never observes an empty or partially written file.
+inline void write_text_atomic(const std::string& path, const std::string& content)
+{
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    const std::string tmp = path + ".tmp." + std::to_string(pid);
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        std::rename(tmp.c_str(), path.c_str());
+    }
+#else
+    std::rename(tmp.c_str(), path.c_str());
+#endif
+}
+
 /// The path of the running executable.
 inline std::string own_executable()
 {

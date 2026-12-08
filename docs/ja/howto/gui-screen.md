@@ -60,7 +60,7 @@ vehicle-sil-gui --web my-screen simulation.live.yaml   # ブラウザを開く�
 | `README.md` | テンプレートの説明です（配信されません）。 |
 | `README.ja.md` | 同じ説明の日本語版です（配信されません）。 |
 
-`index.html` は、部品とライブラリを `my-screen/` からではなく GUI サーバーから読みます。`/vsil/vehicle-sil-gui-elements.mjs`（部品）、`/vsil/vehicle-sil-gui-client.mjs`（部品と `main.js` が import するライブラリ）、`/timeline/vehicle-sil-timeline.js` です。どれかが 404 になるときは、[gui.md](../gui.md#vsil-で配るファイル) の「`vsil/` で配るファイル」を見てください。
+`index.html` は、ベースライン CSS、部品、ライブラリを `my-screen/` からではなく GUI サーバーから読みます。`/vsil/vehicle-sil-elements.css`（`[hidden]`、`.tabnum`、注意とエラー表示の区別、`forced-colors` を整える任意のゼロビルド CSS）、`/vsil/vehicle-sil-gui-elements.mjs`（部品）、`/vsil/vehicle-sil-gui-client.mjs`（部品と `main.js` が import するライブラリ）、`/timeline/vehicle-sil-timeline.js` です。どれかが 404 になるときは、[gui.md](../gui.md#vsil-で配るファイル) の「`vsil/` で配るファイル」を見てください。
 
 ### 確認
 
@@ -146,6 +146,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
   <head>
     <meta charset="utf-8" />
     <title>エンジンの回転数</title>
+    <link rel="stylesheet" href="/vsil/vehicle-sil-elements.css" />
     <script type="module" src="/vsil/vehicle-sil-gui-elements.mjs"></script>
   </head>
   <body>
@@ -172,11 +173,11 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | `on`、`off` | bool の変数で、true と false に出す文字です（`on="LOST" off="ok"` なら `LOST` か `ok` と出ます）。指定しないと `on` と `off` と出ます。 |
 | `no-unit` | 単位を出しません（`1200 rpm` でなく `1200`）。 |
 
-部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。`<vsil-slider>`・`<vsil-value>`・`<vsil-write>` のほかに、型付きの入力部品（`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`）、バス別方向別遮断操作部品（`<vsil-bus-gates>`）、時間の操作、構成/シナリオ選択部品（`<vsil-variant-select>`・`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>`）も用意されています。独自の画面から `variant` や型付きの `params` を渡すときは、`pageIntent.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。
+部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。`<vsil-slider>`・`<vsil-value>`・`<vsil-write>` のほかに、型付きの入力部品（`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-momentary>`）、バス別方向別遮断操作部品（`<vsil-bus-gates>`）、時間の操作、構成/シナリオ選択部品（`<vsil-variant-select>`・`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>`）も用意されています。独自の画面から `variant` や型付きの `params` を渡すときは、`pageIntent.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。Vite などのバンドラー環境では同じベースライン CSS を `@vehicle-sil/gui-client/elements.css` から import でき、`@vehicle-sil/gui-client/vite` の `vehicleSilViteProxy()` で `/api`・`/ws`・`/vsil`・`/timeline`・`/panels`・`/can-exports` をまとめて `vehicle-sil-gui` へプロキシできます。
 
 `<vsil-run-controls>` は、ページが速さを選んだときだけ速さを送ります。選ばないと、GUI サーバーが実時間で始めます。GUI から始める実行は既定で実時間、コマンドラインと Python から始める実行は既定で最速です。もっと速く始めるには、自分のスクリプトから `pageIntent.update({ speed: 'max' })` を呼ぶか（`pageIntent` は `/vsil/vehicle-sil-gui-elements.mjs` が export しています）、部品の `intent` プロパティに `speed` を入れます。`<vsil-time-controls>` は、「Start」の前は次の実行の速さ（ページの選択、なければサーバーの既定）を表示して変えられます。始まった後は、その実行の速さを変えます。
 
-このページにはスクリプトがないので、`main.js` はもう使いません。`main.js` と `style.css` は消してかまいません（テンプレートにあるのは、「自分のスクリプト」と部品の見た目の付け方の見本としてです。その README を見てください）。部品には自分の見た目がありません。`data-*` 属性が付いた部品の見た目の付け方は、テンプレートの `style.css` にあります。
+このページにはスクリプトがないので、`main.js` はもう使いません。`main.js` と `style.css` は消してかまいません（テンプレートにあるのは、「自分のスクリプト」と独自テーマの上書き見本としてです。その README を見てください）。`/vsil/vehicle-sil-elements.css` を読み込むと `[hidden]`・`.tabnum`・間隔・`.vsil-caution` とエラー表示の区別・`forced-colors` の既定スタイルが入り、テンプレートの `style.css` のように `data-*` 属性で上書き・差し替えできます。
 
 このページの細かい点です。
 

@@ -314,11 +314,11 @@ TEST_CASE(scenario_completion_notification_survives_both_wait_orders)
     auto waiting = std::async(std::launch::async, [&] {
         return scenario.wait_for_completion(generation, 5s, [&] { entering.set_value(); });
     });
-    CHECK(entering.get_future().wait_for(1s) == std::future_status::ready);
+    CHECK(entering.get_future().wait_for(vehicle_sil::test::scaled_timeout(1s)) == std::future_status::ready);
     CHECK(waiting.wait_for(20ms) == std::future_status::timeout);
     // No engine was prepared: this is the completion path when a scenario could not begin.
     scenario.start(controller, outcome);
-    CHECK(waiting.wait_for(1s) == std::future_status::ready);
+    CHECK(waiting.wait_for(vehicle_sil::test::scaled_timeout(1s)) == std::future_status::ready);
     CHECK(waiting.get());
     CHECK(scenario.over());
     CHECK_EQ(generation, std::uint64_t{1});
@@ -328,7 +328,7 @@ TEST_CASE(scenario_completion_notification_survives_both_wait_orders)
     auto next = std::async(std::launch::async, [&] { return scenario.wait_for_completion(generation, 5s); });
     CHECK(next.wait_for(20ms) == std::future_status::timeout); // an observed notification does not spin
     scenario.start(controller, outcome);
-    CHECK(next.wait_for(1s) == std::future_status::ready);
+    CHECK(next.wait_for(vehicle_sil::test::scaled_timeout(1s)) == std::future_status::ready);
     CHECK(next.get());
     CHECK_EQ(generation, std::uint64_t{2});
 }
@@ -1046,7 +1046,7 @@ TEST_CASE(a_close_that_does_not_end_is_left_at_the_limit_and_may_end_later)
     std::unique_lock lock(latch->mutex);
     latch->open = true;
     latch->changed.notify_all();
-    CHECK(latch->changed.wait_for(lock, 30s, [&latch] { return latch->ended; }));
+    CHECK(latch->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(30s), [&latch] { return latch->ended; }));
 }
 
 TEST_CASE(a_close_that_does_not_end_is_left_before_the_limit_when_interrupted)
@@ -1207,7 +1207,7 @@ TEST_CASE(a_connection_whose_close_was_left_keeps_itself_and_the_hub_until_the_c
     std::unique_lock lock(going->mutex);
     going->open = true;
     going->changed.notify_all();
-    CHECK(going->changed.wait_for(lock, 30s, [&going] { return going->order.size() == 4; }));
+    CHECK(going->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(30s), [&going] { return going->order.size() == 4; }));
     CHECK(going->order == (std::vector<std::string>{"transport", "controller", "registry", "hub"}));
     CHECK(going->hub_was_there);
     CHECK(hub.expired());
@@ -1278,7 +1278,7 @@ TEST_CASE(close_connection_within_bounds_stalled_before_close_without_race_or_fa
     shared->cv.notify_all();
     // Wait for the detached closing thread to complete cleanly before returning (TSan verifies zero races).
     std::unique_lock lock(going->mutex);
-    CHECK(going->changed.wait_for(lock, 30s, [&going] { return going->order.size() == 3; }));
+    CHECK(going->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(30s), [&going] { return going->order.size() == 3; }));
     CHECK(going->order == (std::vector<std::string>{"transport", "controller", "registry"}));
 }
 

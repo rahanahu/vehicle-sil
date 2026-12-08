@@ -207,12 +207,13 @@ std::string json_string(const std::string& text)
 /// Runs vehicle_sil_launch with `args`.
 Captured launch(const Options& o, const std::vector<std::string>& args)
 {
-    return vehicle_sil::process::run_captured(o.launch, args, vehicle_sil::process::CaptureOptions{120s});
+    return vehicle_sil::process::run_captured(o.launch, args, vehicle_sil::process::CaptureOptions{scaled_timeout(120s)});
 }
 
 void expect_code(const Captured& run, int code, const std::string& what)
 {
-    require(run.exit_code.has_value(), what + ": vehicle_sil_launch did not end");
+    require(run.exit_code.has_value(), what + ": vehicle_sil_launch did not end\n--- stdout ---\n" +
+                                           run.standard_output + "--- stderr ---\n" + run.standard_error);
     require(*run.exit_code == code, what + ": exit code " + std::to_string(*run.exit_code) + ", not " +
                                         std::to_string(code) + "\n--- stdout ---\n" + run.standard_output +
                                         "--- stderr ---\n" + run.standard_error);

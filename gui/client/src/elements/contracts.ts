@@ -17,6 +17,7 @@ import type {
   VsilVariantSelectElement,
 } from './scenario-parts';
 import type {
+  VsilMomentaryElement,
   VsilNumberElement,
   VsilSelectElement,
   VsilSliderElement,
@@ -79,7 +80,7 @@ export interface VsilWriteEventMap {
   'vsil-write-result': CustomEvent<WriteOutcome>;
 }
 
-/** Contracts of all 17 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements`. */
+/** Contracts of all 18 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements`. */
 export interface VsilElementContracts {
   'vsil-status': ElementContract<VsilStatusElement, Record<never, never>, VsilPartProps>;
   'vsil-run-controls': ElementContract<
@@ -89,6 +90,9 @@ export interface VsilElementContracts {
       'label-stop'?: string;
       'label-force-stop'?: string;
       file?: string;
+      'start-paused'?: BooleanAttr;
+      'record-can'?: BooleanAttr;
+      'record-events'?: BooleanAttr;
     },
     VsilPartProps & {
       intent?: Intent | null;
@@ -96,6 +100,9 @@ export interface VsilElementContracts {
       labelStop?: string | null;
       labelForceStop?: string | null;
       file?: string | null;
+      startPaused?: boolean;
+      recordCan?: boolean;
+      recordEvents?: boolean;
     }
   >;
   'vsil-time-controls': ElementContract<
@@ -125,6 +132,7 @@ export interface VsilElementContracts {
       on?: string;
       off?: string;
       'no-unit'?: BooleanAttr;
+      quiet?: string;
     },
     VsilPartProps & {
       variable?: string | null;
@@ -132,6 +140,7 @@ export interface VsilElementContracts {
       on?: string | null;
       off?: string | null;
       noUnit?: boolean;
+      quiet?: string | null;
     }
   >;
   'vsil-slider': ElementContract<
@@ -142,6 +151,7 @@ export interface VsilElementContracts {
       step?: string | number;
       min?: string | number;
       max?: string | number;
+      quiet?: string;
     },
     VsilPartProps & {
       variable?: string | null;
@@ -149,6 +159,7 @@ export interface VsilElementContracts {
       step?: number | string | null;
       min?: number | string | null;
       max?: number | string | null;
+      quiet?: string | null;
     },
     VsilWriteEventMap
   >;
@@ -161,6 +172,7 @@ export interface VsilElementContracts {
       min?: string | number;
       max?: string | number;
       label?: string;
+      quiet?: string;
     },
     VsilPartProps & {
       variable?: string | null;
@@ -169,6 +181,7 @@ export interface VsilElementContracts {
       min?: number | string | null;
       max?: number | string | null;
       label?: string | null;
+      quiet?: string | null;
     },
     VsilWriteEventMap
   >;
@@ -177,10 +190,12 @@ export interface VsilElementContracts {
     {
       variable?: string;
       'period-ms'?: string | number;
+      quiet?: string;
     },
     VsilPartProps & {
       variable?: string | null;
       periodMs?: number | string | null;
+      quiet?: string | null;
     },
     VsilWriteEventMap
   >;
@@ -191,14 +206,37 @@ export interface VsilElementContracts {
       'period-ms'?: string | number;
       on?: string;
       off?: string;
+      quiet?: string;
     },
     VsilPartProps & {
       variable?: string | null;
       periodMs?: number | string | null;
       on?: string | null;
       off?: string | null;
+      quiet?: string | null;
     },
     VsilWriteEventMap
+  >;
+  'vsil-momentary': ElementContract<
+    VsilMomentaryElement,
+    {
+      variable?: string;
+      'period-ms'?: string | number;
+      on?: string | number | boolean;
+      off?: string | number | boolean;
+      'allow-while-paused'?: BooleanAttr;
+      label?: string;
+      quiet?: string;
+    },
+    VsilPartProps & {
+      variable?: string | null;
+      periodMs?: number | string | null;
+      on?: string | number | boolean | null;
+      off?: string | number | boolean | null;
+      allowWhilePaused?: boolean;
+      label?: string | null;
+      quiet?: string | null;
+    }
   >;
   'vsil-write': ElementContract<
     VsilWriteElement,

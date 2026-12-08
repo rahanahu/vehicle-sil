@@ -1,0 +1,247 @@
+/* Baseline stylesheet for <vsil-*> custom elements.
+ * Served by vehicle-sil-gui at /vsil/vehicle-sil-elements.css and exported as @vehicle-sil/gui-client/elements.css.
+ * Designed for light/dark themes and Windows Forced Colors (High Contrast) mode without overriding consumer layouts.
+ */
+
+[hidden] {
+  display: none !important;
+}
+
+:host([hidden]) {
+  display: none !important;
+}
+
+.tabnum,
+vsil-status .vsil-time,
+vsil-value output,
+vsil-slider output {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Shared part layout */
+vsil-status > .vsil,
+vsil-run-controls > .vsil,
+vsil-time-controls > .vsil,
+vsil-value > .vsil,
+vsil-slider > .vsil,
+vsil-number > .vsil,
+vsil-select > .vsil,
+vsil-switch > .vsil,
+vsil-write > .vsil,
+vsil-momentary > .vsil,
+vsil-connect > .vsil,
+vsil-outside > .vsil,
+vsil-bus-gates > .vsil,
+vsil-scenario-select > .vsil,
+vsil-variant-select > .vsil,
+vsil-case-select > .vsil,
+vsil-scenario-result > .vsil {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.55rem;
+}
+
+vsil-outside > .vsil,
+vsil-bus-gates > .vsil,
+vsil-scenario-result > .vsil {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+/* Interactive controls */
+.vsil button,
+.vsil input,
+.vsil select {
+  font: inherit;
+}
+
+.vsil button {
+  padding: 0.25rem 0.65rem;
+  border: 1px solid light-dark(#8b949e, #57606a);
+  border-radius: 0.35rem;
+  background: light-dark(#f6f8fa, #21262d);
+  color: inherit;
+  cursor: pointer;
+}
+
+.vsil button:hover:not([aria-disabled='true']):not(:disabled) {
+  background: light-dark(#eaeef2, #30363d);
+}
+
+.vsil button:focus-visible,
+.vsil input:focus-visible,
+.vsil select:focus-visible {
+  outline: 2px solid light-dark(#0969da, #58a6ff);
+  outline-offset: 2px;
+}
+
+.vsil [aria-disabled='true'],
+.vsil :disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.vsil [data-stale='true'],
+[data-stale='true'] > .vsil {
+  opacity: 0.6;
+}
+
+/* Momentary pressed feedback */
+vsil-momentary[data-pressed='true'] button,
+.vsil button[data-pressed='true'],
+.vsil button.active {
+  background: light-dark(#0969da, #1f6feb);
+  border-color: light-dark(#0550ae, #58a6ff);
+  color: #ffffff;
+}
+
+/* Switch and bool lamp states */
+vsil-switch button[role='switch'][aria-checked='true'] {
+  background: light-dark(#1a7f37, #238636);
+  border-color: light-dark(#116329, #3fb950);
+  color: #ffffff;
+}
+
+/* Run control declarative options */
+.vsil-run-options {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+  font-size: 0.9em;
+}
+
+.vsil-run-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+/* Caution styling (enabled with warning, visually distinct from blocking errors) */
+.vsil [data-caution] {
+  border-color: light-dark(#9a6700, #d29922);
+}
+
+.vsil-caution:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid light-dark(#9a6700, #d29922);
+  border-radius: 0.3rem;
+  background: light-dark(#fff8c5, #3d2e00);
+  color: light-dark(#6c4500, #f0c05a);
+  font-size: 0.85em;
+}
+
+/* Blocking disabled reasons, inline notes, and problems/errors */
+.vsil-why:not([hidden]),
+.vsil-note:not([hidden]) {
+  font-size: 0.85em;
+  color: light-dark(#57606a, #b1bac4);
+}
+
+vsil-status[data-problem] .vsil-problem,
+.vsil [role='alert']:not(:empty),
+[data-error] > .vsil > [role='alert'] {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid light-dark(#cf222e, #f85149);
+  border-radius: 0.3rem;
+  background: light-dark(#ffebe9, #490202);
+  color: light-dark(#a40e26, #ffaba8);
+  font-size: 0.9em;
+}
+
+[data-problem]:not(vsil-status),
+[data-error] {
+  border-color: light-dark(#cf222e, #f85149);
+}
+
+/* Write lifecycle status */
+[data-write-status='sending'],
+[data-write-status='queued'] {
+  opacity: 0.78;
+}
+
+[data-write-status='applied'] {
+  outline: 1px solid light-dark(#1a7f37, #3fb950);
+  outline-offset: 2px;
+}
+
+[data-write-status='failed'] {
+  outline: 1px solid light-dark(#cf222e, #f85149);
+  outline-offset: 2px;
+}
+
+/* Outside / bridge and bus-gate lists */
+vsil-outside ul,
+vsil-bus-gates .vsil-bus-list {
+  margin: 0;
+  padding-left: 1.2rem;
+}
+
+vsil-outside li[data-role='bridge'] .vsil-role {
+  display: inline-block;
+  padding: 0 0.35rem;
+  border: 1px solid light-dark(#8b949e, #57606a);
+  border-radius: 0.25rem;
+  font-size: 0.85em;
+}
+
+/* Forced Colors Mode (Windows High Contrast): replace background tints with system borders and keywords */
+@media (forced-colors: active) {
+  .vsil button {
+    border: 1px solid ButtonText;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+
+  .vsil [aria-disabled='true'],
+  .vsil :disabled {
+    opacity: 1;
+    border-color: GrayText;
+    color: GrayText;
+  }
+
+  .vsil button:focus-visible,
+  .vsil input:focus-visible,
+  .vsil select:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  vsil-momentary[data-pressed='true'] button,
+  .vsil button[data-pressed='true'],
+  .vsil button.active,
+  vsil-switch button[role='switch'][aria-checked='true'] {
+    background: Highlight;
+    border-color: Highlight;
+    color: HighlightText;
+    forced-color-adjust: auto;
+  }
+
+  .vsil [data-caution],
+  .vsil-caution:not([hidden]) {
+    border: 2px dashed CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  vsil-status[data-problem] .vsil-problem,
+  .vsil [role='alert']:not(:empty),
+  [data-error] > .vsil > [role='alert'] {
+    border: 2px solid Highlight;
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  [data-write-status='applied'],
+  [data-write-status='failed'] {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

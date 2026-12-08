@@ -1,0 +1,1123 @@
+import { ActionError } from './front-types';
+import {
+  alreadyRunning,
+  commandEvent,
+  defaultRuntime,
+  notRunning,
+  ok,
+  pausedState,
+  serverAllowed,
+  startOk,
+  stateEvent,
+  summary,
+  useFrontHarness,
+} from './testing/front-harness';
+import type { CheckResult } from './protocol';
+
+function readyVariablesMsg(
+  runId: string,
+  variables: {
+    name: string;
+    type?: 'real' | 'integer' | 'bool' | 'enum';
+    role: 'input' | 'output' | 'parameter';
+    writable?: boolean;
+  }[],
+) {
+  return {
+    type: 'variables' as const,
+    run_id: runId,
+    variables: {
+      state: 'ready' as const,
+      reason: null,
+      peers: [
+        {
+          name: 'Engine',
+          connected: true,
+          variables: variables.map((v) => ({
+            name: v.name,
+            type: v.type ?? 'real',
+            role: v.role,
+            writable: v.writable ?? v.role !== 'output',
+            builtin: false,
+            unit: '',
+            min: null,
+            max: null,
+            step: null,
+            description: '',
+            enum: null,
+            availability: 'active' as const,
+          })),
+        },
+      ],
+      operations: [],
+      operations_from_seq: 1,
+      peers_omitted: 0,
+      variables_omitted: 0,
+    },
+  };
+}
+
+describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, sweep, bridge outside', () => {
+  const { event, open, running } = useFrontHarness();
+
+  describe('waitCanMonitorReady and saveScenario', () => {
+    it('delegates saveScenario to POST api/scenario and leaves status.problem clean on failure', async () => {
+      const rig = await open();
+      const pending = rig.front.saveScenario({
+        file: 'scenarios/brake.yaml',
+        text: 'vehicle_sil_scenario: 2\nname: Brake\nsteps: []\n',
+        overwrite: true,
+      });
+      const req = rig.http.expectOne('api/scenario');
+      expect(req.request.method).toBe('POST');
+      expect(req.request.body).toEqual({
+        file: 'scenarios/brake.yaml',
+        text: 'vehicle_sil_scenario: 2\nname: Brake\nsteps: []\n',
+        overwrite: true,
+      });
+      req.flush({ file: 'scenarios/brake.yaml', stamp: 'a'.repeat(64) });
+      await expect(pending).resolves.toEqual({
+        file: 'scenarios/brake.yaml',
+        stamp: 'a'.repeat(64),
+      });
+
+      const failing = rig.front.saveScenario({
+        file: 'scenarios/brake.yaml',
+        text: 'bad',
+      });
+      rig.http
+        .expectOne('api/scenario')
+        .flush(
+          { error: { code: 'already-exists', message: 'exists', detail: null } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await expect(failing).rejects.toMatchObject({ code: 'already-exists', outcome: 'refused' });
+      expect(rig.front.status.get().problem).toBeNull();
+    });
+
+    it('delegates waitCanMonitorReady to GuiClient.waitCanMonitorReady and resolves on recording', async () => {
+      const rig = await open();
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+      const wait = rig.front.waitCanMonitorReady({ timeoutMs: 2000 });
+      await rig.deliver({
+        type: 'can_status',
+        stream_seq: 10,
+        run_id: 'mon-1',
+        monitor: {
+          id: 'mon-1',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: 'Monitor',
+          state: 'recording',
+          error: null,
+        },
+        can: {
+          state: 'recording',
+          reason: null,
+          networks: ['CAN1'],
+          total_frames: 0,
+          kept_frames: 0,
+          oldest_seq: null,
+          latest_seq: 0,
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        },
+      });
+      const res = await wait;
+      expect(res.monitor?.state).toBe('recording');
+      expect(res.monitor?.id).toBe('mon-1');
+    });
+  });
+
+  describe('Step-0 parameter staging', () => {
+    const syncIdle = async (rig: Awaited<ReturnType<typeof open>>) => {
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+    };
+
+    it('stages from Record and VariableWrite[], notifies stagedParameters, and validates against loaded metadata', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const seenSizes: number[] = [];
+      const unsub = rig.front.stagedParameters.subscribe((map) => seenSizes.push(map.size));
+
+      rig.front.stageParameters({ 'Engine.k_p': 1.5 });
+      rig.front.stageParameters([
+        { peer: 'Engine', name: 'k_i', value: 0.25 },
+        { variable: 'Engine.mode', value: 'eco' },
+      ]);
+      expect(rig.front.stagedParameters.get().get('Engine.k_p')).toBe(1.5);
+      expect(rig.front.stagedParameters.get().get('Engine.k_i')).toBe(0.25);
+      expect(rig.front.stagedParameters.get().get('Engine.mode')).toBe('eco');
+      expect(seenSizes).toEqual([1, 3]);
+
+      // Reject non-parameter once runtime metadata is loaded
+      await rig.deliver(
+        { type: 'session', session: summary({}, 1) },
+        readyVariablesMsg('1', [
+          { name: 'k_p', role: 'parameter' },
+          { name: 'throttle', role: 'input' },
+          { name: 'speed', role: 'output' },
+        ]),
+      );
+      expect(rig.front.low.session.notices.get()).toEqual([]);
+      expect(rig.front.low.variables.state.get().status).toBe('ready');
+      expect(() => rig.front.stageParameters({ 'Engine.throttle': 50 })).toThrowError(ActionError);
+      expect(() => rig.front.stageParameters({ 'Engine.throttle': 50 })).toThrow(
+        /not-parameter|role 'input'/,
+      );
+      expect(() => rig.front.stageParameters({ 'Engine.speed': 100 })).toThrow(/role 'output'/);
+      // Rejected staging leaves existing map untouched
+      expect(rig.front.stagedParameters.get().size).toBe(3);
+
+      rig.front.clearStagedParameters(['Engine.mode']);
+      expect(rig.front.stagedParameters.get().size).toBe(2);
+      rig.front.clearStagedParameters();
+      expect(rig.front.stagedParameters.get().size).toBe(0);
+      unsub();
+    });
+
+    it('starts paused, writes staged parameters at t=0, auto-resumes, and awaits applied()', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.k_p': 2.5 });
+
+      const startPromise = rig.front.run.start({ speed: 'max' }, { file: 'sim.yaml' });
+      const runReq = rig.http.expectOne('api/run');
+      expect(runReq.request.body).toMatchObject({
+        file: 'sim.yaml',
+        speed: 'max',
+        start_paused: true,
+      });
+      runReq.flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      // Deliver holding at t=0 + variables ready
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+            },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+
+      const writeReq = rig.http.expectOne('api/write');
+      expect(writeReq.request.body).toMatchObject({
+        writes: { Engine: { k_p: 2.5 } },
+      });
+      writeReq.flush({ run_id: '1', operation: 1 });
+      await rig.turn();
+
+      // Auto-resume is sent after write is queued
+      const resumeReq = rig.http.expectOne('api/time');
+      expect(resumeReq.request.body).toMatchObject({ command: 'resume', run_id: '1' });
+      const resumeId = (resumeReq.request.body as { id: number }).id;
+      resumeReq.flush({ accepted: true });
+      await rig.deliver(event(commandEvent(2, 'resume', resumeId), 1), {
+        type: 'operation',
+        run_id: '1',
+        seq: 1,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 0,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+
+      await startPromise;
+      expect(rig.front.status.get().problem).toBeNull();
+    });
+
+    it('keeps paused without calling resume() when caller explicitly passed start_paused: true', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.k_p': 3.0 });
+
+      const startPromise = rig.front.run.start({ start_paused: true }, { file: 'sim.yaml' });
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+            },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await startPromise;
+      rig.http.expectNone('api/time');
+      expect(rig.front.status.get().run).toBe('paused');
+    });
+
+    it('refuses non-parameter at t=0 without calling resume(), stops paused run, and surfaces status.problem (P4)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      // Staged before metadata was known
+      rig.front.stageParameters({ 'Engine.throttle': 40 });
+
+      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(
+        event(
+          stateEvent(1, {
+            phase: 'waiting',
+            paused: true,
+            holding: true,
+            paused_at_ms: 0,
+          }),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'throttle', role: 'input' }]),
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+
+      await expect(startPromise).resolves.toMatchObject({
+        code: 'not-parameter',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/write');
+      rig.http.expectNone('api/time');
+      expect(rig.front.status.get().problem?.code).toBe('not-parameter');
+    });
+
+    it('stops the running run if applied() fails after resume (P1)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.k_p': 999 });
+
+      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await rig.turn();
+
+      const resumeReq = rig.http.expectOne('api/time');
+      const resumeId = (resumeReq.request.body as { id: number }).id;
+      resumeReq.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'resume', resumeId), 1),
+        event(stateEvent(3, { phase: 'running', paused: false, holding: false }), 1),
+        {
+          type: 'operation',
+          run_id: '1',
+          seq: 1,
+          state: 'failed',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'failed',
+              applied_at_ms: null,
+              late: false,
+              reason: 'out-of-range',
+              applied_writes: 0,
+              failed_write: 0,
+            },
+          },
+        },
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+
+      await expect(startPromise).resolves.toMatchObject({
+        code: 'failed',
+      });
+      expect(rig.front.status.get().problem?.code).toBe('failed');
+    });
+
+    it('stops the run if it advances past t=0 before staged parameters can be applied (P2)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.k_p': 2.0 });
+
+      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 1));
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+
+      await expect(startPromise).resolves.toMatchObject({
+        code: 'parameter',
+        outcome: 'refused',
+      });
+      expect(rig.front.status.get().problem?.code).toBe('parameter');
+    });
+
+    it('issues best-effort stop when signal aborts while waiting for t=0 (P3)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.k_p': 2.0 });
+
+      const ac = new AbortController();
+      const startPromise = rig.front.run
+        .start({}, { file: 'sim.yaml', signal: ac.signal })
+        .catch((e: unknown) => e);
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(
+        event(stateEvent(1, { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 }), 1),
+      );
+      await rig.turn();
+
+      ac.abort();
+      await expect(startPromise).resolves.toMatchObject({ code: 'aborted' });
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      expect(rig.front.status.get().problem).toBeNull();
+    });
+
+    it('honors pre-aborted FrontStartOptions.signal without staged parameters before sending POST api/run (P5)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const ac = new AbortController();
+      ac.abort();
+      await expect(
+        rig.front.run.start({}, { file: 'sim.yaml', signal: ac.signal }),
+      ).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+      rig.http.expectNone('api/run');
+    });
+
+    it('does not stop a replacing active run when session-changed occurs before t=0 (EDGE-1)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.k_p': 2.0 });
+
+      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      // Another client replaces run 1 with active run 2 before run 1 reaches paused t=0.
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(2, alreadyRunning) }, 2),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 2));
+      await rig.turn();
+
+      await expect(startPromise).resolves.toMatchObject({
+        code: 'session-changed',
+        outcome: 'unknown',
+      });
+      rig.http.expectNone('api/stop-session');
+      rig.http.expectNone('api/write');
+      rig.http.expectNone('api/time');
+      expect(rig.front.status.get().run).toBe('running');
+      expect(rig.front.status.get().run_id).toBe('2');
+    });
+
+    it('preserves original unknown-variable error and status.problem when cleanup stop returns HTTP 500 (EDGE-2)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.missing': 1.0 });
+
+      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(
+        event(stateEvent(1, { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 }), 1),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush(
+        { error: { code: 'internal-error', message: 'stop failed', detail: null } },
+        { status: 500, statusText: 'Internal Server Error' },
+      );
+
+      await expect(startPromise).resolves.toMatchObject({
+        code: 'unknown-variable',
+        outcome: 'refused',
+      });
+      expect(rig.front.status.get().problem?.code).toBe('unknown-variable');
+    });
+  });
+
+  describe('front.sweep()', () => {
+    const syncIdle = async (rig: Awaited<ReturnType<typeof open>>) => {
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+    };
+
+    const endSession = (runId: number, okResult = true) => ({
+      type: 'session' as const,
+      session: summary(
+        {
+          state: 'ended',
+          timeline_url: `api/timeline/${runId}`,
+          result: {
+            vehicle_sil_run: 1,
+            result: okResult ? 'passed' : 'failed',
+            ok: okResult,
+            end: okResult ? 'completed' : 'failed',
+            message: okResult ? 'Completed.' : 'Failed.',
+            scenario: null,
+            timing: null,
+            traffic: null,
+            check: null,
+          },
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: okResult ? 0 : 1,
+            signal: null,
+            silent_s: null,
+          },
+          allowed: serverAllowed(runId * 10, startOk, notRunning),
+        },
+        runId,
+      ),
+    });
+
+    it('runs sequential cases, applies per-case parameters, collects values, and restores prior staged parameters', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.base': 99 });
+
+      const sweepPromise = rig.front.sweep(
+        [
+          {
+            name: 'low-gain',
+            intent: { speed: 'max' },
+            parameters: { 'Engine.k_p': 1.0 },
+            measure: (_front, ctx) => `measured-${ctx.name}-${ctx.runId}`,
+          },
+          {
+            name: 'high-gain',
+            intent: { speed: 'max' },
+            runUntilMs: 50,
+            collect: ['Engine.speed'],
+          },
+        ],
+        { file: 'sim.yaml' },
+      );
+
+      // Case 0: starts paused due to staged parameter, writes k_p=1, auto-resumes, ends
+      const run0 = rig.http.expectOne('api/run');
+      expect(run0.request.body).toMatchObject({ file: 'sim.yaml', start_paused: true });
+      run0.flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+            },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await rig.turn();
+      const res0 = rig.http.expectOne('api/time');
+      const res0Id = (res0.request.body as { id: number }).id;
+      res0.flush({ accepted: true });
+      await rig.deliver(event(commandEvent(2, 'resume', res0Id), 1), {
+        type: 'operation',
+        run_id: '1',
+        seq: 1,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 0,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      await rig.turn();
+      await rig.deliver(endSession(1, true));
+      await rig.turn();
+
+      // Case 1: runUntilMs=50 with collect=['Engine.speed']
+      const run1 = await vi.waitFor(() => rig.http.expectOne('api/run'));
+      expect(run1.request.body).toMatchObject({ file: 'sim.yaml', start_paused: true });
+      run1.flush({ instance: 'x', run_id: '2' });
+      await rig.turn();
+
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 2) });
+      await rig.deliver(
+        event(pausedState(1, 0), 2),
+        readyVariablesMsg('2', [{ name: 'speed', role: 'output' }]),
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 50 });
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 2),
+        {
+          type: 'values',
+          watch_id: 1,
+          run_id: '2',
+          sim_ms: 50,
+          paused: true,
+          peers: { Engine: { sample_ms: 50, values: { speed: 1234 } } },
+        },
+        event(pausedState(2, 50), 2),
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '2' });
+      await rig.deliver(endSession(2, true));
+
+      const results = await sweepPromise;
+      expect(results).toHaveLength(2);
+      expect(results[0]).toMatchObject({
+        index: 0,
+        name: 'low-gain',
+        runId: '1',
+        ok: true,
+        output: 'measured-low-gain-1',
+        timelineUrl: 'api/timeline/1',
+        error: null,
+      });
+      expect(results[1]).toMatchObject({
+        index: 1,
+        name: 'high-gain',
+        runId: '2',
+        ok: true,
+        values: { 'Engine.speed': 1234 },
+        error: null,
+      });
+      // Original staged parameters restored after sweep
+      expect(rig.front.stagedParameters.get().get('Engine.base')).toBe(99);
+      expect(rig.front.stagedParameters.get().size).toBe(1);
+    });
+
+    it('aborts cleanly via AbortSignal and restores staged parameters without leaking subscriptions', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.keep': 1 });
+
+      const ac = new AbortController();
+      const sweepPromise = rig.front.sweep(
+        [{ name: 'c0', collect: ['Engine.speed'] }, { name: 'c1' }],
+        { file: 'sim.yaml', signal: ac.signal },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 1) });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 1));
+      await rig.turn();
+
+      ac.abort();
+      await expect(sweepPromise).rejects.toMatchObject({ code: 'aborted' });
+      // Best-effort stop issued for active run
+      rig.http.expectOne('api/stop-session').flush({ instance: 'x', run_id: '1' });
+      // Restored staged parameters
+      expect(rig.front.stagedParameters.get().get('Engine.keep')).toBe(1);
+    });
+
+    it('detects Step-0 parameter write rejection during runUntilMs sweep case and stops the run (P6)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front
+        .sweep(
+          [
+            {
+              name: 'bad-param-case',
+              parameters: { 'Engine.k_p': 999 },
+              runUntilMs: 50,
+            },
+          ],
+          { file: 'sim.yaml' },
+        )
+        .catch((e: unknown) => e);
+
+      const runReq = rig.http.expectOne('api/run');
+      expect(runReq.request.body).toMatchObject({ file: 'sim.yaml', start_paused: true });
+      runReq.flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 50 });
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
+        {
+          type: 'operation',
+          run_id: '1',
+          seq: 1,
+          state: 'failed',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'failed',
+              applied_at_ms: null,
+              late: false,
+              reason: 'out-of-range',
+              applied_writes: 0,
+              failed_write: 0,
+            },
+          },
+        },
+        event(pausedState(3, 50), 1),
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+
+      await expect(sweepPromise).resolves.toMatchObject({
+        code: 'failed',
+      });
+    });
+
+    it('with continueOnError waits for stopped case 0 to end before starting case 1 after startWithStagedParameters failure', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep(
+        [{ name: 'bad-role', parameters: { 'Engine.throttle': 10 } }, { name: 'good-case' }],
+        { file: 'sim.yaml', continueOnError: true },
+      );
+
+      // Case 0: starts paused, fails not-parameter at t=0 -> startWithStagedParameters stops it -> sweep waits for run.done()
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(
+        event(stateEvent(1, { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 }), 1),
+        readyVariablesMsg('1', [{ name: 'throttle', role: 'input' }]),
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      // Case 1 must not start until case 0 has ended.
+      rig.http.expectNone('api/run');
+      await rig.deliver(endSession(1, false));
+      await rig.turn();
+
+      // Case 1 starts cleanly and completes.
+      const run1 = await vi.waitFor(() => rig.http.expectOne('api/run'));
+      run1.flush({ instance: 'x', run_id: '2' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 2) });
+      await rig.deliver(endSession(2, true));
+
+      const results = await sweepPromise;
+      expect(results).toHaveLength(2);
+      expect(results[0]).toMatchObject({ index: 0, name: 'bad-role', ok: false });
+      expect(results[0]!.error?.code).toBe('not-parameter');
+      expect(results[1]).toMatchObject({ index: 1, name: 'good-case', ok: true, error: null });
+    });
+
+    it('does not stop a replacing run when another client takes over mid-runUntil (EDGE-4)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front
+        .sweep([{ name: 'c0', runUntilMs: 50 }], { file: 'sim.yaml' })
+        .catch((e: unknown) => e);
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(event(pausedState(1, 0), 1));
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      expect(untilReq.request.body).toMatchObject({
+        command: 'run_until',
+        at_ms: 50,
+        run_id: '1',
+      });
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1));
+      await rig.turn();
+
+      // Another client replaces run 1 with active run 2 while run_until is in flight.
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(3, alreadyRunning) }, 2),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 2));
+      await rig.turn();
+
+      await expect(sweepPromise).resolves.toMatchObject({
+        code: 'not-running',
+        outcome: 'unknown',
+      });
+      rig.http.expectNone('api/stop-session');
+      expect(rig.front.status.get().run).toBe('running');
+      expect(rig.front.status.get().run_id).toBe('2');
+    });
+
+    it('with continueOnError does not stop or hang waiting for a replacing run after mid-runUntil takeover (EDGE-4)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep([{ name: 'c0', runUntilMs: 50 }], {
+        file: 'sim.yaml',
+        continueOnError: true,
+        timeoutMs: 5000,
+      });
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(event(pausedState(1, 0), 1));
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1));
+      await rig.turn();
+
+      // Another client replaces run 1 with active run 2 (which stays running and never ends).
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(3, alreadyRunning) }, 2),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 2));
+      await rig.turn();
+
+      const results = await sweepPromise;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        index: 0,
+        name: 'c0',
+        runId: '1',
+        ok: false,
+        result: null,
+      });
+      expect(results[0]!.error?.code).toBe('not-running');
+      rig.http.expectNone('api/stop-session');
+      expect(rig.front.status.get().run).toBe('running');
+      expect(rig.front.status.get().run_id).toBe('2');
+    });
+
+    it('with continueOnError does not stop or hang waiting on a replacing run after staged-start session-changed', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep(
+        [{ name: 'staged-case', parameters: { 'Engine.k_p': 1.5 } }],
+        { file: 'sim.yaml', continueOnError: true, timeoutMs: 5000 },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(2, alreadyRunning) }, 2),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 2));
+      await rig.turn();
+
+      const results = await sweepPromise;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        index: 0,
+        name: 'staged-case',
+        runId: '1',
+        ok: false,
+        result: null,
+      });
+      expect(results[0]!.error?.code).toBe('session-changed');
+      rig.http.expectNone('api/stop-session');
+      expect(rig.front.status.get().run).toBe('running');
+      expect(rig.front.status.get().run_id).toBe('2');
+    });
+  });
+
+  describe('role: bridge outside surfacing', () => {
+    it('surfaces role: bridge participants from check.raw.time_lock.because alongside external attaches', async () => {
+      const checkWithBridge = {
+        file: 'sim.yaml',
+        result: 'passed',
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        stop_at_ms: null,
+        participants: [
+          {
+            name: 'CanBridge',
+            line: 10,
+            required: true,
+            enabled: true,
+            manual: false,
+            step_ms: 10,
+            status: 'described',
+            variables: [],
+            control: null,
+            role: 'bridge',
+          },
+        ],
+        networks: [{ name: 'CAN_EXT', kind: 'can', participants: ['Engine', 'CanBridge'] }],
+        findings: [],
+        scenario: null,
+      } as unknown as CheckResult;
+      Object.defineProperty(checkWithBridge, 'raw', {
+        value: { time_lock: { locked: true, because: ['ETH_EXT', 'CanBridge'] } },
+      });
+
+      const rig = await running(
+        stateEvent(1, {
+          outside: [
+            {
+              network: 'ETH_EXT',
+              target: 'eth0',
+              participant: 'bridge.ETH_EXT',
+              link: 'up',
+              bus: null,
+              nothing_received: false,
+              condition: 'ok',
+              reasons: [],
+            },
+          ],
+        }),
+      );
+      await rig.deliver(
+        event({
+          event: 'check',
+          t_ms: 0,
+          check: {
+            vehicle_sil_check: 2,
+            file: 'sim.yaml',
+            result: 'passed',
+            errors: 0,
+            warnings: 0,
+            notes: 0,
+            stop_at_ms: null,
+            participants: [
+              {
+                name: 'CanBridge',
+                line: 10,
+                required: true,
+                enabled: true,
+                manual: false,
+                step_ms: 10,
+                status: 'described',
+                variables: [],
+                control: null,
+                role: 'bridge',
+              },
+            ],
+            networks: [{ name: 'CAN_EXT', kind: 'can', participants: ['Engine', 'CanBridge'] }],
+            time_lock: { locked: true, because: ['ETH_EXT', 'CanBridge'] },
+            findings: [],
+            scenario: null,
+          },
+        }),
+      );
+
+      const rows = rig.front.outside.get();
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({ network: 'ETH_EXT', target: 'eth0' });
+      expect(rows[1]).toMatchObject({
+        network: 'CAN_EXT',
+        participant: 'CanBridge',
+        target: 'role: bridge',
+        role: 'bridge',
+        time_locked: true,
+      });
+    });
+  });
+});

@@ -407,8 +407,8 @@ TEST_CASE(control_hub_subscriptions_keep_the_latest_and_bound_the_rest)
         only_body->close();
     });
     const auto begin = std::chrono::steady_clock::now();
-    CHECK(only_body->poll(0, 5s).empty());
-    CHECK(std::chrono::steady_clock::now() - begin < 3s);
+    CHECK(only_body->poll(0, vehicle_sil::test::scaled_timeout(5s)).empty());
+    CHECK(std::chrono::steady_clock::now() - begin < vehicle_sil::test::scaled_timeout(3s));
     closer.join();
 }
 

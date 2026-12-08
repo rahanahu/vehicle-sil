@@ -85,8 +85,26 @@ void external_registry(const Options& o)
     std::string ext_uri;
     std::string failed_run_alone_cmd;
     {
-        RegistryProcess reg(o.registry, reg_dir);
-        ext_uri = reg.uri();
+        // Bind on a non-ephemeral port (below ip_local_port_range) so that after reg.stop(),
+        // parallel tests spinning up transient `127.0.0.1:0` registries cannot reuse this port
+        // during the unreachable-registry checks (steps 4 & 4b).
+        std::unique_ptr<RegistryProcess> reg;
+        for (int attempt = 0; attempt < 3 && !reg; ++attempt)
+        {
+            const std::string listen_uri = "silkit://127.0.0.1:" + std::to_string(free_port());
+            try
+            {
+                reg = std::make_unique<RegistryProcess>(o.registry, reg_dir, listen_uri);
+            }
+            catch (const std::exception&)
+            {
+                if (attempt == 2)
+                {
+                    throw;
+                }
+            }
+        }
+        ext_uri = reg->uri();
         require(ext_uri.rfind("silkit://127.0.0.1:", 0) == 0, "expected loopback registry URI, got: " + ext_uri);
 
         // 1. Two consecutive `run --external-registry` invocations on the same persistent registry:
@@ -233,7 +251,7 @@ void external_registry(const Options& o)
         require(contains(lf(rerun.standard_output), "Engine.engine.speed ge 99999"),
                 "run_alone() reproduced the same scenario failure:\n" + rerun.standard_output);
 
-        reg.stop();
+        reg->stop();
     }
 
     // 4. Unreachable external registry fails setup (exit 3) before starting any child participant.

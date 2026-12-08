@@ -1,4 +1,5 @@
-/* The parts have no look of their own: they set data-* attributes and aria-disabled, and this file styles them.
+/* /vsil/vehicle-sil-elements.css supplies the baseline layout, [hidden] handling, tabular numerals, caution vs error
+   styling, and forced-colors support; this file layers your screen's own theme on top.
    Light and dark, as the browser is set (light-dark() gives a colour for each). */
 :root {
   color-scheme: light dark;

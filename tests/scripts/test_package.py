@@ -1161,6 +1161,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         client = client_dir / "vehicle-sil-gui-client.mjs"
         client.write_text("export const createClient = () => {};\n", encoding="utf-8")
         (client_dir / "vehicle-sil-gui-elements.mjs").write_text("export {};\n", encoding="utf-8")
+        (client_dir / "vehicle-sil-elements.css").write_text("[hidden] { display: none !important; }\n", encoding="utf-8")
+        (client_dir / "panel.d.ts").write_text("export interface DashboardPanelProps {}\n", encoding="utf-8")
         client_pkg = client_dir / f"vehicle-sil-gui-client-{version}.tgz"
         client_pkg.write_bytes(b"tgz")
 
@@ -1318,6 +1320,21 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         )
         for rel in pkg_common.PROTOCOL_SPECS:
             self.assertTrue((stage / "protocol" / rel).is_file(), f"missing staged protocol/{rel}")
+        self.assertEqual(
+            pkg_common.CLIENT_BUNDLES,
+            (
+                "vehicle-sil-gui-client.mjs",
+                "vehicle-sil-gui-elements.mjs",
+                "vehicle-sil-elements.css",
+                "panel.d.ts",
+            ),
+        )
+        for bundle_name in pkg_common.CLIENT_BUNDLES:
+            py_bundle = stage / "python" / "vehicle_sil_gui" / "client" / bundle_name
+            cli_bundle = stage / "client" / bundle_name
+            self.assertTrue(py_bundle.is_file(), f"missing staged python/vehicle_sil_gui/client/{bundle_name}")
+            self.assertTrue(cli_bundle.is_file(), f"missing staged client/{bundle_name}")
+            self.assertEqual(py_bundle.read_bytes(), cli_bundle.read_bytes())
         for staged_tl in (
             stage / "python" / "vehicle_sil_gui" / "timeline" / "vehicle-sil-timeline.js",
             stage / "client" / "vehicle-sil-timeline.js",
@@ -1466,6 +1483,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         client = client_dir / "vehicle-sil-gui-client.mjs"
         client.write_text("export {};\n", encoding="utf-8")
         (client_dir / "vehicle-sil-gui-elements.mjs").write_text("export {};\n", encoding="utf-8")
+        (client_dir / "vehicle-sil-elements.css").write_text("[hidden] { display: none !important; }\n", encoding="utf-8")
+        (client_dir / "panel.d.ts").write_text("export interface DashboardPanelProps {}\n", encoding="utf-8")
         client_pkg = client_dir / f"vehicle-sil-gui-client-{version}.tgz"
         client_pkg.write_bytes(b"tgz")
         timeline = client_dir / "vehicle-sil-timeline.js"
@@ -1503,6 +1522,22 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         # Missing native/libvehicle_sil_can_log_c.so in --prebuilt also raises Usage.
         (prebuilt_missing / "bin" / "vehicle_sil_can_bus_simulator").write_bytes(b"ELF")
         (prebuilt_missing / "native" / "libvehicle_sil_can_log_c.so").unlink()
+
+        # Missing sibling client bundle (e.g. panel.d.ts or vehicle-sil-elements.css) also raises Usage.
+        (client_dir / "panel.d.ts").unlink()
+        with (
+            mock.patch.object(pkg_common, "WINDOWS", False),
+            mock.patch.object(pkg_common, "PLATFORM", "linux-x86_64"),
+            mock.patch.object(pkg_common, "EXE", ""),
+            mock.patch.object(pkg_common, "LAUNCHER", "vehicle_sil_launch"),
+            mock.patch.object(pkg_common, "CAN_BUS_SIMULATOR", "vehicle_sil_can_bus_simulator"),
+            mock.patch.object(pkg_common, "ETHERNET_BRIDGE", "vehicle_sil_ethernet_bridge"),
+            mock.patch.object(pkg_common, "need", lambda tool, why: f"/usr/bin/{tool}"),
+        ):
+            with self.assertRaises(pkg_common.Usage) as ctx_bundle:
+                pkg_tools.tools_command(args)
+        self.assertIn("panel.d.ts", str(ctx_bundle.exception))
+        (client_dir / "panel.d.ts").write_text("export interface DashboardPanelProps {}\n", encoding="utf-8")
         with (
             mock.patch.object(pkg_common, "WINDOWS", False),
             mock.patch.object(pkg_common, "PLATFORM", "linux-x86_64"),
@@ -2128,7 +2163,7 @@ class PackageVerifyChecksTest(unittest.TestCase):
                 return 0
 
         with (
-            mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+            mock.patch.object(pkg_common, "LOG_DIR", self.dir / "logs"),
             mock.patch.object(pkg_verify.subprocess, "Popen", side_effect=lambda *a, **kw: FakeProc()),
         ):
             # Happy path with --web
@@ -2310,6 +2345,126 @@ class PackageModularizationTest(unittest.TestCase):
         self.assertEqual(pkg_version.pep440_version("0.7.0-rc.1"), "0.7.0rc1")
         self.assertTrue(pkg_deps.windows_system_dll("api-ms-win-crt-runtime-l1-1-0.dll"))
         self.assertEqual(pkg_common.names("0.7.0")[0], f"vehicle-sil-tools-0.7.0-{pkg_common.PLATFORM}")
+
+    def test_verify_gui_checks_all_four_vsil_client_bundles(self) -> None:
+        import http.server
+        import json
+        import threading
+
+        tools = self.dir / "tools-vsil"
+        project = self.dir / "project-vsil"
+        (tools / "bin").mkdir(parents=True)
+        launcher_path = tools / "bin" / f"vehicle_sil_launch{pkg_common.EXE}"
+        launcher_path.write_bytes(b"bin")
+        tl_dir = tools / "python" / "vehicle_sil_gui" / "timeline"
+        tl_dir.mkdir(parents=True)
+        (tl_dir / "vehicle-sil-timeline.js").write_bytes(b"// timeline\n")
+        (tl_dir / "page.js").write_bytes(b"// page\n")
+        client_dir = tools / "python" / "vehicle_sil_gui" / "client"
+        client_dir.mkdir(parents=True)
+        bundle_bytes = {
+            "vehicle-sil-gui-client.mjs": b"export const createClient = () => {};\n",
+            "vehicle-sil-gui-elements.mjs": b"// elements\n",
+            "vehicle-sil-elements.css": b"[hidden] { display: none !important; }\n",
+            "panel.d.ts": b"export interface DashboardPanelProps {}\n",
+        }
+        self.assertEqual(tuple(bundle_bytes), pkg_common.CLIENT_BUNDLES)
+        for name, content in bundle_bytes.items():
+            (client_dir / name).write_bytes(content)
+        project.mkdir()
+
+        requested_vsil: list[str] = []
+        omitted: set[str] = set()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path == "/":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"<app-root></app-root>")
+                elif self.path == "/timeline/":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'<script src="vehicle-sil-timeline.js"></script><script src="page.js"></script>')
+                elif self.path in ("/timeline/vehicle-sil-timeline.js", "/timeline/page.js"):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write((tl_dir / Path(self.path).name).read_bytes())
+                elif self.path.startswith("/vsil/"):
+                    name = self.path.removeprefix("/vsil/")
+                    requested_vsil.append(name)
+                    if name in bundle_bytes and name not in omitted:
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(bundle_bytes[name])
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                elif self.path == "/api/app":
+                    payload = {
+                        "version": "0.11.0",
+                        "launcher": {"usable": True, "path": str(launcher_path)},
+                        "variables": {"available": True},
+                    }
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode())
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path.startswith("/api/check"):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"exit_code": 0}).encode())
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        class FakeProc:
+            def __init__(self):
+                self.pid = 999999
+                ready = json.dumps({"vehicle_sil_gui": 5, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"})
+                self.stdout = io.StringIO(ready + "\n")
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        with (
+            mock.patch.object(pkg_common, "LOG_DIR", self.dir / "logs"),
+            mock.patch.object(pkg_verify.subprocess, "Popen", side_effect=lambda *a, **kw: FakeProc()),
+        ):
+            step = pkg_common.Step("test", "gui-vsil-all")
+            try:
+                pkg_verify.verify_gui(step, tools, project, ["vehicle-sil-gui"], "0.11.0", web=None)
+            finally:
+                step.close()
+            self.assertEqual(requested_vsil, list(pkg_common.CLIENT_BUNDLES))
+
+            omitted.add("panel.d.ts")
+            step_missing = pkg_common.Step("test", "gui-vsil-missing")
+            try:
+                with self.assertRaises(pkg_common.StepFailed):
+                    pkg_verify.verify_gui(step_missing, tools, project, ["vehicle-sil-gui"], "0.11.0", web=None)
+            finally:
+                step_missing.close()
 
 
 if __name__ == "__main__":

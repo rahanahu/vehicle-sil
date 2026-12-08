@@ -267,6 +267,7 @@ async function setupMockBusGateSession(page: Page) {
     'peer.steps': 42,
   };
   let holdNextWrite = false;
+  let releaseHeldWriteGate: (() => void) | null = null;
   let currentRunId = 'run-1';
   let opSeq = 10;
 
@@ -303,8 +304,11 @@ async function setupMockBusGateSession(page: Page) {
     };
     writeBodies.push(body);
     if (holdNextWrite) {
-      // Leave pending to test run-switch reset; fulfill later or abort when closed
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      // Leave pending deterministically until released after run-switch reset
+      holdNextWrite = false;
+      await new Promise<void>((resolve) => {
+        releaseHeldWriteGate = resolve;
+      });
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -367,6 +371,18 @@ async function setupMockBusGateSession(page: Page) {
     },
     setHoldNextWrite(hold: boolean) {
       holdNextWrite = hold;
+    },
+    isHeldWritePending() {
+      return releaseHeldWriteGate !== null;
+    },
+    releaseHeldWrite() {
+      holdNextWrite = false;
+      const release = releaseHeldWriteGate;
+      if (!release) {
+        throw new Error('releaseHeldWrite called when no /api/write request was held');
+      }
+      releaseHeldWriteGate = null;
+      release();
     },
     switchRun(nextRunId: string) {
       currentRunId = nextRunId;
@@ -447,12 +463,17 @@ test('per-bus gates: RX-only atomic write, Both cut, ecu.connected override, Wor
 
   // Run switch resets pending/displayed state cleanly
   mock.setHoldNextWrite(true);
+  const heldWriteRes = page.waitForResponse((r) => r.url().endsWith('/api/write'));
   await canRow.getByTestId('bus-gate-mode-connected').click();
   await expect(canRow.getByTestId('bus-gate-write')).toContainText('送っています');
+  await expect.poll(() => mock.isHeldWritePending()).toBe(true);
   mock.switchRun('run-2');
   await expect(canRow.getByTestId('bus-gate-write')).toHaveCount(0);
   await expect(canRow.getByTestId('bus-gate-status')).toContainText('状態未取得');
   await expect(canRow.getByTestId('bus-gate-ecu-override')).toHaveCount(0);
+  mock.releaseHeldWrite();
+  await heldWriteRes;
+  await expect(canRow.getByTestId('bus-gate-write')).toHaveCount(0);
 });
 
 test('timeline displays fault bands and clicking a fault bar navigates to /can with Tap asymmetry banner', async ({

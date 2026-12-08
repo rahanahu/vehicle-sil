@@ -6,6 +6,6 @@
     "emitDeclarationOnly": true,
     "types": []
   },
-  "files": ["src/index.ts", "src/elements/index.ts"],
+  "files": ["src/index.ts", "src/elements/index.ts", "src/panel.ts", "src/vite.ts"],
   "include": []
 }
