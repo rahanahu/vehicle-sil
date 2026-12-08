@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .sim_time import SimTime
+from .sim_time import NS_PER_MS, SimTime
 
 EVENTS_FORMAT: int = 4
 REQUEST_VERSION: int = 1
@@ -71,20 +71,50 @@ def validate_ms_int(value: Any, name: str) -> int:
     if isinstance(value, SimTime):
         raise TypeError(
             f"{name} must be an int (milliseconds), got {value!r}; "
-            f"Launch/Serve *_ms arguments take integer milliseconds (SimTime is for Control / Control.sim)"
+            f"host timeout *_ms arguments take integer milliseconds (SimTime is for virtual simulation time)"
         )
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an int (milliseconds), got {type(value).__name__}")
     return value
 
 
+def validate_ms_or_sim_time(
+    value: Any,
+    name: str,
+    *,
+    min_ms: int | None = None,
+    max_ms: int | None = None,
+) -> int:
+    """Validate an integer millisecond value or whole-millisecond `SimTime`, returning `int` ms."""
+    if isinstance(value, SimTime):
+        if value.ns % NS_PER_MS != 0:
+            raise ValueError(
+                f"{name} requires whole milliseconds (no sub-millisecond remainder), "
+                f"got {value!r} ({value.ns} ns)"
+            )
+        ms_value = value.ns // NS_PER_MS
+    elif isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int (milliseconds) or SimTime, got {type(value).__name__}")
+    else:
+        ms_value = value
+
+    if min_ms is not None and max_ms is not None:
+        if ms_value < min_ms or ms_value > max_ms:
+            raise ValueError(f"{name} must be between {min_ms} and {max_ms} ms, got {ms_value}")
+    elif min_ms is not None and ms_value < min_ms:
+        raise ValueError(f"{name} must be >= {min_ms} ms, got {ms_value}")
+    elif max_ms is not None and ms_value > max_ms:
+        raise ValueError(f"{name} must be <= {max_ms} ms, got {ms_value}")
+    return ms_value
+
+
 def validate_record_after_fail_ms(value: Any) -> int:
-    value = validate_ms_int(value, "record_after_fail_ms")
-    if value < RECORD_AFTER_FAIL_MS_MIN or value > RECORD_AFTER_FAIL_MS_MAX:
-        raise ValueError(
-            f"record_after_fail_ms must be between {RECORD_AFTER_FAIL_MS_MIN} and {RECORD_AFTER_FAIL_MS_MAX}, got {value}"
-        )
-    return value
+    return validate_ms_or_sim_time(
+        value,
+        "record_after_fail_ms",
+        min_ms=RECORD_AFTER_FAIL_MS_MIN,
+        max_ms=RECORD_AFTER_FAIL_MS_MAX,
+    )
 
 
 def speed_argument(speed: float | str) -> str:

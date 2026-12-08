@@ -3,8 +3,8 @@
 
 The names are loaded on first use, so `python -m vehicle_sil_control.generate` works before the
 gRPC stubs exist, and SimTime, ms, ns, s, check_config, CheckResult, Launch, LaunchError,
-control_address, Serve, RunHandle, ServeError, Timeline, TimelineError, decode_j1939_id and
-diff_timelines (standard library only) work without gRPC.
+control_address, Serve, RunHandle, ServeReply, ServeError, execution_status, Timeline,
+TimelineError, decode_j1939_id and diff_timelines (standard library only) work without gRPC.
 """
 # The vehicle-sil release of this client. A literal, not the package metadata (the tools archive puts the
 # client in place without installing it); scripts/package.py version keeps it equal to CMakeLists.txt.
@@ -13,7 +13,7 @@ __version__ = "0.10.0"
 _SIM_TIME = ["SimTime", "ms", "ns", "s"]
 _CHECK = ["CheckResult", "check_config"]
 _LAUNCHER = ["Launch", "LaunchError", "control_address"]
-_SERVE = ["RunHandle", "Serve", "ServeError"]
+_SERVE = ["RunHandle", "Serve", "ServeError", "ServeReply", "execution_status"]
 _TIMELINE = ["Timeline", "TimelineError", "decode_j1939_id", "diff_timelines"]
 _CAN_CODEC = [
     "CanCodecConflictError",
