@@ -374,7 +374,7 @@ test('timeline page: text from the file stays text, and files it cannot read are
     buffer: Buffer.from(JSON.stringify(v1Data)),
   });
   await expect(page.getByRole('alert')).toContainText(
-    /"next\.timeline\.json" is timeline format 1 \(it was written by vehicle-sil [^)]+\), and this page reads format 2 only\./,
+    /"next\.timeline\.json" is timeline format 1 \(it was written by vehicle-sil [^)]+\), and this page reads format 2 \/ 3 only\./,
   );
   // Nothing of the file before is left to be taken for this one
   await expect(page.locator('#view')).toBeHidden();
