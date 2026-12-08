@@ -40,6 +40,9 @@ export class CanRowDecodeController {
   }
 
   syncCodecsList(resp: CanCodecsListResponse): void {
+    if (resp.codec_revision !== undefined && resp.codec_revision < this.cache.state().revision) {
+      return;
+    }
     this.cache.syncCodecs(resp);
     const active = resp.available && resp.items.length > 0;
     this.hasCodecs.set(active);

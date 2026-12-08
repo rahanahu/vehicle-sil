@@ -149,5 +149,21 @@ describe('CanDecodeCell', () => {
     expect(el.querySelector('[data-testid="can-row-decode-more"]')?.textContent?.trim()).toBe(
       '+58',
     );
+    expect(el.querySelector('.decode-inline > .sig-strip')).not.toBeNull();
+    expect(el.querySelector('.decode-inline > [data-testid="can-row-decode-more"]')).not.toBeNull();
+
+    // Empty special label falls back to 'SPEC' instead of rendering a blank chip
+    const elEmptySpecial = renderSummary({
+      status: 'decoded',
+      transfer_status: null,
+      source_id: 's1',
+      message_name: 'SpecMsg',
+      total_signals: 1,
+      error_count: 0,
+      signals: [{ name: 'Mode', state: 'special', physical: null, unit: '', label: '' }],
+    });
+    expect(
+      elEmptySpecial.querySelector('[data-testid="can-row-decode-sig"] .sig-val')?.textContent,
+    ).toBe('SPEC');
   });
 });

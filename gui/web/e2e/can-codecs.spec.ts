@@ -2256,11 +2256,15 @@ test('1440x900 compact inspector keeps Decoded Signals above the fold with Codec
                 transfer_status: null,
                 source_id: 'cfg-1',
                 message_name: 'EEC1',
-                total_signals: 8,
-                error_count: 1,
+                total_signals: 64,
+                error_count: 2,
                 signals: [
                   { name: 'EngineSpeed', state: 'valid', physical: 1500, unit: 'rpm', label: null },
                   { name: 'TorqueMode', state: 'error', physical: null, unit: '', label: null },
+                  { name: 'CoolantTemp', state: 'valid', physical: 88, unit: 'C', label: null },
+                  { name: 'OilPressure', state: 'valid', physical: 420, unit: 'kPa', label: null },
+                  { name: 'BoostPress', state: 'valid', physical: 185, unit: 'kPa', label: null },
+                  { name: 'FuelRate', state: 'valid', physical: 12.5, unit: 'L/h', label: null },
                 ],
               };
             }
@@ -2451,8 +2455,21 @@ test('1440x900 compact inspector keeps Decoded Signals above the fold with Codec
   const firstRow = page.locator('[data-testid="can-row"]').first();
   await expect(firstRow.getByTestId('trace-decode')).toContainText('EEC1');
   await expect(firstRow.getByTestId('trace-decode')).toContainText('1500 rpm');
-  await expect(firstRow.getByTestId('trace-decode')).toContainText('!1');
-  await expect(firstRow.getByTestId('trace-decode')).toContainText('+6');
+  await expect(firstRow.getByTestId('trace-decode')).toContainText('!2');
+  await expect(firstRow.getByTestId('trace-decode')).toContainText('+58');
+
+  // Under realistic max_signals=6 + total_signals=64 overflow, +58 badge must remain unclipped inside 460px cell
+  const inlineBox = await firstRow.locator('.decode-inline').boundingBox();
+  const moreBox = await firstRow.getByTestId('can-row-decode-more').boundingBox();
+  const errBox = await firstRow.getByTestId('can-row-decode-errors').boundingBox();
+  expect(inlineBox).not.toBeNull();
+  expect(moreBox).not.toBeNull();
+  expect(errBox).not.toBeNull();
+  expect(moreBox!.width).toBeGreaterThan(0);
+  expect(moreBox!.x).toBeGreaterThanOrEqual(inlineBox!.x);
+  expect(moreBox!.x + moreBox!.width).toBeLessThanOrEqual(inlineBox!.x + inlineBox!.width + 0.5);
+  expect(errBox!.width).toBeGreaterThan(0);
+  expect(errBox!.x + errBox!.width).toBeLessThanOrEqual(inlineBox!.x + inlineBox!.width + 0.5);
 
   // Select the decoded row -> inspector opens with raw Hex/ASCII collapsed by default
   await firstRow.click();

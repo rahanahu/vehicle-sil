@@ -24,7 +24,7 @@ function formatSignalDisplay(sig: CanRowDecodedSignalSummary): {
     case 'not_available':
       return { text: 'N/A', abnormal: false };
     case 'special':
-      return { text: sig.label ?? 'SPEC', abnormal: false };
+      return { text: sig.label || 'SPEC', abnormal: false };
     case 'valid': {
       const valueText =
         sig.exact ??
@@ -80,16 +80,20 @@ function formatSignalDisplay(sig: CanRowDecodedSignalSummary): {
               >!{{ s.error_count }}</span
             >
           }
-          @for (sig of signalViews(); track sig.name) {
-            <span
-              class="sig-chip"
-              data-testid="can-row-decode-sig"
-              [attr.data-signal-state]="sig.state"
-              [class.is-abnormal]="sig.abnormal"
-              [class.is-muted]="sig.state === 'not_available'"
-            >
-              <span class="sig-name" lang="en">{{ sig.name }}</span>
-              <span class="sig-val pw-mono tabnum" lang="en">{{ sig.valueText }}</span>
+          @if (signalViews().length > 0) {
+            <span class="sig-strip">
+              @for (sig of signalViews(); track sig.name) {
+                <span
+                  class="sig-chip"
+                  data-testid="can-row-decode-sig"
+                  [attr.data-signal-state]="sig.state"
+                  [class.is-abnormal]="sig.abnormal"
+                  [class.is-muted]="sig.state === 'not_available'"
+                >
+                  <span class="sig-name" lang="en">{{ sig.name }}</span>
+                  <span class="sig-val pw-mono tabnum" lang="en">{{ sig.valueText }}</span>
+                </span>
+              }
             </span>
           }
           @if (overflowCount() > 0) {
@@ -146,6 +150,15 @@ function formatSignalDisplay(sig: CanRowDecodedSignalSummary): {
       background: var(--mat-sys-secondary-container);
       color: var(--mat-sys-on-secondary-container);
       font-weight: 600;
+    }
+
+    .sig-strip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-inline-size: 0;
+      flex: 0 1 auto;
+      overflow: hidden;
     }
 
     .sig-chip {

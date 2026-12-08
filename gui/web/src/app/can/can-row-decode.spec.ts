@@ -253,4 +253,46 @@ describe('CanRowDecodeController', () => {
     ctrl.dispose();
     ctrl2.dispose();
   });
+
+  it('ignores out-of-order stale syncCodecsList responses with older codec_revision', () => {
+    const client: CanRowDecodeBatchClient = {
+      decodeCanBatch: async () => ({ codec_revision: 2, items: [] }),
+    };
+    const inlineHistory: boolean[] = [];
+    const mockQuery = {
+      setInlineDecode: (enabled: boolean) => inlineHistory.push(enabled),
+    } as unknown as CanQueryController;
+
+    const ctrl = new CanRowDecodeController(client);
+    ctrl.attachQueryController(mockQuery);
+    expect(inlineHistory).toEqual([false]);
+
+    ctrl.syncCodecsList({
+      codec_revision: 2,
+      instance: 'inst',
+      available: true,
+      reason: null,
+      networks: { CAN1: [makeCodecInfo()] },
+      items: [makeCodecInfo()],
+    });
+    expect(ctrl.hasCodecs()).toBe(true);
+    expect(inlineHistory).toEqual([false, true]);
+    expect(ctrl.cache.state().revision).toBe(2);
+
+    // Late rev=1 empty response must not flip hasCodecs or disable inline decode
+    ctrl.syncCodecsList({
+      codec_revision: 1,
+      instance: 'inst',
+      available: true,
+      reason: null,
+      networks: {},
+      items: [],
+    });
+    expect(ctrl.hasCodecs()).toBe(true);
+    expect(inlineHistory).toEqual([false, true]);
+    expect(ctrl.cache.state().revision).toBe(2);
+    expect(ctrl.cache.shouldDecodeNetwork('CAN1')).toBe(true);
+
+    ctrl.dispose();
+  });
 });
