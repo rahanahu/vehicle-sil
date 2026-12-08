@@ -203,6 +203,9 @@ class Errors(Checks):
         self.assertError(message("""
             - {name: a, start_bit: 0, length: 2, signed: true, values: {x: 0}}
         """), "is unsigned")
+        self.assertError(message("""
+            - {name: a, start_bit: 0, length: 2, signed: false, values: {x: 0}}
+        """), "signed")
 
     def test_generated_names(self):
         for name in ("name", "unit", "layout", "spn", "enumerators", "enumerator_names", "output_bytes", "visitor", "M"):

@@ -459,8 +459,8 @@ def parse_signal(where, s_node, inherited, profiles, message_bits):
         omit_null(where + ".values", val_node, "values", "a mapping of names to raw values")
         if val_node.kind != "mapping" or not val_node.value:
             fail(where + ".values", "expected a mapping of names to raw values")
-        if sig.signed or any(k in s for k in ("scale", "offset", "min", "max", "unit")):
-            fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit")
+        if any(k in s for k in ("signed", "scale", "offset", "min", "max", "unit")):
+            fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max, unit, or signed")
         sig.enumerators = []
         seen = set()
         for key, raw_node in val_node.value.items():

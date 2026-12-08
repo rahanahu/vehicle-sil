@@ -275,10 +275,14 @@ struct Int128
 
 struct CodecYamlError : std::runtime_error
 {
-    explicit CodecYamlError(std::string msg) : std::runtime_error(std::move(msg)) {}
+    std::size_t line = 0;
+    explicit CodecYamlError(std::string msg, std::size_t err_line = 0) :
+      std::runtime_error(std::move(msg)), line(err_line)
+    {
+    }
 };
 
-[[noreturn]] void fail(const std::string& where, const std::string& msg);
+[[noreturn]] void fail(const std::string& where, const std::string& msg, std::size_t line = 0);
 
 /// Portable arbitrary-precision unsigned integer (base 2^32, little-endian limbs; empty = 0).
 class BigUint
@@ -360,6 +364,7 @@ struct InheritingSig
 
 [[nodiscard]] std::string int128_to_string(Int128 v);
 [[nodiscard]] std::string hex_raw(Int128 value, std::uint8_t length);
+[[nodiscard]] std::string hex_pgn(std::uint32_t pgn);
 [[nodiscard]] Rational rational_sub(const Rational& a, const Rational& b);
 [[nodiscard]] Rational rational_div(const Rational& a, const Rational& b);
 [[nodiscard]] Int128 rational_floor_clamped(const Rational& r, Int128 clamp_lo, Int128 clamp_hi);

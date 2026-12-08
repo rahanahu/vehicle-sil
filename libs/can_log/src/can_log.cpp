@@ -8,6 +8,7 @@
 
 #include "vehicle_sil/can_log/can_log.hpp"
 
+#include "pgn_prefix.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -598,6 +599,7 @@ struct CompiledFilter
     std::vector<std::uint32_t> can_ids{};
     CompiledCanIdPrefix can_id_prefix{};
     std::vector<std::uint32_t> pgns{};
+    detail::CompiledPgnPrefix pgn_prefix{};
     std::vector<std::uint8_t> sas{};
     std::vector<std::uint8_t> das{};
     std::optional<CanDaKind> da_kind{};
@@ -614,14 +616,16 @@ struct CompiledFilter
         cf.can_ids = f.can_ids;
         cf.can_id_prefix = CompiledCanIdPrefix::compile(f.can_id_prefix);
         cf.pgns = f.pgns;
+        cf.pgn_prefix = detail::CompiledPgnPrefix::compile(f.pgn_prefix);
         cf.sas = f.sas;
         cf.das = f.das;
         cf.da_kind = f.da_kind;
         cf.from_ns = f.from_ns;
         cf.to_ns = f.to_ns;
-        cf.needs_extended = !f.pgns.empty() || !f.sas.empty() || !f.das.empty() || f.da_kind.has_value();
+        cf.needs_extended =
+            !f.pgns.empty() || cf.pgn_prefix.active || !f.sas.empty() || !f.das.empty() || f.da_kind.has_value();
 
-        if (cf.can_id_prefix.impossible)
+        if (cf.can_id_prefix.impossible || cf.pgn_prefix.impossible)
         {
             cf.impossible = true;
             return cf;
@@ -816,6 +820,13 @@ struct CompiledFilter
                 return false;
             }
         }
+        if (const auto exact = pgn_prefix.single_exact_pgn(); exact.has_value())
+        {
+            if (!test_bloom_256(hdr.pgn_bloom, *exact))
+            {
+                return false;
+            }
+        }
         if (!sas.empty())
         {
             bool any = false;
@@ -887,10 +898,14 @@ struct CompiledFilter
             const std::uint8_t ps = static_cast<std::uint8_t>((f.id >> 8) & 0xFFu);
             const std::uint8_t sa = static_cast<std::uint8_t>(f.id & 0xFFu);
             const bool pdu1 = pf < 240u;
-            if (!pgns.empty())
+            if (!pgns.empty() || pgn_prefix.active)
             {
                 const std::uint32_t pgn = can_j1939_pgn(f.id);
-                if (std::find(pgns.begin(), pgns.end(), pgn) == pgns.end())
+                if (!pgns.empty() && std::find(pgns.begin(), pgns.end(), pgn) == pgns.end())
+                {
+                    return false;
+                }
+                if (pgn_prefix.active && !pgn_prefix.matches(pgn))
                 {
                     return false;
                 }

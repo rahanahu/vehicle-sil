@@ -34,6 +34,14 @@ Inspect these structured fields from `run --json` (or `runs[].run` for failed en
   - `at_ms`, `code`
   - `conditions[]`: `variable`, `expected[]` (`op`, `value`, `tolerance`, or `variable` for variable-to-variable checks), `actual`, `sample_ms`, optional `compared[]`
   - `writes[]`: `variable`, `at_ms`, `value`, `applied` (`true`, `false`, or `null`), `reason`
+- **`run --json` vs `timeline.json` step/failure key mapping** (do not confuse the two wire schemas when writing one-liners):
+
+  | Concept | `run --json` (`scenario.steps[]`) | `timeline.json` (`steps[]`) | `timeline summary --json` (`failures[]`) |
+  |---|---|---|---|
+  | Step outcome | `steps[].status` (`"passed"`, `"failed"`, `"unfinished"`, `"not_run"`, `"skipped"`) | `steps[].status` (same values) | Only failed steps listed in `failures[]` |
+  | Failure detail object | `steps[].failure` (present on the failed step) | `steps[].failed` (`null` unless failed; object when failed) | Each `failures[]` item (`at_ms`, `code`, `conditions[]`, `writes[]`) |
+  | Actual sampled value on failed condition | `failure.conditions[].actual` (paired with `variable`, `expected[]`) | `failed.conditions[].value` (paired with `condition` index into `watch.conditions[]`) | `failures[].conditions[].value` |
+  | Failed write target & point link | `failure.writes[]` (`variable`, `at_ms`, `value`, `applied`, `reason`) | `failed.writes[]` (same fields plus `point` index into written series) | `failures[].writes[]` |
 - **`expect_can` assertion evidence (`scenario.steps[].can_evidence`)**: Present on every decided (`passed` or `failed`) `expect_can` step in `run --json` (and `runs[].run.scenario.steps[]` in `test --json`, and `steps[]` in `--timeline` — read it from `run.json`/`rerun.json`, as `timeline summary` does not embed `can_evidence`):
   - Target & timing: `network`, `kind` (`"j1939"` or `"raw"`), optional `message` (codec message name), `pgn`/`sa`/`da` (for `j1939`) or `can_id`/`extended` (for `raw`), plus `at_ms`, `observable_at_ms`, optional `started_at_ms` (multi-frame TP), and optional `ack_at_ms` (RTS/CTS) when `matched_count > 0` (timing fields are omitted when `matched_count == 0`).
   - Decision: `matched_count` (`0` = no complete target message arrived in `[start_ms, at_ms]`; `>= 1` = target message(s) arrived and signal check failed — first target for `match: first`, last mismatch for `match: any`), `signals[]` (`{name, expected, actual, state, matched}`).
@@ -90,7 +98,7 @@ Choose recording flags deliberately:
 Set `PYTHONPATH=<tools>/python` (for prebuilt tools) or `PYTHONPATH=python` (inside a repository checkout). All `timeline` subcommands require **zero gRPC packages** (`python -S` safe). Distinguish **no gRPC** from **no native library** and **PyYAML**:
 - **Stdlib-only**: JSON-only and legacy inline timelines (without `can_log`) run on Python 3.11+ stdlib alone.
 - **Native library (zero gRPC)**: Binary `.canlog` queries (`timeline can`, `timeline j1939`, `timeline export`, `timeline diff` on timelines declaring `can_log`, and `CanCodecRegistry`) lazily load `vehicle_sil_can_log_c` (bundled in `<tools>/python/vehicle_sil_control/_native/`; in a source checkout without a build yet, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`).
-- **Codec files (`--codec`)**: `.dbc` and canonical `.json` (`schema_version: 1`, produced by `dbc_to_codec_json()` or `yaml_to_codec_json()`) work under `python3 -S` with **zero PyYAML**. `.yaml`/`.yml` codecs (`vehicle_sil_codec: 1`, described by `schema/codec.schema.json`) lazily import PyYAML, and `-S` disables `site-packages` even when PyYAML is installed—**drop `-S`** and run `python3 -m vehicle_sil_control ...` (in an environment with PyYAML) or `uv run --no-project --with pyyaml python -m vehicle_sil_control ...` (or `--with-requirements <tools>/python/requirements.txt`).
+- **Codec files (`--codec`)**: `.dbc` and canonical `.json` (`schema_version: 1`, produced by `dbc_to_codec_json()` or `yaml_to_codec_json()`) work under `python3 -S` with **zero PyYAML**. `.yaml`/`.yml` codecs (`vehicle_sil_codec: 1`, described by `schema/codec.schema.json`) lazily import PyYAML, and `-S` disables `site-packages` even when PyYAML is installed—**drop `-S`** and run `python3 -m vehicle_sil_control ...` (in an environment with PyYAML) or `uv run --no-project --with-requirements <tools>/python/requirements-control.txt python -P -m vehicle_sil_control ...` (`requirements-control.txt` includes PyYAML; `--with pyyaml` or `requirements.txt` also works).
 
 Follow this progressive drill-down (**failure reason → virtual time → bus/PGN → target message → constituent raw frames**) without dumping large recordings:
 
@@ -126,10 +134,13 @@ python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json \
   --detail 3 --codec J1939_CAN=wide20.dbc --json
 
 # 5d. Query raw CAN wire frames directly (classic CAN IDs, FD/RTR, or raw 29-bit headers like TP.CM 0xEC00 / TP.DT 0xEB00)
+# Supports exact --id / --pgn as well as 3-rule hex prefix filters --id-prefix / --pgn-prefix:
 python3 -S -m vehicle_sil_control timeline can fail.timeline.json \
   --network J1939_CAN --pgn 0xEC00 --from-ms 150 --to-ms 350 --limit 50 --json
 python3 -S -m vehicle_sil_control timeline can fail.timeline.json \
-  --network CAN1 --id 0x100 --from-ms 150 --to-ms 350 --limit 50 --codec raw.dbc --json
+  --network J1939_CAN --pgn-prefix F00 --from-ms 150 --to-ms 350 --limit 50 --json
+python3 -S -m vehicle_sil_control timeline can fail.timeline.json \
+  --network CAN1 --id-prefix 0x10 --from-ms 150 --to-ms 350 --limit 50 --codec raw.dbc --json
 
 # 6. Export a narrowed bus/time window to Vector ASC (requires binary .canlog or verified .timeline.json sidecar)
 python3 -S -m vehicle_sil_control timeline export fail.timeline.json \
@@ -155,8 +166,8 @@ Check `limits` in `summary` and `dropped_gaps` in `window`/`stats`. Note that `-
 5. **Frame on bus vs target ECU reception**: `--record-can` taps the simulated bus passively (`vehicle_sil_can_tap_<network>`). Seeing a frame in `timeline can` / `timeline j1939` proves bus transmission only, **not** that the target ECU processed it: an `rx`-only fault (`faults[]` with `direction: "rx"`, `drop_counts.rx_suppressed > 0`), a per-bus gate (`placement: "ecu_gate"`, e.g. `ecu.bus.<net>.rx == false`), an ID/PGN/SA/DA filter mismatch, or ECU logic can still discard it. Always cross-check `faults[]`, receiver `events[]` (`timeline events`), and receiver ECU variables (`timeline window`/`stats`).
 
 **Filter matching & Python SDK offline queries**:
-- `timeline can` (`--id`/`--pgn`/`--sa`/`--da`) takes a **single** exact numeric value (plus repeatable `--network`, `--extended`/`--standard`, `--rtr`/`--no-rtr`, `--fd`/`--no-fd`, `--da-kind`).
-- `timeline j1939` accepts **repeatable** `--network`, `--pgn`, `--sa`, `--da`, `--transport`, `--status`, plus `--pgn-prefix` hex prefix matching.
+- `timeline can` accepts exact single numeric `--id`/`--pgn`/`--sa`/`--da` **and** 3-rule hex prefix filters `--id-prefix` (exact numeric, zero-padded 3-digit STD / 8-digit EXT prefix, or unpadded hex prefix) and `--pgn-prefix` (raw 29-bit frame header PGN: exact numeric, 4/5-digit padded prefix, or unpadded hex prefix), plus repeatable `--network`, `--extended`/`--standard`, `--rtr`/`--no-rtr`, `--fd`/`--no-fd`, `--da-kind`.
+- `timeline j1939` accepts **repeatable** `--network`, `--pgn`, `--sa`, `--da`, `--transport`, `--status`, plus `--pgn-prefix` hex prefix matching on reconstructed original payload PGNs.
 - For programmatic cursor paging across empty scan-limited pages, multiple raw PGNs (`pgns=[...]`), SDK signal decoding (`CanCodecRegistry`), or custom/ASC export (`export_can_log`, `AscWriter`), use the Python SDK (`python -S`, zero gRPC, uses bundled `vehicle_sil_can_log_c`):
 
 ```python
@@ -228,7 +239,7 @@ Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`,
 
 | Symptom in JSON / summary | Likely cause | Next check |
 |---|---|---|
-| `result == "check_failed"` | Config/ECU/scenario mismatch or YAML input contract violation (`format-version` for `simulation`/`scenario`/`scenario_template`, `yaml-format-version` for `dashboard`/`project`/`codec`, `yaml-number-spelling`, `yaml-type`, `yaml-duplicate-key`, `yaml-syntax`) before start | Read `check.findings[]` (`file`, `line`, `column`, `path`); run `vehicle_sil_launch check ... --json` (`python3 -m vehicle_sil_control migrate-check <file>` also inspects legacy YAML headers/values; requires PyYAML via system Python or `uv run --no-project --with-requirements <tools>/python/requirements.txt python -P -m vehicle_sil_control migrate-check <file>`). |
+| `result == "check_failed"` | Config/ECU/scenario mismatch or YAML input contract violation (`format-version` for `simulation`/`scenario`/`scenario_template`, `yaml-format-version` for `dashboard`/`project`/`codec`, `yaml-number-spelling`, `yaml-type`, `yaml-duplicate-key`, `yaml-syntax`) before start | Read `check.findings[]` (`file`, `line`, `column`, `path`); run `vehicle_sil_launch check ... --json` (`python3 -m vehicle_sil_control migrate-check <file>` also inspects legacy YAML headers/values; requires PyYAML via system Python or `uv run --no-project --with-requirements <tools>/python/requirements-control.txt python -P -m vehicle_sil_control migrate-check <file>`). |
 | `end_detail.timed_out == true` | ECU hung inside a step or wall-clock budget too tight | Check `timing.sim_ms` vs `wall_ms`; rerun with `--log-dir` to inspect ECU stderr. |
 | `end_detail.failed_participant != null` | Required ECU crashed or exited non-zero | Inspect `participants[]` (`exit_code`, `signal`) and `--log-dir` logs. |
 | `failure.writes[].applied == false` | Write rejected (range, read-only, late, disconnected) | Read `failure.writes[].reason`; re-check variable schema via `check --json`. |

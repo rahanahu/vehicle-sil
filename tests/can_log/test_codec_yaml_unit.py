@@ -472,6 +472,55 @@ messages:
         self.assertEqual(sig["raw_min"], "10")
         self.assertEqual(sig["raw_max"], "200")
 
+    def test_error_location_metadata_and_min_4_digit_pgn_hex(self) -> None:
+        # 1. Signal-level error carries filename, line, message_name, signal_name.
+        bad_sig = (
+            "vehicle_sil_codec: 1\n"       # 1
+            "messages:\n"                  # 2
+            "  - name: Engine\n"           # 3
+            "    pgn: 0xF004\n"            # 4
+            "    length: 8\n"              # 5
+            "    signals:\n"               # 6
+            "      - name: Speed\n"        # 7
+            "        start_bit: 0\n"       # 8
+            "        length: 16\n"         # 9
+            "        scale: 0\n"           # 10
+        )
+        with self.assertRaises(CanCodecYamlError) as ctx:
+            yaml_to_codec_json(bad_sig, filename="engine.yaml")
+        err = ctx.exception
+        self.assertEqual(err.filename, "engine.yaml")
+        self.assertEqual(err.line, 10)
+        self.assertEqual(err.message_name, "Engine")
+        self.assertEqual(err.signal_name, "Speed")
+
+        # 2. Message-level PDU2 DA error carries line, message_name, and minimum 4-digit PGN hex.
+        bad_da = (
+            "vehicle_sil_codec: 1\n"  # 1
+            "messages:\n"             # 2
+            "  - name: PropBMsg\n"    # 3
+            "    pgn: 0xFF20\n"       # 4
+            "    da: 0x10\n"          # 5
+            "    length: 8\n"         # 6
+            "    signals: []\n"       # 7
+        )
+        with self.assertRaises(CanCodecYamlError) as ctx_da:
+            yaml_to_codec_json(bad_da, filename="prop_b.yaml")
+        err_da = ctx_da.exception
+        self.assertEqual(err_da.filename, "prop_b.yaml")
+        self.assertEqual(err_da.line, 5)
+        self.assertEqual(err_da.message_name, "PropBMsg")
+        self.assertIsNone(err_da.signal_name)
+        self.assertIn("0xFF20", str(err_da))
+        self.assertNotIn("0x0FF20", str(err_da))
+
+        # 3. YAML syntax error carries filename and line number.
+        with self.assertRaises(CanCodecYamlError) as ctx_syn:
+            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: [unclosed\n", filename="syn.yaml")
+        self.assertEqual(ctx_syn.exception.filename, "syn.yaml")
+        self.assertIsInstance(ctx_syn.exception.line, int)
+        self.assertGreaterEqual(ctx_syn.exception.line, 1)
+
     def test_shared_codec_yaml_corpus(self) -> None:
         corpus_path = pathlib.Path(__file__).resolve().parents[1] / "can_codec" / "corpus_codec_yaml.json"
         corpus = json.loads(corpus_path.read_text(encoding="utf-8"))

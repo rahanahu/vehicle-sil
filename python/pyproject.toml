@@ -13,6 +13,8 @@ dependencies = []
 [project.optional-dependencies]
 # The Control API gRPC client (`Control`): lazy-imported so `Launch`/`Serve` stay stdlib-only (`python -S`).
 grpc = ["grpcio>=1.85.0", "protobuf>=7.35.1"]
+# Optional YAML codec and migration-checker support (`codec_yaml`, `migrate-check`): lazy-imported so offline CLI stays stdlib-only (`python -S`).
+yaml = ["pyyaml>=6.0.3"]
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14"]

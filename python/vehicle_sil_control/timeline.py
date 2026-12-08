@@ -30,6 +30,7 @@ from .can_log import (
     decode_j1939_id,
     diff_can_logs,
     match_can_id_prefix,
+    match_j1939_pgn_prefix,
     normalize_can_filter_args,
     open_and_verify_can_log,
     validate_can_log_metadata,
@@ -2472,6 +2473,7 @@ class Timeline:
         fd: bool | None = None,
         pgn: int | None = None,
         pgns: Sequence[int] | None = None,
+        pgn_prefix: str | None = None,
         sa: int | None = None,
         sas: Sequence[int] | None = None,
         da: int | None = None,
@@ -2511,6 +2513,7 @@ class Timeline:
             fd=fd,
             pgn=pgn,
             pgns=pgns,
+            pgn_prefix=pgn_prefix,
             sa=sa,
             sas=sas,
             da=da,
@@ -2592,6 +2595,8 @@ class Timeline:
                     if j is None:
                         continue
                     if norm.pgns is not None and j["pgn"] not in norm.pgns:
+                        continue
+                    if norm.pgn_prefix is not None and not match_j1939_pgn_prefix(j["pgn"], norm.pgn_prefix):
                         continue
                     if norm.sas is not None and j["sa"] not in norm.sas:
                         continue
@@ -2729,6 +2734,7 @@ class Timeline:
         fd: bool | None = None,
         pgn: int | None = None,
         pgns: Sequence[int] | None = None,
+        pgn_prefix: str | None = None,
         sa: int | None = None,
         sas: Sequence[int] | None = None,
         da: int | None = None,
@@ -2772,6 +2778,7 @@ class Timeline:
             fd=fd,
             pgn=pgn,
             pgns=pgns,
+            pgn_prefix=pgn_prefix,
             sa=sa,
             sas=sas,
             da=da,
@@ -2878,6 +2885,8 @@ class Timeline:
                 if j is None:
                     continue
                 if norm.pgns is not None and j["pgn"] not in norm.pgns:
+                    continue
+                if norm.pgn_prefix is not None and not match_j1939_pgn_prefix(j["pgn"], norm.pgn_prefix):
                     continue
                 if norm.sas is not None and j["sa"] not in norm.sas:
                     continue

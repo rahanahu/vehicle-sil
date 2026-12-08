@@ -660,6 +660,7 @@ private:
         out.rtr = in.rtr;
         out.fd = in.fd;
         out.pgns = in.pgns;
+        out.pgn_prefix = in.pgn_prefix;
         out.sas = in.sas;
         out.das = in.das;
         if (in.da_kind)

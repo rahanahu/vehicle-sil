@@ -1178,7 +1178,11 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             stdout = ""
             if prog == "uv" and len(cmd) >= 2 and cmd[1] == "export":
                 if "--package" in cmd and "vehicle-sil-control" in cmd:
-                    stdout = "grpcio==1.85.1 \\\n    --hash=sha256:aaa\nprotobuf==7.36.2 \\\n    --hash=sha256:bbb\n"
+                    stdout = (
+                        "grpcio==1.85.1 \\\n    --hash=sha256:aaa\n"
+                        "protobuf==7.36.2 \\\n    --hash=sha256:bbb\n"
+                        "pyyaml==6.0.3 \\\n    --hash=sha256:eee\n"
+                    )
                 elif "--package" in cmd and "vehicle-sil-gui" in cmd:
                     stdout = "aiohttp==3.14.5 \\\n    --hash=sha256:ccc\ngrpcio==1.85.1 \\\n    --hash=sha256:aaa\n"
                 else:
@@ -1257,8 +1261,9 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                 and "export" in cmd
                 and "--package" in cmd
                 and "vehicle-sil-control" in cmd
-                and "--extra" in cmd
                 and "grpc" in cmd
+                and "yaml" in cmd
+                and cmd.count("--extra") >= 2
                 for cmd in recorded
             ),
             recorded,
@@ -1269,6 +1274,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn("aiohttp==3.14.5", gui_reqs)
         self.assertIn("grpcio==1.85.1", ctl_reqs)
         self.assertIn("protobuf==7.36.2", ctl_reqs)
+        self.assertIn("pyyaml==6.0.3", ctl_reqs)
         self.assertNotIn("aiohttp", ctl_reqs)
 
         readme = (stage / "README.md").read_text(encoding="utf-8")
@@ -1499,7 +1505,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn("from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address", source)
         self.assertIn("from vehicle_sil_control import Timeline, TimelineError, diff_timelines, decode_j1939_id", source)
         self.assertIn("SimTime, ms, ns, s, check_config, CheckResult", source)
-        self.assertIn('for gui_only in ("aiohttp", "pydantic", "pyyaml"):', source)
+        self.assertIn('for gui_only in ("aiohttp", "pydantic"):', source)
+        self.assertIn('re.search(r"(?mi)^pyyaml==", control_reqs)', source)
         self.assertIn("expect_can", source)
         self.assertIn('"timeline", "j1939"', source)
         self.assertIn('"--detail"', source)

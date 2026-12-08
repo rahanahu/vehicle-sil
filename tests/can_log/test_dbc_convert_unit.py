@@ -418,6 +418,65 @@ SIG_VALTYPE_ 512 FloatSig : 1;
             self.assertEqual(doc_cp1252["messages"][0]["signals"][0]["unit"], "°C")
             self.assertEqual(doc_cp1252["messages"][0]["comment"], "Temperatur € ä – OK")
 
+    def test_ns_symbol_block_variants_and_real_sg_mul_val(self) -> None:
+        for header in ("NS_ :", "NS_:", "NS_\t:", "NS_  :  "):
+            with self.subTest(header=header):
+                dbc = (
+                    f'VERSION ""\n\n{header}\n'
+                    "\tNS_DESC_\n"
+                    "\tCM_\n"
+                    "\tBA_DEF_\n"
+                    "\tBA_\n"
+                    "\tVAL_\n"
+                    "\tSIG_VALTYPE_\n"
+                    "\tSG_MUL_VAL_\n\n"
+                    "BS_:\n"
+                    "BU_: ECU\n"
+                    "BO_ 256 OkMsg: 8 ECU\n"
+                    ' SG_ Sig : 0|8@1+ (1,0) [0|255] "" ECU\n'
+                )
+                doc = dbc_to_codec_json(dbc, filename="ns_variant.dbc")
+                self.assertEqual(len(doc["messages"]), 1)
+                self.assertEqual(doc["messages"][0]["name"], "OkMsg")
+
+        dbc_real = (
+            'VERSION ""\n'
+            "NS_ :\n"
+            "\tSG_MUL_VAL_\n"
+            "BS_:\n"
+            "BU_: ECU\n"
+            "BO_ 512 ExtMuxMsg: 8 ECU\n"
+            ' SG_ SigA : 0|8@1+ (1,0) [0|0] "" ECU\n'
+            "SG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n"
+        )
+        with self.assertRaises(CanCodecDbcError) as ctx:
+            dbc_to_codec_json(dbc_real, filename="ns_real_mux.dbc")
+        err = ctx.exception
+        self.assertEqual(err.reason, "multiplexing-unsupported")
+        self.assertEqual(err.filename, "ns_real_mux.dbc")
+        self.assertEqual(err.line, 8)
+        self.assertEqual(err.message_name, "ExtMuxMsg")
+        self.assertEqual(err.signal_name, "SigA")
+
+        for bad_line in (
+            "SG_MUL_VAL_ 512 SigA MuxSwitch 0-3\n",
+            "SG_MUL_VAL_ bogus SigA MuxSwitch 0-3;\n",
+        ):
+            with self.subTest(bad_line=bad_line.strip()):
+                dbc_bad = (
+                    'VERSION ""\n'
+                    "NS_ :\n"
+                    "\tSG_MUL_VAL_\n"
+                    "BS_:\n"
+                    "BO_ 512 ExtMuxMsg: 8 ECU\n"
+                    ' SG_ SigA : 0|8@1+ (1,0) [0|0] "" ECU\n'
+                    + bad_line
+                )
+                with self.assertRaises(CanCodecDbcError) as bad_ctx:
+                    dbc_to_codec_json(dbc_bad, filename="ns_bad_mux.dbc")
+                self.assertEqual(bad_ctx.exception.reason, "multiplexing-unsupported")
+                self.assertEqual(bad_ctx.exception.line, 7)
+
     def test_shared_dbc_corpus(self) -> None:
         corpus_path = pathlib.Path(__file__).resolve().parents[1] / "can_codec" / "corpus_dbc.json"
         corpus = json.loads(corpus_path.read_text(encoding="utf-8"))

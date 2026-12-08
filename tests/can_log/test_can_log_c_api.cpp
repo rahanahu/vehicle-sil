@@ -2042,3 +2042,90 @@ TEST_CASE(can_prefix_match_shared_corpus)
         CHECK_EQ(match_j1939_pgn_prefix(pgn, query), expect);
     }
 }
+
+TEST_CASE(can_pgn_prefix_query_and_buckets)
+{
+    using namespace vehicle_sil::can_log;
+
+    TempDirGuard tmp{unique_temp_dir("can_pgn_prefix")};
+    const fs::path log_path = tmp.dir / "pgn_prefix.canlog";
+
+    CanRingOptions opts;
+    opts.max_bytes = 4 * 1024 * 1024;
+    opts.chunk_target_bytes = 256;
+    CanRingLog ring({"CAN0"}, opts);
+    const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+    // seq 1: Standard 11-bit frame (must never match any pgn_prefix)
+    CHECK_EQ(ring.append(from_ns(1'000'000LL), 0, 0x123u, false, false, false, 8u, payload), 1u);
+    // seq 2: Extended PGN 0xF004 (EEC1), SA=0x00 -> ID 0x0CF00400
+    CHECK_EQ(ring.append(from_ns(2'000'000LL), 0, 0x0CF00400u, true, false, false, 8u, payload), 2u);
+    // seq 3: Extended PGN 0x0F00 (PF=0x0F, DA=0x28), SA=0x10 -> ID 0x180F2810
+    CHECK_EQ(ring.append(from_ns(3'000'000LL), 0, 0x180F2810u, true, false, false, 8u, payload), 3u);
+    // seq 4: Extended PGN 0x1FF20 (DP=1, PF=0xFF, PS=0x20), SA=0x21 -> ID 0x19FF2021
+    CHECK_EQ(ring.append(from_ns(4'000'000LL), 0, 0x19FF2021u, true, false, false, 8u, payload), 4u);
+    // seq 5: Extended PGN 0xEC00 (TP.CM, PF=0xEC, DA=0xFF), SA=0x00 -> ID 0x18ECFF00
+    CHECK_EQ(ring.append(from_ns(5'000'000LL), 0, 0x18ECFF00u, true, false, false, 8u, payload), 5u);
+    ring.close();
+    CHECK(ring.write_file(log_path).empty());
+
+    vsl_can_log_reader* reader = nullptr;
+    CHECK_EQ(vsl_can_log_reader_create(&reader), VSL_CAN_LOG_OK);
+    CHECK_EQ(vsl_can_log_reader_open(reader, path_to_utf8(log_path).c_str()), VSL_CAN_LOG_OK);
+
+    auto run_query = [&](const char* pgn_prefix, int8_t ext = -1) -> std::vector<uint64_t> {
+        vsl_can_query_request req{};
+        req.pgn_prefix = pgn_prefix;
+        req.extended = ext;
+        req.rtr = -1;
+        req.fd = -1;
+        req.da_kind = VSL_CAN_DA_KIND_ANY;
+        req.direction = VSL_CAN_DIRECTION_FORWARD;
+        req.limit = 100;
+        req.scan_limit_chunks = 64;
+        vsl_can_query_result res{};
+        CHECK_EQ(vsl_can_log_reader_query(reader, &req, &res), VSL_CAN_LOG_OK);
+        std::vector<uint64_t> seqs;
+        for (size_t i = 0; i < res.item_count; ++i)
+        {
+            seqs.push_back(res.items[i].seq);
+        }
+        vsl_can_log_query_result_free(&res);
+        return seqs;
+    };
+
+    // Unpadded / 4-digit prefix "F00" matches PGN 0xF004 (seq 2) and unpadded "F00" on 0x0F00 (seq 3)!
+    CHECK(run_query("F00") == (std::vector<uint64_t>{2, 3}));
+    // Exact 4-digit "0xF004" matches only seq 2
+    CHECK(run_query("0xF004") == (std::vector<uint64_t>{2}));
+    // Padded 4-digit prefix "0F" matches 0x0F00 (seq 3) and not 0xF004
+    CHECK(run_query("0F") == (std::vector<uint64_t>{3}));
+    // 5-digit PGN prefix "1FF2" matches 0x1FF20 (seq 4)
+    CHECK(run_query("1FF2") == (std::vector<uint64_t>{4}));
+    // Raw TP.CM header prefix "EC" matches 0xEC00 (seq 5)
+    CHECK(run_query("EC") == (std::vector<uint64_t>{5}));
+    // Standard-only + pgn_prefix -> impossible (0 matches)
+    CHECK(run_query("F00", 0).empty());
+    // Invalid hex prefix -> impossible (0 matches)
+    CHECK(run_query("ZZZ").empty());
+    CHECK(run_query("40000").empty());
+
+    // Buckets with pgn_prefix="F00" counts only the 2 matching extended frames
+    vsl_can_buckets_request breq{};
+    breq.pgn_prefix = "F00";
+    breq.bucket_count = 5;
+    breq.extended = -1;
+    breq.rtr = -1;
+    breq.fd = -1;
+    breq.da_kind = VSL_CAN_DA_KIND_ANY;
+    vsl_can_buckets_result bres{};
+    CHECK_EQ(vsl_can_log_reader_buckets(reader, &breq, &bres), VSL_CAN_LOG_OK);
+    uint64_t total_bucket_count = 0;
+    for (size_t i = 0; i < bres.bucket_count; ++i)
+    {
+        total_bucket_count += bres.buckets[i].count;
+    }
+    CHECK_EQ(total_bucket_count, 2u);
+    vsl_can_log_buckets_result_free(&bres);
+
+    vsl_can_log_reader_destroy(reader);
+}

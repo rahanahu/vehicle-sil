@@ -774,7 +774,7 @@ passed: 0 errors, 1 warning, 1 note
 | `not counted: no control link` | `"no_control_link"` | 変数の接続がつながらなかった（`--no-control`、変数の接続のない実行ファイル） |
 | `not counted: restarted` | `"restarted"` | 同じ名前のプロセスが起動し直された（数が 0 からやり直しになるため） |
 | `not counted: real time` | `"real_time"` | 仮想時間で動いていない（値の時刻がシミュレーションの時刻と別のため。仮想時間で動くと申告していても、値の時刻が controller のタイムステップで 64 個より先に進んだものを含みます） |
-| `not counted: no J1939 counters` | `"no_counters"` | そのネットワークの数を持たない（生の CAN、LIN、イーサネットとして使っている） |
+| `not counted: J1939 only (raw CAN/non-J1939 traffic not counted)` | `"no_counters"` | そのネットワークの数を持たない（生の CAN、LIN、イーサネットとして使っている） |
 | `not counted: counters mapped by variables` | `"mapped"` | 設定の `variables` が、その数の出力に対応を当てている（値が実行ファイルのものと違うため） |
 | `not counted: no sample before the end` | `"no_sample"` | 終わりより前のステップの値が 1 つも届かなかった |
 
@@ -783,9 +783,9 @@ passed: 0 errors, 1 warning, 1 note
 | 行の右の表示 | JSON の `reason` | 意味 |
 |---|---|---|
 | `unplaced: no control link` | `"no_control_link"` | 実行が終わるまでに、変数の接続がつながらなかった。変数の接続を持たない（ロガー、ブリッジ、ほかのツール、`--no-control`。どの実行でも同じ）か、今回の実行では接続が間に合わなかった（`run` は、`describe: false` の participant の接続を待ちません）かのどちらかです。ランチャーには、この 2 つを区別できません。変数の接続を持つ participant なら、実行を長くすれば居場所がわかります |
-| `unplaced: no J1939 counters` | `"no_counters"` | 変数の接続が、そのネットワークの数を持たない（ネットワークが `-` の行では、設定ファイルのどのネットワークの数も持たない）。その構成では、どの実行でも同じです |
+| `unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)` | `"no_counters"` | 変数の接続が、そのネットワークの数を持たない（ネットワークが `-` の行では、設定ファイルのどのネットワークの数も持たない）。その構成では、どの実行でも同じです |
 
-`traffic:` の表は J1939 のカウンターだけを数えるため、生の CAN で使うネットワークは `not counted: no J1939 counters` になります。生の CAN フレームを確認するには、`--timeline <file> --record-can` を付けて実行します（[仮想時刻付き CAN フレーム（`can_frames[]`）](timeline.md#仮想時刻付き-can-フレームcan_frames)）。
+`traffic:` の表は J1939 のカウンターだけを数えるため、生の CAN で使うネットワークは `not counted: J1939 only (raw CAN/non-J1939 traffic not counted)` になります。生の CAN フレームを確認するには、`--timeline <file> --record-can` を付けて実行します（[仮想時刻付き CAN フレーム（`can_frames[]`）](timeline.md#仮想時刻付き-can-フレームcan_frames)）。
 
 ### 実行の指摘（`code`）
 

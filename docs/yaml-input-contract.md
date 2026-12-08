@@ -106,20 +106,31 @@ These checks match standalone unquoted numeric tokens only—identifiers such as
 
 ## Migrating existing YAML files
 
-Run the read-only migration inspector before updating format versions on legacy YAML files:
+Run the read-only migration inspector before updating format versions on legacy YAML files. It never edits files—resolve the reported findings manually, then update the root format header.
+
+**From a prebuilt tools archive** (`vehicle_sil_control` is bundled in `<tools>/python` and `migrate-check` requires PyYAML, so `-S` cannot be used):
+
+```sh
+# With a Python that already has PyYAML installed:
+PYTHONPATH=<tools>/python python3 -m vehicle_sil_control migrate-check <file-or-dir>...
+
+# Without system PyYAML (using uv and the bundled requirements.txt):
+PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt \
+  python -P -m vehicle_sil_control migrate-check <file-or-dir>...
+```
+
+On Windows Command Prompt, set `set "PYTHONPATH=<tools>\python"` first and run `uv run --no-project --with-requirements <tools>\python\requirements.txt python -P -m vehicle_sil_control migrate-check <file-or-dir>...`.
+
+**When `vehicle_sil_control` and PyYAML are installed (or in a source checkout):**
 
 ```sh
 python3 -m vehicle_sil_control migrate-check <file-or-dir>...
 python3 -m vehicle_sil_control migrate-check --json <file-or-dir>...
 ```
 
-The checker is bundled in `vehicle_sil_control` (including `<tools>/python` of the prebuilt tools archive) and requires PyYAML (not `-S`). From a prebuilt tools archive without system PyYAML, run with `uv` and the bundled `requirements.txt` (or `--with pyyaml`):
-
-```sh
-PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt \
-  python -P -m vehicle_sil_control migrate-check <file-or-dir>...
-```
-
 In a `vehicle-sil` source checkout, `python3 tools/yaml_migrate_check.py <file-or-dir>...` is also available as a wrapper.
 
-The inspector follows referenced templates, codecs (`networks[].codecs`, `codecs[].file`), and `vehicle-sil.yaml` project links, compares legacy per-tool interpretation against the unified YAML 1.2 Core contract, and reports findings in priority order (`both_ok_diff` for inputs that succeed under both rules with different types or values, `new_error`, `version_header`, and `unverified_legacy`) without modifying any file.
+The inspector follows referenced templates, codecs (`networks[].codecs`, `codecs[].file`), and `vehicle-sil.yaml` project links, and reports findings in priority order (`both_ok_diff` for inputs that succeed under both rules with different types or values, `new_error`, `version_header`, and `unverified_legacy`) without modifying any file. In addition to comparing legacy per-tool interpretation against the unified YAML 1.2 Core contract, it:
+
+- flags unquoted YAML 1.1 boolean words (`yes`/`no`/`on`/`off`/`y`/`n`, case-insensitive) on known boolean-only fields across owned YAML formats (for example `required`, `manual`, `enabled`, `describe`, `all_frames`, `absent`, `falling`, `settle`, `extended`, `signed`, `collapsed`, and `boolean` template parameters) with fixes to `true` or `false`;
+- validates CAN/J1939 Codec YAML keys, structure, and semantics (including unknown keys such as canonical JSON-only `raw_min`/`raw_max`, enumerated-signal `values` mutual-exclusion rules, and `codec_yaml` layout/range rules) so files that pass `migrate-check` do not fail immediately on Codec schema checks.
