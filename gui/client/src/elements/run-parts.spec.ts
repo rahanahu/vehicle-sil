@@ -252,11 +252,7 @@ describe('the buttons', () => {
       'label-start': 'Los',
       'label-stop': 'Halt',
     });
-    expect(buttons(part).map((b) => b.textContent)).toEqual([
-      'Los',
-      'Halt',
-      'Stop without waiting',
-    ]);
+    expect(buttons(part).map((b) => b.textContent)).toEqual(['Los', 'Halt', 'Force stop']);
     expect(buttons(part).map((b) => b.dataset['action'])).toEqual(['start', 'stop', 'force-stop']);
   });
 

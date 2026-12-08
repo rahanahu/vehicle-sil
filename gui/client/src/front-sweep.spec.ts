@@ -279,6 +279,145 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(rig.front.status.get().problem).toBeNull();
     });
 
+    it('applies staged parameters at t=0 after a previous run ended with sim_ms > 0', async () => {
+      const rig = await open();
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+          session: summary(
+            {
+              state: 'ended',
+              phase: 'ended',
+              launcher: {
+                mode: 'hot',
+                pid: 1,
+                running: false,
+                process_alive: true,
+                exit_code: null,
+                signal: null,
+                silent_s: null,
+              },
+              time: {
+                event: 'time',
+                seq: 10,
+                t_ms: 500,
+                sim_ms: 1000,
+                actual_speed: 1,
+                late_steps: 0,
+                max_late_ms: 0,
+                slipped_ms: 0,
+              },
+              result: {
+                vehicle_sil_run: 3,
+                result: 'stopped',
+                end: 'stopped',
+                ok: true,
+                message: 'stopped',
+                interrupted_by: 'stop command',
+                errors: 0,
+                warnings: 0,
+                notes: 0,
+                participants: [],
+                findings: [],
+              },
+              allowed: serverAllowed(1, startOk, notRunning),
+            },
+            1,
+          ),
+        },
+        { type: 'synced', run_id: '1', last_seq: 10 },
+      );
+      expect(rig.front.clock.get().sim_ms).toBe(1000);
+
+      rig.front.stageParameters({ 'Engine.k_p': 2.5 });
+      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' });
+      const runReq = rig.http.expectOne('api/run');
+      expect(runReq.request.body).toMatchObject({ file: 'sim.yaml', start_paused: true });
+      runReq.flush({ instance: 'x', run_id: '2' });
+      await rig.turn();
+
+      // Deliver run 2 session + holding state at t=0 + ready variables in one batch:
+      // must not read stale run-1 sim_ms=1000 when FrontActions clears startedRunId.
+      await rig.deliver(
+        {
+          type: 'session',
+          stream_seq: 10,
+          session: summary({ phase: null, allowed: serverAllowed(2, alreadyRunning) }, 2),
+        },
+        {
+          ...event(
+            stateEvent(
+              1,
+              {
+                phase: 'waiting',
+                paused: true,
+                holding: true,
+                paused_at_ms: 0,
+              },
+              {
+                pause: ok,
+                resume: ok,
+                step: { ...ok, min_ms: 1, max_ms: 1000 },
+                speed: { ...ok, min: 0.1, max: 100 },
+                run_until: ok,
+                write: ok,
+              },
+            ),
+            2,
+          ),
+          stream_seq: 11,
+        },
+        {
+          ...readyVariablesMsg('2', [{ name: 'k_p', role: 'parameter' }]),
+          stream_seq: 12,
+        },
+      );
+      await rig.turn();
+
+      const writeReq = rig.http.expectOne('api/write');
+      expect(writeReq.request.body).toMatchObject({
+        run_id: '2',
+        writes: { Engine: { k_p: 2.5 } },
+      });
+      writeReq.flush({ run_id: '2', operation: 1 });
+      await rig.turn();
+
+      const resumeReq = rig.http.expectOne('api/time');
+      expect(resumeReq.request.body).toMatchObject({ command: 'resume', run_id: '2' });
+      const resumeId = (resumeReq.request.body as { id: number }).id;
+      resumeReq.flush({ accepted: true });
+      await rig.deliver(
+        { ...event(commandEvent(2, 'resume', resumeId), 2), stream_seq: 13 },
+        {
+          type: 'operation',
+          stream_seq: 14,
+          run_id: '2',
+          seq: 1,
+          state: 'applied',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
+          },
+        },
+      );
+
+      await startPromise;
+      expect(rig.front.status.get().problem).toBeNull();
+    });
+
     it('keeps paused without calling resume() when caller explicitly passed start_paused: true', async () => {
       const rig = await open();
       await syncIdle(rig);
