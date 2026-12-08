@@ -3,7 +3,7 @@
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
 
-  - `build/gui-protocol/openapi.yaml`                        (all 32 `/api/*` HTTP endpoints)
+  - `build/gui-protocol/openapi.yaml`                        (all 33 `/api/*` HTTP endpoints)
   - `build/gui-protocol/schemas/ws-server.schema.json`       (all 15 server -> client WebSocket frames)
   - `build/gui-protocol/schemas/ws-client.schema.json`       (all 5 client -> server WebSocket frames)
   - `build/gui-protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
@@ -59,7 +59,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all 32 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
+    "OpenAPI 3.1.0 schema covering all 33 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -298,12 +298,22 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
         ack["properties"] = props
         defs["TimeCommandAck"] = ack
 
+    if "CanCodecDecodeBatchRequest" in defs and "CanCodecDecodeRequest" in defs:
+        batch_req = dict(defs["CanCodecDecodeBatchRequest"])
+        batch_props = dict(batch_req.get("properties", {}))
+        if isinstance(batch_props.get("items"), dict):
+            items_schema = dict(batch_props["items"])
+            items_schema["items"] = {"$ref": "#/components/schemas/CanCodecDecodeRequest"}
+            batch_props["items"] = items_schema
+            batch_req["properties"] = batch_props
+            defs["CanCodecDecodeBatchRequest"] = batch_req
+
     sorted_defs = {name: _canonicalize_schema(defs[name]) for name in sorted(defs)}
     return refs, sorted_defs
 
 
 def build_openapi_document() -> dict[str, Any]:
-    """Builds the complete OpenAPI 3.1.0 document for all 32 `/api/*` endpoints."""
+    """Builds the complete OpenAPI 3.1.0 document for all 33 `/api/*` endpoints."""
     routes = route_specs()
     refs, schemas = _collect_openapi_schemas(routes)
 

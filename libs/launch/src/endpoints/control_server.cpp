@@ -713,6 +713,21 @@ public:
         return info;
     }
 
+    void drain_before_end(const std::function<bool()>& should_abort) override
+    {
+        control_grpc::ControlServer* srv = nullptr;
+        {
+            const std::lock_guard lock(end_mutex_);
+            srv = server_.get();
+        }
+        if (srv == nullptr || !hub_ || hub_->peers().empty())
+        {
+            return;
+        }
+        const bool credentialed = !options_.security.credentials.empty();
+        srv->wait_for_final_snapshot(std::chrono::milliseconds(credentialed ? 500 : 150), should_abort);
+    }
+
     void end() override
     {
         const std::lock_guard lock(end_mutex_);

@@ -1118,5 +1118,91 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       );
       await expect(rerun).resolves.toBeUndefined();
     });
+
+    it('createFront(options?) auto-fills browser baseUrl and takeToken(window), and throws no-token in Node without baseUrl', () => {
+      // In Node (no globalThis.window), omitting baseUrl throws ActionError('no-token')
+      expect(() => createFront()).toThrow(
+        expect.objectContaining({ code: 'no-token', outcome: 'refused' }),
+      );
+      expect(() => createFront({ watchPeriodMs: 50 })).toThrow(
+        expect.objectContaining({ code: 'no-token', outcome: 'refused' }),
+      );
+
+      const globalRecord = globalThis as { window?: unknown };
+      const prevWindow = globalRecord.window;
+      const stored = new Map<string, string>();
+      const replacedUrls: (string | null | undefined)[] = [];
+      const mockWindow = {
+        location: {
+          href: 'http://127.0.0.1:8765/workbench/#token=browser-secret',
+          hash: '#token=browser-secret',
+          pathname: '/workbench/',
+          search: '?ecu=Engine',
+        },
+        history: {
+          state: { tab: 1 },
+          replaceState(_data: unknown, _unused: string, url?: string | null) {
+            replacedUrls.push(url);
+            mockWindow.location.hash = '';
+            mockWindow.location.href = 'http://127.0.0.1:8765/workbench/?ecu=Engine';
+          },
+        },
+        sessionStorage: {
+          getItem: (k: string) => stored.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            stored.set(k, v);
+          },
+        },
+      };
+      globalRecord.window = mockWindow;
+      try {
+        const http1 = new FakeHttp();
+        const fake1 = new FakeWebSockets();
+        const front1 = createFront({ http: http1.transport, socket: fake1.factory });
+        expect(replacedUrls).toEqual(['/workbench/?ecu=Engine']);
+        front1.low.connect();
+        expect(fake1.last().url).toBe('ws://127.0.0.1:8765/ws');
+        fake1.last().open();
+        expect(fake1.last().greeting).toEqual([{ type: 'auth', token: 'browser-secret' }]);
+        front1.close();
+
+        // Subsequent zero-arg / same-origin calls read the token stored in sessionStorage; cross-origin never leaks it
+        const fake2 = new FakeWebSockets();
+        const front2 = createFront({
+          baseUrl: 'http://127.0.0.1:8765/',
+          socket: fake2.factory,
+        });
+        front2.low.connect();
+        fake2.last().open();
+        expect(fake2.last().greeting).toEqual([{ type: 'auth', token: 'browser-secret' }]);
+        front2.close();
+
+        const fakeCross = new FakeWebSockets();
+        const frontCross = createFront({
+          baseUrl: 'http://127.0.0.1:9999/',
+          socket: fakeCross.factory,
+        });
+        frontCross.low.connect();
+        fakeCross.last().open();
+        expect(fakeCross.last().greeting).toEqual([{ type: 'auth', token: '' }]);
+        frontCross.close();
+
+        // Partial SSR window = {} or window = { location: {} } throws ActionError('no-token') rather than TypeError
+        globalRecord.window = {};
+        expect(() => createFront()).toThrow(
+          expect.objectContaining({ name: 'ActionError', code: 'no-token', outcome: 'refused' }),
+        );
+        globalRecord.window = { location: {} };
+        expect(() => createFront()).toThrow(
+          expect.objectContaining({ name: 'ActionError', code: 'no-token', outcome: 'refused' }),
+        );
+      } finally {
+        if (prevWindow === undefined) {
+          delete globalRecord.window;
+        } else {
+          globalRecord.window = prevWindow;
+        }
+      }
+    });
   });
 });

@@ -1583,7 +1583,9 @@ export function RunTimeline(props: { src: string; onCursor: (ms: number | null) 
 }
 ```
 
-For full 5-framework setup examples (Vanilla TS, Angular, React 18/19, Vue 3, and Svelte 5), see "[Framework setup (5 frameworks)](../gui/client/README.md#framework-setup-5-frameworks)" in `gui/client/README.md`.
+Note on CAN frames inside `<vehicle-sil-timeline>`: its synchronized CAN drawer toggles between **Raw CAN** and **J1939 frames** (`mode: 'j1939'`). Both modes stay stateless 1-frame = 1-row views; when J1939 Transport Protocol frames (PGN `0xEC00` / `0xEB00`) are present in **J1939 frames** mode, the drawer shows a 1-line notice directing you to `/can` or `.canlog` queries for reassembled multi-frame J1939 messages.
+
+For full 5-framework setup examples—including a React 19 `createFront()` + `watchVariables` alias-map + `<vehicle-sil-timeline>` recipe—see "[Framework setup (5 frameworks)](../gui/client/README.md#framework-setup-5-frameworks)" in `gui/client/README.md`.
 
 ### Screen template (`gui_starter`)
 

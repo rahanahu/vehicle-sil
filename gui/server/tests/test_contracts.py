@@ -418,7 +418,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 32
+    assert len(specs) == 33
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -946,6 +946,24 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 },
             ],
         },
+        ("POST", "/api/can-codecs/decode-batch"): {
+            "items": [
+                {
+                    "kind": "raw",
+                    "network": "CAN1",
+                    "matched": False,
+                    "status": "unmatched",
+                    "transfer_status": None,
+                    "source_id": None,
+                    "filename": None,
+                    "definition": None,
+                    "payload_length": 8,
+                    "expected_length": None,
+                    "reason": None,
+                    "signals": [],
+                },
+            ],
+        },
         ("POST", "/api/runs/{run_id}/can/exports"): {
             "instance": "0123456789abcdef",
             "run_id": "1",
@@ -1053,6 +1071,15 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/can-codecs/decode"): [
             {"kind": "raw", "network": "CAN1", "can_id": 0x100, "extended": False, "rtr": False, "data": "4006000000000000"},
             {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 0x00, "da": None, "transport": "single", "status": "complete", "expected_length": 8, "data": "0000004006000000"},
+        ],
+        ("POST", "/api/can-codecs/decode-batch"): [
+            {"items": []},
+            {
+                "items": [
+                    {"kind": "raw", "network": "CAN1", "can_id": 0x100, "extended": False, "rtr": False, "data": "4006000000000000"},
+                    {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 0x00, "da": None, "transport": "single", "status": "complete", "expected_length": 8, "data": "0000004006000000"},
+                ],
+            },
         ],
         ("POST", "/api/runs/{run_id}/can/exports"): [
             {},

@@ -300,6 +300,13 @@ export interface InternalQueuedOperation extends QueuedOperation {
   [ON_SETTLED]?(listener: (outcome: OperationView | WriteError) => void): () => void;
 }
 
+/** Internal hook exposing `VariablesFeed.runEpoch()` across server restarts with the same `run_id`. */
+export const RUN_EPOCH = Symbol('runEpoch');
+
+export interface InternalClientVariables extends ClientVariables {
+  [RUN_EPOCH]?(): number;
+}
+
 /** Clock and link signals driving the four-mode write watchdog. */
 export interface WriteClockSource {
   readonly connection: Readable<ConnectionState>;

@@ -431,7 +431,9 @@ const en: MessageDictionary = {
     shown === total ? `CAN frames (${total})` : `CAN frames (${shown} / ${total})`,
   'can.modeLabel': 'CAN display mode',
   'can.modeRaw': 'Raw CAN',
-  'can.modeProtocol': 'J1939',
+  'can.modeProtocol': 'J1939 frames',
+  'can.tpRawNotice':
+    'Per-frame 29-bit ID view: multi-frame J1939 TP transfers appear as raw 0xEC00 / 0xEB00 frames (use /can or .canlog query for reassembled messages).',
   'can.excludedStd': ({ count }) =>
     `${count} 11-bit standard frame${count === 1 ? '' : 's'} excluded in J1939 mode (switch to Raw CAN to view).`,
   'can.allNetworks': 'All networks',
@@ -935,7 +937,9 @@ const ja: MessageDictionary = {
     shown === total ? `CAN フレーム（${total}）` : `CAN フレーム（${shown} / ${total}）`,
   'can.modeLabel': 'CAN 表示モード',
   'can.modeRaw': 'Raw CAN',
-  'can.modeProtocol': 'J1939',
+  'can.modeProtocol': 'J1939 フレーム',
+  'can.tpRawNotice':
+    '29-bit ID のフレーム単位表示です。複数フレームの J1939 TP 転送は生の 0xEC00 / 0xEB00 フレームとして表示されます（再構成済みメッセージは /can または .canlog クエリで確認できます）。',
   'can.excludedStd': ({ count }) =>
     `11-bit 標準フレーム ${count} 件は J1939 対象外のため除外しています（Raw CAN モードで確認できます）。`,
   'can.allNetworks': 'すべてのネットワーク',

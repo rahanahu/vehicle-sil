@@ -3723,4 +3723,94 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
 
     ctrl.dispose();
   });
+
+  it('ignores initial live 0-frame summary retention so live counters are not shadowed, prevents stale regressions, and accepts closed 0-frame retention', async () => {
+    const emptyLiveRetention = makeRetention({
+      available: true,
+      recording: true,
+      closed: false,
+      total_frames: 0,
+      retained_frames: 0,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 0,
+      latest_seq: 0,
+      oldest_at_ns: null,
+      latest_at_ns: null,
+      oldest_ms: null,
+      latest_ms: null,
+    });
+    const populatedRetention = makeRetention({
+      total_frames: 42,
+      retained_frames: 42,
+      oldest_seq: 1,
+      latest_seq: 42,
+    });
+    const closedZeroRetention = makeRetention({
+      available: true,
+      recording: false,
+      closed: true,
+      total_frames: 0,
+      retained_frames: 0,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 0,
+      latest_seq: 0,
+      oldest_at_ns: null,
+      latest_at_ns: null,
+      oldest_ms: null,
+      latest_ms: null,
+    });
+
+    let nextSummaryRetention: CanRetention = emptyLiveRetention;
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        return { format: 1, retention: nextSummaryRetention, networks: [] };
+      },
+      async queryCanFrames() {
+        return {
+          retention: populatedRetention,
+          networks: ['CAN0'],
+          items: [makeQueryItem(42, 42)],
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+        };
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient);
+    ctrl.setRun('run-startup-0');
+
+    // 1. Live 0-frame startup summary updates summaryFormat but keeps state().retention === null
+    const summaryResp = await ctrl.refreshSummary();
+    expect(summaryResp?.retention.total_frames).toBe(0);
+    expect(ctrl.state().summaryFormat).toBe(1);
+    expect(ctrl.state().retention).toBeNull();
+
+    // 2. Populated query sets retention (total_frames = 42); a stale 0-frame or lower-seq summary never overwrites it
+    await ctrl.queryLatest();
+    expect(ctrl.state().retention?.total_frames).toBe(42);
+    nextSummaryRetention = emptyLiveRetention;
+    await ctrl.refreshSummary();
+    expect(ctrl.state().retention?.total_frames).toBe(42);
+    nextSummaryRetention = makeRetention({ total_frames: 10, retained_frames: 10, latest_seq: 10 });
+    await ctrl.refreshSummary();
+    expect(ctrl.state().retention?.total_frames).toBe(42);
+
+    // 3. On an ended/closed 0-frame run, closed 0-frame retention IS published
+    ctrl.setRun('run-closed-0');
+    nextSummaryRetention = closedZeroRetention;
+    await ctrl.refreshSummary();
+    expect(ctrl.state().retention).toEqual(closedZeroRetention);
+
+    ctrl.dispose();
+  });
 });

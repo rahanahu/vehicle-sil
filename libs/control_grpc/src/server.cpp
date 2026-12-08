@@ -266,12 +266,36 @@ SimulationMonitor* ControlServer::simulation() noexcept
     return impl_->monitor.get();
 }
 
+void ControlServer::wait_for_final_snapshot(std::chrono::milliseconds timeout,
+                                            const std::function<bool()>& should_abort)
+{
+    {
+        const std::lock_guard lock(impl_->shutdown_mutex);
+        if (impl_->shut_down)
+        {
+            return;
+        }
+    }
+    if (impl_->monitor)
+    {
+        impl_->monitor->poll();
+    }
+    if (impl_->clients.wait_for_final_snapshot)
+    {
+        impl_->clients.wait_for_final_snapshot(timeout, should_abort);
+    }
+}
+
 void ControlServer::shutdown()
 {
     const std::lock_guard lock(impl_->shutdown_mutex);
     if (std::exchange(impl_->shut_down, true))
     {
         return;
+    }
+    if (impl_->monitor)
+    {
+        impl_->monitor->poll();
     }
     impl_->stopping = true;
     if (impl_->clients.close_watches)

@@ -1,6 +1,6 @@
 /**
  * Shapes and strict wire parsers for the GUI server's runtime CAN/J1939 signal codec HTTP API
- * (`/api/can-codecs`, `/api/can-codecs/register`, `/api/can-codecs/unregister`, `/api/can-codecs/decode`),
+ * (`/api/can-codecs`, `/api/can-codecs/register`, `/api/can-codecs/unregister`, `/api/can-codecs/decode`, `/api/can-codecs/decode-batch`),
  * plus typed error-detail helpers for `409 codec-conflict`, `422 invalid-codec`, and `503 codec-unavailable`.
  */
 
@@ -133,6 +133,14 @@ export interface CanCodecDecodeJ1939Request {
 /** Body of `POST api/can-codecs/decode` (discriminated on `kind`). */
 export type CanCodecDecodeRequest = CanCodecDecodeRawRequest | CanCodecDecodeJ1939Request;
 
+/** Maximum number of items accepted in a single `POST api/can-codecs/decode-batch` request. */
+export const MAX_CAN_CODEC_DECODE_BATCH_ITEMS = 2000;
+
+/** Body of `POST api/can-codecs/decode-batch`. */
+export interface CanCodecDecodeBatchRequest {
+  items: readonly CanCodecDecodeRequest[];
+}
+
 /** Matched message definition metadata returned in `CanCodecDecodeResponse.definition`. */
 export interface CanCodecDecodedDefinition {
   name: string;
@@ -189,6 +197,11 @@ export interface CanCodecDecodeResponse {
   expected_length: number | null;
   reason: string | null;
   signals: CanCodecDecodedSignal[];
+}
+
+/** Answer of `POST api/can-codecs/decode-batch`. */
+export interface CanCodecDecodeBatchResponse {
+  items: CanCodecDecodeResponse[];
 }
 
 /** One overlapping definition entry in `409 codec-conflict` (`detail.conflicts[]`). */
@@ -384,9 +397,7 @@ const readCanCodecDecodedSignal: Reader<CanCodecDecodedSignal> = (value, path) =
   };
 };
 
-/** Reads the answer of `POST api/can-codecs/decode`. */
-export const readCanCodecDecodeResponse = (value: unknown): CanCodecDecodeResponse => {
-  const path = 'can_codec_decode';
+const readCanCodecDecodeItem: Reader<CanCodecDecodeResponse> = (value, path) => {
   const f = object(value, path);
   return {
     kind: field(f, path, 'kind', readCanCodecMatchKind),
@@ -401,6 +412,19 @@ export const readCanCodecDecodeResponse = (value: unknown): CanCodecDecodeRespon
     expected_length: field(f, path, 'expected_length', nullable(nonNegativeInteger)),
     reason: field(f, path, 'reason', nullable(string)),
     signals: field(f, path, 'signals', array(readCanCodecDecodedSignal)),
+  };
+};
+
+/** Reads the answer of `POST api/can-codecs/decode`. */
+export const readCanCodecDecodeResponse = (value: unknown): CanCodecDecodeResponse =>
+  readCanCodecDecodeItem(value, 'can_codec_decode');
+
+/** Reads the answer of `POST api/can-codecs/decode-batch`. */
+export const readCanCodecDecodeBatchResponse = (value: unknown): CanCodecDecodeBatchResponse => {
+  const path = 'can_codec_decode_batch';
+  const f = object(value, path);
+  return {
+    items: field(f, path, 'items', array(readCanCodecDecodeItem)),
   };
 };
 

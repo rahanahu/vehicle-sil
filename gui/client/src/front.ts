@@ -2,7 +2,7 @@
 // `createClient` makes; the same object is `front.low`), the launcher's `state` and the GUI server's `allowed`. It adds
 // to the low client and changes nothing in it. The rules of what it shows are in front-compose.ts, the operations in
 // front-actions.ts and the variable in front-variable.ts.
-import { ClientOptions, buildClient, validateClientOptions } from './client';
+import { CLIENT_OPTION_FIELDS, ClientOptions, buildClient, validateClientOptions } from './client';
 import { HttpError } from './http';
 import { ANSWER_TIMEOUT_MS } from './time';
 import { takeToken } from './token';
@@ -33,8 +33,12 @@ import {
 import { FrontActions, actionError, noFileError } from './front-actions';
 import { entriesOf, outsideRows } from './front-outside';
 import {
+  enqueueFrontVariables,
+  externalWriteTrackerOf,
   makeVariable,
+  normalizeFrontVariableWrites,
   refOf,
+  registerExternalWriteTracker,
   registerVariableEditorBridge,
   validateFrontWriteOptions,
   variableEditorBridge,
@@ -142,6 +146,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     limits: low.limits.get(),
     busy: actions.busyForCurrent(),
     awaitingRunSession: actions.isAwaitingRunSession(),
+    startedRunId: actions.currentStartedRunId(),
     stopConfirmed: actions.isStopConfirmed(),
     valuesSimMs: valuesSimMs.get(),
     valuesSession: low.variables.state.get().session,
@@ -296,6 +301,39 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       ? new ActionError('offline', s.problem?.message ?? 'offline', 'refused')
       : null;
 
+  const refuseWriteForLink = (): ActionError | null => {
+    const s = snapshot();
+    const link = linkOf(s);
+    if (link === 'rejected' || link === 'incompatible') {
+      return new ActionError(link, writeControl.get().reason?.message ?? link, 'refused');
+    }
+    if (link === 'offline' && low.session.currentInstance() === null) {
+      const why = linkProblem(s);
+      return new ActionError('offline', why?.message ?? 'offline', 'refused');
+    }
+    return null;
+  };
+
+  const waitWriteSync = (signal?: AbortSignal): Promise<void> => {
+    if (linkOf(snapshot()) !== 'connecting') return Promise.resolve();
+    if (!signal) return actions.waitForSync('write', false);
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () =>
+        reject(new ActionError('aborted', 'the write was aborted before it was sent', 'refused'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      actions.waitForSync('write', false).then(
+        () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
+  };
+
   return {
     low,
     status,
@@ -360,6 +398,24 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           reqOptions?.signal?.aborted
         ) {
           throw new ActionError('aborted', 'the CAN export request was aborted', 'unknown');
+        }
+        throw actionError(error);
+      });
+    },
+    decodeCanBatch: (request, reqOptions) => {
+      if (reqOptions?.signal?.aborted) {
+        return Promise.reject(
+          new ActionError('aborted', 'the CAN batch decode request was aborted', 'unknown'),
+        );
+      }
+      return low.decodeCanBatch(request, reqOptions).catch((error: unknown) => {
+        if (
+          error instanceof HttpError &&
+          error.status === 0 &&
+          !error.timedOut &&
+          reqOptions?.signal?.aborted
+        ) {
+          throw new ActionError('aborted', 'the CAN batch decode request was aborted', 'unknown');
         }
         throw actionError(error);
       });
@@ -634,23 +690,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       const key = `${named.peer}\u0000${named.name}`;
       let variable = variables.get(key);
       if (!variable) {
-        const base = makeVariable(
-          low,
-          named,
-          () => {
-            const s = snapshot();
-            const link = linkOf(s);
-            if (link === 'rejected' || link === 'incompatible') {
-              return new ActionError(link, writeControl.get().reason?.message ?? link, 'refused');
-            }
-            if (link === 'offline' && low.session.currentInstance() === null) {
-              const why = linkProblem(s);
-              return new ActionError('offline', why?.message ?? 'offline', 'refused');
-            }
-            return null;
-          },
-          writeControl,
-        );
+        const base = makeVariable(low, named, refuseWriteForLink, writeControl);
         const enqueueWithSync = (
           value: number | boolean | string,
           writeOptions?: Parameters<typeof base.enqueue>[1],
@@ -665,31 +705,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           if (linkOf(snapshot()) !== 'connecting') {
             return base.enqueue(value, writeOptions);
           }
-          const signal = writeOptions?.signal;
-          const waitSync = signal
-            ? new Promise<void>((resolve, reject) => {
-                const onAbort = () =>
-                  reject(
-                    new ActionError(
-                      'aborted',
-                      'the write was aborted before it was sent',
-                      'refused',
-                    ),
-                  );
-                signal.addEventListener('abort', onAbort, { once: true });
-                actions.waitForSync('write', false).then(
-                  () => {
-                    signal.removeEventListener('abort', onAbort);
-                    resolve();
-                  },
-                  (error: unknown) => {
-                    signal.removeEventListener('abort', onAbort);
-                    reject(error);
-                  },
-                );
-              })
-            : actions.waitForSync('write', false);
-          return waitSync.then(() => base.enqueue(value, writeOptions));
+          return waitWriteSync(writeOptions?.signal).then(() => base.enqueue(value, writeOptions));
         };
         variable = {
           get: base.get,
@@ -707,9 +723,69 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
         };
         const bridge = variableEditorBridge(base);
         if (bridge) registerVariableEditorBridge(variable, bridge);
+        const extTracker = externalWriteTrackerOf(base);
+        if (extTracker) registerExternalWriteTracker(variable, extTracker);
         variables.set(key, variable);
       }
       return variable;
+    },
+    enqueueVariables: (writes, writeOptions) => {
+      const bad = validateFrontWriteOptions(writeOptions);
+      if (bad) return Promise.reject(bad);
+      if (writeOptions?.signal?.aborted) {
+        return Promise.reject(
+          new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+        );
+      }
+      let grouped: ReturnType<typeof normalizeFrontVariableWrites>;
+      try {
+        grouped = normalizeFrontVariableWrites(writes);
+      } catch (error) {
+        return Promise.reject(actionError(error));
+      }
+      const send = () =>
+        enqueueFrontVariables(
+          low,
+          grouped,
+          refuseWriteForLink,
+          (peer, name) => variables.get(`${peer}\u0000${name}`),
+          writeOptions,
+        );
+      if (linkOf(snapshot()) !== 'connecting') return send();
+      return waitWriteSync(writeOptions?.signal).then(send);
+    },
+    writeVariables: (writes, writeOptions) => {
+      const bad = validateFrontWriteOptions(writeOptions);
+      if (bad) return Promise.reject(bad);
+      if (writeOptions?.signal?.aborted) {
+        return Promise.reject(
+          new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+        );
+      }
+      let grouped: ReturnType<typeof normalizeFrontVariableWrites>;
+      try {
+        grouped = normalizeFrontVariableWrites(writes);
+      } catch (error) {
+        return Promise.reject(actionError(error));
+      }
+      const send = () =>
+        enqueueFrontVariables(
+          low,
+          grouped,
+          refuseWriteForLink,
+          (peer, name) => variables.get(`${peer}\u0000${name}`),
+          writeOptions,
+        );
+      const queuedPromise =
+        linkOf(snapshot()) !== 'connecting'
+          ? send()
+          : waitWriteSync(writeOptions?.signal).then(send);
+      return queuedPromise.then((queued) =>
+        queued.applied({
+          ...(writeOptions?.timeoutMs !== undefined ? { timeoutMs: writeOptions.timeoutMs } : {}),
+          ...(writeOptions?.signal !== undefined ? { signal: writeOptions.signal } : {}),
+        }),
+      );
     },
     close: () => {
       if (closed) return;
@@ -773,21 +849,101 @@ async function open(rawOptions: unknown, onClose: () => void): Promise<Front> {
  * defaults (`DEFAULT_LIMITS`).
  * Most code wants `connect()`.
  */
-export function createFront(options: ClientOptions): Front {
-  return makeFront(options, () => undefined);
+function safeTakeToken(page: Window): string | null {
+  if (typeof page.location?.hash !== 'string') return null;
+  if (typeof page.history?.replaceState !== 'function') {
+    return takeToken({
+      location: {
+        hash: page.location.hash,
+        pathname: typeof page.location.pathname === 'string' ? page.location.pathname : '/',
+        search: typeof page.location.search === 'string' ? page.location.search : '',
+      },
+      history: { state: null, replaceState: () => undefined },
+      sessionStorage: page.sessionStorage,
+    });
+  }
+  return takeToken(page);
+}
+
+function resolveCreateFrontOptions(rawOptions?: Partial<ClientOptions>): ClientOptions {
+  if (rawOptions !== undefined) {
+    if (typeof rawOptions !== 'object' || rawOptions === null || Array.isArray(rawOptions)) {
+      throw new ActionError(
+        'invalid-argument',
+        'options must be an object with baseUrl',
+        'refused',
+      );
+    }
+    const unknown = Object.keys(rawOptions).filter((k) => !CLIENT_OPTION_FIELDS.has(k));
+    if (unknown.length > 0) {
+      throw new ActionError(
+        'unknown-field',
+        `options has ${unknown.join(', ')}, which connect, createFront and createClient do not know: the fields are ${[...CLIENT_OPTION_FIELDS].join(', ')}`,
+        'refused',
+      );
+    }
+  }
+  const candidate = (rawOptions ?? {}) as Partial<ClientOptions>;
+  const page = (globalThis as { window?: Window }).window;
+  const pageHref = typeof page?.location?.href === 'string' ? page.location.href : undefined;
+  if (candidate.baseUrl === undefined) {
+    if (!page || !pageHref) {
+      throw new ActionError(
+        'no-token',
+        'createFront() without baseUrl works in a page that the GUI server served. In Node, pass { baseUrl } (and token unless the server runs with --no-auth)',
+        'refused',
+      );
+    }
+    let baseUrl: string;
+    try {
+      baseUrl = new URL('/', pageHref).href;
+    } catch {
+      throw new ActionError(
+        'no-token',
+        'createFront() without baseUrl works in a page that the GUI server served. In Node, pass { baseUrl } (and token unless the server runs with --no-auth)',
+        'refused',
+      );
+    }
+    const token = candidate.token !== undefined ? candidate.token : safeTakeToken(page);
+    return { ...candidate, baseUrl, token };
+  }
+  if (
+    candidate.token === undefined &&
+    page &&
+    pageHref &&
+    typeof candidate.baseUrl === 'string' &&
+    candidate.baseUrl.length > 0 &&
+    !candidate.baseUrl.includes('#')
+  ) {
+    let sameOrigin: boolean;
+    try {
+      sameOrigin = new URL(candidate.baseUrl).origin === new URL(pageHref).origin;
+    } catch {
+      sameOrigin = false;
+    }
+    if (sameOrigin) {
+      return { ...(candidate as ClientOptions), token: safeTakeToken(page) };
+    }
+  }
+  return candidate as ClientOptions;
+}
+
+export function createFront(options?: Partial<ClientOptions>): Front {
+  return makeFront(resolveCreateFrontOptions(options), () => undefined);
 }
 
 /** Where this page was opened from, in the browser (the server's root and, if present, the token of the URL it printed). */
 function pageOptions(): ConnectOptions {
   const page = (globalThis as { window?: Window }).window;
-  if (!page) {
+  const pageHref = typeof page?.location?.href === 'string' ? page.location.href : undefined;
+  if (!page || !pageHref) {
     throw new ActionError(
       'no-token',
       'connect() without options works in a page that the GUI server served. In Node, pass { baseUrl } (and token unless the server runs with --no-auth)',
       'refused',
     );
   }
-  return { baseUrl: new URL('/', page.location.href).href, token: takeToken(page) };
+  return { baseUrl: new URL('/', pageHref).href, token: safeTakeToken(page) };
 }
 
 /**

@@ -1,10 +1,12 @@
 import { ActionError } from './front-types';
 import { noteOf, noteReasonOf } from './front-variable';
+import { HttpError } from './http';
 import type { ValueCondition } from './variable-state';
 import {
   Rig,
   alreadyRunning,
   defaultRuntime,
+  pausedState,
   refusal,
   serverAllowed,
   stateEvent,
@@ -647,6 +649,346 @@ describe('the front door: a variable', () => {
         code: 'session-changed',
         outcome: 'refused',
       });
+    });
+
+    it('exposes WriteStatus queued.value while paused and supports front.enqueueVariables / front.writeVariables with ActionError', async () => {
+      const rig = await running(pausedState(1));
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: {
+          state: 'ready',
+          reason: null,
+          peers: [
+            {
+              name: 'Engine',
+              connected: true,
+              variables: [
+                {
+                  name: 'engine.offset',
+                  type: 'real',
+                  role: 'input',
+                  writable: true,
+                  unit: 'rpm',
+                  min: null,
+                  max: null,
+                  step: null,
+                  description: '',
+                  enum: null,
+                },
+                {
+                  name: 'ecu.bus.CAN1.connected',
+                  type: 'bool',
+                  role: 'input',
+                  writable: true,
+                  unit: '',
+                  min: null,
+                  max: null,
+                  step: null,
+                  description: '',
+                  enum: null,
+                },
+                {
+                  name: 'ecu.bus.CAN1.tx',
+                  type: 'bool',
+                  role: 'input',
+                  writable: true,
+                  unit: '',
+                  min: null,
+                  max: null,
+                  step: null,
+                  description: '',
+                  enum: null,
+                },
+                {
+                  name: 'ecu.bus.CAN1.rx',
+                  type: 'bool',
+                  role: 'input',
+                  writable: true,
+                  unit: '',
+                  min: null,
+                  max: null,
+                  step: null,
+                  description: '',
+                  enum: null,
+                },
+              ],
+            },
+          ],
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+        },
+      });
+
+      // 1. Paused single-variable enqueue exposes write_status = { kind: 'queued', seq, value } until stepped
+      const offset = rig.front.variable('Engine.engine.offset');
+      const seenStatuses: unknown[] = [];
+      const unsub = offset.subscribe((v) => seenStatuses.push(v.write_status));
+      const qSingleP = offset.enqueue(42.5);
+      expect(offset.get().write_status).toEqual({ kind: 'sending' });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 31 });
+      const qSingle = await qSingleP;
+      expect(qSingle.seq).toBe(31);
+      expect(offset.get().write_status).toEqual({ kind: 'queued', seq: 31, value: 42.5 });
+
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 31,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 510, late: false, reason: null } },
+      });
+      await expect(qSingle.applied()).resolves.toMatchObject({
+        seq: 31,
+        appliedAtMs: 510,
+        value: 42.5,
+      });
+      expect(offset.get().write_status).toEqual({ kind: 'applied', atMs: 510 });
+      expect(seenStatuses).toContainEqual({ kind: 'queued', seq: 31, value: 42.5 });
+      unsub();
+
+      // 2. front.enqueueVariables & front.writeVariables accept both peer-grouped (busGateWritesForMode) and flat 'Peer.var'
+      const rxVar = rig.front.variable('Engine.ecu.bus.CAN1.rx');
+      const batchQPromise = rig.front.enqueueVariables({
+        Engine: {
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': false,
+        },
+        'Engine.engine.offset': 90,
+      });
+      const batchReq = rig.http.expectOne('api/write');
+      expect(batchReq.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: {
+          Engine: {
+            'ecu.bus.CAN1.connected': true,
+            'ecu.bus.CAN1.tx': true,
+            'ecu.bus.CAN1.rx': false,
+            'engine.offset': 90,
+          },
+        },
+      });
+      batchReq.flush({ run_id: '1', operation: 32 });
+      const batchQueued = await batchQPromise;
+      expect(batchQueued).toMatchObject({ session: '1', seq: 32 });
+      expect(rxVar.get().write_status).toEqual({ kind: 'queued', seq: 32, value: false });
+      expect(offset.get().write_status).toEqual({ kind: 'queued', seq: 32, value: 90 });
+
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 32,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 520, late: false, reason: null } },
+      });
+      const opView = await batchQueued.applied();
+      expect(opView.state).toBe('applied');
+      expect(rxVar.get().write_status).toEqual({ kind: 'applied', atMs: 520 });
+
+      // 3. writeVariables resolves once applied and maps validation + server refusals to ActionError without polluting status.problem
+      const writeAllP = rig.front.writeVariables({ 'Engine.engine.offset': 100 });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 33 });
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 33,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 530, late: false, reason: null } },
+      });
+      await expect(writeAllP).resolves.toMatchObject({ seq: 33, state: 'applied' });
+
+      await expect(rig.front.enqueueVariables({})).rejects.toEqual(
+        expect.objectContaining({
+          name: 'ActionError',
+          code: 'invalid-argument',
+          outcome: 'refused',
+        }),
+      );
+      await expect(
+        rig.front.enqueueVariables({ Engine: { 'engine.offset': 1 }, 'Engine.engine.offset': 2 }),
+      ).rejects.toEqual(
+        expect.objectContaining({
+          name: 'ActionError',
+          code: 'invalid-argument',
+          outcome: 'refused',
+        }),
+      );
+
+      const refusedP = rig.front.writeVariables({ 'Engine.engine.offset': 5 });
+      rig.http.expectOne('api/write').flush(
+        {
+          error: { code: 'scenario-owns-writes', message: 'scenario owns writes', detail: null },
+        },
+        { status: 409, statusText: 'Conflict' },
+      );
+      await expect(refusedP).rejects.toEqual(
+        expect.objectContaining({
+          name: 'ActionError',
+          code: 'scenario-owns-writes',
+          outcome: 'refused',
+        }),
+      );
+      expect(rig.front.status.get().problem).toBeNull();
+    });
+
+    it('never shadows subsequent FrontVariable / enqueueVariables writes behind a settled VariableBinder status, and yields back on a newer binder edit', async () => {
+      const rig = await withVariable(pausedState(1));
+
+      const binding = rig.front.low.variables.bind(
+        { peer: 'Engine', name: 'engine.offset' },
+        { visible: true },
+      );
+      const variable = rig.front.variable('Engine.engine.offset');
+
+      // 1. Settle a VariableBinder write first so bound.writeStatus stays { kind: 'applied', atMs: 200 }
+      binding.write(10);
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 40 });
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 40,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 200, late: false, reason: null } },
+      });
+      expect(binding.state.get().writeStatus).toEqual({ kind: 'applied', atMs: 200 });
+      expect(variable.get().write_status).toEqual({ kind: 'applied', atMs: 200 });
+
+      // 2. Subsequent front.variable().enqueue() must override the stale binder status through sending -> queued -> applied
+      const q1P = variable.enqueue(25);
+      expect(variable.get().write_status).toEqual({ kind: 'sending' });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 41 });
+      const q1 = await q1P;
+      expect(variable.get().write_status).toEqual({ kind: 'queued', seq: 41, value: 25 });
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 41,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 310, late: false, reason: null } },
+      });
+      await q1.applied();
+      expect(variable.get().write_status).toEqual({ kind: 'applied', atMs: 310 });
+
+      // 3. Subsequent front.enqueueVariables() failure also overrides the stale binder status
+      const q2P = rig.front.enqueueVariables({ 'Engine.engine.offset': 50 });
+      expect(variable.get().write_status).toEqual({ kind: 'sending' });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 42 });
+      const q2 = await q2P;
+      expect(variable.get().write_status).toEqual({ kind: 'queued', seq: 42, value: 50 });
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 42,
+        state: 'late',
+        done: true,
+        peers: {
+          Engine: { state: 'late', applied_at_ms: null, late: true, reason: 'missed step' },
+        },
+      });
+      await expect(q2.applied()).rejects.toMatchObject({ code: 'late', outcome: 'refused' });
+      expect(variable.get().write_status).toEqual({
+        kind: 'failed',
+        code: 'late',
+        message: 'missed step',
+      });
+      expect(variable.get().problem).toEqual({ code: 'late', message: 'missed step' });
+
+      // 4. A newer VariableBinder transition clears the FrontVariable override and takes precedence again
+      binding.write(75);
+      expect(variable.get().write_status).toEqual({ kind: 'sending' });
+      expect(variable.get().problem).toBeNull();
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 43 });
+      await rig.turn();
+      expect(variable.get().write_status).toEqual({ kind: 'queued', seq: 43, value: 75 });
+      binding.close();
+    });
+
+    it('resets WriteStatus and problem to idle across server restarts that reuse the same run_id', async () => {
+      const rig = await withVariable(pausedState(1));
+
+      const variable = rig.front.variable('Engine.engine.offset');
+      const unsub = variable.subscribe(() => undefined);
+
+      // 1. Fail a write with HTTP timeout (`no-answer`) on instance 'x', run_id '1'
+      const timedOutWrite = variable.write(15).catch((e: unknown) => e);
+      rig.http.expectOne('api/write').fail(HttpError.noAnswer('POST', 'api/write', 10_000));
+      await expect(timedOutWrite).resolves.toMatchObject({ code: 'no-answer', outcome: 'unknown' });
+      expect(variable.get().write_status.kind).toBe('no-answer');
+      expect(variable.get().problem?.code).toBe('no-answer');
+
+      // 2. Also enqueue an in-flight write on instance 'x', run_id '1'
+      const interruptedWrite = variable.write(25).catch((e: unknown) => e);
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 50 });
+      await rig.turn();
+      expect(variable.get().write_status).toEqual({ kind: 'queued', seq: 50, value: 25 });
+
+      // 3. Server restarts as instance 'y' with the SAME run_id '1'
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'y',
+          session: {
+            ...summary(),
+            variables: {
+              state: 'ready',
+              reason: null,
+              peers: [
+                {
+                  name: 'Engine',
+                  connected: true,
+                  variables: [
+                    {
+                      name: 'engine.offset',
+                      type: 'real',
+                      role: 'input',
+                      writable: true,
+                      builtin: false,
+                      unit: 'rpm',
+                      min: null,
+                      max: null,
+                      step: null,
+                      description: '',
+                      enum: null,
+                      availability: 'active',
+                    },
+                  ],
+                },
+              ],
+              peers_omitted: 0,
+              variables_omitted: 0,
+              operations: [],
+              operations_from_seq: 0,
+              operations_open_omitted: 0,
+            },
+          },
+          allowed: serverAllowed(3, alreadyRunning),
+          replay: null,
+          runtime: defaultRuntime,
+        },
+        event(pausedState(1)),
+        { type: 'synced', run_id: '1', last_seq: null },
+      );
+
+      await expect(interruptedWrite).resolves.toMatchObject({
+        code: 'no-answer',
+        outcome: 'unknown',
+      });
+      expect(variable.get()).toMatchObject({
+        writing: false,
+        problem: null,
+        write_status: { kind: 'idle' },
+      });
+      unsub();
     });
 
     it('noteReasonOf maps every ValueCondition to a stable Reason code and matches noteOf()', () => {

@@ -627,6 +627,13 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         }
     }
     runner.publish_findings(true);
+    if (server_of_run != nullptr && report.run && report.run->setup.error.empty() &&
+        report.run->end.simulation != runner::SimulationEnd::NotStarted)
+    {
+        server_of_run->drain_before_end([&controls]() {
+            return controls.stops().count() >= runner::stop_level::kForce;
+        });
+    }
     controls.set_phase(runner::Phase::Ended);
     maybe_write_control_metrics();
     return report;

@@ -822,7 +822,7 @@ describe('client.variables.bind', () => {
     enabled.write(true);
     requests()[0].flush({ run_id: '1', operation: 4 });
     expect(enabled.state.get()).toMatchObject({
-      writeStatus: { kind: 'queued', seq: 4 },
+      writeStatus: { kind: 'queued', seq: 4, value: true },
       pending: true,
     });
     await deliver(hello('ready', 2), synced(2), values(0, false, { 'engine.enabled': false }, 2));

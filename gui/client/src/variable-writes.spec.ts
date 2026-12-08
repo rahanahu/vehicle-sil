@@ -226,7 +226,7 @@ describe('the writes of a bound variable', () => {
     expect(status()).toEqual({ kind: 'sending' });
     expect(pending()).toBe(50);
     requests()[0].flush({ run_id: '1', operation: 4 });
-    expect(status()).toEqual({ kind: 'queued', seq: 4 });
+    expect(status()).toEqual({ kind: 'queued', seq: 4, value: 50 });
     expect(pending()).toBe(50);
     await deliver(operation(4, 'applied', true));
     expect(status()).toEqual({ kind: 'applied', atMs: 200 });
@@ -279,7 +279,7 @@ describe('the writes of a bound variable', () => {
       expect(status()).toEqual({ kind: 'invalid', message: 'not a number' });
       const next = expectNextIsSent(60);
       next.flush({ run_id: '1', operation: 5 });
-      expect(status()).toEqual({ kind: 'queued', seq: 5 });
+      expect(status()).toEqual({ kind: 'queued', seq: 5, value: 60 });
     });
   }
 
@@ -372,7 +372,7 @@ describe('the writes of a bound variable', () => {
       hello(1, { operations: kept, operations_from_seq: 9, operations_open_omitted: 0 }),
       synced(1),
     );
-    expect(status()).toEqual({ kind: 'queued', seq: 1 });
+    expect(status()).toEqual({ kind: 'queued', seq: 1, value: 50 });
     expect(pending()).toBe(50);
     await deliver(operation(1, 'applied', true));
     expect(status()).toEqual({ kind: 'applied', atMs: 200 });

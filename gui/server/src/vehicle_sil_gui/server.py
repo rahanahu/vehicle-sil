@@ -19,11 +19,12 @@ from aiohttp import web
 from pydantic import ValidationError
 
 from . import client_files, timelines
-from .can_codec import CanCodecService, MAX_CODEC_BODY
+from .can_codec import CanCodecService, MAX_CODEC_BODY, MAX_DECODE_BATCH_BODY
 from .can_monitor import CanMonitorManager
 from .can_trace import CAN_LIMITS, CanLimits
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
-from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeJ1939Request, CanCodecDecodeRawRequest,
+from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequest,
+                        CanCodecDecodeBatchResponse, CanCodecDecodeJ1939Request, CanCodecDecodeRawRequest,
                         CanCodecDecodeRequest, CanCodecDecodeResponse, CanCodecRegisterFileRequest,
                         CanCodecRegisterRequest, CanCodecRegisterResponse, CanCodecRegisterTextRequest,
                         CanCodecUnregisterRequest, CanCodecUnregisterResponse, CanCodecsListResponse,
@@ -337,6 +338,16 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "(`raw`, `raw_min`, `raw_max`) are always strings; incomplete J1939 transfers return transfer status "
                   "only with empty `signals`."
               )),
+    RouteSpec("POST", "/api/can-codecs/decode-batch", "post_can_codecs_decode_batch", "decodeCanBatch",
+              "Statelessly decode a batch of Raw CAN frames and/or reconstructed J1939 message rows",
+              tags=("can",), request_model=CanCodecDecodeBatchRequest, response_model=CanCodecDecodeBatchResponse,
+              max_body=MAX_DECODE_BATCH_BODY,
+              error_statuses=(400, 401, 403, 413, 415, 503),
+              description=(
+                  "Decodes up to 2,000 Raw CAN frame rows (`kind: \"raw\"`) and/or reconstructed J1939 message rows "
+                  "(`kind: \"j1939\"`) in input order within a single worker thread call against definitions "
+                  "registered on each item's `network`."
+              )),
 )
 _ROUTE_MAX_BODY: dict[str, int] = {spec.handler: spec.max_body for spec in API_ROUTES}
 
@@ -453,7 +464,12 @@ class GuiServer:
             variable_limits=options.variable_limits,
             can_limits=options.can_limits,
         )
-        self.runs.bind_hub(self.ws.hub, self.ws.wake_watches, self.ws.wake_can)
+        self.runs.bind_hub(
+            self.ws.hub,
+            self.ws.wake_watches,
+            self.ws.wake_can,
+            on_variables_ending=self.ws.flush_watches,
+        )
         self.can_monitor.bind_hub(self.ws.hub, self.ws.wake_can)
         self.static = StaticFiles(options.web_dir)
         self.timeline_page = timelines.find_page_dir()
@@ -789,6 +805,16 @@ class GuiServer:
             req_j1939 = self._validate(CanCodecDecodeJ1939Request, body, endpoint="api/can-codecs/decode")
             return web.json_response(await self.can_codecs.decode(req_j1939))
         raise Refused(400, "invalid-field", "kind must be 'raw' or 'j1939'")
+
+    async def post_can_codecs_decode_batch(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        req, _ = await self._body_model(
+            request,
+            CanCodecDecodeBatchRequest,
+            endpoint="api/can-codecs/decode-batch",
+            max_size=_ROUTE_MAX_BODY["post_can_codecs_decode_batch"],
+        )
+        return web.json_response(await self.can_codecs.decode_batch(req))
 
     async def api_not_found(self, request: web.Request) -> web.Response:
         return error(404, "not-found", f"{request.method} {request.path}: no such API")

@@ -152,7 +152,7 @@ export type WriteValue = number | boolean | string;
  * Write status (per variable and per run; that of the last write sent).
  * - idle: nothing written.
  * - sending: sent; waiting for the server's answer.
- * - queued: the server accepted it (operation number seq). Waiting to be applied in an ECU step.
+ * - queued: the server accepted it (operation number seq, with the queued value). Waiting to be applied in an ECU step.
  * - applied: applied (atMs: virtual time of the step that applied it).
  * - invalid: the widget refused it before sending (wrong shape or out of range; the text passed to
  *   VariableBinding.reject). Not sent.
@@ -164,7 +164,7 @@ export type WriteValue = number | boolean | string;
 export type WriteStatus =
   | { kind: 'idle' }
   | { kind: 'sending' }
-  | { kind: 'queued'; seq: number }
+  | { kind: 'queued'; seq: number; value: WriteValue | null }
   | { kind: 'applied'; atMs: number | null }
   | { kind: 'invalid'; message: string }
   | { kind: 'dropped'; message: string }

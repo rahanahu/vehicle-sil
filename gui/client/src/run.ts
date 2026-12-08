@@ -128,6 +128,23 @@ export class RunControl implements ClientRun {
     feed.session.subscribe(() => {
       this.startedTarget = null;
     });
+    feed.onMessages((batch) => {
+      for (const message of batch) {
+        if (!this.startedTarget) break;
+        if (message.type === 'hello') {
+          if (
+            message.instance !== this.startedTarget.target.instance ||
+            message.session?.id !== this.startedTarget.target.run_id
+          ) {
+            this.startedTarget = null;
+          }
+        } else if (message.type === 'session') {
+          this.startedTarget = null;
+        } else if (message.type === 'allowed' && message.allowed.start.ok) {
+          this.startedTarget = null;
+        }
+      }
+    });
     this.error = derived(
       [this.failure, feed.session],
       () => {
@@ -158,7 +175,12 @@ export class RunControl implements ClientRun {
     this.stopAskedWhileStarting.set(false);
     this.startSending.set(true);
     this.send('api/run', request, this.startTimeoutMs() || undefined, (ack) => {
-      if (ack && this.feed.currentTarget()?.run_id !== ack.run_id) {
+      const currentInstance = this.feed.currentInstance();
+      if (
+        ack &&
+        (currentInstance === null || currentInstance === ack.instance) &&
+        this.feed.currentTarget()?.run_id !== ack.run_id
+      ) {
         this.startedTarget = {
           target: { run_id: ack.run_id, instance: ack.instance },
           sessionBefore: this.feed.session.get(),
@@ -170,7 +192,12 @@ export class RunControl implements ClientRun {
   }
 
   activeTarget(): RunTarget | null {
-    if (this.startedTarget && this.feed.session.get() === this.startedTarget.sessionBefore) {
+    const currentInstance = this.feed.currentInstance();
+    if (
+      this.startedTarget &&
+      this.feed.session.get() === this.startedTarget.sessionBefore &&
+      (currentInstance === null || currentInstance === this.startedTarget.target.instance)
+    ) {
       return this.startedTarget.target;
     }
     return this.feed.currentTarget();

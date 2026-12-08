@@ -2048,11 +2048,11 @@ def test_cli_json_schema_validates_readiness(tmp_path: Path) -> None:
 
 
 def test_protocol_contract_schemas_are_valid() -> None:
-    """openapi.yaml (all 32 routes) and all 4 schemas/*.schema.json pass Draft 2020-12 schema checks."""
+    """openapi.yaml (all 33 routes) and all 4 schemas/*.schema.json pass Draft 2020-12 schema checks."""
     openapi_doc = _openapi_document()
     assert openapi_doc["openapi"] == "3.1.0"
     routes = route_specs()
-    assert len(routes) == 32
+    assert len(routes) == 33
     for spec in routes:
         op = openapi_doc["paths"][spec.path][spec.method.lower()]
         assert op["operationId"] == spec.operation_id

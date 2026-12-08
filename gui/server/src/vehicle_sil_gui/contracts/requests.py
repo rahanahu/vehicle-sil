@@ -388,6 +388,12 @@ CanCodecDecodeRequest = Annotated[
 ]
 CAN_CODEC_DECODE_REQUEST_ADAPTER: TypeAdapter[CanCodecDecodeRequest] = TypeAdapter(CanCodecDecodeRequest)
 
+MAX_DECODE_BATCH_ITEMS: int = 2000
+
+
+class CanCodecDecodeBatchRequest(ContractModel):
+    items: Annotated[list[CanCodecDecodeRequest], Field(max_length=MAX_DECODE_BATCH_ITEMS)]
+
 
 # ------------------------------------------------------------ CAN export requests
 

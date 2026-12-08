@@ -635,7 +635,6 @@ void Hub::agent_disconnected(ConnectionId id)
         auto& entry = it->second;
         const bool was_connected = entry.info.connected;
         entry.info.connected = false;
-        entry.has_live_sample = false;
         entry.connection = 0;
         old_link = std::move(entry.link);
         drop_outbox(entry, "the link was lost before the command was sent");
@@ -916,7 +915,7 @@ std::shared_ptr<const Snapshot> Hub::latest(const std::string& peer) const
     return it == peers_.end() ? nullptr : it->second.latest;
 }
 
-std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers) const
+std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, bool include_ended) const
 {
     std::vector<LatestValues> out;
     // The strings are made outside the lock where they can be: the transport's handler waits for it.
@@ -935,7 +934,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers) 
         out.reserve(peers_.size());
         for (const auto& [name, entry] : peers_)
         {
-            const auto live = entry.info.connected && entry.has_live_sample ? entry.latest : nullptr;
+            const auto live = (entry.info.connected || include_ended) && entry.has_live_sample ? entry.latest : nullptr;
             out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
                                        entry.info.step, entry.info.sample_period});
         }
@@ -948,7 +947,8 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers) 
         {
             values.incarnation = it->second.info.incarnation;
             values.connected = it->second.info.connected;
-            values.snapshot = it->second.info.connected && it->second.has_live_sample ? it->second.latest : nullptr;
+            values.snapshot =
+                (it->second.info.connected || include_ended) && it->second.has_live_sample ? it->second.latest : nullptr;
             values.virtual_time = it->second.info.virtual_time;
             values.step = it->second.info.step;
             values.sample_period = it->second.info.sample_period;

@@ -153,10 +153,15 @@ export const noFileError = (): ActionError =>
     'refused',
   );
 
+export interface StartedRun {
+  readonly instance: string;
+  readonly runId: string;
+}
+
 export class FrontActions {
   private readonly busyValue: Writable<ReadonlySet<OperationName>>;
   private readonly failureValue: Writable<Failure | null>;
-  private readonly startedRunIdValue: Writable<string | null>;
+  private readonly startedRunIdValue: Writable<StartedRun | null>;
   private readonly stopConfirmedForValue: Writable<string | null>;
   private readonly waiting = new Map<number, Waiting>();
   private readonly inFlight = new Map<
@@ -177,7 +182,7 @@ export class FrontActions {
 
   readonly busy: Readable<ReadonlySet<OperationName>>;
   readonly failure: Readable<Failure | null>;
-  readonly startedRunId: Readable<string | null>;
+  readonly startedRunId: Readable<StartedRun | null>;
   readonly stopConfirmedFor: Readable<string | null>;
 
   constructor(
@@ -189,7 +194,7 @@ export class FrontActions {
     this.closing.catch(() => undefined); // no check may wait when the client closes
     this.busyValue = new Writable<ReadonlySet<OperationName>>(new Set(), Object.is, src.onError);
     this.failureValue = new Writable<Failure | null>(null, Object.is, src.onError);
-    this.startedRunIdValue = new Writable<string | null>(null, Object.is, src.onError);
+    this.startedRunIdValue = new Writable<StartedRun | null>(null, Object.is, src.onError);
     this.stopConfirmedForValue = new Writable<string | null>(null, Object.is, src.onError);
     this.busy = this.busyValue.readonly();
     this.failure = this.failureValue.readonly();
@@ -220,8 +225,12 @@ export class FrontActions {
     return this.guarded('start', () =>
       start.then((started) => {
         if (started) {
-          if (this.src.low.session.session.get()?.id !== started.run_id) {
-            this.startedRunIdValue.set(started.run_id);
+          const currentInstance = this.src.low.session.currentInstance();
+          if (
+            (currentInstance === null || currentInstance === started.instance) &&
+            this.src.low.session.session.get()?.id !== started.run_id
+          ) {
+            this.startedRunIdValue.set({ instance: started.instance, runId: started.run_id });
           }
           options.onStarted?.(started);
         }
@@ -229,9 +238,16 @@ export class FrontActions {
     );
   }
 
+  currentStartedRunId(): string | null {
+    const started = this.startedRunIdValue.get();
+    if (!started) return null;
+    const currentInstance = this.src.low.session.currentInstance();
+    if (currentInstance !== null && currentInstance !== started.instance) return null;
+    return this.src.low.session.session.get()?.id === started.runId ? null : started.runId;
+  }
+
   isAwaitingRunSession(): boolean {
-    const id = this.startedRunIdValue.get();
-    return id !== null && this.src.low.session.session.get()?.id !== id;
+    return this.currentStartedRunId() !== null;
   }
 
   isStopConfirmed(): boolean {
@@ -515,7 +531,7 @@ export class FrontActions {
   }
 
   private hasLocalStart(): boolean {
-    if (this.src.low.run.starting.get() || this.startedRunIdValue.get() !== null) return true;
+    if (this.src.low.run.starting.get() || this.currentStartedRunId() !== null) return true;
     const active = this.src.activeTarget?.() ?? null;
     return active !== null && !sameRunTarget(active, this.src.low.session.currentTarget());
   }
@@ -642,9 +658,9 @@ export class FrontActions {
       );
     const current = this.src.low.session.currentTarget();
     const active = this.src.activeTarget?.() ?? current;
-    const startedId = this.startedRunIdValue.get();
-    const effectiveRunId = startedId ?? active?.run_id ?? null;
-    const effectiveInstance = active?.instance ?? current?.instance;
+    const started = this.startedRunIdValue.get();
+    const effectiveRunId = started?.runId ?? active?.run_id ?? null;
+    const effectiveInstance = started?.instance ?? active?.instance ?? current?.instance;
     if (target && (effectiveRunId !== target.run_id || effectiveInstance !== target.instance))
       return this.fail(
         new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
@@ -903,6 +919,18 @@ export class FrontActions {
   /** The launcher's events: an answer to a command of ours, and commands of other senders. */
   private onMessages(batch: readonly ServerMessage[]): void {
     for (const message of batch) {
+      const started = this.startedRunIdValue.get();
+      if (started !== null) {
+        if (message.type === 'hello') {
+          if (message.instance !== started.instance || message.session?.id !== started.runId) {
+            this.startedRunIdValue.set(null);
+          }
+        } else if (message.type === 'session') {
+          this.startedRunIdValue.set(null);
+        } else if (message.type === 'allowed' && message.allowed.start.ok) {
+          this.startedRunIdValue.set(null);
+        }
+      }
       if (message.type !== 'event') continue;
       const event: LauncherEvent = message.event;
       if (event.event !== 'command') continue;

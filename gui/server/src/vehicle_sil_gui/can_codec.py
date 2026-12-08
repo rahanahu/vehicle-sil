@@ -30,12 +30,14 @@ from vehicle_sil_control.can_codec import (
 )
 
 from .contracts import (
+    CanCodecDecodeBatchRequest,
     CanCodecDecodeJ1939Request,
     CanCodecDecodeRawRequest,
     CanCodecFormat,
     CanCodecRegisterFileRequest,
     CanCodecRegisterTextRequest,
     CanCodecUnregisterRequest,
+    MAX_DECODE_BATCH_ITEMS,
     parse_strict_json,
 )
 from .paths import ConfigRoot, PathRejected
@@ -43,6 +45,7 @@ from .refusal import Refused
 
 MAX_CODEC_TEXT: int = 4 * 1024 * 1024  # 4 MiB UTF-8 / CP1252 definition text
 MAX_CODEC_BODY: int = 8 * 1024 * 1024  # 8 MiB HTTP JSON request body budget for register
+MAX_DECODE_BATCH_BODY: int = 4 * 1024 * 1024  # 4 MiB HTTP JSON request body budget for decode-batch
 
 _SUFFIX_TO_FORMAT: dict[str, CanCodecFormat] = {
     ".yaml": "yaml",
@@ -504,3 +507,53 @@ class CanCodecService:
     ) -> dict[str, Any]:
         """Statelessly decode one Raw CAN frame or J1939 message row against registered definitions."""
         return await asyncio.to_thread(self._decode_sync, req)
+
+    @staticmethod
+    def _decode_item_with_registry(
+        reg: Any,
+        req: CanCodecDecodeRawRequest | CanCodecDecodeJ1939Request,
+        network: str,
+    ) -> dict[str, Any]:
+        if isinstance(req, CanCodecDecodeRawRequest):
+            return reg.decode_raw(
+                network=network,
+                can_id=req.can_id,
+                extended=req.extended,
+                rtr=req.rtr,
+                data=req.data,
+            )
+        return reg.decode_j1939(
+            network=network,
+            pgn=req.pgn,
+            sa=req.sa,
+            da=req.da,
+            status=req.status,
+            transport=req.transport,
+            expected_length=req.expected_length,
+            data=req.data,
+        )
+
+    def _decode_batch_sync(self, req: CanCodecDecodeBatchRequest) -> dict[str, Any]:
+        reg = self._require_registry()
+        if len(req.items) > MAX_DECODE_BATCH_ITEMS:
+            raise Refused(
+                400,
+                "invalid-field",
+                f"items exceeds maximum batch size {MAX_DECODE_BATCH_ITEMS}",
+            )
+        validated_networks = [_validate_network_name(item.network) for item in req.items]
+        try:
+            results = [
+                self._decode_item_with_registry(reg, item, net)
+                for item, net in zip(req.items, validated_networks)
+            ]
+        except CanCodecError as exc:
+            with self._lock:
+                if self._closed:
+                    raise Refused(503, "shutting-down", "the GUI server is shutting down") from None
+            raise Refused(400, "invalid-field", str(exc)) from None
+        return {"items": results}
+
+    async def decode_batch(self, req: CanCodecDecodeBatchRequest) -> dict[str, Any]:
+        """Statelessly decode a batch of Raw CAN frames and/or J1939 message rows in one worker call."""
+        return await asyncio.to_thread(self._decode_batch_sync, req)

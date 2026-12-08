@@ -53,21 +53,21 @@ Package subpaths (`package.json` `exports`):
 | --------------------------------------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `await connect()` (no options, browser)                         | Starts WS and awaits `loadApp()`                                                      | Yes (shared with all `<vsil-*>` parts on the page) | Custom screens served by `--web`, scripts alongside `<vsil-*>` parts                                                                                                  |
 | `await connect(serverUrl, options?)` / `await connect(options)` | Starts WS and awaits `loadApp()` (plus `front.synced()` when `{ waitForSync: true }`) | No (dedicated connection; call `close()`)          | Node.js scripts/automation (accepts printed `http://.../#token=...` URL directly), second connection, or explicit `batchMs` / `watchPeriodMs`                         |
-| `createFront(options)`                                          | No (call `front.low.connect()` and `front.low.loadApp()` yourself)                    | No (dedicated connection; call `close()`)          | Apps that must render UI before the server answers or while offline (e.g., `gui/web`)                                                                                 |
+| `createFront(options?)`                                         | No (call `front.low.connect()` and `front.low.loadApp()` yourself)                    | No (dedicated connection; call `close()`)          | Apps that must render UI before the server answers or while offline (e.g., `gui/web`; auto-fills browser `baseUrl` and `takeToken(window)` when `window` is present)  |
 | `createClient(options)`                                         | No (call `client.connect()` and `client.loadApp()` yourself)                          | No                                                 | Low-level access to raw session/events/logs, multi-variable atomic writes, or `variables.bind()` ([docs/gui-client-low-level.md](../../docs/gui-client-low-level.md)) |
 
 All three option objects use camelCase keys (`ConnectOptions` extends `ClientOptions` with `waitForSync`):
 
-| Option                      | Type / range                                | Default                                                         | Purpose                                                                                                                                                                                                                                                                                                                                                                  |
-| --------------------------- | ------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `baseUrl`                   | `string` (required when options are passed) | Server root in `connect()`                                      | GUI server root URL (`http://127.0.0.1:<port>/`); if it includes `#token=...`, `parseServerUrl()` extracts the token and strips the fragment (a conflicting `token` throws)                                                                                                                                                                                              |
-| `token`                     | `string \| null \| (() => string \| null)`  | `takeToken(window)` in `connect()`                              | Bearer/WS token from `#token=...`; omit or pass `null` for `--no-auth`                                                                                                                                                                                                                                                                                                   |
-| `waitForSync`               | `boolean` (`ConnectOptions` only)           | `false`                                                         | When `true`, `connect()` awaits `front.synced()` after `loadApp()` before resolving                                                                                                                                                                                                                                                                                      |
-| `origin`                    | `string`                                    | Origin of `baseUrl` in Node; unset in browsers/Workers          | Override `Origin` header (do not pass in browsers or Web Workers)                                                                                                                                                                                                                                                                                                        |
-| `answerTimeoutMs`           | finite `number > 0`                         | `5000` (`ANSWER_TIMEOUT_MS`)                                    | Timeout waiting for a time command reply, `front.synced()` default timeout, and initial WS sync on `run`/`time`/`write`                                                                                                                                                                                                                                                  |
-| `batchMs`                   | finite `number` `0..1000`                   | `100` (`BATCH_MS`), auto-tracks shorter active watch `periodMs` | Coalescing interval for incoming WebSocket notifications (`0` flushes on a microtask; control frames `synced`, `operation`, `error`, and `command` always flush immediately). When omitted, shrinks automatically to the shortest active variable watch period (up to `BATCH_MS`) and restores to `100` ms when watches close; an explicit `batchMs` is never overridden |
-| `watchPeriodMs`             | finite `number` `20..60_000`                | `100` (`WATCH_PERIOD_MS`)                                       | Default polling interval for variable watches (rounded down to `WATCH_PERIODS_MS` and clamped to server limits)                                                                                                                                                                                                                                                          |
-| `http`, `socket`, `onError` | transport / error sink                      | `fetch`, `WebSocket`, `console.error`                           | Custom transports or subscriber error handler                                                                                                                                                                                                                                                                                                                            |
+| Option                      | Type / range                                                          | Default                                                         | Purpose                                                                                                                                                                                                                                                                                                                                                                  |
+| --------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `baseUrl`                   | `string` (required in Node; optional in browsers for `createFront()`) | Server root in `connect()` and browser `createFront()`          | GUI server root URL (`http://127.0.0.1:<port>/`); if it includes `#token=...`, `parseServerUrl()` extracts the token and strips the fragment (a conflicting `token` throws)                                                                                                                                                                                              |
+| `token`                     | `string \| null \| (() => string \| null)`                            | `takeToken(window)` in browser `connect()` / `createFront()`    | Bearer/WS token from `#token=...`; omit or pass `null` for `--no-auth`                                                                                                                                                                                                                                                                                                   |
+| `waitForSync`               | `boolean` (`ConnectOptions` only)                                     | `false`                                                         | When `true`, `connect()` awaits `front.synced()` after `loadApp()` before resolving                                                                                                                                                                                                                                                                                      |
+| `origin`                    | `string`                                                              | Origin of `baseUrl` in Node; unset in browsers/Workers          | Override `Origin` header (do not pass in browsers or Web Workers)                                                                                                                                                                                                                                                                                                        |
+| `answerTimeoutMs`           | finite `number > 0`                                                   | `5000` (`ANSWER_TIMEOUT_MS`)                                    | Timeout waiting for a time command reply, `front.synced()` default timeout, and initial WS sync on `run`/`time`/`write`                                                                                                                                                                                                                                                  |
+| `batchMs`                   | finite `number` `0..1000`                                             | `100` (`BATCH_MS`), auto-tracks shorter active watch `periodMs` | Coalescing interval for incoming WebSocket notifications (`0` flushes on a microtask; control frames `synced`, `operation`, `error`, and `command` always flush immediately). When omitted, shrinks automatically to the shortest active variable watch period (up to `BATCH_MS`) and restores to `100` ms when watches close; an explicit `batchMs` is never overridden |
+| `watchPeriodMs`             | finite `number` `20..60_000`                                          | `100` (`WATCH_PERIOD_MS`)                                       | Default polling interval for variable watches (rounded down to `WATCH_PERIODS_MS` and clamped to server limits)                                                                                                                                                                                                                                                          |
+| `http`, `socket`, `onError` | transport / error sink                                                | `fetch`, `WebSocket`, `console.error`                           | Custom transports or subscriber error handler                                                                                                                                                                                                                                                                                                                            |
 
 Unknown or legacy snake_case keys (such as `base_url` or `timeout_ms`) are rejected immediately with `ActionError('unknown-field', ..., 'refused')`.
 
@@ -76,7 +76,7 @@ Unknown or legacy snake_case keys (such as `base_url` or `timeout_ms`) are rejec
 
 ## The front door (`connect()`)
 
-`connect()` returns a `Front`: reactive `Readable` state (`status`, `clock`, `controls`, `scenario`, `timelineUrl`, `runtime`, `outside`), Promise-based actions (`synced`, `run`, `time`, `check`, `scenarios`, `connections`, `configs`, `recording`, `timeline`, `dashboard`, `prepare`, `readConfig`, `describeAgain`, `saveConfig`), and per-variable handles (`variable(ref)`). The underlying low-level client is always available as `front.low`.
+`connect()` returns a `Front`: reactive `Readable` state (`status`, `clock`, `controls`, `scenario`, `timelineUrl`, `runtime`, `outside`), Promise-based actions (`synced`, `run`, `time`, `enqueueVariables`, `writeVariables`, `decodeCanBatch`, `exportCan`, `canMonitor`, `startCanMonitor`, `stopCanMonitor`, `check`, `scenarios`, `connections`, `configs`, `recording`, `timeline`, `dashboard`, `prepare`, `readConfig`, `describeAgain`, `saveConfig`), and per-variable handles (`variable(ref)`). The underlying low-level client is always available as `front.low`.
 
 ```ts
 import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
@@ -103,9 +103,10 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
 
 ### `status`, `clock`, and `controls`
 
-- **`status`**: `{ link, run, file, result, problem }`.
+- **`status`**: `{ link, run, run_id, file, result, problem }`.
   - `link`: `'connecting' | 'online' | 'offline' | 'rejected' | 'incompatible'`.
   - `run`: `'none' | 'starting' | 'waiting' | 'running' | 'paused' | 'stopping' | 'ended' | 'crashed'`.
+  - `run_id`: `string | null` — the server's run identifier for the active, newly answered (`starting`), or last ended/crashed run (`null` before any run, or while a superseding start has not yet received its new `run_id`).
   - `result`: `{ end, scenario, ok, message }` while `run` is `'ended'` or `'crashed'`.
   - `problem`: `{ code, message } | null` — connection errors first, otherwise the newest of launcher crash, failed run, or last failed action (variable write errors appear on `variable.get().problem` instead).
 - **`clock`**: `{ sim_ms, speed, actual_speed, pacing }` (`pacing`: `'not-paced' | 'on-time' | 'late'`). Separated from `status` because `sim_ms` updates frequently. While a run is active, `sim_ms` also reflects newer `sim_ms` timestamps carried by incoming `values` frames so the displayed clock does not lag behind high-frequency variable watches; it resets on run switch and never exceeds an ended, crashed, or finishing run's session time.
@@ -114,7 +115,7 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
 ### `run`, `time`, and `until()`
 
 - **`synced(options?)`**: waits until `status.link === 'online'`. Rejects immediately on `rejected`, `incompatible`, `offline`, or `close()`. Defaults `timeoutMs` to `answerTimeoutMs` (or `ANSWER_TIMEOUT_MS`). Failures do not write to `status.problem`.
-- **`run.start(intent?, { file?, onStarted? }?)`**: starts a run. `intent` uses the keys of `schema/run-request.schema.json` (`variant`, `params`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `disable`, `enable`, `manual`, `strict`, `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `connect`, `time_policy`); omit unset keys rather than sending `null`. To re-run the current or last session with the exact same options, pass `session.intent` directly: `await front.run.start(session.intent, { file: session.file })` (`session.intent.scenario` is already root-relative). Resolves once the server accepts the start — await `front.run.ready()` (or wait with `until()`) before reading the new run state.
+- **`run.start(intent?, { file?, onStarted? }?)`**: starts a run. `intent` uses the keys of `schema/run-request.schema.json` (`variant`, `params`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `disable`, `enable`, `manual`, `strict`, `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `connect`, `time_policy`); omit unset keys rather than sending `null` (`record_after_fail_ms` only takes effect when `scenario` is specified). To re-run the current or last session with the exact same options, pass `session.intent` directly: `await front.run.start(session.intent, { file: session.file })` (`session.intent.scenario` is already root-relative). Resolves once the server accepts the start — await `front.run.ready()` (or wait with `until()`) before reading the new run state.
 - **`run.ready(options?)`**: waits until `status.run` reaches `'running'` or `'paused'` (waiting for initial sync while `status.link === 'connecting'`) and resolves with `FrontStatus`. Rejects immediately if the run crashes (`launcher-crashed`), ends (`ended` or `run-failed`), is stopping (`stopping`), is not running (`not-running` once synced), the connection fails, or the client closes.
 - **`run.done(options?)`**: waits until `status.run` reaches `'ended'` or `'crashed'` with a non-null `result` (waiting for initial sync while `status.link === 'connecting'`) and resolves with `FrontResult`. Rejects immediately if no run is active (`not-running` once synced), the connection fails, or the client closes.
 - **`run.stop()` / `run.forceStop(target?)`**: stops the run. If called right after `await connect()` while `link === 'connecting'`, `run.stop()`, `run.forceStop()`, `time.*()`, and `variable().enqueue()` / `write()` automatically wait for the initial WebSocket sync (up to `answerTimeoutMs`) instead of failing on a not-yet-synced state.
@@ -153,6 +154,8 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
 - **`enqueue(value, options?): Promise<QueuedWrite>`**: completes stages 1 + 2 — the GUI server validates the write, registers it in FIFO `seq` order, and waits on the launcher Control Server (`WAIT_FOR_QUEUED`) until the ECU has queued it (or settled it immediately). Rejects immediately with `ActionError` if refused or terminally failed (`invalid`, `busy`, `late`, `rejected`, `cancelled`, ...).
 - **`queued.applied(waitOptions?): Promise<WriteResult>`**: completes stages 3 + 4 — resolves with `{ session, seq, peer, name, value, appliedAtMs, late }` once the ECU applies the write in a step, or rejects with `ActionError`.
 - **`write(value, options?): Promise<WriteResult>`**: shorthand for `enqueue(value, options).then((q) => q.applied({ timeoutMs, signal }))`. Because `applied()` waits for a virtual-time step, awaiting `write()` directly while `paused` will wait indefinitely until virtual time advances—use `enqueue()` -> `step()` / `runUntil()` -> `applied()` when paused (see Recipe 3 below).
+- **Queued value on `VariableView.write_status` (`WriteStatus`)**: while a write is queued in the ECU before the next step (for example while `paused`), `view.write_status` is `{ kind: 'queued', seq, value }` (`value: WriteValue | null`), so paused test UIs can display pending queued inputs directly from `VariableView` / `watchVariables` without maintaining a client-side shadow queue.
+- **Atomic multi-variable writes on `Front` (`enqueueVariables` / `writeVariables`)**: `front.enqueueVariables(writes, options?): Promise<FrontQueuedOperation>` and `front.writeVariables(writes, options?): Promise<OperationView>` accept peer-grouped maps (`{ [peer]: busGateWritesForMode('CAN1', 'rx-cut') }`), flat `'Peer.variable'` maps (`{ 'Engine.e.throttle': 50, 'Brake.b.pedal': 0 }`), or a mix of both (`FrontVariableWrites`), rejecting consistently with `ActionError` (without polluting `status.problem`) so callers never need to drop down to `front.low.variables.enqueue()` (`WriteError`).
 - **`FrontWriteOptions`**: `{ atMs?, late?: 'reject' | 'apply', timeoutMs?, keepalive?, signal? }`. Unknown keys reject immediately with `ActionError('unknown-field', ..., 'refused')`.
 - **Virtual-time-aware watchdog (`timeoutMs`)**: default `WRITE_TIMEOUT_MS` (10,000 ms). Must be a finite number `> 0` (`Infinity` is rejected with `invalid-argument`). While the connection is healthy, the target ECU is connected, and the run is `paused` or `holding`, the watchdog is **suspended** (so paused writes and multi-rate scheduled `atMs` writes never false-timeout); pass `signal: AbortSignal.timeout(ms)` if you need a wall-clock cap while paused. While running, the watchdog scales for slow playback (`speed < 1`) and resets as `sim_ms` advances, while still rejecting in finite time if the WebSocket drops, the ECU disconnects, or virtual time freezes.
 - **Polling rate and boundary**: the first `subscribe()` starts watching the variable and the last unsubscribe stops it (there is no `close()`). Passing `{ periodMs }` temporarily promotes the variable to the shortest active interval among subscribers and restores the slower interval when that subscriber unsubscribes. When `batchMs` is omitted, the WebSocket batching interval automatically tracks the shortest active watch period (down to `20` ms) and restores to `100` ms on close. Lowering `watchPeriodMs` / `periodMs` to `20` ms improves live UI responsiveness, but latest-value polling does **not** guarantee capturing pulses shorter than 20 ms; use `--timeline` or `Spy` for deterministic step-accurate capture (see "[Live polling vs deterministic capture](../../docs/gui.md#live-polling-vs-deterministic-capture)" in `docs/gui.md`).
@@ -174,13 +177,14 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
   - `'rx-cut'` (`{ connected: true, tx: true, rx: false }`, labeled `Cut RX (TX safe)`) blocks incoming frames while keeping `TX` active so receive-timeout tests do not stall sender `TxConfirmation` mailboxes. The other modes are `'connected'` (`connected=true, tx=true, rx=true`), `'tx-cut'` (`connected=true, tx=false, rx=true`), and `'disconnected'` (`connected=false, tx=true, rx=true`).
   - `computeBusGateState()` computes 3-valued `effectiveTx` / `effectiveRx`, sets `overriddenByEcu: ecuConnected === false` when the parent ECU-wide gate cuts all buses, and keeps `mode` reflecting the underlying `ecu.bus.<net>.*` configuration so UIs can warn about the parent override without hiding the per-bus setting.
 - **Custom dashboard panels (`DashboardPanelProps`)**: custom panel elements loaded by `gui/web` from `panels/*.js` receive `{ client: GuiClient, front: Front, options: Options, variables: VariableRef[] }` before insertion into the DOM; import `type { DashboardPanelProps } from '@vehicle-sil/gui-client'` to type them.
-- **Headless timeline analysis (`@vehicle-sil/gui-client/timeline`)**: importing `@vehicle-sil/gui-client/timeline` defines `<vehicle-sil-timeline>` when a DOM is present and exports pure functions that also run in DOM-less Node.js: `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, and `TIMELINE_MESSAGES` (along with `TimelineDocument`, `TimelineModel`, `TimelineVariable`, `TimelineCanFrame`, `TimelineEcuEvent`, `VehicleSilTimelineElement`, and related types). On `<vehicle-sil-timeline>`, setting `compact="false"` disables compact mode and removes the attribute (matching `compact = false`), and `lang` (`'en' | 'ja'` or a language key in `messages`) is supported as both an HTML attribute and a JS property.
-- **CAN query, scrollback, J1939 reconstruction, and lazy decode (`createCanQueryController`)**: use `front.low.getCanSummary(runId)`, `front.low.queryCanFrames(runId, params?)`, `front.low.getCanBuckets(runId, params?)`, `front.low.getCanLatest(runId, params?)`, `front.low.queryCanJ1939Messages(runId, params?)`, and `front.low.getCanJ1939MessageDetail(runId, seq)` to query live `CanRingLog` or retained `.canlog` history (including C++-reconstructed J1939 single-frame, BAM, and RTS/CTS messages and constituent frames) over HTTP, or wrap them with `createCanQueryController(client, options?)` (`MAX_WINDOW_ROWS` = `4_000`, `DEFAULT_CAN_QUERY_PAGE_SIZE`, `DEFAULT_CAN_SCAN_LIMIT_CHUNKS`, `DEFAULT_CAN_BUCKET_COUNT`). `CanQueryState` tracks symmetric J1939 scrollback and silent-refresh state via `j1939Mode` (`'live' | 'scrollback'`) and `j1939Refreshing` (`boolean`, active during `queryJ1939Latest()` including `silent: true` refreshes, cleared on completion, error, `cancelJ1939()`, or `returnToLive()`). Live-tail buffers also cap at `MAX_CLIENT_CAN_FRAMES` (`4_000`), with `createLazyCanFrame`, `decodeJ1939Cached`, `formatCanIdHexCached` (`J1939_DECODE_CACHE_CAPACITY` = `2_048`), and the canonical 3-rule hex prefix matchers `matchesRawCanId(id, extended, query)` and `matchesJ1939Pgn(pgn, pgnHex, query)` avoiding eager formatting and duplicate matching logic.
-- **CAN/J1939 runtime signal codecs (`GuiClient`)**: manage per-network YAML/DBC/JSON signal definitions and decode frames/messages on `front.low` (all four methods accept `CanRequestOptions`: `{ signal?, timeoutMs? }`):
+- **Headless timeline analysis (`@vehicle-sil/gui-client/timeline`)**: importing `@vehicle-sil/gui-client/timeline` defines `<vehicle-sil-timeline>` when a DOM is present and exports pure functions that also run in DOM-less Node.js: `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, and `TIMELINE_MESSAGES` (along with `TimelineDocument`, `TimelineModel`, `TimelineVariable`, `TimelineCanFrame`, `TimelineEcuEvent`, `VehicleSilTimelineElement`, and related types). On `<vehicle-sil-timeline>`, setting `compact="false"` disables compact mode and removes the attribute (matching `compact = false`), and `lang` (`'en' | 'ja'` or a language key in `messages`) is supported as both an HTML attribute and a JS property. Inside `<vehicle-sil-timeline>`, the CAN frames drawer switches between **Raw CAN** and **J1939 frames** (`mode: 'j1939'`, 1 frame = 1 row) and shows a 1-line notice banner when raw J1939 TP frames (`0xEC00` / `0xEB00`) are present.
+- **CAN query, scrollback, J1939 reconstruction, and lazy decode (`createCanQueryController`)**: use `front.low.getCanSummary(runId)`, `front.low.queryCanFrames(runId, params?)`, `front.low.getCanBuckets(runId, params?)`, `front.low.getCanLatest(runId, params?)`, `front.low.queryCanJ1939Messages(runId, params?)`, and `front.low.getCanJ1939MessageDetail(runId, seq)` to query live `CanRingLog` or retained `.canlog` history (including C++-reconstructed J1939 single-frame, BAM, and RTS/CTS messages and constituent frames) over HTTP, or wrap them with `createCanQueryController(client, options?)` (`MAX_WINDOW_ROWS` = `4_000`, `DEFAULT_CAN_QUERY_PAGE_SIZE`, `DEFAULT_CAN_SCAN_LIMIT_CHUNKS`, `DEFAULT_CAN_BUCKET_COUNT`). `CanQueryState` tracks symmetric J1939 scrollback and silent-refresh state via `j1939Mode` (`'live' | 'scrollback'`) and `j1939Refreshing` (`boolean`, active during `queryJ1939Latest()` including `silent: true` refreshes, cleared on completion, error, `cancelJ1939()`, or `returnToLive()`). On startup of a live run, `refreshSummary()` updates `summaryFormat` and `networkSummaries` while keeping `state().retention === null` on an initial 0-frame live summary so live WS frame counters are never shadowed at `0` (closed/ended 0-frame summaries still populate `retention`, and stale out-of-order regressions are ignored). Live-tail buffers also cap at `MAX_CLIENT_CAN_FRAMES` (`4_000`), with `createLazyCanFrame`, `decodeJ1939Cached`, `formatCanIdHexCached` (`J1939_DECODE_CACHE_CAPACITY` = `2_048`), and the canonical 3-rule hex prefix matchers `matchesRawCanId(id, extended, query)` and `matchesJ1939Pgn(pgn, pgnHex, query)` avoiding eager formatting and duplicate matching logic.
+- **CAN/J1939 runtime signal codecs (`Front.decodeCanBatch` & `GuiClient`)**: manage per-network YAML/DBC/JSON signal definitions and decode single rows or batches on `front` / `front.low` (all methods accept `CanRequestOptions`: `{ signal?, timeoutMs? }`):
   - `listCanCodecs(network?, options?)` (`GET api/can-codecs` via `buildCanCodecsListPath(network?)`) returns `CanCodecsListResponse` (`{ instance, available, reason, networks, items }`).
   - `registerCanCodec(request, options?)` (`POST api/can-codecs/register`) accepts either a `--root`-relative `{ network, file, format?, mode? }` (`CanCodecRegisterFileRequest`) or uploaded `{ network, filename, text, format?, mode? }` (`CanCodecRegisterTextRequest`), where `format` is `'yaml' | 'dbc' | 'json'` and `.dbc` `mode` is `'auto' | 'raw' | 'j1939'`.
   - `unregisterCanCodec(request, options?)` (`POST api/can-codecs/unregister`) takes exactly one of `{ id }`, `{ network }`, or `{ all: true }` and returns `{ instance, removed_ids }`.
   - `decodeCanRow(request, options?)` (`POST api/can-codecs/decode`) decodes `{ kind: 'raw', network, can_id, extended, rtr?, data? }` (`CanCodecDecodeRawRequest`) or `{ kind: 'j1939', network, pgn, sa, da?, transport?, status?, expected_length?, data? }` (`CanCodecDecodeJ1939Request`), returning `CanCodecDecodeResponse` (`status`: `'decoded' | 'unmatched' | 'transfer_incomplete' | 'payload_too_short' | 'rtr_frame'`, `definition`, `signals[]`).
+  - `front.decodeCanBatch({ items }, options?)` / `front.low.decodeCanBatch({ items }, options?)` (`POST api/can-codecs/decode-batch`) decodes an array of up to `MAX_CAN_CODEC_DECODE_BATCH_ITEMS` (`2_000`) mixed Raw CAN and/or reconstructed J1939 rows in input order in a single server worker hop, returning `CanCodecDecodeBatchResponse` (`{ items: CanCodecDecodeResponse[] }`; `front.decodeCanBatch` maps errors to `ActionError` without writing to `status.problem`).
   - **64-bit integer string fidelity**: on `CanCodecDecodedSignal`, `raw`, `raw_min`, and `raw_max` are always validated and returned as exact decimal `string` values (never parsed into JS `number`) so signed/unsigned signals up to 64 bits keep full precision beyond `2^53 - 1`; `raw_hex` provides the hex string and `physical` is `number | null`.
   - **Structured error helpers**: `ServerProblem` and `ActionError` preserve non-null `detail` from server responses. Pass caught errors (`HttpError`, `ActionError`, `ServerProblem`, or wire `{ error }` envelopes) to `extractCanCodecConflictDetail(error)` (`409 codec-conflict` -> `CanCodecConflictDetail` with `conflicts[]`), `extractCanCodecInvalidDetail(error)` (`422 invalid-codec` -> `CanCodecInvalidDetail` with `{ reason, filename, message_name, signal_name, line }`, including DBC `multiplexing-unsupported`), and `isCanCodecUnavailableError(error)` (`503 codec-unavailable`).
 - **Saved CAN log Vector ASC export (`GuiClient.createCanExport`)**: call `front.low.createCanExport(runId, request?, options?)` (`POST api/runs/{run_id}/can/exports`, taking optional `CanExportCreateRequest`: `{ format?: 'asc', networks?, can_ids?, extended?, rtr?, fd?, pgns?, sas?, das?, da_kind?, from_ns?, to_ns?, from_ms?, to_ms?, on_unsupported?: 'error' | 'skip' }`) on a completed run with a verified `.canlog` sidecar to stage an `.asc` export and receive `CanExportCreateResponse` (`{ instance, run_id, export_id, filename, size_bytes, api_download_path, download_url, scope, report }`, with the 3-axis `CanExportReport`: `execution`, `source_gaps`, `conversion`). Use `download_url` for browser `<a download>` streaming or `api_download_path` (`buildCanExportDownloadPath(runId, exportId)`) with Bearer auth from scripts.
@@ -581,6 +585,91 @@ export function BenchSliderReact18({ front }: { front: Front }) {
 ```
 
 > **React 19 `onload` / `onerror` note**: React intercepts PascalCase `onLoad` / `onError` as synthetic React events that never fire for custom-element `CustomEvent`s (our `./react` types omit `onLoad` / `onError` on `<vehicle-sil-timeline>` to catch this at compile time). Use lowercase `onload` / `onerror` in React 19, or `ref` + `addEventListener` when supporting both React 18 and React 19.
+
+**React 19 recipe: `createFront()` + `watchVariables` alias map + `<vehicle-sil-timeline>`**
+
+```tsx
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  createFront,
+  watchVariables,
+  type Front,
+  type VariableGroupSnapshot,
+} from '@vehicle-sil/gui-client';
+import '@vehicle-sil/gui-client/react';
+import '@vehicle-sil/gui-client/timeline';
+
+const SIGNALS = {
+  speed: 'Engine.engine.speed',
+  throttle: 'Engine.engine.throttle',
+} as const;
+
+const LABELS: Record<string, string> = {
+  [SIGNALS.speed]: 'Engine speed',
+  [SIGNALS.throttle]: 'Throttle',
+};
+
+// In a browser page served by vehicle-sil-gui, createFront() auto-fills baseUrl and takeToken(window).
+export function LiveAndTimelineBench() {
+  const [front] = useState<Front>(() => createFront({ watchPeriodMs: 20 }));
+  const status = useSyncExternalStore(front.status.subscribe, front.status.get);
+  const timelineUrl = useSyncExternalStore(front.timelineUrl.subscribe, front.timelineUrl.get);
+  const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
+  const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+
+  useEffect(() => {
+    front.low.connect();
+    void front.low.loadApp().catch(() => undefined);
+    const stopWatch = watchVariables(front, SIGNALS, setSnap, { periodMs: 20 });
+    return () => {
+      stopWatch();
+      front.close();
+    };
+  }, [front]);
+
+  useEffect(() => {
+    if (!timelineUrl) {
+      setTimelineDoc(null);
+      return;
+    }
+    const ac = new AbortController();
+    void front
+      .timeline({ url: timelineUrl, signal: ac.signal })
+      .then(setTimelineDoc)
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [front, timelineUrl]);
+
+  const throttleStatus = snap?.views.throttle.write_status;
+  const queuedThrottle = throttleStatus?.kind === 'queued' ? throttleStatus.value : null;
+
+  return (
+    <section>
+      <p>
+        Run {status.run_id ?? '—'} ({status.run}) · Speed: {snap?.views.speed.text ?? '—'}{' '}
+        {snap?.views.speed.unit}
+        {queuedThrottle !== null ? ` · Queued throttle: ${String(queuedThrottle)}` : ''}
+      </p>
+      <button
+        type="button"
+        disabled={!snap?.views.throttle.can_write}
+        onClick={() => void front.enqueueVariables({ [SIGNALS.throttle]: 50 })}
+      >
+        Queue 50% throttle
+      </button>
+      {timelineDoc !== null && (
+        <vehicle-sil-timeline
+          data={timelineDoc}
+          compact={true}
+          variables={Object.values(SIGNALS)}
+          labels={LABELS}
+          onload={(e) => console.log('loaded status:', e.detail.status)}
+        />
+      )}
+    </section>
+  );
+}
+```
 
 ### Vue 3
 

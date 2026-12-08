@@ -78,6 +78,7 @@ describe('App', () => {
   const status = signal<FrontStatus>({
     link: 'online',
     run: 'none',
+    run_id: null,
     file: null,
     result: null,
     problem: null,
@@ -120,7 +121,14 @@ describe('App', () => {
     target.set(null);
     connectionState.set('open');
     session.set(null);
-    status.set({ link: 'online', run: 'none', file: null, result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'none',
+      run_id: null,
+      file: null,
+      result: null,
+      problem: null,
+    });
     starting.set(false);
     setSpeedCalls = [];
     startCalls = [];
@@ -281,7 +289,14 @@ describe('App', () => {
   it('displays live telemetry in Tier 2 and sends target speed changes via SimulationTime', async () => {
     const runTarget = { run_id: 'r1', instance: 'i1' };
     target.set(runTarget);
-    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'running',
+      run_id: 'r1',
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     paused.set(false);
     simMs.set(12345);
     speed.set(1);
@@ -320,7 +335,14 @@ describe('App', () => {
 
   it('gates outcome pill on FrontStatus.link even after WebSocket opens', async () => {
     connectionState.set('open');
-    status.set({ link: 'connecting', run: 'none', file: null, result: null, problem: null });
+    status.set({
+      link: 'connecting',
+      run: 'none',
+      run_id: null,
+      file: null,
+      result: null,
+      problem: null,
+    });
 
     const fixture = TestBed.createComponent(App);
     const element = fixture.nativeElement as HTMLElement;
@@ -331,19 +353,40 @@ describe('App', () => {
     expect(pill()?.getAttribute('data-tone')).toBe('muted');
 
     for (const link of ['offline', 'rejected', 'incompatible'] as const) {
-      status.set({ link, run: 'running', file: 'sim.yaml', result: null, problem: null });
+      status.set({
+        link,
+        run: 'running',
+        run_id: 'r1',
+        file: 'sim.yaml',
+        result: null,
+        problem: null,
+      });
       await fixture.whenStable();
       expect(pill()?.textContent).toContain('未接続');
       expect(pill()?.getAttribute('data-tone')).toBe('warn');
     }
 
-    status.set({ link: 'online', run: 'none', file: null, result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'none',
+      run_id: null,
+      file: null,
+      result: null,
+      problem: null,
+    });
     await fixture.whenStable();
     expect(pill()?.textContent).toContain('まだ実行していません。');
   });
 
   it('gates header-lag display on paced or behind so unpaced Max speed does not show 0 ms', async () => {
-    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'running',
+      run_id: 'r1',
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     speed.set('max');
     paced.set(false);
     behind.set(false);
@@ -418,7 +461,14 @@ describe('App', () => {
   it('wires authoritative Tier 2 execution, transport, step input, and idle speed controls', async () => {
     const runTarget = { run_id: 'r2', instance: 'i2' };
     target.set(runTarget);
-    status.set({ link: 'online', run: 'none', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'none',
+      run_id: null,
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     launchDraft.set({ file: 'custom.yaml', intent: { variant: 'fast' }, pageBlocked: false });
     startControl.set({ ok: true, reason: null, caution: null });
 
@@ -471,7 +521,14 @@ describe('App', () => {
       min_ms: 5,
       max_ms: 1000,
     });
-    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'running',
+      run_id: 'r1',
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     await fixture.whenStable();
 
     expect(startBtn().getAttribute('aria-disabled')).toBe('true');
@@ -485,7 +542,14 @@ describe('App', () => {
 
     // Switch to paused state where resume & step are enabled
     paused.set(true);
-    status.set({ link: 'online', run: 'paused', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'paused',
+      run_id: 'r1',
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     pauseControl.set({ ok: false, reason: { code: 'paused', message: 'paused' }, caution: null });
     resumeControl.set({ ok: true, reason: null, caution: null });
     stepControl.set({ ok: true, reason: null, caution: null, min_ms: 5, max_ms: 1000 });
@@ -528,7 +592,14 @@ describe('App', () => {
   it('shows handover Max speed warning chip only when handed over + paused + Max and switches to 1x on click without auto-sending', async () => {
     const runTarget = { run_id: 'r3', instance: 'i3' };
     target.set(runTarget);
-    status.set({ link: 'online', run: 'paused', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'paused',
+      run_id: 'r3',
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     paused.set(true);
     speed.set('max');
     speedControl.set({
@@ -632,7 +703,14 @@ describe('App', () => {
     expect(pill().getAttribute('title')).toBe('まだ実行していません。');
     expect(tooltip().textContent).toBe('まだ実行していません。');
 
-    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'running',
+      run_id: 'r1',
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     await fixture.whenStable();
     expect(pill().getAttribute('data-tone')).toBe('active');
     expect(mark().textContent).toBe('●');
@@ -642,6 +720,7 @@ describe('App', () => {
     status.set({
       link: 'online',
       run: 'ended',
+      run_id: 'r1',
       file: 'sim.yaml',
       result: { end: 'completed', scenario: null, ok: true, message: 'passed' },
       problem: null,
@@ -663,6 +742,7 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
     const status = signal<FrontStatus>({
       link: 'online',
       run: 'none',
+      run_id: null,
       file: null,
       result: null,
       problem: null,
@@ -776,7 +856,14 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
     });
 
     // While running / stopping in FreeRun: stays lit (aria-pressed=true, opacity=0.95) and Stop label stays fixed 停止
-    status.set({ link: 'online', run: 'stopping', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'stopping',
+      run_id: 'r1',
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     stopInProgressReason.set({ code: 'already-stopping', message: 'already stopping' });
     await fixture.whenStable();
     expect(freeRunBtn.disabled).toBe(true);
@@ -802,7 +889,14 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
 
     // Toggle FreeRun OFF once idle again -> scenario intent is sent intact
     stopInProgressReason.set(null);
-    status.set({ link: 'online', run: 'none', file: 'sim.yaml', result: null, problem: null });
+    status.set({
+      link: 'online',
+      run: 'none',
+      run_id: null,
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
     await fixture.whenStable();
     expect(freeRunBtn.disabled).toBe(false);
     freeRunBtn.click();

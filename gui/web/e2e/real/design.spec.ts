@@ -14,7 +14,7 @@ const shots = process.env['VEHICLE_SIL_GUI_SHOTS'];
 /** ECU_A（eth0）と ECU_B（eth0、eth1）の participant だけの構成ファイル。 */
 function writeStart(file: string): void {
   const command = (channels: string, base: number) =>
-    `[${JSON.stringify(process.execPath)}, ${JSON.stringify(ECU)}, ${channels}, ${base}]`;
+    `[${JSON.stringify(process.execPath)}, ${JSON.stringify(ECU)}, ${channels}, "${base}"]`;
   const root = process.env['VEHICLE_SIL_GUI_E2E_ROOT'];
   if (!root) throw new Error('VEHICLE_SIL_GUI_E2E_ROOT is not set (e2e/support/real-server.ts)');
   writeFileSync(

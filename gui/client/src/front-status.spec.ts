@@ -24,6 +24,7 @@ describe('the front door: status, clock, controls, and problem', () => {
       expect(front.status.get()).toEqual({
         link: 'online',
         run: 'running',
+        run_id: '1',
         file: 'sim.yaml',
         result: null,
         problem: null,
@@ -816,6 +817,171 @@ describe('the front door: status, clock, controls, and problem', () => {
       });
       await rig.deliver(event(pausedState(2)));
       expect(rig.front.status.get().problem).toBeNull();
+    });
+
+    it('tracks status.run_id across idle, start response before WS session, running, ended, and superseding restart', async () => {
+      const rig = await open();
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+      expect(rig.front.status.get()).toMatchObject({ run: 'none', run_id: null });
+
+      // 1. In-flight POST api/run has no run_id yet; once HTTP responds, run_id is exposed immediately even before WS session
+      let seenOnStartedRunId: string | null = null;
+      const start1 = rig.front.run.start(
+        {},
+        {
+          file: 'sim.yaml',
+          onStarted: () => {
+            seenOnStartedRunId = rig.front.status.get().run_id;
+          },
+        },
+      );
+      expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: null });
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '10' });
+      await start1;
+      expect(seenOnStartedRunId).toBe('10');
+      expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: '10' });
+
+      // 2. WS session & ended state retain run_id '10'
+      await rig.deliver(
+        { type: 'session', session: summary({}, '10') },
+        event(stateEvent(1), '10'),
+      );
+      expect(rig.front.status.get()).toMatchObject({ run: 'running', run_id: '10' });
+      await rig.deliver({
+        type: 'session',
+        session: summary(
+          {
+            state: 'ended',
+            phase: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              version: 1,
+              event: 'result',
+              result: 'completed',
+              end: 'completed',
+              ok: true,
+              message: 'done',
+              scenario: null,
+              raw: {},
+            },
+            allowed: serverAllowed(2, startOk, notRunning),
+          },
+          '10',
+        ),
+      });
+      expect(rig.front.status.get()).toMatchObject({ run: 'ended', run_id: '10' });
+
+      // 3. Starting Run 11 clears ended Run 10's stale run_id while in-flight, then switches to '11'
+      const start2 = rig.front.run.start({}, { file: 'sim.yaml' });
+      expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: null, result: null });
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '11' });
+      await start2;
+      expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: '11' });
+    });
+
+    it('clears startedRunId when session remains null across reconnect hello, server restart, or allowed.start.ok', async () => {
+      const rig = await open();
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'inst-1',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+
+      // 1. Start resolves while session is still null, then server restarts as inst-2 with session: null
+      const start1 = rig.front.run.start({}, { file: 'sim.yaml' });
+      rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: '1' });
+      await start1;
+      expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: '1' });
+
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'inst-2',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+      expect(rig.front.status.get()).toMatchObject({
+        link: 'online',
+        run: 'none',
+        run_id: null,
+      });
+      expect(rig.front.controls.get().start.ok).toBe(true);
+
+      // 2. Start resolves on inst-2, then same-instance reconnect hello arrives with session: null
+      const start2 = rig.front.run.start({}, { file: 'sim.yaml' });
+      rig.http.expectOne('api/run').flush({ instance: 'inst-2', run_id: '2' });
+      await start2;
+      expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: '2' });
+
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'inst-2',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(2, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+      expect(rig.front.status.get()).toMatchObject({
+        link: 'online',
+        run: 'none',
+        run_id: null,
+      });
+
+      // 3. Start resolves on inst-2, then server broadcasts allowed with start.ok === true
+      const start3 = rig.front.run.start({}, { file: 'sim.yaml' });
+      rig.http.expectOne('api/run').flush({ instance: 'inst-2', run_id: '3' });
+      await start3;
+      expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: '3' });
+
+      await rig.deliver({
+        type: 'allowed',
+        run_id: null,
+        allowed: serverAllowed(3, startOk, notRunning),
+      });
+      expect(rig.front.status.get()).toMatchObject({
+        link: 'online',
+        run: 'none',
+        run_id: null,
+      });
     });
   });
 });

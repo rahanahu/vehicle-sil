@@ -17,6 +17,7 @@
 #include "vehicle_sil/runner/stop_requests.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -123,6 +124,9 @@ public:
     /// uses it (as RunObservers::before_start says of the hub); says where it listens. Throws
     /// std::exception if it cannot listen.
     virtual runner::ControlServerInfo start(std::shared_ptr<control::Hub> hub) = 0;
+    /// Waits briefly after `Phase::Stopping` for a connected or credentialed control client to
+    /// read the post-end variable snapshot before `end()` tears down the server. Default no-op.
+    virtual void drain_before_end(const std::function<bool()>& /*should_abort*/ = {}) {}
     /// Ends every call (the waits and watches return); idempotent.
     virtual void end() = 0;
 };

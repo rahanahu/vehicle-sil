@@ -5,7 +5,9 @@ import type { GuiClient } from './client';
 import {
   ActionError,
   Control,
+  FrontQueuedOperation,
   FrontVariable,
+  FrontVariableWrites,
   FrontWriteOptions,
   QueuedWrite,
   Reason,
@@ -18,9 +20,11 @@ import type { BoundVariable, VariableBinding } from './variable-binding';
 import type { ValueCondition, WriteBlock, WriteStatus, WriteValue } from './variable-state';
 import { Readable, Writable } from './values';
 import {
+  InternalClientVariables,
   InternalQueuedOperation,
   ON_SETTLED,
   OperationView,
+  RUN_EPOCH,
   VariableRef,
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
@@ -174,9 +178,17 @@ export function validateFrontSubscribeOptions(options: unknown): { periodMs?: nu
   return periodMs !== undefined ? { periodMs } : {};
 }
 
-interface Track {
+export interface Track {
   writing: boolean;
   problem: Reason | null;
+  writeStatus?: WriteStatus;
+}
+
+export interface ExternalWriteTracker {
+  onQueued(seq: number): void;
+  onApplied(appliedAtMs: number | null): void;
+  onWaitFailed(error: unknown): ActionError;
+  onFailed(error: unknown): ActionError;
 }
 
 function whyOf(bound: BoundVariable, launcher: Control): Reason | null {
@@ -192,7 +204,7 @@ function whyOf(bound: BoundVariable, launcher: Control): Reason | null {
  * `bind` reports it (`block` `launcher`) or as `launcher` has it.
  */
 export function viewOf(bound: BoundVariable, track: Track, launcher: Control): VariableView {
-  const status = bound.writeStatus;
+  const status = track.writeStatus ?? bound.writeStatus;
   const failed =
     status.kind === 'invalid' || status.kind === 'dropped' || 'code' in status
       ? ({
@@ -256,7 +268,7 @@ export function writeFailure(error: unknown): ActionError {
   return actionError(error);
 }
 
-function toLowWriteOptions(options?: FrontWriteOptions): WriteOptions | undefined {
+export function toLowWriteOptions(options?: FrontWriteOptions): WriteOptions | undefined {
   if (!options) return undefined;
   const out: WriteOptions = {};
   if (options.atMs !== undefined) out.atMs = options.atMs;
@@ -279,6 +291,205 @@ export interface VariableEditorBridge {
 }
 
 const editorBridges = new WeakMap<FrontVariable, VariableEditorBridge>();
+const externalTrackers = new WeakMap<FrontVariable, (value: WriteValue) => ExternalWriteTracker>();
+
+export function beginTrackedVariableWrite(
+  variable: FrontVariable,
+  value: WriteValue,
+): ExternalWriteTracker | undefined {
+  return externalTrackers.get(variable)?.(value);
+}
+
+export function registerExternalWriteTracker(
+  variable: FrontVariable,
+  begin: (value: WriteValue) => ExternalWriteTracker,
+): void {
+  externalTrackers.set(variable, begin);
+}
+
+export function externalWriteTrackerOf(
+  variable: FrontVariable,
+): ((value: WriteValue) => ExternalWriteTracker) | undefined {
+  return externalTrackers.get(variable);
+}
+
+function setOwnField<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+export function normalizeFrontVariableWrites(
+  writes: FrontVariableWrites,
+): Record<string, Record<string, WriteValue>> {
+  if (typeof writes !== 'object' || writes === null || Array.isArray(writes)) {
+    throw new ActionError(
+      'invalid-argument',
+      'writes must be an object mapping "Peer.variable" or peer -> { variable: value }',
+      'refused',
+    );
+  }
+  const grouped: Record<string, Record<string, WriteValue>> = Object.create(null) as Record<
+    string,
+    Record<string, WriteValue>
+  >;
+  let count = 0;
+  const addWrite = (peer: string, name: string, val: unknown) => {
+    if (peer.length === 0 || name.length === 0) {
+      throw new ActionError(
+        'invalid-argument',
+        'variable write requires non-empty peer and variable names',
+        'refused',
+      );
+    }
+    if (
+      (typeof val !== 'number' && typeof val !== 'boolean' && typeof val !== 'string') ||
+      (typeof val === 'number' && !Number.isFinite(val))
+    ) {
+      throw new ActionError(
+        'invalid-argument',
+        `value for '${peer}.${name}' must be a finite number, boolean, or string`,
+        'refused',
+      );
+    }
+    let peerMap = Object.hasOwn(grouped, peer) ? grouped[peer] : undefined;
+    if (!peerMap) {
+      peerMap = Object.create(null) as Record<string, WriteValue>;
+      grouped[peer] = peerMap;
+    }
+    if (Object.hasOwn(peerMap, name)) {
+      throw new ActionError(
+        'invalid-argument',
+        `duplicate write for '${peer}.${name}' in the same batch`,
+        'refused',
+      );
+    }
+    peerMap[name] = val;
+    count += 1;
+  };
+
+  for (const [key, entry] of Object.entries(writes as Record<string, unknown>)) {
+    if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
+      const innerEntries = Object.entries(entry as Record<string, unknown>);
+      if (innerEntries.length === 0) {
+        throw new ActionError(
+          'invalid-argument',
+          `peer '${key}' has no variable writes`,
+          'refused',
+        );
+      }
+      for (const [varName, val] of innerEntries) {
+        addWrite(key, varName, val);
+      }
+    } else {
+      const ref = refOf(key);
+      addWrite(ref.peer, ref.name, entry);
+    }
+  }
+  if (count === 0) {
+    throw new ActionError(
+      'invalid-argument',
+      'writes must specify at least one variable',
+      'refused',
+    );
+  }
+  const out: Record<string, Record<string, WriteValue>> = {};
+  for (const peer of Object.keys(grouped)) {
+    const inner: Record<string, WriteValue> = {};
+    for (const [name, val] of Object.entries(grouped[peer]!)) {
+      setOwnField(inner, name, val);
+    }
+    setOwnField(out, peer, inner);
+  }
+  return out;
+}
+
+export function enqueueFrontVariables(
+  low: GuiClient,
+  grouped: Record<string, Record<string, WriteValue>>,
+  refuse: () => ActionError | null,
+  lookupVariable: (peer: string, name: string) => FrontVariable | undefined,
+  options?: FrontWriteOptions,
+): Promise<FrontQueuedOperation> {
+  if (options?.signal?.aborted) {
+    return Promise.reject(
+      new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+    );
+  }
+  const own = refuse();
+  if (own) return Promise.reject(own);
+
+  const trackers: { peer: string; tracker: ExternalWriteTracker }[] = [];
+  for (const [peer, peerWrites] of Object.entries(grouped)) {
+    for (const [name, value] of Object.entries(peerWrites)) {
+      const existing = lookupVariable(peer, name);
+      const tracker = existing ? beginTrackedVariableWrite(existing, value) : undefined;
+      if (tracker) trackers.push({ peer, tracker });
+    }
+  }
+
+  const settleFromOperation = (operation: OperationView) => {
+    for (const { peer, tracker } of trackers) {
+      const peerResult = Object.hasOwn(operation.peers, peer) ? operation.peers[peer] : undefined;
+      if (operation.state === 'applied' || peerResult?.state === 'applied') {
+        tracker.onApplied(peerResult?.appliedAtMs ?? null);
+      } else {
+        const code =
+          peerResult && peerResult.state !== 'applied' ? peerResult.state : operation.state;
+        tracker.onFailed(
+          new WriteError(
+            'failed',
+            peerResult?.reason ?? 'write operation did not apply',
+            code,
+            operation,
+          ),
+        );
+      }
+    }
+  };
+
+  return low.variables.enqueue(grouped, toLowWriteOptions(options)).then(
+    (queuedOp): FrontQueuedOperation => {
+      for (const { tracker } of trackers) tracker.onQueued(queuedOp.seq);
+      const internal = queuedOp as InternalQueuedOperation;
+      const hasSettledHook = typeof internal[ON_SETTLED] === 'function';
+      internal[ON_SETTLED]?.((outcome) => {
+        if (outcome instanceof WriteError) {
+          for (const { tracker } of trackers) tracker.onFailed(outcome);
+        } else {
+          settleFromOperation(outcome);
+        }
+      });
+      return {
+        session: queuedOp.session,
+        seq: queuedOp.seq,
+        applied: (waitOptions?: WriteWaitOptions): Promise<OperationView> => {
+          const badWait = validateFrontWaitOptions(waitOptions);
+          if (badWait) return Promise.reject(badWait);
+          return queuedOp.applied(waitOptions).then(
+            (operation) => {
+              if (!hasSettledHook) settleFromOperation(operation);
+              return operation;
+            },
+            (error: unknown) => {
+              if (!hasSettledHook) {
+                for (const { tracker } of trackers) tracker.onFailed(error);
+              }
+              throw writeFailure(error);
+            },
+          );
+        },
+      };
+    },
+    (error: unknown) => {
+      for (const { tracker } of trackers) tracker.onFailed(error);
+      throw writeFailure(error);
+    },
+  );
+}
 
 export function variableEditorBridge(variable: FrontVariable): VariableEditorBridge | undefined {
   return editorBridges.get(variable);
@@ -299,7 +510,13 @@ export function makeVariable(
   /** What the launcher accepts for a write (see `viewOf`). */
   launcher: Readable<Control>,
 ): FrontVariable {
-  const active = new Map<symbol, string>();
+  const active = new Map<symbol, { scope: string; status: WriteStatus }>();
+  let latestToken: symbol | null = null;
+  let settledStatus: {
+    scope: string;
+    status: WriteStatus;
+    binderStatusAtSettle: WriteStatus;
+  } | null = null;
   let lastProblem: ScopedProblem | null = null;
   const track = new Writable<Track>({ writing: false, problem: null }, sameData);
   let binding: VariableBinding | null = null;
@@ -307,11 +524,11 @@ export function makeVariable(
   let stops: (() => void)[] = [];
 
   const currentScope = (): string => {
-    const vars = low.variables as {
+    const vars = low.variables as InternalClientVariables & {
       runEpoch?(): number;
-      state: Readable<{ session: string | null }>;
     };
-    return `${vars.runEpoch?.() ?? 0}:${vars.state.get().session ?? ''}`;
+    const epoch = vars[RUN_EPOCH]?.() ?? vars.runEpoch?.() ?? low.session?.currentInstance?.() ?? 0;
+    return `${epoch}:${vars.state.get().session ?? ''}`;
   };
 
   const currentBinderStatus = (): WriteStatus => {
@@ -324,27 +541,42 @@ export function makeVariable(
     }
   };
 
-  const computeTrack = (boundStatus?: WriteStatus): Track => {
+  const computeTrack = (): Track => {
     const scope = currentScope();
-    for (const [token, tokenScope] of [...active]) {
-      if (tokenScope !== scope) active.delete(token);
+    for (const [token, entry] of [...active]) {
+      if (entry.scope !== scope) active.delete(token);
     }
-    if (lastProblem) {
-      if (lastProblem.scope !== scope) {
-        lastProblem = null;
-      } else if (
-        boundStatus !== undefined &&
-        boundStatus.kind === 'applied' &&
-        boundStatus !== lastProblem.binderStatusAtFailure
+    if (settledStatus !== null || lastProblem !== null) {
+      const realBinderStatus = binding ? binding.state.get().writeStatus : currentBinderStatus();
+      if (
+        settledStatus !== null &&
+        (settledStatus.scope !== scope || realBinderStatus !== settledStatus.binderStatusAtSettle)
+      ) {
+        settledStatus = null;
+      }
+      if (
+        lastProblem !== null &&
+        (lastProblem.scope !== scope || realBinderStatus !== lastProblem.binderStatusAtFailure)
       ) {
         lastProblem = null;
       }
     }
-    return { writing: active.size > 0, problem: lastProblem?.reason ?? null };
+    let writeStatus: WriteStatus | undefined;
+    if (latestToken !== null && active.has(latestToken)) {
+      writeStatus = active.get(latestToken)!.status;
+    } else if (active.size > 0) {
+      const entries = [...active.values()];
+      writeStatus = entries[entries.length - 1]!.status;
+    } else if (settledStatus !== null) {
+      writeStatus = settledStatus.status;
+    }
+    return writeStatus !== undefined
+      ? { writing: active.size > 0, problem: lastProblem?.reason ?? null, writeStatus }
+      : { writing: active.size > 0, problem: lastProblem?.reason ?? null };
   };
 
   const syncTrack = () => {
-    track.set(computeTrack(binding?.state.get().writeStatus));
+    track.set(computeTrack());
   };
 
   const setProblemForScope = (writeScope: string, failure: ActionError) => {
@@ -367,7 +599,7 @@ export function makeVariable(
   const refresh = (): VariableView | null => {
     if (!binding) return null;
     const bound = binding.state.get();
-    const currentTrack = computeTrack(bound.writeStatus);
+    const currentTrack = computeTrack();
     track.set(currentTrack);
     const next = viewOf(bound, track.get(), launcher.get());
     if (!binding) return next;
@@ -381,7 +613,7 @@ export function makeVariable(
     const once = low.variables.bind(ref, { visible: false });
     try {
       const bound = once.state.get();
-      const currentTrack = computeTrack(bound.writeStatus);
+      const currentTrack = computeTrack();
       track.set(currentTrack);
       const next = viewOf(bound, track.get(), launcher.get());
       if (!peeked || !sameData(peeked, next)) peeked = next;
@@ -446,24 +678,36 @@ export function makeVariable(
     const own = refuse();
     if (own) return Promise.reject(own);
 
-    const writeScope = currentScope();
-    const token = Symbol('write');
-    active.set(token, writeScope);
-    lastProblem = null;
-    syncTrack();
-
+    const tracker = beginWriteTracker(value);
     return low.variables
       .enqueue({ [ref.peer]: { [ref.name]: value } }, toLowWriteOptions(options))
       .then(
         (queuedOp): QueuedWrite => {
+          tracker.onQueued(queuedOp.seq);
           const internal = queuedOp as InternalQueuedOperation;
           const hasSettledHook = typeof internal[ON_SETTLED] === 'function';
           internal[ON_SETTLED]?.((outcome) => {
-            const removed = active.delete(token);
-            if (!(outcome instanceof WriteError) && outcome.state === 'applied') {
-              clearProblemForScope(writeScope);
+            if (outcome instanceof WriteError) {
+              tracker.onFailed(outcome);
+            } else {
+              const peerResult = Object.hasOwn(outcome.peers, ref.peer)
+                ? outcome.peers[ref.peer]
+                : undefined;
+              if (outcome.state === 'applied' || peerResult?.state === 'applied') {
+                tracker.onApplied(peerResult?.appliedAtMs ?? null);
+              } else {
+                const code =
+                  peerResult && peerResult.state !== 'applied' ? peerResult.state : outcome.state;
+                tracker.onFailed(
+                  new WriteError(
+                    'failed',
+                    peerResult?.reason ?? 'write operation did not apply',
+                    code,
+                    outcome,
+                  ),
+                );
+              }
             }
-            if (removed || lastProblem === null) syncTrack();
           });
           return {
             session: queuedOp.session,
@@ -476,10 +720,8 @@ export function makeVariable(
               if (badWait) return Promise.reject(badWait);
               return queuedOp.applied(waitOptions).then(
                 (operation): WriteResult => {
-                  if (!hasSettledHook) active.delete(token);
-                  clearProblemForScope(writeScope);
-                  syncTrack();
                   const peerResult = operation.peers[ref.peer];
+                  if (!hasSettledHook) tracker.onApplied(peerResult?.appliedAtMs ?? null);
                   return {
                     session: operation.session,
                     seq: operation.seq,
@@ -491,24 +733,83 @@ export function makeVariable(
                   };
                 },
                 (error: unknown) => {
-                  const failure = writeFailure(error);
-                  if (!hasSettledHook) active.delete(token);
-                  setProblemForScope(writeScope, failure);
-                  syncTrack();
-                  throw failure;
+                  throw hasSettledHook ? tracker.onWaitFailed(error) : tracker.onFailed(error);
                 },
               );
             },
           };
         },
         (error: unknown) => {
-          const failure = writeFailure(error);
-          active.delete(token);
-          setProblemForScope(writeScope, failure);
-          syncTrack();
-          throw failure;
+          throw tracker.onFailed(error);
         },
       );
+  };
+
+  const beginWriteTracker = (value: WriteValue): ExternalWriteTracker => {
+    const writeScope = currentScope();
+    const token = Symbol('write');
+    let settled = false;
+    latestToken = token;
+    active.set(token, { scope: writeScope, status: { kind: 'sending' } });
+    lastProblem = null;
+    settledStatus = null;
+    syncTrack();
+    return {
+      onQueued: (seq: number) => {
+        if (settled) return;
+        const entry = active.get(token);
+        if (entry && currentScope() === writeScope) {
+          entry.status = { kind: 'queued', seq, value };
+          syncTrack();
+        }
+      },
+      onApplied: (appliedAtMs: number | null) => {
+        if (settled) return;
+        settled = true;
+        const removed = active.delete(token);
+        clearProblemForScope(writeScope);
+        if (latestToken === token && currentScope() === writeScope) {
+          settledStatus = {
+            scope: writeScope,
+            status: { kind: 'applied', atMs: appliedAtMs },
+            binderStatusAtSettle: currentBinderStatus(),
+          };
+        }
+        if (removed || latestToken === token || lastProblem === null) syncTrack();
+      },
+      onWaitFailed: (error: unknown): ActionError => {
+        const failure = writeFailure(error);
+        if (!settled) {
+          setProblemForScope(writeScope, failure);
+          syncTrack();
+        }
+        return failure;
+      },
+      onFailed: (error: unknown): ActionError => {
+        const failure = writeFailure(error);
+        if (settled) return failure;
+        settled = true;
+        active.delete(token);
+        setProblemForScope(writeScope, failure);
+        if (latestToken === token && currentScope() === writeScope) {
+          const status: WriteStatus =
+            error instanceof WriteError
+              ? { kind: error.kind, message: error.message, code: error.code }
+              : {
+                  kind: failure.outcome === 'unknown' ? 'no-answer' : 'refused',
+                  message: failure.message,
+                  code: failure.code,
+                };
+          settledStatus = {
+            scope: writeScope,
+            status,
+            binderStatusAtSettle: currentBinderStatus(),
+          };
+        }
+        syncTrack();
+        return failure;
+      },
+    };
   };
 
   const frontVar: FrontVariable = {
@@ -523,6 +824,7 @@ export function makeVariable(
         }),
       ),
   };
+  registerExternalWriteTracker(frontVar, beginWriteTracker);
   registerVariableEditorBridge(frontVar, {
     subscribeWriteMeta: (listener) => {
       const stopTrack = track.subscribe(listener);
@@ -532,7 +834,11 @@ export function makeVariable(
         stopLauncher();
       };
     },
-    viewFor: (bound) => viewOf(bound, computeTrack(bound.writeStatus), launcher.get()),
+    viewFor: (bound) => {
+      const nextTrack = computeTrack();
+      track.set(nextTrack);
+      return viewOf(bound, nextTrack, launcher.get());
+    },
   });
   return frontVar;
 }

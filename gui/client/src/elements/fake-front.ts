@@ -1,14 +1,17 @@
 // A small stand-in for the front door, for the tests of the parts: each state is a cell that the test sets, and each
 // operation is a spy. The count of subscriptions shows whether a part cleaned up.
+import { ActionError, WriteError } from '../index';
 import type {
   CheckResult,
   Control,
   Front,
   FrontClock,
   FrontControls,
+  FrontQueuedOperation,
   FrontScenario,
   FrontStatus,
   FrontVariable,
+  FrontVariableWrites,
   FrontWriteOptions,
   OperationView,
   Outside,
@@ -139,6 +142,7 @@ export function fakeFront(): FakeFront {
   const status = new Cell<FrontStatus>({
     link: 'online',
     run: 'none',
+    run_id: null,
     file: 'simulation.yaml',
     result: null,
     problem: null,
@@ -234,6 +238,40 @@ export function fakeFront(): FakeFront {
     timeline: vi.fn(async () => ({})),
     dashboard: vi.fn(async () => ({ found: false, errors: [], dashboard: null })),
     synced: vi.fn(async () => status.get()),
+  };
+  const toFakeActionError = (err: unknown): ActionError => {
+    if (err instanceof ActionError) return err;
+    if (err instanceof WriteError) {
+      const outcome = err.kind === 'no-answer' || err.kind === 'closed' ? 'unknown' : 'refused';
+      return new ActionError(err.code ?? err.kind, err.message, outcome);
+    }
+    return new ActionError('failed', err instanceof Error ? err.message : String(err), 'unknown');
+  };
+  const toGroupedWrites = (
+    writes: FrontVariableWrites,
+  ): Record<string, Record<string, number | boolean | string>> => {
+    const out: Record<string, Record<string, number | boolean | string>> = {};
+    for (const [k, entry] of Object.entries(writes)) {
+      if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
+        out[k] = { ...(out[k] ?? {}), ...(entry as Record<string, number | boolean | string>) };
+      } else {
+        const dot = k.indexOf('.');
+        if (dot <= 0 || dot === k.length - 1) {
+          throw new ActionError('invalid-argument', `invalid variable ref '${k}'`, 'refused');
+        }
+        const peer = k.slice(0, dot);
+        const name = k.slice(dot + 1);
+        out[peer] = { ...(out[peer] ?? {}), [name]: entry as number | boolean | string };
+      }
+    }
+    if (Object.keys(out).length === 0) {
+      throw new ActionError(
+        'invalid-argument',
+        'writes must specify at least one variable',
+        'refused',
+      );
+    }
+    return out;
   };
   const front = {
     low: {
@@ -344,6 +382,45 @@ export function fakeFront(): FakeFront {
         variables.set(key, variable);
       }
       return variable;
+    },
+    enqueueVariables: (
+      writes: FrontVariableWrites,
+      options?: FrontWriteOptions,
+    ): Promise<FrontQueuedOperation> => {
+      let grouped: Record<string, Record<string, number | boolean | string>>;
+      try {
+        grouped = toGroupedWrites(writes);
+      } catch (error) {
+        return Promise.reject(toFakeActionError(error));
+      }
+      const call = options !== undefined ? enqueueBatch(grouped, options) : enqueueBatch(grouped);
+      return call.then(
+        (q): FrontQueuedOperation => ({
+          session: q.session,
+          seq: q.seq,
+          applied: (waitOpts) =>
+            q.applied(waitOpts).catch((err: unknown) => {
+              throw toFakeActionError(err);
+            }),
+        }),
+        (err: unknown) => {
+          throw toFakeActionError(err);
+        },
+      );
+    },
+    writeVariables: (writes: FrontVariableWrites, options?: FrontWriteOptions) => {
+      let grouped: Record<string, Record<string, number | boolean | string>>;
+      try {
+        grouped = toGroupedWrites(writes);
+      } catch (error) {
+        return Promise.reject(toFakeActionError(error));
+      }
+      const call = options !== undefined ? enqueueBatch(grouped, options) : enqueueBatch(grouped);
+      return call
+        .then((q) => q.applied())
+        .catch((err: unknown) => {
+          throw toFakeActionError(err);
+        });
     },
     close: vi.fn(),
     cells: {

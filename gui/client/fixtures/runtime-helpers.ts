@@ -245,6 +245,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
   const status = makeCell({
     link: 'online' as const,
     run: 'running' as const,
+    run_id: '1' as string | null,
     file: 'simulation.yaml',
     result: null,
     problem: null,

@@ -1433,7 +1433,8 @@ tr.ecu-event-row:focus-visible {
   color: var(--_sent);
   font-weight: 600;
 }
-.can-j1939-excluded {
+.can-j1939-excluded,
+.can-j1939-tp-notice {
   margin: 6px 0 4px;
   padding: 6px 10px;
   border-left-color: var(--_neutral);

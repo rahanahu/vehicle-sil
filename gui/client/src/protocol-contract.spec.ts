@@ -3,6 +3,7 @@ import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
 import {
   readAppInfo,
   readCanBuckets,
+  readCanCodecDecodeBatchResponse,
   readCanCodecDecodeResponse,
   readCanCodecRegisterResponse,
   readCanCodecUnregisterResponse,
@@ -321,7 +322,7 @@ function validateAgainstSchema(
 }
 
 describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client builders and readers', () => {
-  it('covers all 32 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
+  it('covers all 33 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
     const { openapi } = await protocolSchemas(protocolDir());
     expect(openapi['openapi']).toBe('3.1.0');
     const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
@@ -359,6 +360,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ['post', '/api/can-codecs/register'],
       ['post', '/api/can-codecs/unregister'],
       ['post', '/api/can-codecs/decode'],
+      ['post', '/api/can-codecs/decode-batch'],
     ];
     for (const [method, route] of expectedRoutes) {
       expect(paths[route]?.[method], `${method.toUpperCase()} ${route}`).toBeDefined();
@@ -1426,6 +1428,52 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           ],
         },
         read: readCanCodecDecodeResponse,
+      },
+      {
+        method: 'post',
+        route: '/api/can-codecs/decode-batch',
+        request: {
+          items: [
+            {
+              kind: 'raw',
+              network: 'CAN1',
+              can_id: 0x100,
+              extended: false,
+              data: 'FFFFFFFFFFFFFFFF',
+            },
+          ],
+        },
+        response: {
+          items: [
+            {
+              kind: 'raw',
+              network: 'CAN1',
+              matched: true,
+              status: 'decoded',
+              transfer_status: null,
+              source_id: 'codec-1',
+              filename: 'codecs/engine.yaml',
+              definition: {
+                name: 'Wide64',
+                comment: '',
+                match_kind: 'raw',
+                pgn: null,
+                pgn_hex: null,
+                can_id: 0x100,
+                can_id_hex: '0x100',
+                extended: false,
+                sa: null,
+                da: null,
+                length: 8,
+              },
+              payload_length: 8,
+              expected_length: 8,
+              reason: null,
+              signals: [],
+            },
+          ],
+        },
+        read: readCanCodecDecodeBatchResponse,
       },
     ];
 
