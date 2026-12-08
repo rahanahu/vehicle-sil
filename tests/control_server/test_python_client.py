@@ -2450,6 +2450,7 @@ class ClientSdkUnitTest(unittest.TestCase):
             self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(10)])
 
     def test_time_state_unit_properties_and_can_pgn_prefix_proto(self) -> None:
+        from vehicle_sil_control._stubs import pb
         from vehicle_sil_control.client import TimeState, _build_can_filter
         from vehicle_sil_control.grpc_helpers import build_can_filter_proto
 
