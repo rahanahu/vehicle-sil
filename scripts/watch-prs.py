@@ -403,7 +403,12 @@ def register(prs: list[int], mains: list[MainTarget]) -> list[str]:
     with Lock():
         for t in [f"pr{n}" for n in prs] + [m.name for m in mains]:
             pid = holder(t)
-            (STATE_DIR / f"{t}.pid").write_text(str(os.getpid()))  # before the signal: the old one reads it
+            pid_path = STATE_DIR / f"{t}.pid"
+            tmp_path = STATE_DIR / f".{t}.pid.{os.getpid()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fp:
+                fp.write(str(os.getpid()))
+                fp.flush()
+            os.replace(tmp_path, pid_path)  # before the signal: the old one reads it
             if pid and pid != os.getpid() and is_watcher(pid):
                 try:
                     os.kill(pid, signal.SIGTERM)
