@@ -45,6 +45,11 @@ export class HttpError extends Error {
     this.name = 'HttpError';
   }
 
+  /** Machine-readable server error code (`this.problem?.code`), or undefined when no server problem is present. */
+  get code(): string | undefined {
+    return this.problem?.code;
+  }
+
   /** Error for a request given up after the timeout. */
   static noAnswer(method: string, path: string, timeoutMs: number): HttpError {
     return new HttpError(

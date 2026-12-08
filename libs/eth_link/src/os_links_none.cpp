@@ -10,6 +10,11 @@ bool has_os_links() noexcept
     return false;
 }
 
+bool packet_socket_permitted() noexcept
+{
+    return true;
+}
+
 std::vector<InterfaceInfo> list_interfaces()
 {
     return {};
