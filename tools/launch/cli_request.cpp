@@ -750,4 +750,35 @@ launch::MonitorRequest build_monitor_request(const cli::Args& args)
     return request;
 }
 
+launch::InitRequest build_init_request(const cli::Args& args)
+{
+    const auto& positionals = args.positionals();
+    if (positionals.size() > 1)
+    {
+        throw cli::UsageError("init takes at most one output path (got '" + positionals[1] + "')");
+    }
+    launch::InitRequest request;
+    if (args.has("kind"))
+    {
+        const std::string kind_text = args.str("kind", "");
+        const auto parsed = launch::parse_init_kind(kind_text);
+        if (!parsed)
+        {
+            throw cli::UsageError("unknown --kind '" + kind_text +
+                                  "': expected simulation, scenario, template, codec, dashboard, or project");
+        }
+        request.kind = *parsed;
+    }
+    request.force = args.flag("force");
+    if (!positionals.empty())
+    {
+        if (positionals.front().empty())
+        {
+            throw cli::UsageError("output path must not be empty");
+        }
+        request.path = positionals.front();
+    }
+    return request;
+}
+
 } // namespace vehicle_sil::launch_cli

@@ -506,6 +506,8 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `networks[].nodes[].j1939_name` | NAME (`"0x"` and 16 digits). `null` for a node without a NAME |
 | `networks[].nodes[].arbitrary_address_capable` | The arbitrary address bit of the NAME (`false` without a NAME) |
 | `networks[].mac` | The ECU's address on an Ethernet network (in the form `"02:00:00:00:00:01"`, lower case). `null` if not reported, and on networks other than Ethernet |
+| `networks[].controller` | Optional SIL Kit controller name on this network (`"<network>"` or `J1939ChannelOptions::controller_name` for J1939/LIN/Ethernet; `"<network>.raw"` for raw CAN `Ecu::can()`). Omitted when not applicable (e.g. external ports or bridges) |
+| `networks[].min_slot_ns` | Optional shortest LIN schedule slot duration in nanoseconds (`use: "lin_master"` only). Omitted for other uses |
 | `variables` | Array of variables (`ecu.connected` first, then the ECU's declared variables in declaration order, followed by the per-bus built-in gates `ecu.bus.<net>.{connected,tx,rx}`) |
 | `variables[].name` | Name of the variable |
 | `variables[].type` | `"bool"`, `"integer"`, `"real"`, `"enum"` |
@@ -559,7 +561,8 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
           "arbitrary_address_capable": false
         }
       ],
-      "mac": null
+      "mac": null,
+      "controller": "J1939_CAN"
     }
   ],
   "variables": [

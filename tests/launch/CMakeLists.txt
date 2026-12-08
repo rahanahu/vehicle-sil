@@ -15,6 +15,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_control_metrics.cpp
     test_events.cpp
     test_execution_runtime.cpp
+    test_init.cpp
     test_request.cpp
     test_request_file.cpp
     test_run.cpp
@@ -36,6 +37,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_control_metrics.cpp
     test_events.cpp
     test_execution_runtime.cpp
+    test_init.cpp
     test_request.cpp
     test_request_file.cpp
     test_run.cpp
@@ -182,8 +184,8 @@ set(_launch_output_headers vehicle_sil/launch/events vehicle_sil/launch/run_sink
                            vehicle_sil/launch/control_metrics_format vehicle_sil/launch/error_result)
 set(_launch_endpoint_headers vehicle_sil/launch/command_input)
 set(_launch_usecase_headers vehicle_sil/launch/run. vehicle_sil/launch/serve. vehicle_sil/launch/execution_runtime.
-                            vehicle_sil/launch/monitor. vehicle_sil/launch/connections vehicle_sil/launch/test
-                            vehicle_sil/launch/checked)
+                            vehicle_sil/launch/init. vehicle_sil/launch/monitor. vehicle_sil/launch/connections
+                            vehicle_sil/launch/test vehicle_sil/launch/checked)
 set(_launch_include_check ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DONLY_PREFIXES=ON)
 set(_launch_include_script -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
 
@@ -212,7 +214,7 @@ _launch_part_test(format_boundary format "run_sink.hpp;timeline_format.hpp;contr
     probe/ endpoints/ usecases/)
 # usecases/ has no limit on the other parts, but it reaches no SIL Kit header: the SIL Kit parts of a run are
 # behind the runner.
-_launch_part_test(usecases_boundary usecases "run.hpp;serve.hpp;execution_runtime.hpp;monitor.hpp;test.hpp;connections.hpp;checked.hpp" ${_launch_silkit_prefixes})
+_launch_part_test(usecases_boundary usecases "run.hpp;serve.hpp;execution_runtime.hpp;init.hpp;monitor.hpp;test.hpp;connections.hpp;checked.hpp" ${_launch_silkit_prefixes})
 _launch_part_test(endpoints_boundary endpoints "command_input.hpp"
     ${_launch_silkit_prefixes} ${_launch_probe_headers} vehicle_sil/launch/timeline_format vehicle_sil/launch/control_metrics_format probe/ format/)
 # Every header and source of libs/launch includes no SIL Kit header, directly or indirectly, and of

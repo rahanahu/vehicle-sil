@@ -18,6 +18,7 @@ constexpr const char* kTopLevelHelp =
     "\n"
     "Commands:\n"
     "  check <file>        Check <file> (YAML or JSON) against each executable's --describe output\n"
+    "  init [<path>]       Generate a starter YAML 1.2 file (simulation, scenario, template, codec, dashboard, project)\n"
     "  run <config>        Check <config> and run one simulation (single execution)\n"
     "  test <config>       Run scenarios across variants in one batch and print a summary table\n"
     "  serve <file>        Stay running for <file> and execute runs from stdin JSON commands (NDJSON events)\n"
@@ -314,6 +315,20 @@ constexpr const char* kCanLogHelp =
     "Exit codes: 0 ok, 3 unreadable/corrupt file, 4 usage error\n"
     "Docs: docs/timeline.md, docs/control-api.md\n";
 
+constexpr const char* kInitHelp =
+    "Usage: vehicle_sil_launch init [--kind <kind>] [--force] [--] [<path>]\n"
+    "\n"
+    "Generate a starter YAML 1.2 file with `# yaml-language-server: $schema=...` and the current\n"
+    "vehicle-sil format header. Output paths are strictly confined to the current working directory.\n"
+    "\n"
+    "Options:\n"
+    "  --kind <kind>                       File kind: simulation (default), scenario, template, codec, dashboard, project\n"
+    "  --force[=true|false]                Overwrite an existing file (without --force, existing files are refused)\n"
+    "  --help, -h                          Show this help\n"
+    "  --                                  End of options (<path> follows, even if it starts with '-')\n"
+    "\n"
+    "Exit codes: 0 created, 1 file exists or path refused, 3 I/O error, 4 usage error\n";
+
 constexpr const char* kVersionHelp =
     "Usage: vehicle_sil_launch version [--json]\n"
     "       vehicle_sil_launch --version [--json]\n"
@@ -333,6 +348,10 @@ std::optional<Subcommand> parse_subcommand(std::string_view token)
     if (token == "check")
     {
         return Subcommand::Check;
+    }
+    if (token == "init")
+    {
+        return Subcommand::Init;
     }
     if (token == "run")
     {
@@ -380,6 +399,7 @@ launch::CommandKind command_kind(Subcommand subcommand)
         return launch::CommandKind::Monitor;
     case Subcommand::None:
     case Subcommand::Check:
+    case Subcommand::Init:
     case Subcommand::CanLog:
     case Subcommand::Version:
         return launch::CommandKind::Check;
@@ -393,6 +413,8 @@ std::string_view usage_hint(Subcommand subcommand)
     {
     case Subcommand::Check:
         return "usage: vehicle_sil_launch check [options] [--] <file> (see 'vehicle_sil_launch check --help')";
+    case Subcommand::Init:
+        return "usage: vehicle_sil_launch init [--kind simulation|scenario|template|codec|dashboard|project] [--force] [--] [<path>] (see 'vehicle_sil_launch init --help')";
     case Subcommand::Run:
         return "usage: vehicle_sil_launch run [options] [--] <config> (see 'vehicle_sil_launch run --help')";
     case Subcommand::Serve:
@@ -419,6 +441,8 @@ const char* help_text(Subcommand subcommand, bool control_server_enabled)
     {
     case Subcommand::Check:
         return kCheckHelp;
+    case Subcommand::Init:
+        return kInitHelp;
     case Subcommand::Run:
         return control_server_enabled ? kRunHelpWithControl : kRunHelpWithoutControl;
     case Subcommand::Serve:
@@ -490,10 +514,15 @@ CommandSpec command_spec(Subcommand subcommand)
     static constexpr std::string_view kCanLogFlags[] = {"json", "extended", "rtr", "fd", "exact"};
     static constexpr std::string_view kCanLogRepeatable[] = {"network", "can-id", "pgn", "sa", "da"};
 
+    static constexpr std::string_view kInitValues[] = {"kind"};
+    static constexpr std::string_view kInitFlags[] = {"force"};
+
     switch (subcommand)
     {
     case Subcommand::Check:
         return {kCheckValues, kCheckFlags, kCheckRepeatable};
+    case Subcommand::Init:
+        return {kInitValues, kInitFlags, {}};
     case Subcommand::Run:
         return {kRunValues, kRunFlags, kRunRepeatable};
     case Subcommand::Serve:

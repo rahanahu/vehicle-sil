@@ -165,6 +165,7 @@ Each rule has a fixed name (the code; `code` in JSON) that the output shows. A s
 | `name-conflict` | Error | 2 or more J1939 nodes on the same network have the same NAME. | Give each node its own NAME: change the identity number of one of them with `j1939_nodes` (the finding message gives the entry to write). |
 | `lin-masters` | Error | A LIN network has 2 or more masters (also the same participant twice). | Keep one master (make the others slaves, or call `lin_master()` only once). |
 | `lin-no-master` | Error (a note when there is a `describe: false` participant) | There are LIN slaves and no master. | Add a participant that acts as the master. |
+| `lin-slave-step-not-less-than-slot` | Warning | A `LinSlave` participant's step `D` is greater than or equal to the LIN master's shortest schedule slot `S` (`min_slot_ns`), violating the SIL Kit LIN determinism invariant `D < S`. | Lower the LIN slave's step or widen the master's shortest LIN schedule slot. |
 | `ethernet-duplicate-mac` | Error | On an Ethernet network, 2 or more participants report the same MAC address in their `--describe` output. | Give each participant its own address (`eth::ChannelOptions::mac`, and the source address of the frames it sends). |
 | `ethernet-mac-unknown` | Note | An Ethernet network has a participant that does not report a MAC address in its `--describe` output. | Pass the address to `ethernet()` (`eth::ChannelOptions::mac`), or confirm yourself that the addresses do not overlap. |
 | `unused-network` | Warning (a note when there is a `describe: false` participant) | No participant uses the network. | Delete the network, or check the network names on the ECU side. |
@@ -500,7 +501,7 @@ Keys of each element of `participants[]`:
 | `"skipped"` | An error in the configuration file stopped the check of this participant |
 | `"disabled"` | Disabled (even if the entry has errors) |
 
-**`reported`**: The keys are `vehicle_sil`, `name`, `step_ns` and `networks` (in the same form as the `--describe` JSON). The network names in it are the executable's names, before `network_names` is applied, and the addresses and NAMEs of the nodes are those in the executable's code, before `j1939_nodes` is applied. The variables are in `variables`, described next.
+**`reported`**: The keys are `vehicle_sil`, `name`, `step_ns` and `networks` (in the same form as the `--describe` JSON, including optional `controller` and LIN master `min_slot_ns` when reported). The network names in it are the executable's names, before `network_names` is applied, and the addresses and NAMEs of the nodes are those in the executable's code, before `j1939_nodes` is applied. The variables are in `variables`, described next.
 
 **`variables`**: The names, types, ranges and units after the variable map (`variables` in the configuration file) is applied. They are what scenarios and the Control API see. Without a variable map, they are as the ECU reported them. Each element has the same form as `variables[]` of the `--describe` JSON (`name`, `type`, `causality`, `unit`, `min`, `max`, `step`, `description`, `initial`, `items`, `builtin`; see "JSON format" in [ecu-executable.md](ecu-executable.md#json-format)). `initial` is the value when the ECU's declarations ended (after the variable map's scale and offset), before its first step; the ECU may set another value at start-up, so the value at 0 ms can differ, and it is `null` if it could not be read. Use it to see which ECU has which variables before you run.
 
@@ -546,6 +547,7 @@ Keys of each element of `networks[]` and `findings[]`:
 | `networks[].kind` | Kind (`null` if it could not be read) |
 | `networks[].line` | Line in the configuration file |
 | `networks[].participants` | Names of the participants that use the network (in the order of the configuration file; counted under the names after `network_names` is applied) |
+| `networks[].codecs` | Codec files declared on the network (`codecs:` in the configuration file, `[]` if none); each element has `file` (relative path), `dbc_mode` (`"auto"`, `"raw"`, or `"j1939"`), and `line` (1-based line number) |
 | `time_lock.locked` | `true` if a run keeps real time because it is connected outside the simulation: it goes at speed 1, and the check refuses another `--speed`, `--start-paused`, and `--after-scenario pause` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)). `time_lock` is `null` if the configuration file cannot be read |
 | `time_lock.because` | What connects the run outside: the names of the networks that `--connect` connects (a target other than `none`), then the names of the enabled `role: bridge` participants. With `--time-policy free`, `locked` is `false` and the names are still listed; empty if nothing connects the run outside |
 | `networks[].outside` | On a network that `--connect` connects, its bridge (below); `null` on the other networks (no bridge is looked for for them, so the output does not depend on the tools on the computer) |
@@ -621,7 +623,8 @@ participants:
                 "arbitrary_address_capable": false
               }
             ],
-            "mac": null
+            "mac": null,
+            "controller": "J1939_CAN"
           }
         ]
       },
@@ -722,6 +725,7 @@ participants:
       "participants": [
         "Engine"
       ],
+      "codecs": [],
       "outside": null
     }
   ],
@@ -761,6 +765,25 @@ participants:
 ```
 
 The CTest test `launch_cli.docs` compares the example configuration files and outputs in this document with the real executables, byte for byte except for the `vehicle_sil` version.
+
+## Scaffolding configuration files (`init`)
+
+`vehicle_sil_launch init` writes a starter YAML 1.2 file with a `# yaml-language-server: $schema=...` header and the current format version.
+
+```bash
+vehicle_sil_launch init [--kind simulation|scenario|template|codec|dashboard|project] [<path>] [--force]
+```
+
+| `--kind` | Default `<path>` | Format header |
+|---|---|---|
+| `simulation` (default) | `simulation.yaml` | `vehicle_sil_simulation: 3` |
+| `scenario` | `scenario.yaml` | `vehicle_sil_scenario: 2` |
+| `template` | `template.yaml` | `vehicle_sil_scenario_template: 2` |
+| `codec` | `codec.yaml` | `vehicle_sil_codec: 1` |
+| `dashboard` | `simulation.dashboard.yaml` | `vehicle_sil_dashboard: 2` |
+| `project` | `vehicle-sil.yaml` | `vehicle_sil_project: 2` |
+
+`init` refuses to overwrite an existing file unless `--force` is given (non-zero exit), and confines the output path strictly under the current working directory (rejecting `..` traversal escaping the working directory, absolute paths outside it, and symlink escapes).
 
 ## See also
 

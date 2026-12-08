@@ -777,3 +777,34 @@ TEST_CASE(cli_request_monitor_options_and_validation)
                    }),
                    "no positional arguments"));
 }
+
+TEST_CASE(cli_request_init_options_and_validation)
+{
+    {
+        const launch::InitRequest req = build_init_request(parse_args(Subcommand::Init, {}));
+        CHECK(req.kind == launch::InitKind::Simulation);
+        CHECK(req.path.empty());
+        CHECK(!req.force);
+    }
+    {
+        const launch::InitRequest req =
+            build_init_request(parse_args(Subcommand::Init, {"--kind", "codec", "--force", "defs/can.yaml"}));
+        CHECK(req.kind == launch::InitKind::Codec);
+        CHECK(req.path == "defs/can.yaml");
+        CHECK(req.force);
+    }
+    {
+        const launch::InitRequest req =
+            build_init_request(parse_args(Subcommand::Init, {"--kind", "project", "--", "-weird.yaml"}));
+        CHECK(req.kind == launch::InitKind::Project);
+        CHECK(req.path == "-weird.yaml");
+    }
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_init_request(parse_args(Subcommand::Init, {"--kind", "bogus"})));
+                   }),
+                   "unknown --kind"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_init_request(parse_args(Subcommand::Init, {"a.yaml", "b.yaml"})));
+                   }),
+                   "at most one output path"));
+}

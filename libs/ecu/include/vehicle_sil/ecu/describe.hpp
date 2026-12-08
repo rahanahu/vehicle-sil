@@ -191,6 +191,13 @@ struct NetworkDescription
     /// (eth::ChannelOptions::mac); empty if it said none (its application decides the source
     /// address of what it sends). Empty for the other uses. "mac" in JSON.
     std::optional<eth::MacAddress> mac{};
+    /// Optional SIL Kit controller name on this network ("<name>" or J1939ChannelOptions::controller_name
+    /// for J1939/LIN/Ethernet; "<name>.raw" for Raw CAN). Empty when not reported (e.g. older
+    /// executables, external CAN ports, or bridges). "controller" in JSON (omitted when empty).
+    std::optional<std::string> controller{};
+    /// NetworkUse::LinMaster: shortest schedule slot duration configured on this master. Empty for
+    /// other uses or when not reported. "min_slot_ns" in JSON (omitted when empty).
+    std::optional<SimDuration> min_slot{};
 
     [[nodiscard]] NetworkKind kind() const noexcept { return kind_of(use); }
     friend bool operator==(const NetworkDescription&, const NetworkDescription&) = default;

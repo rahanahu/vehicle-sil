@@ -150,15 +150,16 @@ void traffic(const Options& o)
                                          {"Off", "j1939 BUS 14"}});
     const Captured mix = launch(o, {"run", "sim.yaml"}, mixed);
     expect_code(mix, 0, "run with ECUs that are counted and not counted");
-    // Four of them send a frame in each of the 19 steps before the one at 190 ms.
+    // Five of them send a frame in each of the 19 steps before the one at 190 ms (Raw uses raw
+    // CAN and is counted via can.BUS.* counters alongside the J1939 participants).
     expect_text(traffic_part(mix.standard_output),
-                "traffic: BUS: 3 participants sent, 3 received (3 counted, 2 not counted); Empty: not counted (no participant "
+                "traffic: BUS: 4 participants sent, 4 received (4 counted, 1 not counted); Empty: not counted (no participant "
                 "known to be on it, 2 unplaced) (steps before 200 ms)\n"
                 "\n"
                 "network  participant  sent  received\n"
                 "BUS      A              19        76\n"
                 "BUS      B              19        76\n"
-                "BUS      Raw             -         -  not counted: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
+                "BUS      Raw            19        76\n"
                 "BUS      Door            -         -  not counted: counters mapped by variables\n"
                 "BUS      Tool           19        76\n"
                 "Empty    -               -         -  no participant known to be on it\n"
@@ -193,13 +194,13 @@ void traffic(const Options& o)
                 "      {\n"
                 "        \"name\": \"BUS\",\n"
                 "        \"kind\": \"can\",\n"
-                "        \"counted\": 3,\n"
-                "        \"senders\": 3,\n"
-                "        \"receivers\": 3,\n"
+                "        \"counted\": 4,\n"
+                "        \"senders\": 4,\n"
+                "        \"receivers\": 4,\n"
                 "        \"delivered\": true,\n"
                 "        \"unplaced\": [],\n"
                 "        \"participants\": [\n" +
-                    member("A", "", counted) + ",\n" + member("B", "", counted) + ",\n" + member("Raw", "no_counters", not_counted) +
+                    member("A", "", counted) + ",\n" + member("B", "", counted) + ",\n" + member("Raw", "", counted) +
                     ",\n" + member("Door", "mapped", not_counted) + ",\n" + member("Tool", "", counted) +
                     "\n"
                     "        ]\n"
@@ -273,9 +274,8 @@ void traffic(const Options& o)
                 contains(alone_json.standard_output, "        \"delivered\": false,\n        \"unplaced\": [],\n"),
             "the JSON's traffic without the bridge:\n" + alone_json.standard_output);
 
-    // A gateway without --describe: its control agent has J1939 counters for CAN_A, and it hears
-    // CAN_B as raw CAN. The counters place it on CAN_A; they do not say that it is not on CAN_B,
-    // so the result does not say that the sender's frames there did not arrive.
+    // A gateway without --describe: its control agent has J1939 counters for CAN_A and raw CAN
+    // counters for CAN_B, so the counters place it on both networks and report delivery on CAN_B.
     write_file(mixed / "Sender.behaviour", "j1939 CAN_B 30\n");
     write_file(mixed / "Gateway.behaviour", "j1939 CAN_A 31 hear CAN_B\n");
     write_file(mixed / "gateway.yaml", "vehicle_sil_simulation: 3\n# run-option --stop-at-ms 200\nnetworks:\n  - { name: CAN_A, kind: can }\n"
@@ -285,23 +285,20 @@ void traffic(const Options& o)
     const Captured gateway = launch(o, {"run", "gateway.yaml"}, mixed);
     expect_code(gateway, 0, "run with a gateway");
     expect_text(traffic_part(gateway.standard_output),
-                "traffic: CAN_A: 1 participant sent, 0 received (1 counted); CAN_B: 1 participant sent, 0 received (1 counted, "
-                "1 unplaced) (steps before 200 ms)\n"
+                "traffic: CAN_A: 1 participant sent, 0 received (1 counted); CAN_B: 1 participant sent, 1 received (2 counted) "
+                "(steps before 200 ms)\n"
                 "\n"
                 "network  participant  sent  received\n"
                 "CAN_A    Gateway        19         0\n"
                 "CAN_B    Sender         19         0\n"
-                "CAN_B    Gateway         -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n",
-                "the traffic with a gateway that its counters place on one of its two networks");
+                "CAN_B    Gateway         0        19\n",
+                "the traffic with a gateway that its counters place on both of its networks");
     require(fs::exists(mixed / "Gateway.heard"), "the gateway heard no frame on CAN_B");
     const Captured gateway_json = launch(o, {"run", "gateway.yaml", "--json"}, mixed);
     expect_code(gateway_json, 0, "run with a gateway --json");
     require(contains(gateway_json.standard_output, "    \"unplaced\": [],\n    \"networks\": [\n") &&
                 contains(gateway_json.standard_output, "        \"delivered\": false,\n        \"unplaced\": [],\n") &&
-                contains(gateway_json.standard_output,
-                         "        \"delivered\": null,\n        \"unplaced\": [\n          {\n"
-                         "            \"participant\": \"Gateway\",\n            \"reason\": \"no_counters\"\n          }\n"
-                         "        ],\n"),
+                contains(gateway_json.standard_output, "        \"delivered\": true,\n        \"unplaced\": [],\n"),
             "the JSON's traffic with a gateway:\n" + gateway_json.standard_output);
 
     // A run that did not start has none.

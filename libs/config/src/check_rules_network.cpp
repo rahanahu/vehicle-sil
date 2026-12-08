@@ -20,17 +20,30 @@ namespace {
 
 using detail::and_list;
 
-/// The rules of a LIN network: one master.
+struct LinMasterInfo
+{
+    std::string name;
+    std::optional<SimDuration> min_slot;
+};
+
+struct LinSlaveInfo
+{
+    std::string name;
+    std::size_t line = 0;
+    std::optional<SimDuration> step;
+};
+
+/// The rules of a LIN network: one master, and slave step D < master min slot S.
 void check_lin_network(const Rules& rules, const NetworkConfig& network, const std::string& prefix,
-                       const std::vector<std::string>& masters, const std::vector<std::string>& slaves, bool sayAll)
+                       const std::vector<LinMasterInfo>& masters, const std::vector<LinSlaveInfo>& slaves, bool sayAll)
 {
     // LIN: one master.
     std::vector<std::string> distinctMasters;
     for (const auto& m : masters)
     {
-        if (std::find(distinctMasters.begin(), distinctMasters.end(), m) == distinctMasters.end())
+        if (std::find(distinctMasters.begin(), distinctMasters.end(), m.name) == distinctMasters.end())
         {
-            distinctMasters.push_back(m);
+            distinctMasters.push_back(m.name);
         }
     }
     if (distinctMasters.size() > 1)
@@ -43,16 +56,42 @@ void check_lin_network(const Rules& rules, const NetworkConfig& network, const s
     else if (masters.size() > 1)
     {
         rules.add(Severity::Error, "lin-masters", network.line,
-            prefix + masters.front() + " is a LIN master on it " + std::to_string(masters.size()) +
+            prefix + masters.front().name + " is a LIN master on it " + std::to_string(masters.size()) +
                 " times, but a LIN network has one master: call lin_master() once for this network",
             "", network.name);
     }
     if (masters.empty() && !slaves.empty() && sayAll)
     {
+        std::vector<std::string> slaveNames;
+        slaveNames.reserve(slaves.size());
+        for (const auto& s : slaves)
+        {
+            slaveNames.push_back(s.name);
+        }
         rules.add(rules.unchecked ? Severity::Note : Severity::Error, "lin-no-master", network.line,
-            prefix + and_list(slaves) + (slaves.size() == 1 ? " is a LIN slave" : " are LIN slaves") +
+            prefix + and_list(slaveNames) + (slaveNames.size() == 1 ? " is a LIN slave" : " are LIN slaves") +
                 ", but no participant is the master" + rules.not_counted + ": add the participant that is the master",
             "", network.name);
+    }
+    // SIL Kit LIN determinism invariant: slave step D must be strictly less than master min slot S.
+    if (masters.size() == 1 && masters.front().min_slot)
+    {
+        const SimDuration minSlot = *masters.front().min_slot;
+        const std::string& masterName = masters.front().name;
+        for (const LinSlaveInfo& slave : slaves)
+        {
+            if (slave.step && *slave.step >= minSlot)
+            {
+                rules.add(Severity::Warning, "lin-slave-step-not-less-than-slot", slave.line,
+                    participant_prefix(slave.name) + "LIN slave step (" + detail::step_text(*slave.step) +
+                        ") on network '" + network.name + "' is not strictly less than LIN master '" + masterName +
+                        "' minimum slot length (" + detail::step_text(minSlot) +
+                        "): SIL Kit LIN determinism requires slave step D < slot length S, otherwise slave responses "
+                        "may arrive after the slot ends; lower the slave's step or widen the master's shortest LIN "
+                        "schedule slot",
+                    slave.name, network.name);
+            }
+        }
     }
 }
 
@@ -238,8 +277,8 @@ void check_network(const Rules& rules, const NetworkConfig& network)
     std::vector<std::string> tests;         // the users with role: test (not counted as ECUs)
     std::vector<std::size_t> talkingTests;  // role: test participants with J1939 nodes here
     std::vector<NodeOnNetwork> nodes;
-    std::vector<std::string> masters;
-    std::vector<std::string> slaves;
+    std::vector<LinMasterInfo> masters;
+    std::vector<LinSlaveInfo> slaves;
     std::vector<std::pair<std::string, std::optional<eth::MacAddress>>> macs;
     for (std::size_t i = 0; i < rules.config.participants.size() && i < rules.results.size(); ++i)
     {
@@ -272,11 +311,13 @@ void check_network(const Rules& rules, const NetworkConfig& network)
             }
             if (used.use == NetworkUse::LinMaster)
             {
-                masters.push_back(who);
+                masters.push_back(LinMasterInfo{who, used.min_slot});
             }
-            else if (used.use == NetworkUse::LinSlave && std::find(slaves.begin(), slaves.end(), who) == slaves.end())
+            else if (used.use == NetworkUse::LinSlave &&
+                     std::none_of(slaves.begin(), slaves.end(), [&](const LinSlaveInfo& s) { return s.name == who; }))
             {
-                slaves.push_back(who);
+                slaves.push_back(LinSlaveInfo{who, p.step_ms ? p.step_line : p.line,
+                                              SeenEcu(p, *rules.results[i].ecu).step()});
             }
             // A bridge (role: bridge) without an address carries the frames of others: it has no
             // address of its own to compare (no ethernet-mac-unknown for it).

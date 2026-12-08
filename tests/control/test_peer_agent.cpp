@@ -452,7 +452,10 @@ TEST_CASE(control_peer_agent_refuses_a_network_the_monitoring_would_miss)
                                                                  return dynamic_cast<const std::invalid_argument*>(&e) == nullptr;
                                                              }));
         CHECK_EQ(peer.network_names().size(), std::size_t{1});
-        peer.can("CAN5"); // raw CAN and LIN are not monitored
+        // Raw CAN, LIN, and Ethernet are also monitored, so late additions are refused too.
+        CHECK(throws_with<std::logic_error>([&] { static_cast<void>(peer.can("CAN5")); }, "can(\"CAN5\")"));
+        CHECK(throws_with<std::logic_error>([&] { static_cast<void>(peer.lin_slave("LIN1")); }, "lin_slave(\"LIN1\")"));
+        CHECK(throws_with<std::logic_error>([&] { static_cast<void>(peer.ethernet("ETH1")); }, "ethernet(\"ETH1\")"));
     }
     {
         PeerOptions plain = o;
@@ -461,6 +464,7 @@ TEST_CASE(control_peer_agent_refuses_a_network_the_monitoring_would_miss)
         peer.output("app.x", &x);
         peer.agent().complete_schema();
         peer.j1939("CAN1");
+        static_cast<void>(peer.can("CAN5"));
         CHECK_EQ(peer.agent().schema().size(), std::size_t{2});
     }
 }

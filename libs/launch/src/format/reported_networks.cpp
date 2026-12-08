@@ -44,6 +44,14 @@ void detail::write_reported_networks(vehicle_sil::json::JsonWriter& w, const Ecu
         {
             w.null("mac");
         }
+        if (network.controller)
+        {
+            w.string("controller", *network.controller);
+        }
+        if (network.min_slot)
+        {
+            w.integer("min_slot_ns", static_cast<std::int64_t>(network.min_slot->count()));
+        }
         w.end_object();
     }
     w.end_array();

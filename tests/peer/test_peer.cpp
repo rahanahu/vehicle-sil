@@ -1604,3 +1604,153 @@ TEST_CASE(peer_validates_raw_can_and_ethernet_capacities_before_creating_control
     Peer rtPeer(rt);
     CHECK(static_cast<vehicle_sil::Ecu&>(rtPeer).can("RT_CAN").transmit_capabilities() == can::TransmitCapabilities::None);
 }
+
+TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
+{
+    namespace eth = vehicle_sil::eth;
+    namespace control = vehicle_sil::control;
+
+    const auto find_counter = [](Peer& peer, std::string_view name) -> std::optional<std::int64_t> {
+        const auto& schema = peer.agent().schema();
+        const auto snap = peer.agent().latest();
+        for (std::size_t i = 0; i < schema.size(); ++i)
+        {
+            if (schema[i].name == name)
+            {
+                if (i >= snap.values.size())
+                {
+                    return std::nullopt;
+                }
+                return std::get<std::int64_t>(snap.values[i]);
+            }
+        }
+        return std::nullopt;
+    };
+
+    const auto run_once = [&]() {
+        InProcessRegistry registry;
+        SimulationControllerOptions cOpts;
+        cOpts.registry_uri = registry.uri;
+        cOpts.required_participants = {"NodeA", "NodeB"};
+        cOpts.stop_at = 120ms;
+        SimulationController controller(cOpts);
+
+        PeerOptions aOpts = coordinated("NodeA", registry.uri, 5ms);
+        aOpts.network_names = {{"MappedCAN", "RAW_CAN"}, {"MappedLIN", "BODY_LIN"}, {"MappedETH", "ETH_BUS"}};
+        PeerOptions bOpts = coordinated("NodeB", registry.uri, 5ms);
+        bOpts.network_names = {{"MappedCAN", "RAW_CAN"}, {"MappedLIN", "BODY_LIN"}, {"MappedETH", "ETH_BUS"}};
+
+        Peer a(aOpts);
+        Peer b(bOpts);
+
+        auto& rawA = static_cast<vehicle_sil::Ecu&>(a).can("RAW_CAN");
+        auto& rawB = static_cast<vehicle_sil::Ecu&>(b).can("RAW_CAN");
+        static_cast<void>(rawB);
+
+        auto& ethA = static_cast<vehicle_sil::Ecu&>(a).ethernet("ETH_BUS");
+        auto& ethB = static_cast<vehicle_sil::Ecu&>(b).ethernet("ETH_BUS");
+        static_cast<void>(ethB);
+
+        // LIN schedule: one Master-published slot (0x10) and one Slave-published slot (0x11),
+        // slot duration 20 ms > step 5 ms (D < S determinism invariant).
+        const std::vector<lin::LinScheduleEntry> schedule{
+            {0x10, 2, lin::LinChecksumModel::Enhanced, 20ms, lin::LinPublisher::Master},
+            {0x11, 2, lin::LinChecksumModel::Enhanced, 20ms, lin::LinPublisher::Slave},
+        };
+        auto& linMaster = a.lin_master("BODY_LIN", schedule);
+        auto& linSlave = b.lin_slave("BODY_LIN", {.subscriptions = {0x10}});
+
+        a.on_step([&](SimTime now) {
+            const std::uint8_t mPayload[2]{0x11, 0x22};
+            linMaster.set_frame_data(0x10, mPayload);
+            if (now == at(10ms) || now == at(30ms))
+            {
+                const can::Frame frame{0x123, can::IdFormat::Standard, 2, {0xAA, 0xBB}};
+                CHECK(rawA.send(frame) == can::RawSendStatus::Ok);
+                std::array<std::uint8_t, 60> ethFrame{};
+                ethFrame.fill(0x5A);
+                CHECK(ethA.send(ethFrame) == eth::SendStatus::Ok);
+            }
+        });
+        b.on_step([&](SimTime now) {
+            const std::uint8_t sPayload[2]{0x33, 0x44};
+            linSlave.set_response(now, 0x11, sPayload);
+        });
+
+        start_together(controller, {&a, &b});
+        const auto stateA = a.wait(60s);
+        const auto stateB = b.wait(60s);
+        CHECK(stateA.has_value() && *stateA == orch::ParticipantState::Shutdown);
+        CHECK(stateB.has_value() && *stateB == orch::ParticipantState::Shutdown);
+        CHECK(!a.failed());
+        CHECK(!b.failed());
+
+        struct Counts
+        {
+            std::int64_t can_a_sent = -1;
+            std::int64_t can_a_recv = -1;
+            std::int64_t can_b_sent = -1;
+            std::int64_t can_b_recv = -1;
+            std::int64_t eth_a_sent = -1;
+            std::int64_t eth_a_recv = -1;
+            std::int64_t eth_b_sent = -1;
+            std::int64_t eth_b_recv = -1;
+            std::int64_t lin_a_sent = -1;
+            std::int64_t lin_a_recv = -1;
+            std::int64_t lin_b_sent = -1;
+            std::int64_t lin_b_recv = -1;
+            bool operator==(const Counts&) const = default;
+        };
+        Counts out;
+        // Counters are published under the simulation (mapped) network names, never the code names.
+        CHECK(!find_counter(a, "can.RAW_CAN.frames_sent").has_value());
+        CHECK(!find_counter(a, "lin.BODY_LIN.frames_sent").has_value());
+        CHECK(!find_counter(a, "eth.ETH_BUS.frames_sent").has_value());
+
+        out.can_a_sent = find_counter(a, "can.MappedCAN.frames_sent").value_or(-1);
+        out.can_a_recv = find_counter(a, "can.MappedCAN.frames_received").value_or(-1);
+        out.can_b_sent = find_counter(b, "can.MappedCAN.frames_sent").value_or(-1);
+        out.can_b_recv = find_counter(b, "can.MappedCAN.frames_received").value_or(-1);
+
+        out.eth_a_sent = find_counter(a, "eth.MappedETH.frames_sent").value_or(-1);
+        out.eth_a_recv = find_counter(a, "eth.MappedETH.frames_received").value_or(-1);
+        out.eth_b_sent = find_counter(b, "eth.MappedETH.frames_sent").value_or(-1);
+        out.eth_b_recv = find_counter(b, "eth.MappedETH.frames_received").value_or(-1);
+
+        out.lin_a_sent = find_counter(a, "lin.MappedLIN.frames_sent").value_or(-1);
+        out.lin_a_recv = find_counter(a, "lin.MappedLIN.frames_received").value_or(-1);
+        out.lin_b_sent = find_counter(b, "lin.MappedLIN.frames_sent").value_or(-1);
+        out.lin_b_recv = find_counter(b, "lin.MappedLIN.frames_received").value_or(-1);
+
+        // Once monitored, adding any new bus network is refused by require_unmonitored().
+        CHECK(throws<std::logic_error>([&] { static_cast<void>(static_cast<vehicle_sil::Ecu&>(a).can("LATE_CAN")); }));
+        CHECK(throws<std::logic_error>([&] { static_cast<void>(a.lin_slave("LATE_LIN")); }));
+        CHECK(throws<std::logic_error>([&] { static_cast<void>(static_cast<vehicle_sil::Ecu&>(a).ethernet("LATE_ETH")); }));
+        return out;
+    };
+
+    const auto run1 = run_once();
+    const auto run2 = run_once();
+    CHECK(run1 == run2);
+
+    // Raw CAN: A sent 2, B received 2.
+    CHECK_EQ(run1.can_a_sent, std::int64_t{2});
+    CHECK_EQ(run1.can_a_recv, std::int64_t{0});
+    CHECK_EQ(run1.can_b_sent, std::int64_t{0});
+    CHECK_EQ(run1.can_b_recv, std::int64_t{2});
+
+    // Ethernet: A sent 2, B received 2.
+    CHECK_EQ(run1.eth_a_sent, std::int64_t{2});
+    CHECK_EQ(run1.eth_a_recv, std::int64_t{0});
+    CHECK_EQ(run1.eth_b_sent, std::int64_t{0});
+    CHECK_EQ(run1.eth_b_recv, std::int64_t{2});
+
+    // LIN: Master sent headers+frames, received ONLY slave responses (strictly fewer than Master
+    // total slots, excluding its own Master-published 0x10 frames); Slave sent responses and
+    // received Master's 0x10 frames.
+    CHECK(run1.lin_a_sent > 0);
+    CHECK(run1.lin_a_recv > 0);
+    CHECK(run1.lin_a_recv < run1.lin_a_sent);
+    CHECK(run1.lin_b_sent > 0);
+    CHECK(run1.lin_b_recv > 0);
+}

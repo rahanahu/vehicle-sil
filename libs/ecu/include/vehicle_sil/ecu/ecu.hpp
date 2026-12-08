@@ -802,10 +802,11 @@ private:
 };
 
 /// For Ecu::describe() of an implementation: the J1939 network `name` with its nodes as they
-/// were added.
-inline NetworkDescription describe_j1939(std::string name, const j1939::Network& network)
+/// were added and its optional SIL Kit controller name.
+inline NetworkDescription describe_j1939(std::string name, const j1939::Network& network,
+                                         std::optional<std::string> controller = std::nullopt)
 {
-    NetworkDescription out{std::move(name), NetworkUse::J1939, {}};
+    NetworkDescription out{std::move(name), NetworkUse::J1939, {}, std::nullopt, std::move(controller), std::nullopt};
     out.nodes.reserve(network.node_count());
     for (std::size_t i = 0; i < network.node_count(); ++i)
     {
@@ -813,6 +814,20 @@ inline NetworkDescription describe_j1939(std::string name, const j1939::Network&
         out.nodes.push_back({node.requested_address(), node.name()});
     }
     return out;
+}
+
+/// Shortest slot duration in a validated LIN schedule table (empty if `schedule` is empty).
+inline std::optional<SimDuration> min_lin_slot(const lin::LinScheduleTable& schedule) noexcept
+{
+    std::optional<SimDuration> best;
+    for (const auto& entry : schedule)
+    {
+        if (!best || entry.slot < *best)
+        {
+            best = entry.slot;
+        }
+    }
+    return best;
 }
 
 /// For Ecu::describe() of an implementation, which keeps its J1939 networks, raw channels, LIN

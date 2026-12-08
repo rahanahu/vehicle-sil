@@ -630,8 +630,8 @@ void usage(const Options& o)
         require(err.rfind("error: " + error + "\nusage: vehicle_sil_launch ", 0) == 0,
                 "for the error '" + error + "' vehicle_sil_launch wrote:\n" + err);
     };
-    expect_usage({}, "no command: give check <file>, run <file>, serve <file>, test <file>, connections <file>, monitor, can-log <action> or version");
-    expect_usage({"start", "x.yaml"}, "unknown command 'start': the commands are check, run, serve, test, connections, monitor, can-log and version");
+    expect_usage({}, "no command: give check <file>, init [<path>], run <file>, serve <file>, test <file>, connections <file>, monitor, can-log <action> or version");
+    expect_usage({"start", "x.yaml"}, "unknown command 'start': the commands are check, init, run, serve, test, connections, monitor, can-log and version");
     // Pre-command option syntax is rejected (options must follow <command>).
     for (const std::vector<std::string>& preOpt :
          {std::vector<std::string>{"--json", "run", "a.yaml"},
@@ -641,7 +641,7 @@ void usage(const Options& o)
     {
         expect_usage(preOpt,
                      "expected a command first: vehicle_sil_launch <command> [options] (got '" + preOpt.front() +
-                         "'; the commands are check, run, serve, test, connections, monitor, can-log and version)");
+                         "'; the commands are check, init, run, serve, test, connections, monitor, can-log and version)");
     }
     expect_usage({"check"}, "check needs the configuration file: vehicle_sil_launch check <file>");
     expect_usage({"check", "a.yaml", "b.yaml"}, "check takes one file, not 2");
@@ -985,6 +985,34 @@ void usage(const Options& o)
         require(contains(lf(jsonHealthySelected.standard_output), "\n  \"result\": \"passed\",\n") &&
                     contains(jsonHealthySelected.standard_output, "\"case\": \"idle\""),
                 "check --json healthy selected stdout:\n" + jsonHealthySelected.standard_output);
+    }
+    {
+        // End-to-end `init`: creates file, refuses overwrite without --force, overwrites with --force,
+        // and rejects path escape outside CWD.
+        const fs::path initDir = o.work_dir / "init_cli_check";
+        fs::create_directories(initDir);
+        const auto launch_in = [&](const std::vector<std::string>& args) {
+            vehicle_sil::process::CaptureOptions cap{120s};
+            cap.working_directory = initDir;
+            return vehicle_sil::process::run_captured(o.launch, args, cap);
+        };
+        const Captured help = launch_in({"init", "--help"});
+        expect_code(help, 0, "init --help");
+        require(contains(help.standard_output, "Usage: vehicle_sil_launch init"), "init --help wrote:\n" + help.standard_output);
+
+        const Captured created = launch_in({"init", "--kind", "simulation", "starter.yaml"});
+        expect_code(created, 0, "init starter.yaml");
+        require(fs::is_regular_file(initDir / "starter.yaml"), "init did not create starter.yaml");
+
+        const Captured exists = launch_in({"init", "--kind", "simulation", "starter.yaml"});
+        expect_code(exists, 1, "init existing starter.yaml without --force");
+
+        const Captured forced = launch_in({"init", "--kind", "simulation", "--force", "starter.yaml"});
+        expect_code(forced, 0, "init existing starter.yaml with --force");
+
+        const Captured escaped = launch_in({"init", "../escape.yaml"});
+        expect_code(escaped, 4, "init ../escape.yaml rejected");
+        require(!fs::exists(o.work_dir / "escape.yaml"), "init wrote outside working directory");
     }
     log("CHECK usage errors: exit code 4 and the message; --help: exit code 0 -> ok");
 }

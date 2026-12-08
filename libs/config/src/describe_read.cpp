@@ -380,6 +380,30 @@ private:
                 fail(at + " has a mac, but only an ethernet network has one");
             }
         }
+        // Absent in older descriptions or for external/bridged ports: empty.
+        if (const auto controller = find(node, "controller"); controller != ryml::NONE && !is_null(controller))
+        {
+            const std::string ctrl = text(controller, at + ".controller");
+            if (ctrl.empty())
+            {
+                fail(at + ".controller must not be empty");
+            }
+            out.controller = ctrl;
+        }
+        // Absent in older descriptions or for non-LIN-master uses: empty.
+        if (const auto minSlot = find(node, "min_slot_ns"); minSlot != ryml::NONE && !is_null(minSlot))
+        {
+            const auto ns = integer(minSlot, at + ".min_slot_ns");
+            if (ns <= 0)
+            {
+                fail(at + ".min_slot_ns is " + std::to_string(ns) + ", not a positive duration");
+            }
+            if (out.use != NetworkUse::LinMaster)
+            {
+                fail(at + " has min_slot_ns, but only a lin_master network has one");
+            }
+            out.min_slot = SimDuration{ns};
+        }
         return out;
     }
 
