@@ -7,16 +7,27 @@ export type ReasonText = (reason: Reason) => string | null | undefined;
 
 let custom: ReasonText | null = null;
 let reported = false;
+const listeners = new Set<() => void>();
+
+/** Internal subscription notified whenever `setReasonText` updates the active reason formatter. */
+export function onReasonTextChange(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 
 /**
- * Replaces the sentences that the parts show for reasons (`controls.*.reason`, `caution`, `status.problem`, and a
- * variable's `why` and `problem`), for example to translate them: `fn` gets the reason (its `code` stays the same) and
- * returns the sentence, or null to keep the English one. `null` removes it. Call it before the parts are in the page:
- * a part draws the sentence again when its value changes.
+ * Replaces the sentences that the parts show for reasons (`controls.*.reason`, `caution`, `status.problem`, a
+ * variable's `why`, `problem`, and `<vsil-value>` non-live notes), for example to translate them: `fn` gets the reason
+ * (its `code` stays the same) and returns the sentence, or null/undefined to keep the English one. `null` removes it.
+ * Mounted parts subscribe and re-render reactively when called, so this works regardless of ESM import order and
+ * supports switching dictionaries dynamically at runtime.
  */
 export function setReasonText(fn: ReasonText | null): void {
   custom = fn;
   reported = false;
+  for (const listener of [...listeners]) listener();
 }
 
 /** The sentence for `reason`. */

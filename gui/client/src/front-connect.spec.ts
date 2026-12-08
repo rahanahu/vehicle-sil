@@ -272,6 +272,95 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const first = connect();
       await expect(first).rejects.toMatchObject({ code: 'no-token' });
       await expect(connect()).rejects.toMatchObject({ code: 'no-token' });
+      await expect(connect({ waitForSync: true })).rejects.toMatchObject({
+        code: 'no-token',
+        outcome: 'refused',
+      });
+      await expect(connect(null as never)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(connect([] as never)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(connect(123 as never)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+    });
+
+    it('connect({ waitForSync: true }) without baseUrl resolves page defaults in a browser and supports overrides', async () => {
+      const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+      const store = new Map<string, string>();
+      const fakeWindow = {
+        location: {
+          href: 'http://127.0.0.1:8765/panel/#token=page-secret',
+          hash: '#token=page-secret',
+          pathname: '/panel/',
+          search: '',
+        },
+        history: {
+          state: null,
+          replaceState: () => {
+            fakeWindow.location.hash = '';
+          },
+        },
+        sessionStorage: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            store.set(k, v);
+          },
+        },
+      };
+      vi.stubGlobal('window', fakeWindow);
+      try {
+        const http = new FakeHttp();
+        const fake = new FakeWebSockets();
+        const attempt = connect({
+          waitForSync: true,
+          answerTimeoutMs: ANSWER_MS,
+          http: http.transport,
+          socket: fake.factory,
+        });
+        http.expectOne('api/app').flush(app);
+        await Promise.resolve();
+        expect(fake.last().url).toBe('ws://127.0.0.1:8765/ws');
+        fake.last().open();
+        expect(fake.last().greeting).toEqual([{ type: 'auth', token: 'page-secret' }]);
+        fake.last().send({
+          type: 'hello',
+          stream_seq: 1,
+          vehicle_sil_gui: 5,
+          version: '0.1.0',
+          instance: 'i1',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        });
+        fake.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+        const front = await attempt;
+        expect(front.status.get().link).toBe('online');
+        front.close();
+
+        // Explicit token overrides page token, while undefined baseUrl/token keep page defaults.
+        const http2 = new FakeHttp();
+        const fake2 = new FakeWebSockets();
+        const attempt2 = connect({
+          baseUrl: undefined,
+          token: 'explicit-token',
+          http: http2.transport,
+          socket: fake2.factory,
+        });
+        http2.expectOne('api/app').flush(app);
+        const front2 = await attempt2;
+        fake2.last().open();
+        expect(fake2.last().greeting).toEqual([{ type: 'auth', token: 'explicit-token' }]);
+        front2.close();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
 
     it('does not remember a failed connection with options either, and closes what it opened', async () => {

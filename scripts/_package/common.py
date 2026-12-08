@@ -47,6 +47,8 @@ TIMELINE_ELEMENT = ("vehicle-sil-timeline.js", "vehicle-sil-timeline.d.ts")
 # The client library and the parts (npm run build:client), which the GUI server serves under vsil/: in the server's
 # package (vehicle_sil_gui/client, see FILES in gui/server/src/vehicle_sil_gui/client_files.py) and in client/.
 CLIENT_BUNDLES = ("vehicle-sil-gui-client.mjs", "vehicle-sil-gui-elements.mjs")
+# The client library READMEs staged into client/ with repo-relative links rewritten to tag-pinned GitHub URLs.
+CLIENT_READMES = ("README.md", "README.ja.md")
 # Offline machine-readable GUI Server API contracts bundled under protocol/ in the tools archive.
 PROTOCOL_SPECS = (
     "openapi.yaml",
@@ -252,6 +254,7 @@ __all__ = [
     "ARCHIVE_SCHEMAS",
     "CAN_BUS_SIMULATOR",
     "CLIENT_BUNDLES",
+    "CLIENT_READMES",
     "DIST",
     "ERROR",
     "ETHERNET_BRIDGE",

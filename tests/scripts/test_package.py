@@ -1327,6 +1327,27 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             starter_text = (stage / "gui_starter" / starter_readme).read_text(encoding="utf-8")
             self.assertNotIn("](../../", starter_text, f"{starter_readme} still contains broken repo-relative links")
             self.assertIn("https://github.com/rahanahu/vehicle-sil/blob/v", starter_text)
+        version = pkg_version.project_version()
+        blob_prefix = f"https://github.com/rahanahu/vehicle-sil/blob/v{version}/"
+        for client_readme, protocol_doc, gui_doc in (
+            ("README.md", "gui/protocol/README.md", "docs/gui.md"),
+            ("README.ja.md", "gui/protocol/README.ja.md", "docs/ja/gui.md"),
+        ):
+            staged_readme = stage / "client" / client_readme
+            self.assertTrue(staged_readme.is_file(), f"missing staged client/{client_readme}")
+            client_text = staged_readme.read_text(encoding="utf-8")
+            self.assertNotIn("](../", client_text, f"client/{client_readme} still contains repo-relative '../' links")
+            self.assertIn(f"]({blob_prefix}{protocol_doc})", client_text)
+            self.assertIn(f"]({blob_prefix}{gui_doc}", client_text)
+            self.assertIn(f"]({blob_prefix}examples/gui_client/)", client_text)
+        self.assertIn("client/README.md", readme)
+        self.assertIn("README.ja.md", readme)
+        # Escaping relative links fail loudly with StepFailed.
+        bad_dir = self.dir / "bad-readme"
+        bad_dir.mkdir()
+        (bad_dir / "README.md").write_text("[outside](../../../outside.md)\n", encoding="utf-8")
+        with self.assertRaises(pkg_common.StepFailed):
+            pkg_tools._rewrite_packaged_readmes(bad_dir, "gui/client", version)
 
         # copy_template() stages all canonical schemas without tracked template/schema/ copies.
         staged_tpl = self.dir / "copied-template"

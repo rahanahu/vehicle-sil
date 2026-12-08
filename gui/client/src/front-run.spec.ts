@@ -743,9 +743,9 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         });
       }
 
-      await expect(rig.front.timeline({ runId: '1', url: 'api/timeline/1' })).rejects.toMatchObject(
-        { code: 'invalid-argument', outcome: 'refused' },
-      );
+      await expect(
+        rig.front.timeline({ runId: '1', url: 'api/timeline/1' } as never),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
       await expect(rig.front.timeline({ run_id: '1' } as never)).rejects.toMatchObject({
         code: 'unknown-field',
         outcome: 'refused',

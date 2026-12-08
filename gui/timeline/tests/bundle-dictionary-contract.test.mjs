@@ -288,3 +288,18 @@ test('the types (vehicle-sil-timeline.d.ts) name every option of the element, an
   );
   assert.deepEqual([...PARTS], parts);
 });
+
+test(':host([hidden]) forces display: none !important in CSS and built bundles', async () => {
+  const css = fs.readFileSync(path.join(TIMELINE_DIR, 'timeline.css'), 'utf8');
+  assert.match(
+    css,
+    /:host\s*\{[\s\S]*?\}\s*:host\(\[hidden\]\)\s*\{\s*display:\s*none\s*!important;\s*\}/,
+  );
+  assert.doesNotMatch(css, /:host\(\[hidden\]\)\s*\{\s*display:\s*none;\s*\}/);
+  const styles = fs.readFileSync(STYLES_OUT, 'utf8');
+  assert.match(styles, /:host\(\[hidden\]\)\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  const iife = await bundle();
+  assert.match(iife, /:host\(\[hidden\]\)\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  const esm = await buildTimelineEsm();
+  assert.match(esm, /:host\(\[hidden\]\)\s*\{\s*display:\s*none\s*!important;\s*\}/);
+});

@@ -1,9 +1,9 @@
 // The parts of the run: status, the run buttons and the time controls.
 import { watch } from '../index';
-import type { Front, FrontControls, Intent } from '../index';
+import type { Front, FrontControls, FrontStatus, Intent } from '../index';
 import { pageIntent } from './page-intent';
 import { Part, h, isQuietReason, quietly, setData } from './part';
-import { reasonText } from './reasons';
+import { onReasonTextChange, reasonText } from './reasons';
 
 /** `<vsil-status>`: the connection, the run, the virtual time (marked when it falls behind real time) and the one problem. */
 export class VsilStatusElement extends Part {
@@ -12,6 +12,9 @@ export class VsilStatusElement extends Part {
     const time = h('span', { class: 'vsil-time' });
     const problem = h('span', { class: 'vsil-problem', role: 'alert' });
     root.append(state, ' ', time, ' ', problem);
+    const renderProblem = (s: FrontStatus) => {
+      problem.textContent = s.problem ? reasonText(s.problem) : '';
+    };
     this.own(
       watch(client.status, (s) => {
         state.textContent =
@@ -22,11 +25,14 @@ export class VsilStatusElement extends Part {
               : (s.run === 'ended' || s.run === 'crashed') && s.result && !s.problem
                 ? s.result.message // with a problem, the problem has the sentence
                 : s.run;
-        problem.textContent = s.problem ? reasonText(s.problem) : '';
+        renderProblem(s);
         setData(this, 'link', s.link);
         setData(this, 'run', s.run);
+        setData(this, 'result', s.result ? (s.result.ok ? 'ok' : 'failed') : null);
+        setData(this, 'problem', s.problem ? s.problem.code : null);
       }),
     );
+    this.own(onReasonTextChange(() => renderProblem(client.status.get())));
     this.own(
       watch(client.clock, (c) => {
         time.textContent =
@@ -36,6 +42,13 @@ export class VsilStatusElement extends Part {
         setData(this, 'pacing', c.pacing);
       }),
     );
+    this.own(() => {
+      setData(this, 'link', null);
+      setData(this, 'run', null);
+      setData(this, 'pacing', null);
+      setData(this, 'result', null);
+      setData(this, 'problem', null);
+    });
   }
 }
 
@@ -86,28 +99,33 @@ export class VsilRunControlsElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement): void {
-    const force = h(
-      'span',
-      { class: 'vsil-force' },
-      ...this.button(
-        client,
-        this.text('label-force-stop', 'Stop without waiting'),
-        'force_stop',
-        () => client.run.forceStop(),
-      ),
-    );
-    root.append(
-      ...this.button(client, this.text('label-start', 'Start'), 'start', () => {
+    const [startBtn, startWhy] = this.button(
+      client,
+      this.text('label-start', 'Start'),
+      'start',
+      () => {
         // explicit `file` attribute, else the file that the scenario part lists the scenarios of (null: server start-up file)
         const chosenFile = (this.getAttribute('file') || null) ?? client.status.get().file;
         return client.run.start(
           { ...pageIntent.get(), ...this.intent },
           chosenFile === null ? undefined : { file: chosenFile },
         );
-      }),
-      ...this.button(client, this.text('label-stop', 'Stop'), 'stop', () => client.run.stop()),
-      force,
+      },
     );
+    setData(startBtn, 'action', 'start');
+    const [stopBtn, stopWhy] = this.button(client, this.text('label-stop', 'Stop'), 'stop', () =>
+      client.run.stop(),
+    );
+    setData(stopBtn, 'action', 'stop');
+    const [forceBtn, forceWhy] = this.button(
+      client,
+      this.text('label-force-stop', 'Stop without waiting'),
+      'force_stop',
+      () => client.run.forceStop(),
+    );
+    setData(forceBtn, 'action', 'force-stop');
+    const force = h('span', { class: 'vsil-force' }, forceBtn, forceWhy);
+    root.append(startBtn, startWhy, stopBtn, stopWhy, force);
     // Offered exactly when the control says it can be used.
     this.own(watch(client.controls, (controls) => (force.hidden = !controls.force_stop.ok)));
   }
@@ -306,5 +324,6 @@ export class VsilTimeControlsElement extends Part {
       }),
     );
     this.own(pageIntent.subscribe(showSpeed));
+    this.own(onReasonTextChange(syncSpeedState));
   }
 }
