@@ -3,7 +3,7 @@
 // connected (`outside`, from the launcher's `state` and `outside` events). Nothing here is a rule: the sentences are the
 // launcher's and the bridges', and whether a target can be used is the launcher's `usable`.
 import type { GuiClient } from './client';
-import type { Connections, ServerMessage } from './protocol';
+import type { CheckResult, Connections, ServerMessage } from './protocol';
 import type { ConnectEntry, Outside } from './front-types';
 import { sameData } from './front-compose';
 import { isRunActive } from './session-state';
@@ -58,9 +58,63 @@ interface Counts {
 }
 
 /**
+ * Extracts `role: bridge` outside rows from `check.raw.time_lock.because` for participants not already represented
+ * by `--connect` rows.
+ */
+export function bridgeTimeLockRows(
+  check: CheckResult | null | undefined,
+  connectedNetworks: ReadonlySet<string>,
+): Outside[] {
+  if (!check) return [];
+  const rawLock = check.raw?.['time_lock'];
+  if (!isObject(rawLock)) return [];
+  const rawBecause = rawLock['because'];
+  if (!Array.isArray(rawBecause) || rawBecause.length === 0) return [];
+  const locked = rawLock['locked'] === true;
+
+  const networkNames = new Set(
+    check.networks.map((n) => n.name).filter((name): name is string => typeof name === 'string'),
+  );
+  const bridgeParticipants = new Set(
+    check.participants
+      .filter((p) => p.role === 'bridge' && p.enabled !== false && typeof p.name === 'string')
+      .map((p) => p.name as string),
+  );
+  const rows: Outside[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawBecause) {
+    if (typeof entry !== 'string' || entry.length === 0 || seen.has(entry)) continue;
+    if (connectedNetworks.has(entry)) continue;
+    const isDeclaredBridge = bridgeParticipants.has(entry);
+    const isUnknownNonNetwork = bridgeParticipants.size === 0 && !networkNames.has(entry);
+    if (!isDeclaredBridge && !isUnknownNonNetwork) continue;
+    seen.add(entry);
+    const attachedNetworks = check.networks
+      .filter((n) => typeof n.name === 'string' && n.participants.includes(entry))
+      .map((n) => n.name as string);
+    rows.push({
+      network: attachedNetworks.length > 0 ? attachedNetworks.join(', ') : entry,
+      target: 'role: bridge',
+      participant: entry,
+      link: null,
+      bus: null,
+      condition: 'ok',
+      reasons: locked ? ['time-locked'] : [],
+      nothing_received: false,
+      to_outside: null,
+      from_outside: null,
+      role: 'bridge',
+      time_locked: locked,
+    });
+  }
+  return rows;
+}
+
+/**
  * The rows of `front.outside`: `outside[]` of the launcher's last `state` while the launcher of the run runs, each with
  * the counts of the last `outside` event of its network in that run (null until one has arrived on this page: the
- * server does not send old ones again after a reconnect). Returns the value and the function that stops it.
+ * server does not send old ones again after a reconnect), followed by any `role: bridge` participants surfaced from
+ * `session.check.raw.time_lock.because`. Returns the value and the function that stops it.
  */
 export function outsideRows(
   low: GuiClient,
@@ -85,7 +139,7 @@ export function outsideRows(
       if (!session || !isRunActive(session)) return [];
       const known = counts.get();
       const of = known?.run_id === session.id ? known.networks : new Map();
-      return (session.launcherState?.outside ?? []).map((row) => {
+      const connected = (session.launcherState?.outside ?? []).map((row) => {
         const count = of.get(row.network);
         return {
           network: row.network,
@@ -100,6 +154,9 @@ export function outsideRows(
           from_outside: count?.from ?? null,
         };
       });
+      const connectedNetworks = new Set(connected.map((r) => r.network));
+      const bridges = bridgeTimeLockRows(session.check, connectedNetworks);
+      return bridges.length > 0 ? [...connected, ...bridges] : connected;
     },
     sameData,
     onError,

@@ -54,6 +54,9 @@ const _writableVsil: CheckWritable = {
     el.labelStop = p.labelStop;
     el.labelForceStop = p.labelForceStop;
     el.file = p.file;
+    el.startPaused = p.startPaused;
+    el.recordCan = p.recordCan;
+    el.recordEvents = p.recordEvents;
   },
   'vsil-time-controls': (el, p) => {
     el.client = p.client;
@@ -71,6 +74,7 @@ const _writableVsil: CheckWritable = {
     el.on = p.on;
     el.off = p.off;
     el.noUnit = p.noUnit;
+    el.quiet = p.quiet;
   },
   'vsil-slider': (el, p) => {
     el.client = p.client;
@@ -79,6 +83,7 @@ const _writableVsil: CheckWritable = {
     el.step = p.step;
     el.min = p.min;
     el.max = p.max;
+    el.quiet = p.quiet;
   },
   'vsil-number': (el, p) => {
     el.client = p.client;
@@ -88,11 +93,13 @@ const _writableVsil: CheckWritable = {
     el.min = p.min;
     el.max = p.max;
     el.label = p.label;
+    el.quiet = p.quiet;
   },
   'vsil-select': (el, p) => {
     el.client = p.client;
     el.variable = p.variable;
     el.periodMs = p.periodMs;
+    el.quiet = p.quiet;
   },
   'vsil-switch': (el, p) => {
     el.client = p.client;
@@ -100,6 +107,17 @@ const _writableVsil: CheckWritable = {
     el.periodMs = p.periodMs;
     el.on = p.on;
     el.off = p.off;
+    el.quiet = p.quiet;
+  },
+  'vsil-momentary': (el, p) => {
+    el.client = p.client;
+    el.variable = p.variable;
+    el.periodMs = p.periodMs;
+    el.on = p.on;
+    el.off = p.off;
+    el.allowWhilePaused = p.allowWhilePaused;
+    el.label = p.label;
+    el.quiet = p.quiet;
   },
   'vsil-write': (el, p) => {
     el.client = p.client;
@@ -258,6 +276,7 @@ const ALL_VSIL_TAGS: (keyof VsilElementContracts)[] = [
   'vsil-number',
   'vsil-select',
   'vsil-switch',
+  'vsil-momentary',
   'vsil-write',
   'vsil-scenario-select',
   'vsil-variant-select',
@@ -289,7 +308,7 @@ describe('vsil-* element contracts and property reflection', () => {
         expect(hasAccessor(el, prop), `${tag}.${prop} (from ${attr})`).toBe(true);
       }
     }
-    expect(totalObserved).toBe(44);
+    expect(totalObserved).toBe(59);
   });
 
   it('reflects vsil-run-controls label properties to attributes and rendered buttons', async () => {

@@ -8,9 +8,9 @@ A screen of your own for the GUI server (`vehicle-sil-gui`) to serve, made of pa
 |---|---|
 | `index.html` | The screen: the parts, and a few lines of markup for the script. |
 | `main.js` | A small script of your own for what the parts do not have: a display and a button. |
-| `style.css` | The look. The parts have none of their own; this file styles the `data-*` attributes and `aria-disabled` that they set. |
+| `style.css` | Your screen's theme layered on top of the baseline stylesheet `/vsil/vehicle-sil-elements.css` (which handles `[hidden]`, `.tabnum`, spacing, caution vs error states, and `forced-colors`). |
 
-The parts and the library are not in this directory: the page loads them from the GUI server (`/vsil/vehicle-sil-gui-elements.mjs` and `/vsil/vehicle-sil-gui-client.mjs`).
+The parts, baseline CSS, and library are not in this directory: the page loads them from the GUI server (`/vsil/vehicle-sil-elements.css`, `/vsil/vehicle-sil-gui-elements.mjs`, and `/vsil/vehicle-sil-gui-client.mjs`).
 
 ## Run it
 
@@ -69,10 +69,11 @@ There are 3 layers, and you use only as many as you need:
 | Element | What it does | Attributes |
 |---|---|---|
 | `<vsil-status>` | The connection, the run, the virtual time and the one problem | none |
-| `<vsil-run-controls>` | Start, Stop and Stop without waiting. It starts the file of the last run (at first, the file that the server was started with). | `label-*` |
+| `<vsil-run-controls>` | Start, Stop and Stop without waiting. It starts the file of the last run (at first, the file that the server was started with). | `start-paused`, `record-can`, `record-events`, `label-*` |
 | `<vsil-time-controls>` | Pause, Resume, Step, Run until and the speed | `speeds`, `step-ms` |
-| `<vsil-value>` | A value with its unit; a bool shows as `on` and `off` text (a lamp, with CSS) | `variable`, `on`, `off` |
-| `<vsil-slider>` | A number in the variable's range, written when the knob is released | `variable` |
+| `<vsil-value>` | A value with its unit; a bool shows as `on` and `off` text (a lamp, with CSS) | `variable`, `on`, `off`, `quiet` |
+| `<vsil-slider>` | A number in the variable's range, written when the knob is released | `variable`, `quiet` |
+| `<vsil-momentary>` | Press-and-hold button writing `on` while held and `off` on release / blur / unload | `variable`, `on`, `off`, `allow-while-paused`, `label`, `quiet` |
 | `<vsil-write>` | A button that writes one value | `variable`, `value`, `label` |
 | `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>` | The scenario and case of the next run, and its steps, parameters and result | none |
 | `<vsil-timeline>` | The timeline of the scenario run, in the `<vehicle-sil-timeline>` that you put inside it (it adds one when there is none). Its attributes (`compact`, `hide`, `lang`) are yours. The page loads the element's script: `<script src="/timeline/vehicle-sil-timeline.js">`. | none |
@@ -177,4 +178,5 @@ export function readableSignal<T>(readable: Readable<T>) {
 ```
 
 - Every state is a `Readable`: a read-only value with `get()` and `subscribe(fn)`. To turn it into your framework's state (React `useSyncExternalStore`, a Vue `ref`, a Svelte store, an Angular signal and so on), convert it with `subscribe` (the signal above is an example; the package itself has no framework code).
-- To develop on a development server (Vite and others) while connected, see "Use a development server" in [docs/gui.md](../../docs/gui.md#use-a-development-server).
+- For baseline `<vsil-*>` styles in Vite/bundler builds, import `@vehicle-sil/gui-client/elements.css` alongside `@vehicle-sil/gui-client/elements`.
+- To develop on a development server (Vite and others) while connected, pass `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` to `server.proxy` in `vite.config.ts` and see "Use a development server" in [docs/gui.md](../../docs/gui.md#use-a-development-server).

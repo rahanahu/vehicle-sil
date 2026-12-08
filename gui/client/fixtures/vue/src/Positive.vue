@@ -89,6 +89,8 @@ void hyphenCheck;
     <vsil-run-controls
       :client="front"
       :intent="intent"
+      :startPaused="true"
+      record-can
       label-start="Run"
       labelStop="Halt"
       labelForceStop="Kill"
@@ -133,8 +135,18 @@ void hyphenCheck;
       :period-ms="20"
       on="ON"
       off="OFF"
+      quiet="read-only"
       @vsil-write-queued="onWriteQueued"
       @vsil-write-result="onWriteResult"
+    />
+    <vsil-momentary
+      :client="front"
+      variable="Engine.e.horn"
+      :on="1"
+      :off="0"
+      :allowWhilePaused="true"
+      label="Horn"
+      quiet="paused"
     />
     <vsil-write
       :client="front"

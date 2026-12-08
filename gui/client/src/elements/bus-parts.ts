@@ -10,6 +10,8 @@ import {
   computeBusGateState,
   discoverBusGateNetworks,
   launcherAnswer,
+  onUiTextChange,
+  uiText,
 } from '../index';
 import type {
   BusGateNetwork,
@@ -39,11 +41,17 @@ const RUN_STOP_STATES = new Set<RunState>(['none', 'starting', 'ended', 'crashed
 const OFFLINE_LINKS = new Set<Link>(['offline', 'rejected', 'incompatible']);
 const INACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['unknown', 'off', 'failed', 'ended']);
 
-const MODE_LABELS: Record<BusGateTargetMode, string> = {
-  connected: 'Connected',
-  'rx-cut': 'Cut RX (TX safe)',
-  'tx-cut': 'Cut TX (RX-only)',
-  disconnected: 'Disconnect',
+const modeLabel = (mode: BusGateTargetMode): string => {
+  switch (mode) {
+    case 'connected':
+      return uiText('bus-connected');
+    case 'rx-cut':
+      return uiText('bus-rx-cut');
+    case 'tx-cut':
+      return uiText('bus-tx-cut');
+    case 'disconnected':
+      return uiText('bus-disconnected');
+  }
 };
 
 const OVERRIDE_WARNING_TEXT =
@@ -613,7 +621,7 @@ export class VsilBusGatesElement extends Part {
       };
 
       for (const mode of BUS_GATE_MODES) {
-        const label = MODE_LABELS[mode];
+        const label = modeLabel(mode);
         const btn = h(
           'button',
           {
@@ -772,7 +780,7 @@ export class VsilBusGatesElement extends Part {
           : block
             ? reasonText(block)
             : busy || rowDom.queued.length > 0
-              ? 'writing…'
+              ? uiText('writing')
               : '';
         rowDom.note.textContent = noteText;
         rowDom.note.hidden =
@@ -784,6 +792,9 @@ export class VsilBusGatesElement extends Part {
           : rowDom.note.id;
 
         for (const [mode, btn] of rowDom.buttons) {
+          const label = modeLabel(mode);
+          btn.textContent = label;
+          btn.setAttribute('aria-label', `${label} — ${row.peer} ${row.network}`);
           btn.setAttribute('aria-pressed', String(pressedMode === mode));
           btn.setAttribute('aria-disabled', String(!canWrite || busy));
           btn.setAttribute('aria-describedby', describedBy);
@@ -792,7 +803,7 @@ export class VsilBusGatesElement extends Part {
 
       list.hidden = rows.length === 0;
       const showEmpty = live && rows.length === 0;
-      emptyNote.textContent = showEmpty ? 'No matching bus gates' : '';
+      emptyNote.textContent = showEmpty ? uiText('no-bus-gates') : '';
       emptyNote.hidden = !showEmpty;
 
       setData(this, 'empty', String(rows.length === 0));
@@ -816,6 +827,7 @@ export class VsilBusGatesElement extends Part {
       this.own(sessionReadable.subscribe(() => render()));
     }
     this.own(onReasonTextChange(() => render()));
+    this.own(onUiTextChange(() => render()));
     render();
   }
 }

@@ -1,9 +1,16 @@
 // The parts of the run: status, the run buttons and the time controls.
-import { watch } from '../index';
-import type { Front, FrontControls, FrontStatus, Intent } from '../index';
+import { onUiTextChange, uiText, watch } from '../index';
+import type { Front, FrontControls, FrontStatus, Intent, Reason } from '../index';
 import { pageIntent } from './page-intent';
 import { Part, h, isQuietReason, quietly, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
+
+let timeIds = 0;
+
+function readBoolAttr(el: HTMLElement, name: string): boolean {
+  const raw = el.getAttribute(name);
+  return raw !== null && raw.toLowerCase() !== 'false';
+}
 
 /** `<vsil-status>`: the connection, the run, the virtual time (marked when it falls behind real time) and the one problem. */
 export class VsilStatusElement extends Part {
@@ -12,36 +19,42 @@ export class VsilStatusElement extends Part {
     const time = h('span', { class: 'vsil-time' });
     const problem = h('span', { class: 'vsil-problem', role: 'alert' });
     root.append(state, ' ', time, ' ', problem);
-    const renderProblem = (s: FrontStatus) => {
+    const renderStatus = (s: FrontStatus) => {
+      state.textContent =
+        s.link !== 'online'
+          ? s.link
+          : s.run === 'none'
+            ? uiText('ready')
+            : (s.run === 'ended' || s.run === 'crashed') && s.result && !s.problem
+              ? s.result.message // with a problem, the problem has the sentence
+              : s.run;
       problem.textContent = s.problem ? reasonText(s.problem) : '';
+    };
+    const renderClock = () => {
+      const c = client.clock.get();
+      time.textContent =
+        c.sim_ms === null
+          ? ''
+          : `${c.sim_ms} ms${c.pacing === 'late' ? ` (${uiText('behind-real-time')})` : ''}`;
+      setData(this, 'pacing', c.pacing);
     };
     this.own(
       watch(client.status, (s) => {
-        state.textContent =
-          s.link !== 'online'
-            ? s.link
-            : s.run === 'none'
-              ? 'ready'
-              : (s.run === 'ended' || s.run === 'crashed') && s.result && !s.problem
-                ? s.result.message // with a problem, the problem has the sentence
-                : s.run;
-        renderProblem(s);
+        renderStatus(s);
         setData(this, 'link', s.link);
         setData(this, 'run', s.run);
         setData(this, 'result', s.result ? (s.result.ok ? 'ok' : 'failed') : null);
         setData(this, 'problem', s.problem ? s.problem.code : null);
       }),
     );
-    this.own(onReasonTextChange(() => renderProblem(client.status.get())));
+    this.own(onReasonTextChange(() => renderStatus(client.status.get())));
     this.own(
-      watch(client.clock, (c) => {
-        time.textContent =
-          c.sim_ms === null
-            ? ''
-            : `${c.sim_ms} ms${c.pacing === 'late' ? ' (behind real time)' : ''}`;
-        setData(this, 'pacing', c.pacing);
+      onUiTextChange(() => {
+        renderStatus(client.status.get());
+        renderClock();
       }),
     );
+    this.own(watch(client.clock, renderClock));
     this.own(() => {
       setData(this, 'link', null);
       setData(this, 'run', null);
@@ -52,9 +65,19 @@ export class VsilStatusElement extends Part {
   }
 }
 
+const RUN_OPTION_ATTRS = new Set(['start-paused', 'record-can', 'record-events']);
+
 /** `<vsil-run-controls>`: Start (with the page's selection and the `intent` property), Stop and, after a first stop, force stop. */
 export class VsilRunControlsElement extends Part {
-  static override observedAttributes = ['label-start', 'label-stop', 'label-force-stop', 'file'];
+  static override observedAttributes = [
+    'label-start',
+    'label-stop',
+    'label-force-stop',
+    'file',
+    'start-paused',
+    'record-can',
+    'record-events',
+  ];
 
   /** What to start with, over what the choosing parts of the page selected. */
   get intent(): Intent | null {
@@ -64,6 +87,8 @@ export class VsilRunControlsElement extends Part {
     this.#intent = value ?? null;
   }
   #intent: Intent | null = null;
+  #syncingAttr = false;
+  #syncOptionsDom: (() => void) | null = null;
 
   get labelStart(): string {
     return this.getAttribute('label-start') ?? '';
@@ -93,41 +118,156 @@ export class VsilRunControlsElement extends Part {
     this.reflectNonEmpty('file', value);
   }
 
+  get startPaused(): boolean {
+    return readBoolAttr(this, 'start-paused');
+  }
+  set startPaused(value: boolean) {
+    this.toggleAttribute('start-paused', Boolean(value));
+  }
+
+  get recordCan(): boolean {
+    return readBoolAttr(this, 'record-can');
+  }
+  set recordCan(value: boolean) {
+    this.toggleAttribute('record-can', Boolean(value));
+  }
+
+  get recordEvents(): boolean {
+    return readBoolAttr(this, 'record-events');
+  }
+  set recordEvents(value: boolean) {
+    this.toggleAttribute('record-events', Boolean(value));
+  }
+
   constructor() {
     super();
-    this.upgrade('intent', 'labelStart', 'labelStop', 'labelForceStop', 'file');
+    this.upgrade(
+      'intent',
+      'labelStart',
+      'labelStop',
+      'labelForceStop',
+      'file',
+      'startPaused',
+      'recordCan',
+      'recordEvents',
+    );
+  }
+
+  override attributeChangedCallback(
+    name: string,
+    before: string | null,
+    after: string | null,
+  ): void {
+    if (RUN_OPTION_ATTRS.has(name)) {
+      if (before === after || this.#syncingAttr || !this.isConnected) return;
+      const enabled = after !== null && after.toLowerCase() !== 'false';
+      const intentKey =
+        name === 'start-paused'
+          ? 'start_paused'
+          : name === 'record-can'
+            ? 'record_can'
+            : 'record_events';
+      pageIntent.update({ [intentKey]: enabled ? true : undefined });
+      this.#syncOptionsDom?.();
+      return;
+    }
+    super.attributeChangedCallback(name, before, after);
   }
 
   protected draw(client: Front, root: HTMLElement): void {
-    const [startBtn, startWhy] = this.button(
-      client,
-      this.text('label-start', 'Start'),
-      'start',
-      () => {
-        // explicit `file` attribute, else the file that the scenario part lists the scenarios of (null: server start-up file)
-        const chosenFile = (this.getAttribute('file') || null) ?? client.status.get().file;
-        return client.run.start(
-          { ...pageIntent.get(), ...this.intent },
-          chosenFile === null ? undefined : { file: chosenFile },
-        );
-      },
-    );
+    const startLabel = () => this.getAttribute('label-start') ?? uiText('start');
+    const stopLabel = () => this.getAttribute('label-stop') ?? uiText('stop');
+    const forceLabel = () => this.getAttribute('label-force-stop') ?? uiText('force-stop');
+
+    const [startBtn, startWhy] = this.button(client, startLabel(), 'start', () => {
+      // explicit `file` attribute, else the file that the scenario part lists the scenarios of (null: server start-up file)
+      const chosenFile = (this.getAttribute('file') || null) ?? client.status.get().file;
+      return client.run.start(
+        { ...pageIntent.get(), ...this.intent },
+        chosenFile === null ? undefined : { file: chosenFile },
+      );
+    });
     setData(startBtn, 'action', 'start');
-    const [stopBtn, stopWhy] = this.button(client, this.text('label-stop', 'Stop'), 'stop', () =>
-      client.run.stop(),
-    );
+    const [stopBtn, stopWhy] = this.button(client, stopLabel(), 'stop', () => client.run.stop());
     setData(stopBtn, 'action', 'stop');
-    const [forceBtn, forceWhy] = this.button(
-      client,
-      this.text('label-force-stop', 'Stop without waiting'),
-      'force_stop',
-      () => client.run.forceStop(),
+    const [forceBtn, forceWhy] = this.button(client, forceLabel(), 'force_stop', () =>
+      client.run.forceStop(),
     );
     setData(forceBtn, 'action', 'force-stop');
     const force = h('span', { class: 'vsil-force' }, forceBtn, forceWhy);
-    root.append(startBtn, startWhy, stopBtn, stopWhy, force);
+
+    // Declarative run-option checkboxes synced two-way with attributes and `pageIntent`.
+    const initialPatch: Partial<Intent> = {};
+    if (this.startPaused) initialPatch.start_paused = true;
+    if (this.recordCan) initialPatch.record_can = true;
+    if (this.recordEvents) initialPatch.record_events = true;
+    if (Object.keys(initialPatch).length > 0) {
+      pageIntent.update(initialPatch);
+    }
+
+    const makeOption = (
+      attr: 'start-paused' | 'record-can' | 'record-events',
+      intentKey: 'start_paused' | 'record_can' | 'record_events',
+    ) => {
+      const input = h('input', { type: 'checkbox', 'data-option': attr });
+      const text = document.createTextNode(uiText(attr));
+      const label = h('label', { class: 'vsil-run-option' }, input, text);
+      input.addEventListener('change', () => {
+        const checked = input.checked;
+        this.#syncingAttr = true;
+        try {
+          this.toggleAttribute(attr, checked);
+        } finally {
+          this.#syncingAttr = false;
+        }
+        pageIntent.update({ [intentKey]: checked ? true : undefined });
+      });
+      return { attr, intentKey, input, text, label };
+    };
+
+    const optPaused = makeOption('start-paused', 'start_paused');
+    const optCan = makeOption('record-can', 'record_can');
+    const optEvents = makeOption('record-events', 'record_events');
+    const allOptions = [optPaused, optCan, optEvents];
+    const optionsGroup = h(
+      'span',
+      { class: 'vsil-run-options' },
+      ...allOptions.map((o) => o.label),
+    );
+
+    const syncOptionsFromIntent = () => {
+      const current = pageIntent.get();
+      this.#syncingAttr = true;
+      try {
+        for (const opt of allOptions) {
+          const on = current[opt.intentKey] === true;
+          opt.input.checked = on;
+          if (this.hasAttribute(opt.attr) !== on) {
+            this.toggleAttribute(opt.attr, on);
+          }
+        }
+      } finally {
+        this.#syncingAttr = false;
+      }
+    };
+    this.#syncOptionsDom = syncOptionsFromIntent;
+    syncOptionsFromIntent();
+
+    const syncLabels = () => {
+      startBtn.textContent = startLabel();
+      stopBtn.textContent = stopLabel();
+      forceBtn.textContent = forceLabel();
+      for (const opt of allOptions) opt.text.textContent = uiText(opt.attr);
+    };
+
+    root.append(startBtn, startWhy, stopBtn, stopWhy, force, optionsGroup);
     // Offered exactly when the control says it can be used.
     this.own(watch(client.controls, (controls) => (force.hidden = !controls.force_stop.ok)));
+    this.own(pageIntent.subscribe(syncOptionsFromIntent));
+    this.own(onUiTextChange(syncLabels));
+    this.own(() => {
+      this.#syncOptionsDom = null;
+    });
   }
 }
 
@@ -214,7 +354,7 @@ export class VsilTimeControlsElement extends Part {
     const speeds: string[] = [];
     speed.add(new Option('-', '')); // no speed known yet
     const addSpeed = (text: string) => {
-      speed.add(new Option(text === 'max' ? 'fastest' : `${text}×`, text));
+      speed.add(new Option(text === 'max' ? uiText('fastest') : `${text}×`, text));
       speeds.push(text);
     };
     for (const text of this.text('speeds', '0.5 1 5 max').split(/\s+/))
@@ -264,49 +404,194 @@ export class VsilTimeControlsElement extends Part {
         showSpeed();
       else void quietly(() => client.time.setSpeed(value)).then(showSpeed);
     });
-    const speedWhy = this.describe(client, 'speed', speed);
-    root.append(
-      ...this.button(client, this.text('label-pause', 'Pause'), 'pause', () => client.time.pause()),
-      ...this.button(client, this.text('label-resume', 'Resume'), 'resume', () =>
-        client.time.resume(),
-      ),
-      h('label', {}, 'Step (ms) ', stepMs),
-      ...this.button(client, this.text('label-step', 'Step'), 'step', () =>
-        client.time.step(Number(stepMs.value)),
-      ),
-      h('label', {}, 'Until (ms) ', untilMs),
-      ...this.button(client, this.text('label-run-until', 'Run until'), 'run_until', () =>
-        client.time.runUntil(Number(untilMs.value)),
-      ),
-      h('label', {}, 'Speed ', speed),
-      speedWhy,
+
+    const pauseLabel = () => this.getAttribute('label-pause') ?? uiText('pause');
+    const resumeLabel = () => this.getAttribute('label-resume') ?? uiText('resume');
+    const stepLabel = () => this.getAttribute('label-step') ?? uiText('step');
+    const untilLabel = () => this.getAttribute('label-run-until') ?? uiText('run-until');
+
+    const makeTimeButton = (label: string, action: () => Promise<void>) => {
+      const btn = h('button', { type: 'button' }, label);
+      const why = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
+      why.hidden = true;
+      btn.setAttribute('aria-describedby', why.id);
+      btn.addEventListener('click', () => {
+        if (btn.getAttribute('aria-disabled') !== 'true') void quietly(action);
+      });
+      return { btn, why };
+    };
+
+    const pause = makeTimeButton(pauseLabel(), () => client.time.pause());
+    const resume = makeTimeButton(resumeLabel(), () => client.time.resume());
+    const step = makeTimeButton(stepLabel(), () => client.time.step(Number(stepMs.value)));
+    const runUntil = makeTimeButton(untilLabel(), () =>
+      client.time.runUntil(Number(untilMs.value)),
     );
-    // Idle: the choice is for the next run, so the "no run is going" refusal of the speed control does not apply.
-    // Leaving idle (e.g. 'starting' before controls.speed changes) restores the control's own refusal state.
-    const syncSpeedState = () => {
-      if (idle()) {
+    const speedWhy = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
+    speedWhy.hidden = true;
+    speed.setAttribute('aria-describedby', speedWhy.id);
+
+    const sharedWhy = h('small', { id: `vsil-time-shared-${++timeIds}`, class: 'vsil-why' });
+    sharedWhy.hidden = true;
+    const sharedCaution = h('small', {
+      id: `vsil-time-caution-${++timeIds}`,
+      class: 'vsil-caution',
+    });
+    sharedCaution.hidden = true;
+
+    const stepMsText = document.createTextNode(`${uiText('step-ms')} `);
+    const untilMsText = document.createTextNode(`${uiText('until-ms')} `);
+    const speedText = document.createTextNode(`${uiText('speed')} `);
+
+    root.append(
+      pause.btn,
+      pause.why,
+      resume.btn,
+      resume.why,
+      h('label', {}, stepMsText, stepMs),
+      step.btn,
+      step.why,
+      h('label', {}, untilMsText, untilMs),
+      runUntil.btn,
+      runUntil.why,
+      h('label', {}, speedText, speed),
+      speedWhy,
+      sharedWhy,
+      sharedCaution,
+    );
+
+    const syncControls = () => {
+      const controls = client.controls.get();
+      const isIdle = idle();
+
+      // Deduplicate identical blocking reasons across Pause, Step, and Run until into one shared `.vsil-why`.
+      const grouped = [
+        { key: 'pause' as const, item: pause, ctrl: controls.pause },
+        { key: 'step' as const, item: step, ctrl: controls.step },
+        { key: 'run_until' as const, item: runUntil, ctrl: controls.run_until },
+      ];
+      const reasonCounts = new Map<string, { reason: Reason; count: number }>();
+      for (const entry of grouped) {
+        const r = entry.ctrl.reason;
+        if (r) {
+          const prev = reasonCounts.get(r.code);
+          if (prev) prev.count += 1;
+          else reasonCounts.set(r.code, { reason: r, count: 1 });
+        }
+      }
+      let sharedReason: Reason | null = null;
+      for (const { reason, count } of reasonCounts.values()) {
+        if (count >= 2) {
+          sharedReason = reason;
+          break;
+        }
+      }
+
+      if (sharedReason) {
+        const text = reasonText(sharedReason);
+        sharedWhy.textContent = text;
+        sharedWhy.hidden = text === '' || isQuietReason(sharedReason.code);
+      } else {
+        sharedWhy.textContent = '';
+        sharedWhy.hidden = true;
+      }
+
+      // Collect any active caution across enabled controls so cautions render in `.vsil-caution` instead of error/disabled styling.
+      const cautions: Reason[] = [];
+      const addCaution = (ctrl: { ok: boolean; caution: Reason | null }) => {
+        if (ctrl.ok && ctrl.caution && !cautions.some((c) => c.code === ctrl.caution!.code)) {
+          cautions.push(ctrl.caution);
+        }
+      };
+      addCaution(controls.pause);
+      addCaution(controls.resume);
+      addCaution(controls.step);
+      addCaution(controls.run_until);
+      if (!isIdle) addCaution(controls.speed);
+
+      if (cautions.length > 0) {
+        const firstCaution = cautions[0]!;
+        const text = cautions.map((c) => reasonText(c)).join(' ');
+        sharedCaution.textContent = text;
+        sharedCaution.hidden = text === '';
+        setData(this, 'caution', firstCaution.code);
+      } else {
+        sharedCaution.textContent = '';
+        sharedCaution.hidden = true;
+        setData(this, 'caution', null);
+      }
+
+      const applyControl = (
+        el: HTMLElement,
+        whyEl: HTMLElement,
+        ctrl: { ok: boolean; reason: Reason | null; caution: Reason | null },
+        useSharedWhy: boolean,
+      ) => {
+        el.setAttribute('aria-disabled', String(!ctrl.ok));
+        setData(el, 'reason', ctrl.reason?.code ?? null);
+        setData(el, 'caution', ctrl.caution?.code ?? null);
+        const describedBy: string[] = [];
+        if (ctrl.reason) {
+          if (useSharedWhy && sharedReason && ctrl.reason.code === sharedReason.code) {
+            whyEl.textContent = '';
+            whyEl.hidden = true;
+            describedBy.push(sharedWhy.id);
+          } else {
+            const text = reasonText(ctrl.reason);
+            whyEl.textContent = text;
+            whyEl.hidden = text === '' || isQuietReason(ctrl.reason.code);
+            describedBy.push(whyEl.id);
+          }
+        } else {
+          whyEl.textContent = '';
+          whyEl.hidden = true;
+          if (ctrl.caution) {
+            describedBy.push(sharedCaution.id);
+          } else {
+            describedBy.push(whyEl.id);
+          }
+        }
+        el.setAttribute('aria-describedby', describedBy.join(' '));
+      };
+
+      for (const entry of grouped) {
+        applyControl(entry.item.btn, entry.item.why, entry.ctrl, true);
+      }
+      applyControl(resume.btn, resume.why, controls.resume, false);
+
+      // Idle: the choice is for the next run, so the "no run is going" refusal of the speed control does not apply.
+      // Leaving idle (e.g. 'starting' before controls.speed changes) restores the control's own refusal state.
+      if (isIdle) {
         speed.setAttribute('aria-disabled', 'false');
         setData(speed, 'reason', null);
         setData(speed, 'caution', null);
         speedWhy.textContent = '';
         speedWhy.hidden = true;
-        return;
+        speed.setAttribute('aria-describedby', speedWhy.id);
+      } else {
+        applyControl(speed, speedWhy, controls.speed, false);
       }
-      const { ok, reason, caution } = client.controls.get().speed;
-      speed.setAttribute('aria-disabled', String(!ok));
-      setData(speed, 'reason', reason?.code ?? null);
-      setData(speed, 'caution', caution?.code ?? null);
-      const shown = reason ?? caution;
-      const text = shown ? reasonText(shown) : '';
-      speedWhy.textContent = text;
-      speedWhy.hidden = text === '' || (shown !== null && isQuietReason(shown.code));
     };
+
+    const syncLabels = () => {
+      pause.btn.textContent = pauseLabel();
+      resume.btn.textContent = resumeLabel();
+      step.btn.textContent = stepLabel();
+      runUntil.btn.textContent = untilLabel();
+      stepMsText.textContent = `${uiText('step-ms')} `;
+      untilMsText.textContent = `${uiText('until-ms')} `;
+      speedText.textContent = `${uiText('speed')} `;
+      for (const option of speed.options) {
+        if (option.value === 'max') option.textContent = uiText('fastest');
+      }
+    };
+
     this.own(
       watch(client.controls, (controls) => {
         stepMs.min = String(controls.step.min_ms);
         stepMs.max = String(controls.step.max_ms);
         markSpeeds();
-        syncSpeedState();
+        syncControls();
       }),
     );
     this.own(watch(client.clock, showSpeed));
@@ -320,10 +605,12 @@ export class VsilTimeControlsElement extends Part {
       watch(client.status, () => {
         markSpeeds();
         showSpeed();
-        syncSpeedState();
+        syncControls();
       }),
     );
     this.own(pageIntent.subscribe(showSpeed));
-    this.own(onReasonTextChange(syncSpeedState));
+    this.own(onReasonTextChange(syncControls));
+    this.own(onUiTextChange(syncLabels));
+    this.own(() => setData(this, 'caution', null));
   }
 }
