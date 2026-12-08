@@ -109,6 +109,7 @@ A scenario that needs a fixed port shown in the documentation (such as 8500 for 
 - While it waits, the test prints one line. The time it waits counts toward the test's CTest `TIMEOUT`.
 - If the test cannot open the lock file (for example, it belongs to another user), it prints one line and runs without the lock.
 - In real-launcher tests (`gui/server/tests/test_real_*.py`) that override `TMPDIR` for gRPC / SIL Kit `AF_UNIX` sockets, use a short directory under `/tmp` (such as `tempfile.TemporaryDirectory(prefix="vsil-...")`) instead of pytest-xdist's deep `tmp_path` so socket paths stay under the 108-byte limit when running with `pytest -n 4`.
+- Prefer `127.0.0.1:0` (reading the assigned port from startup output or `BoundTestServer`) over `free_port()` unless testing fixed-port semantics directly, and write child-to-parent PID/ready/marker/credential files via `.tmp` + `flush` + `close` + atomic `os.replace` / `MoveFileExA` (`rename`), matching narrow/wide path encoding on Windows.
 
 ### Timeouts and the scale factor
 
@@ -116,9 +117,11 @@ Wait for something that is expected to happen with `eventually(condition, limit)
 
 Common timing-test anti-patterns to avoid:
 
-- Fixed `sleep` / `waitForTimeout` or unbounded spin loops: use events, barriers, condition variables, or `vi.useFakeTimers()` in Vitest instead.
-- Sampling-period mismatches: align simulation step size and `sample_period` with the assertion window so periodic samples do not race step boundaries.
+- Fixed `sleep` / `waitForTimeout` or unbounded spin loops: use `threading.Event`, barriers, condition variables, Promise/route gates, `until_async`, `eventually()`, or `vi.useFakeTimers()` in Vitest instead.
+- Sampling-period and virtual-time boundary races: align simulation step size and `sample_period` with the assertion window; pin end-of-run frame/sample counts with `detail::set_virtual_time_end` rather than relying on `stop_at` alone; and suppress `--scenario` startup `pause` races with `--speed 0.0001` (`speed: 1e-4`) before restoring speed.
 - Waiting on deferred UI with a timer: in Playwright E2E, scroll `@defer` placeholders into view before asserting on deferred content.
+- Vacuous scaling or leaky fault caps: when scaling an upper bound, scale or gate the companion workload/timeout so the check remains non-vacuous under `VEHICLE_SIL_TEST_TIMEOUT_SCALE > 1`; keep tiny fault timeouts (`--timeout-ms`, etc.) isolated to the timeout-fault case without sharing them or applying `min(scaled(...), cap)` to normal or recovery runs.
+- Windows / MSYS2 portability gaps: override `USERPROFILE` (and `HOMEDRIVE` / `HOMEPATH` as needed) whenever overriding `HOME`, mock `os.name == "nt"` for OS-branching script tests, and avoid running hundreds of subshell cases serially in one MSYS2 `bash` loop (chunk in parallel or run in Python).
 
 Wait limits are multiplied by a scale factor.
 
@@ -146,7 +149,7 @@ Rules for writing limits:
 
 The CTest `TIMEOUT`:
 
-- The `TIMEOUT` of harness tests and scenario tests is extended by the factor at configure time (the environment variable, or without it the build's default, rounded up to an integer) (`cmake/VehicleSilTestHelpers.cmake`).
+- The `TIMEOUT` of harness tests and scenario tests is extended by the factor at configure time (the environment variable, or without it the build's default, rounded up to an integer) (`cmake/VehicleSilTestHelpers.cmake`). For custom `add_test` entries in `tests/**/CMakeLists.txt`, use `_vehicle_sil_scaled_ctest_timeout(...)` instead of raw numeric `TIMEOUT` properties.
 - If you raise the factor after configuring, configure again. Otherwise CTest kills a stuck test before the test can report its own failure.
 - When that happens, the harness and the launcher print a line `warning: ... configure the build again ...`.
 
