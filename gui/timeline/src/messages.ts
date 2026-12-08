@@ -509,6 +509,17 @@ const en: MessageDictionary = {
     reason,
   }) =>
     `Fault #${index}: ${placement}, ${network}, ${target}, ${direction}, ${window}, drops ${drops}, ${reason}. Open CAN.`,
+  'faults.barAriaLabelPin': ({
+    index,
+    placement,
+    network,
+    target,
+    direction,
+    window,
+    drops,
+    reason,
+  }) =>
+    `Fault #${index}: ${placement}, ${network}, ${target}, ${direction}, ${window}, drops ${drops}, ${reason}. Pin cursor.`,
   'faults.readout': ({ placement, network, target, direction, window, drops, reason }) =>
     `${placement} · ${network} · ${target} · ${direction} · ${window} · ${drops} · ${reason}`,
   'faults.openCan': 'Open CAN',
@@ -1015,6 +1026,17 @@ const ja: MessageDictionary = {
     reason,
   }) =>
     `フォールト #${index}: ${placement}、${network}、${target}、${direction}、${window}、ドロップ ${drops}、${reason}。CAN を開く。`,
+  'faults.barAriaLabelPin': ({
+    index,
+    placement,
+    network,
+    target,
+    direction,
+    window,
+    drops,
+    reason,
+  }) =>
+    `フォールト #${index}: ${placement}、${network}、${target}、${direction}、${window}、ドロップ ${drops}、${reason}。カーソルを固定。`,
   'faults.readout': ({ placement, network, target, direction, window, drops, reason }) =>
     `${placement} · ${network} · ${target} · ${direction} · ${window} · ${drops} · ${reason}`,
   'faults.openCan': 'CAN を開く',

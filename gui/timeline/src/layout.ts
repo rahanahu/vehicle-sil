@@ -1,7 +1,14 @@
 import { fmtMs, fmtValue } from './format.ts';
 import { faultDirectionWord, faultEndReasonWord, faultPlacementWord, t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
-import { isNum, isObject, nonEmptyString } from './types.ts';
+import {
+  faultNetworkKindBadge,
+  isCanOpenableFault,
+  isNum,
+  isObject,
+  nonEmptyString,
+  stepFailureOf,
+} from './types.ts';
 import type {
   DecimatedSegment,
   FailureModel,
@@ -68,10 +75,11 @@ export function panView(
 /** View for a step; caps failed steps at recordedTo so unrecorded tails do not dominate. */
 export function stepViewFor(model: TimelineModel, st: RawStep): TimelineView {
   const from = st.start_ms as number;
+  const stepFail = stepFailureOf(st);
   const failAt =
     st.status === 'failed'
-      ? isObject(st.failed) && isNum(st.failed.at_ms)
-        ? st.failed.at_ms
+      ? stepFail && isNum(stepFail.at_ms)
+        ? stepFail.at_ms
         : isNum(st.at_ms)
           ? st.at_ms
           : null
@@ -143,10 +151,11 @@ export function stepFocusView(
   const [d0, d1] = model.domain;
   const domainSpan = d1 - d0;
   const curSpan = currentView ? currentView[1] - currentView[0] : domainSpan;
+  const stepFail = stepFailureOf(st);
   const target =
     st.status === 'failed'
-      ? isObject(st.failed) && isNum(st.failed.at_ms)
-        ? st.failed.at_ms
+      ? stepFail && isNum(stepFail.at_ms)
+        ? stepFail.at_ms
         : isNum(st.at_ms)
           ? st.at_ms
           : st.start_ms
@@ -740,10 +749,13 @@ export function faultReadoutText(fault: VehicleSilTimelineFault, tr: Translator 
 
 /** Accessible `aria-label` for a clickable fault bar in the waveform strip. */
 export function faultAriaLabel(fault: VehicleSilTimelineFault, tr: Translator = t): string {
-  return tr('faults.barAriaLabel', {
+  const kindBadge = faultNetworkKindBadge(fault.networkKind);
+  const networkLabel = kindBadge ? `${kindBadge} ${fault.network}` : fault.network;
+  const key = isCanOpenableFault(fault) ? 'faults.barAriaLabel' : 'faults.barAriaLabelPin';
+  return tr(key, {
     index: fault.index,
     placement: faultPlacementWord(fault.placement, tr),
-    network: fault.network,
+    network: networkLabel,
     target: faultTargetLabel(fault),
     direction: faultDirectionWord(fault.direction, tr),
     window: faultEffectiveText(fault, tr),

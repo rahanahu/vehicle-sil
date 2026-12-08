@@ -2,12 +2,12 @@
 
 [日本語](ja/timeline.md)
 
-This reference describes `--timeline <file>`, `--record`, `--record-events`, `--record-can`, `--can-max-bytes`, `--record-after-fail-ms`, the timeline viewer, the `vehicle_sil_timeline: 2` JSON file format (`schema/timeline.schema.json`), and the sibling `.canlog` binary CAN ring log format.
+This reference describes `--timeline <file>`, `--record`, `--record-events`, `--record-can`, `--can-max-bytes`, `--record-after-fail-ms`, the timeline viewer, the `vehicle_sil_timeline: 3` JSON file format (`schema/timeline.schema.json`), and the sibling `.canlog` binary CAN ring log format.
 
 | To find | See |
 |---|---|
 | Viewing a timeline file in a browser | [Viewing a timeline file](#viewing-a-timeline-file) |
-| Top-level keys, `watch`, and `failed` | [File format](#file-format) |
+| Top-level keys, `watch`, and `failure` | [File format](#file-format) |
 | CAN/J1939 assertion evidence (`steps[].can_evidence`) | [CAN and J1939 assertion evidence (`steps[].can_evidence`)](#can-and-j1939-assertion-evidence-stepscan_evidence) |
 | `series[]`, `columns`, and `not_applied_from` | [Value series (`series[]`)](#value-series-series) |
 | `lines[]` and `dither` lines | [Input lines (`lines[]`)](#input-lines-lines) |
@@ -50,7 +50,7 @@ For a file you wrote with `--timeline`, the page is `build/gui-timeline/timeline
 - Below the chart, tables hold the same steps, input lines and findings.
 - The page is in English or Japanese: `?lang=en` or `?lang=ja` in its address, else the browser's language, else English. The names, values and messages of the file and the launcher are shown as they are.
 - Served by a web server, the page also takes the file's address in `?src=`, on the same server only (`timeline.html?src=runs/throttle_step.timeline.json`).
-- The page reads format 2. For another format (including format 1), it says that it cannot show the file instead of drawing it. It ignores keys it does not know, and names the values it does not know, and values that are not of their variable's type, under their lane instead of drawing them. A file it cannot show leaves the page empty, so that nothing of the file before is taken for it; the name of the file shown is in the header.
+- The page reads formats 2 and 3 (normalizing legacy format 2 files to format 3 in memory without mutating the input). For another format (including format 1), it says that it cannot show the file instead of drawing it. It ignores keys it does not know, and names the values it does not know, and values that are not of their variable's type, under their lane instead of drawing them. A file it cannot show leaves the page empty, so that nothing of the file before is taken for it; the name of the file shown is in the header. For browser and Node automation, `@vehicle-sil/gui-client/timeline` also exports `diffTimelines()` and `isWallClockVariable()` with the same comparison semantics as Python's `diff_timelines()`.
 
 To inspect a timeline file from the terminal without a browser or gRPC packages, add the prebuilt tools' `python/` directory (or `python/` in the repository) to `PYTHONPATH` and run the offline `vehicle_sil_control timeline` CLI (`python3 -S -m vehicle_sil_control timeline summary <file> --json`). JSON-only and legacy inline timelines need only the Python standard library; timelines that declare `can_log` (written by `--record-can`) and direct `.canlog` queries lazily load `vehicle_sil_can_log_c` (bundled in prebuilt `tools` under `python/vehicle_sil_control/_native/`; from a source checkout, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`). Always keep `*.timeline.json` and `*.canlog` paired when moving or sharing them—offline tools verify and read the sibling `.canlog` only when `can_log` is declared in the timeline JSON.
 
@@ -65,14 +65,14 @@ All times are virtual time in ms, and can be fractional. A variable is always re
 
 | Key | Value |
 |---|---|
-| `vehicle_sil_timeline` | Version of this format (currently 2) |
+| `vehicle_sil_timeline` | Version of this format (currently 3; readers accept both 2 and 3) |
 | `vehicle_sil` | The vehicle-sil version |
 | `file`, `variant`, `params` | The configuration file (as given in the arguments), the variant (`null` if none), and the scenario parameters with the values in effect (the same form as `scenario.params` of `check --json`) |
 | `time_step_ms` | The controller's time step (the same as `timing.time_step_ms` of `run --json`) |
 | `scenario` | `file`, `name`, optional `case`, `status`, `over_at_ms`, `end_ms` (as in `run --json`), optional `failed_at_ms` (emitted when `status` is `"failed"` and a virtual failure timestamp exists, including post-steps dither write failures), and optional scenario-level failure metadata (`code`, `message`, `failed_file`, `failed_line`, `failed_name`, `failed_call_stack`, emitted when `status` is `"failed"` and no step has `status: "failed"`); `null` for a manual run (`--record`, `--record-events` or `--record-can` without `--scenario`) |
 | `recorded_to_ms` | Always emitted at the top level (for both scenario runs and manual runs): the right edge of the recorded timeline in virtual time, or `null` if nothing was recorded (see "End of the record" below) |
 | `variables[]` | The variables that the scenario uses (in order of first use), followed by any extra variables requested with `--record` / `"record"`: `name`, `participant`, `type`, `causality`, `unit`, `min`, `max`, `items` (enum), `ecu_step_ms` (the step size of that ECU), `written` (the scenario writes it), `watched` (a condition reads it), and optional `recorded` (`true` when requested via `--record` / `"record"`, omitted otherwise) |
-| `steps[]` | The steps: the keys of `scenario.steps[]` of `run --json` (including optional `file`, `name`, `can_evidence`, `call_stack`), plus `lines`, `watch` and `failed` |
+| `steps[]` | The steps: the keys of `scenario.steps[]` of `run --json` (including optional `file`, `name`, `can_evidence`, `call_stack`), plus `lines`, `watch` and `failure` |
 | `series[]` | The value series (see below) |
 | `lines[]` | The line of each input: the values and motions that steps placed (see "Input lines" below) |
 | `events[]` | Optional (emitted only when `--record-events` / `"record_events"` is enabled; omitted completely otherwise): virtual-timestamped structured ECU events (`at_ms`, `participant`, `level`, `text`; see "Virtual-time ECU events" below) |
@@ -84,7 +84,7 @@ All times are virtual time in ms, and can be fractional. A variable is always re
 
 A reader ignores keys it does not know. For a value it does not know (`source` and `encoding` of a series, `mode` of `watch`, `op` of a condition, `kind` of a step, `kind` and `base_source` of a line, `type` of `shape`), it leaves that part undrawn and shows the name and `text`. Keys and values can be added without raising the format version. A step's `status` is not one of them: see [Values that carry the result](scenario.md#values-that-carry-the-result).
 
-Every key in this section is in every file. A key that does not apply has the value `null`. The exceptions are optional provenance/conditional keys: top-level `events` and `limits.events_per_participant` / `limits.events_total` / `limits.events_dropped` (only when `--record-events` / `"record_events"` is enabled), top-level `can_frames` (plus optional `rtr` / `fd` on frame items), top-level `can_log`, and `limits.can_frames_per_network` / `limits.can_frames_total` / `limits.can_dropped` (only when `--record-can` / `"record_can"` is enabled), top-level `faults` (plus optional `controller` and `requested_end_ms` on fault items, only when the run declared at least one fault rule or toggled a per-bus ECU gate `false`), `recorded` on a variable, `expect_skipped`, `can_evidence` (plus its conditional target, timing, and sequence keys), `file`, `name` and `call_stack` on a step, `variable` on `watch.conditions[].compare[]`, `compared` on `failed.conditions[]`, `file` on a line, and `case`, `failed_at_ms`, `code`, `message`, `failed_file`, `failed_line`, `failed_name` and `failed_call_stack` on `scenario`, which are emitted only when applicable.
+Every key in this section is in every file. A key that does not apply has the value `null`. The exceptions are optional provenance/conditional keys: top-level `events` and `limits.events_per_participant` / `limits.events_total` / `limits.events_dropped` (only when `--record-events` / `"record_events"` is enabled), top-level `can_frames` (plus optional `rtr` / `fd` on frame items), top-level `can_log`, and `limits.can_frames_per_network` / `limits.can_frames_total` / `limits.can_dropped` (only when `--record-can` / `"record_can"` is enabled), top-level `faults` (plus optional `controller` and `requested_end_ms` on fault items, only when the run declared at least one fault rule or toggled a per-bus ECU gate `false`), `recorded` on a variable, `expect_skipped`, `can_evidence` (plus its conditional target, timing, and sequence keys), `file`, `name` and `call_stack` on a step, `variable` on `watch.conditions[].compare[]` and `failure.conditions[].expected[]`, `compared` on `failure.conditions[]`, `file` on a line, and `case`, `failed_at_ms`, `code`, `message`, `failed_file`, `failed_line`, `failed_name` and `failed_call_stack` on `scenario`, which are emitted only when applicable.
 
 The `lines` of a step is an array of the positions (from 0) in the top-level `lines[]` of the lines that the step placed. It is empty for a step that writes nothing, a step whose time is after `recorded_to_ms`, and a step that sent no write.
 
@@ -100,16 +100,24 @@ The `watch` of a step is the condition that the step checks (`null` for a step w
 - `watch.conditions[]` has one entry per variable: `variable` and `compare[]` (`op` is `eq`, `ne`, `ge`, `le`, `gt`, `lt` or `near`; `value`, or `value: null` with `"variable": "<participant>.<name>"` when comparing two variables; `tolerance` for `near`, `null` for the other ops).
 - For a step that the scenario never reached (`not_run`), `from_ms` and `to_ms` are `null`.
 
-The `failed` of a failed step holds what failed, as numbers (`null` for other steps; the text for people is in `message`).
+The `failure` of a failed step holds what failed, aligned with `run --json`'s `steps[].failure` (`null` for other steps; the text for people is in `message`).
 
 ```json
-"failed": {
+"failure": {
   "at_ms": 1340,
   "code": "scenario-failed",
   "conditions": [
     {
       "condition": 0,
-      "value": 3050,
+      "variable": "Engine.engine.speed",
+      "expected": [
+        {
+          "op": "le",
+          "value": 3000,
+          "tolerance": null
+        }
+      ],
+      "actual": 3050,
       "sample_ms": 1340
     }
   ],
@@ -118,13 +126,13 @@ The `failed` of a failed step holds what failed, as numbers (`null` for other st
 }
 ```
 
-- `conditions[]` lists every condition that did not hold. `condition` is the index (from 0) in `watch.conditions[]`. `value` and `sample_ms` are the value at that moment and the time of the sample it came from. Both are `null` for a condition that had no value yet, was non-finite, or got no sample in its `during` interval. When one or more variable-to-variable comparisons on that condition failed, `compared` lists the right-hand variables (`{ "variable", "value", "sample_ms" }`, with `value` and `sample_ms` `null` when the right-hand variable had no sample yet, was non-finite, or had no sample in a `during` interval).
+- `conditions[]` lists every condition that did not hold. `condition` is the index (from 0) in `watch.conditions[]`, `variable` is the read variable, `expected` is the comparison array (same shape as `watch.conditions[].compare[]`), and `actual` and `sample_ms` are the value at that moment and the time of the sample it came from. Both `actual` and `sample_ms` are `null` for a condition that had no value yet, was non-finite, or got no sample in its `during` interval. When one or more variable-to-variable comparisons on that condition failed, `compared` lists the right-hand variables (`{ "variable", "value", "sample_ms" }`, with `value` and `sample_ms` `null` when the right-hand variable had no sample yet, was non-finite, or had no sample in a `during` interval).
 - `writes[]` and `write` describe a failed write (below). In a step that did not fail on a write, `writes[]` is empty and `write` is `null`.
 
 For a step that failed on a write, `writes[]` holds every write that the scenario sent together for that time. In this example, one `set` wrote 2 variables of the participant `Body`, and the ECU's setter rejected the second one:
 
 ```json
-"failed": {
+"failure": {
   "at_ms": 20,
   "code": "scenario-write",
   "conditions": [],
@@ -134,14 +142,16 @@ For a step that failed on a write, `writes[]` holds every write that the scenari
       "at_ms": 20,
       "value": 2,
       "point": 0,
-      "applied": true
+      "applied": true,
+      "reason": null
     },
     {
       "variable": "Body.level",
       "at_ms": 20,
       "value": 13,
       "point": 1,
-      "applied": false
+      "applied": false,
+      "reason": "level: out of range"
     }
   ],
   "write": 1
@@ -452,6 +462,7 @@ Together with `can_frames[]`, `series[]`, `events[]`, and `steps[]`, `faults[]` 
   "index": 0,
   "placement": "can_bus_simulator",
   "network": "J1939_CAN",
+  "network_kind": "can",
   "participant": "Engine",
   "controller": "J1939_CAN",
   "direction": "tx",
@@ -473,6 +484,7 @@ Together with `can_frames[]`, `series[]`, `events[]`, and `steps[]`, `faults[]` 
 | `index` | 0-based entry index: `can_bus_simulator` rules first (in merged deterministic order: `simulation.yaml`, then scenario, then run request), followed sequentially by any `"ecu_gate"` intervals |
 | `placement` | Where the fault was applied in the simulation topology: `"can_bus_simulator"` (bus-level `faults` rule) or `"ecu_gate"` (`false` interval of `<participant>.ecu.bus.<net>.{connected,tx,rx}`) |
 | `network` | Target network name (`<net>`, resolved to the simulation network name when renamed with `network_names` / `--map-network`) |
+| `network_kind` | Bus kind of the faulted network: `"can"`, `"lin"`, or `"ethernet"` (required in format 3; when reading legacy format 2, readers infer `"can"` for `"can_bus_simulator"` and `null`/`None` for `"ecu_gate"`) |
 | `participant` | Target SIL Kit participant name |
 | `controller` | Optional target SIL Kit CAN controller name on `participant`; omitted for `"ecu_gate"` entries and when a `"can_bus_simulator"` rule applies to all CAN controllers of `participant` on `network` |
 | `direction` | Suppressed frame direction: `"tx"`, `"rx"`, or `"both"` (for `"ecu_gate"`, mapped from `tx`, `rx`, and `connected`) |

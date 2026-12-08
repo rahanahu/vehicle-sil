@@ -41,7 +41,7 @@ void timeline(const Options& o)
             "the line that says where the timeline is:\n" + lf(first.standard_error));
     const std::string file = read_text(dir / "out" / "first.json");
     require(!contains(file, "\r"), "the timeline has LF line ends on every system");
-    require(contains(file, "{\n  \"vehicle_sil_timeline\": 2,\n") && !contains(file, "\"stage\"") &&
+    require(contains(file, "{\n  \"vehicle_sil_timeline\": 3,\n") && !contains(file, "\"stage\"") &&
                 contains(file, "  \"file\": \"sim.yaml\",\n") &&
                 contains(file, "  \"variant\": null,\n  \"params\": [],\n  \"time_step_ms\": 10,\n") &&
                 contains(file, "    \"file\": \"s.yaml\",\n    \"name\": \"square wave\",\n    \"status\": \"passed\",\n"),
@@ -65,7 +65,7 @@ void timeline(const Options& o)
     const Captured without = launch(o, plain, dir);
     expect_code(without, 0, "run without --timeline");
     expect_text(first.standard_output, without.standard_output, "standard output with --timeline");
-    require(!contains(lf(without.standard_error), "timeline"), "no word of a timeline without --timeline:\n" + lf(without.standard_error));
+    require(!contains(lf(without.standard_error), "[vehicle_sil_launch] timeline:"), "no word of a timeline without --timeline:\n" + lf(without.standard_error));
     const Captured json = launch(o, with({"--json", "--timeline", "second.json"}), dir);
     expect_code(json, 0, "run --json --timeline");
     require(contains(lf(json.standard_output), "\n  },\n  \"timeline\": \"second.json\"\n}\n") &&
@@ -120,8 +120,12 @@ void timeline(const Options& o)
     const std::string failed = read_text(dir / "failed.json");
     require(contains(failed, "    \"status\": \"failed\",\n") && contains(failed, "  \"recorded_to_ms\": 50,\n"),
             "the failed scenario's timeline ends at the failure:\n" + failed);
-    require(contains(failed, "      \"failed\": {\n        \"at_ms\": 50,\n        \"code\": \"scenario-failed\",\n"
-                             "        \"conditions\": [\n          {\n            \"condition\": 0,\n            \"value\": 20,\n"
+    require(contains(failed, "      \"failure\": {\n        \"at_ms\": 50,\n        \"code\": \"scenario-failed\",\n"
+                             "        \"conditions\": [\n          {\n            \"condition\": 0,\n"
+                             "            \"variable\": \"Body.level\",\n"
+                             "            \"expected\": [\n              {\n                \"op\": \"eq\",\n"
+                             "                \"value\": 21,\n                \"tolerance\": null\n              }\n            ],\n"
+                             "            \"actual\": 20,\n"
                              "            \"sample_ms\": 50\n          }\n        ],\n        \"writes\": [],\n        \"write\": null\n      }"),
             "what failed, as numbers:\n" + failed);
     require(contains(failed, "      \"code\": \"scenario-failed\",\n      \"file\": \"s.yaml\",\n      \"line\": 4,\n"),
@@ -142,15 +146,18 @@ void timeline(const Options& o)
         const Captured rejected = launch(o, {"run", "sim.yaml", "--scenario", "s.yaml", "--timeline", "partly.json"}, partly);
         expect_code(rejected, 1, "a set whose second setter throws, with --timeline");
         const std::string text = read_text(partly / "partly.json");
-        const auto write = [](const char* variable, const char* value, int point, const char* applied) {
+        const auto write = [](const char* variable, const char* value, int point, const char* applied,
+                              const char* reason_expr) {
             return std::string("          {\n            \"variable\": \"") + variable + "\",\n            \"at_ms\": 20,\n            \"value\": " +
-                   value + ",\n            \"point\": " + std::to_string(point) + ",\n            \"applied\": " + applied + "\n          }";
+                   value + ",\n            \"point\": " + std::to_string(point) + ",\n            \"applied\": " + applied +
+                   ",\n            \"reason\": " + reason_expr + "\n          }";
         };
         require(contains(text, "the ECU rejected it (level: a setter threw: 13 is not a level); the ECU had already applied the write "
                                "before it in that command (Body.mode = auto (2)), and it stays applied\","),
                 "the message says which write was applied:\n" + text);
-        require(contains(text, "        \"writes\": [\n" + write("Body.mode", "2", 0, "true") + ",\n" + write("Body.level", "13", 1, "false") +
-                                   ",\n" + write("Door.level", "4", 0, "true") + "\n        ],\n        \"write\": 1\n      }"),
+        require(contains(text, "        \"writes\": [\n" + write("Body.mode", "2", 0, "true", "null") + ",\n" +
+                                   write("Body.level", "13", 1, "false", "\"level: a setter threw: 13 is not a level\"") + ",\n" +
+                                   write("Door.level", "4", 0, "true", "null") + "\n        ],\n        \"write\": 1\n      }"),
                 "the writes of the failed set, each with whether it was applied:\n" + text);
         const auto series = [&text](const std::string& variable, const std::string& source) {
             const auto from = text.find("      \"variable\": \"" + variable + "\",\n      \"source\": \"" + source + "\",\n");
@@ -622,7 +629,7 @@ void timeline_record(const Options& o)
                     "manual run --json has top-level timeline and no scenario:\n" + lf(manualRun.standard_output));
 
             const auto checkManualTimeline = [&](const std::string& tl, const std::string& label) {
-                require(contains(tl, "{\n  \"vehicle_sil_timeline\": 2,\n") &&
+                require(contains(tl, "{\n  \"vehicle_sil_timeline\": 3,\n") &&
                             !contains(tl, "\"stage\"") &&
                             contains(tl, "  \"params\": [],\n") &&
                             contains(tl, "  \"scenario\": null,\n  \"recorded_to_ms\": 200,\n") &&

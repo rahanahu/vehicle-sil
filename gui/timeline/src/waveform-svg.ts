@@ -47,6 +47,7 @@ import {
   LANE_NUMBER_HEIGHT,
   STEP_ROW,
   STRIP_HEIGHT,
+  faultNetworkKindBadge,
   isNum,
   knows,
   nonEmptyString,
@@ -252,6 +253,7 @@ export function drawFaultBands(
         'data-fault-index': fault.index,
         'data-placement': fault.placement,
         'data-direction': fault.direction,
+        ...(fault.networkKind ? { 'data-network-kind': fault.networkKind } : {}),
         'pointer-events': 'none',
         'aria-hidden': 'true',
         x: geom.x,
@@ -310,6 +312,7 @@ export function faultsLane(
         'data-fault-row': rows[idx],
         'data-placement': fault.placement,
         'data-direction': fault.direction,
+        ...(fault.networkKind ? { 'data-network-kind': fault.networkKind } : {}),
         tabindex: '0',
         role: 'button',
         'aria-label': faultAriaLabel(fault, c.t),
@@ -333,7 +336,10 @@ export function faultsLane(
       s('line', { class: 'fault-zero-tick', x1: cx, x2: cx, y1: y - 1, y2: y + bh + 1 }, g);
     }
     if (it.width >= 26) {
-      const shortText = `${faultDirectionWord(fault.direction, c.t)} ${faultTargetLabel(fault)}`;
+      const kindBadge = faultNetworkKindBadge(fault.networkKind);
+      const shortText = kindBadge
+        ? `${kindBadge} ${faultDirectionWord(fault.direction, c.t)} ${faultTargetLabel(fault)}`
+        : `${faultDirectionWord(fault.direction, c.t)} ${faultTargetLabel(fault)}`;
       const display = truncateLabel(shortText, it.width - 8);
       s(
         'text',

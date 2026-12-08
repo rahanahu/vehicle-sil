@@ -56,6 +56,7 @@ struct FaultRun
     std::size_t index = 0;
     std::string placement{"can_bus_simulator"};
     std::string network;
+    NetworkKind network_kind = NetworkKind::Can;
     std::string participant;
     std::optional<std::string> controller{};
     config::CanFaultDirection direction = config::CanFaultDirection::Both;

@@ -180,7 +180,7 @@ def write_manual_timeline(
             "not_applied_from": None, "points": pts,
         })
     tl_doc: dict = {
-        "vehicle_sil_timeline": 2,
+        "vehicle_sil_timeline": 3,
         "vehicle_sil": version(),
         "file": cfg,
         "variant": req_dict.get("variant"),
@@ -261,7 +261,7 @@ def write_scenario_timeline(
         {
             "index": 1, "line": 5, "kind": "set", "text": "set Engine.engine.demand = 50",
             "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0,
-            "code": None, "message": None, "lines": [0], "watch": None, "failed": None,
+            "code": None, "message": None, "lines": [0], "watch": None, "failure": None,
         },
         {
             "index": 2, "line": 7, "kind": "expect", "text": "expect Engine.engine.speed ge 5000",
@@ -277,10 +277,16 @@ def write_scenario_timeline(
                 "mode": "at", "from_ms": 100, "to_ms": None,
                 "conditions": [{"variable": "Engine.engine.speed", "compare": [{"op": "ge", "value": 5000, "tolerance": None}]}],
             },
-            "failed": (
+            "failure": (
                 {
                     "at_ms": 100, "code": "scenario-failed",
-                    "conditions": [{"condition": 0, "value": 550, "sample_ms": 100}],
+                    "conditions": [{
+                        "condition": 0,
+                        "variable": "Engine.engine.speed",
+                        "expected": [{"op": "ge", "value": 5000, "tolerance": None}],
+                        "actual": 550,
+                        "sample_ms": 100,
+                    }],
                     "writes": [], "write": None,
                 }
                 if is_fail_sc else None
@@ -297,7 +303,7 @@ def write_scenario_timeline(
                 "mode": "at", "from_ms": None, "to_ms": None,
                 "conditions": [{"variable": "Engine.engine.speed", "compare": [{"op": "eq", "value": 0, "tolerance": None}]}],
             },
-            "failed": None,
+            "failure": None,
         },
     ]
     tail_ms = (
@@ -316,7 +322,7 @@ def write_scenario_timeline(
         if fail_recorded_to > mid_t:
             speed_points.append([fail_recorded_to, 890])
     tl_doc: dict = {
-        "vehicle_sil_timeline": 2,
+        "vehicle_sil_timeline": 3,
         "vehicle_sil": version(),
         "file": cfg,
         "variant": req_dict.get("variant"),

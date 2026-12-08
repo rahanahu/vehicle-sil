@@ -261,13 +261,16 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
         TIMELINE_MESSAGES,
         buildModel,
         decodeJ1939Id,
+        diffTimelines,
         filterCanFrames,
         filterEcuEvents,
         isFaultActiveAt,
+        isWallClockVariable,
         modelMetadata,
         readFaults,
         readTimeline,
         valueAt,
+        WALL_CLOCK_VARIABLES,
       } from ${JSON.stringify(pathToFileURL(mjsPath).href)};
 
       assert.equal(typeof document, 'undefined');
@@ -278,6 +281,9 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
       assert.equal(globalThis.VehicleSilTimeline?.readFaults, readFaults);
       assert.equal(globalThis.VehicleSilTimeline?.buildModel, buildModel);
       assert.equal(globalThis.VehicleSilTimeline?.isFaultActiveAt, isFaultActiveAt);
+      assert.equal(globalThis.VehicleSilTimeline?.diffTimelines, diffTimelines);
+      assert.equal(globalThis.VehicleSilTimeline?.isWallClockVariable, isWallClockVariable);
+      assert.equal(globalThis.VehicleSilTimeline?.WALL_CLOCK_VARIABLES, WALL_CLOCK_VARIABLES);
       assert.equal(globalThis.VehicleSilTimelineMessages, TIMELINE_MESSAGES);
       assert.equal(typeof TIMELINE_MESSAGES.en['page.title'], 'string');
       assert.equal(typeof TIMELINE_MESSAGES.ja['page.title'], 'string');

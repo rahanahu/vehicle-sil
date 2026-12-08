@@ -33,6 +33,15 @@ function formatTimeMs(value: number | null): string {
             (click)="jumpToFault.emit(fault)"
           >
             <span class="pw-mono">#{{ fault.index + 1 }}</span>
+            @if (networkKindBadge(fault.networkKind); as kindBadge) {
+              <span
+                class="pill kind-pill"
+                lang="en"
+                data-testid="can-fault-network-kind"
+                [attr.data-network-kind]="fault.networkKind"
+                >{{ kindBadge }}</span
+              >
+            }
             <span lang="en">{{ fault.network }}</span>
             <span lang="en">{{ targetText(fault) }}</span>
             <span class="pill dir-pill" [attr.data-direction]="fault.direction">{{
@@ -47,10 +56,10 @@ function formatTimeMs(value: number | null): string {
     @if (activeFaults().length > 0) {
       <section
         class="fault-banner"
-        [class.has-asymmetry]="tapAsymmetry()"
+        [class.has-asymmetry]="effectiveTapAsymmetry()"
         role="status"
         data-testid="can-fault-banner"
-        [attr.data-tap-asymmetry]="tapAsymmetry() ? 'true' : 'false'"
+        [attr.data-tap-asymmetry]="effectiveTapAsymmetry() ? 'true' : 'false'"
       >
         <div class="head">
           <span class="mark" aria-hidden="true">⚠</span>
@@ -61,7 +70,7 @@ function formatTimeMs(value: number | null): string {
             件）</strong
           >
         </div>
-        @if (tapAsymmetry()) {
+        @if (effectiveTapAsymmetry()) {
           <p
             class="asymmetry-note"
             data-testid="can-tap-asymmetry-warning"
@@ -82,8 +91,18 @@ function formatTimeMs(value: number | null): string {
               [attr.data-fault-index]="fault.index"
               [attr.data-placement]="fault.placement"
               [attr.data-direction]="fault.direction"
+              [attr.data-network-kind]="fault.networkKind"
             >
               <span class="pill meta-pill">{{ placementLabel(fault.placement) }}</span>
+              @if (networkKindBadge(fault.networkKind); as kindBadge) {
+                <span
+                  class="pill kind-pill"
+                  lang="en"
+                  data-testid="can-fault-network-kind"
+                  [attr.data-network-kind]="fault.networkKind"
+                  >{{ kindBadge }}</span
+                >
+              }
               <span class="pw-mono" lang="en" data-testid="can-fault-network">{{
                 fault.network
               }}</span>
@@ -290,6 +309,26 @@ export class CanFaultBanner {
   protected readonly activeFaultSet = computed<ReadonlySet<CanReplayFault>>(
     () => new Set(this.activeFaults()),
   );
+  protected readonly effectiveTapAsymmetry = computed<boolean>(
+    () =>
+      this.tapAsymmetry() &&
+      this.activeFaults().some(
+        (fault) => fault.networkKind === 'can' || fault.networkKind === null,
+      ),
+  );
+
+  protected networkKindBadge(kind: CanReplayFault['networkKind']): string | null {
+    switch (kind) {
+      case 'can':
+        return 'CAN';
+      case 'lin':
+        return 'LIN';
+      case 'ethernet':
+        return 'ETH';
+      default:
+        return null;
+    }
+  }
 
   protected placementLabel(placement: string): string {
     switch (placement) {

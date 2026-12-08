@@ -3,6 +3,7 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { TestBed } from '@angular/core/testing';
 import { firstValueFrom } from 'rxjs';
 import { authInterceptor } from '../core/auth/auth-interceptor';
+import { CanFaultBanner } from './can-fault-banner';
 import {
   CanReplayLoader,
   activeFaultsAt,
@@ -245,6 +246,38 @@ describe('can-replay', () => {
       const res = parseCanReplayTimeline(pollutedJson);
       expect(res.ok).toBe(true);
       expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+
+      // Accepts both v2 (failed) and v3 (failure) timeline formats for failureAtMs extraction.
+      const resV3 = parseCanReplayTimeline(
+        baseTimeline({
+          vehicle_sil_timeline: 3,
+          steps: [{ index: 1, status: 'failed', failure: { at_ms: 42, code: 'scenario-failed' } }],
+        }),
+      );
+      expect(resV3.ok).toBe(true);
+      if (resV3.ok) {
+        expect(resV3.model.failureAtMs).toBe(42);
+      }
+
+      // A-Note#2: v3 step with failure: null and stray failed key does NOT fall back to failed.
+      const resV3Null = parseCanReplayTimeline(
+        baseTimeline({
+          vehicle_sil_timeline: 3,
+          steps: [
+            {
+              index: 1,
+              status: 'failed',
+              at_ms: 55,
+              failure: null,
+              failed: { at_ms: 12, code: 'stray' },
+            },
+          ],
+        }),
+      );
+      expect(resV3Null.ok).toBe(true);
+      if (resV3Null.ok) {
+        expect(resV3Null.model.failureAtMs).toBe(55);
+      }
     });
 
     it('finds all nearest frames within tolerance when multiple frames share the closest timestamp', () => {
@@ -649,6 +682,119 @@ describe('can-replay', () => {
       expect(
         findNearestFrameMatch(frames, 190, { hasOlder: true, hasNewer: true })?.primaryIndex,
       ).toBe(1);
+    });
+
+    it('preserves networkKind on CanReplayFault and restricts tapAsymmetry to CAN or legacy null faults', () => {
+      const parsed = parseCanReplayTimeline(
+        baseTimeline({
+          vehicle_sil_timeline: 3,
+          recorded_to_ms: 500,
+          faults: [
+            {
+              index: 0,
+              placement: 'ecu_gate',
+              network: 'LIN_BODY',
+              network_kind: 'lin',
+              participant: 'Body',
+              direction: 'both',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'cleared',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
+            {
+              index: 1,
+              placement: 'ecu_gate',
+              network: 'ETH_BACKBONE',
+              network_kind: 'ethernet',
+              participant: 'Gateway',
+              direction: 'rx',
+              requested_start_ms: 200,
+              requested_end_ms: 300,
+              effective_start_ms: 200,
+              effective_end_ms: 300,
+              end_reason: 'cleared',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
+            {
+              index: 2,
+              placement: 'ecu_gate',
+              network: 'J1939_CAN',
+              network_kind: 'can',
+              participant: 'Engine',
+              direction: 'rx',
+              requested_start_ms: 300,
+              requested_end_ms: 400,
+              effective_start_ms: 300,
+              effective_end_ms: 400,
+              end_reason: 'cleared',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
+            {
+              index: 3,
+              placement: 'ecu_gate',
+              network: 'LEGACY_BUS',
+              participant: 'Legacy',
+              direction: 'rx',
+              requested_start_ms: 400,
+              requested_end_ms: 500,
+              effective_start_ms: 400,
+              effective_end_ms: 500,
+              end_reason: 'cleared',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
+          ],
+        }),
+      );
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      expect(parsed.model.faults.map((f) => f.networkKind)).toEqual([
+        'lin',
+        'ethernet',
+        'can',
+        null,
+      ]);
+
+      // LIN-only active fault -> tapAsymmetry MUST be false
+      expect(hasTapAsymmetryFault(activeFaultsAt(parsed.model.faults, 150))).toBe(false);
+      // Ethernet-only active fault -> tapAsymmetry MUST be false
+      expect(hasTapAsymmetryFault(activeFaultsAt(parsed.model.faults, 250))).toBe(false);
+      // CAN active fault -> tapAsymmetry MUST be true
+      expect(hasTapAsymmetryFault(activeFaultsAt(parsed.model.faults, 350))).toBe(true);
+      // Legacy unknown (null) active fault -> tapAsymmetry MUST be true
+      expect(hasTapAsymmetryFault(activeFaultsAt(parsed.model.faults, 450))).toBe(true);
+
+      // CanFaultBanner renders CAN/LIN/ETH badges and suppresses tapAsymmetry warning for LIN/ETH-only faults
+      const fixture = TestBed.createComponent(CanFaultBanner);
+      fixture.componentRef.setInput('faults', parsed.model.faults);
+      fixture.componentRef.setInput('activeFaults', activeFaultsAt(parsed.model.faults, 150));
+      fixture.componentRef.setInput('cursorAtMs', 150);
+      fixture.componentRef.setInput('tapAsymmetry', true);
+      fixture.detectChanges();
+      const el: HTMLElement = fixture.nativeElement;
+      const chipBadges = Array.from(
+        el.querySelectorAll('.fault-chip [data-testid="can-fault-network-kind"]'),
+      ).map((n) => n.textContent?.trim());
+      expect(chipBadges).toEqual(['LIN', 'ETH', 'CAN']);
+      expect(el.querySelector('[data-testid="can-tap-asymmetry-warning"]')).toBeNull();
+      expect(
+        el.querySelector('[data-testid="can-fault-banner"]')?.getAttribute('data-tap-asymmetry'),
+      ).toBe('false');
+
+      // Switching active faults to CAN enables the tapAsymmetry warning
+      fixture.componentRef.setInput('activeFaults', activeFaultsAt(parsed.model.faults, 350));
+      fixture.componentRef.setInput('cursorAtMs', 350);
+      fixture.detectChanges();
+      expect(el.querySelector('[data-testid="can-tap-asymmetry-warning"]')).not.toBeNull();
+      expect(
+        el.querySelector('[data-testid="can-fault-banner"]')?.getAttribute('data-tap-asymmetry'),
+      ).toBe('true');
     });
   });
 });

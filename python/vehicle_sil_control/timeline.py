@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Standard-library-only analyzer for vehicle-sil timeline files (format 2).
+"""Standard-library-only analyzer for vehicle-sil timeline files (format 2 and 3).
 
 Loads ``*.timeline.json`` written by ``vehicle_sil_launch run --timeline`` and provides
 bounded, JSON-serializable progressive drill-down queries (``summary``, ``window``,
@@ -36,8 +36,10 @@ from .can_log import (
     validate_can_log_metadata,
 )
 
-TIMELINE_FORMAT = 2
+TIMELINE_FORMAT = 3
+SUPPORTED_TIMELINE_FORMATS = (2, 3)
 _VALID_FAULT_DIRECTIONS = frozenset({"tx", "rx", "both"})
+_VALID_FAULT_NETWORK_KINDS = frozenset({"can", "lin", "ethernet"})
 _KNOWN_TOP_KEYS = frozenset({
     "vehicle_sil_timeline",
     "vehicle_sil",
@@ -289,6 +291,73 @@ def _fault_diff_key(fault: Mapping[str, Any]) -> tuple[Any, ...]:
         dc["rx_suppressed"],
         fault["matched_controllers"],
     )
+
+
+def _diff_fault_lists(
+    faults_a: Sequence[Mapping[str, Any]],
+    faults_b: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compare two normalized fault lists, skipping ``network_kind`` diffs only when one side is v2 ``None``."""
+    groups_a: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    groups_b: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    for f in faults_a:
+        groups_a.setdefault(_fault_diff_key(f), []).append(f)
+    for f in faults_b:
+        groups_b.setdefault(_fault_diff_key(f), []).append(f)
+
+    only_before: list[dict[str, Any]] = []
+    only_after: list[dict[str, Any]] = []
+    for base_key in set(groups_a) | set(groups_b):
+        ga = groups_a.get(base_key, [])
+        gb = groups_b.get(base_key, [])
+        if not gb:
+            only_before.extend(_copy_fault(f) for f in ga)
+            continue
+        if not ga:
+            only_after.extend(_copy_fault(f) for f in gb)
+            continue
+
+        # Step 1: exact network_kind matches (including None == None).
+        by_kind_a: dict[str | None, list[Mapping[str, Any]]] = {}
+        by_kind_b: dict[str | None, list[Mapping[str, Any]]] = {}
+        for f in ga:
+            by_kind_a.setdefault(f.get("network_kind"), []).append(f)
+        for f in gb:
+            by_kind_b.setdefault(f.get("network_kind"), []).append(f)
+
+        rem_a_none: list[Mapping[str, Any]] = []
+        rem_a_known: list[Mapping[str, Any]] = []
+        rem_b_none: list[Mapping[str, Any]] = []
+        rem_b_known: list[Mapping[str, Any]] = []
+        for kind in sorted(set(by_kind_a) | set(by_kind_b), key=lambda k: (k is not None, k or "")):
+            la = by_kind_a.get(kind, [])
+            lb = by_kind_b.get(kind, [])
+            matched = min(len(la), len(lb))
+            if kind is None:
+                rem_a_none.extend(la[matched:])
+                rem_b_none.extend(lb[matched:])
+            else:
+                rem_a_known.extend(la[matched:])
+                rem_b_known.extend(lb[matched:])
+
+        # Step 2: wildcard None matches against known kinds on the opposite side.
+        wild_a = min(len(rem_a_none), len(rem_b_known))
+        rem_a_none = rem_a_none[wild_a:]
+        rem_b_known = rem_b_known[wild_a:]
+
+        wild_b = min(len(rem_b_none), len(rem_a_known))
+        rem_b_none = rem_b_none[wild_b:]
+        rem_a_known = rem_a_known[wild_b:]
+
+        # Step 3: remaining entries are true mismatches or count differences.
+        only_before.extend(_copy_fault(f) for f in rem_a_none)
+        only_before.extend(_copy_fault(f) for f in rem_a_known)
+        only_after.extend(_copy_fault(f) for f in rem_b_none)
+        only_after.extend(_copy_fault(f) for f in rem_b_known)
+
+    only_before.sort(key=_fault_sort_key)
+    only_after.sort(key=_fault_sort_key)
+    return only_before, only_after
 
 
 def _fault_sort_key(fault: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -569,7 +638,7 @@ def _compute_series_stats(
 
 
 class Timeline:
-    """Parsed vehicle-sil timeline (format 2) supporting progressive drill-down queries."""
+    """Parsed vehicle-sil timeline (format 2 or 3) supporting progressive drill-down queries."""
 
     def __init__(
         self,
@@ -592,6 +661,8 @@ class Timeline:
         present_optional_keys: frozenset[str] | None = None,
     ) -> None:
         """Create a Timeline from pre-validated data; prefer ``Timeline.load`` or ``Timeline.from_dict``."""
+        fmt_val = raw.get("vehicle_sil_timeline", TIMELINE_FORMAT)
+        self._source_format: int = fmt_val if _is_strict_int(fmt_val) else TIMELINE_FORMAT
         self._variables = variables
         self._var_map = var_map
         self._series_map = series_map
@@ -693,10 +764,13 @@ class Timeline:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Timeline:
-        """Validate and construct a ``Timeline`` from a parsed JSON mapping (format 2).
+        """Validate and construct a ``Timeline`` from a parsed JSON mapping (format 2 or 3).
 
-        Unknown keys are ignored for forward compatibility. Raises ``TimelineError`` if
-        ``vehicle_sil_timeline != 2`` or required structural fields are missing or malformed.
+        Unknown keys are ignored for forward compatibility, and format-2 step failures
+        (``steps[].failed`` / ``conditions[].value``) are normalized to format-3
+        (``steps[].failure`` / ``conditions[].actual``) without mutating ``data``. Raises
+        ``TimelineError`` if ``vehicle_sil_timeline`` is not in ``SUPPORTED_TIMELINE_FORMATS``
+        or required structural fields are missing or malformed.
         """
         return cls._from_dict_internal(data, source_path=None)
 
@@ -707,9 +781,9 @@ class Timeline:
         if "vehicle_sil_timeline" not in data:
             raise TimelineError("not a vehicle-sil timeline: missing 'vehicle_sil_timeline' key")
         fmt = data["vehicle_sil_timeline"]
-        if not (_is_strict_int(fmt) and fmt == TIMELINE_FORMAT):
+        if not (_is_strict_int(fmt) and fmt in SUPPORTED_TIMELINE_FORMATS):
             raise TimelineError(
-                f"unsupported vehicle_sil_timeline format {fmt!r}: expected {TIMELINE_FORMAT}"
+                f"unsupported vehicle_sil_timeline format {fmt!r}: expected 2 or 3"
             )
 
         scenario = data.get("scenario")
@@ -830,7 +904,8 @@ class Timeline:
                 )
 
         # Validate steps[].index (strict int when present) and non-finite step times,
-        # and collect tri-state written-point applied statuses from steps[].failed.writes[].
+        # normalize v2 steps[].failed -> v3 steps[].failure,
+        # and collect tri-state written-point applied statuses from failure.writes[].
         steps: list[dict[str, Any]] = []
         written_applied_overrides: dict[str, dict[int, bool | None]] = {}
         for idx, rs in enumerate(data["steps"]):
@@ -843,13 +918,63 @@ class Timeline:
             for tfield in ("start_ms", "at_ms", "end_ms"):
                 if tfield in step_copy and step_copy[tfield] is not None:
                     _to_finite_float(step_copy[tfield], f"steps[{idx}].{tfield}")
-            failed_obj = step_copy.get("failed")
-            if isinstance(failed_obj, Mapping):
-                raw_fw = failed_obj.get("writes")
+            has_failure_key = "failure" in step_copy
+            has_failure = has_failure_key and step_copy["failure"] is not None
+            if has_failure and not isinstance(step_copy["failure"], Mapping):
+                raise TimelineError(f"timeline 'steps[{idx}].failure' must be an object or null")
+            if fmt == 2 and "failed" in step_copy and step_copy["failed"] is not None and not isinstance(step_copy["failed"], Mapping):
+                raise TimelineError(f"timeline 'steps[{idx}].failed' must be an object or null")
+            raw_legacy_failed = step_copy.pop("failed", None) if fmt == 2 else None
+            if has_failure:
+                fail_obj: dict[str, Any] | None = step_copy["failure"]
+            elif fmt == 2 and not has_failure_key and isinstance(raw_legacy_failed, Mapping):
+                fail_obj = raw_legacy_failed
+            else:
+                fail_obj = None
+            if fail_obj is not None:
+                if fail_obj.get("at_ms") is not None:
+                    _to_finite_float(fail_obj["at_ms"], f"steps[{idx}].failure.at_ms")
+                watch_obj = step_copy.get("watch")
+                watch_conds = (
+                    watch_obj.get("conditions")
+                    if isinstance(watch_obj, Mapping) and isinstance(watch_obj.get("conditions"), list)
+                    else []
+                )
+                norm_conds: list[dict[str, Any]] = []
+                raw_conds = fail_obj.get("conditions")
+                if isinstance(raw_conds, list):
+                    for cidx, raw_fc in enumerate(raw_conds):
+                        if not isinstance(raw_fc, Mapping):
+                            continue
+                        fc = dict(raw_fc)
+                        cond_idx = fc.get("condition")
+                        wc = (
+                            watch_conds[cond_idx]
+                            if _is_strict_int(cond_idx) and 0 <= cond_idx < len(watch_conds)
+                            and isinstance(watch_conds[cond_idx], Mapping)
+                            else None
+                        )
+                        if "actual" not in fc:
+                            fc["actual"] = fc.pop("value", None)
+                        else:
+                            fc.pop("value", None)
+                        if not isinstance(fc.get("variable"), str) and wc is not None and isinstance(wc.get("variable"), str):
+                            fc["variable"] = wc["variable"]
+                        if not isinstance(fc.get("expected"), list) and wc is not None and isinstance(wc.get("compare"), list):
+                            fc["expected"] = _clone_json(wc["compare"])
+                        if fc.get("sample_ms") is not None:
+                            _to_finite_float(fc["sample_ms"], f"steps[{idx}].failure.conditions[{cidx}].sample_ms")
+                        norm_conds.append(fc)
+                    fail_obj["conditions"] = norm_conds
+                raw_fw = fail_obj.get("writes")
                 if isinstance(raw_fw, list):
-                    for fw in raw_fw:
+                    for widx, fw in enumerate(raw_fw):
                         if not isinstance(fw, Mapping):
                             continue
+                        if fw.get("at_ms") is not None:
+                            _to_finite_float(fw["at_ms"], f"steps[{idx}].failure.writes[{widx}].at_ms")
+                        if "reason" not in fw:
+                            fw["reason"] = None
                         w_var = fw.get("variable")
                         w_pt = fw.get("point")
                         if isinstance(w_var, str) and _is_strict_int(w_pt) and w_pt >= 0 and "applied" in fw:
@@ -857,6 +982,9 @@ class Timeline:
                             written_applied_overrides.setdefault(w_var, {})[w_pt] = (
                                 app_val if isinstance(app_val, bool) else None
                             )
+                step_copy["failure"] = fail_obj
+            elif has_failure_key or fmt == 2:
+                step_copy["failure"] = None
             steps.append(step_copy)
 
         # Parse variables.
@@ -1137,6 +1265,27 @@ class Timeline:
                 if not isinstance(raw_f[sfield], str):
                     raise TimelineError(f"timeline 'faults[{idx}].{sfield}' must be a string")
 
+            nk_raw = raw_f.get("network_kind")
+            if fmt >= 3:
+                if "network_kind" not in raw_f:
+                    raise TimelineError(f"timeline 'faults[{idx}]' missing required key 'network_kind'")
+                if not isinstance(nk_raw, str) or nk_raw not in _VALID_FAULT_NETWORK_KINDS:
+                    raise TimelineError(
+                        f"timeline 'faults[{idx}].network_kind' must be one of 'can', 'lin', 'ethernet', got {nk_raw!r}"
+                    )
+                network_kind: str | None = nk_raw
+            else:
+                if nk_raw is not None:
+                    if not isinstance(nk_raw, str) or nk_raw not in _VALID_FAULT_NETWORK_KINDS:
+                        raise TimelineError(
+                            f"timeline 'faults[{idx}].network_kind' must be one of 'can', 'lin', 'ethernet', got {nk_raw!r}"
+                        )
+                    network_kind = nk_raw
+                elif raw_f["placement"] == "can_bus_simulator":
+                    network_kind = "can"
+                else:
+                    network_kind = None
+
             direction = raw_f["direction"]
             if not isinstance(direction, str) or direction not in _VALID_FAULT_DIRECTIONS:
                 raise TimelineError(
@@ -1201,6 +1350,7 @@ class Timeline:
                 "index": f_index,
                 "placement": raw_f["placement"],
                 "network": raw_f["network"],
+                "network_kind": network_kind,
                 "participant": raw_f["participant"],
                 "controller": controller,
                 "direction": direction,
@@ -1240,6 +1390,11 @@ class Timeline:
     def faults(self) -> list[dict[str, Any]]:
         """Copy of normalized selective communication fault records (empty list if none)."""
         return [_copy_fault(f) for f in self._faults]
+
+    @property
+    def source_format(self) -> int:
+        """Original ``vehicle_sil_timeline`` format version read from input (2 or 3)."""
+        return self._source_format
 
     @property
     def source_path(self) -> pathlib.Path | None:
@@ -1311,7 +1466,8 @@ class Timeline:
         for step in self._steps:
             if step.get("status") != "failed":
                 continue
-            failed = step.get("failed")
+            raw_fail = step.get("failure") if "failure" in step else step.get("failed")
+            failed = raw_fail if isinstance(raw_fail, Mapping) else None
             if isinstance(failed, Mapping):
                 f_at = _non_negative_finite_float(failed.get("at_ms"))
                 if f_at is not None:
@@ -1323,9 +1479,10 @@ class Timeline:
         return None
 
     def to_dict(self) -> dict[str, Any]:
-        """Reconstruct a JSON-serializable defensive copy of the format-2 timeline dictionary."""
+        """Reconstruct a JSON-serializable normalized format-3 timeline dictionary."""
+        has_unknown_fault_kind = any(f.get("network_kind") is None for f in self._faults)
         out: dict[str, Any] = {
-            "vehicle_sil_timeline": TIMELINE_FORMAT,
+            "vehicle_sil_timeline": 2 if has_unknown_fault_kind else TIMELINE_FORMAT,
         }
         if self._vehicle_sil is not None or "vehicle_sil" in self._present_optional_keys:
             out["vehicle_sil"] = self._vehicle_sil
@@ -1423,6 +1580,8 @@ class Timeline:
                     "drop_counts": dict(f["drop_counts"]),
                     "matched_controllers": f["matched_controllers"],
                 }
+                if f.get("network_kind") is not None:
+                    fdict["network_kind"] = f["network_kind"]
                 if f["controller"] is not None:
                     fdict["controller"] = f["controller"]
                 faults_out.append(fdict)
@@ -1465,7 +1624,8 @@ class Timeline:
         for step in self._steps:
             if step.get("status") != "failed":
                 continue
-            failed = step.get("failed") if isinstance(step.get("failed"), Mapping) else {}
+            raw_fail = step.get("failure") if "failure" in step else step.get("failed")
+            failed = raw_fail if isinstance(raw_fail, Mapping) else {}
             watch = step.get("watch") if isinstance(step.get("watch"), Mapping) else None
             watch_conditions = (
                 watch.get("conditions")
@@ -1485,12 +1645,20 @@ class Timeline:
                     and isinstance(watch_conditions[cond_idx], Mapping)
                     else None
                 )
-                var_name = wc.get("variable") if wc is not None and isinstance(wc.get("variable"), str) else None
+                var_name = (
+                    fc.get("variable")
+                    if isinstance(fc.get("variable"), str) and fc.get("variable")
+                    else (wc.get("variable") if wc is not None and isinstance(wc.get("variable"), str) else None)
+                )
                 var_info = self._var_map.get(var_name) if var_name is not None else None
 
                 expected_list: list[dict[str, Any]] = []
                 expected_parts: list[str] = []
-                raw_compares = wc.get("compare") if wc is not None and isinstance(wc.get("compare"), list) else []
+                raw_compares = (
+                    fc.get("expected")
+                    if isinstance(fc.get("expected"), list)
+                    else (wc.get("compare") if wc is not None and isinstance(wc.get("compare"), list) else [])
+                )
                 for cmp_item in raw_compares:
                     if not isinstance(cmp_item, Mapping):
                         continue
@@ -1506,7 +1674,7 @@ class Timeline:
                     expected_list.append(entry)
                     expected_parts.append(_format_compare_clause(cmp_item, var_info))
 
-                actual = fc.get("value")
+                actual = fc["actual"] if "actual" in fc else fc.get("value")
                 compared_list: list[dict[str, Any]] = []
                 if isinstance(fc.get("compared"), list):
                     for rhs in fc["compared"]:
@@ -1549,6 +1717,7 @@ class Timeline:
                     "value_text": w_info.enum_text(w_val) if w_info is not None else None,
                     "point": fw.get("point") if _is_strict_int(fw.get("point")) else None,
                     "applied": fw.get("applied") if isinstance(fw.get("applied"), bool) else None,
+                    "reason": fw.get("reason") if isinstance(fw.get("reason"), str) else None,
                     "is_cause": cause_idx == widx,
                 })
 
@@ -2936,6 +3105,7 @@ class Timeline:
         rtol: float = 0.0,
         variables: Union[str, Sequence[str], None] = None,
         participants: Union[str, Sequence[str], None] = None,
+        exclude_wall_clock: bool = True,
         max_variables: int = 50,
         max_events: int = 20,
         max_can: int = 20,
@@ -3031,6 +3201,9 @@ class Timeline:
         # Variable comparison over [0, common_end_ms], per (variable, source).
         vars_a = self._select_variables(variables=variables, participants=participants)
         vars_b = other._select_variables(variables=variables, participants=participants)
+        if exclude_wall_clock:
+            vars_a = [v for v in vars_a if not is_wall_clock_variable(v.name)]
+            vars_b = [v for v in vars_b if not is_wall_clock_variable(v.name)]
         names_a = [v.name for v in vars_a]
         names_b = [v.name for v in vars_b]
         set_a = set(names_a)
@@ -3324,28 +3497,7 @@ class Timeline:
         faults_b_list = [
             f for f in other._faults if part_filter is None or f["participant"] in part_filter
         ]
-        faults_ca: Counter[tuple[Any, ...]] = Counter()
-        faults_cb: Counter[tuple[Any, ...]] = Counter()
-        faults_a_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-        faults_b_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-        for f in faults_a_list:
-            fk = _fault_diff_key(f)
-            faults_ca[fk] += 1
-            faults_a_by_key.setdefault(fk, []).append(f)
-        for f in faults_b_list:
-            fk = _fault_diff_key(f)
-            faults_cb[fk] += 1
-            faults_b_by_key.setdefault(fk, []).append(f)
-        faults_only_before: list[dict[str, Any]] = []
-        faults_only_after: list[dict[str, Any]] = []
-        for fk, count in (faults_ca - faults_cb).items():
-            for f in faults_a_by_key[fk][:count]:
-                faults_only_before.append(_copy_fault(f))
-        for fk, count in (faults_cb - faults_ca).items():
-            for f in faults_b_by_key[fk][:count]:
-                faults_only_after.append(_copy_fault(f))
-        faults_only_before.sort(key=_fault_sort_key)
-        faults_only_after.sort(key=_fault_sort_key)
+        faults_only_before, faults_only_after = _diff_fault_lists(faults_a_list, faults_b_list)
         faults_diff_total = len(faults_only_before) + len(faults_only_after)
 
         end_close, _, _ = _values_close(end_a, end_b, atol=atol, rtol=rtol)
@@ -3424,6 +3576,7 @@ def diff_timelines(
     rtol: float = 0.0,
     variables: Union[str, Sequence[str], None] = None,
     participants: Union[str, Sequence[str], None] = None,
+    exclude_wall_clock: bool = True,
     max_variables: int = 50,
     max_events: int = 20,
     max_can: int = 20,
@@ -3439,6 +3592,7 @@ def diff_timelines(
             rtol=rtol,
             variables=variables,
             participants=participants,
+            exclude_wall_clock=exclude_wall_clock,
             max_variables=max_variables,
             max_events=max_events,
             max_can=max_can,

@@ -1,5 +1,5 @@
 {
-  "vehicle_sil_timeline": 2,
+  "vehicle_sil_timeline": 3,
   "vehicle_sil": "0.1.0",
   "file": "simulation.yaml",
   "variant": null,
@@ -68,7 +68,7 @@
       "message": null,
       "lines": [0, 1],
       "watch": null,
-      "failed": null
+      "failure": null
     },
     {
       "index": 2,
@@ -83,7 +83,7 @@
       "message": "the write for 40 ms was not applied by participant 'Body': the ECU rejected it (mode: auto is not allowed now); none of the 2 writes of that command was applied",
       "lines": [2, 3],
       "watch": null,
-      "failed": {
+      "failure": {
         "at_ms": 40,
         "code": "scenario-write",
         "conditions": [],
@@ -93,14 +93,16 @@
             "at_ms": 40,
             "value": 2,
             "point": 1,
-            "applied": false
+            "applied": false,
+            "reason": null
           },
           {
             "variable": "Body.lamp",
             "at_ms": 40,
             "value": true,
             "point": 1,
-            "applied": false
+            "applied": false,
+            "reason": null
           }
         ],
         "write": 0
@@ -119,7 +121,7 @@
       "message": null,
       "lines": [4, 5],
       "watch": null,
-      "failed": null
+      "failure": null
     }
   ],
   "series": [

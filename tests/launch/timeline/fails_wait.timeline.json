@@ -1,6 +1,6 @@
 {
-  "vehicle_sil_timeline": 2,
-  "vehicle_sil": "0.9.0-rc.1",
+  "vehicle_sil_timeline": 3,
+  "vehicle_sil": "0.10.0-rc.2",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],
@@ -69,7 +69,7 @@
       "message": null,
       "lines": [0, 1],
       "watch": null,
-      "failed": null
+      "failure": null
     },
     {
       "index": 2,
@@ -110,13 +110,21 @@
           }
         ]
       },
-      "failed": {
+      "failure": {
         "at_ms": 100,
         "code": "scenario-timeout",
         "conditions": [
           {
             "condition": 0,
-            "value": 50,
+            "variable": "Body.body.speed",
+            "expected": [
+              {
+                "op": "ge",
+                "value": 1000,
+                "tolerance": null
+              }
+            ],
+            "actual": 50,
             "sample_ms": 100
           }
         ],
@@ -137,7 +145,7 @@
       "message": null,
       "lines": [],
       "watch": null,
-      "failed": null
+      "failure": null
     }
   ],
   "series": [

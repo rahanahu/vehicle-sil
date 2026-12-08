@@ -1,6 +1,6 @@
 {
-  "vehicle_sil_timeline": 2,
-  "vehicle_sil": "0.9.0-rc.1",
+  "vehicle_sil_timeline": 3,
+  "vehicle_sil": "0.10.0-rc.2",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],
@@ -56,7 +56,7 @@
       "message": null,
       "lines": [0],
       "watch": null,
-      "failed": null
+      "failure": null
     },
     {
       "index": 2,
@@ -97,13 +97,21 @@
           }
         ]
       },
-      "failed": {
+      "failure": {
         "at_ms": 140,
         "code": "scenario-failed",
         "conditions": [
           {
             "condition": 0,
-            "value": 210,
+            "variable": "Body.body.speed",
+            "expected": [
+              {
+                "op": "le",
+                "value": 200,
+                "tolerance": null
+              }
+            ],
+            "actual": 210,
             "sample_ms": 140
           }
         ],
@@ -140,7 +148,7 @@
           }
         ]
       },
-      "failed": null
+      "failure": null
     }
   ],
   "series": [

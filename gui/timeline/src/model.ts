@@ -10,7 +10,15 @@ import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { sameStartGroups } from './layout.ts';
 import { gapOf, participantOf, readFaults, readSeries } from './reader.ts';
-import { KNOWN, compareTarget, isNum, isObject, knows, nonEmptyString } from './types.ts';
+import {
+  KNOWN,
+  compareTarget,
+  isNum,
+  isObject,
+  knows,
+  nonEmptyString,
+  stepFailureOf,
+} from './types.ts';
 import type {
   CanFrameModel,
   EcuEventModel,
@@ -18,8 +26,10 @@ import type {
   FailureModel,
   FailureWriteModel,
   IndexedLine,
+  RawFailedCondition,
   RawTimeline,
   RawVariable,
+  ScalarValue,
   TimelineModel,
   TimelineView,
   VariableModel,
@@ -73,37 +83,45 @@ export function failureOf(
       writes: [],
     };
   }
-  const f = isObject(step.failed) ? step.failed : null;
+  const f = stepFailureOf(step);
   const conditions: FailureConditionModel[] = (f && Array.isArray(f.conditions) ? f.conditions : [])
-    .filter(isObject)
+    .filter((c): c is RawFailedCondition => isObject(c))
     .map((c) => {
       const wc =
-        isObject(step.watch) && Array.isArray(step.watch.conditions)
+        isObject(step.watch) &&
+        Array.isArray(step.watch.conditions) &&
+        typeof c.condition === 'number'
           ? step.watch.conditions[c.condition]
           : null;
-      const variable = isObject(wc) ? wc.variable : null;
+      const variable = nonEmptyString(c.variable) ?? (isObject(wc) ? wc.variable : null);
       const info = variable !== null ? byName.get(variable) : undefined;
+      const compareArr = Array.isArray(c.expected)
+        ? c.expected
+        : isObject(wc) && Array.isArray(wc.compare)
+          ? wc.compare
+          : null;
+      const actualVal = ('actual' in c ? c.actual : c.value) as ScalarValue;
       const compared = (Array.isArray(c.compared) ? c.compared : [])
         .filter((rhs) => isObject(rhs))
         .map((rhs) => {
-          const rhsName = nonEmptyString(rhs.variable);
+          const rhsName = nonEmptyString(rhs['variable']);
           const rhsInfo = rhsName ? byName.get(rhsName) : null;
-          const rhsVal = rhs.value === undefined ? null : rhs.value;
+          const rhsVal = (rhs['value'] === undefined ? null : rhs['value']) as ScalarValue;
           return {
             variable: rhsName,
             value: rhsVal,
             valueText: rhsVal === null ? null : fmtValue(rhsVal, rhsInfo && rhsInfo.info, true),
-            sampleMs: isNum(rhs.sample_ms) ? rhs.sample_ms : null,
+            sampleMs: isNum(rhs['sample_ms']) ? rhs['sample_ms'] : null,
           };
         });
       const entry: FailureConditionModel = {
         variable,
-        compare: isObject(wc) ? compareText(wc.compare, info && info.info, tr) : null,
-        value: c.value,
+        compare: compareArr ? compareText(compareArr, info && info.info, tr) : null,
+        value: actualVal,
         valueText:
-          c.value === null || c.value === undefined
+          actualVal === null || actualVal === undefined
             ? null
-            : fmtValue(c.value, info && info.info, true),
+            : fmtValue(actualVal, info && info.info, true),
         sampleMs: isNum(c.sample_ms) ? c.sample_ms : null,
         mode: isObject(step.watch) ? step.watch.mode : null,
       };

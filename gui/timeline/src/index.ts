@@ -1,6 +1,7 @@
 // Entry point of <vehicle-sil-timeline> (IIFE script vehicle-sil-timeline.js and ESM @vehicle-sil/gui-client/timeline).
 // Importing or loading this module publishes globalThis.VehicleSilTimeline, defines the <vehicle-sil-timeline>
 // custom element when a DOM is present, and exports headless timeline analysis APIs for ESM consumers.
+import { WALL_CLOCK_VARIABLES, diffTimelines, isWallClockVariable } from './diff.ts';
 import { createTimelineElementClass } from './element.ts';
 import type { TimelineElementConstructor } from './element.ts';
 import {
@@ -60,9 +61,12 @@ export type {
   ReadTimelineResult,
   TimelineBandSlice,
   TimelineCallStackFrame,
+  TimelineCanDiffEntry,
   TimelineCanFrame,
   TimelineComparedMark,
   TimelineConditionMark,
+  TimelineDiffOptions,
+  TimelineDiffResult,
   TimelineDiscreteBandSlice,
   TimelineDocument,
   TimelineDocumentCanFrame,
@@ -86,6 +90,7 @@ export type {
   TimelineEcuEventGroup,
   TimelineEcuEventSeverity,
   TimelineEnumItem,
+  TimelineEventDiffEntry,
   TimelineFailure,
   TimelineFailureCompared,
   TimelineFailureCondition,
@@ -94,6 +99,7 @@ export type {
   TimelineIndexedLine,
   TimelineLine,
   TimelineModel,
+  TimelineNetworkKind,
   TimelineNumericBandSlice,
   TimelineParam,
   TimelineResolvedComparison,
@@ -102,8 +108,10 @@ export type {
   TimelineSeries,
   TimelineSeriesGap,
   TimelineStep,
+  TimelineStepDiff,
   TimelineValueAtResult,
   TimelineVariable,
+  TimelineVariableDiff,
   TimelineVariableMark,
   TimelineView,
   TimelineWatchBand,
@@ -185,6 +193,9 @@ const api: Record<string, unknown> & { Element?: TimelineElementConstructor } = 
   formatCanIdHex,
   formatCanDataHex,
   filterCanFrames,
+  WALL_CLOCK_VARIABLES,
+  isWallClockVariable,
+  diffTimelines,
 };
 
 const globalScope = globalThis as Record<string, unknown>;
@@ -212,5 +223,8 @@ export {
   decodeJ1939Id,
   filterCanFrames,
   filterEcuEvents,
+  WALL_CLOCK_VARIABLES,
+  isWallClockVariable,
+  diffTimelines,
   MESSAGES as TIMELINE_MESSAGES,
 };

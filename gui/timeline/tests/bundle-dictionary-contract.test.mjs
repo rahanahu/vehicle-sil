@@ -152,7 +152,9 @@ test('every key the page names is in the dictionary, and every key of the dictio
     named.add(match[1]);
   for (const match of PAGE.matchAll(/data-(?:text|label)="([^"]+)"/g)) named.add(match[1]);
   const keys = new Set(Object.keys(M.en));
-  const missing = [...named].filter((k) => !keys.has(k) && k.split('.')[0] !== 'node');
+  const missing = [...named].filter(
+    (k) => !keys.has(k) && k.split('.')[0] !== 'node' && k.split('.')[0] !== 'peer',
+  );
   assert.deepEqual(
     missing,
     [],

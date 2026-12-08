@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "vehicle-sil timeline (vehicle_sil_launch run --timeline), format 2",
+  "title": "vehicle-sil timeline (vehicle_sil_launch run --timeline), format 3",
   "description": "What a scenario run or manual recorded run did over the virtual time of one run: its steps (empty for manual runs), the values it wrote and the values it saw. Written by vehicle_sil_launch, read by tools that draw or compare a run. Every time is in milliseconds of virtual time and may have a fraction. A variable is named \"<participant>.<name>\" everywhere. A reader ignores keys it does not know, and does not draw (but names) a series, a watch or a step whose source, encoding, mode, op, kind or status it does not know: this schema therefore lists the values written today in the descriptions and does not close them, and allows more keys everywhere. Every key this schema lists is in every file (all are required, except conditional keys such as variables[].recorded, opt-in events/can_frames, and provenance/expect_skipped fields); a key that does not apply has the value null. The manual is docs/simulation-run.md of vehicle-sil.",
   "type": "object",
   "required": [
@@ -21,8 +21,8 @@
   ],
   "properties": {
     "vehicle_sil_timeline": {
-      "const": 2,
-      "description": "The format version. Always 2."
+      "const": 3,
+      "description": "The format version. Always 3."
     },
     "vehicle_sil": {
       "type": "string",
@@ -320,7 +320,7 @@
     },
     "steps": {
       "type": "array",
-      "description": "The steps, in the order of the file: the keys of `run --json`'s scenario.steps[], and lines, watch and failed.",
+      "description": "The steps, in the order of the file: the keys of `run --json`'s scenario.steps[], and lines, watch and failure.",
       "items": {
         "type": "object",
         "required": [
@@ -336,7 +336,7 @@
           "message",
           "lines",
           "watch",
-          "failed"
+          "failure"
         ],
         "properties": {
           "index": {
@@ -679,12 +679,12 @@
               }
             }
           },
-          "failed": {
+          "failure": {
             "type": [
               "object",
               "null"
             ],
-            "description": "A failed step: what failed, as numbers (message says the same for people); null for any other step.",
+            "description": "A failed step: what failed, aligned with run --json's steps[].failure (plus step index helpers condition, point, write); null for any other step.",
             "required": [
               "at_ms",
               "code",
@@ -711,7 +711,9 @@
                   "type": "object",
                   "required": [
                     "condition",
-                    "value",
+                    "variable",
+                    "expected",
+                    "actual",
                     "sample_ms"
                   ],
                   "properties": {
@@ -720,7 +722,48 @@
                       "minimum": 0,
                       "description": "Index in watch.conditions, from 0."
                     },
-                    "value": {
+                    "variable": {
+                      "type": "string",
+                      "description": "The variable that was read."
+                    },
+                    "expected": {
+                      "type": "array",
+                      "description": "The expected comparisons for this condition (same shape as watch.conditions[].compare).",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "op",
+                          "value",
+                          "tolerance"
+                        ],
+                        "properties": {
+                          "op": {
+                            "type": "string",
+                            "description": "\"eq\", \"ne\", \"ge\", \"le\", \"gt\", \"lt\" or \"near\"."
+                          },
+                          "value": {
+                            "type": [
+                              "boolean",
+                              "number",
+                              "null"
+                            ],
+                            "description": "Expected constant value; null when variable names a right-hand variable."
+                          },
+                          "variable": {
+                            "type": "string",
+                            "description": "Right-hand variable (<participant>.<name>) when comparing two variables; omitted for constant comparisons."
+                          },
+                          "tolerance": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "description": "near: tolerance around value or variable; null for other ops."
+                          }
+                        }
+                      }
+                    },
+                    "actual": {
                       "type": [
                         "boolean",
                         "number",
@@ -733,7 +776,7 @@
                         "number",
                         "null"
                       ],
-                      "description": "The time of the sample with that value; null with value."
+                      "description": "The time of the sample with that value; null with actual."
                     },
                     "compared": {
                       "type": "array",
@@ -781,7 +824,8 @@
                     "at_ms",
                     "value",
                     "point",
-                    "applied"
+                    "applied",
+                    "reason"
                   ],
                   "properties": {
                     "variable": {
@@ -814,6 +858,13 @@
                         "null"
                       ],
                       "description": "Whether the ECU applied this write. true: applied (the value is in the ECU, although the step failed). false: not applied (refused, rejected, behind the write that was rejected, or not sent). null: not known (no result came, or the ECU's result does not say which writes of its command took effect). A write with false or null that has a point is at or after not_applied_from of its series."
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Why this write failed or was refused; null when applied, skipped after an earlier refusal, or no reason is known."
                     }
                   }
                 }
@@ -1105,6 +1156,7 @@
           "index",
           "placement",
           "network",
+          "network_kind",
           "participant",
           "direction",
           "requested_start_ms",
@@ -1127,6 +1179,15 @@
           "network": {
             "type": "string",
             "description": "The simulation network name (CAN, LIN, or Ethernet) targeted by the fault rule or ECU gate."
+          },
+          "network_kind": {
+            "type": "string",
+            "enum": [
+              "can",
+              "lin",
+              "ethernet"
+            ],
+            "description": "The network kind of this fault's bus: \"can\", \"lin\" or \"ethernet\"."
           },
           "participant": {
             "type": "string",

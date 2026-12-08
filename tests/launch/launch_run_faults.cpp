@@ -613,6 +613,7 @@ void scenario_acceptance(const Options& o)
         require(i64_val(t, find_key(t, f0, "index")) == 0, "fault index == 0");
         require(str_val(t, find_key(t, f0, "placement")) == "can_bus_simulator", "placement == can_bus_simulator");
         require(str_val(t, find_key(t, f0, "network")) == "J1939_CAN", "network == J1939_CAN");
+        require(str_val(t, find_key(t, f0, "network_kind")) == "can", "network_kind == can");
         require(str_val(t, find_key(t, f0, "participant")) == "Engine", "participant == Engine");
         require(find_key(t, f0, "controller") == ryml::NONE, "controller omitted when unset");
         require(str_val(t, find_key(t, f0, "direction")) == "tx", "direction == tx");

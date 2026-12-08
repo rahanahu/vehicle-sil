@@ -734,7 +734,7 @@ A run with a scenario (`--scenario`) accepts the time commands from both. They d
     "events": 4,
     "describe": 1,
     "test": 2,
-    "timeline": 2,
+    "timeline": 3,
     "connections": 1,
     "control_metrics": 1
   },

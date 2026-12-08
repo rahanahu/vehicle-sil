@@ -1,7 +1,7 @@
 import { compareText, fmtNum } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
-import { KNOWN, compareTarget, isNum, isObject, knows } from './types.ts';
+import { KNOWN, compareTarget, isNum, isObject, knows, stepFailureOf } from './types.ts';
 import type {
   BandSlice,
   DiscreteBandSlice,
@@ -353,9 +353,12 @@ export function watchBands(
     return { bands: [], notes: [] };
   const bands: WatchBand[] = [];
   const notes: string[] = [];
+  const stepFail = stepFailureOf(step);
   const failedConditions =
-    isObject(step.failed) && Array.isArray(step.failed.conditions)
-      ? step.failed.conditions.map((c) => c && c.condition)
+    stepFail && Array.isArray(stepFail.conditions)
+      ? stepFail.conditions
+          .map((c) => c && c.condition)
+          .filter((n): n is number => typeof n === 'number')
       : [];
   const targetVar = byName ? byName.get(variable) : null;
   w.conditions.forEach((c, index) => {
@@ -377,11 +380,10 @@ export function watchBands(
     if (w.mode === 'once') {
       limit = isNum(w.to_ms) ? w.to_ms : null;
       if (step.status === 'passed' && isNum(step.at_ms)) to = step.at_ms;
-      else if (step.status === 'failed' && isObject(step.failed) && isNum(step.failed.at_ms))
-        to = step.failed.at_ms;
+      else if (step.status === 'failed' && stepFail && isNum(stepFail.at_ms)) to = stepFail.at_ms;
     } else if (w.mode === 'during' || w.mode === 'always') {
-      if (step.status === 'failed' && isObject(step.failed) && isNum(step.failed.at_ms))
-        to = Math.min(to, step.failed.at_ms);
+      if (step.status === 'failed' && stepFail && isNum(stepFail.at_ms))
+        to = Math.min(to, stepFail.at_ms);
       if (isNum(recordedTo)) to = Math.min(to, recordedTo);
     }
     const bandTo = Math.max(to, from);

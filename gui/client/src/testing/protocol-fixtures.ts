@@ -842,7 +842,7 @@ function makeErrorBody(code: string, message: string, detail: unknown = null): J
 
 function makeTimelineResponse(): JsonObject {
   return {
-    vehicle_sil_timeline: 2,
+    vehicle_sil_timeline: 3,
     vehicle_sil: '<version>',
     file: 'simulation.yaml',
     variant: null,
@@ -898,7 +898,7 @@ function makeTimelineResponse(): JsonObject {
         message: null,
         lines: [0],
         watch: null,
-        failed: null,
+        failure: null,
       },
       {
         index: 2,
@@ -923,10 +923,18 @@ function makeTimelineResponse(): JsonObject {
             },
           ],
         },
-        failed: {
+        failure: {
           at_ms: 100,
           code: 'scenario-failed',
-          conditions: [{ condition: 0, value: 550, sample_ms: 100 }],
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Engine.engine.speed',
+              expected: [{ op: 'ge', value: 5000, tolerance: null }],
+              actual: 550,
+              sample_ms: 100,
+            },
+          ],
           writes: [],
           write: null,
         },
@@ -954,7 +962,7 @@ function makeTimelineResponse(): JsonObject {
             },
           ],
         },
-        failed: null,
+        failure: null,
       },
     ],
     series: [
