@@ -86,12 +86,16 @@ Launch a fresh worker with **zero inherited implementation history**:
 - **Registered `challenger` subagent:** When `invoke_subagent` exposes `challenger`,
   invoke a fresh instance with the filled brief.
 - **Swarm (`swarm{action:"add"}`) or role-prompt hosts:** Because Swarm workers do
-  not take a subagent `TypeName`, spawn a fresh worker (`name: "challenger-..."`,
-  never `fork` from the implementer) and include the complete instructions from
-  `.github/agents/challenger.agent.md` followed by the task brief. Use
-  `workspace: "inherit"` when probing read-only against an existing worktree/build
-  from `/tmp`, or `workspace: "share"` when the Challenger needs its own worktree
-  for isolated C++ mutant/ASan/TSan builds.
+  not take a subagent `TypeName`, spawn a fresh worker (concise `<= 24`-char name
+  such as `chal-<slice>` or `chal-<slice>-r2`, never `fork` from the implementer)
+  and start the brief with
+  `First read .github/agents/challenger.agent.md from the repository root and follow it.`
+  followed by the task brief—do not paste `challenger.agent.md` inline into
+  `swarm{action:"add"}` (Swarm briefs are posted publicly to the shared board and
+  re-read by every member; inline pasting is only for role-prompt hosts without
+  repository file access). Use `workspace: "inherit"` when probing read-only
+  against an existing worktree/build from `/tmp`, or `workspace: "share"` when the
+  Challenger needs its own worktree for isolated C++ mutant/ASan/TSan builds.
 
 Follow the project's model policy (such as `.agents/rules/swarm.md` in Swarm)
 according to task risk and complexity. If independent delegation is unavailable,
@@ -128,16 +132,22 @@ empirical probing of the high-risk claims.
    with the Challenger's minimal reproducer, and fold durable reproducers into the
    test suite where appropriate.
 2. **Fix recheck:** Re-verify against the fixed commit snapshot. Supply the
-   original failure reproducer/evidence and expected outcome, state any remaining
-   observable promise in doubt, and leave the choice of additional adversarial
-   probes open to the Challenger. Changes to touched code, callers, contracts, or
-   gates invalidate prior evidence on those paths; unrelated doc/comment edits do
-   not require re-running unaffected probes.
-3. **Lifecycle cleanup:** You may message the same Challenger worker for an
-   immediate fix-and-recheck cycle on the same unit, or spawn a fresh Challenger
-   when moving to a new unit or after substantial redesign. Terminate temporary
-   Challenger workers (`swarm{action:"kill"}` in Swarm) once the unit and any
-   rechecks achieve `APPROVE`.
+   original requirements, the prior failure reproducer/evidence and expected
+   outcome, and any remaining observable promise in doubt, leaving additional
+   adversarial probes open to the Challenger. Changes to touched code, callers,
+   contracts, or gates invalidate prior evidence on those paths; unrelated
+   doc/comment edits do not require re-running unaffected probes. When dispatching
+   a fresh fix-recheck Challenger, require verifying both `Known regression` and
+   original consumer contracts on `base_sha..new_sha` paths touched or transitively
+   affected by `old_sha..new_sha`, excluding only already-passed Round-1 probes on
+   completely untouched orthogonal surfaces.
+3. **Lifecycle cleanup & ping-pong cap:** Reuse the same waiting Challenger for a
+   fast fix-and-recheck cycle on the same unit only while its KV cache is warm and
+   context is moderate; otherwise terminate it and spawn a fresh fix-recheck
+   Challenger once the fix lands (in `/swarm`, follow the telemetry thresholds,
+   2-round ping-pong escalation rule, and `plan.json` rotation hygiene in
+   `.agents/rules/swarm.md`). Always terminate temporary Challenger workers
+   (`swarm{action:"kill"}` in Swarm) immediately once the unit achieves `APPROVE`.
 4. **Handoff record:** Record the verified commit, Challenger surfaces/claims,
    verdict, resolved findings or contract decisions, and remaining exclusions in
    the task handoff. This workflow grants no new merge, publishing, or external
