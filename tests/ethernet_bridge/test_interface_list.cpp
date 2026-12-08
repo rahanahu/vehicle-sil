@@ -219,6 +219,76 @@ TEST_CASE(list_json_of_the_os_interfaces_does_not_offer_what_is_not_ethernet)
     CHECK(contains(os_interfaces_json(Backend::Tap, {}), "\"backend\": \"tap\",\n  \"source\": null,\n  \"targets\": [],\n"));
 }
 
+TEST_CASE(list_json_of_tap_offers_only_tap_devices)
+{
+    const std::vector<InterfaceInfo> interfaces = {
+        {"lo", false, 772, true, std::nullopt, false},
+        {"enp3s0", true, 1, true, true, false},
+        {"vsil0", true, 1, true, false, true},
+    };
+    const std::string json = os_interfaces_json(Backend::Tap, interfaces, {}, false);
+    CHECK(contains(json, "  \"backend\": \"tap\",\n"));
+    CHECK(contains(json, "      \"value\": \"lo\",\n"
+                         "      \"label\": \"lo\",\n"
+                         "      \"detail\": \"not Ethernet (link type 772), up\",\n"
+                         "      \"usable\": false,\n"
+                         "      \"reason\": \"not Ethernet (link type 772)\",\n"));
+    CHECK(contains(json, "      \"value\": \"enp3s0\",\n"
+                         "      \"label\": \"enp3s0\",\n"
+                         "      \"detail\": \"Ethernet, up, connected\",\n"
+                         "      \"usable\": false,\n"
+                         "      \"reason\": \"not a TAP device\",\n"));
+    CHECK(contains(json, "      \"value\": \"vsil0\",\n"
+                         "      \"label\": \"vsil0\",\n"
+                         "      \"detail\": \"Ethernet, up, disconnected\",\n"
+                         "      \"usable\": true,\n"
+                         "      \"reason\": null,\n"));
+}
+
+TEST_CASE(list_json_of_packet_marks_ethernet_unusable_without_cap_net_raw)
+{
+    const std::vector<InterfaceInfo> interfaces = {
+        {"lo", false, 772, true, std::nullopt, false},
+        {"enp3s0", true, 1, true, true, false},
+        {"vsil0", true, 1, true, false, true},
+    };
+    const std::string unprivileged = os_interfaces_json(Backend::Packet, interfaces, {}, false);
+    CHECK(contains(unprivileged, "      \"value\": \"lo\",\n"
+                                 "      \"label\": \"lo\",\n"
+                                 "      \"detail\": \"not Ethernet (link type 772), up\",\n"
+                                 "      \"usable\": false,\n"
+                                 "      \"reason\": \"not Ethernet (link type 772)\",\n"));
+    CHECK(contains(unprivileged,
+                   "      \"value\": \"enp3s0\",\n"
+                   "      \"label\": \"enp3s0\",\n"
+                   "      \"detail\": \"Ethernet, up, connected\",\n"
+                   "      \"usable\": false,\n"
+                   "      \"reason\": \"needs CAP_NET_RAW (run sudo setcap cap_net_raw+ep on vehicle_sil_ethernet_bridge, or run as root)\",\n"));
+    CHECK(contains(unprivileged,
+                   "      \"value\": \"vsil0\",\n"
+                   "      \"label\": \"vsil0\",\n"
+                   "      \"detail\": \"Ethernet, up, disconnected\",\n"
+                   "      \"usable\": false,\n"
+                   "      \"reason\": \"needs CAP_NET_RAW (run sudo setcap cap_net_raw+ep on vehicle_sil_ethernet_bridge, or run as root)\",\n"));
+
+    const std::string permitted = os_interfaces_json(Backend::Packet, interfaces, {}, true);
+    CHECK(contains(permitted, "      \"value\": \"lo\",\n"
+                              "      \"label\": \"lo\",\n"
+                              "      \"detail\": \"not Ethernet (link type 772), up\",\n"
+                              "      \"usable\": false,\n"
+                              "      \"reason\": \"not Ethernet (link type 772)\",\n"));
+    CHECK(contains(permitted, "      \"value\": \"enp3s0\",\n"
+                              "      \"label\": \"enp3s0\",\n"
+                              "      \"detail\": \"Ethernet, up, connected\",\n"
+                              "      \"usable\": true,\n"
+                              "      \"reason\": null,\n"));
+    CHECK(contains(permitted, "      \"value\": \"vsil0\",\n"
+                              "      \"label\": \"vsil0\",\n"
+                              "      \"detail\": \"Ethernet, up, disconnected\",\n"
+                              "      \"usable\": true,\n"
+                              "      \"reason\": null,\n"));
+}
+
 TEST_CASE(list_json_of_an_error_has_its_code_and_the_message)
 {
     const LinkError missing(LinkErrorKind::LibraryMissing, "Npcap is not installed: cannot load wpcap.dll. Install it.");

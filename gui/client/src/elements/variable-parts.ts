@@ -1139,6 +1139,11 @@ export class VsilSwitchElement extends WritingVariablePart {
 
     let sending = false;
 
+    const canToggle = (v: VariableView): boolean =>
+      v.can_write &&
+      (typeof v.value === 'boolean' ||
+        (v.value === null && (v.info === null || v.info.type === 'bool')));
+
     const syncButton = (v: VariableView): void => {
       const isBool = typeof v.value === 'boolean';
       setData(this, 'on', isBool ? String(v.value) : null);
@@ -1151,15 +1156,15 @@ export class VsilSwitchElement extends WritingVariablePart {
       button.setAttribute('aria-checked', String(v.value === true));
       button.setAttribute(
         'aria-disabled',
-        String(!v.can_write || !isBool || v.writing || sending || trackLifecycle.hasQueued()),
+        String(!canToggle(v) || v.writing || sending || trackLifecycle.hasQueued()),
       );
     };
 
     button.addEventListener('click', () => {
       if (button.getAttribute('aria-disabled') === 'true' || !alive()) return;
       const current = variable.get();
-      if (!current.can_write || typeof current.value !== 'boolean') return;
-      const nextValue = !current.value;
+      if (!canToggle(current)) return;
+      const nextValue = !(current.value === true);
       sending = true;
       syncButton(current);
       const token = trackLifecycle.enqueueStarted();

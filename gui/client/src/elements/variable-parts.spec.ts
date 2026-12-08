@@ -1386,8 +1386,8 @@ describe('<vsil-switch>', () => {
     expect(button.textContent).toBe('-');
     expect(part.dataset['on']).toBeUndefined();
 
-    // Null value -> disabled, '-', no data-on
-    variable.cell.set(viewOf({ value: null }));
+    // Null value on non-boolean variable -> disabled, '-', no data-on
+    variable.cell.set(viewOf({ value: null, info: infoOf({ type: 'real' }) }));
     expect(button.getAttribute('aria-disabled')).toBe('true');
     expect(button.textContent).toBe('-');
     expect(part.dataset['on']).toBeUndefined();
@@ -1465,6 +1465,67 @@ describe('<vsil-switch>', () => {
     // Disconnect clears data-on
     part.remove();
     expect(part.dataset['on']).toBeUndefined();
+  });
+
+  it('writes true before Step 0 when a writable bool parameter has value null, and disables on non-bool info or parameter-locked', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-switch', front, {
+      variable: 'E.param.enable',
+      on: 'ON',
+      off: 'OFF',
+    });
+    const variable = front.variables.get('E.param.enable')!;
+    const button = part.querySelector('button')!;
+
+    // Writable bool parameter before Step 0 (value === null): shows '-', aria-checked="false", no data-on, enabled
+    const boolParamInfo = infoOf({ name: 'param.enable', type: 'bool', role: 'parameter' });
+    variable.cell.set(viewOf({ value: null, can_write: true, info: boolParamInfo }));
+    expect(button.textContent).toBe('-');
+    expect(button.getAttribute('aria-checked')).toBe('false');
+    expect(part.dataset['on']).toBeUndefined();
+    expect(button.getAttribute('aria-disabled')).toBe('false');
+
+    // Click while value === null enqueues true
+    button.click();
+    await settle();
+    expect(variable.enqueue).toHaveBeenCalledTimes(1);
+    expect(variable.enqueue).toHaveBeenLastCalledWith(true);
+
+    // Writable variable with value === null and info === null (unknown metadata) also allows writing true
+    variable.cell.set(viewOf({ value: null, can_write: true, info: null }));
+    expect(button.textContent).toBe('-');
+    expect(button.getAttribute('aria-checked')).toBe('false');
+    expect(part.dataset['on']).toBeUndefined();
+    expect(button.getAttribute('aria-disabled')).toBe('false');
+
+    button.click();
+    await settle();
+    expect(variable.enqueue).toHaveBeenCalledTimes(2);
+    expect(variable.enqueue).toHaveBeenLastCalledWith(true);
+
+    // Non-boolean info types stay disabled when value === null
+    for (const type of ['real', 'int', 'string'] as const) {
+      variable.cell.set(viewOf({ value: null, can_write: true, info: infoOf({ type }) }));
+      expect(button.getAttribute('aria-disabled')).toBe('true');
+      button.click();
+      await settle();
+    }
+    expect(variable.enqueue).toHaveBeenCalledTimes(2);
+
+    // After parameter-locked (can_write: false), switch is disabled and ignores clicks
+    variable.cell.set(
+      viewOf({
+        value: null,
+        can_write: false,
+        info: boolParamInfo,
+        why: { code: 'parameter-locked', message: 'Locked after step 0.' },
+      }),
+    );
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(part.dataset['reason']).toBe('parameter-locked');
+    button.click();
+    await settle();
+    expect(variable.enqueue).toHaveBeenCalledTimes(2);
   });
 });
 

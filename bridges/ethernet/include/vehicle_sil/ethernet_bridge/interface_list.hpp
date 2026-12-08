@@ -37,9 +37,10 @@ using InUse = std::span<const bridge_runtime::DevicePeers>;
 [[nodiscard]] std::string format_pcap_list(const eth_link::PcapInterfaceList& list, InUse in_use = {});
 
 /// --list-targets --json for packet and tap: one target per interface, "value" its name;
-/// one that is not Ethernet is not usable. Ends with a newline.
+/// one that is not Ethernet is not usable, a non-TAP interface is not usable for tap, and
+/// Ethernet interfaces are not usable for packet when `packet_permitted` is false. Ends with a newline.
 [[nodiscard]] std::string os_interfaces_json(Backend backend, const std::vector<eth_link::InterfaceInfo>& interfaces,
-                                             InUse in_use = {});
+                                             InUse in_use = {}, bool packet_permitted = true);
 
 /// --list-targets --json for npcap and pcap: one target per device of `list`, "value"
 /// eth_link::pcap_interface_argument(); a loopback device, and "any" of libpcap, are not usable.
