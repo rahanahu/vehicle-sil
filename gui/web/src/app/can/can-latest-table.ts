@@ -10,7 +10,8 @@ import {
   untracked,
   viewChild,
 } from '@angular/core';
-import { CanLatestEntry } from '@vehicle-sil/gui-client';
+import { CanFrame, CanLatestEntry, CanRowDecodeSummary } from '@vehicle-sil/gui-client';
+import { CanDecodeCell } from './can-decode-cell';
 import { CAN_TRACE_ROW_PX, formatCanDestText, formatIntervalMs, formatTimeMs } from './can-format';
 import { CanTraceMode } from './can-search';
 
@@ -30,7 +31,7 @@ export interface CanLatestRow {
 @Component({
   selector: 'app-can-latest-table',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [ScrollingModule],
+  imports: [ScrollingModule, CanDecodeCell],
   template: `
     <cdk-virtual-scroll-viewport
       #latestViewport
@@ -56,6 +57,7 @@ export interface CanLatestRow {
               <th scope="col" i18n>形式</th>
               <th scope="col" class="num" i18n>DLC</th>
               <th scope="col" i18n>最新データ</th>
+              <th scope="col" i18n>デコード</th>
               <th scope="col" class="num" i18n>回数</th>
               <th scope="col" class="num" i18n>間隔 (ms)</th>
               <th scope="col" class="num" i18n>最終時刻 (ms)</th>
@@ -70,6 +72,7 @@ export interface CanLatestRow {
               <th scope="col" class="num" i18n>Pri</th>
               <th scope="col" class="num" i18n>DLC</th>
               <th scope="col" i18n>最新データ</th>
+              <th scope="col" i18n>デコード</th>
               <th scope="col" class="num" i18n>回数</th>
               <th scope="col" class="num" i18n>間隔 (ms)</th>
               <th scope="col" class="num" i18n>最終時刻 (ms)</th>
@@ -129,6 +132,9 @@ export interface CanLatestRow {
                   —
                 }
               </td>
+              <td class="decode-col" data-testid="latest-decode">
+                <app-can-decode-cell [summary]="rowSummary(row)" />
+              </td>
               <td class="pw-mono num" data-testid="latest-count">{{ row.entry.count }}</td>
               <td class="pw-mono num muted" data-testid="latest-interval">
                 {{ formatInterval(row.entry.lastIntervalMs) }}
@@ -178,6 +184,9 @@ export interface CanLatestRow {
                 } @else {
                   —
                 }
+              </td>
+              <td class="decode-col" data-testid="latest-decode">
+                <app-can-decode-cell [summary]="rowSummary(row)" />
               </td>
               <td class="pw-mono num" data-testid="latest-count">{{ row.entry.count }}</td>
               <td class="pw-mono num muted" data-testid="latest-interval">
@@ -370,6 +379,8 @@ export class CanLatestTable {
   readonly selectedKey = input<string | null>(null);
   readonly selectedFrameSeq = input<number | null>(null);
   readonly regionLabel = input<string>('');
+  readonly decodeLookup = input<((frame: CanFrame) => CanRowDecodeSummary | null) | null>(null);
+  readonly decodeVersion = input<number>(0);
 
   readonly selectRow = output<CanLatestRow>();
 
@@ -415,6 +426,12 @@ export class CanLatestTable {
       event.preventDefault();
       this.selectRow.emit(row);
     }
+  }
+
+  protected rowSummary(row: CanLatestRow): CanRowDecodeSummary | null {
+    this.decodeVersion();
+    const lookup = this.decodeLookup();
+    return lookup ? lookup(row.entry.latestFrame) : null;
   }
 
   protected syncHeaderOffset(): void {

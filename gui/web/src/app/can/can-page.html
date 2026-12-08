@@ -89,6 +89,14 @@
           @if (codecs().length > 0) {
             <span class="pill codec-count-pill" lang="en">{{ codecs().length }}</span>
           }
+          @if (codecSyncWarnings().length > 0) {
+            <span
+              class="pill t-ter codec-count-pill"
+              data-testid="can-codec-sync-warning-badge"
+              lang="en"
+              >!{{ codecSyncWarnings().length }}</span
+            >
+          }
         </button>
         <button
           type="button"
@@ -222,6 +230,7 @@
       [available]="codecsAvailable()"
       [unavailableReason]="codecsUnavailableReason()"
       [items]="codecs()"
+      [syncWarnings]="codecSyncWarnings()"
       [availableBuses]="availableBuses()"
       [loading]="codecsLoading()"
       [busy]="codecsBusy()"
@@ -1304,6 +1313,7 @@
                 <th scope="col" i18n>PGN</th>
                 <th scope="col" class="num" i18n="@@canJ1939ColLength">長さ</th>
                 <th scope="col" i18n>データ</th>
+                <th scope="col" i18n>デコード</th>
               </tr>
             </thead>
             <tbody>
@@ -1381,6 +1391,9 @@
                     }
                   }
                 </td>
+                <td class="decode-col" data-testid="trace-decode">
+                  <app-can-decode-cell [summary]="rowDecode.summaryForJ1939(msg)" />
+                </td>
               </tr>
             </tbody>
           </table>
@@ -1412,6 +1425,7 @@
                   <th scope="col" i18n>形式</th>
                   <th scope="col" class="num" i18n>DLC</th>
                   <th scope="col" i18n>データ</th>
+                  <th scope="col" i18n>デコード</th>
                 </tr>
               } @else {
                 <tr>
@@ -1423,6 +1437,7 @@
                   <th scope="col" class="num" i18n>Pri</th>
                   <th scope="col" class="num" i18n>DLC</th>
                   <th scope="col" i18n>データ</th>
+                  <th scope="col" i18n>デコード</th>
                 </tr>
               }
             </thead>
@@ -1462,6 +1477,9 @@
                   </td>
                   <td class="pw-mono num">{{ frame.dlc }}</td>
                   <td class="pw-mono" lang="en">{{ frame.dataSpaced || '—' }}</td>
+                  <td class="decode-col" data-testid="trace-decode">
+                    <app-can-decode-cell [summary]="rowDecode.summaryForFrame(frame, 'raw')" />
+                  </td>
                 } @else if (frame.j1939; as j) {
                   <td class="pw-mono num">{{ formatTime(frame.atMs) }}</td>
                   <td lang="en">{{ frame.network }}</td>
@@ -1478,6 +1496,9 @@
                   <td class="pw-mono num">{{ j.priority }}</td>
                   <td class="pw-mono num">{{ frame.dlc }}</td>
                   <td class="pw-mono" lang="en">{{ frame.dataSpaced || '—' }}</td>
+                  <td class="decode-col" data-testid="trace-decode">
+                    <app-can-decode-cell [summary]="rowDecode.summaryForFrame(frame, 'j1939')" />
+                  </td>
                 }
               </tr>
             </tbody>
@@ -1490,6 +1511,8 @@
           [selectedKey]="selectedLatestMeta()?.key ?? null"
           [selectedFrameSeq]="selectedFrame()?.seq ?? null"
           [regionLabel]="tableRegionLabel()"
+          [decodeLookup]="latestDecodeLookup"
+          [decodeVersion]="rowDecode.version()"
           (selectRow)="selectLatestRow($event)"
         />
       }

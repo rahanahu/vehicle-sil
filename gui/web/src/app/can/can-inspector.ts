@@ -40,6 +40,8 @@ export interface SelectedLatestMeta {
 
 /**
  * `/can` のフレーム／最新値／再構成済み J1939 メッセージ詳細インスペクター。
+ * 1440×900 ビューポートでデコード済みシグナルをファーストビューに収めるため、
+ * メタデータヘッダを 1〜2 行へ圧縮し、生 Hex / ASCII ダンプは折りたたみ `<details>` とする。
  * 構成フレームクリック時は `jumpToRawFrame` 経由で親の Raw CAN ジャンプへ委譲する。
  */
 @Component({
@@ -62,6 +64,7 @@ export interface SelectedLatestMeta {
           <button
             matButton
             type="button"
+            class="close-btn"
             data-testid="inspector-close"
             (click)="closeInspector.emit()"
             i18n
@@ -100,138 +103,82 @@ export interface SelectedLatestMeta {
           </div>
         }
         <mat-card-content class="insp-body">
-          <dl class="m0 dl">
-            <div>
-              <dt i18n>時刻 (ms)</dt>
-              <dd class="pw-mono" data-testid="inspector-time">{{ formatTime(frame.atMs) }}</dd>
-            </div>
-            <div>
-              <dt i18n>Δt (ms)</dt>
-              <dd class="pw-mono">{{ formatDelta(frame.deltaMs) }}</dd>
-            </div>
-            <div>
-              <dt i18n>バス</dt>
-              <dd lang="en" data-testid="inspector-bus">{{ frame.network }}</dd>
-            </div>
-            <div>
-              <dt i18n>Raw CAN ID</dt>
-              <dd class="pw-mono" lang="en" data-testid="inspector-raw-id">
-                {{ frame.idHex }} ({{ frame.id }})
-              </dd>
-            </div>
-            <div>
-              <dt i18n>形式</dt>
-              <dd data-testid="inspector-format">
-                @if (frame.extended) {
-                  <ng-container i18n>EXT (29-bit)</ng-container>
-                } @else {
-                  <ng-container i18n>STD (11-bit)</ng-container>
-                }
-                @if (frame.fd) {
-                  <span class="pill" [attr.data-kind]="'fd'">{{ 'FD' }}</span>
-                }
-                @if (frame.rtr) {
-                  <span class="pill" [attr.data-kind]="'rtr'">{{ 'RTR' }}</span>
-                }
-              </dd>
-            </div>
-            <div>
-              <dt i18n>DLC</dt>
-              <dd class="pw-mono">{{ frame.dlc }}</dd>
-            </div>
-            <div class="full">
-              <dt i18n>データ (Hex)</dt>
-              <dd class="pw-mono payload-box" lang="en" data-testid="inspector-data">
-                @if (latestMeta(); as meta) {
-                  @if (selectedPayloadBytes().length > 0) {
-                    <span class="byte-list">
-                      @for (byte of selectedPayloadBytes(); track $index) {
-                        <span class="byte" [class.byte-changed]="meta.changedBytes[$index]">{{
-                          byte
-                        }}</span>
-                      }
-                    </span>
+          <div class="insp-meta" data-testid="inspector-meta">
+            <div class="meta-strip">
+              <span class="meta-kv">
+                <span class="meta-k" i18n>時刻 (ms)</span>
+                <span class="pw-mono meta-v" data-testid="inspector-time">{{
+                  formatTime(frame.atMs)
+                }}</span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>Δt (ms)</span>
+                <span class="pw-mono meta-v">{{ formatDelta(frame.deltaMs) }}</span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>バス</span>
+                <span class="meta-v" lang="en" data-testid="inspector-bus">{{
+                  frame.network
+                }}</span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>Raw CAN ID</span>
+                <span class="pw-mono meta-v" lang="en" data-testid="inspector-raw-id">
+                  {{ frame.idHex }} ({{ frame.id }})
+                </span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>形式</span>
+                <span class="meta-v" data-testid="inspector-format">
+                  @if (frame.extended) {
+                    <ng-container i18n>EXT (29-bit)</ng-container>
                   } @else {
-                    —
+                    <ng-container i18n>STD (11-bit)</ng-container>
                   }
-                } @else {
-                  {{ frame.dataSpaced || '—' }}
-                }
-              </dd>
+                  @if (frame.fd) {
+                    <span class="pill" [attr.data-kind]="'fd'">{{ 'FD' }}</span>
+                  }
+                  @if (frame.rtr) {
+                    <span class="pill" [attr.data-kind]="'rtr'">{{ 'RTR' }}</span>
+                  }
+                </span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>DLC</span>
+                <span class="pw-mono meta-v">{{ frame.dlc }}</span>
+              </span>
             </div>
-            @if (selectedAscii()) {
-              <div class="full">
-                <dt i18n>データ (ASCII)</dt>
-                <dd class="pw-mono payload-box" lang="en">{{ selectedAscii() }}</dd>
-              </div>
-            }
-          </dl>
 
-          @if (latestMeta(); as meta) {
-            <div class="insp-sec" data-testid="inspector-latest-meta">
-              <h3 i18n>最新値サマリー</h3>
-              <dl class="m0 dl">
-                <div class="full">
-                  <dt i18n>前回データ (Hex)</dt>
-                  <dd class="pw-mono payload-box" lang="en" data-testid="inspector-prev-data">
-                    {{ meta.prevDataSpaced || '—' }}
-                  </dd>
-                </div>
-                <div>
-                  <dt i18n>変化バイト数</dt>
-                  <dd class="pw-mono" data-testid="inspector-changed-bytes">
-                    {{ meta.changedByteCount }}
-                    @if (meta.lengthChanged) {
-                      <span class="pill status-pill" [attr.data-status]="'changed'" i18n
-                        >DLC 変化</span
-                      >
-                    }
-                  </dd>
-                </div>
-                <div>
-                  <dt i18n>受信回数</dt>
-                  <dd class="pw-mono" data-testid="inspector-count">{{ meta.count }}</dd>
-                </div>
-                <div>
-                  <dt i18n>直近間隔 (ms)</dt>
-                  <dd class="pw-mono" data-testid="inspector-interval">
-                    {{ formatInterval(meta.lastIntervalMs) }}
-                  </dd>
-                </div>
-              </dl>
-            </div>
-          }
-
-          @if (frame.j1939; as j) {
-            <div class="insp-sec" data-testid="inspector-j1939">
-              <h3 i18n>SAE J1939 解釈（29-bit ID）</h3>
-              @if (mode() === 'raw') {
-                <p class="sub mb2" i18n>
-                  Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。
-                </p>
-              }
-              <dl class="m0 dl">
-                <div>
-                  <dt i18n>PGN</dt>
-                  <dd class="pw-mono" lang="en" data-testid="inspector-pgn">
+            @if (frame.j1939; as j) {
+              <div
+                class="meta-strip meta-j1939"
+                data-testid="inspector-j1939"
+                [attr.title]="mode() === 'raw' ? j1939ReferenceHint() : null"
+              >
+                <span class="pill" lang="en">{{ 'J1939' }}</span>
+                <span class="meta-kv">
+                  <span class="meta-k" i18n>PGN</span>
+                  <span class="pw-mono meta-v" lang="en" data-testid="inspector-pgn">
                     {{ j.pgnHex }} ({{ j.pgn }})
-                  </dd>
-                </div>
-                <div>
-                  <dt i18n>PDU</dt>
-                  <dd class="pw-mono" lang="en">{{ j.pdu1 ? 'PDU1' : 'PDU2' }}</dd>
-                </div>
-                <div>
-                  <dt i18n>優先度 (Pri)</dt>
-                  <dd class="pw-mono">{{ j.priority }}</dd>
-                </div>
-                <div>
-                  <dt i18n>送信元 (Src)</dt>
-                  <dd class="pw-mono" lang="en" data-testid="inspector-sa">{{ j.saHex }}</dd>
-                </div>
-                <div class="full">
-                  <dt i18n>宛先 (Dest)</dt>
-                  <dd class="pw-mono" data-testid="inspector-da">
+                  </span>
+                </span>
+                <span class="meta-kv">
+                  <span class="meta-k" i18n>PDU</span>
+                  <span class="pw-mono meta-v" lang="en">{{ j.pdu1 ? 'PDU1' : 'PDU2' }}</span>
+                </span>
+                <span class="meta-kv">
+                  <span class="meta-k" i18n>優先度 (Pri)</span>
+                  <span class="pw-mono meta-v">{{ j.priority }}</span>
+                </span>
+                <span class="meta-kv">
+                  <span class="meta-k" i18n>送信元 (Src)</span>
+                  <span class="pw-mono meta-v" lang="en" data-testid="inspector-sa">{{
+                    j.saHex
+                  }}</span>
+                </span>
+                <span class="meta-kv">
+                  <span class="meta-k" i18n>宛先 (Dest)</span>
+                  <span class="pw-mono meta-v" data-testid="inspector-da">
                     @switch (j.daKind) {
                       @case ('specific') {
                         <span lang="en">{{ j.daHex }}</span>
@@ -244,11 +191,85 @@ export interface SelectedLatestMeta {
                         <ng-container i18n>—（PDU2 グループ拡張）</ng-container>
                       }
                     }
-                  </dd>
+                  </span>
+                </span>
+              </div>
+            }
+          </div>
+
+          <details
+            class="payload-disclosure"
+            data-testid="inspector-payload-disclosure"
+            [open]="!hasDecodedSignals()"
+          >
+            <summary class="payload-summary" data-testid="inspector-payload-summary">
+              <span i18n="@@canInspectorRawBytesSummary">生バイト (Hex / ASCII)</span>
+              <span class="pw-mono muted" lang="en">{{ frame.dlc + ' B' }}</span>
+            </summary>
+            <div class="payload-disclosure-body">
+              <div class="payload-row">
+                <span class="meta-k" i18n>データ (Hex)</span>
+                <div class="pw-mono payload-box" lang="en" data-testid="inspector-data">
+                  @if (latestMeta(); as meta) {
+                    @if (selectedPayloadBytes().length > 0) {
+                      <span class="byte-list">
+                        @for (byte of selectedPayloadBytes(); track $index) {
+                          <span class="byte" [class.byte-changed]="meta.changedBytes[$index]">{{
+                            byte
+                          }}</span>
+                        }
+                      </span>
+                    } @else {
+                      —
+                    }
+                  } @else {
+                    {{ frame.dataSpaced || '—' }}
+                  }
                 </div>
-              </dl>
+              </div>
+              @if (selectedAscii()) {
+                <div class="payload-row">
+                  <span class="meta-k" i18n>データ (ASCII)</span>
+                  <div class="pw-mono payload-box" lang="en">{{ selectedAscii() }}</div>
+                </div>
+              }
+              @if (latestMeta(); as meta) {
+                <div class="latest-meta-inline" data-testid="inspector-latest-meta">
+                  <div class="payload-row">
+                    <span class="meta-k" i18n>前回データ (Hex)</span>
+                    <div class="pw-mono payload-box" lang="en" data-testid="inspector-prev-data">
+                      {{ meta.prevDataSpaced || '—' }}
+                    </div>
+                  </div>
+                  <div class="meta-strip">
+                    <span class="meta-kv">
+                      <span class="meta-k" i18n>変化バイト数</span>
+                      <span class="pw-mono meta-v" data-testid="inspector-changed-bytes">
+                        {{ meta.changedByteCount }}
+                        @if (meta.lengthChanged) {
+                          <span class="pill status-pill" [attr.data-status]="'changed'" i18n
+                            >DLC 変化</span
+                          >
+                        }
+                      </span>
+                    </span>
+                    <span class="meta-kv">
+                      <span class="meta-k" i18n>受信回数</span>
+                      <span class="pw-mono meta-v" data-testid="inspector-count">{{
+                        meta.count
+                      }}</span>
+                    </span>
+                    <span class="meta-kv">
+                      <span class="meta-k" i18n>直近間隔 (ms)</span>
+                      <span class="pw-mono meta-v" data-testid="inspector-interval">
+                        {{ formatInterval(meta.lastIntervalMs) }}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              }
             </div>
-          }
+          </details>
 
           <ng-container [ngTemplateOutlet]="signalsSection" />
         </mat-card-content>
@@ -269,6 +290,7 @@ export interface SelectedLatestMeta {
           <button
             matButton
             type="button"
+            class="close-btn"
             data-testid="inspector-close"
             (click)="closeInspector.emit()"
             i18n
@@ -307,177 +329,194 @@ export interface SelectedLatestMeta {
           </div>
         }
         <mat-card-content class="insp-body">
-          <dl class="m0 dl">
-            <div>
-              <dt i18n="@@canJ1939MsgTimeLabel">メッセージ時刻 (ms)</dt>
-              <dd class="pw-mono" data-testid="inspector-j1939-time">
-                {{ formatTime(msg.at_ms) }}
-              </dd>
+          <div class="insp-meta" data-testid="inspector-meta">
+            <div class="meta-strip">
+              <span class="meta-kv">
+                <span class="meta-k" i18n="@@canJ1939MsgTimeLabel">メッセージ時刻 (ms)</span>
+                <span class="pw-mono meta-v" data-testid="inspector-j1939-time">
+                  {{ formatTime(msg.at_ms) }}
+                </span>
+              </span>
+              @if (msg.transport !== 'single') {
+                <span class="meta-kv">
+                  <span class="meta-k" i18n="@@canJ1939StartedTimeLabel">開始時刻 (ms)</span>
+                  <span class="pw-mono meta-v" data-testid="inspector-j1939-started-time">
+                    {{ formatTime(msg.started_at_ms) }}
+                  </span>
+                </span>
+              }
+              @if (msg.ack_at_ms !== null) {
+                <span class="meta-kv">
+                  <span class="meta-k" i18n="@@canJ1939AckTimeLabel">ACK 確認時刻 (ms)</span>
+                  <span class="pw-mono meta-v" data-testid="inspector-j1939-ack-time">
+                    {{ formatTime(msg.ack_at_ms) }}
+                  </span>
+                </span>
+              }
+              <span class="meta-kv">
+                <span class="meta-k" i18n>バス</span>
+                <span class="meta-v" lang="en" data-testid="inspector-bus">{{ msg.network }}</span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n="@@canJ1939TransportLabel">転送方式</span>
+                <span class="meta-v" data-testid="inspector-j1939-transport">
+                  <span
+                    class="pill"
+                    [class.t-pri]="msg.transport === 'bam'"
+                    [class.t-ter]="msg.transport === 'rts_cts'"
+                    [attr.data-transport]="msg.transport"
+                    >{{ j1939TransportLabel(msg.transport) }}</span
+                  >
+                </span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>状態</span>
+                <span class="meta-v" data-testid="inspector-j1939-status">
+                  <span
+                    class="pill"
+                    [class.t-pri]="j1939StatusSeverity(msg.status) === 'ok'"
+                    [class.t-ter]="j1939StatusSeverity(msg.status) === 'warn'"
+                    [class.t-err]="j1939StatusSeverity(msg.status) === 'err'"
+                    [attr.data-status]="msg.status"
+                    [attr.data-severity]="j1939StatusSeverity(msg.status)"
+                    >{{ j1939StatusLabel(msg.status) }}</span
+                  >
+                </span>
+              </span>
             </div>
-            @if (msg.transport !== 'single') {
-              <div>
-                <dt i18n="@@canJ1939StartedTimeLabel">開始時刻 (ms)</dt>
-                <dd class="pw-mono" data-testid="inspector-j1939-started-time">
-                  {{ formatTime(msg.started_at_ms) }}
-                </dd>
-              </div>
-            }
-            @if (msg.ack_at_ms !== null) {
-              <div>
-                <dt i18n="@@canJ1939AckTimeLabel">ACK 確認時刻 (ms)</dt>
-                <dd class="pw-mono" data-testid="inspector-j1939-ack-time">
-                  {{ formatTime(msg.ack_at_ms) }}
-                </dd>
-              </div>
-            }
-            <div>
-              <dt i18n>バス</dt>
-              <dd lang="en" data-testid="inspector-bus">{{ msg.network }}</dd>
-            </div>
-            <div>
-              <dt i18n="@@canJ1939TransportLabel">転送方式</dt>
-              <dd data-testid="inspector-j1939-transport">
-                <span
-                  class="pill"
-                  [class.t-pri]="msg.transport === 'bam'"
-                  [class.t-ter]="msg.transport === 'rts_cts'"
-                  [attr.data-transport]="msg.transport"
-                  >{{ j1939TransportLabel(msg.transport) }}</span
-                >
-              </dd>
-            </div>
-            <div>
-              <dt i18n>状態</dt>
-              <dd data-testid="inspector-j1939-status">
-                <span
-                  class="pill"
-                  [class.t-pri]="j1939StatusSeverity(msg.status) === 'ok'"
-                  [class.t-ter]="j1939StatusSeverity(msg.status) === 'warn'"
-                  [class.t-err]="j1939StatusSeverity(msg.status) === 'err'"
-                  [attr.data-status]="msg.status"
-                  [attr.data-severity]="j1939StatusSeverity(msg.status)"
-                  >{{ j1939StatusLabel(msg.status) }}</span
-                >
-              </dd>
-            </div>
-            @if (msg.abort_reason > 0) {
-              <div class="full">
-                <dt i18n="@@canJ1939AbortReasonLabel">中断理由 (Abort)</dt>
-                <dd class="pw-mono" data-testid="inspector-j1939-abort-reason">
-                  {{ j1939AbortReasonText(msg.abort_reason) }}
-                </dd>
-              </div>
-            }
-            <div>
-              <dt i18n>PGN</dt>
-              <dd class="pw-mono" lang="en" data-testid="inspector-pgn">
-                @if (msg.pgn !== null && msg.pgn_hex !== null) {
-                  {{ msg.pgn_hex }} ({{ msg.pgn }})
-                } @else {
-                  —
-                }
-              </dd>
-            </div>
-            <div>
-              <dt i18n>PDU</dt>
-              <dd class="pw-mono" lang="en">{{ msg.pdu1 ? 'PDU1' : 'PDU2' }}</dd>
-            </div>
-            <div>
-              <dt i18n>優先度 (Pri)</dt>
-              <dd class="pw-mono">{{ msg.priority }}</dd>
-            </div>
-            <div>
-              <dt i18n>送信元 (Src)</dt>
-              <dd class="pw-mono" lang="en" data-testid="inspector-sa">{{ msg.sa_hex }}</dd>
-            </div>
-            <div class="full">
-              <dt i18n>宛先 (Dest)</dt>
-              <dd class="pw-mono" data-testid="inspector-da">
-                @switch (msg.da_kind) {
-                  @case ('specific') {
-                    <span lang="en">{{ msg.da_hex }}</span>
-                    @if (msg.transport === 'rts_cts') {
-                      <ng-container i18n="@@canJ1939DaSpecificRtsCts"
-                        >（個別 / RTS/CTS）</ng-container
-                      >
-                    } @else {
-                      <ng-container i18n>（個別 / PDU1）</ng-container>
-                    }
-                  }
-                  @case ('global') {
-                    @if (msg.transport === 'bam') {
-                      <ng-container i18n="@@canJ1939DaGlobalBam"
-                        >0xFF（BAM ブロードキャスト）</ng-container
-                      >
-                    } @else {
-                      <ng-container i18n>0xFF（PDU1）</ng-container>
-                    }
-                  }
-                  @case ('none') {
-                    <ng-container i18n="@@canJ1939DaNonePdu2"
-                      >—（PDU2 宛先フィールドなし）</ng-container
-                    >
-                  }
-                }
-              </dd>
-            </div>
-            <div>
-              <dt i18n="@@canJ1939LengthLabel">バイト長</dt>
-              <dd class="pw-mono" data-testid="inspector-j1939-length">
-                {{ j1939LengthText(msg) }}
-              </dd>
-            </div>
-            <div>
-              <dt i18n="@@canJ1939FramesCountLabel">構成フレーム</dt>
-              <dd class="pw-mono" data-testid="inspector-j1939-frame-count">
-                {{ msg.frame_count }}
-                @if (msg.packets_expected > 0) {
-                  <span class="muted" lang="en">{{
-                    '(' + msg.packets_received + '/' + msg.packets_expected + ' pkt)'
-                  }}</span>
-                }
-              </dd>
-            </div>
-            @if (msg.retransmit_count > 0 || msg.conflicting_packets > 0) {
-              <div class="full">
-                <dt i18n="@@canJ1939AnomalyLabel">再送 / 競合パケット</dt>
-                <dd
-                  class="pw-mono"
-                  data-testid="inspector-j1939-anomalies"
-                  i18n="@@canJ1939AnomalyValues"
-                >
-                  再送: {{ msg.retransmit_count }} / 競合: {{ msg.conflicting_packets }}
-                </dd>
-              </div>
-            }
 
-            <div class="full">
-              <dt i18n="@@canJ1939PayloadLabel">再構成ペイロード (Hex)</dt>
-              @if (msg.status === 'complete') {
-                <dd class="pw-mono payload-box" lang="en" data-testid="inspector-j1939-payload">
-                  {{ j1939PayloadSpaced() || '—' }}
-                </dd>
-              } @else {
-                <dd
-                  class="banner pad t-err j1939-incomplete-box"
-                  data-testid="inspector-j1939-incomplete-note"
-                  i18n="@@canJ1939IncompletePayloadNote"
-                >
-                  この転送は完了していません（{{
-                    j1939StatusLabel(msg.status)
-                  }}）。部分ペイロードは完了データとして表示せず、下の構成フレームから生データを確認できます。
-                </dd>
+            <div class="meta-strip">
+              <span class="meta-kv">
+                <span class="meta-k" i18n>PGN</span>
+                <span class="pw-mono meta-v" lang="en" data-testid="inspector-pgn">
+                  @if (msg.pgn !== null && msg.pgn_hex !== null) {
+                    {{ msg.pgn_hex }} ({{ msg.pgn }})
+                  } @else {
+                    —
+                  }
+                </span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>PDU</span>
+                <span class="pw-mono meta-v" lang="en">{{ msg.pdu1 ? 'PDU1' : 'PDU2' }}</span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>優先度 (Pri)</span>
+                <span class="pw-mono meta-v">{{ msg.priority }}</span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>送信元 (Src)</span>
+                <span class="pw-mono meta-v" lang="en" data-testid="inspector-sa">{{
+                  msg.sa_hex
+                }}</span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n>宛先 (Dest)</span>
+                <span class="pw-mono meta-v" data-testid="inspector-da">
+                  @switch (msg.da_kind) {
+                    @case ('specific') {
+                      <span lang="en">{{ msg.da_hex }}</span>
+                      @if (msg.transport === 'rts_cts') {
+                        <ng-container i18n="@@canJ1939DaSpecificRtsCts"
+                          >（個別 / RTS/CTS）</ng-container
+                        >
+                      } @else {
+                        <ng-container i18n>（個別 / PDU1）</ng-container>
+                      }
+                    }
+                    @case ('global') {
+                      @if (msg.transport === 'bam') {
+                        <ng-container i18n="@@canJ1939DaGlobalBam"
+                          >0xFF（BAM ブロードキャスト）</ng-container
+                        >
+                      } @else {
+                        <ng-container i18n>0xFF（PDU1）</ng-container>
+                      }
+                    }
+                    @case ('none') {
+                      <ng-container i18n="@@canJ1939DaNonePdu2"
+                        >—（PDU2 宛先フィールドなし）</ng-container
+                      >
+                    }
+                  }
+                </span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n="@@canJ1939LengthLabel">バイト長</span>
+                <span class="pw-mono meta-v" data-testid="inspector-j1939-length">
+                  {{ j1939LengthText(msg) }}
+                </span>
+              </span>
+              <span class="meta-kv">
+                <span class="meta-k" i18n="@@canJ1939FramesCountLabel">構成フレーム</span>
+                <span class="pw-mono meta-v" data-testid="inspector-j1939-frame-count">
+                  {{ msg.frame_count }}
+                  @if (msg.packets_expected > 0) {
+                    <span class="muted" lang="en">{{
+                      '(' + msg.packets_received + '/' + msg.packets_expected + ' pkt)'
+                    }}</span>
+                  }
+                </span>
+              </span>
+              @if (msg.retransmit_count > 0 || msg.conflicting_packets > 0) {
+                <span class="meta-kv">
+                  <span class="meta-k" i18n="@@canJ1939AnomalyLabel">再送 / 競合パケット</span>
+                  <span
+                    class="pw-mono meta-v"
+                    data-testid="inspector-j1939-anomalies"
+                    i18n="@@canJ1939AnomalyValues"
+                  >
+                    再送: {{ msg.retransmit_count }} / 競合: {{ msg.conflicting_packets }}
+                  </span>
+                </span>
+              }
+              @if (msg.abort_reason > 0) {
+                <span class="meta-kv">
+                  <span class="meta-k" i18n="@@canJ1939AbortReasonLabel">中断理由 (Abort)</span>
+                  <span class="pw-mono meta-v" data-testid="inspector-j1939-abort-reason">
+                    {{ j1939AbortReasonText(msg.abort_reason) }}
+                  </span>
+                </span>
               }
             </div>
-            @if (j1939Ascii()) {
-              <div class="full">
-                <dt i18n>データ (ASCII)</dt>
-                <dd class="pw-mono payload-box" lang="en">
-                  {{ j1939Ascii() }}
-                </dd>
+          </div>
+
+          @if (msg.status === 'complete') {
+            <details
+              class="payload-disclosure"
+              data-testid="inspector-payload-disclosure"
+              [open]="!hasDecodedSignals()"
+            >
+              <summary class="payload-summary" data-testid="inspector-payload-summary">
+                <span i18n="@@canInspectorJ1939PayloadSummary">再構成ペイロード (Hex / ASCII)</span>
+                <span class="pw-mono muted" lang="en">{{ j1939LengthText(msg) }}</span>
+              </summary>
+              <div class="payload-disclosure-body">
+                <div class="payload-row">
+                  <span class="meta-k" i18n="@@canJ1939PayloadLabel">再構成ペイロード (Hex)</span>
+                  <div class="pw-mono payload-box" lang="en" data-testid="inspector-j1939-payload">
+                    {{ j1939PayloadSpaced() || '—' }}
+                  </div>
+                </div>
+                @if (j1939Ascii()) {
+                  <div class="payload-row">
+                    <span class="meta-k" i18n>データ (ASCII)</span>
+                    <div class="pw-mono payload-box" lang="en">{{ j1939Ascii() }}</div>
+                  </div>
+                }
               </div>
-            }
-          </dl>
+            </details>
+          } @else {
+            <p
+              class="banner pad t-err j1939-incomplete-box"
+              data-testid="inspector-j1939-incomplete-note"
+              i18n="@@canJ1939IncompletePayloadNote"
+            >
+              この転送は完了していません（{{
+                j1939StatusLabel(msg.status)
+              }}）。部分ペイロードは完了データとして表示せず、下の構成フレームから生データを確認できます。
+            </p>
+          }
 
           <ng-container [ngTemplateOutlet]="signalsSection" />
 
@@ -588,7 +627,23 @@ export interface SelectedLatestMeta {
 
     <ng-template #signalsSection>
       <div class="insp-sec" data-testid="inspector-signals">
-        <h3 i18n="@@canInspectorSignalsTitle">デコード済みシグナル</h3>
+        <div class="row between sig-head">
+          <h3 i18n="@@canInspectorSignalsTitle">デコード済みシグナル</h3>
+          @if (decodedResult(); as res) {
+            @if (res.definition; as def) {
+              <span class="sub sig-def" data-testid="inspector-signals-definition">
+                <strong lang="en">{{ def.name }}</strong>
+                @if (res.filename) {
+                  <span class="muted" lang="en"> ({{ res.filename }})</span>
+                }
+              </span>
+            } @else if (res.filename) {
+              <span class="sub sig-def" data-testid="inspector-signals-definition">
+                <span lang="en">{{ res.filename }}</span>
+              </span>
+            }
+          }
+        </div>
         @if (isTransferIncomplete()) {
           <p
             class="pad banner t-err"
@@ -612,18 +667,6 @@ export interface SelectedLatestMeta {
             {{ dErr }}
           </p>
         } @else if (decodedResult(); as res) {
-          @if (res.definition; as def) {
-            <p class="sub sig-def" data-testid="inspector-signals-definition">
-              <strong lang="en">{{ def.name }}</strong>
-              @if (res.filename) {
-                <span class="muted" lang="en"> ({{ res.filename }})</span>
-              }
-            </p>
-          } @else if (res.filename) {
-            <p class="sub sig-def" data-testid="inspector-signals-definition">
-              <span lang="en">{{ res.filename }}</span>
-            </p>
-          }
           @if (res.signals.length > 0) {
             <div class="sig-table-wrap">
               <table class="sig-table" data-testid="inspector-signals-table">
@@ -764,8 +807,7 @@ export interface SelectedLatestMeta {
     }
 
     h2,
-    ul,
-    dl {
+    ul {
       margin: 0;
     }
 
@@ -784,7 +826,7 @@ export interface SelectedLatestMeta {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: var(--s);
+      gap: 6px;
     }
 
     .between {
@@ -799,11 +841,12 @@ export interface SelectedLatestMeta {
     }
 
     .pad {
-      padding: var(--s) var(--app-space-3);
+      padding: 6px var(--app-space-3);
     }
 
     .payload-box,
-    .insp-actions {
+    .insp-actions,
+    .payload-summary {
       background: var(--mat-sys-surface-container-low);
     }
 
@@ -856,16 +899,16 @@ export interface SelectedLatestMeta {
       appearance: none;
       display: inline-flex;
       align-items: center;
-      block-size: 30px;
-      padding: 3px 10px;
+      block-size: 24px;
+      padding: 2px 8px;
       border: 1px solid var(--pw-border, var(--b));
       border-radius: 6px;
       background: var(--pw-surface, var(--mat-sys-surface));
       color: var(--mat-sys-on-surface);
       font: inherit;
-      font-size: 0.8125rem;
+      font-size: 0.75rem;
       font-weight: 500;
-      line-height: 1.25;
+      line-height: 1.2;
       text-decoration: none;
       white-space: nowrap;
       cursor: pointer;
@@ -883,7 +926,7 @@ export interface SelectedLatestMeta {
 
     @container (inline-size >= 960px) {
       .can-inspector {
-        max-block-size: min(62dvh, 640px);
+        max-block-size: min(68dvh, 680px);
       }
     }
 
@@ -892,8 +935,17 @@ export interface SelectedLatestMeta {
       flex: none;
     }
 
+    .insp-header {
+      padding: 6px 12px 4px;
+    }
+
+    .close-btn {
+      min-height: 28px;
+      line-height: 28px;
+    }
+
     .insp-actions {
-      padding: var(--s) var(--app-space-3);
+      padding: 4px 12px;
       border-block: 1px solid var(--b);
     }
 
@@ -901,7 +953,105 @@ export interface SelectedLatestMeta {
       flex: 1 1 auto;
       min-block-size: 0;
       overflow-y: auto;
-      padding-block-start: var(--s);
+      padding: 6px 12px 10px;
+    }
+
+    .insp-meta {
+      display: grid;
+      gap: 4px;
+      margin-block-end: 6px;
+    }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 2px 10px;
+      font: var(--mat-sys-body-small);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    .meta-j1939 {
+      padding-block-start: 4px;
+      border-block-start: 1px dashed var(--b);
+    }
+
+    .meta-kv {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      min-inline-size: 0;
+    }
+
+    .meta-k {
+      font: var(--mat-sys-label-small);
+      font-size: 11px;
+      color: var(--m);
+      white-space: nowrap;
+    }
+
+    .meta-v {
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+
+    .payload-disclosure {
+      border: 1px solid var(--b);
+      border-radius: var(--r);
+      margin-block-end: 6px;
+      overflow: hidden;
+    }
+
+    .payload-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 8px;
+      font: var(--mat-sys-label-small);
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+      list-style: none;
+    }
+
+    .payload-summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .payload-summary::before {
+      content: '▸';
+      display: inline-block;
+      color: var(--m);
+      margin-inline-end: 4px;
+    }
+
+    .payload-disclosure[open] > .payload-summary::before {
+      content: '▾';
+    }
+
+    .payload-summary > span:first-child {
+      margin-inline-end: auto;
+    }
+
+    .payload-disclosure-body {
+      display: grid;
+      gap: 4px;
+      padding: 6px 8px;
+      border-block-start: 1px solid var(--b);
+    }
+
+    .payload-row {
+      display: grid;
+      gap: 2px;
+    }
+
+    .latest-meta-inline {
+      display: grid;
+      gap: 4px;
+      padding-block-start: 4px;
+      border-block-start: 1px dashed var(--b);
     }
 
     .muted {
@@ -910,6 +1060,7 @@ export interface SelectedLatestMeta {
 
     .byte-list {
       display: inline-flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 2px;
     }
@@ -926,47 +1077,36 @@ export interface SelectedLatestMeta {
 
     .pill {
       font-family: var(--app-font-mono);
-      padding: 1px 6px;
+      padding: 1px 5px;
       font-size: 11px;
       font-weight: 600;
       background: var(--mat-sys-surface-container-high);
     }
 
-    .dl {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(7.5rem, 1fr));
-      gap: 6px var(--s);
-    }
-
-    .full {
-      grid-column: 1 / -1;
-    }
-
-    dt {
-      font: var(--mat-sys-label-small);
-      color: var(--m);
-    }
-
-    dd {
-      margin: 1px 0 0;
-      font: var(--mat-sys-body-small);
+    .payload-box {
+      padding: 3px 6px;
+      font-size: 12px;
       overflow-wrap: anywhere;
     }
 
-    .payload-box {
-      padding: 4px var(--s);
-      font-size: 12px;
-    }
-
     .insp-sec {
-      margin-block-start: var(--s);
-      padding-block-start: var(--s);
+      margin-block-start: 6px;
+      padding-block-start: 6px;
       border-block-start: 1px solid var(--b);
     }
 
     .insp-sec h3 {
       font: var(--mat-sys-title-small);
-      margin: 0 0 var(--app-space-1);
+      font-size: 0.8rem;
+      margin: 0 0 4px;
+    }
+
+    .sig-head {
+      margin-block-end: 4px;
+    }
+
+    .sig-head h3 {
+      margin: 0;
     }
 
     .j-btn {
@@ -981,7 +1121,7 @@ export interface SelectedLatestMeta {
     }
 
     .sig-def {
-      margin-block-end: var(--app-space-1);
+      margin: 0;
     }
 
     .sig-table-wrap {
@@ -997,7 +1137,7 @@ export interface SelectedLatestMeta {
 
     .sig-table th,
     .sig-table td {
-      padding: 4px 6px;
+      padding: 3px 6px;
       border-block-end: 1px solid var(--b);
       text-align: start;
       vertical-align: top;
@@ -1125,6 +1265,16 @@ export class CanInspector {
     const res = this.decodeResult();
     return res && res.status === 'decoded' ? res : null;
   });
+
+  /** デコード済みシグナルが 1 件以上あるときは生バイトダンプを既定で折りたたむ。 */
+  protected readonly hasDecodedSignals = computed(() => {
+    const res = this.decodedResult();
+    return res !== null && res.signals.length > 0;
+  });
+
+  protected j1939ReferenceHint(): string {
+    return $localize`:@@canInspectorJ1939RefHint:Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。`;
+  }
 
   protected signalStateLabel(sig: CanCodecDecodedSignal): string {
     switch (sig.state) {

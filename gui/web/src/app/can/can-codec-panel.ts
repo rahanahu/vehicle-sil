@@ -16,6 +16,7 @@ import {
   CanCodecInfo,
   CanCodecInvalidDetail,
   CanCodecRegisterRequest,
+  CanCodecSyncWarning,
   CanCodecUnregisterRequest,
 } from '@vehicle-sil/gui-client';
 
@@ -222,6 +223,32 @@ async function readFileAsText(file: File, isDbc: boolean): Promise<string> {
         </p>
       }
 
+      @if (syncWarnings().length > 0) {
+        <div class="pad mt2 banner t-warn" role="status" data-testid="can-codec-sync-warnings">
+          <p class="m0 mb1">
+            <strong i18n="@@canCodecSyncWarningsTitle">
+              simulation.yaml のシグナル定義同期で警告があります（他の定義や実行は継続しています）。
+            </strong>
+          </p>
+          <ul class="conflict-list">
+            @for (w of syncWarnings(); track $index) {
+              <li
+                data-testid="can-codec-sync-warning-item"
+                [attr.data-warning-code]="w.code"
+                [attr.data-network]="w.network"
+              >
+                <code lang="en">{{ w.network }}</code>:
+                <span class="pw-mono" lang="en">{{ w.file }}</span>
+                <span class="pill warn-code-pill" lang="en">{{ w.code }}</span>
+                @if (w.message) {
+                  — <span lang="en">{{ w.message }}</span>
+                }
+              </li>
+            }
+          </ul>
+        </div>
+      }
+
       <div class="codec-list-wrap" data-testid="can-codec-list">
         @if (loading() && items().length === 0) {
           <p class="sub m0" i18n="@@canCodecLoading">シグナル定義を読み込んでいます…</p>
@@ -256,11 +283,33 @@ async function readFileAsText(file: File, isDbc: boolean): Promise<string> {
                     data-testid="can-codec-item"
                     [attr.data-codec-id]="item.id"
                     [attr.data-network]="item.network"
+                    [attr.data-codec-origin]="item.origin ?? 'user'"
                   >
                     <span class="row item-meta">
                       <span class="pill" lang="en">{{ item.network }}</span>
                       <strong class="pw-mono" lang="en">{{ item.filename }}</strong>
                       <span class="pill fmt-pill" lang="en">{{ item.format.toUpperCase() }}</span>
+                      @if (item.origin === 'config') {
+                        <span
+                          class="pill origin-pill origin-config"
+                          data-testid="can-codec-origin"
+                          [attr.data-origin]="'config'"
+                          title="simulation.yaml から自動同期"
+                          i18n-title="@@canCodecOriginConfigTitle"
+                          i18n="@@canCodecOriginConfig"
+                          >設定</span
+                        >
+                      } @else {
+                        <span
+                          class="pill origin-pill origin-user"
+                          data-testid="can-codec-origin"
+                          [attr.data-origin]="'user'"
+                          title="このセッションで手動登録"
+                          i18n-title="@@canCodecOriginUserTitle"
+                          i18n="@@canCodecOriginUser"
+                          >手動</span
+                        >
+                      }
                       <span class="sub tabnum" i18n="@@canCodecItemCounts">
                         計 {{ item.message_count }} 件（Raw {{ item.raw_count }} / J1939
                         {{ item.j1939_count }}）
@@ -354,6 +403,11 @@ async function readFileAsText(file: File, isDbc: boolean): Promise<string> {
     .t-err {
       background: var(--mat-sys-error-container);
       color: var(--mat-sys-on-error-container);
+    }
+
+    .t-warn {
+      background: var(--pw-warn-soft, var(--mat-sys-tertiary-container));
+      color: var(--pw-warn-ink, var(--mat-sys-on-tertiary-container));
     }
 
     .reason-text {
@@ -545,6 +599,22 @@ async function readFileAsText(file: File, isDbc: boolean): Promise<string> {
       color: var(--mat-sys-on-secondary-container);
     }
 
+    .origin-config {
+      background: var(--mat-sys-primary-container);
+      color: var(--mat-sys-on-primary-container);
+    }
+
+    .origin-user {
+      background: var(--mat-sys-surface-container-high);
+      color: var(--m);
+    }
+
+    .warn-code-pill {
+      margin-inline-start: 4px;
+      background: var(--mat-sys-surface-container-highest);
+      color: var(--mat-sys-on-surface);
+    }
+
     .conflict-list {
       margin: 0;
       padding-inline-start: 1.25rem;
@@ -560,6 +630,7 @@ export class CanCodecPanel {
   readonly available = input(true);
   readonly unavailableReason = input<string | null>(null);
   readonly items = input<readonly CanCodecInfo[]>([]);
+  readonly syncWarnings = input<readonly CanCodecSyncWarning[]>([]);
   readonly availableBuses = input<readonly string[]>([]);
   readonly loading = input(false);
   readonly busy = input(false);
