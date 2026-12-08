@@ -748,6 +748,44 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   const isActiveRunState = (run: RunState): boolean =>
     run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
 
+  const ownsRun = (expected: RunAck | null, err: unknown): boolean => {
+    if (err instanceof ActionError && err.code === 'session-changed') return false;
+    const expectedRunId = expected?.run_id ?? null;
+    if (expectedRunId === null) return true;
+    if (status.get().run_id !== expectedRunId) return false;
+    const currentInstance = low.session.currentInstance();
+    if (expected !== null && currentInstance !== null && currentInstance !== expected.instance) {
+      return false;
+    }
+    const session = low.session.session.get();
+    const awaitingOwnSession = actions.currentStartedRunId() === expectedRunId;
+    if (session !== null && session.id !== expectedRunId) {
+      if (!awaitingOwnSession || isRunActive(session)) return false;
+    }
+    const activeTarget = runControl.activeTarget();
+    if (
+      activeTarget !== null &&
+      (activeTarget.run_id !== expectedRunId ||
+        (expected !== null && activeTarget.instance !== expected.instance))
+    ) {
+      return false;
+    }
+    if (!awaitingOwnSession) {
+      const target = low.session.currentTarget();
+      if (
+        target !== null &&
+        (target.run_id !== expectedRunId ||
+          (expected !== null && target.instance !== expected.instance))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const ownsActiveRun = (expected: RunAck | null, err: unknown): boolean =>
+    ownsRun(expected, err) && isActiveRunState(status.get().run);
+
   const startWithStagedParameters = async (
     intent: Intent = {},
     startOptions?: FrontStartOptions,
@@ -788,8 +826,10 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       },
     );
 
+    const started = startedAck as RunAck | null;
+    const startedRunId = started?.run_id ?? null;
     try {
-      await waitPausedAtT0ForStaged((startedAck as RunAck | null)?.run_id ?? null, {
+      await waitPausedAtT0ForStaged(startedRunId, {
         ...(signal !== undefined ? { signal } : {}),
         ...(startOptions?.timeoutMs !== undefined ? { timeoutMs: startOptions.timeoutMs } : {}),
       });
@@ -838,13 +878,13 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
 
       const appliedPromise = queued.applied(waitOpts);
       appliedPromise.catch(() => undefined);
-      const target = startedAck ?? low.session.currentTarget();
+      const target = started ?? low.session.currentTarget();
       await withAbortSignal(actions.resume(target), signal);
       await appliedPromise;
       return null;
     } catch (error: unknown) {
       const err = actionError(error);
-      if (isActiveRunState(status.get().run)) {
+      if (ownsActiveRun(started, err)) {
         if (err.code === 'aborted' || signal?.aborted) {
           void actions.stop().catch(() => undefined);
         } else {
@@ -983,6 +1023,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           const name = item.name ?? `case-${index}`;
           const caseFile = item.file ?? sweepOptions?.file;
           let caseRunId: string | null = null;
+          let caseRunAck: RunAck | null = null;
           let startedThisCase = false;
           const caseUnsubs: (() => void)[] = [];
           const collectedVars: { key: string; handle: ReturnType<Front['variable']> }[] = [];
@@ -1043,17 +1084,22 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 ...(caseFile !== undefined ? { file: caseFile } : {}),
                 ...waitOpts,
                 onStarted: (ack) => {
+                  caseRunAck = ack;
                   caseRunId = ack.run_id;
                   startedThisCase = true;
                 },
               });
               startedThisCase = true;
+              const ownedRun = caseRunAck as RunAck | null;
               const stagedAppliedPromise = pendingStagedOp
                 ? pendingStagedOp.applied(waitOpts)
                 : null;
               stagedAppliedPromise?.catch(() => undefined);
               await front.run.ready(waitOpts);
-              const runUntilPromise = withAbortSignal(front.time.runUntil(item.runUntilMs), signal);
+              const runUntilPromise = withAbortSignal(
+                front.time.runUntil(item.runUntilMs, ownedRun ?? undefined),
+                signal,
+              );
               if (stagedAppliedPromise) {
                 await Promise.all([runUntilPromise, stagedAppliedPromise]);
               } else {
@@ -1066,6 +1112,13 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                   signal,
                 );
               }
+              if (ownedRun !== null && !ownsRun(ownedRun, null)) {
+                throw new ActionError(
+                  'session-changed',
+                  'another run replaced the sweep case run before it could be stopped',
+                  'unknown',
+                );
+              }
               await withAbortSignal(front.run.stop(), signal);
               runResult = await front.run.done(waitOpts);
             } else {
@@ -1073,6 +1126,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 ...(caseFile !== undefined ? { file: caseFile } : {}),
                 ...waitOpts,
                 onStarted: (ack) => {
+                  caseRunAck = ack;
                   caseRunId = ack.run_id;
                   startedThisCase = true;
                 },
@@ -1118,7 +1172,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               ? new ActionError('aborted', 'the sweep was aborted', 'unknown')
               : actionError(error);
             if (startedThisCase) {
-              if (isActiveRunState(status.get().run)) {
+              const ownedRun = caseRunAck as RunAck | null;
+              if (ownsActiveRun(ownedRun, err)) {
                 if (signal?.aborted) {
                   void actions.stop().catch(() => undefined);
                 } else {
@@ -1128,12 +1183,22 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               if (
                 !signal?.aborted &&
                 sweepOptions?.continueOnError &&
+                ownsRun(ownedRun, err) &&
                 (isActiveRunState(status.get().run) || status.get().run === 'stopping')
               ) {
+                const expectedRunId = ownedRun?.run_id ?? null;
                 await front.run
                   .done({
                     ...(sweepOptions?.timeoutMs !== undefined
                       ? { timeoutMs: sweepOptions.timeoutMs }
+                      : {}),
+                    ...(expectedRunId !== null
+                      ? {
+                          failIf: (s) =>
+                            s.run_id !== null && s.run_id !== expectedRunId
+                              ? 'session-changed'
+                              : null,
+                        }
                       : {}),
                   })
                   .catch(() => undefined);

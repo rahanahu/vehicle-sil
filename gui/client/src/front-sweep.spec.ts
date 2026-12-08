@@ -499,6 +499,66 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       ).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
       rig.http.expectNone('api/run');
     });
+
+    it('does not stop a replacing active run when session-changed occurs before t=0 (EDGE-1)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.k_p': 2.0 });
+
+      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      // Another client replaces run 1 with active run 2 before run 1 reaches paused t=0.
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(2, alreadyRunning) }, 2),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 2));
+      await rig.turn();
+
+      await expect(startPromise).resolves.toMatchObject({
+        code: 'session-changed',
+        outcome: 'unknown',
+      });
+      rig.http.expectNone('api/stop-session');
+      rig.http.expectNone('api/write');
+      rig.http.expectNone('api/time');
+      expect(rig.front.status.get().run).toBe('running');
+      expect(rig.front.status.get().run_id).toBe('2');
+    });
+
+    it('preserves original unknown-variable error and status.problem when cleanup stop returns HTTP 500 (EDGE-2)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.missing': 1.0 });
+
+      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(
+        event(stateEvent(1, { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 }), 1),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush(
+        { error: { code: 'internal-error', message: 'stop failed', detail: null } },
+        { status: 500, statusText: 'Internal Server Error' },
+      );
+
+      await expect(startPromise).resolves.toMatchObject({
+        code: 'unknown-variable',
+        outcome: 'refused',
+      });
+      expect(rig.front.status.get().problem?.code).toBe('unknown-variable');
+    });
   });
 
   describe('front.sweep()', () => {
@@ -837,6 +897,133 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(results[0]).toMatchObject({ index: 0, name: 'bad-role', ok: false });
       expect(results[0]!.error?.code).toBe('not-parameter');
       expect(results[1]).toMatchObject({ index: 1, name: 'good-case', ok: true, error: null });
+    });
+
+    it('does not stop a replacing run when another client takes over mid-runUntil (EDGE-4)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front
+        .sweep([{ name: 'c0', runUntilMs: 50 }], { file: 'sim.yaml' })
+        .catch((e: unknown) => e);
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(event(pausedState(1, 0), 1));
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      expect(untilReq.request.body).toMatchObject({
+        command: 'run_until',
+        at_ms: 50,
+        run_id: '1',
+      });
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1));
+      await rig.turn();
+
+      // Another client replaces run 1 with active run 2 while run_until is in flight.
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(3, alreadyRunning) }, 2),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 2));
+      await rig.turn();
+
+      await expect(sweepPromise).resolves.toMatchObject({
+        code: 'not-running',
+        outcome: 'unknown',
+      });
+      rig.http.expectNone('api/stop-session');
+      expect(rig.front.status.get().run).toBe('running');
+      expect(rig.front.status.get().run_id).toBe('2');
+    });
+
+    it('with continueOnError does not stop or hang waiting for a replacing run after mid-runUntil takeover (EDGE-4)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep([{ name: 'c0', runUntilMs: 50 }], {
+        file: 'sim.yaml',
+        continueOnError: true,
+        timeoutMs: 5000,
+      });
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rig.deliver(event(pausedState(1, 0), 1));
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1));
+      await rig.turn();
+
+      // Another client replaces run 1 with active run 2 (which stays running and never ends).
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(3, alreadyRunning) }, 2),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 2));
+      await rig.turn();
+
+      const results = await sweepPromise;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        index: 0,
+        name: 'c0',
+        runId: '1',
+        ok: false,
+        result: null,
+      });
+      expect(results[0]!.error?.code).toBe('not-running');
+      rig.http.expectNone('api/stop-session');
+      expect(rig.front.status.get().run).toBe('running');
+      expect(rig.front.status.get().run_id).toBe('2');
+    });
+
+    it('with continueOnError does not stop or hang waiting on a replacing run after staged-start session-changed', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep(
+        [{ name: 'staged-case', parameters: { 'Engine.k_p': 1.5 } }],
+        { file: 'sim.yaml', continueOnError: true, timeoutMs: 5000 },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(2, alreadyRunning) }, 2),
+      });
+      await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 2));
+      await rig.turn();
+
+      const results = await sweepPromise;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        index: 0,
+        name: 'staged-case',
+        runId: '1',
+        ok: false,
+        result: null,
+      });
+      expect(results[0]!.error?.code).toBe('session-changed');
+      rig.http.expectNone('api/stop-session');
+      expect(rig.front.status.get().run).toBe('running');
+      expect(rig.front.status.get().run_id).toBe('2');
     });
   });
 
