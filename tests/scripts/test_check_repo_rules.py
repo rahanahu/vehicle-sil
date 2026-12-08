@@ -308,6 +308,7 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
             self.assertFalse(out[2]["found"])
             self.assertIsNone(out[2]["ctx"])
             self.assertEqual(out[2]["wake_action"], "unknown")
+            self.assertEqual(out[2]["escalate_action"], "unknown")
 
             info = self.mod.inspect_conversation(
                 "c-gen",
@@ -364,13 +365,19 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
             self.assertEqual(r_big["idle_min"], 8.5)
             self.assertEqual(r_big["wake_action"], "rotate")
 
+            self.assertEqual(r_part["escalate_action"], "model")
+            self.assertEqual(r_big["escalate_action"], "rotate")
+
             cases = [
-                ("c-h-warm", "gemini-4-hydrogen-high", "2026-12-08T06:26:36Z", 249_999, "continue", "reuse"),
-                ("c-h-cold", "gemini-4-hydrogen-high", "2026-12-08T06:26:30Z", 250_000, "rotate", "rotate"),
-                ("c-n-warm", "gemini-4-carbon-medium", "2026-12-08T06:21:36Z", 379_999, "rotate", "reuse"),
-                ("c-n-cap", "gemini-4-carbon-medium", "2026-12-08T06:29:00Z", 380_000, "rotate", "rotate"),
+                ("c-e-ok", "gemini-4-hydrogen-high", "2026-12-08T06:26:36Z", 149_999, "continue", "reuse", "model"),
+                ("c-e-cap", "gemini-4-neon-high", "2026-12-08T06:29:00Z", 150_000, "continue", "reuse", "rotate"),
+                ("c-e-cold", "gemini-4-hydrogen-high", "2026-12-08T06:26:30Z", 120_000, "continue", "rotate", "rotate"),
+                ("c-h-warm", "gemini-4-hydrogen-high", "2026-12-08T06:26:36Z", 249_999, "continue", "reuse", "rotate"),
+                ("c-h-cold", "gemini-4-hydrogen-high", "2026-12-08T06:26:30Z", 250_000, "rotate", "rotate", "rotate"),
+                ("c-n-warm", "gemini-4-carbon-medium", "2026-12-08T06:21:36Z", 379_999, "rotate", "reuse", "rotate"),
+                ("c-n-cap", "gemini-4-carbon-medium", "2026-12-08T06:29:00Z", 380_000, "rotate", "rotate", "rotate"),
             ]
-            for cid, model_name, created_at, total_ctx, exp_ckpt, exp_wake in cases:
+            for cid, model_name, created_at, total_ctx, exp_ckpt, exp_wake, exp_esc in cases:
                 f_case = root / f"brain/{cid}/.system_generated/logs/transcript.jsonl"
                 f_case.parent.mkdir(parents=True)
                 f_case.write_text(
@@ -390,6 +397,21 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
                 res = self.mod.inspect_conversation(cid, data_dirs=[root], now=now)
                 self.assertEqual(res["checkpoint_action"], exp_ckpt, cid)
                 self.assertEqual(res["wake_action"], exp_wake, cid)
+                self.assertEqual(res["escalate_action"], exp_esc, cid)
+
+            f_mal = root / "brain/c-mal/.system_generated/logs/transcript.jsonl"
+            f_mal.parent.mkdir(parents=True)
+            f_mal.write_text(
+                '{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","created_at":"2026-12-08T06:28:00Z","input_tokens":50000,"cache_read_tokens":40000}\n'
+                '{"step_index":2,"type":"PLANNER_RESPONSE","input_tokens":1e400,"cache_read_tokens":0}\n'
+                '{"step_index":3,"type":"PLANNER_RESPONSE","input_tokens":-0.5,"cache_read_tokens":0}\n'
+                '{"step_index":4,"type":"PLANNER_RESPONSE","input_tokens":true,"cache_read_tokens":0}\n',
+                encoding="utf-8",
+            )
+            r_mal = self.mod.inspect_conversation("c-mal", data_dirs=[root], now=now)
+            self.assertEqual(r_mal["step"], 1)
+            self.assertEqual(r_mal["ctx"], 90_000)
+            self.assertEqual(r_mal["escalate_action"], "model")
 
             r_bad = self.mod.inspect_conversation("../outside", data_dirs=[root], now=now)
             self.assertFalse(r_bad["found"])

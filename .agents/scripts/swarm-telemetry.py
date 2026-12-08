@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Inspect Antigravity worker context size and idle age from transcript.jsonl.
+"""Inspect Antigravity worker telemetry and lifecycle actions from transcript.jsonl.
 
   python3 .agents/scripts/swarm-telemetry.py <CONVERSATION_ID> [<CONVERSATION_ID> ...]
 
 Prints one compact JSON line per conversation ID (stripping response text so the
 Coordinator's own context stays lean) with `model`, `ctx`, `idle_min`,
-`checkpoint_action` (`continue` when ctx < 250,000 else `rotate`), and
+`checkpoint_action` (`continue` when ctx < 250,000 else `rotate`),
 `wake_action` (`reuse` when ctx < 85,000 or (ctx < 380,000 and idle_min < 3.5
-for hydrogen models or < 8.5 for neon/carbon/unknown), else `rotate`; a
-`"stopped"` worker in `swarm{action:"status"}` must always rotate).
+for hydrogen models or < 8.5 for neon/carbon/unknown), else `rotate`), and
+`escalate_action` (`model` when `wake_action == "reuse"` and ctx < 150,000,
+else `rotate`; a `"stopped"` worker in `swarm{action:"status"}` must always
+rotate).
 Requires Python 3.11+ (standard library only).
 """
 
@@ -21,8 +23,9 @@ import os
 import sys
 from pathlib import Path
 
-CHECKPOINT_ROTATE_CTX = 250_000
 WAKE_ALWAYS_REUSE_CTX = 85_000
+ESCALATE_INPLACE_MAX_CTX = 150_000
+CHECKPOINT_ROTATE_CTX = 250_000
 WAKE_WARM_MAX_CTX = 380_000
 WAKE_WARM_MAX_IDLE_MIN_HYDROGEN = 3.5
 WAKE_WARM_MAX_IDLE_MIN_DEFAULT = 8.5
@@ -34,6 +37,14 @@ def _warm_max_idle_min(model: str | None) -> float:
     if model and "hydrogen" in model.lower():
         return WAKE_WARM_MAX_IDLE_MIN_HYDROGEN
     return WAKE_WARM_MAX_IDLE_MIN_DEFAULT
+
+
+def _nonneg_int(val: object) -> int | None:
+    if val is None:
+        return 0
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val if val >= 0 else None
 
 
 def _home_dir() -> Path | None:
@@ -123,6 +134,8 @@ def _find_latest_planner_response(log_path: Path) -> dict:
                 isinstance(obj, dict)
                 and obj.get("type") == "PLANNER_RESPONSE"
                 and (obj.get("input_tokens") is not None or obj.get("cache_read_tokens") is not None)
+                and _nonneg_int(obj.get("input_tokens")) is not None
+                and _nonneg_int(obj.get("cache_read_tokens")) is not None
             ):
                 return obj
         if win >= size:
@@ -158,10 +171,9 @@ def inspect_conversation(
     raw_model = rec.get("model") if rec else None
     model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
     if rec:
-        try:
-            ctx: int | None = int(rec.get("input_tokens") or 0) + int(rec.get("cache_read_tokens") or 0)
-        except (TypeError, ValueError):
-            ctx = None
+        inp = _nonneg_int(rec.get("input_tokens"))
+        cr = _nonneg_int(rec.get("cache_read_tokens"))
+        ctx: int | None = (inp + cr) if (inp is not None and cr is not None) else None
     else:
         ctx = None
     idle_min = _parse_idle_minutes(rec.get("created_at"), now=now) if rec else None
@@ -169,6 +181,7 @@ def inspect_conversation(
     if ctx is None:
         checkpoint_action = "unknown"
         wake_action = "unknown"
+        escalate_action = "unknown"
     else:
         warm_idle_limit = _warm_max_idle_min(model)
         checkpoint_action = "continue" if ctx < CHECKPOINT_ROTATE_CTX else "rotate"
@@ -178,6 +191,9 @@ def inspect_conversation(
             wake_action = "reuse"
         else:
             wake_action = "rotate"
+        escalate_action = (
+            "model" if (wake_action == "reuse" and ctx < ESCALATE_INPLACE_MAX_CTX) else "rotate"
+        )
 
     return {
         "id": cid,
@@ -188,13 +204,14 @@ def inspect_conversation(
         "idle_min": idle_min,
         "checkpoint_action": checkpoint_action,
         "wake_action": wake_action,
+        "escalate_action": escalate_action,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 .agents/scripts/swarm-telemetry.py",
-        description="Print compact JSON token/idle telemetry and reuse-vs-rotate actions for Swarm workers.",
+        description="Print compact JSON token/idle telemetry and lifecycle actions for Swarm workers.",
     )
     parser.add_argument(
         "conversation_ids",
