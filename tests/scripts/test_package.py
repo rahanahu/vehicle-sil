@@ -1731,7 +1731,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             p = subprocess.run([*run_wrapper, *args], cwd=self.dir, env=base_env, capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, f"{args}: {p.stderr}")
             line = log_file.read_text(encoding="utf-8").strip()
-            self.assertIn(f"PYTHONPATH={expected_py_dir}", os.path.normcase(line))
+            fields = dict(part.split("=", 1) for part in line.split("|"))
+            self.assertEqual(os.path.normcase(str(Path(fields["PYTHONPATH"]).resolve())), expected_py_dir)
             self.assertIn("|ARGS=-S -P -m vehicle_sil_control", line)
 
         # 2. `.yaml`/`.yml` on timeline or non-offline subcommands without .venv and without required pkg exit 2 with hint.
