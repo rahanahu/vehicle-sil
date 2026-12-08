@@ -56,6 +56,7 @@
 #include "vehicle_sil/launch/control_metrics_format.hpp"
 #include "vehicle_sil/launch/error_result.hpp"
 #include "vehicle_sil/launch/events.hpp"
+#include "vehicle_sil/launch/init.hpp"
 #include "vehicle_sil/launch/monitor.hpp"
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/run.hpp"
@@ -1347,6 +1348,24 @@ int monitor(const cli::Args& args, const std::vector<std::string>& arguments)
     return code;
 }
 
+/// `init [--kind simulation|scenario|template|codec|dashboard|project] [--force] [--] [<path>]`.
+int init_command(const cli::Args& args)
+{
+    const launch::InitRequest request = launch_cli::build_init_request(args);
+    const launch::InitResult result = launch::run_init(request);
+    if (!result.ok())
+    {
+        write_stderr_line("error: " + result.error);
+        if (result.status == launch::InitStatus::InvalidPath)
+        {
+            return cli::kExitUsage;
+        }
+        return result.status == launch::InitStatus::WriteFailed ? cli::kExitSetupFailed : cli::kExitFailed;
+    }
+    return write_or_fail("created " + result.path + " (" + std::string(launch::to_string(request.kind)) + ")\n",
+                         cli::kExitOk);
+}
+
 /// `can-log <summary|query|buckets|stats|diff> [options] [--] <file> [<file2>]`.
 int can_log_command(const cli::Args& args)
 {
@@ -1402,7 +1421,7 @@ int main(int argc, char** argv)
     if (arguments.empty())
     {
         return usage_error(
-            "no command: give check <file>, run <file>, serve <file>, test <file>, connections <file>, monitor, can-log <action> or version",
+            "no command: give check <file>, init [<path>], run <file>, serve <file>, test <file>, connections <file>, monitor, can-log <action> or version",
             false, Subcommand::None, "", nullptr);
     }
     const std::string& first = arguments.front();
@@ -1419,14 +1438,14 @@ int main(int argc, char** argv)
     if (!first.empty() && first[0] == '-')
     {
         return usage_error("expected a command first: vehicle_sil_launch <command> [options] (got '" + first +
-                               "'; the commands are check, run, serve, test, connections, monitor, can-log and version)",
+                               "'; the commands are check, init, run, serve, test, connections, monitor, can-log and version)",
                            false, Subcommand::None, "", nullptr);
     }
     const std::optional<Subcommand> parsed = launch_cli::parse_subcommand(first);
     if (!parsed)
     {
         return usage_error("unknown command '" + first +
-                               "': the commands are check, run, serve, test, connections, monitor, can-log and version",
+                               "': the commands are check, init, run, serve, test, connections, monitor, can-log and version",
                            false, Subcommand::None, "", nullptr);
     }
     const Subcommand subcommand = *parsed;
@@ -1448,13 +1467,14 @@ int main(int argc, char** argv)
         return write_stdout(launch_cli::help_text(subcommand, kControlServerEnabled)) ? cli::kExitOk
                                                                                       : cli::kExitSetupFailed;
     }
+    const bool isInit = subcommand == Subcommand::Init;
     const bool isRun = subcommand == Subcommand::Run;
     const bool isServe = subcommand == Subcommand::Serve;
     const bool isTest = subcommand == Subcommand::Test;
     const bool isConnections = subcommand == Subcommand::Connections;
     const bool isMonitor = subcommand == Subcommand::Monitor;
     const bool isCanLog = subcommand == Subcommand::CanLog;
-    const bool json = !isServe && !isMonitor && !isCanLog && scan.json;
+    const bool json = !isInit && !isServe && !isMonitor && !isCanLog && scan.json;
     const std::string& file = scan.file;
     launch::EventStream* stream = nullptr;
     std::string serve_instance;
@@ -1487,7 +1507,8 @@ int main(int argc, char** argv)
             }
         }
         const cli::Args args(rest, spec.value_options, spec.flags, spec.repeatable);
-        code = isRun           ? run(args, active_control_metrics, active_variant)
+        code = isInit          ? init_command(args)
+               : isRun         ? run(args, active_control_metrics, active_variant)
                : isServe       ? serve(args, stream, serve_instance)
                : isTest        ? test(args)
                : isConnections ? connections(args)

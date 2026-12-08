@@ -217,7 +217,11 @@ std::vector<Finding> check_faults(const SimulationConfig& config, const std::vec
                     {
                         if (s.network.name == f.network && s.network.kind() == NetworkKind::Can)
                         {
-                            if (s.network.use == NetworkUse::J1939)
+                            if (s.network.controller && !s.network.controller->empty())
+                            {
+                                controllers.push_back(*s.network.controller);
+                            }
+                            else if (s.network.use == NetworkUse::J1939)
                             {
                                 controllers.push_back(s.executable_name);
                             }

@@ -408,35 +408,41 @@ TEST_CASE(describe_gives_the_same_text_on_local_and_silkit)
           "arbitrary_address_capable": false
         }
       ],
-      "mac": null
+      "mac": null,
+      "controller": "CAN1"
     },
     {
       "name": "ETH",
       "kind": "ethernet",
       "use": "ethernet",
       "nodes": [],
-      "mac": "02:00:00:00:00:05"
+      "mac": "02:00:00:00:00:05",
+      "controller": "ETH"
     },
     {
       "name": "LIN2",
       "kind": "lin",
       "use": "lin_slave",
       "nodes": [],
-      "mac": null
+      "mac": null,
+      "controller": "LIN2"
     },
     {
       "name": "CAN2",
       "kind": "can",
       "use": "raw",
       "nodes": [],
-      "mac": null
+      "mac": null,
+      "controller": "CAN2.raw"
     },
     {
       "name": "LIN1",
       "kind": "lin",
       "use": "lin_master",
       "nodes": [],
-      "mac": null
+      "mac": null,
+      "controller": "LIN1",
+      "min_slot_ns": 10000000
     }
   ],
   "variables": [
@@ -707,7 +713,8 @@ TEST_CASE(describe_gives_the_text_of_a_real_time_peer)
       "kind": "can",
       "use": "raw",
       "nodes": [],
-      "mac": null
+      "mac": null,
+      "controller": "CAN.raw"
     }
   ],
   "variables": [
@@ -857,5 +864,60 @@ TEST_CASE(describe_bus_monitoring_prefixes_are_refused_alike)
             ecu.output(name, &x);
         }
         CHECK_EQ(ecu.describe().variables.size(), 14u);
+    }
+}
+
+TEST_CASE(describe_reports_controller_and_lin_min_slot_identically_on_local_and_silkit)
+{
+    std::optional<std::string> reference;
+    for (const bool silkit : {false, true})
+    {
+        Simulation sim(on(silkit));
+        Ecu& ecu = sim.add_ecu("Multi", 5ms);
+        static_cast<void>(ecu.j1939("J_DEF"));
+        static_cast<void>(ecu.can("RAW_BUS"));
+        static_cast<void>(ecu.lin_master(
+            "LIN_M",
+            {{0x10, 2, lin::LinChecksumModel::Enhanced, 20ms, lin::LinPublisher::Master},
+             {0x11, 2, lin::LinChecksumModel::Enhanced, 10ms, lin::LinPublisher::Slave},
+             {0x12, 4, lin::LinChecksumModel::Enhanced, 15ms, lin::LinPublisher::Master}}));
+        static_cast<void>(ecu.lin_slave("LIN_S", {.subscriptions = {0x10}}));
+        static_cast<void>(ecu.ethernet("ETH_BUS"));
+
+        const EcuDescription d = ecu.describe();
+        CHECK_EQ(d.networks.size(), 5u);
+        CHECK(d.networks[0].controller == std::optional<std::string>("J_DEF"));
+        CHECK(!d.networks[0].min_slot.has_value());
+        CHECK(d.networks[1].controller == std::optional<std::string>("RAW_BUS.raw"));
+        CHECK(d.networks[2].controller == std::optional<std::string>("LIN_M"));
+        CHECK(d.networks[2].min_slot == std::optional<vehicle_sil::SimDuration>(10ms));
+        CHECK(d.networks[3].controller == std::optional<std::string>("LIN_S"));
+        CHECK(!d.networks[3].min_slot.has_value());
+        CHECK(d.networks[4].controller == std::optional<std::string>("ETH_BUS"));
+        CHECK(!d.networks[4].min_slot.has_value());
+
+        const std::string json = to_json(d);
+        CHECK(json.find("\"controller\": \"RAW_BUS.raw\"") != std::string::npos);
+        CHECK(json.find("\"min_slot_ns\": 10000000") != std::string::npos);
+        if (!reference)
+        {
+            reference = json;
+        }
+        check_text(json, *reference, silkit ? "SIL Kit" : "local");
+    }
+
+    // Custom J1939ChannelOptions::controller_name on a SIL Kit Peer is reported in controller.
+    {
+        Simulation sim(SilKitOptions{});
+        vehicle_sil::PeerOptions options;
+        options.participant = "CustomCtrlPeer";
+        options.registry_uri = sim.registry_uri();
+        options.virtual_time = vehicle_sil::VirtualTimeOptions{5ms};
+        vehicle_sil::Peer peer(options);
+        static_cast<void>(peer.j1939("J_CUSTOM", vehicle_sil::J1939ChannelOptions{.controller_name = "CustomCanCtrl"}));
+        const EcuDescription d = peer.describe();
+        CHECK_EQ(d.networks.size(), 1u);
+        CHECK(d.networks[0].controller == std::optional<std::string>("CustomCanCtrl"));
+        CHECK(to_json(d).find("\"controller\": \"CustomCanCtrl\"") != std::string::npos);
     }
 }

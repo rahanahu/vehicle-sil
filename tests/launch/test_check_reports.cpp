@@ -478,6 +478,7 @@ TEST_CASE(the_json_report_has_every_key_in_a_fixed_order)
         "Engine",
         "Dashboard"
       ],
+      "codecs": [],
       "outside": null
     },
     {
@@ -487,6 +488,7 @@ TEST_CASE(the_json_report_has_every_key_in_a_fixed_order)
       "participants": [
         "Engine"
       ],
+      "codecs": [],
       "outside": null
     }
   ],
@@ -887,7 +889,7 @@ TEST_CASE(the_reports_show_a_disabled_participant)
     CHECK(json.find("      \"required\": true,\n      \"enabled\": false,\n      \"manual\": false,\n"
                     "      \"role\": \"ecu\",\n      \"step_ms\": null,\n      \"status\": \"disabled\",\n"
                     "      \"reported\": null,\n      \"variables\": null,\n      \"network_map\": null,\n      \"j1939_nodes\": null,\n      \"control\": null\n") != std::string::npos);
-    CHECK(json.find("      \"participants\": [\n        \"Engine\"\n      ],\n      \"outside\": null\n") != std::string::npos);
+    CHECK(json.find("      \"participants\": [\n        \"Engine\"\n      ],\n      \"codecs\": [],\n      \"outside\": null\n") != std::string::npos);
 }
 
 TEST_CASE(the_reports_show_a_role_that_is_not_ecu)
@@ -1285,6 +1287,7 @@ TEST_CASE(the_outputs_show_where_a_network_is_connected)
     CHECK(json.find("      \"participants\": [\n"
                     "        \"Camera\"\n"
                     "      ],\n"
+                    "      \"codecs\": [],\n"
                     "      \"outside\": {\n"
                     "        \"tool\": \"vehicle_sil_ethernet_bridge\",\n"
                     "        \"tool_path\": \"/opt/vsil/bin/vehicle_sil_ethernet_bridge\",\n"
@@ -1305,7 +1308,7 @@ TEST_CASE(the_outputs_show_where_a_network_is_connected)
                     "\"bridge.CAN1\",\n        \"command\": null\n      }\n") != std::string::npos);
     // A network that is not connected has "outside": null.
     CHECK(json.find("\"name\": \"BODY\",\n      \"kind\": \"lin\",\n      \"line\": 7,\n      \"participants\": [],\n"
-                    "      \"outside\": null\n    }") != std::string::npos);
+                    "      \"codecs\": [],\n      \"outside\": null\n    }") != std::string::npos);
 }
 
 TEST_CASE(file_only_check_computes_raw_sha256_eligibility_and_sorted_findings_without_running_ecus)
@@ -2637,4 +2640,52 @@ TEST_CASE(check_file_preserves_yaml12_param_types_unicode_columns_and_yaml_vs_js
         CHECK(rJson.config.has_value());
         CHECK(rJson.passed());
     }
+}
+
+TEST_CASE(check_json_emits_network_codecs_and_reported_controller_and_min_slot_ns)
+{
+    Setup s;
+    s.network("J1939_CAN", NetworkKind::Can, 3);
+    s.config.networks[0].codecs.push_back({"codecs/engine.dbc", can_codec::DbcMode::J1939, 4});
+    s.config.networks[0].codecs.push_back({"codecs/raw.yaml", can_codec::DbcMode::Auto, 5});
+    s.network("BODY_LIN", NetworkKind::Lin, 6);
+
+    NetworkDescription can_net{"J1939_CAN", NetworkUse::J1939, {node(0x00)}};
+    can_net.controller = "CustomCanCtrl";
+    NetworkDescription lin_master_net{"BODY_LIN", NetworkUse::LinMaster, {}};
+    lin_master_net.controller = "BODY_LIN";
+    lin_master_net.min_slot = 10ms;
+    NetworkDescription lin_slave_net{"BODY_LIN", NetworkUse::LinSlave, {}};
+    lin_slave_net.controller = "BODY_LIN";
+
+    s.described(participant("Gateway", 10), ecu("Gateway", 5ms, {can_net, lin_master_net}))
+        .described(participant("Seat", 13), ecu("Seat", 10ms, {lin_slave_net}));
+
+    Checked r;
+    r.file = "sim.yaml";
+    r.config = s.config;
+    r.participants = s.results;
+    r.findings = check_participants(s.config, s.results, "1.0.0");
+    sort_findings(r.findings);
+
+    const std::string json = format_json(r);
+    CHECK(json.find("\"controller\": \"CustomCanCtrl\"") != std::string::npos);
+    CHECK(json.find("\"controller\": \"BODY_LIN\",\n            \"min_slot_ns\": 10000000") != std::string::npos);
+    CHECK(json.find("      \"codecs\": [\n"
+                    "        {\n"
+                    "          \"file\": \"codecs/engine.dbc\",\n"
+                    "          \"dbc_mode\": \"j1939\",\n"
+                    "          \"line\": 4\n"
+                    "        },\n"
+                    "        {\n"
+                    "          \"file\": \"codecs/raw.yaml\",\n"
+                    "          \"dbc_mode\": \"auto\",\n"
+                    "          \"line\": 5\n"
+                    "        }\n"
+                    "      ],\n") != std::string::npos);
+    // BODY_LIN has no codecs: emits empty array [].
+    CHECK(json.find("\"name\": \"BODY_LIN\",\n      \"kind\": \"lin\",\n      \"line\": 6,\n      \"participants\": [\n"
+                    "        \"Gateway\",\n        \"Seat\"\n      ],\n      \"codecs\": [],\n") != std::string::npos);
+    // Static LIN determinism warning is surfaced in check findings.
+    CHECK(json.find("\"code\": \"lin-slave-step-not-less-than-slot\"") != std::string::npos);
 }

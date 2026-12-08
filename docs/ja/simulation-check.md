@@ -165,6 +165,7 @@
 | `name-conflict` | エラー | 同じネットワークで、2 つ以上の J1939 ノードの NAME が同じです。 | ノードごとに別の NAME にします。`j1939_nodes` で、片方の identity number を変えます（指摘の文が、書く行を言います）。 |
 | `lin-masters` | エラー | 1 つの LIN のネットワークに master が 2 つ以上あります（同じ participant の 2 回も）。 | master を 1 つにします（ほかを slave にするか、`lin_master()` を 1 回だけ呼びます）。 |
 | `lin-no-master` | エラー（`describe: false` の participant がいるときは注記） | LIN の slave がいて、master がいません。 | master になる participant を追加します。 |
+| `lin-slave-step-not-less-than-slot` | 警告 | `LinSlave` participant のステップ幅 `D` が、LIN master の最短スケジュールスロット長 `S`（`min_slot_ns`）以上になっており、SIL Kit LIN の決定論不変条件 `D < S` に反します。 | LIN slave のステップ幅を小さくするか、master の最短 LIN スケジュールスロット長を広げます。 |
 | `ethernet-duplicate-mac` | エラー | 1 つのイーサネットのネットワークで、2 つ以上の participant が同じ MAC アドレスを `--describe` に出力しています。 | participant ごとに別のアドレスにします（`eth::ChannelOptions::mac` と、送信するフレームの送信元のアドレス）。 |
 | `ethernet-mac-unknown` | 注記 | イーサネットのネットワークに、MAC アドレスを `--describe` に出力しない participant がいます。 | `ethernet()` にアドレスを渡す（`eth::ChannelOptions::mac`）か、アドレスが重ならないことを自分で確認します。 |
 | `unused-network` | 警告（`describe: false` の participant がいるときは注記） | どの participant も使わないネットワークです。 | ネットワークを削除するか、ECU の側のネットワーク名を確認します。 |
@@ -500,7 +501,7 @@ failed: 3 errors, 1 warning, 0 notes
 | `"skipped"` | 設定ファイルのエラーで進めなかった |
 | `"disabled"` | 無効にした（項目にエラーがあっても） |
 
-**`reported`**: キーは `vehicle_sil`、`name`、`step_ns`、`networks` です（`--describe` の JSON と同じ形）。ネットワークの名前は実行ファイルの名前のままで、`network_names` を当てる前です。ノードのアドレスと NAME も、実行ファイルのコードの値のままで、`j1939_nodes` を当てる前です。変数は、次の `variables` にあります。
+**`reported`**: キーは `vehicle_sil`、`name`、`step_ns`、`networks` です（`--describe` の JSON と同じ形で、報告された場合は省略可能な `controller` と LIN master の `min_slot_ns` を含みます）。ネットワークの名前は実行ファイルの名前のままで、`network_names` を当てる前です。ノードのアドレスと NAME も、実行ファイルのコードの値のままで、`j1939_nodes` を当てる前です。変数は、次の `variables` にあります。
 
 **`variables`**: 設定ファイルの `variables`（対応表）を反映した後の名前、型、範囲、単位です。シナリオと Control API が見るものと同じです。対応表がなければ、ECU が出力したままです。要素の形は `--describe` の JSON の `variables[]` と同じです（`name`、`type`、`causality`、`unit`、`min`、`max`、`step`、`description`、`initial`、`items`、`builtin`。[ecu-executable.md](ecu-executable.md) の「JSON の形式」）。`initial` は ECU の宣言が終わった時点（最初のステップより前）の値で、対応表の倍率とオフセットを反映します。ECU が開始処理で別の値を設定すると 0 ms の値は違うことがあり、読めなかったときは `null` です。実行の前に、どの ECU にどの変数があるかを見るのに使います。
 
@@ -546,6 +547,7 @@ failed: 3 errors, 1 warning, 0 notes
 | `networks[].kind` | 種類（読めなかったときは `null`） |
 | `networks[].line` | 設定ファイルの行 |
 | `networks[].participants` | ネットワークを使う participant 名（設定ファイルの順。`network_names` を当てた後の名前で数える） |
+| `networks[].codecs` | ネットワークに宣言されたコーデックファイル（設定ファイルの `codecs:`、なければ `[]`）。各要素は `file`（相対パス）、`dbc_mode`（`"auto"`、`"raw"`、`"j1939"`）、`line`（1 始まりの行番号）を持つ |
 | `time_lock.locked` | 実行がシミュレーションの外につながっているために実時間を保つなら `true` です。速さ 1 で動き、照合は 1 以外の `--speed`、`--start-paused`、`--after-scenario pause` を断ります（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。設定ファイルを読めないとき、`time_lock` は `null` です |
 | `time_lock.because` | 実行を外につなぐもの: `--connect` でつなぐネットワーク（先が `none` でないもの）の名前、その後に有効な `role: bridge` の participant の名前。`--time-policy free` では `locked` が `false` で、名前は同じように並びます。外につなぐものがなければ空です |
 | `networks[].outside` | `--connect` でつなぐネットワークでは、そのブリッジです（下のキー）。ほかのネットワークでは `null` です（ブリッジを探さないので、出力がその PC の道具で変わりません） |
@@ -621,7 +623,8 @@ participants:
                 "arbitrary_address_capable": false
               }
             ],
-            "mac": null
+            "mac": null,
+            "controller": "J1939_CAN"
           }
         ]
       },
@@ -722,6 +725,7 @@ participants:
       "participants": [
         "Engine"
       ],
+      "codecs": [],
       "outside": null
     }
   ],
@@ -761,6 +765,25 @@ participants:
 ```
 
 このドキュメントの設定ファイルと出力の例は、CTest の `launch_cli.docs` が、実際の実行ファイルと照合します（`vehicle_sil` のバージョンを除いて、バイト単位で）。
+
+## 設定ファイルのひな形生成（`init`）
+
+`vehicle_sil_launch init` は、`# yaml-language-server: $schema=...` と現在の形式ヘッダーを含む YAML 1.2 のひな形を生成します。
+
+```bash
+vehicle_sil_launch init [--kind simulation|scenario|template|codec|dashboard|project] [<path>] [--force]
+```
+
+| `--kind` | 既定の `<path>` | 形式ヘッダー |
+|---|---|---|
+| `simulation`（既定） | `simulation.yaml` | `vehicle_sil_simulation: 3` |
+| `scenario` | `scenario.yaml` | `vehicle_sil_scenario: 2` |
+| `template` | `template.yaml` | `vehicle_sil_scenario_template: 2` |
+| `codec` | `codec.yaml` | `vehicle_sil_codec: 1` |
+| `dashboard` | `simulation.dashboard.yaml` | `vehicle_sil_dashboard: 2` |
+| `project` | `vehicle-sil.yaml` | `vehicle_sil_project: 2` |
+
+`init` は `--force` がない限り既存のファイルを上書きせず（非 0 で終了）、カレントディレクトリ配下に収まらない出力パス（`..` による脱出、作業ディレクトリ外の絶対パス、シンボリックリンクによる脱出）を拒否します。
 
 ## 関連するドキュメント
 

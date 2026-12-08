@@ -314,8 +314,10 @@ void GatedLinPort::send_header(SimTime now, lin::LinId id, std::uint8_t data_len
     const bool passes = connection_.can_tx(bus_);
     const bool passes_rx = passes && BusConnection::bus_can_rx(bus_);
     sent_.store(passes_rx ? static_cast<int>(id) : kNone, std::memory_order_release);
+    master_step_slot_ = MasterStepSlot::SlaveHeader;
     if (passes)
     {
+        ++master_tx_count_;
         inner_.send_header(now, id, data_length, checksum_model);
     }
 }
@@ -326,8 +328,10 @@ void GatedLinPort::send_frame(SimTime now, const lin::LinFrame& frame)
     // the TX gate only (not blocked by per-bus rx == false).
     const bool passes = connection_.can_tx(bus_);
     sent_.store(passes ? static_cast<int>(frame.id) : kNone, std::memory_order_release);
+    master_step_slot_ = MasterStepSlot::MasterFrame;
     if (passes)
     {
+        ++master_tx_count_;
         inner_.send_frame(now, frame);
     }
 }
@@ -335,6 +339,7 @@ void GatedLinPort::send_frame(SimTime now, const lin::LinFrame& frame)
 void GatedLinPort::send_go_to_sleep(SimTime now)
 {
     sent_.store(kNone, std::memory_order_release);
+    master_step_slot_ = MasterStepSlot::GoToSleep;
     if (connection_.can_tx(bus_))
     {
         inner_.send_go_to_sleep(now);
@@ -345,8 +350,32 @@ void GatedLinPort::respond(SimTime header_time, const lin::LinFrame& frame)
 {
     if (connection_.can_tx(bus_))
     {
+        {
+            const std::lock_guard lock(slave_tx_mutex_);
+            slave_tx_times_.push_back(header_time);
+        }
         inner_.respond(header_time, frame);
     }
+}
+
+std::uint64_t GatedLinPort::commit_slave_tx_before(SimTime now)
+{
+    std::uint64_t committed = 0;
+    const std::lock_guard lock(slave_tx_mutex_);
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < slave_tx_times_.size(); ++i)
+    {
+        if (slave_tx_times_[i] < now)
+        {
+            ++committed;
+        }
+        else
+        {
+            slave_tx_times_[keep++] = slave_tx_times_[i];
+        }
+    }
+    slave_tx_times_.resize(keep);
+    return committed;
 }
 
 void GatedLinPort::send_wakeup(SimTime now)

@@ -506,6 +506,8 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `networks[].nodes[].j1939_name` | NAME（`"0x"` と 16 桁）。NAME のないノードは `null` |
 | `networks[].nodes[].arbitrary_address_capable` | NAME の任意アドレスの bit（NAME がなければ `false`） |
 | `networks[].mac` | イーサネットのネットワークでの ECU のアドレス（`"02:00:00:00:00:01"` の形、小文字）。出力していないときと、イーサネット以外のネットワークでは `null` |
+| `networks[].controller` | 省略可能なこのネットワーク上の SIL Kit コントローラ名（J1939/LIN/Ethernet は `"<network>"` または `J1939ChannelOptions::controller_name`、Raw CAN `Ecu::can()` は `"<network>.raw"`）。外部ポートやブリッジなど該当しない場合は省略 |
+| `networks[].min_slot_ns` | 省略可能な LIN スケジュールの最短スロット長（ナノ秒、`use: "lin_master"` のみ）。ほかの用途では省略 |
 | `variables` | 変数の配列（先頭に `ecu.connected`、続いて ECU の宣言した変数が宣言順、その後にバス別の組み込みゲート `ecu.bus.<net>.{connected,tx,rx}`） |
 | `variables[].name` | 変数の名前 |
 | `variables[].type` | `"bool"`、`"integer"`、`"real"`、`"enum"` |
@@ -559,7 +561,8 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
           "arbitrary_address_capable": false
         }
       ],
-      "mac": null
+      "mac": null,
+      "controller": "J1939_CAN"
     }
   ],
   "variables": [

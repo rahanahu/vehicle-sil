@@ -7,6 +7,7 @@
 
 #include "vehicle_sil/cli/args.hpp"
 #include "vehicle_sil/launch/connections.hpp"
+#include "vehicle_sil/launch/init.hpp"
 #include "vehicle_sil/launch/monitor.hpp"
 #include "vehicle_sil/launch/request.hpp"
 #include "vehicle_sil/launch/test.hpp"
@@ -131,5 +132,7 @@ struct ParsedTest
 [[nodiscard]] ParsedTest build_test_options(const cli::Args& args, const RequestEnv& env = {});
 
 [[nodiscard]] launch::MonitorRequest build_monitor_request(const cli::Args& args);
+
+[[nodiscard]] launch::InitRequest build_init_request(const cli::Args& args);
 
 } // namespace vehicle_sil::launch_cli

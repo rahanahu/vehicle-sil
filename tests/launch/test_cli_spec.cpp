@@ -36,6 +36,7 @@ bool contains(std::string_view text, std::string_view needle)
 TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
 {
     CHECK(parse_subcommand("check") == Subcommand::Check);
+    CHECK(parse_subcommand("init") == Subcommand::Init);
     CHECK(parse_subcommand("run") == Subcommand::Run);
     CHECK(parse_subcommand("serve") == Subcommand::Serve);
     CHECK(parse_subcommand("test") == Subcommand::Test);
@@ -50,6 +51,7 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
 
     CHECK(command_kind(Subcommand::None) == launch::CommandKind::Check);
     CHECK(command_kind(Subcommand::Check) == launch::CommandKind::Check);
+    CHECK(command_kind(Subcommand::Init) == launch::CommandKind::Check);
     CHECK(command_kind(Subcommand::CanLog) == launch::CommandKind::Check);
     CHECK(command_kind(Subcommand::Version) == launch::CommandKind::Check);
     CHECK(command_kind(Subcommand::Run) == launch::CommandKind::Run);
@@ -60,6 +62,9 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
 
     CHECK(contains(usage_hint(Subcommand::None), "vehicle_sil_launch <command>"));
     CHECK(contains(usage_hint(Subcommand::Check), "vehicle_sil_launch check"));
+    CHECK(contains(usage_hint(Subcommand::Init), "vehicle_sil_launch init"));
+    CHECK(contains(help_text(Subcommand::Init, false),
+                   "Exit codes: 0 created, 1 file exists, 3 I/O error, 4 usage error or path refused"));
     CHECK(contains(usage_hint(Subcommand::Run), "vehicle_sil_launch run"));
     CHECK(contains(usage_hint(Subcommand::Serve), "vehicle_sil_launch serve"));
     CHECK(contains(usage_hint(Subcommand::Test), "vehicle_sil_launch test"));

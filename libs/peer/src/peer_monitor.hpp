@@ -17,6 +17,38 @@
 
 namespace vehicle_sil::detail {
 
+struct MonitoredRawCan
+{
+    std::string code_name;
+    std::string simulation_name;
+    can::RawChannel* channel = nullptr;
+};
+
+struct MonitoredLin
+{
+    std::string code_name;
+    std::string simulation_name;
+    GatedLinPort* gate = nullptr;
+    lin::LinMaster* master = nullptr;
+    lin::LinSlave* slave = nullptr;
+};
+
+struct MonitoredEth
+{
+    std::string code_name;
+    std::string simulation_name;
+    eth::Channel* channel = nullptr;
+};
+
+struct PeerMonitorSources
+{
+    std::vector<MonitoredRawCan> raw_channels;
+    std::vector<MonitoredLin> lin_nodes;
+    std::vector<MonitoredEth> ethernet_channels;
+};
+
+PeerMonitorSources peer_monitor_sources(Peer& peer);
+
 /// What the monitoring keeps between steps. Used on the step thread only (and by the outputs'
 /// getters, which run in the samples on the step thread).
 struct PeerMonitor
@@ -31,7 +63,20 @@ struct PeerMonitor
         j1939::Address address{};
     };
 
+    struct LinWatch
+    {
+        GatedLinPort* gate = nullptr;
+        lin::LinMaster* master = nullptr;
+        lin::LinSlave* slave = nullptr;
+        std::uint64_t frames_sent = 0;
+        std::uint64_t frames_received = 0;
+        std::uint64_t prev_completed = 0;
+        std::uint64_t prev_responses_ok = 0;
+        bool active_slot_is_slave = false;
+    };
+
     std::vector<NodeWatch> nodes;
+    std::vector<LinWatch> lin_nodes;
     std::uint64_t steps = 0;
     SimTime now{};
     Wall::time_point app_begin{};
@@ -40,8 +85,10 @@ struct PeerMonitor
 
     /// Before the application of a step (after the agent applied the writes).
     void before_step() { app_begin = Wall::now(); }
+    /// Immediately before the LIN nodes' step(now), on the step thread.
+    void before_lin_step();
     /// After the application and the LIN nodes of the step at `t`, before the agent samples:
-    /// counts the step, measures it and logs the nodes' address changes.
+    /// counts the step, measures it, commits deterministic LIN counters, and logs node address changes.
     void after_step(SimTime t, control::Agent& agent);
     /// Simulation seconds per wall-clock second since the previous sample.
     double speed();

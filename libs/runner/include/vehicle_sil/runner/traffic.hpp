@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //
 // What went over the networks of a run (RunTraffic, the result's "traffic"): per network, the
-// participants known to be on it with their J1939 counters, and those the launcher cannot place.
-// Part of the run's result (run_outcome.hpp). Internal; the output: docs/simulation-run.md.
+// participants known to be on it with their bus frame counters (J1939, raw CAN, LIN, Ethernet),
+// and those the launcher cannot place. Part of the run's result (run_outcome.hpp). Internal; the
+// output: docs/simulation-run.md.
 #pragma once
 
 #include "vehicle_sil/core/sim_time.hpp"
@@ -22,7 +23,7 @@ enum class TrafficNotCounted
     NoControlLink, ///< no control agent of it said hello: nothing came from it
     Restarted,     ///< more than one process ran under its name: its counters began again
     RealTime,      ///< it does not run in virtual time (or its samples are far ahead of the run's time)
-    NoCounters,    ///< its control agent has no J1939 counters for the network (another use of it)
+    NoCounters,    ///< its control agent has no bus frame counters for the network
     Mapped,        ///< the entry's `variables` map the counters: their values are not the executable's
     NoSample,      ///< no sample of a step before the end came
 };
@@ -30,8 +31,9 @@ enum class TrafficNotCounted
 /// result's "not_counted"); None: "".
 [[nodiscard]] const char* traffic_not_counted_name(TrafficNotCounted why);
 
-/// One participant on one network: the J1939 frames it had sent and received there, as its last
-/// step that began before the run's end said (RunTraffic).
+/// One participant on one network: the frames it had sent and received there (J1939, raw CAN,
+/// LIN, or Ethernet; J1939 + raw CAN summed when a participant uses both on one CAN network), as
+/// its last step that began before the run's end said (RunTraffic).
 struct TrafficParticipant
 {
     std::string name;

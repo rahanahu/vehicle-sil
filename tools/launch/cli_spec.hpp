@@ -21,6 +21,7 @@ enum class Subcommand
 {
     None,
     Check,
+    Init,
     Run,
     Serve,
     Test,

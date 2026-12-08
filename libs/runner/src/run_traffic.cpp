@@ -107,30 +107,66 @@ std::optional<std::int64_t> counter(const control::Snapshot& sample, const std::
 
 TrafficSchema traffic_schema(const control::PeerInfo& peer)
 {
+    struct Entry
+    {
+        std::string_view prefix;
+        TrafficColumns columns;
+    };
     TrafficSchema out;
     out.virtual_time = peer.virtual_time;
+    std::vector<Entry> entries;
     for (std::size_t i = 0; i < peer.schema.size(); ++i)
     {
         const control::VariableInfo& variable = peer.schema[i];
-        // With a variable map, the name the agent announced is beside the one the clients see.
-        const bool mapped = i < peer.sources.size() && !peer.sources[i].empty();
-        const std::string_view announced = mapped ? std::string_view(peer.sources[i]) : std::string_view(variable.name);
-        const std::string_view sent = monitor_names::j1939_network(announced, monitor_names::kFramesSent);
-        const std::string_view received = monitor_names::j1939_network(announced, monitor_names::kFramesReceived);
-        const std::string_view network = !sent.empty() ? sent : received;
-        if (network.empty() || variable.type != control::ValueType::Integer)
+        if (variable.type != control::ValueType::Integer)
         {
             continue;
         }
-        auto columns = std::find_if(out.counters.begin(), out.counters.end(),
-                                    [network](const TrafficColumns& c) { return c.network == network; });
-        if (columns == out.counters.end())
+        // With a variable map, the name the agent announced is beside the one the clients see.
+        const bool mapped = i < peer.sources.size() && !peer.sources[i].empty();
+        const std::string_view announced = mapped ? std::string_view(peer.sources[i]) : std::string_view(variable.name);
+        std::string_view matched_prefix;
+        std::string_view network;
+        bool is_sent = false;
+        for (const std::string_view prefix : monitor_names::kTrafficPrefixes)
         {
-            out.counters.push_back(TrafficColumns{std::string(network), {}, {}, false});
-            columns = out.counters.end() - 1;
+            if (const std::string_view sent = monitor_names::bus_network(prefix, announced, monitor_names::kFramesSent);
+                !sent.empty())
+            {
+                matched_prefix = prefix;
+                network = sent;
+                is_sent = true;
+                break;
+            }
+            if (const std::string_view received =
+                    monitor_names::bus_network(prefix, announced, monitor_names::kFramesReceived);
+                !received.empty())
+            {
+                matched_prefix = prefix;
+                network = received;
+                is_sent = false;
+                break;
+            }
         }
-        (!sent.empty() ? columns->sent : columns->received) = i;
-        columns->mapped = columns->mapped || mapped;
+        if (network.empty())
+        {
+            continue;
+        }
+        auto entry = std::find_if(entries.begin(), entries.end(), [matched_prefix, network](const Entry& e) {
+            return e.prefix == matched_prefix && e.columns.network == network;
+        });
+        if (entry == entries.end())
+        {
+            entries.push_back(Entry{matched_prefix, TrafficColumns{std::string(network), {}, {}, false}});
+            entry = entries.end() - 1;
+        }
+        (is_sent ? entry->columns.sent : entry->columns.received) = i;
+        entry->columns.mapped = entry->columns.mapped || mapped;
+    }
+    out.counters.reserve(entries.size());
+    for (auto& entry : entries)
+    {
+        out.counters.push_back(std::move(entry.columns));
     }
     return out;
 }
@@ -262,16 +298,53 @@ TrafficParticipant row(const std::string& name, const TrafficSeen& c, const std:
     {
         out.virtual_time = c.schema.virtual_time;
     }
-    const auto columns = std::find_if(c.schema.counters.begin(), c.schema.counters.end(),
-                                      [&network](const TrafficColumns& n) { return n.network == network; });
-    const bool has = columns != c.schema.counters.end() && columns->complete();
-    const std::optional<std::int64_t> sent = has && c.last ? counter(*c.last, columns->sent) : std::nullopt;
-    const std::optional<std::int64_t> received = has && c.last ? counter(*c.last, columns->received) : std::nullopt;
+    bool found = false;
+    bool all_complete = true;
+    bool any_mapped = false;
+    std::optional<std::int64_t> sent_total;
+    std::optional<std::int64_t> received_total;
+    if (c.last)
+    {
+        sent_total = 0;
+        received_total = 0;
+    }
+    for (const TrafficColumns& col : c.schema.counters)
+    {
+        if (col.network != network)
+        {
+            continue;
+        }
+        found = true;
+        any_mapped = any_mapped || col.mapped;
+        if (!col.complete())
+        {
+            all_complete = false;
+            continue;
+        }
+        if (c.last && sent_total && received_total)
+        {
+            const std::optional<std::int64_t> s = counter(*c.last, col.sent);
+            const std::optional<std::int64_t> r = counter(*c.last, col.received);
+            if (!s || !r)
+            {
+                sent_total.reset();
+                received_total.reset();
+            }
+            else
+            {
+                *sent_total += *s;
+                *received_total += *r;
+            }
+        }
+    }
+    const bool has = found && all_complete;
+    const std::optional<std::int64_t> sent = has && c.last ? sent_total : std::nullopt;
+    const std::optional<std::int64_t> received = has && c.last ? received_total : std::nullopt;
     out.not_counted = c.restarted                              ? TrafficNotCounted::Restarted
                       : !c.hello                               ? TrafficNotCounted::NoControlLink
                       : !c.schema.virtual_time || c.off_time   ? TrafficNotCounted::RealTime
                       : !has                                   ? TrafficNotCounted::NoCounters
-                      : columns->mapped                        ? TrafficNotCounted::Mapped
+                      : any_mapped                             ? TrafficNotCounted::Mapped
                       : !c.last || !sent || !received          ? TrafficNotCounted::NoSample
                                                                : TrafficNotCounted::None;
     if (out.counted())

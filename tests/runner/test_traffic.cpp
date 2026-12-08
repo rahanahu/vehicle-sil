@@ -848,3 +848,117 @@ TEST_CASE(run_samples_stamps_disconnects_with_virtual_time_and_clears_stale_hist
     hub.agent_disconnected(b3.connection);
     CHECK(samples.take_disconnects().empty());
 }
+
+TEST_CASE(traffic_counts_raw_can_lin_and_ethernet_counters)
+{
+    using vehicle_sil::runner::detail::traffic_schema;
+    auto make_schema = [](std::initializer_list<std::string_view> names) {
+        control::PeerInfo peer;
+        peer.virtual_time = true;
+        for (std::string_view n : names)
+        {
+            control::VariableInfo v;
+            v.name = std::string(n);
+            v.type = control::ValueType::Integer;
+            v.causality = control::Causality::Output;
+            peer.schema.push_back(std::move(v));
+        }
+        return traffic_schema(peer);
+    };
+
+    TrafficPlan plan;
+    plan.buses = {{"RAW_BUS", "can"}, {"BODY_LIN", "lin"}, {"ETH_BUS", "ethernet"}};
+    plan.participants = {
+        {"CanA", true, true, {"RAW_BUS"}},
+        {"CanB", true, true, {"RAW_BUS"}},
+        {"LinM", true, true, {"BODY_LIN"}},
+        {"LinS", true, true, {"BODY_LIN"}},
+        {"EthA", true, true, {"ETH_BUS"}},
+        {"EthB", true, true, {"ETH_BUS"}},
+    };
+    Fed fed(plan);
+    fed.hello(0, make_schema({"can.RAW_BUS.frames_received", "can.RAW_BUS.frames_sent"}));
+    fed.hello(1, make_schema({"can.RAW_BUS.frames_received", "can.RAW_BUS.frames_sent"}));
+    fed.hello(2, make_schema({"lin.BODY_LIN.frames_received", "lin.BODY_LIN.frames_sent"}));
+    fed.hello(3, make_schema({"lin.BODY_LIN.frames_received", "lin.BODY_LIN.frames_sent"}));
+    fed.hello(4, make_schema({"eth.ETH_BUS.frames_received", "eth.ETH_BUS.frames_sent"}));
+    fed.hello(5, make_schema({"eth.ETH_BUS.frames_received", "eth.ETH_BUS.frames_sent"}));
+
+    fed.put(0, sample(90ms, 0, 5), 90ms);
+    fed.put(1, sample(90ms, 5, 0), 90ms);
+    fed.put(2, sample(90ms, 2, 6), 90ms);
+    fed.put(3, sample(90ms, 4, 2), 90ms);
+    fed.put(4, sample(90ms, 0, 3), 90ms);
+    fed.put(5, sample(90ms, 3, 0), 90ms);
+
+    check_text(said(fed.finish(100)),
+               "before 100\n"
+               "RAW_BUS (can) counted 2 senders 1 receivers 1 delivered yes\n"
+               "  CanA counted at 90 sent 5 received 0\n"
+               "  CanB counted at 90 sent 0 received 5\n"
+               "BODY_LIN (lin) counted 2 senders 2 receivers 2 delivered yes\n"
+               "  LinM counted at 90 sent 6 received 2\n"
+               "  LinS counted at 90 sent 2 received 4\n"
+               "ETH_BUS (ethernet) counted 2 senders 1 receivers 1 delivered yes\n"
+               "  EthA counted at 90 sent 3 received 0\n"
+               "  EthB counted at 90 sent 0 received 3\n");
+}
+
+TEST_CASE(traffic_sums_j1939_and_raw_can_on_same_network)
+{
+    using vehicle_sil::runner::detail::traffic_schema;
+    control::PeerInfo hybrid_peer;
+    hybrid_peer.virtual_time = true;
+    for (const char* name : {"j1939.BUS.frames_received", "j1939.BUS.frames_sent", "can.BUS.frames_received",
+                             "can.BUS.frames_sent"})
+    {
+        control::VariableInfo v;
+        v.name = name;
+        v.type = control::ValueType::Integer;
+        v.causality = control::Causality::Output;
+        hybrid_peer.schema.push_back(std::move(v));
+    }
+
+    // Both j1939.* and can.* pairs on BUS are summed into one participant row.
+    {
+        Fed fed(pair_plan());
+        fed.hello(0, traffic_schema(hybrid_peer));
+        fed.hello(1, counters("BUS"));
+        auto snap_a = std::make_shared<control::Snapshot>();
+        snap_a->time = at(90ms);
+        snap_a->sequence = 10;
+        snap_a->values = {control::Value{std::int64_t{2}}, control::Value{std::int64_t{7}},
+                          control::Value{std::int64_t{3}}, control::Value{std::int64_t{4}}};
+        fed.put(0, snap_a, 90ms);
+        fed.put(1, sample(90ms, 11, 5), 90ms);
+        check_text(said(fed.finish(100)),
+                   "before 100\n"
+                   "BUS (can) counted 2 senders 2 receivers 2 delivered yes\n"
+                   "  A counted at 90 sent 11 received 5\n"
+                   "  B counted at 90 sent 5 received 11\n");
+    }
+
+    // If one of the pairs is remapped by variables:, the participant is marked Mapped rather than
+    // reporting a partial sum.
+    {
+        control::PeerInfo mapped_peer = hybrid_peer;
+        mapped_peer.schema.at(3).name = "custom.can.sent";
+        mapped_peer.sources.assign(mapped_peer.schema.size(), std::string{});
+        mapped_peer.sources.at(3) = "can.BUS.frames_sent";
+        Fed fed(pair_plan());
+        fed.hello(0, traffic_schema(mapped_peer));
+        fed.hello(1, counters("BUS"));
+        auto snap_a = std::make_shared<control::Snapshot>();
+        snap_a->time = at(90ms);
+        snap_a->sequence = 10;
+        snap_a->values = {control::Value{std::int64_t{2}}, control::Value{std::int64_t{7}},
+                          control::Value{std::int64_t{3}}, control::Value{std::int64_t{4}}};
+        fed.put(0, snap_a, 90ms);
+        fed.put(1, sample(90ms, 11, 5), 90ms);
+        check_text(said(fed.finish(100)),
+                   "before 100\n"
+                   "BUS (can) counted 1 senders 1 receivers 1 delivered ?\n"
+                   "  A mapped at - sent - received -\n"
+                   "  B counted at 90 sent 5 received 11\n");
+    }
+}

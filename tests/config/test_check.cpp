@@ -2682,3 +2682,123 @@ TEST_CASE(check_faults_rejects_cli_delimiters)
     CHECK_EQ(empty_findings.size(), std::size_t{1});
     CHECK(empty_findings[0].severity == Severity::Error && empty_findings[0].code == "fault-controller");
 }
+
+TEST_CASE(read_description_parses_and_validates_controller_and_min_slot_ns)
+{
+    const auto base = [](const std::string& extra_net_fields, const char* use = "lin_master") {
+        return std::string(R"({"vehicle_sil_ecu":1,"vehicle_sil":"0.11.0","name":"Ecu","step_ns":5000000,"networks":[{)"
+                           R"("name":"LIN1","kind":"lin","use":")") +
+               use + R"(","nodes":[],"mac":null)" + extra_net_fields + R"(}],"variables":[]})";
+    };
+
+    // Valid controller + min_slot_ns on lin_master round-trip cleanly.
+    {
+        const ReportedEcu r = read_description(base(R"(,"controller":"LIN1","min_slot_ns":10000000)"));
+        CHECK_EQ(r.description.networks.size(), 1u);
+        CHECK(r.description.networks[0].controller == std::optional<std::string>("LIN1"));
+        CHECK(r.description.networks[0].min_slot == std::optional<SimDuration>(10ms));
+    }
+
+    // Empty controller is rejected.
+    CHECK(vehicle_sil::unit::throws<DescriptionError>([&] { static_cast<void>(read_description(base(R"(,"controller":"")"))); }));
+    // Non-string controller is rejected.
+    CHECK(vehicle_sil::unit::throws<DescriptionError>([&] { static_cast<void>(read_description(base(R"(,"controller":42)"))); }));
+    // Non-positive or non-integer min_slot_ns is rejected.
+    CHECK(vehicle_sil::unit::throws<DescriptionError>([&] { static_cast<void>(read_description(base(R"(,"min_slot_ns":0)"))); }));
+    CHECK(vehicle_sil::unit::throws<DescriptionError>([&] { static_cast<void>(read_description(base(R"(,"min_slot_ns":-5)"))); }));
+    CHECK(vehicle_sil::unit::throws<DescriptionError>([&] { static_cast<void>(read_description(base(R"(,"min_slot_ns":"10")"))); }));
+    // min_slot_ns on non-lin_master use is rejected.
+    CHECK(vehicle_sil::unit::throws<DescriptionError>(
+        [&] { static_cast<void>(read_description(base(R"(,"min_slot_ns":10000000)", "lin_slave"))); }));
+}
+
+TEST_CASE(lin_slave_step_not_less_than_slot_warns_when_step_ge_min_slot)
+{
+    const auto make_master = [](std::optional<SimDuration> min_slot) {
+        NetworkDescription n{"Body", NetworkUse::LinMaster, {}};
+        n.controller = "Body";
+        n.min_slot = min_slot;
+        return n;
+    };
+    const auto make_slave = []() {
+        NetworkDescription n{"Body", NetworkUse::LinSlave, {}};
+        n.controller = "Body";
+        return n;
+    };
+
+    // D < S (5 ms < 10 ms): clean.
+    {
+        Setup s;
+        s.network("Body", NetworkKind::Lin, 3)
+            .described(participant("Gateway", 6), ecu("Gateway", 5ms, {make_master(10ms)}))
+            .described(participant("Seat", 9), ecu("Seat", 5ms, {make_slave()}));
+        check_text(s.check(), "");
+    }
+
+    // D == S (10 ms >= 10 ms): warning lin-slave-step-not-less-than-slot.
+    {
+        Setup s;
+        s.network("Body", NetworkKind::Lin, 3)
+            .described(participant("Gateway", 6), ecu("Gateway", 5ms, {make_master(10ms)}))
+            .described(participant("Seat", 9), ecu("Seat", 10ms, {make_slave()}));
+        const std::vector<Finding> findings = check_participants(s.config, s.results, "1.0.0");
+        CHECK_EQ(findings.size(), 1u);
+        CHECK(findings[0].severity == Severity::Warning);
+        CHECK(findings[0].code == "lin-slave-step-not-less-than-slot");
+        CHECK(findings[0].participant == "Seat");
+        CHECK(findings[0].network == "Body");
+    }
+
+    // D > S with sub-ms precision (1.5 ms >= 1.5 ms warns; 1.0 ms < 1.5 ms clean).
+    {
+        Setup s;
+        s.network("Body", NetworkKind::Lin, 3)
+            .described(participant("Gateway", 6), ecu("Gateway", 1ms, {make_master(1500us)}))
+            .described(participant("FastSlave", 9), ecu("FastSlave", 1ms, {make_slave()}))
+            .described(participant("SlowSlave", 12), ecu("SlowSlave", 1500us, {make_slave()}));
+        const std::vector<Finding> findings = check_participants(s.config, s.results, "1.0.0");
+        CHECK_EQ(findings.size(), 1u);
+        CHECK(findings[0].severity == Severity::Warning);
+        CHECK(findings[0].code == "lin-slave-step-not-less-than-slot");
+        CHECK(findings[0].participant == "SlowSlave");
+    }
+
+    // Master without min_slot_ns (legacy --describe JSON): no warning.
+    {
+        Setup s;
+        s.network("Body", NetworkKind::Lin, 3)
+            .described(participant("Gateway", 6), ecu("Gateway", 10ms, {make_master(std::nullopt)}))
+            .described(participant("Seat", 9), ecu("Seat", 10ms, {make_slave()}));
+        check_text(s.check(), "");
+    }
+}
+
+TEST_CASE(check_faults_validates_reported_controller_name)
+{
+    NetworkDescription custom_j1939{"ExecCAN", NetworkUse::J1939, {node(0x00)}};
+    custom_j1939.controller = "CustomCanCtrl";
+    Setup s;
+    s.network("J1939_CAN", NetworkKind::Can, 3);
+    ParticipantConfig eng = participant("Engine", 6);
+    eng.network_names.push_back({"J1939_CAN", "ExecCAN", 7});
+    s.described(eng, ecu("Engine", 10ms, {custom_j1939}));
+
+    RunTiming timing10;
+    timing10.time_step_ms = 10;
+    timing10.ecu_step_ns = 10'000'000;
+
+    // Reported custom controller name is accepted cleanly.
+    const std::vector<FaultEntry> ok = {
+        {CanFaultConfig{"J1939_CAN", "Engine", "CustomCanCtrl", CanFaultDirection::Tx, 0, 100, 10}, "", 0},
+    };
+    check_text(lines(check_faults(s.config, s.results, timing10, ok, nullptr)), "");
+
+    // Legacy executable network name is NOT accepted when --describe reported a custom controller.
+    const std::vector<FaultEntry> wrong = {
+        {CanFaultConfig{"J1939_CAN", "Engine", "ExecCAN", CanFaultDirection::Tx, 0, 100, 11}, "", 0},
+    };
+    const std::vector<Finding> findings = check_faults(s.config, s.results, timing10, wrong, nullptr);
+    CHECK_EQ(findings.size(), 1u);
+    CHECK(findings[0].severity == Severity::Warning && findings[0].code == "fault-controller");
+    CHECK(findings[0].message.find("CustomCanCtrl") != std::string::npos);
+}

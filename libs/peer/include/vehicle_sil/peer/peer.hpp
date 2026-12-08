@@ -37,6 +37,9 @@ class Peer;
 namespace detail {
 
 struct PeerMonitor;
+struct PeerMonitorSources;
+
+PeerMonitorSources peer_monitor_sources(Peer& peer);
 
 /// For vehicle_sil::Simulation only, which makes its peers before it knows the end of the run:
 /// with virtual time, the peer runs no step that starts at or after `end` (the earlier of this
@@ -369,6 +372,7 @@ private:
     friend std::optional<NetworkKind> detail::network_kind(const Peer& peer, std::string_view network);
     friend std::optional<NetworkKind> detail::simulation_network_kind(const Peer& peer, std::string_view network);
     friend const std::string& detail::simulation_network_name(const Peer& peer, const std::string& network);
+    friend detail::PeerMonitorSources detail::peer_monitor_sources(Peer& peer);
 
     struct Channel;
     struct RawCan;
@@ -394,9 +398,9 @@ private:
     /// lin_slave()): std::invalid_argument for a name or a controller name in use, and what the
     /// network check (detail::set_network_check()) refuses.
     void require_lin_name(const std::string& network, const char* what) const;
-    /// std::logic_error (naming `network`) once the monitoring outputs are registered: a J1939
-    /// network added afterwards would not be monitored.
-    void require_unmonitored(const std::string& network) const;
+    /// std::logic_error (naming `network`) once the monitoring outputs are registered: a network
+    /// added afterwards would not be monitored.
+    void require_unmonitored(const std::string& network, const char* call = "j1939") const;
     /// Adds a LIN node on the LIN network `network` (checked by require_lin_name()), with its SIL
     /// Kit controller and port. Check the node's arguments first: the controller cannot be
     /// removed again. The caller makes the master or slave on the port and removes the node if

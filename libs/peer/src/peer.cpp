@@ -94,6 +94,7 @@ struct Peer::LinNode
     // Destroyed bottom-up: the node, then the gate, then the port.
     std::string name;
     std::size_t order = 0; ///< as Channel::order
+    std::optional<SimDuration> min_slot{}; ///< LinMaster: shortest configured schedule slot (describe())
     std::unique_ptr<lin::SilKitLinPort> port;
     std::unique_ptr<detail::GatedLinPort> gate;
     std::unique_ptr<lin::LinMaster> master;
@@ -436,13 +437,13 @@ void Peer::require_can_name(const std::string& network, const char* what) const
     }
 }
 
-void Peer::require_unmonitored(const std::string& network) const
+void Peer::require_unmonitored(const std::string& network, const char* call) const
 {
     if (monitor_)
     {
-        throw std::logic_error("vehicle_sil::Peer \"" + options_.participant + "\": j1939(\"" + network
+        throw std::logic_error("vehicle_sil::Peer \"" + options_.participant + "\": " + std::string(call) + "(\"" + network
                                + "\") after the control agent's schema was completed with the monitoring outputs: the "
-                                 "network would not be monitored. Add the J1939 networks before a transport is made "
+                                 "network would not be monitored. Add the networks before a transport is made "
                                  "for the agent (control_silkit::AgentTransport) and before its first submit(), or set PeerOptions::monitor = false");
     }
 }
@@ -625,6 +626,7 @@ j1939::Network& Peer::add_j1939(const std::string& network, j1939::NetworkOption
 can::RawChannel& Peer::add_can(const std::string& network, can::RawChannelOptions options)
 {
     require_not_started("can()");
+    require_unmonitored(network, "can");
     if (network.empty())
     {
         throw std::invalid_argument("vehicle_sil::Peer: empty network name");
@@ -784,6 +786,28 @@ const std::string& simulation_network_name(const Peer& peer, const std::string& 
     return peer.simulation_name(network);
 }
 
+PeerMonitorSources peer_monitor_sources(Peer& peer)
+{
+    PeerMonitorSources sources;
+    sources.raw_channels.reserve(peer.raw_channels_.size());
+    for (const auto& r : peer.raw_channels_)
+    {
+        sources.raw_channels.push_back(MonitoredRawCan{r->name, peer.simulation_name(r->name), r->channel.get()});
+    }
+    sources.lin_nodes.reserve(peer.lin_.size());
+    for (const auto& node : peer.lin_)
+    {
+        sources.lin_nodes.push_back(MonitoredLin{node->name, peer.simulation_name(node->name), node->gate.get(), node->master.get(),
+                                                 node->slave.get()});
+    }
+    sources.ethernet_channels.reserve(peer.ethernet_.size());
+    for (const auto& e : peer.ethernet_)
+    {
+        sources.ethernet_channels.push_back(MonitoredEth{e->name, peer.simulation_name(e->name), e->channel.get()});
+    }
+    return sources;
+}
+
 } // namespace detail
 
 void Peer::require_lin_name(const std::string& network, const char* what) const
@@ -826,11 +850,14 @@ Peer::LinNode& Peer::add_lin_node(const std::string& network, lin::LinRole role)
 lin::LinMaster& Peer::add_lin_master(const std::string& network, lin::LinScheduleTable schedule, lin::LinMasterOptions options)
 {
     require_not_started("lin_master()");
+    require_unmonitored(network, "lin_master");
     require_virtual_time("lin_master()");
     require_lin_name(network, "lin_master()");
     // Before the controller: SIL Kit cannot remove it, and a second one with its name is refused.
     lin::LinMaster::validate(schedule, options_.virtual_time->step, options);
+    const std::optional<SimDuration> min_slot = detail::min_lin_slot(schedule);
     LinNode& node = add_lin_node(network, lin::LinRole::Master);
+    node.min_slot = min_slot;
     try
     {
         node.master = std::make_unique<lin::LinMaster>(*node.gate, std::move(schedule), options_.virtual_time->step, options);
@@ -847,6 +874,7 @@ lin::LinMaster& Peer::add_lin_master(const std::string& network, lin::LinSchedul
 lin::LinSlave& Peer::add_lin_slave(const std::string& network, lin::LinSlaveOptions options)
 {
     require_not_started("lin_slave()");
+    require_unmonitored(network, "lin_slave");
     require_virtual_time("lin_slave()");
     require_lin_name(network, "lin_slave()");
     // Before the controller, as in add_lin_master().
@@ -894,6 +922,7 @@ void Peer::require_ethernet_name(const std::string& network) const
 eth::Channel& Peer::add_ethernet(const std::string& network, eth::ChannelOptions options)
 {
     require_not_started("ethernet()");
+    require_unmonitored(network, "ethernet");
     if (!options_.virtual_time)
     {
         throw std::logic_error("vehicle_sil::Peer: ethernet(\"" + network +
@@ -1008,6 +1037,10 @@ void Peer::run_application(SimTime now)
     {
         fn(now);
     }
+    if (monitor_)
+    {
+        monitor_->before_lin_step();
+    }
     for (auto& node : lin_)
     {
         if (node->master)
@@ -1052,19 +1085,22 @@ EcuDescription Peer::describe() const
     detail::NetworkList networks;
     for (const auto& c : channels_)
     {
-        networks.add(c->order, detail::describe_j1939(c->name, *c->network));
+        const std::optional<std::string> controller =
+            c->controller.empty() ? std::nullopt : std::optional<std::string>(c->controller);
+        networks.add(c->order, detail::describe_j1939(c->name, *c->network, controller));
     }
     for (const auto& r : raw_channels_)
     {
-        networks.add(r->order, {r->name, NetworkUse::Raw, {}});
+        networks.add(r->order, {r->name, NetworkUse::Raw, {}, std::nullopt, r->name + ".raw", std::nullopt});
     }
     for (const auto& node : lin_)
     {
-        networks.add(node->order, {node->name, node->master ? NetworkUse::LinMaster : NetworkUse::LinSlave, {}});
+        networks.add(node->order, {node->name, node->master ? NetworkUse::LinMaster : NetworkUse::LinSlave, {},
+                                   std::nullopt, node->name, node->master ? node->min_slot : std::nullopt});
     }
     for (const auto& e : ethernet_)
     {
-        networks.add(e->order, {e->name, NetworkUse::Ethernet, {}, e->mac});
+        networks.add(e->order, {e->name, NetworkUse::Ethernet, {}, e->mac, e->name, std::nullopt});
     }
     std::optional<SimDuration> step;
     if (options_.virtual_time)

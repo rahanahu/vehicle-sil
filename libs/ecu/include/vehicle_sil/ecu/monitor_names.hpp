@@ -44,13 +44,19 @@ inline constexpr std::string_view kNode = "node";
 inline constexpr std::string_view kNodeAddress = "address";
 inline constexpr std::string_view kNodeAddressState = "address_state";
 
-/// "j1939.<network>.": the start of every output of the network `network`.
-inline std::string j1939_prefix(std::string_view network)
+/// "<prefix><network>.": the start of every output of `network` under `prefix` (e.g. "j1939.BUS.").
+inline std::string bus_prefix(std::string_view prefix, std::string_view network)
 {
-    std::string out(kJ1939Prefix);
+    std::string out(prefix);
     out += network;
     out += '.';
     return out;
+}
+
+/// "j1939.<network>.": the start of every output of the network `network`.
+inline std::string j1939_prefix(std::string_view network)
+{
+    return bus_prefix(kJ1939Prefix, network);
 }
 
 /// "j1939.<network>.node<index>": the start of the outputs of a node (".address" ... follow).
@@ -59,21 +65,34 @@ inline std::string j1939_node_prefix(std::string_view network, std::size_t index
     return j1939_prefix(network) + std::string(kNode) + std::to_string(index);
 }
 
-/// The <network> of "j1939.<network>.<field>" (not empty), or empty if `name` is not of that form.
-inline std::string_view j1939_network(std::string_view name, std::string_view field)
+/// The <network> of "<prefix><network>.<field>" (not empty), or empty if `name` is not of that form.
+inline std::string_view bus_network(std::string_view prefix, std::string_view name, std::string_view field)
 {
-    if (name.size() <= kJ1939Prefix.size() + 1 + field.size() || !name.starts_with(kJ1939Prefix) ||
+    if (name.size() <= prefix.size() + 1 + field.size() || !name.starts_with(prefix) ||
         !name.ends_with(field) || name[name.size() - field.size() - 1] != '.')
     {
         return {};
     }
-    return name.substr(kJ1939Prefix.size(), name.size() - kJ1939Prefix.size() - 1 - field.size());
+    return name.substr(prefix.size(), name.size() - prefix.size() - 1 - field.size());
 }
 
-/// The prefixes kept for the monitoring outputs of the buses that have none yet.
+/// The <network> of "j1939.<network>.<field>" (not empty), or empty if `name` is not of that form.
+inline std::string_view j1939_network(std::string_view name, std::string_view field)
+{
+    return bus_network(kJ1939Prefix, name, field);
+}
+
+/// The prefixes of the monitoring outputs of raw CAN, LIN, and Ethernet networks.
 inline constexpr std::string_view kCanPrefix = "can.";
 inline constexpr std::string_view kLinPrefix = "lin.";
 inline constexpr std::string_view kEthPrefix = "eth.";
+
+/// All bus monitoring prefixes that expose `frames_sent` / `frames_received` counters.
+inline constexpr std::string_view kTrafficPrefixes[] = {kJ1939Prefix, kCanPrefix, kLinPrefix, kEthPrefix};
+
+inline std::string can_prefix(std::string_view network) { return bus_prefix(kCanPrefix, network); }
+inline std::string lin_prefix(std::string_view network) { return bus_prefix(kLinPrefix, network); }
+inline std::string eth_prefix(std::string_view network) { return bus_prefix(kEthPrefix, network); }
 
 /// A prefix of monitoring outputs and what has its outputs there (for the error message).
 struct ReservedPrefix

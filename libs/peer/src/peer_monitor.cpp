@@ -85,6 +85,25 @@ std::vector<std::string> monitoring_names(Peer& peer)
             out.push_back(node_prefix + std::string(names::kNodeAddressState));
         }
     }
+    const PeerMonitorSources sources = peer_monitor_sources(peer);
+    for (const auto& raw : sources.raw_channels)
+    {
+        const std::string prefix = names::can_prefix(raw.simulation_name);
+        out.push_back(prefix + std::string(names::kFramesReceived));
+        out.push_back(prefix + std::string(names::kFramesSent));
+    }
+    for (const auto& lin : sources.lin_nodes)
+    {
+        const std::string prefix = names::lin_prefix(lin.simulation_name);
+        out.push_back(prefix + std::string(names::kFramesReceived));
+        out.push_back(prefix + std::string(names::kFramesSent));
+    }
+    for (const auto& eth : sources.ethernet_channels)
+    {
+        const std::string prefix = names::eth_prefix(eth.simulation_name);
+        out.push_back(prefix + std::string(names::kFramesReceived));
+        out.push_back(prefix + std::string(names::kFramesSent));
+    }
     return out;
 }
 
@@ -125,15 +144,90 @@ void add_monitoring(Peer& peer, Agent& agent, const std::shared_ptr<PeerMonitor>
                               {{"fixed", 0}, {"not_started", 1}, {"claiming", 2}, {"claimed", 3}, {"cannot_claim", 4}});
         }
     }
+    const PeerMonitorSources sources = peer_monitor_sources(peer);
+    for (const auto& raw : sources.raw_channels)
+    {
+        const std::string prefix = names::can_prefix(raw.simulation_name);
+        auto* const channel = raw.channel;
+        agent.output(prefix + std::string(names::kFramesReceived),
+                     [channel] { return channel->statistics().frames_received; });
+        agent.output(prefix + std::string(names::kFramesSent),
+                     [channel] { return channel->statistics().frames_sent; });
+    }
+    for (const auto& lin : sources.lin_nodes)
+    {
+        const std::string prefix = names::lin_prefix(lin.simulation_name);
+        const std::size_t index = m->lin_nodes.size();
+        m->lin_nodes.push_back(PeerMonitor::LinWatch{lin.gate, lin.master, lin.slave, 0, 0, 0, 0, false});
+        agent.output(prefix + std::string(names::kFramesReceived),
+                     [m, index] { return m->lin_nodes[index].frames_received; });
+        agent.output(prefix + std::string(names::kFramesSent),
+                     [m, index] { return m->lin_nodes[index].frames_sent; });
+    }
+    for (const auto& eth : sources.ethernet_channels)
+    {
+        const std::string prefix = names::eth_prefix(eth.simulation_name);
+        auto* const channel = eth.channel;
+        agent.output(prefix + std::string(names::kFramesReceived),
+                     [channel] { return channel->statistics().frames_received; });
+        agent.output(prefix + std::string(names::kFramesSent),
+                     [channel] { return channel->statistics().frames_sent; });
+    }
 }
 
 } // namespace
+
+void PeerMonitor::before_lin_step()
+{
+    for (auto& w : lin_nodes)
+    {
+        if (w.master != nullptr)
+        {
+            const lin::LinMasterStatistics s = w.master->statistics();
+            w.prev_completed = s.responses_ok + s.no_responses + s.errors;
+            w.prev_responses_ok = s.responses_ok;
+            static_cast<void>(w.gate->take_master_step_slot());
+        }
+    }
+}
 
 void PeerMonitor::after_step(SimTime t, Agent& agent)
 {
     app_us_max = std::max(app_us_max, std::chrono::duration<double, std::micro>(Wall::now() - app_begin).count());
     ++steps;
     now = t;
+    for (auto& w : lin_nodes)
+    {
+        if (w.master != nullptr)
+        {
+            w.frames_sent = w.gate->master_tx_count();
+            const lin::LinMasterStatistics s = w.master->statistics();
+            const std::uint64_t completed = s.responses_ok + s.no_responses + s.errors;
+            if (completed > w.prev_completed)
+            {
+                if (s.responses_ok > w.prev_responses_ok && w.active_slot_is_slave)
+                {
+                    w.frames_received += (s.responses_ok - w.prev_responses_ok);
+                }
+                w.active_slot_is_slave = false;
+            }
+            const auto slot = w.gate->take_master_step_slot();
+            if (slot == GatedLinPort::MasterStepSlot::SlaveHeader)
+            {
+                w.active_slot_is_slave = true;
+            }
+            else if (slot == GatedLinPort::MasterStepSlot::MasterFrame ||
+                     slot == GatedLinPort::MasterStepSlot::GoToSleep)
+            {
+                w.active_slot_is_slave = false;
+            }
+        }
+        else if (w.slave != nullptr)
+        {
+            w.frames_sent += w.gate->commit_slave_tx_before(t);
+            w.frames_received = w.slave->statistics().frames_received;
+        }
+    }
     for (auto& w : nodes)
     {
         const auto state = w.node->address_state();
@@ -163,6 +257,43 @@ double PeerMonitor::speed()
 
 void check_peer_monitoring(Peer& peer, const Agent& agent, const std::string& who)
 {
+    const auto renamed_note = [&](const std::string& name) {
+        const auto format = [](const std::string& code, const std::string& simulation) {
+            return "; the monitoring outputs of the network \"" + code + "\" have its name in the simulation, \"" +
+                   simulation + "\" (network_names, --map-network)";
+        };
+        for (const auto& network : peer.network_names())
+        {
+            const std::string& simulation = simulation_network_name(peer, network);
+            if (simulation != network && name.starts_with(monitor_names::j1939_prefix(simulation)))
+            {
+                return format(network, simulation);
+            }
+        }
+        const PeerMonitorSources sources = peer_monitor_sources(peer);
+        for (const auto& raw : sources.raw_channels)
+        {
+            if (raw.simulation_name != raw.code_name && name.starts_with(monitor_names::can_prefix(raw.simulation_name)))
+            {
+                return format(raw.code_name, raw.simulation_name);
+            }
+        }
+        for (const auto& lin : sources.lin_nodes)
+        {
+            if (lin.simulation_name != lin.code_name && name.starts_with(monitor_names::lin_prefix(lin.simulation_name)))
+            {
+                return format(lin.code_name, lin.simulation_name);
+            }
+        }
+        for (const auto& eth : sources.ethernet_channels)
+        {
+            if (eth.simulation_name != eth.code_name && name.starts_with(monitor_names::eth_prefix(eth.simulation_name)))
+            {
+                return format(eth.code_name, eth.simulation_name);
+            }
+        }
+        return std::string{};
+    };
     // Checked before anything changes: the outputs must not clash with the ECU's variables.
     for (const auto& name : monitoring_names(peer))
     {
@@ -170,16 +301,7 @@ void check_peer_monitoring(Peer& peer, const Agent& agent, const std::string& wh
         {
             if (info.name == name)
             {
-                std::string renamed;
-                for (const auto& network : peer.network_names())
-                {
-                    const std::string& simulation = simulation_network_name(peer, network);
-                    if (simulation != network && name.starts_with(monitor_names::j1939_prefix(simulation)))
-                    {
-                        renamed = "; the monitoring outputs of the network \"" + network + "\" have its name in the "
-                                  "simulation, \"" + simulation + "\" (network_names, --map-network)";
-                    }
-                }
+                const std::string renamed = renamed_note(name);
                 throw std::invalid_argument(who + "the ECU declares a variable '" + name
                                             + "', the name of a monitoring output of the peer (rename the variable, or "
                                               "set PeerOptions::monitor = false" + renamed + ")");

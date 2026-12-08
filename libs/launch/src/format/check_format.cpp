@@ -136,6 +136,20 @@ const char* severity_name(config::Severity severity)
     return severity == config::Severity::Error ? "error" : severity == config::Severity::Warning ? "warning" : "note";
 }
 
+const char* dbc_mode_name(can_codec::DbcMode mode)
+{
+    switch (mode)
+    {
+    case can_codec::DbcMode::Auto:
+        return "auto";
+    case can_codec::DbcMode::Raw:
+        return "raw";
+    case can_codec::DbcMode::J1939:
+        return "j1939";
+    }
+    return "auto";
+}
+
 const char* status_name(config::ParticipantStatus status)
 {
     switch (status)
@@ -928,6 +942,16 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
                     {
                         w.string({}, report.config->participants[i].name);
                     }
+                }
+                w.end_array();
+                w.begin_array("codecs");
+                for (const config::NetworkCodecConfig& codec : network.codecs)
+                {
+                    w.begin_object();
+                    w.string("file", codec.file);
+                    w.string("dbc_mode", dbc_mode_name(codec.dbc_mode));
+                    w.integer("line", static_cast<std::int64_t>(codec.line));
+                    w.end_object();
                 }
                 w.end_array();
                 // null on a network that --connect does not connect: no tool is looked for for it, so

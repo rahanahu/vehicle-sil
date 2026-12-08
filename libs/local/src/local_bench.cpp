@@ -75,6 +75,7 @@ struct LinNode
     // Destroyed bottom-up: the node, then the gate, then its port.
     std::string network;
     std::size_t order = 0; ///< among the ECU's networks, raw channels and LIN nodes (describe())
+    std::optional<SimDuration> min_slot{}; ///< LinMaster: shortest configured schedule slot (describe())
     LinNodePort port;
     /// Keeps the ECU off the bus while ecu.connected is false.
     std::unique_ptr<detail::GatedLinPort> gate;
@@ -242,19 +243,23 @@ public:
         detail::NetworkList networks;
         for (const auto& c : channels_)
         {
-            networks.add(c->order, detail::describe_j1939(c->bus->name, *c->network));
+            const std::optional<std::string> controller =
+                c->bus->name.empty() ? std::nullopt : std::optional<std::string>(c->bus->name);
+            networks.add(c->order, detail::describe_j1939(c->bus->name, *c->network, controller));
         }
         for (const auto& r : raw_channels_)
         {
-            networks.add(r->order, {r->bus->name, NetworkUse::Raw, {}});
+            networks.add(r->order,
+                         {r->bus->name, NetworkUse::Raw, {}, std::nullopt, r->bus->name + ".raw", std::nullopt});
         }
         for (const auto& node : lin_nodes_)
         {
-            networks.add(node->order, {node->network, node->master ? NetworkUse::LinMaster : NetworkUse::LinSlave, {}});
+            networks.add(node->order, {node->network, node->master ? NetworkUse::LinMaster : NetworkUse::LinSlave, {},
+                                       std::nullopt, node->network, node->master ? node->min_slot : std::nullopt});
         }
         for (const auto& e : ethernet_)
         {
-            networks.add(e->order, {e->network, NetworkUse::Ethernet, {}, e->mac});
+            networks.add(e->order, {e->network, NetworkUse::Ethernet, {}, e->mac, e->network, std::nullopt});
         }
         return detail::ecu_description(name_, step_, std::move(networks), agent_);
     }
@@ -514,6 +519,7 @@ private:
                                    lin::LinMasterOptions options) override
     {
         auto node = new_lin_node(network, "lin_master");
+        node->min_slot = detail::min_lin_slot(schedule);
         node->gate = std::make_unique<detail::GatedLinPort>(node->port, agent_.connection(), lin::LinRole::Master);
         node->master = std::make_unique<lin::LinMaster>(*node->gate, std::move(schedule), step_, options);
         attach_lin_node(std::move(node), lin::LinRole::Master);

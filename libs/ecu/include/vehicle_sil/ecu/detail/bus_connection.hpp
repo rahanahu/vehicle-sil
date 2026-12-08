@@ -225,7 +225,28 @@ public:
     GatedLinPort& operator=(const GatedLinPort&) = delete;
     ~GatedLinPort() override { inner_.set_listener(nullptr); }
 
+    enum class MasterStepSlot : std::uint8_t
+    {
+        None,        ///< No header/frame/sleep sent in this step
+        MasterFrame, ///< Master-published frame sent via send_frame()
+        SlaveHeader, ///< Slave-published header sent via send_header()
+        GoToSleep,   ///< Go-to-sleep command sent
+    };
+
     void set_bus(const BusGate* bus) noexcept { bus_ = bus; }
+
+    /// Master (step thread only): total headers + frames that passed the TX gate so far.
+    [[nodiscard]] std::uint64_t master_tx_count() const noexcept { return master_tx_count_; }
+    /// Master (step thread only): resets and returns what LinMaster::step() sent in this step.
+    [[nodiscard]] MasterStepSlot take_master_step_slot() noexcept
+    {
+        const MasterStepSlot slot = master_step_slot_;
+        master_step_slot_ = MasterStepSlot::None;
+        return slot;
+    }
+    /// Slave (step thread only): drains and counts responses passed through respond() whose
+    /// header_time is strictly before `now`, committing them deterministically on the step thread.
+    [[nodiscard]] std::uint64_t commit_slave_tx_before(SimTime now);
 
     void set_listener(lin::LinPortListener* listener) override
     {
@@ -256,6 +277,14 @@ private:
     /// Master: the identifier of the header (or own frame) of the current slot if it went out,
     /// else kNone. Set on the step thread; read where the port reports.
     std::atomic<int> sent_{kNone};
+    /// Master (step thread only): frames/headers accepted by the TX gate, and the kind of slot
+    /// initiated in the current step.
+    std::uint64_t master_tx_count_ = 0;
+    MasterStepSlot master_step_slot_ = MasterStepSlot::None;
+    /// Slave: header timestamps of responses accepted by the TX gate on the port callback thread,
+    /// drained strictly for `header_time < now` on the step thread by commit_slave_tx_before().
+    std::mutex slave_tx_mutex_;
+    std::vector<SimTime> slave_tx_times_;
 };
 
 /// What a J1939 network does when its ECU comes back, as its NetworkOptions::on_reconnect says
