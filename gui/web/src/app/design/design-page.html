@@ -211,6 +211,25 @@
                         <ng-container i18n>つながっている participant はありません</ng-container>
                       }
                     </span>
+                    @if (network.codecs.length > 0) {
+                      <span class="meta-chips" data-testid="network-codecs">
+                        @for (codec of network.codecs; track $index) {
+                          <span class="meta-chip codec-chip" data-testid="network-codec-chip">
+                            <span class="meta-key" i18n="@@designNetworkCodecLabel">Codec</span>
+                            {{ ' ' }}<code class="pw-mono" lang="en">{{ codec.file }}</code>
+                            @if (codec.dbcMode && codec.dbcMode !== 'auto') {
+                              {{ ' '
+                              }}<span
+                                class="codec-mode pw-mono"
+                                lang="en"
+                                data-testid="network-codec-mode"
+                                >{{ codec.dbcMode }}</span
+                              >
+                            }
+                          </span>
+                        }
+                      </span>
+                    }
                     @if (codesOf({ network: network.name }); as codes) {
                       @if (codes.length > 0) {
                         <span class="codes" data-testid="row-findings">
@@ -316,14 +335,70 @@
                       >
                         <code>{{ channel.from }}</code>
                         <span>{{ channel.uses.join(', ') }}</span>
-                        @if (channel.kinds.includes('ethernet') || channel.mac !== null) {
-                          <span>
-                            <ng-container i18n>MAC:</ng-container>
+                        @if (channel.kinds.includes('ethernet')) {
+                          <span class="meta-chip" data-testid="channel-mac">
+                            <span class="meta-key" i18n>MAC:</span>{{ ' ' }}
                             @if (channel.mac !== null) {
-                              {{ channel.mac }}
+                              <code class="pw-mono" lang="en">{{ channel.mac }}</code>
                             } @else {
                               <ng-container i18n>報告なし</ng-container>
                             }
+                          </span>
+                        }
+                        @for (node of channel.j1939Nodes; track $index) {
+                          <span class="meta-chip" data-testid="channel-j1939-node">
+                            <span class="meta-key" lang="en" i18n="@@designChannelAddr">Addr</span
+                            >{{ ' '
+                            }}<code class="pw-mono" lang="en">{{
+                              formatJ1939Address(node.address)
+                            }}</code>
+                            @if (node.j1939Name !== null) {
+                              {{ ' '
+                              }}<span class="meta-key" lang="en" i18n="@@designChannelName"
+                                >NAME</span
+                              >{{ ' ' }}<code class="pw-mono" lang="en">{{ node.j1939Name }}</code>
+                            }
+                            @if (node.arbitraryAddressCapable) {
+                              {{ ' '
+                              }}<span
+                                class="meta-tag pw-mono"
+                                lang="en"
+                                data-testid="channel-j1939-aac"
+                                i18n="@@designChannelAac"
+                                >AAC</span
+                              >
+                            }
+                          </span>
+                        }
+                        @for (role of channel.linRoles; track role) {
+                          <span
+                            class="meta-chip"
+                            data-testid="channel-lin-role"
+                            [attr.data-role]="role"
+                          >
+                            <span class="meta-key" lang="en" i18n="@@designChannelLin">LIN</span
+                            >{{ ' '
+                            }}<span lang="en">{{ role === 'master' ? 'Master' : 'Slave' }}</span>
+                          </span>
+                        }
+                        @if (channel.minSlotNs !== null) {
+                          <span class="meta-chip" data-testid="channel-min-slot">
+                            <span class="meta-key" lang="en" i18n="@@designChannelMinSlot"
+                              >min_slot</span
+                            >{{ ' '
+                            }}<code class="pw-mono" lang="en">{{
+                              formatDurationNs(channel.minSlotNs)
+                            }}</code>
+                          </span>
+                        }
+                        @if (channel.controllers.length > 0) {
+                          <span class="meta-chip" data-testid="channel-controller">
+                            <span class="meta-key" lang="en" i18n="@@designChannelController"
+                              >controller</span
+                            >{{ ' '
+                            }}<code class="pw-mono" lang="en">{{
+                              channel.controllers.join(', ')
+                            }}</code>
                           </span>
                         }
                         @if (channel.overriddenBy !== null) {

@@ -2,6 +2,7 @@ import {
   BusGateNetwork,
   DashboardFile,
   DashboardPanelModule,
+  DashboardSpan,
   ECU_CONNECTED_VARIABLE,
   HISTORY_MAX,
   VariableInfo,
@@ -13,6 +14,7 @@ import {
 } from '@vehicle-sil/gui-client';
 
 export { hasRange };
+export type { DashboardSpan };
 
 /**
  * 部品の種類。`WIDGETS`（widgets.ts）が種類ごとのコンポーネントを持つ。
@@ -39,6 +41,8 @@ export interface DashboardItem {
   widget: WidgetKind;
   /** 見出しに出す名前（省くと変数の名前）。 */
   label?: string;
+  /** グリッドの列スパン（既定 `'normal'`）。 */
+  span?: DashboardSpan;
   /** 部品ごとの設定（素のオブジェクト。部品が知っている欄だけ。WIDGET_OPTIONS）。 */
   options?: Readonly<Record<string, unknown>>;
 }
@@ -51,6 +55,8 @@ export interface DashboardPanel {
   panel: string;
   /** 見出しに出す名前（省くと要素の名前）。 */
   label?: string;
+  /** グリッドの列スパン（既定 `'normal'`）。 */
+  span?: DashboardSpan;
   options?: Readonly<Record<string, unknown>>;
   /** パネルが使う変数（パネルに渡すだけ。画面は確かめない）。 */
   variables?: readonly VariableRef[];
@@ -88,6 +94,8 @@ export interface DashboardSection {
   busGates?: readonly BusGateNetwork[];
   /** 最初は畳んでおく（畳んでいる間は部品を作らず、値も受け取らない）。 */
   collapsed?: boolean;
+  /** セクション内の項目へ適用する既定の列スパン（既定 `'normal'`）。 */
+  span?: DashboardSpan;
 }
 
 /**
@@ -374,12 +382,14 @@ export function fileDashboard(
           name,
           widget: (item.widget ?? (info ? defaultWidget(info) : 'value')) as WidgetKind,
           ...(item.label !== null ? { label: item.label } : {}),
+          ...(item.span !== undefined ? { span: item.span } : {}),
           ...(Object.keys(item.options).length > 0 ? { options: item.options } : {}),
         });
       } else if ('panel' in item) {
         items.push({
           panel: item.panel,
           ...(item.label !== null ? { label: item.label } : {}),
+          ...(item.span !== undefined ? { span: item.span } : {}),
           options: item.options,
           variables: item.variables,
         });
@@ -429,6 +439,7 @@ export function fileDashboard(
       title: section.title,
       items,
       ...(section.collapsed ? { collapsed: true } : {}),
+      ...(section.span !== undefined ? { span: section.span } : {}),
       ...(connection ? { connection } : {}),
       ...(sectionBusGates.length > 0 ? { busGates: sectionBusGates } : {}),
     });

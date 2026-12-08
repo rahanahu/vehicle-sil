@@ -2408,4 +2408,66 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
     TestBed.tick();
     expect(q('[data-testid="variables-count"]')!.textContent?.trim()).toBe(stdTotalText);
   });
+
+  it('toggles built-in monitoring variables in Workbench via the Monitoring variables chip', async () => {
+    await mount([
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVar({ name: 'engine.speed', type: 'real', role: 'output', writable: false }),
+          makeVar({
+            name: 'peer.steps',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'can.CAN1.frames_sent',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'lin.LIN1.frames_sent',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'eth.ETH0.frames_received',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+        ],
+      },
+    ]);
+
+    q<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
+    TestBed.tick();
+
+    const toggle = q<HTMLButtonElement>('[data-testid="workbench-toggle-monitoring"]')!;
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.textContent).toContain('4');
+    expect(qAll('app-dense-variable-row').map((r) => r.getAttribute('data-variable'))).toEqual([
+      'Engine/engine.speed',
+    ]);
+    expect(q('[data-testid="variables-count"]')!.textContent?.trim()).toBe('5 個中 1 個');
+
+    toggle.click();
+    TestBed.tick();
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(qAll('app-dense-variable-row')).toHaveLength(5);
+    expect(q('[data-testid="variables-count"]')!.textContent?.trim()).toBe('5 個の変数');
+
+    toggle.click();
+    TestBed.tick();
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(qAll('app-dense-variable-row')).toHaveLength(1);
+  });
 });

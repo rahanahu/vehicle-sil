@@ -669,4 +669,75 @@ describe('DesignPage', () => {
       expect(chText).not.toContain('報告なし');
     }
   });
+
+  it('renders network codecs chips and J1939/LIN/controller/min_slot channel metadata on /design', async () => {
+    let participantName = '';
+    const fixture = await openWith((check) => {
+      const networks = check['networks'] as Record<string, unknown>[];
+      networks[0]['codecs'] = [
+        { file: 'codecs/engine.yaml', dbc_mode: 'auto', line: 6 },
+        { file: 'codecs/j1939.dbc', dbc_mode: 'j1939', line: 7 },
+      ];
+      const participants = check['participants'] as Record<string, unknown>[];
+      const first = participants[0];
+      participantName = first['name'] as string;
+      first['status'] = 'described';
+      first['reported'] = {
+        networks: [
+          {
+            name: 'J1939_CAN',
+            kind: 'can',
+            use: 'j1939',
+            nodes: [
+              {
+                address: 0,
+                j1939_name: '0x8000000000000001',
+                arbitrary_address_capable: true,
+              },
+            ],
+            mac: null,
+            controller: 'J1939_CAN',
+          },
+          {
+            name: 'BODY_LIN',
+            kind: 'lin',
+            use: 'lin_master',
+            nodes: [],
+            mac: null,
+            controller: 'BODY_LIN',
+            min_slot_ns: 10_000_000,
+          },
+          {
+            name: 'DOOR_LIN',
+            kind: 'lin',
+            use: 'lin_slave',
+            nodes: [],
+            mac: null,
+          },
+        ],
+      };
+    });
+
+    const netRow = element(fixture).querySelector('[data-testid="network-J1939_CAN"]')!;
+    const codecChips = [...netRow.querySelectorAll('[data-testid="network-codec-chip"]')].map(
+      (el) => el.textContent?.replace(/\s+/g, ' ').trim(),
+    );
+    expect(codecChips).toEqual(['Codec codecs/engine.yaml', 'Codec codecs/j1939.dbc j1939']);
+
+    const j1939Text = text(fixture, `channel-${participantName}-J1939_CAN`);
+    expect(j1939Text).toContain('Addr 0x00');
+    expect(j1939Text).toContain('NAME 0x8000000000000001');
+    expect(j1939Text).toContain('AAC');
+    expect(j1939Text).toContain('controller J1939_CAN');
+    expect(j1939Text).not.toContain('MAC:');
+
+    const linMasterText = text(fixture, `channel-${participantName}-BODY_LIN`);
+    expect(linMasterText).toContain('LIN Master');
+    expect(linMasterText).toContain('min_slot 10 ms');
+    expect(linMasterText).toContain('controller BODY_LIN');
+
+    const linSlaveText = text(fixture, `channel-${participantName}-DOOR_LIN`);
+    expect(linSlaveText).toContain('LIN Slave');
+    expect(linSlaveText).not.toContain('min_slot');
+  });
 });

@@ -36,6 +36,9 @@ export const PINS_STORAGE_KEY = 'vehicle-sil-variables-pins';
 
 export const WORKBENCH_DENSITIES: readonly WorkbenchDensity[] = ['S', 'M', 'L'];
 
+/** Prefixes of built-in monitoring variables grouped under the Workbench monitoring toggle. */
+export const MONITORING_VARIABLE_PREFIXES = ['peer.', 'j1939.', 'can.', 'lin.', 'eth.'] as const;
+
 export interface DenseVariableItem {
   readonly key: string;
   readonly peer: string;
@@ -43,6 +46,7 @@ export interface DenseVariableItem {
   readonly ref: VariableRef;
   readonly badge: DenseBadgeKind;
   readonly hasRange: boolean;
+  readonly monitoring: boolean;
 }
 
 export interface DenseEcuGroup {
@@ -59,6 +63,7 @@ export interface WorkbenchFilterCounts {
   readonly output: number;
   readonly pinned: number;
   readonly changed: number;
+  readonly monitoring: number;
 }
 
 /** Stable key for identifying a variable across pins and change tracking. */
@@ -69,6 +74,21 @@ export function variableKey(peer: string, name: string): string {
 /** Returns true for the built-in writable `ecu.connected` bus toggle variable. */
 export function isBusConnectionVariable(info: VariableInfo): boolean {
   return info.name === CONNECTED_VARIABLE && info.type === 'bool' && info.writable;
+}
+
+/**
+ * Returns true for built-in monitoring variables (`peer.*`, `j1939.*`, `can.*`, `lin.*`, `eth.*`,
+ * or other non-gate `builtin: true` metrics). Application-declared variables (`builtin: false`)
+ * remain visible as regular variables.
+ */
+export function isWorkbenchMonitoringVariable(
+  info: Pick<VariableInfo, 'name' | 'builtin'>,
+): boolean {
+  if (!info.builtin) return false;
+  return (
+    MONITORING_VARIABLE_PREFIXES.some((prefix) => info.name.startsWith(prefix)) ||
+    (info.name !== CONNECTED_VARIABLE && !isPerBusGateVariable({ name: info.name, type: 'bool' }))
+  );
 }
 
 /** Classifies a variable into a compact direction/kind badge. */
@@ -267,6 +287,7 @@ export function buildDenseGroups(peers: readonly VariablePeer[]): readonly Dense
         ref: { peer: peer.name, name: info.name },
         badge: denseBadgeOf(info),
         hasRange: hasRange(info),
+        monitoring: isWorkbenchMonitoringVariable(info),
       });
     }
     if (items.length > 0 || connectionVar || busGates.length > 0) {
@@ -326,13 +347,14 @@ function matchesBusGateQuery(gate: BusGateNetwork, words: readonly string[]): bo
   return words.every((word) => haystack.includes(word));
 }
 
-/** Filters dense ECU groups by ECU selector, search query, and active filter chip, plus computes chip counts. */
+/** Filters dense ECU groups by ECU selector, search query, monitoring toggle, and active filter chip, plus computes chip counts. */
 export function filterDenseGroups(
   groups: readonly DenseEcuGroup[],
   options: {
     selectedEcu: string | null;
     query: string;
     filter: WorkbenchFilter;
+    showMonitoring?: boolean;
     pins: ReadonlySet<string>;
     changed: ReadonlySet<string>;
   },
@@ -343,12 +365,14 @@ export function filterDenseGroups(
   readonly shown: number;
 } {
   const words = options.query.toLowerCase().split(/\s+/).filter(Boolean);
+  const expandMonitoring = (options.showMonitoring ?? false) || words.length > 0;
   let total = 0;
   let all = 0;
   let input = 0;
   let output = 0;
   let pinned = 0;
   let changed = 0;
+  let monitoring = 0;
   let shown = 0;
 
   const filteredGroups: DenseEcuGroup[] = [];
@@ -365,16 +389,26 @@ export function filterDenseGroups(
     all += matchedBuiltinCount;
     input += matchedBuiltinCount;
     for (const item of queryMatched) {
+      if (item.monitoring) monitoring += 1;
+      if (options.pins.has(item.key)) pinned += 1;
+      if (options.changed.has(item.key)) changed += 1;
+      if (item.monitoring && !expandMonitoring) continue;
       all += 1;
       if (item.info.writable) input += 1;
       else output += 1;
-      if (options.pins.has(item.key)) pinned += 1;
-      if (options.changed.has(item.key)) changed += 1;
     }
 
-    const items = queryMatched.filter((item) =>
-      matchesWorkbenchFilter(item, options.filter, options.pins, options.changed),
-    );
+    const items = queryMatched.filter((item) => {
+      if (
+        item.monitoring &&
+        !expandMonitoring &&
+        options.filter !== 'pinned' &&
+        options.filter !== 'changed'
+      ) {
+        return false;
+      }
+      return matchesWorkbenchFilter(item, options.filter, options.pins, options.changed);
+    });
     const includeBuiltins = options.filter === 'all' || options.filter === 'input';
     const visibleConnection = includeBuiltins ? matchedConnection : null;
     const visibleBusGates = includeBuiltins ? matchedBusGates : [];
@@ -393,7 +427,7 @@ export function filterDenseGroups(
 
   return {
     groups: filteredGroups,
-    counts: { all, input, output, pinned, changed },
+    counts: { all, input, output, pinned, changed, monitoring },
     total,
     shown,
   };

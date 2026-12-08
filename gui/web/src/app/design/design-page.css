@@ -137,6 +137,55 @@ mat-card {
   border-color: var(--pw-border, var(--mat-sys-outline-variant));
 }
 
+.meta-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--app-space-1);
+}
+
+.meta-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
+  border-radius: 4px;
+  background: var(--pw-surface-2, var(--mat-sys-surface-container-low));
+  color: var(--pw-text, var(--mat-sys-on-surface));
+  font-size: 0.75rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.meta-key {
+  color: var(--pw-text-muted, var(--mat-sys-on-surface-variant));
+  font-weight: 600;
+}
+
+.meta-tag,
+.codec-mode {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
+  background: var(--pw-surface, var(--mat-sys-surface));
+  color: var(--pw-text-muted, var(--mat-sys-on-surface-variant));
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+@media (forced-colors: active) {
+  .meta-chip,
+  .meta-tag,
+  .codec-mode {
+    border-color: CanvasText;
+  }
+}
+
 .participant {
   display: grid;
   gap: var(--app-space-2);

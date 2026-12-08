@@ -387,4 +387,51 @@ describe('DashboardView', () => {
       ),
     ).toEqual(['engine.speed']);
   });
+
+  it('applies normal, wide, and full column spans and clamps wide safely on narrow 360px containers', async () => {
+    TestBed.inject(ServerConnection);
+    fake.sockets[0].open();
+    fake.sockets[0].send(hello);
+
+    const spanSpec: DashboardSpec = {
+      sections: [
+        {
+          title: 'Mixed Spans',
+          span: 'wide',
+          items: [
+            { peer: 'Engine', name: 'engine.speed', widget: 'value', span: 'normal' },
+            { peer: 'Engine', name: 'engine.load', widget: 'value' }, // inherits section span: 'wide'
+            { peer: 'Engine', name: 'engine.temp', widget: 'value', span: 'full' },
+          ],
+        },
+      ],
+    };
+
+    const fixture = TestBed.createComponent(DashboardView);
+    fixture.componentRef.setInput('spec', spanSpec);
+    const hostEl = fixture.nativeElement as HTMLElement;
+    hostEl.style.width = '960px';
+    await settle(fixture);
+
+    const cells = all(fixture, '[data-testid="dashboard-cell"]');
+    expect(cells.map((c) => c.dataset['span'])).toEqual(['normal', 'wide', 'full']);
+
+    const grid = hostEl.querySelector<HTMLElement>('.grid')!;
+    const normalW = cells[0].getBoundingClientRect().width;
+    const wideW = cells[1].getBoundingClientRect().width;
+    const fullW = cells[2].getBoundingClientRect().width;
+    expect(wideW).toBeGreaterThan(normalW * 1.5);
+    expect(fullW).toBeGreaterThan(wideW);
+    expect(grid.scrollWidth).toBeLessThanOrEqual(grid.clientWidth + 1);
+
+    // Narrow 360px 1-column viewport: wide must clamp to 1 column with zero horizontal overflow
+    hostEl.style.width = '360px';
+    fixture.detectChanges();
+    const narrowNormalW = cells[0].getBoundingClientRect().width;
+    const narrowWideW = cells[1].getBoundingClientRect().width;
+    const narrowFullW = cells[2].getBoundingClientRect().width;
+    expect(Math.abs(narrowWideW - narrowNormalW)).toBeLessThanOrEqual(2);
+    expect(Math.abs(narrowFullW - narrowNormalW)).toBeLessThanOrEqual(2);
+    expect(grid.scrollWidth).toBeLessThanOrEqual(grid.clientWidth + 1);
+  });
 });

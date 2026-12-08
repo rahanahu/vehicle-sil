@@ -532,4 +532,54 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
     expect(filterDashboard(spec, 'eth0 tx').sections.map((s) => s.title)).toEqual(['Gateway']);
     expect(countItems(spec)).toBe(6); // 1 app + 1 conn + 2 gates + 1 mon + 1 gateway gate
   });
+
+  it('propagates span (normal, wide, full) from DashboardFile onto sections, variable items, and panels', () => {
+    const spanFile: DashboardFile = {
+      title: 'Spans',
+      panels: [{ module: 'panels/wide.js', url: 'panels/KEY/panels/wide.js' }],
+      sections: [
+        {
+          title: 'Wide Section',
+          collapsed: false,
+          span: 'wide',
+          items: [
+            {
+              variable: { peer: 'Engine', name: 'engine.speed' },
+              widget: 'graph',
+              label: null,
+              span: 'full',
+              options: {},
+            },
+            {
+              variable: { peer: 'Engine', name: 'engine.throttle' },
+              widget: 'slider',
+              label: null,
+              span: 'normal',
+              options: {},
+            },
+            {
+              panel: 'wide-panel',
+              label: 'Wide Panel',
+              span: 'wide',
+              options: {},
+              variables: [],
+            },
+          ],
+        },
+      ],
+    };
+    const spec = fileDashboard(spanFile, peers, monitoring);
+    expect(spec.sections[0].span).toBe('wide');
+    expect(spec.sections[0].items).toEqual([
+      { peer: 'Engine', name: 'engine.speed', widget: 'graph', span: 'full' },
+      { peer: 'Engine', name: 'engine.throttle', widget: 'slider', span: 'normal' },
+      {
+        panel: 'wide-panel',
+        label: 'Wide Panel',
+        span: 'wide',
+        options: {},
+        variables: [],
+      },
+    ]);
+  });
 });

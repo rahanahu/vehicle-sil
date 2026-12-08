@@ -1383,4 +1383,49 @@ describe('variable widgets', () => {
       [...host.querySelectorAll('[data-testid="bus-gate-peer"]')].map((e) => e.textContent?.trim()),
     ).toEqual(['Engine', 'Body']);
   });
+
+  it('BusGates renders CAN / LIN / ETH bus-kind badges from networkKinds and omits unknown kinds', () => {
+    const fixture = TestBed.createComponent(BusGates);
+    const gate = (network: string) => ({
+      peer: 'Gateway',
+      peerConnected: true,
+      network,
+      connected: `ecu.bus.${network}.connected`,
+      tx: `ecu.bus.${network}.tx`,
+      rx: `ecu.bus.${network}.rx`,
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      complete: true,
+      writable: true,
+    });
+    fixture.componentRef.setInput('gates', [
+      gate('Powertrain'),
+      gate('BodyBus'),
+      gate('Backbone'),
+      gate('MysteryBus'),
+    ]);
+    fixture.componentRef.setInput('networkKinds', {
+      Powertrain: 'can',
+      BodyBus: 'lin',
+      Backbone: 'ethernet',
+    });
+    fixture.detectChanges();
+
+    const rows = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>(
+        '[data-testid="bus-gate-row"]',
+      ),
+    ];
+    expect(
+      rows.map((r) => [
+        r.dataset['network'],
+        r.querySelector('[data-testid="bus-gate-kind"]')?.textContent?.trim() ?? null,
+      ]),
+    ).toEqual([
+      ['Powertrain', 'CAN'],
+      ['BodyBus', 'LIN'],
+      ['Backbone', 'ETH'],
+      ['MysteryBus', null],
+    ]);
+  });
 });

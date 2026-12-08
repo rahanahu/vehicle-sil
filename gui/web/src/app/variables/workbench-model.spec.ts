@@ -180,7 +180,14 @@ describe('workbench-model', () => {
     });
     expect(allResult.total).toBe(4);
     expect(allResult.shown).toBe(4);
-    expect(allResult.counts).toEqual({ all: 4, input: 3, output: 1, pinned: 1, changed: 1 });
+    expect(allResult.counts).toEqual({
+      all: 4,
+      input: 3,
+      output: 1,
+      pinned: 1,
+      changed: 1,
+      monitoring: 0,
+    });
 
     const pinnedResult = filterDenseGroups(groups, {
       selectedEcu: null,
@@ -210,7 +217,14 @@ describe('workbench-model', () => {
       changed,
     });
     expect(ecuInputResult.shown).toBe(2);
-    expect(ecuInputResult.counts).toEqual({ all: 3, input: 2, output: 1, pinned: 1, changed: 0 });
+    expect(ecuInputResult.counts).toEqual({
+      all: 3,
+      input: 2,
+      output: 1,
+      pinned: 1,
+      changed: 0,
+      monitoring: 0,
+    });
   });
 
   it('retains connection-only ECU groups in All and Input filters when query matches peer or ecu.connected', () => {
@@ -495,7 +509,14 @@ describe('workbench-model', () => {
     });
     expect(busSearch.total).toBe(8);
     expect(busSearch.shown).toBe(3);
-    expect(busSearch.counts).toEqual({ all: 3, input: 3, output: 0, pinned: 0, changed: 0 });
+    expect(busSearch.counts).toEqual({
+      all: 3,
+      input: 3,
+      output: 0,
+      pinned: 0,
+      changed: 0,
+      monitoring: 0,
+    });
     expect(busSearch.groups.every((g) => g.connection === null)).toBe(true);
     expect(busSearch.groups.map((g) => countDenseGroupItems(g))).toEqual([1, 2]);
   });
@@ -528,5 +549,106 @@ describe('workbench-model', () => {
       'ExtraNode',
       'Engine',
     ]);
+  });
+
+  it('collapses built-in monitoring variables (peer.*, j1939.*, can.*, lin.*, eth.*) until toggled or searched', () => {
+    const peers: VariablePeer[] = [
+      {
+        name: 'Gateway',
+        connected: true,
+        variables: [
+          makeVar({ name: 'gateway.throttle', type: 'real', role: 'input', writable: true }),
+          makeVar({
+            name: 'peer.steps',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'j1939.CAN1.frames_sent',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'can.CAN1.frames_received',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'lin.LIN1.frames_sent',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+          makeVar({
+            name: 'eth.ETH0.frames_sent',
+            type: 'integer',
+            role: 'output',
+            writable: false,
+            builtin: true,
+          }),
+        ],
+      },
+    ];
+    const groups = buildDenseGroups(peers);
+    const empty = new Set<string>();
+
+    // Collapsed by default
+    const collapsed = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: '',
+      filter: 'all',
+      showMonitoring: false,
+      pins: empty,
+      changed: empty,
+    });
+    expect(collapsed.total).toBe(6);
+    expect(collapsed.shown).toBe(1);
+    expect(collapsed.counts).toEqual({
+      all: 1,
+      input: 1,
+      output: 0,
+      pinned: 0,
+      changed: 0,
+      monitoring: 5,
+    });
+    expect(collapsed.groups[0].items.map((i) => i.info.name)).toEqual(['gateway.throttle']);
+
+    // Expanded when toggled on
+    const expanded = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: '',
+      filter: 'all',
+      showMonitoring: true,
+      pins: empty,
+      changed: empty,
+    });
+    expect(expanded.shown).toBe(6);
+    expect(expanded.counts).toEqual({
+      all: 6,
+      input: 1,
+      output: 5,
+      pinned: 0,
+      changed: 0,
+      monitoring: 5,
+    });
+
+    // Search query auto-reveals matching monitoring variables even while collapsed
+    const searched = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: 'lin.',
+      filter: 'all',
+      showMonitoring: false,
+      pins: empty,
+      changed: empty,
+    });
+    expect(searched.shown).toBe(1);
+    expect(searched.groups[0].items.map((i) => i.info.name)).toEqual(['lin.LIN1.frames_sent']);
   });
 });

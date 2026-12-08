@@ -505,4 +505,130 @@ variants:
     expect(m.errors.length).toBeGreaterThan(0);
     expect(m.errors[0].line).not.toBeNull();
   });
+
+  it('extracts network codecs and protocol-specific channel metadata (Ethernet MAC, J1939 nodes, LIN roles, min_slot_ns, controller)', () => {
+    const check = checkOf([]);
+    check.networks = [
+      {
+        name: 'J1939_CAN',
+        kind: 'can',
+        participants: ['Engine'],
+        raw: {
+          codecs: [
+            { file: 'codecs/engine.yaml', dbc_mode: 'auto', line: 5 },
+            { file: 'codecs/powertrain.dbc', dbc_mode: 'j1939', line: 6 },
+          ],
+        },
+      },
+      {
+        name: 'BODY_LIN',
+        kind: 'lin',
+        participants: ['BodyMaster', 'DoorSlave'],
+        raw: { codecs: [] },
+      },
+    ];
+    check.participants = [
+      {
+        name: 'Engine',
+        line: 10,
+        required: true,
+        enabled: true,
+        manual: false,
+        step_ms: 10,
+        status: 'described',
+        variables: null,
+        control: null,
+        raw: {
+          describe: true,
+          reported: {
+            networks: [
+              {
+                name: 'J1939_CAN',
+                kind: 'can',
+                use: 'raw',
+                nodes: [],
+                mac: '02:99:99:99:99:99',
+                controller: 'J1939_CAN.raw',
+              },
+              {
+                name: 'J1939_CAN',
+                kind: 'can',
+                use: 'j1939',
+                nodes: [
+                  {
+                    address: 0,
+                    j1939_name: '0x8000000000000001',
+                    arbitrary_address_capable: true,
+                  },
+                  {
+                    address: 254,
+                    j1939_name: null,
+                    arbitrary_address_capable: false,
+                  },
+                ],
+                mac: null,
+                controller: 'J1939_CAN',
+              },
+              {
+                name: 'BODY_LIN',
+                kind: 'lin',
+                use: 'lin_master',
+                nodes: [],
+                mac: null,
+                controller: 'BODY_LIN',
+                min_slot_ns: 10_000_000,
+              },
+              {
+                name: 'DOOR_LIN',
+                kind: 'lin',
+                use: 'lin_slave',
+                nodes: [],
+                mac: null,
+              },
+              {
+                name: 'ETH0',
+                kind: 'ethernet',
+                use: 'ethernet',
+                nodes: [],
+                mac: '02:00:00:00:00:01',
+                controller: 'ETH0',
+              },
+            ],
+          },
+          network_map: null,
+        },
+      },
+    ];
+
+    const v = view(open(START), check);
+    expect(v.networks[0].codecs).toEqual([
+      { file: 'codecs/engine.yaml', dbcMode: 'auto', line: 5 },
+      { file: 'codecs/powertrain.dbc', dbcMode: 'j1939', line: 6 },
+    ]);
+    expect(v.networks[1].codecs).toEqual([]);
+
+    const byFrom = new Map(v.participants[0].channels.map((c) => [c.from, c]));
+    const canCh = byFrom.get('J1939_CAN')!;
+    expect(canCh.mac).toBeNull(); // suppressed for non-Ethernet
+    expect(canCh.uses).toEqual(['raw', 'j1939']);
+    expect(canCh.controllers).toEqual(['J1939_CAN.raw', 'J1939_CAN']);
+    expect(canCh.j1939Nodes).toEqual([
+      { address: 0, j1939Name: '0x8000000000000001', arbitraryAddressCapable: true },
+      { address: 254, j1939Name: null, arbitraryAddressCapable: false },
+    ]);
+    expect(canCh.linRoles).toEqual([]);
+
+    const linMaster = byFrom.get('BODY_LIN')!;
+    expect(linMaster.linRoles).toEqual(['master']);
+    expect(linMaster.minSlotNs).toBe(10_000_000);
+    expect(linMaster.controllers).toEqual(['BODY_LIN']);
+
+    const linSlave = byFrom.get('DOOR_LIN')!;
+    expect(linSlave.linRoles).toEqual(['slave']);
+    expect(linSlave.minSlotNs).toBeNull();
+
+    const eth = byFrom.get('ETH0')!;
+    expect(eth.mac).toBe('02:00:00:00:00:01');
+    expect(eth.controllers).toEqual(['ETH0']);
+  });
 });
