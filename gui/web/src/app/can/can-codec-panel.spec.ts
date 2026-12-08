@@ -5,6 +5,7 @@ import {
   CanCodecInfo,
   CanCodecInvalidDetail,
   CanCodecRegisterRequest,
+  CanCodecSyncWarning,
   CanCodecUnregisterRequest,
 } from '@vehicle-sil/gui-client';
 import { CanCodecPanel } from './can-codec-panel';
@@ -16,6 +17,7 @@ import { CanCodecPanel } from './can-codec-panel';
       [available]="available()"
       [unavailableReason]="unavailableReason()"
       [items]="items()"
+      [syncWarnings]="syncWarnings()"
       [availableBuses]="availableBuses()"
       [loading]="loading()"
       [busy]="busy()"
@@ -31,6 +33,7 @@ class CanCodecPanelHost {
   readonly available = signal(true);
   readonly unavailableReason = signal<string | null>(null);
   readonly items = signal<readonly CanCodecInfo[]>([]);
+  readonly syncWarnings = signal<readonly CanCodecSyncWarning[]>([]);
   readonly availableBuses = signal<readonly string[]>([]);
   readonly loading = signal(false);
   readonly busy = signal(false);
@@ -401,5 +404,71 @@ describe('CanCodecPanel', () => {
       expect(emitted.text).toContain('"µs"');
       expect(emitted.text).not.toContain('\uFFFD');
     }
+  });
+
+  it('surfaces project codec sync_warnings as a non-fatal status banner and distinguishes config vs user origin', () => {
+    host.syncWarnings.set([
+      {
+        network: 'CAN1',
+        file: 'codecs/missing.yaml',
+        code: 'file-not-found',
+        message: 'codecs/missing.yaml does not exist',
+      },
+      {
+        network: 'CAN2',
+        file: 'codecs/conflict.dbc',
+        code: 'codec-conflict',
+        message: 'overlaps with user-registered codec',
+      },
+    ]);
+    host.items.set([
+      {
+        id: 'cfg-1',
+        network: 'CAN1',
+        filename: 'codecs/powertrain.yaml',
+        format: 'yaml',
+        source_kind: 'file',
+        origin: 'config',
+        file: 'codecs/powertrain.yaml',
+        message_count: 4,
+        raw_count: 1,
+        j1939_count: 3,
+      },
+      {
+        id: 'usr-1',
+        network: 'CAN1',
+        filename: 'session.dbc',
+        format: 'dbc',
+        source_kind: 'text',
+        origin: 'user',
+        file: null,
+        message_count: 2,
+        raw_count: 2,
+        j1939_count: 0,
+      },
+    ]);
+    fixture.detectChanges();
+
+    const warnBanner = byId('can-codec-sync-warnings');
+    expect(warnBanner).not.toBeNull();
+    expect(warnBanner?.getAttribute('role')).toBe('status');
+    const warnItems = [...el().querySelectorAll('[data-testid="can-codec-sync-warning-item"]')];
+    expect(warnItems.length).toBe(2);
+    expect(warnItems[0].getAttribute('data-warning-code')).toBe('file-not-found');
+    expect(warnItems[0].textContent).toContain('CAN1');
+    expect(warnItems[0].textContent).toContain('codecs/missing.yaml');
+    expect(warnItems[0].textContent).toContain('does not exist');
+    expect(warnItems[1].getAttribute('data-warning-code')).toBe('codec-conflict');
+
+    const codecItems = [...el().querySelectorAll<HTMLElement>('[data-testid="can-codec-item"]')];
+    expect(codecItems.length).toBe(2);
+    expect(codecItems[0].getAttribute('data-codec-origin')).toBe('config');
+    expect(
+      codecItems[0].querySelector('[data-testid="can-codec-origin"]')?.getAttribute('data-origin'),
+    ).toBe('config');
+    expect(codecItems[1].getAttribute('data-codec-origin')).toBe('user');
+    expect(
+      codecItems[1].querySelector('[data-testid="can-codec-origin"]')?.getAttribute('data-origin'),
+    ).toBe('user');
   });
 });

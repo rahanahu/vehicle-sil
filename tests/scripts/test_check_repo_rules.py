@@ -276,7 +276,7 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
                 [sys.executable, str(self.script_path), "c-cli", "c-gen", "c-missing"],
                 capture_output=True,
                 text=True,
-                env={**os.environ, "HOME": tmp, "ANTIGRAVITY_DATA_DIR": ""},
+                env={**os.environ, "HOME": tmp, "USERPROFILE": tmp, "ANTIGRAVITY_DATA_DIR": ""},
                 check=True,
             )
             out = [json.loads(line) for line in proc.stdout.strip().splitlines()]

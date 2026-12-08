@@ -330,6 +330,12 @@ select.f-sel::picker-icon {
   }
 }
 
+@container (inline-size >= 1160px) {
+  .workspace.has-inspector {
+    grid-template-columns: minmax(0, 1fr) minmax(19rem, 25rem);
+  }
+}
+
 .empty-filtered {
   padding: var(--app-space-4);
   border: 1px dashed var(--b);
