@@ -1,6 +1,6 @@
 import { FrontStatus, SessionView, readServerMessage } from '@vehicle-sil/gui-client';
 import { webSocketExamples } from '@vehicle-sil/gui-client/testing';
-import { extractCrashAlert, launcherStderr } from './launcher-stderr';
+import { extractCrashAlert, extractStderrTail, launcherStderr } from './launcher-stderr';
 
 const line = (text: string) => ({
   code: 'launcher-stderr',
@@ -134,6 +134,85 @@ describe('extractCrashAlert', () => {
     expect(alert!.tailLines).toEqual(['fatal launcher panic', 'aborting now']);
     expect(alert!.previewLine).toBe('aborting now');
     expect(alert!.targetFragment).toBe('run-stderr');
+  });
+
+  it('preserves launcher stderr in tailLines and prefers stderr for previewLine even with >= 10 normal logs', () => {
+    const logs = Array.from({ length: 12 }, (_, idx) => ({
+      seq: idx + 1,
+      key: String(idx + 1),
+      source: 'ECU_A',
+      line: `heartbeat tick ${idx + 1}`,
+    }));
+    const session = sessionOf({
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: 70,
+        signal: null,
+        silentSeconds: null,
+      },
+      problems: [
+        line('replay_launcher: dying on purpose (fault launcher-crash)'),
+        line('fatal abort detail'),
+      ],
+      logs,
+    });
+
+    const tail = extractStderrTail(session, []);
+    expect(tail.hasLauncherStderr).toBe(true);
+    expect(tail.lines).toHaveLength(10);
+    expect(tail.lines).toContain('replay_launcher: dying on purpose (fault launcher-crash)');
+    expect(tail.lines).toContain('fatal abort detail');
+    expect(tail.previewLine).toBe('fatal abort detail');
+
+    const alert = extractCrashAlert(
+      session,
+      statusOf({
+        run: 'crashed',
+        result: { end: 'crashed', scenario: null, ok: false, message: 'launcher crashed' },
+      }),
+    );
+    expect(alert).not.toBeNull();
+    expect(alert!.tailLines).toContain('replay_launcher: dying on purpose (fault launcher-crash)');
+    expect(alert!.tailLines).toContain('fatal abort detail');
+    expect(alert!.previewLine).toBe('fatal abort detail');
+    expect(alert!.targetFragment).toBe('run-stderr');
+  });
+
+  it('suppresses stale crash alerts while a new run is starting or status.run_id belongs to a different run', () => {
+    const crashedRun1 = sessionOf({
+      id: 'r1',
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: 70,
+        signal: null,
+        silentSeconds: null,
+      },
+      problems: [line('fatal crash from run 1')],
+    });
+    expect(
+      extractCrashAlert(
+        crashedRun1,
+        statusOf({
+          run: 'starting',
+          run_id: 'r1',
+          result: null,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      extractCrashAlert(
+        crashedRun1,
+        statusOf({
+          run: 'crashed',
+          run_id: 'r2',
+          result: { end: 'crashed', scenario: null, ok: false, message: 'crashed' },
+        }),
+      ),
+    ).toBeNull();
   });
 
   it('returns null for normal passed, operator-stopped, and pure scenario assertion failures', () => {

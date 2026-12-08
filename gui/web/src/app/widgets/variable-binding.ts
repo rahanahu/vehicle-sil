@@ -168,7 +168,12 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     untracked(() => opened?.setVisible(shown));
   });
 
-  const info = computed(() => state()?.info ?? ecuVariables.find(current()));
+  const showingOtherConfig = computed(() => ecuVariables.isShowingOtherConfig());
+  const info = computed(() =>
+    showingOtherConfig()
+      ? ecuVariables.find(current())
+      : (state()?.info ?? ecuVariables.find(current())),
+  );
   const stagingMode = computed(() => {
     const meta = info();
     return ecuVariables.canStageParameters() && meta?.role === 'parameter' && meta.writable;
@@ -182,36 +187,42 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
   return {
     ref: current,
     info,
-    availability: computed(() => state()?.availability ?? 'unknown'),
-    reading: computed(() => state()?.reading),
+    availability: computed(() =>
+      showingOtherConfig() ? 'unknown' : (state()?.availability ?? 'unknown'),
+    ),
+    reading: computed(() => (showingOtherConfig() ? undefined : state()?.reading)),
     history: computed(() => {
+      if (showingOtherConfig()) return [];
       state(); // 値が届くたびに読み直させる
       return historyAsked() ? (bound()?.history() ?? []) : [];
     }),
-    condition: computed(() => state()?.condition ?? UNKNOWN),
+    condition: computed(() => (showingOtherConfig() ? UNKNOWN : (state()?.condition ?? UNKNOWN))),
     block: computed(() => {
       if (stagingMode()) {
         const meta = info();
         if (options.needsRange && (!meta || !hasRange(meta))) return 'no-range';
         return null;
       }
+      if (showingOtherConfig()) return 'not-ready';
       const now = state();
       return now ? now.block : 'not-ready';
     }),
-    launcherReason: computed(() => (stagingMode() ? null : (state()?.launcherReason ?? null))),
+    launcherReason: computed(() =>
+      stagingMode() || showingOtherConfig() ? null : (state()?.launcherReason ?? null),
+    ),
     writeStatus: computed(() => {
       if (stagingMode()) {
         const invalid = stagingInvalid();
         return invalid !== null ? { kind: 'invalid', message: invalid } : IDLE;
       }
-      return state()?.writeStatus ?? IDLE;
+      return showingOtherConfig() ? IDLE : (state()?.writeStatus ?? IDLE);
     }),
     pending: computed(() => {
       if (stagingMode()) {
         const value = staged();
         return value !== undefined ? value : null;
       }
-      return state()?.pending ?? null;
+      return showingOtherConfig() ? null : (state()?.pending ?? null);
     }),
     stagingMode,
     staged,

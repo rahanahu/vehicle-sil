@@ -1224,6 +1224,10 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     await fixture.whenStable();
     expect(strip()).toBeNull();
 
+    status.set({
+      ...status(),
+      run_id: 'r2',
+    });
     session.set({
       ...(session() as unknown as Record<string, unknown>),
       id: 'r2',
@@ -1423,5 +1427,126 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     dialogAnswer.next(true);
     dialogAnswer.complete();
     expect(forceStopCalls).toEqual([runTarget]);
+  });
+
+  it('surfaces action failure and disconnect-monitor error off /run and deduplicates both on /run', async () => {
+    const session = signal<SessionView | null>(null);
+    const status = signal<FrontStatus>({
+      link: 'online',
+      run: 'none',
+      run_id: null,
+      file: 'forever.yaml',
+      result: null,
+      problem: null,
+    });
+    const draft = signal({
+      file: 'forever.yaml',
+      intent: { scenario: 'scenarios/throttle.yaml' },
+      pageBlocked: false,
+      onRunPage: false,
+    });
+    const staged = signal<ReadonlyMap<string, number | boolean | string>>(
+      new Map([['Engine.engine.mode', 1]]),
+    );
+    const failure = signal<{
+      op: 'start';
+      problem: { code: string; message: string };
+      localized?: boolean;
+    } | null>({
+      op: 'start',
+      problem: {
+        code: 'staged-parameters-with-scenario',
+        message: 'シナリオ実行では Step-0 予約済みパラメーターを併用できません。',
+      },
+      localized: true,
+    });
+    const disconnectStartError = signal<string | null>('monitor disconnect timed out');
+    const clearStagedCalls: number[] = [];
+    const ok = { ok: true, reason: null, caution: null };
+    const no = { ok: false, reason: null, caution: null };
+
+    await TestBed.configureTestingModule({
+      imports: [ControlBar],
+      providers: [
+        { provide: ACTION_GUARD, useValue: 0 },
+        { provide: ServerConnection, useValue: { connectionState: signal('open'), session } },
+        {
+          provide: SimulationTime,
+          useValue: {
+            target: signal(null),
+            stepText: signal('100'),
+            simMs: signal(null),
+            speed: signal(null),
+            actualSpeed: signal(null),
+            paused: signal(null),
+            paced: signal(false),
+            behind: signal(false),
+            lateness: signal(null),
+            controls: () => ({
+              start: ok,
+              stop: no,
+              force_stop: no,
+              pause: no,
+              resume: no,
+              step: { ...no, min_ms: 1, max_ms: 60000 },
+              run_until: no,
+              speed: { ...no, min: 0.1, max: 10, fastest: true },
+            }),
+          },
+        },
+        {
+          provide: RunCommands,
+          useValue: {
+            status,
+            starting: signal(false),
+            controls: () => ({ start: ok, stop: no, force_stop: no }),
+            launchDraft: draft,
+            stagedParameters: staged,
+            clearStagedParameters: () => {
+              clearStagedCalls.push(1);
+              staged.set(new Map());
+              failure.set(null);
+            },
+            failure,
+            clearLocalStartError: () => failure.set(null),
+            disconnectingAndStarting: signal(false),
+            disconnectStartError,
+            disconnectStartErrorEnglish: signal(false),
+            clearDisconnectStartError: () => disconnectStartError.set(null),
+            start: vi.fn(),
+            stop: vi.fn(),
+            forceStop: vi.fn(),
+          },
+        },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ControlBar);
+    const el = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    // Off /run: both banners render in app-control-bar, with 1-click clear-staged button
+    expect(el.querySelector('[data-testid="disconnect-monitor-error"]')?.textContent).toContain(
+      'monitor disconnect timed out',
+    );
+    const actionErr = el.querySelector('[data-testid="header-action-error"]');
+    expect(actionErr?.textContent).toContain('併用できません');
+    expect(el.querySelector('[data-testid="header-action-error-clear-staged"]')).not.toBeNull();
+
+    // On /run: both banners are suppressed in app-control-bar to avoid duplicating run-page banners
+    draft.set({ ...draft(), onRunPage: true });
+    await fixture.whenStable();
+    expect(el.querySelector('[data-testid="disconnect-monitor-error"]')).toBeNull();
+    expect(el.querySelector('[data-testid="header-action-error"]')).toBeNull();
+
+    // Returning off /run restores the banner; 1-click clear staged removes both staged params and refusal
+    draft.set({ ...draft(), onRunPage: false });
+    await fixture.whenStable();
+    (
+      el.querySelector('[data-testid="header-action-error-clear-staged"]') as HTMLButtonElement
+    ).click();
+    await fixture.whenStable();
+    expect(clearStagedCalls).toHaveLength(1);
+    expect(el.querySelector('[data-testid="header-action-error"]')).toBeNull();
   });
 });

@@ -165,7 +165,100 @@ describe('RunCommands', () => {
 
     expect(commands.disconnectingAndStarting()).toBe(false);
     expect(commands.disconnectStartError()).toContain('monitor stop refused');
+    expect(commands.disconnectStartErrorEnglish()).toBe(true);
     expect(startSpy).not.toHaveBeenCalled();
+  });
+
+  it('aborts without calling start and surfaces a localized error when can-monitor-active never clears within timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      controls.set({
+        ...controls.get(),
+        start: {
+          ok: false,
+          reason: {
+            code: 'can-monitor-active',
+            message: 'an external CAN monitor is active',
+          },
+          caution: null,
+        },
+      });
+
+      const pending = commands.disconnectMonitorAndStart({}, 'sim.yaml');
+      await vi.advanceTimersByTimeAsync(2000);
+      await pending;
+
+      expect(stopMonitorSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(commands.disconnectingAndStarting()).toBe(false);
+      expect(commands.disconnectStartError()).toBeTruthy();
+      expect(commands.disconnectStartErrorEnglish()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts without calling start when monitor clears into a different start block', async () => {
+    controls.set({
+      ...controls.get(),
+      start: {
+        ok: false,
+        reason: {
+          code: 'can-monitor-active',
+          message: 'an external CAN monitor is active',
+        },
+        caution: null,
+      },
+    });
+
+    const pending = commands.disconnectMonitorAndStart({}, 'sim.yaml');
+    await Promise.resolve();
+    await Promise.resolve();
+    controls.set({
+      ...controls.get(),
+      start: {
+        ok: false,
+        reason: { code: 'offline', message: 'server connection lost' },
+        caution: null,
+      },
+    });
+    await pending;
+
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(commands.disconnectStartError()).toContain('server connection lost');
+    expect(commands.disconnectStartErrorEnglish()).toBe(true);
+  });
+
+  it('refuses locally without sending POST /api/run when scenario and staged Step-0 parameters are combined', () => {
+    commands.stageParameters({ 'Engine.engine.mode': 1 });
+    commands.start({ scenario: 'scenarios/throttle.yaml' }, 'forever.yaml');
+
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(commands.failure()).toMatchObject({
+      op: 'start',
+      localized: true,
+      problem: { code: 'staged-parameters-with-scenario' },
+    });
+
+    // Clearing staged parameters automatically clears the refusal and allows scenario start
+    commands.clearStagedParameters();
+    expect(commands.failure()).toBeNull();
+    commands.start({ scenario: 'scenarios/throttle.yaml' }, 'forever.yaml');
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(startSpy).toHaveBeenCalledWith(
+      { scenario: 'scenarios/throttle.yaml' },
+      { file: 'forever.yaml' },
+    );
+  });
+
+  it('allows staged Step-0 parameters when FreeRun override strips scenario fields', () => {
+    commands.stageParameters({ 'Engine.engine.mode': 1 });
+    commands.setFreeRunOverride(true);
+    commands.start({ scenario: 'scenarios/throttle.yaml', speed: 2 }, 'forever.yaml');
+
+    expect(commands.failure()).toBeNull();
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(startSpy).toHaveBeenCalledWith({ speed: 2 }, { file: 'forever.yaml' });
   });
 
   it('wires stageParameters, clearStagedParameters, and stagedParameters signals', () => {

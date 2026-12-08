@@ -92,14 +92,57 @@ export class EcuVariables {
   /** 変数を持つ participant と、その変数（宣言の順）。 */
   readonly peers = computed(() => this.current().peers);
   /**
+   * Pre-run or active `check()` result matching the currently targeted configuration file.
+   * When idle/ended after switching to a different config, prefers the newly selected config's check.
+   */
+  readonly selectedCheck = computed<CheckResult | null>(() => {
+    const session = this.server.session();
+    if (isRunActive(session)) return session?.check ?? null;
+    const draft = this.runCommands?.launchDraft() ?? null;
+    const lastCheck = this.runCommands?.lastCheck() ?? null;
+    if (draft?.file) {
+      if (draft.check && (!draft.check.file || draft.check.file === draft.file)) {
+        return draft.check;
+      }
+      if (lastCheck && lastCheck.file === draft.file) return lastCheck;
+      if (draft.file === session?.file) return session.check ?? draft.check ?? null;
+      return draft.check ?? null;
+    }
+    return lastCheck ?? session?.check ?? null;
+  });
+  /** Currently targeted configuration file (active session file, or newly selected idle/checked config). */
+  readonly activeConfigFile = computed<string | null>(() => {
+    const session = this.server.session();
+    if (isRunActive(session)) return session?.file ?? null;
+    const draftFile = this.runCommands?.launchDraft()?.file ?? null;
+    if (draftFile) return draftFile;
+    const checkFile = this.selectedCheck()?.file ?? null;
+    if (checkFile) return checkFile;
+    return session?.file ?? null;
+  });
+  /**
+   * True when the last run has ended and the user has selected or checked a different configuration
+   * file, so stale ended-run variables from the previous config must not shadow the new config's catalog.
+   */
+  readonly isShowingOtherConfig = computed<boolean>(() => {
+    const session = this.server.session();
+    if (!session || isRunActive(session)) return false;
+    const targetFile =
+      this.runCommands?.launchDraft()?.file ?? this.runCommands?.lastCheck()?.file ?? null;
+    return targetFile !== null && targetFile !== session.file;
+  });
+  /**
    * 画面表示と実行前パラメーターステージング用の peer 一覧:
-   * 実行中・終了後の変数が届いていればそれを優先し、未実行時は直近の照合結果（`check()`）から構築する。
+   * 実行中・同一ファイルの終了後は変数が届いていればそれを優先し、未実行時や別構成ファイルへ切り替えた後は
+   * 選択中ファイルの照合結果（`check()`）から構築する。
    */
   readonly catalogPeers = computed<readonly VariablePeer[]>(() => {
+    if (this.isShowingOtherConfig()) {
+      return peersFromCheck(this.selectedCheck());
+    }
     const live = this.peers();
     if (live.length > 0) return live;
-    const check = this.runCommands?.lastCheck() ?? this.server.session()?.check ?? null;
-    return peersFromCheck(check);
+    return peersFromCheck(this.selectedCheck());
   });
   /** 読み書きできるか（状態が ready）。 */
   readonly ready = computed(() => this.current().status === 'ready');

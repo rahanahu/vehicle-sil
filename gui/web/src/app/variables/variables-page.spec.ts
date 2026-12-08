@@ -707,6 +707,202 @@ describe('VariablesPage', () => {
     expect(el.querySelector('[data-testid="variables-staged-count"]')).toBeNull();
     expect(paramFrame.querySelector('[data-testid="widget-staged"]')).toBeNull();
   });
+
+  it('switches from ended Config A variables to newly checked Config B parameters and clears data-changed on Workbench unstage', async () => {
+    http.expectOne('api/app').flush(app);
+    fake.last().open();
+    fake.last().send(
+      baseHello(
+        {
+          seq: 1,
+          rev: 1,
+          phase: 'ended',
+          paused: false,
+          paused_at_ms: null,
+          holding: false,
+          speed: 1,
+          pacing: 'on-time',
+          stop: { requests: 1, by: 'stop' },
+          scenario: false,
+          handed_over: false,
+          scenario_over_at_ms: null,
+          allowed: { write: refusal('ended', 'run ended') },
+          outside: [],
+        },
+        {
+          file: 'forever.yaml',
+          state: 'ended',
+          phase: 'ended',
+          scenario: null,
+          allowed: {
+            start: ok,
+            stop: refusal('not-running', 'not running'),
+            force: refusal('not-running', 'not running'),
+            save: { ...ok, caution: null },
+          },
+          result: {
+            result: 'stopped',
+            end: 'stopped',
+            ok: true,
+            message: 'stopped',
+            findings: [],
+            participants: [],
+          },
+          launcher: {
+            mode: 'cold',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
+          variables: {
+            state: 'ended',
+            reason: null,
+            variables_omitted: 0,
+            peers: [
+              {
+                name: 'Engine',
+                connected: false,
+                variables: [
+                  {
+                    name: 'engine.mode',
+                    type: 'integer',
+                    role: 'parameter',
+                    writable: true,
+                    builtin: false,
+                    unit: '',
+                    min: 0,
+                    max: 2,
+                    step: 1,
+                    description: '',
+                    enum: null,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ),
+    );
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    for (const req of http.match((r) => r.url.startsWith('api/dashboard'))) {
+      req.flush({
+        file: 'forever.yaml',
+        path: 'forever.dashboard.yaml',
+        found: false,
+        errors: [],
+        dashboard: null,
+      });
+    }
+    await advance(0);
+    TestBed.tick();
+    for (const block of await fixture.getDeferBlocks()) {
+      await block.render(DeferBlockState.Complete);
+    }
+    TestBed.tick();
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-variable="Engine/engine.mode"]')).not.toBeNull();
+    expect(text('variables-notice')).toContain('実行は終わりました');
+
+    // Switch to Config B (simulation.yaml) with Brake.brake.gain parameter
+    const runCommands = TestBed.inject(RunCommands);
+    runCommands.setLaunchDraft({
+      file: 'simulation.yaml',
+      intent: {},
+      pageBlocked: false,
+      check: {
+        result: 'passed',
+        file: 'simulation.yaml',
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        findings: [],
+        networks: [],
+        variants: [],
+        variant: null,
+        scenario: null,
+        participants: [
+          {
+            name: 'Brake',
+            line: 1,
+            required: true,
+            enabled: true,
+            manual: false,
+            step_ms: 10,
+            status: 'described',
+            control: null,
+            variables: [
+              {
+                name: 'brake.gain',
+                type: 'real',
+                causality: 'parameter',
+                unit: '',
+                min: 0,
+                max: 10,
+                step: 0.5,
+                description: 'Brake gain',
+                items: null,
+                builtin: false,
+              },
+            ],
+          },
+        ],
+      } as never,
+    });
+    await advance(0);
+    TestBed.tick();
+    for (const req of http.match((r) => r.url.startsWith('api/dashboard'))) {
+      req.flush({
+        file: 'simulation.yaml',
+        path: 'simulation.dashboard.yaml',
+        found: false,
+        errors: [],
+        dashboard: null,
+      });
+    }
+    await advance(0);
+    TestBed.tick();
+    for (const block of await fixture.getDeferBlocks()) {
+      await block.render(DeferBlockState.Complete);
+    }
+    TestBed.tick();
+
+    // Stale ended Config A variable is replaced by Config B's parameter and stale ended notice is hidden
+    expect(el.querySelector('[data-variable="Engine/engine.mode"]')).toBeNull();
+    expect(el.querySelector('[data-variable="Brake/brake.gain"]')).not.toBeNull();
+    expect(text('variables-notice')).toBe('');
+
+    // Switch to Workbench mode, stage Brake.brake.gain, and unstage via dense-unstage
+    el.querySelector<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
+    TestBed.tick();
+
+    const row = el.querySelector<HTMLElement>(
+      'app-dense-variable-row[data-variable="Brake/brake.gain"]',
+    )!;
+    expect(row).not.toBeNull();
+    const input = row.querySelector<HTMLInputElement>('[data-testid="dense-number-input"]')!;
+    input.value = '3.5';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    TestBed.tick();
+
+    expect(row.getAttribute('data-staged')).toBe('true');
+    expect(row.getAttribute('data-changed')).toBe('true');
+
+    const unstageBtn = row.querySelector<HTMLButtonElement>('[data-testid="dense-unstage"]')!;
+    expect(unstageBtn).not.toBeNull();
+    unstageBtn.click();
+    TestBed.tick();
+
+    expect(runCommands.stagedParameterCount()).toBe(0);
+    expect(row.getAttribute('data-staged')).toBeNull();
+    expect(row.getAttribute('data-changed')).toBeNull();
+  });
 });
 
 describe('VariablesPage ECU selector and High-Density Workbench', () => {

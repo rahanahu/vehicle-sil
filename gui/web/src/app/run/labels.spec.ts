@@ -79,6 +79,13 @@ describe('sanitizeCliWording', () => {
   it('replaces CLI-only "the lines [X] above" phrases with GUI Logs-tab wording', () => {
     expect(
       sanitizeCliWording(
+        "network 'CAN': connection lost; the lines [can_bridge] above show what the bridge wrote",
+      ),
+    ).toBe(
+      "network 'CAN': connection lost; 「ログ」タブの [can_bridge] のブリッジ出力を確認してください",
+    );
+    expect(
+      sanitizeCliWording(
         "participant 'Engine' exited with code 139: the lines [Engine] above show what it wrote",
       ),
     ).toBe(

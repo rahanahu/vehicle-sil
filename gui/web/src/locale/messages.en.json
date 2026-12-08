@@ -1490,6 +1490,26 @@
       "source": "外部モニターの切断に失敗しました:",
       "target": "Failed to disconnect external monitor:"
     },
+    "disconnectMonitorTimeout": {
+      "source": "外部 CAN モニターの切断を確認できませんでした。もう一度試してください。",
+      "target": "Could not confirm that the external CAN monitor disconnected. Please try again."
+    },
+    "disconnectMonitorStartBlocked": {
+      "source": "外部モニター切断後にシミュレーションを開始できませんでした。",
+      "target": "Could not start the simulation after disconnecting the external monitor."
+    },
+    "startRefusedStagedWithScenario": {
+      "source": "シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。",
+      "target": "Step-0 staged parameters cannot be combined with a scenario run. Clear the staged parameters or switch to Free run before starting."
+    },
+    "headerActionErrorPrefix": {
+      "source": "操作を受け付けられませんでした:",
+      "target": "Action was not accepted:"
+    },
+    "headerActionErrorClearStaged": {
+      "source": " 予約をクリア ",
+      "target": " Clear staged "
+    },
     "crashAlertHideTail": {
       "source": "詳細を隠す",
       "target": "Hide details"
@@ -2197,6 +2217,10 @@
     "1507490651024932329": {
       "source": "変数: {$state}",
       "target": "Variables: {$state}"
+    },
+    "guiCliLinesBridgeShow": {
+      "source": "「ログ」タブの [{$name}] のブリッジ出力を確認してください",
+      "target": "check the [{$name}] bridge output in the Logs tab"
     },
     "guiCliLinesParticipantShow": {
       "source": "「ログ」タブの [{$name}] の出力を確認してください",

@@ -747,19 +747,24 @@ export class VariablesPage {
   private lastSessionKey: string | null = null;
   protected readonly changedKeys = signal<ReadonlySet<string>>(new Set());
 
-  /** サーバー再起動（新 instance + 同じ run_id）を識別する実行キー。同一 instance の再接続では変わらない。 */
+  /** サーバー再起動（新 instance + 同じ run_id）や終了後の別構成ファイル切替を識別する実行キー。 */
   private readonly sessionKey = computed(() => {
     const sessionId = this.variables.session();
     // server.session() を購読し、同じ run_id でも instance が替わったときに再評価させる
     this.server.session();
-    if (sessionId === null) return null;
+    const otherConfig = this.variables.isShowingOtherConfig()
+      ? (this.variables.activeConfigFile() ?? '')
+      : '';
+    if (sessionId === null && !otherConfig) return null;
     const instance = this.server.currentTarget()?.instance ?? '';
-    return `${instance}:${sessionId}`;
+    return otherConfig
+      ? `${instance}:${sessionId ?? ''}:${otherConfig}`
+      : `${instance}:${sessionId}`;
   });
 
-  /** ダッシュボードのファイルを探す構成ファイル: いまの（最後の）実行のもの、なければ起動のときに渡したもの。 */
+  /** ダッシュボードのファイルを探す構成ファイル: 実行中または終了後に選択中の構成ファイル、なければ起動時のファイル。 */
   protected readonly configFile = computed(
-    () => this.server.session()?.file ?? this.info.initialFile() ?? null,
+    () => this.variables.activeConfigFile() ?? this.info.initialFile() ?? null,
   );
   /** いまの（最後の）実行の番号（要約が変わるたびに読み直さないよう、番号だけ）。 */
   private readonly sessionId = computed(() => this.server.session()?.id ?? null);
@@ -809,12 +814,12 @@ export class VariablesPage {
     };
   });
   protected readonly fileErrors = computed(() => this.loaded()?.value?.errors ?? []);
-  /** `session.check.participants`（`simulation.yaml` 記載順）の participant 名一覧。 */
+  /** 選択中構成ファイルの `check.participants`（`simulation.yaml` 記載順）の participant 名一覧。 */
   private readonly participantOrder = computed(
     () =>
-      this.server
-        .session()
-        ?.check?.participants.map((p) => p.name)
+      this.variables
+        .selectedCheck()
+        ?.participants.map((p) => p.name)
         .filter((name): name is string => typeof name === 'string' && name.length > 0) ?? [],
   );
   /** `simulation.yaml` 記載順を優先し、含まれない接続先のみ接続順フォールバックとした peer 一覧。 */
@@ -946,11 +951,16 @@ export class VariablesPage {
   protected recordObservation(event: DenseObservation): void {
     this.syncSession(untracked(this.sessionKey));
     const effective = event.pending ?? event.reading;
-    if (event.reading === undefined && event.pending === null && event.writeRejected) {
+    if (
+      event.reading === undefined &&
+      event.pending === null &&
+      (event.writeRejected || event.staging)
+    ) {
       this.preBaselineDirty.delete(event.key);
     } else if (
       event.reading === undefined &&
       event.pending !== null &&
+      !event.staging &&
       !this.initialValues.has(event.key)
     ) {
       this.preBaselineDirty.add(event.key);
@@ -1051,6 +1061,16 @@ export class VariablesPage {
         }
         return null;
       case 'ended':
+        if (this.variables.isShowingOtherConfig()) {
+          if (app && !app.available) {
+            return {
+              text: $localize`このランチャーか GUI サーバーでは、ECU の変数を読み書きできません:`,
+              english: app.reason,
+              tone: 'warn',
+            };
+          }
+          return null;
+        }
         return {
           text: $localize`実行は終わりました。最後に読めた値を出しています。書くことはできません。`,
           english: reason,

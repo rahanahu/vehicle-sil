@@ -20,6 +20,7 @@ export interface DenseObservation {
   readonly reading: VariableValue | undefined;
   readonly pending: WriteValue | null;
   readonly writeRejected?: boolean;
+  readonly staging?: boolean;
 }
 
 const pinLabelText = (name: string) => $localize`:@@workbenchPinAction:${name}:name: をピン留め`;
@@ -625,15 +626,19 @@ export class DenseVariableRow {
   });
 
   constructor() {
+    let hadPending = false;
     effect(() => {
       const reading = this.variable.reading()?.value;
       const pending = this.variable.pending();
+      const staging = this.variable.stagingMode();
       const status = this.variable.writeStatus();
       const writeRejected =
         status.kind === 'refused' || status.kind === 'failed' || status.kind === 'dropped';
       const key = this.item().key;
-      if (reading === undefined && pending === null && !writeRejected) return;
-      this.observed.emit({ key, reading, pending, writeRejected });
+      const clearingPending = hadPending && pending === null;
+      hadPending = pending !== null;
+      if (reading === undefined && pending === null && !writeRejected && !clearingPending) return;
+      this.observed.emit({ key, reading, pending, writeRejected, staging });
     });
   }
 

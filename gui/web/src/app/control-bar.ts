@@ -60,6 +60,13 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
  * global crash alert strip with inline stderr tail, Virtual time, Actual speed, Lag, and Outcome pill
  * across all routes.
  */
+export interface HeaderActionError {
+  readonly key: string;
+  readonly text: string;
+  readonly english: boolean;
+  readonly canClearStaged: boolean;
+}
+
 @Component({
   selector: 'app-control-bar-alerts',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -70,7 +77,7 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
         <span class="alert-text">
           <ng-container i18n="@@disconnectMonitorFailed"
             >外部モニターの切断に失敗しました:</ng-container
-          >&ngsp;<span lang="en">{{ err }}</span>
+          >&ngsp;<span [attr.lang]="err.english ? 'en' : null">{{ err.text }}</span>
         </span>
         <button
           type="button"
@@ -80,6 +87,40 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
         >
           ×
         </button>
+      </div>
+    }
+
+    @if (actionError(); as err) {
+      <div class="inline-alert-strip" data-testid="header-action-error" role="alert">
+        <span class="alert-mark" aria-hidden="true">✕</span>
+        <span class="alert-text">
+          <ng-container i18n="@@headerActionErrorPrefix"
+            >操作を受け付けられませんでした:</ng-container
+          >&ngsp;<span [attr.lang]="err.english ? 'en' : null">{{ err.text }}</span>
+        </span>
+        <div class="crash-alert-actions">
+          @if (err.canClearStaged) {
+            <button
+              type="button"
+              class="crash-alert-btn"
+              data-testid="header-action-error-clear-staged"
+              (click)="clearStagedFromAlert.emit()"
+              i18n="@@headerActionErrorClearStaged"
+            >
+              予約をクリア
+            </button>
+          }
+          <button
+            type="button"
+            class="alert-dismiss"
+            data-testid="header-action-error-dismiss"
+            [attr.aria-label]="dismissAlertLabel()"
+            [attr.title]="dismissAlertLabel()"
+            (click)="dismissActionError.emit(err.key)"
+          >
+            ×
+          </button>
+        </div>
       </div>
     }
 
@@ -285,12 +326,15 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
   `,
 })
 class ControlBarAlerts {
-  readonly disconnectStartError = input<string | null>(null);
+  readonly disconnectStartError = input<{ text: string; english: boolean } | null>(null);
+  readonly actionError = input<HeaderActionError | null>(null);
   readonly crashAlert = input<GlobalCrashAlert | null>(null);
   readonly crashTailOpen = input<boolean>(false);
   readonly canNavigateLogs = input<boolean>(false);
   readonly dismissAlertLabel = input<string>('');
   readonly clearDisconnectError = output<void>();
+  readonly dismissActionError = output<string>();
+  readonly clearStagedFromAlert = output<void>();
   readonly toggleCrashTail = output<void>();
   readonly openCrashLogs = output<'run-stderr' | 'run-log'>();
   readonly dismissCrashAlert = output<string>();
@@ -601,11 +645,14 @@ class ControlBarAlerts {
 
       <app-control-bar-alerts
         [disconnectStartError]="disconnectStartError()"
+        [actionError]="actionError()"
         [crashAlert]="crashAlert()"
         [crashTailOpen]="crashTailOpen()"
         [canNavigateLogs]="canNavigateLogs"
         [dismissAlertLabel]="dismissAlertLabel"
         (clearDisconnectError)="runCommands.clearDisconnectStartError?.()"
+        (dismissActionError)="dismissActionError($event)"
+        (clearStagedFromAlert)="clearStagedParameters()"
         (toggleCrashTail)="toggleCrashTail()"
         (openCrashLogs)="openCrashLogs($event)"
         (dismissCrashAlert)="dismissCrashAlert($event)"
@@ -1255,9 +1302,33 @@ export class ControlBar {
   protected readonly disconnectingAndStarting = computed(
     () => this.runCommands.disconnectingAndStarting?.() ?? false,
   );
-  protected readonly disconnectStartError = computed(
-    () => this.runCommands.disconnectStartError?.() ?? null,
+  protected readonly disconnectStartError = computed<{ text: string; english: boolean } | null>(
+    () => {
+      if (this.launchTarget().onRunPage) return null;
+      const text = this.runCommands.disconnectStartError?.() ?? null;
+      if (!text) return null;
+      const english = this.runCommands.disconnectStartErrorEnglish?.() ?? true;
+      return { text, english };
+    },
   );
+  private readonly dismissedActionErrorKey = signal<string | null>(null);
+  protected readonly actionError = computed<HeaderActionError | null>(() => {
+    if (this.launchTarget().onRunPage) return null;
+    const failure = this.runCommands.failure?.() ?? null;
+    const line = failureLine(failure);
+    if (!failure || !line) return null;
+    const key = `${failure.op}:${failure.problem.code}:${line.text}`;
+    if (key === this.dismissedActionErrorKey()) return null;
+    return {
+      key,
+      text: line.text,
+      english: line.english,
+      canClearStaged:
+        failure.problem.code === 'staged-parameters-with-scenario' &&
+        this.stagedParameterCount() > 0 &&
+        !this.isRunActiveOrStarting(),
+    };
+  });
 
   protected readonly stopBlocked = computed<string | null>(() => {
     const reason = this.runCommands.controls().stop.reason;
@@ -1451,6 +1522,7 @@ export class ControlBar {
     if (this.startBlocked() !== null || !this.startArmed()) return;
     const { file, intent } = this.launchTarget();
     if (file === null) return;
+    this.dismissedActionErrorKey.set(null);
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
     this.runCommands.start(intent, file);
   }
@@ -1459,12 +1531,16 @@ export class ControlBar {
     if (!this.canDisconnectMonitorAndStart() || this.disconnectingAndStarting()) return;
     const { file, intent } = this.launchTarget();
     if (file === null) return;
+    this.dismissedActionErrorKey.set(null);
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
     void this.runCommands.disconnectMonitorAndStart?.(intent, file);
   }
 
   protected pressStop(): void {
-    if (this.stopBlocked() === null && this.stopArmed()) this.runCommands.stop();
+    if (this.stopBlocked() === null && this.stopArmed()) {
+      this.dismissedActionErrorKey.set(null);
+      this.runCommands.stop();
+    }
   }
 
   protected forceFocus(focused: boolean, event?: FocusEvent): void {
@@ -1494,7 +1570,13 @@ export class ControlBar {
 
   protected clearStagedParameters(): void {
     if (this.isRunActiveOrStarting()) return;
+    this.dismissedActionErrorKey.set(null);
     this.runCommands.clearStagedParameters?.();
+  }
+
+  protected dismissActionError(key: string): void {
+    this.dismissedActionErrorKey.set(key);
+    this.runCommands.clearLocalStartError?.();
   }
 
   protected toggleCrashTail(): void {

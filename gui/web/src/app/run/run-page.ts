@@ -826,6 +826,7 @@ export class RunPage {
   );
   protected readonly disconnectingAndStarting = this.runCommands.disconnectingAndStarting;
   protected readonly disconnectStartError = this.runCommands.disconnectStartError;
+  protected readonly disconnectStartErrorEnglish = this.runCommands.disconnectStartErrorEnglish;
 
   protected readonly connectionText = computed(() =>
     connectionBannerText({
@@ -1064,7 +1065,10 @@ export class RunPage {
     });
     effect(() => {
       const file = this.selected();
-      if (this.running()) return;
+      if (this.running()) {
+        this.runCommands.setOnRunPage(true);
+        return;
+      }
       const blocked = this.blockedBy();
       const check = this.selectedCheck();
       this.run.setLaunchDraft({

@@ -77,7 +77,7 @@ export function extractStderrTail(
   session: SessionView,
   failedParticipants: readonly ParticipantView[],
   maxLines: number = MAX_ALERT_TAIL_LINES,
-): { lines: readonly string[]; hasLauncherStderr: boolean } {
+): { lines: readonly string[]; hasLauncherStderr: boolean; previewLine: string | null } {
   const stderr = launcherStderr(session.problems ?? []);
   const stderrLines = stderr ? stderr.last.slice(-maxLines) : [];
   const hasLauncherStderr = stderrLines.length > 0;
@@ -89,12 +89,24 @@ export function extractStderrTail(
   const matchedLogs =
     failedNames.size > 0 ? nonGapLogs.filter((entry) => failedNames.has(entry.source)) : nonGapLogs;
   const sourceLogs = matchedLogs.length > 0 ? matchedLogs : nonGapLogs;
-  const logLines = sourceLogs.slice(-maxLines).map((entry) => `[${entry.source}] ${entry.line}`);
 
-  const combined = [...stderrLines, ...logLines];
+  // Reserve budget for launcher stderr lines so routine participant logs can never evict them.
+  const logBudget = Math.max(0, maxLines - stderrLines.length);
+  const logLines =
+    logBudget > 0
+      ? sourceLogs.slice(-logBudget).map((entry) => `[${entry.source}] ${entry.line}`)
+      : [];
+
+  const lines = [...logLines, ...stderrLines];
+  const previewLine =
+    [...stderrLines].reverse().find((line) => line.trim().length > 0) ??
+    [...logLines].reverse().find((line) => line.trim().length > 0) ??
+    null;
+
   return {
-    lines: combined.slice(-maxLines),
+    lines,
     hasLauncherStderr,
+    previewLine,
   };
 }
 
@@ -122,6 +134,8 @@ export function extractCrashAlert(
   status: FrontStatus,
 ): GlobalCrashAlert | null {
   if (!session) return null;
+  if (status.run === 'starting') return null;
+  if (status.run_id !== null && status.run_id !== session.id) return null;
 
   const failedParticipants = (session.participants ?? []).filter(
     (p) => p.failure !== null || p.state === 'failed',
@@ -194,8 +208,7 @@ export function extractCrashAlert(
     detail = status.result?.message ? sanitizeCliWording(status.result.message) : null;
   }
 
-  const { lines, hasLauncherStderr } = extractStderrTail(session, failedParticipants);
-  const previewLine = [...lines].reverse().find((line) => line.trim().length > 0) ?? null;
+  const { lines, hasLauncherStderr, previewLine } = extractStderrTail(session, failedParticipants);
 
   return {
     key: `${session.id}:${kindKey}`,

@@ -47,6 +47,7 @@ test.describe('operational resilience on shared GUI server', () => {
     await expect(alert).toBeVisible({ timeout: RUN_TIMEOUT });
     await expect(page.getByTestId('crash-alert-summary')).toContainText('異常終了');
     await expect(alert).not.toContainText('the lines [');
+    await expect(page.getByTestId('crash-alert-preview')).toContainText('dying on purpose');
 
     // Expand inline stderr tail directly from /variables
     const toggle = page.getByTestId('crash-alert-toggle');
@@ -97,6 +98,7 @@ test.describe('operational resilience on shared GUI server', () => {
     let wsRoute: WebSocketRoute | undefined;
     let serverInstance = 'test-instance';
     let lastStreamSeq = 1;
+    let injectedFrames = 0;
     let stopMonitorCalls = 0;
     let startRunCalls = 0;
 
@@ -108,7 +110,9 @@ test.describe('operational resilience on shared GUI server', () => {
           try {
             const parsed = JSON.parse(msg) as Record<string, unknown>;
             if (typeof parsed['stream_seq'] === 'number') {
-              lastStreamSeq = Math.max(lastStreamSeq, parsed['stream_seq']);
+              const shifted = parsed['stream_seq'] + injectedFrames;
+              parsed['stream_seq'] = shifted;
+              lastStreamSeq = Math.max(lastStreamSeq, shifted);
             }
             if (parsed['type'] === 'hello') {
               if (typeof parsed['instance'] === 'string') {
@@ -139,6 +143,10 @@ test.describe('operational resilience on shared GUI server', () => {
                 return;
               }
             }
+            if (injectedFrames > 0) {
+              ws.send(JSON.stringify(parsed));
+              return;
+            }
           } catch {
             // pass through non-JSON frames
           }
@@ -155,6 +163,8 @@ test.describe('operational resilience on shared GUI server', () => {
         contentType: 'application/json',
         body: JSON.stringify({ instance: serverInstance, monitor: null }),
       });
+      injectedFrames++;
+      lastStreamSeq++;
       wsRoute?.send(
         JSON.stringify({
           type: 'allowed',
@@ -314,6 +324,67 @@ test('stages Step-0 role: parameter on /variables and applies it automatically w
     await page.getByTestId('variables-staged-clear').click();
     await expect(page.getByTestId('variables-staged-count')).toHaveCount(0);
     await expect(page.getByTestId('header-staged-params')).toHaveCount(0);
+  } finally {
+    await stopRun(page, target).catch(() => undefined);
+    await page.close();
+    await server.stop();
+  }
+});
+
+test('refuses scenario + staged Step-0 parameter locally off /run with visible alert and 1-click clear', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'static', 'only with the built screen');
+  const server = await launchGuiServer({
+    launcher: REPLAY_LAUNCHER,
+    root: CONFIGS,
+    env: {
+      REPLAY_TICK_MS: '20',
+      REPLAY_FEATURES: CONTROL_FEATURES,
+      REPLAY_VARIABLES: 'more',
+    },
+    port: 0,
+  });
+  const target: Target = { base: new URL('/', server.url).href, token: server.token };
+  try {
+    let runPostCalls = 0;
+    await page.route('**/api/run', async (route) => {
+      if (route.request().method() === 'POST') runPostCalls++;
+      await route.continue();
+    });
+
+    // Open /run, choose forever.yaml + throttle.yaml scenario so launchDraft carries the scenario
+    await page.goto(server.url);
+    await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
+    await choose(page, 'forever.yaml');
+    await page.getByTestId('scenario-select').click();
+    await page.getByRole('option', { name: /throttle/ }).click();
+    await expect(page.getByTestId('check-scenario')).toContainText('throttle.yaml', {
+      timeout: RUN_TIMEOUT,
+    });
+
+    // Navigate to /variables, stage Step-0 parameter Engine.engine.mode from pre-run check metadata
+    await page.getByTestId('nav').getByRole('link', { name: '変数' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: '変数' })).toBeVisible();
+    const mode = widget(page, 'Engine', 'engine.mode');
+    await expect(mode).toBeVisible({ timeout: RUN_TIMEOUT });
+    await mode.getByTestId('widget-control').click();
+    await page.getByRole('option', { name: 'on' }).click();
+    await expect(page.getByTestId('header-staged-count')).toContainText('Step-0: 1 件');
+
+    // Click Start in app-control-bar off /run: refused locally (0 POST /api/run) with visible alert
+    runPostCalls = 0;
+    await press(page.getByTestId('start'));
+
+    const actionErr = page.getByTestId('header-action-error');
+    await expect(actionErr).toBeVisible();
+    await expect(actionErr).toContainText('Step-0 予約済みパラメーターを併用できません');
+    expect(runPostCalls).toBe(0);
+
+    // 1-click clear from the alert clears staged parameters and dismisses the refusal banner
+    await page.getByTestId('header-action-error-clear-staged').click();
+    await expect(page.getByTestId('header-staged-params')).toHaveCount(0);
+    await expect(actionErr).toHaveCount(0);
   } finally {
     await stopRun(page, target).catch(() => undefined);
     await page.close();

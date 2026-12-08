@@ -103,7 +103,7 @@
   @if (disconnectStartError(); as err) {
     <p class="action-error" role="alert" data-testid="run-disconnect-monitor-error">
       <ng-container i18n="@@disconnectMonitorFailed">外部モニターの切断に失敗しました:</ng-container
-      >&ngsp;<span lang="en">{{ err }}</span>
+      >&ngsp;<span [attr.lang]="disconnectStartErrorEnglish() ? 'en' : null">{{ err }}</span>
     </p>
   }
   @if (showCanChip()) {
@@ -144,12 +144,13 @@
       }}</span>
     </p>
   }
-  <!-- 開始と停止の失敗は、いつも持ち主の英語の文（failureLine） -->
+  <!-- 開始と停止の失敗（UI 側の拒否は画面の言葉、サーバーの拒否は持ち主の英語の文） -->
   <p class="action-error" role="alert" data-testid="action-error">
     @if (actionError(); as error) {
-      <ng-container i18n>操作を受け付けられませんでした:</ng-container>&ngsp;<span lang="en">{{
-        error.text
-      }}</span>
+      <ng-container i18n>操作を受け付けられませんでした:</ng-container>&ngsp;<span
+        [attr.lang]="error.english ? 'en' : null"
+        >{{ error.text }}</span
+      >
     }
   </p>
 

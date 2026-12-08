@@ -278,6 +278,11 @@ export function sanitizeCliWording(message: string): string {
   if (!/lines\s+(?:\[[^\]]+\]\s+)?above/i.test(message)) return message;
   return message
     .replace(
+      /\bthe lines \[([^\]]+)\] above show what the bridge wrote\b/gi,
+      (_, name: string) =>
+        $localize`:@@guiCliLinesBridgeShow:「ログ」タブの [${name}:name:] のブリッジ出力を確認してください`,
+    )
+    .replace(
       /\bthe lines \[([^\]]+)\] above show what it wrote\b/gi,
       (_, name: string) =>
         $localize`:@@guiCliLinesParticipantShow:「ログ」タブの [${name}:name:] の出力を確認してください`,
