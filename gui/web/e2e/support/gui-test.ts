@@ -1,8 +1,16 @@
 // Worker-scoped GUI server fixture for Playwright static mode (workers > 1).
-// Reuses a clean worker server across read-only tests, and stops a dirty server after a test
-// that created a session, CAN monitor, or CAN codec so state never leaks into the next test.
+// Reuses a clean worker server across read-only tests, and stops a dirty server (plus refreshes
+// the worker's isolated config root if modified) after a test that changed runs, runtime, CAN
+// monitor, CAN codecs/revision, recordings, or files so state never leaks into the next test.
+import { rmSync } from 'node:fs';
 import { test as base, expect } from '@playwright/test';
-import { CONFIGS, GuiServer, REPLAY_LAUNCHER, launchGuiServer } from './gui-server';
+import { GuiServer, REPLAY_LAUNCHER, copyConfigsRoot, launchGuiServer } from './gui-server';
+import {
+  ServerBaseline,
+  captureServerBaseline,
+  isServerDirty,
+  snapshotConfigsDir,
+} from './server-dirty';
 
 interface WorkerServerHandle {
   ensureStarted: () => Promise<string>;
@@ -11,28 +19,6 @@ interface WorkerServerHandle {
 
 interface WorkerFixtures {
   workerServer: WorkerServerHandle | null;
-}
-
-async function isServerDirty(baseUrl: string, token: string): Promise<boolean> {
-  const headers = { Authorization: `Bearer ${token}` };
-  try {
-    const [sessionRes, monitorRes, codecsRes] = await Promise.all([
-      fetch(new URL('/api/session', baseUrl), { headers }),
-      fetch(new URL('/api/can-monitor', baseUrl), { headers }),
-      fetch(new URL('/api/can-codecs', baseUrl), { headers }),
-    ]);
-    if (!sessionRes.ok || !monitorRes.ok || !codecsRes.ok) return true;
-    const sessionBody = (await sessionRes.json()) as { session: unknown };
-    const monitorBody = (await monitorRes.json()) as { monitor: unknown };
-    const codecsBody = (await codecsRes.json()) as { items?: unknown[] };
-    return (
-      sessionBody.session !== null ||
-      monitorBody.monitor !== null ||
-      (Array.isArray(codecsBody.items) && codecsBody.items.length > 0)
-    );
-  } catch {
-    return true;
-  }
 }
 
 export const test = base.extend<Record<never, never>, WorkerFixtures>({
@@ -44,15 +30,31 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
         return;
       }
       let current: GuiServer | null = null;
+      let workerRoot: string | null = null;
+      let baseline: ServerBaseline | null = null;
+
+      const dropWorkerRoot = () => {
+        if (workerRoot) {
+          const staleRoot = workerRoot;
+          workerRoot = null;
+          rmSync(staleRoot, { recursive: true, force: true });
+        }
+      };
+
       const handle: WorkerServerHandle = {
         ensureStarted: async () => {
+          if (!workerRoot) {
+            workerRoot = copyConfigsRoot('vehicle-sil-gui-worker-');
+          }
           if (!current) {
             current = await launchGuiServer({
               launcher: REPLAY_LAUNCHER,
-              root: CONFIGS,
+              root: workerRoot,
               env: { REPLAY_TICK_MS: '20' },
               port: 0,
             });
+            const baseUrl = new URL('/', current.url).href;
+            baseline = await captureServerBaseline(baseUrl, current.token, workerRoot);
           }
           process.env['VEHICLE_SIL_GUI_E2E_TOKEN'] = current.token;
           return new URL('/', current.url).href;
@@ -60,11 +62,24 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
         resetIfDirty: async () => {
           if (!current) return;
           const baseUrl = new URL('/', current.url).href;
-          if (!(await isServerDirty(baseUrl, current.token))) return;
+          if (!(await isServerDirty(baseUrl, current.token, baseline, workerRoot))) return;
           const stale = current;
+          const staleBaseline = baseline;
           current = null;
+          baseline = null;
           delete process.env['VEHICLE_SIL_GUI_E2E_TOKEN'];
           await stale.stop();
+          if (workerRoot) {
+            let rootChanged = !staleBaseline;
+            if (!rootChanged) {
+              try {
+                rootChanged = snapshotConfigsDir(workerRoot) !== staleBaseline!.rootDigest;
+              } catch {
+                rootChanged = true;
+              }
+            }
+            if (rootChanged) dropWorkerRoot();
+          }
         },
       };
       try {
@@ -73,9 +88,11 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
         if (current) {
           const remaining = current;
           current = null;
+          baseline = null;
           delete process.env['VEHICLE_SIL_GUI_E2E_TOKEN'];
           await remaining.stop();
         }
+        dropWorkerRoot();
       }
     },
     { scope: 'worker' },

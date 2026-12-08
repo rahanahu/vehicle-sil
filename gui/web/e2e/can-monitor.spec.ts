@@ -1947,6 +1947,7 @@ test('keeps local and server CAN replay search results identical across multi-pa
   const serverFrameUrls: string[] = [];
   let holdDelayedResponse = false;
   let releaseDelayedResponse: (() => void) | null = null;
+  let delayedResponseDone: Promise<void> | null = null;
 
   await page.route('**/api/timeline/run-parity-multi', (route) =>
     route.fulfill({
@@ -1997,65 +1998,73 @@ test('keeps local and server CAN replay search results identical across multi-pa
   await page.route('**/api/runs/run-parity-multi/can/frames**', async (route) => {
     const url = new URL(route.request().url());
     serverFrameUrls.push(url.search);
+    let markDelayedDone: (() => void) | null = null;
     if (holdDelayedResponse) {
       holdDelayedResponse = false;
+      delayedResponseDone = new Promise<void>((resolve) => {
+        markDelayedDone = resolve;
+      });
       await new Promise<void>((resolve) => {
         releaseDelayedResponse = resolve;
       });
     }
-    const canIds = url.searchParams.getAll('can_id').map((v) => Number.parseInt(v, 0));
-    const canIdPrefix = (url.searchParams.get('can_id_prefix') ?? '')
-      .trim()
-      .replace(/^0[xX]/, '')
-      .toUpperCase();
-    const pgns = url.searchParams.getAll('pgn').map((v) => Number.parseInt(v, 0));
-    const extParam = url.searchParams.get('extended');
-    const extended = extParam === 'true' ? true : extParam === 'false' ? false : null;
-    const beforeSeqRaw = url.searchParams.get('before_seq');
-    const beforeSeq = beforeSeqRaw ? Number(beforeSeqRaw) : undefined;
-    const limit = Number(url.searchParams.get('limit') ?? '500');
+    try {
+      const canIds = url.searchParams.getAll('can_id').map((v) => Number.parseInt(v, 0));
+      const canIdPrefix = (url.searchParams.get('can_id_prefix') ?? '')
+        .trim()
+        .replace(/^0[xX]/, '')
+        .toUpperCase();
+      const pgns = url.searchParams.getAll('pgn').map((v) => Number.parseInt(v, 0));
+      const extParam = url.searchParams.get('extended');
+      const extended = extParam === 'true' ? true : extParam === 'false' ? false : null;
+      const beforeSeqRaw = url.searchParams.get('before_seq');
+      const beforeSeq = beforeSeqRaw ? Number(beforeSeqRaw) : undefined;
+      const limit = Number(url.searchParams.get('limit') ?? '500');
 
-    const matching = multiPageFrames.filter((f) => {
-      if (beforeSeq !== undefined && f.seq >= beforeSeq) return false;
-      if (extended !== null && f.extended !== extended) return false;
-      if (canIds.length > 0 && !canIds.includes(f.id)) return false;
-      if (canIdPrefix) {
-        const padded = f.id
-          .toString(16)
-          .toUpperCase()
-          .padStart(f.extended ? 8 : 3, '0');
-        const unpadded = f.id.toString(16).toUpperCase();
-        const parsed = Number.parseInt(canIdPrefix, 16);
-        const matchesPrefix =
-          (!Number.isNaN(parsed) && f.id === parsed) ||
-          padded.startsWith(canIdPrefix) ||
-          unpadded.startsWith(canIdPrefix);
-        if (!matchesPrefix) return false;
-      }
-      if (pgns.length > 0) {
-        if (!f.extended) return false;
-        if (!pgns.includes(decodePgn(f.id))) return false;
-      }
-      return true;
-    });
-    const slice = matching.slice(Math.max(0, matching.length - limit));
-    const hasMore = matching.length > slice.length;
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        retention: retentionMulti,
-        networks: ['CAN0'],
-        items: slice.map(toQueryItem),
-        has_more: hasMore,
-        scan_limited: false,
-        cursor_seq: hasMore && slice.length > 0 ? slice[0].seq : null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 3,
-        requested_evicted: false,
-      }),
-    });
+      const matching = multiPageFrames.filter((f) => {
+        if (beforeSeq !== undefined && f.seq >= beforeSeq) return false;
+        if (extended !== null && f.extended !== extended) return false;
+        if (canIds.length > 0 && !canIds.includes(f.id)) return false;
+        if (canIdPrefix) {
+          const padded = f.id
+            .toString(16)
+            .toUpperCase()
+            .padStart(f.extended ? 8 : 3, '0');
+          const unpadded = f.id.toString(16).toUpperCase();
+          const parsed = Number.parseInt(canIdPrefix, 16);
+          const matchesPrefix =
+            (!Number.isNaN(parsed) && f.id === parsed) ||
+            padded.startsWith(canIdPrefix) ||
+            unpadded.startsWith(canIdPrefix);
+          if (!matchesPrefix) return false;
+        }
+        if (pgns.length > 0) {
+          if (!f.extended) return false;
+          if (!pgns.includes(decodePgn(f.id))) return false;
+        }
+        return true;
+      });
+      const slice = matching.slice(Math.max(0, matching.length - limit));
+      const hasMore = matching.length > slice.length;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention: retentionMulti,
+          networks: ['CAN0'],
+          items: slice.map(toQueryItem),
+          has_more: hasMore,
+          scan_limited: false,
+          cursor_seq: hasMore && slice.length > 0 ? slice[0].seq : null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 3,
+          requested_evicted: false,
+        }),
+      });
+    } finally {
+      markDelayedDone?.();
+    }
   });
 
   const serverJ1939Urls: string[] = [];
@@ -2212,6 +2221,13 @@ test('keeps local and server CAN replay search results identical across multi-pa
   expect(serverFrameUrls.some((q) => q.includes('can_id_prefix=00123'))).toBe(true);
 
   // Stale/delayed response test: hold a slow search for "123", switch to "456", then release the stale response.
+  const isStaleFramesRequest = (req: { url(): string }) =>
+    req.url().includes('/api/runs/run-parity-multi/can/frames') &&
+    req.url().includes('can_id_prefix=123');
+  const staleSettled = Promise.race([
+    page.waitForResponse((r) => isStaleFramesRequest(r)),
+    page.waitForEvent('requestfailed', (req) => isStaleFramesRequest(req)),
+  ]);
   holdDelayedResponse = true;
   await page.getByTestId('filter-can-id').fill('123');
   await expect.poll(() => releaseDelayedResponse !== null).toBe(true);
@@ -2219,7 +2235,8 @@ test('keeps local and server CAN replay search results identical across multi-pa
   await expect(page.getByTestId('can-row')).toHaveCount(1);
   expect(await readRowIds()).toEqual(['0x456']);
   releaseDelayedResponse!();
-  await page.waitForTimeout(250);
+  await Promise.all([delayedResponseDone!, staleSettled]);
+  await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
   await expect(page.getByTestId('can-row')).toHaveCount(1);
   expect(await readRowIds()).toEqual(['0x456']);
 
