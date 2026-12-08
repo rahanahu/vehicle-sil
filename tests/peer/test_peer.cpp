@@ -1632,7 +1632,7 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
         SimulationControllerOptions cOpts;
         cOpts.registry_uri = registry.uri;
         cOpts.required_participants = {"NodeA", "NodeB"};
-        cOpts.stop_at = 120ms;
+        cOpts.stop_at = 130ms;
         SimulationController controller(cOpts);
 
         PeerOptions aOpts = coordinated("NodeA", registry.uri, 5ms);
@@ -1642,6 +1642,12 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
 
         Peer a(aOpts);
         Peer b(bOpts);
+        // Sample every 5 ms step and cap both peers' active steps strictly before 120 ms so
+        // SimulationController's asynchronous stop at 130 ms never races against a peer's final step.
+        a.sample_every_step();
+        b.sample_every_step();
+        vehicle_sil::detail::set_virtual_time_end(a, at(120ms));
+        vehicle_sil::detail::set_virtual_time_end(b, at(120ms));
 
         auto& rawA = static_cast<vehicle_sil::Ecu&>(a).can("RAW_CAN");
         auto& rawB = static_cast<vehicle_sil::Ecu&>(b).can("RAW_CAN");
@@ -1660,7 +1666,37 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
         auto& linMaster = a.lin_master("BODY_LIN", schedule);
         auto& linSlave = b.lin_slave("BODY_LIN", {.subscriptions = {0x10}});
 
+        struct StepSample
+        {
+            std::int64_t time_ms = -1;
+            std::int64_t can_sent = -1;
+            std::int64_t can_recv = -1;
+            std::int64_t eth_sent = -1;
+            std::int64_t eth_recv = -1;
+            std::int64_t lin_sent = -1;
+            std::int64_t lin_recv = -1;
+            bool operator==(const StepSample&) const = default;
+        };
+        const auto snapshot_of = [&](Peer& peer) {
+            return StepSample{
+                ms(peer.agent().latest().time),
+                find_counter(peer, "can.MappedCAN.frames_sent").value_or(-1),
+                find_counter(peer, "can.MappedCAN.frames_received").value_or(-1),
+                find_counter(peer, "eth.MappedETH.frames_sent").value_or(-1),
+                find_counter(peer, "eth.MappedETH.frames_received").value_or(-1),
+                find_counter(peer, "lin.MappedLIN.frames_sent").value_or(-1),
+                find_counter(peer, "lin.MappedLIN.frames_received").value_or(-1),
+            };
+        };
+
+        std::vector<StepSample> traceA;
+        std::vector<StepSample> traceB;
+
         a.on_step([&](SimTime now) {
+            if (now > at(0ms))
+            {
+                traceA.push_back(snapshot_of(a));
+            }
             const std::uint8_t mPayload[2]{0x11, 0x22};
             linMaster.set_frame_data(0x10, mPayload);
             if (now == at(10ms) || now == at(30ms))
@@ -1673,6 +1709,10 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
             }
         });
         b.on_step([&](SimTime now) {
+            if (now > at(0ms))
+            {
+                traceB.push_back(snapshot_of(b));
+            }
             const std::uint8_t sPayload[2]{0x33, 0x44};
             linSlave.set_response(now, 0x11, sPayload);
         });
@@ -1685,8 +1725,13 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
         CHECK(!a.failed());
         CHECK(!b.failed());
 
+        traceA.push_back(snapshot_of(a));
+        traceB.push_back(snapshot_of(b));
+
         struct Counts
         {
+            std::int64_t a_time_ms = -1;
+            std::int64_t b_time_ms = -1;
             std::int64_t can_a_sent = -1;
             std::int64_t can_a_recv = -1;
             std::int64_t can_b_sent = -1;
@@ -1699,9 +1744,24 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
             std::int64_t lin_a_recv = -1;
             std::int64_t lin_b_sent = -1;
             std::int64_t lin_b_recv = -1;
+            std::vector<StepSample> trace_a;
+            std::vector<StepSample> trace_b;
             bool operator==(const Counts&) const = default;
+            std::string str() const
+            {
+                return "a_t=" + std::to_string(a_time_ms) + " b_t=" + std::to_string(b_time_ms) +
+                       " steps=(" + std::to_string(trace_a.size()) + "," + std::to_string(trace_b.size()) + ")" +
+                       " can=(" + std::to_string(can_a_sent) + "," + std::to_string(can_a_recv) + "|" +
+                       std::to_string(can_b_sent) + "," + std::to_string(can_b_recv) + ")" +
+                       " eth=(" + std::to_string(eth_a_sent) + "," + std::to_string(eth_a_recv) + "|" +
+                       std::to_string(eth_b_sent) + "," + std::to_string(eth_b_recv) + ")" +
+                       " lin=(" + std::to_string(lin_a_sent) + "," + std::to_string(lin_a_recv) + "|" +
+                       std::to_string(lin_b_sent) + "," + std::to_string(lin_b_recv) + ")";
+            }
         };
         Counts out;
+        out.a_time_ms = ms(a.agent().latest().time);
+        out.b_time_ms = ms(b.agent().latest().time);
         // Counters are published under the simulation (mapped) network names, never the code names.
         CHECK(!find_counter(a, "can.RAW_CAN.frames_sent").has_value());
         CHECK(!find_counter(a, "lin.BODY_LIN.frames_sent").has_value());
@@ -1721,6 +1781,8 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
         out.lin_a_recv = find_counter(a, "lin.MappedLIN.frames_received").value_or(-1);
         out.lin_b_sent = find_counter(b, "lin.MappedLIN.frames_sent").value_or(-1);
         out.lin_b_recv = find_counter(b, "lin.MappedLIN.frames_received").value_or(-1);
+        out.trace_a = std::move(traceA);
+        out.trace_b = std::move(traceB);
 
         // Once monitored, adding any new bus network is refused by require_unmonitored().
         CHECK(throws<std::logic_error>([&] { static_cast<void>(static_cast<vehicle_sil::Ecu&>(a).can("LATE_CAN")); }));
@@ -1731,7 +1793,14 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
 
     const auto run1 = run_once();
     const auto run2 = run_once();
-    CHECK(run1 == run2);
+    if (!(run1 == run2))
+    {
+        throw vehicle_sil::unit::Failure("determinism mismatch:\n  run1: " + run1.str() + "\n  run2: " + run2.str());
+    }
+    CHECK_EQ(run1.a_time_ms, std::int64_t{115});
+    CHECK_EQ(run1.b_time_ms, std::int64_t{115});
+    CHECK_EQ(run1.trace_a.size(), std::size_t{24});
+    CHECK_EQ(run1.trace_b.size(), std::size_t{24});
 
     // Raw CAN: A sent 2, B received 2.
     CHECK_EQ(run1.can_a_sent, std::int64_t{2});
@@ -1745,12 +1814,12 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
     CHECK_EQ(run1.eth_b_sent, std::int64_t{0});
     CHECK_EQ(run1.eth_b_recv, std::int64_t{2});
 
-    // LIN: Master sent headers+frames, received ONLY slave responses (strictly fewer than Master
-    // total slots, excluding its own Master-published 0x10 frames); Slave sent responses and
-    // received Master's 0x10 frames.
-    CHECK(run1.lin_a_sent > 0);
-    CHECK(run1.lin_a_recv > 0);
-    CHECK(run1.lin_a_recv < run1.lin_a_sent);
-    CHECK(run1.lin_b_sent > 0);
-    CHECK(run1.lin_b_recv > 0);
+    // LIN before 120 ms (last step 115 ms): Master sent 6 headers (0,20,40,60,80,100 ms), received
+    // 2 slave responses (slots 20 ms -> completed at 40 ms, 60 ms -> 80 ms; slot 100 ms completes
+    // at 120 ms; Master's own 0x10 frames are excluded from frames_received); Slave sent 3
+    // responses (committed strictly < now at 25, 65, 105 ms) and received 3 Master frames.
+    CHECK_EQ(run1.lin_a_sent, std::int64_t{6});
+    CHECK_EQ(run1.lin_a_recv, std::int64_t{2});
+    CHECK_EQ(run1.lin_b_sent, std::int64_t{3});
+    CHECK_EQ(run1.lin_b_recv, std::int64_t{3});
 }
