@@ -265,6 +265,7 @@ def build_can_filter_proto(
     rtr: bool | None = None,
     fd: bool | None = None,
     pgns: Sequence[int] | None = None,
+    pgn_prefix: str | None = None,
     sas: Sequence[int] | None = None,
     das: Sequence[int] | None = None,
     da_kind: str | None = None,
@@ -284,6 +285,10 @@ def build_can_filter_proto(
         if "\x00" in can_id_prefix:
             raise ValueError("can_id_prefix must not contain NUL bytes")
         flt.can_id_prefix = can_id_prefix
+    if pgn_prefix:
+        if "\x00" in pgn_prefix:
+            raise ValueError("pgn_prefix must not contain NUL bytes")
+        flt.pgn_prefix = pgn_prefix
     if extended is not None:
         flt.extended = extended
     if rtr is not None:

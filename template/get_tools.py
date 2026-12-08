@@ -211,11 +211,12 @@ def fetch(args: argparse.Namespace) -> int:
 
 def copy_schemas(target: Path, into: Path) -> None:
     """Copies the JSON Schemas of the tools (<target>/schema/*.json) into `into`, over the files of the same names,
-    and says which ones it wrote. Files that are the same already, and files of other names, are left alone."""
+    and reports updated and unchanged counts. Files that are the same already, and files of other names, are left alone."""
     source = target / "schema"
     if not source.is_dir():
         return
     written = []
+    unchanged = 0
     for path in sorted(source.glob("*.json")):
         if not path.is_file():
             continue
@@ -223,6 +224,7 @@ def copy_schemas(target: Path, into: Path) -> None:
         copy = into / path.name
         try:
             if copy.is_file() and copy.read_bytes() == data:
+                unchanged += 1
                 continue
             into.mkdir(parents=True, exist_ok=True)
             copy.write_bytes(data)
@@ -231,9 +233,13 @@ def copy_schemas(target: Path, into: Path) -> None:
                           f"{into} is a directory you can write to, or name another one with --schema-dir") from None
         written.append(path.name)
     if written:
-        print(f"get_tools: copied the JSON Schemas of vehicle-sil {VERSION} to {into}: {', '.join(written)} "
+        print(f"get_tools: copied the JSON Schemas of vehicle-sil {VERSION} to {into} "
+              f"({len(written)} updated, {unchanged} unchanged): {', '.join(written)} "
               "(editors complete and check the YAML files with them; do not edit these files, the next run "
               "writes them again)")
+    elif unchanged:
+        print(f"get_tools: JSON Schemas of vehicle-sil {VERSION} in {into} are up to date "
+              f"(0 updated, {unchanged} unchanged)")
 
 
 def report(target: Path, plat: str, what: str) -> None:

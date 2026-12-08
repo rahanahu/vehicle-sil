@@ -292,7 +292,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                     if (!pgn.is_valid())
                     {
                         error_at("scenario-can-target", sub,
-                                 "expect_can.j1939.pgn " + hex_u32(*v, 5) +
+                                 "expect_can.j1939.pgn " + hex_u32(*v, 4) +
                                      " is a PDU1 PGN (PF < 0xF0), so its low byte must be 0");
                     }
                     else
@@ -451,8 +451,8 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                     if (target.pgn && *target.pgn != def.pgn)
                     {
                         error("scenario-can-target", pgnLine,
-                              "expect_can.j1939.pgn " + hex_u32(*target.pgn, 5) +
-                                  " contradicts codec message '" + def.name + "' (PGN " + hex_u32(def.pgn, 5) + ")",
+                              "expect_can.j1939.pgn " + hex_u32(*target.pgn, 4) +
+                                  " contradicts codec message '" + def.name + "' (PGN " + hex_u32(def.pgn, 4) + ")",
                               "", target.network);
                     }
                     else
@@ -511,7 +511,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
         {
             error("scenario-can-target", daLine,
                   "expect_can.j1939.da is only valid for PDU1 PGNs (PF < 0xF0), not PDU2 PGN " +
-                      hex_u32(*target.pgn, 5),
+                      hex_u32(*target.pgn, 4),
                   "", target.network);
         }
     }
@@ -891,7 +891,7 @@ std::string Reader::expect_can_step_text(const ScenarioStep& step) const
         }
         else if (c.kind == can_codec::MatchKind::J1939 && c.pgn)
         {
-            out += " PGN " + hex_u32(*c.pgn, 5);
+            out += " PGN " + hex_u32(*c.pgn, 4);
         }
         else if (c.kind == can_codec::MatchKind::Raw && c.can_id)
         {

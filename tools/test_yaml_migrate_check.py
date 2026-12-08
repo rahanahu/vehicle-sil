@@ -916,7 +916,28 @@ class TestYamlMigrateCheck(unittest.TestCase):
         self.assertIn("codec-schema", errs["messages[0].signals[0].raw_min"].proposed)
         self.assertIn("min", errs["messages[0].signals[0].raw_min"].fix)
 
-        # Control: `values` with `signed: false` is valid and produces zero findings.
+        # `values` with `signed: false` is also rejected (matching codec_yaml / codec.schema.json key-presence rule).
+        signed_false_enum = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "messages:\n"
+            "  - name: BadEnumSignedFalse\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - name: mode\n"
+            "        start_bit: 0\n"
+            "        length: 2\n"
+            "        signed: false\n"
+            "        values: { off: 0, on: 1 }\n"
+        )
+        sf_kind, sf_findings, _ = ymc.inspect_yaml_text(signed_false_enum, file_display="bad_enum_sf.yaml")
+        self.assertEqual(sf_kind, "codec")
+        self.assertTrue(
+            any(f.category == "new_error" and f.path == "messages[0].signals[0].signed" for f in sf_findings),
+            sf_findings,
+        )
+
+        # Control: `values` without `signed` or scaling keys is valid and produces zero findings.
         ok_enum_codec = (
             "vehicle_sil_codec: 1\n"
             "namespace: bench\n"
@@ -927,7 +948,6 @@ class TestYamlMigrateCheck(unittest.TestCase):
             "      - name: mode\n"
             "        start_bit: 0\n"
             "        length: 2\n"
-            "        signed: false\n"
             "        values: { off: 0, on: 1 }\n"
         )
         ok_kind, ok_findings, _ = ymc.inspect_yaml_text(ok_enum_codec, file_display="ok_enum.yaml")

@@ -125,12 +125,19 @@ struct DefinitionDocument
     std::vector<MessageDef> messages{};
 };
 
+struct ParseDiagnostic
+{
+    std::string message{};
+    std::size_t line = 0; ///< 1-based line in the codec file (0 if unknown)
+};
+
 struct ParseDocumentResult
 {
     std::optional<DefinitionDocument> document{};
     std::string error{};
+    std::vector<ParseDiagnostic> diagnostics{};
 
-    [[nodiscard]] bool ok() const noexcept { return document.has_value() && error.empty(); }
+    [[nodiscard]] bool ok() const noexcept { return document.has_value() && error.empty() && diagnostics.empty(); }
 };
 
 /// Parses and validates a canonical JSON codec definition document (schema_version == 1).

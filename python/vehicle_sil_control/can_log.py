@@ -518,6 +518,7 @@ class NormalizedCanFilter:
     rtr: bool | None
     fd: bool | None
     pgns: frozenset[int] | None
+    pgn_prefix: str | None
     sas: frozenset[int] | None
     das: frozenset[int] | None
     da_kind: Literal["specific", "global", "none"] | None
@@ -539,6 +540,7 @@ def normalize_can_filter_args(
     fd: bool | None = None,
     pgn: int | None = None,
     pgns: Sequence[int] | None = None,
+    pgn_prefix: str | None = None,
     sa: int | None = None,
     sas: Sequence[int] | None = None,
     da: int | None = None,
@@ -572,6 +574,7 @@ def normalize_can_filter_args(
         raise error_cls(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
 
     norm_can_id_prefix = _normalize_prefix_arg(can_id_prefix, "can_id_prefix", error_cls=error_cls)
+    norm_pgn_prefix = _normalize_prefix_arg(pgn_prefix, "pgn_prefix", error_cls=error_cls)
 
     net_set = _normalize_str_set(network, networks, "network", "networks", error_cls=error_cls)
     id_set = _normalize_int_set(can_id, can_ids, "can_id", "can_ids", 0x1FFFFFFF, error_cls=error_cls)
@@ -581,6 +584,7 @@ def normalize_can_filter_args(
 
     need_j1939 = (
         pgn_set is not None
+        or norm_pgn_prefix is not None
         or sa_set is not None
         or da_set is not None
         or da_kind is not None
@@ -617,6 +621,7 @@ def normalize_can_filter_args(
         rtr=rtr,
         fd=fd,
         pgns=pgn_set,
+        pgn_prefix=norm_pgn_prefix,
         sas=sa_set,
         das=da_set,
         da_kind=da_kind,
@@ -1047,6 +1052,7 @@ class CanLogReader:
         fd: bool | None,
         pgn: int | None,
         pgns: Sequence[int] | None,
+        pgn_prefix: str | None,
         sa: int | None,
         sas: Sequence[int] | None,
         da: int | None,
@@ -1097,6 +1103,7 @@ class CanLogReader:
                 fd=fd,
                 pgn=pgn,
                 pgns=pgns,
+                pgn_prefix=pgn_prefix,
                 sa=sa,
                 sas=sas,
                 da=da,
@@ -1148,6 +1155,7 @@ class CanLogReader:
                 can_ids=tuple(sorted(norm.can_ids)) if norm.can_ids is not None else (),
                 can_id_prefix=norm.can_id_prefix or "",
                 pgns=tuple(sorted(norm.pgns)) if norm.pgns is not None else (),
+                pgn_prefix=norm.pgn_prefix or "",
                 sas=tuple(sorted(norm.sas)) if norm.sas is not None else (),
                 das=tuple(sorted(norm.das)) if norm.das is not None else (),
                 extended=norm.extended,
@@ -1232,6 +1240,7 @@ class CanLogReader:
         fd: bool | None = None,
         pgn: int | None = None,
         pgns: Sequence[int] | None = None,
+        pgn_prefix: str | None = None,
         sa: int | None = None,
         sas: Sequence[int] | None = None,
         da: int | None = None,
@@ -1271,6 +1280,7 @@ class CanLogReader:
             fd=fd,
             pgn=pgn,
             pgns=pgns,
+            pgn_prefix=pgn_prefix,
             sa=sa,
             sas=sas,
             da=da,
@@ -1301,6 +1311,7 @@ class CanLogReader:
         fd: bool | None = None,
         pgn: int | None = None,
         pgns: Sequence[int] | None = None,
+        pgn_prefix: str | None = None,
         sa: int | None = None,
         sas: Sequence[int] | None = None,
         da: int | None = None,
@@ -1347,6 +1358,7 @@ class CanLogReader:
                 fd=fd,
                 pgn=pgn,
                 pgns=pgns,
+                pgn_prefix=pgn_prefix,
                 sa=sa,
                 sas=sas,
                 da=da,
@@ -1380,6 +1392,7 @@ class CanLogReader:
                 can_ids=tuple(sorted(norm.can_ids)) if (not norm.impossible and norm.can_ids is not None) else (),
                 can_id_prefix="" if norm.impossible else (norm.can_id_prefix or ""),
                 pgns=tuple(sorted(norm.pgns)) if (not norm.impossible and norm.pgns is not None) else (),
+                pgn_prefix="" if norm.impossible else (norm.pgn_prefix or ""),
                 sas=tuple(sorted(norm.sas)) if (not norm.impossible and norm.sas is not None) else (),
                 das=tuple(sorted(norm.das)) if (not norm.impossible and norm.das is not None) else (),
                 extended=None if norm.impossible else norm.extended,
@@ -1499,6 +1512,7 @@ class CanLogReader:
         fd: bool | None = None,
         pgn: int | None = None,
         pgns: Sequence[int] | None = None,
+        pgn_prefix: str | None = None,
         sa: int | None = None,
         sas: Sequence[int] | None = None,
         da: int | None = None,
@@ -1537,6 +1551,7 @@ class CanLogReader:
             fd=fd,
             pgn=pgn,
             pgns=pgns,
+            pgn_prefix=pgn_prefix,
             sa=sa,
             sas=sas,
             da=da,

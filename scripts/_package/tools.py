@@ -207,13 +207,16 @@ def tools_command(args: argparse.Namespace) -> int:
             "# The Python packages of the GUI server (vehicle_sil_gui) and of the Control API client\n"
             "# (vehicle_sil_control), pinned with hashes: uv run --with-requirements requirements.txt ...\n"
             "# or python -m pip install --require-hashes -r requirements.txt\n" + requirements, encoding="utf-8")
-        control_requirements = s.run(export + ["--package", "vehicle-sil-control", "--extra", "grpc"],
-                                     cwd=common.ROOT, capture=True).stdout
+        control_requirements = s.run(
+            export + ["--package", "vehicle-sil-control", "--extra", "grpc", "--extra", "yaml"],
+            cwd=common.ROOT, capture=True,
+        ).stdout
         (python_dir / "requirements-control.txt").write_text(
-            "# The Python packages of the Control API client (vehicle_sil_control.Control, gRPC only),\n"
-            "# pinned with hashes: uv run --no-project --no-build --with-requirements requirements-control.txt ...\n"
+            "# The Python packages of the Control API client (vehicle_sil_control.Control, gRPC + PyYAML for\n"
+            "# .yaml codecs and migrate-check), pinned with hashes:\n"
+            "# uv run --no-project --no-build --with-requirements requirements-control.txt ...\n"
             "# or python -m pip install --require-hashes -r requirements-control.txt\n"
-            "# Launch and Serve use only the Python standard library and need no packages (`python -S`).\n"
+            "# Launch, Serve, and offline stdlib/native CLI need no packages (`python -S`).\n"
             + control_requirements, encoding="utf-8")
         generator = s.run(export + ["--only-group", "control"], cwd=common.ROOT, capture=True).stdout
         (build / "generator-requirements.txt").write_text(generator, encoding="utf-8")

@@ -27,6 +27,7 @@ using can_codec::DefinitionDocument;
 using can_codec::EnumeratorDef;
 using can_codec::MatchKind;
 using can_codec::MessageDef;
+using can_codec::ParseDiagnostic;
 using can_codec::ParseDocumentResult;
 using can_codec::SelectorDef;
 using can_codec::SignalDef;
@@ -64,16 +65,23 @@ std::string format_contract_error(const std::string& filename, const YamlContrac
     return out;
 }
 
+struct SkipNodeError
+{
+};
+
 class CodecYamlParser
 {
 public:
     CodecYamlParser(const YamlNode& root, std::string filename) : root_(root), filename_(std::move(filename)) {}
 
+    [[nodiscard]] const std::vector<ParseDiagnostic>& errors() const noexcept { return errors_; }
+    [[nodiscard]] std::vector<ParseDiagnostic> take_errors() noexcept { return std::move(errors_); }
+
     DefinitionDocument parse()
     {
         if (!root_.is_mapping())
         {
-            fail(filename_, "expected a mapping with 'vehicle_sil_codec' and 'messages'");
+            fail(filename_, "expected a mapping with 'vehicle_sil_codec' and 'messages'", root_.location.line);
         }
         // Validate required format header first (matching Python check_format_version).
         const YamlNode* ver = root_.find("vehicle_sil_codec");
@@ -83,20 +91,23 @@ public:
                  "[yaml-format-version] vehicle_sil_codec: missing required 'vehicle_sil_codec: " +
                      std::to_string(kCodecFormat) +
                      "' header; inspect legacy files with python3 -m vehicle_sil_control migrate-check <file> "
-                     "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before upgrading");
+                     "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before upgrading",
+                 root_.location.line);
         }
         if (!ver->is_int())
         {
             fail(loc(*ver),
                  "[yaml-format-version] vehicle_sil_codec: expected integer " + std::to_string(kCodecFormat) +
-                     " for 'vehicle_sil_codec', found '" + ver->raw + "'");
+                     " for 'vehicle_sil_codec', found '" + ver->raw + "'",
+                 ver->location.line);
         }
         const std::optional<std::int64_t> v64 = ver->as_int64();
         if (!v64 || *v64 != kCodecFormat)
         {
             fail(loc(*ver),
                  "[yaml-format-version] vehicle_sil_codec: unsupported 'vehicle_sil_codec: " +
-                     ver->int_value.canonical_decimal + "' (expected " + std::to_string(kCodecFormat) + ")");
+                     ver->int_value.canonical_decimal + "' (expected " + std::to_string(kCodecFormat) + ")",
+                 ver->location.line);
         }
 
         const auto top = read_map_keys(
@@ -105,39 +116,71 @@ public:
 
         if (const auto it = top.find("namespace"); it != top.end())
         {
-            reject_null(*it->second, filename_ + ".namespace", "namespace", "a non-empty string");
-            (void)read_non_empty_string(*it->second, filename_ + ".namespace");
+            try
+            {
+                reject_null(*it->second, filename_ + ".namespace", "namespace", "a non-empty string");
+                (void)read_non_empty_string(*it->second, filename_ + ".namespace");
+            }
+            catch (const CodecYamlError& e)
+            {
+                record_exception(e, it->second->location.line);
+            }
         }
         if (const auto it = top.find("fill"); it != top.end())
         {
-            reject_null(*it->second, filename_ + ".fill", "fill", "an integer from 0 to 255");
-            if (it->second->is_sequence())
+            try
             {
-                fail(filename_ + ".fill", "the default fill is one byte (a list of bytes belongs to a message)");
+                reject_null(*it->second, filename_ + ".fill", "fill", "an integer from 0 to 255");
+                if (it->second->is_sequence())
+                {
+                    fail(filename_ + ".fill", "the default fill is one byte (a list of bytes belongs to a message)",
+                         it->second->location.line);
+                }
+                (void)read_int(*it->second, filename_ + ".fill", 0, 255);
             }
-            (void)read_int(*it->second, filename_ + ".fill", 0, 255);
+            catch (const CodecYamlError& e)
+            {
+                record_exception(e, it->second->location.line);
+            }
         }
 
         auto profiles = builtin_profiles();
         std::set<std::string> defined_profiles;
         if (const auto it = top.find("indicator_profiles"); it != top.end())
         {
-            reject_null(*it->second, filename_ + ".indicator_profiles", "indicator_profiles",
-                        "a mapping of names to profiles");
-            parse_profiles(*it->second, filename_ + ".indicator_profiles", profiles, defined_profiles);
+            try
+            {
+                reject_null(*it->second, filename_ + ".indicator_profiles", "indicator_profiles",
+                            "a mapping of names to profiles");
+                parse_profiles(*it->second, filename_ + ".indicator_profiles", profiles, defined_profiles);
+            }
+            catch (const SkipNodeError&)
+            {
+            }
+            catch (const CodecYamlError& e)
+            {
+                record_exception(e, it->second->location.line);
+            }
         }
 
         std::string default_profile = "none";
         if (const auto it = top.find("indicators"); it != top.end())
         {
-            reject_null(*it->second, filename_ + ".indicators", "indicators", "a profile name");
-            default_profile = read_profile_name(*it->second, filename_ + ".indicators", profiles);
+            try
+            {
+                reject_null(*it->second, filename_ + ".indicators", "indicators", "a profile name");
+                default_profile = read_profile_name(*it->second, filename_ + ".indicators", profiles);
+            }
+            catch (const CodecYamlError& e)
+            {
+                record_exception(e, it->second->location.line);
+            }
         }
 
         const YamlNode& messages_node = *top.at("messages");
         if (!messages_node.is_sequence())
         {
-            fail(filename_ + ".messages", "expected a list");
+            fail(filename_ + ".messages", "expected a list", messages_node.location.line);
         }
 
         DefinitionDocument out;
@@ -147,27 +190,59 @@ public:
 
         for (std::size_t idx = 0; idx < messages_node.sequence_items.size(); ++idx)
         {
+            const YamlNode& msg_node = *messages_node.sequence_items[idx];
             bool own_ind = false;
             std::vector<InheritingSig> msg_inheriting;
-            MessageDef msg = parse_message(
-                *messages_node.sequence_items[idx], filename_ + ".messages[" + std::to_string(idx) + "]",
-                {default_profile, "the file"}, profiles, defined_profiles, own_ind, msg_inheriting);
-            if (!seen_names.insert(msg.name).second)
+            try
             {
-                fail(filename_, "duplicate message name '" + msg.name + "'");
+                MessageDef msg = parse_message(
+                    msg_node, filename_ + ".messages[" + std::to_string(idx) + "]",
+                    {default_profile, "the file"}, profiles, defined_profiles, own_ind, msg_inheriting);
+                if (!seen_names.insert(msg.name).second)
+                {
+                    add_error(filename_, "duplicate message name '" + msg.name + "'", msg_node.location.line);
+                }
+                if (!own_ind)
+                {
+                    file_inheriting.insert(file_inheriting.end(), msg_inheriting.begin(), msg_inheriting.end());
+                }
+                out.messages.push_back(std::move(msg));
             }
-            if (!own_ind)
+            catch (const SkipNodeError&)
             {
-                file_inheriting.insert(file_inheriting.end(), msg_inheriting.begin(), msg_inheriting.end());
             }
-            out.messages.push_back(std::move(msg));
+            catch (const CodecYamlError& e)
+            {
+                record_exception(e, msg_node.location.line);
+            }
         }
 
-        check_profile_used(filename_, default_profile, "file", file_inheriting, defined_profiles);
+        if (errors_.empty())
+        {
+            try
+            {
+                check_profile_used(filename_, default_profile, "file", file_inheriting, defined_profiles);
+            }
+            catch (const CodecYamlError& e)
+            {
+                const std::size_t ind_line =
+                    top.contains("indicators") ? top.at("indicators")->location.line : root_.location.line;
+                record_exception(e, ind_line);
+            }
+        }
         return out;
     }
 
 private:
+    void add_error(const std::string& where, const std::string& msg, std::size_t line) const
+    {
+        errors_.push_back(ParseDiagnostic{where + ": " + msg, line});
+    }
+
+    void record_exception(const CodecYamlError& e, std::size_t fallback_line = 0) const
+    {
+        errors_.push_back(ParseDiagnostic{e.what(), e.line > 0 ? e.line : fallback_line});
+    }
     std::string loc(const YamlNode& n) const
     {
         if (n.location.line > 0)
@@ -184,7 +259,8 @@ private:
         if (node.is_null())
         {
             fail(where, "null is not allowed for '" + std::string(key) + "'; omit '" + std::string(key) +
-                            "' instead, or write " + std::string(expected));
+                            "' instead, or write " + std::string(expected),
+                 node.location.line);
         }
     }
 
@@ -194,7 +270,7 @@ private:
     {
         if (!node.is_mapping())
         {
-            fail(where, "expected a mapping");
+            fail(where, "expected a mapping", node.location.line);
         }
         std::set<std::string> allowed(required.begin(), required.end());
         allowed.insert(optional.begin(), optional.end());
@@ -204,19 +280,27 @@ private:
             const std::string& k = entry.key;
             if (!out.emplace(k, entry.value.get()).second)
             {
-                fail(where, "line " + std::to_string(entry.key_location.line) + ": duplicate key '" + k + "'");
+                add_error(where, "line " + std::to_string(entry.key_location.line) + ": duplicate key '" + k + "'",
+                          entry.key_location.line);
+                continue;
             }
             if (!allowed.contains(k))
             {
-                fail(where, "unknown key '" + k + "'");
+                add_error(where, "unknown key '" + k + "'", entry.key_location.line);
             }
         }
+        bool missing_req = false;
         for (const std::string& req : required)
         {
             if (!out.contains(req))
             {
-                fail(where, "'" + req + "' is missing");
+                add_error(where, "'" + req + "' is missing", node.location.line);
+                missing_req = true;
             }
+        }
+        if (missing_req)
+        {
+            throw SkipNodeError{};
         }
         return out;
     }
@@ -225,7 +309,8 @@ private:
     {
         if (!node.is_string())
         {
-            fail(where, "expected a string" + (node.raw.empty() ? std::string{} : ", got '" + node.raw + "'"));
+            fail(where, "expected a string" + (node.raw.empty() ? std::string{} : ", got '" + node.raw + "'"),
+                 node.location.line);
         }
         return node.string_value;
     }
@@ -235,7 +320,7 @@ private:
         const std::string s = read_string(node, where);
         if (s.empty())
         {
-            fail(where, "expected a non-empty string");
+            fail(where, "expected a non-empty string", node.location.line);
         }
         return s;
     }
@@ -245,7 +330,7 @@ private:
         const std::optional<bool> b = node.as_bool();
         if (!b)
         {
-            fail(where, "expected true or false");
+            fail(where, "expected true or false", node.location.line);
         }
         return *b;
     }
@@ -254,18 +339,21 @@ private:
     {
         if (!node.is_int())
         {
-            fail(where, "expected an integer" + (node.raw.empty() ? std::string{} : ", got '" + node.raw + "'"));
+            fail(where, "expected an integer" + (node.raw.empty() ? std::string{} : ", got '" + node.raw + "'"),
+                 node.location.line);
         }
         Int128 val = 0;
         if (!parse_strict_int128(node.int_value.canonical_decimal, val))
         {
             fail(where, "integer '" + node.int_value.canonical_decimal + "' is outside " + int128_to_string(low) +
-                            " .. " + int128_to_string(high));
+                            " .. " + int128_to_string(high),
+                 node.location.line);
         }
         if (val < low || val > high)
         {
             fail(where, int128_to_string(val) + " is outside " + int128_to_string(low) + " .. " +
-                            int128_to_string(high));
+                            int128_to_string(high),
+                 node.location.line);
         }
         return val;
     }
@@ -277,7 +365,7 @@ private:
             Rational r;
             if (!parse_integer_rational(node.int_value.canonical_decimal, r))
             {
-                fail(where, node.raw + " does not fit in a double");
+                fail(where, node.raw + " does not fit in a double", node.location.line);
             }
             return r;
         }
@@ -287,11 +375,11 @@ private:
             Rational r;
             if (!parse_decimal_rational(text, /*allow_fraction=*/node.is_string(), r))
             {
-                fail(where, "expected a finite number, got '" + std::string(text) + "'");
+                fail(where, "expected a finite number, got '" + std::string(text) + "'", node.location.line);
             }
             return r;
         }
-        fail(where, "expected a number");
+        fail(where, "expected a number", node.location.line);
     }
 
     std::vector<std::pair<std::string, RawSpecialSpec>> parse_special_values_map(const YamlNode& node,
@@ -452,7 +540,7 @@ private:
                 known += (known.empty() ? "" : ", ") + k;
             }
             known += (known.empty() ? "" : ", ") + std::string("none");
-            fail(where, "unknown profile '" + name + "' (known: " + known + ")");
+            fail(where, "unknown profile '" + name + "' (known: " + known + ")", node.location.line);
         }
         return name;
     }
@@ -479,14 +567,15 @@ private:
             }
             else if (order != "little")
             {
-                fail(where + ".byte_order", "expected 'little' or 'big'");
+                fail(where + ".byte_order", "expected 'little' or 'big'", it->second->location.line);
             }
         }
         bits = bit_positions(start_bit, length, byte_order == ByteOrder::BigEndian);
         const std::uint32_t max_bit = *std::max_element(bits.begin(), bits.end());
         if (max_bit >= message_bits)
         {
-            fail(where, "does not fit in the message (" + std::to_string(message_bits / 8u) + " bytes)");
+            fail(where, "does not fit in the message (" + std::to_string(message_bits / 8u) + " bytes)",
+                 m.at("start_bit")->location.line);
         }
     }
 
@@ -507,10 +596,12 @@ private:
         const std::string& kind = kinds.front();
         if (kind == "pgn")
         {
-            const auto pgn = static_cast<std::uint32_t>(read_int(*m.at("pgn"), where + ".pgn", 0, 0x3FFFF).to_u64());
+            const YamlNode& pgn_node = *m.at("pgn");
+            const auto pgn = static_cast<std::uint32_t>(read_int(pgn_node, where + ".pgn", 0, 0x3FFFF).to_u64());
             if (((pgn >> 8u) & 0xFFu) < 0xF0u && (pgn & 0xFFu) != 0u)
             {
-                fail(where + ".pgn", hex_raw(pgn, 18) + " is a PDU1 group: its low byte must be 0");
+                fail(where + ".pgn", hex_pgn(pgn) + " is a PDU1 group: its low byte must be 0",
+                     pgn_node.location.line);
             }
             return pgn;
         }
@@ -598,7 +689,7 @@ private:
         }();
         if (scale.is_zero())
         {
-            fail(where + ".scale", "must not be 0");
+            fail(where + ".scale", "must not be 0", m.at("scale")->location.line);
         }
         const std::string unit = [&]() {
             if (const auto it = m.find("unit"); it != m.end())
@@ -634,7 +725,8 @@ private:
         {
             if (m.contains("indicators"))
             {
-                fail(where, "give either 'indicators' or the signal's own special values");
+                fail(where, "give either 'indicators' or the signal's own special values",
+                     m.at("indicators")->location.line);
             }
             std::vector<std::pair<std::string, RawSpecialSpec>> own_vals;
             std::set<std::string> own_names;
@@ -656,7 +748,7 @@ private:
                     reject_null(*it->second, where + "." + key, key, "an integer or [first, last]");
                     if (!own_names.insert(key).second)
                     {
-                        fail(where, std::string("'") + key + "' is given twice");
+                        fail(where, std::string("'") + key + "' is given twice", it->second->location.line);
                     }
                     own_vals.emplace_back(key, parse_one_special_spec(*it->second, where + "." + key, kLow, kHigh));
                 }
@@ -688,7 +780,8 @@ private:
                     if (explicit_prof)
                     {
                         fail(where, "profile '" + prof_name + "' has no rule for a " + std::to_string(length) +
-                                        "-bit " + (is_signed ? "signed" : "unsigned") + " signal");
+                                        "-bit " + (is_signed ? "signed" : "unsigned") + " signal",
+                             m.at("indicators")->location.line);
                     }
                 }
                 else
@@ -722,12 +815,13 @@ private:
             reject_null(*vit->second, where + ".values", "values", "a mapping of names to raw values");
             if (!vit->second->is_mapping() || vit->second->mapping_entries.empty())
             {
-                fail(where + ".values", "expected a mapping of names to raw values");
+                fail(where + ".values", "expected a mapping of names to raw values", vit->second->location.line);
             }
-            if (is_signed || m.contains("scale") || m.contains("offset") || m.contains("min") || m.contains("max") ||
-                m.contains("unit"))
+            if (m.contains("signed") || m.contains("scale") || m.contains("offset") || m.contains("min") ||
+                m.contains("max") || m.contains("unit"))
             {
-                fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit");
+                fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max, unit, or signed",
+                     vit->second->location.line);
             }
             sig.kind = SignalKind::Enum;
             std::set<std::string> seen_enum_names;
@@ -737,23 +831,25 @@ private:
                 const std::string& ename = entry.key;
                 if (ename.empty())
                 {
-                    fail(where + ".values", "expected a non-empty enumerator name");
+                    fail(where + ".values", "expected a non-empty enumerator name", entry.key_location.line);
                 }
                 if (!seen_enum_names.insert(ename).second)
                 {
-                    fail(where + ".values", "duplicate enumerator name '" + ename + "'");
+                    fail(where + ".values", "duplicate enumerator name '" + ename + "'", entry.key_location.line);
                 }
                 const Int128 raw_val = read_int(*entry.value, where + ".values." + ename, 0, bit_high);
                 if (!seen_raw.insert(raw_val).second)
                 {
-                    fail(where + ".values", "raw value " + int128_to_string(raw_val) + " appears twice");
+                    fail(where + ".values", "raw value " + int128_to_string(raw_val) + " appears twice",
+                         entry.value->location.line);
                 }
                 for (const auto& sp : specials)
                 {
                     if (sp.first <= raw_val && raw_val <= sp.last)
                     {
                         fail(where + ".values." + ename,
-                             "raw value " + int128_to_string(raw_val) + " is the special value '" + sp.name + "'");
+                             "raw value " + int128_to_string(raw_val) + " is the special value '" + sp.name + "'",
+                             entry.value->location.line);
                     }
                 }
                 sig.enumerators.push_back(EnumeratorDef{ename, raw_val.to_u64()});
@@ -796,7 +892,7 @@ private:
             }
             if (low > high)
             {
-                fail(where, "the valid range is empty (min, max, special values)");
+                fail(where, "the valid range is empty (min, max, special values)", node.location.line);
             }
             narrow_without_specials(where, low, high, specials, source, length);
         }
@@ -854,11 +950,12 @@ private:
         const bool has_j1939 = m.contains("pgn") || m.contains("proprietary_a") || m.contains("proprietary_b");
         if (has_can_id && has_j1939)
         {
-            fail(where, "cannot specify both 'can_id' and J1939 keys ('pgn', 'proprietary_a', 'proprietary_b')");
+            fail(where, "cannot specify both 'can_id' and J1939 keys ('pgn', 'proprietary_a', 'proprietary_b')",
+                 node.location.line);
         }
         if (!has_can_id && !has_j1939)
         {
-            fail(where, "give one of 'can_id', 'pgn', 'proprietary_a', or 'proprietary_b'");
+            fail(where, "give one of 'can_id', 'pgn', 'proprietary_a', or 'proprietary_b'", node.location.line);
         }
 
         MessageDef msg;
@@ -873,11 +970,13 @@ private:
         {
             if (m.contains("sa"))
             {
-                fail(where, "'sa' is only valid for J1939 messages, not 'can_id' messages");
+                fail(where, "'sa' is only valid for J1939 messages, not 'can_id' messages",
+                     m.at("sa")->location.line);
             }
             if (m.contains("da"))
             {
-                fail(where, "'da' is only valid for J1939 messages, not 'can_id' messages");
+                fail(where, "'da' is only valid for J1939 messages, not 'can_id' messages",
+                     m.at("da")->location.line);
             }
             msg.kind = MatchKind::Raw;
             if (const auto it = m.find("extended"); it != m.end())
@@ -901,7 +1000,8 @@ private:
         {
             if (m.contains("extended"))
             {
-                fail(where, "'extended' is only valid for 'can_id' messages, not J1939 messages");
+                fail(where, "'extended' is only valid for 'can_id' messages, not J1939 messages",
+                     m.at("extended")->location.line);
             }
             msg.kind = MatchKind::J1939;
             msg.pgn = parse_pgn(m, where);
@@ -916,7 +1016,8 @@ private:
                 if (((msg.pgn >> 8u) & 0xFFu) >= 0xF0u)
                 {
                     fail(where + ".da", "destination address filter is only valid for PDU1 PGNs (PF < 0xF0), not " +
-                                            hex_raw(msg.pgn, 18));
+                                            hex_pgn(msg.pgn),
+                         it->second->location.line);
                 }
                 msg.da = static_cast<std::uint8_t>(read_int(*it->second, where + ".da", 0, 0xFF).to_u64());
             }
@@ -1004,44 +1105,77 @@ private:
             msg.selector = sel;
         }
 
+        const std::size_t errors_before_signals = errors_.size();
         if (const auto it = m.find("signals"); it != m.end())
         {
             reject_null(*it->second, where + ".signals", "signals", "a list of signals");
             if (!it->second->is_sequence())
             {
-                fail(where + ".signals", "expected a list");
+                fail(where + ".signals", "expected a list", it->second->location.line);
             }
             std::unordered_set<std::string> seen_sigs;
             for (std::size_t sidx = 0; sidx < it->second->sequence_items.size(); ++sidx)
             {
+                const YamlNode& sig_node = *it->second->sequence_items[sidx];
                 std::vector<std::uint32_t> sig_bits;
                 bool inherits = false;
                 bool inherited_match = false;
-                SignalDef sig = parse_signal(
-                    *it->second->sequence_items[sidx], where + ".signals[" + std::to_string(sidx) + "]",
-                    indicators, profiles, msg_bits, sig_bits, inherits, inherited_match);
-                if (!seen_sigs.insert(sig.name).second)
+                try
                 {
-                    fail(where, "duplicate signal name '" + sig.name + "'");
+                    SignalDef sig = parse_signal(
+                        sig_node, where + ".signals[" + std::to_string(sidx) + "]",
+                        indicators, profiles, msg_bits, sig_bits, inherits, inherited_match);
+                    if (!seen_sigs.insert(sig.name).second)
+                    {
+                        add_error(where, "duplicate signal name '" + sig.name + "'", sig_node.location.line);
+                    }
+                    bool overlapped = false;
+                    for (const std::uint32_t p : sig_bits)
+                    {
+                        const auto [bit_it, inserted] = used_bits.emplace(p, "signal '" + sig.name + "'");
+                        if (!inserted && !overlapped)
+                        {
+                            add_error(where,
+                                      "signal '" + sig.name + "' overlaps " + bit_it->second + " (bit " +
+                                          std::to_string(p) + ")",
+                                      sig_node.location.line);
+                            overlapped = true;
+                        }
+                    }
+                    if (inherits)
+                    {
+                        out_inheriting.push_back(
+                            InheritingSig{sig.layout.length, sig.layout.is_signed, inherited_match});
+                    }
+                    msg.signals.push_back(std::move(sig));
                 }
-                claim("signal '" + sig.name + "'", sig_bits);
-                if (inherits)
+                catch (const SkipNodeError&)
                 {
-                    out_inheriting.push_back(InheritingSig{sig.layout.length, sig.layout.is_signed, inherited_match});
                 }
-                msg.signals.push_back(std::move(sig));
+                catch (const CodecYamlError& e)
+                {
+                    record_exception(e, sig_node.location.line);
+                }
             }
         }
 
-        if (out_own_indicators)
+        if (out_own_indicators && errors_.size() == errors_before_signals)
         {
-            check_profile_used(where, indicators.first, "message", out_inheriting, defined_profiles);
+            try
+            {
+                check_profile_used(where, indicators.first, "message", out_inheriting, defined_profiles);
+            }
+            catch (const CodecYamlError& e)
+            {
+                record_exception(e, m.at("indicators")->location.line);
+            }
         }
         return msg;
     }
 
     const YamlNode& root_;
     std::string filename_;
+    mutable std::vector<ParseDiagnostic> errors_{};
 };
 
 } // namespace
@@ -1052,31 +1186,56 @@ ParseDocumentResult parse_codec_yaml_to_document(std::string_view yaml_text, std
     if (yaml_text.substr(0, 2) == "\xFF\xFE" || yaml_text.substr(0, 2) == "\xFE\xFF" ||
         yaml_text.find('\0') != std::string_view::npos)
     {
-        return ParseDocumentResult{std::nullopt, fname + ": file is not UTF-8 text (UTF-16 BOM or NUL byte)"};
+        const std::string msg = fname + ": file is not UTF-8 text (UTF-16 BOM or NUL byte)";
+        return ParseDocumentResult{std::nullopt, msg, {ParseDiagnostic{msg, 0}}};
     }
     const YamlContractResult contract =
         detail::parse_yaml_contract(yaml_text, YamlContractOptions{YamlContractMode::Yaml});
     if (!contract.ok())
     {
-        return ParseDocumentResult{std::nullopt, format_contract_error(fname, contract.errors.front())};
+        std::vector<ParseDiagnostic> diags;
+        diags.reserve(contract.errors.size());
+        for (const auto& err : contract.errors)
+        {
+            diags.push_back(ParseDiagnostic{format_contract_error(fname, err), err.location.line});
+        }
+        return ParseDocumentResult{std::nullopt, diags.front().message, std::move(diags)};
     }
     if (contract.empty || !contract.root)
     {
-        return ParseDocumentResult{std::nullopt, fname + ": expected a mapping with 'vehicle_sil_codec' and 'messages'"};
+        const std::string msg = fname + ": expected a mapping with 'vehicle_sil_codec' and 'messages'";
+        return ParseDocumentResult{std::nullopt, msg, {ParseDiagnostic{msg, 1}}};
     }
+    CodecYamlParser parser(*contract.root, fname);
     try
     {
-        DefinitionDocument parsed = CodecYamlParser(*contract.root, fname).parse();
+        DefinitionDocument parsed = parser.parse();
+        if (!parser.errors().empty())
+        {
+            auto diags = parser.take_errors();
+            std::string first = diags.front().message;
+            return ParseDocumentResult{std::nullopt, std::move(first), std::move(diags)};
+        }
         std::string validation_error;
         if (!can_codec::validate_document(parsed, validation_error))
         {
-            return ParseDocumentResult{std::nullopt, fname + ": " + validation_error};
+            const std::string msg = fname + ": " + validation_error;
+            return ParseDocumentResult{std::nullopt, msg, {ParseDiagnostic{msg, 0}}};
         }
-        return ParseDocumentResult{std::move(parsed), {}};
+        return ParseDocumentResult{std::move(parsed), {}, {}};
+    }
+    catch (const SkipNodeError&)
+    {
+        auto diags = parser.take_errors();
+        std::string first = diags.empty() ? (fname + ": invalid codec YAML") : diags.front().message;
+        return ParseDocumentResult{std::nullopt, std::move(first), std::move(diags)};
     }
     catch (const CodecYamlError& e)
     {
-        return ParseDocumentResult{std::nullopt, e.what()};
+        auto diags = parser.take_errors();
+        diags.push_back(ParseDiagnostic{e.what(), e.line});
+        std::string first = diags.front().message;
+        return ParseDocumentResult{std::nullopt, std::move(first), std::move(diags)};
     }
 }
 

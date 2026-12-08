@@ -445,6 +445,7 @@ message CanFilter {
   optional sint64 from_ns = 10;
   optional sint64 to_ns = 11;
   string can_id_prefix = 12; // optional hex prefix (3-rule matchesRawCanId semantics)
+  string pgn_prefix = 13;    // optional hex prefix on raw 29-bit frame header PGN (3-rule matchesJ1939Pgn semantics)
 }
 
 message CanRetention {

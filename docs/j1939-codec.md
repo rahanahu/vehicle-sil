@@ -134,7 +134,7 @@ Write exactly one of `pgn`, `proprietary_a` and `proprietary_b`.
 | `indicators` | Special value profile for this signal (default: the message's `indicators`). See "Special values" below |
 | `special_values` | Special values of this signal only (names and values, written like `values` in a profile). Replaces the inherited profile |
 | `not_available`, `error` | Short forms of `not_available` and `error` in `special_values` |
-| `values` | Enumeration of names and raw values; generates a scoped enum type (unsigned only; cannot be combined with `scale`, `offset`, `min`, `max` or `unit`) |
+| `values` | Enumeration of names and raw values; generates a scoped enum type (unsigned only; cannot be combined with `scale`, `offset`, `min`, `max`, `unit`, or `signed` — use `special_values` to attach state labels to physically scaled numeric signals) |
 | `spn` | SPN number (for the reader; the Codec does not use it) |
 | `comment` | Becomes the comment of the member |
 
@@ -536,7 +536,7 @@ Vector `.dbc` files are parsed directly in C++ (`vehicle_sil::can_codec`) when l
 - **Encoding**: `.dbc` files accept UTF-8 (with optional BOM) and fall back to Windows-1252 (`cp1252`).
 - **Bit layout and scaling**: `@1` maps to `"little"` (Intel) and `@0` maps to `"big"` (Motorola, 1:1 with `codec.hpp`); `[0|0]` is treated as unconstrained; negative `scale` is supported; `VAL_`, `CM_`, and `BA_ "SPN"` are preserved.
 - **Raw vs J1939 (`mode`)**: `"auto"` (default) emits Raw `can_id` definitions unless `BA_ "ProtocolType" "J1939"` or per-message `BA_ "VFrameFormat" BO_ <id> 3` marks a 29-bit message as J1939 (in which case SA `0xFE`/`0xFF` and PDU1 DA `0xFE`/`0xFF` act as wildcards). Pass `"raw"` or `"j1939"` to override.
-- **Multiplexing unsupported**: DBC multiplexing (`M`, `m0`, `m1`, `m0M`, and `SG_MUL_VAL_`) and IEEE-754 float/double signals (`SIG_VALTYPE_` 1 or 2) are rejected explicitly with the filename, line, message name, and signal name. For selector-based messages, split them into separate message definitions using YAML `selector`.
+- **Multiplexing unsupported**: DBC multiplexing (`M`, `m0`, `m1`, `m0M`, and top-level `SG_MUL_VAL_` records) and IEEE-754 float/double signals (`SIG_VALTYPE_` 1 or 2) are rejected explicitly with the filename, line, message name, and signal name. Symbol declaration blocks (`NS_ : ...` before `BS_:` emitted by Vector CANdb++ / `cantools`) are skipped even when they list `SG_MUL_VAL_`. For selector-based messages, split them into separate message definitions using YAML `selector`.
 
 ### Canonical JSON contract (`schema_version: 1`)
 
@@ -658,7 +658,7 @@ Example `POST /api/can-codecs/decode` request and response:
     "comment": "",
     "match_kind": "j1939",
     "pgn": 61444,
-    "pgn_hex": "0x0F004",
+    "pgn_hex": "0xF004",
     "can_id": null,
     "can_id_hex": null,
     "extended": null,
@@ -696,7 +696,7 @@ Example `POST /api/can-codecs/decode` request and response:
 
 Error responses use the standard GUI server envelope `{"error": {"code", "message", "detail"}}`:
 - `409 codec-conflict`: overlapping definitions on the same bus (`detail.conflicts[]` lists `network`, `existing_id`, `existing_file`, `existing_definition`, `incoming_file`, `incoming_definition`, `reason`).
-- `422 invalid-codec`: invalid YAML/DBC/JSON or unsupported DBC feature (`detail` includes `reason`, e.g. `"multiplexing-unsupported"`, `filename`, `message_name`, `signal_name`, `line`).
+- `422 invalid-codec`: invalid YAML/DBC/JSON or unsupported DBC feature (`detail` includes `reason`, e.g. `"invalid-yaml"` or `"multiplexing-unsupported"`, `filename`, `message_name`, `signal_name`, `line`).
 - `413 too-large`: request body exceeds 8 MiB or definition text/file exceeds 4 MiB.
 - `503 codec-unavailable`: `vehicle_sil_can_log_c` ABI v5+ is unavailable on the server.
 

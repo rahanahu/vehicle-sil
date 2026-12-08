@@ -144,7 +144,7 @@ TEST_CASE(decode_j1939_single_frame_signals_states_and_json_contract)
     CHECK(*def_obj->find("name")->as_string() == "EngineStatus");
     CHECK(*def_obj->find("match_kind")->as_string() == "j1939");
     CHECK_EQ(*def_obj->find("pgn")->as_uint64(), std::uint64_t{61444});
-    CHECK(*def_obj->find("pgn_hex")->as_string() == "0x0F004");
+    CHECK(*def_obj->find("pgn_hex")->as_string() == "0xF004");
     CHECK(def_obj->find("can_id")->is_null());
     CHECK(def_obj->find("can_id_hex")->is_null());
     CHECK(def_obj->find("extended")->is_null());
@@ -390,4 +390,67 @@ TEST_CASE(decode_physical_overflow_and_to_json_non_finite_resilience)
     CHECK(s0->find("physical")->is_null());
     CHECK(s0->find("scale")->is_null());
     CHECK(s0->find("offset")->is_null());
+}
+
+TEST_CASE(decode_pgn_hex_min_4_digits_and_5_digit_dp)
+{
+    CodecRegistry reg;
+    const std::string def = R"json({
+        "schema_version": 1,
+        "messages": [
+            {
+                "name": "AddrClaim",
+                "kind": "j1939",
+                "pgn": 238,
+                "length": 1,
+                "signals": [{"name": "a", "start_bit": 0, "length": 8}]
+            },
+            {
+                "name": "PropBDP1",
+                "kind": "j1939",
+                "pgn": 130848,
+                "length": 1,
+                "signals": [{"name": "b", "start_bit": 0, "length": 8}]
+            }
+        ]
+    })json";
+    // Note: 238 (0x00EE) is PDU1 (PF=0x00, PS=0xEE) so invalid; use 0x0000 (0) and 0x0100 (256) and 0x1FF20 (130848).
+    const std::string valid_def = R"json({
+        "schema_version": 1,
+        "messages": [
+            {
+                "name": "LowPgn",
+                "kind": "j1939",
+                "pgn": 256,
+                "length": 1,
+                "signals": [{"name": "a", "start_bit": 0, "length": 8}]
+            },
+            {
+                "name": "PropBDP1",
+                "kind": "j1939",
+                "pgn": 130848,
+                "length": 1,
+                "signals": [{"name": "b", "start_bit": 0, "length": 8}]
+            }
+        ]
+    })json";
+    (void)def;
+    CHECK(reg.register_json("CAN1", "pgn-fmt", "pgn.json", valid_def).ok);
+
+    const std::array<std::uint8_t, 1> payload{0x12};
+    const auto r_low = reg.decode_j1939(J1939MessageInput{.network = "CAN1", .pgn = 0x0100, .sa = 0, .data = payload});
+    const auto j_low = parse_json(to_json(r_low));
+    CHECK(j_low.ok());
+    CHECK(*j_low.value->as_object()->find("definition")->as_object()->find("pgn_hex")->as_string() == "0x0100");
+
+    const auto r_dp1 = reg.decode_j1939(J1939MessageInput{.network = "CAN1", .pgn = 0x1FF20, .sa = 0, .data = payload});
+    const auto j_dp1 = parse_json(to_json(r_dp1));
+    CHECK(j_dp1.ok());
+    CHECK(*j_dp1.value->as_object()->find("definition")->as_object()->find("pgn_hex")->as_string() == "0x1FF20");
+
+    // Schema error for PDU1 non-zero PS formats 4-digit PGN (not 5-digit 0x000EE).
+    const auto bad = parse_definition_json(def, "bad.json");
+    CHECK(!bad.ok());
+    CHECK(bad.error.find("0x00EE") != std::string::npos);
+    CHECK(bad.error.find("0x000EE") == std::string::npos);
 }

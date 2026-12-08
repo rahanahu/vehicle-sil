@@ -152,7 +152,7 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
     --with-requirements $T/python/requirements-control.txt python your_script.py
 ```
 
-On Windows, use `tools/vehicle-sil-tools-0.10.0-rc.2-windows-x86_64` and add `--managed-python` after `--no-build`, so that uv uses its own Python (MSYS2's Python cannot install these packages). The `README.md` of the tools shows the same for the Command Prompt. `Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export`, and `.dbc`/`.json` `--codec`) require no packages from `requirements-control.txt`: `PYTHONPATH=$T/python python3 -S your_script.py` runs with zero gRPC dependencies (binary `.canlog` queries and signal decoding automatically use the bundled `vehicle_sil_can_log_c` native library under `$T/python/vehicle_sil_control/_native/`; `.yaml`/`.yml` codecs additionally import PyYAML lazily, while live `Control` and live `can`/`j1939` CLI commands use `requirements-control.txt`).
+On Windows, use `tools/vehicle-sil-tools-0.10.0-rc.2-windows-x86_64` and add `--managed-python` after `--no-build`, so that uv uses its own Python (MSYS2's Python cannot install these packages). The `README.md` of the tools shows the same for the Command Prompt. `requirements-control.txt` pins `grpcio`, `protobuf`, and `PyYAML`, so live `Control`, live/offline `.yaml`/`.yml` codecs, and `migrate-check` all work with `requirements-control.txt` alone. `Launch`, `Serve`, and offline `Timeline` / `timeline` CLI (`summary`, `can`, `j1939`, `export`, and `.dbc`/`.json` `--codec`) require no packages from `requirements-control.txt`: `PYTHONPATH=$T/python python3 -S your_script.py` runs with zero gRPC dependencies (binary `.canlog` queries and signal decoding automatically use the bundled `vehicle_sil_can_log_c` native library under `$T/python/vehicle_sil_control/_native/`).
 
 To put your own modules on `PYTHONPATH` too, separate the directories as the Python's OS does:
 
@@ -207,6 +207,45 @@ The Manufacturer Code 0x7F0 is a placeholder. You can link optional helper targe
 
 For the complete procedure to add an ECU, see the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/howto/first-ecu.md)".
 
+### Minimal C++ examples: Raw CAN and J1939 multi-frame (BAM / RTS-CTS)
+
+- **Raw CAN send and receive (`ecu.can()`, `can::Frame::standard` / `can::Frame::extended`)**:
+
+```cpp
+namespace can = vehicle_sil::can;
+
+auto& raw = ecu.can("VehicleCAN");
+raw.on_frame([this](const can::TimedFrame& f) {
+    if (f.frame.format == can::IdFormat::Standard && f.frame.id == 0x100 && f.frame.length >= 2) {
+        last_cmd_ = f.frame.data[0];
+    }
+});
+ecu.every(50ms, [&raw](vehicle_sil::SimTime) {
+    static_cast<void>(raw.send(can::Frame::standard(0x100, {0x42, 0x01})));
+    // For 29-bit raw frames: raw.send(can::Frame::extended(0x18FF5001, {0xAA, 0xBB}));
+});
+```
+
+- **J1939 multi-frame send and receive (9–1785 bytes via Transport Protocol)**: sending >8 bytes with `node.send()` automatically uses **BAM** when sent to `j1939::kGlobalAddress` (the default) or **RTS/CTS** when sent to a specific destination address; `node.on_message()` receives the reassembled payload once complete:
+
+```cpp
+namespace j1939 = vehicle_sil::j1939;
+
+auto& node = ecu.j1939("J1939_CAN").add_node({.address = 0x00});
+const std::array<std::uint8_t, 12> payload{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+
+// Broadcast (>8 bytes -> BAM) and destination-specific (>8 bytes -> RTS/CTS to 0x28):
+ecu.every(200ms, [&node, payload](vehicle_sil::SimTime) {
+    static_cast<void>(node.send(j1939::Pgn{0xFF20}, payload));        // BAM (global)
+    static_cast<void>(node.send(j1939::Pgn{0xEF00}, payload, 0x28));  // RTS/CTS (DA=0x28)
+});
+
+// Receiver (either BAM or RTS/CTS arrives reassembled in one callback):
+node.on_message(j1939::Pgn{0xEF00}, [this](const j1939::Message& m) {
+    last_len_ = m.data.size(); // 12 bytes
+});
+```
+
 ## Distribute a single executable
 
 To give an ECU executable to someone without any other files (`libSilKit.so`, `SilKit.dll`, MinGW DLLs), reconfigure with `VEHICLE_SIL_STATIC`. Use the Release preset for executables that you copy to other computers (for example, ECUs started with `manual: true` on another host): a Debug executable with SIL Kit linked in is much larger. Both presets build into `bin/`.
@@ -229,9 +268,9 @@ Keep the ECUs and the tools on the same version of vehicle-sil. If the versions 
 | 1 | From the template of the new version, copy `get_tools.py` and the `GIT_TAG` line of `CMakeLists.txt`. |
 | 2 | Run `python3 get_tools.py` again. |
 | 3 | Rebuild with `cmake --build --preset linux` (`windows` on Windows). |
-| 4 | Inspect legacy YAML files with `python3 -m vehicle_sil_control migrate-check <path>` (bundled in `<tools>/python`; requires PyYAML—e.g. `PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements.txt python -P -m vehicle_sil_control migrate-check <path>` or `--with pyyaml`) and update format headers under the YAML 1.2 Core contract (`vehicle_sil_simulation: 3`, `vehicle_sil_scenario: 2`, `vehicle_sil_scenario_template: 2`, `vehicle_sil_project: 2`, `vehicle_sil_dashboard: 2`, `vehicle_sil_codec: 1`). When upgrading from format 1 simulation configurations, also move `stop_at_ms` and `speed` to run options or a run request, move `late_tolerance_ms` to the request file, move `start_timeout_ms` and `stop_timeout_ms` to `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`, and keep `time_step_ms` in the configuration if you need a fixed step. |
+| 4 | Inspect legacy YAML files with `python3 -m vehicle_sil_control migrate-check <path>` (bundled in `<tools>/python`; requires PyYAML, included in `requirements-control.txt`: `PYTHONPATH=<tools>/python uv run --no-project --with-requirements <tools>/python/requirements-control.txt python -P -m vehicle_sil_control migrate-check <path>`) and update format headers under the YAML 1.2 Core contract (`vehicle_sil_simulation: 3`, `vehicle_sil_scenario: 2`, `vehicle_sil_scenario_template: 2`, `vehicle_sil_project: 2`, `vehicle_sil_dashboard: 2`, `vehicle_sil_codec: 1`). When upgrading from format 1 simulation configurations, also move `stop_at_ms` and `speed` to run options or a run request, move `late_tolerance_ms` to the request file, move `start_timeout_ms` and `stop_timeout_ms` to `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`, and keep `time_step_ms` in the configuration if you need a fixed step. |
 
-`get_tools.py` copies the JSON Schemas in the tools to `schema/` again and prints the copied files on one line. Editor completion and checks then know the keys of the new version. Refresh `PATH` and `PYTHONPATH` from the lines printed by `get_tools.py` so commands and `vehicle_sil_control` (including its bundled `vehicle_sil_can_log_c` native library) come from the new tools directory. It unpacks the updated official agent skills into `tools/vehicle-sil-tools-<version>-<platform>/skills/`, but leaves `.agents/skills/` and `.claude/skills/` untouched so your edits and links are never silently overwritten; if you use the official skills, review local changes and copy `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` into `.agents/skills/` (see [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ai-workflow.md#updating-skills-in-an-existing-project)). The `CHANGELOG.md` of vehicle-sil lists the changes and what to do about them.
+`get_tools.py` copies the JSON Schemas in the tools to `schema/` again and reports both updated and unchanged schema counts on one line. Editor completion and checks then know the keys of the new version. Refresh `PATH` and `PYTHONPATH` from the lines printed by `get_tools.py` so commands and `vehicle_sil_control` (including its bundled `vehicle_sil_can_log_c` native library) come from the new tools directory. It unpacks the updated official agent skills into `tools/vehicle-sil-tools-<version>-<platform>/skills/`, but leaves `.agents/skills/` and `.claude/skills/` untouched so your edits and links are never silently overwritten; if you use the official skills, review local changes and copy `tools/vehicle-sil-tools-<version>-<platform>/skills/vehicle-sil-*` into `.agents/skills/` (see [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.10.0-rc.2/docs/ai-workflow.md#updating-skills-in-an-existing-project)). The `CHANGELOG.md` of vehicle-sil lists the changes and what to do about them.
 
 ## What to read next
 

@@ -176,10 +176,23 @@
         "values": {
           "type": "object",
           "minProperties": 1,
-          "description": "Enumerated signal mapping names (e.g. off, on) to unsigned raw integers.",
+          "description": "Enumerated signal mapping names (e.g. off, on) to unsigned raw integers. Cannot be combined with scale, offset, min, max, unit, or signed; use special_values to label raw state values on physically scaled signals.",
           "additionalProperties": { "type": "integer", "minimum": 0 }
         },
         "comment": { "type": "string" }
+      },
+      "if": { "required": ["values"] },
+      "then": {
+        "not": {
+          "anyOf": [
+            { "required": ["scale"] },
+            { "required": ["offset"] },
+            { "required": ["min"] },
+            { "required": ["max"] },
+            { "required": ["unit"] },
+            { "required": ["signed"] }
+          ]
+        }
       }
     },
     "fill_spec": {

@@ -337,6 +337,34 @@ def test_can_codecs_q8_conflict_q4_mux_and_validation_errors(tmp_path: Path) -> 
             assert "codecs/engine.yaml" in err_conf["error"]["message"]
             assert "overlap.yaml" in err_conf["error"]["message"]
 
+            # Vector CANdb++ / cantools NS_ : block listing SG_MUL_VAL_ (no real record) succeeds.
+            st, ns_reg = await env.client.post(
+                "api/can-codecs/register",
+                {
+                    "network": "CAN1",
+                    "filename": "candb_ns.dbc",
+                    "text": (
+                        'VERSION ""\n\n'
+                        "NS_ :\n"
+                        "\tNS_DESC_\n"
+                        "\tCM_\n"
+                        "\tSIG_VALTYPE_\n"
+                        "\tSG_MUL_VAL_\n\n"
+                        "BS_:\n\n"
+                        "BU_: ECU\n\n"
+                        "BO_ 770 NsOkMsg: 8 ECU\n"
+                        ' SG_ Val : 0|8@1+ (1,0) [0|255] "" ECU\n'
+                    ),
+                },
+            )
+            assert st == 200, ns_reg
+            assert ns_reg["codec"]["filename"] == "candb_ns.dbc"
+            assert ns_reg["codec"]["message_count"] == 1
+            st_unreg_ns, _ = await env.client.post(
+                "api/can-codecs/unregister", {"id": ns_reg["codec"]["id"]}
+            )
+            assert st_unreg_ns == 200
+
             # Q4 DBC multiplexing rejected -> 422 invalid-codec with structured detail.
             st, err_mux = await env.client.post(
                 "api/can-codecs/register",
@@ -359,12 +387,48 @@ def test_can_codecs_q8_conflict_q4_mux_and_validation_errors(tmp_path: Path) -> 
             assert detail["signal_name"] == "MuxSel"
             assert isinstance(detail["line"], int)
 
-            # Invalid YAML syntax -> 422 invalid-codec.
+            # Invalid YAML syntax -> 422 invalid-codec with structured CanCodecInvalidDetail.
             st, err_yaml = await env.client.post(
                 "api/can-codecs/register",
                 {"network": "CAN1", "filename": "bad.yaml", "text": "messages:\n  - name: [unclosed\n"},
             )
             assert st == 422 and err_yaml["error"]["code"] == "invalid-codec"
+            yd = err_yaml["error"]["detail"]
+            assert yd["reason"] == "invalid-yaml"
+            assert yd["filename"] == "bad.yaml"
+            assert yd["message_name"] is None
+            assert yd["signal_name"] is None
+            assert isinstance(yd["line"], int) and yd["line"] >= 1
+
+            # Invalid YAML signal -> 422 invalid-codec carries exact line, message_name, signal_name.
+            st, err_yaml_sig = await env.client.post(
+                "api/can-codecs/register",
+                {
+                    "network": "CAN1",
+                    "filename": "bad_sig.yaml",
+                    "text": (
+                        "vehicle_sil_codec: 1\n"
+                        "messages:\n"
+                        "  - name: Engine\n"
+                        "    pgn: 0xF004\n"
+                        "    length: 8\n"
+                        "    signals:\n"
+                        "      - name: Speed\n"
+                        "        start_bit: 0\n"
+                        "        length: 16\n"
+                        "        scale: 0\n"
+                    ),
+                },
+            )
+            assert st == 422 and err_yaml_sig["error"]["code"] == "invalid-codec", err_yaml_sig
+            ysd = err_yaml_sig["error"]["detail"]
+            assert ysd == {
+                "reason": "invalid-yaml",
+                "filename": "bad_sig.yaml",
+                "message_name": "Engine",
+                "signal_name": "Speed",
+                "line": 10,
+            }, ysd
 
             # Ambiguous / invalid request shapes -> 400 invalid-field.
             for bad_reg in (

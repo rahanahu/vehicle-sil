@@ -65,8 +65,43 @@ constexpr std::uint32_t kMaxJ1939Length = static_cast<std::uint32_t>(j1939::kMax
 
 ParseDocumentResult dbc_error(std::string_view filename, std::size_t line_no, std::string_view detail_msg)
 {
-    return ParseDocumentResult{
-        std::nullopt, std::string(filename) + ":" + std::to_string(line_no) + ": " + std::string(detail_msg)};
+    std::string msg = std::string(filename) + ":" + std::to_string(line_no) + ": " + std::string(detail_msg);
+    return ParseDocumentResult{std::nullopt, msg, {ParseDiagnostic{msg, line_no}}};
+}
+
+bool is_ns_section_header(std::string_view stmt) noexcept
+{
+    Cursor c{stmt, 0};
+    c.skip_ws();
+    if (!c.consume_keyword("NS_"))
+    {
+        return false;
+    }
+    c.skip_ws();
+    return c.consume_char(':');
+}
+
+bool is_ns_symbol_line(std::string_view stmt) noexcept
+{
+    Cursor c{stmt, 0};
+    c.skip_ws();
+    if (c.eof())
+    {
+        return false;
+    }
+    std::string_view tok;
+    while (!c.eof())
+    {
+        if (!c.read_ident(tok))
+        {
+            return false;
+        }
+        if (!c.eof() && c.skip_ws() == 0)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 ParseDocumentResult msg_error(std::string_view filename, std::size_t line_no, std::string_view msg_name,
@@ -823,10 +858,27 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
     ParsedDbcState st{};
     std::optional<std::size_t> current_msg_idx{};
     bool skipping_independent = false;
+    bool in_ns_block = false;
 
     for (const auto& stmt : statements)
     {
         const std::size_t line_no = stmt.line;
+        if (is_ns_section_header(stmt.text))
+        {
+            current_msg_idx.reset();
+            skipping_independent = false;
+            in_ns_block = true;
+            continue;
+        }
+        if (in_ns_block)
+        {
+            if (is_ns_symbol_line(stmt.text))
+            {
+                continue;
+            }
+            in_ns_block = false;
+        }
+
         Cursor c{stmt.text, 0};
         std::string_view keyword;
         if (!c.read_non_ws(keyword))

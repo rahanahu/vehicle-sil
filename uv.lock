@@ -1253,13 +1253,17 @@ grpc = [
     { name = "grpcio" },
     { name = "protobuf" },
 ]
+yaml = [
+    { name = "pyyaml" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "grpcio", marker = "extra == 'grpc'", specifier = ">=1.85.0" },
     { name = "protobuf", marker = "extra == 'grpc'", specifier = ">=7.35.1" },
+    { name = "pyyaml", marker = "extra == 'yaml'", specifier = ">=6.0.3" },
 ]
-provides-extras = ["grpc"]
+provides-extras = ["grpc", "yaml"]
 
 [[package]]
 name = "vehicle-sil-dev"

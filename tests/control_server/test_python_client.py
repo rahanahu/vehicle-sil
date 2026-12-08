@@ -2449,6 +2449,40 @@ class ClientSdkUnitTest(unittest.TestCase):
             self.assertEqual(seen, [(ms(10), 42)])
             self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(10)])
 
+    def test_time_state_unit_properties_and_can_pgn_prefix_proto(self) -> None:
+        from vehicle_sil_control._stubs import pb
+        from vehicle_sil_control.client import TimeState, _build_can_filter
+        from vehicle_sil_control.grpc_helpers import build_can_filter_proto
+
+        t = TimeState(
+            available=True,
+            now=ns(123_456_000),
+            paused=True,
+            pause_target=ms(200),
+            speed=1.0,
+            running=True,
+            ended=False,
+            time_step=ms(10),
+        )
+        self.assertEqual(t.ns, 123_456_000)
+        self.assertIsInstance(t.ns, int)
+        self.assertAlmostEqual(t.ms, 123.456)
+        self.assertAlmostEqual(t.s, 0.123456)
+        self.assertEqual(t.ns, t.now.ns)
+        self.assertEqual(t.ms, t.now.ms)
+        self.assertEqual(t.s, t.now.s)
+        for attr in ("ns", "ms", "s"):
+            with self.assertRaises(AttributeError):
+                setattr(t, attr, 0)
+
+        flt, _, _ = _build_can_filter(pb, can_id_prefix=" 0x18F0 ", pgn_prefix=" F00 ")
+        self.assertEqual(flt.can_id_prefix, "0x18F0")
+        self.assertEqual(flt.pgn_prefix, "F00")
+        with self.assertRaisesRegex(ValueError, "NUL"):
+            build_can_filter_proto(pb, pgn_prefix="F0\x000")
+        with self.assertRaisesRegex(ValueError, "NUL"):
+            _build_can_filter(pb, pgn_prefix="F0\x000")
+
 
 if __name__ == "__main__":
     unittest.main()

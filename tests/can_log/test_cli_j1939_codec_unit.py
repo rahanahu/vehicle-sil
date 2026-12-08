@@ -1328,6 +1328,121 @@ messages:
             self.assertEqual(r_gap.returncode, 0, r_gap.stderr)
             self.assertEqual(json.loads(r_gap.stdout)["items"], [])
 
+    def test_timeline_can_and_live_can_prefix_flags(self) -> None:
+        from vehicle_sil_control.__main__ import _build_parser
+        from vehicle_sil_control._cli_can import parse_raw_can_args, run_live_can
+
+        # 1. Offline `timeline can` with --id-prefix and --pgn-prefix (both .canlog and inline .timeline.json)
+        raw_frames = [
+            _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x123, extended=False, dlc=2, data=b"\x01\x02"),
+            _RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x0CF00400, extended=True, dlc=8, data=b"\x11" * 8),
+            _RawFrame(at_ns=30_000_000, net_idx=0, can_id=0x180F2810, extended=True, dlc=8, data=b"\x22" * 8),
+            _RawFrame(at_ns=40_000_000, net_idx=0, can_id=0x19FF2021, extended=True, dlc=8, data=b"\x33" * 8),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            canlog_path = pathlib.Path(tmp) / "prefix.canlog"
+            write_test_canlog(canlog_path, ["CAN0"], [raw_frames])
+
+            # --id-prefix 12 matches 0x123 (STD)
+            r_id = self._run_cli("timeline", "can", str(canlog_path), "--id-prefix", "12", "--json")
+            self.assertEqual(r_id.returncode, 0, r_id.stderr)
+            self.assertEqual([it["id"] for it in json.loads(r_id.stdout)["items"]], [0x123])
+
+            # --id-prefix 0x0CF0 matches 0x0CF00400 (EXT padded)
+            r_ext = self._run_cli("timeline", "can", str(canlog_path), "--id-prefix", "0x0CF0", "--json")
+            self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+            self.assertEqual([it["id"] for it in json.loads(r_ext.stdout)["items"]], [0x0CF00400])
+
+            # --pgn-prefix F00 matches 0xF004 (0x0CF00400) and unpadded 0x0F00 (0x180F2810)
+            r_pgn = self._run_cli("timeline", "can", str(canlog_path), "--pgn-prefix", "F00", "--json")
+            self.assertEqual(r_pgn.returncode, 0, r_pgn.stderr)
+            self.assertEqual([it["id"] for it in json.loads(r_pgn.stdout)["items"]], [0x0CF00400, 0x180F2810])
+
+            # --pgn-prefix 0F matches only 0x0F00 (4-digit padded)
+            r_pgn_pad = self._run_cli("timeline", "can", str(canlog_path), "--pgn-prefix", "0F", "--json")
+            self.assertEqual(r_pgn_pad.returncode, 0, r_pgn_pad.stderr)
+            self.assertEqual([it["id"] for it in json.loads(r_pgn_pad.stdout)["items"]], [0x180F2810])
+
+            # --pgn-prefix 1FF2 matches 5-digit PGN 0x1FF20
+            r_pgn5 = self._run_cli("timeline", "can", str(canlog_path), "--pgn-prefix", "1FF2", "--json")
+            self.assertEqual(r_pgn5.returncode, 0, r_pgn5.stderr)
+            self.assertEqual([it["id"] for it in json.loads(r_pgn5.stdout)["items"]], [0x19FF2021])
+
+            # --pgn-prefix with --buckets aggregates only matching frames
+            r_bkt = self._run_cli("timeline", "can", str(canlog_path), "--pgn-prefix", "F00", "--buckets", "4", "--json")
+            self.assertEqual(r_bkt.returncode, 0, r_bkt.stderr)
+            self.assertEqual(sum(b["count"] for b in json.loads(r_bkt.stdout)["buckets"]), 2)
+
+            # Inline-only timeline.json fallback matches the exact same results
+            inline_path = pathlib.Path(tmp) / "inline.timeline.json"
+            inline_doc = {
+                "vehicle_sil_timeline": 2,
+                "recorded_to_ms": 50.0,
+                "variables": [],
+                "steps": [],
+                "series": [],
+                "can_frames": [
+                    {
+                        "at_ms": fr.at_ns / 1_000_000.0,
+                        "network": "CAN0",
+                        "id": fr.can_id,
+                        "extended": fr.extended,
+                        "dlc": fr.dlc,
+                        "data": fr.data.hex().upper(),
+                    }
+                    for fr in raw_frames
+                ],
+            }
+            inline_path.write_text(json.dumps(inline_doc), encoding="utf-8")
+            r_inline = self._run_cli("timeline", "can", str(inline_path), "--pgn-prefix", "F00", "--json")
+            self.assertEqual(r_inline.returncode, 0, r_inline.stderr)
+            self.assertEqual([it["id"] for it in json.loads(r_inline.stdout)["items"]], [0x0CF00400, 0x180F2810])
+
+        # 2. Live `can` parser + forwarding + --latest conflict + NUL rejection
+        parser = _build_parser()
+        ns = parser.parse_args(["can", "--id-prefix", " 0x18F0 ", "--pgn-prefix", " F00 ", "--json"])
+        parsed = parse_raw_can_args(ns, is_live=True)
+        self.assertEqual(parsed["can_id_prefix"], "0x18F0")
+        self.assertEqual(parsed["pgn_prefix"], "F00")
+
+        calls: list[tuple[str, dict]] = []
+
+        class _FakeControl:
+            def query_can_frames(self, **kw):
+                calls.append(("query", kw))
+                return {"items": [], "has_more": False}
+
+            def can_buckets(self, **kw):
+                calls.append(("buckets", kw))
+                return {"buckets": [], "complete": True}
+
+        captured: list[dict] = []
+        rc = run_live_can(_FakeControl(), parsed, use_json=True, dump_json=captured.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0][0], "query")
+        self.assertEqual(calls[0][1]["can_id_prefix"], "0x18F0")
+        self.assertEqual(calls[0][1]["pgn_prefix"], "F00")
+
+        ns_bkt = parser.parse_args(["can", "--id-prefix", "123", "--pgn-prefix", "EC", "--buckets", "5", "--json"])
+        parsed_bkt = parse_raw_can_args(ns_bkt, is_live=True)
+        rc_bkt = run_live_can(_FakeControl(), parsed_bkt, use_json=True, dump_json=captured.append)
+        self.assertEqual(rc_bkt, 0)
+        self.assertEqual(calls[1][0], "buckets")
+        self.assertEqual(calls[1][1]["can_id_prefix"], "123")
+        self.assertEqual(calls[1][1]["pgn_prefix"], "EC")
+
+        # --latest rejects --id-prefix and --pgn-prefix
+        for flag in ("--id-prefix", "--pgn-prefix"):
+            ns_bad = parser.parse_args(["can", "--latest", flag, "F00"])
+            with self.assertRaisesRegex(ValueError, flag):
+                parse_raw_can_args(ns_bad, is_live=True)
+
+        # Embedded NUL rejected
+        for flag in ("--id-prefix", "--pgn-prefix"):
+            ns_nul = parser.parse_args(["can", flag, "F0\x000"])
+            with self.assertRaisesRegex(ValueError, "NUL"):
+                parse_raw_can_args(ns_nul, is_live=True)
+
 
 if __name__ == "__main__":
     unittest.main()

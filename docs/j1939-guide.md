@@ -162,12 +162,17 @@ A fragment (`ecu` is an `Ecu&`, `last_byte` is yours). For complete code that us
 namespace can = vehicle_sil::can;
 auto& raw = ecu.can("VehicleCAN");
 raw.on_frame([&](const can::TimedFrame& f) {
-    if (f.frame.id == 0x100 && f.frame.length >= 1) { last_byte = f.frame.data[0]; }
+    if (f.frame.format == can::IdFormat::Standard && f.frame.id == 0x100 && f.frame.length >= 1) {
+        last_byte = f.frame.data[0];
+    }
 });
 ecu.every(100ms, [&raw](vehicle_sil::SimTime) {
-    static_cast<void>(raw.send(can::Frame{0x100, can::IdFormat::Standard, 1, {0x42}}));
+    static_cast<void>(raw.send(can::Frame::standard(0x100, {0x42})));
+    // 29-bit extended frame: raw.send(can::Frame::extended(0x18FF5001, {0xAA, 0xBB}));
 });
 ```
+
+`can::Frame::standard(id, payload)` and `can::Frame::extended(id, payload)` are `constexpr` helpers on `can::Frame` (`vehicle_sil/can/frame.hpp`) that fill `format` and `length` automatically without changing `Frame`'s aggregate defaults.
 
 | Item | Rule |
 |---|---|
@@ -182,7 +187,7 @@ One ECU can call both `j1939()` and `can()` with the same network name. They are
 The exception is a `Peer` whose J1939 network runs on a user port (`j1939(name, port)`, such as Vector XL). The two are then on different buses and do not receive each other's frames, because raw CAN always runs on SIL Kit.
 
 - **Step execution order**: `on_frame()` runs in step phase 1 (receiving and processing) before variable writes are applied and before `on_step()`/`every()`/`at()`, while `send()` transmits at the end of the step (phase 6) — see "Order within one step" in [internals/execution.md](internals/execution.md#order-within-one-step).
-- **Inspecting raw CAN traffic**: `vehicle_sil_launch run`'s `traffic:` table counts only J1939 counters (`j1939.<network>.frames_sent` and `frames_received`), so an ECU that uses only `ecu.can()` shows `not counted: no J1939 counters` (`no_counters` in JSON; see "[Network traffic (`traffic:`)](simulation-run.md#network-traffic-traffic)"). To inspect raw CAN traffic, record bus frames with `--timeline <file> --record-can` (see "[Virtual-time CAN frames (`can_frames[]`)](timeline.md#virtual-time-can-frames-can_frames)") or declare your own output variables with `ecu.output()`.
+- **Inspecting raw CAN traffic**: `vehicle_sil_launch run`'s `traffic:` table counts only J1939 counters (`j1939.<network>.frames_sent` and `frames_received`), so an ECU that uses only `ecu.can()` shows `not counted: J1939 only (raw CAN/non-J1939 traffic not counted)` (`no_counters` in JSON; see "[Network traffic (`traffic:`)](simulation-run.md#network-traffic-traffic)"). To inspect raw CAN traffic, record bus frames with `--timeline <file> --record-can` (see "[Virtual-time CAN frames (`can_frames[]`)](timeline.md#virtual-time-can-frames-can_frames)") or declare your own output variables with `ecu.output()`.
 
 ## Receive messages
 
@@ -215,6 +220,18 @@ For a single-frame message, `Message::time` is the received frame's `TimedFrame:
 ### Send once
 
 `node.send()` works only within a step, that is, in application code such as handlers, timers, `Ecu::every`, `Ecu::on_step` and `Ecu::at`. It returns the result as a `SendStatus` (not as an exception).
+
+Messages of 9–1785 bytes automatically use the J1939 Transport Protocol: **BAM** when sent to `j1939::kGlobalAddress` (the default destination) and **RTS/CTS** when sent to a specific destination address:
+
+```cpp
+const std::array<std::uint8_t, 12> payload{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+ecu.every(200ms, [&node, payload](vehicle_sil::SimTime) {
+    static_cast<void>(node.send(j1939::Pgn{0xFF20}, payload));        // >8 B to global -> BAM
+    static_cast<void>(node.send(j1939::Pgn{0xEF00}, payload, 0x28));  // >8 B to DA=0x28 -> RTS/CTS
+});
+```
+
+On the receiver side, `node.on_message(pgn, handler)` receives the reassembled 12-byte `m.data` once the BAM or RTS/CTS transfer finishes.
 
 You cannot call `send()`, or a sending function of a protocol part (such as `subscribe()` and `unsubscribe()` in `examples/pid_stream`), directly from `main`, because that is outside a step.
 

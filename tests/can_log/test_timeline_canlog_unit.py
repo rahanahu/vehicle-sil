@@ -665,6 +665,28 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
                         tl_inline.can_frames(can_id_prefix=bad_can)
                     with self.assertRaises(TimelineError, msg=f"inline can_buckets({bad_can!r})"):
                         tl_inline.can_buckets(can_id_prefix=bad_can, bucket_count=3)
+                    with self.assertRaises(TimelineError, msg=f"canlog can_frames pgn_prefix({bad_can!r})"):
+                        tl_canlog.can_frames(pgn_prefix=bad_can)
+                    with self.assertRaises(TimelineError, msg=f"canlog can_buckets pgn_prefix({bad_can!r})"):
+                        tl_canlog.can_buckets(pgn_prefix=bad_can, bucket_count=3)
+                    with self.assertRaises(TimelineError, msg=f"inline can_frames pgn_prefix({bad_can!r})"):
+                        tl_inline.can_frames(pgn_prefix=bad_can)
+                    with self.assertRaises(TimelineError, msg=f"inline can_buckets pgn_prefix({bad_can!r})"):
+                        tl_inline.can_buckets(pgn_prefix=bad_can, bucket_count=3)
+
+                # Positive pgn_prefix parity between canlog sidecar and inline timeline fallback
+                self.assertEqual([it["id"] for it in tl_canlog.can_frames(pgn_prefix="F00")["items"]], [0x18F00400])
+                self.assertEqual([it["id"] for it in tl_inline.can_frames(pgn_prefix="F00")["items"]], [0x18F00400])
+                self.assertEqual(
+                    sum(b["count"] for b in tl_canlog.can_buckets(pgn_prefix="F00", bucket_count=2)["buckets"]),
+                    1,
+                )
+                self.assertEqual(
+                    sum(b["count"] for b in tl_inline.can_buckets(pgn_prefix="F00", bucket_count=2)["buckets"]),
+                    1,
+                )
+                self.assertEqual(tl_canlog.can_frames(pgn_prefix="F00", extended=False)["items"], [])
+                self.assertEqual(tl_inline.can_frames(pgn_prefix="F00", extended=False)["items"], [])
 
                 for bad_pgn in ("\x00", "F00\x00XYZ", " \x00 "):
                     with self.assertRaises(TimelineError, msg=f"canlog can_j1939_messages({bad_pgn!r})"):

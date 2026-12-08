@@ -252,6 +252,21 @@ class TimeState:
     ended: bool = False  # ran and is over (running is False before the start too)
     time_step: Optional[SimTime] = None  # controller step size (None if unavailable or not yet attached)
 
+    @property
+    def ns(self) -> int:
+        """Current simulation time in integer nanoseconds (delegates to ``self.now.ns``)."""
+        return self.now.ns
+
+    @property
+    def ms(self) -> float:
+        """Current simulation time in milliseconds (delegates to ``self.now.ms``)."""
+        return self.now.ms
+
+    @property
+    def s(self) -> float:
+        """Current simulation time in seconds (delegates to ``self.now.s``)."""
+        return self.now.s
+
 
 @dataclasses.dataclass(frozen=True)
 class SimulationState:
@@ -1161,6 +1176,7 @@ class Control:
         fd: Optional[bool] = None,
         pgn: Optional[int] = None,
         pgns: Optional[Sequence[int]] = None,
+        pgn_prefix: Optional[str] = None,
         sa: Optional[int] = None,
         sas: Optional[Sequence[int]] = None,
         da: Optional[int] = None,
@@ -1190,6 +1206,7 @@ class Control:
             fd=fd,
             pgn=pgn,
             pgns=pgns,
+            pgn_prefix=pgn_prefix,
             sa=sa,
             sas=sas,
             da=da,
@@ -1221,6 +1238,7 @@ class Control:
         fd: Optional[bool] = None,
         pgn: Optional[int] = None,
         pgns: Optional[Sequence[int]] = None,
+        pgn_prefix: Optional[str] = None,
         sa: Optional[int] = None,
         sas: Optional[Sequence[int]] = None,
         da: Optional[int] = None,
@@ -1249,6 +1267,7 @@ class Control:
             fd=fd,
             pgn=pgn,
             pgns=pgns,
+            pgn_prefix=pgn_prefix,
             sa=sa,
             sas=sas,
             da=da,
@@ -1369,6 +1388,7 @@ def _build_can_filter(
     fd: Optional[bool] = None,
     pgn: Optional[int] = None,
     pgns: Optional[Sequence[int]] = None,
+    pgn_prefix: Optional[str] = None,
     sa: Optional[int] = None,
     sas: Optional[Sequence[int]] = None,
     da: Optional[int] = None,
@@ -1390,6 +1410,7 @@ def _build_can_filter(
         fd=fd,
         pgn=pgn,
         pgns=pgns,
+        pgn_prefix=pgn_prefix,
         sa=sa,
         sas=sas,
         da=da,
@@ -1411,6 +1432,7 @@ def _build_can_filter(
         rtr=norm.rtr,
         fd=norm.fd,
         pgns=sorted(norm.pgns) if norm.pgns else None,
+        pgn_prefix=norm.pgn_prefix,
         sas=sorted(norm.sas) if norm.sas else None,
         das=sorted(norm.das) if norm.das else None,
         da_kind=norm.da_kind,

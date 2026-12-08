@@ -63,7 +63,7 @@ _CODEC_VALID_SELECTOR_KEYS = frozenset({"start_bit", "length", "value", "byte_or
 _CODEC_VALID_SPECIAL_ENTRY_KEYS = frozenset({"value", "range", "send"})
 _CODEC_VALID_PROFILE_RULE_KEYS = frozenset({"values", "when"})
 _CODEC_VALID_PROFILE_WHEN_KEYS = frozenset({"length", "signed"})
-_CODEC_ENUM_FORBIDDEN_KEYS = ("scale", "offset", "min", "max", "unit")
+_CODEC_ENUM_FORBIDDEN_KEYS = ("signed", "scale", "offset", "min", "max", "unit")
 _CODEC_JSON_ONLY_SIG_KEYS = frozenset({"raw_min", "raw_max", "enumerators", "kind"})
 _YAML_11_BOOL_WORDS: dict[str, bool] = {
     "yes": True,
@@ -73,7 +73,6 @@ _YAML_11_BOOL_WORDS: dict[str, bool] = {
     "off": False,
     "n": False,
 }
-_CODEC_TRUTHY_SCALARS = frozenset({"true", "yes", "on", "y"})
 _CODEC_HINT_KEYS = _CODEC_ROOT_KEYS | _CODEC_MSG_KEYS - {"messages", "name", "<<"}
 _NON_CODEC_ROOT_KEYS = frozenset({"SchemaVersion", "openapi", "swagger", "asyncapi", "jobs"})
 _LEGACY_CODEC_INT_RE = re.compile(r"^(?:[-+]?(?:0|[1-9][0-9_]*)|0x[0-9a-fA-F][0-9a-fA-F_]*|0b[01][01_]*)$")
@@ -1009,10 +1008,6 @@ def _codec_node_is_null(yaml_mod: Any, node: Any) -> bool:
     return isinstance(node, yaml_mod.ScalarNode) and node.style is None and node.value in yc._NULL_TOKENS
 
 
-def _codec_node_is_truthy(yaml_mod: Any, node: Any) -> bool:
-    return isinstance(node, yaml_mod.ScalarNode) and node.style is None and node.value.lower() in _CODEC_TRUTHY_SCALARS
-
-
 def _codec_map_entries(yaml_mod: Any, node: Any) -> tuple[dict[str, tuple[Any, Any]], bool]:
     entries: dict[str, tuple[Any, Any]] = {}
     has_merge = False
@@ -1245,14 +1240,8 @@ def _validate_codec_structure(yaml_mod: Any, clean_text: str, root_node: Any, ad
                         fl, fc = _pos(sentries[fk][0])
                         add(fl, fc, yc.format_path(spath, fk), _raw(sentries[fk][0]), "new_error",
                             f"{fk!r} on enumerated signal",
-                            f"error [codec-schema] an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit",
+                            "error [codec-schema] an enumerated signal ('values') is unsigned, without scale, offset, min, max, unit, or signed",
                             f"Remove '{fk}' from enumerated signal {spath} (or remove 'values' if this is a numeric signal).")
-                if "signed" in sentries and _codec_node_is_truthy(yaml_mod, sentries["signed"][1]):
-                    sl, sc = _pos(sentries["signed"][1])
-                    add(sl, sc, yc.format_path(spath, "signed"), _raw(sentries["signed"][1]), "new_error",
-                        "signed enumerated signal",
-                        "error [codec-schema] an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit",
-                        f"Remove 'signed' (or set 'signed: false') on enumerated signal {spath}.")
 
 
 def _resolve_codec_error_location(
