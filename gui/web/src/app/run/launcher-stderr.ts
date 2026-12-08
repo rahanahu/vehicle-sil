@@ -1,10 +1,21 @@
-import { ServerProblem } from '@vehicle-sil/gui-client';
+import {
+  FrontStatus,
+  ParticipantView,
+  ServerProblem,
+  SessionView,
+  severityRank,
+} from '@vehicle-sil/gui-client';
+import { failureReasonLabel, sanitizeCliWording } from './labels';
+import { outcomeToneOf } from './run-outcome';
 
 /** ランチャーが標準エラーに書いた行の知らせ。 */
 export const STDERR_CODE = 'launcher-stderr';
 
 /** サーバーが 1 行ずつの知らせの頭に付ける文（画面では 1 つのまとまりにするので外す）。 */
 const PREFIX = 'the launcher wrote: ';
+
+/** Maximum tail lines surfaced inline inside the global crash alert strip. */
+export const MAX_ALERT_TAIL_LINES = 10;
 
 /**
  * ランチャーの標準エラーを 1 つのまとまりにしたもの。サーバーは最初の数行をすぐに、残りは最後の数行だけを
@@ -31,5 +42,167 @@ export function launcherStderr(problems: readonly ServerProblem[]): LauncherStde
     first: lines.slice(0, gap).map(text),
     skipped: lines[gap].skipped ?? 0,
     last: lines.slice(gap + 1).map(text),
+  };
+}
+
+/** Persistent global crash/unexpected-failure alert surfaced in `app-control-bar` across all routes. */
+export interface GlobalCrashAlert {
+  /** Stable identifier per session + failure cause so dismiss state resets on a new run or failure. */
+  readonly key: string;
+  /** Localized or sanitized headline shown in the persistent strip. */
+  readonly summary: string;
+  /** Optional sanitized detail line (e.g. launcher finding message with CLI wording rewritten). */
+  readonly detail: string | null;
+  /** Recent stderr / participant log tail lines for 1-click inline disclosure. */
+  readonly tailLines: readonly string[];
+  /** Inline 1-line preview of the most recent non-empty tail line, if any. */
+  readonly previewLine: string | null;
+  /** Target fragment on `/run` (`run-stderr` when launcher stderr is present, else `run-log`). */
+  readonly targetFragment: 'run-stderr' | 'run-log';
+}
+
+const NON_SCENARIO_FAILURE_CODES = new Set([
+  'participant-failed',
+  'simulation',
+  'connect-failed',
+  'connect-lost',
+  'before-start',
+  'setup-failed',
+  'timeout',
+  'control-error',
+]);
+
+/** Extracts the recent stderr and failed-participant log tail for inline alert display. */
+export function extractStderrTail(
+  session: SessionView,
+  failedParticipants: readonly ParticipantView[],
+  maxLines: number = MAX_ALERT_TAIL_LINES,
+): { lines: readonly string[]; hasLauncherStderr: boolean } {
+  const stderr = launcherStderr(session.problems ?? []);
+  const stderrLines = stderr ? stderr.last.slice(-maxLines) : [];
+  const hasLauncherStderr = stderrLines.length > 0;
+
+  const failedNames = new Set(failedParticipants.map((p) => p.name));
+  const nonGapLogs = (session.logs ?? []).filter(
+    (entry) => !entry.gap && entry.line.trim().length > 0,
+  );
+  const matchedLogs =
+    failedNames.size > 0 ? nonGapLogs.filter((entry) => failedNames.has(entry.source)) : nonGapLogs;
+  const sourceLogs = matchedLogs.length > 0 ? matchedLogs : nonGapLogs;
+  const logLines = sourceLogs.slice(-maxLines).map((entry) => `[${entry.source}] ${entry.line}`);
+
+  const combined = [...stderrLines, ...logLines];
+  return {
+    lines: combined.slice(-maxLines),
+    hasLauncherStderr,
+  };
+}
+
+function failedParticipantHeadline(p: ParticipantView): string {
+  if (p.exitCode !== null) {
+    return $localize`:@@crashAlertParticipantExitCode:participant '${p.name}:name:' が終了コード ${p.exitCode}:code: で異常終了しました`;
+  }
+  if (p.signal !== null) {
+    return $localize`:@@crashAlertParticipantSignal:participant '${p.name}:name:' がシグナル ${p.signal}:signal: で異常終了しました`;
+  }
+  if (p.failure) {
+    const reason = failureReasonLabel(p.failure);
+    return $localize`:@@crashAlertParticipantFailedReason:participant '${p.name}:name:' が失敗しました（${reason}:reason:）`;
+  }
+  return $localize`:@@crashAlertParticipantFailed:participant '${p.name}:name:' が異常終了しました`;
+}
+
+/**
+ * Derives a persistent global crash/unexpected-failure alert from the current session and front status.
+ * Returns null for idle, normal running, passed, operator-stopped, and normal scenario assertion failures
+ * (when no participant crashed or unexpected infrastructure error occurred).
+ */
+export function extractCrashAlert(
+  session: SessionView | null,
+  status: FrontStatus,
+): GlobalCrashAlert | null {
+  if (!session) return null;
+
+  const failedParticipants = (session.participants ?? []).filter(
+    (p) => p.failure !== null || p.state === 'failed',
+  );
+  const crashed = status.run === 'crashed';
+
+  const resultFindings = session.result?.findings ?? [];
+  const activeFindings = session.result ? [] : (session.findings ?? []);
+  const allFindings = [...resultFindings, ...activeFindings];
+  const worstErrorFinding =
+    [...allFindings]
+      .filter((f) => severityRank(f.severity) === 0)
+      .sort((a, b) => severityRank(a.severity) - severityRank(b.severity))[0] ?? null;
+
+  const isBadEnded =
+    status.run === 'ended' &&
+    status.result !== null &&
+    outcomeToneOf(status.result, session) === 'bad';
+  const isPureScenarioAssertionFail =
+    isBadEnded &&
+    status.result?.scenario === 'failed' &&
+    failedParticipants.length === 0 &&
+    !allFindings.some(
+      (f) => severityRank(f.severity) === 0 && NON_SCENARIO_FAILURE_CODES.has(f.code),
+    ) &&
+    launcherStderr(session.problems ?? []) === null;
+
+  const hasActiveErrorFinding =
+    !session.result &&
+    activeFindings.some(
+      (f) => severityRank(f.severity) === 0 && NON_SCENARIO_FAILURE_CODES.has(f.code),
+    );
+
+  const triggered =
+    crashed ||
+    failedParticipants.length > 0 ||
+    (isBadEnded && !isPureScenarioAssertionFail) ||
+    hasActiveErrorFinding;
+
+  if (!triggered) return null;
+
+  let summary: string;
+  let detail: string | null;
+  let kindKey: string;
+
+  if (failedParticipants.length > 0) {
+    const primary = failedParticipants[0];
+    summary = failedParticipantHeadline(primary);
+    kindKey = `participant:${primary.name}:${primary.exitCode ?? primary.signal ?? primary.failure ?? 'failed'}`;
+    const rawDetail = primary.message ?? worstErrorFinding?.message ?? null;
+    detail = rawDetail ? sanitizeCliWording(rawDetail) : null;
+  } else if (crashed) {
+    const { exitCode, signal } = session.launcher;
+    summary =
+      exitCode !== null
+        ? $localize`:@@crashAlertLauncherExitCode:ランチャーが異常終了しました（終了コード ${exitCode}:code:）`
+        : signal !== null
+          ? $localize`:@@crashAlertLauncherSignal:ランチャーが異常終了しました（シグナル ${signal}:signal:）`
+          : $localize`:@@crashAlertLauncherUnknown:ランチャーが異常終了しました`;
+    kindKey = `crashed:${exitCode ?? signal ?? 'unknown'}`;
+    const rawDetail = worstErrorFinding?.message ?? status.result?.message ?? null;
+    detail = rawDetail ? sanitizeCliWording(rawDetail) : null;
+  } else if (worstErrorFinding) {
+    summary = $localize`:@@crashAlertUnexpectedFailure:実行が予期せず失敗しました（${worstErrorFinding.code}:code:）`;
+    kindKey = `finding:${worstErrorFinding.code}`;
+    detail = sanitizeCliWording(worstErrorFinding.message);
+  } else {
+    summary = $localize`:@@crashAlertRunFailed:実行が予期せず失敗しました`;
+    kindKey = `ended:${status.result?.end ?? 'failed'}`;
+    detail = status.result?.message ? sanitizeCliWording(status.result.message) : null;
+  }
+
+  const { lines, hasLauncherStderr } = extractStderrTail(session, failedParticipants);
+  const previewLine = [...lines].reverse().find((line) => line.trim().length > 0) ?? null;
+
+  return {
+    key: `${session.id}:${kindKey}`,
+    summary,
+    detail,
+    tailLines: lines,
+    previewLine,
+    targetFragment: hasLauncherStderr ? 'run-stderr' : 'run-log',
   };
 }

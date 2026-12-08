@@ -6,10 +6,32 @@ import {
   OperationName,
   RunTarget,
   Speed,
+  StagedParameterInput,
+  VariableScalar,
+  errorMessage,
 } from '@vehicle-sil/gui-client';
 
 export type DraftSpeed = Exclude<Speed, null>;
 import { GUI_FRONT, lastOperation, readableSignal } from './gui-client';
+
+/** Real-time lock metadata extracted from `check.raw.time_lock`. */
+export interface RealTimeLockInfo {
+  readonly locked: boolean;
+  readonly because: readonly string[];
+}
+
+/** Extracts `time_lock` (`{ locked, because }`) from a `CheckResult`'s raw payload, if present. */
+export function extractTimeLock(check: CheckResult | null | undefined): RealTimeLockInfo | null {
+  const raw: unknown = check?.raw?.['time_lock'];
+  if (typeof raw !== 'object' || raw === null) return null;
+  const locked = Reflect.get(raw, 'locked');
+  if (typeof locked !== 'boolean') return null;
+  const rawBecause = Reflect.get(raw, 'because');
+  const because = Array.isArray(rawBecause)
+    ? rawBecause.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : [];
+  return { locked, because };
+}
 
 /** Removes scenario-specific fields from an intent when Tier 2 FreeRun override is active. */
 export function withoutScenarioFields(intent: Intent): Intent {
@@ -38,10 +60,12 @@ export interface LaunchDraft {
   readonly blockedReason?: string | null;
   readonly otherSelection?: boolean;
   readonly onRunPage?: boolean;
+  readonly timeLock?: RealTimeLockInfo | null;
+  readonly check?: CheckResult | null;
 }
 
 /**
- * 実行の照合と操作（開始、順に止める、待たずに止める）の、Angular の包み。アプリ全体で 1 つ。操作の可否と理由は
+ * 実行の照合と操作（開始、順に止める、強制停止）の、Angular の包み。アプリ全体で 1 つ。操作の可否と理由は
  * 正面の口の `controls`、照合と操作は正面の口の `check` と `run`（Promise）で、ここは自分で可否を推測せず、意図を
  * 組み直さない。応答の要約は、ライブラリがセッションの写しに当てる。
  */
@@ -61,6 +85,23 @@ export class RunCommands {
   readonly stopping = readableSignal(this.control.currentStopping);
   /** 開始の応答を待っている間に、止めるよう頼んだ。 */
   readonly stopWhileStarting = computed(() => this.starting() && this.stopping() !== null);
+
+  /** Step-0 parameters staged for automatic application on the next `run.start()`. */
+  readonly stagedParameters = readableSignal(this.front.stagedParameters);
+  /** Number of staged Step-0 parameters. */
+  readonly stagedParameterCount = computed(() => this.stagedParameters().size);
+
+  private readonly lastCheckState = signal<CheckResult | null>(null);
+  /** Latest successful `check()` result cached for pre-run variable metadata and time-lock visibility. */
+  readonly lastCheck = this.lastCheckState.asReadonly();
+
+  private readonly disconnectingAndStartingState = signal(false);
+  /** True while chaining `stopCanMonitor()` -> `start()` from a 1-click action. */
+  readonly disconnectingAndStarting = this.disconnectingAndStartingState.asReadonly();
+
+  private readonly disconnectStartErrorState = signal<string | null>(null);
+  /** Error message if `stopCanMonitor()` failed during 1-click disconnect & start. */
+  readonly disconnectStartError = this.disconnectStartErrorState.asReadonly();
 
   private readonly activeFileState = signal<string | null>(null);
   /** Active configuration file selected on the Run or Design page, shared across routes. */
@@ -95,7 +136,10 @@ export class RunCommands {
     file: string,
     options: { signal?: AbortSignal; fresh?: boolean } = {},
   ): Promise<CheckResult> {
-    return this.front.check(intent, { file, ...options });
+    return this.front.check(intent, { file, ...options }).then((result) => {
+      this.lastCheckState.set(result);
+      return result;
+    });
   }
 
   /** Apply active Tier 2 idle overrides (`draftSpeed`, `freeRunOverride`) to a launch intent. */
@@ -113,6 +157,7 @@ export class RunCommands {
 
   /** `file` の実行を `intent` で始める。断られたら `status.problem` に出る。 */
   start(intent: Intent, file: string, options: StartOptions = {}): void {
+    this.disconnectStartErrorState.set(null);
     const effective = this.applyLaunchOverrides(intent, options);
     if (!options.preserveIntentSpeed) {
       this.draftSpeedState.set(undefined);
@@ -120,12 +165,72 @@ export class RunCommands {
     this.send('start', () => this.front.run.start(effective, { file }));
   }
 
+  /**
+   * Disconnects the active standalone external CAN monitor and immediately starts the simulation.
+   * Guards against double-clicks and in-flight starts; surfaces monitor stop errors without starting.
+   */
+  async disconnectMonitorAndStart(
+    intent: Intent,
+    file: string,
+    options: StartOptions = {},
+  ): Promise<void> {
+    if (this.disconnectingAndStartingState() || this.starting()) return;
+    this.disconnectingAndStartingState.set(true);
+    this.disconnectStartErrorState.set(null);
+    try {
+      await this.front.stopCanMonitor();
+      await this.waitUntilMonitorCleared();
+      if (!this.starting()) {
+        this.start(intent, file, options);
+      }
+    } catch (error: unknown) {
+      this.disconnectStartErrorState.set(errorMessage(error));
+    } finally {
+      this.disconnectingAndStartingState.set(false);
+    }
+  }
+
+  private waitUntilMonitorCleared(timeoutMs = 2000): Promise<void> {
+    if (!isMonitorBlockReason(this.front.controls.get().start.reason)) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        unsubscribe();
+        resolve();
+      };
+      const unsubscribe = this.front.controls.subscribe((ctrl) => {
+        if (!isMonitorBlockReason(ctrl.start.reason)) finish();
+      });
+      const timer = setTimeout(finish, timeoutMs);
+    });
+  }
+
+  /** Clears any error message left by a failed disconnect-monitor-and-start attempt. */
+  clearDisconnectStartError(): void {
+    this.disconnectStartErrorState.set(null);
+  }
+
+  /** Stages one or more `role: parameter` writes for automatic Step-0 application on `start()`. */
+  stageParameters(writes: StagedParameterInput): void {
+    this.front.stageParameters(writes);
+  }
+
+  /** Clears all staged Step-0 parameters, or only the named `"Peer.variable"` keys. */
+  clearStagedParameters(keys?: readonly string[]): void {
+    this.front.clearStagedParameters(keys);
+  }
+
   /** 順に止める（participant の終わりを待つ）。 */
   stop(): void {
     this.send('stop', () => this.front.run.stop());
   }
 
-  /** 待たずに止める（participant を強制終了する）。 */
+  /** 強制停止（participant の終わりを待たずに強制終了する）。 */
   forceStop(target?: RunTarget): void {
     this.send('force_stop', () => this.front.run.forceStop(target));
   }
@@ -138,6 +243,9 @@ export class RunCommands {
   /** Publish the Run page's selected file, intent, and whether page validation currently blocks start. */
   setLaunchDraft(draft: LaunchDraft): void {
     this.draftState.set(draft);
+    if (draft.check !== undefined && draft.check !== null) {
+      this.lastCheckState.set(draft.check);
+    }
   }
 
   /** Set or clear the Tier 2 idle target speed override used for the next launch. */
@@ -162,6 +270,11 @@ export class RunCommands {
     );
   }
 
+  /** Returns the current staged parameter entries as `[key, value]` pairs for display. */
+  stagedParameterEntries(): readonly (readonly [string, VariableScalar])[] {
+    return [...this.stagedParameters().entries()];
+  }
+
   private send(op: OperationName, operation: () => Promise<void>): void {
     this.last.sending(op);
     operation().catch((error: unknown) => {
@@ -169,4 +282,12 @@ export class RunCommands {
       if (!(error instanceof ActionError)) throw error;
     });
   }
+}
+
+function isMonitorBlockReason(
+  reason: { readonly code: string; readonly message: string } | null | undefined,
+): boolean {
+  if (!reason) return false;
+  if (reason.code === 'can-monitor-active') return true;
+  return reason.code === 'already-running' && /external CAN monitor/i.test(reason.message);
 }

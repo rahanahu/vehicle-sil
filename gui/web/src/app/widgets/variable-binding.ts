@@ -5,10 +5,12 @@ import {
   computed,
   effect,
   inject,
+  linkedSignal,
   signal,
   untracked,
 } from '@angular/core';
 import {
+  ActionError,
   BoundVariable,
   HistoryPoint,
   Reason,
@@ -17,12 +19,15 @@ import {
   VariableInfo,
   VariableReading,
   VariableRef,
+  VariableScalar,
   VariableValue,
   WriteBlock,
   WriteStatus,
   WriteValue,
   VariableBinding as ClientBinding,
+  hasRange,
 } from '@vehicle-sil/gui-client';
+import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { VALUE_WORDS } from './labels';
@@ -74,6 +79,10 @@ export interface VariableBinding {
    * 結果を待つ間に元へ戻って見えないように）。実行が替わると消える。
    */
   readonly pending: Signal<WriteValue | null>;
+  /** True when idle/ended and this writable `role: parameter` variable edits Stage-0 staged values. */
+  readonly stagingMode: Signal<boolean>;
+  /** Currently staged Step-0 value for this parameter variable, if any. */
+  readonly staged: Signal<VariableScalar | undefined>;
   /** 部品ごとに違う、要素の id の頭（aria の結びつけに使う）。 */
   readonly id: string;
   /**
@@ -91,6 +100,8 @@ export interface VariableBinding {
   reject(message: string): void;
   /** 送る前の誤り（`invalid`）だけを消す。送信中やサーバーからの誤りはそのまま残す。 */
   clearInvalid(): void;
+  /** Clears the staged Step-0 value for this variable, if any. */
+  unstage(): void;
 }
 
 let nextId = 0;
@@ -108,6 +119,7 @@ const sameRef = (a: VariableRef, b: VariableRef) => a.peer === b.peer && a.name 
  */
 export function bindVariable(ref: () => VariableRef, options: BindOptions = {}): VariableBinding {
   const variables = inject(GUI_CLIENT).variables;
+  const ecuVariables = inject(EcuVariables);
   // 接続を始めさせる（変数の状態は WebSocket で届く）
   inject(ServerConnection);
   const host = inject(ElementRef<HTMLElement>);
@@ -156,7 +168,17 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     untracked(() => opened?.setVisible(shown));
   });
 
-  const info = computed(() => state()?.info);
+  const info = computed(() => state()?.info ?? ecuVariables.find(current()));
+  const stagingMode = computed(() => {
+    const meta = info();
+    return ecuVariables.canStageParameters() && meta?.role === 'parameter' && meta.writable;
+  });
+  const staged = computed(() => ecuVariables.stagedValue(current()));
+  const stagingInvalid = linkedSignal({
+    source: () => `${current().peer}\u0000${current().name}\u0000${stagingMode()}`,
+    computation: () => null as string | null,
+  });
+
   return {
     ref: current,
     info,
@@ -168,21 +190,65 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     }),
     condition: computed(() => state()?.condition ?? UNKNOWN),
     block: computed(() => {
+      if (stagingMode()) {
+        const meta = info();
+        if (options.needsRange && (!meta || !hasRange(meta))) return 'no-range';
+        return null;
+      }
       const now = state();
       return now ? now.block : 'not-ready';
     }),
-    launcherReason: computed(() => state()?.launcherReason ?? null),
-    writeStatus: computed(() => state()?.writeStatus ?? IDLE),
-    pending: computed(() => state()?.pending ?? null),
+    launcherReason: computed(() => (stagingMode() ? null : (state()?.launcherReason ?? null))),
+    writeStatus: computed(() => {
+      if (stagingMode()) {
+        const invalid = stagingInvalid();
+        return invalid !== null ? { kind: 'invalid', message: invalid } : IDLE;
+      }
+      return state()?.writeStatus ?? IDLE;
+    }),
+    pending: computed(() => {
+      if (stagingMode()) {
+        const value = staged();
+        return value !== undefined ? value : null;
+      }
+      return state()?.pending ?? null;
+    }),
+    stagingMode,
+    staged,
     id: `variable-${nextId++}`,
     text: (value) => {
       if (value === undefined) return '—';
       if (typeof value === 'string') return value;
       return formatValue(info(), value, VALUE_WORDS);
     },
-    write: (value) => untracked(bound)?.write(value),
-    reject: (message) => untracked(bound)?.reject(message),
-    clearInvalid: () => untracked(bound)?.clearInvalid(),
+    write: (value) => {
+      if (untracked(stagingMode)) {
+        stagingInvalid.set(null);
+        try {
+          ecuVariables.stageParameter(untracked(current), value);
+        } catch (error: unknown) {
+          stagingInvalid.set(error instanceof ActionError ? error.message : String(error));
+        }
+        return;
+      }
+      untracked(bound)?.write(value);
+    },
+    reject: (message) => {
+      if (untracked(stagingMode)) {
+        stagingInvalid.set(message);
+        return;
+      }
+      untracked(bound)?.reject(message);
+    },
+    clearInvalid: () => {
+      stagingInvalid.set(null);
+      untracked(bound)?.clearInvalid();
+    },
+    unstage: () => {
+      stagingInvalid.set(null);
+      const target = untracked(current);
+      ecuVariables.clearStagedParameters([`${target.peer}.${target.name}`]);
+    },
   };
 }
 

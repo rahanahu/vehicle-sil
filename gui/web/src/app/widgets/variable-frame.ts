@@ -30,6 +30,23 @@ import { VariableBinding } from './variable-binding';
         @if (role()) {
           <span class="role">{{ role() }}</span>
         }
+        @if (isStaged()) {
+          <span class="staged-badge" data-testid="widget-staged">
+            <span i18n="@@widgetStagedBadge">Step-0 予約済み</span>
+            @if (variable().stagingMode()) {
+              <button
+                type="button"
+                class="unstage-btn"
+                data-testid="widget-unstage"
+                [attr.aria-label]="unstageLabel"
+                [attr.title]="unstageLabel"
+                (click)="variable().unstage()"
+              >
+                ×
+              </button>
+            }
+          </span>
+        }
         @if (variable().availability() === 'inactive') {
           <!-- 表示だけ。操作は止めない -->
           <span class="unused" title="この ECU はいま使っていません" i18n-title i18n>未使用</span>
@@ -48,10 +65,15 @@ import { VariableBinding } from './variable-binding';
         <!-- 書き込みの誤りは alert、それ以外の様子は status。領域は中身が変わる前から置いておく -->
         <p class="write" role="status" data-testid="widget-write">
           @if (!failed()) {
-            @if (write().mark) {
-              <span class="mark" aria-hidden="true">{{ write().mark }}</span>
+            @if (stagedStatusText(); as stagedText) {
+              <span class="mark" aria-hidden="true">✓</span>
+              {{ stagedText }}
+            } @else {
+              @if (write().mark) {
+                <span class="mark" aria-hidden="true">{{ write().mark }}</span>
+              }
+              {{ write().text }}
             }
-            {{ write().text }}
           }
         </p>
         <p class="write error" role="alert" data-testid="widget-error">
@@ -65,6 +87,9 @@ import { VariableBinding } from './variable-binding';
         </p>
         <p class="why" [id]="variable().id + '-why'" data-testid="widget-why">
           <span [attr.lang]="why().english ? 'en' : null">{{ why().text }}</span>
+          @if (stagingHint(); as hint) {
+            <span>{{ hint }}</span>
+          }
           @if (variable().availability() === 'inactive') {
             <!-- 操作に Tab で入ったとき、理由の文と一緒に読まれる（見た目には出さない） -->
             <span class="sr" i18n>この ECU はいま使っていません</span>
@@ -111,6 +136,35 @@ import { VariableBinding } from './variable-binding';
     .role {
       font: var(--mat-sys-label-small);
       color: var(--pw-text-muted, var(--mat-sys-on-surface-variant));
+    }
+
+    .staged-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--pw-warn-border, var(--mat-sys-outline));
+      background: var(--pw-warn-soft, var(--mat-sys-tertiary-container));
+      color: var(--pw-warn-ink, var(--mat-sys-on-tertiary-container));
+      font: var(--mat-sys-label-small);
+      font-weight: 600;
+    }
+
+    .unstage-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      line-height: 1;
+      padding: 0 2px;
+      cursor: pointer;
+    }
+
+    .unstage-btn:focus-visible {
+      outline: 2px solid var(--pw-accent);
+      outline-offset: 1px;
     }
 
     .body {
@@ -178,5 +232,17 @@ export class VariableFrame {
   protected readonly failed = computed(() => isWriteError(this.variable().writeStatus()));
   protected readonly why = computed(() =>
     blockText(this.variable().block(), this.variable().launcherReason()),
+  );
+  protected readonly isStaged = computed(() => this.variable().staged() !== undefined);
+  protected readonly unstageLabel = $localize`:@@widgetUnstageParam:Step-0 予約を解除`;
+  protected readonly stagedStatusText = computed(() =>
+    this.variable().stagingMode() && this.isStaged()
+      ? $localize`:@@widgetStagedAppliedNextStart:次の実行開始時に Step 0 で適用されます`
+      : null,
+  );
+  protected readonly stagingHint = computed(() =>
+    this.variable().stagingMode() && !this.isStaged() && this.why().text === ''
+      ? $localize`:@@widgetStagingHint:実行開始時の Step 0 に適用するパラメーター値を予約できます`
+      : null,
   );
 }

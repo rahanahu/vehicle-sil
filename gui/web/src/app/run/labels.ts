@@ -287,3 +287,5 @@ export function controlLabel(link: ControlLink): { text: string; trouble: boolea
       return { text: $localize`変数: ${link.state}:state:`, trouble: false };
   }
 }
+
+export { extractRemediationCommands, sanitizeCliWording } from '../widgets/labels';

@@ -51,6 +51,7 @@ export function splitSignalName(name: string): readonly string[] {
     '[attr.data-badge]': 'item().badge',
     '[attr.data-pinned]': 'pinned() ? "true" : null',
     '[attr.data-changed]': 'changed() ? "true" : null',
+    '[attr.data-staged]': 'isStaged() ? "true" : null',
     '[attr.data-inactive]': 'variable.availability() === "inactive" ? "true" : null',
     '[attr.data-stale]': 'variable.condition().kind === "stale" ? "true" : null',
     '[attr.data-error]': 'writeError() ? "true" : null',
@@ -195,6 +196,23 @@ export function splitSignalName(name: string): readonly string[] {
             }
           </div>
         }
+        @if (isStaged()) {
+          <span class="staged-pill pw-mono" data-testid="dense-staged">
+            <span i18n="@@denseStagedTag">Step-0</span>
+            @if (variable.stagingMode()) {
+              <button
+                type="button"
+                class="staged-clear-btn"
+                data-testid="dense-unstage"
+                [attr.aria-label]="unstageLabel"
+                [attr.title]="unstageLabel"
+                (click)="variable.unstage()"
+              >
+                ×
+              </button>
+            }
+          </span>
+        }
       </div>
 
       @if (writeError(); as err) {
@@ -241,6 +259,32 @@ export function splitSignalName(name: string): readonly string[] {
     :host([data-changed]) .row {
       background: var(--pw-accent-soft);
       border-color: var(--pw-accent);
+    }
+    :host([data-staged]) .row {
+      border-inline-start: 3px solid var(--pw-warn);
+    }
+    .staged-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      border: 1px solid var(--pw-warn-border, var(--pw-border));
+      background: var(--pw-warn-soft);
+      color: var(--pw-warn-ink);
+      font-size: 0.68rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .staged-clear-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      line-height: 1;
+      padding: 0 2px;
+      cursor: pointer;
     }
     :host([data-error]) .row {
       border-color: var(--pw-error);
@@ -474,6 +518,8 @@ export class DenseVariableRow {
 
   protected readonly unit = computed(() => this.item().info.unit || '');
   protected readonly blocked = computed(() => this.variable.block() !== null);
+  protected readonly isStaged = computed(() => this.variable.staged() !== undefined);
+  protected readonly unstageLabel = $localize`:@@widgetUnstageParam:Step-0 予約を解除`;
   protected readonly isNumeric = computed(() => {
     const type = this.item().info.type;
     return type === 'integer' || type === 'real';

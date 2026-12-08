@@ -1,4 +1,19 @@
-import { Component, DOCUMENT, computed, inject } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DOCUMENT,
+  DestroyRef,
+  afterRenderEffect,
+  computed,
+  effect,
+  inject,
+  input,
+  linkedSignal,
+  output,
+  signal,
+} from '@angular/core';
+import { MatDialog, MatDialogRef } from '@angular/material/dialog';
+import { Router } from '@angular/router';
 import {
   RunTarget,
   Speed,
@@ -8,14 +23,21 @@ import {
 } from '@vehicle-sil/gui-client';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
-import { RunCommands } from './core/session/run-commands';
+import { RunCommands, extractTimeLock } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
 import { ServerInfo } from './core/session/server-info';
 import { SimulationTime } from './core/session/simulation-time';
 import { settledAfter } from './core/streams/stream-signals';
+import { ForceStopDialog } from './run/force-stop-dialog';
 import { failureLine } from './run/labels';
+import { GlobalCrashAlert, extractCrashAlert } from './run/launcher-stderr';
 import { ACTION_GUARD, computeRunOutcome, stopRequestsOf } from './run/run-outcome';
-import { WAITING_TEXT, controlLine, reasonText } from './widgets/control-labels';
+import {
+  WAITING_TEXT,
+  controlLine,
+  isCanMonitorStartBlock,
+  reasonText,
+} from './widgets/control-labels';
 
 export interface SpeedPreset {
   readonly id: string;
@@ -32,13 +54,251 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 ];
 
 /**
- * Tier 2 persistent simulation control, telemetry, and status bar.
- * Single authoritative home for Start, Stop, Pause, Resume, Step, Target speed,
- * Virtual time, Actual speed, Lag, and Outcome pill across all routes.
+ * Tier 2 persistent simulation control, telemetry, operational alerts, and status bar.
+ * Single authoritative home for Start, Stop, Force stop, Pause, Resume, Step, Target speed,
+ * 1x real-time lock badge, external monitor disconnect & start, Step-0 staged parameters pill,
+ * global crash alert strip with inline stderr tail, Virtual time, Actual speed, Lag, and Outcome pill
+ * across all routes.
  */
 @Component({
+  selector: 'app-control-bar-alerts',
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    @if (disconnectStartError(); as err) {
+      <div class="inline-alert-strip" data-testid="disconnect-monitor-error" role="alert">
+        <span class="alert-mark" aria-hidden="true">✕</span>
+        <span class="alert-text">
+          <ng-container i18n="@@disconnectMonitorFailed"
+            >外部モニターの切断に失敗しました:</ng-container
+          >&ngsp;<span lang="en">{{ err }}</span>
+        </span>
+        <button
+          type="button"
+          class="alert-dismiss"
+          [attr.aria-label]="dismissAlertLabel()"
+          (click)="clearDisconnectError.emit()"
+        >
+          ×
+        </button>
+      </div>
+    }
+
+    @if (crashAlert(); as alert) {
+      <div class="crash-alert-strip" data-testid="global-crash-alert" role="alert">
+        <div class="crash-alert-row">
+          <span class="alert-mark" aria-hidden="true">✕</span>
+          <span class="crash-alert-summary" data-testid="crash-alert-summary">{{
+            alert.summary
+          }}</span>
+          @if (alert.detail; as detail) {
+            <span class="crash-alert-detail" data-testid="crash-alert-detail">{{ detail }}</span>
+          }
+          @if (!crashTailOpen() && alert.previewLine; as preview) {
+            <code class="crash-alert-preview" data-testid="crash-alert-preview" lang="en">{{
+              preview
+            }}</code>
+          }
+          <div class="crash-alert-actions">
+            @if (alert.tailLines.length > 0) {
+              <button
+                type="button"
+                class="crash-alert-btn"
+                data-testid="crash-alert-toggle"
+                [attr.aria-expanded]="crashTailOpen()"
+                (click)="toggleCrashTail.emit()"
+              >
+                @if (crashTailOpen()) {
+                  <ng-container i18n="@@crashAlertHideTail">詳細を隠す</ng-container>
+                } @else {
+                  <ng-container i18n="@@crashAlertShowTail">stderr / ログを表示</ng-container>
+                }
+              </button>
+            }
+            @if (canNavigateLogs()) {
+              <button
+                type="button"
+                class="crash-alert-btn"
+                data-testid="crash-alert-logs-link"
+                (click)="openCrashLogs.emit(alert.targetFragment)"
+                i18n="@@crashAlertOpenLogs"
+              >
+                ログを開く
+              </button>
+            }
+            <button
+              type="button"
+              class="alert-dismiss"
+              data-testid="crash-alert-dismiss"
+              [attr.aria-label]="dismissAlertLabel()"
+              [attr.title]="dismissAlertLabel()"
+              (click)="dismissCrashAlert.emit(alert.key)"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+        @if (crashTailOpen() && alert.tailLines.length > 0) {
+          <pre class="crash-tail" data-testid="crash-alert-tail" lang="en">{{
+            alert.tailLines.join(
+              '
+'
+            )
+          }}</pre>
+        }
+      </div>
+    }
+  `,
+  styles: `
+    :host {
+      display: block;
+      min-inline-size: 0;
+    }
+
+    .inline-alert-strip,
+    .crash-alert-strip {
+      max-inline-size: var(--app-content-max);
+      margin-inline: auto;
+      margin-block-start: 6px;
+      padding: 6px 10px;
+      border: 1px solid var(--pw-error-border);
+      border-radius: 6px;
+      background: var(--pw-error-soft);
+      color: var(--pw-error-ink, var(--pw-error));
+      font-size: 0.78rem;
+      line-height: 1.35;
+      min-inline-size: 0;
+      box-sizing: border-box;
+    }
+
+    .inline-alert-strip,
+    .crash-alert-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 8px;
+      min-inline-size: 0;
+    }
+
+    .alert-mark {
+      font-weight: 700;
+      flex: none;
+    }
+
+    .alert-text,
+    .crash-alert-summary {
+      font-weight: 700;
+      overflow-wrap: anywhere;
+      min-inline-size: 0;
+    }
+
+    .crash-alert-detail {
+      color: var(--pw-text);
+      overflow-wrap: anywhere;
+      min-inline-size: 0;
+    }
+
+    .crash-alert-preview {
+      flex: 1 1 12rem;
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--pw-surface);
+      color: var(--pw-text-muted);
+      font-family: var(--app-font-mono);
+      font-size: 0.72rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .crash-alert-actions {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      margin-inline-start: auto;
+      flex: none;
+    }
+
+    .crash-alert-btn,
+    .alert-dismiss {
+      appearance: none;
+      border: 1px solid var(--pw-error-border);
+      border-radius: 5px;
+      background: var(--pw-surface);
+      color: var(--pw-text);
+      font: inherit;
+      font-size: 0.72rem;
+      font-weight: 600;
+      line-height: 1.2;
+      padding: 3px 8px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .alert-dismiss {
+      padding: 2px 6px;
+      margin-inline-start: auto;
+    }
+
+    .crash-alert-actions .alert-dismiss {
+      margin-inline-start: 0;
+    }
+
+    .crash-alert-btn:hover,
+    .alert-dismiss:hover {
+      background: var(--pw-surface-muted);
+    }
+
+    .crash-alert-btn:focus-visible,
+    .alert-dismiss:focus-visible {
+      outline: 2px solid var(--pw-accent);
+      outline-offset: -2px;
+    }
+
+    .crash-tail {
+      margin: 6px 0 0;
+      padding: 6px 8px;
+      max-block-size: 28dvh;
+      overflow: auto;
+      border: 1px solid var(--pw-border);
+      border-radius: 4px;
+      background: var(--pw-surface);
+      color: var(--pw-text);
+      font-family: var(--app-font-mono);
+      font-size: 0.74rem;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    @media (forced-colors: active) {
+      .crash-alert-strip,
+      .inline-alert-strip,
+      .crash-alert-btn,
+      .alert-dismiss {
+        border: 1px solid CanvasText;
+      }
+    }
+  `,
+})
+class ControlBarAlerts {
+  readonly disconnectStartError = input<string | null>(null);
+  readonly crashAlert = input<GlobalCrashAlert | null>(null);
+  readonly crashTailOpen = input<boolean>(false);
+  readonly canNavigateLogs = input<boolean>(false);
+  readonly dismissAlertLabel = input<string>('');
+  readonly clearDisconnectError = output<void>();
+  readonly toggleCrashTail = output<void>();
+  readonly openCrashLogs = output<'run-stderr' | 'run-log'>();
+  readonly dismissCrashAlert = output<string>();
+}
+
+@Component({
   selector: 'app-control-bar',
-  imports: [MeasurePipe],
+  imports: [MeasurePipe, ControlBarAlerts],
   template: `
     <div
       class="control-bar"
@@ -68,6 +328,25 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             <span class="btn-mark" aria-hidden="true">▶</span>
             <span>{{ startLabel }}</span>
           </button>
+
+          @if (canDisconnectMonitorAndStart()) {
+            <button
+              type="button"
+              class="exec-btn exec-warn"
+              data-testid="disconnect-monitor-and-start"
+              [disabled]="disconnectingAndStarting()"
+              [attr.aria-busy]="disconnectingAndStarting() || null"
+              [attr.title]="disconnectMonitorAndStartLabel"
+              (click)="pressDisconnectMonitorAndStart()"
+            >
+              <span class="btn-mark" aria-hidden="true">⇄</span>
+              <span>{{
+                disconnectingAndStarting()
+                  ? disconnectMonitorStartingLabel
+                  : disconnectMonitorAndStartLabel
+              }}</span>
+            </button>
+          }
 
           <button
             type="button"
@@ -124,6 +403,23 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             <span class="btn-label">{{ resumeLabel }}</span>
           </button>
 
+          @if (canForce()) {
+            <button
+              type="button"
+              class="exec-btn exec-force"
+              data-testid="force-stop"
+              [attr.data-armed]="forceArmed()"
+              [attr.aria-disabled]="forceArmed() ? null : 'true'"
+              [attr.title]="forceStopLabel"
+              (focus)="forceFocus(true)"
+              (blur)="forceFocus(false, $event)"
+              (click)="askForceStop()"
+            >
+              <span class="btn-mark" aria-hidden="true">✕</span>
+              <span>{{ forceStopLabel }}</span>
+            </button>
+          }
+
           @if (showHandoverSpeedWarn()) {
             <span class="handover-warn" data-testid="header-handover-speed-warn" role="status">
               <span aria-hidden="true">⚠</span>
@@ -171,6 +467,30 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             </button>
           </form>
 
+          @if (stagedParameterCount() > 0) {
+            <span
+              class="staged-pill"
+              data-testid="header-staged-params"
+              role="status"
+              [attr.title]="stagedParametersTooltip()"
+            >
+              <span class="pw-mono" data-testid="header-staged-count" i18n="@@headerStagedCount"
+                >Step-0: {{ stagedParameterCount() }} 件</span
+              >
+              <button
+                type="button"
+                class="staged-clear-btn"
+                data-testid="header-staged-clear"
+                [disabled]="isRunActiveOrStarting()"
+                [attr.aria-label]="clearStagedLabel"
+                [attr.title]="clearStagedLabel"
+                (click)="clearStagedParameters()"
+              >
+                ×
+              </button>
+            </span>
+          }
+
           <span class="sr-only" id="header-start-why">{{ startBlocked() }}</span>
           <span
             class="sr-only"
@@ -207,6 +527,17 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
               </button>
             }
           </div>
+          @if (realTimeLock(); as lock) {
+            <span
+              class="realtime-lock-badge"
+              data-testid="header-realtime-lock"
+              role="status"
+              [attr.title]="lock.title"
+            >
+              <span aria-hidden="true">🔒</span>
+              <span>{{ lock.label }}</span>
+            </span>
+          }
         </div>
 
         <div class="telemetry-section">
@@ -267,6 +598,18 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
           ><span class="status-tooltip" aria-hidden="true">{{ outcomeFullText() }}</span>
         </div>
       </div>
+
+      <app-control-bar-alerts
+        [disconnectStartError]="disconnectStartError()"
+        [crashAlert]="crashAlert()"
+        [crashTailOpen]="crashTailOpen()"
+        [canNavigateLogs]="canNavigateLogs"
+        [dismissAlertLabel]="dismissAlertLabel"
+        (clearDisconnectError)="runCommands.clearDisconnectStartError?.()"
+        (toggleCrashTail)="toggleCrashTail()"
+        (openCrashLogs)="openCrashLogs($event)"
+        (dismissCrashAlert)="dismissCrashAlert($event)"
+      />
     </div>
   `,
   styles: `
@@ -275,7 +618,9 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       min-inline-size: 0;
     }
 
-    .sr-only {
+    .sr-only,
+    :host-context([data-width='compact']) .speed-label,
+    :host-context([data-width='compact']) .transport-btn .btn-label {
       position: absolute;
       inline-size: 1px;
       block-size: 1px;
@@ -355,6 +700,12 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       filter: brightness(1.07);
     }
 
+    .exec-warn {
+      background: var(--pw-warn-soft);
+      border-color: var(--pw-warn-border, var(--pw-warn));
+      color: var(--pw-warn-ink, var(--pw-text));
+    }
+
     .exec-danger:not([aria-disabled='true']) {
       color: var(--pw-error);
       border-color: var(--pw-error-border);
@@ -366,10 +717,23 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       border-color: var(--pw-error);
     }
 
+    .exec-force {
+      color: var(--mat-sys-on-error, #fff);
+      border-color: var(--pw-error);
+      background: var(--pw-error);
+    }
+
+    .exec-warn:hover:not(:disabled),
+    .exec-force:hover:not([aria-disabled='true']) {
+      filter: brightness(1.06);
+    }
+
+    .exec-btn:disabled,
     .exec-btn[aria-disabled='true'],
     .transport-btn:disabled,
     .transport-btn[aria-disabled='true'],
-    .speed-btn:disabled {
+    .speed-btn:disabled,
+    .staged-clear-btn:disabled {
       opacity: 0.45;
       cursor: not-allowed;
     }
@@ -378,7 +742,8 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
     .transport-btn:focus-visible,
     .handover-speed-btn:focus-visible,
     .speed-btn:focus-visible,
-    .status-pill:focus-visible {
+    .status-pill:focus-visible,
+    .staged-clear-btn:focus-visible {
       outline: 2px solid var(--pw-accent);
       outline-offset: -2px;
     }
@@ -453,24 +818,33 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       user-select: none;
     }
 
-    .handover-warn {
+    .handover-warn,
+    .realtime-lock-badge,
+    .staged-pill {
       display: inline-flex;
       flex-wrap: wrap;
       align-items: center;
       gap: 5px;
-      padding: 2px 6px;
+      padding: 2px 8px;
       border-radius: 999px;
-      border: 1px solid var(--pw-warn);
+      border: 1px solid var(--pw-warn-border, var(--pw-warn));
       background: var(--pw-warn-soft);
       color: var(--pw-warn-ink);
       font-size: 0.72rem;
       font-weight: 600;
-      line-height: 1.2;
+      line-height: 1.25;
       max-inline-size: 100%;
+      overflow-wrap: anywhere;
+    }
+
+    .handover-speed-btn,
+    .staged-clear-btn {
+      appearance: none;
+      cursor: pointer;
+      color: inherit;
     }
 
     .handover-speed-btn {
-      appearance: none;
       border: 1px solid var(--pw-warn);
       border-radius: 999px;
       background: var(--pw-surface);
@@ -479,12 +853,19 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       font-weight: 600;
       line-height: 1.2;
       padding: 2px 7px;
-      cursor: pointer;
       white-space: nowrap;
     }
 
     .handover-speed-btn:hover {
       background: var(--pw-surface-muted);
+    }
+
+    .staged-clear-btn {
+      border: 0;
+      background: transparent;
+      font: inherit;
+      line-height: 1;
+      padding: 0 2px;
     }
 
     .speed-segmented {
@@ -652,16 +1033,6 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       --pill-bd: var(--pw-error-border);
     }
 
-    :host-context([data-width='compact']) .speed-label,
-    :host-context([data-width='compact']) .transport-btn .btn-label {
-      position: absolute;
-      inline-size: 1px;
-      block-size: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-
     :host-context([data-width='compact']) .transport-btn {
       padding: 4px 7px;
       min-inline-size: 28px;
@@ -694,7 +1065,9 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       .exec-btn,
       .transport-btn,
       .handover-warn,
-      .handover-speed-btn {
+      .handover-speed-btn,
+      .realtime-lock-badge,
+      .staged-pill {
         border: 1px solid CanvasText;
       }
     }
@@ -702,14 +1075,21 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 })
 export class ControlBar {
   private readonly document = inject(DOCUMENT);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly dialog = inject(MatDialog);
+  private readonly router = inject(Router, { optional: true });
   protected readonly time = inject(SimulationTime);
   protected readonly runCommands = inject(RunCommands);
   private readonly server = inject(ServerConnection);
   private readonly info = inject(ServerInfo, { optional: true });
   private readonly guardMs = inject(ACTION_GUARD);
 
+  private forceDialog: MatDialogRef<ForceStopDialog, boolean> | null = null;
+  private forceHadFocus = false;
+
   protected readonly speedPresets = SPEED_PRESETS;
   protected readonly stepUnit = 'ms';
+  protected readonly canNavigateLogs = this.router !== null;
   protected readonly startLabel = $localize`開始`;
   private readonly freeRunNoScenarioTitle = $localize`:@@headerFreeRunNoScenarioTitle:フリーラン（シナリオ未選択）`;
   private readonly freeRunOverrideTitle = $localize`:@@headerFreeRunOverrideTitle:フリーラン上書き中 — クリックでシナリオに戻す`;
@@ -722,6 +1102,11 @@ export class ControlBar {
   protected readonly stepMsLabel = $localize`:@@headerStepMsLabel:ステップ送りの量（ms）`;
   protected readonly stopLabel = $localize`:@@headerStop:停止`;
   protected readonly stoppingLabel = $localize`止めています…`;
+  protected readonly forceStopLabel = $localize`:@@forceStopLabel:強制停止`;
+  protected readonly disconnectMonitorAndStartLabel = $localize`:@@disconnectMonitorAndStart:外部モニターを切断して開始`;
+  protected readonly disconnectMonitorStartingLabel = $localize`:@@disconnectMonitorStarting:切断して開始中…`;
+  protected readonly clearStagedLabel = $localize`:@@headerStagedClear:予約済みパラメーターをクリア`;
+  protected readonly dismissAlertLabel = $localize`:@@crashAlertDismiss:アラートを閉じる`;
   protected readonly switchTo1xLabel = $localize`:@@headerHandoverSpeed1xAria:目標速度を 1x に変更`;
 
   private readonly speedRange = computed(() => {
@@ -760,6 +1145,7 @@ export class ControlBar {
       blockedReason: draft?.blockedReason ?? null,
       otherSelection: (draft?.otherSelection ?? false) || sessionDiffersOffRunPage,
       onRunPage: draft?.onRunPage ?? false,
+      timeLock: draft?.timeLock ?? null,
     };
   });
 
@@ -814,6 +1200,40 @@ export class ControlBar {
     () => isRunActive(this.server.session()) || this.runCommands.starting(),
   );
 
+  private readonly hasActiveManualParticipant = computed(() => {
+    const session = this.server.session();
+    if (!isRunActive(session)) return false;
+    return (session!.participants ?? []).some(
+      (p) =>
+        p.manual && (p.state === 'manual' || p.state === 'joined' || p.state === 'stop_requested'),
+    );
+  });
+
+  /**
+   * Expose direct `Force stop` (`強制停止`) in `app-control-bar` while stopping is waiting on
+   * participants or manual participants remain active (without requiring navigation back to `/run`).
+   */
+  protected readonly canForce = computed(() => {
+    if (!this.stopApplies() || this.runCommands.starting()) return false;
+    const force = this.runCommands.controls().force_stop;
+    if (!force) return false;
+    const waitingForStop =
+      this.stopRequestCount() >= 1 && (force.ok || force.reason?.code === 'busy');
+    const manualActive =
+      this.hasActiveManualParticipant() &&
+      (force.ok || force.reason?.code === 'not-stopping' || force.reason?.code === 'busy');
+    return waitingForStop || manualActive;
+  });
+
+  private readonly forceEnabled = computed(() => {
+    const force = this.runCommands.controls().force_stop;
+    if (!force) return false;
+    if (force.ok) return true;
+    return this.hasActiveManualParticipant() && force.reason?.code === 'not-stopping';
+  });
+
+  protected readonly forceArmed = settledAfter(this.forceEnabled, this.guardMs);
+
   protected readonly startBlocked = computed<string | null>(() => {
     const control = this.runCommands.controls().start;
     if (control.reason) return reasonText('start', control.reason);
@@ -824,6 +1244,20 @@ export class ControlBar {
     }
     return null;
   });
+
+  protected readonly canDisconnectMonitorAndStart = computed(() => {
+    if (this.isRunActiveOrStarting()) return false;
+    if (!isCanMonitorStartBlock(this.runCommands.controls().start.reason)) return false;
+    const target = this.launchTarget();
+    return !target.pageBlocked && target.file !== null;
+  });
+
+  protected readonly disconnectingAndStarting = computed(
+    () => this.runCommands.disconnectingAndStarting?.() ?? false,
+  );
+  protected readonly disconnectStartError = computed(
+    () => this.runCommands.disconnectStartError?.() ?? null,
+  );
 
   protected readonly stopBlocked = computed<string | null>(() => {
     const reason = this.runCommands.controls().stop.reason;
@@ -863,6 +1297,50 @@ export class ControlBar {
   protected readonly canStep = computed(
     () => this.time.controls().step.ok && this.stepMs() !== null,
   );
+
+  /** Explicit 1-line persistent `1x` real-time lock badge when `time_lock` / `outside-real-time` is active. */
+  protected readonly realTimeLock = computed<{ label: string; title: string } | null>(() => {
+    const session = this.server.session();
+    const active = isRunActive(session) && !session!.result;
+    const lockFromCheck = active ? extractTimeLock(session?.check) : this.launchTarget().timeLock;
+
+    const controls = this.time.controls();
+    const lockReasons = active
+      ? [
+          controls.speed?.reason,
+          controls.speed?.caution,
+          controls.pause?.reason,
+          controls.pause?.caution,
+          controls.step?.reason,
+          controls.step?.caution,
+          controls.run_until?.reason,
+          controls.run_until?.caution,
+        ].filter((r) => r?.code === 'outside-real-time')
+      : [];
+
+    const locked = lockFromCheck?.locked === true || lockReasons.length > 0;
+    if (!locked) return null;
+
+    const because = lockFromCheck?.because ?? [];
+    const label =
+      because.length > 0
+        ? $localize`:@@headerRealTimeLockBecause:1x 実時間固定 (${because.join(', ')}:because:)`
+        : $localize`:@@headerRealTimeLock:1x 実時間固定`;
+    const title =
+      lockReasons[0]?.message ??
+      $localize`:@@headerRealTimeLockTitle:外部接続または bridge により実時間 (1x) に固定されています`;
+    return { label, title };
+  });
+
+  protected readonly stagedParameterCount = computed(
+    () => this.runCommands.stagedParameters?.().size ?? 0,
+  );
+
+  protected readonly stagedParametersTooltip = computed(() => {
+    const map = this.runCommands.stagedParameters?.();
+    if (!map || map.size === 0) return '';
+    return [...map.entries()].map(([k, v]) => `${k}=${String(v)}`).join(', ');
+  });
 
   protected readonly showHandoverSpeedWarn = computed(() => {
     const session = this.server.session();
@@ -920,6 +1398,45 @@ export class ControlBar {
     return tone === 'active' || tone === 'good' || tone === 'warn' || tone === 'bad' ? '●' : '○';
   });
 
+  private readonly rawCrashAlert = computed(() => {
+    if (this.runCommands.starting()) return null;
+    return extractCrashAlert(this.server.session(), this.runCommands.status());
+  });
+  private readonly dismissedCrashKey = signal<string | null>(null);
+  protected readonly crashAlert = computed(() => {
+    const alert = this.rawCrashAlert();
+    if (!alert || alert.key === this.dismissedCrashKey()) return null;
+    return alert;
+  });
+  protected readonly crashTailOpen = linkedSignal({
+    source: () => this.rawCrashAlert()?.key ?? null,
+    computation: () => false,
+  });
+
+  constructor() {
+    effect(() => {
+      if (!this.canForce()) this.forceDialog?.close(false);
+    });
+    afterRenderEffect(() => {
+      if (this.canForce() || !this.forceHadFocus) return;
+      this.forceHadFocus = false;
+      const active = this.document.activeElement;
+      if (!active || active === this.document.body) this.focusOutcome();
+    });
+    this.destroyRef.onDestroy(() => {
+      this.forceDialog?.close(false);
+    });
+  }
+
+  private currentRunTarget(): RunTarget | null {
+    return this.server.currentTarget?.() ?? this.time.target();
+  }
+
+  private focusOutcome(): void {
+    const outcome = this.document.getElementById('run-outcome');
+    if (outcome instanceof HTMLElement) outcome.focus();
+  }
+
   private timeWhy(op: 'pause' | 'resume'): { text: string; english: boolean } | null {
     if (this.time.waiting?.()) return { text: WAITING_TEXT, english: false };
     const failure = failureLine(
@@ -938,8 +1455,58 @@ export class ControlBar {
     this.runCommands.start(intent, file);
   }
 
+  protected pressDisconnectMonitorAndStart(): void {
+    if (!this.canDisconnectMonitorAndStart() || this.disconnectingAndStarting()) return;
+    const { file, intent } = this.launchTarget();
+    if (file === null) return;
+    this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
+    void this.runCommands.disconnectMonitorAndStart?.(intent, file);
+  }
+
   protected pressStop(): void {
     if (this.stopBlocked() === null && this.stopArmed()) this.runCommands.stop();
+  }
+
+  protected forceFocus(focused: boolean, event?: FocusEvent): void {
+    if (focused) this.forceHadFocus = true;
+    else if (event?.relatedTarget) this.forceHadFocus = false;
+  }
+
+  protected askForceStop(): void {
+    if (!this.forceEnabled() || !this.forceArmed() || this.forceDialog) return;
+    const target = this.currentRunTarget();
+    if (!target) return;
+    this.forceDialog = this.dialog.open<ForceStopDialog, void, boolean>(ForceStopDialog);
+    this.forceDialog.afterClosed().subscribe((confirmed) => {
+      this.forceDialog = null;
+      const current = this.currentRunTarget();
+      if (
+        confirmed &&
+        this.forceEnabled() &&
+        current?.run_id === target.run_id &&
+        current.instance === target.instance
+      ) {
+        this.runCommands.forceStop?.(target);
+      }
+      if (!this.canForce()) this.focusOutcome();
+    });
+  }
+
+  protected clearStagedParameters(): void {
+    if (this.isRunActiveOrStarting()) return;
+    this.runCommands.clearStagedParameters?.();
+  }
+
+  protected toggleCrashTail(): void {
+    this.crashTailOpen.update((open) => !open);
+  }
+
+  protected dismissCrashAlert(key: string): void {
+    this.dismissedCrashKey.set(key);
+  }
+
+  protected openCrashLogs(fragment: 'run-stderr' | 'run-log'): void {
+    void this.router?.navigate(['/'], { fragment });
   }
 
   protected isSpeedSelected(value: number | 'max'): boolean {

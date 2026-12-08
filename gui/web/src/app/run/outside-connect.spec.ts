@@ -143,6 +143,33 @@ describe('OutsideChoice', () => {
     expect(fixture.componentInstance.connect()).toEqual({});
   });
 
+  it('surfaces unusable target remediation commands in wrappable code blocks', async () => {
+    fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
+    await fixture.whenStable();
+    const cmdText = 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge';
+    fake.front.connections.mockResolvedValue([
+      {
+        value: 'eth0',
+        label: 'eth0',
+        detail: 'up',
+        usable: false,
+        reason: `needs CAP_NET_RAW: run '${cmdText}' once`,
+        backend: 'packet',
+      },
+    ]);
+    const select = part('ETH_EXT')!.querySelector('select')!;
+    select.dispatchEvent(new Event('pointerdown'));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element().querySelector('[data-testid="outside-remediation-cmd"]')).not.toBeNull();
+    });
+    const cmd = element().querySelector<HTMLElement>('[data-testid="outside-remediation-cmd"]')!;
+    expect(cmd.textContent).toBe(cmdText);
+    const style = getComputedStyle(cmd);
+    expect(style.whiteSpace).toBe('pre-wrap');
+    expect(style.overflowWrap).toBe('anywhere');
+  });
+
   it('keeps the parts and the choice while the same networks are checked again', async () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();

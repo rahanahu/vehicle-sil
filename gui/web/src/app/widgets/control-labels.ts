@@ -41,10 +41,21 @@ export function controlLine(
 export const isTimeOperation = (op: OperationName): boolean =>
   op !== 'start' && op !== 'stop' && op !== 'force_stop' && op !== 'save';
 
+/** Returns true when `controls.start.reason` blocks Start because an external CAN monitor is active. */
+export function isCanMonitorStartBlock(
+  reason: { code: string; message: string } | null | undefined,
+): boolean {
+  if (!reason) return false;
+  if (reason.code === 'can-monitor-active') return true;
+  return reason.code === 'already-running' && /external CAN monitor/i.test(reason.message);
+}
+
 /** 理由の code の、画面の言葉（表になければ null）。 */
 function screenText(op: OperationName, reason: { code: string; message: string }): string | null {
   const time = isTimeOperation(op);
   switch (reason.code) {
+    case 'can-monitor-active':
+      return $localize`外部 CAN モニターが接続中のため開始できません（CAN 画面で切断してください）。`;
     case 'already-running':
       if (/external CAN monitor/i.test(reason.message)) {
         return $localize`外部 CAN モニターが接続中のため開始できません（CAN 画面で切断してください）。`;
@@ -59,10 +70,15 @@ function screenText(op: OperationName, reason: { code: string; message: string }
     case 'busy':
       if (op === 'start') return $localize`開始の応答を待っています。`;
       if (time) return WAITING_TEXT;
-      return $localize`止めるよう頼みました。`;
+      return op === 'force_stop'
+        ? $localize`:@@controlBusyForceStop:強制停止を頼みました。`
+        : $localize`止めるよう頼みました。`;
     case 'already-stopping':
-    case 'already-forced':
       return $localize`止めるよう頼みました。`;
+    case 'already-forced':
+      return $localize`:@@controlAlreadyForced:強制停止を頼みました。`;
+    case 'not-stopping':
+      return $localize`:@@controlNotStopping:先に「停止」を押してください（終わらない場合は「強制停止」を使用できます）。`;
     case 'not-running':
       return time
         ? $localize`時刻の操作は、実行が動いている間だけできます。`

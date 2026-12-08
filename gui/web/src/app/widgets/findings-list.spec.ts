@@ -60,4 +60,51 @@ describe('FindingsList', () => {
       'connection-not-closed: what is wrong and how to fix it',
     );
   });
+
+  it('renders connect-failed remediation commands in wrappable code blocks and rewrites CLI wording', async () => {
+    fixture.componentInstance.findings.set([
+      {
+        severity: 'error',
+        code: 'connect-failed',
+        file: 'simulation.yaml',
+        line: 12,
+        participant: 'bridge.ETH_EXT',
+        network: 'ETH_EXT',
+        message:
+          "cannot open a packet socket on 'eth0': EPERM. A network interface needs CAP_NET_RAW: run 'sudo setcap cap_net_raw+ep /very/long/path/to/vehicle_sil_ethernet_bridge' once, or run as root.",
+        detail: null,
+      },
+      {
+        severity: 'error',
+        code: 'participant-failed',
+        file: null,
+        line: null,
+        participant: 'Engine',
+        network: null,
+        message: "participant 'Engine' failed: the lines [Engine] above show what it wrote",
+        detail: null,
+      },
+    ]);
+    await fixture.whenStable();
+
+    const cmd = (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>(
+      '[data-testid="finding-remediation"]',
+    );
+    expect(cmd).not.toBeNull();
+    expect(cmd!.textContent).toBe(
+      'sudo setcap cap_net_raw+ep /very/long/path/to/vehicle_sil_ethernet_bridge',
+    );
+    const style = getComputedStyle(cmd!);
+    expect(style.whiteSpace).toBe('pre-wrap');
+    expect(style.overflowWrap).toBe('anywhere');
+    expect(style.textOverflow).not.toBe('ellipsis');
+
+    const messages = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll(
+        '[data-testid="finding"] .message',
+      ),
+    ].map((el) => el.textContent);
+    expect(messages[1]).toContain('「ログ」タブの [Engine] の出力を確認してください');
+    expect(messages[1]).not.toContain('the lines [Engine] above');
+  });
 });

@@ -11,6 +11,7 @@ import { BATCH_MS, VariableInfo } from '@vehicle-sil/gui-client';
 import { FakeWebSockets, httpExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
+import { RunCommands } from '../core/session/run-commands';
 import { provideVisibleNow } from '../testing/visible-now';
 import { Visibility } from '../widgets/visibility';
 import { VariablesPage } from './variables-page';
@@ -574,6 +575,137 @@ describe('VariablesPage', () => {
     expect(text('dashboard-modules')).toBe(
       '読み込んだパネルのモジュール: panels/a.js, panels/b.js',
     );
+  });
+
+  it('allows staging role: parameter values before a run from check metadata and in ended state, with count pill and clear action', async () => {
+    http.expectOne('api/app').flush(app);
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: null,
+      allowed: {
+        start: ok,
+        stop: refusal('not-running', 'not running'),
+        force: refusal('not-running', 'not running'),
+        save: { ...ok, caution: null },
+      },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: 0 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+
+    // Publish pre-run check metadata with a role: parameter variable and a role: input variable
+    const runCommands = TestBed.inject(RunCommands);
+    runCommands.setLaunchDraft({
+      file: 'simulation.yaml',
+      intent: {},
+      pageBlocked: false,
+      check: {
+        result: 'passed',
+        file: 'simulation.yaml',
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        findings: [],
+        networks: [],
+        variants: [],
+        variant: null,
+        scenario: null,
+        participants: [
+          {
+            name: 'Engine',
+            line: 1,
+            required: true,
+            enabled: true,
+            manual: false,
+            step_ms: 10,
+            status: 'described',
+            control: null,
+            variables: [
+              {
+                name: 'engine.gain',
+                type: 'real',
+                causality: 'parameter',
+                unit: '',
+                min: 0,
+                max: 10,
+                step: 0.5,
+                description: 'Loop gain',
+                items: null,
+                builtin: false,
+              },
+              {
+                name: 'engine.enabled',
+                type: 'bool',
+                causality: 'input',
+                unit: '',
+                min: null,
+                max: null,
+                step: null,
+                description: '',
+                items: null,
+                builtin: false,
+              },
+            ],
+          },
+        ],
+      } as never,
+    });
+    await advance(0);
+    TestBed.tick();
+    for (const req of http.match((r) => r.url.startsWith('api/dashboard'))) {
+      req.flush({
+        file: 'simulation.yaml',
+        path: 'simulation.dashboard.yaml',
+        found: false,
+        errors: [],
+        dashboard: null,
+      });
+    }
+    await advance(0);
+    TestBed.tick();
+    for (const block of await fixture.getDeferBlocks()) {
+      await block.render(DeferBlockState.Complete);
+    }
+    TestBed.tick();
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="variables-stage-hint"]')).not.toBeNull();
+
+    // Non-parameter input stays disabled before start
+    const inputFrame = el.querySelector<HTMLElement>('[data-variable="Engine/engine.enabled"]')!;
+    expect(inputFrame.querySelector('button[role="switch"]')?.getAttribute('aria-disabled')).toBe(
+      'true',
+    );
+
+    // Parameter variable is editable via slider numeric input to stage a Step-0 value
+    const paramFrame = el.querySelector<HTMLElement>('[data-variable="Engine/engine.gain"]')!;
+    const numInput = paramFrame.querySelector<HTMLInputElement>(
+      '[data-testid="slider-number-input"]',
+    )!;
+    expect(numInput.disabled).toBe(false);
+    numInput.value = '4.5';
+    numInput.dispatchEvent(new Event('input'));
+    numInput.form!.requestSubmit();
+    TestBed.tick();
+
+    expect(runCommands.stagedParameters().get('Engine.engine.gain')).toBe(4.5);
+    expect(paramFrame.querySelector('[data-testid="widget-staged"]')).not.toBeNull();
+    expect(text('variables-staged-count')).toContain('Step-0 予約済み: 1 件');
+    expect(text('staged-param-chip')).toContain('Engine.engine.gain=4.5');
+
+    // Clear all removes the staged parameter from Front and updates the UI
+    el.querySelector<HTMLButtonElement>('[data-testid="variables-staged-clear"]')!.click();
+    TestBed.tick();
+    expect(runCommands.stagedParameterCount()).toBe(0);
+    expect(el.querySelector('[data-testid="variables-staged-count"]')).toBeNull();
+    expect(paramFrame.querySelector('[data-testid="widget-staged"]')).toBeNull();
   });
 });
 

@@ -4,7 +4,9 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { Router, provideRouter } from '@angular/router';
+import { MatDialog } from '@angular/material/dialog';
 import { MatSidenavContent } from '@angular/material/sidenav';
+import { Subject } from 'rxjs';
 import {
   BATCH_MS,
   ConnectionState,
@@ -1104,5 +1106,322 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
     });
     expect(runCommands.draftSpeed()).toBeUndefined();
     thirdRun.flush(httpEx.get('run')?.response as object);
+  });
+});
+
+describe('ControlBar operational resilience, force stop, real-time lock, monitor disconnect, and staging', () => {
+  it('renders global crash alert strip with inline stderr tail toggle, dismisses, and reappears on new session', async () => {
+    const session = signal<SessionView | null>(null);
+    const status = signal<FrontStatus>({
+      link: 'online',
+      run: 'ended',
+      run_id: 'r1',
+      file: 'sim.yaml',
+      result: { end: 'failed', scenario: null, ok: false, message: 'failed' },
+      problem: null,
+    });
+    const ok = { ok: true, reason: null, caution: null };
+    const no = { ok: false, reason: null, caution: null };
+
+    await TestBed.configureTestingModule({
+      imports: [ControlBar],
+      providers: [
+        { provide: ACTION_GUARD, useValue: 0 },
+        { provide: ServerConnection, useValue: { connectionState: signal('open'), session } },
+        {
+          provide: SimulationTime,
+          useValue: {
+            target: signal(null),
+            stepText: signal('100'),
+            simMs: signal(null),
+            speed: signal(null),
+            actualSpeed: signal(null),
+            paused: signal(null),
+            paced: signal(false),
+            behind: signal(false),
+            lateness: signal(null),
+            controls: () => ({
+              start: ok,
+              stop: no,
+              force_stop: no,
+              pause: no,
+              resume: no,
+              step: { ...no, min_ms: 1, max_ms: 60000 },
+              run_until: no,
+              speed: { ...no, min: 0.1, max: 10, fastest: true },
+            }),
+          },
+        },
+        {
+          provide: RunCommands,
+          useValue: {
+            status,
+            starting: signal(false),
+            controls: () => ({ start: ok, stop: no, force_stop: no }),
+            launchDraft: signal(null),
+            stagedParameters: signal(new Map()),
+            start: vi.fn(),
+            stop: vi.fn(),
+            forceStop: vi.fn(),
+          },
+        },
+      ],
+    }).compileComponents();
+
+    session.set({
+      id: 'r1',
+      file: 'sim.yaml',
+      participants: [
+        {
+          name: 'Engine',
+          state: 'failed',
+          exitCode: 139,
+          signal: null,
+          failure: 'process_ended',
+          message:
+            "participant 'Engine' exited with code 139: the lines [Engine] above show what it wrote",
+          stopRequested: false,
+          manual: false,
+        },
+      ],
+      findings: [],
+      problems: [{ code: 'launcher-stderr', message: 'the launcher wrote: fatal panic line' }],
+      logs: [{ seq: 1, key: '1', source: 'Engine', line: 'segfault at 0x0' }],
+      result: null,
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: 1,
+        signal: null,
+        silentSeconds: null,
+      },
+    } as unknown as SessionView);
+
+    const fixture = TestBed.createComponent(ControlBar);
+    const el = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const strip = () => el.querySelector('[data-testid="global-crash-alert"]');
+    expect(strip()).not.toBeNull();
+    expect(el.querySelector('[data-testid="crash-alert-summary"]')?.textContent).toContain(
+      "participant 'Engine'",
+    );
+    expect(el.querySelector('[data-testid="crash-alert-detail"]')?.textContent).not.toContain(
+      'the lines [Engine] above',
+    );
+    expect(el.querySelector('[data-testid="crash-alert-tail"]')).toBeNull();
+
+    // 1-click inline stderr/log tail disclosure
+    (el.querySelector('[data-testid="crash-alert-toggle"]') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    const tail = el.querySelector('[data-testid="crash-alert-tail"]');
+    expect(tail?.textContent).toContain('fatal panic line');
+    expect(tail?.textContent).toContain('[Engine] segfault at 0x0');
+
+    // Dismiss hides for this session key, then reappears on a new crashed session
+    (el.querySelector('[data-testid="crash-alert-dismiss"]') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    expect(strip()).toBeNull();
+
+    session.set({
+      ...(session() as unknown as Record<string, unknown>),
+      id: 'r2',
+    } as unknown as SessionView);
+    await fixture.whenStable();
+    expect(strip()).not.toBeNull();
+  });
+
+  it('exposes direct Force stop for active manual participants, 1x real-time lock badge, disconnect & start, and staged parameter pill', async () => {
+    const runTarget = { run_id: 'r9', instance: 'inst-9' };
+    const session = signal<SessionView | null>(null);
+    const status = signal<FrontStatus>({
+      link: 'online',
+      run: 'none',
+      run_id: null,
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
+    const startCtrl = signal<{
+      ok: boolean;
+      reason: { code: string; message: string } | null;
+      caution: null;
+    }>({
+      ok: false,
+      reason: {
+        code: 'already-running',
+        message: 'an external CAN monitor is active: disconnect it before starting a simulation',
+      },
+      caution: null,
+    });
+    const forceCtrl = signal<{
+      ok: boolean;
+      reason: { code: string; message: string } | null;
+      caution: null;
+    }>({ ok: false, reason: { code: 'not-running', message: 'not running' }, caution: null });
+    const speedCtrl = signal({
+      ok: false,
+      reason: { code: 'not-running', message: 'not running' } as {
+        code: string;
+        message: string;
+      } | null,
+      caution: null,
+      min: 0.1,
+      max: 10,
+      fastest: true,
+    });
+    const staged = signal<ReadonlyMap<string, number | boolean | string>>(
+      new Map([['Engine.engine.mode', 1]]),
+    );
+    const disconnectCalls: { intent: Record<string, unknown>; file: string }[] = [];
+    const forceStopCalls: (RunTarget | undefined)[] = [];
+    const clearStagedCalls: number[] = [];
+    const no = { ok: false, reason: null, caution: null };
+
+    await TestBed.configureTestingModule({
+      imports: [ControlBar],
+      providers: [
+        { provide: ACTION_GUARD, useValue: 0 },
+        {
+          provide: ServerConnection,
+          useValue: {
+            connectionState: signal('open'),
+            session,
+            currentTarget: () => runTarget,
+          },
+        },
+        {
+          provide: SimulationTime,
+          useValue: {
+            target: signal(runTarget),
+            stepText: signal('100'),
+            simMs: signal(null),
+            speed: signal(1),
+            actualSpeed: signal(null),
+            paused: signal(false),
+            paced: signal(false),
+            behind: signal(false),
+            lateness: signal(null),
+            controls: () => ({
+              start: startCtrl(),
+              stop: no,
+              force_stop: forceCtrl(),
+              pause: no,
+              resume: no,
+              step: { ...no, min_ms: 1, max_ms: 60000 },
+              run_until: no,
+              speed: speedCtrl(),
+            }),
+          },
+        },
+        {
+          provide: RunCommands,
+          useValue: {
+            status,
+            starting: signal(false),
+            controls: () => ({ start: startCtrl(), stop: no, force_stop: forceCtrl() }),
+            launchDraft: signal({
+              file: 'connect.yaml',
+              intent: { connect: { ETH_EXT: 'fake0' } },
+              pageBlocked: false,
+              timeLock: { locked: true, because: ['ETH_EXT'] },
+            }),
+            stagedParameters: staged,
+            clearStagedParameters: () => {
+              clearStagedCalls.push(1);
+              staged.set(new Map());
+            },
+            disconnectingAndStarting: signal(false),
+            disconnectStartError: signal(null),
+            disconnectMonitorAndStart: (intent: Record<string, unknown>, file: string) => {
+              disconnectCalls.push({ intent, file });
+              return Promise.resolve();
+            },
+            start: vi.fn(),
+            stop: vi.fn(),
+            forceStop: (t?: RunTarget) => forceStopCalls.push(t),
+          },
+        },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ControlBar);
+    const el = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    // 1. Explicit 1x real-time lock badge visible from pre-run timeLock
+    const lockBadge = el.querySelector('[data-testid="header-realtime-lock"]');
+    expect(lockBadge?.textContent).toContain('1x 実時間固定');
+    expect(lockBadge?.textContent).toContain('ETH_EXT');
+
+    // 2. 1-click Disconnect external monitor & Start action visible and dispatches cleanly
+    const disconnectBtn = el.querySelector<HTMLButtonElement>(
+      '[data-testid="disconnect-monitor-and-start"]',
+    )!;
+    expect(disconnectBtn).not.toBeNull();
+    expect(disconnectBtn.textContent).toContain('外部モニターを切断して開始');
+    disconnectBtn.click();
+    expect(disconnectCalls).toEqual([
+      { intent: { connect: { ETH_EXT: 'fake0' } }, file: 'connect.yaml' },
+    ]);
+
+    // 3. Staged Step-0 parameter count pill & clear button
+    expect(el.querySelector('[data-testid="header-staged-count"]')?.textContent).toContain(
+      'Step-0: 1 件',
+    );
+    (el.querySelector('[data-testid="header-staged-clear"]') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    expect(clearStagedCalls).toHaveLength(1);
+    expect(el.querySelector('[data-testid="header-staged-params"]')).toBeNull();
+
+    // 4. Direct Force stop exposed when manual participant remains active
+    status.set({
+      link: 'online',
+      run: 'waiting',
+      run_id: 'r9',
+      file: 'manual.yaml',
+      result: null,
+      problem: null,
+    });
+    forceCtrl.set({
+      ok: false,
+      reason: { code: 'not-stopping', message: 'ask for stop first' },
+      caution: null,
+    });
+    session.set({
+      id: 'r9',
+      state: 'running',
+      file: 'manual.yaml',
+      participants: [{ name: 'Dashboard', state: 'manual', manual: true, failure: null }],
+      findings: [],
+      problems: [],
+      logs: [],
+      result: null,
+      stopRequests: 0,
+      launcher: {
+        running: true,
+        mode: 'cold',
+        processAlive: true,
+        exitCode: null,
+        signal: null,
+        silentSeconds: null,
+      },
+    } as unknown as SessionView);
+    await fixture.whenStable();
+
+    const forceBtn = el.querySelector<HTMLButtonElement>('[data-testid="force-stop"]');
+    expect(forceBtn).not.toBeNull();
+    expect(forceBtn!.textContent).toContain('強制停止');
+
+    const dialogAnswer = new Subject<boolean>();
+    vi.spyOn(TestBed.inject(MatDialog), 'open').mockReturnValue({
+      afterClosed: () => dialogAnswer,
+      close: vi.fn(),
+    } as never);
+    forceBtn!.click();
+    dialogAnswer.next(true);
+    dialogAnswer.complete();
+    expect(forceStopCalls).toEqual([runTarget]);
   });
 });

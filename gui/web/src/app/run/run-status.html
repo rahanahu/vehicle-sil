@@ -33,23 +33,6 @@
 </div>
 
 <div class="meta">
-  @if (canForce()) {
-    <button
-      matButton="outlined"
-      type="button"
-      class="force"
-      data-testid="force-stop"
-      [attr.data-armed]="forceArmed()"
-      [disabled]="!forceArmed()"
-      disabledInteractive
-      (focus)="forceFocus(true)"
-      (blur)="forceFocus(false, $event)"
-      (click)="askForceStop()"
-      i18n
-    >
-      待たずに止める…
-    </button>
-  }
   @if (hasDetails()) {
     <button matButton type="button" class="details" (click)="showDetails.emit()" i18n>
       詳しく
