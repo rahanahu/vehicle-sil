@@ -8,8 +8,25 @@ ECU に LIN の Master か Slave を持たせる方法と、LIN の例を別々�
 
 | したいこと | 使うもの | 節 |
 |---|---|---|
+| ヘッダー・CMake ターゲット・名前空間を調べる | `vehicle_sil::simulation`、`vehicle_sil::lin` | [ヘッダーと CMake ターゲット](#ヘッダーと-cmake-ターゲット) |
 | ECU のクラスに Master か Slave を持たせる | `Ecu::lin_master()`、`Ecu::lin_slave()` | [ECU のクラスで使う](#ecu-のクラスで使う) |
 | `Peer` を使わずに、SIL Kit の上で自分で組み立てる | `SilKitLinPort`、`LinMaster`、`LinSlave` | [`Peer` を使わずに組み立てる](#peer-を使わずに組み立てる) |
+
+## ヘッダーと CMake ターゲット
+
+`vehicle_sil::Ecu` を使う ECU は `vehicle_sil::simulation` をリンクします（CMake では `vehicle_sil_add_ecu()` を使えます）。これにより `vehicle_sil::ecu`、`vehicle_sil::lin`、`vehicle_sil::lin_silkit` が推移的にリンクされます。
+
+| ヘッダー（`#include`） | CMake ターゲット | 名前空間 | 主なシンボル |
+|---|---|---|---|
+| `vehicle_sil/ecu/ecu.hpp` | `vehicle_sil::simulation`（または `vehicle_sil::ecu`） | `vehicle_sil` | `Ecu`（`lin_master()`、`lin_slave()`） |
+| `vehicle_sil/simulation/simulation.hpp`、`ecu_main.hpp` | `vehicle_sil::simulation` | `vehicle_sil` | `Simulation`、`ecu_main()`、`EcuMainOptions` |
+| `vehicle_sil/lin/lin_types.hpp` | `vehicle_sil::simulation`（または `vehicle_sil::lin`） | `vehicle_sil::lin` | `LinId`、`LinChecksumModel`、`LinFrame`、`LinRole`、`LinResultStatus`、`LinPublisher`、`LinNodeState`、`LinReceivedFrame` |
+| `vehicle_sil/lin/lin_schedule.hpp` | `vehicle_sil::simulation`（または `vehicle_sil::lin`） | `vehicle_sil::lin` | `LinScheduleEntry`、`LinScheduleTable`、`validate_schedule()` |
+| `vehicle_sil/lin/lin_master.hpp` | `vehicle_sil::simulation`（または `vehicle_sil::lin`） | `vehicle_sil::lin` | `LinMaster`、`LinMasterOptions`、`LinScheduleResult`、`LinMasterStatistics` |
+| `vehicle_sil/lin/lin_slave.hpp` | `vehicle_sil::simulation`（または `vehicle_sil::lin`） | `vehicle_sil::lin` | `LinSlave`、`LinSlaveOptions`、`LinSlaveStatistics` |
+| `vehicle_sil/lin/lin_port.hpp` | `vehicle_sil::simulation`（または `vehicle_sil::lin`） | `vehicle_sil::lin` | `LinPort`、`LinPortListener` |
+| `vehicle_sil/lin/virtual_lin_bus.hpp` | `vehicle_sil::simulation`（または `vehicle_sil::lin`） | `vehicle_sil::lin` | `VirtualLinBus`、`LinBusEvent` |
+| `vehicle_sil/lin_silkit/silkit_lin_port.hpp` | `vehicle_sil::lin_silkit`（`vehicle_sil::simulation` もリンク） | `vehicle_sil::lin` | `SilKitLinPort` |
 
 ## ECU のクラスで使う
 

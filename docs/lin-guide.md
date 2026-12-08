@@ -8,8 +8,25 @@ This page shows how to give an ECU a LIN master or slave, and how to run the LIN
 
 | Goal | Use | Section |
 |---|---|---|
+| Find headers, CMake targets, and namespaces | `vehicle_sil::simulation`, `vehicle_sil::lin` | [Headers and CMake targets](#headers-and-cmake-targets) |
 | Give an ECU class a master or a slave | `Ecu::lin_master()`, `Ecu::lin_slave()` | [Use LIN in an ECU class](#use-lin-in-an-ecu-class) |
 | Build the nodes yourself on SIL Kit, without `Peer` | `SilKitLinPort`, `LinMaster`, `LinSlave` | [Build without `Peer`](#build-without-peer) |
+
+## Headers and CMake targets
+
+An ECU built against `vehicle_sil::Ecu` links `vehicle_sil::simulation` (or uses `vehicle_sil_add_ecu()` in CMake), which transitively brings `vehicle_sil::ecu`, `vehicle_sil::lin`, and `vehicle_sil::lin_silkit`.
+
+| Header (`#include`) | CMake target | Namespace | Main symbols |
+|---|---|---|---|
+| `vehicle_sil/ecu/ecu.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::ecu`) | `vehicle_sil` | `Ecu` (`lin_master()`, `lin_slave()`) |
+| `vehicle_sil/simulation/simulation.hpp`, `ecu_main.hpp` | `vehicle_sil::simulation` | `vehicle_sil` | `Simulation`, `ecu_main()`, `EcuMainOptions` |
+| `vehicle_sil/lin/lin_types.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::lin`) | `vehicle_sil::lin` | `LinId`, `LinChecksumModel`, `LinFrame`, `LinRole`, `LinResultStatus`, `LinPublisher`, `LinNodeState`, `LinReceivedFrame` |
+| `vehicle_sil/lin/lin_schedule.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::lin`) | `vehicle_sil::lin` | `LinScheduleEntry`, `LinScheduleTable`, `validate_schedule()` |
+| `vehicle_sil/lin/lin_master.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::lin`) | `vehicle_sil::lin` | `LinMaster`, `LinMasterOptions`, `LinScheduleResult`, `LinMasterStatistics` |
+| `vehicle_sil/lin/lin_slave.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::lin`) | `vehicle_sil::lin` | `LinSlave`, `LinSlaveOptions`, `LinSlaveStatistics` |
+| `vehicle_sil/lin/lin_port.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::lin`) | `vehicle_sil::lin` | `LinPort`, `LinPortListener` |
+| `vehicle_sil/lin/virtual_lin_bus.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::lin`) | `vehicle_sil::lin` | `VirtualLinBus`, `LinBusEvent` |
+| `vehicle_sil/lin_silkit/silkit_lin_port.hpp` | `vehicle_sil::lin_silkit` (also linked by `vehicle_sil::simulation`) | `vehicle_sil::lin` | `SilKitLinPort` |
 
 ## Use LIN in an ECU class
 

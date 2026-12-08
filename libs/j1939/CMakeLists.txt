@@ -41,6 +41,19 @@ add_subdirectory(parts/monitor)
 add_subdirectory(parts/periodic_sender)
 add_subdirectory(parts/requester)
 
+# vehicle_sil::j1939_parts - convenience aggregate of the five standard J1939 protocol parts.
+add_library(vehicle_sil_j1939_parts INTERFACE)
+add_library(vehicle_sil::j1939_parts ALIAS vehicle_sil_j1939_parts)
+set_target_properties(vehicle_sil_j1939_parts PROPERTIES EXPORT_NAME j1939_parts)
+target_link_libraries(vehicle_sil_j1939_parts INTERFACE
+  vehicle_sil::j1939_periodic_sender
+  vehicle_sil::j1939_diagnostics
+  vehicle_sil::j1939_monitor
+  vehicle_sil::j1939_requester
+  vehicle_sil::j1939_address_commander
+)
+target_compile_features(vehicle_sil_j1939_parts INTERFACE cxx_std_20)
+
 # Typed messages (header only, on the engine's value types; codec_node.hpp adapts them to Node
 # and PeriodicSender).
 add_subdirectory(codec)

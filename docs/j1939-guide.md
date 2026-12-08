@@ -6,6 +6,7 @@ This page shows, in C++, how to use the J1939 stack of vehicle-sil to create ECU
 
 | Goal | Use | Section |
 |---|---|---|
+| Find headers, CMake targets, and namespaces | `vehicle_sil::simulation`, `vehicle_sil::j1939_parts` | [Headers and CMake targets](#headers-and-cmake-targets) |
 | Create a node | `Ecu::j1939()`, `Network::add_node()` | [Create a node](#create-a-node) |
 | Relay between 2 networks | `Ecu::j1939()` with another network name | [ECUs with several networks](#ecus-with-several-networks) |
 | Send and receive frames that are not J1939 | `Ecu::can()` | [Protocols other than J1939 (raw CAN)](#protocols-other-than-j1939-raw-can) |
@@ -40,6 +41,35 @@ using namespace std::chrono_literals;
 namespace j1939 = vehicle_sil::j1939;
 namespace codec = vehicle_sil::j1939::codec;
 ```
+
+## Headers and CMake targets
+
+An ECU built against `vehicle_sil::Ecu` links `vehicle_sil::simulation` (or uses `vehicle_sil_add_ecu()` in CMake), which transitively links `vehicle_sil::ecu`, `vehicle_sil::can`, `vehicle_sil::j1939`, `vehicle_sil::peer`, and `vehicle_sil::local`. Link `vehicle_sil::j1939_parts` (or `J1939_PARTS` in `vehicle_sil_add_ecu()`) to get all five standard protocol parts at once, or link individual part targets below.
+
+| Header (`#include`) | CMake target | Namespace | Main symbols |
+|---|---|---|---|
+| `vehicle_sil/ecu/ecu.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::ecu`) | `vehicle_sil` | `Ecu` (`j1939()`, `can()`, `input()`, `output()`) |
+| `vehicle_sil/simulation/simulation.hpp` | `vehicle_sil::simulation` | `vehicle_sil` | `Simulation`, `SilKitOptions`, `SimulationError` |
+| `vehicle_sil/simulation/ecu_main.hpp` | `vehicle_sil::simulation` | `vehicle_sil` | `ecu_main()`, `EcuMainOptions` |
+| `vehicle_sil/core/sim_time.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::sim_base`) | `vehicle_sil` | `SimTime`, `SimDuration`, `to_ns()` |
+| `vehicle_sil/can/frame.hpp`, `raw_channel.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::can`) | `vehicle_sil::can` | `Frame` (`Frame::standard`, `Frame::extended`), `RawChannel`, `TimedFrame` |
+| `vehicle_sil/j1939/network.hpp`, `types.hpp`, `name.hpp`, `toolbox.hpp`, `listener.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::j1939`) | `vehicle_sil::j1939` | `Network`, `Node`, `Pgn`, `Name`, `Message`, `Subscription`, `Timer`, `Listener` |
+| `vehicle_sil/j1939/periodic_sender.hpp` | `vehicle_sil::j1939_periodic_sender` (or `vehicle_sil::j1939_parts`) | `vehicle_sil::j1939` | `PeriodicSender`, `PeriodicSenderOptions` |
+| `vehicle_sil/j1939/diagnostics.hpp` | `vehicle_sil::j1939_diagnostics` (or `vehicle_sil::j1939_parts`) | `vehicle_sil::j1939` | `Diagnostics`, `Dtc`, `Lamp`, `parse_dtc_list()`, `DtcListView` |
+| `vehicle_sil/j1939/identification.hpp` | `vehicle_sil::j1939_diagnostics` (or `vehicle_sil::j1939_parts`) | `vehicle_sil::j1939` | `Identification`, `EcuIdentification`, `ProductIdentification` |
+| `vehicle_sil/j1939/monitor.hpp` | `vehicle_sil::j1939_monitor` (or `vehicle_sil::j1939_parts`) | `vehicle_sil::j1939` | `Monitor`, `MonitorOptions`, `MonitorState` |
+| `vehicle_sil/j1939/requester.hpp` | `vehicle_sil::j1939_requester` (or `vehicle_sil::j1939_parts`) | `vehicle_sil::j1939` | `Requester`, `RequesterOptions`, `RequestResult`, `RequestOutcome` |
+| `vehicle_sil/j1939/address_commander.hpp` | `vehicle_sil::j1939_address_commander` (or `vehicle_sil::j1939_parts`) | `vehicle_sil::j1939` | `AddressCommander`, `CommandResult`, `CommandOutcome` |
+| `vehicle_sil/j1939/broadcast_suppression.hpp` | `vehicle_sil::j1939_broadcast_suppression` (also linked by `j1939_periodic_sender` and `j1939_diagnostics`) | `vehicle_sil::j1939` | `BroadcastSuppression`, `Dm13Network` |
+| `vehicle_sil/j1939/exchange.hpp` | `vehicle_sil::j1939_exchange` | `vehicle_sil::j1939` | `Exchange`, `ExchangeOptions`, `ExchangeResult`, `ReplyMatch` |
+| `vehicle_sil/j1939/codec.hpp`, `codec_node.hpp` | `vehicle_sil::j1939_codec` (linked by `vehicle_sil_add_j1939_codec()` / `vehicle_sil_generate_j1939_codec()`) | `vehicle_sil::j1939::codec` | `Signal`, `EnumSignal`, `attach_sender()`, `on_message()`, `send()`, `decode()` |
+| `vehicle_sil/spy/spy.hpp`, `watch.hpp` | `vehicle_sil::spy` | `vehicle_sil::spy` | `Spy`, `Scope`, `Watch` |
+| `vehicle_sil/local/local_bench.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::local`) | `vehicle_sil` | `LocalBench` |
+| `vehicle_sil/peer/peer.hpp` | `vehicle_sil::simulation` (or `vehicle_sil::peer`) | `vehicle_sil` | `Peer`, `PeerOptions`, `J1939ChannelOptions` |
+| `vehicle_sil/testkit/recorders.hpp`, `faults.hpp` | `vehicle_sil::testkit` | `vehicle_sil::testkit` | `J1939Events`, `FrameLog`, `faults` |
+
+- `vehicle_sil/j1939/identification.hpp` (`j1939::Identification`) lives in `vehicle_sil::j1939_diagnostics` (there is no separate `j1939_identification` target).
+- `vehicle_sil::j1939_parts` is an aggregate `INTERFACE` target linking `j1939_periodic_sender`, `j1939_diagnostics`, `j1939_monitor`, `j1939_requester`, and `j1939_address_commander`.
 
 ## What you write and what the stack handles
 

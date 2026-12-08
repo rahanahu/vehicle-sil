@@ -64,3 +64,13 @@ function(vehicle_sil_add_j1939_codec target)
   target_link_libraries(${target} INTERFACE vehicle_sil::j1939_codec)
   add_dependencies(${target} ${target}_generate)
 endfunction()
+
+# vehicle_sil_generate_j1939_codec(<target> <definition.yaml>...)
+#
+# Alias of vehicle_sil_add_j1939_codec().
+function(vehicle_sil_generate_j1939_codec target)
+  if(ARGC LESS 2)
+    message(FATAL_ERROR "vehicle_sil_generate_j1939_codec(${target}): give at least one YAML definition")
+  endif()
+  vehicle_sil_add_j1939_codec("${target}" ${ARGN})
+endfunction()
