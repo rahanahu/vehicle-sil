@@ -63,7 +63,11 @@ void sort_findings(std::vector<Finding>& findings)
         }
         if (a.file != b.file)
         {
-            return a.file.empty(); // the configuration's, then the scenario's
+            if (a.file.empty() != b.file.empty())
+            {
+                return a.file.empty(); // the configuration's, then other files
+            }
+            return a.file < b.file;
         }
         return a.line < b.line;
     });

@@ -1523,3 +1523,99 @@ steps:
     CHECK(!multi.case_inspections[1].has_error);
     CHECK(std::find(multi.param_names.begin(), multi.param_names.end(), "target") != multi.param_names.end());
 }
+
+TEST_CASE(codec_error_preserves_source_file_line_and_collects_multiple_errors)
+{
+    // 1. Multi-error codec YAML: errors across multiple signals/messages are all collected with
+    // exact 1-based line numbers inside the codec YAML file.
+    const std::string multiErrYaml =
+        "vehicle_sil_codec: 1\n"            // 1
+        "messages:\n"                       // 2
+        "  - name: Engine\n"                // 3
+        "    pgn: 0xF004\n"                 // 4
+        "    length: 8\n"                   // 5
+        "    signals:\n"                    // 6
+        "      - name: BadScale\n"          // 7
+        "        start_bit: 0\n"            // 8
+        "        length: 8\n"               // 9
+        "        scale: 0\n"                // 10 -> error 1 (line 10)
+        "      - name: BadEnum\n"           // 11
+        "        start_bit: 8\n"            // 12
+        "        length: 8\n"               // 13
+        "        unit: rpm\n"               // 14
+        "        values: { off: 0, on: 1 }\n" // 15 -> error 2 (line 15)
+        "  - name: BadDaMsg\n"              // 16
+        "    pgn: 0xFF20\n"                 // 17
+        "    da: 0x21\n"                    // 18 -> error 3 (line 18, PDU2 DA with 4-digit hex 0xFF20)
+        "    length: 8\n"                   // 19
+        "    signals: []\n";                // 20
+
+    const auto parsed = load_codec_document("codecs/multi_err.yaml", multiErrYaml);
+    CHECK(!parsed.ok());
+    CHECK_EQ(parsed.diagnostics.size(), std::size_t{3});
+    CHECK_EQ(parsed.diagnostics[0].line, std::size_t{10});
+    CHECK(parsed.diagnostics[0].message.find("must not be 0") != std::string::npos);
+    CHECK_EQ(parsed.diagnostics[1].line, std::size_t{15});
+    CHECK(parsed.diagnostics[1].message.find("an enumerated signal") != std::string::npos);
+    CHECK_EQ(parsed.diagnostics[2].line, std::size_t{18});
+    CHECK(parsed.diagnostics[2].message.find("0xFF20") != std::string::npos);
+    CHECK(parsed.diagnostics[2].message.find("0x0FF20") == std::string::npos);
+
+    // 2. Network-level preload (`register_preloaded_network_codecs`) sets Finding.file/line to
+    // the actual codec file and line (not simulation.yaml), keeping network context in message.
+    config::PreloadedNetworkCodec nc;
+    nc.network = "CAN1";
+    nc.file = "codecs/multi_err.yaml";
+    nc.config_file = "simulation.yaml";
+    nc.line = 42;
+    nc.text = multiErrYaml;
+    can_codec::CodecRegistry reg;
+    std::vector<config::Finding> netFindings;
+    config::register_preloaded_network_codecs(std::span<const config::PreloadedNetworkCodec>(&nc, 1), reg, netFindings);
+    CHECK_EQ(netFindings.size(), std::size_t{3});
+    for (const auto& f : netFindings)
+    {
+        CHECK(f.code == "scenario-codec");
+        CHECK(f.file == "codecs/multi_err.yaml");
+        CHECK(f.network == "CAN1");
+        CHECK(f.message.find("network 'CAN1'") != std::string::npos);
+    }
+    CHECK_EQ(netFindings[0].line, std::size_t{10});
+    CHECK_EQ(netFindings[1].line, std::size_t{15});
+    CHECK_EQ(netFindings[2].line, std::size_t{18});
+
+    // 3. Scenario-level `codecs:` also sets Finding.file/line to the actual codec file and line
+    // (not the scenario file) and preserves referencing network context in message.
+    const std::string scenText =
+        "vehicle_sil_scenario: 2\n"
+        "codecs:\n"
+        "  - network: CAN1\n"
+        "    file: codecs/multi_err.yaml\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    within_ms: 50\n"
+        "    expect_can:\n"
+        "      network: CAN1\n"
+        "      j1939: { pgn: 0xF004 }\n"
+        "      match: first\n";
+    auto ctx = can_context({{"codecs/multi_err.yaml", multiErrYaml}});
+    const ScenarioRead scenRead = read_scenario(scenText, {}, ctx);
+    std::vector<config::Finding> codecFindings;
+    for (const auto& f : scenRead.findings)
+    {
+        if (f.code == "scenario-codec")
+        {
+            codecFindings.push_back(f);
+        }
+    }
+    CHECK_EQ(codecFindings.size(), std::size_t{3});
+    for (const auto& f : codecFindings)
+    {
+        CHECK(f.file == "codecs/multi_err.yaml");
+        CHECK(f.network == "CAN1");
+        CHECK(f.message.find("CAN1") != std::string::npos);
+    }
+    CHECK_EQ(codecFindings[0].line, std::size_t{10});
+    CHECK_EQ(codecFindings[1].line, std::size_t{15});
+    CHECK_EQ(codecFindings[2].line, std::size_t{18});
+}

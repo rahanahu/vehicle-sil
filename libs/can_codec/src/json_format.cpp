@@ -186,7 +186,7 @@ std::string to_json(const DecodeResult& result, bool compact)
         if (d.pgn)
         {
             w.unsigned_integer("pgn", *d.pgn);
-            w.string("pgn_hex", detail::format_hex(*d.pgn, 5));
+            w.string("pgn_hex", detail::format_hex(*d.pgn, 4));
         }
         else
         {

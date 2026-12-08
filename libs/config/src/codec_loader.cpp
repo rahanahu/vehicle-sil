@@ -33,18 +33,20 @@ std::string lowercase_extension(std::string_view filename)
 bool starts_with_file_prefix(std::string_view message, std::string_view file) noexcept
 {
     return !file.empty() && message.size() > file.size() && message.compare(0, file.size(), file) == 0 &&
-           message[file.size()] == ':';
+           (message[file.size()] == ':' || message[file.size()] == '.');
 }
 
-Finding make_codec_finding(std::string code, const PreloadedNetworkCodec& nc, std::string message)
+Finding make_codec_finding(std::string code, const PreloadedNetworkCodec& nc, std::string message,
+                           std::optional<std::string> source_file = std::nullopt,
+                           std::optional<std::size_t> source_line = std::nullopt)
 {
     Finding f;
     f.severity = Severity::Error;
     f.code = std::move(code);
     f.message = std::move(message);
-    f.line = nc.line;
+    f.line = source_line.value_or(nc.line);
     f.network = nc.network;
-    f.file = nc.config_file;
+    f.file = source_file.value_or(nc.config_file);
     return f;
 }
 
@@ -175,12 +177,25 @@ void register_preloaded_network_codecs(std::span<const PreloadedNetworkCodec> co
         can_codec::ParseDocumentResult parsed = load_codec_document(nc.file, nc.text, nc.dbc_mode);
         if (!parsed.ok())
         {
-            const std::string detail = starts_with_file_prefix(parsed.error, nc.file)
-                                           ? parsed.error
-                                           : ("codec '" + nc.file + "': " + parsed.error);
-            findings.push_back(make_codec_finding(
-                "scenario-codec", nc,
-                "network '" + nc.network + "': " + detail));
+            if (!parsed.diagnostics.empty())
+            {
+                for (const auto& diag : parsed.diagnostics)
+                {
+                    const std::string detail = starts_with_file_prefix(diag.message, nc.file)
+                                                   ? diag.message
+                                                   : ("codec '" + nc.file + "': " + diag.message);
+                    findings.push_back(make_codec_finding(
+                        "scenario-codec", nc, "network '" + nc.network + "': " + detail, nc.file, diag.line));
+                }
+            }
+            else
+            {
+                const std::string detail = starts_with_file_prefix(parsed.error, nc.file)
+                                               ? parsed.error
+                                               : ("codec '" + nc.file + "': " + parsed.error);
+                findings.push_back(make_codec_finding(
+                    "scenario-codec", nc, "network '" + nc.network + "': " + detail, nc.file, std::size_t{0}));
+            }
             continue;
         }
         can_codec::RegisterResult reg =
@@ -196,8 +211,8 @@ void register_preloaded_network_codecs(std::span<const PreloadedNetworkCodec> co
             else
             {
                 findings.push_back(make_codec_finding(
-                    "scenario-codec", nc,
-                    "network '" + nc.network + "': codec '" + nc.file + "': " + reg.error));
+                    "scenario-codec", nc, "network '" + nc.network + "': codec '" + nc.file + "': " + reg.error,
+                    nc.file, std::size_t{0}));
             }
         }
     }

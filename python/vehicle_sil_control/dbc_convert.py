@@ -52,8 +52,10 @@ _SG_RE = re.compile(
     r"\[\s*(" + _NUM_PAT + r")\s*\|\s*(" + _NUM_PAT + r")\s*\]\s*"
     r'"((?:[^"\\]|\\.)*)"\s*(.*)$'
 )
+_NS_HEADER_RE = re.compile(r"^NS_\s*:")
+_NS_SYMBOL_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*$")
 _SG_MUL_VAL_RE = re.compile(
-    r"^SG_MUL_VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"^SG_MUL_VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+\S.*;\s*$", re.DOTALL
 )
 _VAL_HEADER_RE = re.compile(
     r"^VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*);\s*$", re.DOTALL
@@ -332,6 +334,7 @@ def dbc_to_codec_json(
     seen_names: set[str] = set()
     current_msg: _DbcMessage | None = None
     skipping_independent = False
+    in_ns_block = False
 
     protocol_type_default: str | None = None
     protocol_type_explicit: str | None = None
@@ -345,6 +348,16 @@ def dbc_to_codec_json(
     pending_mul_val: list[tuple[int, int, str]] = []
 
     for line_no, stmt in statements:
+        if _NS_HEADER_RE.match(stmt):
+            current_msg = None
+            skipping_independent = False
+            in_ns_block = True
+            continue
+        if in_ns_block:
+            if _NS_SYMBOL_LINE_RE.fullmatch(stmt):
+                continue
+            in_ns_block = False
+
         keyword = stmt.split(None, 1)[0]
         if keyword == "BO_":
             m = _BO_RE.match(stmt)
@@ -507,14 +520,6 @@ def dbc_to_codec_json(
             m = _SG_MUL_VAL_RE.match(stmt)
             if m:
                 pending_mul_val.append((line_no, int(m.group(1), 10), m.group(2)))
-            else:
-                raise CanCodecDbcError(
-                    f"{filename}:{line_no}: extended DBC multiplexing (SG_MUL_VAL_) is not supported in v0.10.0; "
-                    f"split into separate messages with 'selector' in YAML",
-                    filename=filename,
-                    line=line_no,
-                    reason="multiplexing-unsupported",
-                )
             continue
 
         if keyword == "SIG_VALTYPE_":

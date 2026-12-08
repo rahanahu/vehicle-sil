@@ -800,3 +800,50 @@ TEST_CASE(dbc_shared_corpus)
         }
     }
 }
+
+TEST_CASE(dbc_ns_symbol_block_variants_and_real_sg_mul_val)
+{
+    // Whitespace variants of `NS_ :` containing SG_MUL_VAL_ and other reserved keywords pass.
+    for (const char* header : {"NS_ :", "NS_:", "NS_\t:", "NS_  :  "})
+    {
+        const std::string dbc =
+            std::string("VERSION \"\"\n\n") + header +
+            "\n"
+            "\tNS_DESC_\n"
+            "\tCM_\n"
+            "\tBA_DEF_\n"
+            "\tBA_\n"
+            "\tVAL_\n"
+            "\tSIG_VALTYPE_\n"
+            "\tSG_MUL_VAL_\n"
+            "\n"
+            "BS_:\n"
+            "BU_: ECU\n"
+            "BO_ 256 OkMsg: 8 ECU\n"
+            " SG_ Sig : 0|8@1+ (1,0) [0|255] \"\" ECU\n";
+        const auto res = parse_dbc_to_document(dbc, "ns_variant.dbc");
+        CHECK(res.ok());
+        CHECK_EQ(res.document->messages.size(), std::size_t{1});
+        CHECK(res.document->messages[0].name == "OkMsg");
+    }
+
+    // NS_ : block with SG_MUL_VAL_ followed by a real top-level SG_MUL_VAL_ record still rejects
+    // at the real record's line number (not inside NS_ :).
+    const std::string dbc_real =
+        "VERSION \"\"\n"               // line 1
+        "NS_ :\n"                      // line 2
+        "\tSG_MUL_VAL_\n"              // line 3 (symbol decl -> skipped)
+        "BS_:\n"                       // line 4
+        "BU_: ECU\n"                   // line 5
+        "BO_ 512 ExtMuxMsg: 8 ECU\n"   // line 6
+        " SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\n" // line 7
+        "SG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n";    // line 8 (real record -> rejected)
+    const auto rej = parse_dbc_to_document(dbc_real, "ns_real_mux.dbc");
+    CHECK(!rej.ok());
+    CHECK(rej.error.find("ns_real_mux.dbc:8:") != std::string::npos);
+    CHECK(rej.error.find("ExtMuxMsg") != std::string::npos);
+    CHECK(rej.error.find("SigA") != std::string::npos);
+    CHECK(rej.error.find("SG_MUL_VAL_") != std::string::npos);
+    CHECK_EQ(rej.diagnostics.size(), std::size_t{1});
+    CHECK_EQ(rej.diagnostics[0].line, std::size_t{8});
+}

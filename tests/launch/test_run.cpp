@@ -2399,7 +2399,7 @@ TEST_CASE(run_and_timeline_format_can_evidence_on_pass_and_fail)
     o.scenario.result = sr;
 
     const std::string text = format_run_text(report_of(o));
-    CHECK(text.find("line 5 can evidence: CAN1 j1939 SpeedResp (PGN 0x0FF10, SA 0x10) at 35 ms (started 20 ms) (ack 40 ms) first_seq=12 [matched=2]: Speed=3469 rpm (ok)") != std::string::npos);
+    CHECK(text.find("line 5 can evidence: CAN1 j1939 SpeedResp (PGN 0xFF10, SA 0x10) at 35 ms (started 20 ms) (ack 40 ms) first_seq=12 [matched=2]: Speed=3469 rpm (ok)") != std::string::npos);
     CHECK(text.find("line 12 can evidence: CAN1 raw RawStd11 (ID 0x123 std) at 60 ms seq=99 [matched=1]: Counter=7 (expected eq 42)") != std::string::npos);
 
     const std::string json = format_run_json(report_of(o));
@@ -2555,6 +2555,8 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
             if (f.code == "scenario-codec")
             {
                 sawBroken = true;
+                CHECK(f.file == "codecs/broken.yaml");
+                CHECK_EQ(f.line, std::size_t{1});
                 CHECK(f.message.find("codecs/broken.yaml:") != std::string::npos);
                 CHECK(f.message.find("codec 'codecs/broken.yaml': codecs/broken.yaml") == std::string::npos);
             }

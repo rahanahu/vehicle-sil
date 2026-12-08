@@ -266,7 +266,20 @@ void Reader::load_codecs(const YamlNode* codecs_node)
         can_codec::ParseDocumentResult parsed = config::load_codec_document(shown, *content, dbcMode);
         if (!parsed.ok())
         {
-            error("scenario-codec", fileLine, at + ": " + parsed.error, "", network);
+            const std::string ref_prefix = at + " (network '" + network + "'): ";
+            if (!parsed.diagnostics.empty())
+            {
+                for (const auto& diag : parsed.diagnostics)
+                {
+                    add_at(config::Severity::Error, "scenario-codec", shown, diag.line,
+                           ref_prefix + diag.message, "", network);
+                }
+            }
+            else
+            {
+                add_at(config::Severity::Error, "scenario-codec", shown, 0,
+                       ref_prefix + parsed.error, "", network);
+            }
             continue;
         }
         can_codec::RegisterResult reg =
@@ -282,7 +295,8 @@ void Reader::load_codecs(const YamlNode* codecs_node)
             }
             else
             {
-                error("scenario-codec", fileLine, at + ": " + reg.error, "", network);
+                add_at(config::Severity::Error, "scenario-codec", shown, 0,
+                       at + " (network '" + network + "'): " + reg.error, "", network);
             }
         }
     }

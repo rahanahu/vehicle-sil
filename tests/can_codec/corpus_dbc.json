@@ -393,6 +393,50 @@
       "mode": "auto",
       "dbc": "BO_ 256 Bad: 8 ECU\n SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n SG_ B : 4|8@1+ (1,0) [0|0] \"\" ECU\n",
       "expect": "error"
+    },
+    {
+      "id": "ns-symbol-block-with-sg-mul-val",
+      "filename": "candb_ns.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"\"\n\n\nNS_ : \n\tNS_DESC_\n\tCM_\n\tBA_DEF_\n\tBA_\n\tVAL_\n\tCAT_DEF_\n\tCAT_\n\tFILTER\n\tBA_DEF_DEF_\n\tEV_DATA_\n\tENVVAR_DATA_\n\tSGTYPE_\n\tSGTYPE_VAL_\n\tBA_DEF_SGTYPE_\n\tBA_SGTYPE_\n\tSIG_TYPE_REF_\n\tVAL_TABLE_\n\tSIG_GROUP_\n\tSIG_VALTYPE_\n\tSIGTYPE_VALTYPE_\n\tBO_TX_BU_\n\tBA_DEF_REL_\n\tBA_REL_\n\tBA_DEF_DEF_REL_\n\tBU_SG_REL_\n\tBU_EV_REL_\n\tBU_BO_REL_\n\tSG_MUL_VAL_\n\nBS_:\n\nBU_: Engine Cab\n\nBO_ 256 EngineFrame: 8 Engine\n SG_ Speed : 0|16@1+ (0.125,0) [0|8000] \"rpm\" Cab\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "candb_ns.dbc",
+        "messages": [
+          {
+            "name": "EngineFrame",
+            "kind": "raw",
+            "can_id": 256,
+            "extended": false,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "Speed",
+                "start_bit": 0,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 0.125,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "64000",
+                "unit": "rpm",
+                "comment": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "err-ns-block-with-real-sg-mul-val",
+      "filename": "candb_ns_ext_mux.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"\"\n\nNS_ :\n\tCM_\n\tSIG_VALTYPE_\n\tSG_MUL_VAL_\n\nBS_:\n\nBU_: ECU\n\nBO_ 512 ExtMuxMsg: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\n\nSG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n",
+      "expect": "error"
     }
   ]
 }
