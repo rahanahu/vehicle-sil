@@ -9,6 +9,7 @@ kind of change without leaving `linux` with an unguarded empty matrix.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -754,9 +755,12 @@ class ChangesTruthTable(unittest.TestCase):
         cls.script = look["run"]
 
     def evaluate_many(self, inputs: list[tuple[str, list[str]]]) -> list[dict[str, str]]:
-        """Runs the `changes` bash script for all cases in one bash invocation (isolated per-case subshells)."""
+        """Runs the `changes` bash script for all cases across chunked bash workers (isolated per-case subshells)."""
+        if not inputs:
+            return []
         runner = (
             'export PATH="/usr/bin:/bin:$PATH"\n'
+            'chunk="$1"\n'
             "while IFS=$'\\t' read -r idx event; do\n"
             '  [ -n "$idx" ] || continue\n'
             "  (\n"
@@ -768,23 +772,44 @@ class ChangesTruthTable(unittest.TestCase):
             '    source "$CASES_DIR/script.sh"\n'
             '  ) >"$CASES_DIR/stdout_$idx.txt" 2>"$CASES_DIR/stderr_$idx.txt"\n'
             '  printf "%s\\n" "$?" >"$CASES_DIR/rc_$idx.txt"\n'
-            'done <"$CASES_DIR/cases.txt"\n'
+            'done <"$CASES_DIR/cases_${chunk}.txt"\n'
         )
+        workers = min(4, os.cpu_count() or 1) if len(inputs) >= 8 else 1
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             (tmp_path / "script.sh").write_text(self.script + "\n", encoding="utf-8", newline="\n")
-            manifest_lines: list[str] = []
+            chunk_lines: list[list[str]] = [[] for _ in range(workers)]
             for idx, (event, files) in enumerate(inputs):
                 (tmp_path / f"in_{idx}.txt").write_text(
                     "\n".join(files) + ("\n" if files else ""),
                     encoding="utf-8",
                     newline="\n",
                 )
-                manifest_lines.append(f"{idx}\t{event}")
-            (tmp_path / "cases.txt").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8", newline="\n")
+                chunk_lines[idx % workers].append(f"{idx}\t{event}")
+            for chunk_idx, lines in enumerate(chunk_lines):
+                (tmp_path / f"cases_{chunk_idx}.txt").write_text(
+                    "\n".join(lines) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
             env = {**os.environ, "CASES_DIR": tmp_path.as_posix()}
-            proc = subprocess.run([BASH, "-c", runner], env=env, capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, f"batch runner failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}")
+
+            def run_chunk(chunk_id: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [BASH, "-c", runner, "bash", chunk_id],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+
+            chunk_ids = [str(i) for i in range(workers)]
+            if workers == 1:
+                procs = [run_chunk(chunk_ids[0])]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    procs = list(pool.map(run_chunk, chunk_ids))
+            for proc in procs:
+                self.assertEqual(proc.returncode, 0, f"batch runner failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}")
             results: list[dict[str, str]] = []
             for idx, (event, files) in enumerate(inputs):
                 rc_path = tmp_path / f"rc_{idx}.txt"
