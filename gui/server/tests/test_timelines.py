@@ -60,7 +60,7 @@ def test_a_scenario_run_records_its_timeline_and_the_server_serves_it(tmp_path: 
 
             status, body, headers = await get_raw(c, url)
             assert status == 200, body
-            assert json.loads(body)["vehicle_sil_timeline"] == 2
+            assert json.loads(body)["vehicle_sil_timeline"] == 3
             assert headers["Content-Type"].startswith("application/json")
             assert headers["Content-Disposition"] == 'inline; filename="fails.timeline.json"'
             assert headers["Cache-Control"] == "no-store" and headers["Content-Security-Policy"] == CSP
@@ -108,7 +108,7 @@ def test_a_manual_run_with_record_writes_and_serves_a_timeline(tmp_path: Path) -
             status, body, headers = await get_raw(c, url)
             assert status == 200, body
             tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 2
+            assert tl["vehicle_sil_timeline"] == 3
             assert tl["scenario"] is None
             assert tl["recorded_to_ms"] == 1000
             assert tl["steps"] == [] and tl["lines"] == []
@@ -137,7 +137,7 @@ def test_a_manual_run_with_record_events_writes_and_serves_a_timeline(tmp_path: 
             status, body, headers = await get_raw(c, url)
             assert status == 200, body
             tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 2
+            assert tl["vehicle_sil_timeline"] == 3
             assert tl["scenario"] is None
             assert tl["recorded_to_ms"] == 500
             assert tl["variables"] == [] and tl["series"] == []
@@ -188,7 +188,7 @@ def test_a_manual_run_with_record_can_writes_and_serves_a_timeline(tmp_path: Pat
             status, body, headers = await get_raw(c, url)
             assert status == 200, body
             tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 2
+            assert tl["vehicle_sil_timeline"] == 3
             assert tl["scenario"] is None
             assert tl["recorded_to_ms"] == 500
             assert tl["variables"] == [] and tl["series"] == []

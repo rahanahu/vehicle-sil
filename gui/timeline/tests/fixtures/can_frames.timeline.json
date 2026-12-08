@@ -1,5 +1,5 @@
 {
-  "vehicle_sil_timeline": 2,
+  "vehicle_sil_timeline": 3,
   "vehicle_sil": "0.1.0",
   "file": "simulation.yaml",
   "variant": null,
@@ -55,7 +55,7 @@
       "message": null,
       "lines": [0],
       "watch": null,
-      "failed": null
+      "failure": null
     },
     {
       "index": 2,
@@ -76,11 +76,17 @@
         "conditions": [
           {
             "variable": "Dashboard.dashboard.engine_speed",
-            "compare": [{ "op": "ge", "value": 1500, "tolerance": null }]
+            "compare": [
+              {
+                "op": "ge",
+                "value": 1500,
+                "tolerance": null
+              }
+            ]
           }
         ]
       },
-      "failed": null
+      "failure": null
     }
   ],
   "series": [

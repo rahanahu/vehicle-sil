@@ -20,11 +20,42 @@ export type {
   VehicleSilTimelinePart,
   VehicleSilTimelineProperties,
   VehicleSilTimelineWatchCondition,
+  TimelineNetworkKind,
 } from '../vehicle-sil-timeline.d.ts';
 
-import type { VehicleSilTimelineFault } from '../vehicle-sil-timeline.d.ts';
+import type { TimelineNetworkKind, VehicleSilTimelineFault } from '../vehicle-sil-timeline.d.ts';
 
-export const FORMAT = 2;
+export const FORMAT = 3;
+export const SUPPORTED_FORMATS = [2, 3] as const;
+
+/** Returns the step failure object normalized on v3 (`failure`) with fallback for legacy v2 objects (`failed`). */
+export function stepFailureOf(step: RawStep | null | undefined): RawFailed | null {
+  if (!isObject(step)) return null;
+  if ('failure' in step) {
+    return isObject(step.failure) ? step.failure : null;
+  }
+  if (isObject(step.failed)) return step.failed;
+  return null;
+}
+
+/** Returns true when a fault is eligible to open the CAN inspector / emit `opencan` (CAN or unknown legacy v2). */
+export function isCanOpenableFault(fault: VehicleSilTimelineFault): boolean {
+  return fault.networkKind === 'can' || fault.networkKind === null;
+}
+
+/** Returns short uppercase bus-kind badge text (`CAN`, `LIN`, `ETH`) when known, or `null` when unknown. */
+export function faultNetworkKindBadge(kind: TimelineNetworkKind | null): string | null {
+  switch (kind) {
+    case 'can':
+      return 'CAN';
+    case 'lin':
+      return 'LIN';
+    case 'ethernet':
+      return 'ETH';
+    default:
+      return null;
+  }
+}
 
 /** The values this page knows. Anything else is shown by name and text, and not drawn (the format only adds). */
 export const KNOWN = {
@@ -147,7 +178,10 @@ export interface RawFailedCompared {
 }
 
 export interface RawFailedCondition {
-  condition: number;
+  condition?: number;
+  variable?: string;
+  expected?: RawComparison[];
+  actual?: number | boolean | null;
   value?: number | boolean | null;
   sample_ms?: number | null;
   compared?: RawFailedCompared[];
@@ -159,6 +193,7 @@ export interface RawFailedWrite {
   value?: number | boolean | null;
   point?: number | null;
   applied?: boolean | null;
+  reason?: string | null;
 }
 
 export interface RawFailed {
@@ -192,6 +227,7 @@ export interface RawStep {
   at_ms?: number | null;
   end_ms?: number | null;
   watch?: RawWatch | null;
+  failure?: RawFailed | null;
   failed?: RawFailed | null;
   call_stack?: RawCallStackFrame[] | null;
   [key: string]: unknown;

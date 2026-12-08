@@ -110,7 +110,7 @@ test('the fixtures say only what the launcher writes: points within the record, 
   }
 });
 
-test('a file that is not a timeline of format 2 is refused with what to do', () => {
+test('a file that is not a timeline of format 2 or 3 is refused with what to do', () => {
   const good = reference('waits');
   const v1 = {
     ...good,
@@ -122,8 +122,8 @@ test('a file that is not a timeline of format 2 is refused with what to do', () 
   const cases = [
     ['{', /is not JSON/],
     [[], /no "vehicle_sil_timeline" key/],
-    [v1, /format 1 .*reads format 2 only/],
-    [{ ...good, vehicle_sil_timeline: 3 }, /format 3 .*reads format 2 only/],
+    [v1, /format 1 .*reads format 2 \/ 3 only/],
+    [{ ...good, vehicle_sil_timeline: 4 }, /format 4 .*reads format 2 \/ 3 only/],
     [{ ...good, steps: undefined }, /no "steps" array/],
     [{ ...good, series: [1] }, /series\[0\] is not an object/],
     [{ ...good, scenario: undefined }, /no "scenario" object/],
@@ -137,9 +137,27 @@ test('a file that is not a timeline of format 2 is refused with what to do', () 
   assert.match(readTimeline(v1).error, /written by vehicle-sil/);
   assert.match(
     readTimeline(v1, 'old.json', (key, args) => i18nText('ja', key, args)).error,
-    /版 1.*版 2 だけ/,
+    /版 1.*版 2 \/ 3 だけ/,
   );
-  assert.match(readTimeline({ ...good, vehicle_sil_timeline: 3 }).error, /written by vehicle-sil/);
+  assert.match(readTimeline({ ...good, vehicle_sil_timeline: 4 }).error, /written by vehicle-sil/);
+  assert.equal(readTimeline({ ...good, vehicle_sil_timeline: 2 }).error, undefined);
+  assert.equal(readTimeline({ ...good, vehicle_sil_timeline: 3 }).error, undefined);
+
+  // Dual v2/v3 normalization: frozen v2 input normalizes without mutation to canonical v3 failure structure.
+  const frozenV2 = Object.freeze({
+    ...good,
+    vehicle_sil_timeline: 2,
+    steps: Object.freeze(
+      good.steps.map((st) =>
+        Object.freeze({ ...st, failed: st.failure ? Object.freeze({ ...st.failure }) : null }),
+      ),
+    ),
+  });
+  const resV2 = readTimeline(frozenV2);
+  assert.equal(resV2.error, undefined);
+  assert.equal(resV2.timeline.vehicle_sil_timeline, 3);
+  assert.equal(frozenV2.vehicle_sil_timeline, 2);
+  assert.equal('failed' in resV2.timeline.steps[0], false);
   assert.equal(readTimeline({ ...good, stage: 'ignored-extra' }).error, undefined);
 
   // Required top-level recorded_to_ms validation: reject missing, wrong type, non-finite, or negative; allow null and >= 0 floats.
@@ -496,7 +514,7 @@ test('the value the ECU kept is drawn only where the file says that value was ap
     [40, 13],
   ];
   written.not_applied_from = 2;
-  data.steps[2].failed.writes.find((w) => w.variable === 'Body.level').point = 2;
+  data.steps[2].failure.writes.find((w) => w.variable === 'Body.level').point = 2;
   const m = model(data);
   const level = m.byName.get('Body.level');
   assert.equal(level.written.beforeApplied, false);
@@ -553,10 +571,10 @@ test('the words of a failed write follow the file: refused, not known, not sent'
   assert.equal(unknown.explain, 'Not known: no result says whether the ECU applied it.');
   // A step that failed before it sent anything: one write with point null.
   const data = reference('write_refused');
-  data.steps[1].failed.writes = [
-    { variable: 'Body.level', at_ms: 40, value: 13, point: null, applied: false },
+  data.steps[1].failure.writes = [
+    { variable: 'Body.level', at_ms: 40, value: 13, point: null, applied: false, reason: null },
   ];
-  data.steps[1].failed.write = 0;
+  data.steps[1].failure.write = 0;
   const notSent = model(data).failure;
   const said = writeWords(notSent);
   assert.deepEqual(notSent.writes.map(said.cause), ['not sent: the cause of the failure']);
@@ -566,9 +584,9 @@ test('the words of a failed write follow the file: refused, not known, not sent'
 test('a failed write whose point went at the limits is not called "not sent"', () => {
   // point null also means that the point was dropped at the file's limits: limits.dropped names the series.
   const data = reference('write_refused');
-  const level = data.steps[1].failed.writes.find((w) => w.variable === 'Body.level');
+  const level = data.steps[1].failure.writes.find((w) => w.variable === 'Body.level');
   level.point = null;
-  const mode = data.steps[1].failed.writes.find((w) => w.variable === 'Body.mode');
+  const mode = data.steps[1].failure.writes.find((w) => w.variable === 'Body.mode');
   mode.point = null;
   mode.applied = null;
   data.limits.dropped = [

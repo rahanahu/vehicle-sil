@@ -2087,7 +2087,8 @@ class TimelineSchema(unittest.TestCase):
             ("steps.can_evidence.", "last_seq"),
             ("steps.", "call_stack"),
             ("steps.watch.conditions.compare.", "variable"),
-            ("steps.failed.conditions.", "compared"),
+            ("steps.failure.conditions.", "compared"),
+            ("steps.failure.conditions.expected.", "variable"),
             ("lines.", "file"),
             ("findings.", "call_stack"),
             ("can_frames.", "rtr"),
@@ -2148,10 +2149,10 @@ class TimelineSchema(unittest.TestCase):
         self.assertEqual(changed(lambda d: None), [])
 
         def failed_step(data) -> dict:
-            return next(step for step in data["steps"] if step["failed"] is not None)
+            return next(step for step in data["steps"] if step["failure"] is not None)
 
         mistakes = {
-            "another format version": lambda d: d.update(vehicle_sil_timeline=1),
+            "another format version": lambda d: d.update(vehicle_sil_timeline=2),
             "no series": lambda d: d.pop("series"),
             "a point that is no pair": lambda d: d["series"][0]["points"].append([10]),
             "a time that is a text": lambda d: d["series"][0]["points"].append(["10", 1]),
@@ -2163,12 +2164,12 @@ class TimelineSchema(unittest.TestCase):
             "a shape without its type": lambda d: d["lines"][-1].update(shape={"to": 1}),
             "step lines that are no positions": lambda d: d["steps"][0].update(lines=["0"]),
             "columns that are no names": lambda d: d["series"][0].update(columns=[0, 1, 2]),
-            "writes of a failed step without their variable": lambda d: failed_step(d)["failed"].update(
-                writes=[{"at_ms": 20, "value": 13, "point": 2, "applied": False}]),
-            "writes of a failed step that do not say whether they were applied": lambda d: failed_step(d)["failed"].update(
-                writes=[{"variable": "Body.level", "at_ms": 20, "value": 13, "point": 2}]),
-            "a failed step without its writes": lambda d: failed_step(d)["failed"].pop("writes"),
-            "a failed write that is not an index": lambda d: failed_step(d)["failed"].update(write={"variable": "Body.level"}),
+            "writes of a failed step without their variable": lambda d: failed_step(d)["failure"].update(
+                writes=[{"at_ms": 20, "value": 13, "point": 2, "applied": False, "reason": None}]),
+            "writes of a failed step that do not say whether they were applied": lambda d: failed_step(d)["failure"].update(
+                writes=[{"variable": "Body.level", "at_ms": 20, "value": 13, "point": 2, "reason": None}]),
+            "a failed step without its writes": lambda d: failed_step(d)["failure"].pop("writes"),
+            "a failed write that is not an index": lambda d: failed_step(d)["failure"].update(write={"variable": "Body.level"}),
             "a line whose end is a text": lambda d: d["lines"][0].update(to_ms="never"),
             # Every key is always there, null when it does not apply.
             "no lines, in the file and in the steps": lambda d: (d.pop("lines"), [step.pop("lines") for step in d["steps"]]),
@@ -2196,22 +2197,36 @@ class TimelineSchema(unittest.TestCase):
             "a line file that is a number": lambda d: d["lines"][0].update(file=123),
             "a watch compare variable that is a number": lambda d: failed_step(d)["watch"]["conditions"][0]["compare"][0].update(
                 value=None, variable=123),
-            "a failed compared entry without sample_ms": lambda d: failed_step(d)["failed"]["conditions"][0].update(
+            "a failed compared entry without sample_ms": lambda d: failed_step(d)["failure"]["conditions"][0].update(
                 compared=[{"variable": "Body.other", "value": 1}]),
-            "a failed compared entry whose variable is a number": lambda d: failed_step(d)["failed"]["conditions"][0].update(
+            "a failed compared entry whose variable is a number": lambda d: failed_step(d)["failure"]["conditions"][0].update(
                 compared=[{"variable": 0, "value": 1, "sample_ms": 10}]),
             "a variable recorded flag that is a text": lambda d: d["variables"][0].update(recorded="yes"),
             "scenario that is a string": lambda d: d.update(scenario="manual"),
             "top-level recorded_to_ms that is a string": lambda d: d.update(recorded_to_ms="200"),
             "negative recorded_to_ms": lambda d: d.update(recorded_to_ms=-1),
-            "fault entry missing requested_start_ms": lambda d: d.update(faults=[{
+            "fault entry missing network_kind": lambda d: d.update(faults=[{
                 "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Engine",
+                "direction": "tx", "requested_start_ms": 300, "requested_end_ms": 700,
+                "effective_start_ms": 300, "effective_end_ms": 700,
+                "end_reason": "scheduled_end", "drop_counts": {"tx_canceled": 4, "rx_suppressed": 0},
+                "matched_controllers": 1,
+            }]),
+            "fault entry with invalid network_kind": lambda d: d.update(faults=[{
+                "index": 0, "placement": "ecu_gate", "network": "FLEX0", "network_kind": "flexray", "participant": "Engine",
+                "direction": "tx", "requested_start_ms": 300, "requested_end_ms": 700,
+                "effective_start_ms": 300, "effective_end_ms": 700,
+                "end_reason": "cleared", "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0},
+                "matched_controllers": 1,
+            }]),
+            "fault entry missing requested_start_ms": lambda d: d.update(faults=[{
+                "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "network_kind": "can", "participant": "Engine",
                 "direction": "tx", "requested_end_ms": 700, "effective_start_ms": 300, "effective_end_ms": 700,
                 "end_reason": "scheduled_end", "drop_counts": {"tx_canceled": 4, "rx_suppressed": 0},
                 "matched_controllers": 1,
             }]),
             "fault entry with negative tx_canceled": lambda d: d.update(faults=[{
-                "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Engine",
+                "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "network_kind": "can", "participant": "Engine",
                 "direction": "tx", "requested_start_ms": 300, "requested_end_ms": 700,
                 "effective_start_ms": 300, "effective_end_ms": 700,
                 "end_reason": "scheduled_end", "drop_counts": {"tx_canceled": -1, "rx_suppressed": 0},
@@ -2254,7 +2269,7 @@ class TimelineSchema(unittest.TestCase):
         # Manual-run timeline (scenario: null + top-level recorded_to_ms, empty steps & lines) is valid,
         # while malformed manual shapes are rejected.
         manual_good = {
-            "vehicle_sil_timeline": 2,
+            "vehicle_sil_timeline": 3,
             "vehicle_sil": "0.4.0",
             "file": "simulation.yaml",
             "variant": None,
@@ -2343,7 +2358,7 @@ class TimelineSchema(unittest.TestCase):
             ),
             "a variable-to-variable watch and failed compared entries": lambda d: (
                 failed_step(d)["watch"]["conditions"][0]["compare"][0].update(value=None, variable="Body.other"),
-                failed_step(d)["failed"]["conditions"][0].update(
+                failed_step(d)["failure"]["conditions"][0].update(
                     compared=[
                         {"variable": "Body.other", "value": 1800, "sample_ms": 20},
                         {"variable": "Body.unseen", "value": None, "sample_ms": None},
@@ -2359,27 +2374,27 @@ class TimelineSchema(unittest.TestCase):
                                                                               base_source=None),
             "the columns of a series": lambda d: d["series"][0].update(columns=["at_ms", "value", "base"]),
             # Writes that failed without one of them known as the reason, and whether one was applied not known.
-            "the writes of a failed step": lambda d: failed_step(d)["failed"].update(
-                write=None, writes=[{"variable": "Body.ratio", "at_ms": 20, "value": 0.6, "point": 2, "applied": None},
-                                    {"variable": "Body.level", "at_ms": 20, "value": 13, "point": 2, "applied": False}]),
+            "the writes of a failed step": lambda d: failed_step(d)["failure"].update(
+                write=None, writes=[{"variable": "Body.ratio", "at_ms": 20, "value": 0.6, "point": 2, "applied": None, "reason": None},
+                                    {"variable": "Body.level", "at_ms": 20, "value": 13, "point": 2, "applied": False, "reason": None}]),
             "faults with scheduled and open-ended entries": lambda d: d.update(faults=[
                 {
-                    "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Engine",
+                    "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "network_kind": "can", "participant": "Engine",
                     "controller": "J1939_CAN", "direction": "tx", "requested_start_ms": 300, "requested_end_ms": 700,
                     "effective_start_ms": 300, "effective_end_ms": 700, "end_reason": "scheduled_end",
                     "drop_counts": {"tx_canceled": 4, "rx_suppressed": 0}, "matched_controllers": 1,
                 },
                 {
-                    "index": 1, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Ghost",
+                    "index": 1, "placement": "ecu_gate", "network": "LIN_BODY", "network_kind": "lin", "participant": "Body",
                     "direction": "both", "requested_start_ms": 500, "requested_end_ms": None,
                     "effective_start_ms": None, "effective_end_ms": None, "end_reason": "run_ended",
                     "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0}, "matched_controllers": 0,
                 },
                 {
-                    "index": 2, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Engine",
+                    "index": 2, "placement": "ecu_gate", "network": "ETH_BACKBONE", "network_kind": "ethernet", "participant": "Gateway",
                     "direction": "rx", "requested_start_ms": 200,
                     "effective_start_ms": 200, "effective_end_ms": 450, "end_reason": "cleared",
-                    "drop_counts": {"tx_canceled": 0, "rx_suppressed": 3}, "matched_controllers": 1,
+                    "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0}, "matched_controllers": 1,
                 },
             ]),
             "can_log with bytes and sha256": lambda d: d.update(can_log={

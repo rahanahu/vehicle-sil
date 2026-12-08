@@ -251,8 +251,11 @@ TEST_CASE(timeline_of_a_run_does_not_depend_on_the_controllers_step)
                       "      \"not_applied_from\": null,\n"
                       "      \"points\": [\n"
                       "        [0, 50],\n        [10, 100]\n      ]") != std::string::npos);
-    CHECK(failed.find("      \"failed\": {\n        \"at_ms\": 15,\n        \"code\": \"scenario-failed\",\n        \"conditions\": [\n"
-                      "          {\n            \"condition\": 0,\n            \"value\": 100,\n            \"sample_ms\": 10\n          }\n"
+    CHECK(failed.find("      \"failure\": {\n        \"at_ms\": 15,\n        \"code\": \"scenario-failed\",\n        \"conditions\": [\n"
+                      "          {\n            \"condition\": 0,\n"
+                      "            \"variable\": \"Body.body.speed\",\n"
+                      "            \"expected\": [\n              {\n                \"op\": \"le\",\n                \"value\": 60,\n                \"tolerance\": null\n              }\n            ],\n"
+                      "            \"actual\": 100,\n            \"sample_ms\": 10\n          }\n"
                       "        ],\n        \"writes\": [],\n        \"write\": null\n      }") != std::string::npos);
 }
 
@@ -515,7 +518,8 @@ TEST_CASE(timeline_marks_the_write_that_was_refused)
                "            \"at_ms\": 40,\n"
                "            \"value\": 105,\n"
                "            \"point\": 3,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"level: out of range\"\n"
                "          }\n"
                "        ],\n"
                "        \"write\": 0"
@@ -555,7 +559,8 @@ TEST_CASE(timeline_marks_the_write_that_was_refused)
                "            \"at_ms\": 0,\n"
                "            \"value\": 102,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"level: out of range\"\n"
                "          }\n"
                "        ],\n"
                "        \"write\": 0"
@@ -600,28 +605,32 @@ TEST_CASE(timeline_says_which_writes_of_a_failed_set_were_applied)
                "            \"at_ms\": 20,\n"
                "            \"value\": 2,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": true\n"
+               "            \"applied\": true,\n"
+               "            \"reason\": null\n"
                "          },\n"
                "          {\n"
                "            \"variable\": \"Body.level\",\n"
                "            \"at_ms\": 20,\n"
                "            \"value\": 13,\n"
                "            \"point\": 1,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"level: a setter threw: 13 is not a level\"\n"
                "          },\n"
                "          {\n"
                "            \"variable\": \"Body.lamp\",\n"
                "            \"at_ms\": 20,\n"
                "            \"value\": true,\n"
                "            \"point\": 1,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": null\n"
                "          },\n"
                "          {\n"
                "            \"variable\": \"Door.level\",\n"
                "            \"at_ms\": 20,\n"
                "            \"value\": 4,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": true\n"
+               "            \"applied\": true,\n"
+               "            \"reason\": null\n"
                "          }\n"
                "        ],\n"
                "        \"write\": 1  \"series\": [\n"
@@ -705,14 +714,16 @@ TEST_CASE(timeline_says_which_writes_of_a_failed_set_were_applied)
                "            \"at_ms\": 20,\n"
                "            \"value\": 13,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"level: a setter threw: 13 is not a level\"\n"
                "          },\n"
                "          {\n"
                "            \"variable\": \"Body.mode\",\n"
                "            \"at_ms\": 20,\n"
                "            \"value\": 2,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": null\n"
                "          }\n"
                "        ],\n"
                "        \"write\": 0  \"series\": [\n"
@@ -762,14 +773,16 @@ TEST_CASE(timeline_says_which_writes_of_a_failed_set_were_applied)
                "            \"at_ms\": 20,\n"
                "            \"value\": 2,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"a parameter is writable only before the first step\"\n"
                "          },\n"
                "          {\n"
                "            \"variable\": \"Body.gain\",\n"
                "            \"at_ms\": 20,\n"
                "            \"value\": 3,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"a parameter is writable only before the first step\"\n"
                "          }\n"
                "        ],\n"
                "        \"write\": null  \"series\": [\n"
@@ -829,14 +842,16 @@ TEST_CASE(timeline_says_which_writes_of_a_failed_set_were_applied)
                "            \"at_ms\": 20,\n"
                "            \"value\": 2,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": null\n"
                "          },\n"
                "          {\n"
                "            \"variable\": \"Body.level\",\n"
                "            \"at_ms\": 20,\n"
                "            \"value\": 102,\n"
                "            \"point\": 0,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"level: out of range\"\n"
                "          }\n"
                "        ],\n"
                "        \"write\": 1");
@@ -859,7 +874,8 @@ TEST_CASE(timeline_marks_the_point_of_the_failed_write_among_points_of_one_time)
                "            \"at_ms\": 20,\n"
                "            \"value\": 13,\n"
                "            \"point\": 1,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"level: a setter threw: 13 is not a level\"\n"
                "          }\n"
                "        ],\n"
                "        \"write\": 0  \"series\": [\n"
@@ -997,7 +1013,7 @@ TEST_CASE(timeline_of_a_run_that_did_not_get_to_its_end_says_how_far_it_is_recor
         std::istringstream steps(part(timeline, "  \"steps\": [", "  \"series\""));
         for (std::string line; std::getline(steps, line);)
         {
-            if (line.rfind("      \"failed\"", 0) == 0)
+            if (line.rfind("      \"failure\"", 0) == 0)
             {
                 out += line.substr(6) + "\n";
             }
@@ -1017,9 +1033,9 @@ TEST_CASE(timeline_of_a_run_that_did_not_get_to_its_end_says_how_far_it_is_recor
                "  },\n"
                "  \"recorded_to_ms\": 20,\n"
                "\"last_ms\": 20,\n"
-               "\"failed\": null\n"
-               "\"failed\": null\n"
-               "\"failed\": null\n");
+               "\"failure\": null\n"
+               "\"failure\": null\n"
+               "\"failure\": null\n");
     // A participant failed after a write to it had failed: the scenario is incomplete and no step
     // has failed, but the record ends where it was closed, at the write, and its point is marked.
     check_text(head(refused, [](World& w) { w.superseded = true; }),
@@ -1030,9 +1046,9 @@ TEST_CASE(timeline_of_a_run_that_did_not_get_to_its_end_says_how_far_it_is_recor
                "  \"recorded_to_ms\": 40,\n"
                "\"not_applied_from\": 1,\n"
                "\"last_ms\": 40,\n"
-               "\"failed\": null\n"
-               "\"failed\": null\n"
-               "\"failed\": null\n");
+               "\"failure\": null\n"
+               "\"failure\": null\n"
+               "\"failure\": null\n");
     // The simulation ended for another reason: recorded to the last sample that was looked at.
     check_text(head(kHead + "  - set: { Body.level: 7 }\n"
                             "  - wait_until: { Body.level: 8 }\n"
@@ -1044,8 +1060,8 @@ TEST_CASE(timeline_of_a_run_that_did_not_get_to_its_end_says_how_far_it_is_recor
                "  },\n"
                "  \"recorded_to_ms\": 290,\n"
                "\"last_ms\": 290,\n"
-               "\"failed\": null\n"
-               "\"failed\": null\n");
+               "\"failure\": null\n"
+               "\"failure\": null\n");
 }
 
 TEST_CASE(timeline_keeps_the_writes_of_the_times_before_a_motion_that_finds_no_base)
@@ -1304,21 +1320,24 @@ TEST_CASE(scenario_dither_write_that_is_refused_fails_the_first_step_that_is_not
                "            \"at_ms\": 20,\n"
                "            \"value\": 0.6,\n"
                "            \"point\": 2,\n"
-               "            \"applied\": true\n"
+               "            \"applied\": true,\n"
+               "            \"reason\": null\n"
                "          },\n"
                "          {\n"
                "            \"variable\": \"Body.level\",\n"
                "            \"at_ms\": 20,\n"
                "            \"value\": 13,\n"
                "            \"point\": 2,\n"
-               "            \"applied\": false\n"
+               "            \"applied\": false,\n"
+               "            \"reason\": \"level: a setter threw: 13 is not a level\"\n"
                "          },\n"
                "          {\n"
                "            \"variable\": \"Door.level\",\n"
                "            \"at_ms\": 20,\n"
                "            \"value\": 4,\n"
                "            \"point\": 2,\n"
-               "            \"applied\": true\n"
+               "            \"applied\": true,\n"
+               "            \"reason\": null\n"
                "          }\n"
                "        ],\n"
                "        \"write\": 1");
@@ -1438,7 +1457,8 @@ TEST_CASE(timeline_has_the_dithers_as_lines_and_the_base_of_every_point_they_wer
     check_text(part(refused, "      \"points\": [\n", "      ]\n"), "      \"points\": [\n        [20, 97, 99],\n        [30, 97, 99],\n        [40, 101, 99]\n");
     // The step that failed is the first that was not decided, with the dither's write as what failed.
     CHECK(refused.find("        \"writes\": [\n          {\n            \"variable\": \"Body.level\",\n            \"at_ms\": 40,\n"
-                       "            \"value\": 101,\n            \"point\": 2,\n            \"applied\": false\n          }\n        ],\n"
+                       "            \"value\": 101,\n            \"point\": 2,\n            \"applied\": false,\n"
+                       "            \"reason\": \"level: out of range\"\n          }\n        ],\n"
                        "        \"write\": 0\n") != std::string::npos);
 }
 
@@ -1837,7 +1857,10 @@ TEST_CASE(timeline_json_records_variable_to_variable_watches_and_failures)
             w.ecus[1].level = 5;
         },
         catalog(10ms, 100ms));
-    CHECK(tlUnseen.find("\"condition\": 0,\n            \"value\": 20,\n            \"sample_ms\": 40,\n            \"compared\": [\n"
+    CHECK(tlUnseen.find("\"condition\": 0,\n            \"variable\": \"Body.level\",\n            \"expected\": [\n"
+                        "              {\n                \"op\": \"ge\",\n                \"value\": null,\n"
+                        "                \"variable\": \"Door.level\",\n                \"tolerance\": null\n              }\n            ],\n"
+                        "            \"actual\": 20,\n            \"sample_ms\": 40,\n            \"compared\": [\n"
                         "              {\n                \"variable\": \"Door.level\",\n                \"value\": null,\n"
                         "                \"sample_ms\": null\n              }\n            ]") != std::string::npos);
 
@@ -1851,7 +1874,10 @@ TEST_CASE(timeline_json_records_variable_to_variable_watches_and_failures)
         w.ecus[0].ratio = 0.5;
         w.ecus[1].ratio = std::numeric_limits<double>::quiet_NaN();
     });
-    CHECK(tlNan.find("\"condition\": 0,\n            \"value\": 0.5,\n            \"sample_ms\": 0,\n            \"compared\": [\n"
+    CHECK(tlNan.find("\"condition\": 0,\n            \"variable\": \"Body.ratio\",\n            \"expected\": [\n"
+                     "              {\n                \"op\": \"ne\",\n                \"value\": null,\n"
+                     "                \"variable\": \"Door.ratio\",\n                \"tolerance\": null\n              }\n            ],\n"
+                     "            \"actual\": 0.5,\n            \"sample_ms\": 0,\n            \"compared\": [\n"
                      "              {\n                \"variable\": \"Door.ratio\",\n                \"value\": null,\n"
                      "                \"sample_ms\": null\n              }\n            ]") != std::string::npos);
 }
@@ -2708,7 +2734,7 @@ TEST_CASE(manual_timeline_record_and_json_format_without_scenario)
         Finding{Severity::Warning, "behind-real-time", "slow", 0, "", "", "", ""},
     };
     const std::string json = format_timeline_json(in);
-    CHECK(json.find("  \"vehicle_sil_timeline\": 2,\n") != std::string::npos);
+    CHECK(json.find("  \"vehicle_sil_timeline\": 3,\n") != std::string::npos);
     CHECK(json.find("\"stage\"") == std::string::npos);
     CHECK(json.find("  \"params\": [],\n") != std::string::npos);
     CHECK(json.find("  \"scenario\": null,\n  \"recorded_to_ms\": 20,\n") != std::string::npos);
@@ -3370,6 +3396,7 @@ TEST_CASE(timeline_synthesizes_ecu_gate_faults_from_series)
         const std::string json = format_timeline_json(in);
         CHECK(json.find("\"faults\": [") != std::string::npos);
         CHECK(json.find("\"placement\": \"ecu_gate\",") != std::string::npos);
+        CHECK(json.find("\"network_kind\": \"can\",") != std::string::npos);
         CHECK(json.find("\"direction\": \"rx\",") != std::string::npos);
         CHECK(json.find("\"direction\": \"tx\",") != std::string::npos);
         CHECK(json.find("\"direction\": \"both\",") != std::string::npos);
@@ -3539,6 +3566,64 @@ TEST_CASE(timeline_synthesizes_ecu_gate_faults_from_series)
         CHECK(idx0 != std::string::npos);
         CHECK(idx1 != std::string::npos && idx1 > idx0);
         CHECK(idx2 != std::string::npos && idx2 > idx1);
+    }
+
+    // 4b. Multibus ecu_gate faults resolve network_kind from CheckReport (can, lin, ethernet).
+    {
+        ScenarioCatalog cat = catalog();
+        for (const char* name : {"ecu.bus.LIN_BODY.tx", "ecu.bus.ETH_BACKBONE.connected"})
+        {
+            control::VariableInfo v;
+            v.name = name;
+            v.type = control::ValueType::Bool;
+            v.causality = control::Causality::Input;
+            v.initial = control::Value{true};
+            cat[0].variables.push_back(v);
+        }
+        const Scenario s = read(
+            kHead +
+            "  - at_ms: 50\n"
+            "    set: { Body.ecu.bus.LIN_BODY.tx: false }\n"
+            "  - at_ms: 150\n"
+            "    set: { Body.ecu.bus.LIN_BODY.tx: true, Body.ecu.bus.ETH_BACKBONE.connected: false }\n",
+            cat);
+
+        TimelineRecord record(s);
+        static_cast<void>(record.written(0, 0, at(50ms), control::Value{false}, false));
+        static_cast<void>(record.written(1, 0, at(150ms), control::Value{true}, false));
+        static_cast<void>(record.written(1, 1, at(150ms), control::Value{false}, false));
+        record.close(at(300ms));
+
+        config::CheckReport check;
+        config::SimulationConfig simCfg;
+        config::NetworkConfig linNet;
+        linNet.name = "LIN_BODY";
+        linNet.kind = NetworkKind::Lin;
+        simCfg.networks.push_back(linNet);
+        config::NetworkConfig ethNet;
+        ethNet.name = "ETH_BACKBONE";
+        ethNet.kind = NetworkKind::Ethernet;
+        simCfg.networks.push_back(ethNet);
+        check.config = simCfg;
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.scenario = &s;
+        in.catalog = &cat;
+        in.record = &record;
+        in.check = &check;
+
+        const auto synth = synthesize_ecu_gate_faults(in);
+        CHECK_EQ(synth.size(), std::size_t{2});
+        CHECK(synth[0].network == "LIN_BODY");
+        CHECK(synth[0].network_kind == NetworkKind::Lin);
+        CHECK(synth[1].network == "ETH_BACKBONE");
+        CHECK(synth[1].network_kind == NetworkKind::Ethernet);
+
+        const std::string json = format_timeline_json(in);
+        CHECK(json.find("\"network\": \"LIN_BODY\",\n      \"network_kind\": \"lin\",") != std::string::npos);
+        CHECK(json.find("\"network\": \"ETH_BACKBONE\",\n      \"network_kind\": \"ethernet\",") != std::string::npos);
     }
 
     // 5. Manual run (scenario == nullptr, sampled extra_variables only): synthesizes ecu_gate intervals.

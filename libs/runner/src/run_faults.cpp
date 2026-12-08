@@ -228,6 +228,18 @@ std::filesystem::path normalize_executable(const std::filesystem::path& path)
 #endif
 }
 
+NetworkKind resolve_network_kind(const config::SimulationConfig& config, std::string_view network)
+{
+    for (const config::NetworkConfig& net : config.networks)
+    {
+        if (net.valid && net.name == network)
+        {
+            return net.kind;
+        }
+    }
+    return NetworkKind::Can;
+}
+
 } // namespace
 
 std::string format_can_netsim_yaml(std::int64_t time_step_ms, const std::vector<std::string>& can_networks)
@@ -680,6 +692,10 @@ void RunFaultSimulator::collect_report(RunOutcome& outcome, bool ran)
             outcome.fault_simulator_report_error = std::move(report_error);
         }
         outcome.faults = fallback_fault_runs(ctx_.plan.faults);
+    }
+    for (FaultRun& f : outcome.faults)
+    {
+        f.network_kind = resolve_network_kind(ctx_.config, f.network);
     }
     for (const FaultRun& f : outcome.faults)
     {

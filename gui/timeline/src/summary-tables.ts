@@ -9,8 +9,14 @@ import {
   stepFile,
 } from './format.ts';
 import { writeWords } from './layout.ts';
-import { KNOWN, isNum, isObject, knows, nonEmptyString } from './types.ts';
-import type { FailureModel, FailureWriteModel, RawStep, TimelineModel } from './types.ts';
+import { KNOWN, isNum, isObject, knows, nonEmptyString, stepFailureOf } from './types.ts';
+import type {
+  FailureModel,
+  FailureWriteModel,
+  RawFailedCondition,
+  RawStep,
+  TimelineModel,
+} from './types.ts';
 
 export function statusClass(st: unknown): string {
   return knows(KNOWN.stepStatus, st) || st === 'incomplete' ? String(st) : 'unknown';
@@ -91,9 +97,10 @@ export function renderConditions(
   m: TimelineModel,
 ): HTMLElement {
   let anyRounded = false;
+  const stepFail = stepFailureOf(f.step);
   const rawFailed =
-    isObject(f.step?.failed) && Array.isArray(f.step.failed.conditions)
-      ? f.step.failed.conditions.filter(isObject)
+    stepFail && Array.isArray(stepFail.conditions)
+      ? stepFail.conditions.filter((c): c is RawFailedCondition => isObject(c))
       : [];
   const watchConds =
     isObject(f.step?.watch) && Array.isArray(f.step.watch.conditions)
@@ -104,15 +111,19 @@ export function renderConditions(
     const lhsInfo = m && cond.variable ? m.byName.get(cond.variable)?.info : null;
     if (isRoundedInteger(cond.value, lhsInfo)) anyRounded = true;
     const fc = rawFailed[idx];
-    const wc = isObject(fc) ? watchConds[fc.condition] : null;
-    if (isObject(wc) && Array.isArray(wc.compare)) {
-      for (const comp of wc.compare) {
-        if (
-          isObject(comp) &&
-          (isRoundedInteger(comp.value, lhsInfo) || isRoundedInteger(comp.tolerance, lhsInfo))
-        ) {
-          anyRounded = true;
-        }
+    const wc = isObject(fc) && typeof fc.condition === 'number' ? watchConds[fc.condition] : null;
+    const compareItems =
+      isObject(fc) && Array.isArray(fc.expected)
+        ? fc.expected
+        : isObject(wc) && Array.isArray(wc.compare)
+          ? wc.compare
+          : [];
+    for (const comp of compareItems) {
+      if (
+        isObject(comp) &&
+        (isRoundedInteger(comp.value, lhsInfo) || isRoundedInteger(comp.tolerance, lhsInfo))
+      ) {
+        anyRounded = true;
       }
     }
     let got: string;

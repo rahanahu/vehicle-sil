@@ -1,6 +1,6 @@
 {
-  "vehicle_sil_timeline": 2,
-  "vehicle_sil": "0.4.0",
+  "vehicle_sil_timeline": 3,
+  "vehicle_sil": "0.10.0-rc.2",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],
@@ -42,7 +42,7 @@
       "message": null,
       "lines": [0],
       "watch": null,
-      "failed": null
+      "failure": null
     },
     {
       "index": 2,
@@ -57,7 +57,7 @@
       "message": null,
       "lines": [1],
       "watch": null,
-      "failed": null
+      "failure": null
     }
   ],
   "series": [

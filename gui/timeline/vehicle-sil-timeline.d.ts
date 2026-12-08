@@ -127,6 +127,9 @@ export interface VehicleSilTimelineFocusOptions {
   trailMs?: number;
 }
 
+/** Bus kind of a faulted network. */
+export type TimelineNetworkKind = 'can' | 'lin' | 'ethernet';
+
 /** Drop counts reported for a selective CAN fault rule. */
 export interface VehicleSilTimelineFaultDropCounts {
   txCanceled: number;
@@ -138,6 +141,8 @@ export interface VehicleSilTimelineFault {
   index: number;
   placement: string;
   network: string;
+  /** Bus kind (`'can' | 'lin' | 'ethernet'`), or `null` for legacy format-2 non-simulator faults. */
+  networkKind: TimelineNetworkKind | null;
   participant: string;
   controller: string | null;
   direction: string;
@@ -385,7 +390,10 @@ export interface TimelineDocumentFailedCompared {
 
 /** Failed condition entry inside a serialized step failure. */
 export interface TimelineDocumentFailedCondition {
-  condition: number;
+  condition?: number;
+  variable?: string;
+  expected?: TimelineDocumentComparison[];
+  actual?: number | boolean | null;
   value?: number | boolean | null;
   sample_ms?: number | null;
   compared?: TimelineDocumentFailedCompared[];
@@ -398,6 +406,7 @@ export interface TimelineDocumentFailedWrite {
   value?: number | boolean | null;
   point?: number | null;
   applied?: boolean | null;
+  reason?: string | null;
 }
 
 /** Failure details inside a serialized step. */
@@ -434,6 +443,7 @@ export interface TimelineStep {
   at_ms?: number | null;
   end_ms?: number | null;
   watch?: TimelineDocumentWatch | null;
+  failure?: TimelineDocumentFailed | null;
   failed?: TimelineDocumentFailed | null;
   call_stack?: TimelineCallStackFrame[] | null;
   [key: string]: unknown;
@@ -559,6 +569,7 @@ export interface TimelineDocumentFault {
   index?: number;
   placement?: string;
   network?: string;
+  network_kind?: TimelineNetworkKind | string | null;
   participant?: string;
   controller?: string | null;
   direction?: string;
@@ -590,7 +601,7 @@ export interface TimelineScenario {
   [key: string]: unknown;
 }
 
-/** Format-2 timeline JSON document validated by `readTimeline()`. */
+/** Format-2 or format-3 timeline JSON document validated by `readTimeline()`. */
 export interface TimelineDocument {
   vehicle_sil_timeline: number;
   vehicle_sil?: string;
@@ -899,6 +910,141 @@ export interface CanFrameFilterOptions {
   visibleOnly?: boolean;
   view?: TimelineView | null;
 }
+
+/** Options for `diffTimelines()`. */
+export interface TimelineDiffOptions {
+  /** Absolute numeric tolerance (default `1e-9`). */
+  atol?: number;
+  /** Relative numeric tolerance (default `0`). */
+  rtol?: number;
+  /** Restrict comparison to one or more full variable names (`<Participant>.<name>`). */
+  variables?: string | readonly string[] | null;
+  /** Restrict comparison to one or more participant names. */
+  participants?: string | readonly string[] | null;
+  /** Exclude wall-clock metrics (`isWallClockVariable`) during comparison (default `true`). */
+  excludeWallClock?: boolean;
+  /** Maximum diverged variable entries returned (default `50`). */
+  maxVariables?: number;
+  /** Maximum per-side event diff entries returned (default `20`). */
+  maxEvents?: number;
+  /** Maximum per-side CAN frame diff entries returned (default `20`). */
+  maxCan?: number;
+  /** Maximum per-side fault diff entries returned (default `20`). */
+  maxFaults?: number;
+}
+
+/** Step-level difference reported by `diffTimelines()`. */
+export interface TimelineStepDiff {
+  readonly index: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly kind: string | null;
+  readonly text: string | null;
+  readonly beforeStatus: string | null;
+  readonly afterStatus: string | null;
+  readonly beforeAtMs: number | null;
+  readonly afterAtMs: number | null;
+  readonly beforeCode: string | null;
+  readonly afterCode: string | null;
+}
+
+/** Variable series divergence reported by `diffTimelines()`. */
+export interface TimelineVariableDiff {
+  readonly variable: string;
+  readonly source: string;
+  readonly firstDivergenceMs: number;
+  readonly beforeAtFirst: TimelineScalarValue;
+  readonly afterAtFirst: TimelineScalarValue;
+  readonly maxAbsDiff: number | null;
+  readonly maxDiffMs: number | null;
+  readonly finalBefore: TimelineScalarValue;
+  readonly finalAfter: TimelineScalarValue;
+}
+
+/** Event entry inside `TimelineDiffResult.events`. */
+export interface TimelineEventDiffEntry {
+  readonly atMs: number;
+  readonly participant: string;
+  readonly level: string;
+  readonly text: string;
+}
+
+/** Inline CAN frame entry inside `TimelineDiffResult.can`. */
+export interface TimelineCanDiffEntry {
+  readonly atMs: number;
+  readonly network: string;
+  readonly id: number;
+  readonly idHex: string;
+  readonly extended: boolean;
+  readonly dlc: number;
+  readonly data: string;
+  readonly rtr: boolean;
+  readonly fd: boolean;
+}
+
+/** Structured comparison result returned by `diffTimelines()`. */
+export interface TimelineDiffResult {
+  readonly identical: boolean;
+  readonly beforeRecordedToMs: number | null;
+  readonly afterRecordedToMs: number | null;
+  readonly commonEndMs: number;
+  readonly endTimeDiffMs: number;
+  readonly beforeStatus: string | null;
+  readonly afterStatus: string | null;
+  readonly stepDiffs: TimelineStepDiff[];
+  readonly addedVariables: string[];
+  readonly removedVariables: string[];
+  readonly variables: {
+    readonly items: TimelineVariableDiff[];
+    readonly total: number;
+    readonly limit: number;
+    readonly truncated: boolean;
+  };
+  readonly events: {
+    readonly onlyBefore: TimelineEventDiffEntry[];
+    readonly onlyAfter: TimelineEventDiffEntry[];
+    readonly totalBefore: number;
+    readonly totalAfter: number;
+    readonly total: number;
+    readonly limit: number;
+    readonly truncated: boolean;
+  };
+  readonly can: {
+    readonly sourceBefore: 'inline_preview';
+    readonly sourceAfter: 'inline_preview';
+    readonly scanLimited: boolean;
+    readonly requestedEvictedBefore: boolean;
+    readonly requestedEvictedAfter: boolean;
+    readonly onlyBefore: TimelineCanDiffEntry[];
+    readonly onlyAfter: TimelineCanDiffEntry[];
+    readonly totalBefore: number;
+    readonly totalAfter: number;
+    readonly total: number;
+    readonly limit: number;
+    readonly truncated: boolean;
+  };
+  readonly faults: {
+    readonly onlyBefore: VehicleSilTimelineFault[];
+    readonly onlyAfter: VehicleSilTimelineFault[];
+    readonly totalBefore: number;
+    readonly totalAfter: number;
+    readonly total: number;
+    readonly limit: number;
+    readonly truncated: boolean;
+  };
+}
+
+/** Built-in per-participant wall-clock metric suffixes excluded during determinism comparisons. */
+export declare const WALL_CLOCK_VARIABLES: readonly ['peer.speed', 'peer.app_time_max_us'];
+
+/** Returns `true` if `fullName` is a participant-prefixed wall-clock metric (`<Participant>.peer.{speed,app_time_max_us}`). */
+export declare function isWallClockVariable(fullName: string): boolean;
+
+/** Compares two timelines (JSON string or parsed document, format 2 or 3) with Python `diff_timelines()` semantics. */
+export declare function diffTimelines(
+  before: unknown,
+  after: unknown,
+  options?: TimelineDiffOptions,
+): TimelineDiffResult;
 
 /** Built-in English and Japanese message dictionaries used by `<vehicle-sil-timeline>`. */
 export declare const TIMELINE_MESSAGES: VehicleSilTimelineMessages;

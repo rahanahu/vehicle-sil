@@ -173,6 +173,33 @@ void write_variables(JsonWriter& w, const TimelineInput& input)
     w.end_array();
 }
 
+void write_compare_items(JsonWriter& w, const scenario::Scenario& scenario, const scenario::ScenarioCondition& condition)
+{
+    for (const scenario::ScenarioComparison& c : condition.all)
+    {
+        w.begin_object();
+        w.string("op", scenario::compare_name(c.op));
+        if (c.rhs_variable)
+        {
+            w.null("value");
+            w.string("variable", scenario.variables[*c.rhs_variable].text);
+        }
+        else
+        {
+            write_value(w, "value", c.value);
+        }
+        if (c.op == scenario::Compare::Near)
+        {
+            w.real("tolerance", c.tolerance);
+        }
+        else
+        {
+            w.null("tolerance");
+        }
+        w.end_object();
+    }
+}
+
 void write_watch(JsonWriter& w, const scenario::Scenario& scenario, const scenario::ScenarioStep& step, const scenario::ScenarioStepRun& run,
                  const std::optional<scenario::TimelineRecord::Watch>& watch)
 {
@@ -206,29 +233,7 @@ void write_watch(JsonWriter& w, const scenario::Scenario& scenario, const scenar
         w.begin_object();
         w.string("variable", scenario.variables[condition.variable].text);
         w.begin_array("compare");
-        for (const scenario::ScenarioComparison& c : condition.all)
-        {
-            w.begin_object();
-            w.string("op", scenario::compare_name(c.op));
-            if (c.rhs_variable)
-            {
-                w.null("value");
-                w.string("variable", scenario.variables[*c.rhs_variable].text);
-            }
-            else
-            {
-                write_value(w, "value", c.value);
-            }
-            if (c.op == scenario::Compare::Near)
-            {
-                w.real("tolerance", c.tolerance);
-            }
-            else
-            {
-                w.null("tolerance");
-            }
-            w.end_object();
-        }
+        write_compare_items(w, scenario, condition);
         w.end_array();
         w.end_object();
     }
@@ -236,15 +241,15 @@ void write_watch(JsonWriter& w, const scenario::Scenario& scenario, const scenar
     w.end_object();
 }
 
-void write_failed(JsonWriter& w, const scenario::Scenario& scenario, const scenario::ScenarioStepRun& run, const std::optional<scenario::TimelineFailure>& failure,
-                  const scenario::TimelineRecord* record)
+void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scenario::ScenarioStep& step, const scenario::ScenarioStepRun& run,
+                   const std::optional<scenario::TimelineFailure>& failure, const scenario::TimelineRecord* record)
 {
     if (run.status != scenario::StepStatus::Failed)
     {
-        w.null("failed");
+        w.null("failure");
         return;
     }
-    w.begin_object("failed");
+    w.begin_object("failure");
     write_ms(w, "at_ms", run.at);
     w.string("code", run.code);
     w.begin_array("conditions");
@@ -252,9 +257,18 @@ void write_failed(JsonWriter& w, const scenario::Scenario& scenario, const scena
     {
         for (const scenario::TimelineFailedCondition& c : failure->conditions)
         {
+            const scenario::ScenarioCondition* cond =
+                c.condition < step.conditions.size() ? &step.conditions[c.condition] : nullptr;
             w.begin_object();
             w.integer("condition", static_cast<std::int64_t>(c.condition));
-            write_value(w, "value", c.value);
+            w.string("variable", cond != nullptr ? scenario.variables[cond->variable].text : std::string{});
+            w.begin_array("expected");
+            if (cond != nullptr)
+            {
+                write_compare_items(w, scenario, *cond);
+            }
+            w.end_array();
+            write_value(w, "actual", c.value);
             write_ms(w, "sample_ms", c.sample);
             if (!c.compared.empty())
             {
@@ -263,6 +277,66 @@ void write_failed(JsonWriter& w, const scenario::Scenario& scenario, const scena
                 {
                     w.begin_object();
                     w.string("variable", scenario.variables[rhs.variable].text);
+                    write_value(w, "value", rhs.value);
+                    write_ms(w, "sample_ms", rhs.sample);
+                    w.end_object();
+                }
+                w.end_array();
+            }
+            w.end_object();
+        }
+    }
+    else if (run.failure)
+    {
+        for (std::size_t idx = 0; idx < run.failure->conditions.size(); ++idx)
+        {
+            const scenario::StepFailedCondition& c = run.failure->conditions[idx];
+            std::size_t cond_idx = idx;
+            for (std::size_t k = 0; k < step.conditions.size(); ++k)
+            {
+                if (scenario.variables[step.conditions[k].variable].text == c.variable)
+                {
+                    cond_idx = k;
+                    break;
+                }
+            }
+            w.begin_object();
+            w.integer("condition", static_cast<std::int64_t>(cond_idx));
+            w.string("variable", c.variable);
+            w.begin_array("expected");
+            for (const scenario::StepExpectedComparison& exp : c.expected)
+            {
+                w.begin_object();
+                w.string("op", scenario::compare_name(exp.op));
+                if (!exp.variable.empty())
+                {
+                    w.null("value");
+                    w.string("variable", exp.variable);
+                }
+                else
+                {
+                    write_value(w, "value", exp.value);
+                }
+                if (exp.op == scenario::Compare::Near)
+                {
+                    w.real("tolerance", exp.tolerance);
+                }
+                else
+                {
+                    w.null("tolerance");
+                }
+                w.end_object();
+            }
+            w.end_array();
+            write_value(w, "actual", c.actual);
+            write_ms(w, "sample_ms", c.sample);
+            if (!c.compared.empty())
+            {
+                w.begin_array("compared");
+                for (const scenario::StepComparedValue& rhs : c.compared)
+                {
+                    w.begin_object();
+                    w.string("variable", rhs.variable);
                     write_value(w, "value", rhs.value);
                     write_ms(w, "sample_ms", rhs.sample);
                     w.end_object();
@@ -303,6 +377,28 @@ void write_failed(JsonWriter& w, const scenario::Scenario& scenario, const scena
             {
                 w.null("applied");
             }
+            write_text_or_null(w, "reason", write.reason);
+            w.end_object();
+        }
+    }
+    else if (run.failure)
+    {
+        for (const scenario::StepFailedWrite& write : run.failure->writes)
+        {
+            w.begin_object();
+            w.string("variable", write.variable);
+            write_ms(w, "at_ms", write.at);
+            write_value(w, "value", write.value);
+            w.null("point");
+            if (write.applied)
+            {
+                w.boolean("applied", *write.applied);
+            }
+            else
+            {
+                w.null("applied");
+            }
+            write_text_or_null(w, "reason", write.reason);
             w.end_object();
         }
     }
@@ -600,6 +696,7 @@ void write_faults(JsonWriter& w, const std::vector<runner::FaultRun>& faults)
         w.unsigned_integer("index", f.index);
         w.string("placement", f.placement);
         w.string("network", f.network);
+        w.string("network_kind", to_string(f.network_kind));
         w.string("participant", f.participant);
         if (f.controller && !f.controller->empty())
         {
@@ -836,9 +933,44 @@ std::string resolve_simulation_network_name(const config::CheckReport* check, st
     return std::string(executable_network);
 }
 
+NetworkKind resolve_network_kind(const config::CheckReport* check, std::string_view participant,
+                                 std::string_view executable_network, std::string_view resolved_network)
+{
+    if (check != nullptr && check->config.has_value())
+    {
+        for (const config::NetworkConfig& net : check->config->networks)
+        {
+            if (net.valid && net.name == resolved_network)
+            {
+                return net.kind;
+            }
+        }
+        const auto& participants = check->config->participants;
+        const std::size_t n = std::min(participants.size(), check->participants.size());
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (participants[i].name == participant)
+            {
+                if (check->participants[i].ecu.has_value())
+                {
+                    for (const config::SeenNetwork& sn : config::seen_networks(participants[i], *check->participants[i].ecu))
+                    {
+                        if (sn.executable_name == executable_network || sn.network.name == resolved_network)
+                        {
+                            return sn.network.kind();
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return NetworkKind::Can;
+}
+
 void extract_gate_faults_from_series(const TimelineInput& input, const scenario::TimelineRecord::Series& series,
                                      const ParsedGateVariable& gate, const std::string& resolved_network,
-                                     std::vector<runner::FaultRun>& out)
+                                     NetworkKind resolved_kind, std::vector<runner::FaultRun>& out)
 {
     struct GateTransition
     {
@@ -929,6 +1061,7 @@ void extract_gate_faults_from_series(const TimelineInput& input, const scenario:
             runner::FaultRun f;
             f.placement = "ecu_gate";
             f.network = resolved_network;
+            f.network_kind = resolved_kind;
             f.participant = gate.participant;
             f.direction = gate.direction;
             f.requested_start_ms = to_ms_i64(start_req);
@@ -947,6 +1080,7 @@ void extract_gate_faults_from_series(const TimelineInput& input, const scenario:
         runner::FaultRun f;
         f.placement = "ecu_gate";
         f.network = resolved_network;
+        f.network_kind = resolved_kind;
         f.participant = gate.participant;
         f.direction = gate.direction;
         f.requested_start_ms = to_ms_i64(start_req);
@@ -1078,7 +1212,9 @@ std::vector<runner::FaultRun> synthesize_ecu_gate_faults(const TimelineInput& in
         }
         const std::string resolved_network =
             resolve_simulation_network_name(input.check, gate->participant, gate->network);
-        extract_gate_faults_from_series(input, series, *gate, resolved_network, out);
+        const NetworkKind resolved_kind =
+            resolve_network_kind(input.check, gate->participant, gate->network, resolved_network);
+        extract_gate_faults_from_series(input, series, *gate, resolved_network, resolved_kind, out);
     }
 
     std::stable_sort(out.begin(), out.end(), [](const runner::FaultRun& a, const runner::FaultRun& b) {
@@ -1184,7 +1320,8 @@ std::string format_timeline_json(const TimelineInput& input)
             write_step_lines(w, input, i);
             write_watch(w, scenario, scenario.steps[i], run.steps[i],
                         input.record != nullptr ? input.record->watches()[i] : std::nullopt);
-            write_failed(w, scenario, run.steps[i], input.record != nullptr ? input.record->failures()[i] : std::nullopt, input.record);
+            write_failure(w, scenario, scenario.steps[i], run.steps[i],
+                          input.record != nullptr ? input.record->failures()[i] : std::nullopt, input.record);
             w.end_object();
         }
     }

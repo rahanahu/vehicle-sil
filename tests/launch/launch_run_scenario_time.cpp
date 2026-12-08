@@ -189,7 +189,7 @@ void scenario_time_commands_same(const Options& o)
                     !contains(untouched.scenario, "\"status\":\"failed\"") && !contains(untouched.scenario, "\"status\":\"not_run\""),
                 "the scenario passes, and is over at " + std::to_string(over_at_ms) + " ms:\n" + untouched.scenario);
         require(contains(untouched.scenario, "\"start_ms\":170,\"at_ms\":200,\"end_ms\":220,"), "the wait:\n" + untouched.scenario);
-        require(contains(untouched.timeline, "\"vehicle_sil_timeline\": 2,") && contains(untouched.timeline, "\"source\": \"sampled\""),
+        require(contains(untouched.timeline, "\"vehicle_sil_timeline\": 3,") && contains(untouched.timeline, "\"source\": \"sampled\""),
                 "the timeline has what the scenario saw:\n" + untouched.timeline);
     }
 

@@ -2,12 +2,12 @@
 
 [English](../timeline.md)
 
-このリファレンスは、`--timeline <file>`、`--record`、`--record-events`、`--record-can`、`--can-max-bytes`、`--record-after-fail-ms`、タイムラインのページ、`vehicle_sil_timeline: 2` の JSON ファイル形式（`schema/timeline.schema.json`）、および併設される `.canlog` バイナリ CAN リングログ形式を説明します。
+このリファレンスは、`--timeline <file>`、`--record`、`--record-events`、`--record-can`、`--can-max-bytes`、`--record-after-fail-ms`、タイムラインのページ、`vehicle_sil_timeline: 3` の JSON ファイル形式（`schema/timeline.schema.json`）、および併設される `.canlog` バイナリ CAN リングログ形式を説明します。
 
 | 探すもの | 見る先 |
 |---|---|
 | ブラウザで時間の軸のファイルを見る | [時間の軸のファイルを見る](#時間の軸のファイルを見る) |
-| 最上位のキー、`watch`、`failed` | [ファイルの形](#ファイルの形) |
+| 最上位のキー、`watch`、`failure` | [ファイルの形](#ファイルの形) |
 | CAN・J1939 アサーションの証拠（`steps[].can_evidence`） | [CAN・J1939 アサーションの証拠（`steps[].can_evidence`）](#canj1939-アサーションの証拠stepscan_evidence) |
 | `series[]`、`columns`、`not_applied_from` | [値の列（`series[]`）](#値の列series) |
 | `lines[]` と `dither` の線 | [入力の線（`lines[]`）](#入力の線lines) |
@@ -50,7 +50,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 - 図の下の表に、同じ手順、入力の線、指摘があります。
 - ページは英語か日本語です。アドレスの `?lang=en` か `?lang=ja`、なければブラウザの言語、それもなければ英語です。ファイルとランチャーの名前、値、文は、そのまま出します。
 - Web サーバーから配ったページは、`?src=` でファイルのアドレスも受け取ります。同じサーバーのものだけです（`timeline.html?src=runs/throttle_step.timeline.json`）。
-- ページが読むのは、形の版 2 のファイルです。ほかの版（版 1 を含む）のファイルは、描かずに、表示できないと言います。知らないキーは無視し、知らない値と、変数の型に合わない値は、描かずに段の下に名前を出します。表示できないファイルを開くと、ページは何も出さない状態に戻ります（前のファイルの図を、そのファイルのものと取り違えないため）。表示しているファイルの名前は、上の欄に出ます。
+- ページが読むのは、形の版 2 と版 3 のファイルです（旧版の版 2 ファイルは入力を変更せずにメモリ上で版 3 形へ正規化して読み込みます）。ほかの版（版 1 を含む）のファイルは、描かずに、表示できないと言います。知らないキーは無視し、知らない値と、変数の型に合わない値は、描かずに段の下に名前を出します。表示できないファイルを開くと、ページは何も出さない状態に戻ります（前のファイルの図を、そのファイルのものと取り違えないため）。表示しているファイルの名前は、上の欄に出ます。ブラウザや Node からの自動化向けに、`@vehicle-sil/gui-client/timeline` は Python の `diff_timelines()` と同一セマンティクスの `diffTimelines()` と `isWallClockVariable()` も公開します。
 
 ブラウザや gRPC パッケージを使わず端末からタイムラインファイルを調べるには、ビルド済みツールの `python/` ディレクトリ（またはリポジトリの `python/`）を `PYTHONPATH` に追加し、オフラインの `vehicle_sil_control timeline` CLI（`python3 -S -m vehicle_sil_control timeline summary <file> --json`）を実行します。JSON のみや旧インラインのタイムラインは Python 標準ライブラリだけで読め、`can_log` を宣言したタイムライン（`--record-can` で生成）や `.canlog` 直接照会ではネイティブ共有ライブラリ `vehicle_sil_can_log_c` を遅延読込します（ビルド済み `tools` の `python/vehicle_sil_control/_native/` に同梱済み。ソースチェックアウトから使う場合は `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` で単体ビルドします）。移動・共有時は `*.timeline.json` と `*.canlog` を必ずペアで扱ってください（`can_log` が宣言されている場合だけ兄弟 `.canlog` を検証して読み込みます）。
 
@@ -65,14 +65,14 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 
 | キー | 値 |
 |---|---|
-| `vehicle_sil_timeline` | この形式のバージョン（今は 2） |
+| `vehicle_sil_timeline` | この形式のバージョン（今は 3。リーダーは 2 と 3 の両方を受理） |
 | `vehicle_sil` | vehicle-sil のバージョン |
 | `file`、`variant`、`params` | 設定ファイル（引数のとおり）、機種（なければ `null`）、シナリオのパラメーターと効いた値（`check --json` の `scenario.params` と同じ形） |
 | `time_step_ms` | controller のタイムステップ（`run --json` の `timing.time_step_ms` と同じ） |
 | `scenario` | `file`、`name`、省略可能な `case`、`status`、`over_at_ms`、`end_ms`（`run --json` と同じ）、省略可能な `failed_at_ms`（`status` が `"failed"` で仮想時刻上の失敗時刻があるときに出力。全手順通過後の dither 書き込み失敗を含む）、および省略可能なシナリオ単位の失敗メタデータ（`code`、`message`、`failed_file`、`failed_line`、`failed_name`、`failed_call_stack`。`status` が `"failed"` かつ `status: "failed"` の手順がないときに出力）。手動実行（`--scenario` なしの `--record`、`--record-events` または `--record-can`）では `null` |
 | `recorded_to_ms` | シナリオ実行・手動実行のいずれでも常に最上位に出力される、記録したタイムラインの右端の仮想時刻（何も記録されなかったときは `null`。下の「記録の終わり」） |
 | `variables[]` | シナリオが使う変数（最初に出た順）と、続けて `--record` / `"record"` で追加指定された変数。`name`、`participant`、`type`、`causality`、`unit`、`min`、`max`、`items`（enum）、`ecu_step_ms`（その ECU のステップ幅）、`written`（シナリオが書く）、`watched`（条件が読む）、省略可能な `recorded`（`--record` / `"record"` で指定されたときだけ `true`、それ以外は省略） |
-| `steps[]` | 手順。`run --json` の `scenario.steps[]` と同じキー（省略可能な `file`、`name`、`can_evidence`、`call_stack` を含む）に、`lines`、`watch`、`failed` を足したもの |
+| `steps[]` | 手順。`run --json` の `scenario.steps[]` と同じキー（省略可能な `file`、`name`、`can_evidence`、`call_stack` を含む）に、`lines`、`watch`、`failure` を足したもの |
 | `series[]` | 値の列（下） |
 | `lines[]` | 入力ごとの線: 手順が置いた値と動き（下の「入力の線」） |
 | `events[]` | 省略可能（`--record-events` / `"record_events"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付きの構造化 ECU イベント（`at_ms`、`participant`、`level`、`text`。下の「仮想時刻付き ECU イベント」） |
@@ -84,7 +84,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 
 読む側は、知らないキーを無視します。知らない値（系列の `source` と `encoding`、`watch` の `mode`、条件の `op`、手順の `kind`、線の `kind` と `base_source`、`shape` の `type`）は、その部分を描かずに名前と `text` を出します。形式のバージョンを上げずに、キーと値が増えることがあります。手順の `status` は、これに入りません。[結果を決める値](scenario.md#結果を決める値)を見てください。
 
-この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）、最上位の `can_log` と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、最上位の `faults`（および障害要素の省略可能な `controller`・`requested_end_ms`。Run に障害ルールが 1 件以上あるか、バス別 ECU ゲートが `false` になったときだけ）、変数の `recorded`、手順の `expect_skipped`、`can_evidence`（およびその条件付きターゲット・時刻・連番キー）、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case`・`failed_at_ms`・`code`・`message`・`failed_file`・`failed_line`・`failed_name`・`failed_call_stack` で、該当するときだけ書きます。
+この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）、最上位の `can_log` と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、最上位の `faults`（および障害要素の省略可能な `controller`・`requested_end_ms`。Run に障害ルールが 1 件以上あるか、バス別 ECU ゲートが `false` になったときだけ）、変数の `recorded`、手順の `expect_skipped`、`can_evidence`（およびその条件付きターゲット・時刻・連番キー）、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` と `failure.conditions[].expected[]` の `variable`、`failure.conditions[]` の `compared`、線の `file`、`scenario` の `case`・`failed_at_ms`・`code`・`message`・`failed_file`・`failed_line`・`failed_name`・`failed_call_stack` で、該当するときだけ書きます。
 
 手順の `lines` は、その手順が置いた線の、いちばん上の `lines[]` の中の位置（0 から）の配列です（書かない手順、時刻が `recorded_to_ms` より後の手順、書き込みを 1 つも送らなかった手順では空）。
 
@@ -100,16 +100,24 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 - `watch.conditions[]` は変数ごとで、`variable` と `compare[]`（`op` は `eq`、`ne`、`ge`、`le`、`gt`、`lt`、`near`。`value`（変数間比較のときは `value: null` と `"variable": "<participant>.<名前>"`）。`near` には `tolerance`。ほかの `op` では `tolerance` は `null`）です。
 - シナリオが届かなかった手順（`not_run`）の `from_ms` と `to_ms` は `null` です。
 
-失敗した手順の `failed` は、失敗の中身を数で持ちます（ほかの手順では `null`。人向けの文は `message`）。
+失敗した手順の `failure` は、`run --json` の `steps[].failure` と揃えた形で失敗の中身を持ちます（ほかの手順では `null`。人向けの文は `message`）。
 
 ```json
-"failed": {
+"failure": {
   "at_ms": 1340,
   "code": "scenario-failed",
   "conditions": [
     {
       "condition": 0,
-      "value": 3050,
+      "variable": "Engine.engine.speed",
+      "expected": [
+        {
+          "op": "le",
+          "value": 3000,
+          "tolerance": null
+        }
+      ],
+      "actual": 3050,
       "sample_ms": 1340
     }
   ],
@@ -118,13 +126,13 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 }
 ```
 
-- `conditions[]` は、成り立たなかった条件の全部です。`condition` は `watch.conditions[]` の添字（0 から）、`value` と `sample_ms` は、そのときの値と、その値のサンプルの時刻です。値がまだなかった条件、非有限値だった条件、`during` の区間にサンプルが 1 つもなかった条件では、どちらも `null` です。その条件の変数間比較が失敗したときは、`compared` に右辺の変数（`{ "variable", "value", "sample_ms" }`。右辺のサンプルが未着・非有限・`during` 区間内で未着のときは `value` と `sample_ms` が `null`）を並べます。
+- `conditions[]` は、成り立たなかった条件の全部です。`condition` は `watch.conditions[]` の添字（0 から）、`variable` は読んだ変数、`expected` は期待比較の配列（`watch.conditions[].compare[]` と同じ形）、`actual` と `sample_ms` は、そのときの値と、その値のサンプルの時刻です。値がまだなかった条件、非有限値だった条件、`during` の区間にサンプルが 1 つもなかった条件では、`actual` と `sample_ms` はどちらも `null` です。その条件の変数間比較が失敗したときは、`compared` に右辺の変数（`{ "variable", "value", "sample_ms" }`。右辺のサンプルが未着・非有限・`during` 区間内で未着のときは `value` と `sample_ms` が `null`）を並べます。
 - `writes[]` と `write` は、失敗した書き込みです（下）。書き込みの失敗でない手順では、`writes[]` は空で、`write` は `null` です。
 
 書き込みで失敗した手順では、`writes[]` に、シナリオがその時刻に一緒に送った書き込みが全部入ります。次の例では、1 つの `set` が participant `Body` の 2 つの変数を書き、2 つ目を ECU の setter が断りました。
 
 ```json
-"failed": {
+"failure": {
   "at_ms": 20,
   "code": "scenario-write",
   "conditions": [],
@@ -134,14 +142,16 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
       "at_ms": 20,
       "value": 2,
       "point": 0,
-      "applied": true
+      "applied": true,
+      "reason": null
     },
     {
       "variable": "Body.level",
       "at_ms": 20,
       "value": 13,
       "point": 1,
-      "applied": false
+      "applied": false,
+      "reason": "level: out of range"
     }
   ],
   "write": 1
@@ -452,6 +462,7 @@ Run に 1 件以上の CAN 選択通信障害ルールが宣言されている�
   "index": 0,
   "placement": "can_bus_simulator",
   "network": "J1939_CAN",
+  "network_kind": "can",
   "participant": "Engine",
   "controller": "J1939_CAN",
   "direction": "tx",
@@ -473,6 +484,7 @@ Run に 1 件以上の CAN 選択通信障害ルールが宣言されている�
 | `index` | 0 始まりの添字: `can_bus_simulator` ルール（`simulation.yaml`、シナリオ、要求ファイルの統合順）の後に、`"ecu_gate"` の各区間が連番で続く |
 | `placement` | シミュレーション構成上で障害が適用された位置: `"can_bus_simulator"`（バス側 `faults` ルール）または `"ecu_gate"`（`<participant>.ecu.bus.<net>.{connected,tx,rx}` の `false` 区間） |
 | `network` | 対象のネットワーク名（`<net>`。`network_names` / `--map-network` で改名されている場合はシミュレーション上のネットワーク名） |
+| `network_kind` | 障害対象バスの種別: `"can"`、`"lin"`、または `"ethernet"`（版 3 では必須。旧版 2 の読込時は `"can_bus_simulator"` のみ `"can"` を補完し、`"ecu_gate"` 等は `null`/`None`） |
 | `participant` | 対象の SIL Kit participant 名 |
 | `controller` | 省略可能: `participant` 上の対象 SIL Kit CAN コントローラー名。`"ecu_gate"` エントリ、および `"can_bus_simulator"` ルールが `network` 上の当該 `participant` の全 CAN コントローラーに適用される場合は省略 |
 | `direction` | 遮断するフレーム方向: `"tx"`、`"rx"`、または `"both"`（`"ecu_gate"` では `tx`・`rx`・`connected` に対応） |

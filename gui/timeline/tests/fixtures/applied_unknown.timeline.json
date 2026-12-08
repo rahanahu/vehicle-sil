@@ -1,5 +1,5 @@
 {
-  "vehicle_sil_timeline": 2,
+  "vehicle_sil_timeline": 3,
   "vehicle_sil": "0.1.0",
   "file": "simulation.yaml",
   "variant": null,
@@ -68,7 +68,7 @@
       "message": null,
       "lines": [0],
       "watch": null,
-      "failed": null
+      "failure": null
     },
     {
       "index": 2,
@@ -83,7 +83,7 @@
       "message": "the write for 40 ms was not applied by participant 'Body': it was queued, but no result came; which of the 2 writes of that command the ECU applied is not known",
       "lines": [1, 2],
       "watch": null,
-      "failed": {
+      "failure": {
         "at_ms": 40,
         "code": "scenario-write",
         "conditions": [],
@@ -93,14 +93,16 @@
             "at_ms": 40,
             "value": 2,
             "point": 0,
-            "applied": null
+            "applied": null,
+            "reason": null
           },
           {
             "variable": "Body.level",
             "at_ms": 40,
             "value": 13,
             "point": 1,
-            "applied": null
+            "applied": null,
+            "reason": null
           }
         ],
         "write": null
@@ -145,7 +147,7 @@
           }
         ]
       },
-      "failed": null
+      "failure": null
     }
   ],
   "series": [

@@ -43,7 +43,15 @@ import {
   renderTables,
   statusClass,
 } from './summary-tables.ts';
-import { isNum, isObject, nonEmptyString, parseNumber } from './types.ts';
+import {
+  faultNetworkKindBadge,
+  isCanOpenableFault,
+  isNum,
+  isObject,
+  nonEmptyString,
+  parseNumber,
+  stepFailureOf,
+} from './types.ts';
 import type {
   RawStep,
   TimelineModel,
@@ -85,20 +93,22 @@ export function faultOf(
     : undefined;
 }
 
-/** Focuses the cursor at a fault's start time and dispatches `opencan`. */
+/** Focuses the cursor at a fault's start time and dispatches `opencan` when the fault is CAN (or legacy unknown). */
 export function activateFaultImpl(c: TimelineContext, faultIndex: number): boolean {
   const fault = faultOf(c, faultIndex);
   if (!fault) return false;
   const atMs = fault.effectiveStartMs ?? fault.requestedStartMs;
   pinCursorImpl(c, atMs, { faultIndex: fault.index });
-  c.emit(
-    'opencan',
-    {
-      atMs,
-      fault: { ...fault, dropCounts: { ...fault.dropCounts } },
-    },
-    true,
-  );
+  if (isCanOpenableFault(fault)) {
+    c.emit(
+      'opencan',
+      {
+        atMs,
+        fault: { ...fault, dropCounts: { ...fault.dropCounts } },
+      },
+      true,
+    );
+  }
   return true;
 }
 
@@ -613,10 +623,11 @@ export function focusStepImpl(
   const st = stepOf(c, index);
   if (!m || !st) return false;
   const preserve = Boolean(options?.preserveZoom);
+  const stFail = stepFailureOf(st);
   const targetAt =
     st.status === 'failed'
-      ? isObject(st.failed) && isNum(st.failed.at_ms)
-        ? st.failed.at_ms
+      ? stFail && isNum(stFail.at_ms)
+        ? stFail.at_ms
         : isNum(st.at_ms)
           ? st.at_ms
           : (st.start_ms ?? null)
@@ -893,21 +904,32 @@ export function showFaultTooltip(
       rx: fault.dropCounts.rxSuppressed,
     });
     const matchedText = c.t('faults.matched', { count: fault.matchedControllers });
+    const kindBadge = faultNetworkKindBadge(fault.networkKind);
+    const headChildren: HTMLElement[] = [
+      h('span', {
+        class: `fault-badge ${faultPlacementClass(fault.placement)}`,
+        text: faultPlacementWord(fault.placement, c.t),
+      }),
+    ];
+    if (kindBadge) {
+      headChildren.push(
+        h('span', {
+          class: 'fault-badge fault-network-kind',
+          'data-network-kind': fault.networkKind as string,
+          text: kindBadge,
+        }),
+      );
+    }
+    headChildren.push(
+      h('code', { text: fault.network }),
+      h('code', { text: target }),
+      h('span', {
+        class: `fault-badge ${faultDirectionClass(fault.direction)}`,
+        text: faultDirectionWord(fault.direction, c.t),
+      }),
+    );
     tip.replaceChildren(
-      h(
-        'div',
-        { class: 'fault-tooltip-head' },
-        h('span', {
-          class: `fault-badge ${faultPlacementClass(fault.placement)}`,
-          text: faultPlacementWord(fault.placement, c.t),
-        }),
-        h('code', { text: fault.network }),
-        h('code', { text: target }),
-        h('span', {
-          class: `fault-badge ${faultDirectionClass(fault.direction)}`,
-          text: faultDirectionWord(fault.direction, c.t),
-        }),
-      ),
+      h('div', { class: 'fault-tooltip-head' }, ...headChildren),
       h('div', {
         class: 'fault-tooltip-meta',
         text: `${faultEffectiveText(fault, c.t)} · ${faultEndReasonWord(fault.endReason, c.t)}`,
@@ -1283,9 +1305,10 @@ export function attachChartPointer(c: TimelineContext): void {
       c.state.selectedEventIndex = null;
       c.state.selectedCanIndex = null;
       c.state.selectedFaultIndex = null;
+      const savedFail = stepFailureOf(savedStep);
       const targetAt =
         savedStep.status === 'failed'
-          ? (savedStep.failed?.at_ms ?? savedStep.at_ms ?? savedStep.start_ms)
+          ? (savedFail?.at_ms ?? savedStep.at_ms ?? savedStep.start_ms)
           : (savedStep.start_ms ?? savedStep.at_ms);
       if (isNum(targetAt)) {
         c.state.pinned = true;

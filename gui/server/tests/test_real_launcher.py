@@ -644,7 +644,7 @@ def test_real_template_provenance_multicase_error_and_recording_playback_parity(
 
         st_tl, tl = await c.get(f"api/timeline/{started['run_id']}")
         assert st_tl == 200 and isinstance(tl, dict), tl
-        assert tl["vehicle_sil_timeline"] == 2
+        assert tl["vehicle_sil_timeline"] == 3
         assert tl["scenario"]["status"] == "passed"
         assert tl["steps"][0]["file"] == "scenarios/templates/throttle_check.yaml"
         assert tl["steps"][0]["name"] == "mid: apply"
@@ -904,7 +904,7 @@ def test_real_multicase_params_session_intent_rerun_and_hot_standby(tmp_path: Pa
         }
 
         st_tl, tl = await c.get(f"api/timeline/{run1['run_id']}")
-        assert st_tl == 200 and tl["vehicle_sil_timeline"] == 2, tl
+        assert st_tl == 200 and tl["vehicle_sil_timeline"] == 3, tl
         assert tl["scenario"]["status"] == "passed"
         assert tl["scenario"]["case"] == "load"
         assert tl["steps"][0]["call_stack"][0]["name"] == "invoke template"

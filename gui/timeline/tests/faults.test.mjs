@@ -152,6 +152,7 @@ test('readFaults & buildModel parse can_bus_simulator, ecu_gate, open-ended requ
     index: 0,
     placement: 'can_bus_simulator',
     network: 'J1939_CAN',
+    networkKind: 'can',
     participant: 'Engine',
     controller: 'J1939_CAN',
     direction: 'tx',
@@ -169,6 +170,7 @@ test('readFaults & buildModel parse can_bus_simulator, ecu_gate, open-ended requ
     index: 1,
     placement: 'ecu_gate',
     network: 'J1939_CAN',
+    networkKind: null,
     participant: 'Dashboard',
     controller: null,
     direction: 'rx',
@@ -186,6 +188,7 @@ test('readFaults & buildModel parse can_bus_simulator, ecu_gate, open-ended requ
     index: 2,
     placement: 'can_bus_simulator',
     network: 'AUX_CAN',
+    networkKind: 'can',
     participant: 'GhostECU',
     controller: null,
     direction: 'both',
@@ -897,5 +900,123 @@ test('half-open [effectiveStartMs, effectiveEndMs) boundary, controller trimming
     for (const btn of openBtns()) {
       assert.equal(btn.hasAttribute('aria-selected'), false);
     }
+  });
+});
+
+test('multibus network_kind renders CAN/LIN/ETH badges and restricts Open CAN & opencan event to CAN or legacy null', async () => {
+  const tl = makeFaultTimeline(
+    [
+      {
+        index: 0,
+        placement: 'can_bus_simulator',
+        network: 'J1939_CAN',
+        network_kind: 'can',
+        participant: 'Engine',
+        direction: 'tx',
+        requested_start_ms: 100,
+        requested_end_ms: 300,
+        effective_start_ms: 100,
+        effective_end_ms: 300,
+        end_reason: 'scheduled_end',
+        drop_counts: { tx_canceled: 2, rx_suppressed: 0 },
+        matched_controllers: 1,
+      },
+      {
+        index: 1,
+        placement: 'ecu_gate',
+        network: 'LIN_BODY',
+        network_kind: 'lin',
+        participant: 'Body',
+        direction: 'rx',
+        requested_start_ms: 350,
+        requested_end_ms: 550,
+        effective_start_ms: 350,
+        effective_end_ms: 550,
+        end_reason: 'cleared',
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+        matched_controllers: 1,
+      },
+      {
+        index: 2,
+        placement: 'ecu_gate',
+        network: 'ETH_BACKBONE',
+        network_kind: 'ethernet',
+        participant: 'Gateway',
+        direction: 'both',
+        requested_start_ms: 600,
+        requested_end_ms: 800,
+        effective_start_ms: 600,
+        effective_end_ms: 800,
+        end_reason: 'cleared',
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+        matched_controllers: 1,
+      },
+      {
+        index: 3,
+        placement: 'ecu_gate',
+        network: 'LEGACY_BUS',
+        participant: 'Legacy',
+        direction: 'rx',
+        requested_start_ms: 820,
+        requested_end_ms: 900,
+        effective_start_ms: 820,
+        effective_end_ms: 900,
+        end_reason: 'cleared',
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+        matched_controllers: 1,
+      },
+    ],
+    { vehicle_sil_timeline: 3 },
+  );
+
+  await withMockDom(async ({ Element }) => {
+    const el = new Element();
+    el.data = tl;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+    const openEvents = [];
+    el.addEventListener('opencan', (e) => openEvents.push(e.detail));
+
+    const badges = el._shadow.querySelectorAll('[data-testid=fault-network-kind]');
+    assert.deepEqual(
+      badges.map((b) => b.textContent),
+      ['CAN', 'LIN', 'ETH'],
+    );
+
+    const openBtns = el._shadow.querySelectorAll('[data-testid=fault-open-can]');
+    // Only index 0 (can) and index 3 (legacy null) have Open CAN button; index 1 (lin) and 2 (ethernet) do NOT!
+    assert.deepEqual(
+      openBtns.map((b) => Number(b.getAttribute('data-fault-index'))),
+      [0, 3],
+    );
+
+    const bars = el._shadow.querySelectorAll('[data-testid=fault-bar]');
+    assert.equal(bars.length, 4);
+    assert.equal(bars[0].getAttribute('data-network-kind'), 'can');
+    assert.equal(bars[1].getAttribute('data-network-kind'), 'lin');
+    assert.equal(bars[2].getAttribute('data-network-kind'), 'ethernet');
+    assert.equal(bars[3].getAttribute('data-network-kind'), null);
+
+    // Clicking LIN fault bar pins cursor at 350 ms without emitting opencan!
+    bars[1].dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+    assert.equal(el.cursor, 350);
+    assert.equal(openEvents.length, 0);
+
+    // Clicking Ethernet fault bar pins cursor at 600 ms without emitting opencan!
+    bars[2].dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+    assert.equal(el.cursor, 600);
+    assert.equal(openEvents.length, 0);
+
+    // Clicking CAN fault bar pins cursor at 100 ms AND emits opencan with networkKind='can'!
+    bars[0].dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+    assert.equal(el.cursor, 100);
+    assert.equal(openEvents.length, 1);
+    assert.equal(openEvents[0].fault.networkKind, 'can');
+
+    // Clicking legacy null fault bar pins cursor at 820 ms AND emits opencan with networkKind=null!
+    bars[3].dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+    assert.equal(el.cursor, 820);
+    assert.equal(openEvents.length, 2);
+    assert.equal(openEvents[1].fault.networkKind, null);
   });
 });

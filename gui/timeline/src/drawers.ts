@@ -12,7 +12,7 @@ import {
   faultWindowText,
   isFaultActiveAt,
 } from './layout.ts';
-import { isNum } from './types.ts';
+import { faultNetworkKindBadge, isCanOpenableFault, isNum } from './types.ts';
 import type { TimelineModel } from './types.ts';
 
 function canMode(f: CanFilterState): CanTraceMode {
@@ -847,24 +847,40 @@ export function renderFaultsDrawer(
       .filter(Boolean)
       .join(' ');
     const target = faultTargetLabel(fault);
+    const kindBadge = faultNetworkKindBadge(fault.networkKind);
+    const canOpen = isCanOpenableFault(fault);
     const pinRow = () => onPin(jumpAt, { faultIndex: fault.index });
-    const openBtn = h('button', {
-      type: 'button',
-      class: 'fault-open-can',
-      'data-testid': 'fault-open-can',
-      'data-fault-index': fault.index,
-      'aria-label': c.t('faults.openCanLabel', {
-        at: fmtMs(jumpAt),
-        index: fault.index,
-        target,
-        network: fault.network,
-      }),
-      text: c.t('faults.openCan'),
-      onclick: (e) => {
-        e.stopPropagation();
-        onOpenCan(fault.index);
-      },
-    });
+    const actionCellContent = canOpen
+      ? h('button', {
+          type: 'button',
+          class: 'fault-open-can',
+          'data-testid': 'fault-open-can',
+          'data-fault-index': fault.index,
+          'aria-label': c.t('faults.openCanLabel', {
+            at: fmtMs(jumpAt),
+            index: fault.index,
+            target,
+            network: fault.network,
+          }),
+          text: c.t('faults.openCan'),
+          onclick: (e) => {
+            e.stopPropagation();
+            onOpenCan(fault.index);
+          },
+        })
+      : h('span', { class: 'muted', text: '—' });
+    const networkCellChildren: (HTMLElement | string)[] = kindBadge
+      ? [
+          h('span', {
+            class: 'fault-badge fault-network-kind',
+            'data-testid': 'fault-network-kind',
+            'data-network-kind': fault.networkKind as string,
+            text: kindBadge,
+          }),
+          ' ',
+          h('code', { text: fault.network }),
+        ]
+      : [h('code', { text: fault.network })];
     return h(
       'tr',
       {
@@ -874,6 +890,7 @@ export function renderFaultsDrawer(
         'data-applied': fault.applied ? 'true' : 'false',
         'data-placement': fault.placement,
         'data-direction': fault.direction,
+        ...(fault.networkKind ? { 'data-network-kind': fault.networkKind } : {}),
         'aria-selected': isSelected || isAtCursor ? 'true' : 'false',
         title: c.t('faults.pinRow', { at: fmtMs(jumpAt) }),
         onclick: pinRow,
@@ -887,7 +904,7 @@ export function renderFaultsDrawer(
           text: faultPlacementWord(fault.placement, c.t),
         }),
       ),
-      h('td', {}, h('code', { text: fault.network })),
+      h('td', {}, ...networkCellChildren),
       h('td', {}, h('code', { text: target })),
       h(
         'td',
@@ -919,7 +936,7 @@ export function renderFaultsDrawer(
         }),
       }),
       h('td', { class: 'num', text: String(fault.matchedControllers) }),
-      h('td', {}, openBtn),
+      h('td', {}, actionCellContent),
     );
   });
 

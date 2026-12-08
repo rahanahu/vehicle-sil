@@ -18,7 +18,7 @@ import {
 import { Observable, catchError, map, of } from 'rxjs';
 
 const TIMELINE_API_PATH_RE = /^\/?api\/timeline\/([A-Za-z0-9_.-]+)$/;
-const EXPECTED_TIMELINE_FORMAT = 2;
+const SUPPORTED_TIMELINE_FORMATS = new Set<number>([2, 3]);
 const MAX_STD_CAN_ID = 0x7ff;
 const MAX_EXT_CAN_ID = 0x1fffffff;
 const MAX_CAN_DLC = 15;
@@ -312,12 +312,14 @@ function parseCanLogMeta(raw: unknown): CanReplayCanLogMeta | null {
 
 /**
  * 有効な障害の中にタップ位置の非対称性（バス上の観測点にはフレームが出ても対象 ECU に届かない可能性）を
- * 生じさせる障害（`rx` / `both` / `ecu_gate`）が含まれるかを返す。
+ * 生じさせる CAN 障害（または種別不明の旧 v2 障害）が含まれるかを返す。
+ * LIN / Ethernet 障害に対しては CAN タップ前提の警告を出さない。
  */
 export function hasTapAsymmetryFault(activeFaults: readonly CanReplayFault[]): boolean {
   return activeFaults.some(
     (fault) =>
-      fault.direction === 'rx' || fault.direction === 'both' || fault.placement === 'ecu_gate',
+      (fault.networkKind === 'can' || fault.networkKind === null) &&
+      (fault.direction === 'rx' || fault.direction === 'both' || fault.placement === 'ecu_gate'),
   );
 }
 
@@ -336,9 +338,15 @@ function extractFailureAtMs(steps: readonly unknown[], scenario: unknown): numbe
   }
   for (const rawStep of steps) {
     if (!isPlainObject(rawStep) || rawStep['status'] !== 'failed') continue;
-    const failed = hasOwn(rawStep, 'failed') ? rawStep['failed'] : null;
-    if (isPlainObject(failed) && isFiniteNonNegative(failed['at_ms'])) {
-      return normalizeZero(failed['at_ms']);
+    const failureObj = hasOwn(rawStep, 'failure')
+      ? isPlainObject(rawStep['failure'])
+        ? rawStep['failure']
+        : null
+      : hasOwn(rawStep, 'failed') && isPlainObject(rawStep['failed'])
+        ? rawStep['failed']
+        : null;
+    if (failureObj !== null && isFiniteNonNegative(failureObj['at_ms'])) {
+      return normalizeZero(failureObj['at_ms']);
     }
     if (isFiniteNonNegative(rawStep['at_ms'])) {
       return normalizeZero(rawStep['at_ms']);
@@ -366,7 +374,7 @@ function extractTitle(
 }
 
 /**
- * `vehicle_sil_timeline` (format 2) の JSON 文字列またはオブジェクトを検証し、`CanReplayModel` へ変換する。
+ * `vehicle_sil_timeline` (format 2 / 3) の JSON 文字列またはオブジェクトを検証し、`CanReplayModel` へ変換する。
  *
  * - `can_frames === undefined`（未記録）、`can_frames: []`（0 件記録）、欠落（`limits.can_dropped`）を
  *   厳密に区別する。
@@ -396,7 +404,7 @@ export function parseCanReplayTimeline(
   }
 
   const formatVersion = doc['vehicle_sil_timeline'];
-  if (formatVersion !== EXPECTED_TIMELINE_FORMAT) {
+  if (typeof formatVersion !== 'number' || !SUPPORTED_TIMELINE_FORMATS.has(formatVersion)) {
     return {
       ok: false,
       code: 'unsupported-format',

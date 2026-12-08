@@ -1,6 +1,6 @@
 {
-  "vehicle_sil_timeline": 2,
-  "vehicle_sil": "0.9.0-rc.1",
+  "vehicle_sil_timeline": 3,
+  "vehicle_sil": "0.10.0-rc.2",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],
@@ -69,7 +69,7 @@
       "message": null,
       "lines": [0],
       "watch": null,
-      "failed": null
+      "failure": null
     },
     {
       "index": 2,
@@ -84,7 +84,7 @@
       "message": "the write for 40 ms was not applied by participant 'Body': the ECU rejected it (level: a setter threw: 13 is not a level); the ECU had already applied the write before it in that command (Body.mode = auto (2)), and it stays applied",
       "lines": [1, 2],
       "watch": null,
-      "failed": {
+      "failure": {
         "at_ms": 40,
         "code": "scenario-write",
         "conditions": [],
@@ -94,14 +94,16 @@
             "at_ms": 40,
             "value": 2,
             "point": 0,
-            "applied": true
+            "applied": true,
+            "reason": null
           },
           {
             "variable": "Body.level",
             "at_ms": 40,
             "value": 13,
             "point": 1,
-            "applied": false
+            "applied": false,
+            "reason": "level: a setter threw: 13 is not a level"
           }
         ],
         "write": 1
@@ -146,7 +148,7 @@
           }
         ]
       },
-      "failed": null
+      "failure": null
     }
   ],
   "series": [

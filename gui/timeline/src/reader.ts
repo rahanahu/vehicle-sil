@@ -1,23 +1,92 @@
 import { fmtMs } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
-import { FORMAT, KNOWN, isNum, isObject, knows } from './types.ts';
+import { FORMAT, KNOWN, SUPPORTED_FORMATS, isNum, isObject, knows } from './types.ts';
 import type {
+  RawFailed,
+  RawFailedCondition,
+  RawFailedWrite,
   RawLimits,
   RawSeries,
+  RawStep,
   RawTimeline,
   ScalarValue,
   SeriesGap,
   SeriesModel,
+  TimelineNetworkKind,
   VehicleSilTimelineFault,
 } from './types.ts';
 
 export type ReadTimelineResult =
   { timeline: RawTimeline; error?: undefined } | { error: string; timeline?: undefined };
 
+const SUPPORTED_FORMAT_LABEL = SUPPORTED_FORMATS.join(' / ');
+const VALID_NETWORK_KINDS = new Set<string>(['can', 'lin', 'ethernet']);
+
+function normalizeFailureObject(rawFail: RawFailed, rawWatch: RawStep['watch']): RawFailed {
+  const watchConds =
+    isObject(rawWatch) && Array.isArray(rawWatch.conditions) ? rawWatch.conditions : [];
+  const conditions: RawFailedCondition[] = Array.isArray(rawFail.conditions)
+    ? rawFail.conditions.map((fc) => {
+        if (!isObject(fc)) return fc;
+        const condIdx = fc.condition;
+        const wc =
+          typeof condIdx === 'number' && Number.isInteger(condIdx) && isObject(watchConds[condIdx])
+            ? watchConds[condIdx]
+            : null;
+        const out: RawFailedCondition = { ...fc };
+        if (!('actual' in out)) {
+          out.actual = 'value' in fc ? fc.value : null;
+        }
+        delete out.value;
+        if (typeof out.variable !== 'string' && wc && typeof wc.variable === 'string') {
+          out.variable = wc.variable;
+        }
+        if (!Array.isArray(out.expected) && wc && Array.isArray(wc.compare)) {
+          out.expected = wc.compare.map((cmp) => (isObject(cmp) ? { ...cmp } : cmp));
+        }
+        return out;
+      })
+    : [];
+  const writes: RawFailedWrite[] = Array.isArray(rawFail.writes)
+    ? rawFail.writes.map((w) => (isObject(w) ? { ...w, reason: w.reason ?? null } : w))
+    : [];
+  return { ...rawFail, conditions, writes };
+}
+
+function normalizeTimelineSteps(raw: Record<string, unknown>, fmt: number): RawTimeline {
+  const rawSteps = raw['steps'] as Record<string, unknown>[];
+  let anyChanged = fmt !== FORMAT;
+  const normalizedSteps = rawSteps.map((st) => {
+    const step = st as unknown as RawStep;
+    const hasFailureKey = 'failure' in step;
+    const rawFail = hasFailureKey
+      ? isObject(step.failure)
+        ? step.failure
+        : null
+      : fmt === 2 && isObject(step.failed)
+        ? step.failed
+        : null;
+    if (fmt === 2 || isObject(step.failure) || 'failed' in step) {
+      anyChanged = true;
+      const copy: RawStep = { ...step };
+      delete copy.failed;
+      copy.failure = rawFail ? normalizeFailureObject(rawFail, copy.watch) : null;
+      return copy;
+    }
+    return step;
+  });
+  if (!anyChanged) return raw as unknown as RawTimeline;
+  return {
+    ...(raw as unknown as RawTimeline),
+    vehicle_sil_timeline: FORMAT,
+    steps: normalizedSteps,
+  };
+}
+
 /**
- * Reads the text (or the parsed JSON) of a timeline file.
- * Returns { timeline } or { error } (a sentence that says what is wrong and what to do).
+ * Reads the text (or the parsed JSON) of a timeline file (format 2 or 3).
+ * Returns { timeline } (normalized to canonical format 3 without mutating input) or { error }.
  */
 export function readTimeline(
   input: unknown,
@@ -38,14 +107,18 @@ export function readTimeline(
   if (!isObject(data) || !('vehicle_sil_timeline' in data)) {
     return { error: tr('read.notTimeline', { label, how }) };
   }
-  if (data['vehicle_sil_timeline'] !== FORMAT) {
+  const rawFormat = data['vehicle_sil_timeline'];
+  if (
+    typeof rawFormat !== 'number' ||
+    !Number.isInteger(rawFormat) ||
+    !SUPPORTED_FORMATS.includes(rawFormat as (typeof SUPPORTED_FORMATS)[number])
+  ) {
     const by =
       typeof data['vehicle_sil'] === 'string'
         ? tr('read.writtenBy', { version: data['vehicle_sil'] })
         : '';
-    const rawFormat = data['vehicle_sil_timeline'];
     const format = rawFormat === undefined ? 'undefined' : JSON.stringify(rawFormat);
-    return { error: tr('read.otherFormat', { label, format, by, known: FORMAT }) };
+    return { error: tr('read.otherFormat', { label, format, by, known: SUPPORTED_FORMAT_LABEL }) };
   }
   if (data['scenario'] !== null && !isObject(data['scenario'])) {
     return { error: tr('read.noScenario', { label, how }) };
@@ -71,7 +144,7 @@ export function readTimeline(
   if (variables.some((v) => typeof v['name'] !== 'string')) {
     return { error: tr('read.noName', { label, how }) };
   }
-  return { timeline: data as unknown as RawTimeline };
+  return { timeline: normalizeTimelineSteps(data, rawFormat) };
 }
 
 /** Whether a value fits its variable's type. null fits all (a real that is no number); a type not known takes all. */
@@ -236,10 +309,19 @@ export function readFaults(raw: unknown): VehicleSilTimelineFault[] {
       typeof rawController === 'string' && rawController.trim().length > 0
         ? rawController.trim()
         : null;
+    const placement = typeof item['placement'] === 'string' ? item['placement'] : '';
+    const rawNetworkKind = item['network_kind'];
+    let networkKind: TimelineNetworkKind | null = null;
+    if (typeof rawNetworkKind === 'string' && VALID_NETWORK_KINDS.has(rawNetworkKind)) {
+      networkKind = rawNetworkKind as TimelineNetworkKind;
+    } else if (placement === 'can_bus_simulator') {
+      networkKind = 'can';
+    }
     faults.push({
       index,
-      placement: typeof item['placement'] === 'string' ? item['placement'] : '',
+      placement,
       network: typeof item['network'] === 'string' ? item['network'] : '',
+      networkKind,
       participant: typeof item['participant'] === 'string' ? item['participant'] : '',
       controller,
       direction: typeof item['direction'] === 'string' ? item['direction'] : '',

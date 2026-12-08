@@ -163,7 +163,7 @@ class TimelineValidationAndFixturesTest(unittest.TestCase):
             "not a dict",
             {},
             _minimal_timeline(vehicle_sil_timeline=1),
-            _minimal_timeline(vehicle_sil_timeline=3),
+            _minimal_timeline(vehicle_sil_timeline=4),
             _minimal_timeline(vehicle_sil_timeline=True),
             _minimal_timeline(vehicle_sil_timeline="2"),
             _minimal_timeline(recorded_to_ms=-1),
@@ -2464,6 +2464,174 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             self.assertFalse(timeline.is_wall_clock_variable(non_wall), non_wall)
         with self.assertRaises(TypeError):
             timeline.is_wall_clock_variable(123)  # type: ignore[arg-type]
+
+    def test_v2_v3_dual_reader_normalization_network_kind_and_mixed_diff(self) -> None:
+        v2_raw: dict[str, Any] = _minimal_timeline(
+            vehicle_sil_timeline=2,
+            recorded_to_ms=200,
+            scenario={"file": "s.yaml", "name": "mixed", "status": "failed", "over_at_ms": 100, "end_ms": 200},
+            variables=[
+                {"name": "Body.level", "type": "integer", "unit": "", "written": False, "watched": True},
+                {"name": "Body.peer.speed", "type": "real", "unit": "s/s", "recorded": True, "written": False, "watched": False},
+                {"name": "Body.peer.steps", "type": "integer", "unit": "", "recorded": True, "written": False, "watched": False},
+                {"name": "Body.ecu.connected", "type": "bool", "unit": "", "recorded": True, "written": False, "watched": False},
+            ],
+            steps=[
+                {
+                    "index": 1,
+                    "line": 4,
+                    "kind": "expect",
+                    "text": "expect Body.level eq 21",
+                    "status": "failed",
+                    "start_ms": 100,
+                    "at_ms": 100,
+                    "end_ms": 100,
+                    "code": "scenario-failed",
+                    "message": "not true",
+                    "lines": [],
+                    "watch": {
+                        "mode": "at",
+                        "from_ms": 100,
+                        "to_ms": None,
+                        "conditions": [
+                            {"variable": "Body.level", "compare": [{"op": "eq", "value": 21, "tolerance": None}]}
+                        ],
+                    },
+                    "failed": {
+                        "at_ms": 100,
+                        "code": "scenario-failed",
+                        "conditions": [{"condition": 0, "value": 20, "sample_ms": 100}],
+                        "writes": [],
+                        "write": None,
+                    },
+                }
+            ],
+            series=[
+                {"variable": "Body.level", "source": "sampled", "points": [[0, 20], [100, 20]]},
+                {"variable": "Body.peer.speed", "source": "sampled", "points": [[0, 1.5], [100, 2.5]]},
+                {"variable": "Body.peer.steps", "source": "sampled", "points": [[0, 1], [100, 10]]},
+                {"variable": "Body.ecu.connected", "source": "sampled", "points": [[0, True], [100, True]]},
+            ],
+            faults=[
+                {
+                    "index": 0,
+                    "placement": "can_bus_simulator",
+                    "network": "J1939_CAN",
+                    "participant": "Body",
+                    "direction": "tx",
+                    "requested_start_ms": 10,
+                    "requested_end_ms": 50,
+                    "effective_start_ms": 10.0,
+                    "effective_end_ms": 50.0,
+                    "end_reason": "scheduled_end",
+                    "drop_counts": {"tx_canceled": 2, "rx_suppressed": 0},
+                    "matched_controllers": 1,
+                },
+                {
+                    "index": 1,
+                    "placement": "ecu_gate",
+                    "network": "LIN_BODY",
+                    "participant": "Body",
+                    "direction": "rx",
+                    "requested_start_ms": 60,
+                    "requested_end_ms": 90,
+                    "effective_start_ms": 60.0,
+                    "effective_end_ms": 90.0,
+                    "end_reason": "cleared",
+                    "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0},
+                    "matched_controllers": 1,
+                },
+            ],
+        )
+        v2_snapshot = copy.deepcopy(v2_raw)
+        tl_v2 = Timeline.from_dict(v2_raw)
+        # Non-destructive copy: caller's dict is never mutated.
+        self.assertEqual(v2_raw, v2_snapshot)
+        self.assertEqual(tl_v2.source_format, 2)
+        self.assertEqual(tl_v2.first_failure_ms, 100.0)
+        self.assertEqual(tl_v2.faults[0]["network_kind"], "can")
+        self.assertIsNone(tl_v2.faults[1]["network_kind"])
+        summary_v2 = tl_v2.summary()
+        self.assertEqual(summary_v2["failures"][0]["conditions"][0]["actual"], 20)
+        self.assertEqual(summary_v2["failures"][0]["conditions"][0]["variable"], "Body.level")
+
+        # Build equivalent v3 timeline with different wall-clock peer.speed and explicit network_kind.
+        v3_raw = copy.deepcopy(v2_raw)
+        v3_raw["vehicle_sil_timeline"] = 3
+        v3_raw["steps"][0]["failure"] = {
+            "at_ms": 100,
+            "code": "scenario-failed",
+            "conditions": [
+                {
+                    "condition": 0,
+                    "variable": "Body.level",
+                    "expected": [{"op": "eq", "value": 21, "tolerance": None}],
+                    "actual": 20,
+                    "sample_ms": 100,
+                }
+            ],
+            "writes": [],
+            "write": None,
+        }
+        del v3_raw["steps"][0]["failed"]
+        v3_raw["series"][1]["points"] = [[0, 99.0], [100, 123.4]]  # wall-clock metric differs!
+        v3_raw["faults"][0]["network_kind"] = "can"
+        v3_raw["faults"][1]["network_kind"] = "lin"
+        tl_v3 = Timeline.from_dict(v3_raw)
+        self.assertEqual(tl_v3.source_format, 3)
+        self.assertEqual(tl_v3.faults[0]["network_kind"], "can")
+        self.assertEqual(tl_v3.faults[1]["network_kind"], "lin")
+
+        # Mixed v2-vs-v3 diff: skips wall-clock peer.speed and skips network_kind diff when v2 side is None!
+        d_mixed = diff_timelines(tl_v2, tl_v3)
+        self.assertTrue(d_mixed["identical"], d_mixed)
+        self.assertEqual(d_mixed["faults"]["total"], 0)
+
+        # With exclude_wall_clock=False, peer.speed divergence IS reported.
+        d_wall = diff_timelines(tl_v2, tl_v3, exclude_wall_clock=False)
+        self.assertFalse(d_wall["identical"])
+        self.assertEqual(d_wall["variables"]["items"][0]["variable"], "Body.peer.speed")
+
+        # Deterministic built-in variables (peer.steps, ecu.connected) are NOT excluded.
+        v3_steps_diff = copy.deepcopy(v3_raw)
+        v3_steps_diff["series"][2]["points"] = [[0, 1], [100, 11]]
+        d_steps = diff_timelines(tl_v3, v3_steps_diff)
+        self.assertFalse(d_steps["identical"])
+        self.assertEqual(d_steps["variables"]["items"][0]["variable"], "Body.peer.steps")
+
+        # v3-vs-v3 network_kind mismatch IS reported (NOT skipped when both sides are known).
+        v3_eth = copy.deepcopy(v3_raw)
+        v3_eth["faults"][1]["network_kind"] = "ethernet"
+        d_kind = diff_timelines(tl_v3, v3_eth)
+        self.assertFalse(d_kind["identical"])
+        self.assertEqual(d_kind["faults"]["total"], 2)
+        self.assertEqual(d_kind["faults"]["only_before"][0]["network_kind"], "lin")
+        self.assertEqual(d_kind["faults"]["only_after"][0]["network_kind"], "ethernet")
+
+        # v3 requires network_kind in {"can", "lin", "ethernet"}.
+        v3_missing_kind = copy.deepcopy(v3_raw)
+        del v3_missing_kind["faults"][1]["network_kind"]
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(v3_missing_kind)
+        v3_bad_kind = copy.deepcopy(v3_raw)
+        v3_bad_kind["faults"][1]["network_kind"] = "flexray"
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(v3_bad_kind)
+
+        # Challenger A-Note#2: v3 step with failure=None and stray legacy failed key must NOT fallback to failed.
+        v3_anote2 = copy.deepcopy(v3_raw)
+        v3_anote2["steps"][0]["failure"] = None
+        v3_anote2["steps"][0]["failed"] = {
+            "at_ms": 77,
+            "code": "stray-legacy",
+            "conditions": [{"condition": 0, "value": 999, "sample_ms": 77}],
+            "writes": [],
+            "write": None,
+        }
+        v3_anote2["scenario"]["status"] = "failed"
+        tl_anote2 = Timeline.from_dict(v3_anote2)
+        self.assertEqual(tl_anote2.first_failure_ms, 100.0)  # step.at_ms, NOT stray 77
+        self.assertEqual(tl_anote2.summary()["failures"][0]["conditions"], [])
 
 
 if __name__ == "__main__":
