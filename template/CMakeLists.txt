@@ -27,15 +27,8 @@ if(PROJECT_IS_TOP_LEVEL)
   set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
 endif()
 
-# One executable per ECU. vehicle_sil::simulation brings ecu_main() and everything an ECU uses
-# (the J1939 stack, CAN, LIN, the variables); link the J1939 parts you use as well.
-add_executable(engine_ecu engine/main.cpp)
-target_include_directories(engine_ecu PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(engine_ecu PRIVATE vehicle_sil::simulation)
-# Windows only: copies SilKit.dll next to the executable.
-vehicle_sil_copy_runtime_dlls(engine_ecu)
-
-add_executable(dashboard_ecu dashboard/main.cpp)
-target_include_directories(dashboard_ecu PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(dashboard_ecu PRIVATE vehicle_sil::simulation)
-vehicle_sil_copy_runtime_dlls(dashboard_ecu)
+# One executable per ECU. vehicle_sil_add_ecu() links vehicle_sil::simulation (ecu_main() and the
+# J1939/CAN/LIN/Ethernet stack), sets C++20 defaults, and copies runtime DLLs on Windows; pass
+# J1939_PARTS to also link vehicle_sil::j1939_parts, or CODECS for typed YAML message headers.
+vehicle_sil_add_ecu(engine_ecu SOURCES engine/main.cpp INCLUDE_DIRS ${PROJECT_SOURCE_DIR})
+vehicle_sil_add_ecu(dashboard_ecu SOURCES dashboard/main.cpp INCLUDE_DIRS ${PROJECT_SOURCE_DIR})

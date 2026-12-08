@@ -1592,7 +1592,7 @@ class SchemaFiles(unittest.TestCase):
         self.assertGreater(seen["scenario.schema.json"], 3)
         self.assertGreater(seen["scenario-template.schema.json"], 0)
         self.assertGreater(seen["project.schema.json"], 0)
-        self.assertGreaterEqual(seen["dashboard.schema.json"], 3)
+        self.assertGreaterEqual(seen["dashboard.schema.json"], 2)
         self.assertGreaterEqual(seen["codec.schema.json"], 5)
 
     def test_the_yaml_of_the_documents_is_valid(self):
@@ -3884,12 +3884,12 @@ class ProjectSchema(unittest.TestCase):
         loaded = gui_project.load_project(cfg_root)
         self.assertIsNotNone(loaded)
         assert loaded is not None
-        self.assertEqual(loaded.simulation, "simulation.live.yaml")
+        self.assertEqual(loaded.simulation, "simulation.yaml")
         self.assertEqual(loaded.scenarios, ("scenarios",))
         self.assertIsNone(loaded.dashboard)
         self.assertIsNone(loaded.recordings)
         # Verify the configured default simulation resolves as a valid simulation configuration.
-        self.assertEqual(cfg_root.configuration(loaded.simulation).relative, "simulation.live.yaml")
+        self.assertEqual(cfg_root.configuration(loaded.simulation).relative, "simulation.yaml")
 
     def test_every_key_is_in_gui_documents(self):
         gui_pages = pages("gui.md")

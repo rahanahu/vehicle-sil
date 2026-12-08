@@ -10,6 +10,7 @@ import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -281,6 +282,9 @@ def tools_command(args: argparse.Namespace) -> int:
                 (stage / "bin" / "vehicle-sil-gui.cmd").write_text(
                     templates.CMD_WRAPPER.replace("@PYTHON@", common.python_versions()).replace("\n", "\r\n"),
                     encoding="ascii", newline="")
+                (stage / "bin" / "vehicle-sil-control.cmd").write_text(
+                    templates.CONTROL_CMD_WRAPPER.replace("\n", "\r\n"),
+                    encoding="ascii", newline="")
             else:
                 libs = sorted(f.name for f in (stage / "bin").glob("*.so*"))
                 s.notes.append("bundled " + ", ".join(libs) if libs else "the executables need no library of their own")
@@ -296,6 +300,9 @@ def tools_command(args: argparse.Namespace) -> int:
                 (stage / "bin" / "vehicle-sil-gui.cmd").write_text(
                     templates.CMD_WRAPPER.replace("@PYTHON@", common.python_versions()).replace("\n", "\r\n"),
                     encoding="ascii", newline="")
+                (stage / "bin" / "vehicle-sil-control.cmd").write_text(
+                    templates.CONTROL_CMD_WRAPPER.replace("\n", "\r\n"),
+                    encoding="ascii", newline="")
             else:
                 bundled = deps.stage_linux_libraries(
                     s, [launcher, can_bus_simulator, bridge, socketcan_bridge], build, stage / "bin"
@@ -303,6 +310,9 @@ def tools_command(args: argparse.Namespace) -> int:
         wrapper = stage / "bin" / "vehicle-sil-gui"
         wrapper.write_text(templates.SH_WRAPPER.replace("@PYTHON@", common.python_versions()), encoding="ascii", newline="\n")
         wrapper.chmod(0o755)
+        control_wrapper = stage / "bin" / "vehicle-sil-control"
+        control_wrapper.write_text(templates.CONTROL_SH_WRAPPER, encoding="ascii", newline="\n")
+        control_wrapper.chmod(0o755)
         py = stage / "python"
         common.copy_tree(common.ROOT / "gui" / "server" / "src" / "vehicle_sil_gui", py / "vehicle_sil_gui")
         shutil.copytree(web, py / "vehicle_sil_gui" / "web")
@@ -544,6 +554,14 @@ def template_command(args: argparse.Namespace) -> int:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             for f in sorted((Path(tmp) / top).rglob("*")):
                 z.write(f, f.relative_to(tmp).as_posix())
+    required_entries = [f"{top}/.gitignore", *(f"{top}/.agents/skills/{skill}/SKILL.md" for skill in common.USER_SKILLS)]
+    with zipfile.ZipFile(path) as z:
+        archived = set(z.namelist())
+    missing = [entry for entry in required_entries if entry not in archived]
+    if missing:
+        path.unlink(missing_ok=True)
+        print(f"package: FAILED, template archive missing expected dotfiles: {', '.join(missing)}", file=sys.stderr)
+        return 1
     sums[path.name] = common.sha256_of(path)
     (out / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sorted(sums.items())), encoding="ascii", newline="\n")
     print(f"package: ok {path} and {out / 'SHA256SUMS'} ({len(sums)} files)")

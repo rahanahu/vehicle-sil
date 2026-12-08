@@ -6,42 +6,43 @@ This guide explains how to use AI coding agents with `vehicle-sil` to author con
 
 ## Official user-facing skills
 
-`vehicle-sil` ships three model- and tool-neutral agent skills for ECU development, integration, and testing:
+`vehicle-sil` ships four model- and tool-neutral agent skills for ECU development, integration, and testing:
 
 | Skill | File | Purpose |
 |---|---|---|
 | `vehicle-sil-scenarios` | [SKILL.md](../skills/vehicle-sil-scenarios/SKILL.md) | Discover ECU and built-in variables with `check --json` / `check_config()`, author `simulation.yaml` and YAML scenarios (including `expect_can`, `codecs`, `faults:`, and `ecu.bus.<net>.*`), and run `run --json` / `test --json`. |
 | `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `can_evidence`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline` (`summary`, `window`, `can`, `j1939`, `--codec`, `export`). |
 | `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`, `CanCodecRegistry`) or the `--json` Control CLI (including live `can` and `j1939`). |
+| `vehicle-sil-ecu` | [SKILL.md](../skills/vehicle-sil-ecu/SKILL.md) | Author C++20 ECUs against `vehicle_sil::Ecu` / `ecu_main()` across J1939, raw CAN, LIN, and raw Ethernet, using typed YAML Codec v1 messages, J1939 protocol parts, and `vehicle_sil_add_ecu()` / `vehicle_sil::j1939_parts`. |
 
 ### Installing skills in a project
 
 What each distribution includes:
 
-- **Project template (`vehicle-sil-template-<version>.zip`)**: Already includes the three official skills as real files under `.agents/skills/vehicle-sil-*` and matching JSON Schemas under `schema/`. Agents that read `.agents/skills/` (such as Codex, Copilot, and Gemini CLI) discover them automatically.
-- **Prebuilt tools archive (`vehicle-sil-tools-<version>-<platform>`)**: Includes the same three skills under `skills/vehicle-sil-*` and JSON Schemas under `schema/`. Copy `skills/vehicle-sil-*` into your existing project's `.agents/skills/` directory.
+- **Project template (`vehicle-sil-template-<version>.zip`)**: Already includes the four official skills as real files under `.agents/skills/vehicle-sil-*` and matching JSON Schemas under `schema/`. Agents that read `.agents/skills/` (such as Codex, Copilot, and Gemini CLI) discover them automatically.
+- **Prebuilt tools archive (`vehicle-sil-tools-<version>-<platform>`)**: Includes the same four skills under `skills/vehicle-sil-*` and JSON Schemas under `schema/`. Copy `skills/vehicle-sil-*` into your existing project's `.agents/skills/` directory.
 - **Claude Code**: Link each skill directory under `.claude/skills/` instead of keeping a separate copy:
 
 ```sh
 mkdir -p .claude/skills
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
   ln -s "../../.agents/skills/$s" ".claude/skills/$s"
 done
 ```
 
 ### Updating skills in an existing project
 
-When you upgrade an existing project and re-run `python3 get_tools.py`, `get_tools.py` unpacks the new tools archive into `tools/vehicle-sil-tools-<version>-<platform>/` (including updated `skills/vehicle-sil-*`) and overwrites matching `schema/*.json` files, **but leaves `.agents/skills/` and `.claude/skills/` untouched** so local edits and links are never silently overwritten.
+When you upgrade an existing project and re-run `python3 get_tools.py`, `get_tools.py` unpacks the new tools archive into `tools/vehicle-sil-tools-<version>-<platform>/` (including updated `skills/vehicle-sil-*`), updates `tools/current` to point to it, and overwrites matching `schema/*.json` files, **but leaves `.agents/skills/` and `.claude/skills/` untouched** so local edits and links are never silently overwritten.
 
 Review any local modifications first, then sync the official skills from the newly unpacked tools directory:
 
 ```sh
-T="tools/vehicle-sil-tools-<version>-<platform>"
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
+T="tools/current"
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
   diff -ru ".agents/skills/$s" "$T/skills/$s" || true
 done
 mkdir -p .agents/skills
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe; do
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
   rm -rf ".agents/skills/$s" && cp -R "$T/skills/$s" ".agents/skills/$s"
 done
 ```
@@ -49,9 +50,9 @@ done
 On Windows PowerShell:
 
 ```powershell
-$T = "tools\vehicle-sil-tools-<version>-windows-x86_64"
+$T = "tools\current"
 New-Item -ItemType Directory -Force ".agents\skills" | Out-Null
-foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe") {
+foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu") {
   if (Test-Path ".agents\skills\$s") { Remove-Item -Recurse -Force ".agents\skills\$s" }
   Copy-Item -Recurse -Force "$T\skills\$s" ".agents\skills\$s"
 }

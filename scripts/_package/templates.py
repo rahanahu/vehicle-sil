@@ -67,6 +67,307 @@ echo vehicle-sil-gui: uv is not installed, and %VEHICLE_SIL_PYTHON% (VEHICLE_SIL
 exit /b 2
 """
 
+CONTROL_SH_WRAPPER = r"""#!/bin/sh
+# vehicle-sil-control: unified wrapper for the vehicle_sil_control CLI.
+# Uses `python3 -S -P` for offline stdlib/native subcommands without YAML files, and `.venv` or
+# site-packages `python3 -P` for commands requiring PyYAML or gRPC.
+set -e
+invoked="$0"
+case "$invoked" in
+  */*) ;;
+  *) invoked=$(command -v -- "$0" 2>/dev/null || printf '%s' "$0") ;;
+esac
+caller_bin=$(CDPATH= cd -- "$(dirname -- "$invoked")" && pwd)
+self=$(readlink -f -- "$invoked" 2>/dev/null || printf '%s' "$invoked")
+tools=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
+python_dir="$tools/python"
+if command -v cygpath >/dev/null 2>&1; then
+  python_dir=$(cygpath -w "$python_dir")
+  sep=";"
+else
+  sep=":"
+fi
+if [ -n "${PYTHONPATH:-}" ]; then
+  export PYTHONPATH="$python_dir$sep$PYTHONPATH"
+else
+  export PYTHONPATH="$python_dir"
+fi
+
+has_yaml=0
+has_help=0
+subcmd=""
+skip_next=0
+for arg in "$@"; do
+  lower=$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')
+  case "$lower" in
+    *.yaml|*.yml) has_yaml=1 ;;
+  esac
+  if [ "$skip_next" -eq 1 ]; then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    --server|--token|--root-cert|--run)
+      skip_next=1
+      ;;
+    --server=*|--token=*|--root-cert=*|--run=*|--json)
+      ;;
+    -h|--help)
+      has_help=1
+      if [ -z "$subcmd" ]; then
+        subcmd="$arg"
+      fi
+      ;;
+    --version)
+      if [ -z "$subcmd" ]; then
+        subcmd="$arg"
+      fi
+      ;;
+    -*)
+      ;;
+    *)
+      if [ -z "$subcmd" ]; then
+        subcmd="$arg"
+      fi
+      ;;
+  esac
+done
+
+use_stdlib=0
+if [ "$has_yaml" -eq 0 ]; then
+  if [ "$#" -eq 0 ] || [ "$has_help" -eq 1 ]; then
+    use_stdlib=1
+  else
+    case "$subcmd" in
+      ""|timeline|can-log|-h|--help|--version) use_stdlib=1 ;;
+    esac
+  fi
+fi
+
+pick_python3() {
+  if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
+    printf '%s' "$VEHICLE_SIL_PYTHON"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "python3"
+    return 0
+  fi
+  if command -v python >/dev/null 2>&1; then
+    printf '%s' "python"
+    return 0
+  fi
+  return 1
+}
+
+if [ "$use_stdlib" -eq 1 ]; then
+  if ! py=$(pick_python3); then
+    echo "vehicle-sil-control: python3 not found on PATH" >&2
+    exit 2
+  fi
+  exec "$py" -S -P -m vehicle_sil_control "$@"
+fi
+
+need_yaml=0
+need_grpc=0
+if [ "$has_yaml" -eq 1 ] || [ "$subcmd" = "migrate-check" ]; then
+  need_yaml=1
+fi
+case "$subcmd" in
+  peers|show|set|snapshot|operation|time|pause|resume|step|run-until|speed|forget|stop|watch|can|j1939)
+    need_grpc=1
+    ;;
+esac
+if [ "$need_yaml" -eq 1 ] && [ "$need_grpc" -eq 1 ]; then
+  import_stmt="import yaml, grpc"
+elif [ "$need_yaml" -eq 1 ]; then
+  import_stmt="import yaml"
+elif [ "$need_grpc" -eq 1 ]; then
+  import_stmt="import grpc"
+else
+  import_stmt=""
+fi
+
+check_python() {
+  cand="$1"
+  [ -n "$cand" ] || return 1
+  if [ -z "$import_stmt" ]; then
+    return 0
+  fi
+  "$cand" -P -c "$import_stmt" >/dev/null 2>&1
+}
+
+py=""
+if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
+  if check_python "$VEHICLE_SIL_PYTHON"; then
+    py="$VEHICLE_SIL_PYTHON"
+  fi
+else
+  for candidate in \
+    "$PWD/.venv/bin/python" \
+    "$PWD/.venv/bin/python.exe" \
+    "$PWD/.venv/Scripts/python.exe" \
+    "$caller_bin/../../.venv/bin/python" \
+    "$caller_bin/../../.venv/bin/python.exe" \
+    "$caller_bin/../../.venv/Scripts/python.exe" \
+    "$caller_bin/../../../.venv/bin/python" \
+    "$caller_bin/../../../.venv/bin/python.exe" \
+    "$caller_bin/../../../.venv/Scripts/python.exe" \
+    "$tools/../.venv/bin/python" \
+    "$tools/../.venv/bin/python.exe" \
+    "$tools/../.venv/Scripts/python.exe" \
+    "$tools/../../.venv/bin/python" \
+    "$tools/../../.venv/bin/python.exe" \
+    "$tools/../../.venv/Scripts/python.exe"; do
+    if [ -x "$candidate" ] && check_python "$candidate"; then
+      py="$candidate"
+      break
+    fi
+  done
+  if [ -z "$py" ]; then
+    sys_py=$(pick_python3 || true)
+    if [ -n "$sys_py" ] && check_python "$sys_py"; then
+      py="$sys_py"
+    fi
+  fi
+fi
+
+if [ -z "$py" ]; then
+  echo "Run: python3 get_tools.py --setup-venv" >&2
+  exit 2
+fi
+exec "$py" -P -m vehicle_sil_control "$@"
+"""
+
+CONTROL_CMD_WRAPPER = r"""@echo off
+rem vehicle-sil-control: unified wrapper for the vehicle_sil_control CLI.
+setlocal
+set "ERRORLEVEL="
+for %%I in ("%~dp0..") do set "VSIL_TOOLS=%%~fI"
+if defined PYTHONPATH (
+  set "PYTHONPATH=%VSIL_TOOLS%\python;%PYTHONPATH%"
+) else (
+  set "PYTHONPATH=%VSIL_TOOLS%\python"
+)
+set "VSIL_HAS_YAML=0"
+set "VSIL_HAS_HELP=0"
+set "VSIL_ARGC=0"
+set "VSIL_SUBCMD="
+set "VSIL_SKIP_NEXT=0"
+
+:arg_loop
+if [%1]==[] goto arg_done
+set /a VSIL_ARGC+=1
+if "%~1"=="" (
+  if "%VSIL_SKIP_NEXT%"=="1" set "VSIL_SKIP_NEXT=0"
+  goto arg_next
+)
+if /I "%~x1"==".yaml" set "VSIL_HAS_YAML=1"
+if /I "%~x1"==".yml" set "VSIL_HAS_YAML=1"
+if "%VSIL_SKIP_NEXT%"=="1" (
+  set "VSIL_SKIP_NEXT=0"
+  goto arg_next
+)
+set "VSIL_ARG=%~1"
+if "%VSIL_ARG%"=="--server" (set "VSIL_SKIP_NEXT=1" & goto arg_next)
+if "%VSIL_ARG%"=="--token" (set "VSIL_SKIP_NEXT=1" & goto arg_next)
+if "%VSIL_ARG%"=="--root-cert" (set "VSIL_SKIP_NEXT=1" & goto arg_next)
+if "%VSIL_ARG%"=="--run" (set "VSIL_SKIP_NEXT=1" & goto arg_next)
+if "%VSIL_ARG:~0,9%"=="--server=" goto arg_next
+if "%VSIL_ARG:~0,8%"=="--token=" goto arg_next
+if "%VSIL_ARG:~0,12%"=="--root-cert=" goto arg_next
+if "%VSIL_ARG:~0,6%"=="--run=" goto arg_next
+if "%VSIL_ARG%"=="--json" goto arg_next
+if "%VSIL_ARG%"=="-h" set "VSIL_HAS_HELP=1"
+if "%VSIL_ARG%"=="--help" set "VSIL_HAS_HELP=1"
+if not defined VSIL_SUBCMD (
+  if "%VSIL_ARG%"=="-h" set "VSIL_SUBCMD=-h"
+  if "%VSIL_ARG%"=="--help" set "VSIL_SUBCMD=--help"
+  if "%VSIL_ARG%"=="--version" set "VSIL_SUBCMD=--version"
+  if not "%VSIL_ARG:~0,1%"=="-" set "VSIL_SUBCMD=%VSIL_ARG%"
+)
+:arg_next
+shift
+goto arg_loop
+
+:arg_done
+set "VSIL_STDLIB=0"
+if "%VSIL_HAS_YAML%"=="0" (
+  if "%VSIL_ARGC%"=="0" set "VSIL_STDLIB=1"
+  if "%VSIL_HAS_HELP%"=="1" set "VSIL_STDLIB=1"
+  if not defined VSIL_SUBCMD set "VSIL_STDLIB=1"
+  if "%VSIL_SUBCMD%"=="timeline" set "VSIL_STDLIB=1"
+  if "%VSIL_SUBCMD%"=="can-log" set "VSIL_STDLIB=1"
+  if "%VSIL_SUBCMD%"=="-h" set "VSIL_STDLIB=1"
+  if "%VSIL_SUBCMD%"=="--help" set "VSIL_STDLIB=1"
+  if "%VSIL_SUBCMD%"=="--version" set "VSIL_STDLIB=1"
+)
+
+if "%VSIL_STDLIB%"=="1" (
+  if defined VEHICLE_SIL_PYTHON (
+    set "VSIL_PY=%VEHICLE_SIL_PYTHON%"
+  ) else (
+    where python >nul 2>nul && (set "VSIL_PY=python") || (set "VSIL_PY=python3")
+  )
+  goto run_stdlib
+)
+
+set "VSIL_NEED_YAML=0"
+set "VSIL_NEED_GRPC=0"
+if "%VSIL_HAS_YAML%"=="1" set "VSIL_NEED_YAML=1"
+if "%VSIL_SUBCMD%"=="migrate-check" set "VSIL_NEED_YAML=1"
+for %%S in (peers show set snapshot operation time pause resume step run-until speed forget stop watch can j1939) do (
+  if "%VSIL_SUBCMD%"=="%%S" set "VSIL_NEED_GRPC=1"
+)
+set "VSIL_IMPORT="
+if "%VSIL_NEED_YAML%"=="1" if "%VSIL_NEED_GRPC%"=="1" set "VSIL_IMPORT=import yaml, grpc"
+if "%VSIL_NEED_YAML%"=="1" if "%VSIL_NEED_GRPC%"=="0" set "VSIL_IMPORT=import yaml"
+if "%VSIL_NEED_YAML%"=="0" if "%VSIL_NEED_GRPC%"=="1" set "VSIL_IMPORT=import grpc"
+
+if defined VEHICLE_SIL_PYTHON (
+  set "VSIL_PY=%VEHICLE_SIL_PYTHON%"
+  call :try_python || goto missing_deps
+  goto run_full
+)
+for %%P in (
+  ".venv\Scripts\python.exe"
+  ".venv\bin\python.exe"
+  "%~dp0..\..\.venv\Scripts\python.exe"
+  "%~dp0..\..\.venv\bin\python.exe"
+  "%~dp0..\..\..\.venv\Scripts\python.exe"
+  "%~dp0..\..\..\.venv\bin\python.exe"
+  "%VSIL_TOOLS%\..\.venv\Scripts\python.exe"
+  "%VSIL_TOOLS%\..\.venv\bin\python.exe"
+  "%VSIL_TOOLS%\..\..\.venv\Scripts\python.exe"
+  "%VSIL_TOOLS%\..\..\.venv\bin\python.exe"
+) do (
+  if exist "%%~fP" (
+    set "VSIL_PY=%%~fP"
+    call :try_python && goto run_full
+  )
+)
+where python >nul 2>nul && (set "VSIL_PY=python") || (set "VSIL_PY=python3")
+call :try_python || goto missing_deps
+goto run_full
+
+:try_python
+if not defined VSIL_IMPORT exit /b 0
+"%VSIL_PY%" -P -c "%VSIL_IMPORT%" >nul 2>nul
+exit /b %ERRORLEVEL%
+
+:run_stdlib
+"%VSIL_PY%" -S -P -m vehicle_sil_control %*
+exit /b %ERRORLEVEL%
+
+:run_full
+"%VSIL_PY%" -P -m vehicle_sil_control %*
+exit /b %ERRORLEVEL%
+
+:missing_deps
+echo Run: python3 get_tools.py --setup-venv 1>&2
+exit /b 2
+"""
+
 SOCKETCAN_ROW = ("| `bin/vehicle_sil_socketcan_bridge` | the SocketCAN bridge between a SIL Kit CAN network and a CAN interface of this "
                  "computer (a CAN adapter, or a virtual one such as `vcan0`); it needs no privileges and sets nothing on the "
                  "interface: `vehicle_sil_launch run --connect <network>=<interface>` starts it from here (`--interface <name>`, `--list-targets` by hand) |\n")
@@ -113,6 +414,7 @@ vehicle-sil version (the ECU project template: GIT_TAG v{version}).
 | `bin/vehicle_sil_can_bus_simulator{exe}` | the simple CAN network simulator (arbitration, transmission time, selective CAN fault injection): `vehicle_sil_launch` starts it from here when a run declares `faults` rules |
 | `bin/vehicle_sil_ethernet_bridge{exe}` | the Ethernet bridge between a SIL Kit Ethernet network and a network interface of this computer: `vehicle_sil_launch run --connect <network>=<interface>` starts it from here. Its `npcap` (Windows) and `pcap` (Linux) backends need Npcap or libpcap installed, which this archive does not contain; `packet` and `tap` (Linux) need nothing. The Vector XL CAN bridge is not in this archive: build it with the Vector XL Driver Library and put it next to `vehicle_sil_launch` or in a directory on PATH |
 {socketcan_row}| `bin/vehicle-sil-gui`{cmd} | the browser GUI's server, with the launcher above (needs Python 3.11+; with uv, `uv run` installs its packages) |
+| `bin/vehicle-sil-control`{cmd} | unified Control/timeline CLI wrapper (resolves `python/` into `PYTHONPATH`; uses Python `-S -P` for offline stdlib/native commands without `.yaml`/`.yml`, or `.venv`/Python `-P` for gRPC and YAML) |
 | `python/` | the GUI server (`vehicle_sil_gui`, with the built screen, the timeline page and the client files) and the Control API client (`vehicle_sil_control`, with its gRPC stubs and bundled `vehicle_sil_can_log_c` native library under `vehicle_sil_control/_native/` for binary `.canlog` queries); `requirements.txt` pins the GUI server and client packages with hashes, and `requirements-control.txt` pins the Control API client packages (`grpcio`, `protobuf`, and `PyYAML` for `.yaml` codecs and `migrate-check`; `Launch`, `Serve`, and JSON/inline `Timeline` need no extra packages) |
 | `client/vehicle-sil-gui-client.mjs` | the GUI client library as one ES module (for a screen without a build: import it with a relative path, or load it from `vsil/vehicle-sil-gui-client.mjs` of the GUI server) |
 | `client/vehicle-sil-gui-elements.mjs` | the parts (`<vsil-run-controls>` and the others) as one ES module; it imports `./vehicle-sil-gui-client.mjs`, so keep the two files together (the GUI server serves both under `vsil/`) |
@@ -122,7 +424,7 @@ vehicle-sil version (the ECU project template: GIT_TAG v{version}).
 | `gui_starter/` | a screen of your own to start from (parts in HTML and a short script; it loads the library and the parts from the GUI server's `vsil/`, so it has no copy of them): `vehicle-sil-gui --web gui_starter simulation.yaml` |
 | `schema/` | the JSON Schemas of the configuration (`simulation.schema.json`), of a scenario (`scenario.schema.json`), of a scenario template (`scenario-template.schema.json`), of a CAN/J1939 signal codec YAML (`codec.schema.json`, `vehicle_sil_codec: 1`; canonical JSON codecs use `schema_version: 1`), of a request file of `vehicle_sil_launch run --request` (`run-request.schema.json`), of `<configuration>.dashboard.yaml` (`dashboard.schema.json`), and of `vehicle-sil.yaml` (`project.schema.json`), and of the files that `vehicle_sil_launch run --scenario --timeline` (`timeline.schema.json`) and `vehicle_sil_launch run --control-metrics` (`control-metrics.schema.json`) write (for tools that read them): an editor with a YAML language server completes and checks a file whose first line is `# yaml-language-server: $schema=<path of the schema>`. `get_tools.py` of the project template copies them to the project's `schema/` |
 | `protocol/` | offline machine-readable contracts for the GUI server API (`openapi.yaml` covering all 32 `/api/*` HTTP endpoints across 30 paths, and Draft 2020-12 JSON Schemas under `schemas/` for WebSocket frames and `vehicle-sil-gui --json`) |
-| `skills/` | official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`) for AI coding agents; copy `skills/vehicle-sil-*` into your project's `.agents/skills/` (for Claude Code, also link them under `.claude/skills/`, e.g. `ln -s ../../.agents/skills/<name> .claude/skills/<name>`) |
+| `skills/` | official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`) for AI coding agents; copy `skills/vehicle-sil-*` into your project's `.agents/skills/` (for Claude Code, also link them under `.claude/skills/`, e.g. `ln -s ../../.agents/skills/<name> .claude/skills/<name>`) |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` | the license of vehicle-sil and the notices and license texts of what these tools contain |
 
 Put `bin` on PATH, then, next to your simulation.yaml:
@@ -146,6 +448,8 @@ docs/simulation-run.md, docs/gui.md, docs/control-api.md, docs/ai-workflow.md, d
 
 __all__ = [
     "CMD_WRAPPER",
+    "CONTROL_CMD_WRAPPER",
+    "CONTROL_SH_WRAPPER",
     "README",
     "README_PYTHON_POSIX",
     "README_PYTHON_WINDOWS",

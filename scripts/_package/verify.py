@@ -259,7 +259,8 @@ def verify_command(args: argparse.Namespace) -> int:
               cwd=project)
         for path in ["VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md", f"bin/{common.LAUNCHER}",
                      f"bin/{common.CAN_BUS_SIMULATOR}", f"bin/{common.ETHERNET_BRIDGE}",
-                     "bin/vehicle-sil-gui", "python/requirements.txt", "python/requirements-control.txt",
+                     "bin/vehicle-sil-gui", "bin/vehicle-sil-control",
+                     "python/requirements.txt", "python/requirements-control.txt",
                      "python/vehicle_sil_gui/web/index.html",
                      *(f"python/vehicle_sil_gui/timeline/{name}" for name in common.TIMELINE_PAGE),
                      *(f"python/vehicle_sil_gui/client/{name}" for name in common.CLIENT_BUNDLES),
@@ -274,9 +275,12 @@ def verify_command(args: argparse.Namespace) -> int:
                      *common.ARCHIVE_SCHEMAS,
                      *(f"protocol/{rel}" for rel in common.PROTOCOL_SPECS),
                      *(f"skills/{skill}/SKILL.md" for skill in common.USER_SKILLS)] + (
-                ["bin/vehicle-sil-gui.cmd"] if common.WINDOWS else [f"bin/{common.SOCKETCAN_BRIDGE}"]):
+                ["bin/vehicle-sil-gui.cmd", "bin/vehicle-sil-control.cmd"] if common.WINDOWS else [f"bin/{common.SOCKETCAN_BRIDGE}"]):
             if not (tools / path).is_file():
                 raise StepFailed(f"the archive has no {top}/{path}")
+        current_ptr = project / "tools" / "current"
+        if not (current_ptr / "VERSION").is_file() or (current_ptr / "VERSION").read_text(encoding="utf-8").strip() != version:
+            raise StepFailed(f"tools/current pointer missing or wrong version in {project / 'tools'}")
         for label, skills_dir in (("tools skills/", tools / "skills"), ("template .agents/skills/", project / ".agents" / "skills")):
             if not skills_dir.is_dir():
                 raise StepFailed(f"{label} directory is missing: {skills_dir}")
@@ -571,6 +575,14 @@ def verify_command(args: argparse.Namespace) -> int:
               cwd=project, env=env, timeout=60)
         s.run([sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "migrate-check", "--help"],
               cwd=project, env=env, timeout=60)
+        wrapper_env = dict(os.environ)
+        wrapper_env.pop("PYTHONPATH", None)
+        wrapper_cmd = (
+            [str(project / "tools" / "current" / "bin" / "vehicle-sil-control.cmd")]
+            if common.WINDOWS
+            else ["/bin/sh", str(project / "tools" / "current" / "bin" / "vehicle-sil-control")]
+        )
+        s.run(wrapper_cmd + ["timeline", "--help"], cwd=project, env=wrapper_env, timeout=60)
         # Native C ABI CanLogReader + Timeline end-to-end smoke test under minimal PATH and python -S -P.
         native_dir = project / "scenarios_native_canlog"
         native_dir.mkdir(parents=True, exist_ok=True)

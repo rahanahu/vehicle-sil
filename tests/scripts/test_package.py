@@ -1541,7 +1541,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
 
         self.assertEqual(
             pkg_common.USER_SKILLS,
-            ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"),
+            ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu"),
         )
         for skill in pkg_common.USER_SKILLS:
             src_dir = ROOT / "skills" / skill
@@ -1628,6 +1628,224 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn(b"python -X utf8 -P -m vehicle_sil_gui %*\r\n", staged_cmd)
         staged_sh = (stage_win / "bin" / "vehicle-sil-gui").read_text(encoding="ascii")
         self.assertIn('python -X utf8 -P -m vehicle_sil_gui "$@"', staged_sh)
+
+        self.assertTrue(pkg_templates.CONTROL_SH_WRAPPER.isascii())
+        self.assertTrue(pkg_templates.CONTROL_CMD_WRAPPER.isascii())
+        staged_ctl_cmd = (stage_win / "bin" / "vehicle-sil-control.cmd").read_bytes()
+        self.assertIn(b'set "ERRORLEVEL="\r\n', staged_ctl_cmd)
+        self.assertIn(b"-S -P -m vehicle_sil_control %*\r\n", staged_ctl_cmd)
+        self.assertIn(b"if [%1]==[] goto arg_done\r\n", staged_ctl_cmd)
+        self.assertIn(b"call :try_python && goto run_full\r\n", staged_ctl_cmd)
+        self.assertIn(b"Run: python3 get_tools.py --setup-venv", staged_ctl_cmd)
+        staged_ctl_sh = (stage_win / "bin" / "vehicle-sil-control").read_text(encoding="ascii")
+        self.assertIn('exec "$py" -S -P -m vehicle_sil_control "$@"', staged_ctl_sh)
+        self.assertIn("Run: python3 get_tools.py --setup-venv", staged_ctl_sh)
+
+    def test_control_wrapper_routing_and_missing_deps(self) -> None:
+        import os
+        import shutil
+        import stat
+
+        stage, _ = self._run_prebuilt_tools(windows=False)
+        wrapper = stage / "bin" / "vehicle-sil-control"
+        self.assertTrue(wrapper.is_file())
+        if os.name != "nt":
+            self.assertTrue(wrapper.stat().st_mode & stat.S_IXUSR)
+
+        sh_exe = shutil.which("sh") or "/bin/sh"
+        run_wrapper = [sh_exe, str(wrapper)] if os.name == "nt" else [str(wrapper)]
+
+        # Fake `python3` checking FAKE_HAS_YAML and FAKE_HAS_GRPC per requested import.
+        fake_bin = self.dir / "fake-bin"
+        fake_bin.mkdir()
+        log_file = self.dir / "py-calls.log"
+        fake_py = fake_bin / "python3"
+        fake_py.write_text(
+            "#!/bin/sh\n"
+            f'log="{log_file.as_posix()}"\n'
+            'printf "PY=%s|PYTHONPATH=%s|ARGS=%s\\n" "$0" "${PYTHONPATH:-}" "$*" >> "$log"\n'
+            'if [ "${1:-}" = "-P" ] && [ "${2:-}" = "-c" ]; then\n'
+            '  case "${3:-}" in\n'
+            '    *yaml*) [ "${FAKE_HAS_YAML:-0}" = "1" ] || exit 1 ;;\n'
+            '  esac\n'
+            '  case "${3:-}" in\n'
+            '    *grpc*) [ "${FAKE_HAS_GRPC:-0}" = "1" ] || exit 1 ;;\n'
+            '  esac\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 0\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        fake_py.chmod(0o755)
+
+        project_dir = self.dir / "proj-wrapper"
+        project_dir.mkdir()
+        venv_py = project_dir / ".venv" / "bin" / "python"
+        venv_py.parent.mkdir(parents=True)
+        venv_py.write_text(
+            "#!/bin/sh\n"
+            f'log="{log_file.as_posix()}"\n'
+            'printf "VENV=%s|PYTHONPATH=%s|ARGS=%s\\n" "$0" "${PYTHONPATH:-}" "$*" >> "$log"\n'
+            'if [ "${1:-}" = "-P" ] && [ "${2:-}" = "-c" ]; then exit 0; fi\n'
+            'exit 0\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        venv_py.chmod(0o755)
+
+        unrelated_cwd = self.dir / "unrelated-cwd"
+        unrelated_venv_py = unrelated_cwd / ".venv" / "bin" / "python"
+        unrelated_venv_py.parent.mkdir(parents=True)
+        unrelated_venv_py.write_text(
+            "#!/bin/sh\n"
+            f'log="{log_file.as_posix()}"\n'
+            'printf "UNRELATED=%s|ARGS=%s\\n" "$0" "$*" >> "$log"\n'
+            'exit 1\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        unrelated_venv_py.chmod(0o755)
+
+        if os.name == "nt":
+            path_entries = [str(fake_bin), str(Path(sh_exe).parent), os.environ.get("SystemRoot", r"C:\Windows") + r"\System32"]
+            base_env = {"PATH": os.pathsep.join(path_entries), "FAKE_HAS_YAML": "0", "FAKE_HAS_GRPC": "0"}
+        else:
+            base_env = {"PATH": f"{fake_bin}:/usr/bin:/bin", "FAKE_HAS_YAML": "0", "FAKE_HAS_GRPC": "0"}
+        expected_py_dir = os.path.normcase(str((stage / "python").resolve()))
+
+        # 1. Offline subcommands, empty args, and --help/-h without .yaml/.yml use `python3 -S -P`.
+        for args in (
+            [],
+            ["timeline", "summary", "a.timeline.json"],
+            ["--server", "127.0.0.1:8510", "timeline", "--help"],
+            ["can-log", "--help"],
+            ["migrate-check", "--help"],
+            ["can", "--help"],
+            ["-h"],
+            ["--help"],
+            ["--version"],
+            ["--bogus"],
+        ):
+            log_file.write_text("", encoding="utf-8")
+            p = subprocess.run([*run_wrapper, *args], cwd=self.dir, env=base_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, f"{args}: {p.stderr}")
+            line = log_file.read_text(encoding="utf-8").strip()
+            fields = dict(part.split("=", 1) for part in line.split("|"))
+            self.assertEqual(os.path.normcase(str(Path(fields["PYTHONPATH"]).resolve())), expected_py_dir)
+            self.assertIn("|ARGS=-S -P -m vehicle_sil_control", line)
+
+        # 2. `.yaml`/`.yml` on timeline or non-offline subcommands without .venv and without required pkg exit 2 with hint.
+        for args in (
+            ["timeline", "j1939", "a.timeline.json", "--codec", "net=bus.yaml"],
+            ["timeline", "j1939", "a.timeline.json", "--codec", "BUS.YML"],
+            ["migrate-check", "simulation.yaml"],
+            ["migrate-check", "dir/"],
+            ["can", "--summary"],
+            ["j1939", "--pgn", "0xFF10"],
+        ):
+            log_file.write_text("", encoding="utf-8")
+            p = subprocess.run([*run_wrapper, *args], cwd=self.dir, env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0, f"{args} should fail without required deps")
+            self.assertIn("Run: python3 get_tools.py --setup-venv", p.stderr)
+            self.assertNotIn("-S -P -m", log_file.read_text(encoding="utf-8"))
+
+        # 3. PyYAML-only works for migrate-check and timeline+--codec .yaml, but fails on live gRPC subcommands.
+        yaml_only_env = {**base_env, "FAKE_HAS_YAML": "1"}
+        for args in (["migrate-check", "dir/"], ["timeline", "j1939", "a.timeline.json", "--codec", "bus.yaml"]):
+            p = subprocess.run([*run_wrapper, *args], cwd=self.dir, env=yaml_only_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, f"yaml-only {args}: {p.stderr}")
+        p = subprocess.run([*run_wrapper, "can", "--summary"], cwd=self.dir, env=yaml_only_env,
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("Run: python3 get_tools.py --setup-venv", p.stderr)
+
+        # 4. gRPC-only works for live peers/can without .yaml, but fails on migrate-check or --codec .yaml.
+        grpc_only_env = {**base_env, "FAKE_HAS_GRPC": "1"}
+        for args in (["peers"], ["can", "--summary"]):
+            p = subprocess.run([*run_wrapper, *args], cwd=self.dir, env=grpc_only_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, f"grpc-only {args}: {p.stderr}")
+        for args in (["migrate-check", "dir/"], ["can", "--codec", "bus.yaml"]):
+            p = subprocess.run([*run_wrapper, *args], cwd=self.dir, env=grpc_only_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("Run: python3 get_tools.py --setup-venv", p.stderr)
+
+        # 5. With nearby .venv present, non-offline and YAML-codec runs use .venv Python with -P (no -S).
+        for args in (
+            ["timeline", "j1939", "a.timeline.json", "--codec", "bus.yaml"],
+            ["migrate-check", "simulation.yaml"],
+            ["can", "--summary"],
+        ):
+            log_file.write_text("", encoding="utf-8")
+            p = subprocess.run([*run_wrapper, *args], cwd=project_dir, env=base_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, f"{args}: {p.stderr}")
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any("VENV=" in ln and "|ARGS=-P -m vehicle_sil_control " in ln for ln in lines), lines)
+            self.assertFalse(any("-S -P -m" in ln for ln in lines), lines)
+
+        # 6. An unrelated $PWD/.venv lacking required deps falls through to system python3 (or project .venv).
+        env_both = {**base_env, "FAKE_HAS_YAML": "1", "FAKE_HAS_GRPC": "1"}
+        log_file.write_text("", encoding="utf-8")
+        p = subprocess.run([*run_wrapper, "can", "--summary"], cwd=unrelated_cwd, env=env_both,
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any("UNRELATED=" in ln for ln in lines), lines)
+        self.assertTrue(any("PY=" in ln and "|ARGS=-P -m vehicle_sil_control can --summary" in ln for ln in lines), lines)
+
+        # 7. On Windows, also execute the staged .cmd wrapper directly with cmd.exe.
+        if os.name == "nt":
+            stage_win, _ = self._run_prebuilt_tools(windows=True)
+            cmd_wrapper = stage_win / "bin" / "vehicle-sil-control.cmd"
+            win_env = dict(os.environ, VEHICLE_SIL_PYTHON=sys.executable)
+            win_env.pop("PYTHONPATH", None)
+            p_help = subprocess.run(
+                ["cmd", "/c", str(cmd_wrapper), "--token", "", "timeline", "--help"],
+                cwd=self.dir, env=win_env, capture_output=True, text=True,
+            )
+            self.assertEqual(p_help.returncode, 0, p_help.stderr)
+            self.assertIn("timeline", p_help.stdout)
+
+    def test_template_zip_preserves_dotfiles_and_rejects_missing_dotfiles(self) -> None:
+        import zipfile
+
+        version = pkg_version.project_version()
+        out_dir = self.dir / "tpl-dist"
+        out_dir.mkdir()
+        (out_dir / f"vehicle-sil-tools-{version}-linux-x86_64.tar.gz").write_bytes(b"linux")
+        (out_dir / f"vehicle-sil-tools-{version}-windows-x86_64.zip").write_bytes(b"win")
+        (out_dir / pkg_common.client_package_path(version).name).write_bytes(b"client")
+
+        with (
+            mock.patch.object(pkg_version, "version_problems", return_value=[]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = pkg_tools.template_command(argparse.Namespace(out=str(out_dir)))
+        self.assertEqual(rc, 0)
+        top = f"vehicle-sil-template-{version}"
+        zip_path = out_dir / f"{top}.zip"
+        with zipfile.ZipFile(zip_path) as zf:
+            names = set(zf.namelist())
+        self.assertIn(f"{top}/.gitignore", names)
+        for skill in pkg_common.USER_SKILLS:
+            self.assertIn(f"{top}/.agents/skills/{skill}/SKILL.md", names)
+
+        # If .gitignore is omitted during copy_template, template_command fails loudly.
+        def broken_copy_template(into: Path) -> None:
+            (into / ".agents" / "skills" / "vehicle-sil-scenarios").mkdir(parents=True)
+            (into / "get_tools.py").write_text((ROOT / "template" / "get_tools.py").read_text(encoding="utf-8"),
+                                               encoding="utf-8")
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(pkg_version, "version_problems", return_value=[]),
+            mock.patch.object(pkg_tools, "copy_template", broken_copy_template),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            rc_fail = pkg_tools.template_command(argparse.Namespace(out=str(out_dir)))
+        self.assertEqual(rc_fail, 1)
+        self.assertIn(".gitignore", err.getvalue())
 
     def test_checksum_files_use_lf_even_on_windows(self) -> None:
         orig_write_text = Path.write_text

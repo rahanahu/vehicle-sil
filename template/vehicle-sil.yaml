@@ -3,7 +3,7 @@
 # See "Project configuration (vehicle-sil.yaml)" in docs/gui.md of vehicle-sil.
 vehicle_sil_project: 2
 
-simulation: simulation.live.yaml
+simulation: simulation.yaml
 paths:
   scenarios:
     - scenarios
