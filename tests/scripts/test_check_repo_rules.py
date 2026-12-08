@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PosixPath
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = ROOT / "scripts" / "check-repo-rules.py"
@@ -223,6 +225,23 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
         spec.loader.exec_module(mod)
         cls.mod = mod
 
+    @staticmethod
+    def _home_env(home_dir: str, *, antigravity_data_dir: str = "") -> dict[str, str]:
+        drive, home_path = os.path.splitdrive(home_dir)
+        env = {
+            **os.environ,
+            "HOME": home_dir,
+            "USERPROFILE": home_dir,
+            "ANTIGRAVITY_DATA_DIR": antigravity_data_dir,
+        }
+        if drive:
+            env["HOMEDRIVE"] = drive
+            env["HOMEPATH"] = home_path
+        else:
+            env.pop("HOMEDRIVE", None)
+            env.pop("HOMEPATH", None)
+        return env
+
     def test_cli_ide_desktop_discovery_and_generic_spoof_resistance(self) -> None:
         import json
 
@@ -276,7 +295,7 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
                 [sys.executable, str(self.script_path), "c-cli", "c-gen", "c-missing"],
                 capture_output=True,
                 text=True,
-                env={**os.environ, "HOME": tmp, "USERPROFILE": tmp, "ANTIGRAVITY_DATA_DIR": ""},
+                env=self._home_env(tmp),
                 check=True,
             )
             out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
@@ -345,6 +364,118 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
             r_bad = self.mod.inspect_conversation("../outside", data_dirs=[root], now=now)
             self.assertFalse(r_bad["found"])
             self.assertIsNone(r_bad["ctx"])
+
+    def test_windows_home_discovery_prefers_userprofile_and_homedrive_over_home(self) -> None:
+        import json
+
+        dt = self.dt
+        now = dt.datetime(2026, 12, 8, 6, 30, 0, tzinfo=dt.timezone.utc)
+        now_z = "2026-12-08T06:25:00Z"
+
+        def write_transcript(base: Path, cid: str, tokens: int) -> Path:
+            p = base / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(
+                json.dumps(
+                    {
+                        "step_index": 5,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": now_z,
+                        "input_tokens": tokens,
+                        "cache_read_tokens": 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            return p
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            posix_decoy = root / "posix-home"
+            win_profile = root / "win-userprofile"
+            win_homepath = root / "win-homepath"
+            custom_data = root / "custom-data"
+            write_transcript(posix_decoy, "c-win", 111)
+            write_transcript(win_profile, "c-win", 222)
+            write_transcript(win_homepath, "c-hp", 333)
+            p_custom = custom_data / "brain" / "c-env" / ".system_generated" / "logs" / "transcript.jsonl"
+            p_custom.parent.mkdir(parents=True, exist_ok=True)
+            p_custom.write_text(
+                json.dumps(
+                    {
+                        "step_index": 9,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": now_z,
+                        "input_tokens": 444,
+                        "cache_read_tokens": 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            hp_drive, hp_path = os.path.splitdrive(str(win_homepath))
+            base_env = {k: v for k, v in os.environ.items() if k not in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "ANTIGRAVITY_DATA_DIR")}
+            path_cls = Path if os.name == "nt" else PosixPath
+
+            with (
+                mock.patch.object(self.mod.os, "name", "nt"),
+                mock.patch.object(self.mod, "Path", path_cls),
+                mock.patch.object(os.path, "expanduser", ntpath.expanduser),
+            ):
+                # 1. USERPROFILE takes precedence over HOME on Windows.
+                env_up = {**base_env, "HOME": str(posix_decoy), "USERPROFILE": str(win_profile)}
+                with mock.patch.dict(os.environ, env_up, clear=True):
+                    info = self.mod.inspect_conversation("c-win", now=now)
+                    self.assertTrue(info["found"])
+                    self.assertEqual(info["ctx"], 222)
+
+                # 2. When USERPROFILE is absent, HOMEDRIVE+HOMEPATH is used rather than HOME.
+                env_hp = {**base_env, "HOME": str(posix_decoy), "HOMEDRIVE": hp_drive, "HOMEPATH": hp_path}
+                with mock.patch.dict(os.environ, env_hp, clear=True):
+                    info_hp = self.mod.inspect_conversation("c-hp", now=now)
+                    self.assertTrue(info_hp["found"])
+                    self.assertEqual(info_hp["ctx"], 333)
+                    self.assertFalse(self.mod.inspect_conversation("c-win", now=now)["found"])
+
+                # 3. Empty USERPROFILE="" does not fall back to CWD; falls back to HOMEPATH.
+                cwd_decoy = root / "cwd-decoy"
+                write_transcript(cwd_decoy, "c-cwd", 999)
+                env_empty_up = {
+                    **base_env,
+                    "HOME": str(posix_decoy),
+                    "USERPROFILE": "   ",
+                    "HOMEDRIVE": hp_drive,
+                    "HOMEPATH": hp_path,
+                }
+                orig_cwd = os.getcwd()
+                try:
+                    os.chdir(cwd_decoy)
+                    with mock.patch.dict(os.environ, env_empty_up, clear=True):
+                        self.assertFalse(self.mod.inspect_conversation("c-cwd", now=now)["found"])
+                        self.assertEqual(self.mod.inspect_conversation("c-hp", now=now)["ctx"], 333)
+                finally:
+                    os.chdir(orig_cwd)
+
+                # 4. Missing home env still honors ANTIGRAVITY_DATA_DIR and returns found=False cleanly otherwise.
+                env_only_data = {**base_env, "ANTIGRAVITY_DATA_DIR": str(custom_data)}
+                with mock.patch.dict(os.environ, env_only_data, clear=True):
+                    info_env = self.mod.inspect_conversation("c-env", now=now)
+                    self.assertTrue(info_env["found"])
+                    self.assertEqual(info_env["ctx"], 444)
+                    self.assertFalse(self.mod.inspect_conversation("c-missing", now=now)["found"])
+
+                # 5. ANTIGRAVITY_DATA_DIR pointing to USERPROFILE/.gemini/antigravity deduplicates cleanly.
+                env_dup = {
+                    **base_env,
+                    "USERPROFILE": str(win_profile),
+                    "ANTIGRAVITY_DATA_DIR": str(win_profile / ".gemini" / "antigravity"),
+                }
+                with mock.patch.dict(os.environ, env_dup, clear=True):
+                    cands = self.mod._candidate_logs("c-win")
+                    self.assertEqual(len(cands), 1)
+                    self.assertEqual(self.mod.inspect_conversation("c-win", now=now)["ctx"], 222)
 
 
 if __name__ == "__main__":
