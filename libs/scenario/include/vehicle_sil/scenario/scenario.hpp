@@ -566,6 +566,14 @@ struct ScenarioRead
 [[nodiscard]] ScenarioRead read_scenario(std::string_view text, const ScenarioCatalog& catalog,
                                          const ScenarioContext& context = {});
 
+/// Validates a scenario standalone (without `simulation.yaml`, ECU `--describe` catalogs, or
+/// `vehicle_sil_can_bus_simulator`). Checks YAML 1.2 Core contract, headers, `faults` grammar,
+/// all declared `cases:` (or the selected `context.case_name`), `only:` consistency, all step
+/// bodies with unbound `<participant>.<variable>` registration, templates/CSVs/scenario `codecs:`,
+/// `expect_can` target bounds and unbound signal expectations, parameter constraints, and
+/// virtual-time ordering.
+[[nodiscard]] ScenarioRead check_scenario_standalone(std::string_view text, const ScenarioContext& context = {});
+
 /// Declaration-only summary of a scenario file (top-level header, declared cases in file order,
 /// and root `params:`), read with the same authoritative grammar as `read_scenario()` without
 /// reading steps, loading templates or CSV files, or constructing the execution `Reader`.

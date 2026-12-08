@@ -254,6 +254,19 @@ def file_only_check_command(
     return argv + ["--", file]
 
 
+def scenario_only_check_command(
+    launcher: Launcher,
+    file: str,
+    *,
+    text_from_stdin: bool = False,
+) -> list[str]:
+    """Builds the `vehicle_sil_launch check --scenario-only [--text-from-stdin] --json` invocation."""
+    argv = launcher.prefix + ["check", "--scenario-only"]
+    if text_from_stdin:
+        argv.append("--text-from-stdin")
+    return argv + ["--json", "--", file]
+
+
 def text_check_command(launcher: Launcher, file: str, request: Path, descriptions: Path) -> list[str]:
     """The check of a text that the caller writes to the launcher's standard input, as if it were the file's (the
     paths in it are from the file's directory). It starts no process: each participant's description is the one

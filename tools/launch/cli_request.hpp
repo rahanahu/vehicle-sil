@@ -93,6 +93,7 @@ struct ParsedCheck
 {
     launch::RunRequest request{};
     bool file_only = false;
+    bool scenario_only = false;
     bool json = false;
 };
 

@@ -404,6 +404,85 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
 
 ParsedCheck build_check_request(const cli::Args& args, const RequestEnv& env)
 {
+    if (args.flag("scenario-only"))
+    {
+        for (const char* flag : {"file-only", "record-events", "record-can", "allow-scenarios"})
+        {
+            if (args.has_flag(flag))
+            {
+                throw cli::UsageError("--" + std::string(flag) +
+                                      " cannot be used with --scenario-only: --scenario-only checks a standalone "
+                                      "scenario without a simulation configuration");
+            }
+        }
+        for (const char* opt : {"describe-timeout-ms", "stop-at-ms", "participant-start-timeout-ms",
+                                "participant-stop-timeout-ms", "speed", "scenario", "after-scenario",
+                                "record-after-fail-ms", "can-max-bytes", "variant", "time-policy", "request",
+                                "descriptions", "write-descriptions", "compare-commands"})
+        {
+            if (args.has(opt))
+            {
+                throw cli::UsageError("--" + std::string(opt) +
+                                      " cannot be used with --scenario-only: --scenario-only checks a standalone "
+                                      "scenario without a simulation configuration");
+            }
+        }
+        for (const char* rep : {"disable", "enable", "manual", "record", "connect"})
+        {
+            if (!args.all(rep).empty())
+            {
+                throw cli::UsageError("--" + std::string(rep) +
+                                      " cannot be used with --scenario-only: --scenario-only checks a standalone "
+                                      "scenario without a simulation configuration");
+            }
+        }
+        const auto& positionals = args.positionals();
+        if (positionals.size() != 1)
+        {
+            throw cli::UsageError(
+                positionals.empty()
+                    ? "check --scenario-only needs a scenario file: vehicle_sil_launch check --scenario-only <file>"
+                    : "check --scenario-only takes one file, not " + std::to_string(positionals.size()));
+        }
+        launch::RunRequest request;
+        request.host.config = positionals[0];
+        request.host.config_from_stdin = args.flag("text-from-stdin");
+        request.intent.strict = args.flag("strict");
+        if (args.has("case"))
+        {
+            const std::string case_name = args.str("case", "");
+            if (case_name.empty())
+            {
+                throw cli::UsageError("--case needs the name of a case of the scenario");
+            }
+            request.intent.scenario_case = case_name;
+        }
+        for (const std::string& given : args.all("param"))
+        {
+            const auto equals = given.find('=');
+            config::ParamValue param;
+            param.name = given.substr(0, equals);
+            param.source = config::ParamSource::CommandLine;
+            param.from_cli = true;
+            if (equals == std::string::npos || !config::is_param_name(param.name))
+            {
+                throw cli::UsageError("--param " + given +
+                                      ": write --param <name>=<value> (the name as the scenario has it in "
+                                      "${<name>}: letters, digits and _), e.g. --param idle_rpm=650");
+            }
+            param.text = given.substr(equals + 1);
+            for (const config::ParamValue& before : request.intent.params)
+            {
+                if (before.name == param.name)
+                {
+                    throw cli::UsageError("--param " + param.name + " is given twice (" + before.text + " and " +
+                                          param.text + "): give each parameter one value");
+                }
+            }
+            request.intent.params.push_back(std::move(param));
+        }
+        return {std::move(request), /*file_only=*/false, /*scenario_only=*/true, args.flag("json")};
+    }
     if (args.flag("file-only") && args.flag("text-from-stdin"))
     {
         throw cli::UsageError("--file-only cannot be used with --text-from-stdin: --file-only reads the configuration file itself");
@@ -414,7 +493,7 @@ ParsedCheck build_check_request(const cli::Args& args, const RequestEnv& env)
     read_after_scenario(args, request.intent);
     require_valid(request, launch::RequestCommand::Check, asked);
     request = whole_request(request, launch::RequestCommand::Check, asked, env);
-    return {std::move(request), args.flag("file-only"), args.flag("json")};
+    return {std::move(request), args.flag("file-only"), /*scenario_only=*/false, args.flag("json")};
 }
 
 ParsedConnections build_connections_request(const cli::Args& args, const RequestEnv& env)

@@ -40,6 +40,10 @@ struct Checked : config::CheckReport
 {
     /// --scenario: the scenario file that was read and checked.
     std::optional<scenario::ScenarioCheck> scenario{};
+    /// --scenario-only: standalone scenario validation without a simulation configuration.
+    bool scenario_only = false;
+    /// --scenario-only: true when the scenario file/stdin bytes were read (false -> unreadable / exit 3).
+    bool scenario_readable = false;
     /// --record / RunIntent::record: resolved extra variables to record in the timeline.
     std::vector<scenario::RecordedVariable> recorded_variables{};
     /// Lowercase hex FIPS 180-4 SHA-256 of the raw configuration file bytes if read, or empty
@@ -47,6 +51,16 @@ struct Checked : config::CheckReport
     std::string file_sha256{};
     /// Resident-launcher eligibility evaluated for this configuration.
     HotEligibility hot_eligibility{};
+
+    /// True when this Checked report passed (supports both configuration checks and --scenario-only).
+    [[nodiscard]] bool check_passed() const
+    {
+        if (scenario_only)
+        {
+            return !usage && scenario_readable && errors() == 0 && (!strict || warnings() == 0);
+        }
+        return passed();
+    }
 };
 
 /// Evaluates resident-launcher eligibility from a Checked report.
@@ -75,6 +89,7 @@ namespace detail {
 /// The process exit code of `check` (the table of the exit codes is in one place, exit_codes.hpp):
 /// 4 the command line was wrong, 3 the file was not read, 1 it did not pass, 0 it passed.
 [[nodiscard]] int check_exit_code(const config::CheckReport& report);
+[[nodiscard]] int check_exit_code(const Checked& report);
 
 /// How a check is made, beside what is asked for (RunRequest): what its caller is, not what the
 /// user wants.
@@ -86,6 +101,9 @@ struct CheckOptions
     /// Only read the file: no executable is looked for or run, and no scenario is read. The
     /// report has the file's findings, its variants and the overrides' usage errors.
     bool file_only = false;
+    /// Standalone scenario validation (--scenario-only): reads `request.host.config` as a scenario
+    /// file (or stdin when `config_from_stdin` is true) without a simulation configuration.
+    bool scenario_only = false;
     /// Treat RunIntent::speed as a test default. The run adopts it when the time lock is off;
     /// with the time lock on, the run uses speed 1 without refusing the default.
     bool fastest_by_default = false;

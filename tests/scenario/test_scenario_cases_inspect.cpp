@@ -968,3 +968,303 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
         CHECK_EQ(counters.csv_reads, std::size_t{0});
     }
 }
+
+TEST_CASE(check_scenario_standalone_validates_all_step_kinds_cases_can_and_errors)
+{
+    const auto has_error = [](const ScenarioRead& r, std::string_view code = {}) {
+        return std::any_of(r.findings.begin(), r.findings.end(), [&](const config::Finding& f) {
+            return f.severity == config::Severity::Error && (code.empty() || f.code == code);
+        });
+    };
+
+    // 1. Rich valid scenario covering inputs, set, ramp, waves (including bool square, pulse, chatter, CSV points),
+    //    dither, wait_until, expect (ordered, near, variable compare), beside-expect, faults, only, end_ms, template.
+    {
+        ScenarioContext ctx;
+        ctx.scenario_file = "scenarios/full.yaml";
+        ctx.read_file = [](const std::string& rel, std::string& err) -> std::optional<std::string> {
+            if (rel == "traces/drive.csv")
+            {
+                return "time,val\n0,0\n50,25.5\n100,50\n";
+            }
+            err = "missing";
+            return std::nullopt;
+        };
+        ctx.read_template = [](const std::string& rel, std::string& err) -> std::optional<std::string> {
+            if (rel == "templates/step.yaml")
+            {
+                return "vehicle_sil_scenario_template: 2\n"
+                       "parameters:\n"
+                       "  v: { type: number }\n"
+                       "steps:\n"
+                       "  - set: { EcuA.level: \"${v}\" }\n";
+            }
+            err = "missing";
+            return std::nullopt;
+        };
+        const std::string text =
+            "vehicle_sil_scenario: 2\n"
+            "name: Standalone Full Coverage\n"
+            "samples: as_sent\n"
+            "only: [hil]\n"
+            "end_ms: 5000\n"
+            "params:\n"
+            "  lvl: 42\n"
+            "faults:\n"
+            "  - network: CAN1\n"
+            "    participant: EcuA\n"
+            "    direction: tx\n"
+            "    from_ms: 10\n"
+            "    until_ms: 100\n"
+            "inputs:\n"
+            "  EcuA.level:\n"
+            "    dither: { triangle: { amplitude: 0.5, period_ms: 40 } }\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { EcuA.level: 10, EcuA.flag: true, EcuA.mode: DRIVE }\n"
+            "  - after_ms: 10\n"
+            "    ramp: { EcuA.level: { from: 10, to: 50, over_ms: 100 } }\n"
+            "    expect: { EcuB.out: { ge: 0, le: 100 } }\n"
+            "  - after_ms: 10\n"
+            "    wave:\n"
+            "      EcuA.flag: { square: { period_ms: 50 }, for_ms: 200 }\n"
+            "      EcuA.pulse_in: { pulse: { width_ms: 20 } }\n"
+            "      EcuA.btn: { chatter: { to: true, interval_ms: 10, bounces: 2 } }\n"
+            "      EcuA.trace: { points: { file: traces/drive.csv, value: val } }\n"
+            "  - after_ms: 10\n"
+            "    dither: { EcuA.level: none }\n"
+            "  - after_ms: 10\n"
+            "    template: templates/step.yaml\n"
+            "    params: { v: \"${lvl}\" }\n"
+            "  - after_ms: 10\n"
+            "    expect: { EcuB.out: { near: { variable: EcuA.level }, tolerance: 2.5 } }\n"
+            "  - after_ms: 10\n"
+            "    wait_until: { EcuB.ready: true }\n"
+            "    timeout_ms: 500\n";
+        const ScenarioRead r = check_scenario_standalone(text, ctx);
+        CHECK(!has_error(r));
+        CHECK(r.usage_errors.empty());
+        CHECK(r.scenario.has_value());
+        CHECK(std::none_of(r.findings.begin(), r.findings.end(), [](const config::Finding& f) {
+            return f.code == "scenario-wave-not-checked";
+        }));
+    }
+
+    // 2. All-cases expansion: disjoint per-case only passes (sharing read cache), contradictory only or per-case bug fails.
+    {
+        ScenarioContext ctx;
+        ctx.scenario_file = "scenarios/cases.yaml";
+        ctx.read_template = [](const std::string& rel, std::string& err) -> std::optional<std::string> {
+            if (rel == "templates/set.yaml")
+            {
+                return "vehicle_sil_scenario_template: 2\n"
+                       "parameters:\n"
+                       "  t: { type: integer }\n"
+                       "steps:\n"
+                       "  - at_ms: \"${t}\"\n"
+                       "    set: { EcuA.x: 1 }\n";
+            }
+            err = "missing";
+            return std::nullopt;
+        };
+        const std::string disjointOk =
+            "vehicle_sil_scenario: 2\n"
+            "cases:\n"
+            "  case_a: { only: [var_a], params: { t: 10 } }\n"
+            "  case_b: { only: [var_b], params: { t: 20 } }\n"
+            "steps:\n"
+            "  - template: templates/set.yaml\n"
+            "    params: { t: \"${t}\" }\n";
+        scenario::detail::ReadCounters counters;
+        {
+            scenario::detail::ScopedReadCounters guard(counters);
+            const ScenarioRead r = check_scenario_standalone(disjointOk, ctx);
+            CHECK(!has_error(r));
+            CHECK(r.scenario.has_value());
+            CHECK_EQ(r.cases.size(), std::size_t{2});
+        }
+        CHECK_EQ(counters.template_reads, std::size_t{1});
+
+        // Contradictory top-level only vs case only -> scenario-variant error.
+        const std::string contraOnly =
+            "vehicle_sil_scenario: 2\n"
+            "only: [var_a]\n"
+            "cases:\n"
+            "  case_a: { only: [var_a] }\n"
+            "  case_b: { only: [var_b] }\n"
+            "steps:\n"
+            "  - set: { EcuA.x: 1 }\n";
+        const ScenarioRead rContra = check_scenario_standalone(contraOnly, ctx);
+        CHECK(has_error(rContra, "scenario-variant"));
+        CHECK(!rContra.scenario.has_value());
+
+        // Second case has missing param -> caught by all-cases expansion!
+        const std::string badSecondCase =
+            "vehicle_sil_scenario: 2\n"
+            "cases:\n"
+            "  case_a: { params: { p: 1 } }\n"
+            "  case_b: {}\n"
+            "steps:\n"
+            "  - set: { EcuA.x: \"${p}\" }\n";
+        const ScenarioRead rMissing = check_scenario_standalone(badSecondCase, ctx);
+        CHECK(has_error(rMissing, "scenario-param"));
+
+        // Explicit --case on unknown case -> usage_errors.
+        ScenarioContext badCaseCtx = ctx;
+        badCaseCtx.case_name = "does_not_exist";
+        const ScenarioRead rBadCase = check_scenario_standalone(disjointOk, badCaseCtx);
+        CHECK(!rBadCase.usage_errors.empty());
+    }
+
+    // 3. Condition grammar, self-comparison, timing errors, same-time-order warning, template rejection.
+    {
+        CHECK(has_error(check_scenario_standalone("vehicle_sil_scenario_template: 2\nsteps:\n  - set: { A.x: 1 }\n"),
+                        "not-a-scenario"));
+        CHECK(has_error(check_scenario_standalone("vehicle_sil_scenario: 2\nsteps:\n  - set: { badvar: 1 }\n"),
+                        "scenario-variable"));
+        CHECK(has_error(
+            check_scenario_standalone("vehicle_sil_scenario: 2\nsteps:\n  - expect: { A.x: { ge: \"abc\" } }\n"),
+            "scenario-value"));
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nsteps:\n  - expect: { A.x: { near: 10, tolerance: -1 } }\n"),
+            "value"));
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nsteps:\n  - expect: { A.x: { variable: A.x } }\n"),
+            "scenario-value"));
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - wait_until: { A.x: 1 }\n    timeout_ms: 100\n"
+                "  - at_ms: 200\n    set: { A.y: 1 }\n"),
+            "scenario-time"));
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nend_ms: 50\nsteps:\n  - at_ms: 100\n    set: { A.x: 1 }\n"),
+            "scenario-time"));
+
+        // Same-time-order warning fires in standalone mode.
+        const ScenarioRead rWarn = check_scenario_standalone(
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - at_ms: 10\n    expect: { A.x: 1 }\n"
+            "  - at_ms: 10\n    set: { A.x: 2 }\n");
+        CHECK(!has_error(rWarn));
+        CHECK(std::any_of(rWarn.findings.begin(), rWarn.findings.end(), [](const config::Finding& f) {
+            return f.severity == config::Severity::Warning && f.code == "scenario-same-time-order";
+        }));
+    }
+
+    // 4. expect_can: unbound signal grammar & target bounds + scenario-declared codecs validation.
+    {
+        // Unbound message (assumed in simulation.yaml networks[].codecs): valid expectations pass.
+        const std::string okUnboundCan =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - expect_can:\n"
+            "      network: CAN1\n"
+            "      match: any\n"
+            "      j1939: { message: EEC1, sa: 0x00 }\n"
+            "      expect:\n"
+            "        EngineSpeed: { ge: 800, le: 2000 }\n"
+            "        Torque: { near: 50, tolerance: 2.5 }\n"
+            "        Mode: { eq: Normal }\n"
+            "        Flag: { state: valid }\n"
+            "        ErrSig: { special: error_ind }\n"
+            "    within_ms: 100\n";
+        const ScenarioRead rCanOk = check_scenario_standalone(okUnboundCan);
+        CHECK(!has_error(rCanOk));
+        CHECK(rCanOk.scenario.has_value());
+
+        // Bad 11-bit raw CAN ID > 0x7FF with extended: false -> scenario-can-target.
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - expect_can: { network: CAN1, match: first, raw: { id: 0x800, extended: false } }\n"
+                "    within_ms: 50\n"),
+            "scenario-can-target"));
+
+        // Bad unbound expect_can signal operator / state / mutual exclusion / tolerance.
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - expect_can:\n"
+                "      network: CAN1\n      match: first\n      j1939: { message: EEC1 }\n"
+                "      expect: { Sig: { state: bogus } }\n"
+                "    within_ms: 50\n"),
+            "scenario-can-value"));
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - expect_can:\n"
+                "      network: CAN1\n      match: first\n      j1939: { message: EEC1 }\n"
+                "      expect: { Sig: { state: valid, ge: 1 } }\n"
+                "    within_ms: 50\n"),
+            "scenario-can-value"));
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - expect_can:\n"
+                "      network: CAN1\n      match: first\n      j1939: { message: EEC1 }\n"
+                "      expect: { Sig: { near: 10 } }\n"
+                "    within_ms: 50\n"),
+            "missing-key"));
+        CHECK(has_error(
+            check_scenario_standalone(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - expect_can:\n"
+                "      network: CAN1\n      match: first\n      j1939: { message: EEC1 }\n"
+                "      expect: { Sig: { gt: \"not_a_number\" } }\n"
+                "    within_ms: 50\n"),
+            "scenario-can-value"));
+
+        // Scenario-declared codecs: validates signal names against the loaded codec!
+        ScenarioContext codecCtx;
+        codecCtx.scenario_file = "scenarios/with_codec.yaml";
+        codecCtx.read_codec = [](const std::string& rel, std::string& err) -> std::optional<std::string> {
+            if (rel == "codecs/bus.yaml")
+            {
+                return "vehicle_sil_codec: 1\n"
+                       "messages:\n"
+                       "  - name: EEC1\n"
+                       "    pgn: 0xF004\n"
+                       "    length: 8\n"
+                       "    signals:\n"
+                       "      - name: EngineSpeed\n"
+                       "        start_bit: 24\n"
+                       "        length: 16\n"
+                       "        scale: 0.125\n";
+            }
+            err = "missing";
+            return std::nullopt;
+        };
+        const ScenarioRead rCodecOk = check_scenario_standalone(
+            "vehicle_sil_scenario: 2\n"
+            "codecs:\n"
+            "  - network: CAN1\n"
+            "    file: codecs/bus.yaml\n"
+            "steps:\n"
+            "  - expect_can:\n"
+            "      network: CAN1\n"
+            "      match: first\n"
+            "      j1939: { message: EEC1 }\n"
+            "      expect: { EngineSpeed: { ge: 1 } }\n"
+            "    within_ms: 50\n",
+            codecCtx);
+        CHECK(rCodecOk.findings.empty());
+        const ScenarioRead rCodecBadSig = check_scenario_standalone(
+            "vehicle_sil_scenario: 2\n"
+            "codecs:\n"
+            "  - network: CAN1\n"
+            "    file: codecs/bus.yaml\n"
+            "steps:\n"
+            "  - expect_can:\n"
+            "      network: CAN1\n"
+            "      match: first\n"
+            "      j1939: { message: EEC1 }\n"
+            "      expect: { UnknownSig: { ge: 1 } }\n"
+            "    within_ms: 50\n",
+            codecCtx);
+        CHECK(has_error(rCodecBadSig, "scenario-can-signal"));
+    }
+}

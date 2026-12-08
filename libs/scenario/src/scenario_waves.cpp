@@ -143,10 +143,72 @@ std::optional<std::uint64_t> Reader::seed_of(const YamlNode& node, const std::st
 }
 
 std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, const std::string& key,
-                                    const std::string& what, StepReadState* state)
+                                    const std::string& what, StepReadState* state, LevelKind kind)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
-    if (var.type == control::ValueType::Bool || var.type == control::ValueType::Enum)
+    if (is_standalone())
+    {
+        if (has_contract_error_at(node))
+        {
+            return std::nullopt;
+        }
+        if (kind == LevelKind::AnyScalar)
+        {
+            if (!is_scalar_value(node))
+            {
+                error_at("scenario-value", node,
+                         key + " of " + what + " of " + var.text + " must be a value, not " + shown_value(node));
+                return std::nullopt;
+            }
+            bool b = false;
+            if (plain_bool(node, b))
+            {
+                return b ? 1.0 : 0.0;
+            }
+            double d = 0.0;
+            if (number_of(node, variable, d))
+            {
+                if (state != nullptr)
+                {
+                    note_base(*state, variable, d, node.location.line, key == "to");
+                }
+                return d;
+            }
+            std::string s;
+            if (plain_string(node, s) && !s.empty())
+            {
+                return 0.0;
+            }
+            error_at("scenario-value", node,
+                     key + " of " + what + " of " + var.text + " must be a valid scalar value, not " +
+                         shown_value(node) + overflow_hint(node));
+            return std::nullopt;
+        }
+        if (kind == LevelKind::NumericOrBool)
+        {
+            bool b = false;
+            if (plain_bool(node, b))
+            {
+                return b ? 1.0 : 0.0;
+            }
+            double d = 0.0;
+            if (number_of(node, variable, d))
+            {
+                if (state != nullptr)
+                {
+                    note_base(*state, variable, d, node.location.line, key == "to");
+                }
+                return d;
+            }
+            error_at("scenario-value", node,
+                     key + " of " + what + " of " + var.text + " must be a number or boolean, not " +
+                         shown_value(node) +
+                         (quoted(node) ? ": write the value without quotes" : overflow_hint(node)));
+            return std::nullopt;
+        }
+        // LevelKind::Numeric falls through to numeric validation below.
+    }
+    if (!is_standalone() && (var.type == control::ValueType::Bool || var.type == control::ValueType::Enum))
     {
         const auto value = value_of(node, variable, key + " of " + what, true, state);
         return value ? std::optional<double>{as_number(*value)} : std::nullopt;
@@ -244,7 +306,7 @@ std::optional<detail::Periodic> Reader::periodic_of(const Parts& parts, const st
 
 std::optional<SimDuration> Reader::sampling(std::size_t variable, const std::string& what, std::size_t line, bool quiet)
 {
-    if (quiet)
+    if (quiet || is_standalone())
     {
         return std::nullopt;
     }
@@ -642,6 +704,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         std::optional<double> high;
         std::optional<double> amplitude;
         const bool levels = has("low") || has("high");
+        const bool isDither = state == nullptr;
         if (isBool)
         {
             for (const char* key : {"low", "high", "amplitude"})
@@ -673,6 +736,12 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
                 good = good && low && high;
                 text += low && high ? " low " + number_text(*low) + " high " + number_text(*high) : "";
             }
+        }
+        else if (is_standalone() && !isDither && !has("amplitude"))
+        {
+            // Unbound square wave omitting low/high/amplitude (valid for bool variables).
+            low = 0.0;
+            high = 1.0;
         }
         else
         {
@@ -710,13 +779,13 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
     else if (shape == "pulse")
     {
         std::optional<double> value;
-        if (isBool && !has("value"))
+        if ((isBool || is_standalone()) && !has("value"))
         {
             value = 1.0;
         }
         else if (need("value", "the value during the pulse"))
         {
-            value = level(*parts->at("value"), v, "value", "the pulse", state);
+            value = level(*parts->at("value"), v, "value", "the pulse", state, LevelKind::NumericOrBool);
             good = good && value.has_value();
         }
         text += value ? " " + (isBool ? std::string(*value != 0.0 ? "true" : "false") : number_text(*value)) : "";
@@ -875,12 +944,15 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
     else // chatter
     {
         std::optional<double> to;
+        bool toIsBool = false;
         if (need("to", "the value it comes to rest at"))
         {
-            to = level(*parts->at("to"), v, "to", "the chatter", state);
+            bool b = false;
+            toIsBool = is_standalone() && plain_bool(*parts->at("to"), b);
+            to = level(*parts->at("to"), v, "to", "the chatter", state, LevelKind::NumericOrBool);
             good = good && to.has_value();
         }
-        if (has("from") && isBool)
+        if (has("from") && (isBool || toIsBool))
         {
             error_at("value", *parts->at("from"),
                      "from does not go with " + what + ": a bool bounces between to and the other value; remove it");
@@ -888,7 +960,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (has("from"))
         {
-            out.base = level(*parts->at("from"), v, "from", "the chatter", state);
+            out.base = level(*parts->at("from"), v, "from", "the chatter", state, LevelKind::NumericOrBool);
             good = good && out.base.has_value();
             text += out.base ? " from " + number_text(*out.base) : "";
         }
@@ -1250,7 +1322,7 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
             const YamlNode& timeNode = *item.sequence_items[0];
             const YamlNode& valueNode = *item.sequence_items[1];
             const auto at = millis(timeNode, "the time of " + label, 0, "milliseconds of virtual time since the step began");
-            const auto value = level(valueNode, v, "the value of " + label, "the points", &state);
+            const auto value = level(valueNode, v, "the value of " + label, "the points", &state, LevelKind::AnyScalar);
             if (!at || !value || !add(*at, *value, label, "point " + std::to_string(index - 1), item.location.line))
             {
                 good = false;
@@ -1342,6 +1414,38 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
                                          std::size_t line, StepReadState& state)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
+    if (is_standalone() || info_of(variable) == nullptr)
+    {
+        const std::string pre = "the value on " + where + " for " + var.text;
+        if (cell.empty())
+        {
+            error("scenario-value", line, pre + " must not be empty");
+            return std::nullopt;
+        }
+        double d = 0;
+        if (CsvCellParsers::read_number(cell, d))
+        {
+            note_base(state, variable, d, line, false);
+            return d;
+        }
+        const CsvCellParsers::Hex hex = CsvCellParsers::read_hex(cell);
+        if (hex.kind == CsvCellParsers::Hex::Kind::Read)
+        {
+            d = static_cast<double>(hex.magnitude);
+            note_base(state, variable, d, line, false);
+            return d;
+        }
+        if (cell == "true")
+        {
+            return 1.0;
+        }
+        if (cell == "false")
+        {
+            return 0.0;
+        }
+        // Unbound string cell (e.g., enum item name).
+        return 0.0;
+    }
     const control::VariableInfo& info = *info_of(variable);
     const std::string pre = "the value on " + where + " for " + var.text + " (" + type_name(var.type) + ")";
     const CsvCellParsers::Hex hex = CsvCellParsers::read_hex(cell);

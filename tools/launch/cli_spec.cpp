@@ -124,6 +124,7 @@ constexpr const char* kCheckHelp =
     "  --json[=true|false]                 Write the check report as JSON to stdout\n"
     "  --strict[=true|false]               Fail on warnings as well as errors\n"
     "  --file-only[=true|false]            Check configuration text only (no executables run; adds file_sha256/hot_eligibility)\n"
+    "  --scenario-only[=true|false]        Check <file> as a standalone scenario without simulation.yaml (supports --text-from-stdin, --case, --param)\n"
     "  --variant <name>                    Select a variant defined in <file>\n"
     "  --scenario <file>                   Also check scenario <file> against participant variables\n"
     "  --case <name>                       Select a named case from the scenario's cases: (requires --scenario)\n"
@@ -470,7 +471,8 @@ CommandSpec command_spec(Subcommand subcommand)
         "speed", "scenario", "case", "after-scenario", "record-after-fail-ms", "can-max-bytes", "variant", "time-policy",
         "request", "descriptions", "write-descriptions", "compare-commands"};
     static constexpr std::string_view kCheckFlags[] = {
-        "json", "strict", "text-from-stdin", "file-only", "record-events", "record-can", "allow-scenarios"};
+        "json", "strict", "text-from-stdin", "file-only", "scenario-only", "record-events", "record-can",
+        "allow-scenarios"};
     static constexpr std::string_view kCheckRepeatable[] = {
         "disable", "enable", "manual", "record", "param", "connect"};
 

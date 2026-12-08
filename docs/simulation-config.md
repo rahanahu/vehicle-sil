@@ -957,6 +957,8 @@ vehicle_sil_launch check [--json[=true|false]] [--file-only] [--strict[=true|fal
                          [--text-from-stdin] [--descriptions <file>] [--write-descriptions <file>]
                          [--compare-commands <file>]
                          [--disable <name>]... [--enable <name>]... [--manual <name>]... [--] <file>
+vehicle_sil_launch check --scenario-only [--json[=true|false]] [--strict[=true|false]] [--text-from-stdin]
+                         [--case <name>] [--param <name>=<value>]... [--] <scenario-file>
 vehicle_sil_launch run [--json[=true|false]] [--stdin-commands] [--start-paused[=true|false]]
                        [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                        [--control-audit-log <file>]]
@@ -1031,8 +1033,9 @@ The usage above shows which commands accept each option. The Condition column of
 | `--time-policy realtime\|free` | | The time of a run that is connected outside the simulation: `realtime` (the default; also overrides `"time_policy": "free"` in `--request`) keeps it at speed 1, `free` leaves the speed and the time to you (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)). |
 | `--request <file>` | `check`, `run`, `test` and `connections` | Reads what to run from a request file (JSON); an argument wins over the file, field by field (including `late_tolerance_ms`, which is set only in `--request` JSON or `serve` `intent`). `test` accepts shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults; `connections` reads only its `connect` and says whether each target can be used on this computer (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)). |
 | `--network <name>` | `connections` only | Lists the network `<name>` only. |
-| `--text-from-stdin` | `check` only | Reads the text of the configuration from stdin instead of from `<file>`. `<file>` still names it: its relative paths and the `scenario` of a request file are from its directory, and the findings and the JSON name it. The file need not exist. |
+| `--text-from-stdin` | `check` only | Reads the text of the configuration (or the scenario with `--scenario-only`) from stdin instead of from `<file>`. `<file>` still names it: its relative paths and the `scenario` of a request file are from its directory, and the findings and the JSON name it. The file need not exist. |
 | `--file-only` | `check` only | Checks only the configuration text without looking up or running executables (see "Checking the file only (`--file-only`)" in [simulation-check.md](simulation-check.md#checking-the-file-only---file-only)). Cannot be combined with `--text-from-stdin`. |
+| `--scenario-only` | `check` only | Checks a scenario file standalone without `simulation.yaml` or executables (see "Checking a scenario file standalone (`--scenario-only`)" in [simulation-check.md](simulation-check.md#checking-a-scenario-file-standalone---scenario-only)). Accepts `--json`, `--strict`, `--text-from-stdin`, `--case`, and `--param`; rejects simulation-only options (exit code 4). |
 | `--write-descriptions <file>` | `check` only | Writes the `--describe` output of each participant whose output was read to `<file>`, for `--descriptions` (see "Saved descriptions (`--write-descriptions`, `--descriptions`)" in [simulation-check.md](simulation-check.md#saved-descriptions---write-descriptions---descriptions)). |
 | `--descriptions <file>` | `check` only | Starts no process: takes each participant's `--describe` output from `<file>`, if its command and its executable are as they were when the output was saved; any other participant is not described (see the same section of [simulation-check.md](simulation-check.md#saved-descriptions---write-descriptions---descriptions)). |
 | `--compare-commands <file>` | `check` only | Compares the commands that run (each participant's `command`, `describe`, `manual` and `enabled` in every variant, with what `run` adds for `network_names` and `j1939_nodes` of a `describe: false` participant; the participants, the variants, `registry_uri`) with those of the configuration file `<file>`, and writes `"same"`, `"changed"` or `"not_compared"` in `commands` of `--json` (see "Comparing the commands that run (`--compare-commands`)" in [simulation-check.md](simulation-check.md#comparing-the-commands-that-run---compare-commands)). |
@@ -1129,8 +1132,9 @@ The following give exit code 4:
 | Every command | Removed CLI options `--events` (use `serve --once` or `serve`) and `--late-tolerance-ms` (use `late_tolerance_ms` in `--request` JSON) |
 | `check` | `--stdin-commands`, `--events-stall-ms` |
 | `check` | `--log-dir`, `--timeout-ms`, `--start-paused`, `--control` and `--control-*`, `--external-registry` |
+| `check --scenario-only` | Simulation-only options (`--file-only`, `--scenario`, `--request`, `--variant`, `--disable`, `--enable`, `--manual`, `--connect`, `--time-policy`, `--speed`, `--stop-at-ms`, `--after-scenario`, `--record*`, `--can-max-bytes`, `--allow-scenarios`, `--descriptions`, `--write-descriptions`, `--compare-commands`, `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, `--describe-timeout-ms`) |
 | `run`, `serve` or `test` | An invalid or non-loopback `--external-registry`, or `--external-registry` together with `registry_uri` in the configuration file |
-| `run` | `--file-only`, `--text-from-stdin`, `--descriptions`, `--write-descriptions`, `--compare-commands` (they are for `check`) |
+| `run` | `--file-only`, `--scenario-only`, `--text-from-stdin`, `--descriptions`, `--write-descriptions`, `--compare-commands` (they are for `check`) |
 | `run` | `--events-stall-ms` (it is for `serve`), or `--events-stall-ms` out of range on `serve` |
 | `run` | `--start-paused` with neither `--stdin-commands` nor `--control` |
 | `run` | `--record`, `--record-after-fail-ms`, `--record-events` (`true`), or `--record-can` (`true`) passed on the CLI without `--timeline` (recording fields that come only from `--request` emit note `request-record-unused` instead) |
@@ -1148,11 +1152,11 @@ The following give exit code 4:
 | Participant options | `--disable`, `--enable` or `--manual` with a participant name that is not in the configuration file |
 | Participant options | `--disable` and `--enable` with the same name, or `--disable` and `--manual` with the same name |
 | Variants and parameters | No `--variant` for a configuration file with variants, or `--variant` with a name that is not a variant |
-| Variants and parameters | Missing `--case` on `check`/`run` for a scenario with `cases`, `--case` on a scenario without `cases`, `--case` without `--scenario` (`check`/`run`), or an unknown `--case` name |
-| Variants and parameters | A malformed `--param`, `--param` without `--scenario`, or `--param` with a name that is not in the scenario |
+| Variants and parameters | Missing `--case` on `check`/`run` for a scenario with `cases` (omitting `--case` with `check --scenario-only` checks all cases), `--case` on a scenario without `cases`, `--case` without `--scenario` or `--scenario-only` (`check`/`run`), or an unknown `--case` name |
+| Variants and parameters | A malformed `--param`, `--param` without `--scenario` or `--scenario-only`, or `--param` with a name that is not in the scenario |
 | `test` | A directory passed as `<config>` (`test scenarios/`), a missing default `<config_dir>/scenarios`, a scenario path that does not exist, a directory with no scenario files, or removed `--scenarios` |
 | `test` | Options for `run` only, and `--scenario`, given to `test` |
-| `test` | `--file-only`, `--text-from-stdin`, `--descriptions`, `--write-descriptions`, `--compare-commands` (they are for `check`) |
+| `test` | `--file-only`, `--scenario-only`, `--text-from-stdin`, `--descriptions`, `--write-descriptions`, `--compare-commands` (they are for `check`) |
 | `test` | An enabled participant with `manual: true` in the configuration file given to `test` |
 
 ## See also

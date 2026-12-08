@@ -2689,3 +2689,111 @@ TEST_CASE(check_json_emits_network_codecs_and_reported_controller_and_min_slot_n
     // Static LIN determinism warning is surfaced in check findings.
     CHECK(json.find("\"code\": \"lin-slave-step-not-less-than-slot\"") != std::string::npos);
 }
+
+TEST_CASE(check_file_scenario_only_disk_unreadable_json_text_and_exit_codes)
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(VEHICLE_SIL_LAUNCH_SCRATCH) / "scenario-only-check";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "scenarios");
+
+    const fs::path okPath = dir / "scenarios" / "ok.yaml";
+    {
+        std::ofstream out(okPath, std::ios::binary);
+        out << "vehicle_sil_scenario: 2\n"
+               "name: Standalone Disk Test\n"
+               "steps:\n"
+               "  - at_ms: 0\n"
+               "    set: { Engine.throttle: 25 }\n"
+               "  - at_ms: 50\n"
+               "    expect: { Engine.rpm: { ge: 1000 } }\n";
+    }
+    const fs::path warnPath = dir / "scenarios" / "warn.yaml";
+    {
+        std::ofstream out(warnPath, std::ios::binary);
+        out << "vehicle_sil_scenario: 2\n"
+               "steps:\n"
+               "  - at_ms: 10\n"
+               "    expect: { Engine.rpm: 1000 }\n"
+               "  - at_ms: 10\n"
+               "    set: { Engine.rpm: 1500 }\n";
+    }
+    const fs::path badPath = dir / "scenarios" / "bad.yaml";
+    {
+        std::ofstream out(badPath, std::ios::binary);
+        out << "vehicle_sil_scenario: 2\n"
+               "steps:\n"
+               "  - at_ms: 50\n"
+               "    set: { Engine.throttle: 1 }\n"
+               "  - at_ms: 10\n"
+               "    set: { Engine.throttle: 2 }\n";
+    }
+
+    CheckOptions opts;
+    opts.scenario_only = true;
+
+    // 1. Valid file -> exit 0, result "passed", scenario_only: true, hot_eligibility reason "scenario-only".
+    {
+        RunRequest req;
+        req.host.config = okPath.string();
+        const Checked r = check_file(req, opts);
+        CHECK(r.scenario_only);
+        CHECK(r.scenario_readable);
+        CHECK_EQ(check_exit_code(r), 0);
+        CHECK(!r.file_sha256.empty());
+        CHECK(!r.hot_eligibility.eligible);
+        CHECK(r.hot_eligibility.reason == "scenario-only");
+        const std::string json = format_json(r);
+        CHECK(json.find("\"result\": \"passed\"") != std::string::npos);
+        CHECK(json.find("\"scenario_only\": true") != std::string::npos);
+        CHECK(json.find("\"participants\": []") != std::string::npos);
+        CHECK(json.find("\"networks\": []") != std::string::npos);
+        CHECK(json.find("\"reason\": \"scenario-only\"") != std::string::npos);
+        const std::string text = format_text(r);
+        CHECK(text.find("Standalone Disk Test") != std::string::npos);
+        CHECK(text.find("passed: 0 errors, 0 warnings, 0 notes") != std::string::npos);
+    }
+
+    // 2. Invalid file -> exit 1, result "failed".
+    {
+        RunRequest req;
+        req.host.config = badPath.string();
+        const Checked r = check_file(req, opts);
+        CHECK_EQ(check_exit_code(r), 1);
+        const std::string json = format_json(r);
+        CHECK(json.find("\"result\": \"failed\"") != std::string::npos);
+        CHECK(json.find("\"code\": \"scenario-time\"") != std::string::npos);
+    }
+
+    // 3. Warning passes normally (exit 0) and fails under --strict (exit 1).
+    {
+        RunRequest req;
+        req.host.config = warnPath.string();
+        CHECK_EQ(check_exit_code(check_file(req, opts)), 0);
+        req.intent.strict = true;
+        CHECK_EQ(check_exit_code(check_file(req, opts)), 1);
+    }
+
+    // 4. Missing file -> exit 3, result "unreadable", file_sha256 null.
+    {
+        RunRequest req;
+        req.host.config = (dir / "scenarios" / "missing.yaml").string();
+        const Checked r = check_file(req, opts);
+        CHECK_EQ(check_exit_code(r), 3);
+        CHECK(r.file_sha256.empty());
+        const std::string json = format_json(r);
+        CHECK(json.find("\"result\": \"unreadable\"") != std::string::npos);
+        CHECK(json.find("\"file_sha256\": null") != std::string::npos);
+    }
+
+    // 5. Unknown --case -> exit 4, result "usage".
+    {
+        RunRequest req;
+        req.host.config = okPath.string();
+        req.intent.scenario_case = "nope";
+        const Checked r = check_file(req, opts);
+        CHECK_EQ(check_exit_code(r), 4);
+        const std::string json = format_json(r);
+        CHECK(json.find("\"result\": \"usage\"") != std::string::npos);
+    }
+}

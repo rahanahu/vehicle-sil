@@ -808,3 +808,68 @@ TEST_CASE(cli_request_init_options_and_validation)
                    }),
                    "at most one output path"));
 }
+
+TEST_CASE(cli_request_check_scenario_only_options_and_rejections)
+{
+    {
+        const ParsedCheck parsed = build_check_request(parse_args(
+            Subcommand::Check,
+            {"--scenario-only", "--text-from-stdin", "--json", "--strict", "--case", "cold",
+             "--param", "rpm=800", "--param", "mode=DRIVE", "--", "scenarios/sub/new.yaml"}));
+        CHECK(parsed.scenario_only);
+        CHECK(!parsed.file_only);
+        CHECK(parsed.json);
+        CHECK(parsed.request.host.config == "scenarios/sub/new.yaml");
+        CHECK(parsed.request.host.config_from_stdin);
+        CHECK(parsed.request.intent.strict);
+        CHECK(parsed.request.intent.scenario_case == std::optional<std::string>{"cold"});
+        CHECK_EQ(parsed.request.intent.params.size(), std::size_t{2});
+    }
+
+    // Missing or extra positional files.
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(
+                           build_check_request(parse_args(Subcommand::Check, {"--scenario-only"})));
+                   }),
+                   "needs a scenario file"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_check_request(
+                           parse_args(Subcommand::Check, {"--scenario-only", "a.yaml", "b.yaml"})));
+                   }),
+                   "takes one file"));
+
+    // All simulation-only flags/options must be rejected with UsageError.
+    const std::vector<std::vector<std::string>> forbidden = {
+        {"--scenario-only", "--file-only", "s.yaml"},
+        {"--scenario-only", "--scenario", "other.yaml", "s.yaml"},
+        {"--scenario-only", "--request", "req.json", "s.yaml"},
+        {"--scenario-only", "--variant", "hil", "s.yaml"},
+        {"--scenario-only", "--disable", "Engine", "s.yaml"},
+        {"--scenario-only", "--enable", "Engine", "s.yaml"},
+        {"--scenario-only", "--manual", "Engine", "s.yaml"},
+        {"--scenario-only", "--connect", "CAN1=vcan0", "s.yaml"},
+        {"--scenario-only", "--time-policy", "free", "s.yaml"},
+        {"--scenario-only", "--speed", "2", "s.yaml"},
+        {"--scenario-only", "--stop-at-ms", "100", "s.yaml"},
+        {"--scenario-only", "--after-scenario", "pause", "s.yaml"},
+        {"--scenario-only", "--record", "A.x", "s.yaml"},
+        {"--scenario-only", "--record-after-fail-ms", "50", "s.yaml"},
+        {"--scenario-only", "--record-events", "s.yaml"},
+        {"--scenario-only", "--record-can", "s.yaml"},
+        {"--scenario-only", "--can-max-bytes", "65536", "s.yaml"},
+        {"--scenario-only", "--allow-scenarios", "s.yaml"},
+        {"--scenario-only", "--descriptions", "d.json", "s.yaml"},
+        {"--scenario-only", "--write-descriptions", "d.json", "s.yaml"},
+        {"--scenario-only", "--compare-commands", "other.yaml", "s.yaml"},
+        {"--scenario-only", "--describe-timeout-ms", "5000", "s.yaml"},
+        {"--scenario-only", "--participant-start-timeout-ms", "5000", "s.yaml"},
+        {"--scenario-only", "--participant-stop-timeout-ms", "5000", "s.yaml"},
+    };
+    for (const auto& argv : forbidden)
+    {
+        CHECK(contains(expect_usage_error([&] {
+                           static_cast<void>(build_check_request(parse_args(Subcommand::Check, argv)));
+                       }),
+                       "cannot be used with --scenario-only"));
+    }
+}

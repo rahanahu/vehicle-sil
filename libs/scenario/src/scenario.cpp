@@ -179,7 +179,7 @@ void Reader::read()
     {
         out_.params_incomplete = true;
     }
-    resolve_only_and_case(doc(), decl, selection.chosen_case, context_, out_);
+    resolve_only_and_case(doc(), decl, selection.chosen_case, context_, out_, is_standalone());
     // The inputs before the steps, wherever the file has them: what they declare is there
     // from the start. (Both are looked through for parameters before either is read.)
     const bool inputsOk = decl.inputs_node == nullptr || out_.not_for_variant || selection.skip_reading ||
@@ -1809,7 +1809,152 @@ ScenarioRead read_scenario(std::string_view text, const ScenarioCatalog& catalog
         out.params_incomplete = true;
         return out;
     }
-    Reader(*doc, catalog, context, out).read();
+    Reader(*doc, catalog, context, out, reader::ReaderMode::Bound).read();
+    return out;
+}
+
+ScenarioRead check_scenario_standalone(std::string_view text, const ScenarioContext& context)
+{
+    ScenarioRead out;
+    std::unique_ptr<reader::ParsedYamlDoc> doc;
+    if (!reader::parse_contract_document(text, reader::scenario_input_format(context), /*is_template=*/false, doc,
+                                         out.findings))
+    {
+        out.params_incomplete = true;
+        return out;
+    }
+
+    ScenarioContext baseCtx = context;
+    baseCtx.variant.clear();
+    baseCtx.variants.clear();
+    baseCtx.can_networks.clear();
+    baseCtx.non_can_networks.clear();
+    baseCtx.network_codecs.clear();
+
+    reader::SharedReadCache sharedCache;
+    std::vector<config::Finding> declFindings;
+    reader::ParsedDeclaration decl = reader::DeclarationReader(*doc, declFindings).read_header();
+    if (decl.aborted || !decl.has_cases || baseCtx.case_name.has_value() || decl.cases.empty())
+    {
+        Reader(*doc, {}, baseCtx, out, reader::ReaderMode::Standalone, &sharedCache).read();
+        return out;
+    }
+
+    using FindingKey = std::tuple<config::Severity, std::string, std::string, std::size_t, std::size_t, std::string,
+                                  std::string, std::string>;
+    const auto finding_key = [](const config::Finding& f) {
+        return FindingKey{f.severity, f.code, f.file, f.line, f.column, f.path, f.message, f.detail};
+    };
+    std::set<FindingKey> seenFindings;
+    std::set<std::string> allUsedOrDeclaredParams;
+    std::optional<Scenario> firstScenario;
+    bool initialized = false;
+
+    for (const reader::CaseDef& c : decl.cases)
+    {
+        ScenarioContext caseCtx = baseCtx;
+        caseCtx.case_name = c.name;
+        caseCtx.params_for_many = true;
+        ScenarioRead caseRead;
+        Reader(*doc, {}, caseCtx, caseRead, reader::ReaderMode::Standalone, &sharedCache).read();
+
+        if (!initialized)
+        {
+            out.name = std::move(caseRead.name);
+            out.cases = std::move(caseRead.cases);
+            out.case_details = std::move(caseRead.case_details);
+            out.steps = caseRead.steps;
+            out.end_ms = caseRead.end_ms;
+            out.params = caseRead.params;
+            out.param_meta = caseRead.param_meta;
+            out.missing_params = caseRead.missing_params;
+            out.params_incomplete = caseRead.params_incomplete;
+            if (decl.only_node != nullptr)
+            {
+                std::vector<config::Finding> ignored;
+                out.only = reader::DeclarationReader(*doc, ignored).read_only_list(*decl.only_node, "");
+            }
+            if (caseRead.scenario)
+            {
+                firstScenario = std::move(caseRead.scenario);
+            }
+            initialized = true;
+        }
+        else
+        {
+            out.params_incomplete = out.params_incomplete || caseRead.params_incomplete;
+            for (const std::string& mp : caseRead.missing_params)
+            {
+                if (std::find(out.missing_params.begin(), out.missing_params.end(), mp) == out.missing_params.end())
+                {
+                    out.missing_params.push_back(mp);
+                }
+            }
+            for (const ScenarioParamMeta& pm : caseRead.param_meta)
+            {
+                if (std::none_of(out.param_meta.begin(), out.param_meta.end(),
+                                 [&](const ScenarioParamMeta& existing) { return existing.name == pm.name; }))
+                {
+                    out.param_meta.push_back(pm);
+                }
+            }
+            for (const config::ParamValue& p : caseRead.params)
+            {
+                if (std::none_of(out.params.begin(), out.params.end(),
+                                 [&](const config::ParamValue& existing) { return existing.name == p.name; }))
+                {
+                    out.params.push_back(p);
+                }
+            }
+            if (!firstScenario && caseRead.scenario)
+            {
+                firstScenario = std::move(caseRead.scenario);
+            }
+        }
+
+        for (const config::ParamValue& p : caseRead.params)
+        {
+            allUsedOrDeclaredParams.insert(p.name);
+        }
+        for (config::Finding& f : caseRead.findings)
+        {
+            if (seenFindings.insert(finding_key(f)).second)
+            {
+                out.findings.push_back(std::move(f));
+            }
+        }
+    }
+
+    if (!out.params_incomplete && !baseCtx.params_for_many)
+    {
+        std::vector<std::string> knownNames(allUsedOrDeclaredParams.begin(), allUsedOrDeclaredParams.end());
+        for (const config::ParamValue& p : baseCtx.params)
+        {
+            if (p.source == config::ParamSource::CommandLine && allUsedOrDeclaredParams.count(p.name) == 0)
+            {
+                const std::string guess = config::detail::closest(p.name, knownNames);
+                out.usage_errors.push_back(config::Finding{
+                    config::Severity::Error, "usage",
+                    "--param " + p.name + "=" + p.text + ": the scenario has no parameter " + p.name +
+                        (guess.empty() ? "" : " (did you mean " + guess + "?)") + ": " +
+                        (knownNames.empty() ? std::string("it uses none (a step uses one as ${name})")
+                                            : "its parameters are " + config::detail::join(knownNames)) +
+                        "; remove the option or correct the name",
+                    0, "", ""});
+            }
+        }
+    }
+
+    const bool anyError =
+        !out.usage_errors.empty() ||
+        std::any_of(out.findings.begin(), out.findings.end(),
+                    [](const config::Finding& f) { return f.severity == config::Severity::Error; });
+    if (!anyError && firstScenario)
+    {
+        firstScenario->case_name.clear();
+        firstScenario->params = out.params;
+        out.scenario = std::move(firstScenario);
+    }
     return out;
 }
 
@@ -1841,7 +1986,7 @@ ScenarioInspection inspect_scenario(std::string_view text, const ScenarioContext
         baseCtx.case_name.reset();
         baseCtx.params_for_many = true;
         ScenarioRead firstRead;
-        Reader(*doc, {}, baseCtx, firstRead, false, &sharedCache).read();
+        Reader(*doc, {}, baseCtx, firstRead, reader::ReaderMode::InspectParams, &sharedCache).read();
         out.params_incomplete = firstRead.params_incomplete;
         for (const config::ParamValue& p : firstRead.params)
         {
@@ -1881,7 +2026,7 @@ ScenarioInspection inspect_scenario(std::string_view text, const ScenarioContext
         caseCtx.case_name = caseName;
         caseCtx.params_for_many = true;
         ScenarioRead caseRead;
-        Reader(*doc, {}, caseCtx, caseRead, false, &sharedCache).read();
+        Reader(*doc, {}, caseCtx, caseRead, reader::ReaderMode::InspectParams, &sharedCache).read();
         out.params_incomplete = out.params_incomplete || caseRead.params_incomplete;
         CaseInspection caseInfo;
         caseInfo.name = caseName;

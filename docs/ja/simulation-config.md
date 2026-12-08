@@ -955,6 +955,8 @@ vehicle_sil_launch check [--json[=true|false]] [--file-only] [--strict[=true|fal
                          [--text-from-stdin] [--descriptions <file>] [--write-descriptions <file>]
                          [--compare-commands <file>]
                          [--disable <name>]... [--enable <name>]... [--manual <name>]... [--] <file>
+vehicle_sil_launch check --scenario-only [--json[=true|false]] [--strict[=true|false]] [--text-from-stdin]
+                         [--case <name>] [--param <name>=<value>]... [--] <scenario-file>
 vehicle_sil_launch run [--json[=true|false]] [--stdin-commands] [--start-paused[=true|false]]
                        [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                        [--control-audit-log <file>]]
@@ -1029,8 +1031,9 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--time-policy realtime\|free` | | シミュレーションの外につながる実行の時間です。`realtime`（既定。`--request` の `"time_policy": "free"` も上書きして実時間ロックに戻します）は速さ 1 に保ち、`free` は速さと時間の操作を利用者に任せます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。 |
 | `--request <file>` | `check`、`run`、`test`、`connections` | 何を走らせるかを要求ファイル（JSON）から読みます。欄ごとに、引数がファイルに勝ちます（`late_tolerance_ms` は要求ファイル JSON または `serve` `intent` でのみ指定します）。`test` は共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値を受理し、`connections` が読むのは `connect` だけで、その先がこの PC で使えるかを答えます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。 |
 | `--network <name>` | `connections` だけ | ネットワーク `<name>` だけを出します。 |
-| `--text-from-stdin` | `check` だけ | 構成の文を `<file>` からでなく標準入力から読みます。`<file>` は名前として使います。相対パスと要求ファイルの `scenario` はそのディレクトリから読み、指摘と JSON はその名前を書きます。ファイルはなくてもかまいません。 |
+| `--text-from-stdin` | `check` だけ | 構成（`--scenario-only` ではシナリオ）の文を `<file>` からでなく標準入力から読みます。`<file>` は名前として使います。相対パスと要求ファイルの `scenario` はそのディレクトリから読み、指摘と JSON はその名前を書きます。ファイルはなくてもかまいません。 |
 | `--file-only` | `check` だけ | 実行ファイルを探したり起動したりせず、設定テキストだけを照合します（[simulation-check.md](simulation-check.md#ファイルだけを照合する--file-only) の「ファイルだけを照合する（`--file-only`）」）。`--text-from-stdin` とは併用できません。 |
+| `--scenario-only` | `check` だけ | `simulation.yaml` や実行ファイルなしでシナリオファイル単体を照合します（[simulation-check.md](simulation-check.md#シナリオファイルだけを照合する--scenario-only) の「シナリオファイルだけを照合する（`--scenario-only`）」）。`--json`、`--strict`、`--text-from-stdin`、`--case`、`--param` を受け付け、シミュレーション向けオプションは終了コード 4 で拒否します。 |
 | `--write-descriptions <file>` | `check` だけ | 読めた participant の `--describe` の出力を、`--descriptions` のために `<file>` に書きます（[simulation-check.md](simulation-check.md#保存した説明--write-descriptions--descriptions) の「保存した説明（`--write-descriptions`、`--descriptions`）」）。 |
 | `--descriptions <file>` | `check` だけ | プロセスを起動しません。各 participant の `--describe` の出力を、コマンドと実行ファイルが保存したときのままなら `<file>` から取ります。それ以外の participant は照合しません（[simulation-check.md](simulation-check.md#保存した説明--write-descriptions--descriptions) の同じ節）。 |
 | `--compare-commands <file>` | `check` だけ | 実行されるコマンド（すべての機種での各 participant の `command`、`describe`、`manual`、`enabled` と、`describe: false` の participant の `network_names`・`j1939_nodes` のために `run` が足すもの。participant、機種、`registry_uri`）を、設定ファイル `<file>` のものと比べ、`--json` の `commands` に `"same"`、`"changed"`、`"not_compared"` を書きます（[simulation-check.md](simulation-check.md#実行されるコマンドを比べる--compare-commands) の「実行されるコマンドを比べる（`--compare-commands`）」）。 |
@@ -1127,8 +1130,9 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 | どのコマンドでも | 廃止された CLI オプション `--events`（`serve --once` または `serve` を使う）と `--late-tolerance-ms`（`--request` の JSON で `late_tolerance_ms` を指定する） |
 | `check` | `--stdin-commands`、`--events-stall-ms` |
 | `check` | `--log-dir`、`--timeout-ms`、`--start-paused`、`--control` と `--control-*`、`--external-registry` |
+| `check --scenario-only` | シミュレーション向けのオプション（`--file-only`、`--scenario`、`--request`、`--variant`、`--disable`、`--enable`、`--manual`、`--connect`、`--time-policy`、`--speed`、`--stop-at-ms`、`--after-scenario`、`--record*`、`--can-max-bytes`、`--allow-scenarios`、`--descriptions`、`--write-descriptions`、`--compare-commands`、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--describe-timeout-ms`） |
 | `run`、`serve`、`test` | 形式不正またはループバックでない `--external-registry`、あるいは設定ファイルに `registry_uri` があるときの `--external-registry` |
-| `run` | `--file-only`、`--text-from-stdin`、`--descriptions`、`--write-descriptions`、`--compare-commands`（`check` だけのもの） |
+| `run` | `--file-only`、`--scenario-only`、`--text-from-stdin`、`--descriptions`、`--write-descriptions`、`--compare-commands`（`check` だけのもの） |
 | `run` | `--events-stall-ms`（`serve` だけのもの）、または `serve` で範囲外の `--events-stall-ms` |
 | `run` | `--stdin-commands` も `--control` もない `--start-paused` |
 | `run` | `--timeline` なしで CLI に指定した `--record`、`--record-after-fail-ms`、`--record-events`（`true`）、`--record-can`（`true`）（`--request` 由来のみのときは注記 `request-record-unused` を出します） |
@@ -1146,11 +1150,11 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 | participant の指定 | 設定ファイルにない participant 名の `--disable`、`--enable`、`--manual` |
 | participant の指定 | 同じ名前の `--disable` と `--enable`、同じ名前の `--disable` と `--manual` |
 | 機種とパラメーター | 機種を書いた設定ファイルで `--variant` がない、機種のどれでもない名前の `--variant` |
-| 機種とパラメーター | `cases` のあるシナリオを `--case` なしで `check`/`run`、`cases` のないシナリオへの `--case`、`--scenario` なしの `--case`（`check`/`run`）、存在しない `--case` 名 |
-| 機種とパラメーター | 形の違う `--param`、`--scenario` なしの `--param`、シナリオにない名前の `--param` |
+| 機種とパラメーター | `cases` のあるシナリオを `--case` なしで `check`/`run`（`check --scenario-only` で `--case` を省略すると全ケースを照合します）、`cases` のないシナリオへの `--case`、`--scenario` も `--scenario-only` もなしの `--case`（`check`/`run`）、存在しない `--case` 名 |
+| 機種とパラメーター | 形の違う `--param`、`--scenario` も `--scenario-only` もなしの `--param`、シナリオにない名前の `--param` |
 | `test` | `<config>` にディレクトリを渡した（`test scenarios/`）、既定の `<config_dir>/scenarios` がない、シナリオのパスがない、シナリオのファイルがないディレクトリ、または廃止された `--scenarios` |
 | `test` | `test` に付けた `run` だけの引数と `--scenario` |
-| `test` | `--file-only`、`--text-from-stdin`、`--descriptions`、`--write-descriptions`、`--compare-commands`（`check` だけのもの） |
+| `test` | `--file-only`、`--scenario-only`、`--text-from-stdin`、`--descriptions`、`--write-descriptions`、`--compare-commands`（`check` だけのもの） |
 | `test` | `test` に渡した設定ファイルの、有効で `manual: true` の participant |
 
 ## 関連するドキュメント

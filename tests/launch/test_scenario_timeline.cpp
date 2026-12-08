@@ -82,6 +82,21 @@ TEST_CASE(scenario_files_are_read_beside_the_scenario_file)
     const auto readTpl = files_beside(dir / "s.yaml", "the template file");
     CHECK(!readTpl("traces", problem).has_value());
     check_text(problem, "is not a regular file: name the template file");
+
+#ifndef _WIN32
+    // Symlink confinement at every hop (both leaf symlink and intermediate directory symlink).
+    const fs::path outsideDir = fs::path(VEHICLE_SIL_LAUNCH_SCRATCH) / "points-files-outside";
+    fs::remove_all(outsideDir);
+    fs::create_directories(outsideDir);
+    std::ofstream(outsideDir / "secret.csv", std::ios::binary) << "time,level\n0,99\n";
+    fs::create_symlink(outsideDir / "secret.csv", dir / "traces" / "link_leaf.csv");
+    fs::create_directory_symlink(outsideDir, dir / "linked_dir");
+
+    CHECK(!read("traces/link_leaf.csv", problem).has_value());
+    CHECK(problem.find("symbolic link") != std::string::npos);
+    CHECK(!read("linked_dir/secret.csv", problem).has_value());
+    CHECK(problem.find("symbolic link") != std::string::npos);
+#endif
 }
 
 /// The timeline file of `text` run against the model, as `vehicle_sil_launch run --timeline`

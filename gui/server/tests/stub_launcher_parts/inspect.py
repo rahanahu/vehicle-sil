@@ -8,6 +8,197 @@ from pathlib import Path
 
 from .common import fault_of, peer_variables, version
 
+_SCENARIO_TOP_KEYS = frozenset({
+    "vehicle_sil_scenario", "name", "samples", "only", "params", "cases",
+    "codecs", "inputs", "end_ms", "faults", "steps",
+})
+_SCENARIO_ONLY_FORBIDDEN = frozenset({
+    "--file-only", "--scenario", "--request", "--variant", "--disable", "--enable",
+    "--manual", "--connect", "--time-policy", "--speed", "--stop-at-ms", "--after-scenario",
+    "--record", "--record-after-fail-ms", "--record-events", "--record-can", "--can-max-bytes",
+    "--allow-scenarios", "--descriptions", "--write-descriptions", "--compare-commands",
+    "--describe-timeout-ms", "--participant-start-timeout-ms", "--participant-stop-timeout-ms",
+})
+
+
+def inspect_scenario_only(
+    file_path: str,
+    *,
+    argv: list[str] | None = None,
+    text_from_stdin: bool = False,
+    stdin_bytes: bytes | None = None,
+) -> tuple[int, dict]:
+    """Stub implementation of `vehicle_sil_launch check --scenario-only [--text-from-stdin] --json`."""
+    hot = {
+        "eligible": False,
+        "reason": "scenario-only",
+        "message": "standalone scenario check has no simulation configuration",
+    }
+    if argv:
+        for tok in argv:
+            if tok == "--":
+                break
+            flag = tok.split("=", 1)[0]
+            if flag in _SCENARIO_ONLY_FORBIDDEN:
+                return 4, _error_doc(
+                    file_path,
+                    result="usage",
+                    code="usage",
+                    file=file_path,
+                    line=None,
+                    message=f"{flag} cannot be used with --scenario-only",
+                    sha=None,
+                    hot_eligibility=hot,
+                    extra={"scenario_only": True},
+                )
+    if text_from_stdin:
+        raw = b"" if stdin_bytes is None else stdin_bytes
+    else:
+        try:
+            raw = Path(file_path).read_bytes()
+        except OSError:
+            return 3, _error_doc(
+                file_path,
+                result="unreadable",
+                code="file",
+                file=file_path,
+                line=None,
+                message=f"the scenario file does not exist: {file_path}",
+                sha=None,
+                hot_eligibility=hot,
+                extra={"scenario_only": True},
+            )
+    sha = hashlib.sha256(raw).hexdigest()
+    if b"\0" in raw:
+        return 1, _error_doc(
+            file_path,
+            result="failed",
+            code="encoding",
+            file=file_path,
+            line=None,
+            message="the file is not UTF-8 text (it has NUL bytes)",
+            sha=sha,
+            hot_eligibility=hot,
+            extra={"scenario_only": True},
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return 1, _error_doc(
+            file_path,
+            result="failed",
+            code="encoding",
+            file=file_path,
+            line=None,
+            message="the file is not UTF-8 text",
+            sha=sha,
+            hot_eligibility=hot,
+            extra={"scenario_only": True},
+        )
+    import yaml as _yaml
+
+    try:
+        parsed = _yaml.safe_load(text)
+    except _yaml.YAMLError as exc:
+        return 1, _error_doc(
+            file_path,
+            result="failed",
+            code="yaml-syntax",
+            file=file_path,
+            line=1,
+            message=f"syntax error: {exc}",
+            sha=sha,
+            hot_eligibility=hot,
+            extra={"scenario_only": True},
+        )
+    if not isinstance(parsed, dict) or "vehicle_sil_scenario_template" in parsed:
+        return 1, _error_doc(
+            file_path,
+            result="failed",
+            code="not-a-scenario",
+            file=file_path,
+            line=1,
+            message="the file is not a scenario",
+            sha=sha,
+            hot_eligibility=hot,
+            extra={"scenario_only": True},
+        )
+    if "vehicle_sil_scenario" not in parsed:
+        return 1, _error_doc(
+            file_path,
+            result="failed",
+            code="missing-key",
+            file=file_path,
+            line=1,
+            message="the file has no vehicle_sil_scenario",
+            sha=sha,
+            hot_eligibility=hot,
+            extra={"scenario_only": True},
+        )
+    if parsed.get("vehicle_sil_scenario") != 2 or isinstance(parsed.get("vehicle_sil_scenario"), bool):
+        return 1, _error_doc(
+            file_path,
+            result="failed",
+            code="format-version",
+            file=file_path,
+            line=1,
+            message="YAML scenarios require vehicle_sil_scenario: 2",
+            sha=sha,
+            hot_eligibility=hot,
+            extra={"scenario_only": True},
+        )
+    extra_keys = sorted(set(parsed.keys()) - _SCENARIO_TOP_KEYS)
+    if extra_keys:
+        return 1, _error_doc(
+            file_path,
+            result="failed",
+            code="unknown-key",
+            file=file_path,
+            line=1,
+            message=f"unknown key '{extra_keys[0]}'",
+            sha=sha,
+            hot_eligibility=hot,
+            extra={"scenario_only": True},
+        )
+    steps = parsed.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return 1, _error_doc(
+            file_path,
+            result="failed",
+            code="value" if "steps" in parsed else "missing-key",
+            file=file_path,
+            line=1,
+            message="steps must be a list with at least one step",
+            sha=sha,
+            hot_eligibility=hot,
+            extra={"scenario_only": True},
+        )
+    return 0, {
+        "vehicle_sil_check": 2,
+        "vehicle_sil": version(),
+        "file": file_path,
+        "result": "passed",
+        "scenario_only": True,
+        "strict": False,
+        "errors": 0,
+        "warnings": 0,
+        "notes": 0,
+        "participants": [],
+        "networks": [],
+        "time_lock": None,
+        "findings": [],
+        "file_sha256": sha,
+        "hot_eligibility": hot,
+        "scenario": {
+            "file": file_path,
+            "name": parsed.get("name") if isinstance(parsed.get("name"), str) else None,
+            "steps": len(steps),
+            "inputs": [],
+            "lines": [],
+            "end_ms": parsed.get("end_ms") if isinstance(parsed.get("end_ms"), int) else None,
+        },
+    }
+
 
 def _error_doc(
     cfg_path: str,

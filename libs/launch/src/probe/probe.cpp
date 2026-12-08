@@ -370,15 +370,93 @@ files_in_directory(const std::filesystem::path& directory, std::string_view file
 {
     return [directory, kind = std::string(file_kind),
             base = std::string(base_label)](const std::string& name, std::string& problem) -> std::optional<std::string> {
-        const std::filesystem::path path = directory / process::path_from_utf8(name);
-        std::error_code ec;
-        if (!std::filesystem::exists(path, ec))
+        const std::filesystem::path rel = process::path_from_utf8(name);
+        if (rel.is_absolute())
         {
-            problem = "does not exist (looked for " + process::shown_path(path) + "): the path is from " + base +
-                      "; check it";
+            problem = "is an absolute path: the path must be relative to " + base;
             return std::nullopt;
         }
-        if (!std::filesystem::is_regular_file(path, ec))
+        const std::filesystem::path path = directory.empty() ? rel : (directory / rel);
+        std::error_code ec;
+
+        // Walk relative directory hops and every segment under `directory` using symlink_status()
+        // so symbolic links cannot escape outside the scenario/configuration directory.
+        std::filesystem::path cur;
+        if (directory.empty())
+        {
+            cur = ".";
+        }
+        else if (directory.is_relative())
+        {
+            cur = ".";
+            for (const std::filesystem::path& seg : directory)
+            {
+                if (seg.empty() || seg == ".")
+                {
+                    continue;
+                }
+                cur /= seg;
+                const auto st = std::filesystem::symlink_status(cur, ec);
+                if (std::filesystem::is_symlink(st))
+                {
+                    problem = "traverses a symbolic link (" + process::shown_path(path) +
+                              "): symbolic links are not allowed from " + base;
+                    return std::nullopt;
+                }
+                if (ec || st.type() == std::filesystem::file_type::not_found)
+                {
+                    problem = "does not exist (looked for " + process::shown_path(path) + "): the path is from " + base +
+                              "; check it";
+                    return std::nullopt;
+                }
+            }
+        }
+        else
+        {
+            cur = directory;
+            const auto st = std::filesystem::symlink_status(cur, ec);
+            if (std::filesystem::is_symlink(st))
+            {
+                problem = "traverses a symbolic link (" + process::shown_path(path) +
+                          "): symbolic links are not allowed from " + base;
+                return std::nullopt;
+            }
+            if (ec || st.type() == std::filesystem::file_type::not_found)
+            {
+                problem = "does not exist (looked for " + process::shown_path(path) + "): the path is from " + base +
+                          "; check it";
+                return std::nullopt;
+            }
+        }
+
+        std::filesystem::file_status leafStatus{};
+        for (const std::filesystem::path& seg : rel)
+        {
+            if (seg.empty() || seg == ".")
+            {
+                continue;
+            }
+            if (seg == "..")
+            {
+                problem = "goes up a directory (..): not allowed from " + base;
+                return std::nullopt;
+            }
+            cur /= seg;
+            leafStatus = std::filesystem::symlink_status(cur, ec);
+            if (std::filesystem::is_symlink(leafStatus))
+            {
+                problem = "is or traverses a symbolic link (looked for " + process::shown_path(path) +
+                          "): symbolic links are not allowed from " + base;
+                return std::nullopt;
+            }
+            if (ec || leafStatus.type() == std::filesystem::file_type::not_found)
+            {
+                problem = "does not exist (looked for " + process::shown_path(path) + "): the path is from " + base +
+                          "; check it";
+                return std::nullopt;
+            }
+        }
+        if (!std::filesystem::is_regular_file(leafStatus))
         {
             problem = "is not a regular file: name " + kind;
             return std::nullopt;

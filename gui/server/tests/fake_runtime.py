@@ -35,6 +35,7 @@ DEFAULT_FEATURES = (
     "record-can",
     "can-live",
     "can-monitor",
+    "check-scenario-only",
 )
 
 
@@ -629,6 +630,11 @@ async def in_process_gui(
                          text: bytes | None = None) -> tuple[int, dict]:
         if check_fn is not None:
             return await check_fn(argv, request, descriptions, text)
+        if "--scenario-only" in argv:
+            from stub_launcher_parts.inspect import inspect_scenario_only
+            return inspect_scenario_only(
+                argv[-1], argv=argv, text_from_stdin="--text-from-stdin" in argv, stdin_bytes=text,
+            )
         return 0, default_check_result(argv[-1])
 
     extra: dict[str, object] = {}
