@@ -614,15 +614,15 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(played(launch.wait()), alone)
 
         for speed in ("max", 1):
-            with self.launch("scenario_same", stop_at_ms=5000, scenario=play, speed=speed) as launch:
+            # Start at a very slow speed (5 ms step = 50 s wall time) because --scenario cannot be
+            # combined with --start-paused, and at --speed max the scenario can finish and close the
+            # control server before the client's first pause() connects. Once paused at t=0 and all
+            # readers have read once, switch to the target speed and resume.
+            with self.launch("scenario_same", stop_at_ms=5000, scenario=play, speed=1e-4) as launch:
                 address = launch.address
-                # The server closes with the run and the run does not wait for clients: as fast as
-                # possible, it can be over before a reader has asked anything. So it stands still
-                # first (a pause sent before the simulation runs, as in the next test), and goes on
-                # once every reader has read.
                 with Control(address) as c:
                     c.sim.pause()
-                    c.sim.wait_paused(60)
+                    self.assertEqual(c.sim.wait_paused(60).now, ms(0))
                 over = threading.Event()
                 seen = {"snapshots": 0, "moving": 0, "throttle": set(), "watched": 0, "errors": []}
                 have_read = []  # one entry from each reader thread, after its first read
@@ -678,6 +678,7 @@ class LauncherTest(unittest.TestCase):
                     thread.start()
                 wait_until(self, "every reader has read once", lambda: len(have_read) == len(threads) or seen["errors"])
                 with Control(address) as c:
+                    c.sim.set_speed(None if speed == "max" else speed)
                     c.sim.resume()
                 # It ends by itself, readers that are stuck or not, and with the same result.
                 result = launch.wait(120)
@@ -692,8 +693,9 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(seen["errors"], [])
             self.assertGreater(seen["snapshots"], 0)
             self.assertGreater(seen["watched"], 0)
-            # The readers sent no command: the pause and the resume are the test's own.
+            # The readers sent no command: the pause, speed change and resume are the test's own.
             self.assertEqual(commands_of(launch), [("pause", "control_server", True, None, None),
+                                                   ("speed", "control_server", True, None, None),
                                                    ("resume", "control_server", True, None, None)])
             if speed == 1:
                 # In real time the readers were there while it played: they saw the time go on
@@ -710,14 +712,15 @@ class LauncherTest(unittest.TestCase):
 
         # The five time operations from a client: the scenario's steps have the same times, values and outcome
         # as in the run that nobody touched. No call has to come within a time a slow computer could miss: the
-        # first pause comes before the simulation runs (it stands still at 0), a step and a run_until move it
-        # on from where it stands, and the pause at a time is sent while it goes so slowly that the scenario
-        # is seconds from its end.
-        with self.launch("scenario_time", stop_at_ms=5000, scenario=play, speed=0.5) as launch:
+        # run starts at 1e-4 speed (5 ms step = 50 s wall time) so the first pause always lands at 0, then
+        # switches to max for step and run_until, and the pause at a time is sent while it goes so slowly that
+        # the scenario is seconds from its end.
+        with self.launch("scenario_time", stop_at_ms=5000, scenario=play, speed=1e-4) as launch:
             with Control(launch.address) as c:
                 c.sim.pause()
                 self.assertEqual(c.sim.wait_paused(60).now, ms(0))
                 self.assertTrue(c.snapshot().consistent)
+                c.sim.set_speed(None)
                 c.sim.step(ms(20))
                 wait_until(self, "the step", lambda: c.sim.time().paused and c.sim.time().now >= ms(20))
                 target = c.sim.time().now + ms(137)
@@ -736,6 +739,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(result["scenario"], alone)
         self.assertEqual([(name, source, accepted) for name, source, accepted, _, _ in commands_of(launch)], [
             ("pause", "control_server", True),
+            ("speed", "control_server", True),
             ("step", "control_server", True),
             ("run_until", "control_server", True),
             ("speed", "control_server", True),
