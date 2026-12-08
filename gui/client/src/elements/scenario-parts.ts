@@ -1,5 +1,5 @@
 // The parts of the scenario: choose the one of the next run, choose its variant and case, show the result and timeline.
-import { caseOptionsFor, watch } from '../index';
+import { caseOptionsFor, onUiTextChange, uiText, watch } from '../index';
 import type { Front, ScenarioParamValue } from '../index';
 import { pageIntent } from './page-intent';
 import { Part, h, setData } from './part';
@@ -25,12 +25,18 @@ export class VsilScenarioSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const select = h('select', {}, new Option('(no scenario)', ''));
+    const select = h('select', {}, new Option(uiText('no-scenario'), ''));
     root.append(select);
     select.addEventListener('change', () =>
       pageIntent.update({ scenario: select.value, case: '' }),
     );
     this.own(pageIntent.subscribe((intent) => (select.value = intent.scenario ?? '')));
+    this.own(
+      onUiTextChange(() => {
+        const first = select.options[0];
+        if (first && first.value === '') first.textContent = uiText('no-scenario');
+      }),
+    );
     let file: string | null | undefined;
     let requestSeq = 0;
     this.own(
@@ -44,7 +50,7 @@ export class VsilScenarioSelectElement extends Part {
         options.then(
           (scenarios) => {
             if (!alive() || file !== asked || seq !== requestSeq) return;
-            select.replaceChildren(new Option('(no scenario)', ''));
+            select.replaceChildren(new Option(uiText('no-scenario'), ''));
             for (const scenario of scenarios) select.add(new Option(scenario.name, scenario.path));
             select.value = pageIntent.get().scenario ?? '';
             if (select.value !== (pageIntent.get().scenario ?? ''))
@@ -74,7 +80,7 @@ export class VsilVariantSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const select = h('select', { disabled: '' }, new Option('(no variants)', ''));
+    const select = h('select', { disabled: '' }, new Option(uiText('no-variants'), ''));
     root.append(select);
     setData(this, 'variants', 'none');
     select.addEventListener('change', () => pageIntent.update({ variant: select.value }));
@@ -88,7 +94,7 @@ export class VsilVariantSelectElement extends Part {
     };
     const resetDom = () => {
       loaded = false;
-      select.replaceChildren(new Option('(no variants)', ''));
+      select.replaceChildren(new Option(uiText('no-variants'), ''));
       select.disabled = true;
       setData(this, 'variants', 'none');
     };
@@ -127,7 +133,7 @@ export class VsilVariantSelectElement extends Part {
             loaded = true;
             return;
           }
-          select.replaceChildren(new Option('(choose a variant)', ''));
+          select.replaceChildren(new Option(uiText('choose-variant'), ''));
           for (const variant of variants) select.add(new Option(variant, variant));
           select.disabled = false;
           loaded = true;
@@ -147,6 +153,14 @@ export class VsilVariantSelectElement extends Part {
 
     this.own(pageIntent.subscribe(refresh));
     this.own(watch(client.status, refresh));
+    this.own(
+      onUiTextChange(() => {
+        const first = select.options[0];
+        if (first && first.value === '') {
+          first.textContent = select.disabled ? uiText('no-variants') : uiText('choose-variant');
+        }
+      }),
+    );
     this.own(() => {
       abort();
       setData(this, 'variants', null);
@@ -171,7 +185,7 @@ export class VsilCaseSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const select = h('select', { disabled: '' }, new Option('(no cases)', ''));
+    const select = h('select', { disabled: '' }, new Option(uiText('no-cases'), ''));
     root.append(select);
     setData(this, 'cases', 'none');
     select.addEventListener('change', () => pageIntent.update({ case: select.value }));
@@ -185,7 +199,7 @@ export class VsilCaseSelectElement extends Part {
     };
     const resetDom = () => {
       loaded = false;
-      select.replaceChildren(new Option('(no cases)', ''));
+      select.replaceChildren(new Option(uiText('no-cases'), ''));
       select.disabled = true;
       setData(this, 'cases', 'none');
     };
@@ -230,7 +244,7 @@ export class VsilCaseSelectElement extends Part {
             loaded = true;
             return;
           }
-          select.replaceChildren(new Option('(choose a case)', ''));
+          select.replaceChildren(new Option(uiText('choose-case'), ''));
           for (const item of options) {
             const option = new Option(item.name, item.name);
             if (item.disabled && item.only) {
@@ -259,6 +273,14 @@ export class VsilCaseSelectElement extends Part {
 
     this.own(pageIntent.subscribe(refresh));
     this.own(watch(client.status, refresh));
+    this.own(
+      onUiTextChange(() => {
+        const first = select.options[0];
+        if (first && first.value === '') {
+          first.textContent = select.disabled ? uiText('no-cases') : uiText('choose-case');
+        }
+      }),
+    );
     this.own(() => {
       abort();
       setData(this, 'cases', null);

@@ -194,7 +194,7 @@ class LauncherTest(unittest.TestCase):
         with self.launch("hold", start_paused=True) as launch:
             with Control(launch.address) as c:
                 # Before the first step: it stands still at 0 and has not started.
-                self.assertEqual(c.sim.wait_paused(30).now, ms(0))
+                self.assertEqual(c.sim.wait_paused(scaled(30)).now, ms(0))
                 t = c.sim.time()
                 self.assertEqual((t.now, t.paused, t.running, t.ended), (ms(0), True, False, False))
                 self.assertTrue(c.peer("Engine").connected)
@@ -265,7 +265,7 @@ class LauncherTest(unittest.TestCase):
         for run in range(5):
             with self.launch(f"hold_step_{run}", stop_at_ms=600_000, start_paused=True) as launch:
                 with Control(launch.address) as c:
-                    self.assertEqual(c.sim.wait_paused(60).now, ms(0))
+                    self.assertEqual(c.sim.wait_paused(scaled(60)).now, ms(0))
                     launch.send({"command": "step", "ms": 100})
                     # Taken, before the client waits: until then WaitPaused answers from the hold (0).
                     step = launch.wait_for_event("command", command="step", accepted=True)
@@ -274,7 +274,7 @@ class LauncherTest(unittest.TestCase):
                     # The state after the step's own says that it stands still.
                     launch.wait_for_event("state", after=step, phase="running", paused=True)
                     launch.stop()
-                    launch.wait(120)
+                    launch.wait(scaled(120))
             times = [e["sim_ms"] for e in launch.events if e["event"] == "time"]
             self.assertEqual(times[0], 0, times)
             self.assertEqual(times[-1], 100, times)
@@ -292,7 +292,7 @@ class LauncherTest(unittest.TestCase):
         path.write_text(mapped)
         with Launch(LAUNCH, path, start_paused=True, stop_at_ms=1000, address="0") as launch:
             with Control(launch.address) as c:
-                self.assertEqual(c.sim.wait_paused(30).now, ms(0))
+                self.assertEqual(c.sim.wait_paused(scaled(30)).now, ms(0))
                 schema = {v.name: v for v in c.peer("Engine").schema}
                 # The seen names, types, ranges and units, and the executable's name of each.
                 self.assertNotIn("engine.throttle", schema)
@@ -352,7 +352,7 @@ class LauncherTest(unittest.TestCase):
         with self.launch("snapshot", stop_at_ms=600_000, start_paused=True) as launch:
             with Control(launch.address) as c:
                 # In the hold: the time 0 it stands still at, and no step has run.
-                self.assertEqual(c.sim.wait_paused(30).now, ms(0))
+                self.assertEqual(c.sim.wait_paused(scaled(30)).now, ms(0))
                 snap = c.snapshot()
                 self.assertTrue(snap.consistent)
                 self.assertEqual((snap.time.now, snap.time.paused, snap.time.running), (ms(0), True, False))
@@ -437,10 +437,10 @@ class LauncherTest(unittest.TestCase):
     def test_calls_that_wait_end_with_the_run(self):
         with self.launch("end", stop_at_ms=1500, start_paused=True, speed=1) as launch:
             with Control(launch.address) as c:
-                c.sim.wait_paused(60)
+                c.sim.wait_paused(scaled(60))
                 calls = Calls()
                 self.start_waiting_calls(c, launch, calls)
-                result = launch.wait(120)
+                result = launch.wait(scaled(120))
                 self.check_ended_calls(calls, "it reached stop_at_ms (1500 ms) and ended")
         self.assertEqual((result["result"], result["simulation"]), ("passed", "reached_stop_at"))
         # What the server says once the run is over is where it ended (when the watch saw it).
@@ -452,22 +452,22 @@ class LauncherTest(unittest.TestCase):
         with self.launch("timeout", stop_at_ms=600000, start_paused=True,
                          speed=1, timeout_ms=4000) as launch:
             with Control(launch.address) as c:
-                c.sim.wait_paused(60)
+                c.sim.wait_paused(scaled(60))
                 calls = Calls()
                 self.start_waiting_calls(c, launch, calls)
-                result = launch.wait(120)
+                result = launch.wait(scaled(120))
                 self.check_ended_calls(calls, "it was aborted because it did not end within --timeout-ms (4000 ms)")
         self.assertIn(("error", "timeout", None), findings_of(result))
 
     def test_calls_that_wait_end_when_a_participant_fails(self):
         with self.launch("fails", stop_at_ms=600000, start_paused=True, speed=1) as launch:
             with Control(launch.address) as c:
-                c.sim.wait_paused(60)
+                c.sim.wait_paused(scaled(60))
                 calls = Calls()
                 self.start_waiting_calls(c, launch, calls)
                 engine = launch.wait_for_event("participant", name="Engine", state="started")
                 os.kill(engine["pid"], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
-                result = launch.wait(120)
+                result = launch.wait(scaled(120))
                 self.check_ended_calls(calls, "it was aborted because participant 'Engine' failed")
                 # The run ends its time commands before it aborts the simulation, and long before
                 # its server closes: the wait is refused with the cause, never cancelled.
@@ -479,13 +479,13 @@ class LauncherTest(unittest.TestCase):
         # launcher's own wait below is shorter only for a launcher that does not give up.
         with self.launch("hold_fails", start_paused=True) as launch:
             with Control(launch.address) as c:
-                self.assertEqual(c.sim.wait_paused(60).now, ms(0))
+                self.assertEqual(c.sim.wait_paused(scaled(60)).now, ms(0))
                 calls = Calls()
                 calls.run("watch", lambda: watch_to_the_end(c))
                 wait_until(self, "the watch has begun", lambda: "watch" in calls.waiting())
                 engine = launch.wait_for_event("participant", name="Engine", state="started")
                 os.kill(engine["pid"], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
-                result = launch.wait(120)
+                result = launch.wait(scaled(120))
                 self.assertTrue(calls.join(30))
         self.assertEqual(result["simulation"], "not_started")
         self.assertIn(("error", "ended-before-start", "Engine"), findings_of(result))
@@ -499,9 +499,9 @@ class LauncherTest(unittest.TestCase):
     def test_a_stop_on_standard_input_in_the_hold(self):
         with self.launch("hold_stop", start_paused=True) as launch:
             with Control(launch.address) as c:
-                self.assertEqual(c.sim.wait_paused(60).now, ms(0))
+                self.assertEqual(c.sim.wait_paused(scaled(60)).now, ms(0))
                 launch.stop()
-                result = launch.wait(120)
+                result = launch.wait(scaled(120))
         self.assertEqual((result["result"], result["interrupted_by"]), ("stopped", "stop command"))
 
     def credentials(self, text, name="credentials.txt"):
@@ -528,7 +528,7 @@ class LauncherTest(unittest.TestCase):
                     anonymous.sim.time()
                 self.assertEqual(refused.exception.code, grpc.StatusCode.UNAUTHENTICATED)
             with Control(launch.address, root_certificates=roots, token=viewer) as v:
-                self.assertEqual(v.sim.wait_paused(60).now, ms(0))
+                self.assertEqual(v.sim.wait_paused(scaled(60)).now, ms(0))
                 self.assertEqual({p.participant for p in v.peers()}, {"Engine", "Dashboard"})
                 with self.assertRaises(ControlError) as refused:
                     v.sim.pause()
@@ -546,7 +546,7 @@ class LauncherTest(unittest.TestCase):
             # The CLI with a token and the server's certificate.
             cli = subprocess.run([sys.executable, "-m", "vehicle_sil_control", "--server", launch.address, "--token", viewer,
                                   "--root-cert", str(TESTDATA / "server.crt"), "peers"],
-                                 capture_output=True, text=True, timeout=60)
+                                 capture_output=True, text=True, timeout=scaled(60))
             self.assertEqual(cli.returncode, 0, cli.stderr)
             self.assertIn("Engine\tconnected", cli.stdout)
             # No agent connects over gRPC (the agents' service of earlier versions is not there).
@@ -554,7 +554,7 @@ class LauncherTest(unittest.TestCase):
             try:
                 connect = channel.stream_stream("/vehicle_sil.control.v1.AgentService/Connect",
                                                 request_serializer=lambda b: b, response_deserializer=lambda b: b)
-                stream = connect(iter([b""]), timeout=30, metadata=[("authorization", f"Bearer {TOKEN}")])
+                stream = connect(iter([b""]), timeout=scaled(30), metadata=[("authorization", f"Bearer {TOKEN}")])
                 with self.assertRaises(grpc.RpcError) as refused:
                     next(stream)
                 self.assertEqual(refused.exception.code(), grpc.StatusCode.UNIMPLEMENTED)
@@ -588,7 +588,7 @@ class LauncherTest(unittest.TestCase):
                         stop_at_ms=1000) as launch:
                 self.assertEqual(launch.address, f"unix:{path}")
                 with Control(launch.address) as c:
-                    self.assertEqual(c.sim.wait_paused(60).now, ms(0))
+                    self.assertEqual(c.sim.wait_paused(scaled(60)).now, ms(0))
                     c.sim.resume()
                 self.assertEqual(launch.wait()["result"], "passed")
 
@@ -622,7 +622,7 @@ class LauncherTest(unittest.TestCase):
                 address = launch.address
                 with Control(address) as c:
                     c.sim.pause()
-                    self.assertEqual(c.sim.wait_paused(60).now, ms(0))
+                    self.assertEqual(c.sim.wait_paused(scaled(60)).now, ms(0))
                 over = threading.Event()
                 seen = {"snapshots": 0, "moving": 0, "throttle": set(), "watched": 0, "errors": []}
                 have_read = []  # one entry from each reader thread, after its first read
@@ -681,10 +681,10 @@ class LauncherTest(unittest.TestCase):
                     c.sim.set_speed(None if speed == "max" else speed)
                     c.sim.resume()
                 # It ends by itself, readers that are stuck or not, and with the same result.
-                result = launch.wait(120)
+                result = launch.wait(scaled(120))
                 over.set()
                 for thread in threads:
-                    thread.join(30)
+                    thread.join(scaled(30))
                 self.assertFalse([t for t in threads if t.is_alive()])
                 for c, stream in stuck:
                     c.close()
@@ -718,7 +718,7 @@ class LauncherTest(unittest.TestCase):
         with self.launch("scenario_time", stop_at_ms=5000, scenario=play, speed=1e-4) as launch:
             with Control(launch.address) as c:
                 c.sim.pause()
-                self.assertEqual(c.sim.wait_paused(60).now, ms(0))
+                self.assertEqual(c.sim.wait_paused(scaled(60)).now, ms(0))
                 self.assertTrue(c.snapshot().consistent)
                 c.sim.set_speed(None)
                 c.sim.step(ms(20))
@@ -729,7 +729,7 @@ class LauncherTest(unittest.TestCase):
                 c.sim.set_speed(0.02)
                 c.sim.resume()
                 c.sim.pause(c.sim.time().now + ms(40))
-                later = c.sim.wait_paused(60).now
+                later = c.sim.wait_paused(scaled(60)).now
                 self.assertGreater(later, target)
                 c.sim.set_speed(None)
                 c.sim.resume()
@@ -822,15 +822,15 @@ class LauncherTest(unittest.TestCase):
             with grpc.insecure_channel(launch.address) as channel:
                 stub = rpc.ControlServiceStub(channel)
                 left_out = stub.Watch(pb.WatchRequest(values=False, events=False, operations=True, time=True,
-                                                      operation_clients_excluded=["scenario"]), timeout=120)
+                                                      operation_clients_excluded=["scenario"]), timeout=scaled(120))
                 # It is subscribed (its initial updates are there) before every operation the other one sees.
                 self.assertIn("initial_done", (u.WhichOneof("kind") for u in left_out))
-                every = stub.Watch(pb.WatchRequest(values=False, events=False, operations=True), timeout=120)
+                every = stub.Watch(pb.WatchRequest(values=False, events=False, operations=True), timeout=scaled(120))
                 clients = [u.operation.client for u in itertools.islice(
                     (u for u in every if u.WhichOneof("kind") == "operation"), 5)]
                 every.cancel()
                 # Read on until a third of a second of the simulation's time later: past the operations above.
-                until = stub.GetTime(pb.GetTimeRequest(), timeout=30).now_ns + 300_000_000
+                until = stub.GetTime(pb.GetTimeRequest(), timeout=scaled(30)).now_ns + 300_000_000
                 operations = []
                 for u in left_out:
                     if u.WhichOneof("kind") == "operation":
@@ -936,7 +936,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(json.loads(out.stdout)["features"][-3:], ["control-server", "scenario-control", "scenario-time"])
 
     def run_launcher(self, *arguments):
-        return subprocess.run([LAUNCH, *arguments], capture_output=True, text=True, timeout=120)
+        return subprocess.run([LAUNCH, *arguments], capture_output=True, text=True, timeout=scaled(120))
 
     def test_usage(self):
         sim = str(config("usage"))
@@ -996,7 +996,7 @@ class LauncherTest(unittest.TestCase):
                              f"cannot listen on 127.0.0.1:{port}")
             # The first one is still the one that answers there.
             with Control(launch.address) as c:
-                self.assertEqual(c.sim.wait_paused(60).now, ms(0))
+                self.assertEqual(c.sim.wait_paused(scaled(60)).now, ms(0))
                 c.sim.stop("the test is done")
             launch.wait()
 
@@ -1015,7 +1015,7 @@ class LauncherTest(unittest.TestCase):
             self.addCleanup(unbound.close)
             first_run = bound.run
             self.assertEqual(unbound.current_run(), first_run)
-            self.assertEqual(bound.sim.wait_paused(60).now, ms(0))
+            self.assertEqual(bound.sim.wait_paused(scaled(60)).now, ms(0))
             bound.sim.stop("the first run is done")
             self.assertEqual(first.wait()["interrupted_by"], "control server stop")
         with self.launch("fixed_second", stop_at_ms=600_000, start_paused=True, address=str(port)) as second:
@@ -1039,7 +1039,7 @@ class LauncherTest(unittest.TestCase):
             self.assertTrue(second_run)
             self.assertNotEqual(second_run, first_run)
             self.assertEqual(unbound.current_run(), second_run)
-            self.assertEqual(unbound.sim.wait_paused(60).now, ms(0))
+            self.assertEqual(unbound.sim.wait_paused(scaled(60)).now, ms(0))
             with Control(address, run=second_run) as c:
                 c.sim.stop("the test is done")
             result = second.wait()
@@ -1072,7 +1072,7 @@ class LauncherTest(unittest.TestCase):
             "print('{\"event\":\"result\",\"seq\":4,\"run\":\"r-1\",\"launcher_ends\":true,\"result\":{\"result\":\"passed\"}}', flush=True)\n")
         with Launch(sys.executable, "x.yaml", cwd=str(SCRATCH)) as launch:
             self.assertEqual(launch.address, "127.0.0.1:1")
-            self.assertEqual(launch.wait(60)["result"], "passed")
+            self.assertEqual(launch.wait(scaled(60))["result"], "passed")
             self.assertEqual([line.strip() for line in launch.bad_lines], [b"no json"])
 
     def test_after_scenario_pause_hands_over_at_end_ms_and_unlocks_writes(self):
@@ -1088,7 +1088,9 @@ class LauncherTest(unittest.TestCase):
             "vehicle_sil_run_request": 1,
             "scenario": cfg_play.name,
             "after_scenario": "pause",
-            "speed": 0.02,
+            # Start at 1e-4 (5 ms step = 50 s wall time) so the scenario cannot reach end_ms
+            # before the client connects and checks scenario-running refusal; switches to max right after.
+            "speed": 1e-4,
         }))
         with Launch(LAUNCH, cfg, request=req) as launch:
             with Control(launch.address) as c:
@@ -1113,7 +1115,7 @@ class LauncherTest(unittest.TestCase):
                 self.assertTrue(handover_state["allowed"]["write"]["ok"])
                 self.assertIsNone(handover_state["allowed"]["write"].get("reason"))
 
-                t = c.sim.wait_paused(30)
+                t = c.sim.wait_paused(scaled(30))
                 self.assertEqual((t.now, t.paused, t.ended), (ms(500), True, False))
                 time.sleep(0.1)
                 t_held = c.sim.time()
@@ -1150,7 +1152,9 @@ class LauncherTest(unittest.TestCase):
             "vehicle_sil_run_request": 1,
             "scenario": play.name,
             "after_scenario": "pause",
-            "speed": 0.02,
+            # Start at 1e-4 (5 ms step = 50 s wall time) so the 200 ms failure cannot finish and close
+            # the control server before the client checks scenario-running refusal; switches to max right after.
+            "speed": 1e-4,
         }))
         with Launch(LAUNCH, cfg, request=req) as launch:
             with Control(launch.address) as c:

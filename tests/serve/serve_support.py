@@ -375,7 +375,7 @@ class Serve(_SdkServe):
                 except ProcessLookupError:
                     pass
         try:
-            self.process.wait(30)
+            self.process.wait(scaled(30))
         except subprocess.TimeoutExpired:
             pass
 

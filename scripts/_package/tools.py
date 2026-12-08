@@ -161,12 +161,15 @@ def tools_command(args: argparse.Namespace) -> int:
                         "other distributions: install it (Fedora: libstdc++-static; Debian and Ubuntu: it is in "
                         "libstdc++-<n>-dev), or pass --shared-runtime for an archive that needs the system's "
                         "libstdc++ (for a local try, not for a release)")
-    bundles = [client, client.with_name(common.CLIENT_BUNDLES[1])]  # the parts: next to the library, under their name
+    # The main library plus every sibling bundle built next to it (`vehicle-sil-gui-elements.mjs`,
+    # `vehicle-sil-elements.css`, `panel.d.ts`).
+    bundles = [client, *(client.with_name(name) for name in common.CLIENT_BUNDLES[1:])]
     web_licenses = web.parent / "3rdpartylicenses.txt"
     if not build_only:
-        if not (web / "index.html").is_file() or not client.is_file() or not all(b.is_file() for b in bundles):
-            raise Usage(f"the built screen ({web}/index.html) or the client library and the parts ({client} and "
-                        f"{common.CLIENT_BUNDLES[1]} next to it) are missing: build them "
+        missing_bundles = [b.name for b in bundles if not b.is_file()]
+        if not (web / "index.html").is_file() or missing_bundles:
+            raise Usage(f"the built screen ({web}/index.html) or the client bundles ({', '.join(missing_bundles) or client} "
+                        f"next to {client}) are missing: build them "
                         "with scripts/verify-web.py --skip-e2e (or in gui/web: npm ci, npm run build, npm run build:client),"
                         " or name them with --web and --client")
         if client_package.name != common.client_package_path(version).name or not client_package.is_file():
@@ -317,7 +320,7 @@ def tools_command(args: argparse.Namespace) -> int:
         common.copy_tree(common.ROOT / "gui" / "server" / "src" / "vehicle_sil_gui", py / "vehicle_sil_gui")
         shutil.copytree(web, py / "vehicle_sil_gui" / "web")
         (py / "vehicle_sil_gui" / "client").mkdir()
-        for bundle, name in zip(bundles, common.CLIENT_BUNDLES):
+        for bundle, name in zip(bundles, common.CLIENT_BUNDLES, strict=True):
             shutil.copy2(bundle, py / "vehicle_sil_gui" / "client" / name)
         (py / "vehicle_sil_gui" / "timeline").mkdir()
         for name in common.TIMELINE_PAGE:
@@ -335,8 +338,8 @@ def tools_command(args: argparse.Namespace) -> int:
         shutil.copy2(python_dir / "requirements.txt", py / "requirements.txt")
         shutil.copy2(python_dir / "requirements-control.txt", py / "requirements-control.txt")
         (stage / "client").mkdir()
-        shutil.copy2(client, stage / "client" / "vehicle-sil-gui-client.mjs")
-        shutil.copy2(bundles[1], stage / "client" / common.CLIENT_BUNDLES[1])
+        for bundle, name in zip(bundles, common.CLIENT_BUNDLES, strict=True):
+            shutil.copy2(bundle, stage / "client" / name)
         shutil.copy2(client_package, stage / "client" / client_package.name)
         for name in common.CLIENT_READMES:
             shutil.copy2(common.ROOT / "gui" / "client" / name, stage / "client" / name)

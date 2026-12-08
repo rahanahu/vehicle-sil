@@ -37,6 +37,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
     DEPENDS vehicle_sil_launch vehicle_sil_engine_ecu vehicle_sil_dashboard_ecu)
   if(_control_python)
     set(_example_dir "$<TARGET_FILE_DIR:vehicle_sil_engine_ecu>/..")
+    _vehicle_sil_scaled_ctest_timeout(_control_unit_timeout 60)
     _vehicle_sil_scaled_ctest_timeout(_control_example_timeout 120)
     _vehicle_sil_scaled_ctest_timeout(_control_python_client_timeout 180)
     _vehicle_sil_scaled_ctest_timeout(_control_launcher_timeout 300)
@@ -103,13 +104,13 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
              COMMAND "${_control_python}" -m unittest -v test_sim_time_unit
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(control_server.sim_time_unit PROPERTIES
-      LABELS "unit;control;control_server;python" TIMEOUT 60
+      LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
       ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python")
     add_test(NAME control_server.serve_unit
              COMMAND "${_control_python}" -m unittest -v test_serve_unit
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(control_server.serve_unit PROPERTIES
-      LABELS "unit;control;control_server;python" TIMEOUT 60
+      LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
       ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python")
     set(_cli_live_can_env
         "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
@@ -121,7 +122,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
              COMMAND "${_control_python}" -m unittest -v test_cli_live_can_unit
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(control_server.cli_live_can_unit PROPERTIES
-      LABELS "unit;control;control_server;python" TIMEOUT 60
+      LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
       ENVIRONMENT "${_cli_live_can_env}")
     add_test(NAME control_server.serve_client
              COMMAND "${_control_python}" -m unittest -v test_serve_client

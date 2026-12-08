@@ -513,14 +513,22 @@ void busy_port(const Options& o)
     }
     // A second run at the port of a run that waits for a participant started by hand: refused, and
     // the first one goes on with its own registry (the participant started by hand joins it).
-    const int port = free_port();
-    const fs::path dir = hand_dir(o, "busy", config(port), {{"Auto", ""}, {"Hand", ""}});
+    // Bind port 0 in the first run and target its actual assigned port in the second to avoid
+    // free_port() TOCTOU races.
+    const fs::path dir = hand_dir(o, "busy", config(0), {{"Auto", ""}, {"Hand", ""}});
     Live first(o, dir, {"run", "sim.yaml"});
     const std::string err = first.wait_for_error(
         [](const std::string& text) { return contains(text, "[vehicle_sil_launch] waiting for Hand to join (manual): "); });
     const HandCommand hand = hand_command(err, "Hand");
     require(!hand.line.empty(), "the first run waits for Hand:\n" + err);
-    refused(launch(o, {"run", "sim.yaml"}, dir), port, "a second run at the port of the first");
+    const std::string reg_marker = "[vehicle_sil_launch] registry at silkit://127.0.0.1:";
+    const std::size_t reg_pos = err.find(reg_marker);
+    require(reg_pos != std::string::npos, "the first run announced its registry port:\n" + err);
+    const int port = std::stoi(err.substr(reg_pos + reg_marker.size()));
+    const fs::path second_dir = dir / "second";
+    fs::create_directories(second_dir);
+    write_file(second_dir / "sim.yaml", config(port));
+    refused(launch(o, {"run", "sim.yaml"}, second_dir), port, "a second run at the port of the first");
     ByHand byHand(hand.line, hand.directory);
     const auto [status, out] = first.finish_unchecked();
     require(status && status->code == 0, "the first run, with Hand, ends with 0:\n" + out_of(out) + "--- stderr ---\n" + first.err());

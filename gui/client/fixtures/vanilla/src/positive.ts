@@ -26,11 +26,12 @@ import type {
   WriteStatus,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
-import { pageIntent } from '@vehicle-sil/gui-client/elements';
+import { pageIntent, setUiText } from '@vehicle-sil/gui-client/elements';
 import type {
   VsilBusGatesElement,
   VsilCaseSelectElement,
   VsilElementContracts,
+  VsilMomentaryElement,
   VsilNumberElement,
   VsilRunControlsElement,
   VsilScenarioSelectElement,
@@ -51,6 +52,8 @@ import type {
   VehicleSilTimelineContract,
   VehicleSilTimelineElement,
 } from '@vehicle-sil/gui-client/timeline';
+import { definePanel, mountPanel } from '@vehicle-sil/gui-client/panel';
+import { vehicleSilViteProxy } from '@vehicle-sil/gui-client/vite';
 
 export async function checkVanillaSdk(url: string): Promise<void> {
   const parsed = parseServerUrl(url);
@@ -126,10 +129,16 @@ export function checkVanilla(front: Front): void {
   const run: VsilRunControlsElement = document.createElement('vsil-run-controls');
   run.client = front;
   run.intent = { speed: 'max' };
+  run.startPaused = true;
+  run.recordCan = true;
+  run.recordEvents = false;
   run.labelStart = 'Run';
   run.labelStop = 'Stop';
   run.labelForceStop = 'Kill';
   run.file = 'bench.yaml';
+  setUiText({ start: 'Run' });
+  setUiText(null);
+  void [vehicleSilViteProxy(), definePanel, mountPanel];
 
   const time: VsilTimeControlsElement = document.createElement('vsil-time-controls');
   time.client = front;
@@ -218,6 +227,15 @@ export function checkVanilla(front: Front): void {
   sw.periodMs = 20;
   sw.on = 'ON';
   sw.off = 'OFF';
+  sw.quiet = 'read-only';
+  const mom: VsilMomentaryElement = document.createElement('vsil-momentary');
+  mom.client = front;
+  mom.variable = 'Engine.e.horn';
+  mom.on = 1;
+  mom.off = 0;
+  mom.allowWhilePaused = true;
+  mom.label = 'Horn';
+  mom.quiet = 'paused';
   sw.addEventListener('vsil-write-queued', (e) => {
     const seq: number = e.detail.seq;
     void seq;
@@ -333,6 +351,7 @@ export function checkVanilla(front: Front): void {
   const _tags: (keyof VsilElementContracts)[] = [
     'vsil-bus-gates',
     'vsil-case-select',
+    'vsil-momentary',
     'vsil-number',
     'vsil-select',
     'vsil-switch',
@@ -350,6 +369,7 @@ export function checkVanilla(front: Front): void {
     num,
     enumSelect,
     sw,
+    mom,
     write,
     select,
     variantSelect,

@@ -2,6 +2,7 @@
 // 持たなければ飛ばす。環境変数 VEHICLE_SIL_GUI_SHOTS にディレクトリを書くと、値が並んだところを 2 つの幅で撮る。
 import { expect, test } from '@playwright/test';
 import { GUI_PORT, guiToken } from '../support/gui-server';
+import { waitForLayoutSettled } from '../support/layout';
 import { RUN_TIMEOUT } from '../support/run-page';
 import {
   Target,
@@ -79,8 +80,8 @@ test('the example ECUs: writing the throttle changes the engine speed', async ({
         await page.setViewportSize(size);
         await page.locator('mat-sidenav-content').evaluate((element) => element.scrollTo(0, 0));
         await widget(page, 'Engine', 'engine.throttle').scrollIntoViewIfNeeded();
-        // check-repo-rules: allow-wait-for-timeout: screenshot settle wait after viewport resize
-        await page.waitForTimeout(800);
+        await expect(widget(page, 'Engine', 'engine.throttle')).toBeVisible();
+        await waitForLayoutSettled(page);
         await page.screenshot({ path: `${directory}/variables-${size.width}.png` });
       }
     }

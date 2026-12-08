@@ -617,7 +617,7 @@ TEST_CASE(xl_port_stop_reports_what_it_could_not_send)
     }
     const auto begin = std::chrono::steady_clock::now();
     f.port->stop();
-    CHECK(std::chrono::steady_clock::now() - begin < 1000ms); // bounded by drain_timeout
+    CHECK(std::chrono::steady_clock::now() - begin < scaled_timeout(1000ms)); // bounded by drain_timeout
     const auto unsent = of_kind(f.sink.wait_for(1, 0ms), ExternalEventKind::TransmitUnsent);
     CHECK_EQ(unsent.size(), 1u);
     CHECK(!unsent.empty() && unsent.front().count == 4u);
@@ -696,7 +696,7 @@ TEST_CASE(xl_port_lets_a_probe_through_while_stuck)
     fake_xl::discard_queued_transmissions(kHardware1);
     fake_xl::set_bus_blocked(kHardware1, false);
     bool probed = false;
-    const auto until = std::chrono::steady_clock::now() + 2500ms;
+    const auto until = std::chrono::steady_clock::now() + scaled_timeout(2500ms);
     while (!probed && std::chrono::steady_clock::now() < until)
     {
         probed = f.port->transmit(frame_matrix()[2].to_silkit()) == TransmitResult::Ok;
@@ -968,7 +968,7 @@ TEST_CASE(xl_port_stop_is_bounded_by_the_wait_timeout_and_restartable)
     CHECK(fake_xl::port_state(kVirtual1).active);
     const auto begin = std::chrono::steady_clock::now();
     port.stop();
-    CHECK(std::chrono::steady_clock::now() - begin < 1500ms);
+    CHECK(std::chrono::steady_clock::now() - begin < scaled_timeout(1500ms));
     CHECK(!fake_xl::port_state(kVirtual1).active);
     port.stop(); // idempotent
 

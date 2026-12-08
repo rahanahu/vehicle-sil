@@ -81,15 +81,15 @@ std::optional<int> wait_or_kill(ChildProcess& process, std::chrono::steady_clock
     return code;
 }
 
-RegistryProcess::RegistryProcess(const std::filesystem::path& executable, const std::filesystem::path& work_dir) :
+RegistryProcess::RegistryProcess(const std::filesystem::path& executable, const std::filesystem::path& work_dir,
+                                 std::string listen_uri) :
   log_(work_dir / "registry.log")
 {
     const auto generated = work_dir / "registry-generated.yaml";
     std::filesystem::remove(generated);
-    // Port 0: the OS picks a free port, so parallel test runs do not collide.
     process_ = std::make_unique<ChildProcess>(
         executable,
-        std::vector<std::string>{"--listen-uri", "silkit://127.0.0.1:0", "--generate-configuration", generated.string()},
+        std::vector<std::string>{"--listen-uri", std::move(listen_uri), "--generate-configuration", generated.string()},
         log_);
 
     const auto startTimeout = scaled_timeout(std::chrono::seconds(15));

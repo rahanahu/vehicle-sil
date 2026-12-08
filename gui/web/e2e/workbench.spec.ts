@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { CONFIGS, launchGuiServer, REPLAY_LAUNCHER, REPOSITORY } from './support/gui-server';
-import { protocolExample, RUN_TIMEOUT } from './support/run-page';
+import { expectHandoverPausedSession, protocolExample, RUN_TIMEOUT } from './support/run-page';
 
 test.describe.configure({ mode: 'parallel' });
 
@@ -1499,9 +1499,9 @@ test('workbench runs scenario handover at max speed, unlocks writes, and steps o
     await expect(page.getByTestId('handover-notice')).toContainText('1000 ms', {
       timeout: RUN_TIMEOUT,
     });
-    await expect(page.getByText('Sim 1.000 s')).toBeVisible();
-    // check-repo-rules: allow-wait-for-timeout: dwell window verifying sim-time stays frozen while paused
-    await page.waitForTimeout(300);
+    await expect(page.getByRole('button', { name: '1 step', exact: true })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeEnabled();
+    await expectHandoverPausedSession(page, server.url, server.token);
     await expect(page.getByText('Sim 1.000 s')).toBeVisible();
 
     const demand = page.getByRole('spinbutton', { name: 'engine.demand', exact: true });

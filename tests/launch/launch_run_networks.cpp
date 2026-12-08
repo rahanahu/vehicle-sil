@@ -321,11 +321,11 @@ void network_names(const Options& o)
     // VehicleCAN itself. Door is not described (describe: false) and calls the second bus DoorCAN.
     // The variant "apart" takes Engine's first line away: its J1939_CAN is then a bus of its own.
     // The variant "moved" puts Engine's CAN_B on VehicleCAN instead of "Body CAN" (`moved`: how).
-    const auto config_with = [&o, port = free_port()](const std::string& moved) {
+    const auto config_with = [&o](const std::string& moved) {
     return std::string(
         "vehicle_sil_simulation: 3\n"                                                    // 1
         "# run-option --stop-at-ms 300\n"                                                              // 2
-        "registry_uri: silkit://127.0.0.1:") + std::to_string(port) + "\n"               // 3
+        "registry_uri: silkit://127.0.0.1:0\n") +                                         // 3
         "networks:\n"                                                                    // 4
         "  - { name: VehicleCAN, kind: can }\n"                                          // 5
         "  - { name: \"Body CAN\", kind: can }\n"                                        // 6
@@ -448,9 +448,9 @@ void network_names(const Options& o)
     }
     forget();
     {
-        // The event of a participant started by hand has the same arguments, and the same line
-        // (the registry is where the file says, so the command of the run before starts Door here).
+        // The event of a participant started by hand has the same arguments, and the same line.
         Live live(o, dir, {"serve", "--once", "sim.yaml", "--variant", "together", "--manual", "Door"});
+        const std::string reg = live.wait_for({"\"event\":\"registry\""});
         const std::string manual = live.wait_for({"\"event\":\"participant\"", "\"name\":\"Door\",\"state\":\"manual\""});
 #ifdef _WIN32
         const std::string quoted = " --name Door --map-network \\\"Body CAN=DoorCAN\\\"\"";
@@ -459,7 +459,13 @@ void network_names(const Options& o)
 #endif
         require(contains(manual, ",\"--name\",\"Door\",\"--map-network\",\"Body CAN=DoorCAN\"],") && contains(manual, quoted),
                 "the event of the participant started by hand has the arguments and the line:\n" + manual);
-        ByHand byHand(hand.line, hand.directory);
+        const std::string new_uri = value_of(reg, "uri");
+        std::string line2 = hand.line;
+        const std::size_t uri_pos = line2.find("silkit://127.0.0.1:");
+        require(uri_pos != std::string::npos && !new_uri.empty(), "replace registry URI in manual Door command");
+        const std::size_t uri_end = line2.find_first_of(" '\"", uri_pos);
+        line2.replace(uri_pos, uri_end == std::string::npos ? std::string::npos : uri_end - uri_pos, new_uri);
+        ByHand byHand(line2, hand.directory);
         const auto [status, out] = live.finish_unchecked();
         require(status && status->code == 0, "the run with events and Door started by hand ends with 0:\n" + out_of(out));
         const auto ended = byHand.wait(30s);
@@ -527,11 +533,11 @@ void j1939_nodes(const Options& o)
     // Two copies of one ECU (the same NAME at 0x00), and a third that is not described (describe:
     // false). j1939_nodes gives the second copy and the third other addresses and identity numbers;
     // the variant "moved" gives the second copy others.
-    const auto config_with = [&o, port = free_port()](const std::string& entries) {
+    const auto config_with = [&o](const std::string& entries) {
     return std::string(
         "vehicle_sil_simulation: 3\n"                                                    // 1
         "# run-option --stop-at-ms 300\n"                                                              // 2
-        "registry_uri: silkit://127.0.0.1:") + std::to_string(port) + "\n"               // 3
+        "registry_uri: silkit://127.0.0.1:0\n") +                                         // 3
         "networks:\n"                                                                    // 4
         "  - { name: BUS, kind: can }\n"                                                 // 5
         "participants:\n"                                                                // 6
@@ -635,6 +641,7 @@ void j1939_nodes(const Options& o)
     {
         // The event of a participant started by hand has the same arguments.
         Live live(o, dir, {"serve", "--once", "sim.yaml", "--variant", "together", "--manual", "Engine2"});
+        const std::string reg = live.wait_for({"\"event\":\"registry\""});
         const std::string manual = live.wait_for({"\"event\":\"participant\"", "\"name\":\"Engine2\",\"state\":\"manual\""});
 #ifdef _WIN32
         const std::string quoted = " --j1939-node \\\"BUS=address:0x01,identity_number:2\\\"\"";
@@ -643,7 +650,13 @@ void j1939_nodes(const Options& o)
 #endif
         require(contains(manual, ",\"--j1939-node\",\"BUS=address:0x01,identity_number:2\"],") && contains(manual, quoted),
                 "the event of the participant started by hand has the arguments and the line:\n" + manual);
-        ByHand byHand(hand.line, hand.directory);
+        const std::string new_uri = value_of(reg, "uri");
+        std::string line2 = hand.line;
+        const std::size_t uri_pos = line2.find("silkit://127.0.0.1:");
+        require(uri_pos != std::string::npos && !new_uri.empty(), "replace registry URI in manual Engine2 command");
+        const std::size_t uri_end = line2.find_first_of(" '\"", uri_pos);
+        line2.replace(uri_pos, uri_end == std::string::npos ? std::string::npos : uri_end - uri_pos, new_uri);
+        ByHand byHand(line2, hand.directory);
         const auto [status, out] = live.finish_unchecked();
         require(status && status->code == 0, "the run with events and Engine2 started by hand ends with 0:\n" + out_of(out));
         const auto ended = byHand.wait(30s);

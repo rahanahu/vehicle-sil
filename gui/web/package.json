@@ -9,7 +9,7 @@
     "build": "npm run bundle:timeline && ng build",
     "build:workbench": "npm run bundle:timeline && npm --prefix workbench run build",
     "watch": "npm run bundle:timeline && ng build --watch --configuration development",
-    "test": "npm run bundle:timeline && ng test --watch=false && node --test e2e/support/timeouts.unit.mjs",
+    "test": "npm run bundle:timeline && ng test --watch=false && node --test e2e/support/timeouts.unit.mjs e2e/support/server-dirty.unit.mjs",
     "test:client": "tsc -p ../client && vitest run --config ../client/vitest.config.mjs",
     "test:protocol-contract": "vitest run --config ../client/vitest.contract.config.mjs",
     "test:timeline": "node ../timeline/build.mjs && tsc -p ../timeline --noEmit && node --test \"../timeline/tests/*.test.mjs\"",

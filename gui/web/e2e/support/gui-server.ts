@@ -3,9 +3,9 @@
 // 本物のランチャーで動かす e2e（e2e/real/）も、ここの startGuiServer でサーバーを起動する（support/real-server.ts）。
 import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { FullConfig } from '@playwright/test';
 import { scaled } from './timeouts';
@@ -31,6 +31,13 @@ export const GUI_PORT = Number(process.env['VEHICLE_SIL_GUI_E2E_PORT']);
 /** 構成ファイルを選べる範囲: 流し直すランチャーの録りがある構成ファイル。 */
 export const REPOSITORY = resolve(__dirname, '../../../..');
 export const CONFIGS = resolve(REPOSITORY, 'gui/server/tests/configs');
+
+/** Create an isolated temporary copy of `CONFIGS` so parallel workers or servers never mutate shared files. */
+export function copyConfigsRoot(prefix = 'vehicle-sil-gui-configs-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cpSync(CONFIGS, dir, { recursive: true });
+  return dir;
+}
 const STUB_LAUNCHER = resolve(REPOSITORY, 'gui/server/tests/stub_launcher.py');
 const LEGACY_REPLAY_LAUNCHER = resolve(REPOSITORY, 'gui/server/tests/replay_launcher.py');
 export const REPLAY_LAUNCHER = existsSync(STUB_LAUNCHER) ? STUB_LAUNCHER : LEGACY_REPLAY_LAUNCHER;
@@ -197,7 +204,16 @@ let launches = 0;
 
 /** GUI サーバーを起動する（環境変数は変えない。試験ごとに新しいサーバーが要る試験も使う）。 */
 export async function launchGuiServer(options: GuiServerOptions): Promise<GuiServer> {
-  const { launcher, root, devOrigin, web, port = GUI_PORT } = options;
+  const { launcher, devOrigin, web, port = GUI_PORT } = options;
+  const isolatedRoot = resolve(options.root) === CONFIGS ? copyConfigsRoot() : null;
+  const root = isolatedRoot ?? options.root;
+  let config = options.config;
+  if (isolatedRoot && config) {
+    const rel = relative(CONFIGS, resolve(config));
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+      config = join(isolatedRoot, rel);
+    }
+  }
   // 流し直すランチャーが、試験の誤り（録りのない命令など）で終わったときに 1 行を足すファイル。止めるときに空を確かめる
   const report = join(
     tmpdir(),
@@ -224,7 +240,7 @@ export async function launchGuiServer(options: GuiServerOptions): Promise<GuiSer
       ...(devOrigin ? ['--dev-origin', devOrigin] : []),
       ...(web ? ['--web', web] : []),
       ...(options.args ?? []),
-      ...(options.config ? [options.config] : []),
+      ...(config ? [config] : []),
     ],
     {
       cwd: REPOSITORY,
@@ -248,23 +264,33 @@ export async function launchGuiServer(options: GuiServerOptions): Promise<GuiSer
     ),
   ]).catch(async (error: unknown) => {
     await stop(server);
+    if (isolatedRoot) rmSync(isolatedRoot, { recursive: true, force: true });
     throw error;
   });
   const url = (JSON.parse(first) as { url: string }).url;
   const token = new URLSearchParams(new URL(url).hash.slice(1)).get('token') ?? '';
-  return { url, token, stop: () => stopAndCheck(server, report) };
+  return { url, token, stop: () => stopAndCheck(server, report, isolatedRoot) };
 }
 
 /** サーバーを止め、流し直すランチャーが試験の誤りで終わっていないことを確かめる（終わっていれば、その文で落とす）。 */
-async function stopAndCheck(server: ChildProcess, report: string): Promise<void> {
-  await stop(server);
-  let text: string;
+async function stopAndCheck(
+  server: ChildProcess,
+  report: string,
+  isolatedRoot: string | null,
+): Promise<void> {
   try {
-    text = readFileSync(report, 'utf8');
-  } catch {
-    return; // 何も書かれなかった
+    await stop(server);
+    let text: string;
+    try {
+      text = readFileSync(report, 'utf8');
+    } catch {
+      return; // 何も書かれなかった
+    } finally {
+      rmSync(report, { force: true });
+    }
+    if (text.trim())
+      throw new Error(`the replaying launcher ended on a mistake of a test:\n${text}`);
   } finally {
-    rmSync(report, { force: true });
+    if (isolatedRoot) rmSync(isolatedRoot, { recursive: true, force: true });
   }
-  if (text.trim()) throw new Error(`the replaying launcher ended on a mistake of a test:\n${text}`);
 }

@@ -27,6 +27,26 @@ WAKE_WARM_MAX_IDLE_MIN = 10.0
 TAIL_WINDOWS = (262_144, 2_097_152)
 
 
+def _home_dir() -> Path | None:
+    """Resolve user home across POSIX and Windows without falling back to CWD or `/` on empty env vars."""
+    if os.name == "nt":
+        if "USERPROFILE" in os.environ and not os.environ["USERPROFILE"].strip():
+            home_env = f"{os.environ.get('HOMEDRIVE', '')}{os.environ.get('HOMEPATH', '')}".strip()
+            if home_env:
+                return Path(home_env)
+            fallback = os.environ.get("HOME", "").strip()
+            return Path(fallback) if fallback else None
+    elif "HOME" in os.environ and not os.environ["HOME"].strip():
+        return None
+    try:
+        return Path.home()
+    except RuntimeError:
+        if os.name == "nt":
+            fallback = os.environ.get("HOME", "").strip()
+            return Path(fallback) if fallback else None
+        return None
+
+
 def _candidate_logs(cid: str, data_dirs: list[Path] | None = None) -> list[Path]:
     if not cid or "/" in cid or "\\" in cid or cid in (".", "..") or ".." in cid:
         return []
@@ -34,9 +54,13 @@ def _candidate_logs(cid: str, data_dirs: list[Path] | None = None) -> list[Path]
         roots = [Path(d).expanduser() for d in data_dirs]
     else:
         env_dir = os.environ.get("ANTIGRAVITY_DATA_DIR", "").strip()
-        roots = ([Path(env_dir).expanduser()] if env_dir else []) + sorted(
-            (Path.home() / ".gemini").glob("antigravity*")
+        home = _home_dir()
+        gemini_dirs = (
+            sorted(p for p in (home / ".gemini").glob("antigravity*") if p.is_dir())
+            if home is not None
+            else []
         )
+        roots = ([Path(env_dir).expanduser()] if env_dir else []) + gemini_dirs
     by_resolved: dict[Path, Path] = {}
     for root in roots:
         log_dir = root / "brain" / cid / ".system_generated" / "logs"
@@ -48,9 +72,16 @@ def _candidate_logs(cid: str, data_dirs: list[Path] | None = None) -> list[Path]
                 except OSError:
                     key = candidate
                 by_resolved.setdefault(key, candidate)
+
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
     return sorted(
         by_resolved.values(),
-        key=lambda p: (p.name != "transcript.jsonl", -p.stat().st_mtime),
+        key=lambda p: (p.name != "transcript.jsonl", -_mtime(p)),
     )
 
 

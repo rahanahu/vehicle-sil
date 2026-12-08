@@ -185,32 +185,37 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
         norm_req = sf.request("normal", scenario=fscen.name, disable=["Late", "Quick"])
         fx.set_behaviour(sf, "T1", fx.NORMAL)
         fx.set_behaviour(sf, "T2", fx.NORMAL)
-        # Scale fault-expiry timeouts with VEHICLE_SIL_TEST_TIMEOUT_SCALE so normal recovery runs
-        # keep sufficient headroom under TSan and loaded CI.
-        fault_args = [
-            "--timeout-ms", str(int(scaled(800))),
-            "--participant-start-timeout-ms", str(int(scaled(500))),
-            "--participant-stop-timeout-ms", str(int(scaled(300))),
-        ]
-        cold_norm = cold(self.launch, fcfg, norm_req, sf.timeline("cold_norm"),
-                         arguments=fault_args)
+        # Happy-path cold baseline uses default generous timeouts (never short fault timeouts).
+        cold_norm = cold(self.launch, fcfg, norm_req, sf.timeline("cold_norm"))
         self.assertEqual(cold_norm.result["result"], "passed")
 
-        with Serve(self.launch, fcfg, arguments=fault_args) as srv:
-            srv.ready()
-            for fname, (beh, dis) in fx.FAULTS.items():
-                fx.set_behaviour(sf, "T1", beh)
-                freq = sf.request(f"fault_{fname}", scenario=fscen.name, disable=dis)
-                frec = srv.run_once(freq)
-                self.assertEqual(frec.result["result"], "failed", f"fault {fname} must fail")
-                self.assertFalse(frec.launcher_ends, f"fault {fname} must keep launcher alive")
-                # Immediately run a normal Run and check Cold equivalence.
-                fx.set_behaviour(sf, "T1", fx.NORMAL)
-                nrec = srv.run_once(norm_req, sf.timeline(f"after_{fname}"))
-                self.assert_same_as_cold(f"recovery after {fname}", cold_norm, nrec)
-            srv.close_input()
-            self.assertEqual(srv.wait(), EXIT_IDLE_EOF)
-            self.assertEqual(stream_problems(srv.snapshot()), [])
+        # Separate non-timeout faults from timeout-expiring faults so tiny fault caps never leak onto
+        # happy-path recovery runs, and scale each single targeted timeout without capping below scaled().
+        fault_groups: list[tuple[list[str], tuple[str, ...]]] = [
+            ([], ("exit", "throw", "ends-at-once")),
+            (["--timeout-ms", str(int(scaled(2000)))], ("hang",)),
+            (["--participant-start-timeout-ms", str(int(scaled(1500)))], ("not-joined",)),
+            (["--participant-stop-timeout-ms", str(int(scaled(1000)))], ("ignore-stop",)),
+        ]
+        self.assertEqual({name for _, names in fault_groups for name in names}, set(fx.FAULTS))
+
+        for group_args, fault_names in fault_groups:
+            with Serve(self.launch, fcfg, arguments=group_args) as srv:
+                srv.ready()
+                for fname in fault_names:
+                    beh, dis = fx.FAULTS[fname]
+                    fx.set_behaviour(sf, "T1", beh)
+                    freq = sf.request(f"fault_{fname}", scenario=fscen.name, disable=dis)
+                    frec = srv.run_once(freq)
+                    self.assertEqual(frec.result["result"], "failed", f"fault {fname} must fail")
+                    self.assertFalse(frec.launcher_ends, f"fault {fname} must keep launcher alive")
+                    # Immediately run a normal Run and check Cold equivalence.
+                    fx.set_behaviour(sf, "T1", fx.NORMAL)
+                    nrec = srv.run_once(norm_req, sf.timeline(f"after_{fname}"))
+                    self.assert_same_as_cold(f"recovery after {fname}", cold_norm, nrec)
+                srv.close_input()
+                self.assertEqual(srv.wait(), EXIT_IDLE_EOF)
+                self.assertEqual(stream_problems(srv.snapshot()), [])
 
         # A6 re-verification (POSIX): swap ECU binary with identical size & mtime -> re-described.
         if not WINDOWS:

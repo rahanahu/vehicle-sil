@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
+from aiohttp.test_utils import TestServer
 import pytest
 
 TESTS = Path(__file__).resolve().parent
@@ -279,7 +280,7 @@ def children(pid: int) -> list[int]:
 def raw_http(port: int, data: bytes, timeout: float = 3) -> bytes:
     """Sends bytes as they are (headers that a client library would not send) and returns the answer."""
     import socket
-    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+    with socket.create_connection(("127.0.0.1", port), timeout=scaled(timeout)) as s:
         s.sendall(data)
         answer = b""
         try:
@@ -293,6 +294,22 @@ def raw_http(port: int, data: bytes, timeout: float = 3) -> bytes:
         except TimeoutError:
             pass
     return answer
+
+
+class BoundTestServer(TestServer):
+    """aiohttp TestServer bound atomically to 127.0.0.1:0 that updates GuiServer Host/Origin allowlists."""
+
+    def __init__(self, server, **kwargs) -> None:
+        self._gui_server = server
+        super().__init__(server.app(), host="127.0.0.1", port=0, **kwargs)
+
+    async def start_server(self, loop=None, **kwargs) -> None:
+        await super().start_server(loop=loop, **kwargs)
+        assert self.port is not None
+        self._gui_server.hosts.discard("127.0.0.1:0")
+        self._gui_server.origins.discard("http://127.0.0.1:0")
+        self._gui_server.hosts.add(f"127.0.0.1:{self.port}")
+        self._gui_server.origins.add(f"http://127.0.0.1:{self.port}")
 
 
 def free_port() -> int:

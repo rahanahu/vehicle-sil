@@ -200,6 +200,7 @@ TEST_CASE(start_window_that_opens_after_start_gave_up_is_completed_without_its_f
             c.registry_uri = registry.uri;
             c.required_participants = {"A"};
             c.time_control = TimeControlOptions{};
+            c.shutdown_timeout = scaled_timeout(5s);
             auto controller = std::make_unique<SimulationController>(c);
             ParticipantRuntime a(coordinated_options("A", registry.uri, VirtualTimeOptions{1ms}));
             a.set_step_handler([](SimTime, SimDuration) {});
@@ -210,7 +211,7 @@ TEST_CASE(start_window_that_opens_after_start_gave_up_is_completed_without_its_f
             std::thread start_a([&] {
                 try
                 {
-                    a.start(30s);
+                    a.start(scaled_timeout(30s));
                     started.store(true);
                 }
                 catch (const std::exception&)
@@ -269,7 +270,7 @@ TEST_CASE(start_window_that_opens_after_start_gave_up_is_completed_without_its_f
             }
             const auto begin = std::chrono::steady_clock::now();
             controller.reset(); // its stop ends the simulation in order, without waiting out its shutdown timeout
-            CHECK(std::chrono::steady_clock::now() - begin < 4s);
+            CHECK(std::chrono::steady_clock::now() - begin < scaled_timeout(4s));
             start_a.join();
             // In order: Shutdown, not an Error after a lost connection.
             CHECK(a.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);

@@ -7,6 +7,7 @@ import json
 import math
 
 import pytest
+from conftest import until_async
 from vehicle_sil_gui import variables as variables_mod
 from vehicle_sil_gui.hub import Client, Hub, Outgoing
 from vehicle_sil_gui.source import ListSample, OperationInfo, PeerInfo, SnapshotInfo, SourceError, TargetInfo, TimeInfo
@@ -1435,7 +1436,7 @@ def test_ready_waits_for_expected_peers_and_flushes_on_run_active(monkeypatch: p
         v2, _source2, sent2 = await make_empty(2)
         v2.on_synced()
         v2.on_peers([PeerInfo("Engine", "e1", True, SCHEMA)], [])
-        await asyncio.sleep(0.03)
+        assert await until_async(lambda: asyncio.sleep(0, v2.state == "ready"), timeout=2.0)
         assert v2.state == "ready"
         assert [p["name"] for p in sent2[-1]["variables"]["peers"]] == ["Engine"]
         v2.on_peers([PeerInfo("Body", "b1", True, SCHEMA[:1])], [])
@@ -1450,7 +1451,7 @@ def test_ready_waits_for_expected_peers_and_flushes_on_run_active(monkeypatch: p
         v3.on_synced()
         assert v3.state == "connecting"
         v3.on_run_active()
-        await asyncio.sleep(0.06)
+        assert await until_async(lambda: asyncio.sleep(0, v3.state == "ready"), timeout=2.0)
         assert v3.state == "ready" and sent3[-1]["variables"]["peers"] == []
         await v3.close()
 

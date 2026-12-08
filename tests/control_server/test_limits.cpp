@@ -263,11 +263,11 @@ TEST_CASE(control_server_time_operations_at_the_edges)
     {
         grpc::ClientContext context;
         v1::WaitPausedRequest request;
-        request.set_timeout_ms(10000);
+        request.set_timeout_ms(vehicle_sil::test::scaled_timeout(10s).count());
         v1::TimeState reply;
         const auto begin = std::chrono::steady_clock::now();
         CHECK(stub->WaitPaused(&context, request, &reply).error_code() == grpc::StatusCode::FAILED_PRECONDITION);
-        CHECK(std::chrono::steady_clock::now() - begin < 2s);
+        CHECK(std::chrono::steady_clock::now() - begin < vehicle_sil::test::scaled_timeout(2s));
     }
     // The stop reason goes to every participant: cleaned, bounded, and in the audit log.
     {

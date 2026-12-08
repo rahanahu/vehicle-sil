@@ -33,6 +33,11 @@ import unittest
 
 from vehicle_sil_control import Launch
 
+_COMMON_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "common")
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from timeout_scale import scaled  # noqa: E402
+
 LAUNCH = CONFIG = REPOSITORY = GUIDE = None
 STOP_AT_MS = 1000  # where the run of the guide's CLI commands ends (the guide says 1000 ms)
 MARKER = re.compile(r"^<!-- ([^\n]+) -->\n```[a-z]*\n(.*?)^```$", re.MULTILINE | re.DOTALL)
@@ -66,7 +71,7 @@ def block(marker: str) -> str:
 
 def run_example(name: str, *arguments: str) -> str:
     done = subprocess.run([sys.executable, str(REPOSITORY / "examples" / "launch_control" / name), *arguments],
-                          capture_output=True, text=True, timeout=120)
+                          capture_output=True, text=True, timeout=scaled(120))
     if done.returncode != 0:
         raise AssertionError(f"{name} ended with {done.returncode}\n{done.stdout}\n{done.stderr}")
     return done.stdout
@@ -118,7 +123,7 @@ class TheGuide(unittest.TestCase):
                     raw_cmd = name.removesuffix(": the first lines").removesuffix(": exits 1")
                     arguments = raw_cmd.split()[1:]
                     done = subprocess.run([sys.executable, "-m", "vehicle_sil_control", "--server", launch.address, *arguments],
-                                          capture_output=True, text=True, timeout=60)
+                                          capture_output=True, text=True, timeout=scaled(60))
                     self.assertEqual(done.returncode, 1 if exits_one else 0, done.stderr)
                     actual = normal(done.stdout)
                     if first_lines:
@@ -126,7 +131,7 @@ class TheGuide(unittest.TestCase):
                     if arguments == ["resume"]:
                         actual = self.resumed(actual, normal(expected))
                     self.same(actual, normal(expected), f"what `vehicle_sil_control {' '.join(arguments)}` prints")
-            self.assertEqual(launch.wait(60)["result"], "passed", "the run of the guide's commands (the last one resumes it)")
+            self.assertEqual(launch.wait(scaled(60))["result"], "passed", "the run of the guide's commands (the last one resumes it)")
 
     def resumed(self, actual: str, expected: str) -> str:
         """What `resume` prints is the time state read after the simulation went on (docs/control-api.md,
@@ -156,7 +161,7 @@ class TheGuide(unittest.TestCase):
                     run.stdin.write(commands[sent] + "\n")
                     run.stdin.flush()
                     sent += 1
-            self.assertEqual(run.wait(60), 0)
+            self.assertEqual(run.wait(scaled(60)), 0)
         finally:
             if run.poll() is None:
                 run.kill()

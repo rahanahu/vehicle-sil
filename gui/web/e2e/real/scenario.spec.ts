@@ -5,10 +5,12 @@ import { expect, test } from '@playwright/test';
 import { mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { GUI_PORT, guiToken } from '../support/gui-server';
+import { waitForLayoutSettled } from '../support/layout';
 import { scaled } from '../support/timeouts';
 import {
   RUN_TIMEOUT,
   choose,
+  expectHandoverPausedSession,
   openAdvancedOptions,
   openRun,
   press,
@@ -225,8 +227,8 @@ test('real recording captures finalized end_ms, replays normally to that end tim
 
     await expect(page.getByTestId('scenario-handover')).toBeVisible({ timeout: RUN_TIMEOUT });
     const simBefore = (await page.getByTestId('sim-time').textContent())?.trim();
-    // check-repo-rules: allow-wait-for-timeout: dwell window verifying sim-time stays frozen while paused
-    await page.waitForTimeout(300);
+    await expect(page.getByTestId('resume')).not.toHaveAttribute('aria-disabled', 'true');
+    await expectHandoverPausedSession(page, target.base, target.token);
     await expect(page.getByTestId('sim-time')).toHaveText(simBefore!);
 
     await openVariables(page, target);
@@ -492,14 +494,12 @@ test('real multi-case scenario: variant/case selection, typed parameter override
     if (shots) {
       await page.setViewportSize({ width: 1440, height: 1100 });
       await page.locator('mat-sidenav-content').evaluate((el) => el.scrollTo(0, 0));
-      // check-repo-rules: allow-wait-for-timeout: screenshot settle wait
-      await page.waitForTimeout(300);
+      await waitForLayoutSettled(page);
       await page.screenshot({
         path: `${shots}/run-cases-params-failed-timeline-1440.png`,
       });
       await scenarioCard.scrollIntoViewIfNeeded();
-      // check-repo-rules: allow-wait-for-timeout: screenshot settle wait after scrollIntoViewIfNeeded
-      await page.waitForTimeout(200);
+      await waitForLayoutSettled(page);
       await scenarioCard.screenshot({
         path: `${shots}/run-scenario-card-timeline-1440.png`,
       });

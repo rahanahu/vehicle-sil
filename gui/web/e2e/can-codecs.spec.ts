@@ -10,10 +10,18 @@ interface MockCodecInfo {
   filename: string;
   format: 'yaml' | 'dbc' | 'json';
   source_kind: 'file' | 'text';
+  origin?: 'config' | 'user';
   file: string | null;
   message_count: number;
   raw_count: number;
   j1939_count: number;
+}
+
+interface MockCodecSyncWarning {
+  network: string;
+  file: string;
+  code: string;
+  message: string;
 }
 
 interface MockDecodedSignal {
@@ -74,6 +82,7 @@ interface MockDecodeResponse {
 
 interface CodecMockOptions {
   initialCodecs?: MockCodecInfo[];
+  syncWarnings?: MockCodecSyncWarning[];
   available?: boolean;
   unavailableReason?: string | null;
   unavailableHttp503?: boolean;
@@ -87,13 +96,20 @@ interface CodecMockOptions {
     route: Route,
     state: CodecMockState,
   ) => Promise<void> | void;
+  onDecodeBatch?: (
+    body: Record<string, unknown>,
+    route: Route,
+    state: CodecMockState,
+  ) => Promise<void> | void;
 }
 
 interface CodecMockState {
   codecs: MockCodecInfo[];
+  codecRevision: number;
   registerRequests: Record<string, unknown>[];
   unregisterRequests: Record<string, unknown>[];
   decodeRequests: Record<string, unknown>[];
+  decodeBatchRequests: Record<string, unknown>[];
 }
 
 function makeSignal(overrides: Partial<MockDecodedSignal> & { name: string }): MockDecodedSignal {
@@ -158,10 +174,13 @@ async function installCodecMock(
 ): Promise<CodecMockState> {
   const state: CodecMockState = {
     codecs: [...(options.initialCodecs ?? [])],
+    codecRevision: (options.initialCodecs ?? []).length > 0 ? 1 : 0,
     registerRequests: [],
     unregisterRequests: [],
     decodeRequests: [],
+    decodeBatchRequests: [],
   };
+  const syncWarnings = [...(options.syncWarnings ?? [])];
   let nextId = state.codecs.length + 1;
   const available = options.available ?? true;
   const unavailableReason = options.unavailableReason ?? null;
@@ -197,8 +216,10 @@ async function installCodecMock(
         instance: 'e2e-codec-mock',
         available,
         reason: available ? null : (unavailableReason ?? 'C ABI v5 library is unavailable'),
+        codec_revision: state.codecRevision,
         networks: groupByNetwork(items),
         items,
+        sync_warnings: syncWarnings,
       }),
     });
   });
@@ -234,17 +255,20 @@ async function installCodecMock(
       filename,
       format,
       source_kind: isFile ? 'file' : 'text',
+      origin: 'user',
       file: isFile ? filename : null,
       message_count: 2,
       raw_count: 1,
       j1939_count: 1,
     };
     state.codecs.push(codec);
+    state.codecRevision += 1;
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
         instance: 'e2e-codec-mock',
+        codec_revision: state.codecRevision,
         codec,
         warnings: [],
       }),
@@ -277,12 +301,34 @@ async function installCodecMock(
         return true;
       });
     }
+    if (removedIds.length > 0) {
+      state.codecRevision += 1;
+    }
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
         instance: 'e2e-codec-mock',
+        codec_revision: state.codecRevision,
         removed_ids: removedIds,
+      }),
+    });
+  });
+
+  await page.route('**/api/can-codecs/decode-batch', async (route) => {
+    const body = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+    state.decodeBatchRequests.push(body);
+    if (options.onDecodeBatch) {
+      await options.onDecodeBatch(body, route, state);
+      return;
+    }
+    const items = Array.isArray(body['items']) ? body['items'] : [];
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        codec_revision: state.codecRevision,
+        items: items.map(() => null),
       }),
     });
   });
@@ -2152,4 +2198,300 @@ test.describe('English locale (en-US)', () => {
     expect(panelText).not.toMatch(/[\u3040-\u30ff\u4e00-\u9faf]/);
     expect(signalsText).not.toMatch(/[\u3040-\u30ff\u4e00-\u9faf]/);
   });
+});
+
+test('1440x900 compact inspector keeps Decoded Signals above the fold with Codec drawer open, inline Decode column, sync_warnings, and origin pills', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  await installCodecMock(page, {
+    initialCodecs: [
+      {
+        id: 'cfg-1',
+        network: 'CAN1',
+        filename: 'codecs/powertrain.yaml',
+        format: 'yaml',
+        source_kind: 'file',
+        origin: 'config',
+        file: 'codecs/powertrain.yaml',
+        message_count: 3,
+        raw_count: 1,
+        j1939_count: 2,
+      },
+      {
+        id: 'usr-1',
+        network: 'CAN1',
+        filename: 'extra.dbc',
+        format: 'dbc',
+        source_kind: 'text',
+        origin: 'user',
+        file: null,
+        message_count: 1,
+        raw_count: 1,
+        j1939_count: 0,
+      },
+    ],
+    syncWarnings: [
+      {
+        network: 'CAN2',
+        file: 'codecs/missing.yaml',
+        code: 'file-not-found',
+        message: 'codecs/missing.yaml was not found under project root',
+      },
+    ],
+    onDecodeBatch: async (body, route, state) => {
+      const items = Array.isArray(body['items'])
+        ? (body['items'] as Record<string, unknown>[])
+        : [];
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          codec_revision: state.codecRevision,
+          items: items.map((item) => {
+            if (item['can_id'] === 0x0cf00400) {
+              return {
+                status: 'decoded',
+                transfer_status: null,
+                source_id: 'cfg-1',
+                message_name: 'EEC1',
+                total_signals: 64,
+                error_count: 2,
+                signals: [
+                  { name: 'EngineSpeed', state: 'valid', physical: 1500, unit: 'rpm', label: null },
+                  { name: 'TorqueMode', state: 'error', physical: null, unit: '', label: null },
+                  { name: 'CoolantTemp', state: 'valid', physical: 88, unit: 'C', label: null },
+                  { name: 'OilPressure', state: 'valid', physical: 420, unit: 'kPa', label: null },
+                  { name: 'BoostPress', state: 'valid', physical: 185, unit: 'kPa', label: null },
+                  { name: 'FuelRate', state: 'valid', physical: 12.5, unit: 'L/h', label: null },
+                ],
+              };
+            }
+            return null;
+          }),
+        }),
+      });
+    },
+    onDecode: async (_body, route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(
+          makeDecodeResponse({
+            kind: 'raw',
+            network: 'CAN1',
+            source_id: 'cfg-1',
+            filename: 'codecs/powertrain.yaml',
+            definition: {
+              name: 'EEC1',
+              comment: '',
+              match_kind: 'raw',
+              pgn: 0xf004,
+              pgn_hex: '0xF004',
+              can_id: 0x0cf00400,
+              can_id_hex: '0x0CF00400',
+              extended: true,
+              sa: 0,
+              da: null,
+              length: 8,
+            },
+            payload_length: 8,
+            signals: [
+              makeSignal({
+                name: 'EngineSpeed',
+                spn: 190,
+                raw: '12000',
+                raw_hex: '0x2EE0',
+                physical: 1500,
+                unit: 'rpm',
+                start_bit: 24,
+                length: 16,
+                scale: 0.125,
+              }),
+              makeSignal({
+                name: 'ActualTorque',
+                spn: 513,
+                raw: '175',
+                raw_hex: '0xAF',
+                physical: 50,
+                unit: '%',
+                start_bit: 16,
+                length: 8,
+                offset: -125,
+              }),
+              makeSignal({
+                name: 'TorqueMode',
+                spn: 899,
+                state: 'error',
+                raw: '14',
+                raw_hex: '0x0E',
+                physical: null,
+                start_bit: 0,
+                length: 4,
+              }),
+            ],
+          }),
+        ),
+      });
+    },
+  });
+
+  await page.routeWebSocket(/\/ws\b/, (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw)) as { type?: string };
+      if (msg.type === 'auth') {
+        const ok = { ok: true, reason: null, message: null, caution: null };
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            vehicle_sil_gui: 5,
+            version: '0.11.0',
+            instance: 'e2e-compact-1440',
+            stream_seq: 1,
+            runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+            allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+            replay: null,
+            session: {
+              id: 'run-compact-1440',
+              run_t0_ms: 0,
+              file: 'simulation.yaml',
+              speed: 'max',
+              state: 'running',
+              phase: 'running',
+              stop: 'none',
+              last_seq: 1,
+              last_t_ms: 20,
+              time: null,
+              last_command: null,
+              launcher_state: null,
+              allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+              timeline_url: null,
+              intent: { record_can: true },
+              check: null,
+              participants: [],
+              findings: [],
+              result: null,
+              launcher: {
+                mode: 'cold',
+                pid: 1,
+                running: true,
+                process_alive: true,
+                exit_code: null,
+                signal: null,
+                silent_s: null,
+              },
+              log: {},
+              problems: [],
+              problems_omitted: 0,
+              scenario: null,
+              can: {
+                state: 'recording',
+                reason: null,
+                networks: ['CAN1'],
+                total_frames: 2,
+                kept_frames: 2,
+                oldest_seq: 1,
+                latest_seq: 2,
+                ring_log_backed: false,
+                dropped: {
+                  total: 0,
+                  queue: 0,
+                  stream: 0,
+                  untimed: 0,
+                  buffer: 0,
+                  by_network: {},
+                },
+              },
+            },
+          }),
+        );
+        ws.send(
+          JSON.stringify({
+            type: 'synced',
+            stream_seq: 2,
+            run_id: 'run-compact-1440',
+            last_seq: 1,
+          }),
+        );
+      } else if (msg.type === 'watch_can') {
+        ws.send(
+          JSON.stringify({
+            type: 'can_frames',
+            run_id: 'run-compact-1440',
+            networks: ['CAN1'],
+            frames: [
+              [1, 10, 0, 0x0cf00400, 1, 8, '0E00AFE02E000000'],
+              [2, 20, 0, 0x123, 0, 4, '11223344'],
+            ],
+            dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+            client_dropped: 0,
+            kept_frames: 2,
+            oldest_seq: 1,
+            latest_seq: 2,
+            has_more: false,
+          }),
+        );
+      }
+    });
+  });
+
+  await page.goto(`/can#token=${guiToken()}`);
+  await expect(page.getByTestId('can-codec-sync-warning-badge')).toHaveText('!1');
+
+  // Open the Codec drawer to verify sync_warnings + origin pills AND keep drawer open for above-the-fold check
+  await page.getByTestId('can-codec-toggle').click();
+  await expect(page.getByTestId('can-codec-sync-warnings')).toBeVisible();
+  await expect(page.getByTestId('can-codec-sync-warning-item')).toContainText(
+    'codecs/missing.yaml',
+  );
+  await expect(
+    page.locator('[data-testid="can-codec-item"][data-codec-origin="config"]'),
+  ).toHaveCount(1);
+  await expect(
+    page.locator('[data-testid="can-codec-item"][data-codec-origin="user"]'),
+  ).toHaveCount(1);
+
+  const firstRow = page.locator('[data-testid="can-row"]').first();
+  await expect(firstRow.getByTestId('trace-decode')).toContainText('EEC1');
+  await expect(firstRow.getByTestId('trace-decode')).toContainText('1500 rpm');
+  await expect(firstRow.getByTestId('trace-decode')).toContainText('!2');
+  await expect(firstRow.getByTestId('trace-decode')).toContainText('+58');
+
+  // Under realistic max_signals=6 + total_signals=64 overflow, +58 badge must remain unclipped inside 460px cell
+  const inlineBox = await firstRow.locator('.decode-inline').boundingBox();
+  const moreBox = await firstRow.getByTestId('can-row-decode-more').boundingBox();
+  const errBox = await firstRow.getByTestId('can-row-decode-errors').boundingBox();
+  expect(inlineBox).not.toBeNull();
+  expect(moreBox).not.toBeNull();
+  expect(errBox).not.toBeNull();
+  expect(moreBox!.width).toBeGreaterThan(0);
+  expect(moreBox!.x).toBeGreaterThanOrEqual(inlineBox!.x);
+  expect(moreBox!.x + moreBox!.width).toBeLessThanOrEqual(inlineBox!.x + inlineBox!.width + 0.5);
+  expect(errBox!.width).toBeGreaterThan(0);
+  expect(errBox!.x + errBox!.width).toBeLessThanOrEqual(inlineBox!.x + inlineBox!.width + 0.5);
+
+  // Select the decoded row -> inspector opens with raw Hex/ASCII collapsed by default
+  await firstRow.click();
+  const signalsTable = page.getByTestId('inspector-signals-table');
+  await expect(signalsTable).toBeVisible();
+  const disclosure = page.getByTestId('inspector-payload-disclosure');
+  await expect(disclosure).not.toHaveAttribute('open', '');
+
+  // Verify Decoded Signals table sits above the fold (y < 900) inside the 1440x900 viewport
+  // even with top status strip AND Codec drawer open
+  const box = await signalsTable.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.y).toBeLessThan(900);
+  expect(box!.y + Math.min(box!.height, 80)).toBeLessThanOrEqual(900);
+
+  const shotPath = process.env['VEHICLE_SIL_CAN_COMPACT_SHOT'];
+  if (shotPath) {
+    await page.screenshot({ path: shotPath, fullPage: false });
+  }
+
+  // Expanding the disclosure reveals raw Hex bytes
+  await page.getByTestId('inspector-payload-summary').click();
+  await expect(disclosure).toHaveAttribute('open', '');
+  await expect(page.getByTestId('inspector-data')).toContainText('0E 00 AF E0 2E 00 00 00');
 });

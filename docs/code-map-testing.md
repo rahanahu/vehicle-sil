@@ -84,7 +84,7 @@ The job `all checks` in `.github/workflows/ci.yml` is the check that a merge int
 | The browser GUI only (`gui/web`, `gui/client`, `gui/timeline`, `examples/gui_client`, `examples/gui_starter`) | The GUI jobs (`gui` and `gui-server`) and `python` |
 | The GUI server (`gui/server`, `gui/protocol/dashboard.schema.json`) | `gui` (Playwright e2e against `gui/server/tests/stub_launcher.py`), `gui-server` (pytest with `gui/server/tests/fake_runtime.py` and `stub_launcher.py`), `python`, and `linux-gcc-control` (scoped to `schema.*` plus the real-launcher GUI tests; adds `linux-gcc-debug` and full CTests if C++-tested docs also change) |
 | Shared constant sources (`schema/simulation.schema.json`, `schema/run-request.schema.json`, `schema/shared-constants.json`) | `linux-gcc-debug`, `linux-clang-tsan`, `linux-gcc-control`, Windows, `gui`, `gui-server` and `python` (each layer verifies its own constants against these files: `launch.shared_values_*` in `tests/launch/test_shared_values.cpp`, `tests/control_server/test_serve_unit.py`, `gui/server/tests/test_contracts.py`, `gui/client/src/shared-constants.spec.ts`, `gui/web/src/app/run/speed-picker.spec.ts` and `gui/web/src/app/run/run-page.spec.ts`) |
-| Non-GUI scripts (`scripts/` excluding GUI/shared scripts, `tests/scripts/test_*.py`) | `python`, plus `linux-gcc-debug` and Windows scoped to `scripts.*` and `template.*` (and `launch_run.trace_files` when `scripts/trace-report.py` changes, `benchmark.smoke_determinism` when `scripts/benchmark-vtime.py` changes) |
+| Non-GUI scripts (`scripts/` excluding GUI/shared scripts, `.agents/scripts/*.py`, `tests/scripts/test_*.py`) | `python`, plus `linux-gcc-debug` and Windows scoped to `scripts.*` and `template.*` (and `launch_run.trace_files` when `scripts/trace-report.py` changes, `benchmark.smoke_determinism` when `scripts/benchmark-vtime.py` changes) |
 | `tools/knowledge` only | `python` |
 | Code | `linux-gcc-debug`, `linux-clang-tsan`, `linux-gcc-control`, Windows, the GUI jobs (unless every file is outside the GUI and what its tests read) and `python` |
 | Build files (CMake, presets, patches, `external/`, `.gitmodules`, `.github/`) | Also `linux-gcc-release`, `linux-gcc-static`, the oldest CMake and the test that builds the ECU project template with FetchContent |
@@ -109,6 +109,7 @@ A scenario that needs a fixed port shown in the documentation (such as 8500 for 
 - While it waits, the test prints one line. The time it waits counts toward the test's CTest `TIMEOUT`.
 - If the test cannot open the lock file (for example, it belongs to another user), it prints one line and runs without the lock.
 - In real-launcher tests (`gui/server/tests/test_real_*.py`) that override `TMPDIR` for gRPC / SIL Kit `AF_UNIX` sockets, use a short directory under `/tmp` (such as `tempfile.TemporaryDirectory(prefix="vsil-...")`) instead of pytest-xdist's deep `tmp_path` so socket paths stay under the 108-byte limit when running with `pytest -n 4`.
+- Prefer `127.0.0.1:0` (reading the assigned port from startup output or `BoundTestServer`) over `free_port()` unless testing fixed-port semantics directly, and write child-to-parent PID/ready/marker/credential files via `.tmp` + `flush` + `close` + atomic `os.replace` / `MoveFileExA` (`rename`), matching narrow/wide path encoding on Windows.
 
 ### Timeouts and the scale factor
 
@@ -116,9 +117,11 @@ Wait for something that is expected to happen with `eventually(condition, limit)
 
 Common timing-test anti-patterns to avoid:
 
-- Fixed `sleep` / `waitForTimeout` or unbounded spin loops: use events, barriers, condition variables, or `vi.useFakeTimers()` in Vitest instead.
-- Sampling-period mismatches: align simulation step size and `sample_period` with the assertion window so periodic samples do not race step boundaries.
+- Fixed `sleep` / `waitForTimeout` or unbounded spin loops: use `threading.Event`, barriers, condition variables, Promise/route gates, `until_async`, `eventually()`, or `vi.useFakeTimers()` in Vitest instead.
+- Sampling-period and virtual-time boundary races: align simulation step size and `sample_period` with the assertion window; pin end-of-run frame/sample counts with `detail::set_virtual_time_end` rather than relying on `stop_at` alone; and suppress `--scenario` startup `pause` races with `--speed 0.0001` (`speed: 1e-4`) before restoring speed.
 - Waiting on deferred UI with a timer: in Playwright E2E, scroll `@defer` placeholders into view before asserting on deferred content.
+- Vacuous scaling or leaky fault caps: when scaling an upper bound, scale or gate the companion workload/timeout so the check remains non-vacuous under `VEHICLE_SIL_TEST_TIMEOUT_SCALE > 1`; keep tiny fault timeouts (`--timeout-ms`, etc.) isolated to the timeout-fault case without sharing them or applying `min(scaled(...), cap)` to normal or recovery runs.
+- Windows / MSYS2 portability gaps: override `USERPROFILE` (and `HOMEDRIVE` / `HOMEPATH` as needed) whenever overriding `HOME`, mock `os.name == "nt"` for OS-branching script tests, and avoid running hundreds of subshell cases serially in one MSYS2 `bash` loop (chunk in parallel or run in Python).
 
 Wait limits are multiplied by a scale factor.
 
@@ -146,7 +149,7 @@ Rules for writing limits:
 
 The CTest `TIMEOUT`:
 
-- The `TIMEOUT` of harness tests and scenario tests is extended by the factor at configure time (the environment variable, or without it the build's default, rounded up to an integer) (`cmake/VehicleSilTestHelpers.cmake`).
+- The `TIMEOUT` of harness tests and scenario tests is extended by the factor at configure time (the environment variable, or without it the build's default, rounded up to an integer) (`cmake/VehicleSilTestHelpers.cmake`). For custom `add_test` entries in `tests/**/CMakeLists.txt`, use `_vehicle_sil_scaled_ctest_timeout(...)` instead of raw numeric `TIMEOUT` properties.
 - If you raise the factor after configuring, configure again. Otherwise CTest kills a stuck test before the test can report its own failure.
 - When that happens, the harness and the launcher print a line `warning: ... configure the build again ...`.
 

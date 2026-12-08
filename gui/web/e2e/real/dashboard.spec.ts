@@ -3,6 +3,7 @@
 // （gui/server/tests/real_configs.py）。環境変数 VEHICLE_SIL_GUI_SHOTS にディレクトリを書くと、幅 1280 で撮る。
 import { expect, test } from '@playwright/test';
 import { GUI_PORT, guiToken } from '../support/gui-server';
+import { waitForLayoutSettled } from '../support/layout';
 import { RUN_TIMEOUT } from '../support/run-page';
 import {
   Target,
@@ -75,8 +76,10 @@ test('the example dashboard file: its layout, and its panel shows the engine spe
       await expect
         .poll(() => numberOf(page, 'Engine', 'engine.speed'), { timeout: RUN_TIMEOUT })
         .toBe(2000);
-      // check-repo-rules: allow-wait-for-timeout: screenshot settle wait
-      await page.waitForTimeout(800);
+      await expect(panel.getByTestId('rpm-bar-value')).toHaveText('2000 / 4000', {
+        timeout: RUN_TIMEOUT,
+      });
+      await waitForLayoutSettled(page);
       await page.screenshot({ path: `${directory}/dashboard-1280.png` });
     }
   } finally {

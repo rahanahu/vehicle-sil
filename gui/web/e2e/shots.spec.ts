@@ -3,7 +3,7 @@
 // 窓は伸ばさず、利用者が見る大きさのまま撮る。
 import { Page, expect, test } from '@playwright/test';
 import { CONFIGS, REPLAY_LAUNCHER, GuiServer, launchGuiServer } from './support/gui-server';
-import { VIEWPORTS } from './support/layout';
+import { VIEWPORTS, waitForLayoutSettled } from './support/layout';
 import {
   Language,
   RUN_TIMEOUT,
@@ -84,8 +84,7 @@ test.describe('screenshots', () => {
           await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
           await content.evaluate((element) => element.scrollTo(0, 0));
           // ナビゲーションの動き（幅の区分の切り替え）が終わってから撮る
-          // check-repo-rules: allow-wait-for-timeout: screenshot settle wait for nav transition
-          await page.waitForTimeout(500);
+          await waitForLayoutSettled(page);
           await page.screenshot({ path: `${directory}/run-${state.name}-${viewport.width}.png` });
         }
       } finally {

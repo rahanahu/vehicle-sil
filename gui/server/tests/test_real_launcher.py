@@ -1030,7 +1030,7 @@ def test_real_gui_external_registry_consecutive_runs_and_stop(tmp_path: Path) ->
         if reg_proc.poll() is None:
             reg_proc.terminate()
             try:
-                reg_proc.wait(timeout=5)
+                reg_proc.wait(timeout=scaled(5))
             except subprocess.TimeoutExpired:
                 reg_proc.kill()
                 reg_proc.wait()

@@ -95,9 +95,14 @@ FAKE_GH = textwrap.dedent('''\
     #!/usr/bin/env python3
     import json, os, re, sys
     d = os.environ["FAKE_DIR"]
-    sc = json.load(open(os.path.join(d, "scenario.json")))
+    with open(os.path.join(d, "scenario.json"), encoding="utf-8") as fp:
+        sc = json.load(fp)
     cnt_path = os.path.join(d, "count.json")
-    cnt = json.load(open(cnt_path)) if os.path.exists(cnt_path) else {}
+    if os.path.exists(cnt_path):
+        with open(cnt_path, encoding="utf-8") as fp:
+            cnt = json.load(fp)
+    else:
+        cnt = {}
     a = sys.argv[1:]
     path = next((x for x in a if x.startswith("repos/")), "")
     kind = "graphql" if a[:2] == ["api", "graphql"] else "joblog" if path.endswith("/logs") else \\
@@ -107,7 +112,11 @@ FAKE_GH = textwrap.dedent('''\
     cnt["all"] = cnt.get("all", 0) + 1
     if kind == "graphql":
         cnt.setdefault("asked", []).append(re.findall(r"p(\\d+): pullRequest", a[-1]))
-    json.dump(cnt, open(cnt_path, "w"))
+    cnt_tmp = f"{cnt_path}.{os.getpid()}.tmp"
+    with open(cnt_tmp, "w", encoding="utf-8") as fp:
+        json.dump(cnt, fp)
+        fp.flush()
+    os.replace(cnt_tmp, cnt_path)
     if cnt["all"] <= sc.get("fail", 0):
         print("error connecting to api.github.com", file=sys.stderr); sys.exit(1)
     if kind == "protection":

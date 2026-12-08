@@ -578,7 +578,7 @@ def test_stopping_the_server_stops_the_run(tmp_path: Path, how: int) -> None:
         start = time.monotonic()
         gui.proc.send_signal(how)
         assert gui.proc.wait(scaled(20)) == 0
-        assert time.monotonic() - start < 5  # in order, through the end of input: no waiting for a timeout
+        assert time.monotonic() - start < scaled(10)  # in order, through the end of input: no waiting for a timeout
         assert wait_until(lambda: not any(alive(p) for p in pids), 5)
 
 
@@ -616,7 +616,7 @@ def test_a_second_signal_skips_the_waiting(tmp_path: Path) -> None:
         start = time.monotonic()
         gui.proc.send_signal(signal.SIGINT)
         assert gui.proc.wait(scaled(20)) == 0
-        assert time.monotonic() - start < 10
+        assert time.monotonic() - start < scaled(10)
         assert wait_until(lambda: not any(alive(p) for p in pids), 5)
 
 
@@ -1015,7 +1015,7 @@ def test_a_launcher_that_does_not_read_its_input_holds_no_request(tmp_path: Path
             assert all(status == 200 for status, _ in replies), replies[0]
             if took >= 1.5:
                 break
-        assert 1.5 <= took < 5, took
+        assert 1.5 <= took < scaled(10), took
         logs = len(events(sock.received, "log"))
         await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "log")
         await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "log")

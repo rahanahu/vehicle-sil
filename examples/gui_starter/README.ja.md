@@ -8,9 +8,9 @@ GUI サーバー（`vehicle-sil-gui`）に配信させる自分の画面です�
 |---|---|
 | `index.html` | 画面です。部品と、スクリプトのためのわずかな要素が入っています。 |
 | `main.js` | 部品にないことのための、短い自分のスクリプトです（表示 1 つ、ボタン 1 つ）。 |
-| `style.css` | 見た目です。部品は見た目を持たないので、部品が付ける `data-*` 属性と `aria-disabled` に当てる CSS が入っています。 |
+| `style.css` | ベースライン CSS `/vsil/vehicle-sil-elements.css`（`[hidden]`、`.tabnum`、間隔、注意とエラーの区別、`forced-colors` を提供）の上に重ねる独自テーマです。 |
 
-部品とライブラリはこのディレクトリにありません。画面が GUI サーバーから読み込みます（`/vsil/vehicle-sil-gui-elements.mjs` と `/vsil/vehicle-sil-gui-client.mjs`）。
+部品、ベースライン CSS、ライブラリはこのディレクトリにありません。画面が GUI サーバーから読み込みます（`/vsil/vehicle-sil-elements.css`、`/vsil/vehicle-sil-gui-elements.mjs`、`/vsil/vehicle-sil-gui-client.mjs`）。
 
 ## 実行する
 
@@ -69,10 +69,11 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 | 要素 | すること | 属性 |
 |---|---|---|
 | `<vsil-status>` | 接続、実行、仮想時間、いま伝える問題 1 つ | なし |
-| `<vsil-run-controls>` | Start、Stop、待たずに止める。最後の実行のファイル（最初は、サーバーを起動したときのファイル）を開始します。 | `label-*` |
+| `<vsil-run-controls>` | Start、Stop、待たずに止める。最後の実行のファイル（最初は、サーバーを起動したときのファイル）を開始します。 | `start-paused`、`record-can`、`record-events`、`label-*` |
 | `<vsil-time-controls>` | Pause、Resume、Step、Run until、速さ | `speeds`、`step-ms` |
-| `<vsil-value>` | 単位つきの値。bool は `on` と `off` の文字で出ます（CSS でランプにできます）。 | `variable`、`on`、`off` |
-| `<vsil-slider>` | 変数の範囲の数。つまみを離したときに書き込みます。 | `variable` |
+| `<vsil-value>` | 単位つきの値。bool は `on` と `off` の文字で出ます（CSS でランプにできます）。 | `variable`、`on`、`off`、`quiet` |
+| `<vsil-slider>` | 変数の範囲の数。つまみを離したときに書き込みます。 | `variable`、`quiet` |
+| `<vsil-momentary>` | 押している間 `on` を書き込み、離したとき・フォーカス喪失・ページ離脱時に `off` を書き込むボタン | `variable`、`on`、`off`、`allow-while-paused`、`label`、`quiet` |
 | `<vsil-write>` | 1 つの値を書き込むボタン | `variable`、`value`、`label` |
 | `<vsil-scenario-select>`、`<vsil-case-select>`、`<vsil-scenario-result>` | 次の実行のシナリオとケース、その手順・パラメーター・結果 | なし |
 | `<vsil-timeline>` | シナリオの実行の時間の軸。中に置いた `<vehicle-sil-timeline>` に出します（なければ 1 つ足します）。その属性（`compact`、`hide`、`lang`）は自分で決めます。要素のスクリプトはページが読みます: `<script src="/timeline/vehicle-sil-timeline.js">` | なし |
@@ -177,4 +178,5 @@ export function readableSignal<T>(readable: Readable<T>) {
 ```
 
 - どの状態も `Readable` です。`get()` と `subscribe(fn)` を持つ、読み取り専用の値です。自分のフレームワークの状態（React の `useSyncExternalStore`、Vue の `ref`、Svelte のストア、Angular の signal など）にするには、`subscribe` で変換します（上の signal が一例です。パッケージ自体にフレームワークのコードはありません）。
-- 開発サーバー（Vite など）で、接続したまま開発するには、[docs/gui.md](../../docs/ja/gui.md#開発サーバーを使う) の「開発サーバーを使う」を見てください。
+- Vite などのバンドラー環境で `<vsil-*>` のベースライン CSS を使うときは、`@vehicle-sil/gui-client/elements` と合わせて `@vehicle-sil/gui-client/elements.css` を import します。
+- 開発サーバー（Vite など）で接続したまま開発するには、`vite.config.ts` の `server.proxy` に `@vehicle-sil/gui-client/vite` の `vehicleSilViteProxy()` を渡し、[docs/gui.md](../../docs/ja/gui.md#開発サーバーを使う) の「開発サーバーを使う」を見てください。

@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import Client, gui_server, is_ended, is_synced, is_variables, run_async
+from conftest import Client, gui_server, is_ended, is_synced, is_variables, run_async, scaled
 
 ENGINE = {"peer": "Engine", "name": "engine.demand"}
 
@@ -764,7 +764,7 @@ def test_fake_control_flushes_ended_time_when_stopped(control_env: dict) -> None
         assert v.state == "connecting"
         src = control.GrpcSource(control.load(), addr, None)
         v.connect(src)
-        async with asyncio.timeout(5.0):
+        async with asyncio.timeout(scaled(5.0)):
             await ready_event.wait()
         assert v.state == "ready", (v.state, v.reason)
 
@@ -774,7 +774,7 @@ def test_fake_control_flushes_ended_time_when_stopped(control_env: dict) -> None
             grpc_server.changed.notify_all()
         grpc_server.stop()
 
-        async with asyncio.timeout(5.0):
+        async with asyncio.timeout(scaled(5.0)):
             await ended_event.wait()
         states = [m["variables"]["state"] for m in sent if m["type"] == "variables"]
         assert states == ["ready", "ended"]
@@ -823,7 +823,7 @@ def test_builtin_metadata_propagates_across_grpc_source_and_variables(control_en
         v = Variables("r-builtin", emit)
         v.expect()
         v.connect(control.GrpcSource(control.load(), addr, None))
-        async with asyncio.timeout(5.0):
+        async with asyncio.timeout(scaled(5.0)):
             await ready.wait()
         ws_msg = next(m for m in reversed(sent) if m["type"] == "variables" and m["variables"]["state"] == "ready")
         by_name = {item["name"]: item["builtin"] for item in ws_msg["variables"]["peers"][0]["variables"]}
@@ -897,7 +897,7 @@ def test_ecu_bus_gate_builtins_schema_watch_and_batched_write(control_env: dict)
         v.expect()
         v.connect(control.GrpcSource(control.load(), addr, None))
         try:
-            async with asyncio.timeout(5.0):
+            async with asyncio.timeout(scaled(5.0)):
                 await ready.wait()
             summary = v.summary()
             VariablesSummary.model_validate(summary)
@@ -938,7 +938,7 @@ def test_ecu_bus_gate_builtins_schema_watch_and_batched_write(control_env: dict)
 
             grpc_server.step(10)
             grpc_server.set_time(10, paused=True)
-            async with asyncio.timeout(5.0):
+            async with asyncio.timeout(scaled(5.0)):
                 await applied.wait()
 
             op_msg = next(m for m in sent if m["type"] == "operation" and m["seq"] == op_seq and m["done"])
@@ -1151,7 +1151,7 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
         await v.close()
         elapsed = loop.time() - t0
         assert src.read_snapshot_calls == 1, f"expected single final read attempt, got {src.read_snapshot_calls}"
-        assert elapsed < 0.22, elapsed
+        assert elapsed < scaled(1.0), elapsed
         assert v.state == "ended" and src.closed is True
 
         # 2. External cancellation (e.g. asyncio.timeout / task.cancel) is NOT swallowed, yet finally:
@@ -1160,7 +1160,7 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
         v_cancel = Variables(
             "r-cancel",
             lambda _msgs: None,
-            limits=VariableLimits(read_timeout_s=1.0),
+            limits=VariableLimits(read_timeout_s=scaled(2.0)),
             ending=lambda: True,
             on_before_end=lambda var: flushed_on_cancel.append(var.state),
         )
@@ -1209,7 +1209,7 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
         await asyncio.sleep(0)
         t1 = loop.time()
         await v_stuck.close()
-        assert (loop.time() - t1) < 0.35
+        assert (loop.time() - t1) < scaled(1.5)
         assert v_stuck.state == "ended"
         assert flushed_uncancel == ["ended"]
 

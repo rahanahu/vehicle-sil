@@ -1187,7 +1187,10 @@ describe('CanPage replay & cross-navigation', () => {
   afterEach(() => {
     httpMock.match(
       (req) =>
-        req.url === 'api/app' || req.url === 'api/can-codecs' || req.url.startsWith('api/runs/'),
+        req.url === 'api/app' ||
+        req.url === 'api/can-codecs' ||
+        req.url === 'api/can-codecs/decode-batch' ||
+        req.url.startsWith('api/runs/'),
     );
     httpMock.verify();
     TestBed.resetTestingModule();
@@ -2722,7 +2725,10 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
   afterEach(() => {
     httpMock.match(
       (req) =>
-        req.url === 'api/app' || req.url === 'api/can-codecs' || req.url.startsWith('api/runs/'),
+        req.url === 'api/app' ||
+        req.url === 'api/can-codecs' ||
+        req.url === 'api/can-codecs/decode-batch' ||
+        req.url.startsWith('api/runs/'),
     );
     httpMock.verify();
     TestBed.resetTestingModule();
@@ -5272,7 +5278,10 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
   afterEach(() => {
     httpMock.match(
       (req) =>
-        req.url === 'api/app' || req.url === 'api/can-codecs' || req.url.startsWith('api/runs/'),
+        req.url === 'api/app' ||
+        req.url === 'api/can-codecs' ||
+        req.url === 'api/can-codecs/decode-batch' ||
+        req.url.startsWith('api/runs/'),
     );
     httpMock.verify();
     TestBed.resetTestingModule();
@@ -7012,7 +7021,10 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
   afterEach(() => {
     httpMock.match(
       (req) =>
-        req.url === 'api/app' || req.url === 'api/can-codecs' || req.url.startsWith('api/runs/'),
+        req.url === 'api/app' ||
+        req.url === 'api/can-codecs' ||
+        req.url === 'api/can-codecs/decode-batch' ||
+        req.url.startsWith('api/runs/'),
     );
     httpMock.verify();
     TestBed.resetTestingModule();
@@ -7123,23 +7135,27 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       format: 'yaml' | 'dbc' | 'json';
       source_kind: 'file' | 'text';
       file: string | null;
+      origin?: 'config' | 'user';
       message_count: number;
       raw_count: number;
       j1939_count: number;
     }[],
     available = true,
     reason: string | null = null,
+    syncWarnings: { network: string; file: string; code: string; message: string }[] = [],
   ) {
     const networks: Record<string, typeof items> = {};
     for (const item of items) {
       networks[item.network] = [...(networks[item.network] ?? []), item];
     }
     return {
+      codec_revision: items.length > 0 ? 1 : 0,
       instance: 'inst-1',
       available,
       reason,
       networks,
       items,
+      sync_warnings: syncWarnings,
     };
   }
 
@@ -11957,5 +11973,250 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     await settle();
     httpMock.expectNone((r) => r.url.startsWith('api/runs/rep-j1939-tab/can/frames'));
     httpMock.expectNone((r) => r.url.startsWith('api/runs/rep-j1939-tab/can/buckets'));
+  });
+
+  it('renders inline Decode column for live WS rows via decode-batch, REST scrollback/latest via ?decode=summary, and surfaces codec sync_warnings & origin', async () => {
+    const codec1 = {
+      id: 'codec-1',
+      network: 'CAN1',
+      filename: 'codecs/engine.yaml',
+      format: 'yaml' as const,
+      source_kind: 'file' as const,
+      origin: 'config' as const,
+      file: 'codecs/engine.yaml',
+      message_count: 1,
+      raw_count: 1,
+      j1939_count: 0,
+    };
+    httpMock.expectOne('api/can-codecs').flush(
+      codecListPayload([codec1], true, null, [
+        {
+          network: 'CAN2',
+          file: 'codecs/broken.yaml',
+          code: 'invalid-codec',
+          message: 'syntax error on line 3',
+        },
+      ]),
+    );
+    fake.last().open();
+    sendHello('run-inline');
+    sendFrames(
+      [
+        [1, 10, 0, 0x123, 0, 8, '4006000000000000'],
+        [2, 20, 1, 0x456, 0, 4, '01020304'], // CAN2 has no registered codec -> skipped!
+      ],
+      'run-inline',
+    );
+    await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
+    await settle();
+
+    // Toggle badge reflects sync_warnings count; opening codec panel shows banner & origin
+    expect(byId('can-codec-sync-warning-badge')?.textContent?.trim()).toBe('!1');
+    byId('can-codec-toggle')!.click();
+    await settle();
+    expect(byId('can-codec-sync-warnings')?.textContent).toContain('codecs/broken.yaml');
+    expect(byId('can-codec-origin')?.getAttribute('data-origin')).toBe('config');
+
+    // Only CAN1 row is batched via POST api/can-codecs/decode-batch (CAN2 has 0 codecs)
+    const batchReq = httpMock.expectOne('api/can-codecs/decode-batch');
+    expect(batchReq.request.body.items).toEqual([
+      {
+        kind: 'raw',
+        network: 'CAN1',
+        can_id: 0x123,
+        extended: false,
+        rtr: false,
+        data: '4006000000000000',
+      },
+    ]);
+    batchReq.flush({
+      codec_revision: 1,
+      items: [
+        {
+          status: 'decoded',
+          transfer_status: null,
+          source_id: 'codec-1',
+          message_name: 'Eng',
+          total_signals: 8,
+          error_count: 1,
+          signals: [
+            { name: 'Speed', state: 'valid', physical: 200, unit: 'rpm', label: null },
+            { name: 'Fault', state: 'error', physical: null, unit: '', label: null },
+          ],
+        },
+      ],
+    });
+    await settle();
+
+    const traceDecodes = [...el().querySelectorAll('[data-testid="trace-decode"]')];
+    expect(traceDecodes.length).toBe(2);
+    expect(traceDecodes[0].textContent).toContain('Eng');
+    expect(traceDecodes[0].textContent).toContain('200 rpm');
+    expect(traceDecodes[0].textContent).toContain('!1');
+    expect(traceDecodes[0].textContent).toContain('+6');
+    expect(traceDecodes[1].textContent?.trim()).toBe('—');
+
+    // Server replay Trace -> requests ?decode=summary and populates cache without extra decode-batch
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 1_048_576,
+      retained_bytes: 4_096,
+      chunk_count: 1,
+      total_frames: 10,
+      retained_frames: 10,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 10,
+      oldest_at_ns: 10_000_000,
+      latest_at_ns: 100_000_000,
+      oldest_ms: 10,
+      latest_ms: 100,
+    };
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/rep-inline' }));
+    await settle();
+    httpMock.expectOne('api/timeline/rep-inline').flush(
+      JSON.stringify({
+        vehicle_sil_timeline: 3,
+        file: 'rep-inline.yaml',
+        recorded_to_ms: 100,
+        scenario: null,
+        variables: [],
+        steps: [],
+        series: [],
+        limits: { dropped: [] },
+        can_log: { format: 1, ...retention },
+        can_frames: [],
+        faults: [],
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/runs/rep-inline/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'CAN1',
+          total_frames: 10,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/rep-inline/can/buckets'))
+      .flush({
+        retention,
+        from_ns: 10_000_000,
+        to_ns: 100_000_000,
+        from_ms: 10,
+        to_ms: 100,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    const framesReq = httpMock.expectOne((r) => r.url.startsWith('api/runs/rep-inline/can/frames'));
+    expect(framesReq.request.urlWithParams).toContain('decode=summary');
+    framesReq.flush({
+      codec_revision: 1,
+      retention,
+      networks: ['CAN1'],
+      items: [
+        {
+          seq: 9,
+          at_ns: 90_000_000,
+          at_ms: 90,
+          network: 'CAN1',
+          id: 0x123,
+          id_hex: '0x123',
+          extended: false,
+          dlc: 8,
+          data: '4006000000000000',
+          rtr: false,
+          fd: false,
+          j1939: null,
+          decode: {
+            status: 'decoded',
+            transfer_status: null,
+            source_id: 'codec-1',
+            message_name: 'Eng',
+            total_signals: 2,
+            error_count: 0,
+            signals: [{ name: 'Speed', state: 'valid', physical: 205, unit: 'rpm', label: null }],
+          },
+        },
+      ],
+      has_more: false,
+      scan_limited: false,
+      cursor_seq: null,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 1,
+      requested_evicted: false,
+    });
+    await settle();
+    const restTraceDecodes = [...el().querySelectorAll('[data-testid="trace-decode"]')];
+    expect(restTraceDecodes.length).toBe(1);
+    expect(restTraceDecodes[0].textContent).toContain('205 rpm');
+    httpMock.expectNone('api/can-codecs/decode-batch');
+
+    // Switch to Latest view -> loads GET api/runs/rep-inline/can/latest?decode=summary
+    byId('view-latest')!.click();
+    await settle();
+    const latestReq = httpMock.expectOne(
+      (r) => r.urlWithParams === 'api/runs/rep-inline/can/latest?decode=summary',
+    );
+    latestReq.flush({
+      codec_revision: 1,
+      retention,
+      overflow: 0,
+      entries: [
+        {
+          latest: {
+            seq: 1,
+            at_ns: 10_000_000,
+            at_ms: 10,
+            network: 'CAN1',
+            id: 0x123,
+            id_hex: '0x123',
+            extended: false,
+            dlc: 8,
+            data: '4006000000000000',
+            rtr: false,
+            fd: false,
+            j1939: null,
+            decode: {
+              status: 'decoded',
+              transfer_status: null,
+              source_id: 'codec-1',
+              message_name: 'Eng',
+              total_signals: 8,
+              error_count: 1,
+              signals: [{ name: 'Speed', state: 'valid', physical: 200, unit: 'rpm', label: null }],
+            },
+          },
+          prev_data: null,
+          prev_dlc: null,
+          count: 1,
+          last_interval_ms: null,
+          last_at_ms: 10,
+        },
+      ],
+    });
+    await settle();
+    const latestDecode = el().querySelector('[data-testid="latest-decode"]');
+    expect(latestDecode?.textContent).toContain('Eng');
+    expect(latestDecode?.textContent).toContain('200 rpm');
+    httpMock.expectNone('api/can-codecs/decode-batch');
   });
 });

@@ -265,12 +265,12 @@ int main(int argc, char** argv)
         }
         else if (arg == "--pid-file" && hasValue)
         {
-            std::ofstream out(args[++i], std::ios::binary);
 #ifdef _WIN32
-            out << GetCurrentProcessId();
+            const std::string pid_text = std::to_string(GetCurrentProcessId());
 #else
-            out << ::getpid();
+            const std::string pid_text = std::to_string(::getpid());
 #endif
+            vehicle_sil::test::write_text_atomic(args[++i], pid_text);
         }
         else if (arg == "--env" && hasValue)
         {

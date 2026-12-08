@@ -634,7 +634,7 @@ rl.on('line', async (line) => {{
             async def ask(cmd: dict) -> dict:
                 proc.stdin.write((json.dumps(cmd) + "\n").encode("utf-8"))
                 await proc.stdin.drain()
-                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=20)
+                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=scaled(20))
                 assert raw, f"node exited early: {await proc.stderr.read() if proc.stderr else b''}"
                 resp = json.loads(raw.decode("utf-8"))
                 assert resp.get("ok"), resp

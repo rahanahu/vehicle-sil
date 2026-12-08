@@ -1009,7 +1009,7 @@ TEST_CASE(ecu_main_start_timeout_and_start_failure)
     const Result timeout = call_with({"--registry-uri", uri, "--start-timeout-ms", "300", "--name", "Late"},
                                      [](Ecu& ecu) { node_only(ecu); });
     require(timeout.code == 3, "exit 3", timeout);
-    require(std::chrono::steady_clock::now() - started < 20s, "it waited about 300 ms (and the shutdown)", timeout);
+    require(std::chrono::steady_clock::now() - started < vehicle_sil::test::scaled_timeout(20s), "it waited about 300 ms (and the shutdown)", timeout);
     require(timeout.err.rfind("error: Late: the simulation did not start: ", 0) == 0, "the start", timeout);
     require(contains(timeout.err, "within 300 ms"), "the timeout given", timeout);
     require(contains(timeout.err, "To wait longer: --start-timeout-ms)\n"), "the hint", timeout);
@@ -1042,7 +1042,7 @@ TEST_CASE(ecu_main_offers_its_variables_to_the_simulation_unless_no_control)
         std::thread starter([&] {
             try
             {
-                controller.start(60s);
+                controller.start(vehicle_sil::test::scaled_timeout(60s));
             }
             catch (const std::exception& e)
             {
@@ -1328,7 +1328,7 @@ TEST_CASE(ecu_main_j1939_node_leaves_a_node_added_in_a_step_as_its_code_has_it)
     std::thread starter([&] {
         try
         {
-            controller.start(60s);
+            controller.start(vehicle_sil::test::scaled_timeout(60s));
         }
         catch (const std::exception& e)
         {

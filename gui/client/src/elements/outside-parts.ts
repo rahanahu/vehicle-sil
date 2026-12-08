@@ -1,7 +1,7 @@
 // The parts of connecting a network outside the simulation: choose where a network of the next run is connected, and
 // show the networks that the run connected. They have no rules: the sentences are the launcher's, the bridges' and the
 // GUI server's, and whether a target can be chosen is the launcher's `usable`.
-import { watch } from '../index';
+import { onUiTextChange, uiText, watch } from '../index';
 import type {
   CheckResult,
   ConnectEntry,
@@ -25,7 +25,7 @@ const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 /** The words of the first choice: the network stays on SIL Kit only. */
-const NONE_TEXT = 'SIL Kit only (not connected)';
+const noneText = () => uiText('sil-kit-only');
 
 const prefixed = (finding: Finding, prefixes: readonly string[]) =>
   prefixes.some((prefix) => finding.code.startsWith(prefix));
@@ -117,7 +117,7 @@ export class VsilConnectElement extends Part {
         `<${this.localName}> needs the attribute network="<name>" (a can or ethernet network of the configuration file)`,
       );
     }
-    const select = h('select', {}, new Option(NONE_TEXT, 'none'));
+    const select = h('select', {}, new Option(noneText(), 'none'));
     const notes = h('ul', { id: `vsil-connect-notes-${++ids}`, class: 'vsil-why' });
     const findings = h('ul', { id: `vsil-connect-findings-${ids}`, class: 'vsil-findings' });
     select.setAttribute('aria-describedby', `${notes.id} ${findings.id}`);
@@ -189,7 +189,7 @@ export class VsilConnectElement extends Part {
 
     /** The targets in the answer's order, under the name of their backend; a backend that has no list is a note. */
     const fill = (entries: readonly ConnectEntry[]) => {
-      select.replaceChildren(new Option(NONE_TEXT, 'none'));
+      select.replaceChildren(new Option(noneText(), 'none'));
       written = null;
       listNotes = [];
       let group = null as HTMLOptGroupElement | null;
@@ -303,6 +303,12 @@ export class VsilConnectElement extends Part {
       write(select.value);
     });
     this.own(pageIntent.subscribe(changed));
+    this.own(
+      onUiTextChange(() => {
+        const noneOption = [...select.options].find((o) => o.value === 'none');
+        if (noneOption) noneOption.textContent = noneText();
+      }),
+    );
     this.own(() => {
       clearTimeout(timer);
       stopAsking();
@@ -320,6 +326,32 @@ const countText = (count: number | null) => (count === null ? '-' : String(count
 
 /** One row of `<vsil-outside>`: each field in a span of its own, in words (not only in colour). */
 function row(outside: Outside): HTMLElement {
+  if (outside.role === 'bridge') {
+    const participant = outside.participant ?? outside.network;
+    const hasDistinctNetwork = outside.network !== '' && outside.network !== participant;
+    const locked = outside.time_locked !== false;
+    const item = h(
+      'li',
+      {},
+      h('span', { class: 'vsil-participant' }, participant),
+      ' (',
+      h('span', { class: 'vsil-role' }, uiText('bridge-role')),
+      ')',
+      hasDistinctNetwork ? ' → ' : '',
+      hasDistinctNetwork ? h('span', { class: 'vsil-network' }, outside.network) : '',
+      ': ',
+      h(
+        'span',
+        { class: 'vsil-time-lock' },
+        locked ? uiText('real-time-locked') : uiText('free-time-policy'),
+      ),
+    );
+    setData(item, 'role', 'bridge');
+    setData(item, 'participant', participant);
+    setData(item, 'network', outside.network);
+    setData(item, 'timeLocked', String(locked));
+    return item;
+  }
   const item = h(
     'li',
     {},
@@ -356,18 +388,18 @@ function row(outside: Outside): HTMLElement {
 }
 
 /**
- * `<vsil-outside>`: the networks that the run connected outside (`client.outside`), one row each. Nothing is shown when
- * there are none (also in a run that a `role: bridge` participant of the file connects).
+ * `<vsil-outside>`: the networks that the run connected outside (`client.outside`), plus any `role: bridge`
+ * participants surfaced from `check.raw.time_lock.because`. Nothing is shown when there are none.
  */
 export class VsilOutsideElement extends Part {
   protected draw(client: Front, root: HTMLElement): void {
     const rows = h('ul');
     root.append(rows);
-    this.own(
-      watch(client.outside, (outside) => {
-        root.hidden = outside.length === 0;
-        rows.replaceChildren(...outside.map(row));
-      }),
-    );
+    const render = (outside: readonly Outside[]) => {
+      root.hidden = outside.length === 0;
+      rows.replaceChildren(...outside.map(row));
+    };
+    this.own(watch(client.outside, render));
+    this.own(onUiTextChange(() => render(client.outside.get())));
   }
 }

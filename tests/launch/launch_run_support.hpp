@@ -492,7 +492,7 @@ public:
     {
         release();
         const auto status = process_->wait_for(scaled_timeout(timeout));
-        process_->finish_output(10s);
+        process_->finish_output(scaled_timeout(10s));
         const std::lock_guard lock(mutex_);
         log("stderr of the launcher:\n" + err_);
         return {status, out_};
@@ -590,7 +590,7 @@ public:
     std::optional<vehicle_sil::process::ExitStatus> wait(std::chrono::milliseconds timeout)
     {
         const auto status = process_->wait_for(scaled_timeout(timeout));
-        process_->finish_output(10s);
+        process_->finish_output(scaled_timeout(10s));
         const std::lock_guard lock(mutex_);
         log("output of the participant started by hand:\n" + output_);
         return status;
