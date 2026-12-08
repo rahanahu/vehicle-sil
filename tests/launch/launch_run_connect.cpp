@@ -976,8 +976,8 @@ public:
     ~OutsideBridge()
     {
         process_->kill_tree();
-        static_cast<void>(process_->wait_for(10s));
-        process_->finish_output(10s);
+        static_cast<void>(process_->wait_for(scaled_timeout(10s)));
+        process_->finish_output(scaled_timeout(10s));
     }
     OutsideBridge(const OutsideBridge&) = delete;
     OutsideBridge& operator=(const OutsideBridge&) = delete;

@@ -5,6 +5,8 @@
 // + real Runner + RunCanRecorder + RunScenarioCanBridge + TransferSniffer + CanLogFileReader.
 //
 // usage: vehicle_sil_launch_can_assertions_test <can assertions test ECU> <scratch dir> <part>
+#include "test_timeout_scale.hpp"
+
 #include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/can_log/j1939_messages.hpp"
 #include "vehicle_sil/launch/checked.hpp"
@@ -987,7 +989,7 @@ steps:
             std::string driver_err;
             std::thread driver([&] {
                 const auto wait_for_state = [&](auto pred) {
-                    const auto deadline = std::chrono::steady_clock::now() + 10s;
+                    const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(10s);
                     while (std::chrono::steady_clock::now() < deadline)
                     {
                         const runner::RunState st = controls.state();
@@ -1270,7 +1272,7 @@ steps:
             std::string driver_err;
             std::thread driver([&] {
                 const auto wait_for_state = [&](auto pred) {
-                    const auto deadline = std::chrono::steady_clock::now() + 10s;
+                    const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(10s);
                     while (std::chrono::steady_clock::now() < deadline)
                     {
                         const runner::RunState st = controls.state();
@@ -1446,7 +1448,7 @@ void part_dynamic_long_tp_and_rts_window(const fs::path& ecu, const fs::path& ro
         std::string driver_err;
         std::thread driver([&] {
             const auto wait_for_state = [&](auto pred) {
-                const auto deadline = std::chrono::steady_clock::now() + 60s;
+                const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(60s);
                 while (std::chrono::steady_clock::now() < deadline)
                 {
                     const runner::RunState st = controls.state();

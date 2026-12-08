@@ -203,13 +203,16 @@ void scenario_time_commands_same(const Options& o)
     const auto slow = [scale](double speed) { return "\"value\":" + std::to_string(speed / scale); };
 
     // 1. Paused before the first step: the scenario's writes for 0 and its hold of the step at 0
-    //    are there together with the pause. Then the simulation is made to stand still at the
-    //    very times the scenario writes and decides at, and one step before and after them.
+    //    are there together with the pause. Start at speed 0.0001 (10 ms step = 100 s wall time)
+    //    because --scenario cannot be combined with --start-paused, ensuring pause always lands at
+    //    0 ms even on loaded CI runners. Then the simulation is made to stand still at the very
+    //    times the scenario writes and decides at, and one step before and after them.
     {
-        Run run(o, dir, "0.2");
+        Run run(o, dir, "0.0001");
         run.send("pause");
         std::int64_t now = run.standing();
         require(now == 0, "a pause before the simulation runs: it stands still at 0 ms, not at " + std::to_string(now) + " ms");
+        run.send("speed", "\"value\":0.2");
         run.send_and_stand("step", "\"ms\":10", 10);
         run.send("speed", "\"value\":2");
         now = 10;
@@ -235,9 +238,10 @@ void scenario_time_commands_same(const Options& o)
     for (const int wait_ms : {0, 23, 61, 137})
     {
         const std::string what = "a pause " + std::to_string(wait_ms) + " ms into the wave, steps and a run_until";
-        Run run(o, dir, "0.2");
+        Run run(o, dir, "0.0001");
         run.send("pause");
         static_cast<void>(run.standing());
+        run.send("speed", "\"value\":\"max\"");
         run.send_and_stand("run_until", "\"at_ms\":70", 70);
         run.send("speed", slow(0.02)); // 240 ms to the end: 12 s
         run.send("resume");
@@ -261,7 +265,7 @@ void scenario_time_commands_same(const Options& o)
     for (const int wait_ms : {11, 97})
     {
         const std::string what = "speeds and pauses of " + std::to_string(wait_ms) + " ms and more";
-        Run run(o, dir, "0.2");
+        Run run(o, dir, "0.0001");
         run.send("pause");
         static_cast<void>(run.standing());
         run.send("speed", slow(0.02)); // 310 ms to the end: 15 s
@@ -309,7 +313,7 @@ void scenario_paused_timeout(const Options& o)
     // pause is sent before the simulation runs: it stands still at 0, however slow this computer is,
     // so cap the intentional timeout rather than burning 4x idle wall time.)
     const std::string expireTimeout = std::to_string(std::min(scaled_timeout(1200ms), std::chrono::milliseconds(1500)).count());
-    const std::vector<std::string> expireArgs{"serve", "--once", "--stdin-commands", "--scenario", "s.yaml", "--timeout-ms", expireTimeout, "sim.yaml"};
+    const std::vector<std::string> expireArgs{"serve", "--once", "--stdin-commands", "--scenario", "s.yaml", "--speed", "0.0001", "--timeout-ms", expireTimeout, "sim.yaml"};
     Live live(o, dir, expireArgs);
     live.write("{\"command\":\"pause\"}\n");
     static_cast<void>(live.wait_for({"\"event\":\"command\"", "\"command\":\"pause\"", "\"accepted\":true,"}));

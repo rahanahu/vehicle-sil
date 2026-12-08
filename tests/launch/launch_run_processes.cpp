@@ -987,7 +987,7 @@ void control(const Options& o)
         const Captured run = launch(o, {"serve", "--once", "sim.yaml"}, dir);
         expect_code(run, 0, "run with control agents");
         // Nobody is waited for in vain: the hellos are there when the start looks for them.
-        require(std::chrono::steady_clock::now() - begin < 60s, "the run with control agents took too long");
+        require(std::chrono::steady_clock::now() - begin < scaled_timeout(60s), "the run with control agents took too long");
         const std::string out = lf(run.standard_output);
         // ecu.connected, the four variables and the three outputs that the ECU's run adds (peer.*).
         for (const std::string name : {"Engine", "Brake"})

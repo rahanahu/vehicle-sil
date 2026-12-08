@@ -89,7 +89,9 @@ Run run_pair(bool with_agents, const std::vector<Command>& engine_commands, bool
     SimulationControllerOptions control;
     control.registry_uri = registry.uri;
     control.required_participants = {"Engine", "Body"};
-    control.stop_at = 400ms;
+    // Cap peers strictly before 400 ms so SimulationController's asynchronous stop at 420 ms
+    // never races against a peer's boundary step.
+    control.stop_at = 420ms;
     SimulationController controller(control);
 
     // Models first: they outlive the peers and their agents.
@@ -97,12 +99,14 @@ Run run_pair(bool with_agents, const std::vector<Command>& engine_commands, bool
     std::uint8_t last = 0;
 
     Peer engine(coordinated("Engine", registry.uri, 10ms));
+    vehicle_sil::detail::set_virtual_time_end(engine, at(400ms));
     auto& ecu = engine.j1939("J1939_CAN").add_node({0x00, j1939::Name{}.set_identity_number(0x2345).set_manufacturer_code(0x7F0)});
     engine.every(20ms, [&](SimTime) {
         const std::uint8_t data[1]{level};
         static_cast<void>(ecu.send(kPgnEngine, data));
     });
     Peer body(coordinated("Body", registry.uri, 5ms));
+    vehicle_sil::detail::set_virtual_time_end(body, at(400ms));
     auto& listener = body.j1939("J1939_CAN").add_node({0x21});
     listener.on_message(kPgnEngine, [&](const j1939::Message& m) {
         last = m.data[0];
@@ -136,7 +140,7 @@ Run run_pair(bool with_agents, const std::vector<Command>& engine_commands, bool
     start_together(controller, {&engine, &body});
     for (Peer* p : {&engine, &body})
     {
-        const auto state = p->wait(60s);
+        const auto state = p->wait(vehicle_sil::test::scaled_timeout(60s));
         CHECK(state.has_value() && *state == orch::ParticipantState::Shutdown);
         CHECK(!p->failed());
     }
@@ -186,7 +190,7 @@ TEST_CASE(control_peer_agent_applies_before_the_application_of_its_step)
     CHECK(throws<std::logic_error>([&] { peer.set_agent_options({}); })); // the agent is made
     CHECK(agent.submit(Command{1, {{"cabin.brake", true}}, at(55ms)}).status == SubmitStatus::Queued);
     CHECK(agent.submit(Command{2, {{"cabin.brake", false}}, at(120ms)}).status == SubmitStatus::Queued);
-    CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+    CHECK(peer.run(vehicle_sil::test::scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
     CHECK(throws<std::logic_error>([&] { peer.input("late", &brake); }));
     CHECK(&peer.agent() == &agent); // after the start too
     peer.stop();
@@ -253,7 +257,7 @@ TEST_CASE(control_peer_agent_wakes_a_real_time_peer)
     o.participant = "RealTimeAgent";
     o.registry_uri = registry.uri;
     o.virtual_time = std::nullopt;
-    o.max_idle = 2s;
+    o.max_idle = vehicle_sil::test::scaled_timeout(2s);
     Peer peer(o);
     peer.input(
         "value",
@@ -289,7 +293,7 @@ TEST_CASE(control_peer_agent_wakes_a_real_time_peer)
             CHECK(value_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return value == i; }));
             CHECK_EQ(value, i);
         }
-        CHECK(std::chrono::steady_clock::now() - begin < 1s);
+        CHECK(std::chrono::steady_clock::now() - begin < vehicle_sil::test::scaled_timeout(1s));
     }
     // Far in the future: still waiting when the peer stops.
     CHECK(agent.submit(Command{4, {{"value", std::int64_t{4}}}, at(std::chrono::hours(1))}).status == SubmitStatus::Queued);
@@ -520,7 +524,7 @@ TEST_CASE(control_peer_agent_monitoring_names_a_renamed_network_as_the_simulatio
         peer.j1939("Plain");
         peer.agent().input("j1939.J1939_CAN.bus_state", &x); // the code's name does not clash
         CHECK(&peer.network("J1939_CAN") == &peer.network(peer.network_names().front()));
-        CHECK(peer.run(60s) == orch::ParticipantState::Shutdown);
+        CHECK(peer.run(vehicle_sil::test::scaled_timeout(60s)) == orch::ParticipantState::Shutdown);
         CHECK(!peer.failed());
         std::vector<std::string> names;
         for (const auto& info : peer.agent().schema())

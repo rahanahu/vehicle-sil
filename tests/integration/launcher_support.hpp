@@ -49,7 +49,8 @@ std::optional<int> wait_or_kill(ChildProcess& process, std::chrono::steady_clock
 class RegistryProcess
 {
 public:
-    RegistryProcess(const std::filesystem::path& executable, const std::filesystem::path& work_dir);
+    RegistryProcess(const std::filesystem::path& executable, const std::filesystem::path& work_dir,
+                    std::string listen_uri = "silkit://127.0.0.1:0");
 
     [[nodiscard]] const std::string& uri() const noexcept { return uri_; }
     [[nodiscard]] const std::filesystem::path& log_file() const noexcept { return log_; }

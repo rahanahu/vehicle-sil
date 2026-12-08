@@ -5,6 +5,7 @@ if(NOT TARGET vehicle_sil::launch)
 endif()
 vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
   PREFIX launch LABELS unit launch TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
+  RUN_SERIAL "^check_parallel_live_processes_run_faster_than_serial$"
   NO_BATCH_SOURCES
     test_batch.cpp
     test_can_monitor.cpp
@@ -684,6 +685,7 @@ if(TARGET vehicle_sil::simulation)
   vehicle_sil_copy_runtime_dlls(vehicle_sil_can_assertions_test_ecu)
 
   add_executable(vehicle_sil_launch_can_assertions_test test_run_can_assertions.cpp)
+  target_include_directories(vehicle_sil_launch_can_assertions_test PRIVATE ${PROJECT_SOURCE_DIR}/tests/unit)
   target_link_libraries(vehicle_sil_launch_can_assertions_test PRIVATE vehicle_sil::launch vehicle_sil::can_log_j1939)
   vehicle_sil_target_defaults(vehicle_sil_launch_can_assertions_test)
   vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_can_assertions_test)

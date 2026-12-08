@@ -309,7 +309,7 @@ TEST_CASE(run_can_recorder_scenario_same_time_burst_preserves_fifo_order)
             }
         });
 
-        vehicle_sil::unit::start_together(controller, {&ecu}, 30s);
+        vehicle_sil::unit::start_together(controller, {&ecu}, vehicle_sil::test::scaled_timeout(30s));
 
         std::vector<CapturedCanFrame> observed;
         while (true)

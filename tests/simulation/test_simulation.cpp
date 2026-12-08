@@ -324,7 +324,7 @@ TEST_CASE(simulation_runs_under_a_controller_elsewhere)
         std::jthread control([&] {
             try
             {
-                controller.start(30s);
+                controller.start(scaled_timeout(30s));
                 end = controller.wait_until_finished(scaled_timeout(60s));
             }
             catch (...)
@@ -387,7 +387,7 @@ TEST_CASE(simulation_failure_under_a_controller_elsewhere_is_seen_by_it)
             std::jthread control([&] {
                 try
                 {
-                    controller.start(30s);
+                    controller.start(scaled_timeout(30s));
                     watched = vehicle_sil::watch_simulation(controller);
                 }
                 catch (...)
@@ -460,9 +460,9 @@ TEST_CASE(simulation_failure_that_the_controller_elsewhere_does_not_abort_ends_a
             std::jthread control([&] {
                 try
                 {
-                    controller.start(30s);
+                    controller.start(scaled_timeout(30s));
                     // No watch: this controller does not abort when a participant fails.
-                    end = controller.wait_until_finished(alone ? 1500ms : 30s);
+                    end = controller.wait_until_finished(alone ? 1500ms : scaled_timeout(30s));
                 }
                 catch (...)
                 {
