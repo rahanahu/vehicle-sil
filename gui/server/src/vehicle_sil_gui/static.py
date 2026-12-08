@@ -110,6 +110,8 @@ class StaticFiles:
         if any(p in ("..", ".") or p.startswith(".") or "\\" in p or "\x00" in p or ":" in p for p in parts):
             return None, None, 404
         if self.directory is None:
+            if parts == ["favicon.ico"]:
+                return None, None, 204
             return None, None, 200
         if not parts:
             return self._file(self.directory / "index.html")
@@ -117,7 +119,10 @@ class StaticFiles:
             return self._file(self.directory / "index.html") if page_load else (None, None, 404)
         if Path(parts[-1]).suffix.lower() not in MEDIA_TYPES:
             return None, None, 404
-        return self._file(self.directory / Path(*parts))
+        target = self.directory / Path(*parts)
+        if parts == ["favicon.ico"] and not os.path.lexists(target):
+            return None, None, 204
+        return self._file(target)
 
     def _checked(self, path: Path) -> Path | None:
         """The file, when the asked name names it itself: not through a link (a symbolic link, a junction) even

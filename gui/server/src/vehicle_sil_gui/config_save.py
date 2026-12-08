@@ -209,6 +209,24 @@ def check_text(relative: str, data: bytes) -> None:
                           "GUI server saves only a simulation configuration, which has it near its top")
 
 
+def variants_to_check(check: dict) -> list[str] | None:
+    """Ordered variant names to re-check when an un-varied save check returned `usage` because the configuration
+    defines `variants:`. Returns `None` otherwise so `decide()` refuses the check as `422 config-unreadable`."""
+    if check.get("result") != "usage":
+        return None
+    raw = check.get("variants")
+    if not isinstance(raw, list) or not raw:
+        return None
+    variants: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item or item in seen:
+            return None
+        seen.add(item)
+        variants.append(item)
+    return variants
+
+
 def decide(relative: str, check: dict, command_changes_allowed: bool) -> None:
     """Whether the text that the launcher checked (check --json --text-from-stdin --compare-commands) may be saved.
     Refused: a text the launcher cannot read as a configuration (result unreadable or usage), whatever the options;

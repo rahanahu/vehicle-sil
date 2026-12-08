@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from conftest import CONFIGS, Client, gui_server, run_async
 from vehicle_sil_gui.config_save import (TEMP_PREFIX, check_text, check_unchanged, decide, existing_file, new_file,
-                                         replace_file, save_request)
+                                         replace_file, save_request, variants_to_check)
 from vehicle_sil_gui.launcher import InvalidRequest
 from vehicle_sil_gui.paths import MAX_DEPTH, ConfigFile, ConfigRoot, PathRejected
 from vehicle_sil_gui.refusal import Refused
@@ -91,6 +91,25 @@ def check(result: str = "passed", commands: object = "same", *notes: tuple[str, 
     if result != "passed":
         findings.insert(0, {"severity": "error", "code": "syntax", "message": "line 3: a tab"})
     return {"result": result, "commands": commands, "findings": findings}
+
+
+def test_variants_to_check() -> None:
+    assert variants_to_check({"result": "usage", "variants": ["small", "big"]}) == ["small", "big"]
+    assert variants_to_check({"result": "usage", "variants": ["only"]}) == ["only"]
+    for bad in (
+        {"result": "passed", "variants": ["small"]},
+        {"result": "failed", "variants": ["small"]},
+        {"result": "unreadable", "variants": ["small"]},
+        {"result": "usage"},
+        {"result": "usage", "variants": None},
+        {"result": "usage", "variants": []},
+        {"result": "usage", "variants": "small"},
+        {"result": "usage", "variants": ["small", "small"]},
+        {"result": "usage", "variants": ["small", ""]},
+        {"result": "usage", "variants": ["small", 123]},
+        {"result": "usage", "variants": [None]},
+    ):
+        assert variants_to_check(bad) is None, bad
 
 
 def test_the_decision_is_the_launcher_s_commands() -> None:
@@ -505,3 +524,128 @@ def test_the_two_options_together_are_a_usage_error(tmp_path: Path) -> None:
     with gui_server(tmp_path, args=("--no-save", "--allow-command-changes"), expect_start=False) as gui:
         assert gui.proc.returncode == 2
         assert "--no-save and --allow-command-changes cannot be used together" in gui.stderr_text()
+
+
+def test_save_config_checks_every_variant_and_forgets_all_variant_descriptions(tmp_path: Path) -> None:
+    """When the initial un-varied check returns `usage` with `variants`, `_save_locked` checks every variant in order,
+    refuses if any variant fails `decide`, cleans up request files, and invalidates descriptions for all variants."""
+    import asyncio
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.launcher import Launcher
+
+    root = tmp_path / "root"
+    root.mkdir()
+    initial = "vehicle_sil_simulation: 3\n# initial\n"
+    edited = "vehicle_sil_simulation: 3\n# edited\n"
+    (root / "sim.yaml").write_text(initial, encoding="utf-8")
+
+    launcher = Launcher(TEXT_LAUNCHER)
+    launcher.usable = True
+
+    calls: list[dict] = []
+    variant_replies: dict[str | None, dict] = {}
+
+    async def runner(argv: list[str], request: Path, descriptions: Path | None, text: bytes | None):
+        req_doc = json.loads(request.read_text(encoding="utf-8"))
+        variant = req_doc.get("variant")
+        calls.append({
+            "argv": argv,
+            "request_path": request,
+            "variant": variant,
+            "descriptions": descriptions,
+            "text": text,
+        })
+        reply = variant_replies[variant]
+        return (0 if reply.get("result") == "passed" else 4), reply
+
+    async def scenario() -> None:
+        svc = ConfigService(root, launcher, check_runner=runner, command_changes_allowed=False)
+        try:
+            # Seed cached description stamps for multiple variants before saving.
+            for v in (None, "first", "second"):
+                svc.descriptions.path_of(("sim.yaml", v))
+                svc.descriptions.made(("sim.yaml", v), "old-version", True)
+
+            # 1) All variants pass with commands == "same": saves cleanly and forgets all variant descriptions.
+            calls.clear()
+            variant_replies.clear()
+            variant_replies[None] = {
+                "result": "usage",
+                "variants": ["first", "second"],
+                "commands": None,
+                "participants": [],
+                "findings": [{"severity": "error", "code": "usage", "message": "choose a variant"}],
+            }
+            variant_replies["first"] = {"result": "passed", "commands": "same", "participants": [], "findings": []}
+            variant_replies["second"] = {"result": "passed", "commands": "same", "participants": [], "findings": []}
+
+            res = await svc.save_config({"file": "sim.yaml", "text": edited, "stamp": sha(initial.encode())})
+            assert res == {"file": "sim.yaml", "stamp": sha(edited.encode())}
+            assert [c["variant"] for c in calls] == [None, "first", "second"]
+            assert len({c["descriptions"] for c in calls}) == 3
+            assert all(not c["request_path"].exists() for c in calls)
+            assert (root / "sim.yaml").read_text(encoding="utf-8") == edited
+            for v in (None, "first", "second"):
+                assert svc.descriptions.made_from(("sim.yaml", v)) is None
+
+            # 2) Second variant reports commands == "changed": refused with 403, file untouched.
+            calls.clear()
+            variant_replies["second"] = {
+                "result": "passed",
+                "commands": "changed",
+                "participants": [],
+                "findings": [{"severity": "note", "code": "commands-changed", "message": "variant 'second' differs"}],
+            }
+            with pytest.raises(Refused) as exc:
+                await svc.save_config({"file": "sim.yaml", "text": initial, "stamp": sha(edited.encode())})
+            assert (exc.value.status, exc.value.code) == (403, "commands-changed")
+            assert [c["variant"] for c in calls] == [None, "first", "second"]
+            assert all(not c["request_path"].exists() for c in calls)
+            assert (root / "sim.yaml").read_text(encoding="utf-8") == edited
+
+            # 3) Variant check returning `usage` does NOT recurse and refuses with 422.
+            calls.clear()
+            variant_replies["second"] = {
+                "result": "usage",
+                "variants": ["first", "second"],
+                "commands": None,
+                "participants": [],
+                "findings": [{"severity": "error", "code": "usage", "message": "still usage"}],
+            }
+            with pytest.raises(Refused) as exc:
+                await svc.save_config({"file": "sim.yaml", "text": initial, "stamp": sha(edited.encode())})
+            assert (exc.value.status, exc.value.code) == (422, "config-unreadable")
+            assert [c["variant"] for c in calls] == [None, "first", "second"]
+            assert all(not c["request_path"].exists() for c in calls)
+            assert (root / "sim.yaml").read_text(encoding="utf-8") == edited
+
+            # 4) New file (stamp=None) with --allow-command-changes validates every variant and refuses 422 on usage.
+            svc_allow = ConfigService(root, launcher, check_runner=runner, command_changes_allowed=True)
+            try:
+                calls.clear()
+                variant_replies["second"] = {
+                    "result": "usage",
+                    "variants": ["first", "second"],
+                    "commands": None,
+                    "participants": [],
+                    "findings": [{"severity": "error", "code": "usage", "message": "bad variant"}],
+                }
+                with pytest.raises(Refused) as exc:
+                    await svc_allow.save_config({"file": "new.yaml", "text": edited, "stamp": None})
+                assert (exc.value.status, exc.value.code) == (422, "config-unreadable")
+                assert not (root / "new.yaml").exists()
+                assert all("--compare-commands" not in c["argv"] for c in calls)
+
+                calls.clear()
+                variant_replies["second"] = {"result": "passed", "commands": None, "participants": [], "findings": []}
+                res = await svc_allow.save_config({"file": "new.yaml", "text": edited, "stamp": None})
+                assert res == {"file": "new.yaml", "stamp": sha(edited.encode())}
+                assert [c["variant"] for c in calls] == [None, "first", "second"]
+                assert all("--compare-commands" not in c["argv"] for c in calls)
+                assert (root / "new.yaml").read_text(encoding="utf-8") == edited
+            finally:
+                await svc_allow.cleanup()
+        finally:
+            await svc.cleanup()
+
+    asyncio.run(scenario())

@@ -19,6 +19,9 @@ import { bindVariable } from './variable-binding';
     'data-testid': 'bus-connection',
   },
   template: `
+    @if (showPeer()) {
+      <span class="peer pw-mono" data-testid="bus-connection-peer">{{ ref().peer }}</span>
+    }
     <mat-slide-toggle
       data-testid="bus-toggle"
       [checked]="checked()"
@@ -58,6 +61,17 @@ import { bindVariable } from './variable-binding';
       margin-block-end: var(--app-space-2);
     }
 
+    .peer {
+      padding: 1px 6px;
+      border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
+      border-radius: 4px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: var(--pw-surface-2, var(--mat-sys-surface-container));
+      color: var(--pw-text-muted, var(--mat-sys-on-surface-variant));
+      overflow-wrap: anywhere;
+    }
+
     .state {
       margin: 0;
       font: var(--mat-sys-body-small);
@@ -81,6 +95,7 @@ import { bindVariable } from './variable-binding';
 })
 export class BusConnection {
   readonly ref = input.required<VariableRef>();
+  readonly showPeer = input(false);
   protected readonly variable = bindVariable(this.ref);
 
   /** 読んだ値で: "true"、"false"、まだわからなければ null。 */
