@@ -846,4 +846,21 @@ TEST_CASE(dbc_ns_symbol_block_variants_and_real_sg_mul_val)
     CHECK(rej.error.find("SG_MUL_VAL_") != std::string::npos);
     CHECK_EQ(rej.diagnostics.size(), std::size_t{1});
     CHECK_EQ(rej.diagnostics[0].line, std::size_t{8});
+
+    // Top-level SG_MUL_VAL_ missing semicolon or malformed outside NS_ : must still be rejected.
+    for (const char* bad_line : {"SG_MUL_VAL_ 512 SigA MuxSwitch 0-3\n", "SG_MUL_VAL_ bogus SigA MuxSwitch 0-3;\n"})
+    {
+        const std::string dbc_bad =
+            "VERSION \"\"\n"
+            "NS_ :\n"
+            "\tSG_MUL_VAL_\n"
+            "BS_:\n"
+            "BO_ 512 ExtMuxMsg: 8 ECU\n"
+            " SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\n" +
+            std::string(bad_line);
+        const auto bad_res = parse_dbc_to_document(dbc_bad, "ns_bad_mux.dbc");
+        CHECK(!bad_res.ok());
+        CHECK(bad_res.error.find("ns_bad_mux.dbc:7:") != std::string::npos);
+        CHECK(bad_res.error.find("SG_MUL_VAL_") != std::string::npos);
+    }
 }

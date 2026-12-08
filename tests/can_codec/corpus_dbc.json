@@ -437,6 +437,20 @@
       "mode": "auto",
       "dbc": "VERSION \"\"\n\nNS_ :\n\tCM_\n\tSIG_VALTYPE_\n\tSG_MUL_VAL_\n\nBS_:\n\nBU_: ECU\n\nBO_ 512 ExtMuxMsg: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\n\nSG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n",
       "expect": "error"
+    },
+    {
+      "id": "err-top-level-sg-mul-val-missing-semicolon",
+      "filename": "ext_mux_no_semi.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"\"\nNS_ :\n\tSG_MUL_VAL_\nBS_:\nBO_ 512 ExtMuxMsg: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\nSG_MUL_VAL_ 512 SigA MuxSwitch 0-3\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-top-level-sg-mul-val-malformed",
+      "filename": "ext_mux_malformed.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"\"\nNS_ :\n\tSG_MUL_VAL_\nBS_:\nBO_ 512 ExtMuxMsg: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\nSG_MUL_VAL_ bogus SigA MuxSwitch 0-3;\n",
+      "expect": "error"
     }
   ]
 }

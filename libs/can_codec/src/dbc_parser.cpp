@@ -921,13 +921,15 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
             std::uint64_t raw_id = 0;
             std::string_view sig_name;
             if ((c.skip_ws() > 0) && c.read_u64(raw_id) && (c.skip_ws() > 0) && c.read_ident(sig_name) &&
-                (c.skip_ws() > 0))
+                (c.eof() || !is_ident_char(c.peek())))
             {
-                std::string_view body = c.rest();
-                if (strip_trailing_semicolon(body) && !trim_ascii(body).empty())
-                {
-                    st.pending_mul_val.push_back(PendingMulVal{line_no, raw_id, std::string(sig_name)});
-                }
+                st.pending_mul_val.push_back(PendingMulVal{line_no, raw_id, std::string(sig_name)});
+            }
+            else
+            {
+                return dbc_error(filename, line_no,
+                                 "extended DBC multiplexing (SG_MUL_VAL_) is not supported; "
+                                 "split into separate messages with 'selector' in YAML");
             }
             continue;
         }

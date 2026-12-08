@@ -484,10 +484,10 @@ def _parse_signal(
             _omit_null(where + ".values", val_node, "values", "a mapping of names to raw values")
             if val_node.kind != "mapping" or not val_node.value:
                 _fail(where + ".values", "expected a mapping of names to raw values", line=_node_line(val_node))
-            if signed or any(k in s for k in ("scale", "offset", "min", "max", "unit")):
+            if any(k in s for k in ("signed", "scale", "offset", "min", "max", "unit")):
                 _fail(
                     where,
-                    "an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit",
+                    "an enumerated signal ('values') is unsigned, without scale, offset, min, max, unit, or signed",
                     line=_node_line(val_node),
                 )
             enumerators = []

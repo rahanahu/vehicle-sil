@@ -816,10 +816,10 @@ private:
             {
                 fail(where + ".values", "expected a mapping of names to raw values", vit->second->location.line);
             }
-            if (is_signed || m.contains("scale") || m.contains("offset") || m.contains("min") || m.contains("max") ||
-                m.contains("unit"))
+            if (m.contains("signed") || m.contains("scale") || m.contains("offset") || m.contains("min") ||
+                m.contains("max") || m.contains("unit"))
             {
-                fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max or unit",
+                fail(where, "an enumerated signal ('values') is unsigned, without scale, offset, min, max, unit, or signed",
                      vit->second->location.line);
             }
             sig.kind = SignalKind::Enum;

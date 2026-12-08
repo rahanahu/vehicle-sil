@@ -55,7 +55,7 @@ _SG_RE = re.compile(
 _NS_HEADER_RE = re.compile(r"^NS_\s*:")
 _NS_SYMBOL_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*$")
 _SG_MUL_VAL_RE = re.compile(
-    r"^SG_MUL_VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+\S.*;\s*$", re.DOTALL
+    r"^SG_MUL_VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 _VAL_HEADER_RE = re.compile(
     r"^VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*);\s*$", re.DOTALL
@@ -520,6 +520,14 @@ def dbc_to_codec_json(
             m = _SG_MUL_VAL_RE.match(stmt)
             if m:
                 pending_mul_val.append((line_no, int(m.group(1), 10), m.group(2)))
+            else:
+                raise CanCodecDbcError(
+                    f"{filename}:{line_no}: extended DBC multiplexing (SG_MUL_VAL_) is not supported in v0.10.0; "
+                    f"split into separate messages with 'selector' in YAML",
+                    filename=filename,
+                    line=line_no,
+                    reason="multiplexing-unsupported",
+                )
             continue
 
         if keyword == "SIG_VALTYPE_":
