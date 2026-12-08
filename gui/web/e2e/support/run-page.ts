@@ -232,6 +232,45 @@ export function result(page: Page, session: string) {
   return page.locator(`[data-testid="result-card"][data-session="${session}"]`);
 }
 
+/** Poll `/api/session` until the run is confirmed paused in scenario handover with no final result. */
+export async function expectHandoverPausedSession(
+  page: Page,
+  baseUrl: string,
+  token: string,
+): Promise<void> {
+  await expect
+    .poll(async () => {
+      const resp = await page.request.get(new URL('api/session', baseUrl).href, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!resp.ok()) return null;
+      const json = (await resp.json()) as {
+        session: {
+          state: string;
+          result: unknown;
+          launcher_state: {
+            paused?: boolean | null;
+            handed_over?: boolean;
+            allowed?: { step?: { ok?: boolean } };
+          } | null;
+          scenario: { handed_over: boolean } | null;
+        } | null;
+      };
+      return json.session
+        ? {
+            state: json.session.state,
+            paused: json.session.launcher_state?.paused === true,
+            canStep: json.session.launcher_state?.allowed?.step?.ok === true,
+            handedOver:
+              json.session.scenario?.handed_over === true &&
+              json.session.launcher_state?.handed_over === true,
+            hasResult: json.session.result !== null,
+          }
+        : null;
+    })
+    .toEqual({ state: 'running', paused: true, canStep: true, handedOver: true, hasResult: false });
+}
+
 /** 前の試験のセッションが動いていたら止め（サーバーの API で）、画面がそれを映すまで待つ。 */
 export async function stopIfRunning(page: Page, language: Language = 'ja'): Promise<void> {
   await expect(page.getByTestId('connection')).toHaveText('', { timeout: scaled(10_000) });

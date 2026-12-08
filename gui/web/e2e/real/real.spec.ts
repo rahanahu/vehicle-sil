@@ -2,7 +2,7 @@
 // 構成ファイルは gui/server/tests/real_configs.py が書いたもの（e2e/support/real-server.ts）。
 // 環境変数 VEHICLE_SIL_GUI_SHOTS にディレクトリを書くと、4 つの状態を 3 つの幅で撮る（窓は伸ばさない）。
 import { Page, expect, test } from '@playwright/test';
-import { VIEWPORTS } from '../support/layout';
+import { VIEWPORTS, waitForLayoutSettled } from '../support/layout';
 import {
   RUN_TIMEOUT,
   choose,
@@ -184,7 +184,7 @@ test.describe('screenshots', () => {
         await page.setViewportSize({ width: viewport.width, height: viewport.height });
         await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
         await content.evaluate((element) => element.scrollTo(0, 0));
-        await page.waitForTimeout(500);
+        await waitForLayoutSettled(page);
         await page.screenshot({ path: `${directory}/real-${state}-${viewport.width}.png` });
       }
       await stopIfRunning(page);

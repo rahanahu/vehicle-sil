@@ -191,3 +191,28 @@ export function findLayoutProblems(page: Page): Promise<string[]> {
 export function runViewportProblems(page: Page, viewport: Viewport): Promise<string[]> {
   return page.evaluate(evaluateLayout, viewport);
 }
+
+/**
+ * Wait deterministically for finite CSS animations/transitions and two animation frames after
+ * viewport resize or scroll changes so screenshots capture settled layout without fixed sleeps.
+ */
+export async function waitForLayoutSettled(page: Page): Promise<void> {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          const finite = document.getAnimations().filter((anim) => {
+            if (anim.playState !== 'running') return false;
+            const timing = anim.effect?.getComputedTiming();
+            return (
+              timing?.iterations !== Infinity &&
+              (timing?.activeDuration === undefined || Number.isFinite(timing.activeDuration))
+            );
+          });
+          Promise.allSettled(finite.map((anim) => anim.finished)).then(() => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+          });
+        });
+      }),
+  );
+}
