@@ -145,8 +145,20 @@ struct CompiledPgnPrefix
             out.impossible = true;
             return out;
         }
-        std::sort(out.ranges.begin(), out.ranges.begin() + static_cast<std::ptrdiff_t>(out.range_count),
-                  [](const PgnRange& a, const PgnRange& b) noexcept { return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi; });
+        // Insertion sort (range_count <= 8): avoids std::sort's unused heap-sort path triggering
+        // GCC 16 -Werror=array-bounds on a fixed-size 8-element std::array under -O3.
+        for (std::size_t i = 1; i < out.range_count; ++i)
+        {
+            const PgnRange key = out.ranges[i];
+            std::size_t j = i;
+            while (j > 0 && (key.lo < out.ranges[j - 1].lo ||
+                             (key.lo == out.ranges[j - 1].lo && key.hi < out.ranges[j - 1].hi)))
+            {
+                out.ranges[j] = out.ranges[j - 1];
+                --j;
+            }
+            out.ranges[j] = key;
+        }
         std::size_t write = 0;
         for (std::size_t i = 0; i < out.range_count; ++i)
         {
