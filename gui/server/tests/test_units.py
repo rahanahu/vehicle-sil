@@ -1026,9 +1026,12 @@ def test_a_command_exits_even_when_an_escaped_child_keeps_its_output_open(
         monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", True)
 
     pid_file = tmp_path / "escaped-pid"
+    tmp = tmp_path / "escaped-pid.tmp"
     code = ("import os, subprocess, sys\n"
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
-            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+            f"with open({str(tmp)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(str(child.pid))\n"
+            f"os.replace({str(tmp)!r}, {str(pid_file)!r})\n"
             "print('parent exited', flush=True)\n")
 
     async def main() -> None:
@@ -1294,9 +1297,12 @@ def test_process_exit_events_weakref_cleanup(monkeypatch) -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 def test_a_command_that_does_not_end_is_killed_with_its_children(tmp_path: Path) -> None:
     pids = tmp_path / "pids"
+    tmp = tmp_path / "pids.tmp"
     code = ("import os, subprocess, sys, time\n"
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            f"open({str(pids)!r}, 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
+            f"with open({str(tmp)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(f'{os.getpid()} {child.pid}')\n"
+            f"os.replace({str(tmp)!r}, {str(pids)!r})\n"
             "time.sleep(60)\n")
 
     async def main() -> None:

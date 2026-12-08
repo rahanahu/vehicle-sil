@@ -433,13 +433,17 @@ def test_real_launcher_gets_time_to_finish_participant_shutdown(tmp_path: Path, 
     helper.write_text(
         "import os, signal, time\n"
         "from pathlib import Path\n"
+        "def publish(path, text):\n"
+        "    tmp = Path(str(path) + '.tmp')\n"
+        "    tmp.write_text(text, encoding='utf-8')\n"
+        "    os.replace(tmp, path)\n"
         "def stop(*_):\n"
-        f"    Path({str(got_sigterm)!r}).write_text('sigterm')\n"
+        f"    publish(Path({str(got_sigterm)!r}), 'sigterm')\n"
         "    time.sleep(11)\n"
-        f"    Path({str(done)!r}).write_text('finished')\n"
+        f"    publish(Path({str(done)!r}), 'finished')\n"
         "    raise SystemExit(0)\n"
         "signal.signal(signal.SIGTERM, stop)\n"
-        f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
+        f"publish(Path({str(ready)!r}), str(os.getpid()))\n"
         "while True: time.sleep(0.1)\n", encoding="utf-8")
     (tmp_path / "sim.yaml").write_text(
         f"vehicle_sil_simulation: 3\n{NETWORKS}participants:\n"
@@ -460,7 +464,7 @@ def test_real_launcher_gets_time_to_finish_participant_shutdown(tmp_path: Path, 
         args += ("--stop-timeout", deadline)
     with gui_server(tmp_path, root=tmp_path, launcher=Path(LAUNCHER), args=args) as gui:
         run_async(start, gui)
-        assert wait_until(lambda: ready.exists() and ready.stat().st_size > 0, 10)
+        assert wait_until(ready.exists, 10)
         began = time.monotonic()
         pid = int(ready.read_text(encoding="utf-8"))
         try:
