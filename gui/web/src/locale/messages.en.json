@@ -902,12 +902,12 @@
       "source": "外部 SIL Kit レジストリ接続",
       "target": "External SIL Kit registry attach"
     },
-    "2664467639764778345": {
-      "source": "Registry URI",
+    "5804242800628076121": {
+      "source": "レジストリ URI",
       "target": "Registry URI"
     },
-    "1925218593942075988": {
-      "source": "Networks",
+    "6302265096968565611": {
+      "source": "ネットワーク",
       "target": "Networks"
     },
     "3553278379313277519": {
@@ -1621,10 +1621,6 @@
     "6209379517884416233": {
       "source": "表では書けませんでした:",
       "target": "The tables could not write this:"
-    },
-    "6302265096968565611": {
-      "source": "ネットワーク",
-      "target": "Networks"
     },
     "4132015225571509527": {
       "source": "つながっている participant はありません",
@@ -3617,6 +3613,10 @@
     "2354410522725296762": {
       "source": "サーバーと揃うまで、操作できません。",
       "target": "Cannot be used until the page is in sync with the server."
+    },
+    "4130830253012338054": {
+      "source": "外部 CAN モニターが接続中のため開始できません（CAN 画面で切断してください）。",
+      "target": "Cannot start while an external CAN monitor is connected (disconnect it on the CAN screen)."
     },
     "3546224380235485503": {
       "source": "実行中は開始できません。",

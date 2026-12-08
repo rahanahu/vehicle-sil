@@ -635,4 +635,38 @@ describe('DesignPage', () => {
     ).toBe('failed');
     expect(element(fixture).querySelectorAll('[data-testid="finding"]').length).toBe(1);
   });
+
+  it('shows MAC only on Ethernet channels (or channels with a MAC) and hides it on CAN/J1939/LIN channels', async () => {
+    let participantName = '';
+    const fixture = await openWith((check) => {
+      const participants = check['participants'] as Record<string, unknown>[];
+      const first = participants[0];
+      participantName = first['name'] as string;
+      first['status'] = 'described';
+      first['reported'] = {
+        networks: [
+          { name: 'ETH_NOMAC', kind: 'ethernet', use: 'ethernet', mac: null },
+          { name: 'ETH_MAC', kind: 'ethernet', use: 'ethernet', mac: '02:00:00:00:00:01' },
+          { name: 'CAN_CH', kind: 'can', use: 'can', mac: null },
+          { name: 'J1939_CH', kind: 'can', use: 'j1939', mac: null },
+          { name: 'LIN_CH', kind: 'lin', use: 'lin', mac: null },
+        ],
+      };
+    });
+
+    const ethNoMac = text(fixture, `channel-${participantName}-ETH_NOMAC`);
+    expect(ethNoMac).toContain('MAC:');
+    expect(ethNoMac).toContain('報告なし');
+
+    const ethWithMac = text(fixture, `channel-${participantName}-ETH_MAC`);
+    expect(ethWithMac).toContain('MAC:');
+    expect(ethWithMac).toContain('02:00:00:00:00:01');
+
+    for (const ch of ['CAN_CH', 'J1939_CH', 'LIN_CH']) {
+      const chText = text(fixture, `channel-${participantName}-${ch}`);
+      expect(chText).toContain(ch);
+      expect(chText).not.toContain('MAC:');
+      expect(chText).not.toContain('報告なし');
+    }
+  });
 });

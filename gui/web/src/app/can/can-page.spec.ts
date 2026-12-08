@@ -1787,6 +1787,10 @@ describe('CanPage replay & cross-navigation', () => {
     // Panel inputs sync from attached external monitor on reload when untouched
     (byId('can-external-toggle') as HTMLButtonElement).click();
     await settle();
+    const extLabels = [...(byId('can-external-panel')?.querySelectorAll('.f-lbl') ?? [])].map((n) =>
+      n.textContent?.trim(),
+    );
+    expect(extLabels).toEqual(['レジストリ URI', 'ネットワーク', '参加者名']);
     expect((byId('can-external-uri') as HTMLInputElement).value).toBe('silkit://127.0.0.1:9500');
     expect((byId('can-external-networks') as HTMLInputElement).value).toBe('CAN1, CAN2');
     expect((byId('can-external-name') as HTMLInputElement).value).toBe('ReloadMon');

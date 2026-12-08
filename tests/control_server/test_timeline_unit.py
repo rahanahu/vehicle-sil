@@ -1230,6 +1230,117 @@ class TimelineCliSubprocessTest(unittest.TestCase):
             self.assertEqual(r_leg_win.returncode, 1)
             self.assertIn("failed scenario has no timestamp", r_leg_win.stderr)
 
+    def test_summary_text_renders_nested_call_stack_under_python_s(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            nested_p = tdir / "nested_call_stack.timeline.json"
+            nested_p.write_text(
+                json.dumps(
+                    _minimal_timeline(
+                        recorded_to_ms=100.0,
+                        scenario={
+                            "file": "scenarios/test (cold).yaml",
+                            "name": "cold check",
+                            "status": "failed",
+                            "over_at_ms": 20.0,
+                            "end_ms": 100.0,
+                            "failed_at_ms": 20.0,
+                        },
+                        steps=[
+                            {
+                                "index": 1,
+                                "kind": "expect",
+                                "status": "failed",
+                                "file": "scenarios/templates/inner.yaml",
+                                "line": 8,
+                                "text": "expect Body.body.speed ge 999",
+                                "start_ms": 20.0,
+                                "at_ms": 20.0,
+                                "code": "scenario-failed",
+                                "message": "Body.body.speed was 0",
+                                "call_stack": [
+                                    {
+                                        "file": "scenarios/test (cold).yaml",
+                                        "line": 4,
+                                        "name": "call outer",
+                                        "params": {"mode": "auto", "retries": 2, "strict": True},
+                                    },
+                                    {
+                                        "file": "scenarios/templates/outer.yaml",
+                                        "line": 12,
+                                        "name": None,
+                                        "params": {"limit": 999.5},
+                                    },
+                                ],
+                            }
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            res = self._run_cli_s("timeline", "summary", str(nested_p))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = res.stdout.splitlines()
+            called_lines = [ln for ln in lines if ln.startswith("  called from: ")]
+            self.assertEqual(
+                called_lines,
+                [
+                    "  called from: scenarios/templates/outer.yaml:12 (limit=999.5)",
+                    '  called from: scenarios/test (cold).yaml:4 (step \'call outer\', mode="auto", retries=2, strict=true)',
+                ],
+            )
+            # Ensure called from lines appear right under the failure message.
+            msg_idx = lines.index("  message: Body.body.speed was 0")
+            self.assertEqual(lines[msg_idx + 1], called_lines[0])
+            self.assertEqual(lines[msg_idx + 2], called_lines[1])
+
+            # Scenario-level failed_call_stack (without failed step) also renders called from lines,
+            # and frames without name/params omit parentheses.
+            sc_p = tdir / "scenario_call_stack.timeline.json"
+            sc_p.write_text(
+                json.dumps(
+                    _minimal_timeline(
+                        recorded_to_ms=80.0,
+                        scenario={
+                            "file": "scenarios/main.yaml",
+                            "name": "sc-fail",
+                            "status": "failed",
+                            "over_at_ms": 40.0,
+                            "end_ms": 80.0,
+                            "failed_at_ms": 40.0,
+                            "failed_file": "scenarios/templates/leaf.yaml",
+                            "failed_line": 5,
+                            "code": "scenario-write",
+                            "message": "write failed",
+                            "failed_call_stack": [
+                                {"file": "scenarios/main.yaml", "line": 3, "name": None, "params": {}},
+                            ],
+                        },
+                        steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0.0, "at_ms": 0.0}],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            res_sc = self._run_cli_s("timeline", "summary", str(sc_p))
+            self.assertEqual(res_sc.returncode, 0, res_sc.stderr)
+            self.assertIn("  called from: scenarios/main.yaml:3\n", res_sc.stdout)
+
+            # Failure without call_stack prints no called from line.
+            plain_p = tdir / "plain_fail.timeline.json"
+            plain_p.write_text(
+                json.dumps(
+                    _minimal_timeline(
+                        recorded_to_ms=50.0,
+                        scenario={"file": "s.yaml", "name": "plain", "status": "failed", "over_at_ms": 10.0, "end_ms": 50.0},
+                        steps=[{"index": 1, "kind": "expect", "status": "failed", "start_ms": 10.0, "at_ms": 10.0, "code": "scenario-failed"}],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            res_plain = self._run_cli_s("timeline", "summary", str(plain_p))
+            self.assertEqual(res_plain.returncode, 0, res_plain.stderr)
+            self.assertNotIn("called from:", res_plain.stdout)
+
     def test_acceptance3_j1939_can_cli_without_dbc(self) -> None:
         raw = _minimal_timeline(
             recorded_to_ms=100,
