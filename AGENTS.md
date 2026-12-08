@@ -33,7 +33,7 @@ Ask the owner first (or stop) before any step that would:
 - **`rerun_args` flag placement**: When a config filename starts with `-`, `rerun_args` ends with `["--", "<config>"]`. Insert extra flags (`--timeline`, `--record`, `--record-events`, `--record-can`, `--record-after-fail-ms`) immediately after `"run"` (before `"--"`), never at the end.
 - **Determinism comparisons**: Keep built-in variables (`ecu.connected`, `peer.steps`, `j1939.*`) and exclude only wall-clock metrics via `vehicle_sil_control.timeline.is_wall_clock_variable()` (`<Participant>.peer.speed`, `<Participant>.peer.app_time_max_us`).
 - **Virtual-time write boundary**: After step 0 while paused at `P`, schedule writes at `P + ns(1)` (or `late="apply_next"`), not `at=P`. Never read raw `*.timeline.json` in full; use `python -S -m vehicle_sil_control timeline`.
-- **Timing-sensitive tests**: Wait for `scripts/busy_machine.py` idle before browser/subprocess GUI tests; use `VEHICLE_SIL_TEST_TIMEOUT_SCALE` on loaded hosts.
+- **Timing-sensitive tests**: Wait for `scripts/busy_machine.py` idle before browser/subprocess GUI tests; use `VEHICLE_SIL_TEST_TIMEOUT_SCALE` on loaded hosts (see [Test development](docs/code-map-testing.md#ports-and-locks) and `.agents/rules/testing.md`).
 
 ## Verification and scripts
 
