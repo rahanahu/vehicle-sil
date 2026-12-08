@@ -407,6 +407,173 @@ messages:
         with self.assertRaises(CanCodecError):
             _normalize_payload("01 GG", max_len=64)
 
+    def test_revision_and_decode_summary_batch_stdlib(self) -> None:
+        raw_def = {
+            "schema_version": 1,
+            "messages": [
+                {
+                    "name": "BigSig",
+                    "kind": "raw",
+                    "can_id": 0x100,
+                    "extended": False,
+                    "length": 8,
+                    "signals": [
+                        {"name": "u64", "start_bit": 0, "length": 64, "signed": False, "scale": 1.0, "offset": 0.0}
+                    ],
+                },
+                {
+                    "name": "TpMax",
+                    "kind": "j1939",
+                    "pgn": 0xFF40,
+                    "length": 1785,
+                    "signals": [
+                        {"name": "head", "start_bit": 0, "length": 8, "signed": False, "scale": 1.0, "offset": 0.0},
+                        {"name": "tail", "start_bit": 1784 * 8, "length": 8, "signed": False, "scale": 1.0, "offset": 0.0},
+                    ],
+                },
+            ],
+        }
+        with CanCodecRegistry() as reg:
+            self.assertEqual(reg.revision(), 0)
+            rev_empty_clear, removed_empty = reg.clear_with_revision()
+            self.assertEqual(rev_empty_clear, 0)
+            self.assertEqual(removed_empty, [])
+
+            sum_reg = reg.register_json("CAN1", raw_def, filename="big.json", source_id="s1")
+            self.assertEqual(sum_reg["codec_revision"], 1)
+            self.assertEqual(reg.revision(), 1)
+            rev_list, items = reg.list_with_revision()
+            self.assertEqual(rev_list, 1)
+            self.assertEqual(len(items), 1)
+
+            # Empty batch succeeds and returns current codec_revision.
+            self.assertEqual(reg.decode_summary_batch([]), {"codec_revision": 1, "items": []})
+
+            # Contiguous arena batch across Raw (including leading NUL bytes & `id` alias),
+            # 1785-byte J1939 TP Complete, non-Complete J1939 TP (A-B1), RTR, and Unmatched.
+            tp_payload = b"\x00" * 1784 + b"\xAB"
+            batch = reg.decode_summary_batch(
+                [
+                    {
+                        "kind": "raw",
+                        "network": "CAN1",
+                        "can_id": 0x100,
+                        "extended": False,
+                        "data": bytes.fromhex("FFFFFFFFFFFF3F00"),
+                    },
+                    {
+                        "kind": "raw",
+                        "network": "CAN1",
+                        "id": 0x100,
+                        "extended": False,
+                        "data": b"\x00\x00\x00\x00\x00\x00\x20\x00",
+                    },
+                    {
+                        "kind": "j1939",
+                        "network": "CAN1",
+                        "pgn": 0xFF40,
+                        "sa": 0x10,
+                        "status": "complete",
+                        "data": tp_payload,
+                    },
+                    {
+                        "kind": "j1939",
+                        "network": "CAN1",
+                        "pgn": 0xFF40,
+                        "sa": 0x10,
+                        "status": "incomplete",
+                        "data": tp_payload,
+                    },
+                    {
+                        "kind": "raw",
+                        "network": "CAN1",
+                        "can_id": 0x100,
+                        "extended": False,
+                        "rtr": True,
+                        "data": b"",
+                    },
+                    {
+                        "kind": "raw",
+                        "network": "CAN1",
+                        "can_id": 0x200,
+                        "extended": False,
+                        "data": b"\x00" * 8,
+                    },
+                ],
+                max_signals=6,
+            )
+            self.assertEqual(batch["codec_revision"], 1)
+            self.assertEqual(batch["items"][0]["signals"][0]["exact"], "18014398509481983")
+            # Leading NUL bytes in arena item #1 must not truncate 2^53 = 9007199254740992.
+            self.assertEqual(batch["items"][1]["signals"][0]["exact"], "9007199254740992")
+            self.assertEqual(batch["items"][2]["status"], "decoded")
+            self.assertEqual(batch["items"][2]["signals"][1]["physical"], float(0xAB))
+            # Non-Complete J1939 TP invariant (A-B1).
+            self.assertEqual(batch["items"][3]["status"], "transfer_incomplete")
+            self.assertEqual(batch["items"][3]["total_signals"], 0)
+            self.assertEqual(batch["items"][3]["error_count"], 0)
+            self.assertEqual(batch["items"][3]["signals"], [])
+            # Matched RTR retains definition total_signals.
+            self.assertEqual(batch["items"][4]["status"], "rtr_frame")
+            self.assertEqual(batch["items"][4]["total_signals"], 1)
+            self.assertEqual(batch["items"][4]["signals"], [])
+            self.assertIsNone(batch["items"][5])
+
+            # Stringified benchmark mode.
+            str_batch = reg.decode_summary_batch(
+                [{"kind": "raw", "network": "CAN1", "can_id": 0x100, "data": "FFFFFFFFFFFF3F00"}],
+                max_signals=1,
+                stringified=True,
+            )
+            self.assertIn("18014398509481983", str_batch["items"][0]["summary_text"])
+
+            # Input validation rejections (max_signals outside 1..64, non-sequence items, bad fields).
+            for bad_ms in (0, -1, 65, True, "6"):
+                with self.assertRaises(CanCodecError):
+                    reg.decode_summary_batch([], max_signals=bad_ms)  # type: ignore[arg-type]
+            with self.assertRaises(CanCodecError):
+                reg.decode_summary_batch([], stringified=1)  # type: ignore[arg-type]
+            for bad_seq in ("", b"", {}, 123):
+                with self.assertRaises(CanCodecError):
+                    reg.decode_summary_batch(bad_seq)  # type: ignore[arg-type]
+            for bad_item in (
+                "not-a-dict",
+                {"kind": "other", "network": "CAN1"},
+                {"kind": "raw", "network": "CAN\x001", "can_id": 1},
+                {"kind": "raw", "network": "CAN1", "can_id": 0x800, "extended": False},
+                {"kind": "raw", "network": "CAN1", "can_id": 1, "data": b"\x00" * 65},
+                {"kind": "j1939", "network": "CAN1", "pgn": 0x40000, "sa": 0},
+                {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 256},
+                {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 0, "status": "bogus"},
+                {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 0, "data": b"\x00" * 1786},
+            ):
+                with self.assertRaises(CanCodecError):
+                    reg.decode_summary_batch([bad_item])  # type: ignore[list-item]
+
+            # Single-row decode_raw / decode_j1939 also include codec_revision.
+            self.assertEqual(
+                reg.decode_raw(network="CAN1", can_id=0x100, extended=False, data=b"\x00" * 8)["codec_revision"],
+                1,
+            )
+            self.assertEqual(
+                reg.decode_j1939(network="CAN1", pgn=0xFF40, sa=0x10, status="incomplete")["codec_revision"],
+                1,
+            )
+
+            self.assertEqual(reg.unregister_with_revision("s1"), 2)
+            self.assertEqual(reg.revision(), 2)
+
+            reg.register_json("CAN1", raw_def, filename="big2.json", source_id="s2")
+            rev_clear, removed_ids = reg.clear_with_revision("CAN1")
+            self.assertEqual(rev_clear, 4)
+            self.assertEqual(removed_ids, ["s2"])
+
+        # Closed registry raises CanCodecError cleanly.
+        with self.assertRaises(CanCodecError):
+            reg.revision()
+        with self.assertRaises(CanCodecError):
+            reg.decode_summary_batch([])
+
 
 if __name__ == "__main__":
     unittest.main()

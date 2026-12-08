@@ -478,23 +478,26 @@ class CanCodecService:
         network = _validate_network_name(req.network)
         try:
             if isinstance(req, CanCodecDecodeRawRequest):
-                return reg.decode_raw(
+                out = reg.decode_raw(
                     network=network,
                     can_id=req.can_id,
                     extended=req.extended,
                     rtr=req.rtr,
                     data=req.data,
                 )
-            return reg.decode_j1939(
-                network=network,
-                pgn=req.pgn,
-                sa=req.sa,
-                da=req.da,
-                status=req.status,
-                transport=req.transport,
-                expected_length=req.expected_length,
-                data=req.data,
-            )
+            else:
+                out = reg.decode_j1939(
+                    network=network,
+                    pgn=req.pgn,
+                    sa=req.sa,
+                    da=req.da,
+                    status=req.status,
+                    transport=req.transport,
+                    expected_length=req.expected_length,
+                    data=req.data,
+                )
+            out.pop("codec_revision", None)
+            return out
         except CanCodecError as exc:
             with self._lock:
                 if self._closed:
@@ -515,23 +518,26 @@ class CanCodecService:
         network: str,
     ) -> dict[str, Any]:
         if isinstance(req, CanCodecDecodeRawRequest):
-            return reg.decode_raw(
+            out = reg.decode_raw(
                 network=network,
                 can_id=req.can_id,
                 extended=req.extended,
                 rtr=req.rtr,
                 data=req.data,
             )
-        return reg.decode_j1939(
-            network=network,
-            pgn=req.pgn,
-            sa=req.sa,
-            da=req.da,
-            status=req.status,
-            transport=req.transport,
-            expected_length=req.expected_length,
-            data=req.data,
-        )
+        else:
+            out = reg.decode_j1939(
+                network=network,
+                pgn=req.pgn,
+                sa=req.sa,
+                da=req.da,
+                status=req.status,
+                transport=req.transport,
+                expected_length=req.expected_length,
+                data=req.data,
+            )
+        out.pop("codec_revision", None)
+        return out
 
     def _decode_batch_sync(self, req: CanCodecDecodeBatchRequest) -> dict[str, Any]:
         reg = self._require_registry()

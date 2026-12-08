@@ -132,6 +132,10 @@ struct SelectorConstraints
 [[nodiscard]] std::vector<DecodedSignal> decode_signals_for_definition(const MessageDef& def,
                                                                        std::span<const std::uint8_t> payload);
 
+/// Evaluates up to `max_signals` summary entries while accumulating `error_count` across ALL signals.
+void decode_row_signals_for_definition(const MessageDef& def, std::span<const std::uint8_t> payload,
+                                       std::size_t max_signals, RowDecodeSummary& out);
+
 /// Builds `MatchedDefinitionInfo` from a `MessageDef`.
 [[nodiscard]] MatchedDefinitionInfo make_definition_info(const MessageDef& def);
 

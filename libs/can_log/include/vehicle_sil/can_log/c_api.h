@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define VSL_CAN_LOG_C_ABI_VERSION 7u
+#define VSL_CAN_LOG_C_ABI_VERSION 8u
 
 typedef enum vsl_can_log_status {
     VSL_CAN_LOG_OK = 0,

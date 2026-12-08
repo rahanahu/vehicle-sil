@@ -454,3 +454,260 @@ TEST_CASE(decode_pgn_hex_min_4_digits_and_5_digit_dp)
     CHECK(bad.error.find("0x00EE") != std::string::npos);
     CHECK(bad.error.find("0x000EE") == std::string::npos);
 }
+
+TEST_CASE(decode_row_summaries_precision_truncation_and_revision)
+{
+    CodecRegistry reg;
+    CHECK_EQ(reg.revision(), std::uint64_t{0});
+
+    // No-op operations must not advance revision.
+    std::uint64_t out_rev = 999;
+    CHECK(reg.clear_network("CAN1", &out_rev).empty());
+    CHECK_EQ(out_rev, std::uint64_t{0});
+    CHECK(reg.clear_all(&out_rev).empty());
+    CHECK_EQ(out_rev, std::uint64_t{0});
+    CHECK(!reg.unregister("missing", &out_rev));
+    CHECK_EQ(out_rev, std::uint64_t{0});
+    CHECK_EQ(reg.revision(), std::uint64_t{0});
+
+    // Build a 64-signal 1785-byte J1939 message + 64-bit exact integer raw frames.
+    std::string sigs_json;
+    for (int i = 0; i < 64; ++i)
+    {
+        if (i > 0)
+        {
+            sigs_json += ",";
+        }
+        sigs_json += "{\"name\":\"S" + std::to_string(i) + "\",\"start_bit\":" + std::to_string(i * 16) +
+                     ",\"length\":8,\"raw_min\":\"0\",\"raw_max\":\"250\",\"unit\":\"u\","
+                     "\"special_values\":[{\"name\":\"error\",\"first\":\"254\",\"last\":\"254\"},"
+                     "{\"name\":\"not_available\",\"first\":\"255\",\"last\":\"255\"}]}";
+    }
+    const std::string def = R"json({
+        "schema_version": 1,
+        "messages": [
+            {
+                "name": "BigInt64",
+                "kind": "raw",
+                "can_id": 256,
+                "extended": false,
+                "length": 8,
+                "signals": [
+                    {"name": "u64_big", "start_bit": 0, "length": 64, "signed": false, "scale": 1.0, "offset": 0.0}
+                ]
+            },
+            {
+                "name": "SignedInt64",
+                "kind": "raw",
+                "can_id": 257,
+                "extended": false,
+                "length": 8,
+                "signals": [
+                    {"name": "s64_neg", "start_bit": 0, "length": 64, "signed": true, "scale": 1.0, "offset": 0.0}
+                ]
+            },
+            {
+                "name": "TP1785",
+                "kind": "j1939",
+                "pgn": 65226,
+                "length": 1785,
+                "signals": [)json" +
+                            sigs_json + R"json(]
+            }
+        ]
+    })json";
+
+    const auto reg_ok = reg.register_json("CAN1", "src-1", "test.yaml", def);
+    CHECK(reg_ok.ok);
+    CHECK_EQ(reg_ok.codec_revision, std::uint64_t{1});
+    CHECK_EQ(reg.revision(), std::uint64_t{1});
+
+    // Failed registrations (duplicate source_id, schema error, Q8 conflict) must leave revision at 1.
+    const auto dup_fail = reg.register_json("CAN1", "src-1", "dup.yaml", def);
+    CHECK(!dup_fail.ok);
+    CHECK_EQ(dup_fail.codec_revision, std::uint64_t{1});
+    const auto bad_fail = reg.register_json("CAN1", "src-2", "bad.yaml", "{not-json");
+    CHECK(!bad_fail.ok);
+    CHECK_EQ(bad_fail.codec_revision, std::uint64_t{1});
+    const auto conflict_fail = reg.register_json("CAN1", "src-2", "conflict.yaml", def);
+    CHECK(!conflict_fail.ok && conflict_fail.is_conflict());
+    CHECK_EQ(conflict_fail.codec_revision, std::uint64_t{1});
+    CHECK_EQ(reg.revision(), std::uint64_t{1});
+
+    // Clearing an empty other network must not advance revision.
+    CHECK(reg.clear_network("CAN_EMPTY", &out_rev).empty());
+    CHECK_EQ(out_rev, std::uint64_t{1});
+    CHECK_EQ(reg.revision(), std::uint64_t{1});
+
+    // Unsigned 64-bit > 2^53-1: 0x003F_FFFF_FFFF_FFFF = 18014398509481983 (exact).
+    const std::array<std::uint8_t, 8> u64_bytes{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3F, 0x00};
+    // Unsigned 64-bit == 2^53-1: 0x001F_FFFF_FFFF_FFFF = 9007199254740991 (safe JS int -> no exact).
+    const std::array<std::uint8_t, 8> u64_safe_bytes{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0x00};
+    // Signed 64-bit < -(2^53-1): -9007199254740993 = 0xFFDF_FFFF_FFFF_FFFF (exact).
+    const std::array<std::uint8_t, 8> s64_bytes{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xDF, 0xFF};
+    // Signed 64-bit INT64_MIN: -9223372036854775808 = 0x8000_0000_0000_0000 (exact).
+    const std::array<std::uint8_t, 8> s64_min_bytes{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80};
+
+    // 1785-byte J1939 TP payload:
+    // - S58 = 255 (NotAvailable -> NOT an error)
+    // - S59 = 252 (OutOfRange -> error #1)
+    // - S60 = 254 (Error -> error #2)
+    std::vector<std::uint8_t> tp_bytes(1785, 42);
+    tp_bytes[58 * 2] = 255;
+    tp_bytes[59 * 2] = 252;
+    tp_bytes[60 * 2] = 254;
+    const std::array<std::uint8_t, 4> short_raw{1, 2, 3, 4};
+
+    const std::array<RowBatchInput, 9> batch{
+        RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 256, .data = u64_bytes},
+        RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 256, .data = u64_safe_bytes},
+        RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 257, .data = s64_bytes},
+        RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 257, .data = s64_min_bytes},
+        RowBatchInput{.kind = MatchKind::J1939,
+                      .network = "CAN1",
+                      .can_id_or_pgn = 65226,
+                      .has_pgn = true,
+                      .sa = 10,
+                      .transfer_status = TransferStatus::Complete,
+                      .data = tp_bytes},
+        RowBatchInput{.kind = MatchKind::J1939,
+                      .network = "CAN1",
+                      .can_id_or_pgn = 65226,
+                      .has_pgn = true,
+                      .sa = 10,
+                      .transfer_status = TransferStatus::Incomplete,
+                      .data = tp_bytes},
+        RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 256, .rtr = true},
+        RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 256, .data = short_raw},
+        RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 999, .data = u64_bytes},
+    };
+
+    const RowBatchResult res = reg.decode_row_summaries(batch, 6);
+    CHECK_EQ(res.codec_revision, std::uint64_t{1});
+    CHECK_EQ(res.items.size(), batch.size());
+
+    CHECK(res.items[0].status == DecodeStatus::Decoded);
+    CHECK_EQ(res.items[0].signals.size(), std::size_t{1});
+    CHECK(res.items[0].signals[0].exact == std::optional<std::string>("18014398509481983"));
+
+    CHECK(res.items[1].status == DecodeStatus::Decoded);
+    CHECK(!res.items[1].signals[0].exact.has_value());
+
+    CHECK(res.items[2].status == DecodeStatus::Decoded);
+    CHECK(res.items[2].signals[0].exact == std::optional<std::string>("-9007199254740993"));
+
+    CHECK(res.items[3].status == DecodeStatus::Decoded);
+    CHECK(res.items[3].signals[0].exact == std::optional<std::string>("-9223372036854775808"));
+
+    // 1785-byte J1939 complete: truncated to 6 signals, total_signals == 64, error_count == 2 (S59 OOR + S60 Error).
+    CHECK(res.items[4].status == DecodeStatus::Decoded);
+    CHECK_EQ(res.items[4].total_signals, std::uint32_t{64});
+    CHECK_EQ(res.items[4].signals.size(), std::size_t{6});
+    CHECK_EQ(res.items[4].error_count, std::uint32_t{2});
+
+    // Incomplete transfer (A-B1): zero signals decoded, total_signals == 0, error_count == 0.
+    CHECK(res.items[5].status == DecodeStatus::TransferIncomplete);
+    CHECK_EQ(res.items[5].total_signals, std::uint32_t{0});
+    CHECK(res.items[5].signals.empty());
+    CHECK_EQ(res.items[5].error_count, std::uint32_t{0});
+
+    // Verify ALL 10 non-Complete J1939 TransferStatus values + has_pgn=false enforce total_signals == 0.
+    const std::array<TransferStatus, 10> non_complete{
+        TransferStatus::InProgress,      TransferStatus::Incomplete,       TransferStatus::AbortedBySender,
+        TransferStatus::AbortedByReceiver, TransferStatus::TimedOut,       TransferStatus::Replaced,
+        TransferStatus::Lost,            TransferStatus::Refused,          TransferStatus::Evicted,
+        TransferStatus::Orphan,
+    };
+    for (const TransferStatus st : non_complete)
+    {
+        const auto inc_batch = reg.decode_row_summaries(
+            std::array<RowBatchInput, 1>{RowBatchInput{.kind = MatchKind::J1939,
+                                                       .network = "CAN1",
+                                                       .can_id_or_pgn = 65226,
+                                                       .has_pgn = (st != TransferStatus::Orphan),
+                                                       .sa = 10,
+                                                       .transfer_status = st,
+                                                       .data = tp_bytes}},
+            6);
+        CHECK(inc_batch.items[0].status == DecodeStatus::TransferIncomplete);
+        CHECK_EQ(inc_batch.items[0].total_signals, std::uint32_t{0});
+        CHECK_EQ(inc_batch.items[0].error_count, std::uint32_t{0});
+        CHECK(inc_batch.items[0].signals.empty());
+    }
+
+    // RtrFrame and PayloadTooShort on matched definition retain definition total_signals == 1.
+    CHECK(res.items[6].status == DecodeStatus::RtrFrame);
+    CHECK_EQ(res.items[6].total_signals, std::uint32_t{1});
+    CHECK(res.items[6].signals.empty());
+
+    CHECK(res.items[7].status == DecodeStatus::PayloadTooShort);
+    CHECK_EQ(res.items[7].total_signals, std::uint32_t{1});
+    CHECK(res.items[7].signals.empty());
+
+    // Unmatched -> serialized as null in JSON.
+    CHECK(res.items[8].status == DecodeStatus::Unmatched);
+
+    // Clamp max_signals < 1 -> 1 and > 64 -> 64 cleanly in direct C++ calls.
+    const std::array<RowBatchInput, 1> clamp_batch{batch[4]};
+    CHECK_EQ(reg.decode_row_summaries(clamp_batch, 0).items[0].signals.size(), std::size_t{1});
+    CHECK_EQ(reg.decode_row_summaries(clamp_batch, 100).items[0].signals.size(), std::size_t{64});
+
+    // Exact UInt128 boundary where |scale| == 2^53 or |offset| == 2^53 (A-Open#2) and >64-bit product.
+    CodecRegistry edge_reg;
+    CHECK(edge_reg.register_json("CAN1", "edge-1", "edge.yaml", R"json({
+        "schema_version": 1,
+        "messages": [
+            {
+                "name": "Pow2Edge",
+                "kind": "raw",
+                "can_id": 258,
+                "extended": false,
+                "length": 8,
+                "signals": [
+                    {"name": "scaled_pow53", "start_bit": 0, "length": 56, "signed": false, "scale": 2.0, "offset": -9007199254740992.0}
+                ]
+            },
+            {
+                "name": "HugeU128Edge",
+                "kind": "raw",
+                "can_id": 259,
+                "extended": false,
+                "length": 8,
+                "signals": [
+                    {"name": "huge_u128", "start_bit": 0, "length": 64, "signed": false, "scale": -9007199254740992.0, "offset": -9007199254740992.0}
+                ]
+            }
+        ]
+    })json").ok);
+    const std::array<std::uint8_t, 8> pow53_plus1{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00};
+    const auto edge_res = edge_reg.decode_row_summaries(
+        std::array<RowBatchInput, 2>{
+            RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 258, .data = pow53_plus1},
+            RowBatchInput{.kind = MatchKind::Raw, .network = "CAN1", .can_id_or_pgn = 259, .data = pow53_plus1}},
+        6);
+    CHECK(edge_res.items[0].signals[0].exact == std::optional<std::string>("9007199254740994"));
+    // -(9007199254740993 * 9007199254740992 + 9007199254740992) = -(9007199254740994 * 9007199254740992)
+    // = -81129638414606699710187514626048 (107-bit exact decimal via pure C++20 UInt128!).
+    CHECK(edge_res.items[1].signals[0].exact ==
+          std::optional<std::string>("-81129638414606699710187514626048"));
+
+    // Verify full DecodeResult JSON also carries codec_revision.
+    const auto full_raw = reg.decode_raw(RawFrameInput{.network = "CAN1", .can_id = 256, .data = u64_bytes});
+    CHECK_EQ(full_raw.codec_revision, std::uint64_t{1});
+    const auto parsed_full = parse_json(to_json(full_raw));
+    CHECK(parsed_full.ok());
+    CHECK_EQ(*parsed_full.value->as_object()->find("codec_revision")->as_uint64(), std::uint64_t{1});
+
+    const std::string json_text = row_summaries_to_json(res);
+    const auto parsed = parse_json(json_text);
+    CHECK(parsed.ok());
+    CHECK_EQ(*parsed.value->as_object()->find("codec_revision")->as_uint64(), std::uint64_t{1});
+    const auto* arr = parsed.value->as_object()->find("items")->as_array();
+    CHECK_EQ(arr->size(), batch.size());
+    CHECK((*arr)[8].is_null());
+
+    std::uint64_t after_unreg = 0;
+    CHECK(reg.unregister("src-1", &after_unreg));
+    CHECK_EQ(after_unreg, std::uint64_t{2});
+    CHECK_EQ(reg.revision(), std::uint64_t{2});
+}

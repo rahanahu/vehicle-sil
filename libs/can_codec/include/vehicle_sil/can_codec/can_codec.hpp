@@ -190,6 +190,7 @@ struct RegisterResult
     std::optional<SourceSummary> source{};
     std::string error{};
     std::vector<ConflictInfo> conflicts{};
+    std::uint64_t codec_revision = 0;
 
     [[nodiscard]] bool is_conflict() const noexcept { return !conflicts.empty(); }
 };
@@ -271,6 +272,55 @@ struct DecodeResult
     std::optional<std::uint32_t> expected_length{};
     std::optional<std::string> reason{};
     std::vector<DecodedSignal> signals{};
+    std::uint64_t codec_revision = 0;
+};
+
+/// Default maximum number of signals materialized per list row in `RowDecodeSummary`.
+inline constexpr std::size_t kDefaultMaxSummarySignals = 6;
+
+/// Compact list-row projection of one decoded signal (no raw layout metadata).
+struct RowDecodedSignalSummary
+{
+    std::string name{};
+    j1939::codec::SignalState state = j1939::codec::SignalState::Valid;
+    std::optional<double> physical{};
+    std::string unit{};
+    std::optional<std::string> label{};
+    std::optional<std::string> exact{};
+};
+
+/// Bounded list-row projection of a Raw CAN frame or reconstructed J1939 message decode.
+struct RowDecodeSummary
+{
+    DecodeStatus status = DecodeStatus::Unmatched;
+    std::optional<TransferStatus> transfer_status{};
+    std::optional<std::string> source_id{};
+    std::optional<std::string> message_name{};
+    std::uint32_t total_signals = 0;
+    std::uint32_t error_count = 0;
+    std::vector<RowDecodedSignalSummary> signals{};
+};
+
+/// Heterogeneous batch input row for `CodecRegistry::decode_row_summaries()`.
+struct RowBatchInput
+{
+    MatchKind kind = MatchKind::Raw;
+    std::string_view network{};
+    std::uint32_t can_id_or_pgn = 0;
+    bool extended = false;
+    bool rtr = false;
+    bool has_pgn = false;
+    std::uint8_t sa = 0;
+    std::optional<std::uint8_t> da{};
+    TransferStatus transfer_status = TransferStatus::Complete;
+    std::span<const std::uint8_t> data{};
+};
+
+/// Atomic snapshot of row summaries and the `CodecRegistry::revision()` under which they were decoded.
+struct RowBatchResult
+{
+    std::uint64_t codec_revision = 0;
+    std::vector<RowDecodeSummary> items{};
 };
 
 /// Thread-safe, network (bus) scoped registry of runtime CAN/J1939 signal definitions with
@@ -300,17 +350,22 @@ public:
                                                    std::string_view filename, DefinitionDocument document);
 
     /// Removes the registered source `source_id`. Returns true if found and removed.
-    bool unregister(std::string_view source_id);
+    bool unregister(std::string_view source_id, std::uint64_t* out_revision = nullptr);
 
     /// Removes all sources registered on `network`, returning their removed source IDs.
-    std::vector<std::string> clear_network(std::string_view network);
+    std::vector<std::string> clear_network(std::string_view network, std::uint64_t* out_revision = nullptr);
 
     /// Removes all sources across all networks, returning their removed source IDs.
-    std::vector<std::string> clear_all();
+    std::vector<std::string> clear_all(std::uint64_t* out_revision = nullptr);
+
+    /// Returns the monotonically increasing mutation revision of this registry (0 on creation,
+    /// incremented once per effective register, unregister, or non-empty clear).
+    [[nodiscard]] std::uint64_t revision() const noexcept;
 
     /// Lists registered sources (all networks if `network` is nullopt, else only `network`).
     [[nodiscard]] std::vector<SourceSummary> list_sources(
-        std::optional<std::string_view> network = std::nullopt) const;
+        std::optional<std::string_view> network = std::nullopt,
+        std::uint64_t* out_revision = nullptr) const;
 
     /// Lists registered message definitions (all networks if `network` is nullopt, else only `network`),
     /// in deterministic registration order.
@@ -328,6 +383,12 @@ public:
     /// Decodes a reconstructed J1939 message row using `MatchKind::J1939` definitions on `input.network`.
     /// Non-Complete transfers return `DecodeStatus::TransferIncomplete` with empty `signals`.
     [[nodiscard]] DecodeResult decode_j1939(const J1939MessageInput& input) const;
+
+    /// Decodes a heterogeneous batch of Raw CAN frames and/or J1939 messages into bounded list-row
+    /// summaries under a single `std::shared_lock`, returning `(codec_revision, items)` atomically.
+    [[nodiscard]] RowBatchResult decode_row_summaries(
+        std::span<const RowBatchInput> inputs,
+        std::size_t max_signals = kDefaultMaxSummarySignals) const;
 
 private:
     struct Impl;
@@ -354,5 +415,13 @@ private:
 
 /// Serializes a list of `SourceSummary` objects as `{"sources": [...]}`.
 [[nodiscard]] std::string sources_to_json(const std::vector<SourceSummary>& sources, bool compact = true);
+
+/// Serializes a `RowBatchResult` to structured `{"codec_revision":...,"items":[...]}` JSON.
+/// `DecodeStatus::Unmatched` items are serialized as `null`.
+[[nodiscard]] std::string row_summaries_to_json(const RowBatchResult& batch, bool compact = true);
+
+/// Serializes a `RowBatchResult` with pre-formatted `"summary_text"` strings (used for
+/// comparative 500-row benchmarking against structured `row_summaries_to_json()`).
+[[nodiscard]] std::string row_summaries_stringified_to_json(const RowBatchResult& batch, bool compact = true);
 
 } // namespace vehicle_sil::can_codec

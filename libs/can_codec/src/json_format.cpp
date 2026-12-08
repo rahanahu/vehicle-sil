@@ -7,6 +7,9 @@
 
 #include "vehicle_sil/json/json_writer.hpp"
 
+#include <array>
+#include <charconv>
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -161,6 +164,7 @@ std::string to_json(const DecodeResult& result, bool compact)
 {
     json::JsonWriter w(compact);
     w.begin_object();
+    w.unsigned_integer("codec_revision", result.codec_revision);
     w.string("kind", to_string(result.kind));
     w.string("network", result.network);
     w.boolean("matched", result.matched);
@@ -294,6 +298,172 @@ std::string sources_to_json(const std::vector<SourceSummary>& sources, bool comp
     for (const auto& s : sources)
     {
         write_source_object(w, {}, s);
+    }
+    w.end_array();
+    w.end_object();
+    return w.take();
+}
+
+namespace {
+
+std::string format_row_signal_text(const RowDecodedSignalSummary& sig)
+{
+    std::string out = sig.name + "=";
+    if (sig.state != j1939::codec::SignalState::Valid)
+    {
+        out += std::string(to_string(sig.state));
+        if (sig.label && !sig.label->empty())
+        {
+            out += "(" + *sig.label + ")";
+        }
+        return out;
+    }
+    if (sig.exact)
+    {
+        out += *sig.exact;
+    }
+    else if (sig.label && !sig.label->empty() && !sig.physical)
+    {
+        out += *sig.label;
+    }
+    else if (sig.physical && std::isfinite(*sig.physical))
+    {
+        std::array<char, 32> buf{};
+        const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), *sig.physical);
+        if (res.ec == std::errc{})
+        {
+            out.append(buf.data(), res.ptr);
+        }
+        else
+        {
+            out += "null";
+        }
+        if (sig.label && !sig.label->empty())
+        {
+            out += "(" + *sig.label + ")";
+        }
+    }
+    else
+    {
+        out += "null";
+    }
+    if (!sig.unit.empty())
+    {
+        out += " " + sig.unit;
+    }
+    return out;
+}
+
+void write_row_summary_common(json::JsonWriter& w, const RowDecodeSummary& item)
+{
+    w.string("status", to_string(item.status));
+    if (item.transfer_status)
+    {
+        w.string("transfer_status", to_string(*item.transfer_status));
+    }
+    else
+    {
+        w.null("transfer_status");
+    }
+    write_opt_string(w, "source_id", item.source_id);
+    write_opt_string(w, "message_name", item.message_name);
+    w.unsigned_integer("total_signals", item.total_signals);
+    w.unsigned_integer("error_count", item.error_count);
+}
+
+} // namespace
+
+std::string row_summaries_to_json(const RowBatchResult& batch, bool compact)
+{
+    json::JsonWriter w(compact);
+    w.begin_object();
+    w.unsigned_integer("codec_revision", batch.codec_revision);
+    w.begin_array("items");
+    for (const auto& item : batch.items)
+    {
+        if (item.status == DecodeStatus::Unmatched)
+        {
+            w.null({});
+            continue;
+        }
+        w.begin_object();
+        write_row_summary_common(w, item);
+        w.begin_array("signals");
+        for (const auto& sig : item.signals)
+        {
+            w.begin_object();
+            w.string("name", sig.name);
+            w.string("state", to_string(sig.state));
+            w.real("physical", sig.physical);
+            w.string("unit", sig.unit);
+            write_opt_string(w, "label", sig.label);
+            if (sig.exact)
+            {
+                w.string("exact", *sig.exact);
+            }
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+    return w.take();
+}
+
+std::string row_summaries_stringified_to_json(const RowBatchResult& batch, bool compact)
+{
+    json::JsonWriter w(compact);
+    w.begin_object();
+    w.unsigned_integer("codec_revision", batch.codec_revision);
+    w.begin_array("items");
+    for (const auto& item : batch.items)
+    {
+        if (item.status == DecodeStatus::Unmatched)
+        {
+            w.null({});
+            continue;
+        }
+        w.begin_object();
+        write_row_summary_common(w, item);
+        std::string summary;
+        if (item.message_name && !item.message_name->empty())
+        {
+            summary = *item.message_name;
+        }
+        if (item.status != DecodeStatus::Decoded)
+        {
+            if (!summary.empty())
+            {
+                summary += " ";
+            }
+            summary += "[" + std::string(to_string(item.status)) + "]";
+        }
+        else if (!item.signals.empty())
+        {
+            if (!summary.empty())
+            {
+                summary += ": ";
+            }
+            for (std::size_t i = 0; i < item.signals.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    summary += " | ";
+                }
+                summary += format_row_signal_text(item.signals[i]);
+            }
+            if (item.total_signals > item.signals.size())
+            {
+                summary += " (+" + std::to_string(item.total_signals - item.signals.size()) + ")";
+            }
+        }
+        if (item.error_count > 0)
+        {
+            summary += " [!" + std::to_string(item.error_count) + "]";
+        }
+        w.string("summary_text", summary);
+        w.end_object();
     }
     w.end_array();
     w.end_object();

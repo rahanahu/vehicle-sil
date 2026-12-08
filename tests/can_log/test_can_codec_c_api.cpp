@@ -250,7 +250,7 @@ TEST_CASE(codec_c_api_register_conflict_list_unregister_clear)
 
     CodecStringGuard list_empty;
     CHECK_EQ(vsl_can_codec_registry_list_json(reg.ptr, nullptr, &list_empty.ptr), VSL_CAN_CODEC_OK);
-    CHECK(list_empty.sv() == "{\"items\":[]}");
+    CHECK(list_empty.sv() == "{\"codec_revision\":4,\"items\":[]}");
 }
 
 TEST_CASE(codec_c_api_decode_raw_and_j1939_tp)
@@ -382,4 +382,161 @@ TEST_CASE(codec_c_api_multithreaded_concurrent_access)
         t.join();
     }
     CHECK(!failed.load());
+}
+
+TEST_CASE(codec_c_api_revision_and_batch_summary)
+{
+    CHECK_EQ(VSL_CAN_LOG_C_ABI_VERSION, 8u);
+    CHECK_EQ(vsl_can_log_c_abi_version(), 8u);
+
+    CodecRegistryGuard reg;
+    CHECK_EQ(vsl_can_codec_registry_create(&reg.ptr), VSL_CAN_CODEC_OK);
+
+    uint64_t rev = 999;
+    CHECK_EQ(vsl_can_codec_registry_revision(nullptr, &rev), VSL_CAN_CODEC_ERR_INVALID_ARG);
+    CHECK_EQ(rev, uint64_t{0});
+    CHECK_EQ(vsl_can_codec_registry_revision(reg.ptr, nullptr), VSL_CAN_CODEC_ERR_INVALID_ARG);
+    CHECK_EQ(vsl_can_codec_registry_revision(reg.ptr, &rev), VSL_CAN_CODEC_OK);
+    CHECK_EQ(rev, uint64_t{0});
+
+    // Empty clear and missing unregister_ex do not advance revision.
+    CodecStringGuard empty_clear;
+    CHECK_EQ(vsl_can_codec_registry_clear(reg.ptr, nullptr, &empty_clear.ptr), VSL_CAN_CODEC_OK);
+    CHECK(empty_clear.sv() == "{\"codec_revision\":0,\"removed_ids\":[]}");
+
+    CodecStringGuard reg_sum;
+    CHECK_EQ(vsl_can_codec_registry_register_json(reg.ptr, "CAN1", "s-batch", "engine.yaml", kRawAndJ1939Json.data(),
+                                                  kRawAndJ1939Json.size(), &reg_sum.ptr),
+             VSL_CAN_CODEC_OK);
+    CHECK(reg_sum.sv().find("\"codec_revision\":1") != std::string_view::npos);
+    CHECK_EQ(vsl_can_codec_registry_revision(reg.ptr, &rev), VSL_CAN_CODEC_OK);
+    CHECK_EQ(rev, uint64_t{1});
+
+    uint64_t miss_rev = 0;
+    CHECK_EQ(vsl_can_codec_registry_unregister_ex(reg.ptr, "no-such-id", &miss_rev), VSL_CAN_CODEC_ERR_NOT_FOUND);
+    CHECK_EQ(miss_rev, uint64_t{1});
+
+    // Empty batch returns current codec_revision and empty items array.
+    CodecStringGuard empty_batch;
+    CHECK_EQ(vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, nullptr, 0u, 6u, 0u, &empty_batch.ptr),
+             VSL_CAN_CODEC_OK);
+    CHECK(empty_batch.sv() == "{\"codec_revision\":1,\"items\":[]}");
+
+    const std::array<uint8_t, 8> raw_bytes{0x10, 0x00, 0, 0, 0, 0, 0, 0};
+    const std::array<uint8_t, 12> tp_bytes{0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x00};
+    std::array<vsl_can_codec_batch_item, 3> items{};
+    items[0].network = "CAN1";
+    items[0].data = raw_bytes.data();
+    items[0].data_len = raw_bytes.size();
+    items[0].can_id_or_pgn = 256u;
+    items[0].kind = 0u;
+    items[0].extended = 0u;
+    items[0].rtr = 0u;
+
+    items[1].network = "CAN1";
+    items[1].data = tp_bytes.data();
+    items[1].data_len = tp_bytes.size();
+    items[1].can_id_or_pgn = 65226u;
+    items[1].kind = 1u;
+    items[1].has_pgn = 1u;
+    items[1].sa = 33u;
+    items[1].transfer_status = VSL_CAN_J1939_STATUS_ABORTED_BY_SENDER;
+
+    items[2].network = "CAN1";
+    items[2].data = raw_bytes.data();
+    items[2].data_len = raw_bytes.size();
+    items[2].can_id_or_pgn = 999u;
+    items[2].kind = 0u;
+
+    CodecStringGuard batch_json;
+    CHECK_EQ(vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, items.data(), items.size(), 6u, 0u,
+                                                              &batch_json.ptr),
+             VSL_CAN_CODEC_OK);
+    CHECK(batch_json.sv().find("\"codec_revision\":1") != std::string_view::npos);
+    CHECK(batch_json.sv().find("\"status\":\"decoded\"") != std::string_view::npos);
+    CHECK(batch_json.sv().find("\"status\":\"transfer_incomplete\"") != std::string_view::npos);
+    CHECK(batch_json.sv().find("\"total_signals\":0,\"error_count\":0,\"signals\":[]") != std::string_view::npos);
+    CHECK(batch_json.sv().find(",null]") != std::string_view::npos);
+
+    CodecStringGuard str_json;
+    CHECK_EQ(vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, items.data(), items.size(), 6u, 1u,
+                                                              &str_json.ptr),
+             VSL_CAN_CODEC_OK);
+    CHECK(str_json.sv().find("\"summary_text\":\"") != std::string_view::npos);
+
+    // Out-of-range max_signals and malformed batch items rejected at C ABI boundary (A-B2).
+    CodecStringGuard bad_out;
+    CHECK_EQ(vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, items.data(), items.size(), 0u, 0u, &bad_out.ptr),
+             VSL_CAN_CODEC_ERR_INVALID_ARG);
+    CHECK_EQ(vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, items.data(), items.size(), 65u, 0u, &bad_out.ptr),
+             VSL_CAN_CODEC_ERR_INVALID_ARG);
+    CHECK_EQ(vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, nullptr, 1u, 6u, 0u, &bad_out.ptr),
+             VSL_CAN_CODEC_ERR_INVALID_ARG);
+
+    vsl_can_codec_batch_item bad_kind{};
+    bad_kind.network = "CAN1";
+    bad_kind.kind = 2u;
+    CHECK_EQ(vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, &bad_kind, 1u, 6u, 0u, &bad_out.ptr),
+             VSL_CAN_CODEC_ERR_INVALID_ARG);
+
+    vsl_can_codec_batch_item bad_raw_len{};
+    bad_raw_len.network = "CAN1";
+    bad_raw_len.data = tp_bytes.data();
+    bad_raw_len.data_len = 65u;
+    bad_raw_len.can_id_or_pgn = 256u;
+    bad_raw_len.kind = 0u;
+    CHECK_EQ(vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, &bad_raw_len, 1u, 6u, 0u, &bad_out.ptr),
+             VSL_CAN_CODEC_ERR_INVALID_ARG);
+
+    // Concurrent batch decode + revision + dynamic register/unregister_ex under TSan.
+    std::atomic<bool> race_failed{false};
+    std::vector<std::thread> workers;
+    for (int r = 0; r < 3; ++r)
+    {
+        workers.emplace_back([&]() {
+            for (int i = 0; i < 100; ++i)
+            {
+                CodecStringGuard b;
+                if (vsl_can_codec_registry_decode_summary_batch_json(reg.ptr, items.data(), items.size(), 6u, 0u,
+                                                                     &b.ptr) != VSL_CAN_CODEC_OK)
+                {
+                    race_failed.store(true);
+                    return;
+                }
+                uint64_t observed = 0;
+                if (vsl_can_codec_registry_revision(reg.ptr, &observed) != VSL_CAN_CODEC_OK || observed < 1u)
+                {
+                    race_failed.store(true);
+                    return;
+                }
+            }
+        });
+    }
+    workers.emplace_back([&]() {
+        for (int i = 0; i < 30; ++i)
+        {
+            const std::string sid = "race_" + std::to_string(i);
+            if (vsl_can_codec_registry_register_json(reg.ptr, "CAN_RACE", sid.c_str(), "r.yaml",
+                                                     kWildcardConflictJson.data(), kWildcardConflictJson.size(),
+                                                     nullptr) != VSL_CAN_CODEC_OK)
+            {
+                race_failed.store(true);
+                return;
+            }
+            uint64_t urev = 0;
+            if (vsl_can_codec_registry_unregister_ex(reg.ptr, sid.c_str(), &urev) != VSL_CAN_CODEC_OK || urev < 2u)
+            {
+                race_failed.store(true);
+                return;
+            }
+        }
+    });
+    for (auto& w : workers)
+    {
+        w.join();
+    }
+    CHECK(!race_failed.load());
+
+    CHECK_EQ(vsl_can_codec_registry_unregister_ex(reg.ptr, "s-batch", &rev), VSL_CAN_CODEC_OK);
+    CHECK(rev >= uint64_t{2});
 }
