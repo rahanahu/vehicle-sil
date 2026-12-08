@@ -586,7 +586,7 @@ TEST_CASE(control_server_lists_simulation_participants_without_an_agent)
     // Before its lifecycle starts, SIL Kit has no state for it yet; once it runs, it is Running.
     CHECK(listed(""));
     plain.set_step_handler([](SimTime, SimDuration) {});
-    vehicle_sil::unit::start_together(controller, {&plain}, 30s);
+    vehicle_sil::unit::start_together(controller, {&plain}, vehicle_sil::test::scaled_timeout(30s));
     CHECK(eventually([&] { return listed("Running"); }));
     controller.stop("done");
     plain.stop("done");
@@ -626,7 +626,7 @@ TEST_CASE(control_server_time_control_of_matches_simulation_lifecycle)
 
     ParticipantRuntime plain(vehicle_sil::unit::coordinated_options("Plain", registry.uri, VirtualTimeOptions{10ms}));
     plain.set_step_handler([](SimTime, SimDuration) {});
-    vehicle_sil::unit::start_together(controller, {&plain}, 30s);
+    vehicle_sil::unit::start_together(controller, {&plain}, vehicle_sil::test::scaled_timeout(30s));
     CHECK(saw_start_window);
     CHECK(started_in_window);
     CHECK(in_window.available);
@@ -634,7 +634,7 @@ TEST_CASE(control_server_time_control_of_matches_simulation_lifecycle)
     CHECK(!in_window.ended);
 
     // Once Running and paused at 0 ms: running is true, paused is true, ended is false.
-    CHECK(time->wait_paused(10s).has_value());
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(10s)).has_value());
     CHECK(eventually([&] {
         const auto s = time->state();
         return s.available && s.running && s.paused && !s.ended && s.now == SimTime{};

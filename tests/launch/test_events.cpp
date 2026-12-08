@@ -539,7 +539,7 @@ TEST_CASE(no_maker_of_events_waits_for_a_reader_that_does_not_read_and_only_log_
         e.log("A", "7");
         e.time(TimeEvent{.sim_ms = 5});
     });
-    CHECK(took < 1000ms);
+    CHECK(took < vehicle_sil::test::scaled_timeout(1000ms));
     CHECK(!e.closed() && sink.text().empty());
     sink.unblock();
     CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
