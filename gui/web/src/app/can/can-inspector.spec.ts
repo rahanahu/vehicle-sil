@@ -551,4 +551,78 @@ describe('CanInspector', () => {
       expect(byId('inspector-signals-table')).toBeNull();
     }
   });
+
+  it('collapses raw Hex/ASCII disclosure by default when decoded signals are present and expands when absent', () => {
+    const disclosure = () => byId('inspector-payload-disclosure') as HTMLDetailsElement | null;
+
+    // Without decoded signals: disclosure is open by default so raw bytes are immediately visible
+    host.frame.set(sampleFrame('CAN1'));
+    host.codecCountForBus.set(1);
+    host.decodeResult.set(null);
+    fixture.detectChanges();
+    expect(disclosure()?.open).toBe(true);
+    expect(byId('inspector-meta')).not.toBeNull();
+
+    // With decoded signals: disclosure collapses by default so Decoded Signals stay above the fold
+    host.decodeResult.set({
+      kind: 'raw',
+      network: 'CAN1',
+      matched: true,
+      status: 'decoded',
+      transfer_status: null,
+      source_id: 'codec-1',
+      filename: 'powertrain.dbc',
+      definition: null,
+      payload_length: 8,
+      expected_length: 8,
+      reason: null,
+      signals: [sampleSignal()],
+    });
+    fixture.detectChanges();
+    expect(disclosure()?.open).toBe(false);
+    expect(byId('inspector-signals-table')).not.toBeNull();
+
+    // Reconstructed complete J1939 message also collapses payload disclosure when signals exist
+    const completeMsg: CanJ1939MessageItem = {
+      seq: 12,
+      first_seq: 12,
+      last_seq: 12,
+      at_ns: 12_000_000,
+      at_ms: 12,
+      started_at_ns: 12_000_000,
+      started_at_ms: 12,
+      ack_at_ns: null,
+      ack_at_ms: null,
+      network: 'CAN1',
+      transport: 'single',
+      status: 'complete',
+      abort_reason: 0,
+      priority: 3,
+      pgn: 0xf004,
+      pgn_hex: '0xF004',
+      pdu1: false,
+      sa: 0,
+      sa_hex: '0x00',
+      da: null,
+      da_hex: null,
+      da_kind: 'none',
+      length: 8,
+      expected_length: 8,
+      packets_expected: 0,
+      packets_received: 0,
+      frame_count: 1,
+      retransmit_count: 0,
+      conflicting_packets: 0,
+      data: '000000E02E000000',
+    };
+    host.frame.set(null);
+    host.j1939Message.set(completeMsg);
+    fixture.detectChanges();
+    expect(disclosure()?.open).toBe(false);
+
+    // Clearing decode result re-expands disclosure
+    host.decodeResult.set(null);
+    fixture.detectChanges();
+    expect(disclosure()?.open).toBe(true);
+  });
 });

@@ -26,6 +26,7 @@ import {
   CanCodecInfo,
   CanCodecInvalidDetail,
   CanCodecRegisterRequest,
+  CanCodecSyncWarning,
   CanCodecUnregisterRequest,
   CanExportCreateRequest,
   CanExportCreateResponse,
@@ -59,9 +60,11 @@ import { GUI_CLIENT, readableSignal } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
 import { CanCodecPanel } from './can-codec-panel';
+import { CanDecodeCell } from './can-decode-cell';
 import { CanDensityBar } from './can-density-bar';
 import { CanExportPanel } from './can-export-panel';
 import { CanFaultBanner } from './can-fault-banner';
+import { CanRowDecodeController } from './can-row-decode';
 import {
   CAN_TRACE_ROW_PX,
   formatAsciiPreview,
@@ -257,7 +260,7 @@ function replayErrorText(result: Extract<CanReplayLoadResult, { ok: false }>): s
     case 'not-timeline':
       return $localize`vehicle-sil のタイムラインファイル（.timeline.json）ではありません。`;
     case 'unsupported-format':
-      return $localize`未対応のタイムライン形式（バージョン ${result.detail ?? '?'}:version:）です。形式 2 のみ開けます。`;
+      return $localize`未対応のタイムライン形式（バージョン ${result.detail ?? '?'}:version:）です。形式 2 または 3 のみ開けます。`;
     case 'invalid-structure':
       return $localize`タイムラインファイルの構造が不正です（${result.detail ?? '?'}:field:）。`;
   }
@@ -284,6 +287,7 @@ export interface DropBreakdownItem {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     CanCodecPanel,
+    CanDecodeCell,
     CanDensityBar,
     CanExportPanel,
     CanFaultBanner,
@@ -309,7 +313,16 @@ export class CanPage {
   private readonly route = inject(ActivatedRoute, { optional: true });
   private readonly router = inject(Router, { optional: true });
   private readonly variablesState = readableSignal(this.guiClient.variables.state);
-  private readonly queryController = createCanQueryController(this.guiClient);
+  protected readonly rowDecode = new CanRowDecodeController(this.guiClient);
+  protected readonly latestDecodeLookup = (frame: CanFrame) =>
+    this.rowDecode.summaryForFrame(frame, this.mode());
+  private readonly traceRenderedRange = signal<{ start: number; end: number } | undefined>(
+    undefined,
+  );
+  private readonly queryController = createCanQueryController(this.guiClient, {
+    liveFeed: this.guiClient.can,
+    decodeCache: this.rowDecode.cache,
+  });
 
   private readonly traceViewport = viewChild<CdkVirtualScrollViewport>('traceViewport');
   private readonly fileInput = viewChild<ElementRef<HTMLInputElement>>('fileInput');
@@ -333,7 +346,6 @@ export class CanPage {
   private readonly liveSummaryTick = signal(0);
   private readonly liveSummaryRefresh = new ThrottledRefreshSlot(LIVE_LATEST_REFRESH_MS);
   private readonly liveLatestRefresh = new ThrottledRefreshSlot(LIVE_LATEST_REFRESH_MS);
-  private readonly liveJ1939Refresh = new ThrottledRefreshSlot(LIVE_LATEST_REFRESH_MS);
   private lastJ1939QueryKey: string | null = null;
   private lastServerFilterKey = '';
   private lastSearchCriteriaKey = '';
@@ -529,6 +541,7 @@ export class CanPage {
   protected readonly codecsAvailable = signal(true);
   protected readonly codecsUnavailableReason = signal<string | null>(null);
   protected readonly codecs = signal<readonly CanCodecInfo[]>([]);
+  protected readonly codecSyncWarnings = signal<readonly CanCodecSyncWarning[]>([]);
   protected readonly codecsLoading = signal(false);
   protected readonly codecsBusy = signal(false);
   protected readonly codecError = signal<string | null>(null);
@@ -1519,10 +1532,12 @@ export class CanPage {
   );
 
   constructor() {
+    this.rowDecode.attachQueryController(this.queryController);
     const stopQuerySub = this.queryController.subscribe((next) => this.queryState.set(next));
     this.destroyRef.onDestroy(() => {
       this.replayVersion.update((v) => v + 1);
       stopQuerySub();
+      this.rowDecode.dispose();
       this.codecListSlot.abort();
       this.codecActionSlot.abort();
       this.decodeSlot.abort();
@@ -1531,7 +1546,6 @@ export class CanPage {
       this.clearLiveThrottleTimer();
       this.liveSummaryRefresh.clearTimer();
       this.liveLatestRefresh.clearTimer();
-      this.liveJ1939Refresh.clearTimer();
       this.clearServerFilterTimer();
       this.clearJ1939FilterTimer();
       this.queryController.dispose();
@@ -1600,6 +1614,30 @@ export class CanPage {
         return;
       }
       this.runRowDecode(target.request);
+    });
+
+    // 一覧（Raw / 再構成・縮退 J1939 Trace / Latest）の可視未デコード行を decode-batch で補完する
+    effect(() => {
+      this.rowDecode.version();
+      this.codecRevision();
+      if (!this.rowDecode.hasCodecs()) return;
+      const view = this.viewKind();
+      const m = this.mode();
+      if (view === 'trace') {
+        if (this.useReconstructedJ1939()) {
+          this.rowDecode.ensureVisibleJ1939(
+            this.renderedJ1939Messages(),
+            this.traceRenderedRange(),
+          );
+        } else {
+          this.rowDecode.ensureVisibleFrames(this.renderedFrames(), m, this.traceRenderedRange());
+        }
+      } else if (view === 'latest') {
+        this.rowDecode.ensureVisibleLatest(
+          this.latestRows().map((row) => row.entry),
+          m,
+        );
+      }
     });
 
     // ライブ表示中のみ watch_can を購読し、リプレイ中は unwatch_can で停止する（DestroyRef を増やさない）
@@ -1862,11 +1900,7 @@ export class CanPage {
       const totalFrames =
         target.kind === 'server-replay'
           ? (this.serverRetention()?.retained_frames ?? 0)
-          : Math.max(
-              this.summary()?.total_frames ?? 0,
-              this.serverRetention()?.total_frames ?? 0,
-              this.throttledLive().frames.length,
-            );
+          : this.queryState().effectiveTotalFrames;
       if (totalFrames <= 0) {
         return;
       }
@@ -1891,28 +1925,15 @@ export class CanPage {
         this.lastJ1939QueryKey.startsWith(`[${JSON.stringify(runId)},`);
       this.lastJ1939QueryKey = queryKey;
       this.clearJ1939FilterTimer();
-      this.liveJ1939Refresh.clearTimer();
       this.queryController.cancelJ1939();
-      if (unsatisfiable) return;
+      if (unsatisfiable) {
+        this.queryController.setJ1939LiveFollow(null);
+        return;
+      }
 
       const executeQuery = () => {
         const curParams = untracked(() => this.j1939FilterParams());
         const curPred = untracked(() => this.clientJ1939Predicate());
-        if (target.kind === 'live') {
-          const curRun = this.monitor.runId();
-          const curVis = this.visibility();
-          const curTl = this.server.session()?.timelineUrl ? 'tl' : 'no-tl';
-          const curTotal = Math.max(
-            this.summary()?.total_frames ?? 0,
-            this.serverRetention()?.total_frames ?? 0,
-            this.throttledLive().frames.length,
-          );
-          if (curRun) {
-            this.liveJ1939Refresh.markExecuted(
-              `${curRun}:${curVis}:${curTl}:${curTotal}:${queryKey}`,
-            );
-          }
-        }
         const atMs = untracked(() => (target.kind === 'server-replay' ? this.focusAtMs() : null));
         if (atMs !== null) {
           this.requestFocusTimeScroll();
@@ -1925,6 +1946,22 @@ export class CanPage {
           this.clearScrollIntent();
           void this.queryController.queryJ1939Latest(curParams, { predicate: curPred });
         }
+        this.queryController.setJ1939LiveFollow(
+          target.kind === 'live'
+            ? {
+                enabled: untracked(
+                  () =>
+                    this.useReconstructedJ1939() &&
+                    !this.pausedFollow() &&
+                    !this.isJ1939Scrollback(),
+                ),
+                timelineReady: untracked(() => Boolean(this.server.session()?.timelineUrl)),
+                filter: curParams,
+                predicate: curPred,
+                queryKey,
+              }
+            : null,
+        );
       };
 
       if (!wasSameRun || retryStage !== 'ok') {
@@ -1939,82 +1976,32 @@ export class CanPage {
       }, SERVER_FILTER_DEBOUNCE_MS);
     });
 
-    // 再構成 J1939 トレース: ライブ実行中はフレーム総数の増加・終了・timelineUrl 登録に合わせて無点滅更新する
-    // `queryState().j1939Refreshing` でサイレント更新の再入（自爆キャンセル）を抑止する。
+    // 再構成 J1939 トレースの自動更新ポリシーを @vehicle-sil/gui-client の CanQueryController へ同期する
     effect(() => {
       const target = this.queryTarget();
-      if (target.kind !== 'live' || !this.useReconstructedJ1939()) {
-        this.liveJ1939Refresh.clearTimer();
-        if (target.kind !== 'live') {
-          this.liveJ1939Refresh.reset();
-        }
+      if (target.kind !== 'live') {
+        this.queryController.setJ1939LiveFollow(null);
         return;
       }
-      if (this.isJ1939FilterUnsatisfiable() || this.j1939SearchPending()) {
-        this.liveJ1939Refresh.clearTimer();
-        return;
-      }
-      const qs = this.queryState();
-      if (!qs.j1939Loaded || qs.j1939Loading || qs.j1939Refreshing) return;
-      if (this.pausedFollow() || this.isJ1939Scrollback()) {
-        this.liveJ1939Refresh.clearTimer();
-        return;
-      }
-      const vis = this.visibility();
+      const enabled =
+        this.useReconstructedJ1939() &&
+        !this.isJ1939FilterUnsatisfiable() &&
+        !this.j1939SearchPending() &&
+        !this.pausedFollow() &&
+        !this.isJ1939Scrollback();
       const timelineReady = Boolean(this.server.session()?.timelineUrl);
-      const totalFrames = Math.max(
-        this.summary()?.total_frames ?? 0,
-        this.serverRetention()?.total_frames ?? 0,
-        this.throttledLive().frames.length,
-      );
-      if (totalFrames <= 0) return;
-      const tlTag = timelineReady ? 'tl' : 'no-tl';
-      const targetKey = `${target.runId}:${vis}:${tlTag}:${totalFrames}:${this.lastJ1939QueryKey ?? ''}`;
-      if (targetKey === this.liveJ1939Refresh.lastKey) return;
-      if (qs.j1939Error !== null && targetKey === this.liveJ1939Refresh.lastAttemptKey) return;
-
-      const runRefresh = (key: string) => {
-        this.liveJ1939Refresh.markExecuted(key);
-        void this.queryController.queryJ1939Latest(
-          untracked(() => this.j1939FilterParams()),
-          {
-            predicate: untracked(() => this.clientJ1939Predicate()),
-            silent: true,
-          },
-        );
-      };
-
-      this.liveJ1939Refresh.schedule(
-        vis === 'ended' || timelineReady,
-        () => untracked(() => runRefresh(targetKey)),
-        () => {
-          const curTarget = this.queryTarget();
-          const curQs = this.queryState();
-          if (
-            curTarget.kind !== 'live' ||
-            !this.useReconstructedJ1939() ||
-            this.pausedFollow() ||
-            this.isJ1939Scrollback() ||
-            this.isJ1939FilterUnsatisfiable() ||
-            this.j1939SearchPending() ||
-            curQs.j1939Loading ||
-            curQs.j1939Refreshing
-          ) {
-            return;
-          }
-          const curVis = this.visibility();
-          const curTl = this.server.session()?.timelineUrl ? 'tl' : 'no-tl';
-          const curTotal = Math.max(
-            this.summary()?.total_frames ?? 0,
-            this.serverRetention()?.total_frames ?? 0,
-            this.throttledLive().frames.length,
-          );
-          if (curTotal <= 0) return;
-          const curKey = `${curTarget.runId}:${curVis}:${curTl}:${curTotal}:${this.lastJ1939QueryKey ?? ''}`;
-          if (curKey === this.liveJ1939Refresh.lastKey) return;
-          runRefresh(curKey);
-        },
-      );
+      const filter = this.j1939FilterParams();
+      const predicate = this.clientJ1939Predicate();
+      const queryKey = this.lastJ1939QueryKey ?? '';
+      untracked(() => {
+        this.queryController.setJ1939LiveFollow({
+          enabled,
+          timelineReady,
+          filter,
+          predicate,
+          queryKey,
+        });
+      });
     });
 
     // 再構成 J1939 インスペクター: 開いている行（例: in_progress → complete）がライブ更新されたら構成フレームも無点滅再取得する
@@ -2174,11 +2161,7 @@ export class CanPage {
         return;
       }
       const vis = this.visibility();
-      const totalFrames = Math.max(
-        this.summary()?.total_frames ?? 0,
-        this.serverRetention()?.total_frames ?? 0,
-        this.throttledLive().frames.length,
-      );
+      const totalFrames = this.queryState().effectiveTotalFrames;
       if (totalFrames <= 0) {
         this.liveLatestRefresh.clearTimer();
         return;
@@ -2217,11 +2200,7 @@ export class CanPage {
             return;
           }
           const curVis = this.visibility();
-          const curTotal = Math.max(
-            this.summary()?.total_frames ?? 0,
-            this.serverRetention()?.total_frames ?? 0,
-            this.throttledLive().frames.length,
-          );
+          const curTotal = this.queryState().effectiveTotalFrames;
           if (curTotal <= 0) return;
           const curKey = `${curTarget.runId}:${curVis}:${curTotal}`;
           if (this.queryState().latestLoaded && curKey === this.liveLatestRefresh.lastKey) return;
@@ -2610,34 +2589,27 @@ export class CanPage {
     }
   }
 
-  protected async registerCodec(request: CanCodecRegisterRequest): Promise<void> {
-    if (this.codecsBusy()) return;
-    const token = this.codecActionSlot.begin();
-    this.codecsBusy.set(true);
-    this.clearCodecErrors();
-    try {
-      await this.guiClient.registerCanCodec(request, { signal: token.signal });
-      if (!token.isCurrent()) return;
-      await this.refreshCodecs();
-    } catch (err: unknown) {
-      if (!token.isCurrent() || isAbortError(err)) return;
-      this.applyCodecActionError(err);
-    } finally {
-      token.release();
-      if (token.isCurrent()) {
-        this.codecsBusy.set(false);
-      }
-    }
+  protected registerCodec(request: CanCodecRegisterRequest): Promise<void> {
+    return this.runCodecMutation((signal) => this.guiClient.registerCanCodec(request, { signal }));
   }
 
-  protected async unregisterCodec(request: CanCodecUnregisterRequest): Promise<void> {
+  protected unregisterCodec(request: CanCodecUnregisterRequest): Promise<void> {
+    return this.runCodecMutation((signal) =>
+      this.guiClient.unregisterCanCodec(request, { signal }),
+    );
+  }
+
+  private async runCodecMutation(
+    action: (signal: AbortSignal) => Promise<{ readonly codec_revision?: number }>,
+  ): Promise<void> {
     if (this.codecsBusy()) return;
     const token = this.codecActionSlot.begin();
     this.codecsBusy.set(true);
     this.clearCodecErrors();
     try {
-      await this.guiClient.unregisterCanCodec(request, { signal: token.signal });
+      const resp = await action(token.signal);
       if (!token.isCurrent()) return;
+      this.rowDecode.syncRevision(resp.codec_revision);
       await this.refreshCodecs();
     } catch (err: unknown) {
       if (!token.isCurrent() || isAbortError(err)) return;
@@ -2660,6 +2632,8 @@ export class CanPage {
       this.codecsAvailable.set(resp.available);
       this.codecsUnavailableReason.set(resp.reason);
       this.codecs.set(resp.items);
+      this.codecSyncWarnings.set(resp.sync_warnings ?? []);
+      this.rowDecode.syncCodecsList(resp);
       this.codecRevision.update((v) => v + 1);
     } catch (err: unknown) {
       if (!token.isCurrent() || isAbortError(err)) return;
@@ -3179,9 +3153,17 @@ export class CanPage {
   }
 
   protected syncTraceHeaderOffset(): void {
-    const offset = this.traceViewport()?.getOffsetToRenderedContentStart() ?? 0;
+    const vp = this.traceViewport();
+    const offset = vp?.getOffsetToRenderedContentStart() ?? 0;
     if (offset !== untracked(() => this.traceHeaderOffsetPx())) {
       this.traceHeaderOffsetPx.set(offset);
+    }
+    if (vp) {
+      const range = vp.getRenderedRange();
+      const prev = untracked(() => this.traceRenderedRange());
+      if (!prev || prev.start !== range.start || prev.end !== range.end) {
+        this.traceRenderedRange.set({ start: range.start, end: range.end });
+      }
     }
   }
 
@@ -3641,12 +3623,7 @@ export class CanPage {
     if (this.isServerReplay()) {
       if ((this.serverRetention()?.retained_frames ?? 0) <= 0) return;
     } else {
-      const total = Math.max(
-        this.summary()?.total_frames ?? 0,
-        this.serverRetention()?.total_frames ?? 0,
-        this.throttledLive().frames.length,
-      );
-      if (total <= 0) return;
+      if (this.queryState().effectiveTotalFrames <= 0) return;
     }
     const qs = this.queryState();
     if (qs.latestLoaded || qs.latestLoading) return;
@@ -3654,13 +3631,8 @@ export class CanPage {
     if (!this.isReplay()) {
       const runId = this.monitor.runId();
       const vis = this.visibility();
-      const total = Math.max(
-        this.summary()?.total_frames ?? 0,
-        this.serverRetention()?.total_frames ?? 0,
-        this.throttledLive().frames.length,
-      );
       if (runId) {
-        this.liveLatestRefresh.markExecuted(`${runId}:${vis}:${total}`);
+        this.liveLatestRefresh.markExecuted(`${runId}:${vis}:${qs.effectiveTotalFrames}`);
       }
     }
     void this.queryController.loadLatest();
@@ -3679,7 +3651,6 @@ export class CanPage {
     this.clearJ1939FilterTimer();
     this.liveSummaryRefresh.reset();
     this.liveLatestRefresh.reset();
-    this.liveJ1939Refresh.reset();
     this.lastFetchedOverviewKey = null;
     this.liveSummaryInFlight = false;
     this.lastJ1939QueryKey = null;

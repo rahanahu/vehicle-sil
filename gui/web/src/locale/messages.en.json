@@ -110,6 +110,10 @@
       "source": " DBC の多重化シグナル（M / m0 / m1）は v0.10.0 では非対応です。 ",
       "target": "DBC multiplexed signals (M / m0 / m1) are not supported in v0.10.0."
     },
+    "canCodecSyncWarningsTitle": {
+      "source": " simulation.yaml のシグナル定義同期で警告があります（他の定義や実行は継続しています）。 ",
+      "target": "Warnings while syncing signal definitions from simulation.yaml (other definitions and runs continue)."
+    },
     "canCodecLoading": {
       "source": "シグナル定義を読み込んでいます…",
       "target": "Loading signal definitions…"
@@ -126,6 +130,22 @@
       "source": " このバスの定義を解除 ",
       "target": "Clear bus definitions"
     },
+    "canCodecOriginConfigTitle": {
+      "source": "simulation.yaml から自動同期",
+      "target": "Auto-synced from simulation.yaml"
+    },
+    "canCodecOriginConfig": {
+      "source": "設定",
+      "target": "Config"
+    },
+    "canCodecOriginUserTitle": {
+      "source": "このセッションで手動登録",
+      "target": "Manually registered in this session"
+    },
+    "canCodecOriginUser": {
+      "source": "手動",
+      "target": "Manual"
+    },
     "canCodecItemCounts": {
       "source": " 計 {$INTERPOLATION} 件（Raw {$INTERPOLATION_1} / J1939 {$INTERPOLATION_2}） ",
       "target": "{$INTERPOLATION} total (Raw {$INTERPOLATION_1} / J1939 {$INTERPOLATION_2})"
@@ -137,6 +157,14 @@
     "canCodecFileReadError": {
       "source": "シグナル定義ファイルを読み込めませんでした。",
       "target": "Could not read the signal definition file."
+    },
+    "canDecodeTpIncomplete": {
+      "source": "TP未完了",
+      "target": "TP incomplete"
+    },
+    "canDecodeShort": {
+      "source": "DLC不足",
+      "target": "Short DLC"
     },
     "7654879803174676168": {
       "source": "CAN フレーム密度オーバービュー",
@@ -530,46 +558,6 @@
       "source": "DLC",
       "target": "DLC"
     },
-    "6968833027404257399": {
-      "source": "データ (Hex)",
-      "target": "Data (Hex)"
-    },
-    "9069485500448783485": {
-      "source": "データ (ASCII)",
-      "target": "Data (ASCII)"
-    },
-    "6894173525181353381": {
-      "source": "最新値サマリー",
-      "target": "Latest value summary"
-    },
-    "7537078485897644324": {
-      "source": "前回データ (Hex)",
-      "target": "Previous Data (Hex)"
-    },
-    "1574608506135372493": {
-      "source": "変化バイト数",
-      "target": "Changed bytes"
-    },
-    "2484403595692361011": {
-      "source": "DLC 変化",
-      "target": "DLC changed"
-    },
-    "6341216751178960065": {
-      "source": "受信回数",
-      "target": "RX count"
-    },
-    "8466136002396510028": {
-      "source": "直近間隔 (ms)",
-      "target": "Last interval (ms)"
-    },
-    "2214833567533238854": {
-      "source": "SAE J1939 解釈（29-bit ID）",
-      "target": "SAE J1939 decode (29-bit ID)"
-    },
-    "624441622029543229": {
-      "source": " Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。 ",
-      "target": " In Raw CAN mode, 29-bit extended IDs are shown as a J1939 reference only. "
-    },
     "7735922258209322572": {
       "source": "PGN",
       "target": "PGN"
@@ -602,6 +590,38 @@
       "source": "—（PDU2 グループ拡張）",
       "target": "— (PDU2 group extension)"
     },
+    "canInspectorRawBytesSummary": {
+      "source": "生バイト (Hex / ASCII)",
+      "target": "Raw bytes (Hex / ASCII)"
+    },
+    "6968833027404257399": {
+      "source": "データ (Hex)",
+      "target": "Data (Hex)"
+    },
+    "9069485500448783485": {
+      "source": "データ (ASCII)",
+      "target": "Data (ASCII)"
+    },
+    "7537078485897644324": {
+      "source": "前回データ (Hex)",
+      "target": "Previous Data (Hex)"
+    },
+    "1574608506135372493": {
+      "source": "変化バイト数",
+      "target": "Changed bytes"
+    },
+    "2484403595692361011": {
+      "source": "DLC 変化",
+      "target": "DLC changed"
+    },
+    "6341216751178960065": {
+      "source": "受信回数",
+      "target": "RX count"
+    },
+    "8466136002396510028": {
+      "source": "直近間隔 (ms)",
+      "target": "Last interval (ms)"
+    },
     "canJ1939InspectorAria": {
       "source": "J1939 メッセージ詳細",
       "target": "J1939 message details"
@@ -630,10 +650,6 @@
       "source": "状態",
       "target": "Status"
     },
-    "canJ1939AbortReasonLabel": {
-      "source": "中断理由 (Abort)",
-      "target": "Abort reason"
-    },
     "canJ1939DaSpecificRtsCts": {
       "source": "（個別 / RTS/CTS）",
       "target": " (Specific / RTS/CTS)"
@@ -661,6 +677,14 @@
     "canJ1939AnomalyValues": {
       "source": " 再送: {$INTERPOLATION} / 競合: {$INTERPOLATION_1} ",
       "target": " Retransmits: {$INTERPOLATION} / Conflicts: {$INTERPOLATION_1} "
+    },
+    "canJ1939AbortReasonLabel": {
+      "source": "中断理由 (Abort)",
+      "target": "Abort reason"
+    },
+    "canInspectorJ1939PayloadSummary": {
+      "source": "再構成ペイロード (Hex / ASCII)",
+      "target": "Reconstructed payload (Hex / ASCII)"
     },
     "canJ1939PayloadLabel": {
       "source": "再構成ペイロード (Hex)",
@@ -758,6 +782,10 @@
       "source": "シグナルのデコード結果がありません。",
       "target": "No decoded signal result is available."
     },
+    "canInspectorJ1939RefHint": {
+      "source": "Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。",
+      "target": "In Raw CAN mode, 29-bit extended IDs are shown as a J1939 reference only."
+    },
     "canCodecSignalStateOutOfRange": {
       "source": "範囲外",
       "target": "Out of range"
@@ -777,6 +805,10 @@
     "9086587758008185665": {
       "source": "最新データ",
       "target": "Latest Data"
+    },
+    "5359819329181958219": {
+      "source": "デコード",
+      "target": "Decode"
     },
     "7177924031556344888": {
       "source": "回数",
@@ -1294,9 +1326,9 @@
       "source": "vehicle-sil のタイムラインファイル（.timeline.json）ではありません。",
       "target": "This file is not a vehicle-sil timeline (.timeline.json)."
     },
-    "6698323658110096561": {
-      "source": "未対応のタイムライン形式（バージョン {$version}）です。形式 2 のみ開けます。",
-      "target": "Unsupported timeline format (version {$version}). Only format 2 is supported."
+    "5862793802652253684": {
+      "source": "未対応のタイムライン形式（バージョン {$version}）です。形式 2 または 3 のみ開けます。",
+      "target": "Unsupported timeline format (version {$version}). Only format 2 or 3 is supported."
     },
     "3736179730542200223": {
       "source": "タイムラインファイルの構造が不正です（{$field}）。",

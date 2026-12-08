@@ -1,6 +1,12 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { CAN_FLAG_EXTENDED, aggregateCanLatest, createLazyCanFrame } from '@vehicle-sil/gui-client';
+import {
+  CAN_FLAG_EXTENDED,
+  CanFrame,
+  CanRowDecodeSummary,
+  aggregateCanLatest,
+  createLazyCanFrame,
+} from '@vehicle-sil/gui-client';
 import { CanLatestRow, CanLatestTable } from './can-latest-table';
 import { CanTraceMode } from './can-search';
 
@@ -13,6 +19,8 @@ import { CanTraceMode } from './can-search';
       [selectedKey]="selectedKey()"
       [selectedFrameSeq]="selectedFrameSeq()"
       [regionLabel]="'Latest table'"
+      [decodeLookup]="decodeLookup()"
+      [decodeVersion]="decodeVersion()"
       (selectRow)="selected.set($event)"
     />
   `,
@@ -22,6 +30,8 @@ class CanLatestTableHost {
   readonly mode = signal<CanTraceMode>('raw');
   readonly selectedKey = signal<string | null>(null);
   readonly selectedFrameSeq = signal<number | null>(null);
+  readonly decodeLookup = signal<((frame: CanFrame) => CanRowDecodeSummary | null) | null>(null);
+  readonly decodeVersion = signal(0);
   readonly selected = signal<CanLatestRow | null>(null);
 }
 
@@ -102,5 +112,38 @@ describe('CanLatestTable', () => {
     expect(table?.getAttribute('data-mode')).toBe('j1939');
     expect(rowEl.textContent).toContain('0xF004');
     expect(rowEl.textContent).toContain('0x00');
+  });
+
+  it('renders inline Decode summaries in Raw and J1939 Latest modes and refreshes when decodeVersion advances', async () => {
+    const rows = makeRows();
+    let currentSummary: CanRowDecodeSummary | null = null;
+    host.rows.set(rows);
+    host.decodeLookup.set(() => currentSummary);
+    fixture.detectChanges();
+    await Promise.resolve();
+    fixture.detectChanges();
+
+    const decodeCell = () => el().querySelector<HTMLElement>('[data-testid="latest-decode"]');
+    expect(decodeCell()?.textContent?.trim()).toBe('—');
+
+    currentSummary = {
+      status: 'decoded',
+      transfer_status: null,
+      source_id: 'c1',
+      message_name: 'EEC1',
+      total_signals: 2,
+      error_count: 0,
+      signals: [{ name: 'Speed', state: 'valid', physical: 1200, unit: 'rpm', label: null }],
+    };
+    host.decodeVersion.set(1);
+    fixture.detectChanges();
+    expect(decodeCell()?.textContent).toContain('EEC1');
+    expect(decodeCell()?.textContent).toContain('1200 rpm');
+    expect(decodeCell()?.textContent).toContain('+1');
+
+    host.mode.set('j1939');
+    fixture.detectChanges();
+    expect(decodeCell()?.textContent).toContain('EEC1');
+    expect(decodeCell()?.textContent).toContain('1200 rpm');
   });
 });
