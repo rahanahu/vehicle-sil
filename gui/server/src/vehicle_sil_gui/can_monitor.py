@@ -21,6 +21,7 @@ from .can_trace import CAN_LIMITS, CanLimits, CanTraceStore
 from .contracts import (
     CanMonitorStartRequest,
     CanMonitorState,
+    normalize_loopback_registry_uri,
     parse_strict_json,
     validate_launcher_event,
 )
@@ -47,12 +48,15 @@ def _has_control_char(value: str) -> bool:
     return any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)
 
 
-def _validate_start_request(req: CanMonitorStartRequest) -> None:
-    uri_err = external_registry_uri_error(req.registry_uri)
+def _validate_start_request(req: CanMonitorStartRequest) -> str:
+    normalized_uri = normalize_loopback_registry_uri(req.registry_uri)
+    uri_err = external_registry_uri_error(normalized_uri)
     if uri_err is not None:
-        if uri_err.startswith("--external-registry"):
-            uri_err = "registry_uri" + uri_err[len("--external-registry") :]
-        raise Refused(400, "invalid-field", uri_err)
+        raw_err = external_registry_uri_error(req.registry_uri)
+        msg = raw_err if raw_err is not None else uri_err
+        if msg.startswith("--external-registry"):
+            msg = "registry_uri" + msg[len("--external-registry") :]
+        raise Refused(400, "invalid-field", msg)
     if not (1 <= len(req.networks) <= 32):
         raise Refused(400, "invalid-field", "networks must contain between 1 and 32 network names")
     seen: set[str] = set()
@@ -77,6 +81,7 @@ def _validate_start_request(req: CanMonitorStartRequest) -> None:
             )
         if req.participant_name.lstrip().startswith("-"):
             raise Refused(400, "invalid-field", "participant_name must not start with '-'")
+    return normalized_uri
 
 
 class CanMonitorSession:
@@ -190,7 +195,7 @@ class CanMonitorManager:
 
     async def start(self, req: CanMonitorStartRequest) -> dict[str, Any]:
         self._not_closing()
-        _validate_start_request(req)
+        normalized_uri = _validate_start_request(req)
         if self.is_active():
             raise Refused(
                 409,
@@ -234,7 +239,7 @@ class CanMonitorManager:
                 )
             argv = monitor_command(
                 self._launcher,
-                req.registry_uri,
+                normalized_uri,
                 req.networks,
                 participant_name=req.participant_name,
             )
@@ -275,7 +280,7 @@ class CanMonitorManager:
                 self._monitor_seq += 1
                 mon = CanMonitorSession(
                     monitor_id=f"can-monitor-{self._monitor_seq}",
-                    registry_uri=req.registry_uri,
+                    registry_uri=normalized_uri,
                     networks=list(req.networks),
                     participant_name=req.participant_name,
                     started_order=self._next_source_order(),

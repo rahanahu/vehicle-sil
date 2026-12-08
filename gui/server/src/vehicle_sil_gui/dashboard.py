@@ -59,6 +59,7 @@ MAX_ERRORS = 50
 MODULE_SUFFIXES = (".js", ".mjs")
 MAX_MODULE_BYTES = 1024 * 1024
 PANELS_DIR = "panels"
+SPANS = ("normal", "wide", "full")
 # A custom element name (ASCII only): a lowercase letter first, and a hyphen.
 ELEMENT_NAME = re.compile(r"^[a-z][a-z0-9._]*-[a-z0-9._-]*$")
 # The shape of a widget kind's name (which kinds there are, the screen knows: it says so in place).
@@ -310,6 +311,16 @@ class _Checker:
         value = self.plain(node, at)
         return value if isinstance(value, dict) else {}
 
+    def span(self, node: YamlNode, at: str) -> str | None:
+        if node.kind == "string" and node.value in SPANS:
+            return node.value
+        self.error(
+            node,
+            at,
+            f"span must be one of {', '.join(SPANS)}, found {node.kind} {node.raw!r}",
+        )
+        return None
+
     # -- the file
 
     def top(self, node: YamlNode) -> dict | None:
@@ -391,7 +402,7 @@ class _Checker:
         return panels
 
     def section(self, node: YamlNode, at: str, has_panels: bool) -> dict | None:
-        keys = self.mapping(node, at, {"title": True, "collapsed": False, "items": True}, "a section")
+        keys = self.mapping(node, at, {"title": True, "collapsed": False, "span": False, "items": True}, "a section")
         if keys is None:
             return None
         title = self.text(keys["title"], f"{at}.title", "title") if "title" in keys else None
@@ -407,6 +418,7 @@ class _Checker:
                     f"[yaml-type] expected boolean, found {cnode.kind} {cnode.raw!r}: collapsed must be "
                     "true or false (or omit collapsed to default to false)",
                 )
+        span = self.span(keys["span"], f"{at}.span") if "span" in keys else None
         items = []
         if "items" in keys:
             for i, item_node in enumerate(self.sequence(keys["items"], f"{at}.items", "items", MAX_ITEMS)):
@@ -418,7 +430,10 @@ class _Checker:
                 item = self.item(item_node, f"{at}.items[{i}]", has_panels)
                 if item is not None:
                     items.append(item)
-        return {"title": title, "collapsed": collapsed, "items": items}
+        out: dict[str, object] = {"title": title, "collapsed": collapsed, "items": items}
+        if span is not None:
+            out["span"] = span
+        return out
 
     def item(self, node: YamlNode, at: str, has_panels: bool) -> dict | None:
         kinds = ("variable", "panel", "auto")
@@ -433,8 +448,12 @@ class _Checker:
             return None
         kind = given[0]
         if kind == "variable":
-            keys = self.mapping(node, at, {"variable": True, "widget": False, "label": False, "options": False},
-                                "a variable item")
+            keys = self.mapping(
+                node,
+                at,
+                {"variable": True, "widget": False, "label": False, "span": False, "options": False},
+                "a variable item",
+            )
             if keys is None:
                 return None
             ref = self.variable(keys["variable"], f"{at}.variable")
@@ -444,11 +463,21 @@ class _Checker:
                                                            "slider, switch, lamp, select, graph)")
                 widget = None
             label = self.text(keys["label"], f"{at}.label", "label") if "label" in keys else None
+            span = self.span(keys["span"], f"{at}.span") if "span" in keys else None
             options = self.options(keys["options"], f"{at}.options") if "options" in keys else {}
-            return None if ref is None else {"variable": ref, "widget": widget, "label": label, "options": options}
+            if ref is None:
+                return None
+            out_var: dict[str, object] = {"variable": ref, "widget": widget, "label": label, "options": options}
+            if span is not None:
+                out_var["span"] = span
+            return out_var
         if kind == "panel":
-            keys = self.mapping(node, at, {"panel": True, "label": False, "options": False, "variables": False},
-                                "a panel item")
+            keys = self.mapping(
+                node,
+                at,
+                {"panel": True, "label": False, "span": False, "options": False, "variables": False},
+                "a panel item",
+            )
             if keys is None:
                 return None
             name = self.text(keys["panel"], f"{at}.panel", "panel")
@@ -460,6 +489,7 @@ class _Checker:
                 self.error(keys["panel"], f"{at}.panel", f"panel {name!r}: list the module that defines it under "
                                                          f"panels: at the top ({PANELS_DIR}/{name}.js)")
             label = self.text(keys["label"], f"{at}.label", "label") if "label" in keys else None
+            span = self.span(keys["span"], f"{at}.span") if "span" in keys else None
             options = self.options(keys["options"], f"{at}.options") if "options" in keys else {}
             variables = []
             if "variables" in keys:
@@ -468,8 +498,17 @@ class _Checker:
                     ref = self.variable(v, f"{at}.variables[{i}]")
                     if ref is not None:
                         variables.append(ref)
-            return None if name is None else {"panel": name, "label": label, "options": options,
-                                              "variables": variables}
+            if name is None:
+                return None
+            out_panel: dict[str, object] = {
+                "panel": name,
+                "label": label,
+                "options": options,
+                "variables": variables,
+            }
+            if span is not None:
+                out_panel["span"] = span
+            return out_panel
         keys = self.mapping(node, at, {"auto": True}, "an auto item")
         if keys is None:
             return None

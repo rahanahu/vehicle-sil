@@ -23,6 +23,7 @@ import {
   readRunResponse,
   readSavedConfig,
   readScenarioList,
+  readScenarioSaveResponse,
   readServerMessage,
   readSessionResponse,
   readTimeResponse,
@@ -60,6 +61,7 @@ const HTTP_READERS: Record<string, (value: unknown) => unknown> = {
   'POST api/write': readWriteResponse,
   'GET api/dashboard': readDashboardResponse,
   'GET api/scenarios': readScenarioList,
+  'POST api/scenario': readScenarioSaveResponse,
   'GET api/recording': readRecording,
 };
 
@@ -322,7 +324,7 @@ function validateAgainstSchema(
 }
 
 describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client builders and readers', () => {
-  it('covers all 33 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
+  it('covers all 34 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
     const { openapi } = await protocolSchemas(protocolDir());
     expect(openapi['openapi']).toBe('3.1.0');
     const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
@@ -343,6 +345,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ['get', '/api/session'],
       ['get', '/api/dashboard'],
       ['get', '/api/scenarios'],
+      ['post', '/api/scenario'],
       ['get', '/api/recording'],
       ['get', '/api/timeline/{run_id}'],
       ['get', '/api/runs/{run_id}/can/summary'],
@@ -382,6 +385,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         'api/check': allHttpExamples.get('check-passed'),
         'api/describe': allHttpExamples.get('describe'),
         'api/config': { file: 'simulation.yaml', stamp: 'a'.repeat(64) },
+        'api/scenario': { file: 'scenarios/saved.yaml', stamp: 'b'.repeat(64) },
         'api/connections': allHttpExamples.get('connections'),
         'api/run': { instance: 'inst-1', run_id: 'inst-1-1' },
         'api/stop-session': { instance: 'inst-1', run_id: 'inst-1-1' },
@@ -477,6 +481,11 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         text: 'vehicle_sil_simulation: 2\n',
         stamp: 'a'.repeat(64),
       });
+      await client.saveScenario({
+        file: 'scenarios/saved.yaml',
+        text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+        overwrite: true,
+      });
       await client.connections({ file: 'connect.yaml', network: 'ETH' });
       await client.run.stop();
       expect(client.time.step(100)).toEqual({ sent: true });
@@ -559,6 +568,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           'api/check',
           'api/describe',
           'api/config',
+          'api/scenario',
           'api/connections',
           'api/stop-session',
           'api/time',
@@ -1320,6 +1330,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       filename: 'codecs/engine.yaml',
       format: 'yaml',
       source_kind: 'file',
+      origin: 'user',
       file: 'codecs/engine.yaml',
       message_count: 2,
       raw_count: 1,
@@ -1339,8 +1350,10 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           instance: 'inst-1',
           available: true,
           reason: null,
+          codec_revision: 1,
           networks: { CAN1: [codecInfo] },
           items: [codecInfo],
+          sync_warnings: [],
         },
         read: readCanCodecsListResponse,
       },
@@ -1354,6 +1367,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         },
         response: {
           instance: 'inst-1',
+          codec_revision: 1,
           codec: codecInfo,
           warnings: [],
         },
@@ -1365,6 +1379,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         request: { id: 'codec-1' },
         response: {
           instance: 'inst-1',
+          codec_revision: 2,
           removed_ids: ['codec-1'],
         },
         read: readCanCodecUnregisterResponse,
@@ -1381,6 +1396,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           data: 'FFFFFFFFFFFFFFFF',
         },
         response: {
+          codec_revision: 1,
           kind: 'raw',
           network: 'CAN1',
           matched: true,
@@ -1433,6 +1449,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         method: 'post',
         route: '/api/can-codecs/decode-batch',
         request: {
+          max_signals: 6,
           items: [
             {
               kind: 'raw',
@@ -1441,36 +1458,37 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
               extended: false,
               data: 'FFFFFFFFFFFFFFFF',
             },
+            {
+              kind: 'raw',
+              network: 'CAN_OTHER',
+              can_id: 0x200,
+              extended: false,
+              data: '00',
+            },
           ],
         },
         response: {
+          codec_revision: 1,
           items: [
             {
-              kind: 'raw',
-              network: 'CAN1',
-              matched: true,
               status: 'decoded',
               transfer_status: null,
               source_id: 'codec-1',
-              filename: 'codecs/engine.yaml',
-              definition: {
-                name: 'Wide64',
-                comment: '',
-                match_kind: 'raw',
-                pgn: null,
-                pgn_hex: null,
-                can_id: 0x100,
-                can_id_hex: '0x100',
-                extended: false,
-                sa: null,
-                da: null,
-                length: 8,
-              },
-              payload_length: 8,
-              expected_length: 8,
-              reason: null,
-              signals: [],
+              message_name: 'Wide64',
+              total_signals: 1,
+              error_count: 0,
+              signals: [
+                {
+                  name: 'counter64',
+                  state: 'valid',
+                  physical: 1.8446744073709552e19,
+                  unit: '',
+                  label: null,
+                  exact: '18446744073709551615',
+                },
+              ],
             },
+            null,
           ],
         },
         read: readCanCodecDecodeBatchResponse,

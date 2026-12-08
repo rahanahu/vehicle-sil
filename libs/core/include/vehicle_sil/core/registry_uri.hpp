@@ -233,7 +233,7 @@ inline bool is_ipv6_loopback(const std::array<std::uint16_t, 8>& groups) noexcep
     const std::string_view rest = uri.substr(kScheme.size());
     const bool plain = std::none_of(rest.begin(), rest.end(), [](char c) {
         const auto u = static_cast<unsigned char>(c);
-        return u <= 0x20 || u == 0x7F || c == '/' || c == '?' || c == '#';
+        return u <= 0x20 || u == 0x7F || c == '/' || c == '?' || c == '#' || c == '@';
     });
     if (!plain)
     {
@@ -291,6 +291,97 @@ inline bool is_ipv6_loopback(const std::array<std::uint16_t, 8>& groups) noexcep
 [[nodiscard]] inline bool is_valid_external_registry_uri(std::string_view uri)
 {
     return external_registry_uri_error(uri).empty();
+}
+
+namespace registry_uri_detail {
+
+/// Strict 4-octet decimal IPv4 loopback check (`127.a.b.c`, no octal/hex/leading zeros) for shorthand URIs.
+inline bool is_canonical_ipv4_loopback(std::string_view host) noexcept
+{
+    std::uint32_t octets[4] = {};
+    for (std::size_t i = 0; i < 4; ++i)
+    {
+        const auto dot = host.find('.');
+        if ((i < 3 && dot == std::string_view::npos) || (i == 3 && dot != std::string_view::npos))
+        {
+            return false;
+        }
+        const std::string_view part = host.substr(0, dot);
+        if (part.empty() || part.size() > 3 || (part.size() > 1 && part.front() == '0') ||
+            !std::all_of(part.begin(), part.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        {
+            return false;
+        }
+        std::uint32_t val = 0;
+        const auto [end, ec] = std::from_chars(part.data(), part.data() + part.size(), val, 10);
+        if (ec != std::errc{} || end != part.data() + part.size() || val > 255u)
+        {
+            return false;
+        }
+        octets[i] = val;
+        if (i < 3)
+        {
+            host.remove_prefix(dot + 1);
+        }
+    }
+    return octets[0] == 127u;
+}
+
+} // namespace registry_uri_detail
+
+/// Normalizes loopback shorthand registry URIs (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`,
+/// and `:<port>` -> `silkit://127.0.0.1:<port>`) into canonical `silkit://<loopback-host>:<port>` form.
+/// Non-loopback hosts, explicit schemes other than `silkit://`, paths/queries/fragments/userinfo, bad ports,
+/// and control/whitespace characters are returned unchanged so `external_registry_uri_error()` rejects them.
+[[nodiscard]] inline std::string normalize_loopback_registry_uri(std::string_view uri)
+{
+    if (uri.empty() || uri.find("://") != std::string_view::npos)
+    {
+        return std::string(uri);
+    }
+    const bool clean = std::none_of(uri.begin(), uri.end(), [](char c) {
+        const auto u = static_cast<unsigned char>(c);
+        return u <= 0x20 || u == 0x7F || c == '/' || c == '?' || c == '#' || c == '@';
+    });
+    if (!clean)
+    {
+        return std::string(uri);
+    }
+    std::string candidate;
+    if (uri.front() == ':')
+    {
+        if (uri.find(':', 1) != std::string_view::npos)
+        {
+            return std::string(uri);
+        }
+        candidate = "silkit://127.0.0.1";
+        candidate.append(uri);
+    }
+    else
+    {
+        if (uri.front() != '[')
+        {
+            const auto colon = uri.find(':');
+            if (colon == std::string_view::npos || colon == 0 || uri.find(':', colon + 1) != std::string_view::npos)
+            {
+                return std::string(uri);
+            }
+            std::string_view host = uri.substr(0, colon);
+            std::string_view trimmed = (!host.empty() && host.back() == '.') ? host.substr(0, host.size() - 1) : host;
+            if (!registry_uri_detail::equals_ignoring_case(trimmed, "localhost") &&
+                !registry_uri_detail::is_canonical_ipv4_loopback(host))
+            {
+                return std::string(uri);
+            }
+        }
+        candidate = "silkit://";
+        candidate.append(uri);
+    }
+    if (!external_registry_uri_error(candidate).empty())
+    {
+        return std::string(uri);
+    }
+    return candidate;
 }
 
 } // namespace vehicle_sil

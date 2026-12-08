@@ -782,3 +782,306 @@ def test_stub_launcher_stringifies_param_values_for_check_contract(tmp_path: Pat
     assert by_name["step_val"] == ["0", "10", "20"]
     assert by_name["gain"] == ["0.0", "1.0", "2.5"]
     assert by_name["enabled"] == ["true", "false"]
+
+
+def test_save_scenario_confinement_overwrite_no_save_and_real_cpp_validation(tmp_path: Path) -> None:
+    import hashlib
+    from fake_runtime import in_process_gui
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.server import GuiServer, Options
+    from aiohttp.test_utils import TestServer
+    from conftest import free_port
+
+    symlinks = os.name != "nt"
+    real_launch = REPOSITORY / "build" / "linux-gcc-release" / "tools" / "launch" / "vehicle_sil_launch"
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "simulation.yaml").write_text(
+        "vehicle_sil_simulation: 3\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+
+    valid_yaml = (
+        "vehicle_sil_scenario: 2\n"
+        "name: saved throttle test\n"
+        "params:\n"
+        "  target: 40.0\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    set:\n"
+        '      Engine.throttle: "${target}"\n'
+        "  - after_ms: 20\n"
+        "    expect:\n"
+        "      Engine.rpm: { ge: 1000 }\n"
+    )
+
+    # 1. --no-save -> 403 save-disabled without touching disk
+    with gui_server(tmp_path, root=root, args=("--no-save",)) as ro_gui:
+        async def check_no_save(c: Client) -> None:
+            st, err = await c.post("api/scenario", {"file": "scenarios/new.yaml", "text": valid_yaml})
+            assert st == 403 and err["error"]["code"] == "save-disabled", (st, err)
+            assert not (root / "scenarios").exists()
+
+        run_async(check_no_save, ro_gui)
+
+    # 2. Strict path confinement, overwrite protection, symlink escapes, and YAML validation
+    async def run_in_process() -> None:
+        async with in_process_gui(root) as env:
+            for bad_path, expected_codes in (
+                ("simulation.yaml", {"outside-root", "invalid-path"}),
+                ("other/test.yaml", {"outside-root", "invalid-path"}),
+                ("scenarios", {"outside-root", "invalid-path"}),
+                ("scenarios/", {"outside-root", "invalid-path"}),
+                ("scenarios/readme.txt", {"invalid-path"}),
+                ("scenarios/.hidden.yaml", {"invalid-path"}),
+                ("scenarios/.sub/test.yaml", {"invalid-path"}),
+                ("../scenarios/escape.yaml", {"outside-root", "invalid-path"}),
+                ("scenarios/../../escape.yaml", {"outside-root", "invalid-path"}),
+                ("/tmp/scenarios/abs.yaml", {"outside-root", "invalid-path"}),
+            ):
+                st, err = await env.client.post("api/scenario", {"file": bad_path, "text": valid_yaml})
+                assert st == 400 and err["error"]["code"] in expected_codes, (bad_path, st, err)
+
+            # Invalid YAML / non-scenario -> 422 invalid-scenario, zero partial files or directories created!
+            for bad_text in (
+                "not: [valid: yaml\n",
+                "vehicle_sil_simulation: 3\nparticipants: []\n",
+                "vehicle_sil_scenario: 1\nsteps: []\n",
+                "vehicle_sil_scenario: 2\nsteps: not-a-list\n",
+                "vehicle_sil_scenario: 2\nunknown_top_key: 1\nsteps: []\n",
+            ):
+                st, err = await env.client.post(
+                    "api/scenario",
+                    {"file": "scenarios/never_created/bad.yaml", "text": bad_text},
+                )
+                assert st == 422 and err["error"]["code"] == "invalid-scenario", (bad_text, st, err)
+                assert not (root / "scenarios" / "never_created").exists()
+
+            # Valid save creates parent directory and returns exact SHA-256 stamp.
+            st_ok, saved = await env.client.post(
+                "api/scenario",
+                {"file": "scenarios/sub/new_test.yaml", "text": valid_yaml},
+            )
+            assert st_ok == 200, saved
+            expected_stamp = hashlib.sha256(valid_yaml.encode("utf-8")).hexdigest()
+            assert saved == {"file": "scenarios/sub/new_test.yaml", "stamp": expected_stamp}
+            assert (root / "scenarios" / "sub" / "new_test.yaml").read_text(encoding="utf-8") == valid_yaml
+
+            # Duplicate save without overwrite -> 409 already-exists, file untouched.
+            updated_yaml = valid_yaml.replace("40.0", "65.0")
+            for payload in (
+                {"file": "scenarios/sub/new_test.yaml", "text": updated_yaml},
+                {"file": "scenarios/sub/new_test.yaml", "text": updated_yaml, "overwrite": False},
+            ):
+                st_dup, err_dup = await env.client.post("api/scenario", payload)
+                assert st_dup == 409 and err_dup["error"]["code"] == "already-exists", (st_dup, err_dup)
+                assert (root / "scenarios" / "sub" / "new_test.yaml").read_text(encoding="utf-8") == valid_yaml
+
+            # Overwrite=True atomically replaces content and returns updated stamp.
+            st_ow, saved_ow = await env.client.post(
+                "api/scenario",
+                {"file": "scenarios/sub/new_test.yaml", "text": updated_yaml, "overwrite": True},
+            )
+            assert st_ow == 200, saved_ow
+            assert saved_ow["stamp"] == hashlib.sha256(updated_yaml.encode("utf-8")).hexdigest()
+            assert (root / "scenarios" / "sub" / "new_test.yaml").read_text(encoding="utf-8") == updated_yaml
+
+            if symlinks:
+                outside = tmp_path / "outside_victim.yaml"
+                outside.write_text("DO_NOT_OVERWRITE\n", encoding="utf-8")
+                (root / "scenarios" / "link_leaf.yaml").symlink_to(outside)
+                st_sym, err_sym = await env.client.post(
+                    "api/scenario",
+                    {"file": "scenarios/link_leaf.yaml", "text": valid_yaml, "overwrite": True},
+                )
+                assert st_sym == 400 and err_sym["error"]["code"] == "outside-root", (st_sym, err_sym)
+                assert outside.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE\n"
+
+                outside_dir = tmp_path / "outside_dir"
+                outside_dir.mkdir()
+                (root / "scenarios" / "linked_dir").symlink_to(outside_dir, target_is_directory=True)
+                st_sdir, err_sdir = await env.client.post(
+                    "api/scenario",
+                    {"file": "scenarios/linked_dir/escape.yaml", "text": valid_yaml},
+                )
+                assert st_sdir == 400 and err_sdir["error"]["code"] == "outside-root", (st_sdir, err_sdir)
+                assert not (outside_dir / "escape.yaml").exists()
+
+        # 3. Real C++ vehicle_sil_launch standalone scenario check catches timing/param/template errors!
+        if real_launch.is_file():
+            port = free_port()
+            srv = GuiServer(Options(root=root, launcher=Launcher(real_launch), port=port, token="tok"))
+            ts = TestServer(srv.app(), host="127.0.0.1", port=port)
+            async with ts:
+                import aiohttp
+
+                headers = {
+                    "Authorization": "Bearer tok",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Host": f"127.0.0.1:{port}",
+                }
+                async with aiohttp.ClientSession() as http:
+                    # Decreasing at_ms -> C++ scenario-time error -> 422 invalid-scenario, zero partial file!
+                    bad_time_yaml = (
+                        "vehicle_sil_scenario: 2\n"
+                        "steps:\n"
+                        "  - at_ms: 50\n"
+                        "    set: { Engine.throttle: 10 }\n"
+                        "  - at_ms: 10\n"
+                        "    set: { Engine.throttle: 20 }\n"
+                    )
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/cpp_bad_time.yaml", "text": bad_time_yaml},
+                        headers=headers,
+                    ) as r_bad:
+                        body_bad = await r_bad.json()
+                        assert r_bad.status == 422 and body_bad["error"]["code"] == "invalid-scenario", body_bad
+                        assert body_bad["error"]["detail"]["findings"], body_bad
+                        assert not (root / "scenarios" / "cpp_bad_time.yaml").exists()
+
+                    # Undeclared "${missing_param}" -> C++ scenario-param error -> 422 invalid-scenario!
+                    bad_param_yaml = (
+                        "vehicle_sil_scenario: 2\n"
+                        "steps:\n"
+                        "  - at_ms: 0\n"
+                        '    set: { Engine.throttle: "${missing_param}" }\n'
+                    )
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/cpp_bad_param.yaml", "text": bad_param_yaml},
+                        headers=headers,
+                    ) as r_par:
+                        body_par = await r_par.json()
+                        assert r_par.status == 422 and body_par["error"]["code"] == "invalid-scenario", body_par
+                        assert not (root / "scenarios" / "cpp_bad_param.yaml").exists()
+
+                    # Valid multi-step parameterized scenario referencing participant variables passes C++ check!
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/cpp_valid.yaml", "text": valid_yaml},
+                        headers=headers,
+                    ) as r_ok:
+                        body_ok = await r_ok.json()
+                        assert r_ok.status == 200, body_ok
+                        assert (root / "scenarios" / "cpp_valid.yaml").is_file()
+
+                    # A1 regression: multi-case scenarios whose cases target disjoint `only:` variants succeed (200),
+                    # while contradictory top-level `only:` vs case `only:` is still rejected (422)!
+                    disjoint_cases_yaml = (
+                        "vehicle_sil_scenario: 2\n"
+                        "name: Multi-case with disjoint variant only\n"
+                        "params:\n"
+                        "  p: 1\n"
+                        "cases:\n"
+                        "  case_any:\n"
+                        "    params: { p: 5 }\n"
+                        "  case_a:\n"
+                        "    only: [var_a]\n"
+                        "    params: { p: 10 }\n"
+                        "  case_b:\n"
+                        "    only: [var_b]\n"
+                        "    params: { p: 20 }\n"
+                        "steps:\n"
+                        "  - at_ms: 0\n"
+                        '    set: { Engine.throttle: "${p}" }\n'
+                    )
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/disjoint_cases.yaml", "text": disjoint_cases_yaml},
+                        headers=headers,
+                    ) as r_disjoint:
+                        body_disjoint = await r_disjoint.json()
+                        assert r_disjoint.status == 200, body_disjoint
+                        assert (root / "scenarios" / "disjoint_cases.yaml").is_file()
+
+                    contradictory_only_yaml = (
+                        "vehicle_sil_scenario: 2\n"
+                        "only: [var_a]\n"
+                        "cases:\n"
+                        "  case_b:\n"
+                        "    only: [var_b]\n"
+                        "steps:\n"
+                        "  - at_ms: 0\n"
+                        "    set: { Engine.throttle: 1 }\n"
+                    )
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/contradictory_only.yaml", "text": contradictory_only_yaml},
+                        headers=headers,
+                    ) as r_contra:
+                        body_contra = await r_contra.json()
+                        assert r_contra.status == 422 and body_contra["error"]["code"] == "invalid-scenario", body_contra
+                        assert not (root / "scenarios" / "contradictory_only.yaml").exists()
+
+                    # A2 regression: valid `faults:` scenarios (including LIN/Ethernet faults or builds without
+                    # vehicle_sil_can_bus_simulator next to vehicle_sil_launch) succeed (200)!
+                    lin_fault_yaml = (
+                        "vehicle_sil_scenario: 2\n"
+                        "faults:\n"
+                        "  - network: LIN1\n"
+                        "    participant: EcuA\n"
+                        "    direction: tx\n"
+                        "    from_ms: 10\n"
+                        "    until_ms: 50\n"
+                        "steps:\n"
+                        "  - at_ms: 0\n"
+                        "    set: { EcuA.x: 1 }\n"
+                    )
+                    async with http.post(
+                        ts.make_url("/api/scenario"),
+                        json={"file": "scenarios/lin_fault.yaml", "text": lin_fault_yaml},
+                        headers=headers,
+                    ) as r_fault:
+                        body_fault = await r_fault.json()
+                        assert r_fault.status == 200, body_fault
+                        assert (root / "scenarios" / "lin_fault.yaml").is_file()
+                await srv.shutdown()
+
+    # Unit check (runs even without real C++ launcher binary): per-case variant selection, disabled
+    # synthetic participants across all variants, and fault-tool-missing filtering.
+    from vehicle_sil_gui.scenarios import (
+        build_standalone_scenario_check_sim,
+        filter_standalone_scenario_findings,
+        scenario_check_targets,
+        validate_scenario_yaml_contract,
+    )
+
+    meta_disjoint = validate_scenario_yaml_contract(
+        "scenarios/disjoint.yaml",
+        (
+            "vehicle_sil_scenario: 2\n"
+            "cases:\n"
+            "  c_any: { params: { p: 1 } }\n"
+            "  c_a: { only: [var_a], params: { p: 2 } }\n"
+            "  c_b: { only: [var_b], params: { p: 3 } }\n"
+            "params: { p: 0 }\n"
+            "steps:\n"
+            '  - at_ms: 0\n    set: { Engine.throttle: "${p}" }\n'
+        ),
+    )
+    sim_yaml_str, default_var = build_standalone_scenario_check_sim(meta_disjoint)
+    targets = scenario_check_targets(meta_disjoint, default_var)
+    assert targets == (("c_any", "var_a"), ("c_a", "var_a"), ("c_b", "var_b"))
+    parsed_sim = yaml.safe_load(sim_yaml_str)
+    for v_name in ("var_a", "var_b"):
+        assert parsed_sim["variants"][v_name]["participants"]["Engine"]["enabled"] is False
+    assert (
+        filter_standalone_scenario_findings(
+            {
+                "findings": [
+                    {
+                        "severity": "error",
+                        "code": "fault-tool-missing",
+                        "file": "scenarios/lin_fault.yaml",
+                        "message": "CAN fault rules require vehicle_sil_can_bus_simulator",
+                    }
+                ]
+            },
+            "scenarios/lin_fault.yaml",
+        )
+        == []
+    )
+
+    asyncio.run(run_in_process())

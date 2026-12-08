@@ -33,11 +33,11 @@ def _simple_root(tmp_path: Path) -> Path:
     return root
 
 
-def test_route_specs_cover_all_33_api_endpoints_and_match_aiohttp_router() -> None:
+def test_route_specs_cover_all_34_api_endpoints_and_match_aiohttp_router() -> None:
     specs = route_specs()
-    assert len(specs) == 33
-    assert len({(s.method, s.path) for s in specs}) == 33
-    assert len({s.operation_id for s in specs}) == 33
+    assert len(specs) == 34
+    assert len({(s.method, s.path) for s in specs}) == 34
+    assert len({s.operation_id for s in specs}) == 34
     for spec in specs:
         assert spec.path.startswith("/api/")
         assert spec.tags

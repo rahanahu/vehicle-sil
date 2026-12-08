@@ -360,3 +360,59 @@ def test_the_panel_key_changes_with_each_start(tmp_path: Path, root: Path) -> No
                 return body["dashboard"]["panels"][0]["url"].split("/")[1]
             keys.append(run_async(main, gui))
     assert keys[0] != keys[1]
+
+
+def test_dashboard_optional_span_on_sections_and_items_and_schema_validation(root: Path) -> None:
+    import json
+    import jsonschema
+    import yaml
+
+    schema = json.loads((REPOSITORY / "gui" / "protocol" / "dashboard.schema.json").read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(schema)
+
+    text = (
+        "vehicle_sil_dashboard: 2\n"
+        "title: Span layout\n"
+        "panels: [panels/rpm-bar.js]\n"
+        "sections:\n"
+        "  - title: Wide section\n"
+        "    span: wide\n"
+        "    items:\n"
+        "      - variable: Engine.throttle\n"
+        "        span: normal\n"
+        "      - panel: rpm-bar\n"
+        "        span: full\n"
+        "        variables: [Engine.speed]\n"
+        "      - variable: Engine.mode\n"
+        "  - title: Default section\n"
+        "    items:\n"
+        "      - auto: Engine\n"
+    )
+    validator.validate(yaml.safe_load(text))
+    result = read(root, text)
+    assert result.found and not result.errors, errors(result)
+    sec0, sec1 = result.dashboard["sections"]
+    assert sec0["span"] == "wide"
+    assert sec0["items"][0]["span"] == "normal"
+    assert sec0["items"][1]["span"] == "full"
+    assert "span" not in sec0["items"][2]
+    assert "span" not in sec1
+
+    for bad_text, expected_word in (
+        (
+            "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    span: huge\n    items: []\n",
+            "span must be one of normal, wide, full",
+        ),
+        (
+            "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - variable: E.x\n        span: 2\n",
+            "span must be one of normal, wide, full",
+        ),
+        (
+            "vehicle_sil_dashboard: 2\nsections:\n  - title: A\n    items:\n      - auto: E\n        span: wide\n",
+            "unknown key 'span'",
+        ),
+    ):
+        bad_res = read(root, bad_text)
+        assert bad_res.dashboard is None and bad_res.errors, bad_text
+        assert any(expected_word in err.message for err in bad_res.errors), errors(bad_res)

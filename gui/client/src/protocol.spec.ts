@@ -1122,4 +1122,65 @@ describe('the readers refuse what they cannot read', () => {
       expect.arrayContaining(['intent.scenario', 'intent.case', 'intent.params.bad']),
     );
   });
+
+  it('reads optional dashboard span on sections, variable items, and panel items', () => {
+    const parsed = readDashboardResponse({
+      file: 'simulation.yaml',
+      path: 'simulation.dashboard.yaml',
+      found: true,
+      errors: [],
+      dashboard: {
+        title: 'Span Test',
+        panels: [{ module: 'panels/rpm.js', url: 'panels/k/panels/rpm.js' }],
+        sections: [
+          {
+            title: 'Wide Section',
+            collapsed: false,
+            span: 'wide',
+            items: [
+              {
+                variable: { peer: 'Engine', name: 'throttle' },
+                widget: 'slider',
+                label: 'Throttle',
+                span: 'normal',
+                options: {},
+              },
+              {
+                panel: 'rpm',
+                label: 'RPM',
+                span: 'full',
+                options: {},
+                variables: [{ peer: 'Engine', name: 'speed' }],
+              },
+              {
+                variable: { peer: 'Engine', name: 'mode' },
+                widget: null,
+                label: null,
+                options: {},
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const sec = parsed.dashboard?.sections[0];
+    expect(sec?.span).toBe('wide');
+    expect(sec?.items[0]).toMatchObject({ span: 'normal' });
+    expect(sec?.items[1]).toMatchObject({ span: 'full' });
+    expect('span' in (sec?.items[2] ?? {})).toBe(false);
+
+    expect(() =>
+      readDashboardResponse({
+        file: 'simulation.yaml',
+        path: 'simulation.dashboard.yaml',
+        found: true,
+        errors: [],
+        dashboard: {
+          title: 'Bad Span',
+          panels: [],
+          sections: [{ title: 'Bad', collapsed: false, span: 'huge', items: [] }],
+        },
+      }),
+    ).toThrow(ProtocolError);
+  });
 });

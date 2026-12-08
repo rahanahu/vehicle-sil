@@ -2,7 +2,20 @@
  * Dashboard file shapes and readers (`GET api/dashboard`).
  */
 
-import { Reader, array, boolean, field, integer, nullable, object, string } from './read';
+import {
+  ProtocolError,
+  Reader,
+  array,
+  boolean,
+  field,
+  integer,
+  nullable,
+  object,
+  string,
+} from './read';
+
+/** Column span of a dashboard section, variable item, or custom panel item. */
+export type DashboardSpan = 'normal' | 'wide' | 'full';
 
 /**
  * One error in a dashboard file: line and column (from 1), location in the data (`sections[0].items[2].widget`), and
@@ -32,11 +45,13 @@ export type DashboardFileItem =
       variable: DashboardVariable;
       widget: string | null;
       label: string | null;
+      span?: DashboardSpan;
       options: Record<string, unknown>;
     }
   | {
       panel: string;
       label: string | null;
+      span?: DashboardSpan;
       options: Record<string, unknown>;
       variables: DashboardVariable[];
     }
@@ -46,6 +61,7 @@ export type DashboardFileItem =
 export interface DashboardFileSection {
   title: string;
   collapsed: boolean;
+  span?: DashboardSpan;
   items: DashboardFileItem[];
 }
 
@@ -83,14 +99,22 @@ const readDashboardVariable: Reader<DashboardVariable> = (value, path) => {
 
 const readOptions: Reader<Record<string, unknown>> = (value, path) => ({ ...object(value, path) });
 
+const readDashboardSpan: Reader<DashboardSpan> = (value, path) => {
+  if (value === 'normal' || value === 'wide' || value === 'full') return value;
+  throw new ProtocolError(path, '"normal", "wide", or "full"');
+};
+
 const readDashboardItem = (value: unknown, path: string): DashboardFileItem | null => {
   const f = object(value, path);
   const label = (): string | null => field(f, path, 'label', nullable(string));
+  const spanPart =
+    f['span'] !== undefined ? { span: field(f, path, 'span', readDashboardSpan) } : {};
   if (f['variable'] !== undefined) {
     return {
       variable: field(f, path, 'variable', readDashboardVariable),
       widget: field(f, path, 'widget', nullable(string)),
       label: label(),
+      ...spanPart,
       options: field(f, path, 'options', readOptions),
     };
   }
@@ -98,6 +122,7 @@ const readDashboardItem = (value: unknown, path: string): DashboardFileItem | nu
     return {
       panel: field(f, path, 'panel', string),
       label: label(),
+      ...spanPart,
       options: field(f, path, 'options', readOptions),
       variables: field(f, path, 'variables', array(readDashboardVariable)),
     };
@@ -128,6 +153,7 @@ const readDashboardFile: Reader<DashboardFile> = (value, path) => {
         return {
           title: field(s, p, 'title', string),
           collapsed: field(s, p, 'collapsed', boolean),
+          ...(s['span'] !== undefined ? { span: field(s, p, 'span', readDashboardSpan) } : {}),
           items: field(s, p, 'items', array(readDashboardItem)).filter(
             (entry): entry is DashboardFileItem => entry !== null,
           ),

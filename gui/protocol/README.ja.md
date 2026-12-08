@@ -95,30 +95,31 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
 | `GET api/dashboard?file=<configuration file>` | 設定ファイルの隣のダッシュボードのファイル: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
+| `POST api/scenario` `{file, text, overwrite?}` | `{file, stamp}`: シナリオ YAML を検証し、`scenarios/<relative>.yaml` に原子的に保存する（下の「シナリオを保存する（`POST api/scenario`）」） | — |
 | `GET api/recording` | いまの（最後の）実行の、反映された書き込みをシナリオの YAML にしたもの: `{recording}`（実行がなければ `null`） | `recording.json` |
 | `GET api/timeline/<run_id>` | 時間の軸を記録した実行のファイル。ランチャーが書いたそのまま（オブジェクトで包まない） | — |
 | `GET api/runs/<run_id>/can/summary` | 実行中または保持中の実行の CAN 記録保持要約とネットワーク別破棄数（下の「CAN 履歴の照会」） | — |
-| `GET api/runs/<run_id>/can/frames` | 条件絞り込みと `frame_seq` カーソルページング付きの CAN フレーム照会（`network`、`can_id`、`can_id_prefix`、`extended`、`rtr`、`fd`、`pgn`、`sa`、`da`、`da_kind`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_seq`、`before_seq`、`limit`、`scan_limit_chunks`） | — |
+| `GET api/runs/<run_id>/can/frames` | 条件絞り込みと `frame_seq` カーソルページング付きの CAN フレーム照会（`network`、`can_id`、`can_id_prefix`、`extended`、`rtr`、`fd`、`pgn`、`sa`、`da`、`da_kind`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_seq`、`before_seq`、`limit`、`scan_limit_chunks`、`decode`） | — |
 | `GET api/runs/<run_id>/can/buckets` | 等幅の時間バケットごとの CAN フレーム件数集計（同フィルターに加え `bucket_count`、`scan_limit_chunks`、`after_seq`） | — |
-| `GET api/runs/<run_id>/can/latest` | 保持済み記録全体に対する `(network, extended, id)` ごとの最新 CAN フレーム要約（初出順・省略可能な `max_keys` `1..65536`・既定 `4096`） | — |
-| `GET api/runs/<run_id>/can/j1939/messages` | `(at_ns, first_seq)` 昇順に再構成された 1 メッセージ = 1 行の J1939 メッセージ一覧（BAM・RTS/CTS・単一フレーム。`network`、`pgn`、`pgn_prefix`、`sa`、`da`、`da_kind`、`transport`、`status`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_at_ns`/`after_seq`、`before_at_ns`/`before_seq`、`limit`、`scan_limit_chunks`） | — |
+| `GET api/runs/<run_id>/can/latest` | 保持済み記録全体に対する `(network, extended, id)` ごとの最新 CAN フレーム要約（初出順・省略可能な `max_keys` `1..65536`・既定 `4096`・任意の `decode`） | — |
+| `GET api/runs/<run_id>/can/j1939/messages` | `(at_ns, first_seq)` 昇順に再構成された 1 メッセージ = 1 行の J1939 メッセージ一覧（BAM・RTS/CTS・単一フレーム。`network`、`pgn`、`pgn_prefix`、`sa`、`da`、`da_kind`、`transport`、`status`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_at_ns`/`after_seq`、`before_at_ns`/`before_seq`、`limit`、`scan_limit_chunks`、`decode`） | — |
 | `GET api/runs/<run_id>/can/j1939/messages/<seq>` | 正準 `first_seq` に対する完全な再構成 J1939 メッセージ＋時系列の構成生 CAN フレーム一覧（未検出かつ未追い出しは `404 not-found`、ライブ gRPC も `.canlog` もない場合は `400 unsupported`） | — |
 | `POST api/runs/<run_id>/can/exports` `{format?, networks?, can_ids?, extended?, rtr?, fd?, pgns?, sas?, das?, da_kind?, from_ns?, to_ns?, from_ms?, to_ms?, on_unsupported?}` | 完了済み実行の検証済み `.canlog` から Vector ASC（`.asc`）を一時生成し `{instance, run_id, export_id, filename, size_bytes, api_download_path, download_url, scope, report}` を返す（下の「保存済み CAN ログの ASC エクスポート」） | — |
 | `GET api/runs/<run_id>/can/exports/<export_id>` | 生成済み `.asc` の Bearer 認証付き添付ダウンロード（ブラウザの `<a download>` 向けには対応する `GET can-exports/<ticket>/<filename>` を使用） | — |
 | `GET api/can-monitor` | 現在または直近のスタンドアロン外部 CAN モニターの要約: `{instance, monitor}`（`monitor` は `CanMonitorSummary \| null`。下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」） | — |
 | `POST api/can-monitor` `{registry_uri, networks, participant_name}` | `{instance, monitor}`: ローカルのループバック SIL Kit レジストリへ受動的なスタンドアロン CAN モニター（`vehicle_sil_launch monitor`）を接続する（実行またはモニター稼働中は `409 already-running`、ランチャーが `can-monitor` 未対応なら `400 unsupported`） | — |
 | `POST api/can-monitor/stop`（`{}` または空本文） | `{instance, monitor}`: 稼働中のスタンドアロン外部 CAN モニターを正常切断する（冪等） | — |
-| `GET api/can-codecs`（任意の `?network=<name>`） | サーバー単位で登録済みのランタイム CAN／J1939 信号コーデック一覧: `{instance, available, reason, networks, items}`（下の「ランタイム CAN／J1939 信号デコード」） | — |
-| `POST api/can-codecs/register` `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `network` へ YAML/DBC/JSON 信号コーデックを登録する: `{instance, codec, warnings}`（`409 codec-conflict`、`422 invalid-codec`、`413 too-large`、`503 codec-unavailable`） | — |
-| `POST api/can-codecs/unregister` `{id}` / `{network}` / `{all: true}` | コーデック 1 件・バス単位・全件の登録解除: `{instance, removed_ids}` | — |
-| `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | 選択した Raw CAN フレームまたは再構成 J1939 メッセージを該当バスの登録済みコーデックでデコードする（`CanCodecDecodeResponse`） | — |
-| `POST api/can-codecs/decode-batch` `{items: [{kind: "raw" \| "j1939", ...}, ...]}` | 最大 2,000 件の Raw CAN フレーム／再構成 J1939 メッセージを入力順のまま 1 回のワーカー実行で一括デコードする（`{items: [CanCodecDecodeResponse, ...]}`） | — |
+| `GET api/can-codecs`（任意の `?network=<name>`） | サーバー単位で登録済みのランタイム CAN／J1939 信号コーデック一覧: `{instance, available, reason, codec_revision, networks, items, sync_warnings}`（下の「ランタイム CAN／J1939 信号デコード」） | — |
+| `POST api/can-codecs/register` `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `network` へ YAML/DBC/JSON 信号コーデックを登録する: `{instance, codec_revision, codec, warnings}`（`409 codec-conflict`、`422 invalid-codec`、`413 too-large`、`503 codec-unavailable`） | — |
+| `POST api/can-codecs/unregister` `{id}` / `{network}` / `{all: true}` | コーデック 1 件・バス単位・全件の登録解除: `{instance, codec_revision, removed_ids}` | — |
+| `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | 選択した Raw CAN フレームまたは再構成 J1939 メッセージを該当バスの登録済みコーデックでデコードする（`codec_revision` を含む `CanCodecDecodeResponse`） | — |
+| `POST api/can-codecs/decode-batch` `{items: [{kind: "raw" \| "j1939", ...}, ...], max_signals?: 1..64}` | 最大 2,000 件の Raw CAN フレーム／再構成 J1939 メッセージの行要約を入力順のまま単一 C ABI バッチで一括デコードする（`{codec_revision, items: [CanRowDecodeSummary \| null, ...]}`） | — |
 
 - `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
 - `api/write` は下の「ECU の変数」、`api/runs/<run_id>/can/exports` は下の「保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）」、`api/can-monitor` は下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」、`api/can-codecs*` は下の「ランタイム CAN／J1939 信号デコード（`api/can-codecs*`）」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
-- サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`api/connections`、`api/time`、`api/write`、`POST api/can-monitor` は 503 `shutting-down` です。
+- サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`POST api/scenario`、`api/connections`、`api/time`、`api/write`、`POST api/can-monitor` は 503 `shutting-down` です。
 
 ### `disable` と `manual`
 
@@ -268,7 +269,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 403 | `forbidden-host` | `Host` が `127.0.0.1:<port>` でない |
 | 403 | `forbidden-origin` | `Origin` がサーバー自身でない（`POST` と WebSocket は `Origin` が必要） |
 | 403 | `cors-not-allowed` | `OPTIONS`（CORS は許可しない） |
-| 403 | `save-disabled` | `POST api/config`: サーバーを `--no-save` で起動した |
+| 403 | `save-disabled` | `POST api/scenario` / `POST api/config`: サーバーを `--no-save` で起動した |
 | 403 | `commands-changed` | `POST api/config`: 編集で実行されるコマンドが変わる、比べられない、または新しいファイルで、サーバーを `--allow-command-changes` なしで起動した（`detail` はランチャーの照合の `{result, commands, findings}`。新しいファイルでは `null`）。例: `error-commands-changed.json` |
 | 404 | `file-not-found` | `file` が root の下にない |
 | 404 | `not-found` | そういう API や画面のファイルはない |
@@ -286,11 +287,13 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `variables-not-ready` | `api/write`: 変数の機能の状態が `ready` でない（文言に、要約の `variables.reason`） |
 | 409 | `codec-conflict` | `POST api/can-codecs/register`: 同一バス・同一行に一致し得る定義が既存または同一ファイル内の定義と競合した（`detail` に `{conflicts: [{network, existing_id, existing_file, existing_definition, incoming_file, incoming_definition, reason}]}`） |
 | 409 | `run-active` | `POST api/runs/<run_id>/can/exports`: 対象実行がまだ稼働中。保存済み `.canlog` をエクスポートする前に実行を停止または完了させる必要がある（`detail` に `{run_id}`） |
-| 413 | `too-large` | 本文が 64 KiB を超える（`api/check` と `POST api/config` は 6 MiB + 64 KiB、`POST api/can-codecs/register` は本文 8 MiB / 定義テキスト 4 MiB、`POST api/can-codecs/decode-batch` は本文 4 MiB） |
-| 413 | `text-too-large` | `api/check`、`POST api/config`: `text` が UTF-8 で 1 MiB を超える |
+| 409 | `already-exists` | `POST api/scenario`: 保存先のシナリオファイルがすでに存在し、`overwrite` が省略または `false` |
+| 413 | `too-large` | 本文が 64 KiB を超える（`api/check`、`POST api/config`、`POST api/scenario` は 6 MiB + 64 KiB、`POST api/can-codecs/register` は本文 8 MiB / 定義テキスト 4 MiB、`POST api/can-codecs/decode-batch` は本文 4 MiB） |
+| 413 | `text-too-large` | `api/check`、`POST api/config`、`POST api/scenario`: `text` が UTF-8 で 1 MiB を超える |
 | 413 | `config-too-large` | `api/config`: ファイルが 1 MiB を超える |
 | 415 | `unsupported-media-type` | 本文があるのに `Content-Type: application/json` でない |
 | 422 | `config-unreadable` | `api/config`: ファイルが UTF-8 の文でない（NUL のバイト、UTF-8 でないバイト列）か、読めない（`api/check` の `text` と `api/describe` でも、読めないとき）。`POST api/config`: ランチャーが文を構成として読めない（`detail` は `{result, commands, findings}`）、または文の先頭の 4096 バイトに `vehicle_sil_simulation` がない。例: `error-config-unreadable.json` |
+| 422 | `invalid-scenario` | `POST api/scenario`: シナリオ YAML が読めない、format 2 シナリオ YAML 契約に反する、またはランチャーの単体シナリオ検証に通らない（ランチャーの指摘があるときは `detail` に `{findings}`） |
 | 422 | `invalid-codec` | `POST api/can-codecs/register`: YAML・DBC・正準 JSON の構文またはスキーマが不正、読めない、または DBC マルチプレクス等の未対応機能を使用している（`detail` に `reason`、例 `"multiplexing-unsupported"`、`filename`、`message_name`、`signal_name`、`line`） |
 | 422 | `export-format-error` | `POST api/runs/<run_id>/can/exports`: `on_unsupported: "error"` 時に出力形式で表現できないフレーム（負のタイムスタンプや CAN FD RTR 等）を検出した。一時ファイルは即時削除され、途中ファイルはダウンロードできない（`detail` に `{run_id, format}`） |
 | 500 | `internal` | サーバーの不具合（例はない。起きたら標準エラーを見る） |
@@ -307,7 +310,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 504 | `check-timeout` | 照合（または `api/connections` の一覧）が時間の上限までに終わらなかった（止めた） |
 | 504 | `write-timeout` | `api/write`: `limits.write_timeout_s` 以内に Control Server の応答または全対象 ECU のキュー投入が完了しなかった（操作番号の確定後は `detail` に `{operation, state: "sent"}`）。反映される可能性がある（送り直さない） |
 
-- `api/check` と `api/run` は同じフィールドを受けます: `file`、`$schema`、`vehicle_sil_run_request`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`。`text` があるとき、`api/check` が受けるのは `file`、`$schema`、`vehicle_sil_run_request`、`variant`、`strict`、`text` だけです。`api/describe` は `file` と `variant` を受けます。`POST api/config` は `file`、`text`、`stamp` を受けます（`stamp` は必須で、`null` でもよい）。`api/connections` は `file` と `network` を受けます。ほかのフィールド（打ち間違い、実行をする側のキー）と `null` は 400 `invalid-field` で、メッセージに未知のフィールドをすべてと、そのリクエストが受けるフィールドの一覧が入ります。フィールドが気づかれずに無視されることはありません。
+- `api/check` と `api/run` は同じフィールドを受けます: `file`、`$schema`、`vehicle_sil_run_request`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`。`text` があるとき、`api/check` が受けるのは `file`、`$schema`、`vehicle_sil_run_request`、`variant`、`strict`、`text` だけです。`api/describe` は `file` と `variant` を受けます。`POST api/config` は `file`、`text`、`stamp` を受けます（`stamp` は必須で、`null` でもよい）。`POST api/scenario` は `file`、`text`、任意の `overwrite` を受けます。`api/connections` は `file` と `network` を受けます。ほかのフィールド（打ち間違い、実行をする側のキー）と `null` は 400 `invalid-field` で、メッセージに未知のフィールドをすべてと、そのリクエストが受けるフィールドの一覧が入ります。フィールドが気づかれずに無視されることはありません。
 - `invalid-field` の対象: `speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`（`scenario` なしの `"pause"` や `stop_at_ms` との併用も含む）、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`enable`、`strict`、`connect`、`time_policy`、`network`、`force`、`disable`、`manual`（同じ名前を 2 度も）、`api/stop-session`・`api/time`・`api/write` の `run_id` と `instance`、`api/time` の `command`、`ms`、`at_ms`、`value`、`id`、`api/write` の `writes`、`at_ms`、`late` と、変数の型か範囲に合わない値です。変数の値のときは、`detail` に `{peer, name}` が入ります。
 - `unsupported` の対象: `control-server` を持たないのに `api/write` を送った場合、または `can-monitor` を持たないのに `POST api/can-monitor` を送った場合。（サーバーは起動時に `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants` を必須として確かめるので、`api/time` にこの場合はありません。）
 
@@ -767,10 +770,10 @@ J1939 再構成の 2 エンドポイント（`GET api/runs/<run_id>/can/j1939/me
 | エンドポイント | クエリパラメーター | レスポンスの形 |
 |---|---|---|
 | `GET api/runs/<run_id>/can/summary` | なし | `{format, retention, networks}`（`retention`: `available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`、`networks`: ネットワークごとの `total_frames`、`dropped_frames`、`untimed_dropped`、`dropped_from_*`、`dropped_before_*`） |
-| `GET api/runs/<run_id>/can/frames` | 省略可能: `network`（複数可）、`can_id`（複数可、10 進または `0x` 16 進）、`can_id_prefix`（数値一致・ゼロ埋め前方一致・非ゼロ埋め前方一致の 16 進接頭辞）、`extended`、`rtr`、`fd`、`pgn`（複数可）、`sa`（複数可）、`da`（複数可）、`da_kind`（`specific`\|`global`\|`none`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_seq`、`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}`（`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`、常に `seq` 昇順） |
+| `GET api/runs/<run_id>/can/frames` | 省略可能: `network`（複数可）、`can_id`（複数可、10 進または `0x` 16 進）、`can_id_prefix`（数値一致・ゼロ埋め前方一致・非ゼロ埋め前方一致の 16 進接頭辞）、`extended`、`rtr`、`fd`、`pgn`（複数可）、`sa`（複数可）、`da`（複数可）、`da_kind`（`specific`\|`global`\|`none`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_seq`、`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`）、`decode`（`none`\|`summary`、既定 `none`） | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted, codec_revision?}`（`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939, decode?}`、常に `seq` 昇順。`decode=summary` のとき `codec_revision` と `decode` を付与） |
 | `GET api/runs/<run_id>/can/buckets` | 同フィルターに加え `bucket_count`（`1..500`、既定 `120`）、`scan_limit_chunks`、`after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}`（`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`） |
-| `GET api/runs/<run_id>/can/latest` | 省略可能: `max_keys`（`1..65536`、既定 `4096`） | `{retention, entries, overflow}`（`entries[]`: 初出 `(network, extended, id)` 順の `{latest, prev_data, prev_dlc, count, last_interval_ms, last_at_ms}`。`overflow` は `max_keys` 到達後に登録済み ID の更新を継続しつつ除外した未登録 ID のフレーム件数） |
-| `GET api/runs/<run_id>/can/j1939/messages` | 省略可能: `network`、`pgn`、`pgn_prefix`、`sa`、`da`、`da_kind`（`specific`\|`global`\|`none`）、`transport`（`single`\|`bam`\|`rts_cts`）、`status`（`complete`\|`in_progress`\|`incomplete`\|`aborted_by_sender`\|`aborted_by_receiver`\|`timed_out`\|`replaced`\|`lost`\|`refused`\|`evicted`\|`orphan`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_at_ns`/`after_seq`、`before_at_ns`/`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_at_ns, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted, skipped_non_j1939_frames}`（`items[]` は厳密に `(at_ns, first_seq)` 昇順。未完了行は常に空の `data` と `length: 0`） |
+| `GET api/runs/<run_id>/can/latest` | 省略可能: `max_keys`（`1..65536`、既定 `4096`）、`decode`（`none`\|`summary`、既定 `none`） | `{retention, entries, overflow, codec_revision?}`（`entries[]`: 初出 `(network, extended, id)` 順の `{latest, prev_data, prev_dlc, count, last_interval_ms, last_at_ms, decode?}`。`overflow` は `max_keys` 到達後に登録済み ID の更新を継続しつつ除外した未登録 ID のフレーム件数。`decode=summary` のとき `codec_revision` と `entries[].latest.decode` を付与） |
+| `GET api/runs/<run_id>/can/j1939/messages` | 省略可能: `network`、`pgn`、`pgn_prefix`、`sa`、`da`、`da_kind`（`specific`\|`global`\|`none`）、`transport`（`single`\|`bam`\|`rts_cts`）、`status`（`complete`\|`in_progress`\|`incomplete`\|`aborted_by_sender`\|`aborted_by_receiver`\|`timed_out`\|`replaced`\|`lost`\|`refused`\|`evicted`\|`orphan`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_at_ns`/`after_seq`、`before_at_ns`/`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`）、`decode`（`none`\|`summary`、既定 `none`） | `{retention, networks, items, has_more, scan_limited, cursor_at_ns, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted, skipped_non_j1939_frames, codec_revision?}`（`items[]` は厳密に `(at_ns, first_seq)` 昇順。未完了行は常に空の `data` と `length: 0`。`decode=summary` のとき `codec_revision` と `items[].decode` を付与） |
 | `GET api/runs/<run_id>/can/j1939/messages/<seq>` | なし（`seq` は 1 始まりの正準 `first_seq`） | `{retention, networks, found, evicted, partial_frames_evicted, message, frames}`（`frames[]`: 記録時系列の `{frame, role, tp_seq, retransmit, conflicting, bad_packet, from_responder, direction}`） |
 
 ### 保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）
@@ -795,7 +798,7 @@ J1939 再構成の 2 エンドポイント（`GET api/runs/<run_id>/can/j1939/me
 | `POST api/can-monitor` | `{registry_uri, networks, participant_name?}` | `{instance, monitor}`（`CanMonitorSummary`） |
 | `POST api/can-monitor/stop` | `{}`（省略・空本文も可） | `{instance, monitor}`（`CanMonitorSummary \| null`） |
 
-- **リクエスト検証（`POST api/can-monitor`）**: `registry_uri` はループバックの `silkit://<loopback-host>:<port>`（ポート `1`〜`65535`、パス・クエリ・フラグメント不可）、`networks` は制御文字を含まない空でない一意な文字列を `1`〜`32` 個、任意の `participant_name` は省略のみ可（制御文字を含まない空でない文字列）。不正な値や未知のフィールドは `400 invalid-field` を返します。
+- **リクエスト検証（`POST api/can-monitor`）**: `registry_uri` はループバックの `silkit://<loopback-host>:<port>`（ポート `1`〜`65535`）またはループバック省略記法（`127.0.0.1:<port>`、`localhost:<port>`、`[::1]:<port>`、`:<port>`。`silkit://127.0.0.1:<port>`、`silkit://localhost:<port>`、`silkit://[::1]:<port>` に正規化）を受け付け、`0.0.0.0`、`[::]`、非ループバックホスト、他スキーム、userinfo、パス、クエリ、フラグメント、制御文字は拒否します。`networks` は制御文字を含まない空でない一意な文字列を `1`〜`32` 個、任意の `participant_name` は省略のみ可（制御文字を含まない空でない文字列）。不正な値や未知のフィールドは `400 invalid-field` を返します。
 - **通常実行との排他（`409 already-running`）**: シミュレーション実行または別のスタンドアロン外部モニターが稼働中のとき、`POST api/can-monitor` は `409 already-running` を返します。逆に外部モニターが稼働中のときは `POST api/run` が `409 already-running` を返し、`allowed.start` も `ok: false`・`reason: "already-running"` になります。
 - **機能ゲート（`400 unsupported`）**: ランチャーの `version --json` に `"can-monitor"` が含まれない場合、`POST api/can-monitor` は `400 unsupported` を返します。
 - **要約と WebSocket 通知**: `CanMonitorMeta` は `{id, registry_uri, networks, participant_name, state, error}`（`id`: `"can-monitor-<n>"`、`state`: `"connecting" | "recording" | "ended" | "failed"`、`error`: 文字列または `null`）、`CanMonitorSummary` はこれに `can`（`CanSummary`）を加えた形です。状態変化時は `run_id: monitor.id`、`can`、`monitor: CanMonitorMeta` を持つ `can_status` を全接続へ送信し、外部モニターが有効（または直近）の CAN ソースである場合は `hello` に `can_monitor: CanMonitorSummary | null` を含めます。`watch_can` を購読中の接続には有効なソースから `run_id` をモニター ID とする `can_frames` が届き、時刻なしの外部フレームは 7 要素タプルの `at_ms` が `null` で届きます。
@@ -807,15 +810,16 @@ GUI サーバーは、サーバー単位・ネットワーク（バス）単位�
 
 | エンドポイント | リクエスト | レスポンス |
 |---|---|---|
-| `GET api/can-codecs` | 任意のクエリ `network` | `{instance, available, reason, networks, items}`（`CanCodecInfo`: `{id, network, filename, format, source_kind, file, message_count, raw_count, j1939_count}`） |
-| `POST api/can-codecs/register` | `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `{instance, codec, warnings}` |
-| `POST api/can-codecs/unregister` | `{id}`、`{network}`、`{all: true}` のいずれか 1 つ | `{instance, removed_ids}` |
-| `POST api/can-codecs/decode` | `{kind: "raw", network, can_id, extended, rtr?, data}` または `{kind: "j1939", network, pgn, sa, da?, transport?, status?, expected_length?, data}` | `{kind, network, matched, status, transfer_status, source_id, filename, definition, payload_length, expected_length, reason, signals}` |
-| `POST api/can-codecs/decode-batch` | `{items: [...]}`（0〜2,000 件の `CanCodecDecodeRequest`、本文上限 4 MiB） | `{items: [CanCodecDecodeResponse, ...]}`（入力順と 1 対 1 対応） |
+| `GET api/can-codecs` | 任意のクエリ `network` | `{instance, available, reason, codec_revision, networks, items, sync_warnings}`（`CanCodecInfo`: `{id, network, filename, format, source_kind, origin, file, message_count, raw_count, j1939_count}`。`origin` は `"config"` または `"user"`） |
+| `POST api/can-codecs/register` | `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `{instance, codec_revision, codec, warnings}` |
+| `POST api/can-codecs/unregister` | `{id}`、`{network}`、`{all: true}` のいずれか 1 つ | `{instance, codec_revision, removed_ids}` |
+| `POST api/can-codecs/decode` | `{kind: "raw", network, can_id, extended, rtr?, data}` または `{kind: "j1939", network, pgn, sa, da?, transport?, status?, expected_length?, data}` | `{codec_revision, kind, network, matched, status, transfer_status, source_id, filename, definition, payload_length, expected_length, reason, signals}` |
+| `POST api/can-codecs/decode-batch` | `{items: [...], max_signals?: 1..64}`（0〜2,000 件の `CanCodecDecodeRequest`、既定 `max_signals: 6`、本文上限 4 MiB） | `{codec_revision, items: [CanRowDecodeSummary \| null, ...]}`（単一 C ABI `decode_summary_batch` による入力順 1 対 1 対応） |
 
 - **形式と安全性**: `--root` 相対の `file` は隠しセグメント（`.` 始まり）やシンボリックリンク脱出のない通常の `.yaml`/`.yml`/`.dbc`/`.json` に限定されます（`400 invalid-path`/`outside-root`、`404 file-not-found`）。テキスト・ファイルサイズは 4 MiB 上限です（`413 too-large`）。DBC は UTF-8 または Windows-1252、YAML／JSON は UTF-8 のみ受け付けます。
 - **競合とマルチプレクスのエラー**: 同一バス上の重なりは登録時に `409 codec-conflict` で原子的に失敗し、`detail.conflicts` に両方のファイル名と定義名を返します。未対応の DBC マルチプレクス（`M`/`m0`/`m1`/`m0M`/`SG_MUL_VAL_`）は `422 invalid-codec`（`detail.reason == "multiplexing-unsupported"`）で拒否します。
 - **64 ビット精度と J1939 TP**: `signals[]` の 64 ビット整数フィールド（`raw`、`raw_min`、`raw_max`）はすべて文字列です。未完了の J1939 転送（`status != "complete"`）は `status: "transfer_incomplete"` と `transfer_status` を返し、`signals` は空配列です。契約の詳細は [docs/ja/j1939-codec.md](../../docs/ja/j1939-codec.md#ランタイム信号デコードyamldbcpython-sdkgui-rest-api) を参照してください。
+- **構成コーデック自動同期と `codec_revision` フェンス**: `codec_revision`（`>= 0`）は有効なコーデックレジストリが変化するたびに単調増加します。保存済みファイルに対する `api/check`、`api/describe`、`POST api/config`、`api/run` の完了時、サーバーは `check --json` の `networks[].codecs` を `origin: "config"` として自動同期し、`(network, rel_path, mtime_ns, size_bytes, dbc_mode)` フィンガープリントが一致するファイルは再登録せず `codec_revision` も進めません。構成ファイル切替時は `"user"` コーデックを維持したまま古い `"config"` コーデックを掃除し、明示的に `unregister` された `"config"` コーデックは構成切替または手動再登録まで自動再登録を抑止します。パス不正・`"user"` との競合・構文エラーは `sync_warnings`（`{network, file, code, message}`）に記録し、照合や実行は妨げません。
 
 ## シナリオ
 
@@ -833,6 +837,10 @@ GUI サーバーは、サーバー単位・ネットワーク（バス）単位�
 
 - 一覧に入れないもの: `.` で始まる名前、サブディレクトリ、通常のファイルでないもの（シンボリックリンクを含む）、`:` や `\` を含む名前、255 文字を超える名前。
 - `scenarios` か、その上のディレクトリ（root の下）がシンボリックリンクなら、`found` は `false` です。
+
+### シナリオを保存する（`POST api/scenario`）
+
+`POST api/scenario {file, text, overwrite?}` は、`text`（UTF-8、1 MiB まで）を検証したうえで、`--root` 相対のシナリオパス `scenarios/<relative>.yaml`（`.yaml` のみ、`..`・`.` 始まりの隠しセグメント・シンボリックリンクディレクトリ・シンボリックリンク先ファイルは不可）へ原子的に書き込みます。`--no-save` 起動時は `403 save-disabled`、保存先がすでに存在し `overwrite` が省略または `false` のときは `409 already-exists` を返します。`--root` に触れる前に format 2 の YAML 1.2 Core シナリオ契約（`vehicle_sil_scenario: 2`）およびランチャーの単体 `check --json` で検証し、構文・時刻・パラメーター・テンプレート・points ファイルの誤りがあれば一時ファイルやディレクトリを一切残さず `422 invalid-scenario` を返します。成功時は同一ディレクトリの一時ファイルから原子的に置き換え、`{file, stamp}`（SHA-256 16 進文字列）を返します。
 
 ### 照合と実行の `scenario` と `after_scenario`
 
@@ -937,11 +945,11 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 
 - `errors[]`: `line` と `column` は 1 から、`at` はデータの中の場所（`sections[0].items[2].widget`）、`message` は直し方を含む英語の 1 文です。
 - `panels` は `[{module, url}]` です。`url` は画面の base からの相対で、モジュールを読み込む先です（パスの部分ごとにパーセントエンコードしてあります）。
-- `sections` は `[{title, collapsed, items}]` です。
+- `sections` は `[{title, collapsed, span?, items}]` です（任意の `span` は `"normal"`、`"wide"`、`"full"`）。
 - `items` は次のどれか 1 つの形です。読む側は、知らない形の項目を読み飛ばします。
-  - `{variable: {peer, name}, widget, label, options}`（`widget` と `label` は省けば `null`）
-  - `{panel, label, options, variables: [{peer, name}]}`
-  - `{auto}`
+  - `{variable: {peer, name}, widget, label, span?, options}`（`widget` と `label` は省けば `null`、任意の `span` は `"normal"`、`"wide"`、`"full"`）
+  - `{panel, label, span?, options, variables: [{peer, name}]}`（任意の `span` は `"normal"`、`"wide"`、`"full"`）
+  - `{auto}`（`auto` 項目に `span` は指定できません）
 - 変数があるか、コンポーネントが変数に合うかは、サーバーは確認しません（画面が、いまの変数の一覧で確認します）。
 - `widget` は名前の形（小文字の英字で始まる）だけを確認し、どのコンポーネントがあるかは画面が確認します。
 - ダッシュボード YAML（`vehicle_sil_dashboard: 2`）は共通の YAML 1.2 Core 入力契約（[docs/ja/yaml-input-contract.md](../../docs/ja/yaml-input-contract.md)）に従い、アンカー／別名／マージ（`&name`、`*name`、`<<`）、2 つ目の文書、YAML の型タグ（`!!python/...` など）、重複キー、禁止数値表記（`010`、`0b`、`0o`、`1_000`）はエラーです。`items[].options` 内では `null` を JSON `null` として保持し、整数は JavaScript の安全整数範囲 `±(2^53 - 1)` に収める必要があります。シンボリックリンクで root の外を指すファイルは読みません。
@@ -973,8 +981,8 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 
 | 対象 | 上限 | 超えたとき |
 |---|---|---|
-| リクエストの本文 | 64 KiB。`api/check` と `POST api/config` は 6 MiB + 64 KiB（1 MiB の文を JSON がどうエスケープしても入る分。`\u0001` は 6 バイト）、`POST api/can-codecs/register` は 8 MiB、`POST api/can-codecs/decode-batch` は 4 MiB | 413 `too-large` |
-| `api/check` と `POST api/config` の `text` | UTF-8 で 1 MiB | 413 `text-too-large` |
+| リクエストの本文 | 64 KiB。`api/check`、`POST api/config`、`POST api/scenario` は 6 MiB + 64 KiB（1 MiB の文を JSON がどうエスケープしても入る分。`\u0001` は 6 バイト）、`POST api/can-codecs/register` は 8 MiB、`POST api/can-codecs/decode-batch` は 4 MiB | 413 `too-large` |
+| `api/check`、`POST api/config`、`POST api/scenario` の `text` | UTF-8 で 1 MiB | 413 `text-too-large` |
 | `api/config` が読むファイル | 1 MiB | 413 `config-too-large` |
 
 ### ログ

@@ -13,9 +13,11 @@ import {
   CAN_FLAG_FD,
   CAN_FLAG_RTR,
   CanFrame,
+  CanSnapshot,
   MAX_WINDOW_ROWS,
   createLazyCanFrame,
 } from './can';
+import type { CanRowDecodeCacheSink } from './can-decode-cache';
 import { CanLatestEntry, buildCanLatestEntry } from './can-latest';
 import {
   QueryStreamAdapter,
@@ -49,7 +51,10 @@ import type {
   CanRunSummaryResponse,
   CanScanDirection,
 } from './protocol';
-import { ErrorSink, Writable, rethrowLater } from './values';
+import { ErrorSink, Readable, Writable, rethrowLater } from './values';
+
+/** Default cooldown between silent live J1939 tail refreshes when `liveFeed` is attached (ms). */
+export const DEFAULT_J1939_LIVE_REFRESH_MS = 150;
 
 /** Default page size requested per server scrollback fetch. */
 export const DEFAULT_CAN_QUERY_PAGE_SIZE = 500;
@@ -102,6 +107,8 @@ export interface CanQueryState {
   readonly summaryFormat: number | null;
   /** Latest retention & eviction summary from the server. */
   readonly retention: CanRetention | null;
+  /** Monotonic effective total CAN frames observed for the active run across retention & `liveFeed`. */
+  readonly effectiveTotalFrames: number;
   /** Per-network retention summaries from `getCanSummary`. */
   readonly networkSummaries: readonly CanNetworkSummary[];
   /** True when the last query targeted frames already evicted from the server ring buffer. */
@@ -193,8 +200,41 @@ export interface CanQueryClient {
   ): Promise<CanJ1939MessageDetailResponse>;
 }
 
+/** Live J1939 tail auto-refresh policy configured via `CanQueryController.setJ1939LiveFollow()`. */
+export interface CanJ1939LiveFollowConfig {
+  /** Whether silent live J1939 auto-refresh is enabled right now (e.g. live trace J1939 view & unpaused). */
+  readonly enabled: boolean;
+  /** True once the run timeline URL is ready (flushes live J1939 refresh immediately without cooldown). */
+  readonly timelineReady?: boolean;
+  /** Active server-side J1939 filter used for silent refreshes. */
+  readonly filter?: CanJ1939MessageFilterParams;
+  /** Optional client-side predicate used for silent refreshes. */
+  readonly predicate?: CanJ1939MessagePredicate;
+  /** Caller key distinguishing query filter/search combinations so filter changes trigger a fresh cycle. */
+  readonly queryKey?: string;
+}
+
+/** Live CAN feed source accepted by `createCanQueryController` (`ClientCan` / `front.can` or any `Readable<CanSnapshot>`). */
+export type CanLiveFeedSource =
+  | Readable<CanSnapshot>
+  | {
+      state(): CanSnapshot;
+      subscribe(listener: (snapshot: CanSnapshot) => void): () => void;
+    };
+
+function readLiveFeedSnapshot(feed: CanLiveFeedSource | null): CanSnapshot | undefined {
+  if (!feed) return undefined;
+  return 'state' in feed ? feed.state() : feed.get();
+}
+
 /** Options for `createCanQueryController`. */
 export interface CanQueryControllerOptions {
+  /** Optional live CAN WS stream (`client.can` / `front.can` or `Readable<CanSnapshot>`) used for `effectiveTotalFrames` & live J1939 tail refresh. */
+  liveFeed?: CanLiveFeedSource;
+  /** Optional revision-fenced row decode summary cache updated directly from REST `?decode=summary` responses. */
+  decodeCache?: CanRowDecodeCacheSink;
+  /** Throttle interval for silent live J1939 tail refreshes (default `150` ms). */
+  j1939LiveRefreshMs?: number;
   /** Maximum rows kept in the sliding window (default `MAX_WINDOW_ROWS` = 4,000). */
   maxWindowRows?: number;
   /** Default number of matching frames fetched per scrollback request (default 500). */
@@ -337,6 +377,12 @@ export interface CanQueryController {
   clearJ1939Detail(): void;
   /** Cancels the currently active J1939 message query / sparse continuation scan without clearing partial results. */
   cancelJ1939(): void;
+  /** Returns monotonic effective total frames for the active run, optionally floored by `runTotalFrames`. */
+  effectiveTotalFrames(runTotalFrames?: number | null): number;
+  /** Configures automatic silent live J1939 tail refreshes driven by `options.liveFeed`. */
+  setJ1939LiveFollow(config: CanJ1939LiveFollowConfig | null): void;
+  /** Enables/disables `?decode=summary` on REST `/can/{frames,latest,j1939/messages}` requests. */
+  setInlineDecode(enabled: boolean): void;
 }
 
 const EMPTY_FRAMES: readonly CanFrame[] = Object.freeze([]);
@@ -682,12 +728,39 @@ class CanQueryControllerImpl implements CanQueryController {
   private readonly latestSlot = new RequestSlot();
   private latestInFlight: Promise<CanLatestResponse | null> | null = null;
   private latestInFlightMaxKeys: number | undefined = undefined;
+  private latestInFlightInlineDecode = false;
   private readonly j1939DetailSlot = new RequestSlot();
+
+  private readonly liveFeed: CanLiveFeedSource | null;
+  private readonly decodeCache: CanRowDecodeCacheSink | null;
+  private inlineDecodeEnabled = false;
+  private unsubscribeLiveFeed: (() => void) | null = null;
+  private maxObservedTotalFrames = 0;
+  private readonly j1939LiveRefreshMs: number;
+  private j1939LiveFollow: CanJ1939LiveFollowConfig | null = null;
+  private j1939LiveTimer: ReturnType<typeof setTimeout> | null = null;
+  private j1939LiveLastFlushAt = Number.NEGATIVE_INFINITY;
+  private j1939LiveLastKey: string | null = null;
+  private j1939LiveLastAttemptKey: string | null = null;
+  private j1939ManualInFlightSnap: {
+    readonly runId: string | null;
+    readonly vis: string;
+    readonly total: number;
+    readonly timelineReady: boolean;
+    aligned: boolean;
+  } | null = null;
+  private evaluatingLiveRefresh = false;
 
   constructor(
     private readonly client: CanQueryClient,
     options: CanQueryControllerOptions = {},
   ) {
+    this.liveFeed = options.liveFeed ?? null;
+    this.decodeCache = options.decodeCache ?? null;
+    this.j1939LiveRefreshMs = normalizePositiveInt(
+      options.j1939LiveRefreshMs,
+      DEFAULT_J1939_LIVE_REFRESH_MS,
+    );
     this.limits = {
       maxWindowRows:
         options.maxWindowRows !== undefined &&
@@ -733,6 +806,9 @@ class CanQueryControllerImpl implements CanQueryController {
     };
     this.rawEngine = new QueryStreamEngine(this.limits, stateAccess, this.createRawAdapter());
     this.j1939Engine = new QueryStreamEngine(this.limits, stateAccess, this.createJ1939Adapter());
+    if (this.liveFeed) {
+      this.unsubscribeLiveFeed = this.liveFeed.subscribe(() => this.handleLiveFeedUpdate());
+    }
   }
 
   state(): CanQueryState {
@@ -747,6 +823,8 @@ class CanQueryControllerImpl implements CanQueryController {
     const normalized = runId && runId.length > 0 ? runId : null;
     if (normalized === this.store.get().runId) return;
     this.abortAll();
+    this.resetJ1939LiveTracking();
+    this.maxObservedTotalFrames = 0;
     this.rawEngine.resetCursors();
     this.j1939Engine.resetCursors();
     this.store.set(this.initialState(normalized));
@@ -793,7 +871,48 @@ class CanQueryControllerImpl implements CanQueryController {
   }
 
   cancelJ1939(): void {
+    this.clearJ1939LiveTimer();
     this.j1939Engine.cancel();
+  }
+
+  effectiveTotalFrames(runTotalFrames?: number | null): number {
+    const state = this.store.get();
+    const extra =
+      state.runId !== null &&
+      runTotalFrames !== undefined &&
+      runTotalFrames !== null &&
+      Number.isFinite(runTotalFrames) &&
+      runTotalFrames > 0
+        ? Math.floor(runTotalFrames)
+        : 0;
+    return Math.max(state.effectiveTotalFrames, extra);
+  }
+
+  setJ1939LiveFollow(config: CanJ1939LiveFollowConfig | null): void {
+    this.j1939LiveFollow = config;
+    if (!config || !config.enabled) {
+      this.clearJ1939LiveTimer();
+      return;
+    }
+    const state = this.store.get();
+    const snap = this.j1939ManualInFlightSnap;
+    if (state.j1939Loading && snap !== null && snap.runId === state.runId) {
+      if (!snap.aligned && snap.total > 0 && state.runId !== null) {
+        const tlTag = snap.timelineReady ? 'tl' : 'no-tl';
+        const qKey = config.queryKey ?? '';
+        const alignedKey = `${state.runId}:${snap.vis}:${tlTag}:${snap.total}:${qKey}`;
+        this.j1939LiveLastFlushAt = Date.now();
+        this.j1939LiveLastKey = alignedKey;
+        this.j1939LiveLastAttemptKey = alignedKey;
+        snap.aligned = true;
+      }
+      return;
+    }
+    this.evaluateJ1939LiveRefresh();
+  }
+
+  setInlineDecode(enabled: boolean): void {
+    this.inlineDecodeEnabled = enabled;
   }
 
   clearJ1939Detail(): void {
@@ -816,6 +935,10 @@ class CanQueryControllerImpl implements CanQueryController {
   }
 
   dispose(): void {
+    this.unsubscribeLiveFeed?.();
+    this.unsubscribeLiveFeed = null;
+    this.j1939LiveFollow = null;
+    this.resetJ1939LiveTracking();
     this.abortAll();
   }
 
@@ -847,12 +970,18 @@ class CanQueryControllerImpl implements CanQueryController {
       options.maxKeys !== undefined && Number.isFinite(options.maxKeys) && options.maxKeys >= 1
         ? Math.floor(options.maxKeys)
         : undefined;
-    if (this.latestInFlight !== null && this.latestInFlightMaxKeys === maxKeys) {
+    const wantDecode = this.inlineDecodeEnabled;
+    if (
+      this.latestInFlight !== null &&
+      this.latestInFlightMaxKeys === maxKeys &&
+      this.latestInFlightInlineDecode === wantDecode
+    ) {
       return this.latestInFlight;
     }
     this.abortLatest();
     const { gen, ac } = this.latestSlot.start();
     this.latestInFlightMaxKeys = maxKeys;
+    this.latestInFlightInlineDecode = wantDecode;
     this.patch({ latestLoading: true, latestError: null });
     if (!this.latestSlot.isCurrent(gen) || this.store.get().runId !== runId) {
       return null;
@@ -862,10 +991,14 @@ class CanQueryControllerImpl implements CanQueryController {
     const promise = (async (): Promise<CanLatestResponse | null> => {
       try {
         if (!this.latestSlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
-        const reqOpts =
-          maxKeys !== undefined ? { signal: ac.signal, max_keys: maxKeys } : { signal: ac.signal };
+        const reqOpts = {
+          signal: ac.signal,
+          ...(maxKeys !== undefined ? { max_keys: maxKeys } : {}),
+          ...(wantDecode ? { decode: 'summary' as const } : {}),
+        };
         const resp = await this.client.getCanLatest!(runId, reqOpts);
         if (!this.latestSlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
+        this.decodeCache?.ingestLatestResponse(resp);
         this.patch({
           retention: resolveRetention(this.store.get().retention, resp.retention),
           latestEntries: canLatestApiEntriesToLatestEntries(resp.entries),
@@ -891,6 +1024,7 @@ class CanQueryControllerImpl implements CanQueryController {
         if (this.latestSlot.isCurrent(gen)) {
           this.latestInFlight = null;
           this.latestInFlightMaxKeys = undefined;
+          this.latestInFlightInlineDecode = false;
         }
       }
     })();
@@ -1087,7 +1221,31 @@ class CanQueryControllerImpl implements CanQueryController {
     filter?: CanJ1939MessageFilterParams,
     options: CanJ1939QueryFetchOptions = {},
   ): Promise<void> {
-    return this.j1939Engine.queryLatest(filter, options);
+    let ownedSnap: typeof this.j1939ManualInFlightSnap = null;
+    if (!options.silent) {
+      this.clearJ1939LiveTimer();
+      const startState = this.store.get();
+      const liveSnap = readLiveFeedSnapshot(this.liveFeed);
+      const vis =
+        liveSnap && liveSnap.runId === startState.runId ? liveSnap.visibility : 'unattached';
+      const key = this.buildJ1939LiveKey(startState);
+      ownedSnap = {
+        runId: startState.runId,
+        vis,
+        total: startState.effectiveTotalFrames,
+        timelineReady: Boolean(this.j1939LiveFollow?.timelineReady),
+        aligned: key !== null,
+      };
+      this.j1939ManualInFlightSnap = ownedSnap;
+      if (key !== null) {
+        this.markJ1939LiveExecuted(key);
+      }
+    }
+    return this.j1939Engine.queryLatest(filter, options).finally(() => {
+      if (!options.silent && ownedSnap !== null && this.j1939ManualInFlightSnap === ownedSnap) {
+        this.j1939ManualInFlightSnap = null;
+      }
+    });
   }
 
   loadJ1939Older(options: CanJ1939QueryFetchOptions = {}): Promise<number> {
@@ -1121,6 +1279,7 @@ class CanQueryControllerImpl implements CanQueryController {
       contextBefore?: number;
     } = {},
   ): Promise<void> {
+    this.clearJ1939LiveTimer();
     return this.j1939Engine.jumpToTime(targetMs, options);
   }
 
@@ -1239,7 +1398,7 @@ class CanQueryControllerImpl implements CanQueryController {
         return responseHasMore(resp) && rawCursor !== null && rawCursor >= 1 ? rawCursor : null;
       },
       responseHasMore,
-      fetchPage: (runId, req, signal) => {
+      fetchPage: async (runId, req, signal) => {
         const params: CanFramesQueryParams = {
           ...req.filter,
           direction: req.direction,
@@ -1247,8 +1406,11 @@ class CanQueryControllerImpl implements CanQueryController {
           scan_limit_chunks: req.scanLimitChunks,
           ...(req.afterCursor !== undefined ? { after_seq: req.afterCursor } : {}),
           ...(req.beforeCursor !== undefined ? { before_seq: req.beforeCursor } : {}),
+          ...(this.inlineDecodeEnabled ? { decode: 'summary' as const } : {}),
         };
-        return this.client.queryCanFrames(runId, params, { signal });
+        const resp = await this.client.queryCanFrames(runId, params, { signal });
+        this.decodeCache?.ingestFramesResponse(resp);
+        return resp;
       },
       hasOlderAfterBackward: (last, nextOlderCursor, retention, contextBeforeMode) => {
         if (!responseHasMore(last) || nextOlderCursor === null) return false;
@@ -1383,7 +1545,7 @@ class CanQueryControllerImpl implements CanQueryController {
         return responseHasMore(resp) && rawCursor !== null && rawCursor.seq >= 1 ? rawCursor : null;
       },
       responseHasMore,
-      fetchPage: (runId, req, signal) => {
+      fetchPage: async (runId, req, signal) => {
         const params: CanJ1939MessagesQueryParams = {
           ...req.filter,
           direction: req.direction,
@@ -1395,8 +1557,11 @@ class CanQueryControllerImpl implements CanQueryController {
           ...(req.beforeCursor !== undefined
             ? { before_at_ns: req.beforeCursor.atNs, before_seq: req.beforeCursor.seq }
             : {}),
+          ...(this.inlineDecodeEnabled ? { decode: 'summary' as const } : {}),
         };
-        return this.client.queryCanJ1939Messages!(runId, params, { signal });
+        const resp = await this.client.queryCanJ1939Messages!(runId, params, { signal });
+        this.decodeCache?.ingestJ1939Response(resp);
+        return resp;
       },
       skippedFramesOf: (resp) => resp.skipped_non_j1939_frames,
       hasOlderAfterBackward: (last, nextOlderCursor) =>
@@ -1525,6 +1690,7 @@ class CanQueryControllerImpl implements CanQueryController {
     this.latestSlot.abort();
     this.latestInFlight = null;
     this.latestInFlightMaxKeys = undefined;
+    this.latestInFlightInlineDecode = false;
   }
 
   private abortAll(): void {
@@ -1536,8 +1702,152 @@ class CanQueryControllerImpl implements CanQueryController {
     this.j1939DetailSlot.abort();
   }
 
+  private computeEffectiveTotalFrames(
+    runId: string | null,
+    retention: CanRetention | null,
+  ): number {
+    if (runId === null) {
+      this.maxObservedTotalFrames = 0;
+      return 0;
+    }
+    const retTotal = retention?.total_frames ?? 0;
+    const liveSnap = readLiveFeedSnapshot(this.liveFeed);
+    let eagerFramesLen = 0;
+    if (liveSnap && liveSnap.runId === runId) {
+      const desc = Object.getOwnPropertyDescriptor(liveSnap, 'frames');
+      if (desc && 'value' in desc && Array.isArray(desc.value)) {
+        eagerFramesLen = desc.value.length;
+      }
+    }
+    const liveTotal =
+      liveSnap && liveSnap.runId === runId
+        ? Math.max(liveSnap.summary?.total_frames ?? 0, eagerFramesLen, liveSnap.latestSeq ?? 0)
+        : 0;
+    const next = Math.max(this.maxObservedTotalFrames, retTotal, liveTotal);
+    this.maxObservedTotalFrames = next;
+    return next;
+  }
+
+  private handleLiveFeedUpdate(): void {
+    const prev = this.store.get();
+    if (prev.runId === null) return;
+    const nextEffective = this.computeEffectiveTotalFrames(prev.runId, prev.retention);
+    if (nextEffective !== prev.effectiveTotalFrames) {
+      this.patch({ effectiveTotalFrames: nextEffective });
+      return;
+    }
+    this.evaluateJ1939LiveRefresh();
+  }
+
+  private clearJ1939LiveTimer(): void {
+    if (this.j1939LiveTimer !== null) {
+      clearTimeout(this.j1939LiveTimer);
+      this.j1939LiveTimer = null;
+    }
+  }
+
+  private resetJ1939LiveTracking(): void {
+    this.clearJ1939LiveTimer();
+    this.j1939LiveLastFlushAt = Number.NEGATIVE_INFINITY;
+    this.j1939LiveLastKey = null;
+    this.j1939LiveLastAttemptKey = null;
+    this.j1939ManualInFlightSnap = null;
+  }
+
+  private markJ1939LiveExecuted(key: string): void {
+    this.clearJ1939LiveTimer();
+    this.j1939LiveLastFlushAt = Date.now();
+    this.j1939LiveLastKey = key;
+    this.j1939LiveLastAttemptKey = key;
+  }
+
+  private buildJ1939LiveKey(state: CanQueryState, totalOverride?: number): string | null {
+    const cfg = this.j1939LiveFollow;
+    if (!cfg || !cfg.enabled || state.runId === null) return null;
+    const total = totalOverride ?? state.effectiveTotalFrames;
+    if (total <= 0) return null;
+    const liveSnap = readLiveFeedSnapshot(this.liveFeed);
+    const vis = liveSnap && liveSnap.runId === state.runId ? liveSnap.visibility : 'unattached';
+    const tlTag = cfg.timelineReady ? 'tl' : 'no-tl';
+    const qKey = cfg.queryKey ?? '';
+    return `${state.runId}:${vis}:${tlTag}:${total}:${qKey}`;
+  }
+
+  private evaluateJ1939LiveRefresh(): void {
+    if (this.evaluatingLiveRefresh) return;
+    this.evaluatingLiveRefresh = true;
+    try {
+      const cfg = this.j1939LiveFollow;
+      const state = this.store.get();
+      if (!cfg || !cfg.enabled || state.runId === null || state.j1939Mode !== 'live') {
+        this.clearJ1939LiveTimer();
+        return;
+      }
+      if (!state.j1939Loaded || state.j1939Loading || state.j1939Refreshing) {
+        return;
+      }
+      const targetKey = this.buildJ1939LiveKey(state);
+      if (targetKey === null || targetKey === this.j1939LiveLastKey) {
+        return;
+      }
+      if (state.j1939Error !== null && targetKey === this.j1939LiveLastAttemptKey) {
+        return;
+      }
+
+      const runRefresh = (key: string) => {
+        const curCfg = this.j1939LiveFollow;
+        if (!curCfg || !curCfg.enabled) return;
+        this.markJ1939LiveExecuted(key);
+        void this.queryJ1939Latest(curCfg.filter, { predicate: curCfg.predicate, silent: true });
+      };
+
+      const liveSnap = readLiveFeedSnapshot(this.liveFeed);
+      const vis = liveSnap && liveSnap.runId === state.runId ? liveSnap.visibility : 'unattached';
+      const immediate = vis === 'ended' || Boolean(cfg.timelineReady);
+      if (immediate) {
+        this.clearJ1939LiveTimer();
+        runRefresh(targetKey);
+        return;
+      }
+      const elapsed = Date.now() - this.j1939LiveLastFlushAt;
+      if (elapsed >= this.j1939LiveRefreshMs) {
+        this.clearJ1939LiveTimer();
+        runRefresh(targetKey);
+        return;
+      }
+      if (this.j1939LiveTimer === null) {
+        const delay = Math.max(1, this.j1939LiveRefreshMs - elapsed);
+        this.j1939LiveTimer = setTimeout(() => {
+          this.j1939LiveTimer = null;
+          const curState = this.store.get();
+          const curCfg = this.j1939LiveFollow;
+          if (
+            !curCfg ||
+            !curCfg.enabled ||
+            curState.runId === null ||
+            curState.j1939Mode !== 'live' ||
+            curState.j1939Loading ||
+            curState.j1939Refreshing
+          ) {
+            return;
+          }
+          const curKey = this.buildJ1939LiveKey(curState);
+          if (curKey === null || curKey === this.j1939LiveLastKey) return;
+          if (curState.j1939Error !== null && curKey === this.j1939LiveLastAttemptKey) return;
+          runRefresh(curKey);
+        }, delay);
+      }
+    } finally {
+      this.evaluatingLiveRefresh = false;
+    }
+  }
+
   private patch(update: Partial<CanQueryState>): void {
-    this.store.set({ ...this.store.get(), ...update });
+    const prev = this.store.get();
+    const nextRetention = 'retention' in update ? (update.retention ?? null) : prev.retention;
+    const effectiveTotalFrames = this.computeEffectiveTotalFrames(prev.runId, nextRetention);
+    this.store.set({ ...prev, ...update, effectiveTotalFrames });
+    this.evaluateJ1939LiveRefresh();
   }
 
   private initialState(runId: string | null): CanQueryState {
@@ -1552,6 +1862,7 @@ class CanQueryControllerImpl implements CanQueryController {
       progress: null,
       summaryFormat: null,
       retention: null,
+      effectiveTotalFrames: this.computeEffectiveTotalFrames(runId, null),
       networkSummaries: EMPTY_NETWORKS,
       requestedEvicted: false,
       buckets: EMPTY_BUCKETS,

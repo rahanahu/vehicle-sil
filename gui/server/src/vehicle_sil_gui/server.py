@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from . import client_files, timelines
 from .can_codec import CanCodecService, MAX_CODEC_BODY, MAX_DECODE_BATCH_BODY
 from .can_monitor import CanMonitorManager
-from .can_trace import CAN_LIMITS, CanLimits
+from .can_trace import CAN_LIMITS, CanLimits, parse_can_decode_param
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
 from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequest,
                         CanCodecDecodeBatchResponse, CanCodecDecodeJ1939Request, CanCodecDecodeRawRequest,
@@ -35,6 +35,7 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequ
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
                         PrepareResponse, REQUEST_FIELDS, RecordingResponse, RunRequest, RunResponse,
+                        ScenarioSaveRequest, ScenarioSaveResponse,
                         ScenariosResponse, SessionResponse, StopSessionRequest, StopSessionResponse,
                         TimeCommandAck, TimeCommandRequest, WriteRequest, WriteResponse,
                         error_payload, format_validation_error, model_allowed_fields, parse_json_object,
@@ -203,6 +204,18 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               "List scenario files next to a configuration file",
               tags=("configs",), query_params=("file",), response_model=ScenariosResponse,
               error_statuses=(400, 401, 403, 404, 422)),
+    RouteSpec("POST", "/api/scenario", "post_scenario", "saveScenario",
+              "Validate and atomically save a scenario YAML file under scenarios/",
+              tags=("configs",), request_model=ScenarioSaveRequest, response_model=ScenarioSaveResponse,
+              max_body=MAX_TEXT_BODY,
+              error_statuses=(400, 401, 403, 409, 413, 415, 422, 500, 502, 503, 504),
+              description=(
+                  "Validates a format-2 scenario YAML document and atomically saves it under "
+                  "`scenarios/<relative>.yaml` inside `--root`. Enforces `--no-save` (`403 save-disabled`), "
+                  "strict `ConfigRoot` confinement rejecting `..`, absolute paths, and symlink escapes, "
+                  "`409 already-exists` unless `overwrite: true`, and pre-save YAML/scenario validation "
+                  "(`422 invalid-scenario`)."
+              )),
     RouteSpec("GET", "/api/recording", "get_recording", "getRecording",
               "Export applied variable writes of the current run as scenario YAML",
               tags=("artifacts",), response_model=RecordingResponse, error_statuses=(400, 401, 403, 422)),
@@ -223,7 +236,7 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               optional_query_params=(
                   "network", "can_id", "can_id_prefix", "extended", "rtr", "fd", "pgn", "sa", "da", "da_kind",
                   "from_ns", "from_ms", "to_ns", "to_ms", "direction", "after_seq", "before_seq",
-                  "limit", "scan_limit_chunks",
+                  "limit", "scan_limit_chunks", "decode",
               ),
               response_model=CanFramesQueryResponse,
               error_statuses=(400, 401, 403, 404, 500)),
@@ -239,7 +252,7 @@ API_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/api/runs/{run_id}/can/latest", "get_run_can_latest", "getRunCanLatest",
               "Get per-(network, extended, id) latest CAN frame summary across a run's retained recording",
               tags=("artifacts",), path_params=("run_id",),
-              optional_query_params=("max_keys",),
+              optional_query_params=("max_keys", "decode"),
               response_model=CanLatestResponse,
               error_statuses=(400, 401, 403, 404, 500)),
     RouteSpec("GET", "/api/runs/{run_id}/can/j1939/messages", "get_run_can_j1939_messages", "queryRunCanJ1939Messages",
@@ -249,7 +262,7 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "network", "pgn", "pgn_prefix", "sa", "da", "da_kind", "transport", "status",
                   "from_ns", "from_ms", "to_ns", "to_ms", "direction",
                   "after_at_ns", "after_seq", "before_at_ns", "before_seq",
-                  "limit", "scan_limit_chunks",
+                  "limit", "scan_limit_chunks", "decode",
               ),
               response_model=CanJ1939MessagesResponse,
               error_statuses=(400, 401, 403, 404, 500, 503)),
@@ -339,14 +352,14 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "only with empty `signals`."
               )),
     RouteSpec("POST", "/api/can-codecs/decode-batch", "post_can_codecs_decode_batch", "decodeCanBatch",
-              "Statelessly decode a batch of Raw CAN frames and/or reconstructed J1939 message rows",
+              "Batch-decode visible Raw CAN frames and/or J1939 messages into lightweight row summaries",
               tags=("can",), request_model=CanCodecDecodeBatchRequest, response_model=CanCodecDecodeBatchResponse,
               max_body=MAX_DECODE_BATCH_BODY,
               error_statuses=(400, 401, 403, 413, 415, 503),
               description=(
                   "Decodes up to 2,000 Raw CAN frame rows (`kind: \"raw\"`) and/or reconstructed J1939 message rows "
-                  "(`kind: \"j1939\"`) in input order within a single worker thread call against definitions "
-                  "registered on each item's `network`."
+                  "(`kind: \"j1939\"`) into bounded list-row summaries (`max_signals`: 1..64, default 6) under one "
+                  "atomic `codec_revision` snapshot via a single C ABI batch call."
               )),
 )
 _ROUTE_MAX_BODY: dict[str, int] = {spec.handler: spec.max_body for spec in API_ROUTES}
@@ -433,11 +446,17 @@ class GuiServer:
             command_changes_allowed=options.command_changes_allowed,
             auth=options.auth,
         )
+        self.can_codecs = CanCodecService(
+            instance=self.instance,
+            root=self.configs.root,
+            registry_factory=options.can_codec_registry_factory,
+        )
         self.configs.bind_runtime_hooks(
             not_closing=self.runs.not_closing,
             ensure_usable=self.runs.ensure_usable,
             facts=self.runs.facts,
             on_config_saved=self.runs.release_config,
+            on_check_completed=self.can_codecs.sync_config_codecs,
         )
         self.can_monitor = CanMonitorManager(
             instance=self.instance,
@@ -450,12 +469,10 @@ class GuiServer:
             next_source_order=self.runs.next_can_source_order,
             on_state_changed=self.runs.push_allowed,
         )
-        self.can_codecs = CanCodecService(
-            instance=self.instance,
-            root=self.configs.root,
-            registry_factory=options.can_codec_registry_factory,
-        )
         self.runs.bind_can_monitor_active(self.can_monitor.is_active)
+        self.runs.bind_codec_sync_needed(
+            lambda rel: self.can_codecs.available and self.can_codecs.needs_config_sync(rel)
+        )
         self.ws = WsGateway(
             self.runs,
             can_monitor=self.can_monitor,
@@ -676,6 +693,11 @@ class GuiServer:
     async def get_scenarios(self, request: web.Request) -> web.Response:
         return web.json_response(await self.configs.scenarios(request.query.get("file")))
 
+    async def post_scenario(self, request: web.Request) -> web.Response:
+        self.configs.check_save_allowed()
+        body = await self._body(request, max_size=_ROUTE_MAX_BODY["post_scenario"])
+        return web.json_response(await self.configs.save_scenario(body))
+
     async def get_recording(self, request: web.Request) -> web.Response:
         directory = await self.configs.recordings_directory()
         return web.json_response(self.runs.get_recording(directory=directory))
@@ -689,18 +711,37 @@ class GuiServer:
         return web.json_response(await self.runs.get_can_summary(request.match_info["run_id"]))
 
     async def get_run_can_frames(self, request: web.Request) -> web.Response:
-        return web.json_response(await self.runs.query_can_frames(request.match_info["run_id"], request.query))
+        try:
+            decode_mode = parse_can_decode_param(request.query)
+        except ValueError as exc:
+            raise Refused(400, "invalid-field", str(exc)) from None
+        payload = await self.runs.query_can_frames(request.match_info["run_id"], request.query)
+        if decode_mode == "summary":
+            payload = await self.can_codecs.attach_frames_decode(payload)
+        return web.json_response(payload)
 
     async def get_run_can_buckets(self, request: web.Request) -> web.Response:
         return web.json_response(await self.runs.get_can_buckets(request.match_info["run_id"], request.query))
 
     async def get_run_can_latest(self, request: web.Request) -> web.Response:
-        return web.json_response(await self.runs.get_can_latest(request.match_info["run_id"], request.query))
+        try:
+            decode_mode = parse_can_decode_param(request.query)
+        except ValueError as exc:
+            raise Refused(400, "invalid-field", str(exc)) from None
+        payload = await self.runs.get_can_latest(request.match_info["run_id"], request.query)
+        if decode_mode == "summary":
+            payload = await self.can_codecs.attach_latest_decode(payload)
+        return web.json_response(payload)
 
     async def get_run_can_j1939_messages(self, request: web.Request) -> web.Response:
-        return web.json_response(
-            await self.runs.query_can_j1939_messages(request.match_info["run_id"], request.query)
-        )
+        try:
+            decode_mode = parse_can_decode_param(request.query)
+        except ValueError as exc:
+            raise Refused(400, "invalid-field", str(exc)) from None
+        payload = await self.runs.query_can_j1939_messages(request.match_info["run_id"], request.query)
+        if decode_mode == "summary":
+            payload = await self.can_codecs.attach_j1939_decode(payload)
+        return web.json_response(payload)
 
     async def get_run_can_j1939_message_detail(self, request: web.Request) -> web.Response:
         return web.json_response(

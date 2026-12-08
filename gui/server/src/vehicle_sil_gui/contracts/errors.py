@@ -64,6 +64,7 @@ class ErrorCode(StrEnum):
     VARIABLES_NOT_READY = ("variables-not-ready", 409)
     CODEC_CONFLICT = ("codec-conflict", 409)
     RUN_ACTIVE = ("run-active", 409)
+    ALREADY_EXISTS = ("already-exists", 409)
     # HTTP 413
     TOO_LARGE = ("too-large", 413)
     TEXT_TOO_LARGE = ("text-too-large", 413)
@@ -74,6 +75,7 @@ class ErrorCode(StrEnum):
     CHECK_FAILED = ("check-failed", 422)
     CONFIG_UNREADABLE = ("config-unreadable", 422)
     INVALID_CODEC = ("invalid-codec", 422)
+    INVALID_SCENARIO = ("invalid-scenario", 422)
     EXPORT_FORMAT_ERROR = ("export-format-error", 422)
     # HTTP 500
     INTERNAL = ("internal", 500)

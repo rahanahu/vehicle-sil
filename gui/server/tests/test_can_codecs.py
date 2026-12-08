@@ -1369,3 +1369,209 @@ def test_can_codecs_yaml_and_dbc_contract_parity(tmp_path: Path) -> None:
             assert st == 200, reg_cp1252
 
     asyncio.run(scenario())
+
+
+def test_codec_revision_monotonic_across_register_unregister_and_decode(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "simulation.yaml").write_text(
+        "vehicle_sil_simulation: 3\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+    (root / "codecs").mkdir()
+    (root / "codecs" / "engine.yaml").write_text(
+        "vehicle_sil_codec: 1\nmessages:\n  - name: EngineRaw\n    can_id: 0x100\n    length: 8\n"
+        "    signals:\n      - {name: speed, start_bit: 0, length: 16, scale: 0.125, unit: rpm, indicators: none}\n",
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        async with in_process_gui(root) as env:
+            st0, list0 = await env.client.get("api/can-codecs")
+            assert st0 == 200
+            if not list0["available"]:
+                pytest.skip(f"native codec library unavailable: {list0['reason']}")
+            assert list0["codec_revision"] == 0
+            assert list0["sync_warnings"] == []
+
+            # Register bumps codec_revision 0 -> 1 and tags origin="user".
+            st_reg, reg = await env.client.post(
+                "api/can-codecs/register", {"network": "CAN1", "file": "codecs/engine.yaml"}
+            )
+            assert st_reg == 200, reg
+            assert reg["codec_revision"] == 1
+            assert reg["codec"]["origin"] == "user"
+
+            # Decode reports current codec_revision without bumping it.
+            st_dec, dec = await env.client.post(
+                "api/can-codecs/decode",
+                {"kind": "raw", "network": "CAN1", "can_id": 0x100, "extended": False, "data": "4006000000000000"},
+            )
+            assert st_dec == 200 and dec["codec_revision"] == 1
+
+            # Failed register (conflict) and no-op unregister do NOT bump codec_revision.
+            st_conf, _ = await env.client.post(
+                "api/can-codecs/register", {"network": "CAN1", "file": "codecs/engine.yaml"}
+            )
+            assert st_conf == 409
+            st_miss, _ = await env.client.post("api/can-codecs/unregister", {"id": "codec-999"})
+            assert st_miss == 404
+            st_noop, noop = await env.client.post("api/can-codecs/unregister", {"network": "CAN_EMPTY"})
+            assert st_noop == 200 and noop["removed_ids"] == [] and noop["codec_revision"] == 1
+
+            # Removing an active codec bumps codec_revision 1 -> 2.
+            st_unreg, unreg = await env.client.post("api/can-codecs/unregister", {"id": reg["codec"]["id"]})
+            assert st_unreg == 200 and unreg["removed_ids"] == [reg["codec"]["id"]]
+            assert unreg["codec_revision"] == 2
+
+    asyncio.run(scenario())
+
+
+def test_sync_config_codecs_fingerprint_config_switch_dismissal_and_warnings(tmp_path: Path) -> None:
+    import os
+    from fake_runtime import FakeLauncher, default_check_result
+    from vehicle_sil_gui.config_service import ConfigService, file_sha256
+
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("simulation.yaml", "alt.yaml"):
+        (root / name).write_text(
+            "vehicle_sil_simulation: 3\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+            encoding="utf-8",
+        )
+    codecs_dir = root / "codecs"
+    codecs_dir.mkdir()
+    eng_path = codecs_dir / "engine.yaml"
+    eng_path.write_text(
+        "vehicle_sil_codec: 1\nmessages:\n  - name: EngineRaw\n    can_id: 0x100\n    length: 8\n"
+        "    signals:\n      - {name: speed, start_bit: 0, length: 16, scale: 0.125, unit: rpm, indicators: none}\n",
+        encoding="utf-8",
+    )
+    user_path = codecs_dir / "user.yaml"
+    user_path.write_text(
+        "vehicle_sil_codec: 1\nmessages:\n  - name: UserRaw\n    can_id: 0x200\n    length: 8\n"
+        "    signals:\n      - {name: load, start_bit: 0, length: 8, indicators: none}\n",
+        encoding="utf-8",
+    )
+    alt_path = codecs_dir / "alt.yaml"
+    alt_path.write_text(
+        "vehicle_sil_codec: 1\nmessages:\n  - name: AltRaw\n    can_id: 0x300\n    length: 8\n"
+        "    signals:\n      - {name: torque, start_bit: 0, length: 8, indicators: none}\n",
+        encoding="utf-8",
+    )
+    broken_path = codecs_dir / "broken.yaml"
+    broken_path.write_text("vehicle_sil_codec: 99\nmessages: []\n", encoding="utf-8")
+
+    networks_by_cfg: dict[str, list[dict]] = {
+        "simulation.yaml": [
+            {"name": "CAN1", "codecs": [{"file": "codecs/engine.yaml", "dbc_mode": "j1939", "line": 4}]},
+        ],
+        "alt.yaml": [
+            {"name": "CAN3", "codecs": [{"file": "codecs/alt.yaml", "dbc_mode": "raw", "line": 5}]},
+        ],
+    }
+
+    async def fake_check(argv: list[str], request: Path, descriptions: Path | None = None,
+                         text: bytes | None = None) -> tuple[int, dict]:
+        cfg_arg = next(a for a in reversed(argv) if a.endswith(".yaml"))
+        rel = Path(cfg_arg).name
+        res = default_check_result(rel)
+        res["networks"] = networks_by_cfg[rel]
+        res["file_sha256"] = file_sha256(root / rel)
+        return 0, res
+
+    async def main() -> None:
+        codec_svc = CanCodecService(instance="inst-1", root=ConfigRoot(root))
+        if not (await codec_svc.list_codecs())["available"]:
+            codec_svc.close()
+            pytest.skip("native codec library unavailable")
+        cfg_svc = ConfigService(
+            root,
+            FakeLauncher(),
+            check_runner=fake_check,
+            on_check_completed=codec_svc.sync_config_codecs,
+        )
+        try:
+            # 1. Initial check syncs configured codec with origin="config".
+            await cfg_svc.check({"file": "simulation.yaml"})
+            listed1 = await codec_svc.list_codecs()
+            assert listed1["codec_revision"] == 1
+            assert listed1["sync_warnings"] == []
+            assert len(listed1["items"]) == 1
+            first_id = listed1["items"][0]["id"]
+            assert listed1["items"][0]["origin"] == "config"
+            assert listed1["items"][0]["file"] == "codecs/engine.yaml"
+
+            # 2. Re-checking unchanged file produces zero churn (same id, same codec_revision).
+            await cfg_svc.check({"file": "simulation.yaml"})
+            listed2 = await codec_svc.list_codecs()
+            assert listed2["codec_revision"] == 1
+            assert [it["id"] for it in listed2["items"]] == [first_id]
+
+            # 3. Updating file on disk triggers clean replacement and bumps codec_revision.
+            eng_path.write_text(
+                "vehicle_sil_codec: 1\nmessages:\n  - name: EngineRawV2\n    can_id: 0x100\n    length: 8\n"
+                "    signals:\n      - {name: speed, start_bit: 0, length: 16, scale: 0.25, unit: rpm, indicators: none}\n",
+                encoding="utf-8",
+            )
+            st_ns = eng_path.stat().st_mtime_ns + 1_000_000
+            os.utime(eng_path, ns=(st_ns, st_ns))
+            await cfg_svc.check({"file": "simulation.yaml"})
+            listed3 = await codec_svc.list_codecs()
+            assert listed3["codec_revision"] > 1
+            assert listed3["items"][0]["id"] != first_id
+            assert listed3["items"][0]["origin"] == "config"
+
+            # 4. Register user codec on CAN2, then switch config -> CAN1 config codec removed, CAN2 user codec preserved!
+            from vehicle_sil_gui.contracts import CanCodecRegisterFileRequest, CanCodecUnregisterRequest
+
+            user_reg = await codec_svc.register(CanCodecRegisterFileRequest(network="CAN2", file="codecs/user.yaml"))
+            user_id = user_reg["codec"]["id"]
+            assert user_reg["codec"]["origin"] == "user"
+
+            await cfg_svc.check({"file": "alt.yaml"})
+            listed_alt = await codec_svc.list_codecs()
+            by_net = {it["network"]: it for it in listed_alt["items"]}
+            assert set(by_net) == {"CAN2", "CAN3"}
+            assert by_net["CAN2"]["id"] == user_id and by_net["CAN2"]["origin"] == "user"
+            assert by_net["CAN3"]["file"] == "codecs/alt.yaml" and by_net["CAN3"]["origin"] == "config"
+
+            # 5. Explicit unregister of config codec dismisses it on re-check until config switch or manual register.
+            alt_id = by_net["CAN3"]["id"]
+            await codec_svc.unregister(CanCodecUnregisterRequest(id=alt_id))
+            rev_after_dismiss = (await codec_svc.list_codecs())["codec_revision"]
+            await cfg_svc.check({"file": "alt.yaml"})
+            after_recheck = await codec_svc.list_codecs()
+            assert after_recheck["codec_revision"] == rev_after_dismiss
+            assert [it["network"] for it in after_recheck["items"]] == ["CAN2"]
+
+            # Switching away to simulation.yaml and back to alt.yaml clears dismissal.
+            await cfg_svc.check({"file": "simulation.yaml"})
+            await cfg_svc.check({"file": "alt.yaml"})
+            assert {it["network"] for it in (await codec_svc.list_codecs())["items"]} == {"CAN2", "CAN3"}
+
+            # 6. Non-blocking sync_warnings on path escape, user conflict, and invalid codec.
+            networks_by_cfg["simulation.yaml"] = [
+                {
+                    "name": "CAN2",
+                    "codecs": [
+                        {"file": "../outside.yaml", "dbc_mode": "j1939", "line": 2},
+                        {"file": "codecs/user.yaml", "dbc_mode": "j1939", "line": 3},
+                        {"file": "codecs/broken.yaml", "dbc_mode": "j1939", "line": 4},
+                    ],
+                },
+            ]
+            chk_warn = await cfg_svc.check({"file": "simulation.yaml"})
+            assert chk_warn["exit_code"] == 0
+            warn_list = await codec_svc.list_codecs()
+            warn_codes = [w["code"] for w in warn_list["sync_warnings"]]
+            assert "outside-root" in warn_codes
+            assert "codec-conflict" in warn_codes
+            assert "invalid-codec" in warn_codes
+            # User codec on CAN2 remains intact!
+            assert [it["id"] for it in warn_list["items"]] == [user_id]
+        finally:
+            await cfg_svc.cleanup()
+            codec_svc.close()
+
+    asyncio.run(main())

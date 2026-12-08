@@ -343,7 +343,8 @@ std::optional<std::string> validate_monitor_request(const MonitorRequest& reques
     {
         return "monitor requires --registry <silkit://loopback-host:port> (e.g. --registry silkit://127.0.0.1:8500)";
     }
-    if (std::string err = external_registry_uri_error(request.registry_uri); !err.empty())
+    const std::string normalized_uri = normalize_loopback_registry_uri(request.registry_uri);
+    if (std::string err = external_registry_uri_error(normalized_uri); !err.empty())
     {
         return rewrite_registry_flag(std::move(err));
     }
@@ -542,10 +543,12 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
         return detail::shutdown_monitor_event_stream(s, budget, shutting_down, host.cancel_write);
     };
 
+    const std::string normalized_registry_uri = normalize_loopback_registry_uri(request.registry_uri);
+
     runner::detail::CanMonitorSession session;
     runner::detail::CanMonitorSessionOptions session_opts;
     session_opts.participant_name = participant_name;
-    session_opts.registry_uri = request.registry_uri;
+    session_opts.registry_uri = normalized_registry_uri;
     session_opts.can_networks = nets;
     session_opts.start_timeout = host.start_timeout;
 
@@ -580,8 +583,9 @@ int run_monitor(const MonitorRequest& request, std::shared_ptr<MonitorStop> stop
         }
         if (main_err)
         {
-            main_err("error: cannot connect CAN monitor to the external registry at " + request.registry_uri + ": " +
-                     e.what() + " (check that sil-kit-registry --listen-uri " + request.registry_uri + " is running)");
+            main_err("error: cannot connect CAN monitor to the external registry at " + normalized_registry_uri + ": " +
+                     e.what() + " (check that sil-kit-registry --listen-uri " + normalized_registry_uri +
+                     " is running)");
         }
         return kExitSetupFailed;
     }
