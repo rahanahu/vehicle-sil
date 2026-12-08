@@ -130,7 +130,7 @@ public:
         return state_->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [this] { return state_->inside; });
     }
 
-    /// Waits until the caller has been told that the stream closed; the reasons.
+    /// Waits until the caller has been told that the stream closed (scaled); the reasons.
     std::vector<std::string> wait_closed(std::chrono::milliseconds timeout = 10s)
     {
         std::unique_lock lock(state_->mutex);
@@ -2561,7 +2561,7 @@ TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_st
         EventStream& stream = sink.start();
         sink.break_it();
         stream.phase(Phase::Checking);
-        CHECK_EQ(sink.wait_closed(vehicle_sil::test::scaled_timeout(10s)).size(), std::size_t{1});
+        CHECK_EQ(sink.wait_closed().size(), std::size_t{1});
         CHECK(stream.shutdown());
     }
 

@@ -794,6 +794,8 @@ void scenario_clean_shutdown(const SuiteOptions& o)
     writer.wait_stdout([](const auto& lines) { return max_peer_progress(lines, "ACKED ") >= 5; },
                        "writer streaming CAN FD frames");
 
+    std::vector<std::pair<std::string, std::string>> child_env;
+#ifndef _WIN32
     // Measure threadless `--version` exit baseline so loaded CI runners have generous room while
     // still catching ThreadSanitizer's atexit_sleep_ms if any worker thread is left detached. Under
     // TSan we amplify atexit_sleep_ms strictly above the exit ceiling so clean joins (~50-500 ms,
@@ -823,8 +825,6 @@ void scenario_clean_shutdown(const SuiteOptions& o)
         kUnderTsan ? std::max(std::chrono::milliseconds{2000}, baseline_ms + std::chrono::milliseconds{1800})
                    : std::max(scaled_timeout(2000ms), baseline_ms + scaled_timeout(1800ms));
     const auto timeout_limit_ms = stop_limit_ms + (kUnderTsan ? std::chrono::milliseconds{150} : scaled_timeout(150ms));
-    std::vector<std::pair<std::string, std::string>> child_env;
-#ifndef _WIN32
     if constexpr (kUnderTsan)
     {
         const auto tsan_sleep_ms = timeout_limit_ms + std::chrono::milliseconds{1000};

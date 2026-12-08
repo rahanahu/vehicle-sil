@@ -297,6 +297,7 @@ public:
         return state_->lines;
     }
 
+    /// Waits for a matching event line (scaled).
     JsonLine wait_for(const std::function<bool(const JsonLine&)>& pred, std::size_t from = 0, std::chrono::milliseconds limit = 5000ms)
     {
         std::unique_lock lock(state_->mutex);

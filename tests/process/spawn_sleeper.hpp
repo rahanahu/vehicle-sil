@@ -50,18 +50,7 @@ inline void write_text_atomic(const std::string& path, const std::string& conten
         out.flush();
     }
 #ifdef _WIN32
-    const auto to_wide = [](const std::string& utf8) {
-        const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<std::size_t>(n > 0 ? n : 1), L'\0');
-        if (n > 0)
-        {
-            MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, w.data(), n);
-        }
-        return w;
-    };
-    const std::wstring wtmp = to_wide(tmp);
-    const std::wstring wpath = to_wide(path);
-    if (!MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING))
+    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
     {
         std::rename(tmp.c_str(), path.c_str());
     }
