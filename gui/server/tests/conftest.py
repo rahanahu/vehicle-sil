@@ -159,7 +159,7 @@ CONTROL_FEATURES = ("events,stdin-commands,request,check-variables,speed,start-p
                     "scenario,manual-participants,scenario-wave,scenario-motion-expect,scenario-points-file,scenario-inputs,"
                     "scenario-end-ms,scenario-handover,external-registry,"
                     "network-names,run-traffic,j1939-nodes,connect,connections,connect-counts,run-stop-at,control-server,"
-                    "serve,check-file-only,serve-prepare")
+                    "serve,check-file-only,serve-prepare,check-scenario-only")
 
 
 _SESSION_STUBS: Path | None = None

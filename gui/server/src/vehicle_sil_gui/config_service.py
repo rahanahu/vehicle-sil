@@ -15,8 +15,6 @@ import asyncio
 import hashlib
 import json
 import os
-import secrets
-import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,15 +34,14 @@ from .descriptions import Descriptions
 from .launcher import (DESCRIPTIONS_NAME, NO_CONNECTION, InvalidRequest, Launcher,
                        cached_check_command, check_command, connections_command, describe_command,
                        file_only_check_command, hide_request,
-                       save_check_command, text_check_command, with_participant_timeouts, write_request_file)
+                       save_check_command, scenario_only_check_command, text_check_command,
+                       with_participant_timeouts, write_request_file)
 from .paths import ConfigFile, ConfigRoot, PathRejected
 from .project import load_project
 from .refusal import Refused
 from .runtime_protocol import ConfigInspection, HotDecision, parse_file_only_check, pre_launch_hot_guard
-from .scenarios import (ScenarioMetadata, build_standalone_scenario_check_sim, ensure_real_scenario_directory,
-                        filter_standalone_scenario_findings, list_scenarios_detailed, relative_to_config,
-                        resolve_scenario, resolve_scenario_save_target, scenario_check_targets,
-                        validate_scenario_yaml_contract)
+from .scenarios import (ensure_real_scenario_directory, list_scenarios_detailed, relative_to_config,
+                        resolve_scenario, resolve_scenario_save_target)
 
 MAX_BODY = 64 * 1024
 # The text of a configuration file: `text` of api/check and of POST api/config (as UTF-8), the file of GET api/config
@@ -620,90 +617,80 @@ class ConfigService:
                 "invalid-scenario",
                 f"the text for {canonical_rel} has a NUL character at byte {data.index(0)}",
             )
-        meta = validate_scenario_yaml_contract(canonical_rel, req.text)
         await self._ensure_usable()
         await self._in_check_queue(
-            lambda: self._save_scenario_locked(canonical_rel, data, req.overwrite, meta)
+            lambda: self._save_scenario_locked(canonical_rel, data, req.overwrite)
         )
         return {"file": canonical_rel, "stamp": stamp_of(data)}
+
+    async def _run_scenario_only_check(self, canonical_rel: str, data: bytes) -> tuple[int, dict]:
+        argv = scenario_only_check_command(self.launcher, canonical_rel, text_from_stdin=True)
+        if self._check_runner is not None:
+            return await self._check_runner(argv, Path(canonical_rel), None, data)
+        try:
+            code, out, err = await process.run_to_end(
+                argv, cwd=self.root.root, timeout_s=self._check_timeout_s,
+                track=self._checks, stdin=data,
+            )
+        except TimeoutError:
+            raise Refused(
+                504,
+                "check-timeout",
+                f"the scenario check did not end in {self._check_timeout_s:g} s (it was stopped)",
+            ) from None
+        except OSError as e:
+            raise Refused(502, "launcher-start", f"cannot start {self.launcher.path}: {e}") from None
+        self._not_closing()
+        try:
+            result = json.loads(out)
+        except (ValueError, RecursionError):
+            result = None
+        if not isinstance(result, dict) or not isinstance(result.get("findings"), list):
+            tail = err.decode("utf-8", "replace").strip().splitlines()[-10:]
+            raise Refused(
+                502,
+                "launcher-output",
+                f"check --scenario-only --json exited with code {code} and did not write the check object",
+                tail,
+            )
+        return code, result
 
     async def _save_scenario_locked(
         self,
         canonical_rel: str,
         data: bytes,
         overwrite: bool,
-        meta: ScenarioMetadata,
     ) -> None:
         try:
-            _, target_path, existing_dir = await asyncio.to_thread(
+            await asyncio.to_thread(
                 resolve_scenario_save_target, self.root, canonical_rel, overwrite=overwrite,
             )
         except PathRejected as e:
             raise refusal_of(e) from None
-        sim_text, check_variant = build_standalone_scenario_check_sim(meta)
-        temp_sim_path: Path | None = None
-        temp_sc_path: Path | None = None
-        try:
-            def _stage_temps() -> tuple[Path, Path]:
-                fd_sim, raw_sim = tempfile.mkstemp(prefix="vehicle-sil-gui-sc-sim-", suffix=".yaml")
-                sim_p = Path(raw_sim)
-                try:
-                    with os.fdopen(fd_sim, "wb") as f_sim:
-                        f_sim.write(sim_text.encode("utf-8"))
-                except BaseException:
-                    sim_p.unlink(missing_ok=True)
-                    raise
-                if existing_dir is not None:
-                    sc_p = existing_dir / f".vehicle-sil-gui-scenario-{secrets.token_hex(8)}.yaml"
-                    fd_sc = os.open(
-                        sc_p,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-                        0o600,
-                    )
-                else:
-                    fd_sc, raw_sc = tempfile.mkstemp(prefix="vehicle-sil-gui-sc-", suffix=".yaml")
-                    sc_p = Path(raw_sc)
-                try:
-                    with os.fdopen(fd_sc, "wb") as f_sc:
-                        f_sc.write(data)
-                except BaseException:
-                    sc_p.unlink(missing_ok=True)
-                    sim_p.unlink(missing_ok=True)
-                    raise
-                return sim_p, sc_p
-
-            temp_sim_path, temp_sc_path = await asyncio.to_thread(_stage_temps)
-            for case_name, target_variant in scenario_check_targets(meta, check_variant):
-                req_payload: dict[str, object] = {
-                    "variant": target_variant,
-                    "scenario": str(temp_sc_path),
-                }
-                if case_name is not None:
-                    req_payload["case"] = case_name
-                req_file = make_request_file(req_payload)
-                try:
-                    _, raw_doc = await self._run_launcher_check(
-                        check_command(self.launcher, str(temp_sim_path), req_file), req_file,
-                    )
-                finally:
-                    control.remove(req_file)
-                cleaned = hide_request(raw_doc, temp_sc_path, canonical_rel)
-                cleaned = hide_request(cleaned, temp_sim_path, "the scenario check")
-                bad = filter_standalone_scenario_findings(
-                    cleaned if isinstance(cleaned, dict) else {}, canonical_rel,
-                )
-                if bad:
-                    raise Refused(
-                        422,
-                        "invalid-scenario",
-                        f"the launcher rejected scenario {canonical_rel} ({bad[0]['message']})",
-                        {"findings": bad},
-                    )
-        finally:
-            if temp_sc_path is not None:
-                await asyncio.to_thread(temp_sc_path.unlink, True)
-            if temp_sim_path is not None:
-                await asyncio.to_thread(temp_sim_path.unlink, True)
+        code, check_doc = await self._run_scenario_only_check(canonical_rel, data)
+        raw_findings = check_doc.get("findings")
+        findings = [f for f in raw_findings if isinstance(f, dict)] if isinstance(raw_findings, list) else []
+        errors = [f for f in findings if f.get("severity") == "error"]
+        if code != 0 or check_doc.get("result") != "passed" or errors:
+            reported = errors or findings or [{
+                "severity": "error",
+                "code": "invalid-scenario",
+                "file": canonical_rel,
+                "line": None,
+                "participant": None,
+                "network": None,
+                "message": f"scenario check failed (result: {check_doc.get('result')}, exit code {code})",
+            }]
+            first_msg = next(
+                (f["message"] for f in reported if isinstance(f.get("message"), str) and f["message"]),
+                f"scenario check failed (exit code {code})",
+            )
+            raise Refused(
+                422,
+                "invalid-scenario",
+                f"the launcher rejected scenario {canonical_rel} ({first_msg})",
+                {"findings": reported},
+            )
         try:
             _, target_path, _ = await asyncio.to_thread(
                 resolve_scenario_save_target, self.root, canonical_rel, overwrite=overwrite,

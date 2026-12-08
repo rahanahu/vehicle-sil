@@ -43,7 +43,7 @@ from stub_launcher_parts.common import (  # noqa: E402
     version as _version,
 )
 from stub_launcher_parts.connections import handle_connections as _handle_connections  # noqa: E402
-from stub_launcher_parts.inspect import inspect_config  # noqa: E402
+from stub_launcher_parts.inspect import inspect_config, inspect_scenario_only  # noqa: E402
 from stub_launcher_parts.monitor import handle_monitor as _handle_monitor  # noqa: E402
 from stub_launcher_parts.run import execute_run as _execute_run  # noqa: E402
 from stub_launcher_parts.serve import serve_main as _serve_main  # noqa: E402
@@ -71,6 +71,14 @@ def main(argv: list[str] | None = None) -> int:
         return _handle_connections(argv)
 
     if argv[:1] == ["check"]:
+        if "--scenario-only" in argv:
+            from_stdin = "--text-from-stdin" in argv
+            stdin_bytes = sys.stdin.buffer.read() if from_stdin else None
+            code, doc = inspect_scenario_only(
+                argv[-1], argv=argv[1:], text_from_stdin=from_stdin, stdin_bytes=stdin_bytes,
+            )
+            _emit(doc)
+            return code
         file_only = "--file-only" in argv
         variant_only = "--variant-only" in argv
         if not file_only:
