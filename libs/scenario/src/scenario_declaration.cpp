@@ -719,7 +719,7 @@ CaseSelection resolve_case_selection(const ParsedDeclaration& decl, const Scenar
 }
 
 void resolve_only_and_case(const ParsedYamlDoc& doc, const ParsedDeclaration& decl, const CaseDef* chosen_case,
-                           const ScenarioContext& context, ScenarioRead& out)
+                           const ScenarioContext& context, ScenarioRead& out, bool standalone)
 {
     const auto variant_error = [&out](std::size_t line, std::string message) {
         out.findings.push_back(config::Finding{config::Severity::Error, "scenario-variant", std::move(message), line, "", ""});
@@ -775,60 +775,63 @@ void resolve_only_and_case(const ParsedYamlDoc& doc, const ParsedDeclaration& de
             return;
         }
     }
-    if (context.variants.empty())
+    if (!standalone)
     {
+        if (context.variants.empty())
+        {
+            if (scenarioOnly)
+            {
+                out.only = scenarioOnly;
+                variant_error(scenarioOnlyLine,
+                              "only names " + config::detail::join(*scenarioOnly) +
+                                  ", but the configuration defines no variants: remove only, or add variants to the "
+                                  "configuration (docs/simulation-config.md)");
+            }
+            for (const CaseDef& c : decl.cases)
+            {
+                if (c.only)
+                {
+                    if (!out.only && chosen_case == &c)
+                    {
+                        out.only = c.only;
+                    }
+                    variant_error(c.only_line,
+                                  "case '" + c.name + "': only names " + config::detail::join(*c.only) +
+                                      ", but the configuration defines no variants: remove only, or add variants to the "
+                                      "configuration (docs/simulation-config.md)");
+                }
+            }
+            return;
+        }
         if (scenarioOnly)
         {
-            out.only = scenarioOnly;
-            variant_error(scenarioOnlyLine,
-                          "only names " + config::detail::join(*scenarioOnly) +
-                              ", but the configuration defines no variants: remove only, or add variants to the "
-                              "configuration (docs/simulation-config.md)");
+            for (const std::string& name : *scenarioOnly)
+            {
+                if (std::find(context.variants.begin(), context.variants.end(), name) == context.variants.end())
+                {
+                    const std::string guess = config::detail::closest(name, context.variants);
+                    variant_error(scenarioOnlyLine,
+                                  "only names the variant '" + name + "', which the configuration does not define" +
+                                      (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its variants are " +
+                                      config::detail::join(context.variants));
+                }
+            }
         }
         for (const CaseDef& c : decl.cases)
         {
             if (c.only)
             {
-                if (!out.only && chosen_case == &c)
+                for (const std::string& name : *c.only)
                 {
-                    out.only = c.only;
-                }
-                variant_error(c.only_line,
-                              "case '" + c.name + "': only names " + config::detail::join(*c.only) +
-                                  ", but the configuration defines no variants: remove only, or add variants to the "
-                                  "configuration (docs/simulation-config.md)");
-            }
-        }
-        return;
-    }
-    if (scenarioOnly)
-    {
-        for (const std::string& name : *scenarioOnly)
-        {
-            if (std::find(context.variants.begin(), context.variants.end(), name) == context.variants.end())
-            {
-                const std::string guess = config::detail::closest(name, context.variants);
-                variant_error(scenarioOnlyLine,
-                              "only names the variant '" + name + "', which the configuration does not define" +
-                                  (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its variants are " +
-                                  config::detail::join(context.variants));
-            }
-        }
-    }
-    for (const CaseDef& c : decl.cases)
-    {
-        if (c.only)
-        {
-            for (const std::string& name : *c.only)
-            {
-                if (std::find(context.variants.begin(), context.variants.end(), name) == context.variants.end())
-                {
-                    const std::string guess = config::detail::closest(name, context.variants);
-                    variant_error(c.only_line,
-                                  "case '" + c.name + "': only names the variant '" + name +
-                                      "', which the configuration does not define" +
-                                      (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its variants are " +
-                                      config::detail::join(context.variants));
+                    if (std::find(context.variants.begin(), context.variants.end(), name) == context.variants.end())
+                    {
+                        const std::string guess = config::detail::closest(name, context.variants);
+                        variant_error(c.only_line,
+                                      "case '" + c.name + "': only names the variant '" + name +
+                                          "', which the configuration does not define" +
+                                          (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its variants are " +
+                                          config::detail::join(context.variants));
+                    }
                 }
             }
         }

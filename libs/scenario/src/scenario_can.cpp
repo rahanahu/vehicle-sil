@@ -402,24 +402,27 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                             : std::vector<can_codec::RegisteredMessageInfo>{};
         if (matches.empty())
         {
-            std::vector<std::string> knownNames;
-            if (codec_registry_)
+            if (!is_standalone())
             {
-                for (const auto& info : codec_registry_->list_messages(target.network))
+                std::vector<std::string> knownNames;
+                if (codec_registry_)
                 {
-                    knownNames.push_back(info.definition.name);
+                    for (const auto& info : codec_registry_->list_messages(target.network))
+                    {
+                        knownNames.push_back(info.definition.name);
+                    }
                 }
+                const std::string guess = config::detail::closest(*target.message, knownNames);
+                error("scenario-can-message", msgLine,
+                      "unknown codec message '" + *target.message + "' on network '" + target.network + "'" +
+                          (guess.empty()
+                               ? (knownNames.empty()
+                                      ? std::string(": no codec messages are registered on this network (attach codecs in "
+                                                    "simulation.yaml or scenario codecs:)")
+                                      : ": registered messages are " + config::detail::join(knownNames))
+                               : ": did you mean '" + guess + "'?"),
+                      "", target.network);
             }
-            const std::string guess = config::detail::closest(*target.message, knownNames);
-            error("scenario-can-message", msgLine,
-                  "unknown codec message '" + *target.message + "' on network '" + target.network + "'" +
-                      (guess.empty()
-                           ? (knownNames.empty()
-                                  ? std::string(": no codec messages are registered on this network (attach codecs in "
-                                                "simulation.yaml or scenario codecs:)")
-                                  : ": registered messages are " + config::detail::join(knownNames))
-                           : ": did you mean '" + guess + "'?"),
-                  "", target.network);
         }
         else if (matches.size() > 1)
         {
@@ -529,13 +532,16 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                      "expect_can.expect must be a non-empty mapping of signal names to expectations, not " +
                          shown_value(*expectNode));
         }
-        else if (resolvedDef)
+        else if (resolvedDef || is_standalone())
         {
             std::vector<std::string> allSignalNames;
-            allSignalNames.reserve(resolvedDef->signals.size());
-            for (const auto& s : resolvedDef->signals)
+            if (resolvedDef)
             {
-                allSignalNames.push_back(s.name);
+                allSignalNames.reserve(resolvedDef->signals.size());
+                for (const auto& s : resolvedDef->signals)
+                {
+                    allSignalNames.push_back(s.name);
+                }
             }
 
             std::set<std::string> sigSeen;
@@ -547,37 +553,50 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                 {
                     continue; // yaml-duplicate-key already emitted
                 }
-                const auto sigIt = std::find_if(
-                    resolvedDef->signals.begin(), resolvedDef->signals.end(),
-                    [&sigName](const can_codec::SignalDef& s) { return s.name == sigName; });
-                if (sigIt == resolvedDef->signals.end())
+                const can_codec::SignalDef* sigDefPtr = nullptr;
+                if (resolvedDef)
                 {
-                    const std::string guess = config::detail::closest(sigName, allSignalNames);
-                    error_at("scenario-can-signal", sigEntry,
-                             "message '" + resolvedDef->name + "' has no signal '" + sigName + "'" +
-                                 (guess.empty()
-                                      ? (allSignalNames.empty()
-                                             ? std::string(": it defines no signals")
-                                             : ": its signals are " + config::detail::join(allSignalNames))
-                                      : ": did you mean '" + guess + "'?"),
-                             "", target.network);
+                    const auto sigIt = std::find_if(
+                        resolvedDef->signals.begin(), resolvedDef->signals.end(),
+                        [&sigName](const can_codec::SignalDef& s) { return s.name == sigName; });
+                    if (sigIt == resolvedDef->signals.end())
+                    {
+                        const std::string guess = config::detail::closest(sigName, allSignalNames);
+                        error_at("scenario-can-signal", sigEntry,
+                                 "message '" + resolvedDef->name + "' has no signal '" + sigName + "'" +
+                                     (guess.empty()
+                                          ? (allSignalNames.empty()
+                                                 ? std::string(": it defines no signals")
+                                                 : ": its signals are " + config::detail::join(allSignalNames))
+                                          : ": did you mean '" + guess + "'?"),
+                                 "", target.network);
+                        continue;
+                    }
+                    sigDefPtr = &*sigIt;
+                }
+                else if (sigName.empty())
+                {
+                    error_at("value", sigEntry, "expect_can.expect signal name must not be empty");
                     continue;
                 }
 
-                const can_codec::SignalDef& sigDef = *sigIt;
-                const bool isPureEnum = sigDef.kind == can_codec::SignalKind::Enum;
-                const bool hasEnums = !sigDef.enumerators.empty();
+                const std::string& labelSig = sigDefPtr != nullptr ? sigDefPtr->name : sigName;
+                const bool isPureEnum = sigDefPtr != nullptr && sigDefPtr->kind == can_codec::SignalKind::Enum;
+                const bool hasEnums = sigDefPtr != nullptr && !sigDefPtr->enumerators.empty();
                 std::vector<std::string> enumNames;
-                enumNames.reserve(sigDef.enumerators.size());
-                for (const auto& ev : sigDef.enumerators)
-                {
-                    enumNames.push_back(ev.name);
-                }
                 std::vector<std::string> specialNames;
-                specialNames.reserve(sigDef.special_values.size());
-                for (const auto& sv : sigDef.special_values)
+                if (sigDefPtr != nullptr)
                 {
-                    specialNames.push_back(sv.name);
+                    enumNames.reserve(sigDefPtr->enumerators.size());
+                    for (const auto& ev : sigDefPtr->enumerators)
+                    {
+                        enumNames.push_back(ev.name);
+                    }
+                    specialNames.reserve(sigDefPtr->special_values.size());
+                    for (const auto& sv : sigDefPtr->special_values)
+                    {
+                        specialNames.push_back(sv.name);
+                    }
                 }
 
                 const auto parse_compare_rhs = [&](const YamlNode& valNode, Compare op, const std::string& label,
@@ -588,13 +607,52 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                     }
                     const bool orderingOrNear =
                         op == Compare::Ge || op == Compare::Le || op == Compare::Gt || op == Compare::Lt || op == Compare::Near;
+                    if (sigDefPtr == nullptr)
+                    {
+                        if (orderingOrNear)
+                        {
+                            record_direct_param_usage(valNode, ParamType::Number);
+                            double num = 0.0;
+                            if (read_double_field(valNode, num))
+                            {
+                                outCmp.op = op;
+                                outCmp.is_enum = false;
+                                outCmp.number = num;
+                                return true;
+                            }
+                            error_at("scenario-can-value", valNode,
+                                     label + ": signal '" + labelSig + "' expects a number for '" +
+                                         std::string(compare_name(op)) + "', not " + shown_value(valNode));
+                            return false;
+                        }
+                        double num = 0.0;
+                        if (read_double_field(valNode, num))
+                        {
+                            outCmp.op = op;
+                            outCmp.is_enum = false;
+                            outCmp.number = num;
+                            return true;
+                        }
+                        std::string ename;
+                        if (is_non_empty_string_val(valNode, ename))
+                        {
+                            outCmp.op = op;
+                            outCmp.is_enum = true;
+                            outCmp.enum_name = std::move(ename);
+                            return true;
+                        }
+                        error_at("scenario-can-value", valNode,
+                                 label + ": signal '" + labelSig + "' expects a number or enumerator name, not " +
+                                     shown_value(valNode));
+                        return false;
+                    }
                     if (isPureEnum)
                     {
                         if (orderingOrNear)
                         {
                             error_at("scenario-can-value", valNode,
                                      label + ": '" + std::string(compare_name(op)) +
-                                         "' cannot be used on enum signal '" + sigDef.name + "': use eq or ne");
+                                         "' cannot be used on enum signal '" + labelSig + "': use eq or ne");
                             return false;
                         }
                         record_direct_param_usage(valNode, ParamType::String);
@@ -602,7 +660,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                         if (!is_non_empty_string_val(valNode, ename))
                         {
                             error_at("scenario-can-value", valNode,
-                                     label + ": enum signal '" + sigDef.name + "' expects an enumerator name (" +
+                                     label + ": enum signal '" + labelSig + "' expects an enumerator name (" +
                                          config::detail::join(enumNames) + "), not " + shown_value(valNode));
                             return false;
                         }
@@ -610,7 +668,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                         {
                             const std::string guess = config::detail::closest(ename, enumNames);
                             error_at("scenario-can-value", valNode,
-                                     label + ": unknown enumerator '" + ename + "' for signal '" + sigDef.name + "'" +
+                                     label + ": unknown enumerator '" + ename + "' for signal '" + labelSig + "'" +
                                          (guess.empty() ? " (valid: " + config::detail::join(enumNames) + ")"
                                                         : ": did you mean '" + guess + "'?"));
                             return false;
@@ -640,8 +698,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                             {
                                 const std::string guess = config::detail::closest(ename, enumNames);
                                 error_at("scenario-can-value", valNode,
-                                         label + ": unknown enumerator '" + ename + "' for signal '" + sigDef.name +
-                                             "'" +
+                                         label + ": unknown enumerator '" + ename + "' for signal '" + labelSig + "'" +
                                              (guess.empty() ? " (valid: " + config::detail::join(enumNames) + ")"
                                                             : ": did you mean '" + guess + "'?"));
                                 return false;
@@ -653,7 +710,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                         }
                     }
                     error_at("scenario-can-value", valNode,
-                             label + ": signal '" + sigDef.name + "' expects a number" +
+                             label + ": signal '" + labelSig + "' expects a number" +
                                  (!orderingOrNear && hasEnums
                                       ? " or enumerator name (" + config::detail::join(enumNames) + ")"
                                       : "") +
@@ -662,14 +719,14 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                 };
 
                 CanSignalExpectation sigExp;
-                sigExp.signal = sigDef.name;
+                sigExp.signal = labelSig;
                 sigExp.line = sLine;
                 const YamlNode& sigNode = *sigEntry.value;
 
                 if (!sigNode.is_mapping())
                 {
                     CanSignalComparison cmp;
-                    if (parse_compare_rhs(sigNode, Compare::Eq, "expect_can.expect." + sigDef.name, cmp))
+                    if (parse_compare_rhs(sigNode, Compare::Eq, "expect_can.expect." + labelSig, cmp))
                     {
                         sigExp.kind = CanSignalExpectation::Kind::Compare;
                         sigExp.comparisons.push_back(std::move(cmp));
@@ -682,7 +739,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                 if (sigNode.mapping_entries.empty())
                 {
                     error_at("value", sigNode,
-                             "expect_can.expect." + sigDef.name +
+                             "expect_can.expect." + labelSig +
                                  " must not be an empty mapping: give comparison operators, state, or special");
                     continue;
                 }
@@ -692,6 +749,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                 const YamlNode* specialNode = nullptr;
                 const YamlNode* tolNode = nullptr;
                 std::size_t nearIndex = static_cast<std::size_t>(-1);
+                bool hasNear = false;
                 bool hasCompare = false;
                 bool sigOk = true;
 
@@ -719,8 +777,12 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                     else if (const auto op = compare_of(opKey))
                     {
                         hasCompare = true;
+                        if (*op == Compare::Near)
+                        {
+                            hasNear = true;
+                        }
                         CanSignalComparison cmp;
-                        if (parse_compare_rhs(opNode, *op, "expect_can.expect." + sigDef.name + "." + opKey, cmp))
+                        if (parse_compare_rhs(opNode, *op, "expect_can.expect." + labelSig + "." + opKey, cmp))
                         {
                             if (*op == Compare::Near)
                             {
@@ -735,7 +797,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                     }
                     else
                     {
-                        unknown_key(opEntry, "expect_can.expect." + sigDef.name + ": ", kCanSignalOpKeys);
+                        unknown_key(opEntry, "expect_can.expect." + labelSig + ": ", kCanSignalOpKeys);
                         sigOk = false;
                     }
                 }
@@ -745,7 +807,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                 if (modes > 1)
                 {
                     error("scenario-can-value", sLine,
-                          "expect_can.expect." + sigDef.name +
+                          "expect_can.expect." + labelSig +
                               ": 'state', 'special', and value comparisons are mutually exclusive");
                     continue;
                 }
@@ -770,7 +832,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                             else
                             {
                                 error_at("scenario-can-value", *stateNode,
-                                         "expect_can.expect." + sigDef.name +
+                                         "expect_can.expect." + labelSig +
                                              ".state must be one of valid, not_available, error, out_of_range, "
                                              "undefined, or special, not " +
                                              shown_value(*stateNode));
@@ -780,7 +842,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                         else
                         {
                             error_at("scenario-can-value", *stateNode,
-                                     "expect_can.expect." + sigDef.name +
+                                     "expect_can.expect." + labelSig +
                                          ".state must be one of valid, not_available, error, out_of_range, undefined, "
                                          "or special, not " +
                                          shown_value(*stateNode));
@@ -801,15 +863,16 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                         if (!is_non_empty_string_val(*specialNode, spName))
                         {
                             error_at("scenario-can-value", *specialNode,
-                                     "expect_can.expect." + sigDef.name + ".special must be a special value name, not " +
+                                     "expect_can.expect." + labelSig + ".special must be a special value name, not " +
                                          shown_value(*specialNode));
                             sigOk = false;
                         }
-                        else if (std::find(specialNames.begin(), specialNames.end(), spName) == specialNames.end())
+                        else if (sigDefPtr != nullptr &&
+                                 std::find(specialNames.begin(), specialNames.end(), spName) == specialNames.end())
                         {
                             const std::string guess = config::detail::closest(spName, specialNames);
                             error_at("scenario-can-value", *specialNode,
-                                     "expect_can.expect." + sigDef.name + ": unknown special value '" + spName + "'" +
+                                     "expect_can.expect." + labelSig + ": unknown special value '" + spName + "'" +
                                          (guess.empty()
                                               ? (specialNames.empty()
                                                      ? std::string(" (signal has no special values)")
@@ -826,16 +889,16 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                 }
                 else
                 {
-                    if (nearIndex != static_cast<std::size_t>(-1) && tolNode == nullptr)
+                    if (hasNear && tolNode == nullptr)
                     {
                         error("missing-key", sLine,
-                              "expect_can.expect." + sigDef.name + ": 'near' requires 'tolerance' (>= 0)");
+                              "expect_can.expect." + labelSig + ": 'near' requires 'tolerance' (>= 0)");
                         sigOk = false;
                     }
-                    else if (tolNode != nullptr && nearIndex == static_cast<std::size_t>(-1))
+                    else if (tolNode != nullptr && !hasNear)
                     {
                         error_at("value", *tolNode,
-                                 "expect_can.expect." + sigDef.name + ": 'tolerance' requires 'near'");
+                                 "expect_can.expect." + labelSig + ": 'tolerance' requires 'near'");
                         sigOk = false;
                     }
                     else if (tolNode != nullptr)
@@ -849,7 +912,7 @@ void Reader::read_expect_can(const YamlNode& node, ScenarioStep& step)
                         else if (!read_double_field(*tolNode, tol) || tol < 0.0)
                         {
                             error_at("scenario-can-value", *tolNode,
-                                     "expect_can.expect." + sigDef.name +
+                                     "expect_can.expect." + labelSig +
                                          ".tolerance must be a non-negative number, not " + shown_value(*tolNode));
                             sigOk = false;
                         }

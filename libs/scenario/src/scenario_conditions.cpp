@@ -389,16 +389,23 @@ bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variabl
             rhs_text_out = rawText;
             return true;
         }
-        return !check_catalog_;
+        return is_inspect();
     }
     const ScenarioVariable& lhsVar = scenario_.variables[lhs_variable];
     const ScenarioVariable& rhsVar = scenario_.variables[*rhs];
-    const std::string pre = what + " of " + lhsVar.text + " (" + type_name(lhsVar.type) + ")";
+    const std::string pre =
+        is_standalone() ? (what + " of " + lhsVar.text) : (what + " of " + lhsVar.text + " (" + type_name(lhsVar.type) + ")");
     if (*rhs == lhs_variable)
     {
         error_at("scenario-value", var_node,
                  pre + " compares " + lhsVar.text + " with itself: name another variable, or write a constant value");
         return false;
+    }
+    if (is_standalone())
+    {
+        rhs_out = *rhs;
+        rhs_text_out = rhsVar.text;
+        return true;
     }
     const bool lhsNumeric = lhsVar.type == control::ValueType::Integer || lhsVar.type == control::ValueType::Real;
     const bool rhsNumeric = rhsVar.type == control::ValueType::Integer || rhsVar.type == control::ValueType::Real;
@@ -457,7 +464,8 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
         const std::string lhsText = scenario_.variables[*v].text;
 
         const UnboundConditionEntry parsed =
-            parse_unbound_condition_entry(*condEntry.value, name, /*emit_errors=*/true, &scenario_.variables[*v]);
+            parse_unbound_condition_entry(*condEntry.value, name, /*emit_errors=*/true,
+                                          is_standalone() ? nullptr : &scenario_.variables[*v]);
 
         ScenarioCondition condition;
         condition.variable = *v;
@@ -513,6 +521,28 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
                 {
                     condAbsent.push_back(state.absent[i]);
                 }
+            }
+            else if (is_standalone() && ordered)
+            {
+                const std::string what = cmp.key;
+                record_direct_param_usage(*cmp.rhs_node, ParamType::Number);
+                if (has_contract_error_at(*cmp.rhs_node))
+                {
+                    good = false;
+                    continue;
+                }
+                double num = 0.0;
+                if (!plain_number(*cmp.rhs_node, num))
+                {
+                    error_at("scenario-value", *cmp.rhs_node,
+                             what + " of " + lhsText + " must be a number, not " + shown_value(*cmp.rhs_node) +
+                                 (quoted(*cmp.rhs_node) ? ": write the number without quotes" : overflow_hint(*cmp.rhs_node)));
+                    good = false;
+                    continue;
+                }
+                condition.all.push_back(
+                    ScenarioComparison{cmp.op, control::Value{num}, cmp.op == Compare::Near ? tolerance : 0.0});
+                rhsTexts.emplace_back();
             }
             else
             {

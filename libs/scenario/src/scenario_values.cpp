@@ -100,15 +100,38 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     if (dot == std::string::npos || dot == 0 || dot + 1 == text.size())
     {
         const std::string hint =
-            check_catalog_ && dot == std::string::npos ? detail::missing_dot_variable_hint(catalog_, text) : std::string{};
+            is_bound() && dot == std::string::npos ? detail::missing_dot_variable_hint(catalog_, text) : std::string{};
         error("scenario-variable", line,
               "'" + text + "' is not a variable: write <participant>.<variable>" +
                   (hint.empty() ? ", e.g. " + example_variable() : ": " + hint));
         return std::nullopt;
     }
-    if (!check_catalog_)
+    if (is_inspect())
     {
         return std::nullopt;
+    }
+    if (is_standalone())
+    {
+        variables_.bad.erase(text);
+        const std::string participant = text.substr(0, dot);
+        const std::string name = text.substr(dot + 1);
+        auto sp = std::find_if(scenario_.participants.begin(), scenario_.participants.end(),
+                               [&participant](const ScenarioParticipant& s) { return s.name == participant; });
+        if (sp == scenario_.participants.end())
+        {
+            scenario_.participants.push_back(ScenarioParticipant{participant, SimDuration::zero()});
+            sp = scenario_.participants.end() - 1;
+        }
+        ScenarioVariable out;
+        out.participant = static_cast<std::size_t>(sp - scenario_.participants.begin());
+        out.name = name;
+        out.type = control::ValueType::Real;
+        out.text = text;
+        scenario_.variables.push_back(std::move(out));
+        variables_.infos.push_back(nullptr);
+        variables_.maps.push_back(nullptr);
+        variables_.index.emplace(text, scenario_.variables.size() - 1);
+        return scenario_.variables.size() - 1;
     }
     const std::string participant = text.substr(0, dot);
     const std::string name = text.substr(dot + 1);
@@ -246,8 +269,57 @@ std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t
                                                bool write, StepReadState* state)
 {
     const ScenarioVariable& v = scenario_.variables[variable];
-    const control::VariableInfo& info = *info_of(variable);
     const std::size_t line = node.location.line;
+    if (is_standalone() || info_of(variable) == nullptr)
+    {
+        const std::string pre = what + " of " + v.text;
+        if (has_contract_error_at(node))
+        {
+            return std::nullopt;
+        }
+        if (!is_scalar_value(node))
+        {
+            error_at("scenario-value", node, pre + " must be a value, not " + shown_value(node));
+            return std::nullopt;
+        }
+        bool b = false;
+        if (plain_bool(node, b))
+        {
+            return control::Value{b};
+        }
+        std::int64_t i = 0;
+        if (whole_number(node, i))
+        {
+            if (write && state != nullptr)
+            {
+                note_base(*state, variable, static_cast<double>(i), line, true);
+            }
+            return control::Value{i};
+        }
+        double d = 0.0;
+        if (plain_number(node, d))
+        {
+            if (write && state != nullptr)
+            {
+                note_base(*state, variable, d, line, true);
+            }
+            return control::Value{d};
+        }
+        std::string s;
+        if (plain_string(node, s))
+        {
+            if (s.empty())
+            {
+                error_at("scenario-value", node, pre + " must be a non-empty value, not " + shown_value(node));
+                return std::nullopt;
+            }
+            return control::Value{std::int64_t{0}};
+        }
+        error_at("scenario-value", node,
+                 pre + " must be a valid scalar value, not " + shown_value(node) + overflow_hint(node));
+        return std::nullopt;
+    }
+    const control::VariableInfo& info = *info_of(variable);
     const std::string pre = what + " of " + v.text + " (" + type_name(v.type) + ")";
     if (has_contract_error_at(node))
     {
@@ -378,6 +450,10 @@ std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t
 
 bool Reader::in_range(double value, std::size_t variable) const
 {
+    if (is_standalone() || info_of(variable) == nullptr)
+    {
+        return true;
+    }
     const control::VariableInfo& info = *info_of(variable);
     if (variables_.maps[variable] != nullptr)
     {
@@ -392,6 +468,10 @@ bool Reader::in_range(double value, std::size_t variable) const
 bool Reader::writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time,
                       const char* over_time)
 {
+    if (is_standalone() || info_of(variable) == nullptr)
+    {
+        return true;
+    }
     const ScenarioVariable& v = scenario_.variables[variable];
     const control::VariableInfo& info = *info_of(variable);
     if (info.causality == control::Causality::Output)

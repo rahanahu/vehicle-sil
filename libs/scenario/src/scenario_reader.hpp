@@ -152,11 +152,28 @@ struct CsvFile
     std::string problem; ///< if there is no table: after the file's name
 };
 
-/// Cache of parsed template files and CSV points files, reusable across cases in inspect_scenario().
+/// Raw codec file bytes cached once per normalized relative path across multi-case runs.
+struct CachedCodecBytes
+{
+    std::optional<std::string> bytes{};
+    std::string problem{};
+};
+
+/// Cache of parsed template files, CSV points files, and scenario codec files, reusable across
+/// cases in inspect_scenario() and check_scenario_standalone().
 struct SharedReadCache
 {
     std::map<std::string, CachedTemplate> templates{};
     std::map<std::string, CsvFile> files{};
+    std::map<std::string, CachedCodecBytes> codecs{};
+};
+
+/// How `Reader` resolves participants, variables, variants, and CAN codecs.
+enum class ReaderMode
+{
+    Bound,         ///< Full validation against simulation.yaml + ECU `--describe` catalog.
+    InspectParams, ///< Parameter discovery only (no variable/codec catalog binding).
+    Standalone,    ///< Full scenario grammar & self-consistency validation without simulation.yaml.
 };
 
 // --- reader state structs (grouped by responsibility) ---
@@ -331,8 +348,8 @@ class Reader
 {
 public:
     Reader(const ParsedYamlDoc& doc, const ScenarioCatalog& catalog, const ScenarioContext& context,
-           ScenarioRead& out, bool check_catalog = true, SharedReadCache* shared_cache = nullptr) :
-      catalog_(catalog), context_(context), out_(out), findings_(out.findings), check_catalog_(check_catalog),
+           ScenarioRead& out, ReaderMode mode = ReaderMode::Bound, SharedReadCache* shared_cache = nullptr) :
+      catalog_(catalog), context_(context), out_(out), findings_(out.findings), mode_(mode),
       cache_(shared_cache != nullptr ? *shared_cache : owned_cache_)
     {
         const auto slash = context_.scenario_file.find_last_of("/\\");
@@ -360,6 +377,9 @@ private:
     EvalScope& scope() noexcept { return scopes_.current(); }
     const EvalScope& scope() const noexcept { return scopes_.current(); }
     std::string current_file() const { return scopes_.current_file(); }
+    bool is_bound() const noexcept { return mode_ == ReaderMode::Bound; }
+    bool is_inspect() const noexcept { return mode_ == ReaderMode::InspectParams; }
+    bool is_standalone() const noexcept { return mode_ == ReaderMode::Standalone; }
     bool has_contract_error_at(const YamlNode& node) const
     {
         return param_at(node) == nullptr && doc().has_contract_error_at(node);
@@ -560,8 +580,15 @@ private:
     std::optional<std::string> choice(const YamlNode& node, const std::string& label,
                                       const std::vector<std::string>& options);
     std::optional<std::uint64_t> seed_of(const YamlNode& node, const std::string& label);
+    enum class LevelKind
+    {
+        Numeric,
+        NumericOrBool,
+        AnyScalar,
+    };
     std::optional<double> level(const YamlNode& node, std::size_t variable, const std::string& key,
-                                const std::string& what, StepReadState* state = nullptr);
+                                const std::string& what, StepReadState* state = nullptr,
+                                LevelKind kind = LevelKind::Numeric);
     std::optional<detail::Periodic> periodic_of(const Parts& parts, const std::string& what, std::size_t line,
                                                 std::string& text);
     std::optional<SimDuration> sampling(std::size_t variable, const std::string& what, std::size_t line, bool quiet);
@@ -669,7 +696,7 @@ private:
     const ScenarioContext& context_;
     ScenarioRead& out_;
     std::vector<config::Finding>& findings_;
-    bool check_catalog_ = true;
+    ReaderMode mode_ = ReaderMode::Bound;
     SharedReadCache owned_cache_{};
     SharedReadCache& cache_;
     std::string scenario_dir_prefix_{};

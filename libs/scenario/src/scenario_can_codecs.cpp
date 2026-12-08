@@ -60,9 +60,13 @@ const std::vector<std::string> kCodecEntryKeys = {"network", "file", "dbc_mode"}
 
 bool Reader::check_can_network_name(const std::string& net, std::size_t line, const std::string& prefix)
 {
-    if (!check_catalog_)
+    if (is_inspect())
     {
         return false;
+    }
+    if (is_standalone())
+    {
+        return !net.empty();
     }
     if (std::find(context_.can_networks.begin(), context_.can_networks.end(), net) != context_.can_networks.end())
     {
@@ -96,20 +100,24 @@ bool Reader::check_can_network_name(const std::string& net, std::size_t line, co
 
 void Reader::load_codecs(const YamlNode* codecs_node)
 {
-    if ((!check_catalog_ || context_.network_codecs.empty()) && codecs_node == nullptr)
+    if ((!is_bound() || context_.network_codecs.empty()) && codecs_node == nullptr)
     {
-        if (check_catalog_)
+        if (is_bound())
         {
             out_.network_codecs_checked = true;
         }
         return;
     }
-    if (check_catalog_)
+    if (is_bound())
     {
         codec_registry_ = std::make_shared<can_codec::CodecRegistry>();
 
         config::register_preloaded_network_codecs(context_.network_codecs, *codec_registry_, findings_);
         out_.network_codecs_checked = true;
+    }
+    else if (is_standalone() && codecs_node != nullptr)
+    {
+        codec_registry_ = std::make_shared<can_codec::CodecRegistry>();
     }
 
     if (codecs_node == nullptr)
@@ -245,16 +253,26 @@ void Reader::load_codecs(const YamlNode* codecs_node)
             error("scenario-codec-file", fileLine, at + ": codec file '" + rawFile + "' " + *pathErr, "", network);
             continue;
         }
-        const auto& readerFn = context_.read_codec ? context_.read_codec : context_.read_file;
-        if (!readerFn)
-        {
-            error("scenario-codec-file", fileLine,
-                  at + ": codec file '" + rawFile + "' cannot be read because no file reader is configured", "",
-                  network);
-            continue;
-        }
+        std::optional<std::string> content;
         std::string problem;
-        const std::optional<std::string> content = readerFn(normalizedRel, problem);
+        if (const auto cached = cache_.codecs.find(normalizedRel); cached != cache_.codecs.end())
+        {
+            content = cached->second.bytes;
+            problem = cached->second.problem;
+        }
+        else
+        {
+            const auto& readerFn = context_.read_codec ? context_.read_codec : context_.read_file;
+            if (!readerFn)
+            {
+                error("scenario-codec-file", fileLine,
+                      at + ": codec file '" + rawFile + "' cannot be read because no file reader is configured", "",
+                      network);
+                continue;
+            }
+            content = readerFn(normalizedRel, problem);
+            cache_.codecs.emplace(normalizedRel, CachedCodecBytes{content, problem});
+        }
         if (!content)
         {
             error("scenario-codec-file", fileLine,

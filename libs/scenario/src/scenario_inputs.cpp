@@ -122,7 +122,7 @@ void Reader::check_dithers()
     for (std::size_t i = 0; i < input_flow_.dithers.size(); ++i)
     {
         const DitherRecord& dither = input_flow_.dithers[i];
-        if (dither.off)
+        if (dither.off || is_standalone() || info_of(dither.variable) == nullptr)
         {
             continue;
         }

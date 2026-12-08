@@ -148,9 +148,10 @@ struct CaseSelection
 [[nodiscard]] CaseSelection resolve_case_selection(const ParsedDeclaration& decl, const ScenarioContext& context,
                                                    ScenarioRead& out);
 
-/// Validates scenario-level and case-level `only:` variant lists against `context.variants` and determines
-/// `out.case_details`, `out.only`, and `out.not_for_variant`.
+/// Validates scenario-level and case-level `only:` variant lists against `context.variants` (or
+/// checks top-level vs case `only:` intersection in `standalone` mode without a configuration) and
+/// determines `out.case_details`, `out.only`, and `out.not_for_variant`.
 void resolve_only_and_case(const ParsedYamlDoc& doc, const ParsedDeclaration& decl, const CaseDef* chosen_case,
-                           const ScenarioContext& context, ScenarioRead& out);
+                           const ScenarioContext& context, ScenarioRead& out, bool standalone = false);
 
 } // namespace vehicle_sil::scenario::reader
