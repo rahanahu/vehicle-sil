@@ -158,13 +158,13 @@ void traffic(const Options& o)
                 "network  participant  sent  received\n"
                 "BUS      A              19        76\n"
                 "BUS      B              19        76\n"
-                "BUS      Raw             -         -  not counted: no J1939 counters\n"
+                "BUS      Raw             -         -  not counted: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
                 "BUS      Door            -         -  not counted: counters mapped by variables\n"
                 "BUS      Tool           19        76\n"
                 "Empty    -               -         -  no participant known to be on it\n"
                 // Without --describe, the counters say where a participant is, not where it is not.
-                "Empty    Door            -         -  unplaced: no J1939 counters\n"
-                "Empty    Tool            -         -  unplaced: no J1939 counters\n",
+                "Empty    Door            -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
+                "Empty    Tool            -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n",
                 "the traffic of ECUs that are counted and not counted");
     for (int again = 0; again < 3; ++again)
     {
@@ -291,7 +291,7 @@ void traffic(const Options& o)
                 "network  participant  sent  received\n"
                 "CAN_A    Gateway        19         0\n"
                 "CAN_B    Sender         19         0\n"
-                "CAN_B    Gateway         -         -  unplaced: no J1939 counters\n",
+                "CAN_B    Gateway         -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n",
                 "the traffic with a gateway that its counters place on one of its two networks");
     require(fs::exists(mixed / "Gateway.heard"), "the gateway heard no frame on CAN_B");
     const Captured gateway_json = launch(o, {"run", "gateway.yaml", "--json"}, mixed);

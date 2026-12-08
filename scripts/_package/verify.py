@@ -670,11 +670,13 @@ def verify_command(args: argparse.Namespace) -> int:
             )
         finally:
             shutil.rmtree(native_dir, ignore_errors=True)
-        # Control-only requirements must not pull GUI-only packages.
+        # Control requirements include gRPC + PyYAML (for .yaml codecs / migrate-check) and must not pull GUI-only packages.
         control_reqs = (tools / "python" / "requirements-control.txt").read_text(encoding="utf-8")
-        for gui_only in ("aiohttp", "pydantic", "pyyaml"):
+        for gui_only in ("aiohttp", "pydantic"):
             if re.search(rf"(?mi)^{gui_only}==", control_reqs):
                 raise StepFailed(f"python/requirements-control.txt includes GUI-only package {gui_only}")
+        if not re.search(r"(?mi)^pyyaml==", control_reqs):
+            raise StepFailed("python/requirements-control.txt is missing pyyaml (needed for .yaml codecs and migrate-check)")
         # The launcher's control server through gRPC, with the archive's Python client and control-only requirements:
         # its release check, one write before the start, a step, a read
         # (examples/launch_control/write_before_start.py on the template's ECUs).

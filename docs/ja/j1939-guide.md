@@ -162,12 +162,17 @@ public:
 namespace can = vehicle_sil::can;
 auto& raw = ecu.can("VehicleCAN");
 raw.on_frame([&](const can::TimedFrame& f) {
-    if (f.frame.id == 0x100 && f.frame.length >= 1) { last_byte = f.frame.data[0]; }
+    if (f.frame.format == can::IdFormat::Standard && f.frame.id == 0x100 && f.frame.length >= 1) {
+        last_byte = f.frame.data[0];
+    }
 });
 ecu.every(100ms, [&raw](vehicle_sil::SimTime) {
-    static_cast<void>(raw.send(can::Frame{0x100, can::IdFormat::Standard, 1, {0x42}}));
+    static_cast<void>(raw.send(can::Frame::standard(0x100, {0x42})));
+    // 29 ビット拡張フレーム: raw.send(can::Frame::extended(0x18FF5001, {0xAA, 0xBB}));
 });
 ```
+
+`can::Frame::standard(id, payload)` と `can::Frame::extended(id, payload)` は `can::Frame`（`vehicle_sil/can/frame.hpp`）の `constexpr` ヘルパーで、集約型としての既定値を変えずに `format` と `length` の設定漏れを防ぎます。
 
 | 項目 | ルール |
 |---|---|
@@ -182,7 +187,7 @@ ecu.every(100ms, [&raw](vehicle_sil::SimTime) {
 ただし、`Peer` の J1939 のネットワークが利用者のポート（`j1939(name, port)`。Vector XL など）の上にあるときは別のバスになり、互いのフレームは受信しません。生の CAN は常に SIL Kit の上にあるためです。
 
 - **1 ステップ内の実行順**: `on_frame()` はステップの段階 1（ネットワークの受信と処理）で変数の書き込み反映や `on_step()`・`every()`・`at()` より前に呼ばれ、`send()` はステップの最後（段階 6）に送信します（[internals/execution.md](../internals/execution.md#order-within-one-step) の「Order within one step」）。
-- **生の CAN の通信量の確認**: `vehicle_sil_launch run` の `traffic:` の表は J1939 のカウンター（`j1939.<ネットワーク名>.frames_sent` と `frames_received`）だけを数えるため、`ecu.can()` だけを使う ECU は `not counted: no J1939 counters`（JSON では `no_counters`。[ネットワークの送受信（`traffic:`）](simulation-run.md#ネットワークの送受信traffic)）と表示されます。生の CAN の通信を確認するには、`--timeline <file> --record-can` でバス上のフレームを記録する（[仮想時刻付き CAN フレーム（`can_frames[]`）](timeline.md#仮想時刻付き-can-フレームcan_frames)）か、`ecu.output()` で独自の出力変数を宣言してください。
+- **生の CAN の通信量の確認**: `vehicle_sil_launch run` の `traffic:` の表は J1939 のカウンター（`j1939.<ネットワーク名>.frames_sent` と `frames_received`）だけを数えるため、`ecu.can()` だけを使う ECU は `not counted: J1939 only (raw CAN/non-J1939 traffic not counted)`（JSON では `no_counters`。[ネットワークの送受信（`traffic:`）](simulation-run.md#ネットワークの送受信traffic)）と表示されます。生の CAN の通信を確認するには、`--timeline <file> --record-can` でバス上のフレームを記録する（[仮想時刻付き CAN フレーム（`can_frames[]`）](timeline.md#仮想時刻付き-can-フレームcan_frames)）か、`ecu.output()` で独自の出力変数を宣言してください。
 
 ## メッセージを受信する
 
@@ -215,6 +220,18 @@ node.on_message(kPgnRaw, [&](const j1939::Message& m) { log(m.data); });   // �
 ### 1 回送信する
 
 `node.send()` で送信できるのは、ステップの中（ハンドラ、タイマー、`Ecu::every`、`Ecu::on_step`、`Ecu::at` などアプリの処理）だけです。結果は `SendStatus` で返ります（例外ではありません）。
+
+9〜1785 バイトのメッセージは自動で J1939 トランスポートプロトコルを使います。宛先を省略する（既定の `j1939::kGlobalAddress`）と **BAM**、特定の宛先アドレスを指定すると **RTS/CTS** で転送されます:
+
+```cpp
+const std::array<std::uint8_t, 12> payload{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+ecu.every(200ms, [&node, payload](vehicle_sil::SimTime) {
+    static_cast<void>(node.send(j1939::Pgn{0xFF20}, payload));        // 9 B 以上・グローバル宛て -> BAM
+    static_cast<void>(node.send(j1939::Pgn{0xEF00}, payload, 0x28));  // 9 B 以上・DA=0x28 宛て -> RTS/CTS
+});
+```
+
+受信側では、BAM・RTS/CTS ともに転送完了時に再構成済みの 12 バイトの `m.data` が `node.on_message(pgn, handler)` へ 1 回で渡されます。
 
 `main` から直接、`send()` や、送信するコンポーネントの関数（`examples/pid_stream` の `subscribe()`、`unsubscribe()` など）は呼べません（ステップの外のため）。
 

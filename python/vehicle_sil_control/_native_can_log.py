@@ -26,8 +26,8 @@ elif sys.platform == "darwin":
 else:
     NATIVE_LIB_FILENAME = "libvehicle_sil_can_log_c.so"
 
-VSL_CAN_LOG_C_ABI_VERSION = 6
-VSL_CAN_LOG_C_ABI_MIN_VERSION = 6
+VSL_CAN_LOG_C_ABI_VERSION = 7
+VSL_CAN_LOG_C_ABI_MIN_VERSION = 7
 
 VSL_CAN_LOG_OK = 0
 VSL_CAN_LOG_ERR_INVALID_ARG = 1
@@ -246,6 +246,7 @@ class _VslCanQueryRequest(ctypes.Structure):
         ("can_id_prefix", ctypes.c_char_p),
         ("pgns", ctypes.POINTER(ctypes.c_uint32)),
         ("pgn_count", ctypes.c_size_t),
+        ("pgn_prefix", ctypes.c_char_p),
         ("sas", ctypes.POINTER(ctypes.c_uint8)),
         ("sa_count", ctypes.c_size_t),
         ("das", ctypes.POINTER(ctypes.c_uint8)),
@@ -299,6 +300,7 @@ class _VslCanBucketsRequest(ctypes.Structure):
         ("can_id_prefix", ctypes.c_char_p),
         ("pgns", ctypes.POINTER(ctypes.c_uint32)),
         ("pgn_count", ctypes.c_size_t),
+        ("pgn_prefix", ctypes.c_char_p),
         ("sas", ctypes.POINTER(ctypes.c_uint8)),
         ("sa_count", ctypes.c_size_t),
         ("das", ctypes.POINTER(ctypes.c_uint8)),
@@ -591,11 +593,11 @@ def _aligned_struct_size(raw_size: int, align: int) -> int:
 
 
 if ctypes.sizeof(_VslCanQueryRequest) != _aligned_struct_size(
-    11 * ctypes.sizeof(ctypes.c_void_p), ctypes.alignment(ctypes.c_int64)
+    12 * ctypes.sizeof(ctypes.c_void_p), ctypes.alignment(ctypes.c_int64)
 ) + 64:  # pragma: no cover
     raise AssertionError(f"_VslCanQueryRequest size mismatch: {ctypes.sizeof(_VslCanQueryRequest)}")
 if ctypes.sizeof(_VslCanBucketsRequest) != _aligned_struct_size(
-    11 * ctypes.sizeof(ctypes.c_void_p), ctypes.alignment(ctypes.c_int64)
+    12 * ctypes.sizeof(ctypes.c_void_p), ctypes.alignment(ctypes.c_int64)
 ) + 48:  # pragma: no cover
     raise AssertionError(f"_VslCanBucketsRequest size mismatch: {ctypes.sizeof(_VslCanBucketsRequest)}")
 if ctypes.sizeof(_VslCanBucket) != 40 or _BUCKET_SIZE != 40:  # pragma: no cover
@@ -1466,6 +1468,7 @@ class NativeCanLogReader:
         can_ids: Sequence[int] = (),
         can_id_prefix: str = "",
         pgns: Sequence[int] = (),
+        pgn_prefix: str = "",
         sas: Sequence[int] = (),
         das: Sequence[int] = (),
         extended: bool | None = None,
@@ -1567,6 +1570,7 @@ class NativeCanLogReader:
         id_arr = (ctypes.c_uint32 * len(can_ids))(*can_ids) if can_ids else None
         id_prefix_bytes = _encode_optional_c_str(can_id_prefix, "can_id_prefix")
         pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
+        pgn_prefix_bytes = _encode_optional_c_str(pgn_prefix, "pgn_prefix")
         sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
         da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
 
@@ -1577,6 +1581,7 @@ class NativeCanLogReader:
         req.can_id_prefix = id_prefix_bytes
         req.pgns = pgn_arr if pgn_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
         req.pgn_count = len(pgns)
+        req.pgn_prefix = pgn_prefix_bytes
         req.sas = sa_arr if sa_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
         req.sa_count = len(sas)
         req.das = da_arr if da_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
@@ -1677,6 +1682,7 @@ class NativeCanLogReader:
         can_ids: Sequence[int] = (),
         can_id_prefix: str = "",
         pgns: Sequence[int] = (),
+        pgn_prefix: str = "",
         sas: Sequence[int] = (),
         das: Sequence[int] = (),
         extended: bool | None = None,
@@ -1767,6 +1773,7 @@ class NativeCanLogReader:
         id_arr = (ctypes.c_uint32 * len(can_ids))(*can_ids) if can_ids else None
         id_prefix_bytes = _encode_optional_c_str(can_id_prefix, "can_id_prefix")
         pgn_arr = (ctypes.c_uint32 * len(pgns))(*pgns) if pgns else None
+        pgn_prefix_bytes = _encode_optional_c_str(pgn_prefix, "pgn_prefix")
         sa_arr = (ctypes.c_uint8 * len(sas))(*sas) if sas else None
         da_arr = (ctypes.c_uint8 * len(das))(*das) if das else None
 
@@ -1777,6 +1784,7 @@ class NativeCanLogReader:
         req.can_id_prefix = id_prefix_bytes
         req.pgns = pgn_arr if pgn_arr is not None else ctypes.POINTER(ctypes.c_uint32)()
         req.pgn_count = len(pgns)
+        req.pgn_prefix = pgn_prefix_bytes
         req.sas = sa_arr if sa_arr is not None else ctypes.POINTER(ctypes.c_uint8)()
         req.sa_count = len(sas)
         req.das = da_arr if da_arr is not None else ctypes.POINTER(ctypes.c_uint8)()

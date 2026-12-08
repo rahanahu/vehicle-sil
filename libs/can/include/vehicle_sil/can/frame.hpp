@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <span>
 
 namespace vehicle_sil::can {
@@ -37,14 +38,60 @@ struct Frame
     std::uint8_t length = 0;
     std::array<std::uint8_t, kMaxPayload> data{};
 
+    /// Constructs a classic CAN frame with `format` and up to 8 payload bytes.
+    /// Payloads longer than 8 bytes preserve `length > kMaxPayload` (clamped to 255) so
+    /// `is_valid()` rejects them rather than silently truncating.
+    [[nodiscard]] static constexpr Frame make(std::uint32_t id, IdFormat format,
+                                              std::span<const std::uint8_t> payload) noexcept
+    {
+        Frame f{};
+        f.id = id;
+        f.format = format;
+        f.length = static_cast<std::uint8_t>(std::min<std::size_t>(payload.size(), 255u));
+        const std::size_t n = std::min<std::size_t>(payload.size(), kMaxPayload);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            f.data[i] = payload[i];
+        }
+        return f;
+    }
+
+    /// Constructs an 11-bit standard CAN frame (`IdFormat::Standard`).
+    [[nodiscard]] static constexpr Frame standard(std::uint32_t id,
+                                                  std::span<const std::uint8_t> payload = {}) noexcept
+    {
+        return make(id, IdFormat::Standard, payload);
+    }
+
+    /// Constructs an 11-bit standard CAN frame (`IdFormat::Standard`) from a braced byte list.
+    [[nodiscard]] static constexpr Frame standard(std::uint32_t id,
+                                                  std::initializer_list<std::uint8_t> payload) noexcept
+    {
+        return make(id, IdFormat::Standard, {payload.begin(), payload.size()});
+    }
+
+    /// Constructs a 29-bit extended CAN frame (`IdFormat::Extended`).
+    [[nodiscard]] static constexpr Frame extended(std::uint32_t id,
+                                                  std::span<const std::uint8_t> payload = {}) noexcept
+    {
+        return make(id, IdFormat::Extended, payload);
+    }
+
+    /// Constructs a 29-bit extended CAN frame (`IdFormat::Extended`) from a braced byte list.
+    [[nodiscard]] static constexpr Frame extended(std::uint32_t id,
+                                                  std::initializer_list<std::uint8_t> payload) noexcept
+    {
+        return make(id, IdFormat::Extended, {payload.begin(), payload.size()});
+    }
+
     /// The payload bytes (the first `length` bytes of `data`, at most 8).
-    [[nodiscard]] std::span<const std::uint8_t> payload() const noexcept
+    [[nodiscard]] constexpr std::span<const std::uint8_t> payload() const noexcept
     {
         return {data.data(), std::min<std::size_t>(length, kMaxPayload)};
     }
 
     /// Equal identifier, format and payload.
-    [[nodiscard]] friend bool operator==(const Frame& a, const Frame& b) noexcept
+    [[nodiscard]] friend constexpr bool operator==(const Frame& a, const Frame& b) noexcept
     {
         if (a.id != b.id || a.format != b.format || a.length != b.length)
         {

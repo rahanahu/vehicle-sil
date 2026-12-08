@@ -774,7 +774,7 @@ When the simulation started, the result shows after the participant table whethe
 | `not counted: no control link` | `"no_control_link"` | Its connection to ECU variables did not connect (`--no-control`, or an executable without one) |
 | `not counted: restarted` | `"restarted"` | A process with the same name was started again (its counts start again from 0) |
 | `not counted: real time` | `"real_time"` | It does not run in virtual time (the times of its values are not the simulation's). This includes a participant that reports virtual time but whose values ran more than 64 controller time steps ahead |
-| `not counted: no J1939 counters` | `"no_counters"` | It has no counters for that network (it uses the network as raw CAN, LIN or Ethernet) |
+| `not counted: J1939 only (raw CAN/non-J1939 traffic not counted)` | `"no_counters"` | It has no counters for that network (it uses the network as raw CAN, LIN or Ethernet) |
 | `not counted: counters mapped by variables` | `"mapped"` | The configuration's `variables` maps one of its counters (its values differ from the executable's) |
 | `not counted: no sample before the end` | `"no_sample"` | No value of a step before the end arrived |
 
@@ -783,9 +783,9 @@ When the simulation started, the result shows after the participant table whethe
 | Shown at the right | `reason` in the JSON | Meaning |
 |---|---|---|
 | `unplaced: no control link` | `"no_control_link"` | No connection to its ECU variables had connected when the run ended. Either it has none (a logger, a bridge, another tool, `--no-control`), which is the same in every run, or its connection came too late in this run (`run` does not wait for the connection of a `describe: false` participant). The launcher cannot tell these apart. If the participant has a connection, a longer run places it |
-| `unplaced: no J1939 counters` | `"no_counters"` | Its connection to ECU variables has no counters for the network (in the row with `-` as the network: for any network of the configuration file). This is the same in every run of the configuration |
+| `unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)` | `"no_counters"` | Its connection to ECU variables has no counters for the network (in the row with `-` as the network: for any network of the configuration file). This is the same in every run of the configuration |
 
-Because the `traffic:` table counts J1939 counters only, raw CAN networks show `not counted: no J1939 counters`. To inspect raw CAN frames, run with `--timeline <file> --record-can` (see [Virtual-time CAN frames (`can_frames[]`)](timeline.md#virtual-time-can-frames-can_frames)).
+Because the `traffic:` table counts J1939 counters only, raw CAN networks show `not counted: J1939 only (raw CAN/non-J1939 traffic not counted)`. To inspect raw CAN frames, run with `--timeline <file> --record-can` (see [Virtual-time CAN frames (`can_frames[]`)](timeline.md#virtual-time-can-frames-can_frames)).
 
 ### Run findings (`code`)
 

@@ -312,19 +312,23 @@ def test_schemas(tmp: Path) -> None:
           f"the schemas of the tools replace the old one and add the missing one; the project's own file and the "
           f"file that is not .json stay out of it ({contents()})")
     said = lines(p)
-    check(len(said) == 1 and "scenario.schema.json, simulation.schema.json" in said[0] and str(schema) in said[0]
-          and "own.schema.json" not in said[0], f"one line says which schemas were copied and where: {p.stdout}")
+    check(len(said) == 1 and "2 updated, 0 unchanged" in said[0]
+          and "scenario.schema.json, simulation.schema.json" in said[0] and str(schema) in said[0]
+          and "own.schema.json" not in said[0], f"one line says which schemas were copied and counts: {p.stdout}")
 
     p = get_tools(GET_TOOLS, *common)
-    check(p.returncode == 0 and "already there" in p.stdout and lines(p) == [],
-          f"a second time, the schemas are the same: nothing copied, nothing said ({p.returncode}: {p.stdout} {p.stderr})")
+    said = lines(p)
+    check(p.returncode == 0 and "already there" in p.stdout and len(said) == 1
+          and "0 updated, 2 unchanged" in said[0],
+          f"a second time, the schemas are the same: reports 0 updated, 2 unchanged ({p.returncode}: {p.stdout} {p.stderr})")
 
     (schema / "scenario.schema.json").write_bytes(b"{}\n")
     p = get_tools(GET_TOOLS, *common)
     said = lines(p)
     check(p.returncode == 0 and contents()["scenario.schema.json"] == new["scenario.schema.json"] and len(said) == 1
+          and "1 updated, 1 unchanged" in said[0]
           and "scenario.schema.json" in said[0] and "simulation.schema.json" not in said[0],
-          f"tools already there, one schema differs: that one is written again and named ({p.returncode}: {p.stdout} {p.stderr})")
+          f"tools already there, one schema differs: that one is written again with updated/unchanged counts ({p.returncode}: {p.stdout} {p.stderr})")
 
     absent = tmp / "absent" / "schema"
     p = get_tools(GET_TOOLS, "--platform", "linux-x86_64", "--dir", tools, "--schema-dir", absent)

@@ -11,7 +11,12 @@ import math
 import sys
 from typing import Any, Callable, Literal, Mapping, Sequence
 
-from .can_log import J1939_STATUSES, J1939_TRANSPORTS, normalize_can_j1939_query_args
+from .can_log import (
+    J1939_STATUSES,
+    J1939_TRANSPORTS,
+    _normalize_prefix_arg,
+    normalize_can_j1939_query_args,
+)
 
 DBC_MODES: tuple[str, ...] = ("auto", "raw", "j1939")
 LIST_DATA_PREVIEW_MAX_BYTES: int = 16
@@ -159,6 +164,13 @@ def add_raw_can_query_flags(
     """Register raw CAN frame query, summary, bucket, latest, and codec flags."""
     parser.add_argument("--network", action="append", default=None, help="filter by CAN network (repeatable)")
     parser.add_argument("--id", dest="can_id", default=None, help="CAN ID (decimal or 0x hex)")
+    parser.add_argument(
+        "--id-prefix",
+        dest="can_id_prefix",
+        default=None,
+        help="hex prefix filter on raw CAN ID (exact numeric, zero-padded 3-digit STD / 8-digit EXT prefix, "
+        "or unpadded hex prefix; e.g. '123' or '0x18F0')",
+    )
     ext_grp = parser.add_mutually_exclusive_group()
     ext_grp.add_argument("--extended", action="store_true", default=False, help="29-bit extended frames only")
     ext_grp.add_argument("--standard", action="store_true", default=False, help="11-bit standard frames only")
@@ -179,6 +191,12 @@ def add_raw_can_query_flags(
         default=None,
         help="raw 29-bit frame PGN (decimal or 0x hex); matches TP.CM (0xEC00)/TP.DT (0xEB00) frame headers, "
         f"not reconstructed J1939 payload PGNs (use '{j1939_cmd} --pgn' for reconstructed messages)",
+    )
+    parser.add_argument(
+        "--pgn-prefix",
+        default=None,
+        help="hex prefix filter on raw 29-bit frame header PGN (exact numeric, 4/5-digit padded prefix, or "
+        f"unpadded hex prefix; e.g. 'F00' or '0x1FF2'; use '{j1939_cmd} --pgn-prefix' for reconstructed messages)",
     )
     parser.add_argument("--sa", default=None, help="raw 29-bit J1939 source address (decimal or 0x hex)")
     parser.add_argument("--da", default=None, help="raw 29-bit J1939 destination address (decimal or 0x hex)")
@@ -486,7 +504,13 @@ def _parse_int_bounded(text: str, label: str, *, min_val: int, max_val: int) -> 
 def parse_raw_can_args(args: argparse.Namespace, *, is_live: bool = False) -> dict[str, Any]:
     """Validate and normalize CLI arguments for ``timeline can`` and live ``can``."""
     can_id = _parse_int_bounded(args.can_id, "--id", min_val=0, max_val=0x1FFFFFFF) if args.can_id is not None else None
+    can_id_prefix = _normalize_prefix_arg(
+        getattr(args, "can_id_prefix", None), "--id-prefix", error_cls=ValueError
+    )
     pgn = _parse_int_bounded(args.pgn, "--pgn", min_val=0, max_val=0x3FFFF) if args.pgn is not None else None
+    pgn_prefix = _normalize_prefix_arg(
+        getattr(args, "pgn_prefix", None), "--pgn-prefix", error_cls=ValueError
+    )
     sa = _parse_int_bounded(args.sa, "--sa", min_val=0, max_val=0xFF) if args.sa is not None else None
     da = _parse_int_bounded(args.da, "--da", min_val=0, max_val=0xFF) if args.da is not None else None
     da_kind = args.da_kind
@@ -517,11 +541,13 @@ def parse_raw_can_args(args: argparse.Namespace, *, is_live: bool = False) -> di
         conflicting: list[str] = []
         latest_disallowed = (
             ("--id", args.can_id is not None),
+            ("--id-prefix", getattr(args, "can_id_prefix", None) is not None),
             ("--extended", bool(args.extended)),
             ("--standard", bool(args.standard)),
             ("--rtr/--no-rtr", rtr is not None),
             ("--fd/--no-fd", fd is not None),
             ("--pgn", args.pgn is not None),
+            ("--pgn-prefix", getattr(args, "pgn_prefix", None) is not None),
             ("--sa", args.sa is not None),
             ("--da", args.da is not None),
             ("--da-kind", da_kind is not None),
@@ -556,10 +582,12 @@ def parse_raw_can_args(args: argparse.Namespace, *, is_live: bool = False) -> di
     return {
         "network": args.network,
         "can_id": can_id,
+        "can_id_prefix": can_id_prefix,
         "extended": extended,
         "rtr": rtr,
         "fd": fd,
         "pgn": pgn,
+        "pgn_prefix": pgn_prefix,
         "sa": sa,
         "da": da,
         "da_kind": da_kind,
@@ -1054,10 +1082,12 @@ def run_timeline_can(
     filter_kwargs: dict[str, Any] = {
         "network": parsed["network"],
         "can_id": parsed["can_id"],
+        "can_id_prefix": parsed["can_id_prefix"],
         "extended": parsed["extended"],
         "rtr": parsed["rtr"],
         "fd": parsed["fd"],
         "pgn": parsed["pgn"],
+        "pgn_prefix": parsed["pgn_prefix"],
         "sa": parsed["sa"],
         "da": parsed["da"],
         "da_kind": parsed["da_kind"],
@@ -1222,10 +1252,12 @@ def run_live_can(
     filter_kwargs: dict[str, Any] = {
         "network": parsed["network"],
         "can_id": parsed["can_id"],
+        "can_id_prefix": parsed["can_id_prefix"],
         "extended": parsed["extended"],
         "rtr": parsed["rtr"],
         "fd": parsed["fd"],
         "pgn": parsed["pgn"],
+        "pgn_prefix": parsed["pgn_prefix"],
         "sa": parsed["sa"],
         "da": parsed["da"],
         "da_kind": parsed["da_kind"],
