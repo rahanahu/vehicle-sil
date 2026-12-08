@@ -631,4 +631,57 @@ variants:
     expect(eth.mac).toBe('02:00:00:00:00:01');
     expect(eth.controllers).toEqual(['ETH0']);
   });
+
+  it('normalizes empty or whitespace-only mac and j1939_name to null', () => {
+    const check = checkOf([]);
+    check.participants = [
+      {
+        name: 'ECU_A',
+        line: 10,
+        required: true,
+        enabled: true,
+        manual: false,
+        step_ms: 10,
+        status: 'described',
+        variables: null,
+        control: null,
+        raw: {
+          describe: true,
+          reported: {
+            networks: [
+              {
+                name: 'ETH0',
+                kind: 'ethernet',
+                use: 'ethernet',
+                nodes: [],
+                mac: '   ',
+              },
+              {
+                name: 'J1939_CAN',
+                kind: 'can',
+                use: 'j1939',
+                nodes: [
+                  {
+                    address: 0x2a,
+                    j1939_name: '',
+                    name: '  ',
+                    arbitrary_address_capable: false,
+                  },
+                ],
+                mac: null,
+              },
+            ],
+          },
+          network_map: null,
+        },
+      },
+    ];
+
+    const v = view(open(START), check);
+    const byFrom = new Map(v.participants[0].channels.map((c) => [c.from, c]));
+    expect(byFrom.get('ETH0')!.mac).toBeNull();
+    expect(byFrom.get('J1939_CAN')!.j1939Nodes).toEqual([
+      { address: 0x2a, j1939Name: null, arbitraryAddressCapable: false },
+    ]);
+  });
 });

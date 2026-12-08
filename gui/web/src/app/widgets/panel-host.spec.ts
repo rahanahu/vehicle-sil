@@ -17,12 +17,21 @@ class FakeModules extends PanelModules {
   readonly imported: string[] = [];
   hotVersion = 0;
   disconnectedCount = 0;
+  flakyBroken = true;
 
   protected override importModule(href: string): Promise<unknown> {
     this.imported.push(href);
     const parsed = new URL(href);
     if (parsed.pathname.endsWith('/broken.js')) {
       return Promise.reject(new SyntaxError(`Unexpected token at ${href}`));
+    }
+    if (parsed.pathname.endsWith('/flaky.js')) {
+      if (this.flakyBroken) {
+        return Promise.reject(new SyntaxError(`Transient syntax error at ${href}`));
+      }
+      definePanel('test-flaky-panel', (ctx) => {
+        ctx.host.textContent = 'flaky recovered';
+      });
     }
     if (parsed.pathname.endsWith('/good.js') && !customElements.get('test-good-panel')) {
       customElements.define(
@@ -52,6 +61,16 @@ class FakeModules extends PanelModules {
         class extends HTMLElement {
           connectedCallback() {
             this.textContent = 'legacy v1';
+          }
+        },
+      );
+    }
+    if (parsed.pathname.endsWith('/legacy-cache.js')) {
+      customElements.define(
+        'test-legacy-cache-panel',
+        class extends HTMLElement {
+          connectedCallback() {
+            this.textContent = 'legacy-cache v1';
           }
         },
       );
@@ -192,5 +211,73 @@ describe('PanelHost', () => {
     expect(problem).toContain('@vehicle-sil/gui-client/panel');
     expect(problem).not.toContain('KEY');
     expect(host.querySelector('test-legacy-panel')).not.toBeNull();
+  });
+
+  it('does not poison cached load() or sibling panels when a reload fails with NotSupportedError', async () => {
+    const sharedMods = [
+      { module: 'panels/hot.js', url: 'panels/KEY/panels/hot.js' },
+      { module: 'panels/legacy-cache.js', url: 'panels/KEY/panels/legacy-cache.js' },
+    ];
+    // Initial mount of both panels succeeds
+    const firstLegacy = await render({ panel: 'test-legacy-cache-panel', label: 'Legacy' }, [
+      'panels/hot.js',
+      'panels/legacy-cache.js',
+    ]);
+    expect(firstLegacy.host.querySelector('[data-testid="panel-problem"]')).toBeNull();
+
+    // Triggering reload on the legacy panel fails with NotSupportedError
+    firstLegacy.host.querySelector<HTMLButtonElement>('[data-testid="panel-reload"]')!.click();
+    firstLegacy.fixture.detectChanges();
+    await firstLegacy.fixture.whenStable();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    firstLegacy.fixture.detectChanges();
+    expect(firstLegacy.host.querySelector('[data-testid="panel-problem"]')?.textContent).toContain(
+      'definePanel',
+    );
+
+    // Subsequent normal load() and remounts (tab switch / filter clear / sibling panel) remain healthy
+    expect(await modules.load(sharedMods)).toEqual([]);
+
+    const remountedLegacy = await render({ panel: 'test-legacy-cache-panel', label: 'Legacy' }, [
+      'panels/hot.js',
+      'panels/legacy-cache.js',
+    ]);
+    expect(remountedLegacy.host.querySelector('[data-testid="panel-problem"]')).toBeNull();
+    expect(remountedLegacy.host.querySelector('test-legacy-cache-panel')?.textContent).toBe(
+      'legacy-cache v1',
+    );
+
+    const siblingHot = await render({ panel: 'test-hot-panel', label: 'Hot' }, [
+      'panels/hot.js',
+      'panels/legacy-cache.js',
+    ]);
+    expect(siblingHot.host.querySelector('[data-testid="panel-problem"]')).toBeNull();
+    expect(siblingHot.host.querySelector('test-hot-panel')?.textContent).toBe('hot v2');
+  });
+
+  it('updates cached load() to success when a reload recovers from an initial load error', async () => {
+    const flakyMod = [{ module: 'panels/flaky.js', url: 'panels/KEY/panels/flaky.js' }];
+    modules.flakyBroken = true;
+    const initialFailures = await modules.load(flakyMod);
+    expect(initialFailures).toHaveLength(1);
+
+    modules.flakyBroken = false;
+    const reloadFailures = await modules.reload(flakyMod);
+    expect(reloadFailures).toEqual([]);
+    expect(await modules.load(flakyMod)).toEqual([]);
+  });
+
+  it('rejects cross-origin module URLs without calling importModule', async () => {
+    const countBefore = modules.imported.length;
+    const crossOrigin = [
+      { module: 'panels/evil.js', url: 'https://evil.example/panels/evil.js' },
+      { module: 'panels/data.js', url: 'data:text/javascript,export default 1' },
+    ];
+    const loadFailures = await modules.load(crossOrigin);
+    expect(loadFailures).toHaveLength(2);
+    expect(loadFailures.every((f) => f.message.includes('same-origin'))).toBe(true);
+    const reloadFailures = await modules.reload(crossOrigin);
+    expect(reloadFailures).toHaveLength(2);
+    expect(modules.imported).toHaveLength(countBefore);
   });
 });

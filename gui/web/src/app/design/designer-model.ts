@@ -236,6 +236,11 @@ export interface DesignerView {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const asText = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+const asNonEmptyText = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
 const asInt = (value: unknown): number | null =>
   typeof value === 'number' && Number.isInteger(value) ? value : null;
 const asList = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
@@ -351,7 +356,7 @@ export function view(model: DesignerModel, check: CheckResult): DesignerView {
         if (kind !== null && !channel.kinds.includes(kind)) channel.kinds.push(kind);
         if (use !== null && !channel.uses.includes(use)) channel.uses.push(use);
         if (kind === 'ethernet') {
-          channel.mac ??= asText(entry['mac']);
+          channel.mac ??= asNonEmptyText(entry['mac']);
         }
         const linRole = parseLinRole(use, asText(entry['role']));
         if (linRole !== null && !channel.linRoles.includes(linRole)) {
@@ -376,7 +381,7 @@ export function view(model: DesignerModel, check: CheckResult): DesignerView {
           if (address === null || address < 0 || address > 255) continue;
           channel.j1939Nodes.push({
             address,
-            j1939Name: asText(rawNode['j1939_name']) ?? asText(rawNode['name']),
+            j1939Name: asNonEmptyText(rawNode['j1939_name']) ?? asNonEmptyText(rawNode['name']),
             arbitraryAddressCapable: rawNode['arbitrary_address_capable'] === true,
           });
         }

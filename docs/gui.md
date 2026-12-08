@@ -1293,7 +1293,7 @@ The server serves the client library and the parts to a screen of your own, with
 | `GET /vsil/vehicle-sil-elements.css` | Optional zero-build baseline stylesheet for `<vsil-*>` elements (`text/css`; `[hidden]`, `.tabnum`, caution/error states, `forced-colors`). |
 | `GET /vsil/panel.d.ts` | Standalone TypeScript declaration file (`text/plain`) for zero-build custom panels using `definePanel` / `PanelVariableHandle`. |
 | Any other name under `vsil/` (other files of the directory, another letter case, `..` and encoded paths) | 404. Only these four names are served, and no path is built from the request. |
-| The files are not built (in the repository, `build/gui-client/`) | 404 that names the two files and says what to run (`npm ci && npm run build:client` in `gui/web` of the repository; unpack the tools archive again). The server looks again at each request, so a build made after it started is found. At the first such request it also writes the same on stderr, with the two places it looked. The tools archive has the files inside the GUI. |
+| The files are not built (in the repository, `build/gui-client/`) | 404 that names the two core bundle files (`vehicle-sil-gui-client.mjs` and `vehicle-sil-gui-elements.mjs`) and says what to run (`npm ci && npm run build:client` in `gui/web` of the repository; unpack the tools archive again). The server looks again at each request, so a build made after it started is found. At the first such request it also writes the same on stderr, with the two places it looked. The tools archive has the files inside the GUI. |
 
 ### CSP restrictions
 

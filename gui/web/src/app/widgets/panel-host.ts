@@ -70,7 +70,16 @@ export class PanelModules {
     { module, url }: DashboardPanelModule,
     version?: number,
   ): Promise<ModuleFailure | null> {
+    const baseOrigin = new URL(this.base).origin;
     const plain = new URL(url, this.base);
+    if (plain.origin !== baseOrigin) {
+      const failure: ModuleFailure = { module, message: 'module URL must be same-origin' };
+      const rejected = Promise.resolve(failure);
+      if (version === undefined) {
+        this.loading.set(url, rejected);
+      }
+      return rejected;
+    }
     const plainHref = plain.href;
     const target = new URL(plainHref);
     if (version !== undefined) {
@@ -80,7 +89,12 @@ export class PanelModules {
     const loading = Promise.resolve()
       .then(() => this.importModule(href))
       .then(
-        () => null,
+        () => {
+          if (version !== undefined) {
+            this.loading.set(url, Promise.resolve(null));
+          }
+          return null;
+        },
         // ブラウザの文は URL を含むことがある: 画面に出す文では、URL（起動ごとの key 入り）を名前に置き換える
         (error: unknown): ModuleFailure => ({
           module,
@@ -94,7 +108,9 @@ export class PanelModules {
           ...(isAlreadyDefinedError(error) ? { alreadyDefined: true } : {}),
         }),
       );
-    this.loading.set(url, loading);
+    if (version === undefined) {
+      this.loading.set(url, loading);
+    }
     return loading;
   }
 
