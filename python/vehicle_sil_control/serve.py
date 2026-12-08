@@ -32,17 +32,20 @@ from .protocol import (
     MAX_COMMAND_ID,
     MAX_COMMAND_LINE,
     REASON_TRACE_ENABLED,
+    STEP_MS_MAX,
     encode_ndjson,
     serve_prepare_command,
     serve_run_command,
     serve_run_scenario_payload,
     stop_command_line,
     validate_ms_int,
+    validate_ms_or_sim_time,
     validate_name_sequence,
     validate_record_after_fail_ms,
     write_request_file,
     write_scenario_file,
 )
+from .sim_time import SimTime
 
 if TYPE_CHECKING:
     from .client import Control
@@ -54,6 +57,60 @@ _MAX_STDERR_CHARS = 64 * 1024
 _STATUS_ENVELOPE_KEYS = frozenset(("event", "seq", "t_ms", "id"))
 _CAN_MAX_BYTES_MIN = 65_536
 _CAN_MAX_BYTES_MAX = 4_294_967_296
+
+
+def execution_status(reply_or_event: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return the normalized `ExecutionStatus` dict from a `Serve.prepare()` / `Serve.status()`
+    reply, an Events v4 `status` / `prepare` / `result` event, or an existing `ExecutionStatus` mapping."""
+    if not isinstance(reply_or_event, Mapping):
+        raise TypeError(f"reply_or_event must be a mapping, got {type(reply_or_event).__name__}")
+    nested = reply_or_event.get("status")
+    if isinstance(nested, Mapping):
+        return dict(nested)
+    if reply_or_event.get("event") in ("prepare", "result"):
+        return {}
+    return {k: v for k, v in reply_or_event.items() if k not in _STATUS_ENVELOPE_KEYS}
+
+
+class ServeReply(dict):
+    """`dict` subclass returned by `Serve.prepare()` and `Serve.status()`.
+
+    100% compatible with plain `dict` indexing (`prep["status"]["launcher_state"]`,
+    `st["launcher_state"]`), `isinstance(..., dict)`, equality, and `json.dumps()`, while
+    exposing normalized status helpers across both reply shapes.
+    """
+
+    @property
+    def execution_status(self) -> Dict[str, Any]:
+        """Normalized `ExecutionStatus` dict (`launcher_state`, `eligibility`, `active_run_id`, ...)."""
+        return execution_status(self)
+
+    @property
+    def launcher_state(self) -> Optional[str]:
+        """Launcher lifecycle state string (e.g. `"unprepared"`, `"ready"`, `"running"`), or `None`."""
+        state = self.execution_status.get("launcher_state")
+        return state if isinstance(state, str) else None
+
+    @property
+    def prepared(self) -> bool:
+        """Whether the launcher holds a prepared, hot-eligible configuration."""
+        st = self.execution_status
+        state = st.get("launcher_state")
+        if state == "ready":
+            elig = st.get("eligibility")
+            if isinstance(elig, Mapping) and "eligible" in elig:
+                return bool(elig.get("eligible"))
+            return True
+        if state == "running":
+            elig = st.get("eligibility")
+            return isinstance(elig, Mapping) and bool(elig.get("eligible"))
+        return False
+
+    @property
+    def active_run_id(self) -> Optional[str]:
+        """Active run ID when a run is in progress, or `None` when idle."""
+        run_id = self.execution_status.get("active_run_id")
+        return run_id if isinstance(run_id, str) and run_id else None
 
 
 class LaunchError(Exception):
@@ -105,7 +162,7 @@ def _build_run_intent(
     enable: Sequence[str] = (),
     manual: Sequence[str] = (),
     record: Sequence[str] = (),
-    record_after_fail_ms: Optional[int] = None,
+    record_after_fail_ms: Optional[Union[int, SimTime]] = None,
     record_events: Optional[bool] = None,
     record_can: Optional[bool] = None,
     can_max_bytes: Optional[int] = None,
@@ -114,8 +171,9 @@ def _build_run_intent(
     speed: Optional[Union[float, int, str]] = None,
     start_paused: Optional[bool] = None,
     strict: Optional[bool] = None,
-    stop_at_ms: Optional[int] = None,
-    late_tolerance_ms: Optional[int] = None,
+    stop_at: Optional[Union[int, SimTime]] = None,
+    stop_at_ms: Optional[Union[int, SimTime]] = None,
+    late_tolerance_ms: Optional[Union[int, SimTime]] = None,
     after_scenario: Optional[str] = None,
     allow_scenarios: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
@@ -140,6 +198,7 @@ def _build_run_intent(
                 speed,
                 start_paused,
                 strict,
+                stop_at,
                 stop_at_ms,
                 late_tolerance_ms,
                 after_scenario,
@@ -154,6 +213,8 @@ def _build_run_intent(
     )
     if int(has_request) + int(has_intent) + int(has_kwargs) > 1:
         raise ValueError("pass at most one of request, intent, or intent keyword arguments (variant, scenario, ...)")
+    if stop_at is not None and stop_at_ms is not None:
+        raise ValueError("pass at most one of stop_at and stop_at_ms")
 
     if has_intent:
         if not isinstance(intent, Mapping):
@@ -219,10 +280,14 @@ def _build_run_intent(
         if not isinstance(strict, bool):
             raise TypeError("strict must be a bool")
         intent_dict["strict"] = strict
-    if stop_at_ms is not None:
-        intent_dict["stop_at_ms"] = validate_ms_int(stop_at_ms, "stop_at_ms")
+    if stop_at is not None:
+        intent_dict["stop_at_ms"] = validate_ms_or_sim_time(stop_at, "stop_at", min_ms=1, max_ms=STEP_MS_MAX)
+    elif stop_at_ms is not None:
+        intent_dict["stop_at_ms"] = validate_ms_or_sim_time(stop_at_ms, "stop_at_ms", min_ms=1, max_ms=STEP_MS_MAX)
     if late_tolerance_ms is not None:
-        intent_dict["late_tolerance_ms"] = validate_ms_int(late_tolerance_ms, "late_tolerance_ms")
+        intent_dict["late_tolerance_ms"] = validate_ms_or_sim_time(
+            late_tolerance_ms, "late_tolerance_ms", min_ms=0, max_ms=STEP_MS_MAX
+        )
     if after_scenario is not None:
         if not isinstance(after_scenario, str):
             raise TypeError("after_scenario must be a str")
@@ -1104,8 +1169,8 @@ class Serve:
         manual: Sequence[str] = (),
         id: Optional[int] = None,
         timeout: float = 30.0,
-    ) -> dict:
-        """Prepare the configuration (`prepare` command) and return the `prepare` reply event."""
+    ) -> ServeReply:
+        """Prepare the configuration (`prepare` command) and return the `prepare` reply as a `ServeReply`."""
         self._check_not_reader_thread("prepare()")
         if variant is not None and (not isinstance(variant, str) or not variant):
             raise ValueError("variant must be a non-empty string")
@@ -1136,7 +1201,7 @@ class Serve:
             with self._changed:
                 while True:
                     if slot.reply is not None:
-                        return slot.reply
+                        return ServeReply(slot.reply)
                     if slot.refusal is not None:
                         ev = slot.refusal
                         raise ServeError(ev.get("message") or "prepare refused", reason=ev.get("reason"))
@@ -1151,8 +1216,8 @@ class Serve:
                 if self._pending.get(cmd_id) is slot:
                     self._pending.pop(cmd_id, None)
 
-    def status(self, timeout: float = 30.0, *, id: Optional[int] = None) -> dict:
-        """Query the current `ExecutionStatus` (`status` command) and return the `status` event."""
+    def status(self, timeout: float = 30.0, *, id: Optional[int] = None) -> ServeReply:
+        """Query the current `ExecutionStatus` (`status` command) and return the `status` event as a `ServeReply`."""
         self._check_not_reader_thread("status()")
         with self._changed:
             cmd_id = self._next_command_id() if id is None else id
@@ -1165,7 +1230,7 @@ class Serve:
             with self._changed:
                 while True:
                     if slot.reply is not None:
-                        return slot.reply
+                        return ServeReply(slot.reply)
                     if slot.refusal is not None:
                         ev = slot.refusal
                         raise ServeError(ev.get("message") or "status refused", reason=ev.get("reason"))
@@ -1193,7 +1258,7 @@ class Serve:
         enable: Sequence[str] = (),
         manual: Sequence[str] = (),
         record: Sequence[str] = (),
-        record_after_fail_ms: Optional[int] = None,
+        record_after_fail_ms: Optional[Union[int, SimTime]] = None,
         record_events: Optional[bool] = None,
         record_can: Optional[bool] = None,
         can_max_bytes: Optional[int] = None,
@@ -1202,8 +1267,9 @@ class Serve:
         speed: Optional[Union[float, int, str]] = None,
         start_paused: Optional[bool] = None,
         strict: Optional[bool] = None,
-        stop_at_ms: Optional[int] = None,
-        late_tolerance_ms: Optional[int] = None,
+        stop_at: Optional[Union[int, SimTime]] = None,
+        stop_at_ms: Optional[Union[int, SimTime]] = None,
+        late_tolerance_ms: Optional[Union[int, SimTime]] = None,
         after_scenario: Optional[str] = None,
         allow_scenarios: Optional[bool] = None,
         timeline: Optional[Union[str, os.PathLike]] = None,
@@ -1233,6 +1299,7 @@ class Serve:
             speed=speed,
             start_paused=start_paused,
             strict=strict,
+            stop_at=stop_at,
             stop_at_ms=stop_at_ms,
             late_tolerance_ms=late_tolerance_ms,
             after_scenario=after_scenario,

@@ -37,6 +37,7 @@ from .sim_time import NS_PER_MS as _NS_PER_MS, SimTime, require_sim_time
 
 Number = Union[bool, int, float]
 WriteValue = Union[bool, int, float, str]
+_DEFAULT_LATE: Any = object()
 
 
 class ControlWarning(UserWarning):
@@ -859,35 +860,69 @@ class Control:
         self,
         writes: Mapping[str, Mapping[str, WriteValue]],
         *,
-        at: Optional[SimTime] = None,
+        at: Optional[Union[SimTime, Literal["next"]]] = "next",
         step: Optional[SimTime] = None,
-        late: Literal["reject", "apply_next"] = "reject",
+        until: Optional[SimTime] = None,
+        late: Literal["reject", "apply_next"] = _DEFAULT_LATE,  # type: ignore[assignment]
         timeout: Optional[float] = None,
     ) -> Operation:
-        """Write variables, optionally advance simulation time by `step`, wait until applied, and raise `WriteError` on failure.
+        """Write variables, optionally advance simulation time via `step` or `until`, wait until applied, and raise `WriteError` on failure.
 
-        When `step` is provided (for paused stepping workflows):
-        1. Validates `late`, `ms(0) < step <= ms(STEP_MS_MAX)`, checks `sim.time()` is paused, and
-           verifies `at` (when set and the server reports `TimeState.time_step`) does not lie
-           beyond the stepped pause time so invalid arguments or an unreachable `at` never leak a
-           queued write into an ECU or hang waiting for `done`.
+        `at` defaults to `"next"` (equivalent to `at=None`): it targets each peer's next applicable
+        step boundary with `late="apply_next"` (unless `late` is explicitly overridden), working
+        cleanly at `t=0` pre-Step-0, `t=0` post-Step-0, and paused `t=P` without `at=now + ns(1)`
+        arithmetic. When an explicit `SimTime` is passed for `at`, `late` defaults to `"reject"`
+        to preserve strict timestamp validation.
+
+        When `step` or `until` is provided (mutually exclusive):
+        1. Pre-validates `at`, `late`, `step` (`ms(0) < step <= ms(STEP_MS_MAX)`) or `until`
+           (`ms(0) <= until <= ms(STEP_MS_MAX)`), checks `sim.time()` (paused for `step`; available
+           and not ended for `until`, and advancing past `now` once Step 0 has run), and verifies
+           explicit `at` (when `TimeState.time_step` is reported) does not lie beyond the target
+           pause time so invalid arguments or an unreachable `at` never leak a queued write into an
+           ECU or hang waiting for `done`.
         2. Sends the write and waits until `until="queued"`.
         3. Calls `raise_for_status(allow_queued=True)` so invalid/late/rejected targets fail immediately
            instead of hanging until timeout.
-        4. Calls `sim.step_and_wait(step)` to advance simulation time.
+        4. Advances via `sim.step_and_wait(step)` or `sim.run_until_and_wait(until)`.
         5. Waits until `until="done"` and calls `raise_for_status()`.
 
-        When `step` is `None`: sends the write, waits until `until="done"`, and calls `raise_for_status()`.
+        When both `step` and `until` are `None`: sends the write, waits until `until="done"`, and
+        calls `raise_for_status()`.
         """
-        at_t = require_sim_time(at, name="at", allow_none=True)
+        if at is None or at == "next":
+            at_is_next = True
+            at_t: Optional[SimTime] = None
+        elif isinstance(at, str):
+            raise ValueError(f"at must be a SimTime, 'next', or None, got {at!r}")
+        else:
+            at_is_next = False
+            at_t = require_sim_time(at, name="at")
+
         step_t = require_sim_time(step, name="step", allow_none=True)
-        _resolve_late_policy(late)
+        until_t = require_sim_time(until, name="until", allow_none=True)
+        if step_t is not None and until_t is not None:
+            raise ValueError("pass at most one of step and until")
+
+        if late is _DEFAULT_LATE:
+            effective_late: Literal["reject", "apply_next"] = "apply_next" if at_is_next else "reject"
+        else:
+            _resolve_late_policy(late)
+            effective_late = late
+
         if step_t is not None:
             if step_t <= SimTime(0):
                 raise ValueError(f"step must be positive, got {step_t}")
             step_ms = (step_t.ns + _NS_PER_MS - 1) // _NS_PER_MS
             if step_ms > STEP_MS_MAX:
                 raise ValueError(f"step must be at most {STEP_MS_MAX} ms, got {step_t}")
+        until_ms: Optional[int] = None
+        if until_t is not None:
+            if until_t < SimTime(0):
+                raise ValueError(f"until must be non-negative, got {until_t}")
+            until_ms = (until_t.ns + _NS_PER_MS - 1) // _NS_PER_MS
+            if until_ms > STEP_MS_MAX:
+                raise ValueError(f"until must be at most {STEP_MS_MAX} ms, got {until_t}")
         budget = _validate_optional_timeout(timeout)
         deadline = (_monotonic() + budget) if budget is not None else None
 
@@ -923,19 +958,64 @@ class Control:
                         f"from {base} + rounded step {SimTime(rounded_ns)}): "
                         "increase `step` so the simulation reaches `at`, or omit `step`"
                     )
+        elif until_t is not None:
+            assert until_ms is not None
+            _remaining_timeout(deadline, default=30.0, label="write_and_apply")
+            state = self.sim.time()
+            if not state.available:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "write_and_apply(..., until=...) requires time control, which this server does not provide",
+                    reason="not-available",
+                )
+            if state.ended:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "write_and_apply(..., until=...) cannot advance because the simulation has ended",
+                    reason="not-running",
+                )
+            until_ms_ns = until_ms * _NS_PER_MS
+            if state.time_step is not None and state.time_step > SimTime(0):
+                unit_ns = state.time_step.ns
+                rounded_until = SimTime(((until_ms_ns + unit_ns - 1) // unit_ns) * unit_ns)
+            else:
+                rounded_until = SimTime(until_ms_ns)
+            if until_t < state.now:
+                raise ValueError(
+                    f"until ({until_t}) is before current simulation time ({state.now}): "
+                    "pass a time after the current simulation time"
+                )
+            if state.running and rounded_until <= state.now:
+                raise ValueError(
+                    f"until ({until_t}, rounded to {rounded_until}) does not advance past current simulation "
+                    f"time ({state.now}): pass a later `until` or use `step=...`"
+                )
+            if at_t is not None and state.time_step is not None and state.time_step > SimTime(0):
+                if at_t > rounded_until:
+                    raise ValueError(
+                        f"at ({at_t}) is beyond the target pause time ({rounded_until}): "
+                        "increase `until` so the simulation reaches `at`, or omit `until`"
+                    )
 
-        seq = self.write(writes, at=at_t, late=late)
-        if step_t is not None:
+        seq = self.write(writes, at=at_t, late=effective_late)
+        if step_t is not None or until_t is not None:
             queued = self.wait(
                 seq,
                 until="queued",
                 timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
             )
             queued.raise_for_status(allow_queued=True)
-            self.sim.step_and_wait(
-                step_t,
-                timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
-            )
+            if step_t is not None:
+                self.sim.step_and_wait(
+                    step_t,
+                    timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
+                )
+            else:
+                assert until_t is not None
+                self.sim.run_until_and_wait(
+                    until_t,
+                    timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
+                )
         done = self.wait(
             seq,
             until="done",

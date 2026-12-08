@@ -9,6 +9,7 @@ from __future__ import annotations
 import gc
 import glob
 import hashlib
+import json
 import os
 import pathlib
 import subprocess
@@ -21,7 +22,21 @@ from unittest import mock
 
 import grpc
 
-from vehicle_sil_control import Control, ControlError, Launch, LaunchError, Serve, ServeError, Timeline, ms
+from vehicle_sil_control import (
+    Control,
+    ControlError,
+    Launch,
+    LaunchError,
+    Serve,
+    ServeError,
+    ServeReply,
+    Timeline,
+    WriteError,
+    execution_status,
+    ms,
+    ns,
+    s,
+)
 from vehicle_sil_control.protocol import (
     REASON_SCENARIO_BUSY,
     REASON_SCENARIO_CHECK_FAILED,
@@ -634,6 +649,140 @@ class ServeClientTest(unittest.TestCase):
             tl_l = launch.timeline()
             self.assertIsInstance(tl_l, Timeline)
             self.assertGreaterEqual(tl_l.summary()["variables"]["total"], 2)
+
+    def test_serve_reply_simtime_and_write_and_apply_boundaries(self) -> None:
+        cfg = _config("serve_ergonomics_boundaries")
+
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            # 1. ServeReply backward compatibility + symmetric status helpers on status() and prepare().
+            st0 = runner.status(timeout=scaled(30.0))
+            self.assertIsInstance(st0, ServeReply)
+            self.assertIsInstance(st0, dict)
+            self.assertEqual(st0["launcher_state"], "unprepared")
+            self.assertEqual(st0.launcher_state, "unprepared")
+            self.assertFalse(st0.prepared)
+            self.assertIsNone(st0.active_run_id)
+            self.assertEqual(json.loads(json.dumps(st0))["launcher_state"], "unprepared")
+            self.assertEqual(execution_status(st0), st0.execution_status)
+
+            prep = runner.prepare(timeout=scaled(30.0))
+            self.assertIsInstance(prep, ServeReply)
+            self.assertIsInstance(prep, dict)
+            self.assertTrue(prep["accepted"])
+            self.assertEqual(prep["status"]["launcher_state"], "ready")
+            self.assertEqual(prep.launcher_state, "ready")
+            self.assertTrue(prep.prepared)
+            self.assertIsNone(prep.active_run_id)
+            self.assertEqual(json.loads(json.dumps(prep))["status"]["launcher_state"], "ready")
+            self.assertEqual(execution_status(prep), prep.execution_status)
+
+            st1 = runner.status(timeout=scaled(30.0))
+            self.assertIsInstance(st1, ServeReply)
+            self.assertEqual(st1["launcher_state"], "ready")
+            self.assertEqual(st1.launcher_state, "ready")
+            self.assertTrue(st1.prepared)
+            self.assertIsNone(st1.active_run_id)
+
+            # 2. Sub-ms SimTime and stop_at/stop_at_ms conflict fail before sending commands.
+            with self.assertRaises(ValueError):
+                runner.start(stop_at=ns(500))
+            with self.assertRaises(ValueError):
+                runner.start(stop_at=ms(200), stop_at_ms=200)
+
+            # 3. Live gRPC write_and_apply across t=0 pre-Step-0, t=0 post-Step-0, and paused t=P
+            #    using SimTime stop_at / late_tolerance_ms.
+            with runner.start(
+                start_paused=True,
+                stop_at=ms(100),
+                late_tolerance_ms=ms(20),
+                timeout=scaled(60.0),
+            ) as run:
+                st_running = runner.status(timeout=scaled(30.0))
+                self.assertEqual(st_running.launcher_state, "running")
+                self.assertTrue(st_running.prepared)
+                self.assertEqual(st_running.active_run_id, run.id)
+
+                with run.control(timeout=scaled(10.0)) as c:
+                    t_hold = c.sim.wait_paused(timeout=scaled(30.0))
+                    self.assertEqual((t_hold.now, t_hold.paused, t_hold.running), (ms(0), True, False))
+
+                    # Boundary A: t=0 pre-Step-0 with default at="next" and until=ms(0) -> applies at Step 0.
+                    op_pre0 = c.write_and_apply({"Engine": {"engine.throttle": 25.0}}, until=ms(0))
+                    self.assertTrue(op_pre0.ok)
+                    self.assertEqual(op_pre0.target("Engine").applied_at, ms(0))
+                    self.assertFalse(op_pre0.target("Engine").late)
+
+                    t_post0 = c.sim.time()
+                    self.assertEqual((t_post0.now, t_post0.paused, t_post0.running), (ms(0), True, True))
+
+                    # Boundary B: t=0 post-Step-0:
+                    # - until=ms(0) rejects before Write (would not advance past Step 0; time stays at 0 ms).
+                    with self.assertRaises(ValueError):
+                        c.write_and_apply({"Engine": {"engine.throttle": 30.0}}, until=ms(0))
+                    self.assertEqual(c.sim.time().now, ms(0))
+                    # - Omitting at (default "next") with step=ms(10) succeeds without ns(1) offset.
+                    op_post0 = c.write_and_apply({"Engine": {"engine.throttle": 40.0}}, step=ms(10))
+                    self.assertTrue(op_post0.ok)
+                    self.assertEqual(op_post0.target("Engine").applied_at, ms(10))
+                    self.assertFalse(op_post0.target("Engine").late)
+                    self.assertEqual(c.sim.time().now, ms(10))
+
+                    # Boundary C: paused t=P (P = 10 ms):
+                    # - at=None with until=ms(30) applies at next step (20 ms) and pauses at 30 ms.
+                    op_p = c.write_and_apply({"Engine": {"engine.throttle": 55.0}}, at=None, until=ms(30))
+                    self.assertTrue(op_p.ok)
+                    self.assertEqual(op_p.target("Engine").applied_at, ms(20))
+                    self.assertFalse(op_p.target("Engine").late)
+                    self.assertEqual(c.sim.time().now, ms(30))
+
+                    # - Explicit SimTime at=ms(40) with until=ms(40) applies at exact 40 ms.
+                    op_exact = c.write_and_apply({"Engine": {"engine.throttle": 65.0}}, at=ms(40), until=ms(40))
+                    self.assertTrue(op_exact.ok)
+                    self.assertEqual(op_exact.target("Engine").applied_at, ms(40))
+                    self.assertEqual(c.sim.time().now, ms(40))
+
+                    # - until=ms(40) at paused t=40 ms rejects before Write (time stays at 40 ms).
+                    with self.assertRaises(ValueError):
+                        c.write_and_apply({"Engine": {"engine.throttle": 70.0}}, until=ms(40))
+                    self.assertEqual(c.sim.time().now, ms(40))
+
+                    # - Strict timestamp at=ms(40) at paused t=40 ms still raises WriteError("late").
+                    with self.assertRaises(WriteError) as late_p:
+                        c.write_and_apply({"Engine": {"engine.throttle": 70.0}}, at=ms(40), step=ms(10))
+                    self.assertEqual(late_p.exception.reason, "late")
+
+                    c.sim.resume()
+                res = run.wait(timeout=scaled(120.0))
+                self.assertEqual(res["result"], "passed", res)
+                self.assertEqual(res["stop_at_ms"], 100)
+                self.assertEqual(res["timing"]["sim_ms"], 100)
+                self.assertEqual(res["timing"]["late_tolerance_ms"], 20)
+                self.assertEqual(execution_status(run.result_event)["launcher_state"], "ready")
+
+            # Verify strict timestamp at=ms(0) still fails with WriteError("late") right at t=0 post-Step-0.
+            with runner.start(start_paused=True, stop_at=ms(100), timeout=scaled(60.0)) as run_late0:
+                with run_late0.control(timeout=scaled(10.0)) as c2:
+                    c2.sim.wait_paused(timeout=scaled(30.0))
+                    c2.sim.run_until_and_wait(ms(0), timeout=scaled(30.0))
+                    self.assertEqual((c2.sim.time().now, c2.sim.time().running), (ms(0), True))
+                    with self.assertRaises(WriteError) as late_post0:
+                        c2.write_and_apply({"Engine": {"engine.throttle": 30.0}}, at=ms(0), step=ms(10))
+                    self.assertEqual(late_post0.exception.reason, "late")
+                    c2.sim.resume()
+                self.assertEqual(run_late0.wait(timeout=scaled(120.0))["result"], "passed")
+
+        # 4. Launch accepts SimTime stop_at=s(0.1) and write_and_apply at t=0 pre-Step-0 with step=ms(10).
+        with Launch(LAUNCH, cfg, start_paused=True, stop_at=s(0.1)) as launch:
+            with launch.control(timeout=scaled(10.0)) as c:
+                c.sim.wait_paused(timeout=scaled(30.0))
+                op = c.write_and_apply({"Engine": {"engine.throttle": 35.0}}, step=ms(10))
+                self.assertTrue(op.ok)
+                self.assertEqual(op.target("Engine").applied_at, ms(0))
+                c.sim.resume()
+            res_l = launch.wait(timeout=scaled(120.0))
+            self.assertEqual(res_l["result"], "passed", res_l)
+            self.assertEqual(res_l["stop_at_ms"], 100)
+            self.assertEqual(res_l["timing"]["sim_ms"], 100)
 
 
 if __name__ == "__main__":

@@ -1880,8 +1880,19 @@ class ClientSdkUnitTest(unittest.TestCase):
                 return self._time_reply()
 
             def Write(self, request, context):
-                calls.append(("Write", request.at_ns if request.HasField("at_ns") else None))
+                calls.append(("Write", (request.at_ns if request.HasField("at_ns") else None, request.late)))
                 return pb.WriteReply(seq=sum(1 for name, _ in calls if name == "Write"))
+
+            def RunUntil(self, request, context):
+                calls.append(("RunUntil", request.at_ns))
+                at_ms_val = (request.at_ns + 999_999) // 1_000_000
+                unit_ms = (state_box["time_step_ns"] or ms(1).ns) // 1_000_000
+                rounded_ms = ((at_ms_val + unit_ms - 1) // unit_ms) * unit_ms
+                state_box["now_ns"] = rounded_ms * 1_000_000
+                state_box["running"] = True
+                state_box["paused"] = True
+                state_box["pause_target_ns"] = None
+                return self._time_reply()
 
             def Step(self, request, context):
                 calls.append(("Step", request.duration_ns))
@@ -1990,6 +2001,98 @@ class ClientSdkUnitTest(unittest.TestCase):
             self.assertEqual(unavail_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
             self.assertEqual(unavail_ctx.exception.reason, "not-available")
             self.assertEqual([name for name, _ in calls], ["GetTime"])
+
+            with self.assertRaises(ControlError) as unavail_until_ctx:
+                c.write_and_apply({"Engine": {"engine.throttle": 30.0}}, until=ms(500))
+            self.assertEqual(unavail_until_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(unavail_until_ctx.exception.reason, "not-available")
+
+            # Ended simulation fails with FAILED_PRECONDITION (not-running) before Write for until=.
+            state_box["available"] = True
+            state_box["ended"] = True
+            calls.clear()
+            with self.assertRaises(ControlError) as ended_ctx:
+                c.write_and_apply({"Engine": {"engine.throttle": 30.0}}, until=ms(500))
+            self.assertEqual(ended_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(ended_ctx.exception.reason, "not-running")
+            self.assertEqual([name for name, _ in calls], ["GetTime"])
+            state_box["ended"] = False
+
+            # Default at="next" and at=None send at_ns=None + late=APPLY_NEXT; explicit SimTime defaults late=REJECT.
+            state_box["now_ns"] = ms(100).ns
+            state_box["running"] = True
+            state_box["paused"] = True
+            state_box["time_step_ns"] = ms(10).ns
+            calls.clear()
+            c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, step=ms(10))
+            self.assertIn(("Write", (None, pb.LATE_POLICY_APPLY_NEXT)), calls)
+
+            calls.clear()
+            c.write_and_apply({"Engine": {"engine.throttle": 2.0}}, at=None, step=ms(10))
+            self.assertIn(("Write", (None, pb.LATE_POLICY_APPLY_NEXT)), calls)
+
+            calls.clear()
+            c.write_and_apply({"Engine": {"engine.throttle": 3.0}}, at=ms(130), step=ms(10))
+            self.assertIn(("Write", (ms(130).ns, pb.LATE_POLICY_REJECT)), calls)
+
+            calls.clear()
+            c.write_and_apply({"Engine": {"engine.throttle": 4.0}}, at=ms(140), late="apply_next", step=ms(10))
+            self.assertIn(("Write", (ms(140).ns, pb.LATE_POLICY_APPLY_NEXT)), calls)
+
+            # Invalid at / step+until / until bounds fail before any RPC.
+            calls.clear()
+            for bad_at in ("now", "", "NEXT"):
+                with self.assertRaises(ValueError):
+                    c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, at=bad_at)  # type: ignore[arg-type]
+            for bad_at_type in (100, 1.5, True):
+                with self.assertRaises(TypeError):
+                    c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, at=bad_at_type)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, step=ms(10), until=ms(200))
+            for bad_until in (ms(-1), ms(STEP_MS_MAX) + ns(1), ms(STEP_MS_MAX + 1)):
+                with self.assertRaises(ValueError):
+                    c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, until=bad_until)
+            for bad_until_type in (100, True, "100"):
+                with self.assertRaises(TypeError):
+                    c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, until=bad_until_type)  # type: ignore[arg-type]
+            self.assertEqual(calls, [])
+
+            # until=ms(0) succeeds at t=0 pre-Step-0 (running=False), fails before Write at t=0 post-Step-0 (running=True).
+            state_box["now_ns"] = 0
+            state_box["running"] = False
+            state_box["paused"] = True
+            state_box["time_step_ns"] = ms(10).ns
+            calls.clear()
+            op0 = c.write_and_apply({"Engine": {"engine.throttle": 12.0}}, until=ms(0))
+            self.assertTrue(op0.ok)
+            self.assertEqual([name for name, _ in calls], ["GetTime", "Write", "WaitOperation", "RunUntil", "WaitPaused", "WaitOperation"])
+            self.assertTrue(state_box["running"])
+
+            calls.clear()
+            with self.assertRaises(ValueError):
+                c.write_and_apply({"Engine": {"engine.throttle": 13.0}}, until=ms(0))
+            self.assertEqual([name for name, _ in calls], ["GetTime"])
+
+            # until <= now fails before Write at paused t=P; until > now and B-7 at <= rounded_until succeed.
+            state_box["now_ns"] = ms(100).ns
+            state_box["running"] = True
+            state_box["paused"] = True
+            for stale_until in (ms(50), ms(100)):
+                calls.clear()
+                with self.assertRaises(ValueError):
+                    c.write_and_apply({"Engine": {"engine.throttle": 14.0}}, until=stale_until)
+                self.assertEqual([name for name, _ in calls], ["GetTime"])
+
+            calls.clear()
+            with self.assertRaises(ValueError) as until_b7_ctx:
+                c.write_and_apply({"Engine": {"engine.throttle": 15.0}}, at=ms(110) + ns(1), until=ms(101))
+            self.assertIn("beyond the target pause time", str(until_b7_ctx.exception))
+            self.assertEqual([name for name, _ in calls], ["GetTime"])
+
+            calls.clear()
+            op_u = c.write_and_apply({"Engine": {"engine.throttle": 16.0}}, at=ms(110), until=ms(101))
+            self.assertTrue(op_u.ok)
+            self.assertEqual(state_box["now_ns"], ms(110).ns)
 
     def test_snapshot_and_step_until_server_settle_contract(self):
         from concurrent import futures

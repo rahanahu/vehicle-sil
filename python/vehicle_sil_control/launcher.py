@@ -32,6 +32,7 @@ from .serve import (
     _participant_pids,
     _why,
 )
+from .sim_time import SimTime
 
 __all__ = ["Launch", "LaunchError", "control_address"]
 
@@ -131,12 +132,13 @@ class Launch:
         speed: Optional[Union[float, int, str]] = None,
         start_paused: Optional[bool] = None,
         strict: Optional[bool] = None,
-        stop_at_ms: Optional[int] = None,
-        late_tolerance_ms: Optional[int] = None,
+        stop_at: Optional[Union[int, SimTime]] = None,
+        stop_at_ms: Optional[Union[int, SimTime]] = None,
+        late_tolerance_ms: Optional[Union[int, SimTime]] = None,
         after_scenario: Optional[str] = None,
         allow_scenarios: Optional[bool] = None,
         record: Sequence[str] = (),
-        record_after_fail_ms: Optional[int] = None,
+        record_after_fail_ms: Optional[Union[int, SimTime]] = None,
         record_events: Optional[bool] = None,
         record_can: Optional[bool] = None,
         can_max_bytes: Optional[int] = None,
@@ -171,6 +173,7 @@ class Launch:
             speed=speed,
             start_paused=start_paused,
             strict=strict,
+            stop_at=stop_at,
             stop_at_ms=stop_at_ms,
             late_tolerance_ms=late_tolerance_ms,
             after_scenario=after_scenario,

@@ -23,7 +23,17 @@ _PYTHON_DIR = _REPO_ROOT / "python"
 if str(_PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(_PYTHON_DIR))
 
-from vehicle_sil_control import Launch, LaunchError, RunHandle, Serve, ServeError, __version__, control_address  # noqa: E402
+from vehicle_sil_control import (  # noqa: E402
+    Launch,
+    LaunchError,
+    RunHandle,
+    Serve,
+    ServeError,
+    ServeReply,
+    __version__,
+    control_address,
+    execution_status,
+)
 from vehicle_sil_control.launcher import _MAX_FINDING_DETAIL_CHARS, _why  # noqa: E402
 from vehicle_sil_control.serve import MAX_COMMAND_ID, MAX_COMMAND_LINE, _MAX_BAD_LINES, _MAX_STDERR_CHARS  # noqa: E402
 
@@ -3166,41 +3176,66 @@ class ServeUnitTest(unittest.TestCase):
         run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
         self.assertEqual(run_cmds[0]["intent"], {"record_can": True, "can_max_bytes": 131_072})
 
-    def test_ms_arguments_reject_sim_time_with_actionable_hint(self) -> None:
+    def test_ms_arguments_sim_time_stop_at_and_validation(self) -> None:
         from vehicle_sil_control import ms, ns, s
+        from vehicle_sil_control.protocol import STEP_MS_MAX
         from vehicle_sil_control.serve import _build_run_intent
 
-        # Per-run *_ms intent arguments reject SimTime with explicit int-ms / Control boundary guidance.
-        for kw, sample in (
-            ("stop_at_ms", ms(500)),
-            ("late_tolerance_ms", ms(25)),
-            ("record_after_fail_ms", s(1)),
-            ("stop_at_ms", ns(1000)),
-        ):
-            with self.subTest(phase="build_run_intent", kw=kw, sample=sample):
-                with self.assertRaises(TypeError) as ctx:
-                    _build_run_intent(**{kw: sample})  # type: ignore[arg-type]
-                msg = str(ctx.exception)
-                self.assertIn(f"{kw} must be an int (milliseconds)", msg)
-                self.assertIn(repr(sample), msg)
-                self.assertIn("Control / Control.sim", msg)
+        # Per-run timing arguments accept int ms and whole-millisecond SimTime, normalizing to int ms.
+        self.assertEqual(
+            _build_run_intent(stop_at_ms=ms(500), late_tolerance_ms=ms(25), record_after_fail_ms=s(1)),
+            {"stop_at_ms": 500, "late_tolerance_ms": 25, "record_after_fail_ms": 1000},
+        )
+        self.assertEqual(
+            _build_run_intent(stop_at=s(1.5), late_tolerance_ms=ms(0), record_after_fail_ms=ms(1)),
+            {"stop_at_ms": 1500, "late_tolerance_ms": 0, "record_after_fail_ms": 1},
+        )
+        self.assertEqual(_build_run_intent(stop_at=250), {"stop_at_ms": 250})
 
-        # Non-SimTime bad types still raise TypeError without spawning subprocesses.
+        # Passing both stop_at and stop_at_ms raises ValueError.
+        with self.assertRaises(ValueError):
+            _build_run_intent(stop_at=ms(500), stop_at_ms=500)
+        with self.assertRaises(ValueError):
+            _build_run_intent(stop_at=500, stop_at_ms=ms(500))
+
+        # Sub-millisecond SimTime values are rejected with ValueError (no silent truncation/rounding).
+        for kw in ("stop_at", "stop_at_ms", "late_tolerance_ms", "record_after_fail_ms"):
+            for sub_ms in (ns(1), ns(500), ms(0.5), ms(1.5), ns(-500)):
+                with self.subTest(phase="sub_ms", kw=kw, sample=sub_ms):
+                    with self.assertRaises(ValueError) as ctx:
+                        _build_run_intent(**{kw: sub_ms})
+                    self.assertIn("whole milliseconds", str(ctx.exception))
+
+        # Out-of-range int and SimTime values raise ValueError.
+        for kw in ("stop_at", "stop_at_ms"):
+            for bad_val in (0, -1, ms(0), ms(-10), STEP_MS_MAX + 1, ms(STEP_MS_MAX + 1)):
+                with self.subTest(phase="range_stop", kw=kw, bad_val=bad_val):
+                    with self.assertRaises(ValueError):
+                        _build_run_intent(**{kw: bad_val})
+        for bad_val in (-1, ms(-1), STEP_MS_MAX + 1, ms(STEP_MS_MAX + 1)):
+            with self.subTest(phase="range_late_tol", bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    _build_run_intent(late_tolerance_ms=bad_val)
+        for bad_val in (0, -5, ms(0), ms(-5), 600_001, s(601)):
+            with self.subTest(phase="range_raf", bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    _build_run_intent(record_after_fail_ms=bad_val)
+
+        # Invalid types, conflicts, and host *_ms SimTime rejection fail before spawning subprocesses.
         with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
-            for kw in ("stop_at_ms", "late_tolerance_ms", "record_after_fail_ms"):
-                with self.subTest(phase="launch_per_run_simtime", kw=kw):
-                    with self.assertRaises(TypeError) as ctx:
-                        Launch("/fake/launch", "sim.yaml", **{kw: ms(500)})  # type: ignore[arg-type]
-                    msg = str(ctx.exception)
-                    self.assertIn(f"{kw} must be an int (milliseconds)", msg)
-                    self.assertIn("SimTime(500 ms)", msg)
-                    self.assertIn("Control / Control.sim", msg)
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", stop_at=ms(500), stop_at_ms=500)
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", request="bench.json", stop_at=ms(500))
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", stop_at=ns(500))
+            for kw in ("stop_at", "stop_at_ms", "late_tolerance_ms", "record_after_fail_ms"):
                 for bad in (True, False, 500.0, "500"):
                     with self.assertRaises(TypeError) as ctx:
                         Launch("/fake/launch", "sim.yaml", **{kw: bad})  # type: ignore[arg-type]
-                    self.assertIn(f"{kw} must be an int", str(ctx.exception))
+                    self.assertIn(f"{kw} must be an int (milliseconds) or SimTime", str(ctx.exception))
 
-            # Host *_ms arguments on Serve and Launch also reject SimTime consistently before spawn.
+            # Host wall-clock *_ms arguments on Serve and Launch still reject SimTime before spawn.
             for kw in (
                 "timeout_ms",
                 "describe_timeout_ms",
@@ -3215,17 +3250,49 @@ class ServeUnitTest(unittest.TestCase):
                         msg = str(ctx.exception)
                         self.assertIn(f"{kw} must be an int (milliseconds)", msg)
                         self.assertIn("SimTime(5000 ms)", msg)
-                        self.assertIn("Control / Control.sim", msg)
             popen_mock.assert_not_called()
 
-        # Serve.start() rejects SimTime on per-run *_ms args and preserves int ms wire format.
+        # Launch forwards SimTime stop_at / late_tolerance_ms / record_after_fail_ms as int ms.
+        def launch_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": 2, "t_ms": 2, "run": "r-l-ms", "id": cmd["id"],
+                })
+                proc.stdout.push_event({
+                    "event": "result", "seq": 3, "t_ms": 5, "run": "r-l-ms",
+                    "launcher_ends": True,
+                    "status": {"instance": "0123456789abcdef", "status_rev": 1, "launcher_state": "ending"},
+                    "result": {"result": "passed", "ok": True},
+                })
+                proc.finish(0)
+
+        fake_launch_proc = _FakeProcess(
+            ["/fake/launch", "serve", "--once", "--control", "0", "--", "sim.yaml"],
+            launch_handler,
+        )
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_launch_proc):
+            with Launch(
+                "/fake/launch",
+                "sim.yaml",
+                stop_at=s(2),
+                late_tolerance_ms=ms(15),
+                record_after_fail_ms=ms(400),
+            ) as launch:
+                self.assertEqual(launch.wait(timeout=5.0)["result"], "passed")
+        launch_cmds = [c for c in fake_launch_proc.stdin.commands if c.get("command") == "run"]
+        self.assertEqual(
+            launch_cmds[0]["intent"],
+            {"stop_at_ms": 2000, "late_tolerance_ms": 15, "record_after_fail_ms": 400},
+        )
+
+        # Serve.start() accepts both int ms and SimTime (and stop_at alias), rejecting sub-ms/conflicts.
         def handler(proc: _FakeProcess, cmd: dict) -> None:
             if cmd["command"] == "run":
                 proc.stdout.push_event({
-                    "event": "run_start", "seq": 2, "t_ms": 2, "run": "r-ms", "id": cmd["id"],
+                    "event": "run_start", "seq": 2, "t_ms": 2, "run": f"r-ms-{cmd['id']}", "id": cmd["id"],
                 })
                 proc.stdout.push_event({
-                    "event": "result", "seq": 3, "t_ms": 5, "run": "r-ms",
+                    "event": "result", "seq": 3, "t_ms": 5, "run": f"r-ms-{cmd['id']}",
                     "launcher_ends": False,
                     "status": {"instance": "0123456789abcdef", "status_rev": 1, "launcher_state": "ready"},
                     "result": {"result": "passed", "ok": True},
@@ -3234,21 +3301,124 @@ class ServeUnitTest(unittest.TestCase):
         fake_proc = _FakeProcess(["/fake/launch", "serve", "--", "sim.yaml"], handler)
         with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
             with Serve("/fake/launch", "sim.yaml") as srv:
-                for kw in ("stop_at_ms", "late_tolerance_ms", "record_after_fail_ms"):
-                    with self.subTest(phase="serve_start_simtime", kw=kw):
-                        with self.assertRaises(TypeError) as ctx:
-                            srv.start(**{kw: ms(250)})  # type: ignore[arg-type]
-                        msg = str(ctx.exception)
-                        self.assertIn(f"{kw} must be an int (milliseconds)", msg)
-                        self.assertIn("SimTime(250 ms)", msg)
-                        self.assertIn("Control / Control.sim", msg)
-                run = srv.start(stop_at_ms=500, late_tolerance_ms=25, record_after_fail_ms=300)
-                self.assertEqual(run.wait(timeout=5.0)["result"], "passed")
+                with self.assertRaises(ValueError):
+                    srv.start(stop_at=ms(500), stop_at_ms=500)
+                with self.assertRaises(ValueError):
+                    srv.start(stop_at=ns(500))
+                with self.assertRaises(ValueError):
+                    srv.start(late_tolerance_ms=ms(1.5))
+                with self.assertRaises(ValueError):
+                    srv.start(record_after_fail_ms=ns(100))
+
+                run1 = srv.start(stop_at_ms=500, late_tolerance_ms=25, record_after_fail_ms=300)
+                self.assertEqual(run1.wait(timeout=5.0)["result"], "passed")
+                run2 = srv.start(stop_at=s(1), late_tolerance_ms=ms(25), record_after_fail_ms=ms(300))
+                self.assertEqual(run2.wait(timeout=5.0)["result"], "passed")
+                run3 = srv.start(stop_at_ms=ms(750))
+                self.assertEqual(run3.wait(timeout=5.0)["result"], "passed")
         run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
         self.assertEqual(
-            run_cmds[0]["intent"],
-            {"stop_at_ms": 500, "late_tolerance_ms": 25, "record_after_fail_ms": 300},
+            [c["intent"] for c in run_cmds],
+            [
+                {"stop_at_ms": 500, "late_tolerance_ms": 25, "record_after_fail_ms": 300},
+                {"stop_at_ms": 1000, "late_tolerance_ms": 25, "record_after_fail_ms": 300},
+                {"stop_at_ms": 750},
+            ],
         )
+
+    def test_serve_reply_and_execution_status_symmetry(self) -> None:
+        state_box = {
+            "launcher_state": "unprepared",
+            "eligibility": {"eligible": False},
+            "active_run_id": None,
+        }
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "status":
+                proc.stdout.push_event({
+                    "event": "status",
+                    "seq": 10,
+                    "t_ms": 2,
+                    "id": cmd["id"],
+                    "instance": "0123456789abcdef",
+                    "status_rev": 2,
+                    **state_box,
+                })
+            elif cmd["command"] == "prepare":
+                state_box["launcher_state"] = "ready"
+                state_box["eligibility"] = {"eligible": True}
+                proc.stdout.push_event({
+                    "event": "prepare",
+                    "seq": 11,
+                    "t_ms": 3,
+                    "id": cmd["id"],
+                    "accepted": True,
+                    "status": {
+                        "instance": "0123456789abcdef",
+                        "status_rev": 3,
+                        **state_box,
+                    },
+                    "metadata": {"participants": ["Engine"], "file_sha256": "abc"},
+                    "findings": [],
+                })
+
+        fake_proc = _FakeProcess(["/fake/launch", "serve", "--", "sim.yaml"], handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
+            with Serve("/fake/launch", "sim.yaml") as srv:
+                st0 = srv.status()
+                self.assertIsInstance(st0, ServeReply)
+                self.assertIsInstance(st0, dict)
+                self.assertEqual(st0["launcher_state"], "unprepared")
+                self.assertEqual(st0.launcher_state, "unprepared")
+                self.assertFalse(st0.prepared)
+                self.assertIsNone(st0.active_run_id)
+                self.assertEqual(json.loads(json.dumps(st0)), dict(st0))
+                self.assertNotIn("event", st0.execution_status)
+                self.assertNotIn("seq", st0.execution_status)
+                self.assertNotIn("t_ms", st0.execution_status)
+                self.assertNotIn("id", st0.execution_status)
+                self.assertEqual(execution_status(st0), st0.execution_status)
+
+                prep = srv.prepare()
+                self.assertIsInstance(prep, ServeReply)
+                self.assertIsInstance(prep, dict)
+                self.assertTrue(prep["accepted"])
+                self.assertEqual(prep["status"]["launcher_state"], "ready")
+                self.assertEqual(prep.launcher_state, "ready")
+                self.assertTrue(prep.prepared)
+                self.assertIsNone(prep.active_run_id)
+                self.assertEqual(json.loads(json.dumps(prep)), dict(prep))
+                self.assertEqual(prep.execution_status, prep["status"])
+                self.assertEqual(execution_status(prep), prep.execution_status)
+
+                # Mutating returned execution_status copy does not mutate ServeReply.
+                copy_st = prep.execution_status
+                copy_st["launcher_state"] = "mutated"
+                self.assertEqual(prep.launcher_state, "ready")
+
+                state_box["launcher_state"] = "running"
+                state_box["active_run_id"] = "run-42"
+                st_run = srv.status()
+                self.assertEqual(st_run.launcher_state, "running")
+                self.assertTrue(st_run.prepared)
+                self.assertEqual(st_run.active_run_id, "run-42")
+                self.assertEqual(st_run["active_run_id"], "run-42")
+
+        # Direct ServeReply / execution_status edge cases across all LauncherStates & event shapes.
+        self.assertFalse(ServeReply({"event": "status", "launcher_state": "cold_only", "eligibility": {"eligible": False}}).prepared)
+        self.assertFalse(ServeReply({"event": "status", "launcher_state": "preparing", "eligibility": {"eligible": True}}).prepared)
+        self.assertFalse(ServeReply({"event": "status", "launcher_state": "contaminated", "eligibility": {"eligible": True}}).prepared)
+        self.assertFalse(ServeReply({"event": "status", "launcher_state": "ending", "eligibility": {"eligible": True}}).prepared)
+        self.assertFalse(ServeReply({"event": "status", "launcher_state": "running", "eligibility": {"eligible": False}, "active_run_id": "r1"}).prepared)
+        self.assertTrue(ServeReply({"event": "prepare", "accepted": True, "status": {"launcher_state": "ready"}}).prepared)
+        self.assertEqual(
+            execution_status({"event": "result", "seq": 9, "run": "r1", "status": {"launcher_state": "ready"}}),
+            {"launcher_state": "ready"},
+        )
+        self.assertEqual(execution_status({"event": "prepare", "accepted": False}), {})
+        self.assertEqual(execution_status({"launcher_state": "ready", "active_run_id": None}), {"launcher_state": "ready", "active_run_id": None})
+        with self.assertRaises(TypeError):
+            execution_status("not-a-mapping")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
