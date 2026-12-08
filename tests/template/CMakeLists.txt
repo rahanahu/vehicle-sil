@@ -6,9 +6,10 @@
 # of scripts/package.py verify.
 # The fetch script template/get_tools.py and the template archive of scripts/package.py: template.get_tools.
 if(VEHICLE_SIL_J1939_CODEGEN_PYTHON)
+  _vehicle_sil_scaled_ctest_timeout(_template_get_tools_timeout 120)
   add_test(NAME template.get_tools
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_get_tools.py)
-  set_tests_properties(template.get_tools PROPERTIES LABELS unit TIMEOUT 120)
+  set_tests_properties(template.get_tools PROPERTIES LABELS unit TIMEOUT ${_template_get_tools_timeout})
 endif()
 
 if(NOT TARGET vehicle_sil_launch)

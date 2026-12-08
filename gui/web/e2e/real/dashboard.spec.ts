@@ -75,6 +75,7 @@ test('the example dashboard file: its layout, and its panel shows the engine spe
       await expect
         .poll(() => numberOf(page, 'Engine', 'engine.speed'), { timeout: RUN_TIMEOUT })
         .toBe(2000);
+      // check-repo-rules: allow-wait-for-timeout: screenshot settle wait
       await page.waitForTimeout(800);
       await page.screenshot({ path: `${directory}/dashboard-1280.png` });
     }

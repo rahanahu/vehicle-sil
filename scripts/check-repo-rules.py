@@ -25,6 +25,18 @@ Checks:
      has valid YAML frontmatter with matching name and non-empty description,
      every skill in USER_SKILLS lives under skills/ as real files (no nested
      symlinks), and is not duplicated under .agents/skills/.
+  9. ctest-raw-timeout: set_tests_properties(... TIMEOUT <num>) in
+     tests/**/CMakeLists.txt uses _vehicle_sil_scaled_ctest_timeout(...) instead
+     of a raw numeric literal (allows <= 60 on pure unit tests or opt-out
+     comment '# check-repo-rules: allow-raw-timeout').
+ 10. e2e-wait-for-timeout: gui/web/e2e/** does not call waitForTimeout(...)
+     outside comments/strings (unless opted out with
+     '// check-repo-rules: allow-wait-for-timeout: <reason>').
+ 11. test-home-without-userprofile: tests/**/*.py and gui/server/tests/**/*.py
+     do not override 'HOME' in an env dict/setenv without also referencing
+     'USERPROFILE' in the same scope (Windows Path.home() reads USERPROFILE).
+ 12. test-min-scaled-cap: tests/**/*.py and gui/server/tests/**/*.py do not
+     cap scaled(...)/scaled_timeout(...) inside min(scaled(...), cap).
 
 Each problem is one line, "<path>: <code>: <message>". Exit codes: 0 ok,
 1 problem found, 2 usage error. Requires Python 3.11+ (standard library only).
@@ -509,16 +521,428 @@ def check_agents_budget(root: Path) -> list[str]:
     return []
 
 
+def _prev_nonempty_line(lines: list[str], lineno: int) -> str:
+    """Return the nearest non-empty line strictly before 1-based `lineno`, or ''."""
+    for idx in range(lineno - 2, -1, -1):
+        stripped = lines[idx].strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _iter_cmake_command_calls(text: str, command_name: str) -> list[tuple[int, int, str, str]]:
+    """Return (start_lineno, end_lineno, raw_call, comment_stripped_call) for CMake command calls."""
+    results: list[tuple[int, int, str, str]] = []
+    cmd_re = re.compile(rf"\b{re.escape(command_name)}\s*\(", re.IGNORECASE)
+    n = len(text)
+    pos = 0
+    lineno = 1
+    while pos < n:
+        if text[pos] == "#":
+            nl = text.find("\n", pos)
+            if nl == -1:
+                break
+            pos = nl + 1
+            lineno += 1
+            continue
+        if text[pos] == '"':
+            pos += 1
+            while pos < n:
+                ch = text[pos]
+                if ch == "\\" and pos + 1 < n:
+                    if text[pos + 1] == "\n":
+                        lineno += 1
+                    pos += 2
+                    continue
+                if ch == "\n":
+                    lineno += 1
+                pos += 1
+                if ch == '"':
+                    break
+            continue
+        m = cmd_re.match(text, pos)
+        if m:
+            start_pos = m.start()
+            start_line = lineno
+            cur = m.end()
+            cur_line = lineno + text[pos : m.end()].count("\n")
+            depth = 1
+            clean_buf: list[str] = [text[start_pos : m.end()]]
+            in_quote = False
+            while cur < n and depth > 0:
+                ch = text[cur]
+                if in_quote:
+                    clean_buf.append(ch)
+                    if ch == "\\" and cur + 1 < n:
+                        cur += 1
+                        clean_buf.append(text[cur])
+                        if text[cur] == "\n":
+                            cur_line += 1
+                    elif ch == "\n":
+                        cur_line += 1
+                    elif ch == '"':
+                        in_quote = False
+                    cur += 1
+                    continue
+                if ch == "#":
+                    while cur < n and text[cur] != "\n":
+                        clean_buf.append(" ")
+                        cur += 1
+                    continue
+                if ch == '"':
+                    in_quote = True
+                    clean_buf.append(ch)
+                    cur += 1
+                    continue
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                elif ch == "\n":
+                    cur_line += 1
+                clean_buf.append(ch)
+                cur += 1
+            end_line = cur_line
+            raw_call = text[start_pos:cur]
+            clean_call = "".join(clean_buf)
+            results.append((start_line, end_line, raw_call, clean_call))
+            pos = cur
+            lineno = cur_line
+            continue
+        if text[pos] == "\n":
+            lineno += 1
+        pos += 1
+    return results
+
+
+def check_ctest_raw_timeout(root: Path) -> list[str]:
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return []
+    problems: list[str] = []
+    timeout_re = re.compile(r"\bTIMEOUT\s+([0-9]+(?:\.[0-9]+)?)\b")
+    labels_re = re.compile(r'\bLABELS\s+(?:"([^"]*)"|([^\s)]+))')
+    for path in sorted(tests_dir.rglob("CMakeLists.txt")):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        for start_line, end_line, _raw_call, clean_call in _iter_cmake_command_calls(
+            text, "set_tests_properties"
+        ):
+            tm = timeout_re.search(clean_call)
+            if not tm:
+                continue
+            val_str = tm.group(1)
+            timeout_line = start_line + clean_call[: tm.start()].count("\n")
+            allow = "check-repo-rules: allow-raw-timeout" in _prev_nonempty_line(lines, start_line) or any(
+                "check-repo-rules: allow-raw-timeout" in lines[idx]
+                for idx in range(start_line - 1, min(end_line, len(lines)))
+            )
+            if allow:
+                continue
+            lm = labels_re.search(clean_call)
+            raw_labels = (lm.group(1) if lm.group(1) is not None else lm.group(2)) if lm else ""
+            labels = {lbl.strip() for lbl in raw_labels.split(";") if lbl.strip()}
+            is_lightweight_unit = (
+                float(val_str) <= 60.0
+                and "unit" in labels
+                and not (labels & {"integration", "examples", "benchmark"})
+            )
+            if not is_lightweight_unit:
+                problems.append(
+                    f"{rel}:{timeout_line}: ctest-raw-timeout: set_tests_properties uses raw numeric TIMEOUT "
+                    f"{val_str}; use _vehicle_sil_scaled_ctest_timeout(...) "
+                    "(or '# check-repo-rules: allow-raw-timeout' for intentional hard caps)"
+                )
+    return problems
+
+
+def _strip_js_comments_and_strings(text: str) -> str:
+    """Replace JS/TS comments and string/template literal text with spaces, keeping newlines and ${...} code."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    # Stack of brace nesting depths for active template literal ${...} expressions.
+    tmpl_depths: list[int] = []
+    in_template = False
+
+    while i < n:
+        ch = text[i]
+        if in_template:
+            if ch == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                out.append(" ")
+                out.append("\n" if nxt == "\n" else " ")
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                out.extend((" ", " "))
+                tmpl_depths.append(1)
+                in_template = False
+                i += 2
+                continue
+            if ch == "`":
+                out.append(" ")
+                in_template = False
+                i += 1
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+
+        # Normal JS/TS code (including inside template ${...} expressions)
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.extend((" ", " "))
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out.extend((" ", " "))
+                    i += 2
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    out.append(" ")
+                    out.append("\n" if nxt == "\n" else " ")
+                    i += 2
+                    continue
+                if c == "\n":
+                    out.append("\n")
+                    i += 1
+                    continue
+                out.append(" ")
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "`":
+            out.append(" ")
+            in_template = True
+            i += 1
+            continue
+        if tmpl_depths:
+            if ch == "{":
+                tmpl_depths[-1] += 1
+            elif ch == "}":
+                tmpl_depths[-1] -= 1
+                if tmpl_depths[-1] == 0:
+                    tmpl_depths.pop()
+                    out.append(" ")
+                    in_template = True
+                    i += 1
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def check_e2e_wait_for_timeout(root: Path) -> list[str]:
+    e2e_dir = root / "gui" / "web" / "e2e"
+    if not e2e_dir.is_dir():
+        return []
+    exts = {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"}
+    wait_re = re.compile(r"\bwaitForTimeout\s*\(")
+    problems: list[str] = []
+    for path in sorted(e2e_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in exts or "node_modules" in path.parts:
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        stripped = _strip_js_comments_and_strings(text)
+        for m in wait_re.finditer(stripped):
+            lineno = stripped[: m.start()].count("\n") + 1
+            cur_line = lines[lineno - 1] if lineno - 1 < len(lines) else ""
+            if (
+                "check-repo-rules: allow-wait-for-timeout" in cur_line
+                or "check-repo-rules: allow-wait-for-timeout" in _prev_nonempty_line(lines, lineno)
+            ):
+                continue
+            problems.append(
+                f"{rel}:{lineno}: e2e-wait-for-timeout: avoid waitForTimeout(); wait for a condition/locator instead "
+                "(or add '// check-repo-rules: allow-wait-for-timeout: <reason>' for deliberate dwell/screenshot settle)"
+            )
+    return problems
+
+
+def _iter_test_python_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    for base in (root / "tests", root / "gui" / "server" / "tests"):
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            if "__pycache__" not in path.parts:
+                files.append(path)
+    return files
+
+
+def _iter_scope_nodes(stmts: list[ast.stmt]) -> list[ast.AST]:
+    """Collect AST nodes belonging directly to a scope (without descending into nested def/class bodies)."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        nodes.append(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            # Do not descend into nested scope bodies; defaults/decorators stay in enclosing scope.
+            for dec in node.decorator_list:
+                stack.append(dec)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for d in node.args.defaults:
+                    stack.append(d)
+                for kd in node.args.kw_defaults:
+                    if kd is not None:
+                        stack.append(kd)
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return nodes
+
+
+def _target_has_home_subscript(target: ast.expr) -> bool:
+    if isinstance(target, ast.Subscript):
+        return isinstance(target.slice, ast.Constant) and target.slice.value == "HOME"
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_target_has_home_subscript(elt) for elt in target.elts)
+    return False
+
+
+def _is_home_override_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "setenv":
+        if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "HOME":
+            return True
+    if (
+        (isinstance(func, ast.Attribute) and func.attr in {"update", "dict"})
+        or (isinstance(func, ast.Name) and func.id == "dict")
+    ):
+        if any(kw.arg == "HOME" for kw in node.keywords):
+            return True
+    return False
+
+
+def _scope_home_override_lines(scope_nodes: list[ast.AST]) -> list[int]:
+    lines: list[int] = []
+    has_userprofile = any(
+        (isinstance(n, ast.Constant) and n.value == "USERPROFILE")
+        or (isinstance(n, ast.keyword) and n.arg == "USERPROFILE")
+        for n in scope_nodes
+    )
+    if has_userprofile:
+        return lines
+    for node in scope_nodes:
+        if isinstance(node, ast.Dict):
+            for key in node.keys:
+                if isinstance(key, ast.Constant) and key.value == "HOME":
+                    lines.append(key.lineno)
+        elif isinstance(node, ast.Assign):
+            if any(_target_has_home_subscript(t) for t in node.targets):
+                lines.append(node.lineno)
+        elif isinstance(node, ast.AnnAssign):
+            if _target_has_home_subscript(node.target):
+                lines.append(node.lineno)
+        elif isinstance(node, ast.Call) and _is_home_override_call(node):
+            lines.append(node.lineno)
+    return sorted(set(lines))
+
+
+def check_test_home_without_userprofile(root: Path) -> list[str]:
+    problems: list[str] = []
+    for path in _iter_test_python_files(root):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError as exc:
+            problems.append(f"{rel}:{exc.lineno}: test-syntax: {exc.msg}")
+            continue
+        src_lines = text.splitlines()
+        scopes: list[list[ast.stmt]] = [tree.body]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scopes.append(node.body)
+        bad_lines: list[int] = []
+        for body in scopes:
+            bad_lines.extend(_scope_home_override_lines(_iter_scope_nodes(body)))
+        for lineno in sorted(set(bad_lines)):
+            cur = src_lines[lineno - 1] if lineno - 1 < len(src_lines) else ""
+            if (
+                "check-repo-rules: allow-home-only" in cur
+                or "check-repo-rules: allow-home-only" in _prev_nonempty_line(src_lines, lineno)
+            ):
+                continue
+            problems.append(
+                f"{rel}:{lineno}: test-home-without-userprofile: overriding 'HOME' without 'USERPROFILE' "
+                "in the same scope breaks Windows (Path.home() reads USERPROFILE)"
+            )
+    return problems
+
+
+def _contains_scaled_call(expr: ast.expr) -> bool:
+    scaled_names = {"scaled", "scaled_timeout"}
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if (isinstance(fn, ast.Name) and fn.id in scaled_names) or (
+                isinstance(fn, ast.Attribute) and fn.attr in scaled_names
+            ):
+                return True
+    return False
+
+
+def check_test_min_scaled_cap(root: Path) -> list[str]:
+    problems: list[str] = []
+    for path in _iter_test_python_files(root):
+        rel = path.relative_to(root).as_posix()
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=rel)
+        except SyntaxError:
+            # Syntax errors are already reported by check_test_home_without_userprofile.
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "min":
+                if len(node.args) >= 2:
+                    has_scaled = [_contains_scaled_call(arg) for arg in node.args]
+                    if any(has_scaled) and not all(has_scaled):
+                        problems.append(
+                            f"{rel}:{node.lineno}: test-min-scaled-cap: min(scaled(...), cap) caps a "
+                            "scaled timeout and defeats VEHICLE_SIL_TEST_TIMEOUT_SCALE"
+                        )
+    return problems
+
+
+CHECKS = (
+    check_agents_budget,
+    check_challenger_sync,
+    check_claude_pointer,
+    check_scripts_stdlib,
+    check_docs_no_local_links,
+    check_tests_cmake_isolation,
+    check_control_stdlib,
+    check_skill_hygiene,
+    check_ctest_raw_timeout,
+    check_e2e_wait_for_timeout,
+    check_test_home_without_userprofile,
+    check_test_min_scaled_cap,
+)
+
+
 def run_all(root: Path) -> list[str]:
     problems: list[str] = []
-    problems.extend(check_agents_budget(root))
-    problems.extend(check_challenger_sync(root))
-    problems.extend(check_claude_pointer(root))
-    problems.extend(check_scripts_stdlib(root))
-    problems.extend(check_docs_no_local_links(root))
-    problems.extend(check_tests_cmake_isolation(root))
-    problems.extend(check_control_stdlib(root))
-    problems.extend(check_skill_hygiene(root))
+    for check in CHECKS:
+        problems.extend(check(root))
     return problems
 
 
@@ -529,7 +953,8 @@ def main() -> int:
         prog="scripts/check-repo-rules.py",
         description="Check mechanical repository rules (AGENTS.md size budget, challenger sync, CLAUDE.md pointer, "
         "scripts/ stdlib-only, no .local/ links in docs/, tests/ CMake isolation, stdlib-only control SDK, "
-        "and skill frontmatter/placement hygiene).",
+        "skill frontmatter/placement hygiene, CTest raw TIMEOUT, E2E waitForTimeout, test HOME without USERPROFILE, "
+        "and min(scaled(...), cap)).",
         epilog="exit codes: 0 ok, 1 problem found, 2 usage error",
     )
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root to check (default: this repo)")
@@ -544,7 +969,7 @@ def main() -> int:
     if problems:
         print(f"check-repo-rules: {len(problems)} problem{'s' if len(problems) != 1 else ''}")
         return 1
-    print("check-repo-rules: ok (8 checks)")
+    print(f"check-repo-rules: ok ({len(CHECKS)} checks)")
     return 0
 
 

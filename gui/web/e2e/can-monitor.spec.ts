@@ -2219,6 +2219,7 @@ test('keeps local and server CAN replay search results identical across multi-pa
   await expect(page.getByTestId('can-row')).toHaveCount(1);
   expect(await readRowIds()).toEqual(['0x456']);
   releaseDelayedResponse!();
+  // check-repo-rules: allow-wait-for-timeout: dwell window verifying stale delayed response does not overwrite newer row
   await page.waitForTimeout(250);
   await expect(page.getByTestId('can-row')).toHaveCount(1);
   expect(await readRowIds()).toEqual(['0x456']);

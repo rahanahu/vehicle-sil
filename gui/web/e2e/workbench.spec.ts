@@ -1500,6 +1500,7 @@ test('workbench runs scenario handover at max speed, unlocks writes, and steps o
       timeout: RUN_TIMEOUT,
     });
     await expect(page.getByText('Sim 1.000 s')).toBeVisible();
+    // check-repo-rules: allow-wait-for-timeout: dwell window verifying sim-time stays frozen while paused
     await page.waitForTimeout(300);
     await expect(page.getByText('Sim 1.000 s')).toBeVisible();
 

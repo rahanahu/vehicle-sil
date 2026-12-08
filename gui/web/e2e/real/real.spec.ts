@@ -184,6 +184,7 @@ test.describe('screenshots', () => {
         await page.setViewportSize({ width: viewport.width, height: viewport.height });
         await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
         await content.evaluate((element) => element.scrollTo(0, 0));
+        // check-repo-rules: allow-wait-for-timeout: screenshot settle wait after viewport resize
         await page.waitForTimeout(500);
         await page.screenshot({ path: `${directory}/real-${state}-${viewport.width}.png` });
       }

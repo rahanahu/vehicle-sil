@@ -84,6 +84,7 @@ test.describe('screenshots', () => {
           await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
           await content.evaluate((element) => element.scrollTo(0, 0));
           // ナビゲーションの動き（幅の区分の切り替え）が終わってから撮る
+          // check-repo-rules: allow-wait-for-timeout: screenshot settle wait for nav transition
           await page.waitForTimeout(500);
           await page.screenshot({ path: `${directory}/run-${state.name}-${viewport.width}.png` });
         }

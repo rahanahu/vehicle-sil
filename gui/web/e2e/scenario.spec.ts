@@ -117,6 +117,7 @@ test('runs a scenario that passes, and one that fails, with its steps', async ({
   if (shots) {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.locator('mat-sidenav-content').evaluate((element) => element.scrollTo(0, 0));
+    // check-repo-rules: allow-wait-for-timeout: screenshot settle wait
     await page.waitForTimeout(500);
     await page.screenshot({ path: `${shots}/run-scenario-1280.png` });
   }
@@ -281,6 +282,7 @@ test('handover selection disables stop_at_ms, pauses at end even at speed=max, a
   await expect(page.getByTestId('outcome')).toContainText('一時停止中');
   await expect(page.getByTestId('result-card')).toHaveCount(0);
   await expect(page.getByTestId('sim-time')).toHaveText('1.000 s');
+  // check-repo-rules: allow-wait-for-timeout: dwell window verifying sim-time stays frozen while paused
   await page.waitForTimeout(300);
   await expect(page.getByTestId('sim-time')).toHaveText('1.000 s');
 

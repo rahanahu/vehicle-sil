@@ -206,6 +206,181 @@ class TestCheckRepoRules(unittest.TestCase):
         ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("python3 scripts/check-repo-rules.py", ci_text)
 
+    def test_ctest_raw_timeout(self) -> None:
+        # Valid: scaled timeout var, harness macro, and <= 60 on pure unit test.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "tests/area/CMakeLists.txt",
+                (
+                    "_vehicle_sil_scaled_ctest_timeout(_t 120)\n"
+                    'set_tests_properties(area.scaled PROPERTIES LABELS "integration" TIMEOUT ${_t})\n'
+                    "vehicle_sil_add_harness_tests(area_tests PREFIX area LABELS unit TIMEOUT 120 SOURCES a.cpp)\n"
+                    'set_tests_properties(area.unit PROPERTIES LABELS "unit;area" TIMEOUT 60)\n'
+                ),
+            )
+            proc = run_check(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # Violations: raw >60, raw <=60 on non-unit/integration, and multi-line raw timeout.
+        for snippet in (
+            'set_tests_properties(area.int PROPERTIES LABELS "integration" TIMEOUT 60)\n',
+            "set_tests_properties(area.slow PROPERTIES LABELS unit TIMEOUT 120)\n",
+            'set_tests_properties(\n  area.multi\n  PROPERTIES\n    LABELS "unit"\n    TIMEOUT 300\n)\n',
+        ):
+            with self.subTest(snippet=snippet), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_file(root, "tests/area/CMakeLists.txt", snippet)
+                proc = run_check(root)
+                self.assertEqual(proc.returncode, 1, snippet)
+                self.assertIn("ctest-raw-timeout", proc.stdout)
+
+        # Allowed exception: explicit opt-out comment (preceding line or inline).
+        for snippet in (
+            "# check-repo-rules: allow-raw-timeout (2h hard cap)\n"
+            "set_tests_properties(fc.consumer PROPERTIES LABELS fetchcontent TIMEOUT 7200)\n",
+            "set_tests_properties(fc.tpl PROPERTIES LABELS fetchcontent TIMEOUT 7200) # check-repo-rules: allow-raw-timeout\n",
+        ):
+            with self.subTest(allowed=snippet), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_file(root, "tests/area/CMakeLists.txt", snippet)
+                proc = run_check(root)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_e2e_wait_for_timeout(self) -> None:
+        # Valid: condition waits, comments, and string/template literal text.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "gui/web/e2e/ok.spec.ts",
+                (
+                    "await expect(page.getByTestId('x')).toBeVisible();\n"
+                    "// await page.waitForTimeout(100);\n"
+                    "/* await page.waitForTimeout(200); */\n"
+                    "const s1 = 'page.waitForTimeout(300)';\n"
+                    'const s2 = "page.waitForTimeout(400)";\n'
+                    "const s3 = `hello ${x} waitForTimeout(500)`;\n"
+                ),
+            )
+            proc = run_check(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # Violations: direct call, frame call, and template-expression call.
+        for snippet in (
+            "await page.waitForTimeout(250);\n",
+            "await frame.waitForTimeout(100);\n",
+            "const bad = `${await page.waitForTimeout(100)}`;\n",
+        ):
+            with self.subTest(snippet=snippet), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_file(root, "gui/web/e2e/bad.spec.ts", snippet)
+                proc = run_check(root)
+                self.assertEqual(proc.returncode, 1, snippet)
+                self.assertIn("e2e-wait-for-timeout", proc.stdout)
+
+        # Allowed exception: explicit opt-out comment (preceding line or inline).
+        for snippet in (
+            "// check-repo-rules: allow-wait-for-timeout: deliberate dwell\nawait page.waitForTimeout(300);\n",
+            "await page.waitForTimeout(300); // check-repo-rules: allow-wait-for-timeout: settle\n",
+        ):
+            with self.subTest(allowed=snippet), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_file(root, "gui/web/e2e/allowed.spec.ts", snippet)
+                proc = run_check(root)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_home_without_userprofile(self) -> None:
+        # Valid: dict, subscript, setenv with USERPROFILE in same scope, and read-only access.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "tests/unit/test_ok_home.py",
+                (
+                    "import os\n"
+                    "def f(tmp):\n"
+                    '    env = {**os.environ, "HOME": tmp, "USERPROFILE": tmp}\n'
+                    "    return env\n"
+                    "def g(tmp, monkeypatch):\n"
+                    '    monkeypatch.setenv("HOME", tmp)\n'
+                    '    monkeypatch.setenv("USERPROFILE", tmp)\n'
+                    "def h():\n"
+                    '    return os.environ["HOME"]\n'
+                ),
+            )
+            write_file(
+                root,
+                "gui/server/tests/test_ok_srv.py",
+                'def k(env, tmp):\n    env["HOME"] = tmp\n    env["USERPROFILE"] = tmp\n',
+            )
+            proc = run_check(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # Violations: missing USERPROFILE in same scope (including when only in another function).
+        for rel, code in (
+            ("tests/unit/test_bad.py", 'import os\ndef f(tmp):\n    return {**os.environ, "HOME": tmp}\n'),
+            ("tests/unit/test_bad.py", 'def f(env, tmp):\n    env["HOME"] = tmp\n'),
+            ("tests/unit/test_bad.py", 'def f(mp, tmp):\n    mp.setenv("HOME", tmp)\n'),
+            ("tests/unit/test_bad.py", "def f(env, tmp):\n    env.update(HOME=tmp)\n"),
+            (
+                "tests/unit/test_bad.py",
+                'def f(tmp):\n    return {"HOME": tmp}\ndef other(tmp):\n    return {"USERPROFILE": tmp}\n',
+            ),
+            ("gui/server/tests/test_bad.py", 'def f(tmp):\n    return {"HOME": tmp}\n'),
+        ):
+            with self.subTest(rel=rel, code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_file(root, rel, code)
+                proc = run_check(root)
+                self.assertEqual(proc.returncode, 1, code)
+                self.assertIn("test-home-without-userprofile", proc.stdout)
+
+        # Allowed exception: explicit opt-out comment.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "tests/unit/test_allow_home.py",
+                'def f(tmp):\n    # check-repo-rules: allow-home-only\n    return {"HOME": tmp}\n',
+            )
+            proc = run_check(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_min_scaled_cap(self) -> None:
+        # Valid: scaled alone, max(scaled, floor), plain min, or min of two scaled calls.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "tests/unit/test_ok_min.py",
+                (
+                    "t1 = scaled(5.0)\n"
+                    "t2 = max(scaled(1.0), 5.0)\n"
+                    "t3 = min(a, b)\n"
+                    "t4 = min(scaled(5.0), scaled(10.0))\n"
+                ),
+            )
+            proc = run_check(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # Violations: min(scaled(...), cap) in tests/ and gui/server/tests/.
+        for rel, code in (
+            ("tests/unit/test_bad.py", "t = min(scaled(5.0), 10.0)\n"),
+            ("tests/unit/test_bad.py", "t = min(10.0, timeout_scale.scaled(5.0))\n"),
+            ("tests/unit/test_bad.py", "t = min(scaled_timeout(5.0), 30.0)\n"),
+            ("tests/unit/test_bad.py", "t = min(scaled(5.0) + 1.0, 20.0)\n"),
+            ("tests/unit/test_bad.py", "t = str(min(int(scaled(800)), 1500))\n"),
+            ("gui/server/tests/test_bad.py", "t = min(scaled(2.0), 5.0)\n"),
+        ):
+            with self.subTest(rel=rel, code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_file(root, rel, code)
+                proc = run_check(root)
+                self.assertEqual(proc.returncode, 1, code)
+                self.assertIn("test-min-scaled-cap", proc.stdout)
+
 
 class SwarmTelemetryScriptTest(unittest.TestCase):
     """Tests for .agents/scripts/swarm-telemetry.py."""
@@ -276,7 +451,7 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
                 [sys.executable, str(self.script_path), "c-cli", "c-gen", "c-missing"],
                 capture_output=True,
                 text=True,
-                env={**os.environ, "HOME": tmp, "ANTIGRAVITY_DATA_DIR": ""},
+                env={**os.environ, "HOME": tmp, "USERPROFILE": tmp, "ANTIGRAVITY_DATA_DIR": ""},
                 check=True,
             )
             out = [json.loads(line) for line in proc.stdout.strip().splitlines()]

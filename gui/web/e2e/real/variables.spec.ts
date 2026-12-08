@@ -79,6 +79,7 @@ test('the example ECUs: writing the throttle changes the engine speed', async ({
         await page.setViewportSize(size);
         await page.locator('mat-sidenav-content').evaluate((element) => element.scrollTo(0, 0));
         await widget(page, 'Engine', 'engine.throttle').scrollIntoViewIfNeeded();
+        // check-repo-rules: allow-wait-for-timeout: screenshot settle wait after viewport resize
         await page.waitForTimeout(800);
         await page.screenshot({ path: `${directory}/variables-${size.width}.png` });
       }
