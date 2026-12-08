@@ -538,35 +538,15 @@ InitResult run_init(const InitRequest& request)
         return InitResult{InitStatus::InvalidPath, raw_target, "output path is empty"};
     }
 
-    // Reject any path containing ".." if an earlier component is a symbolic link (prevents
-    // symlink + ".." divergence between lexical normalization and kernel resolution).
+    // Reject any path containing a ".." component outright (prevents escaping CWD, lexical
+    // "../<cwd_basename>/..." bounces, and symlink + ".." divergence).
+    for (const fs::path& part : target_input)
     {
-        fs::path probe = target_input.is_absolute() ? fs::path{} : canonical_cwd;
-        bool saw_symlink = false;
-        for (const fs::path& part : target_input)
+        if (part == "..")
         {
-            if (part == "..")
-            {
-                if (saw_symlink)
-                {
-                    return InitResult{InitStatus::InvalidPath, raw_target,
-                                      "output path '" + raw_target +
-                                          "' traverses '..' across a symbolic link"};
-                }
-                probe = probe.parent_path();
-                continue;
-            }
-            if (part == "." || part.empty())
-            {
-                continue;
-            }
-            probe = probe.empty() ? part : (probe / part);
-            ec.clear();
-            const fs::file_status st = fs::symlink_status(probe, ec);
-            if (!ec && fs::is_symlink(st))
-            {
-                saw_symlink = true;
-            }
+            return InitResult{InitStatus::InvalidPath, raw_target,
+                              "output path '" + raw_target +
+                                  "' must not contain '..' segments (must stay within the current working directory)"};
         }
     }
 
@@ -597,7 +577,8 @@ InitResult run_init(const InitRequest& request)
     }
     const std::string display_path = format_display_rel(rel_parts);
 
-    // Walk every parent directory component from canonical_cwd to verify no symlink escapes CWD.
+    // Walk every parent directory component from canonical_cwd to verify no symlink is crossed
+    // (neither outside-CWD nor in-CWD symlinks, which would also skew $schema= relative depth).
     fs::path last_existing = canonical_cwd;
     std::size_t first_missing = rel_parts.size() - 1;
     for (std::size_t i = 0; i + 1 < rel_parts.size(); ++i)
@@ -614,6 +595,12 @@ InitResult run_init(const InitRequest& request)
         {
             return InitResult{InitStatus::WriteFailed, display_path,
                               "cannot inspect parent directory for '" + display_path + "': " + ec.message()};
+        }
+        if (fs::is_symlink(st))
+        {
+            return InitResult{InitStatus::InvalidPath, display_path,
+                              "output path '" + raw_target +
+                                  "' traverses symbolic link '" + process::shown_path(rel_parts[i]) + "'"};
         }
         const fs::path resolved = fs::canonical(next, ec);
         if (ec)

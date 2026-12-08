@@ -63,6 +63,8 @@ TEST_CASE(cli_spec_parses_subcommands_kinds_and_hints)
     CHECK(contains(usage_hint(Subcommand::None), "vehicle_sil_launch <command>"));
     CHECK(contains(usage_hint(Subcommand::Check), "vehicle_sil_launch check"));
     CHECK(contains(usage_hint(Subcommand::Init), "vehicle_sil_launch init"));
+    CHECK(contains(help_text(Subcommand::Init, false),
+                   "Exit codes: 0 created, 1 file exists, 3 I/O error, 4 usage error or path refused"));
     CHECK(contains(usage_hint(Subcommand::Run), "vehicle_sil_launch run"));
     CHECK(contains(usage_hint(Subcommand::Serve), "vehicle_sil_launch serve"));
     CHECK(contains(usage_hint(Subcommand::Test), "vehicle_sil_launch test"));

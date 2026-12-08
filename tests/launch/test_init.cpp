@@ -207,8 +207,12 @@ TEST_CASE(init_confines_output_strictly_under_working_directory)
         return launch::run_init(req);
     };
 
-    // Relative escapes, absolute paths outside CWD, directory paths, and control chars.
+    // Relative escapes, lexical ".." bounces back into CWD, absolute paths outside CWD, directory paths, and control chars.
     CHECK(run("../escape.yaml").status == launch::InitStatus::InvalidPath);
+    CHECK(run("../" + work.filename().string() + "/bounce.yaml", false).status == launch::InitStatus::InvalidPath);
+    CHECK(run("../" + work.filename().string() + "/bounce.yaml", true).status == launch::InitStatus::InvalidPath);
+    CHECK(!fs::exists(work / "bounce.yaml"));
+    CHECK(run("sub/../ok.yaml", false).status == launch::InitStatus::InvalidPath);
     CHECK(run("sub/../../escape.yaml").status == launch::InitStatus::InvalidPath);
     CHECK(run((outside / "abs_escape.yaml").string()).status == launch::InitStatus::InvalidPath);
     CHECK(run(".").status == launch::InitStatus::InvalidPath);
@@ -227,7 +231,20 @@ TEST_CASE(init_confines_output_strictly_under_working_directory)
     CHECK(run("escape_dir_link/pwn.yaml", true).status == launch::InitStatus::InvalidPath);
     CHECK(!fs::exists(outside / "pwn.yaml"));
 
-    // Symlink + ".." traversal escaping CWD.
+    // In-CWD directory symlinks (nested target and self-link '.') must also be refused so symlinks
+    // are never crossed and $schema= relative depth is never skewed.
+    fs::create_directories(work / "real_dir" / "deep");
+    fs::create_directory_symlink(work / "real_dir" / "deep", work / "dir_link_inside");
+    CHECK(run("dir_link_inside/via_link.yaml", false).status == launch::InitStatus::InvalidPath);
+    CHECK(run("dir_link_inside/via_link.yaml", true).status == launch::InitStatus::InvalidPath);
+    CHECK(!fs::exists(work / "real_dir" / "deep" / "via_link.yaml"));
+
+    fs::create_directory_symlink(".", work / "dir_link_self");
+    CHECK(run("dir_link_self/via_self.yaml", false).status == launch::InitStatus::InvalidPath);
+    CHECK(run("dir_link_self/via_self.yaml", true).status == launch::InitStatus::InvalidPath);
+    CHECK(!fs::exists(work / "via_self.yaml"));
+
+    // Symlink + ".." traversal.
     fs::create_directories(work / "inner");
     fs::create_directory_symlink(work / "inner", work / "inner_link");
     CHECK(run("inner_link/../sim.yaml", false).status == launch::InitStatus::InvalidPath);

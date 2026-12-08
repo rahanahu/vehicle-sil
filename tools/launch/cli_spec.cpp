@@ -327,7 +327,7 @@ constexpr const char* kInitHelp =
     "  --help, -h                          Show this help\n"
     "  --                                  End of options (<path> follows, even if it starts with '-')\n"
     "\n"
-    "Exit codes: 0 created, 1 file exists or path refused, 3 I/O error, 4 usage error\n";
+    "Exit codes: 0 created, 1 file exists, 3 I/O error, 4 usage error or path refused\n";
 
 constexpr const char* kVersionHelp =
     "Usage: vehicle_sil_launch version [--json]\n"
