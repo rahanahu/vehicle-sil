@@ -139,14 +139,17 @@ empirical probing of the high-risk claims.
    Challenger, scope it to `git diff old_sha..new_sha` and `Known regression`, and
    list already-passed Round-1 probes on untouched paths under exclusions so it
    does not repeat a full cold-start sweep.
-3. **Lifecycle cleanup:** Reuse the same waiting Challenger for a fast
-   fix-and-recheck cycle on the same unit only while its KV cache is warm and
+3. **Lifecycle cleanup & ping-pong cap:** Reuse the same waiting Challenger for a
+   fast fix-and-recheck cycle on the same unit only while its KV cache is warm and
    context is moderate (in `/swarm`, follow `.agents/rules/swarm.md`: reuse when
    `state != "stopped"`, `ctx < 250,000`, and `idle_min < 10`; otherwise
    `swarm{action:"kill"}` it and spawn a fresh fix-recheck Challenger once the fix
    lands so a large idle context does not trigger an expired-TTL uncached
-   re-prefill). Always terminate temporary Challenger workers (`swarm{action:"kill"}`
-   in Swarm) immediately once the unit achieves `APPROVE`.
+   re-prefill). If a unit still fails after **2 fix-and-recheck rounds**, rotate
+   the implementer to a fresh higher-tier model generation (or escalate a
+   requirements conflict) rather than repeating same-tier patch loops. Always
+   terminate temporary Challenger workers (`swarm{action:"kill"}` in Swarm)
+   immediately once the unit achieves `APPROVE`.
 4. **Handoff record:** Record the verified commit, Challenger surfaces/claims,
    verdict, resolved findings or contract decisions, and remaining exclusions in
    the task handoff. This workflow grants no new merge, publishing, or external
