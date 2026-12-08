@@ -762,7 +762,8 @@ def test_setup_venv(tmp: Path) -> None:
               and str(current / "python" / "requirements-control.txt") in c for c in recorded_uv),
           f"uv path invokes uv pip install --require-hashes ({recorded_uv})")
 
-    venv_py = real_venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    venv_py = module._find_venv_python(real_venv)
+    check(venv_py is not None, f"venv python found in {real_venv}")
     sp = Path(subprocess.check_output([str(venv_py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
                                       text=True).strip())
     pth = sp / "vehicle_sil_tools.pth"
@@ -770,6 +771,15 @@ def test_setup_venv(tmp: Path) -> None:
           f".pth points to tools/current/python ({pth.read_text(encoding='utf-8') if pth.is_file() else 'missing'})")
     imported = subprocess.check_output([str(venv_py), "-P", "-c", "import dummy_mod; print(dummy_mod.VALUE)"], text=True)
     check(imported.strip() == "42", f"venv imports module through vehicle_sil_tools.pth ({imported!r})")
+
+    # Verify _find_venv_python supports both Windows CPython (Scripts/python.exe) and MSYS2 (bin/python.exe) layouts.
+    for layout_rel in ("Scripts/python.exe", "bin/python.exe", "bin/python"):
+        layout_venv = tmp / f"layout-{layout_rel.replace('/', '-')}"
+        py_stub = layout_venv / layout_rel
+        py_stub.parent.mkdir(parents=True)
+        py_stub.write_bytes(b"")
+        check(module._find_venv_python(layout_venv) == py_stub,
+              f"_find_venv_python detects {layout_rel}")
 
     # Fallback path without uv (python -m venv + pip --require-hashes).
     recorded_pip: list[list[str]] = []

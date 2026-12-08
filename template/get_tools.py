@@ -343,13 +343,25 @@ def _run_checked(cmd: list[str], what: str) -> subprocess.CompletedProcess[str]:
     return p
 
 
+def _find_venv_python(venv_dir: Path) -> Path | None:
+    candidates = (
+        venv_dir / "Scripts" / "python.exe",
+        venv_dir / "bin" / "python.exe",
+        venv_dir / "bin" / "python",
+        venv_dir / "bin" / "python3",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def setup_venv(venv_dir: Path, python_dir: Path) -> None:
     """Creates or updates `venv_dir` with requirements-control.txt and writes vehicle_sil_tools.pth."""
     req_file = python_dir / "requirements-control.txt"
     if not req_file.is_file():
         raise Failure(f"cannot set up Python environment: {req_file} is missing "
                       "(the tools archive does not contain python/requirements-control.txt)")
-    venv_python = venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     uv = shutil.which("uv")
     if uv:
         uv_managed = ["--managed-python"] if sys.platform == "win32" else []
@@ -357,6 +369,9 @@ def setup_venv(venv_dir: Path, python_dir: Path) -> None:
             [uv, "venv", "--no-project", "--allow-existing", *uv_managed, "--python", ">=3.11,<3.15", str(venv_dir)],
             "uv venv",
         )
+        venv_python = _find_venv_python(venv_dir)
+        if venv_python is None:
+            raise Failure(f"virtual environment python executable not found in {venv_dir}")
         _run_checked(
             [uv, "pip", "install", "--python", str(venv_python), "--no-build", "--require-hashes", "-r", str(req_file)],
             "uv pip install",
@@ -364,8 +379,11 @@ def setup_venv(venv_dir: Path, python_dir: Path) -> None:
     else:
         if sys.version_info < (3, 11):
             raise Failure("Python 3.11 or newer (or uv) is required for --setup-venv")
-        if not venv_python.is_file():
+        if _find_venv_python(venv_dir) is None:
             _run_checked([sys.executable, "-m", "venv", str(venv_dir)], "python -m venv")
+        venv_python = _find_venv_python(venv_dir)
+        if venv_python is None:
+            raise Failure(f"virtual environment python executable not found in {venv_dir}")
         _run_checked(
             [str(venv_python), "-m", "pip", "install", "--require-hashes", "-r", str(req_file)],
             "pip install",

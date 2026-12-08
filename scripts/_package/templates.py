@@ -205,14 +205,19 @@ if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
 else
   for candidate in \
     "$PWD/.venv/bin/python" \
+    "$PWD/.venv/bin/python.exe" \
     "$PWD/.venv/Scripts/python.exe" \
     "$caller_bin/../../.venv/bin/python" \
+    "$caller_bin/../../.venv/bin/python.exe" \
     "$caller_bin/../../.venv/Scripts/python.exe" \
     "$caller_bin/../../../.venv/bin/python" \
+    "$caller_bin/../../../.venv/bin/python.exe" \
     "$caller_bin/../../../.venv/Scripts/python.exe" \
     "$tools/../.venv/bin/python" \
+    "$tools/../.venv/bin/python.exe" \
     "$tools/../.venv/Scripts/python.exe" \
     "$tools/../../.venv/bin/python" \
+    "$tools/../../.venv/bin/python.exe" \
     "$tools/../../.venv/Scripts/python.exe"; do
     if [ -x "$candidate" ] && check_python "$candidate"; then
       py="$candidate"
@@ -326,10 +331,15 @@ if defined VEHICLE_SIL_PYTHON (
 )
 for %%P in (
   ".venv\Scripts\python.exe"
+  ".venv\bin\python.exe"
   "%~dp0..\..\.venv\Scripts\python.exe"
+  "%~dp0..\..\.venv\bin\python.exe"
   "%~dp0..\..\..\.venv\Scripts\python.exe"
+  "%~dp0..\..\..\.venv\bin\python.exe"
   "%VSIL_TOOLS%\..\.venv\Scripts\python.exe"
+  "%VSIL_TOOLS%\..\.venv\bin\python.exe"
   "%VSIL_TOOLS%\..\..\.venv\Scripts\python.exe"
+  "%VSIL_TOOLS%\..\..\.venv\bin\python.exe"
 ) do (
   if exist "%%~fP" (
     set "VSIL_PY=%%~fP"
