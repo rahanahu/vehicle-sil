@@ -42,16 +42,16 @@
 | --- | --- |
 | 関数 | `createClient(options)` |
 | 型 | `ClientOptions`（`baseUrl`、`token`、`origin`、`http`、`socket`、`answerTimeoutMs`、`batchMs`、`watchPeriodMs`、`onError`） |
-| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`canMonitor()`、`startCanMonitor()`、`stopCanMonitor()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`、`getCanLatest()`、`queryCanJ1939Messages()`、`getCanJ1939MessageDetail()`、`listCanCodecs()`、`registerCanCodec()`、`unregisterCanCodec()`、`decodeCanRow()`、`createCanExport()`） |
+| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`canMonitor()`、`startCanMonitor()`、`stopCanMonitor()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`、`getCanLatest()`、`queryCanJ1939Messages()`、`getCanJ1939MessageDetail()`、`listCanCodecs()`、`registerCanCodec()`、`unregisterCanCodec()`、`decodeCanRow()`、`decodeCanBatch()`、`createCanExport()`） |
 | 定数 | `DEFAULT_LIMITS` |
 
 ### 正面の口
 
 | 種類 | 名前 |
 | --- | --- |
-| 関数 | `connect(serverUrlOrOptions?, options?)`、`createFront(options)`、`watch(source, fn)`、`until(source, test, options?)` |
+| 関数 | `connect(serverUrlOrOptions?, options?)`、`createFront(options?)`、`watch(source, fn)`、`until(source, test, options?)` |
 | クラス | `ActionError`（`code`、`message`、`outcome`、`findings`） |
-| 型 | `ConnectOptions`（`ClientOptions` + `waitForSync`）、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`runtime`、`outside`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
+| 型 | `ConnectOptions`（`ClientOptions` + `waitForSync`）、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`runtime`、`outside`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`enqueueVariables()`、`writeVariables()`、`decodeCanBatch()`、`exportCan()`、`canMonitor()`、`startCanMonitor()`、`stopCanMonitor()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`（`run_id` を含む）、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FrontVariableWrites`、`FrontQueuedOperation`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
 
 ### トークン
 
@@ -516,7 +516,7 @@ throttle.close();
 | --- | --- |
 | `idle` | 空（最後の書き込みがない） |
 | `sending` | 送った（`enqueue()` / ECU キュー到達を待機中） |
-| `queued` | ECU のキューに到達した（`seq` は操作の番号） |
+| `queued` | ECU のキューに到達した（`seq` は操作の番号、`value` はキュー待ちの `WriteValue \| null`） |
 | `applied` | 反映された（`atMs`） |
 | `invalid` | `reject(message)` に渡した文（送っていない） |
 | `dropped` | 覚えていた値を送らなかった（下の「[`write(value)` の動き](#writevalue-の動き)」） |

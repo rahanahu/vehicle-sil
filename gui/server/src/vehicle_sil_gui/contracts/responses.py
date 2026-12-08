@@ -688,6 +688,10 @@ class CanCodecDecodeResponse(ContractModel):
     signals: list[CanCodecDecodedSignal]
 
 
+class CanCodecDecodeBatchResponse(ContractModel):
+    items: list[CanCodecDecodeResponse]
+
+
 # ------------------------------------------------------------ CAN export responses
 
 

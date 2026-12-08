@@ -768,3 +768,73 @@ TEST_CASE(control_server_snapshot_settle_real_silkit)
     engine_link.reset();
     dash_link.reset();
 }
+
+TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and_wakes_drain)
+{
+    SetTime time;
+    time.set(at(50ms), false, /*ended=*/false, /*running=*/true, 10ms);
+    control_grpc::ServerOptions opts;
+    opts.listen = "127.0.0.1:0";
+    opts.time = &time;
+    opts.security.credentials.push_back(
+        control_grpc::Credential{"gui", "secret-token-for-drain-test", control_grpc::Role::Operator});
+    control_grpc::ControlServer server(opts);
+
+    FedPeer engine(server.hub(), "Engine", "e1");
+    FedPeer body(server.hub(), "Body", "b1");
+    engine.sample(at(50ms), 99.5);
+    body.sample(at(50ms), 42.25);
+
+    const auto authed_snapshot = [&](const std::vector<std::string>& peers, v1::GetSnapshotReply& out) {
+        auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+        auto stub = v1::ControlService::NewStub(channel);
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + 20s);
+        ctx.AddMetadata("authorization", "Bearer secret-token-for-drain-test");
+        v1::GetSnapshotRequest req;
+        for (const auto& p : peers)
+        {
+            req.add_peers(p);
+        }
+        out.Clear();
+        return stub->GetSnapshot(&ctx, req, &out);
+    };
+
+    // Participants disconnect as the simulation stops. While time.ended is still false, snapshots are omitted.
+    server.hub().agent_disconnected(engine.connection);
+    server.hub().agent_disconnected(body.connection);
+    v1::GetSnapshotReply snap;
+    CHECK(authed_snapshot({}, snap).ok());
+    CHECK_EQ(snap.values_size(), 2);
+    CHECK(!snap.values(0).connected() && !snap.values(0).has_snapshot());
+    CHECK(!snap.values(1).connected() && !snap.values(1).has_snapshot());
+
+    // Once the simulation is marked ended, GetSnapshot serves the final committed values of exited peers
+    // and wakes wait_for_final_snapshot() immediately instead of waiting for the full timeout.
+    time.set(at(50ms), false, /*ended=*/true, /*running=*/false, 10ms);
+    std::atomic<bool> drain_finished{false};
+    const auto drain_start = std::chrono::steady_clock::now();
+    std::thread drainer([&] {
+        server.wait_for_final_snapshot(5000ms);
+        drain_finished.store(true);
+    });
+
+    std::this_thread::sleep_for(20ms);
+    CHECK(!drain_finished.load());
+    CHECK(authed_snapshot({}, snap).ok());
+    drainer.join();
+    const auto drain_elapsed = std::chrono::steady_clock::now() - drain_start;
+    CHECK(drain_elapsed < 2000ms);
+    CHECK(snap.time().ended());
+    CHECK(!snap.consistent() && !snap.settled());
+    CHECK_EQ(snap.values_size(), 2);
+    CHECK(snap.values(0).peer() == "Body" && !snap.values(0).connected() && snap.values(0).has_snapshot());
+    CHECK_EQ(snap.values(0).snapshot().values(0).d(), 42.25);
+    CHECK(snap.values(1).peer() == "Engine" && !snap.values(1).connected() && snap.values(1).has_snapshot());
+    CHECK_EQ(snap.values(1).snapshot().values(0).d(), 99.5);
+
+    CHECK(authed_snapshot({"Engine"}, snap).ok());
+    CHECK_EQ(snap.values_size(), 1);
+    CHECK(snap.values(0).peer() == "Engine" && snap.values(0).has_snapshot());
+    CHECK_EQ(snap.values(0).snapshot().values(0).d(), 99.5);
+}

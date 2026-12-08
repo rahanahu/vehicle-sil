@@ -3,6 +3,7 @@ import {
   Rig,
   alreadyRunning,
   defaultRuntime,
+  pausedState,
   refusal,
   serverAllowed,
   stateEvent,
@@ -645,6 +646,192 @@ describe('the front door: a variable', () => {
         code: 'session-changed',
         outcome: 'refused',
       });
+    });
+
+    it('exposes WriteStatus queued.value while paused and supports front.enqueueVariables / front.writeVariables with ActionError', async () => {
+      const rig = await running(pausedState(1));
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: {
+          state: 'ready',
+          reason: null,
+          peers: [
+            {
+              name: 'Engine',
+              connected: true,
+              variables: [
+                {
+                  name: 'engine.offset',
+                  type: 'real',
+                  role: 'input',
+                  writable: true,
+                  unit: 'rpm',
+                  min: null,
+                  max: null,
+                  step: null,
+                  description: '',
+                  enum: null,
+                },
+                {
+                  name: 'ecu.bus.CAN1.connected',
+                  type: 'bool',
+                  role: 'input',
+                  writable: true,
+                  unit: '',
+                  min: null,
+                  max: null,
+                  step: null,
+                  description: '',
+                  enum: null,
+                },
+                {
+                  name: 'ecu.bus.CAN1.tx',
+                  type: 'bool',
+                  role: 'input',
+                  writable: true,
+                  unit: '',
+                  min: null,
+                  max: null,
+                  step: null,
+                  description: '',
+                  enum: null,
+                },
+                {
+                  name: 'ecu.bus.CAN1.rx',
+                  type: 'bool',
+                  role: 'input',
+                  writable: true,
+                  unit: '',
+                  min: null,
+                  max: null,
+                  step: null,
+                  description: '',
+                  enum: null,
+                },
+              ],
+            },
+          ],
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+        },
+      });
+
+      // 1. Paused single-variable enqueue exposes write_status = { kind: 'queued', seq, value } until stepped
+      const offset = rig.front.variable('Engine.engine.offset');
+      const seenStatuses: unknown[] = [];
+      const unsub = offset.subscribe((v) => seenStatuses.push(v.write_status));
+      const qSingleP = offset.enqueue(42.5);
+      expect(offset.get().write_status).toEqual({ kind: 'sending' });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 31 });
+      const qSingle = await qSingleP;
+      expect(qSingle.seq).toBe(31);
+      expect(offset.get().write_status).toEqual({ kind: 'queued', seq: 31, value: 42.5 });
+
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 31,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 510, late: false, reason: null } },
+      });
+      await expect(qSingle.applied()).resolves.toMatchObject({
+        seq: 31,
+        appliedAtMs: 510,
+        value: 42.5,
+      });
+      expect(offset.get().write_status).toEqual({ kind: 'applied', atMs: 510 });
+      expect(seenStatuses).toContainEqual({ kind: 'queued', seq: 31, value: 42.5 });
+      unsub();
+
+      // 2. front.enqueueVariables & front.writeVariables accept both peer-grouped (busGateWritesForMode) and flat 'Peer.var'
+      const rxVar = rig.front.variable('Engine.ecu.bus.CAN1.rx');
+      const batchQPromise = rig.front.enqueueVariables({
+        Engine: {
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': false,
+        },
+        'Engine.engine.offset': 90,
+      });
+      const batchReq = rig.http.expectOne('api/write');
+      expect(batchReq.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: {
+          Engine: {
+            'ecu.bus.CAN1.connected': true,
+            'ecu.bus.CAN1.tx': true,
+            'ecu.bus.CAN1.rx': false,
+            'engine.offset': 90,
+          },
+        },
+      });
+      batchReq.flush({ run_id: '1', operation: 32 });
+      const batchQueued = await batchQPromise;
+      expect(batchQueued).toMatchObject({ session: '1', seq: 32 });
+      expect(rxVar.get().write_status).toEqual({ kind: 'queued', seq: 32, value: false });
+      expect(offset.get().write_status).toEqual({ kind: 'queued', seq: 32, value: 90 });
+
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 32,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 520, late: false, reason: null } },
+      });
+      const opView = await batchQueued.applied();
+      expect(opView.state).toBe('applied');
+      expect(rxVar.get().write_status).toEqual({ kind: 'applied', atMs: 520 });
+
+      // 3. writeVariables resolves once applied and maps validation + server refusals to ActionError without polluting status.problem
+      const writeAllP = rig.front.writeVariables({ 'Engine.engine.offset': 100 });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 33 });
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 33,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 530, late: false, reason: null } },
+      });
+      await expect(writeAllP).resolves.toMatchObject({ seq: 33, state: 'applied' });
+
+      await expect(rig.front.enqueueVariables({})).rejects.toEqual(
+        expect.objectContaining({
+          name: 'ActionError',
+          code: 'invalid-argument',
+          outcome: 'refused',
+        }),
+      );
+      await expect(
+        rig.front.enqueueVariables({ Engine: { 'engine.offset': 1 }, 'Engine.engine.offset': 2 }),
+      ).rejects.toEqual(
+        expect.objectContaining({
+          name: 'ActionError',
+          code: 'invalid-argument',
+          outcome: 'refused',
+        }),
+      );
+
+      const refusedP = rig.front.writeVariables({ 'Engine.engine.offset': 5 });
+      rig.http.expectOne('api/write').flush(
+        {
+          error: { code: 'scenario-owns-writes', message: 'scenario owns writes', detail: null },
+        },
+        { status: 409, statusText: 'Conflict' },
+      );
+      await expect(refusedP).rejects.toEqual(
+        expect.objectContaining({
+          name: 'ActionError',
+          code: 'scenario-owns-writes',
+          outcome: 'refused',
+        }),
+      );
+      expect(rig.front.status.get().problem).toBeNull();
     });
   });
 });

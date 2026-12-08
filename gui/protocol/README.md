@@ -112,6 +112,7 @@ Every `api/` request has these conditions:
 | `POST api/can-codecs/register` `{network, file, format?, mode?}` or `{network, filename, text, format?, mode?}` | Register a YAML/DBC/JSON signal codec on `network`: `{instance, codec, warnings}` (`409 codec-conflict`, `422 invalid-codec`, `413 too-large`, `503 codec-unavailable`) | — |
 | `POST api/can-codecs/unregister` `{id}` / `{network}` / `{all: true}` | Remove one codec, one bus, or all codecs: `{instance, removed_ids}` | — |
 | `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | Decode a selected Raw CAN frame or reconstructed J1939 message against registered codecs on its bus (`CanCodecDecodeResponse`) | — |
+| `POST api/can-codecs/decode-batch` `{items: [{kind: "raw" \| "j1939", ...}, ...]}` | Decode up to 2,000 Raw CAN frame and/or reconstructed J1939 message rows in input order in one worker hop (`{items: [CanCodecDecodeResponse, ...]}`) | — |
 
 - The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), whether variables can be read and written (`variables`: `available`, and `reason` if not), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s`, and for live CAN trace `can` (`max_frames`, `max_frames_per_network`, `max_bytes`, `ws_batch_frames`, `ws_period_ms_min`, `ws_period_ms_default`, `ws_period_ms_max`) and others.
 - Each file in `api/configs` has `path` (relative to the root, separated by `/`), `modified`, `size` and `simulation` (whether it starts with `vehicle_sil_simulation`). The list as a whole has `truncated`.
@@ -285,7 +286,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 409 | `variables-not-ready` | `api/write`: the variable feature is not `ready` (the message includes `variables.reason` of the summary) |
 | 409 | `codec-conflict` | `POST api/can-codecs/register`: an incoming definition can match the same bus and row as an existing or intra-file definition (`detail` holds `{conflicts: [{network, existing_id, existing_file, existing_definition, incoming_file, incoming_definition, reason}]}`) |
 | 409 | `run-active` | `POST api/runs/<run_id>/can/exports`: the target run is still active; stop or finish the run before exporting its saved `.canlog` (`detail` holds `{run_id}`) |
-| 413 | `too-large` | The body exceeds 64 KiB (of `api/check` and `POST api/config`: 6 MiB + 64 KiB; of `POST api/can-codecs/register`: 8 MiB body / 4 MiB definition text) |
+| 413 | `too-large` | The body exceeds 64 KiB (of `api/check` and `POST api/config`: 6 MiB + 64 KiB; of `POST api/can-codecs/register`: 8 MiB body / 4 MiB definition text; of `POST api/can-codecs/decode-batch`: 4 MiB body) |
 | 413 | `text-too-large` | `api/check`, `POST api/config`: `text` exceeds 1 MiB as UTF-8 |
 | 413 | `config-too-large` | `api/config`: the file exceeds 1 MiB |
 | 415 | `unsupported-media-type` | There is a body, but not `Content-Type: application/json` |
@@ -610,7 +611,7 @@ The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "
 - Once right after the watch, then every `period_ms`, **only when something changed since the last one sent** (the step at which values were read advanced, or `sim_ms` or `paused` changed). While paused, nothing arrives unless a value changes.
 - When a run starts, when the variable state or list changes (the `variables` notification), and when a run ends, values are sent without waiting for `period_ms`.
 - The `values` of a run arrive after that run's `variables` notification (or `hello`).
-- When a run ends, the state becomes `ended` and the last values read arrive once (`paused` is `false`). A watch started after the end also receives them once.
+- When a run ends (including sub-second `--speed max` runs), the launcher retains each participant's final committed snapshot across disconnect for a bounded end-of-run drain, and the GUI server queues the final `values` frame (`paused` is `false`) to active `watch` subscribers **before** sending `variables` with `state: "ended"`. A watch started after the end also receives the retained final values once.
 
 **Shape of the values**
 
@@ -810,6 +811,7 @@ The GUI server holds a server-scoped, network-keyed C++ `vehicle_sil::can_codec:
 | `POST api/can-codecs/register` | `{network, file, format?, mode?}` or `{network, filename, text, format?, mode?}` | `{instance, codec, warnings}` |
 | `POST api/can-codecs/unregister` | Exactly one of `{id}`, `{network}`, or `{all: true}` | `{instance, removed_ids}` |
 | `POST api/can-codecs/decode` | `{kind: "raw", network, can_id, extended, rtr?, data}` or `{kind: "j1939", network, pgn, sa, da?, transport?, status?, expected_length?, data}` | `{kind, network, matched, status, transfer_status, source_id, filename, definition, payload_length, expected_length, reason, signals}` |
+| `POST api/can-codecs/decode-batch` | `{items: [...]}` (0..2,000 `CanCodecDecodeRequest` items, 4 MiB body limit) | `{items: [CanCodecDecodeResponse, ...]}` (1:1 in input order) |
 
 - **Format and security**: Workspace `file` paths are restricted to regular `.yaml`, `.yml`, `.dbc`, and `.json` files under `--root` without hidden `.` segments or symlink escapes (`400 invalid-path`/`outside-root`, `404 file-not-found`). Text and file size are capped at 4 MiB (`413 too-large`). DBC files accept UTF-8 or Windows-1252; YAML and JSON require UTF-8.
 - **Conflict and multiplexing errors**: Overlapping definitions on the same bus fail atomically with `409 codec-conflict` naming both files and definitions in `detail.conflicts`. Unsupported DBC multiplexing (`M`/`m0`/`m1`/`m0M`/`SG_MUL_VAL_`) fails with `422 invalid-codec` and `detail.reason == "multiplexing-unsupported"`.
@@ -971,7 +973,7 @@ What the server keeps is limited; whatever exceeds a limit is counted and report
 
 | What | Limit | When exceeded |
 |---|---|---|
-| The body of a request | 64 KiB; of `api/check` and `POST api/config`, 6 MiB + 64 KiB (room for a text of 1 MiB however JSON escapes it: `\u0001` takes 6 bytes) | 413 `too-large` |
+| The body of a request | 64 KiB; of `api/check` and `POST api/config`, 6 MiB + 64 KiB (room for a text of 1 MiB however JSON escapes it: `\u0001` takes 6 bytes); of `POST api/can-codecs/register`, 8 MiB; of `POST api/can-codecs/decode-batch`, 4 MiB | 413 `too-large` |
 | `text` of `api/check` and of `POST api/config` | 1 MiB as UTF-8 | 413 `text-too-large` |
 | The file that `api/config` reads | 1 MiB | 413 `config-too-large` |
 

@@ -1016,3 +1016,59 @@ def test_running_never_exposes_ready_with_empty_peers(tmp_path: Path, control_en
             await ws.until(is_ended)
             await ws.close()
         run_async(talk, gui)
+
+
+def test_real_fast_max_speed_runs_flush_final_values_before_ended(tmp_path: Path) -> None:
+    """Sub-second speed='max' passing and failing runs deliver final committed ECU variable values
+    to WS watch subscribers strictly before variables(state='ended') and session(state='ended')."""
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
+        async def talk(c: Client) -> None:
+            ws = await c.ws()
+            await ws.until(is_synced)
+            # Use period_ms=1000 so the 20 ms poller cannot mask an end-of-run snapshot race.
+            await ws.send({"type": "watch", "id": 1, "variables": [THROTTLE, SPEED], "period_ms": 1000})
+
+            for body, expected_result, min_sample_ms, expected_throttle in (
+                ({"file": "simulation.yaml", "scenario": "scenarios/fails.yaml", "speed": "max"}, "failed", 40, 50.0),
+                ({"file": "simulation.yaml", "scenario": "scenarios/fails.yaml", "speed": "max"}, "failed", 40, 50.0),
+                ({"file": "simulation.yaml", "stop_at_ms": 60, "speed": "max"}, "passed", 50, 20.0),
+            ):
+                before = len(ws.received)
+                st, started = await c.post("api/run", body)
+                assert st == 200, (body, started)
+                run_id = started["run_id"]
+                if not any(is_ended(m) for m in ws.received[before:]):
+                    await ws.until(is_ended)
+                frames = [
+                    m for m in ws.received[before:]
+                    if m.get("run_id") == run_id or (m.get("type") == "session" and m["session"]["id"] == run_id)
+                ]
+                end_sess = next(m["session"] for m in reversed(frames) if is_ended(m))
+                assert end_sess["result"]["result"] == expected_result
+
+                val_indices = [
+                    i for i, m in enumerate(frames)
+                    if m["type"] == "values" and m["watch_id"] == 1 and "Engine" in m["peers"]
+                ]
+                idx_vars_ended = next(
+                    i for i, m in enumerate(frames)
+                    if m["type"] == "variables" and m["variables"]["state"] == "ended"
+                )
+                idx_sess_ended = next(
+                    i for i, m in enumerate(frames)
+                    if m["type"] == "session" and m["session"]["state"] == "ended"
+                )
+                assert val_indices, f"missing Engine values frame before ended for {body}"
+                assert val_indices[-1] < idx_vars_ended < idx_sess_ended
+                final_engine = frames[val_indices[-1]]["peers"]["Engine"]
+                assert final_engine["sample_ms"] >= min_sample_ms, final_engine
+                assert final_engine["values"]["engine.throttle"] == expected_throttle, final_engine
+                if expected_throttle > 0:
+                    assert final_engine["values"]["engine.speed"] > 0, final_engine
+
+            await ws.close()
+        run_async(talk, gui)
+        assert gui.stderr_text() == ""
+

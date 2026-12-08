@@ -764,6 +764,7 @@ test('registers a real YAML codec via /can UI and decodes real 20B J1939 BAM sig
       mimeType: 'text/yaml',
       buffer: Buffer.from(
         [
+          'vehicle_sil_codec: 1',
           'messages:',
           '  - name: DM1Demo20B',
           '    pgn: 0xFECA',

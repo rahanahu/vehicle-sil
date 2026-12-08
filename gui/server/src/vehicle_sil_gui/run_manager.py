@@ -148,6 +148,7 @@ class RunManager:
         auth: bool = True,
         hub: Hub | None = None,
         on_variables_changed: Callable[[], None] = _noop,
+        on_variables_ending: Callable[[Variables], None] | None = None,
         on_can_activity: Callable[[], None] = _noop,
     ):
         self.instance = instance
@@ -187,6 +188,7 @@ class RunManager:
         self._library_lock = asyncio.Lock()
         self._hub: Hub = hub if hub is not None else Hub(lambda *_: [], next_stream_seq=self.next_stream_seq)
         self._on_variables_changed = on_variables_changed
+        self._on_variables_ending = on_variables_ending
         self._on_can_activity = on_can_activity
         self.runtime: LauncherRuntime = runtime or ServeRuntime(
             self.launcher, cwd=configs.root.root,
@@ -206,10 +208,13 @@ class RunManager:
         hub: Hub,
         on_variables_changed: Callable[[], None],
         on_can_activity: Callable[[], None] = _noop,
+        *,
+        on_variables_ending: Callable[[Variables], None] | None = None,
     ) -> None:
         """Connects the WebSocket gateway's Hub and watch wakeup callbacks."""
         self._hub = hub
         self._on_variables_changed = on_variables_changed
+        self._on_variables_ending = on_variables_ending
         self._on_can_activity = on_can_activity
 
     def bind_can_monitor_active(self, predicate: Callable[[], bool]) -> None:
@@ -1042,6 +1047,9 @@ class RunManager:
         variables = Variables(
             session.id, lambda msgs: None if session.discarded else self._tell_variables(msgs),
             limits=self._variable_limits, secret=token, ending=lambda: _variables_ending(session),
+            on_before_end=lambda v: (
+                None if session.discarded or self._on_variables_ending is None else self._on_variables_ending(v)
+            ),
         )
         variables.expect() if why_not is None else variables.set_off(why_not)
         session.variables = variables.summary
@@ -1326,6 +1334,8 @@ class RunManager:
             variables.fail(f"{e}: the variables of this run are not read")
             return
         variables.connect(source)
+        if _variables_ending(run.session):
+            variables.read_last()
 
     async def _watch_silence(self, session: Session) -> None:
         while True:
@@ -1348,7 +1358,10 @@ class RunManager:
                     run.variables.set_expected_peers(_expected_peers(m["event"].get("check")))
                 elif m["event"]["event"] == control.EVENT:
                     self._control_started(run, m["event"])
-                elif m["event"]["event"] == "phase" and m["event"].get("phase") == "stopping":
+                elif (
+                    (m["event"]["event"] == "phase" and m["event"].get("phase") in ("stopping", "ended"))
+                    or m["event"]["event"] == "result"
+                ):
                     run.variables.read_last()  # the simulation is over: its control server closes soon
                 elif m["event"]["event"] == "state":
                     self._push_allowed()

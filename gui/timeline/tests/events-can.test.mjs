@@ -744,12 +744,16 @@ test('CAN drawer explicit Raw CAN | J1939 toggle: columns, STD exclusion notice,
       assert.ok(!r.textContent.includes('PGN'), `raw row must not imply J1939: ${r.textContent}`);
     }
 
-    // Switch explicitly to J1939 mode
-    click(el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0]);
+    // Switch explicitly to J1939 frames mode (preserving mode='j1939' & data-testid="can-frames-mode-j1939")
+    const j1939ModeBtn = el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0];
+    assert.equal(j1939ModeBtn.textContent, 'J1939 frames');
+    click(j1939ModeBtn);
     assert.equal(
       el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0].attrs['aria-pressed'],
       'true',
     );
+    // No 0xEC00 / 0xEB00 TP frames in this fixture -> TP raw-frame notice banner does not render
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-j1939-tp-notice]').length, 0);
     const jTable = el._shadow.querySelectorAll('[data-testid=can-frames-table]')[0];
     assert.equal(jTable.attrs['data-mode'], 'j1939');
     assert.deepEqual(
@@ -1310,5 +1314,74 @@ test('filterCanFrames Raw mode enforces 3-rule CAN ID prefix matching while pres
     searchInput.value = 'DE AD';
     searchInput.dispatchEvent({ type: 'input', target: searchInput });
     assert.deepEqual(visibleIds(), ['0x123']);
+  });
+});
+
+test('J1939 frames mode: EN/JA button label, 1-frame=1-row invariance, and TP (0xEC00 / 0xEB00) raw-frame notice banner', async () => {
+  await withMockDom(async ({ Element: MockElement }) => {
+    const tl = JSON.parse(JSON.stringify(fixture('manual_run')));
+    tl.vehicle_sil_timeline = 2;
+    tl.can_frames = [
+      // BAM TP.CM (PGN 0xEC00, DA 0xFF, SA 0x00) + 2 TP.DT frames (PGN 0xEB00, DA 0xFF, SA 0x00)
+      {
+        at_ms: 10,
+        network: 'J1939_CAN',
+        id: 0x1cecff00,
+        extended: true,
+        dlc: 8,
+        data: '200E0002FFCAF000',
+      },
+      {
+        at_ms: 20,
+        network: 'J1939_CAN',
+        id: 0x1cebff00,
+        extended: true,
+        dlc: 8,
+        data: '0111223344556677',
+      },
+      {
+        at_ms: 30,
+        network: 'J1939_CAN',
+        id: 0x1cebff00,
+        extended: true,
+        dlc: 8,
+        data: '028899AABBCCDDEE',
+      },
+    ];
+    const el = new MockElement();
+    el.data = tl;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+
+    const click = (node) =>
+      node.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+
+    // Raw mode: button says 'J1939 frames', TP notice is hidden, all 3 frames stay 1 frame = 1 row
+    const modeBtnEn = el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0];
+    assert.equal(modeBtnEn.textContent, 'J1939 frames');
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-j1939-tp-notice]').length, 0);
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 3);
+
+    // Switch to J1939 frames mode -> 1-line TP raw-frame notice renders, and 3 frames remain 3 rows (no TP reassembly)
+    click(modeBtnEn);
+    const tpBannerEn = el._shadow.querySelectorAll('[data-testid=can-j1939-tp-notice]')[0];
+    assert.ok(
+      tpBannerEn,
+      'TP raw-frame notice banner must render when 0xEC00 / 0xEB00 frames exist',
+    );
+    assert.ok(tpBannerEn.textContent.includes('0xEC00 / 0xEB00'), tpBannerEn.textContent);
+    assert.ok(tpBannerEn.textContent.includes('/can'), tpBannerEn.textContent);
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 3);
+
+    // Switch to Japanese -> button says 'J1939 フレーム' and TP banner localizes cleanly
+    el.setAttribute('lang', 'ja');
+    el.attributeChangedCallback('lang', null, 'ja');
+    await new Promise((r) => Promise.resolve().then(r));
+    const modeBtnJa = el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0];
+    assert.equal(modeBtnJa.textContent, 'J1939 フレーム');
+    const tpBannerJa = el._shadow.querySelectorAll('[data-testid=can-j1939-tp-notice]')[0];
+    assert.ok(tpBannerJa.textContent.includes('0xEC00 / 0xEB00'), tpBannerJa.textContent);
+    assert.ok(tpBannerJa.textContent.includes('フレーム単位'), tpBannerJa.textContent);
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 3);
   });
 });

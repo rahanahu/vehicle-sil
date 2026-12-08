@@ -45,6 +45,8 @@ export interface Snapshot {
   busy: ReadonlySet<OperationName>;
   /** A start of this page succeeded (`POST api/run` returned `run_id`), waiting for its WebSocket session summary. */
   awaitingRunSession?: boolean;
+  /** Run id returned by `POST api/run` before the WebSocket session summary arrives. */
+  startedRunId?: string | null;
   /** A stop of this page for the current run was confirmed by `POST api/stop-session`. */
   stopConfirmed?: boolean;
   /** Latest virtual time reported by a `values` frame of the active run. */
@@ -138,11 +140,26 @@ export function resultFor(s: Snapshot, run: RunState): FrontResult | null {
   return run === 'ended' && session.result ? resultOf(session.result) : null;
 }
 
+export function runIdFor(s: Snapshot): string | null {
+  if (s.startedRunId) return s.startedRunId;
+  const session = s.session;
+  if (!session) return null;
+  const outcome = runOutcome(session);
+  if (
+    (outcome === 'crashed' || outcome === 'ended' || outcome === 'finishing') &&
+    startOnItsWay(s)
+  ) {
+    return null;
+  }
+  return session.id;
+}
+
 export function statusOf(s: Snapshot, initialFile: string | null): Omit<FrontStatus, 'problem'> {
   const run = runOf(s);
   return {
     link: linkOf(s),
     run,
+    run_id: runIdFor(s),
     file: s.session?.file ?? initialFile,
     result: resultFor(s, run),
   };

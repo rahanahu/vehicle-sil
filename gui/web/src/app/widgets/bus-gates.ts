@@ -790,7 +790,7 @@ export class BusGates {
             queued: [...existing.queued, { token, mode: targetMode }],
             status:
               existing.shownToken === token
-                ? { kind: 'queued', seq: queuedOp.seq }
+                ? { kind: 'queued', seq: queuedOp.seq, value: targetMode }
                 : existing.status,
           }
         : existing,

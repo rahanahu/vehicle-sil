@@ -552,6 +552,10 @@ public:
     [[nodiscard]] control::Hub& hub() noexcept;
     /// The monitor of `time` (its snapshot and its changes); nullptr without ServerOptions::time.
     [[nodiscard]] SimulationMonitor* simulation() noexcept;
+    /// Polls the simulation monitor once and waits up to `timeout` for a connected or
+    /// credentialed client to collect a post-end GetSnapshot (or disconnect) before shutdown.
+    void wait_for_final_snapshot(std::chrono::milliseconds timeout,
+                                 const std::function<bool()>& should_abort = {});
     /// Stops serving and stops the simulation monitor: open watches and waits end, and the server
     /// no longer reads `time`. Idempotent.
     void shutdown();

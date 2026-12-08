@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -747,6 +748,7 @@ public:
             std::vector<LatestValues> values;
             bool consistent = false;
             bool settled = false;
+            bool include_ended = false;
             const auto read_once = [&]() -> grpc::Status {
                 time = TimeView{};
                 if (options_.time != nullptr)
@@ -760,7 +762,8 @@ public:
                         return error_status(e);
                     }
                 }
-                values = hub_.latest_of(requested_peers);
+                include_ended = time.available && time.ended;
+                values = hub_.latest_of(requested_peers, include_ended);
                 consistent = time.available && time.paused && !time.ended && none_after(values, time.now);
                 settled = consistent && (!time.running || all_settled_at(values, time.now));
                 return grpc::Status::OK;
@@ -808,7 +811,7 @@ public:
                 out->set_incarnation(v.incarnation);
                 out->set_connected(v.connected);
                 out->set_virtual_time(v.virtual_time);
-                if (v.connected && v.snapshot)
+                if ((v.connected || include_ended) && v.snapshot)
                 {
                     detail::to_proto(*v.snapshot, *out->mutable_snapshot());
                 }
@@ -819,6 +822,10 @@ public:
                                     "the snapshot of " + std::to_string(values.size()) + " peers has " + std::to_string(bytes)
                                         + " bytes, more than the " + std::to_string(options_.max_snapshot_bytes)
                                         + " a reply may have: name fewer peers in one request (GetSnapshotRequest.peers)");
+            }
+            if (include_ended)
+            {
+                note_post_end_snapshot();
             }
             return grpc::Status::OK;
         });
@@ -1117,6 +1124,51 @@ public:
         });
     }
 
+    void note_post_end_snapshot()
+    {
+        const std::lock_guard lock(watches_mutex_);
+        ++post_end_snapshots_;
+        watches_cv_.notify_all();
+    }
+
+    void wait_for_final_snapshot(std::chrono::milliseconds timeout,
+                                 const std::function<bool()>& should_abort)
+    {
+        if (timeout <= std::chrono::milliseconds::zero())
+        {
+            return;
+        }
+        const bool credentialed = !options_.security.credentials.empty();
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::unique_lock lock(watches_mutex_);
+        const auto ready_to_leave = [&]() noexcept {
+            return watches_closed_ || stopping_.load() || post_end_snapshots_ > 0 ||
+                   (!credentialed && active_watches_.empty()) ||
+                   (ever_watched_ && active_watches_.empty());
+        };
+        while (!ready_to_leave())
+        {
+            lock.unlock();
+            if (should_abort && should_abort())
+            {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+            {
+                return;
+            }
+            const auto slice =
+                std::min<std::chrono::nanoseconds>(deadline - now, std::chrono::milliseconds(25));
+            lock.lock();
+            if (ready_to_leave())
+            {
+                return;
+            }
+            watches_cv_.wait_for(lock, slice);
+        }
+    }
+
     void close_watches()
     {
         std::vector<std::shared_ptr<control::Subscription>> to_close;
@@ -1132,6 +1184,7 @@ public:
                 }
             }
             active_watches_.clear();
+            watches_cv_.notify_all();
         }
         // Close outside watches_mutex_ so watches_mutex_ remains a leaf lock (never held across
         // Subscription::mutex_).
@@ -1158,6 +1211,7 @@ private:
                 else
                 {
                     id_ = ++service_->next_watch_id_;
+                    service_->ever_watched_ = true;
                     service_->active_watches_.emplace(id_, sub);
                 }
             }
@@ -1174,6 +1228,7 @@ private:
             {
                 const std::lock_guard lock(service_->watches_mutex_);
                 service_->active_watches_.erase(id_);
+                service_->watches_cv_.notify_all();
             }
         }
 
@@ -1190,7 +1245,10 @@ private:
     const AuditLog& audit_;
     std::atomic<std::size_t> waiting_{0};
     std::mutex watches_mutex_;
+    std::condition_variable watches_cv_;
     bool watches_closed_ = false;
+    bool ever_watched_ = false;
+    std::uint64_t post_end_snapshots_ = 0;
     std::uint64_t next_watch_id_ = 0;
     std::map<std::uint64_t, std::weak_ptr<control::Subscription>> active_watches_;
 };
@@ -1205,6 +1263,10 @@ ControlServiceHandle make_control_service(Hub& hub, const ServerOptions& options
     return ControlServiceHandle{
         .service = std::move(impl),
         .close_watches = [raw] { raw->close_watches(); },
+        .wait_for_final_snapshot =
+            [raw](std::chrono::milliseconds timeout, const std::function<bool()>& should_abort) {
+                raw->wait_for_final_snapshot(timeout, should_abort);
+            },
     };
 }
 

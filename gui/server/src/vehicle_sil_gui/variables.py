@@ -131,7 +131,8 @@ log = logging.getLogger("vehicle_sil_gui")
 class Variables:
     def __init__(self, run_id: str, emit: Callable[[list[dict]], object], *, limits: Limits | None = None,
                  ending: Callable[[], bool] = lambda: False, secret: str | None = None,
-                 expected_peers: int = 0):
+                 expected_peers: int = 0,
+                 on_before_end: Callable[[Variables], object] | None = None):
         """emit(messages) sends messages to every screen. ending() says whether the run is ending (then a lost
         connection is the end, not a failure). secret: never shown in a reason (the source's token)."""
         self.run_id = str(run_id)
@@ -140,6 +141,7 @@ class Variables:
         self._ending = ending
         self._secret = secret
         self._expected_peers = max(0, expected_peers)
+        self._on_before_end = on_before_end
         self._synced = False
         self._run_active = False
         self.state = OFF
@@ -184,7 +186,11 @@ class Variables:
         self._news = False  # the time may have changed since the last read: the next one is not put off
         self._writing = asyncio.Lock()
         self._write_slots = asyncio.Semaphore(self.limits.writes_waiting)
+        self._closing = False
         self._closed = False
+        self._last_read_ended = False
+        self._lost_at_end = False
+        self._end_flushed = False
 
     # ------------------------------------------------------------ the state
 
@@ -524,6 +530,8 @@ class Variables:
         if (standing, time.now_ns) != self._last:
             self._last = (standing, time.now_ns)
             self._epoch += 1  # it moved, or stands elsewhere: what was read standing before is not "now" any more
+        if time.ended:
+            self._last_read_ended = True
         read = _Read(time.now_ns, standing, self._epoch, asyncio.get_running_loop().time())
         read_gen = self._live_sample_gen if live_sample_gen is None else live_sample_gen
         for name, sample in samples.items():
@@ -549,12 +557,60 @@ class Variables:
     def _stands(self, read: _Read | None) -> bool:
         return read_stands(read, self._epoch)
 
+    def _can_promote_for_final_read(self) -> bool:
+        return self.state == CONNECTING and not self.was_ready and self._lost is None
+
+    async def _ensure_final_read(self) -> None:
+        """Reads any not-yet-synced peer schemas and the final committed snapshot before closing."""
+        try:
+            source = self.source
+            if self._closed or source is None or self._last_read_ended:
+                return
+            flush_timeout = min(self.limits.read_timeout_s, 1.0)
+            need_peers = not self.peers or (self._expected_peers > 0 and len(self.peers) < self._expected_peers)
+            if self._can_promote_for_final_read():
+                self._cancel_ready_timer()
+                if need_peers:
+                    try:
+                        known = await source.read_peers(flush_timeout)
+                    except Exception:
+                        known = []
+                    if not self._closed and self.source is source and known:
+                        self.on_peers(known, [])
+                if self.state == CONNECTING and not self._closed and (self.peers or self._synced):
+                    self._enter_ready()
+            elif self.state == READY and need_peers:
+                try:
+                    known = await source.read_peers(flush_timeout)
+                except Exception:
+                    known = []
+                if not self._closed and self.source is source and any(p.name not in self.peers for p in known):
+                    self.on_peers(known, [])
+            if not self._closed and self.source is source and self.state == READY:
+                if self._schema_timer is not None:
+                    self._tell_schema()
+                elif self._availability_timer is not None:
+                    self._tell_availability()
+                if self.peers and not self._last_read_ended:
+                    self._news = True
+                    await self.refresh()
+        finally:
+            if self._lost_at_end and not self._closed and not self._closing:
+                self._lost_at_end = False
+                self._finish_ended_on_lost()
+
     def read_last(self) -> None:
         """The simulation has ended, and the source may close soon: reads every peer once more, so that the
         values kept after the run are its last ones (if the source is still there)."""
-        if self._last_read is None and not self._closed and self.state == READY:
+        if (
+            self._last_read is None
+            and not self._closed
+            and not self._closing
+            and self.source is not None
+            and (self.state == READY or self._can_promote_for_final_read())
+        ):
             self._news = True
-            self._last_read = asyncio.create_task(self.refresh())
+            self._last_read = asyncio.create_task(self._ensure_final_read())
 
     def peer_names(self, watch: Watch) -> list[str]:
         return [peer.name for peer, _ in self._plan(watch)]
@@ -632,6 +688,8 @@ class Variables:
             return
         self._cancel_ready_timer()
         self._set_state(READY, None)
+        if self.time is not None and self.time.ended:
+            self.read_last()
         if again and any(not e["done"] for e in self.operations.values()):
             self._start_reconcile(peers=False)  # what became of the operations while it was not connected
 
@@ -665,6 +723,27 @@ class Variables:
         except SourceError:
             return
 
+    def _flush_before_end(self) -> None:
+        if self._end_flushed or self._on_before_end is None or not self.has_values:
+            return
+        self._end_flushed = True
+        try:
+            self._on_before_end(self)
+        except Exception:
+            log.exception("flushing watched variable values before run end")
+
+    def _finish_ended_on_lost(self) -> None:
+        if self.was_ready:
+            if self._schema_timer is not None:
+                self._tell_schema()
+            elif self._availability_timer is not None:
+                self._tell_availability()
+            self._set_state(ENDED, None, tell=False)
+            self._flush_before_end()
+            self._tell_schema()
+        else:
+            self._set_state(OFF, "the run ended before the variables were read")
+
     def on_lost(self, reason: str, fatal: bool) -> None:
         """The connection to the source ended. The source connects again by itself unless fatal."""
         if self._closed:
@@ -676,8 +755,12 @@ class Variables:
         for peer in self.peers.values():
             peer.connected = False
         if (self.time is not None and self.time.ended) or self._ending():
-            self._set_state(ENDED if self.was_ready else OFF,
-                            None if self.was_ready else "the run ended before the variables were read")
+            if self._closing:
+                return
+            if self._last_read is not None and not self._last_read.done():
+                self._lost_at_end = True
+                return
+            self._finish_ended_on_lost()
         elif fatal:
             self._set_state(FAILED, reason)
         else:
@@ -702,19 +785,62 @@ class Variables:
     async def close(self) -> None:
         """The run is over: the source is closed, the operations still open get their end, the last state is
         told. The last values stay (a watch still gets them once)."""
-        if self._closed:
+        if self._closed or self._closing:
             return
-        self._closed = True
+        self._closing = True
         current = asyncio.current_task()
-        tasks = [t for t in (self._reconciling, self._last_read) if t is not None and t is not current]
-        self._reconciling = None
-        self._last_read = None
-        for task in tasks:
-            task.cancel()
+        reconciling, self._reconciling = self._reconciling, None
+        cancelled_tasks: list[asyncio.Task] = []
+        if reconciling is not None and reconciling is not current:
+            reconciling.cancel()
+            cancelled_tasks.append(reconciling)
+        self._cancel_ready_timer()
+
+        last_read, self._last_read = self._last_read, None
+        want_final_read = (
+            last_read is not None
+            or (self.time is not None and self.time.ended)
+            or self._ending()
+        )
+        flush_budget = min(max(self.limits.read_timeout_s, 0.05), 1.0)
+        if last_read is not None and last_read is not current:
+            try:
+                await asyncio.wait_for(asyncio.shield(last_read), timeout=flush_budget)
+            except TimeoutError:
+                last_read.cancel()
+                cancelled_tasks.append(last_read)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("final variables read failed during close")
+        if (
+            want_final_read
+            and not self._last_read_ended
+            and self.source is not None
+            and (self.state == READY or self._can_promote_for_final_read())
+        ):
+            final_task = asyncio.create_task(self._ensure_final_read())
+            try:
+                await asyncio.wait_for(asyncio.shield(final_task), timeout=flush_budget)
+            except TimeoutError:
+                final_task.cancel()
+                cancelled_tasks.append(final_task)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("final variables snapshot drain failed during close")
+
+        if want_final_read and self.state == READY:
+            if self._schema_timer is not None:
+                self._tell_schema()
+            elif self._availability_timer is not None:
+                self._tell_availability()
+
+        self._closed = True
+        self._lost_at_end = False
         if self._schema_timer is not None:
             self._schema_timer.cancel()
             self._schema_timer = None
-        self._cancel_ready_timer()
         if self._availability_timer is not None:
             self._availability_timer.cancel()
             self._availability_timer = None
@@ -723,7 +849,7 @@ class Variables:
                 await self.source.close()
             except Exception:
                 log.exception("closing the source of the variables")
-        await self._drain_cancelled(tasks)
+        await self._drain_cancelled(cancelled_tasks)
         open_ones = [e for e in self.operations.values() if not e["done"]]
         for entry in open_ones:
             closed = close_open_operation(entry)
@@ -734,7 +860,8 @@ class Variables:
                          "done": True, "peers": {}}])
         self._forgotten_open.clear()
         self._epoch += 1
-        self.state_version += 1
+        if not self._end_flushed:
+            self.state_version += 1
         if self.state == OFF:
             return
         before = self.summary()
@@ -751,6 +878,7 @@ class Variables:
         else:
             self._set_state(FAILED, (self._lost + " until the run ended") if self._lost else
                             "the run ended before the variables were read", tell=False)
+        self._flush_before_end()
         after = self.summary()
         if open_ones or self._availability_changed or after != before:
             self._tell_schema()  # with the availability not told yet
@@ -816,7 +944,7 @@ class Variables:
                                                   f"than {timeout:g} s: this one was not sent") from None
             try:
                 source = self.source
-                if self._closed or self.state != READY or source is None:
+                if self._closed or self._closing or self.state != READY or source is None:
                     raise Rejected(409, "variables-not-ready", "the variables cannot be written any more (the run has "
                                                                "ended, or the connection to its control server is lost)")
                 remaining = deadline - loop.time()
@@ -835,7 +963,7 @@ class Variables:
                                        f"the control server refused the write: {self._clean(str(e))}") from None
                     raise Rejected(502, "write-failed", f"the write did not reach the control server: "
                                                         f"{self._clean(str(e))}") from None
-                if self._closed:
+                if self._closed or self._closing:
                     # taken while the run ended: close() has given the open ones their end already, so this one gets
                     # it here without calling wait_queued (a screen that waits for its write is told none will come)
                     existing = self.operations.get(seq)

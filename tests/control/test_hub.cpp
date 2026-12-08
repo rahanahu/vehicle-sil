@@ -2081,3 +2081,48 @@ TEST_CASE(control_hub_schedules_sample_at_and_wait_settled)
     disconnector.join();
     CHECK(all_settled_at(hub.latest_of({"Dash"}), at(20ms)));
 }
+
+TEST_CASE(control_hub_latest_of_include_ended_preserves_final_sample_after_disconnect)
+{
+    Hub hub;
+    FakePeer engine("Engine", "e1", hub);
+    FakePeer body("Body", "b1", hub);
+    engine.connect();
+    body.connect();
+    engine.step(at(30ms));
+    body.step(at(30ms));
+
+    hub.agent_disconnected(engine.connection);
+    hub.agent_disconnected(body.connection);
+
+    // Mid-run default (include_ended = false) omits disconnected peer snapshots.
+    {
+        const auto live_all = hub.latest_of({});
+        CHECK_EQ(live_all.size(), std::size_t{2});
+        CHECK(!live_all[0].connected && live_all[0].snapshot == nullptr);
+        CHECK(!live_all[1].connected && live_all[1].snapshot == nullptr);
+        const auto live_named = hub.latest_of({"Engine"});
+        CHECK_EQ(live_named.size(), std::size_t{1});
+        CHECK(!live_named[0].connected && live_named[0].snapshot == nullptr);
+    }
+
+    // Post-end read (include_ended = true) exposes the final committed snapshot of exited peers.
+    {
+        const auto ended_all = hub.latest_of({}, /*include_ended=*/true);
+        CHECK_EQ(ended_all.size(), std::size_t{2});
+        CHECK(!ended_all[0].connected && ended_all[0].snapshot != nullptr && ended_all[0].snapshot->time == at(30ms));
+        CHECK(!ended_all[1].connected && ended_all[1].snapshot != nullptr && ended_all[1].snapshot->time == at(30ms));
+        const auto ended_named = hub.latest_of({"Engine"}, /*include_ended=*/true);
+        CHECK_EQ(ended_named.size(), std::size_t{1});
+        CHECK(!ended_named[0].connected && ended_named[0].snapshot != nullptr && ended_named[0].snapshot->time == at(30ms));
+    }
+
+    // If a peer reconnects without emitting a sample yet, has_live_sample is cleared even with include_ended = true.
+    engine.connect();
+    hub.agent_disconnected(engine.connection);
+    {
+        const auto after_empty_reconnect = hub.latest_of({"Engine"}, /*include_ended=*/true);
+        CHECK_EQ(after_empty_reconnect.size(), std::size_t{1});
+        CHECK(!after_empty_reconnect[0].connected && after_empty_reconnect[0].snapshot == nullptr);
+    }
+}

@@ -974,3 +974,179 @@ def test_ecu_bus_gate_builtins_schema_watch_and_batched_write(control_env: dict)
     finally:
         grpc_server.stop()
 
+
+def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Path) -> None:
+    """Sub-second fast runs that end while Variables is still connecting (or between watch ticks)
+    deliver final committed values to WS watch subscribers strictly before variables/session ended,
+    and bounded timeouts prevent hung sources from stalling close()."""
+    from fake_runtime import in_process_gui
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
+    from vehicle_sil_gui.variables import Limits as VariableLimits, Variables
+
+    class _FastEndingSource:
+        """Simulates a sub-10ms run where Watch has not delivered on_synced before phase=stopping/close,
+        while ListPeers and GetSnapshot hold the final failure-triggering committed sample."""
+
+        def __init__(self) -> None:
+            self.sink = None
+            self.closed = False
+            self.read_peers_calls = 0
+            self.read_snapshot_calls = 0
+
+        def start(self, sink) -> None:
+            self.sink = sink
+
+        async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+            self.read_peers_calls += 1
+            return [
+                PeerInfo(
+                    name="Engine",
+                    incarnation="inc-fast-1",
+                    connected=False,
+                    variables=[
+                        {"name": "ecu.connected", "type": "bool", "role": "input", "builtin": True},
+                        {"name": "engine.demand", "type": "real", "role": "input", "min": 0, "max": 100},
+                        {"name": "engine.speed", "type": "integer", "role": "output"},
+                    ],
+                )
+            ]
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
+            self.read_snapshot_calls += 1
+            return SnapshotInfo(
+                time=TimeInfo(now_ns=50_000_000, paused=False, running=False, ended=True),
+                samples={
+                    name: ListSample("inc-fast-1", 50_000_000, 5, [True, 88.5, 4950])
+                    for name in peers
+                },
+                consistent=False,
+            )
+
+        async def read_operation(self, seq: int, timeout_s: float):
+            return None
+
+        async def wait_queued(self, seq: int, timeout_s: float):
+            return None
+
+        async def write(self, writes, at_ns, late, timeout_s: float) -> int:
+            raise AssertionError("unexpected write")
+
+        async def close(self) -> None:
+            self.closed = True
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "fast.yaml").write_text("vehicle_sil_simulation: 3\nparticipants: []\n", encoding="utf-8")
+
+    sources: list[_FastEndingSource] = []
+
+    async def verify_ws_order() -> None:
+        async with in_process_gui(
+            root,
+            variables=True,
+            source=lambda _addr, _tok: sources.append(_FastEndingSource()) or sources[-1],
+        ) as app:
+            c = app.client
+            ws = await c.ws()
+            await ws.until(is_synced)
+            # Register a watch with a 1000 ms period so periodic polling cannot mask a missing end flush.
+            await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 1000})
+
+            before = len(ws.received)
+            st, started = await c.post("api/run", {"file": "fast.yaml", "speed": "max"})
+            assert st == 200, started
+            run_id = started["run_id"]
+            run = app.runtime.runs[0]
+            run.emit("check", check={
+                "result": "passed",
+                "participants": [{
+                    "name": "Engine",
+                    "status": "described",
+                    "manual": False,
+                    "variables": [{"name": "engine.speed", "type": "integer", "causality": "output"}],
+                }],
+            })
+            run.emit("control_server", address="127.0.0.1:43123", tls=False, credentials=True)
+            run.emit("phase", phase="running")
+            run.emit("phase", phase="stopping")
+            run.emit("phase", phase="ended")
+            run.emit(
+                "result",
+                status="failed",
+                launcher_ends=True,
+                result={
+                    "result": "failed",
+                    "end": "scenario_failed",
+                    "simulation": "ended",
+                    "timing": {"sim_ms": 50},
+                },
+            )
+            await run.finish(returncode=1)
+            if not any(is_ended(m) for m in ws.received[before:]):
+                await ws.until(is_ended)
+
+            frames = [
+                m for m in ws.received[before:]
+                if m.get("run_id") == run_id or (m.get("type") == "session" and m["session"]["id"] == run_id)
+            ]
+            idx_ready = next(
+                i for i, m in enumerate(frames)
+                if m["type"] == "variables" and m["variables"]["state"] == "ready"
+            )
+            val_indices = [i for i, m in enumerate(frames) if m["type"] == "values" and m["watch_id"] == 1]
+            idx_vars_ended = next(
+                i for i, m in enumerate(frames)
+                if m["type"] == "variables" and m["variables"]["state"] == "ended"
+            )
+            idx_sess_ended = next(
+                i for i, m in enumerate(frames)
+                if m["type"] == "session" and m["session"]["state"] == "ended"
+            )
+
+            assert val_indices, f"expected final values frame before ended, got {[m['type'] for m in frames]}"
+            assert idx_ready < val_indices[-1] < idx_vars_ended < idx_sess_ended, [
+                (i, m["type"], m.get("variables", {}).get("state") or m.get("session", {}).get("state"))
+                for i, m in enumerate(frames)
+            ]
+            final_val = frames[val_indices[-1]]
+            assert final_val["paused"] is False
+            assert final_val["sim_ms"] == 50
+            assert final_val["peers"] == {
+                "Engine": {
+                    "sample_ms": 50,
+                    "values": {
+                        "ecu.connected": True,
+                        "engine.demand": 88.5,
+                        "engine.speed": 4950,
+                    },
+                }
+            }
+            assert sources[0].closed is True
+            await ws.close()
+
+    asyncio.run(verify_ws_order())
+
+    # Bounded timeout guarantee: a hung source during final snapshot drain never blocks close().
+    class _HungSnapshotSource(_FastEndingSource):
+        async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    async def verify_bounded_close() -> None:
+        sent: list[dict] = []
+        v = Variables("r-hung", sent.extend, limits=VariableLimits(read_timeout_s=0.08), ending=lambda: True)
+        v.expect()
+        src = _HungSnapshotSource()
+        v.connect(src)
+        v.on_peers(await src.read_peers(0.1), [])
+        v.on_synced()
+        v.read_last()
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await v.close()
+        elapsed = loop.time() - t0
+        assert elapsed < 0.6, elapsed
+        assert v.state == "ended" and src.closed is True
+
+    asyncio.run(verify_bounded_close())
+

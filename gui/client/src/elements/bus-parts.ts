@@ -461,7 +461,10 @@ export class VsilBusGatesElement extends Part {
       void (async () => {
         let queued: QueuedOperation;
         try {
-          queued = await varsApi.enqueue({ [net.peer]: writes });
+          queued =
+            typeof client.enqueueVariables === 'function'
+              ? await client.enqueueVariables({ [net.peer]: writes })
+              : await varsApi.enqueue({ [net.peer]: writes });
         } catch (error: unknown) {
           if (rowDom.sending?.token === token) rowDom.sending = null;
           if (!alive()) return;

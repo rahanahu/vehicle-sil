@@ -260,7 +260,10 @@ export interface CanQueryController {
   cancel(): void;
   /** Aborts all in-flight requests (summary, buckets, and frame queries). */
   dispose(): void;
-  /** Fetches `GET api/runs/{run_id}/can/summary` and updates `retention` & `networkSummaries`. */
+  /**
+   * Fetches `GET api/runs/{run_id}/can/summary` and updates `retention` & `networkSummaries`
+   * (leaving `retention` untouched on an initial live 0-frame summary so live frame counters are not shadowed).
+   */
   refreshSummary(): Promise<CanRunSummaryResponse | null>;
   /** Fetches `GET api/runs/{run_id}/can/latest` and updates `latestEntries`, `latestOverflow`, and `retention`. */
   loadLatest(options?: CanLatestLoadOptions): Promise<CanLatestResponse | null>;
@@ -376,6 +379,36 @@ function isAbortError(error: unknown): boolean {
     return error.status === 0 && error.statusText === 'aborted';
   }
   return error instanceof Error && error.name === 'AbortError';
+}
+
+function isEmptyLiveStartupRetention(r: CanRetention): boolean {
+  return (
+    r.available &&
+    r.recording &&
+    !r.closed &&
+    r.total_frames === 0 &&
+    r.retained_frames === 0 &&
+    r.dropped_frames === 0 &&
+    r.untimed_dropped === 0 &&
+    r.latest_seq === 0
+  );
+}
+
+function resolveRetention(
+  prev: CanRetention | null,
+  next: CanRetention | null,
+): CanRetention | null {
+  if (next === null || isEmptyLiveStartupRetention(next)) return prev;
+  if (prev === null) return next;
+  if (
+    (prev.closed && !next.closed) ||
+    (!prev.recording && next.recording) ||
+    next.latest_seq < prev.latest_seq ||
+    next.total_frames < prev.total_frames
+  ) {
+    return prev;
+  }
+  return next;
 }
 
 function cloneJ1939Filter(
@@ -795,7 +828,7 @@ class CanQueryControllerImpl implements CanQueryController {
       if (!this.summarySlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
       this.patch({
         summaryFormat: resp.format,
-        retention: resp.retention,
+        retention: resolveRetention(this.store.get().retention, resp.retention),
         networkSummaries: resp.networks,
       });
       return resp;
@@ -834,7 +867,7 @@ class CanQueryControllerImpl implements CanQueryController {
         const resp = await this.client.getCanLatest!(runId, reqOpts);
         if (!this.latestSlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
         this.patch({
-          retention: resp.retention,
+          retention: resolveRetention(this.store.get().retention, resp.retention),
           latestEntries: canLatestApiEntriesToLatestEntries(resp.entries),
           latestOverflow: resp.overflow,
           latestLoading: false,
@@ -917,7 +950,7 @@ class CanQueryControllerImpl implements CanQueryController {
           combined = mergeBucketResponses(combined, resp);
         }
         this.patch({
-          retention: combined.retention,
+          retention: resolveRetention(this.store.get().retention, combined.retention),
           buckets: combined.buckets,
           bucketsRangeMs:
             combined.buckets.length > 0 ? { fromMs: combined.from_ms, toMs: combined.to_ms } : null,
@@ -1119,7 +1152,7 @@ class CanQueryControllerImpl implements CanQueryController {
       const resp = await this.client.getCanJ1939MessageDetail(runId, seq, { signal: ac.signal });
       if (!this.j1939DetailSlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
       this.patch({
-        retention: resp.retention,
+        retention: resolveRetention(this.store.get().retention, resp.retention),
         j1939Detail: resp,
         j1939DetailSeq: seq,
         j1939DetailLoading: false,
@@ -1284,7 +1317,7 @@ class CanQueryControllerImpl implements CanQueryController {
         ...(update?.items !== undefined ? { frames: update.items } : {}),
         ...(update?.hasOlder !== undefined ? { hasOlder: update.hasOlder } : {}),
         ...(update?.hasNewer !== undefined ? { hasNewer: update.hasNewer } : {}),
-        retention,
+        retention: resolveRetention(this.store.get().retention, retention),
         requestedEvicted,
         progress,
       }),
@@ -1294,7 +1327,7 @@ class CanQueryControllerImpl implements CanQueryController {
         hasNewer,
         loading: false,
         progress: null,
-        retention,
+        retention: resolveRetention(this.store.get().retention, retention),
         requestedEvicted,
         error: null,
       }),
@@ -1425,7 +1458,7 @@ class CanQueryControllerImpl implements CanQueryController {
         ...(update?.items !== undefined ? { j1939Messages: update.items } : {}),
         ...(update?.hasOlder !== undefined ? { j1939HasOlder: update.hasOlder } : {}),
         ...(update?.hasNewer !== undefined ? { j1939HasNewer: update.hasNewer } : {}),
-        retention,
+        retention: resolveRetention(this.store.get().retention, retention),
         j1939RequestedEvicted: requestedEvicted,
         j1939Progress: progress,
       }),
@@ -1446,7 +1479,7 @@ class CanQueryControllerImpl implements CanQueryController {
         j1939Refreshing: false,
         j1939Loaded: true,
         j1939Progress: null,
-        retention,
+        retention: resolveRetention(this.store.get().retention, retention),
         j1939RequestedEvicted: requestedEvicted,
         j1939SkippedNonJ1939Frames:
           kind === 'older' || kind === 'newer'

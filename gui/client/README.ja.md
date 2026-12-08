@@ -53,21 +53,21 @@
 | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `await connect()`（引数なし、ブラウザ）                         | WS を開始して `loadApp()` を待機                                                             | はい（ページ上の `<vsil-*>` 部品と共有） | `--web` で配信する独自画面、`<vsil-*>` 部品と併用するスクリプト                                                                                        |
 | `await connect(serverUrl, options?)` / `await connect(options)` | WS を開始して `loadApp()` を待機（`{ waitForSync: true }` 時はさらに `front.synced()` 待機） | いいえ（専用接続。終了時に `close()`）   | Node.js スクリプト・自動化（サーバー表示の `http://.../#token=...` URL をそのまま渡せる）、2 本目の接続、`batchMs` / `watchPeriodMs` を明示したいとき  |
-| `createFront(options)`                                          | いいえ（`front.low.connect()` と `front.low.loadApp()` を自分で呼ぶ）                        | いいえ（専用接続。終了時に `close()`）   | サーバー応答前やオフライン中も画面を描画し続けたいアプリ（`gui/web` など）                                                                             |
+| `createFront(options?)`                                         | いいえ（`front.low.connect()` と `front.low.loadApp()` を自分で呼ぶ）                        | いいえ（専用接続。終了時に `close()`）   | サーバー応答前やオフライン中も画面を描画し続けたいアプリ（`gui/web` など。ブラウザでは `baseUrl` と `takeToken(window)` を自動補完）                   |
 | `createClient(options)`                                         | いいえ（`client.connect()` と `client.loadApp()` を自分で呼ぶ）                              | いいえ                                   | 生のセッション・イベント・ログ、複数変数の同時書き込み、`variables.bind()`（[docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md)） |
 
 3 つのオプションはすべて camelCase に統一されています（`ConnectOptions` は `ClientOptions` に `waitForSync` を加えた型）:
 
-| オプション                  | 型・範囲                                   | 既定値                                                       | 用途                                                                                                                                                                                                                                                                                    |
-| --------------------------- | ------------------------------------------ | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `baseUrl`                   | `string`（オプション指定時は必須）         | `connect()` ではサーバーのルート                             | GUI サーバーのルート URL（`http://127.0.0.1:<port>/`）。`#token=...` を含む場合は `parseServerUrl()` で自動分離（矛盾する `token` 指定はエラー）                                                                                                                                        |
-| `token`                     | `string \| null \| (() => string \| null)` | `connect()` では `takeToken(window)`                         | `#token=...` のトークン。`--no-auth` サーバーでは省略または `null`                                                                                                                                                                                                                      |
-| `waitForSync`               | `boolean`（`ConnectOptions` のみ）         | `false`                                                      | `true` のとき、`connect()` は `loadApp()` の後に `front.synced()` の完了まで待ってから解決する                                                                                                                                                                                          |
-| `origin`                    | `string`                                   | Node では `baseUrl` の origin、ブラウザ / Worker では未指定  | `Origin` ヘッダーの上書き（ブラウザや Web Worker では渡さない）                                                                                                                                                                                                                         |
-| `answerTimeoutMs`           | 有限 `number > 0`                          | `5000`（`ANSWER_TIMEOUT_MS`）                                | 時間コマンド応答、`front.synced()` の既定タイムアウト、および `run`/`time`/`write` の初回 WS 同期の待機上限                                                                                                                                                                             |
-| `batchMs`                   | 有限 `number` `0..1000`                    | `100`（`BATCH_MS`）。より短い watch の `periodMs` へ自動追従 | 受信 WebSocket 通知のバッチ間隔（`0` はマイクロタスクでフラッシュ。制御フレーム `synced`、`operation`、`error`、`command` は常に即時フラッシュ）。省略時は有効な変数 watch の最短周期（上限 `BATCH_MS`）へ自動短縮し、解除で `100` ms に復帰する。明示指定した `batchMs` は上書きしない |
-| `watchPeriodMs`             | 有限 `number` `20..60_000`                 | `100`（`WATCH_PERIOD_MS`）                                   | 変数 watch の既定ポーリング間隔（`WATCH_PERIODS_MS` へ切り下げてサーバー上限内に丸める）                                                                                                                                                                                                |
-| `http`, `socket`, `onError` | トランスポート / エラー受け                | `fetch`、`WebSocket`、`console.error`                        | 通信差し替え、購読者例外の受け口                                                                                                                                                                                                                                                        |
+| オプション                  | 型・範囲                                                         | 既定値                                                            | 用途                                                                                                                                                                                                                                                                                    |
+| --------------------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `baseUrl`                   | `string`（Node では必須、ブラウザの `createFront()` では省略可） | `connect()` とブラウザの `createFront()` ではサーバーのルート     | GUI サーバーのルート URL（`http://127.0.0.1:<port>/`）。`#token=...` を含む場合は `parseServerUrl()` で自動分離（矛盾する `token` 指定はエラー）                                                                                                                                        |
+| `token`                     | `string \| null \| (() => string \| null)`                       | ブラウザの `connect()` / `createFront()` では `takeToken(window)` | `#token=...` のトークン。`--no-auth` サーバーでは省略または `null`                                                                                                                                                                                                                      |
+| `waitForSync`               | `boolean`（`ConnectOptions` のみ）                               | `false`                                                           | `true` のとき、`connect()` は `loadApp()` の後に `front.synced()` の完了まで待ってから解決する                                                                                                                                                                                          |
+| `origin`                    | `string`                                                         | Node では `baseUrl` の origin、ブラウザ / Worker では未指定       | `Origin` ヘッダーの上書き（ブラウザや Web Worker では渡さない）                                                                                                                                                                                                                         |
+| `answerTimeoutMs`           | 有限 `number > 0`                                                | `5000`（`ANSWER_TIMEOUT_MS`）                                     | 時間コマンド応答、`front.synced()` の既定タイムアウト、および `run`/`time`/`write` の初回 WS 同期の待機上限                                                                                                                                                                             |
+| `batchMs`                   | 有限 `number` `0..1000`                                          | `100`（`BATCH_MS`）。より短い watch の `periodMs` へ自動追従      | 受信 WebSocket 通知のバッチ間隔（`0` はマイクロタスクでフラッシュ。制御フレーム `synced`、`operation`、`error`、`command` は常に即時フラッシュ）。省略時は有効な変数 watch の最短周期（上限 `BATCH_MS`）へ自動短縮し、解除で `100` ms に復帰する。明示指定した `batchMs` は上書きしない |
+| `watchPeriodMs`             | 有限 `number` `20..60_000`                                       | `100`（`WATCH_PERIOD_MS`）                                        | 変数 watch の既定ポーリング間隔（`WATCH_PERIODS_MS` へ切り下げてサーバー上限内に丸める）                                                                                                                                                                                                |
+| `http`, `socket`, `onError` | トランスポート / エラー受け                                      | `fetch`、`WebSocket`、`console.error`                             | 通信差し替え、購読者例外の受け口                                                                                                                                                                                                                                                        |
 
 未知のキーや旧 snake_case キー（`base_url`、`timeout_ms` など）は実行時に `ActionError('unknown-field', ..., 'refused')` で即拒否されます。
 
@@ -76,7 +76,7 @@
 
 ## 正面の口（`connect()`）
 
-`connect()` は `Front` を返します。リアクティブな `Readable` 状態（`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`runtime`、`outside`）、Promise ベースの操作（`synced`、`run`、`time`、`check`、`scenarios`、`connections`、`configs`、`recording`、`timeline`、`dashboard`、`prepare`、`readConfig`、`describeAgain`、`saveConfig`）、および変数ハンドル（`variable(ref)`）を提供します。土台の低水準クライアントは常に `front.low` から参照できます。
+`connect()` は `Front` を返します。リアクティブな `Readable` 状態（`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`runtime`、`outside`）、Promise ベースの操作（`synced`、`run`、`time`、`enqueueVariables`、`writeVariables`、`decodeCanBatch`、`exportCan`、`canMonitor`、`startCanMonitor`、`stopCanMonitor`、`check`、`scenarios`、`connections`、`configs`、`recording`、`timeline`、`dashboard`、`prepare`、`readConfig`、`describeAgain`、`saveConfig`）、および変数ハンドル（`variable(ref)`）を提供します。土台の低水準クライアントは常に `front.low` から参照できます。
 
 ```ts
 import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
@@ -103,9 +103,10 @@ try {
 
 ### `status`、`clock`、`controls`
 
-- **`status`**: `{ link, run, file, result, problem }`。
+- **`status`**: `{ link, run, run_id, file, result, problem }`。
   - `link`: `'connecting' | 'online' | 'offline' | 'rejected' | 'incompatible'`。
   - `run`: `'none' | 'starting' | 'waiting' | 'running' | 'paused' | 'stopping' | 'ended' | 'crashed'`。
+  - `run_id`: `string | null` — 実行中、開始応答受信済み（`starting`）、または直近に終了・異常終了した実行のサーバー側 `run_id`（一度も実行がない場合や、次の開始要求がまだ新しい `run_id` を受け取っていない間は `null`）。
   - `result`: `run` が `'ended'` または `'crashed'` のとき `{ end, scenario, ok, message }`。
   - `problem`: `{ code, message } | null` — 接続エラーを最優先し、それ以外はランチャー異常終了・実行失敗・直近の操作失敗のうち最新のもの（変数書き込み失敗は `variable.get().problem` に出ます）。
 - **`clock`**: `{ sim_ms, speed, actual_speed, pacing }`（`pacing`: `'not-paced' | 'on-time' | 'late'`）。`sim_ms` は頻繁に更新されるため `status` から分離しています。実行がアクティブな間は、受信した `values` フレームに含まれるより新しい `sim_ms` も取り込むため、高頻度な変数 watch に対して時計表示が遅れません。実行切り替え時にリセットされ、終了・異常終了・後処理中（`finishing`）のセッション時刻を超えることはありません。
@@ -114,7 +115,7 @@ try {
 ### `run`、`time`、`until()`
 
 - **`synced(options?)`**: `status.link === 'online'` になるまで待ちます。`rejected`、`incompatible`、`offline`、または `close()` で即座に reject します。`timeoutMs` の既定値は `answerTimeoutMs`（または `ANSWER_TIMEOUT_MS`）です。失敗しても `status.problem` は書き換えません。
-- **`run.start(intent?, { file?, onStarted? }?)`**: 実行を開始します。`intent` は `schema/run-request.schema.json` のキー（`variant`、`params`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`disable`、`enable`、`manual`、`strict`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`connect`、`time_policy`）を取り、未指定キーは `null` ではなく省略します。直近のセッションと同じ条件で再実行するときは、`session.intent` をそのまま渡せます: `await front.run.start(session.intent, { file: session.file })`（`session.intent.scenario` はルート相対パスのまま保持されています）。サーバーが開始を受け付けた時点で解決するため、新しい実行状態を読む前に `await front.run.ready()`（または `until()`）で待機してください。
+- **`run.start(intent?, { file?, onStarted? }?)`**: 実行を開始します。`intent` は `schema/run-request.schema.json` のキー（`variant`、`params`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`disable`、`enable`、`manual`、`strict`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`connect`、`time_policy`）を取り、未指定キーは `null` ではなく省略します（`record_after_fail_ms` は `scenario` 指定時のみ有効です）。直近のセッションと同じ条件で再実行するときは、`session.intent` をそのまま渡せます: `await front.run.start(session.intent, { file: session.file })`（`session.intent.scenario` はルート相対パスのまま保持されています）。サーバーが開始を受け付けた時点で解決するため、新しい実行状態を読む前に `await front.run.ready()`（または `until()`）で待機してください。
 - **`run.ready(options?)`**: `status.run` が `'running'` または `'paused'` に到達するまで待ち（`status.link === 'connecting'` の間は初回同期を待ってから判定）、`FrontStatus` で解決します。異常終了（`launcher-crashed`）、終了（`ended` / `run-failed`）、停止中（`stopping`）、未実行（同期後の `not-running`）、接続失敗、または `close()` で即座に reject します。
 - **`run.done(options?)`**: `status.run` が `'ended'` または `'crashed'` になり非 null の `result` がそろうまで待ち（`status.link === 'connecting'` の間は初回同期を待ってから判定）、`FrontResult` で解決します。実行が無いとき（同期後の `not-running`）、接続失敗、または `close()` で即座に reject します。
 - **`run.stop()` / `run.forceStop(target?)`**: 実行を停止します。`await connect()` 直後の `link === 'connecting'` 中に `run.stop()`、`run.forceStop()`、`time.*()`、`variable().enqueue()` / `write()` を呼んだ場合、初回 WebSocket 同期の完了（上限 `answerTimeoutMs`）を自動で待ってから送出します。
@@ -153,6 +154,8 @@ stop();
 - **`enqueue(value, options?): Promise<QueuedWrite>`**: 段階 1 + 2 を完了します。GUI サーバーが検証・FIFO `seq` 発番し、ランチャー Control Server の `WAIT_FOR_QUEUED` で ECU キュー到達（または即時確定）を確認してから解決します。拒否または即時終端失敗（`invalid`、`busy`、`late`、`rejected`、`cancelled` 等）はその場で `ActionError` で reject します。
 - **`queued.applied(waitOptions?): Promise<WriteResult>`**: 段階 3 + 4 を完了します。ECU がステップで反映すると `{ session, seq, peer, name, value, appliedAtMs, late }` で解決し、失敗時は `ActionError` で reject します。
 - **`write(value, options?): Promise<WriteResult>`**: `enqueue(value, options).then((q) => q.applied({ timeoutMs, signal }))` の糖衣です。`applied()` が仮想時間ステップでの適用を待つため、`paused` 中に `await throttle.write(...)` を待つと仮想時間が進むまで完了しません。一時停止中は `enqueue()` → `step()` / `runUntil()` → `applied()` の順で使ってください（下のレシピ 3）。
+- **`VariableView.write_status`（`WriteStatus`）のキュー待ち値**: 一時停止中など次のステップ前に ECU キューへ入った書き込みは `view.write_status` が `{ kind: 'queued', seq, value }`（`value: WriteValue | null`）になるため、一時停止中のテスト UI でクライアント側の自前キューを持たずに `VariableView` や `watchVariables` から予約値をそのまま表示できます。
+- **`Front` の原子的な複数変数書き込み（`enqueueVariables` / `writeVariables`）**: `front.enqueueVariables(writes, options?): Promise<FrontQueuedOperation>` と `front.writeVariables(writes, options?): Promise<OperationView>` は、ECU 別マップ（`{ [peer]: busGateWritesForMode('CAN1', 'rx-cut') }`）・フラットな `'Peer.variable'` マップ（`{ 'Engine.e.throttle': 50, 'Brake.b.pedal': 0 }`）・両者の混在（`FrontVariableWrites`）を受け付け、失敗時は `status.problem` を汚さず一貫して `ActionError` で reject するため、`front.low.variables.enqueue()`（`WriteError`）へ降りる必要がありません。
 - **`FrontWriteOptions`**: `{ atMs?, late?: 'reject' | 'apply', timeoutMs?, keepalive?, signal? }`。未知のキーは即座に `ActionError('unknown-field', ..., 'refused')` で拒否されます。
 - **仮想時間連動ウォッチドッグ（`timeoutMs`）**: 既定 `WRITE_TIMEOUT_MS`（10,000 ms）。`0` より大きい有限の数値である必要があります（`Infinity` は `invalid-argument` で拒否されます）。接続が健全で対象 ECU が接続中かつ実行が `paused` または `holding` の間はウォッチドッグが**一時停止**するため、一時停止中の書き込みやマルチレート予約 `atMs` 書き込みが誤タイムアウトしません（一時停止中の実時間上限が必要なら `signal: AbortSignal.timeout(ms)` を渡します）。実行中は低速再生（`speed < 1`）に合わせて予算を拡大し `sim_ms` が進むたびにリセットされる一方、WS 切断・ECU 切断・仮想時間停止時は有限時間で確実に reject します。
 - **ポーリング周期と責務境界**: 最初の `subscribe()` で watch が始まり、最後の解除で止まります（`close()` はありません）。`{ periodMs }` を渡すと購読中のみ最短周期へ昇格し、解除で元の周期へ戻ります。`batchMs` を省略した接続では、WebSocket バッチ間隔も有効な watch の最短周期（最小 `20` ms）へ自動追従し、watch 終了で `100` ms に戻ります。`watchPeriodMs` / `periodMs` を `20` ms にするとライブ UI の応答性が上がりますが、最新値ポーリングは 20 ms 未満のパルスの捕捉を保証**しません**。ステップ精度の決定論的記録には `--timeline` または `Spy` を使ってください（[docs/ja/gui.md](../../docs/ja/gui.md#ライブポーリングと決定論的記録の使い分け) の「ライブポーリングと決定論的記録の使い分け」）。
@@ -174,13 +177,14 @@ stop();
   - `'rx-cut'`（`{ connected: true, tx: true, rx: false }`、ラベル `Cut RX (TX safe)`）は、`TX` を有効に保ったまま受信フレームだけを遮断するため、受信タイムアウト試験で送信側の `TxConfirmation` メールボックス詰まりを防げます。ほかのモードは `'connected'`（`connected=true, tx=true, rx=true`）、`'tx-cut'`（`connected=true, tx=false, rx=true`）、`'disconnected'`（`connected=false, tx=true, rx=true`）です。
   - `computeBusGateState()` は 3 値の `effectiveTx` / `effectiveRx` を計算し、親ゲート `ecu.connected === false` で全バスが遮断されている間は `overriddenByEcu: true` を設定する一方、`mode` には配下の `ecu.bus.<net>.*` の設定をそのまま残すため、UI 側でバス設定を隠さずに親による上書き警告を出せます。
 - **カスタムダッシュボードパネル（`DashboardPanelProps`）**: `gui/web` が `panels/*.js` から読み込むカスタムパネル要素には DOM 挿入前に `{ client: GuiClient, front: Front, options: Options, variables: VariableRef[] }` が渡されます。TypeScript で型付けするときは `import type { DashboardPanelProps } from '@vehicle-sil/gui-client'` を使います。
-- **ヘッドレス・タイムライン解析（`@vehicle-sil/gui-client/timeline`）**: `@vehicle-sil/gui-client/timeline` を import すると DOM がある環境では `<vehicle-sil-timeline>` を定義しつつ、DOM のない Node.js でも動く純粋関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`（および `TimelineDocument`、`TimelineModel`、`TimelineVariable`、`TimelineCanFrame`、`TimelineEcuEvent`、`VehicleSilTimelineElement` 等の型）を名前付きで公開します。`<vehicle-sil-timeline>` では `compact="false"` を指定するとコンパクト表示を無効化して属性を除去し（`compact = false` と同等）、`lang`（`'en' | 'ja'` または `messages` の言語キー）は HTML 属性と JS プロパティの両方で指定できます。
-- **CAN 照会・スクロールバック・J1939 再構成・遅延デコード（`createCanQueryController`）**: `front.low.getCanSummary(runId)`、`front.low.queryCanFrames(runId, params?)`、`front.low.getCanBuckets(runId, params?)`、`front.low.getCanLatest(runId, params?)`、`front.low.queryCanJ1939Messages(runId, params?)`、`front.low.getCanJ1939MessageDetail(runId, seq)` でライブ `CanRingLog` または保持されている `.canlog` 履歴（C++ で再構成された J1939 単一フレーム / BAM / RTS/CTS メッセージおよび構成フレーム詳細を含む）を HTTP 照会でき、`createCanQueryController(client, options?)`（`MAX_WINDOW_ROWS` = `4_000`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT`）でウィンドウ表示・ページング・ID 別最新値・J1939 再構成ページングを管理できます。`CanQueryState` は対称な J1939 スクロールバック状態 `j1939Mode`（`'live' | 'scrollback'`）と、`silent: true` ライブ更新中も `true` になる `j1939Refreshing`（完了・エラー・`cancelJ1939()`・`returnToLive()` で解除）を公開します。ライブテール側も `MAX_CLIENT_CAN_FRAMES`（`4_000`）件で上限管理され、`createLazyCanFrame`、`decodeJ1939Cached`、`formatCanIdHexCached`（`J1939_DECODE_CACHE_CAPACITY` = `2_048`）に加え、正規の 3 規則 16 進前方一致マッチャー `matchesRawCanId(id, extended, query)` と `matchesJ1939Pgn(pgn, pgnHex, query)` を利用できます。
-- **CAN/J1939 ランタイム信号コーデック（`GuiClient`）**: `front.low`（`GuiClient`）でネットワークごとの YAML/DBC/JSON シグナル定義の管理とフレーム/メッセージのデコードを行います（4 メソッドとも `CanRequestOptions` `{ signal?, timeoutMs? }` に対応）:
+- **ヘッドレス・タイムライン解析（`@vehicle-sil/gui-client/timeline`）**: `@vehicle-sil/gui-client/timeline` を import すると DOM がある環境では `<vehicle-sil-timeline>` を定義しつつ、DOM のない Node.js でも動く純粋関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`（および `TimelineDocument`、`TimelineModel`、`TimelineVariable`、`TimelineCanFrame`、`TimelineEcuEvent`、`VehicleSilTimelineElement` 等の型）を名前付きで公開します。`<vehicle-sil-timeline>` では `compact="false"` を指定するとコンパクト表示を無効化して属性を除去し（`compact = false` と同等）、`lang`（`'en' | 'ja'` または `messages` の言語キー）は HTML 属性と JS プロパティの両方で指定できます。`<vehicle-sil-timeline>` 内の CAN フレームドロワーは **Raw CAN** と **J1939 フレーム**（`mode: 'j1939'`、1 フレーム＝1 行）を切り替えられ、J1939 TP フレーム（`0xEC00` / `0xEB00`）が含まれる場合は生のフレーム単位表示であることを示す 1 行バナーを表示します。
+- **CAN 照会・スクロールバック・J1939 再構成・遅延デコード（`createCanQueryController`）**: `front.low.getCanSummary(runId)`、`front.low.queryCanFrames(runId, params?)`、`front.low.getCanBuckets(runId, params?)`、`front.low.getCanLatest(runId, params?)`、`front.low.queryCanJ1939Messages(runId, params?)`、`front.low.getCanJ1939MessageDetail(runId, seq)` でライブ `CanRingLog` または保持されている `.canlog` 履歴（C++ で再構成された J1939 単一フレーム / BAM / RTS/CTS メッセージおよび構成フレーム詳細を含む）を HTTP 照会でき、`createCanQueryController(client, options?)`（`MAX_WINDOW_ROWS` = `4_000`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT`）でウィンドウ表示・ページング・ID 別最新値・J1939 再構成ページングを管理できます。`CanQueryState` は対称な J1939 スクロールバック状態 `j1939Mode`（`'live' | 'scrollback'`）と、`silent: true` ライブ更新中も `true` になる `j1939Refreshing`（完了・エラー・`cancelJ1939()`・`returnToLive()` で解除）を公開します。またライブ実行の開始直後に `refreshSummary()` が 0 フレームのライブ要約を受け取った場合は、`summaryFormat` と `networkSummaries` を更新しつつ `state().retention` を `null` のまま保つため、ライブ WS フレーム数が `0` で隠されることがありません（記録終了済みの 0 フレーム要約は `retention` に反映され、順序逆転した古い応答は無視されます）。ライブテール側も `MAX_CLIENT_CAN_FRAMES`（`4_000`）件で上限管理され、`createLazyCanFrame`、`decodeJ1939Cached`、`formatCanIdHexCached`（`J1939_DECODE_CACHE_CAPACITY` = `2_048`）に加え、正規の 3 規則 16 進前方一致マッチャー `matchesRawCanId(id, extended, query)` と `matchesJ1939Pgn(pgn, pgnHex, query)` を利用できます。
+- **CAN/J1939 ランタイム信号コーデック（`Front.decodeCanBatch` と `GuiClient`）**: `front` / `front.low`（`GuiClient`）でネットワークごとの YAML/DBC/JSON シグナル定義の管理と単一行・一括デコードを行います（全メソッドとも `CanRequestOptions` `{ signal?, timeoutMs? }` に対応）:
   - `listCanCodecs(network?, options?)`（`buildCanCodecsListPath(network?)` による `GET api/can-codecs`）は `CanCodecsListResponse`（`{ instance, available, reason, networks, items }`）を返します。
   - `registerCanCodec(request, options?)`（`POST api/can-codecs/register`）は `--root` 相対の `{ network, file, format?, mode? }`（`CanCodecRegisterFileRequest`）またはアップロードした `{ network, filename, text, format?, mode? }`（`CanCodecRegisterTextRequest`）を受け付けます（`format` は `'yaml' | 'dbc' | 'json'`、`.dbc` の `mode` は `'auto' | 'raw' | 'j1939'`）。
   - `unregisterCanCodec(request, options?)`（`POST api/can-codecs/unregister`）は `{ id }`・`{ network }`・`{ all: true }` のいずれか 1 つを指定して `{ instance, removed_ids }` を返します。
   - `decodeCanRow(request, options?)`（`POST api/can-codecs/decode`）は `{ kind: 'raw', network, can_id, extended, rtr?, data? }`（`CanCodecDecodeRawRequest`）または `{ kind: 'j1939', network, pgn, sa, da?, transport?, status?, expected_length?, data? }`（`CanCodecDecodeJ1939Request`）をデコードし、`CanCodecDecodeResponse`（`status`: `'decoded' | 'unmatched' | 'transfer_incomplete' | 'payload_too_short' | 'rtr_frame'`、`definition`、`signals[]`）を返します。
+  - `front.decodeCanBatch({ items }, options?)` / `front.low.decodeCanBatch({ items }, options?)`（`POST api/can-codecs/decode-batch`）は最大 `MAX_CAN_CODEC_DECODE_BATCH_ITEMS`（`2_000`）件の Raw CAN／再構成 J1939 行を入力順のまま 1 回のサーバーワーカー実行で一括デコードし、`CanCodecDecodeBatchResponse`（`{ items: CanCodecDecodeResponse[] }`）を返します（`front.decodeCanBatch` は失敗時に `status.problem` を書き換えず `ActionError` で reject します）。
   - **64-bit 整数値の文字列精度保持**: `CanCodecDecodedSignal` の `raw`・`raw_min`・`raw_max` は常に厳密な 10 進 `string` として検証・返却され（JS `number` へ変換されません）、`2^53 - 1` を超える 64-bit 符号付き/符号なし信号でも精度を損ないません（16 進表記は `raw_hex`、物理値は `physical: number | null`）。
   - **構造化エラー補助関数**: `ServerProblem` と `ActionError` はサーバー応答の非 null `detail` を保持します。捕捉したエラー（`HttpError`、`ActionError`、`ServerProblem`、ワイヤー `{ error }` エンベロープ）を `extractCanCodecConflictDetail(error)`（`409 codec-conflict` → `conflicts[]` を含む `CanCodecConflictDetail`）、`extractCanCodecInvalidDetail(error)`（`422 invalid-codec` → DBC `multiplexing-unsupported` を含む `{ reason, filename, message_name, signal_name, line }`）、`isCanCodecUnavailableError(error)`（`503 codec-unavailable`）へ渡せます。
 - **保存済み CAN ログの Vector ASC エクスポート（`GuiClient.createCanExport`）**: 所有権検証済みの `.canlog` サイドカーを持つ完了済み実行に対して `front.low.createCanExport(runId, request?, options?)`（`POST api/runs/{run_id}/can/exports`、任意の `CanExportCreateRequest`: `{ format?: 'asc', networks?, can_ids?, extended?, rtr?, fd?, pgns?, sas?, das?, da_kind?, from_ns?, to_ns?, from_ms?, to_ms?, on_unsupported?: 'error' | 'skip' }`）を呼ぶと、`.asc` ファイルを一時生成して `CanExportCreateResponse`（`{ instance, run_id, export_id, filename, size_bytes, api_download_path, download_url, scope, report }`、3 軸 `CanExportReport`: `execution`・`source_gaps`・`conversion`）を返します。ブラウザの `<a download>` ストリーミングには `download_url` を、スクリプトからの Bearer 認証ダウンロードには `api_download_path`（`buildCanExportDownloadPath(runId, exportId)`）を使います。
@@ -581,6 +585,91 @@ export function BenchSliderReact18({ front }: { front: Front }) {
 ```
 
 > **React 19 の `onload` / `onerror` に関する注意**: React は PascalCase の `onLoad` / `onError` を合成イベントとして横取りするため、カスタム要素の `CustomEvent` に対して発火しません（`./react` 型はコンパイル時に検知できるよう `<vehicle-sil-timeline>` から `onLoad` / `onError` を除外しています）。React 19 では小文字の `onload` / `onerror` を使い、React 18・19 共通で動かす場合は `ref` + `addEventListener` を使ってください。
+
+**React 19 レシピ: `createFront()` + `watchVariables` エイリアスマップ + `<vehicle-sil-timeline>` 連携**
+
+```tsx
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  createFront,
+  watchVariables,
+  type Front,
+  type VariableGroupSnapshot,
+} from '@vehicle-sil/gui-client';
+import '@vehicle-sil/gui-client/react';
+import '@vehicle-sil/gui-client/timeline';
+
+const SIGNALS = {
+  speed: 'Engine.engine.speed',
+  throttle: 'Engine.engine.throttle',
+} as const;
+
+const LABELS: Record<string, string> = {
+  [SIGNALS.speed]: 'エンジン回転数',
+  [SIGNALS.throttle]: 'スロットル',
+};
+
+// vehicle-sil-gui が配信するブラウザ画面では createFront() が baseUrl と takeToken(window) を自動補完する。
+export function LiveAndTimelineBench() {
+  const [front] = useState<Front>(() => createFront({ watchPeriodMs: 20 }));
+  const status = useSyncExternalStore(front.status.subscribe, front.status.get);
+  const timelineUrl = useSyncExternalStore(front.timelineUrl.subscribe, front.timelineUrl.get);
+  const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
+  const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+
+  useEffect(() => {
+    front.low.connect();
+    void front.low.loadApp().catch(() => undefined);
+    const stopWatch = watchVariables(front, SIGNALS, setSnap, { periodMs: 20 });
+    return () => {
+      stopWatch();
+      front.close();
+    };
+  }, [front]);
+
+  useEffect(() => {
+    if (!timelineUrl) {
+      setTimelineDoc(null);
+      return;
+    }
+    const ac = new AbortController();
+    void front
+      .timeline({ url: timelineUrl, signal: ac.signal })
+      .then(setTimelineDoc)
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [front, timelineUrl]);
+
+  const throttleStatus = snap?.views.throttle.write_status;
+  const queuedThrottle = throttleStatus?.kind === 'queued' ? throttleStatus.value : null;
+
+  return (
+    <section>
+      <p>
+        Run {status.run_id ?? '—'} ({status.run}) · 回転数: {snap?.views.speed.text ?? '—'}{' '}
+        {snap?.views.speed.unit}
+        {queuedThrottle !== null ? ` · キュー待ちスロットル: ${String(queuedThrottle)}` : ''}
+      </p>
+      <button
+        type="button"
+        disabled={!snap?.views.throttle.can_write}
+        onClick={() => void front.enqueueVariables({ [SIGNALS.throttle]: 50 })}
+      >
+        スロットル 50% をキュー予約
+      </button>
+      {timelineDoc !== null && (
+        <vehicle-sil-timeline
+          data={timelineDoc}
+          compact={true}
+          variables={Object.values(SIGNALS)}
+          labels={LABELS}
+          onload={(e) => console.log('loaded status:', e.detail.status)}
+        />
+      )}
+    </section>
+  );
+}
+```
 
 ### Vue 3
 

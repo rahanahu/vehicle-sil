@@ -629,6 +629,7 @@ describe('watchVariables', () => {
     const status = trackedCell<FrontStatus>({
       link: 'online',
       run: 'running',
+      run_id: '1',
       file: 'simulation.yaml',
       result: null,
       problem: null,

@@ -42,16 +42,16 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 | --- | --- |
 | Function | `createClient(options)` |
 | Type | `ClientOptions` (`baseUrl`, `token`, `origin`, `http`, `socket`, `answerTimeoutMs`, `batchMs`, `watchPeriodMs`, `onError`) |
-| Type | `GuiClient` (`connection`, `session`, `run`, `time`, `variables`, `can`, `app`, `limits`, `connect()`, `close()`, `loadApp()`, `configs()`, `config(file)`, `check()`, `describe()`, `saveConfig()`, `prepare()`, `connections()`, `dashboard(file)`, `scenarios(file)`, `recording()`, `canMonitor()`, `startCanMonitor()`, `stopCanMonitor()`, `getCanSummary()`, `queryCanFrames()`, `getCanBuckets()`, `getCanLatest()`, `queryCanJ1939Messages()`, `getCanJ1939MessageDetail()`, `listCanCodecs()`, `registerCanCodec()`, `unregisterCanCodec()`, `decodeCanRow()`, `createCanExport()`) |
+| Type | `GuiClient` (`connection`, `session`, `run`, `time`, `variables`, `can`, `app`, `limits`, `connect()`, `close()`, `loadApp()`, `configs()`, `config(file)`, `check()`, `describe()`, `saveConfig()`, `prepare()`, `connections()`, `dashboard(file)`, `scenarios(file)`, `recording()`, `canMonitor()`, `startCanMonitor()`, `stopCanMonitor()`, `getCanSummary()`, `queryCanFrames()`, `getCanBuckets()`, `getCanLatest()`, `queryCanJ1939Messages()`, `getCanJ1939MessageDetail()`, `listCanCodecs()`, `registerCanCodec()`, `unregisterCanCodec()`, `decodeCanRow()`, `decodeCanBatch()`, `createCanExport()`) |
 | Constant | `DEFAULT_LIMITS` |
 
 ### Front door
 
 | Kind | Name |
 | --- | --- |
-| Function | `connect(serverUrlOrOptions?, options?)`, `createFront(options)`, `watch(source, fn)`, `until(source, test, options?)` |
+| Function | `connect(serverUrlOrOptions?, options?)`, `createFront(options?)`, `watch(source, fn)`, `until(source, test, options?)` |
 | Class | `ActionError` (`code`, `message`, `outcome`, `findings`) |
-| Type | `ConnectOptions` (`ClientOptions` + `waitForSync`), `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `timelineUrl`, `runtime`, `outside`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus`, `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
+| Type | `ConnectOptions` (`ClientOptions` + `waitForSync`), `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `timelineUrl`, `runtime`, `outside`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `enqueueVariables()`, `writeVariables()`, `decodeCanBatch()`, `exportCan()`, `canMonitor()`, `startCanMonitor()`, `stopCanMonitor()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus` (includes `run_id`), `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FrontVariableWrites`, `FrontQueuedOperation`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
 
 ### Token
 
@@ -516,7 +516,7 @@ The facts of the variable and the run come first, then the launcher's answer (`l
 | --- | --- |
 | `idle` | Empty (no last write) |
 | `sending` | Sent (awaiting `enqueue()` / ECU queue arrival) |
-| `queued` | The ECU queued it (`seq` is the operation number) |
+| `queued` | The ECU queued it (`seq` is the operation number; `value` is the queued `WriteValue \| null`) |
 | `applied` | Applied (`atMs`) |
 | `invalid` | The text passed to `reject(message)` (not sent) |
 | `dropped` | A kept value was not sent ([How `write(value)` behaves](#how-writevalue-behaves)) |

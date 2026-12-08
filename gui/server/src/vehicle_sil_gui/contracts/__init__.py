@@ -1,7 +1,7 @@
 """Single-source-of-truth Pydantic v2 wire contracts for the GUI server (`vehicle_sil_gui: 5`).
 
 Zero `aiohttp` imports and zero I/O. Provides `OmitOnly` + `ContractJsonSchemaGenerator`,
-strictly typed HTTP (32 endpoints), WebSocket (20 frames), CLI (`--json`), and Events v4 models,
+strictly typed HTTP (33 endpoints), WebSocket (20 frames), CLI (`--json`), and Events v4 models,
 the centralized `ErrorCode` catalog, and strict JSON / validation formatting helpers.
 Shared numeric and enum constants are imported from stdlib-only `vehicle_sil_control.protocol`.
 """
@@ -138,6 +138,7 @@ from .events import (
 from .requests import (
     CAN_CODEC_DECODE_REQUEST_ADAPTER,
     CanCodecDbcMode,
+    CanCodecDecodeBatchRequest,
     CanCodecDecodeJ1939Request,
     CanCodecDecodeRawRequest,
     CanCodecDecodeRequest,
@@ -158,6 +159,7 @@ from .requests import (
     ConfigSaveRequest,
     ConnectionsRequest,
     DescribeRequest,
+    MAX_DECODE_BATCH_ITEMS,
     PauseCommand,
     PauseCommandRequest,
     PeerWritesMap,
@@ -184,6 +186,7 @@ from .responses import (
     AppResponse,
     CanBucketItem,
     CanBucketsResponse,
+    CanCodecDecodeBatchResponse,
     CanCodecDecodeResponse,
     CanCodecDecodeStatus,
     CanCodecDecodedDefinition,
@@ -342,6 +345,8 @@ __all__ = [
     "CanBucketItem",
     "CanBucketsResponse",
     "CanCodecDbcMode",
+    "CanCodecDecodeBatchRequest",
+    "CanCodecDecodeBatchResponse",
     "CanCodecDecodeJ1939Request",
     "CanCodecDecodeRawRequest",
     "CanCodecDecodeRequest",
@@ -479,6 +484,7 @@ __all__ = [
     "LogDroppedEvent",
     "LogEvent",
     "LogSourceStats",
+    "MAX_DECODE_BATCH_ITEMS",
     "MAX_ID",
     "NonEmptyStr",
     "NonEmptyUtf8Str",

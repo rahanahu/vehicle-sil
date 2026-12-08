@@ -24,9 +24,9 @@ from aiohttp import WSCloseCode, WSMsgType, web
 from . import __version__, process
 from .can_trace import CAN_LIMITS, CanLimits, CanTraceStore, CanWatch, check_can_watch
 from .contracts import PROTOCOL, error_payload
-from .hub import Client, Hub, Outgoing, encode
+from .hub import CLOSE, RESYNC, Client, Hub, Outgoing, encode
 from .run_manager import SOCKETS_CLOSE_S, RunManager
-from .variables import Limits as VariableLimits, Rejected, Watch, check_watch
+from .variables import Limits as VariableLimits, Rejected, Variables, Watch, check_watch
 
 if TYPE_CHECKING:
     from .can_monitor import CanMonitorManager
@@ -96,6 +96,26 @@ class WsGateway:
             for watch in self._watching:
                 watch.due = now
             self._tick_now.set()
+
+    def flush_watches(self, variables: Variables) -> None:
+        """Synchronously queues final `values` frames on every active watch before `variables(state='ended')`."""
+        if not variables.has_values or not self._watching:
+            return
+        run_id = variables.run_id
+        for watch, client in list(self._watching.items()):
+            if watch.cancelled or client not in self.hub.clients:
+                continue
+            if client.items and (client.items[0] is RESYNC or client.items[-1] is CLOSE):
+                continue
+            knows_run = (
+                client.variables_of == run_id
+                or any(isinstance(it, Outgoing) and it.variables_of == run_id for it in client.items)
+            )
+            if not knows_run:
+                continue
+            if variables.stamp(watch) != watch.sent:
+                client.drop_deferred(watch)
+                client.put(Outgoing(variables.values_message(watch)))
 
     def wake_can(self) -> None:
         """Wakes the opt-in CAN watch scheduler when new frames, drops, or status arrive."""

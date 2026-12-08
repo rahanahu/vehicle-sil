@@ -1595,7 +1595,9 @@ export function RunTimeline(props: { src: string; onCursor: (ms: number | null) 
 }
 ```
 
-5 フレームワーク全体（Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5）の完全な設定例は [gui/client/README.ja.md](../../gui/client/README.ja.md#5-フレームワークでのセットアップ) の「5 フレームワークでのセットアップ」にあります。
+`<vehicle-sil-timeline>` 内の CAN フレーム表示についての補足: 同期 CAN ドロワーのモード切替は **Raw CAN** と **J1939 フレーム**（`mode: 'j1939'`）の 2 つで、どちらも 1 フレーム＝1 行のステートレス表示です。**J1939 フレーム** モードで J1939 トランスポートプロトコル（PGN `0xEC00` / `0xEB00`）のフレームが含まれる場合は、生の `0xEC00` / `0xEB00` フレーム単位表示であること（再構成済みメッセージは `/can` または `.canlog` クエリで確認できること）を 1 行バナーで案内します。
+
+React 19 での `createFront()` + `watchVariables` エイリアスマップ + `<vehicle-sil-timeline>` 連携レシピを含む 5 フレームワーク全体（Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5）の完全な設定例は [gui/client/README.ja.md](../../gui/client/README.ja.md#5-フレームワークでのセットアップ) の「5 フレームワークでのセットアップ」にあります。
 
 ### 画面のテンプレート（`gui_starter`）
 

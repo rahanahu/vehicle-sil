@@ -355,6 +355,9 @@ export function renderCanFramesChrome(
   const destMode = canDestMode(f);
   const networks = [...new Set(m.canFrames.map((fr) => fr.network).filter(Boolean))].sort();
   const excludedStdCount = m.canFrames.filter((fr) => !fr.extended || !fr.j1939).length;
+  const hasTpFrames = m.canFrames.some((fr) =>
+    Boolean(fr.extended && fr.j1939 && (fr.j1939.pgn === 0xec00 || fr.j1939.pgn === 0xeb00)),
+  );
 
   const droppedParts: string[] = [];
   for (const d of m.canDropped) {
@@ -394,6 +397,16 @@ export function renderCanFramesChrome(
           role: 'status',
           'data-testid': 'can-j1939-excluded',
           text: c.t('can.excludedStd', { count: excludedStdCount }),
+        })
+      : null;
+
+  const tpNoticeBanner =
+    mode === 'j1939' && hasTpFrames
+      ? h('div', {
+          class: 'banner can-j1939-tp-notice small',
+          role: 'status',
+          'data-testid': 'can-j1939-tp-notice',
+          text: c.t('can.tpRawNotice'),
         })
       : null;
 
@@ -616,6 +629,7 @@ export function renderCanFramesChrome(
     summaryEl,
     droppedBanner,
     excludedBanner,
+    tpNoticeBanner,
     controls,
     tableWrap,
     h('p', {

@@ -71,6 +71,8 @@ struct ControlServiceHandle
     /// Closes every active Watch subscription so its poll() wakes immediately on shutdown.
     /// Must only be called while `service` is alive.
     std::function<void()> close_watches;
+    /// Waits bounded for a post-end GetSnapshot or client watch teardown.
+    std::function<void(std::chrono::milliseconds, const std::function<bool()>&)> wait_for_final_snapshot;
 };
 
 /// ControlService. `monitor` is nullptr without ServerOptions::time.

@@ -400,7 +400,8 @@ public:
     /// then call this. Samples only get newer, so the values then hold everything the hub had when
     /// the time was read (with a transport on a time-synchronised participant: every step that
     /// started before that time), and none_after() tells whether they hold anything later.
-    [[nodiscard]] std::vector<LatestValues> latest_of(const std::vector<std::string>& peers) const;
+    [[nodiscard]] std::vector<LatestValues> latest_of(const std::vector<std::string>& peers,
+                                                      bool include_ended = false) const;
     /// Waits up to `timeout` until every requested connected virtual-time peer that schedules a
     /// sample at `paused_at` has a live sample at or after `paused_at` (or disconnects / leaves).
     /// `peers` empty waits on all known peers in the hub. Returns true if settled before `timeout`.
@@ -471,9 +472,10 @@ private:
         ConnectionId connection = 0;
         std::size_t max_pending = 0;
         std::shared_ptr<const Snapshot> latest;
-        /// True once a sample arrived on the current ConnectionId (cleared on disconnect and
-        /// whenever agent_connected() establishes a new connection so latest_of() / GetSnapshot /
-        /// GetValues never serve stale values from an earlier connection).
+        /// True once a sample arrived on the current/last ConnectionId (cleared whenever
+        /// agent_connected() establishes a new connection so latest_of(..., false) never serves
+        /// stale values across mid-run disconnects/reconnects, while latest_of(..., true) can read
+        /// the final sample after participants exit at simulation end).
         bool has_live_sample = false;
         std::shared_ptr<const MappedSchema> mapped; ///< of its incarnation; nullptr: no variable map
         /// Of its incarnation, one per variable: what the schema declares until the agent says

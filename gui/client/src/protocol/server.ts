@@ -102,11 +102,13 @@ export type {
 } from './server-http';
 
 export {
+  MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
   buildCanCodecsListPath,
   extractCanCodecConflictDetail,
   extractCanCodecInvalidDetail,
   isCanCodecUnavailableError,
   readCanCodecConflictDetail,
+  readCanCodecDecodeBatchResponse,
   readCanCodecDecodeResponse,
   readCanCodecInvalidDetail,
   readCanCodecRegisterResponse,
@@ -118,6 +120,8 @@ export type {
   CanCodecConflictDetail,
   CanCodecConflictItem,
   CanCodecDbcMode,
+  CanCodecDecodeBatchRequest,
+  CanCodecDecodeBatchResponse,
   CanCodecDecodeJ1939Request,
   CanCodecDecodeRawRequest,
   CanCodecDecodeRequest,

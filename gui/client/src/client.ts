@@ -14,6 +14,8 @@ import {
   AuthMessage,
   CanBucketsQueryParams,
   CanBucketsResponse,
+  CanCodecDecodeBatchRequest,
+  CanCodecDecodeBatchResponse,
   CanCodecDecodeRequest,
   CanCodecDecodeResponse,
   CanCodecRegisterRequest,
@@ -59,6 +61,7 @@ import {
   buildCanSummaryPath,
   readAppInfo,
   readCanBuckets,
+  readCanCodecDecodeBatchResponse,
   readCanCodecDecodeResponse,
   readCanCodecRegisterResponse,
   readCanCodecUnregisterResponse,
@@ -311,6 +314,11 @@ export interface GuiClient {
     request: CanCodecDecodeRequest,
     options?: CanRequestOptions,
   ): Promise<CanCodecDecodeResponse>;
+  /** `POST api/can-codecs/decode-batch`: statelessly decode a batch of Raw CAN frames and/or J1939 message rows in input order. */
+  decodeCanBatch(
+    request: CanCodecDecodeBatchRequest,
+    options?: CanRequestOptions,
+  ): Promise<CanCodecDecodeBatchResponse>;
   /** `POST api/runs/{run_id}/can/exports`: export a completed run's saved `.canlog` to a staged Vector ASC file with report. */
   createCanExport(
     runId: string,
@@ -415,7 +423,7 @@ export function clientBatchCoordinator(client: GuiClient): BatchCoordinator | un
   return clientBatches.get(client);
 }
 
-const CLIENT_OPTION_FIELDS = new Set([
+export const CLIENT_OPTION_FIELDS = new Set([
   'baseUrl',
   'token',
   'origin',
@@ -863,6 +871,17 @@ export function buildClient(options: ClientOptions): ClientParts {
           ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
         },
         readCanCodecDecodeResponse,
+      ),
+    decodeCanBatch: (body, reqOptions) =>
+      call(
+        {
+          method: 'POST',
+          path: 'api/can-codecs/decode-batch',
+          body,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanCodecDecodeBatchResponse,
       ),
     createCanExport: (runId, body, reqOptions) =>
       call(

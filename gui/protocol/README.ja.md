@@ -112,6 +112,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `POST api/can-codecs/register` `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `network` へ YAML/DBC/JSON 信号コーデックを登録する: `{instance, codec, warnings}`（`409 codec-conflict`、`422 invalid-codec`、`413 too-large`、`503 codec-unavailable`） | — |
 | `POST api/can-codecs/unregister` `{id}` / `{network}` / `{all: true}` | コーデック 1 件・バス単位・全件の登録解除: `{instance, removed_ids}` | — |
 | `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | 選択した Raw CAN フレームまたは再構成 J1939 メッセージを該当バスの登録済みコーデックでデコードする（`CanCodecDecodeResponse`） | — |
+| `POST api/can-codecs/decode-batch` `{items: [{kind: "raw" \| "j1939", ...}, ...]}` | 最大 2,000 件の Raw CAN フレーム／再構成 J1939 メッセージを入力順のまま 1 回のワーカー実行で一括デコードする（`{items: [CanCodecDecodeResponse, ...]}`） | — |
 
 - `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
@@ -285,7 +286,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `variables-not-ready` | `api/write`: 変数の機能の状態が `ready` でない（文言に、要約の `variables.reason`） |
 | 409 | `codec-conflict` | `POST api/can-codecs/register`: 同一バス・同一行に一致し得る定義が既存または同一ファイル内の定義と競合した（`detail` に `{conflicts: [{network, existing_id, existing_file, existing_definition, incoming_file, incoming_definition, reason}]}`） |
 | 409 | `run-active` | `POST api/runs/<run_id>/can/exports`: 対象実行がまだ稼働中。保存済み `.canlog` をエクスポートする前に実行を停止または完了させる必要がある（`detail` に `{run_id}`） |
-| 413 | `too-large` | 本文が 64 KiB を超える（`api/check` と `POST api/config` は 6 MiB + 64 KiB、`POST api/can-codecs/register` は本文 8 MiB / 定義テキスト 4 MiB） |
+| 413 | `too-large` | 本文が 64 KiB を超える（`api/check` と `POST api/config` は 6 MiB + 64 KiB、`POST api/can-codecs/register` は本文 8 MiB / 定義テキスト 4 MiB、`POST api/can-codecs/decode-batch` は本文 4 MiB） |
 | 413 | `text-too-large` | `api/check`、`POST api/config`: `text` が UTF-8 で 1 MiB を超える |
 | 413 | `config-too-large` | `api/config`: ファイルが 1 MiB を超える |
 | 415 | `unsupported-media-type` | 本文があるのに `Content-Type: application/json` でない |
@@ -610,7 +611,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 - watch の直後に 1 回、その後は `period_ms` ごとに、**前に送ったものから変わったときだけ**届きます（値を読んだステップが進んだ、`sim_ms` か `paused` が変わった）。止まっている間は、値が変わらなければ届きません。
 - 実行が始まったとき、変数の状態か一覧が変わったとき（`variables` の通知）、実行が終わったときは、`period_ms` を待たずに送ります。
 - ある実行の `values` は、その実行の `variables` の通知（か `hello`）より後に届きます。
-- 実行が終わると、状態は `ended` になり、最後に読めた値が 1 回届きます（`paused` は `false`）。終わった後に始めた watch にも 1 回届きます。
+- 実行が終わると（1 秒未満の `--speed max` 高速実行を含む）、ランチャーは各 participant の最終確定スナップショットを切断後も有限時間の終了ドレイン中保持し、GUI サーバーは `state: "ended"` の `variables` を送る**前**に有効な `watch` 購読へ最終 `values`（`paused` は `false`）を配信します。終わった後に始めた watch にも保持された最終値が 1 回届きます。
 
 **値の形**
 
@@ -810,6 +811,7 @@ GUI サーバーは、サーバー単位・ネットワーク（バス）単位�
 | `POST api/can-codecs/register` | `{network, file, format?, mode?}` または `{network, filename, text, format?, mode?}` | `{instance, codec, warnings}` |
 | `POST api/can-codecs/unregister` | `{id}`、`{network}`、`{all: true}` のいずれか 1 つ | `{instance, removed_ids}` |
 | `POST api/can-codecs/decode` | `{kind: "raw", network, can_id, extended, rtr?, data}` または `{kind: "j1939", network, pgn, sa, da?, transport?, status?, expected_length?, data}` | `{kind, network, matched, status, transfer_status, source_id, filename, definition, payload_length, expected_length, reason, signals}` |
+| `POST api/can-codecs/decode-batch` | `{items: [...]}`（0〜2,000 件の `CanCodecDecodeRequest`、本文上限 4 MiB） | `{items: [CanCodecDecodeResponse, ...]}`（入力順と 1 対 1 対応） |
 
 - **形式と安全性**: `--root` 相対の `file` は隠しセグメント（`.` 始まり）やシンボリックリンク脱出のない通常の `.yaml`/`.yml`/`.dbc`/`.json` に限定されます（`400 invalid-path`/`outside-root`、`404 file-not-found`）。テキスト・ファイルサイズは 4 MiB 上限です（`413 too-large`）。DBC は UTF-8 または Windows-1252、YAML／JSON は UTF-8 のみ受け付けます。
 - **競合とマルチプレクスのエラー**: 同一バス上の重なりは登録時に `409 codec-conflict` で原子的に失敗し、`detail.conflicts` に両方のファイル名と定義名を返します。未対応の DBC マルチプレクス（`M`/`m0`/`m1`/`m0M`/`SG_MUL_VAL_`）は `422 invalid-codec`（`detail.reason == "multiplexing-unsupported"`）で拒否します。
@@ -971,7 +973,7 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 
 | 対象 | 上限 | 超えたとき |
 |---|---|---|
-| リクエストの本文 | 64 KiB。`api/check` と `POST api/config` は 6 MiB + 64 KiB（1 MiB の文を JSON がどうエスケープしても入る分。`\u0001` は 6 バイト） | 413 `too-large` |
+| リクエストの本文 | 64 KiB。`api/check` と `POST api/config` は 6 MiB + 64 KiB（1 MiB の文を JSON がどうエスケープしても入る分。`\u0001` は 6 バイト）、`POST api/can-codecs/register` は 8 MiB、`POST api/can-codecs/decode-batch` は 4 MiB | 413 `too-large` |
 | `api/check` と `POST api/config` の `text` | UTF-8 で 1 MiB | 413 `text-too-large` |
 | `api/config` が読むファイル | 1 MiB | 413 `config-too-large` |
 

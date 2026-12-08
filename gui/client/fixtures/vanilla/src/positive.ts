@@ -1,8 +1,10 @@
 import {
+  MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
   busGateWritesForMode,
   caseOptionsFor,
   computeBusGateState,
   connect,
+  createFront,
   createVariableEditor,
   createWaveforms,
   parseBusGateVariable,
@@ -11,13 +13,17 @@ import {
 } from '@vehicle-sil/gui-client';
 import type {
   BusGateState,
+  CanCodecDecodeBatchResponse,
   CaseOption,
   DashboardPanelProps,
   DashboardResponse,
   Front,
+  FrontQueuedOperation,
   FrontResult,
   FrontStatus,
+  FrontVariableWrites,
   VariableInfo,
+  WriteStatus,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
@@ -51,7 +57,28 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   const baseUrl: string = parsed.baseUrl;
   const token: string | null = parsed.token;
   const front: Front = await connect(url, { waitForSync: true });
+  const browserFront: Front = createFront();
+  const partialFront: Front = createFront({ watchPeriodMs: 50 });
   const synced: FrontStatus = await front.synced({ timeoutMs: 5000 });
+  const activeRunId: string | null = synced.run_id;
+  const batchWrites: FrontVariableWrites = {
+    Engine: busGateWritesForMode('CAN1', 'rx-cut'),
+    'Engine.e.throttle': 25,
+  };
+  const queuedBatch: FrontQueuedOperation = await front.enqueueVariables(batchWrites);
+  await front.writeVariables(batchWrites);
+  const decodedBatch: CanCodecDecodeBatchResponse = await front.decodeCanBatch({ items: [] });
+  const writeStatus: WriteStatus = front.variable('Engine.e.throttle').get().write_status;
+  const queuedValue = writeStatus.kind === 'queued' ? writeStatus.value : null;
+  void [
+    browserFront,
+    partialFront,
+    activeRunId,
+    queuedBatch,
+    decodedBatch,
+    queuedValue,
+    MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
+  ];
   const tlDoc: unknown = await front.timeline();
   const dash: DashboardResponse = await front.dashboard({ file: 'bench.yaml' });
   const ready: FrontStatus = await front.run.ready();

@@ -447,7 +447,7 @@ export class VariableBinder {
       entry.queued = null;
       if (!next) {
         if (entry.shown === mine && seq !== null) {
-          entry.status = { kind: 'queued', seq };
+          entry.status = { kind: 'queued', seq, value };
           this.changed(entry);
         }
         return;

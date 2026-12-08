@@ -5,6 +5,8 @@ import type { GuiClient } from './client';
 import type { RunTarget } from './session';
 import type {
   AfterScenario,
+  CanCodecDecodeBatchRequest,
+  CanCodecDecodeBatchResponse,
   CanExportCreateRequest,
   CanExportCreateResponse,
   CanMonitorResponse,
@@ -27,8 +29,14 @@ import type {
   ScenarioStatus,
   ScenarioStep,
 } from './protocol';
-import type { ValueCondition, WriteBlock, WriteStatus } from './variable-state';
-import type { VariableInfo, VariableRef, VariableValue, WriteWaitOptions } from './variables';
+import type { ValueCondition, WriteBlock, WriteStatus, WriteValue } from './variable-state';
+import type {
+  OperationView,
+  VariableInfo,
+  VariableRef,
+  VariableValue,
+  WriteWaitOptions,
+} from './variables';
 import type { Readable } from './values';
 
 import type { Reason } from './session-state';
@@ -72,6 +80,8 @@ export interface FrontResult {
 export interface FrontStatus {
   link: Link;
   run: RunState;
+  /** The server's run identifier (`run_id`) of the active, starting (once answered), or last run; null before any run. */
+  readonly run_id: string | null;
   /** The configuration file of the run (the last one if none is running); the start-up file when there has been no run. */
   file: string | null;
   /** Set while `run` is `ended` or `crashed`. */
@@ -181,7 +191,10 @@ export interface Intent {
   after_scenario?: AfterScenario;
   /** Extra signals (`<participant>.<variable>`) to record on the timeline independent of scenario assertions. */
   record?: string[];
-  /** Virtual milliseconds to keep recording sampled signals after a scenario assertion/timeout failure (1..600000). */
+  /**
+   * Virtual milliseconds to keep recording sampled signals after a scenario assertion/timeout failure (1..600000).
+   * Only takes effect when `scenario` is specified (refused on a run without a scenario).
+   */
   record_after_fail_ms?: number;
   /** true: record virtual-timestamped structured ECU events (`Ecu::log` / `Agent::log`) on the timeline. */
   record_events?: boolean;
@@ -379,6 +392,23 @@ export interface QueuedWrite {
 }
 
 /**
+ * Multi-variable write payload accepted by `front.enqueueVariables()` and `front.writeVariables()`:
+ * peer-grouped (`{ [peer]: { [variable]: value } }`, e.g. `{ [peer]: busGateWritesForMode('CAN1', 'rx-cut') }`),
+ * flat `"Peer.variable"` keys (`{ 'Engine.e.throttle': 50, 'Brake.b.pedal': 0 }`), or a mix of both.
+ */
+export type FrontVariableWrites = Readonly<
+  Record<string, WriteValue | Readonly<Record<string, WriteValue>>>
+>;
+
+/** Handle returned once the server accepted a multi-variable write batch and the target ECUs queued it (`front.enqueueVariables()`). */
+export interface FrontQueuedOperation {
+  readonly session: string;
+  readonly seq: number;
+  /** Resolves with `OperationView` once all target ECUs apply the batch; rejects with `ActionError` otherwise. */
+  applied(options?: WriteWaitOptions): Promise<OperationView>;
+}
+
+/**
  * A variable. Values arrive while someone subscribes (the first subscription asks the server for them, the last
  * unsubscribe stops it: there is no close()). `enqueue` and `write` need no subscription.
  */
@@ -453,6 +483,15 @@ export interface Front {
     request?: CanExportCreateRequest,
     options?: CanRequestOptions,
   ): Promise<CanExportCreateResponse>;
+  /**
+   * Statelessly decodes a batch of Raw CAN frame rows and/or reconstructed J1939 message rows in input order
+   * (`POST api/can-codecs/decode-batch`, up to `MAX_CAN_CODEC_DECODE_BATCH_ITEMS` = 2,000 items).
+   * Failures reject with `ActionError` and do not write to `status.problem`.
+   */
+  decodeCanBatch(
+    request: CanCodecDecodeBatchRequest,
+    options?: CanRequestOptions,
+  ): Promise<CanCodecDecodeBatchResponse>;
   /**
    * Waits until `status.link === 'online'`. Rejects immediately on `rejected`, `incompatible`, `offline`, or `close()`.
    * Defaults `timeoutMs` to `answerTimeoutMs` (or `ANSWER_TIMEOUT_MS`). Failures do not write to `status.problem`.
@@ -535,6 +574,19 @@ export interface Front {
   saveConfig(options: { file?: string; text: string; stamp: string | null }): Promise<SavedConfig>;
   /** A variable by `"Peer.variable"` (cut at the first dot) or `{peer, name}` (for a peer whose name has a dot). */
   variable(ref: string | VariableRef): FrontVariable;
+  /**
+   * Sends one atomic multi-variable `POST api/write` batch (`{ [peer]: { [name]: value } }` or `{ 'Peer.name': value }`)
+   * and resolves once accepted and queued by the target ECUs. Rejects with `ActionError` and does not write to `status.problem`.
+   */
+  enqueueVariables(
+    writes: FrontVariableWrites,
+    options?: FrontWriteOptions,
+  ): Promise<FrontQueuedOperation>;
+  /**
+   * Sends one atomic multi-variable `POST api/write` batch and resolves with `OperationView` once applied in an ECU step.
+   * Rejects with `ActionError` and does not write to `status.problem`.
+   */
+  writeVariables(writes: FrontVariableWrites, options?: FrontWriteOptions): Promise<OperationView>;
   /** Disconnects and fails what is waiting. A connection that `connect()` shares is made again by the next `connect()`. */
   close(): void;
 }
