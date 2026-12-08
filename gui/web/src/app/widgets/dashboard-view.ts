@@ -74,10 +74,10 @@ type Cell =
           <h2 [id]="section.id + '-title'" data-testid="dashboard-section">{{ section.title }}</h2>
         }
         @if (section.connection; as connection) {
-          <app-bus-connection [ref]="connection" />
+          <app-bus-connection [ref]="connection" [showPeer]="section.multiPeer" />
         }
         @if (section.busGates.length > 0) {
-          <app-bus-gates [gates]="section.busGates" />
+          <app-bus-gates [gates]="section.busGates" [showPeer]="section.multiPeer" />
         }
         @if (section.open) {
           <div class="grid" [id]="section.id + '-items'">
@@ -328,50 +328,67 @@ export class DashboardView {
       seen.set(key, count + 1);
       return count === 0 ? key : `${key}-${count}`;
     };
-    return this.spec().sections.map((section, s) => ({
-      // 絞り込みでまとまりの番号が変わっても、同じまとまりの部品を作り直さない
-      key: unique(`section\u0000${section.title}`),
-      id: `dashboard-section-${s}`,
-      title: section.title,
-      collapsed: section.collapsed === true,
-      connection: section.connection ?? null,
-      busGates: section.busGates ?? [],
-      cells: section.items.map((item): Cell => {
-        if (isPanel(item))
-          return { kind: 'panel', key: unique(`panel\u0000${item.panel}`), panel: item };
-        if ('missing' in item) {
-          return {
-            kind: 'problem',
-            key: unique(`auto\u0000${item.missing}`),
-            name: `auto: ${item.missing}`,
-            problem: missingParticipantText(item.missing),
-          };
+    return this.spec().sections.map((section, s) => {
+      const sectionPeers = new Set<string>();
+      if (section.connection) sectionPeers.add(section.connection.peer);
+      for (const gate of section.busGates ?? []) sectionPeers.add(gate.peer);
+      for (const item of section.items) {
+        if (isPanel(item)) {
+          for (const v of item.variables ?? []) sectionPeers.add(v.peer);
+        } else if ('missing' in item) {
+          sectionPeers.add(item.missing);
+        } else {
+          sectionPeers.add(item.peer);
         }
-        const key = unique(`${item.peer}\u0000${item.name}\u0000${item.widget}`);
-        const info = this.variables.find(item);
-        const problem: ItemProblem | null = checkItem(item, info);
-        if (problem) {
+      }
+      const multiPeer = sectionPeers.size > 1;
+      return {
+        // 絞り込みでまとまりの番号が変わっても、同じまとまりの部品を作り直さない
+        key: unique(`section\u0000${section.title}`),
+        id: `dashboard-section-${s}`,
+        title: section.title,
+        collapsed: section.collapsed === true,
+        connection: section.connection ?? null,
+        busGates: section.busGates ?? [],
+        multiPeer,
+        cells: section.items.map((item): Cell => {
+          if (isPanel(item))
+            return { kind: 'panel', key: unique(`panel\u0000${item.panel}`), panel: item };
+          if ('missing' in item) {
+            return {
+              kind: 'problem',
+              key: unique(`auto\u0000${item.missing}`),
+              name: `auto: ${item.missing}`,
+              problem: missingParticipantText(item.missing),
+            };
+          }
+          const key = unique(`${item.peer}\u0000${item.name}\u0000${item.widget}`);
+          const info = this.variables.find(item);
+          const problem: ItemProblem | null = checkItem(item, info);
+          if (problem) {
+            return {
+              kind: 'problem',
+              key,
+              name: item.label ?? `${item.peer} / ${item.name}`,
+              problem: itemProblemText(problem, item.widget, info?.type ?? ''),
+            };
+          }
+          const label = item.label ?? (multiPeer ? `${item.peer} / ${item.name}` : null);
           return {
-            kind: 'problem',
+            kind: 'widget',
             key,
-            name: item.label ?? `${item.peer} / ${item.name}`,
-            problem: itemProblemText(problem, item.widget, info?.type ?? ''),
+            name: label ?? item.name,
+            widget: item.widget as WidgetKind,
+            component: WIDGETS[item.widget as WidgetKind],
+            inputs: {
+              ref: { peer: item.peer, name: item.name },
+              label,
+              options: item.options ?? null,
+            },
           };
-        }
-        return {
-          kind: 'widget',
-          key,
-          name: item.label ?? item.name,
-          widget: item.widget as WidgetKind,
-          component: WIDGETS[item.widget as WidgetKind],
-          inputs: {
-            ref: { peer: item.peer, name: item.name },
-            label: item.label ?? null,
-            options: item.options ?? null,
-          },
-        };
-      }),
-    }));
+        }),
+      };
+    });
   });
 
   protected readonly sections = computed(() =>

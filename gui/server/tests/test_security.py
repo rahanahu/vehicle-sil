@@ -556,3 +556,62 @@ def test_options_requires_non_empty_token_when_auth_is_enabled() -> None:
     # Allowed only when auth=False.
     srv = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=1, token="", auth=False))
     assert srv.o.auth is False
+
+
+def test_favicon_ico_responses_and_gui_starter_icon(tmp_path: Path) -> None:
+    """Missing /favicon.ico returns 204 (both with --web and without a web dir), a real file returns 200,
+    invalid symlinks/directories stay 404, and examples/gui_starter/index.html declares a data-URI SVG icon."""
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.server import GuiServer, Options
+
+    starter_html = (Path(__file__).resolve().parents[3] / "examples" / "gui_starter" / "index.html").read_text(
+        encoding="utf-8",
+    )
+    assert 'rel="icon"' in starter_html and "data:image/svg+xml," in starter_html
+
+    async def probe(web_dir: Path | None) -> tuple[int, str, bytes]:
+        srv = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=1, token="t", web_dir=web_dir))
+        app = srv.app()
+        async with TestServer(app) as server:
+            srv.hosts = {f"127.0.0.1:{server.port}"}
+            srv.origins = {f"http://127.0.0.1:{server.port}"}
+            async with TestClient(server) as client:
+                async with client.get("/favicon.ico", headers={"Host": f"127.0.0.1:{server.port}"}) as resp:
+                    return resp.status, resp.headers.get("Content-Type", ""), await resp.read()
+
+    async def run_all() -> None:
+        # 1) web_dir is None -> 204 empty
+        status, _, body = await probe(None)
+        assert (status, body) == (204, b"")
+
+        # 2) web_dir without favicon.ico -> 204 empty
+        web = tmp_path / "web"
+        web.mkdir()
+        (web / "index.html").write_text("<!doctype html><html></html>", encoding="utf-8")
+        status, _, body = await probe(web)
+        assert (status, body) == (204, b"")
+
+        # 3) real favicon.ico -> 200 with icon content type
+        ico_bytes = b"\x00\x00\x01\x00test"
+        (web / "favicon.ico").write_bytes(ico_bytes)
+        status, ctype, body = await probe(web)
+        assert status == 200 and ctype in ("image/vnd.microsoft.icon", "image/x-icon") and body == ico_bytes
+
+        # 4) symlink at favicon.ico -> 404 (POSIX)
+        (web / "favicon.ico").unlink()
+        if sys.platform != "win32":
+            target = tmp_path / "real.ico"
+            target.write_bytes(ico_bytes)
+            os.symlink(target, web / "favicon.ico")
+            status, _, _ = await probe(web)
+            assert status == 404
+            (web / "favicon.ico").unlink()
+
+        # 5) directory at favicon.ico -> 404
+        (web / "favicon.ico").mkdir()
+        status, _, _ = await probe(web)
+        assert status == 404
+
+    asyncio.run(run_all())

@@ -377,6 +377,13 @@ describe('variable widgets', () => {
     expect(text(fixture, 'bus-state')).toBe(
       '⚠この ECU はバスから外れています（CAN、LIN、イーサネットに送らず、受けません。ステップは動き続けます）。',
     );
+    // showPeer defaults to false; setting it to true displays the peer badge without altering the toggle label.
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[data-testid="bus-connection-peer"]'),
+    ).toBeNull();
+    fixture.componentRef.setInput('showPeer', true);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-connection-peer')).toBe('Engine');
   });
 
   it('shows why a switch was refused, as an alert, and goes back to the value read', async () => {
@@ -1329,5 +1336,51 @@ describe('variable widgets', () => {
     fixture.detectChanges();
     expect(row.dataset['mode']).toBe('unknown');
     activeWatch.values.get = origGet;
+  });
+
+  it('BusGates shows peer badges when showPeer is true or when gates span multiple peers', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    const engineGate = {
+      peer: 'Engine',
+      peerConnected: true,
+      network: 'CAN1',
+      connected: 'ecu.bus.CAN1.connected',
+      tx: 'ecu.bus.CAN1.tx',
+      rx: 'ecu.bus.CAN1.rx',
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      complete: true,
+      writable: true,
+    };
+    const bodyGate = {
+      peer: 'Body',
+      peerConnected: true,
+      network: 'CAN1',
+      connected: 'ecu.bus.CAN1.connected',
+      tx: 'ecu.bus.CAN1.tx',
+      rx: 'ecu.bus.CAN1.rx',
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      complete: true,
+      writable: true,
+    };
+
+    fixture.componentRef.setInput('gates', [engineGate]);
+    fixture.detectChanges();
+    const host = fixture.nativeElement as HTMLElement;
+    expect(host.querySelectorAll('[data-testid="bus-gate-peer"]')).toHaveLength(0);
+
+    fixture.componentRef.setInput('showPeer', true);
+    fixture.detectChanges();
+    expect(
+      [...host.querySelectorAll('[data-testid="bus-gate-peer"]')].map((e) => e.textContent?.trim()),
+    ).toEqual(['Engine']);
+
+    fixture.componentRef.setInput('showPeer', false);
+    fixture.componentRef.setInput('gates', [engineGate, bodyGate]);
+    fixture.detectChanges();
+    expect(
+      [...host.querySelectorAll('[data-testid="bus-gate-peer"]')].map((e) => e.textContent?.trim()),
+    ).toEqual(['Engine', 'Body']);
   });
 });

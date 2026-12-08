@@ -938,6 +938,21 @@ def test_static_files_stay_in_their_directory(tmp_path: Path) -> None:
         assert s.lookup(path)[2] == 404, path
     assert s.lookup("/run/some/route", page_load=False)[2] == 404  # a fetch under a route is not the page
     assert StaticFiles(None).lookup("/") == (None, None, 200)  # the page that says how to build the screen
+    assert StaticFiles(None).lookup("/favicon.ico") == (None, None, 204)
+    assert s.lookup("/favicon.ico") == (None, None, 204)
+    assert s.lookup("/assets/favicon.ico")[2] == 404  # only root /favicon.ico returns 204 when absent
+    # A real favicon.ico file is served with 200; a symlink or directory stays 404.
+    (web / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
+    assert s.lookup("/favicon.ico")[1:] == ("image/vnd.microsoft.icon", 200)
+    (web / "favicon.ico").unlink()
+    os.symlink(tmp_path / "outside.js", web / "favicon.ico")
+    assert s.lookup("/favicon.ico") == (None, None, 404)
+    (web / "favicon.ico").unlink()
+    os.symlink(tmp_path / "missing-target.ico", web / "favicon.ico")
+    assert s.lookup("/favicon.ico") == (None, None, 404)
+    (web / "favicon.ico").unlink()
+    (web / "favicon.ico").mkdir()
+    assert s.lookup("/favicon.ico") == (None, None, 404)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need privileges on Windows")

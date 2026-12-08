@@ -511,6 +511,70 @@ describe('VariablesPage', () => {
     expect(text('variables-notice')).toContain('500 ms で完了し、手動操作のため一時停止しています');
     expect(text('variables-notice')).not.toContain('最速 (Max)');
   });
+
+  it('separates multiple loaded panel modules cleanly without concatenating them', async () => {
+    http.expectOne('api/app').flush(app);
+    fake.last().open();
+    fake.last().send(
+      baseHello(
+        {
+          seq: 1,
+          rev: 1,
+          phase: 'running',
+          paused: false,
+          paused_at_ms: null,
+          holding: false,
+          speed: 1,
+          pacing: 'on-time',
+          stop: { requests: 0, by: null },
+          scenario: false,
+          handed_over: false,
+          scenario_over_at_ms: null,
+          allowed: { write: ok },
+          outside: [],
+        },
+        { scenario: null },
+      ),
+    );
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    for (const req of http.match((r) => r.url.startsWith('api/dashboard'))) {
+      req.flush({
+        file: 'simulation.yaml',
+        path: 'simulation.dashboard.yaml',
+        found: true,
+        errors: [],
+        dashboard: {
+          title: null,
+          panels: [
+            { module: 'panels/a.js', url: 'panels/key/panels/a.js' },
+            { module: 'panels/b.js', url: 'panels/key/panels/b.js' },
+          ],
+          sections: [
+            {
+              title: 'Engine',
+              collapsed: false,
+              items: [{ auto: 'Engine' }],
+            },
+          ],
+        },
+      });
+    }
+    await advance(0);
+    TestBed.tick();
+
+    const modulesEl = (fixture.nativeElement as HTMLElement).querySelector(
+      '[data-testid="dashboard-modules"]',
+    );
+    expect(modulesEl).not.toBeNull();
+    const raw = modulesEl!.textContent ?? '';
+    expect(raw).not.toContain('panels/a.jspanels/b.js');
+    expect(raw).not.toContain(':panels/a.js');
+    expect(text('dashboard-modules')).toBe(
+      '読み込んだパネルのモジュール: panels/a.js, panels/b.js',
+    );
+  });
 });
 
 describe('VariablesPage ECU selector and High-Density Workbench', () => {

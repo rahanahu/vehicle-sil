@@ -247,6 +247,9 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
           >
             <div class="row-main">
               <div class="identity">
+                @if (showPeerBadge()) {
+                  <span class="peer pw-mono" data-testid="bus-gate-peer">{{ row.gate.peer }}</span>
+                }
                 <code class="network pw-mono" lang="en" data-testid="bus-gate-network">{{
                   row.gate.network
                 }}</code>
@@ -427,6 +430,16 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
     .identity {
       gap: 6px 8px;
     }
+    .peer {
+      padding: 1px 6px;
+      border: 1px solid var(--pw-border);
+      border-radius: 4px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: var(--pw-surface-2);
+      color: var(--pw-text-muted);
+      overflow-wrap: anywhere;
+    }
     .network {
       font-size: 0.8125rem;
       overflow-wrap: anywhere;
@@ -561,6 +574,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
     @media (forced-colors: active) {
       .panel,
       .row,
+      .peer,
       .badge,
       .eff,
       .modes {
@@ -588,6 +602,11 @@ export class BusGates {
 
   readonly gates = input.required<readonly BusGateNetwork[]>();
   readonly compact = input(false);
+  readonly showPeer = input(false);
+
+  protected readonly showPeerBadge = computed(
+    () => this.showPeer() || new Set(this.gates().map((g) => g.peer)).size > 1,
+  );
 
   protected readonly modes = BUS_GATE_MODES;
 

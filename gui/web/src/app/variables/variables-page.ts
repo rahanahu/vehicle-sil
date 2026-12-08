@@ -124,10 +124,10 @@ interface Notice {
                     <code>{{ state.path }}</code> のとおりに並べています。</ng-container
                   >
                   @if (state.modules.length > 0) {
-                    <span data-testid="dashboard-modules">
+                    <span class="modules" data-testid="dashboard-modules">
                       <ng-container i18n>読み込んだパネルのモジュール:</ng-container>
                       @for (module of state.modules; track $index) {
-                        <code>{{ module }}</code>
+                        <span>{{ $first ? ' ' : ', ' }}</span><code>{{ module }}</code>
                       }
                     </span>
                   }
@@ -388,6 +388,10 @@ interface Notice {
 
     .source code {
       margin-inline: var(--app-space-1);
+    }
+
+    .source .modules code {
+      margin-inline: 0;
     }
 
     .source {
